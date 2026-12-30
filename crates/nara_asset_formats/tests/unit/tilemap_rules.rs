@@ -14,7 +14,7 @@ fn orientation_plane_uses_flips_before_quarter_turns() {
 
 #[cfg(feature = "authoring")]
 #[test]
-fn ntls_v2_roundtrips_logical_terrain_and_oriented_layers() {
+fn ntls_roundtrips_logical_terrain_and_oriented_layers() {
     let source = r#"TileSet(
         image:"0193a100-1111-7000-8000-000000000001",
         layout:(tile_size:(1.,1.),columns:2,rows:1),tiles:[(),()],
@@ -34,7 +34,7 @@ fn ntls_v2_roundtrips_logical_terrain_and_oriented_layers() {
         TileTransform::IDENTITY
     );
     let bytes = asset.encode_cooked().unwrap();
-    assert_eq!(&bytes[..6], b"NTLS\x02\0");
+    assert_eq!(&bytes[..6], b"NTLS\x01\0");
     let decoded = TileSetAsset::from_cooked(&bytes).unwrap();
     assert_eq!(decoded, asset);
     assert_eq!(decoded.encode_cooked().unwrap(), bytes);
@@ -55,10 +55,10 @@ fn ntls_v2_roundtrips_logical_terrain_and_oriented_layers() {
         expected
     );
     let mut bad = bytes.clone();
-    bad[4] = 1;
+    bad[4] = 2;
     assert!(matches!(
         TileSetAsset::from_cooked(&bad),
-        Err(TileSetAssetError::UnsupportedVersion(1))
+        Err(TileSetAssetError::UnsupportedVersion(2))
     ));
     let mut bad = bytes;
     *bad.last_mut().unwrap() = 16;

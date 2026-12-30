@@ -64,7 +64,7 @@ fn animation_is_a_root_field_and_survives_cooking() {
     let asset = TileSetAsset::from_ron(&authored).unwrap();
     assert_eq!(asset.animations[0].frames[0].duration_ms, 80);
     let bytes = asset.encode_cooked().unwrap();
-    assert_eq!(&bytes[..6], b"NTLS\x02\0");
+    assert_eq!(&bytes[..6], b"NTLS\x01\0");
     assert_eq!(TileSetAsset::from_cooked(&bytes).unwrap(), asset);
     assert!(
         TileSetAsset::from_ron(&SOURCE.replace("columns: 1", &format!("{clip}, columns: 1")))
@@ -76,7 +76,7 @@ fn animation_is_a_root_field_and_survives_cooking() {
 fn cooked_tileset_matches_the_wire_and_reencodes_identically() {
     let asset = fixture();
     let bytes = asset.encode_cooked().unwrap();
-    assert_eq!(&bytes[..12], b"NTLS\x02\0\0\x01\x02\x01\x02\x10");
+    assert_eq!(&bytes[..12], b"NTLS\x01\0\0\x01\x02\x01\x02\x10");
     assert_eq!(&bytes[12..28], asset.image.as_uuid().as_bytes());
     assert_eq!(&bytes[60..64], &3u32.to_le_bytes());
     assert_eq!(&bytes[64..68], &[0; 4]);
@@ -123,7 +123,7 @@ fn cooked_tileset_rejects_short_trailing_and_malformed_data() {
         );
     }
 
-    for version in [0u16, 1, 3] {
+    for version in [0u16, 2, 3] {
         let mut wrong_version = bytes.clone();
         wrong_version[4..6].copy_from_slice(&version.to_le_bytes());
         assert!(matches!(
@@ -1016,7 +1016,7 @@ fn halo_terrain_solve_matches_monolithic_grid_across_chunk_seams() {
 }
 
 #[test]
-fn ntls_v2_surface_maps_cover_all_masks_empty_tiles_and_full_sections() {
+fn ntls_surface_maps_cover_all_masks_empty_tiles_and_full_sections() {
     let normal: AssetId = "0193a100-2222-7000-8000-000000000001".parse().unwrap();
     let spec: AssetId = "0193a100-2222-7000-8000-000000000002".parse().unwrap();
     let mask_id: AssetId = "0193a100-2222-7000-8000-000000000003".parse().unwrap();
@@ -1105,7 +1105,7 @@ fn ntls_v2_surface_maps_cover_all_masks_empty_tiles_and_full_sections() {
 }
 
 #[test]
-fn ntls_v2_surface_maps_reject_malformed_flags_masks_and_uuids() {
+fn ntls_surface_maps_reject_malformed_flags_masks_and_uuids() {
     let normal: AssetId = "0193a100-2222-7000-8000-000000000001".parse().unwrap();
     let mut asset = fixture();
     asset.maps.normal_map = Some(normal);

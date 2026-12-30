@@ -311,5 +311,5 @@ fn validate_layout_and_count(
 }
 
 #[cfg(test)]
-#[path = "../tests/unit/tilemap_v2.rs"]
+#[path = "../tests/unit/tilemap_rules.rs"]
 mod tests;

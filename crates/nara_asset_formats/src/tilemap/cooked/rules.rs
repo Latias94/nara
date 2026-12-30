@@ -1,4 +1,4 @@
-//! NTLS v2 tail. All numbers are little endian. Names are length-prefixed UTF-8
+//! NTLS v1 tail. All numbers are little endian. Names are length-prefixed UTF-8
 //! (u8). Each constraint has a u8 tag and a u32 terrain ID or group mask.
 //!
 //! - Layers: u16 count, then (u16 id, u8 topology, i32 z offset, name).

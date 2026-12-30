@@ -72,7 +72,7 @@ fn dual_ties_and_priority_survive_unsorted_declarations_across_terrains() {
 }
 
 #[test]
-fn ntls_v2_bounds_each_section_and_rejects_invalid_records() {
+fn ntls_bounds_each_section_and_rejects_invalid_records() {
     let tileset = extended();
     let bytes = tileset.encode_cooked().unwrap();
     let decoded = TileSetAsset::from_cooked(&bytes).unwrap();
