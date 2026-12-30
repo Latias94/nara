@@ -2541,6 +2541,7 @@ dependencies = [
  "nara_reflect",
  "ron",
  "serde",
+ "skrifa",
  "thiserror 2.0.21",
  "uuid",
 ]
@@ -2625,6 +2626,7 @@ dependencies = [
  "nara_animation",
  "nara_asset",
  "nara_asset_authoring",
+ "nara_asset_formats",
  "nara_audio",
  "nara_camera_rig",
  "nara_content",
@@ -3259,6 +3261,7 @@ dependencies = [
  "naga",
  "nara_app",
  "nara_asset",
+ "nara_asset_formats",
  "nara_audio",
  "nara_core",
  "nara_dev_protocol",

@@ -11,7 +11,11 @@ pub mod authoring;
 use authoring::AssetRecord;
 #[cfg(feature = "authoring")]
 use authoring::{AssetMeta, parse_authoring_ron};
+#[path = "font/bmfont.rs"]
+pub mod bmfont;
 pub mod convex_hull;
+#[cfg(feature = "font")]
+pub mod font;
 pub mod fret;
 pub mod heightfield;
 pub mod image;

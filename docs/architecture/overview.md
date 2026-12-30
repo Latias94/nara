@@ -145,6 +145,9 @@ for source editing. `ui-authoring` adds the Cook importers and asset links.
 | [ADR-016](adr/ADR-016-reelback-multiplayer-integration.md) | `reelback 0.1.0` multiplayer unification, single-world `BaryxHost2d/3d`, atomic AI settlement, and 3-mode vertical slice |
 | [ADR-017](adr/ADR-017-production-audio-ui-input-lifecycle.md) | Zero-`unsafe` Kira main-track Audio DAG, `PresentationCueReconciler`, game-grade UI/input, `LifecycleStateMachine` SSOT, and causal observe |
 | [ADR-018](adr/ADR-018-runtime-profiler-video-and-platform-seams.md) | Unified human+AI runtime profiler (`nara_telemetry`), license-safe Wasm-ready video (`NVID v1`), and SDK-neutral platform/cloud-save seams |
+| [ADR-019](adr/ADR-019-deterministic-gameplay-middleware.md) | Deterministic gameplay middleware for fixed-tick combat, effects and interactions |
+| [ADR-020](adr/ADR-020-dynamic-2d-geometry-and-spine2d.md) | Dynamic 2D geometry streams and the opt-in Spine 2D bridge |
+| [ADR-021](adr/ADR-021-unified-font-and-text-architecture.md) | Portable font identity, shared shaping, hybrid glyph residency and segmented delivery |
 
 The first nine ADRs are a one-time pre-`v0.1.0` clean-slate consolidation (previous `ADR-007` and
 `ADR-008` merged into `ADR-007`; previous `ADR-009` became `ADR-008`; previous `ADR-010` became

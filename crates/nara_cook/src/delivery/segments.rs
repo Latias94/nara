@@ -41,7 +41,8 @@ use super::{
 struct Grouping<'a> {
     pack: &'a Pack,
     entry_scene: Option<AssetProductRef>,
-    chunks: BTreeSet<AssetProductRef>,
+    // Deferred edges opt their targets out of implicit source coalescing.
+    deferred: BTreeSet<AssetProductRef>,
     sources: BTreeMap<AssetId, Vec<AssetProductRef>>,
     index: BTreeMap<AssetProductRef, SegmentId>,
     groups: Vec<Vec<AssetProductRef>>,
@@ -52,10 +53,9 @@ impl<'a> Grouping<'a> {
         let mut groups = Self {
             pack,
             entry_scene: entry_scene(scenes),
-            chunks: pack
+            deferred: pack
                 .products
                 .values()
-                .filter(|p| p.kind == nara_asset::NpakEntryKind::Video)
                 .flat_map(|p| p.deferred_dependencies.iter().copied())
                 .collect(),
             sources: BTreeMap::new(),
@@ -74,7 +74,7 @@ impl<'a> Grouping<'a> {
 
     fn complete(mut self, scenes: &[AssetId]) -> Self {
         for &key in self.pack.products.keys() {
-            if self.chunks.contains(&key) {
+            if self.deferred.contains(&key) {
                 continue;
             }
             self.sources.entry(key.source_id()).or_default().push(key);
@@ -111,7 +111,8 @@ impl<'a> Grouping<'a> {
             self.index.insert(reference, id);
             members.push(reference);
             pending.extend(payload.dependencies.iter().copied());
-            if !boot && !self.chunks.contains(&reference) && sources.insert(reference.source_id()) {
+            if !boot && !self.deferred.contains(&reference) && sources.insert(reference.source_id())
+            {
                 pending.extend(self.sources[&reference.source_id()].iter().copied());
             }
         }
@@ -789,6 +790,16 @@ fn publish_packs_with_budget(
 mod tests;
 #[test]
 fn video_chunks_do_not_trigger_or_join_source_groups() {
+    check_deferred_isolation(nara_asset::NpakEntryKind::Video, "video/chunk");
+}
+
+#[test]
+fn deferred_font_products_remain_independently_deliverable() {
+    check_deferred_isolation(nara_asset::NpakEntryKind::Font, "locale");
+}
+
+#[cfg(test)]
+fn check_deferred_isolation(kind: nara_asset::NpakEntryKind, prefix: &str) {
     use super::assets::Payload;
     use nara_asset::{NpakEntryKind as K, cooked::NpakCompression};
     let id = "0193a100-1111-7000-8000-000000000701".parse().unwrap();
@@ -800,14 +811,14 @@ fn video_chunks_do_not_trigger_or_join_source_groups() {
         pso_manifest_cooked: None,
     };
     let p = AssetProductRef::primary(id);
-    let a = AssetProductRef::named(id, "video/chunk/0000").unwrap();
-    let b = AssetProductRef::named(id, "video/chunk/0001").unwrap();
+    let a = AssetProductRef::named(id, &format!("{prefix}/0000")).unwrap();
+    let b = AssetProductRef::named(id, &format!("{prefix}/0001")).unwrap();
     let sibling = AssetProductRef::named(id, "other").unwrap();
     for r in [a, b, p, sibling] {
         pack.products.insert(
             r,
             Payload {
-                kind: if r == p { K::Video } else { K::Raw },
+                kind: if r == p { kind } else { K::Raw },
                 bytes: vec![],
                 compression: NpakCompression::None,
                 dependencies: vec![],
@@ -816,8 +827,16 @@ fn video_chunks_do_not_trigger_or_join_source_groups() {
         );
     }
     let g = Grouping::boot(&pack, &[], &[id]).complete(&[]);
+    assert_eq!(g.index[&p], SegmentId::BOOT);
     assert_ne!(g.index[&a], g.index[&b]);
     for r in [a, b, p, sibling] {
         assert_eq!(g.groups[g.index[&r].0 as usize], [r])
+    }
+
+    let cold = Grouping::boot(&pack, &[], &[]).complete(&[]);
+    assert_eq!(cold.index[&p], cold.index[&sibling]);
+    assert!(cold.links(cold.index[&p]).is_empty());
+    for deferred in [a, b] {
+        assert_eq!(cold.groups[cold.index[&deferred].0 as usize], [deferred]);
     }
 }
