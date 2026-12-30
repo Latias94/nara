@@ -371,7 +371,7 @@ mod tests {
         lamp.set(&Emissive2d::default()).unwrap();
         lamp.set(&LightTransmittance2d::default()).unwrap();
         lamp.set(&LightingRaster2d::default()).unwrap();
-        lamp.set(&TilemapOccluderSource2d).unwrap();
+        lamp.set(&TilemapOccluderSource2d::default()).unwrap();
         lamp.set(&Unlit2d).unwrap();
         lamp.set(&Lighting2d::default()).unwrap();
         lamp.set(&ColliderSource::default()).unwrap();

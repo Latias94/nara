@@ -248,7 +248,7 @@ fn tilemap_shadow_hydration_tracks_cells_and_collision_only_tileset_reload() {
         cells: PackedU16(vec![1, 2]),
     };
     tilemap.set(&source).unwrap();
-    tilemap.set(&TilemapOccluderSource2d).unwrap();
+    tilemap.set(&TilemapOccluderSource2d::default()).unwrap();
     tilemap
         .set(&LightSurface2d {
             specular: Color::WHITE,
@@ -294,6 +294,18 @@ fn tilemap_shadow_hydration_tracks_cells_and_collision_only_tileset_reload() {
         [(Vec2::new(16.0, 0.0), Vec2::new(24.0, 8.0))]
     );
 
+    doc.entities[1]
+        .set(&TilemapOccluderSource2d {
+            inset: 1.0,
+            corner_chamfer: 2.0,
+        })
+        .unwrap();
+    update_rows(&mut scene, &doc, &assets, vec![map_id]);
+    let capture = capture_lighting_2d(scene.world()).unwrap();
+    let caster = &capture.occluders()[0];
+    assert_eq!(caster.min, Vec2::new(17.0, 1.0));
+    assert_eq!(caster.vertices().count(), 8);
+
     scene.install_document(&doc, Some(&assets)).unwrap();
     assets
         .tilesets
@@ -321,7 +333,9 @@ fn tilemap_shadow_hydration_tracks_cells_and_collision_only_tileset_reload() {
     assert!(scene.world().get::<TilemapOccluder2d>(entity).is_none());
     assert!(bounds(&scene).is_empty());
 
-    doc.entities[1].set(&TilemapOccluderSource2d).unwrap();
+    doc.entities[1]
+        .set(&TilemapOccluderSource2d::default())
+        .unwrap();
     doc.entities[1]
         .components
         .remove(&ComponentTypeId::new(TilemapSource::COMPONENT_ID));

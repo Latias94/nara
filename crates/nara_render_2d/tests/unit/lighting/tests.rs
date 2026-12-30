@@ -1217,12 +1217,12 @@ fn tilemap_source_hydrates_and_retires_only_generated_caches() {
     use crate::tilemap::{TileCell, TileCoord, TileDefinition, TileIndex, Tilemap};
 
     let mut world = World::new();
-    let authored = world.spawn(TilemapOccluderSource2d).id();
+    let authored = world.spawn(TilemapOccluderSource2d::default()).id();
     let code_owned = world
         .spawn((
             Tilemap::new(Vec2::ONE),
             TilemapOccluder2d::default(),
-            TilemapOccluderSource2d,
+            TilemapOccluderSource2d::default(),
         ))
         .id();
     let mut schedule = Schedule::default();

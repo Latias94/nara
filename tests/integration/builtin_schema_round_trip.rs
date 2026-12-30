@@ -634,7 +634,7 @@ fn wave98a_companions_round_trip_ron_postcard_prefab_overrides_and_cook_referenc
         };
         *current.get_path_mut(&field).unwrap() = value;
     }
-    row.set(&TilemapOccluderSource2d).unwrap();
+    row.set(&TilemapOccluderSource2d::default()).unwrap();
     let marker = ComponentTypeId::new(TilemapOccluderSource2d::COMPONENT_ID);
     instance
         .added_components
@@ -1250,6 +1250,12 @@ fn wave98a_validators_reject_invalid_lighting_authoring() {
         (LightSurface2d::COMPONENT_ID, "roughness", 1.25),
         (Emissive2d::COMPONENT_ID, "intensity", -1.0),
         (Emissive2d::COMPONENT_ID, "gi_strength", -1.0),
+        (TilemapOccluderSource2d::COMPONENT_ID, "inset", -1.0),
+        (
+            TilemapOccluderSource2d::COMPONENT_ID,
+            "corner_chamfer",
+            -1.0,
+        ),
         (LightTransmittance2d::COMPONENT_ID, "opacity", 1.25),
         (
             LightTransmittance2d::COMPONENT_ID,
