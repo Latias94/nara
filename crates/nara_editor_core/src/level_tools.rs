@@ -1,7 +1,80 @@
 //! Headless commands. Bind world methods at construction so the editor does not depend on
 //! a particular renderer or own a second implementation of snapping and terrain editing.
+use crate::{
+    DocumentWorkspaceEdit, EditorTool, ToolActionOutcome,
+    viewport::{
+        GizmoDrag2D, GizmoHandle, GizmoSelection2D, GizmoSnap, GizmoTransformError, PanelPoint,
+    },
+};
 use nara_animation::timeline::{SharedTimelinePreviewSession, TimelineAsset, TimelinePreviewFrame};
-use nara_core::EntityUuid;
+use nara_core::{DocumentId, EntityUuid};
+
+/// Keep the press-time document, solver and selection together throughout capture.
+#[must_use = "finish the transform to commit or cancel its gesture"]
+pub struct TransformTool<D, S> {
+    document: DocumentId,
+    drag: D,
+    selection: S,
+}
+
+macro_rules! impl_transform_tool {
+    ($drag:ty, $selection:ty, $handle:ty) => {
+        impl $drag {
+            pub fn bind(
+                self,
+                document: DocumentId,
+                selection: $selection,
+            ) -> TransformTool<Self, $selection> {
+                TransformTool {
+                    document,
+                    drag: self,
+                    selection,
+                }
+            }
+        }
+
+        impl EditorTool for TransformTool<$drag, $selection> {
+            type Context<'a> = DocumentWorkspaceEdit<'a>;
+            type Input = (PanelPoint, GizmoSnap);
+            type Preview<'a> = $handle;
+            type Error = GizmoTransformError;
+
+            fn preview(&self) -> $handle {
+                self.drag.handle()
+            }
+
+            fn update_preview(
+                &mut self,
+                documents: Self::Context<'_>,
+                (point, snap): Self::Input,
+            ) -> Result<ToolActionOutcome, Self::Error> {
+                let Some(delta) = self.drag.update(point, snap) else {
+                    return Ok(ToolActionOutcome::Unchanged);
+                };
+                self.selection
+                    .apply_in_workspace(documents, self.document, delta)
+                    .map(ToolActionOutcome::preview)
+            }
+
+            fn finish(
+                self,
+                documents: Self::Context<'_>,
+                commit: bool,
+            ) -> Result<ToolActionOutcome, Self::Error> {
+                self.selection
+                    .finish_in_workspace(documents, self.document, commit)
+                    .map(|changed| ToolActionOutcome::finished(commit, changed))
+            }
+        }
+    };
+}
+
+impl_transform_tool!(GizmoDrag2D, GizmoSelection2D, GizmoHandle);
+impl_transform_tool!(
+    crate::viewport3d::GizmoDrag3d,
+    crate::viewport3d::GizmoSelection3d,
+    crate::viewport3d::GizmoHandle3d
+);
 
 enum KitCommand<I> {
     Place(I),
@@ -124,15 +197,18 @@ impl<G, S, P, E> TerrainBrushUndoStack<G, S, P, E> {
         &self.grid
     }
 
-    pub fn apply_stroke(&mut self, stroke: S) -> Result<Option<&P>, E> {
-        let patch = (self.apply)(&mut self.grid, stroke)?;
-        if (self.is_empty)(&patch) {
-            return Ok(None);
+    pub fn begin_stroke(&mut self, stroke: S) -> TerrainStroke<'_, G, S, P, E> {
+        TerrainStroke {
+            stack: self,
+            stroke,
         }
-        self.patches.truncate(self.cursor);
-        self.patches.push(patch);
-        self.cursor += 1;
-        Ok(self.patches.last())
+    }
+
+    pub fn apply_stroke(&mut self, stroke: S) -> Result<Option<&P>, E> {
+        match self.begin_stroke(stroke).finish((), true)? {
+            ToolActionOutcome::Committed => Ok(self.patches.last()),
+            _ => Ok(None),
+        }
     }
 
     pub fn undo(&mut self) -> Result<Option<&P>, E> {
@@ -152,6 +228,48 @@ impl<G, S, P, E> TerrainBrushUndoStack<G, S, P, E> {
         (self.redo)(&mut self.grid, patch)?;
         self.cursor += 1;
         Ok(Some(patch))
+    }
+}
+
+/// A preview holds a complete candidate stroke. Replacing or discarding it never
+/// mutates terrain or truncates redo history.
+#[must_use = "finish the stroke to publish its patch"]
+pub struct TerrainStroke<'a, G, S, P, E> {
+    stack: &'a mut TerrainBrushUndoStack<G, S, P, E>,
+    stroke: S,
+}
+
+impl<G, S, P, E> EditorTool for TerrainStroke<'_, G, S, P, E> {
+    type Context<'a> = ();
+    type Input = S;
+    type Preview<'a>
+        = &'a S
+    where
+        Self: 'a;
+    type Error = E;
+
+    fn preview(&self) -> &S {
+        &self.stroke
+    }
+
+    fn update_preview(&mut self, (): (), stroke: S) -> Result<ToolActionOutcome, E> {
+        self.stroke = stroke;
+        Ok(ToolActionOutcome::PreviewChanged)
+    }
+
+    fn finish(self, (): (), commit: bool) -> Result<ToolActionOutcome, E> {
+        if !commit {
+            return Ok(ToolActionOutcome::Cancelled);
+        }
+        let stack = self.stack;
+        let patch = (stack.apply)(&mut stack.grid, self.stroke)?;
+        if (stack.is_empty)(&patch) {
+            return Ok(ToolActionOutcome::Unchanged);
+        }
+        stack.patches.truncate(stack.cursor);
+        stack.patches.push(patch);
+        stack.cursor += 1;
+        Ok(ToolActionOutcome::Committed)
     }
 }
 
@@ -201,5 +319,45 @@ impl SharedTimelinePreviewController {
 
     pub fn set_window_focused(&mut self, focused: bool) {
         self.session.set_window_focused(focused);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacing_and_cancelling_a_terrain_preview_preserves_redo() {
+        let mut stack = TerrainBrushUndoStack::new(
+            0,
+            |grid: &mut i32, stroke: i32| {
+                *grid += stroke;
+                Ok::<_, ()>(stroke)
+            },
+            |grid, patch| {
+                *grid -= *patch;
+                Ok(())
+            },
+            |grid, patch| {
+                *grid += *patch;
+                Ok(())
+            },
+            |patch| *patch == 0,
+        );
+        assert_eq!(stack.apply_stroke(3).unwrap(), Some(&3));
+        assert_eq!(stack.undo().unwrap(), Some(&3));
+        let mut gesture = stack.begin_stroke(4);
+        assert_eq!(
+            gesture.update_preview((), 5).unwrap(),
+            ToolActionOutcome::PreviewChanged
+        );
+        assert_eq!(*gesture.preview(), 5);
+        assert_eq!(
+            gesture.finish((), false).unwrap(),
+            ToolActionOutcome::Cancelled
+        );
+        assert_eq!(*stack.grid(), 0);
+        assert_eq!(stack.redo().unwrap(), Some(&3));
+        assert_eq!(*stack.grid(), 3);
     }
 }

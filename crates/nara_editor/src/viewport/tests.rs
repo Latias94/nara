@@ -148,16 +148,21 @@ fn spatial_workspace_camera_pick_transform_snap_and_history_round_trip() {
         let DragAction::Spatial(drag) = &mut action else {
             panic!("expected spatial gesture")
         };
-        assert_eq!(drag.drag.handle(), handle);
+        assert_eq!(drag.tool.preview(), handle);
         let cursor = ws.session().revision();
         let depth = ws.documents.undo_status(id).depth;
         assert!(!ws.documents.undo_status(id).available);
-        assert!(drag.sample(
-            &mut ws,
-            point(from.midpoint(to)),
-            viewport.gizmo_snap(false)
-        ));
-        assert!(drag.sample(&mut ws, point(to), viewport.gizmo_snap(true)));
+        for (offset, snap) in [(from.midpoint(to), false), (to, true)] {
+            assert_eq!(
+                drag.tool
+                    .update_preview(
+                        (&mut ws.documents).into(),
+                        (point(offset), viewport.gizmo_snap(snap))
+                    )
+                    .unwrap(),
+                ToolActionOutcome::PreviewChanged
+            );
+        }
         let changes = ws.session().changes_since(Some(cursor));
         assert_eq!(changes.updated, [target]);
         assert!(!changes.structural_reset);

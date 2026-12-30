@@ -130,16 +130,13 @@ impl DocumentWorkspace {
                     .map_err(std::io::Error::other)?;
                 for (id, disk) in updates {
                     let session = self.sessions.get_mut(&id).expect("open document");
-                    if matches!(report, SaveRecoveryReport::Committed(_)) {
-                        session.save_warning = None;
-                        session.durability_pending = false;
+                    let published = matches!(report, SaveRecoveryReport::Committed(_));
+                    if published {
                         committed.push(id);
                         session.refresh_asset_hints(|asset| project.asset_hint(asset));
-                        session.saved_revision = (session.document.scene == disk.scene)
-                            .then(|| session.history.revision());
-                    } else if session.document.baseline_hash != disk.baseline_hash {
-                        // A previous directory barrier failed after this tab had
-                        // adopted the new baseline. Recovery restored older bytes.
+                    }
+                    // Rollback may restore older bytes after a failed directory barrier.
+                    if published || session.document.baseline_hash != disk.baseline_hash {
                         session.save_warning = None;
                         session.durability_pending = false;
                         session.saved_revision = (session.document.scene == disk.scene)
@@ -147,7 +144,7 @@ impl DocumentWorkspace {
                     }
                     DiskReload::Adopt(Box::new(disk)).publish(&mut session.document);
                     session.document.reload_conflict = None;
-                    if !session.is_dirty() && matches!(report, SaveRecoveryReport::Committed(_)) {
+                    if published && !session.is_dirty() {
                         session.finish_saved_autosave();
                     }
                 }
@@ -378,19 +375,12 @@ impl DocumentWorkspace {
     }
 
     pub fn prepare_save_all(&self) -> Result<SavePlan, EditorError> {
-        self.plan_save_all(|_| true)
+        self.with_planning_state(|state| state.plan(|_| true))
     }
 
     /// Plans disk-backed writes in dependency order while leaving untitled scenes for Save As.
     pub fn prepare_save_path_backed(&self) -> Result<SavePlan, EditorError> {
-        self.plan_save_all(|session| session.document.path().is_some())
-    }
-
-    fn plan_save_all(
-        &self,
-        include: impl Fn(&EditorSession) -> bool,
-    ) -> Result<SavePlan, EditorError> {
-        self.with_planning_state(|state| state.plan(include))
+        self.with_planning_state(|state| state.plan(|session| session.document.path().is_some()))
     }
 
     // Inspect the same cut a mutable save/close would see after cancellation.
@@ -401,12 +391,8 @@ impl DocumentWorkspace {
     ) -> Result<T, EditorError> {
         let mut restored = Vec::new();
         for (&id, session) in &self.sessions {
-            if let Some(owner) = session.abandoned_gesture() {
-                let mut baseline = session.stage_edit();
-                baseline.cancel_gesture(&owner);
-                restored.push((id, baseline));
-            } else {
-                session.require_idle()?;
+            if session.gesture.is_some() {
+                restored.push((id, session.snapshot_for_background()?));
             }
         }
         let mut state = self.save_state();
@@ -527,7 +513,7 @@ impl DocumentWorkspace {
             next.document.saved_scene = None;
         }
         let replacements = [(id, &next)];
-        let mut sessions = self.save_sessions(&replacements);
+        let mut sessions = self.session_overlay(&replacements);
         if copy {
             sessions.remove(&original);
         }
@@ -578,19 +564,6 @@ impl DocumentWorkspace {
             destination: locks.get(path).ok_or(EditorError::NoPath)?.clone(),
             local_locks: local,
         })
-    }
-
-    fn save_sessions<'a>(
-        &'a self,
-        replacements: &[(DocumentId, &'a EditorSession)],
-    ) -> Sessions<'a> {
-        let mut sessions: Sessions<'_> = self
-            .sessions
-            .iter()
-            .map(|(&id, session)| (id, session))
-            .collect();
-        sessions.extend(replacements.iter().copied());
-        sessions
     }
 
     pub(super) fn record_obligation(&mut self, target: &PairedTransaction) {
@@ -654,7 +627,7 @@ impl DocumentWorkspace {
             return Ok(());
         }
         let state = SaveState {
-            sessions: self.save_sessions(replacements),
+            sessions: self.session_overlay(replacements),
             sources: &self.sources,
             obligations: &self.obligations,
         };
@@ -686,7 +659,7 @@ impl DocumentWorkspace {
         let mut obligations = self.obligations.clone();
         obligations.insert(obligation_key(target), target.clone());
         let state = SaveState {
-            sessions: self.save_sessions(replacements),
+            sessions: self.session_overlay(replacements),
             sources: &self.sources,
             obligations: &obligations,
         };
@@ -704,7 +677,7 @@ impl DocumentWorkspace {
 
     fn save_state(&self) -> SaveState<'_> {
         SaveState {
-            sessions: self.save_sessions(&[]),
+            sessions: self.session_overlay(&[]),
             sources: &self.sources,
             obligations: &self.obligations,
         }
@@ -1164,18 +1137,7 @@ fn value(
     projected: &Option<std::sync::Arc<ExpandedScene>>,
     target: &PairedTransaction,
 ) -> Option<ComponentValue> {
-    if let Some(variant) = &authored.variant {
-        if variant.base_prefab != target.consumer_asset {
-            return None;
-        }
-    } else {
-        let mount = authored.entities[row_index(authored, target.instance)?]
-            .prefab
-            .as_ref()?;
-        if mount.asset != target.consumer_asset {
-            return None;
-        }
-    }
+    prefabs::consumer_overrides(authored, target.instance, target.consumer_asset)?;
     prefabs::applied_value_with_catalog(
         authored,
         projected.as_deref()?,

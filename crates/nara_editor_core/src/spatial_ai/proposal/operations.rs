@@ -314,15 +314,6 @@ fn key_ron(shape: &ComponentValueShape, key: &str) -> Result<String, ProposalErr
     }
 }
 
-pub(super) fn delete_targets(ops: &[&ProposalOpWire]) -> BTreeSet<EntityUuid> {
-    ops.iter()
-        .filter_map(|op| match op {
-            ProposalOpWire::DeleteEntity { entity } => Some(*entity),
-            _ => None,
-        })
-        .collect()
-}
-
 /// The command implementation deletes subtrees. Require each authored member in the proposal;
 /// prefab-generated rows are owned by their authored mount and disappear with that mount.
 pub(super) fn check_deletion_closure(

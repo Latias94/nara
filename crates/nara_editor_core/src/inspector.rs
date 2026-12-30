@@ -13,7 +13,10 @@ use nara_scene::authoring::{
     prefab::{ExpandedScene, PrefabOverridePath},
 };
 
-use crate::{EditorCommand, EditorError, EditorSession, value_draft};
+use crate::{
+    EditorCommand, EditorError, EditorSession,
+    value_draft::{self, unwrap_optional_shape},
+};
 
 /// An incremental edit evaluated against each target's current authored value.
 #[derive(Debug, Clone)]
@@ -24,73 +27,58 @@ pub enum InspectorPatch {
     ReplaceArray(ComponentValue),
 }
 
-fn unwrap_optional_shape(mut shape: &ComponentValueShape) -> &ComponentValueShape {
-    while let ComponentValueShape::Optional { value } = shape {
-        shape = value;
+enum PatchShape<'a> {
+    Bitmask(u8),
+    Set(&'a ComponentValueShape),
+    KeyedList(&'a ComponentValueShape),
+    Array(&'a ComponentValueShape),
+}
+
+impl<'a> PatchShape<'a> {
+    fn of(shape: &'a ComponentValueShape) -> Option<Self> {
+        use ComponentValueShape as Shape;
+        match shape {
+            Shape::Bitmask { bits, .. } => Some(Self::Bitmask(*bits)),
+            Shape::Set { .. } => Some(Self::Set(shape)),
+            _ if value_draft::array_text(shape) => Some(Self::Array(shape)),
+            _ => match unwrap_optional_shape(shape) {
+                inner @ Shape::KeyedList { .. } => Some(Self::KeyedList(inner)),
+                _ => None,
+            },
+        }
     }
-    shape
+
+    fn accepts(self, patch: &InspectorPatch) -> bool {
+        match (self, patch) {
+            (Self::Bitmask(_), InspectorPatch::Bitmask(_))
+            | (Self::Set(_), InspectorPatch::Set(_))
+            | (Self::KeyedList(_), InspectorPatch::KeyedList(_)) => true,
+            (Self::Array(shape), InspectorPatch::ReplaceArray(value)) => shape.accepts_value(value),
+            _ => false,
+        }
+    }
 }
 
 impl InspectorPatch {
-    fn supported(shape: &ComponentValueShape) -> bool {
-        value_draft::array_text(shape)
-            || matches!(
-                shape,
-                ComponentValueShape::Bitmask { .. } | ComponentValueShape::Set { .. }
-            )
-            || matches!(
-                unwrap_optional_shape(shape),
-                ComponentValueShape::KeyedList { .. }
-            )
-    }
-
-    fn accepts(&self, shape: &ComponentValueShape) -> bool {
-        matches!(self, Self::ReplaceArray(v) if value_draft::array_text(shape) && shape.validate_value(v).is_ok())
-            || matches!(
-                (self, shape),
-                (Self::Bitmask(_), ComponentValueShape::Bitmask { .. })
-                    | (Self::Set(_), ComponentValueShape::Set { .. })
-            )
-            || matches!(
-                (self, unwrap_optional_shape(shape)),
-                (Self::KeyedList(_), ComponentValueShape::KeyedList { .. })
-            )
-    }
-
     /// Evaluates the patch against a current value under the field's schema.
     pub fn apply(
         &self,
         current: &ComponentValue,
         field: &ComponentFieldSchema,
     ) -> Result<ComponentValue, ComponentCodecError> {
-        match (self, field.shape(), current) {
-            (Self::ReplaceArray(v), shape, _) if value_draft::array_text(shape) => {
+        match (self, PatchShape::of(field.shape()), current) {
+            (Self::ReplaceArray(v), Some(PatchShape::Array(shape)), _) => {
                 shape.validate_value(v)?;
                 Ok(v.clone())
             }
-            (
-                Self::Bitmask(patch),
-                ComponentValueShape::Bitmask { bits, .. },
-                ComponentValue::U64(mask),
-            ) => patch.apply(*mask, *bits).map(ComponentValue::U64),
-            (Self::Set(patch), ComponentValueShape::Set { .. }, _) => {
-                patch.apply(current, field.shape())
+            (Self::Bitmask(patch), Some(PatchShape::Bitmask(bits)), ComponentValue::U64(mask)) => {
+                patch.apply(*mask, bits).map(ComponentValue::U64)
             }
-            (Self::KeyedList(patch), shape, _)
-                if matches!(
-                    unwrap_optional_shape(shape),
-                    ComponentValueShape::KeyedList { .. }
-                ) =>
-            {
-                let unwrapped = unwrap_optional_shape(shape);
-                patch
-                    .validate_and_apply(current, unwrapped)
-                    .map_err(|error| {
-                        ComponentCodecError::invalid_field(
-                            field.path().to_string(),
-                            error.to_string(),
-                        )
-                    })
+            (Self::Set(patch), Some(PatchShape::Set(shape)), _) => patch.apply(current, shape),
+            (Self::KeyedList(patch), Some(PatchShape::KeyedList(shape)), _) => {
+                patch.validate_and_apply(current, shape).map_err(|error| {
+                    ComponentCodecError::invalid_field(field.path().to_string(), error.to_string())
+                })
             }
             _ => Err(ComponentCodecError::invalid_field(
                 field.path().to_string(),
@@ -153,7 +141,7 @@ impl EditorRegistry {
     }
 
     pub fn schema(&self, id: &ComponentTypeId) -> Option<&ComponentSchema> {
-        find(&self.catalog, id)
+        self.catalog.get(id.as_str())
     }
 
     pub fn schemas(&self) -> impl Iterator<Item = &ComponentSchema> {
@@ -178,17 +166,6 @@ pub enum EditorRegistryError {
     Codec(#[from] ComponentCodecError),
     #[error(transparent)]
     Catalog(#[from] ComponentRegistryError),
-}
-
-fn find<'a>(
-    catalog: &'a ComponentSchemaCatalog,
-    id: &ComponentTypeId,
-) -> Option<&'a ComponentSchema> {
-    let components = catalog.components();
-    let index = components
-        .binary_search_by(|schema| schema.id().cmp(id))
-        .ok()?;
-    components.get(index)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -322,10 +299,15 @@ pub struct InspectorField {
 impl InspectorField {
     /// Whether an incremental edit can use each target's persistent value.
     pub fn patchable(&self) -> bool {
-        InspectorPatch::supported(self.schema.shape())
-            && self.state.targets.iter().all(|target| {
+        self.patch_shape().is_some()
+    }
+
+    fn patch_shape(&self) -> Option<PatchShape<'_>> {
+        PatchShape::of(self.schema.shape()).filter(|_| {
+            self.state.targets.iter().all(|target| {
                 target.access == AccessState::Editable && target.persistent_value.is_some()
             })
+        })
     }
 
     /// Returns project labels for this field's declared registry and bit width.
@@ -445,12 +427,11 @@ impl InspectorModel {
         project: &crate::EditorProject,
     ) -> Self {
         let mut model = Self::for_session_targets(session, targets);
-        let rows = &session.preview_scene().entities;
-        for id in &model.targets {
-            if let Ok(index) = rows.binary_search_by_key(id, |row| row.id) {
+        for &id in &model.targets {
+            if let Some(row) = authored_row(session.preview_scene(), id) {
                 model
                     .cook_diagnostics
-                    .extend(project.product_diagnostics(&rows[index]));
+                    .extend(project.product_diagnostics(row));
             }
         }
         model
@@ -504,7 +485,7 @@ impl InspectorModel {
         &self,
         component: &ComponentTypeId,
         path: &ComponentFieldPath,
-    ) -> Result<&InspectorField, EditorError> {
+    ) -> Result<PatchShape<'_>, EditorError> {
         self.components
             .iter()
             .find(|entry| &entry.id == component)
@@ -514,7 +495,7 @@ impl InspectorModel {
                     .iter()
                     .find(|field| field.schema.path() == path)
             })
-            .filter(|field| field.patchable())
+            .and_then(InspectorField::patch_shape)
             .ok_or_else(|| EditorError::ReadOnlyField(path.clone()))
     }
 
@@ -529,10 +510,7 @@ impl InspectorModel {
         value: ComponentValue,
     ) -> Result<EditorCommand, EditorError> {
         let field = self.patchable_field(component, list_path)?;
-        if !matches!(
-            unwrap_optional_shape(field.schema.shape()),
-            ComponentValueShape::KeyedList { .. }
-        ) {
+        if !matches!(field, PatchShape::KeyedList(_)) {
             return Err(ComponentCodecError::invalid_field(
                 list_path.to_string(),
                 "a KeyedList field",
@@ -558,7 +536,7 @@ impl InspectorModel {
         patch: InspectorPatch,
     ) -> Result<EditorCommand, EditorError> {
         let field = self.patchable_field(component, path)?;
-        if !patch.accepts(field.schema.shape()) {
+        if !field.accepts(&patch) {
             return Err(ComponentCodecError::invalid_field(
                 path.to_string(),
                 "a field matching the patch shape",
@@ -589,11 +567,12 @@ impl InspectorModel {
                 .map(|row| (row.id, row))
                 .collect::<std::collections::HashMap<_, _>>()
         });
+        let lookup = |id| match &entity_index {
+            Some(rows) => rows.get(&id).copied(),
+            None => authored_row(scene, id),
+        };
         let rows: Vec<_> = crate::models::unique_entities(requested.iter().copied())
-            .filter_map(|id| match &entity_index {
-                Some(rows) => rows.get(&id).copied(),
-                None => authored_row(scene, id),
-            })
+            .filter_map(lookup)
             .collect();
         let mut mounts = BTreeMap::new();
         let variant_root = expansion.and_then(|(authored, expanded)| {
@@ -631,40 +610,20 @@ impl InspectorModel {
                     Some((authored, _)) => authored_row(authored, row.id).or(added_child),
                     None => Some(row),
                 };
-                let prefab = expansion.and_then(|(authored_doc, expanded)| {
-                    if let Some(variant) = &authored_doc.variant {
-                        // A non-mounted entity directly added by this variant is locally authored.
-                        if let Some(added) = added_child
-                            && added.prefab.is_none()
-                        {
-                            return None;
-                        }
-                        // A mounted added child or its descendant uses that child mount's overrides.
-                        if let Some(origin) = expanded.provenance.get(&row.id)
-                            && let Some(Some(mount)) = mounts.get(&origin.instance)
-                        {
-                            return Some(TargetPrefab {
-                                asset: mount.asset,
-                                overrides: mount.paths.get(origin.child_path.as_slice()),
-                            });
-                        }
-                        // Inherited variant root, inherited base child, or inherited nested mount
-                        // descendant uses the variant's own sparse overrides & keyed_list_patches.
-                        let vo = variant_overrides.as_ref()?;
-                        let root = variant_root?;
-                        let rel_path =
-                            crate::document::variant_relative_path(expanded, root, row.id);
-                        return Some(TargetPrefab {
-                            asset: variant.base_prefab,
-                            overrides: vo.paths.get(rel_path.as_slice()),
-                        });
+                let prefab = expansion.and_then(|(_, expanded)| {
+                    if added_child.is_some_and(|child| child.prefab.is_none()) {
+                        return None;
                     }
-                    let origin = expanded.provenance.get(&row.id)?;
-                    let mount = mounts.get(&origin.instance)?.as_ref()?;
-                    Some(TargetPrefab {
-                        asset: mount.asset,
-                        overrides: mount.paths.get(origin.child_path.as_slice()),
-                    })
+                    // An added mount takes precedence over inherited variant overrides.
+                    if let Some(origin) = expanded.provenance.get(&row.id)
+                        && let Some(Some(mount)) = mounts.get(&origin.instance)
+                    {
+                        return Some(mount.target(&origin.child_path));
+                    }
+                    let variant = variant_overrides.as_ref()?;
+                    let path =
+                        crate::document::variant_relative_path(expanded, variant_root?, row.id);
+                    Some(variant.target(&path))
                 });
                 InspectorTarget {
                     row,
@@ -683,17 +642,9 @@ impl InspectorModel {
         for (index, target) in selected.iter().enumerate() {
             model
                 .cook_diagnostics
-                .extend(CookDiagnostic::for_entity(
-                    target.row,
-                    registry,
-                    |id| match &entity_index {
-                        Some(rows) => rows.contains_key(id),
-                        None => scene
-                            .entities
-                            .binary_search_by_key(id, |row| row.id)
-                            .is_ok(),
-                    },
-                ));
+                .extend(CookDiagnostic::for_entity(target.row, registry, |id| {
+                    lookup(*id).is_some()
+                }));
             for (id, record) in &target.row.components {
                 by_component
                     .entry(id)
@@ -773,6 +724,13 @@ struct MountOverrides {
 }
 
 impl MountOverrides {
+    fn target(&self, path: &[EntityUuid]) -> TargetPrefab<'_> {
+        TargetPrefab {
+            asset: self.asset,
+            overrides: self.paths.get(path),
+        }
+    }
+
     fn new(
         mount: EntityUuid,
         authored: &SceneDocument,
@@ -872,16 +830,14 @@ fn inspect_component(
             .any(|record| record.version() != schema.version() || record.value().is_none())
     });
     let stored = opaque.then(|| {
-        let raw_values: Vec<_> = records
-            .iter()
-            .map(|record| match record {
-                Some(SceneComponent::Unknown(unknown)) => {
-                    Some(ComponentValue::String(unknown.raw.as_ron().to_owned()))
-                }
+        summarize_by(
+            records.iter().map(|record| match record {
+                Some(SceneComponent::Unknown(unknown)) => Some(unknown.raw.as_ron()),
                 _ => None,
-            })
-            .collect();
-        summarize(raw_values.iter().map(Option::as_ref))
+            }),
+            |left, right| left == right,
+            |raw| ComponentValue::String(raw.to_owned()),
+        )
     });
     let fields = schema.map_or_else(Vec::new, |schema| {
         schema
@@ -926,11 +882,12 @@ fn inspect_field(
     records: &[Option<&SceneComponent>],
     samples: &BTreeMap<InspectorFieldAddress, InspectorFieldSample>,
 ) -> InspectorField {
+    let draft_supported = value_draft::supported(field.shape());
     let schema_access = if !schema.has_capability(ComponentCapability::Edit) {
         Some(InspectorAccessReason::ComponentNotEditable)
     } else if !field.has_capability(ComponentCapability::Edit) {
         Some(InspectorAccessReason::FieldNotEditable)
-    } else if !value_draft::supported(field.shape()) && !InspectorPatch::supported(field.shape()) {
+    } else if !draft_supported && PatchShape::of(field.shape()).is_none() {
         Some(InspectorAccessReason::UnsupportedDraft)
     } else {
         None
@@ -980,8 +937,9 @@ fn inspect_field(
                 .iter()
                 .map(|target| target.persistent_value.as_ref()),
             |left, right| same_field_value(field.shape(), left, right),
+            ComponentValue::clone,
         ),
-        editable: value_draft::supported(field.shape())
+        editable: draft_supported
             && targets
                 .iter()
                 .all(|target| target.access == AccessState::Editable),
@@ -1182,19 +1140,16 @@ fn same_field_value(
     }
 }
 
-fn summarize<'a>(values: impl Iterator<Item = Option<&'a ComponentValue>>) -> InspectorValue {
-    summarize_by(values, |left, right| left == right)
-}
-
-fn summarize_by<'a>(
-    mut values: impl Iterator<Item = Option<&'a ComponentValue>>,
-    same: impl Fn(Option<&'a ComponentValue>, Option<&'a ComponentValue>) -> bool,
+fn summarize_by<'a, T: ?Sized + 'a>(
+    mut values: impl Iterator<Item = Option<&'a T>>,
+    same: impl Fn(Option<&'a T>, Option<&'a T>) -> bool,
+    to_value: impl FnOnce(&'a T) -> ComponentValue,
 ) -> InspectorValue {
     let first = values.next().flatten();
     if values.any(|value| !same(value, first)) {
         InspectorValue::Mixed
     } else if let Some(value) = first {
-        InspectorValue::Shared(value.clone())
+        InspectorValue::Shared(to_value(value))
     } else {
         InspectorValue::Missing
     }

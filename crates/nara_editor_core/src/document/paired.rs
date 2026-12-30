@@ -10,14 +10,15 @@ use nara_scene::authoring::{SceneDocument, prefab::PrefabOverridePath};
 #[cfg(any(unix, windows))]
 use super::{DocumentLock, ReadLockedDocument, SceneDocumentLock};
 use super::{
-    DocumentRevision, EditorCommand, EditorError, EditorSession, PrefabFieldOverride,
-    PrefabLayerTarget, ScenePatch, SceneProjection, history::HistoryTransactionLink,
+    DocumentMutation, DocumentRevision, EditorCommand, EditorError, EditorSession,
+    PrefabFieldOverride, PrefabLayerTarget, SceneProjection, history::HistoryTransactionLink,
 };
 use crate::SelectionState;
 
 mod edit;
 mod gestures;
 pub use edit::DocumentWorkspaceEdit;
+mod provenance;
 #[cfg(any(unix, windows))]
 mod references;
 mod replay;
@@ -101,12 +102,6 @@ impl PrefabApplyPlan {
     pub fn scene_after(&self) -> &SceneDocument {
         &self.updated_documents[&self.target.scene]
     }
-}
-
-enum EditPublication {
-    Unchanged,
-    Local,
-    Published,
 }
 
 impl HistoryTransactionLink {
@@ -223,32 +218,34 @@ impl DocumentWorkspace {
         }
     }
 
-    pub fn open_scene(&mut self, mut session: EditorSession) -> Result<DocumentId, EditorError> {
-        self.require_idle_for_edit()?;
-        session.poll_gizmo_lease();
-        let document = self.check_new(&session)?;
-        session.document.workspace_managed = true;
-        let projections = self.validate(&self.sources, &[(document, &session)], None, true)?;
-        self.publish([(document, session)], projections);
-        self.notify_opened(document);
-        Ok(document)
+    pub fn open_scene(&mut self, session: EditorSession) -> Result<DocumentId, EditorError> {
+        self.open_session(None, session)
     }
 
     pub fn open_prefab(
         &mut self,
         asset: AssetId,
+        session: EditorSession,
+    ) -> Result<DocumentId, EditorError> {
+        self.open_session(Some(asset), session)
+    }
+
+    fn open_session(
+        &mut self,
+        asset: Option<AssetId>,
         mut session: EditorSession,
     ) -> Result<DocumentId, EditorError> {
         self.require_idle_for_edit()?;
         session.poll_gizmo_lease();
         let document = self.check_new(&session)?;
-        if self.sources.contains_key(&asset) {
-            return Err(EditorError::PrefabAlreadyOpen(asset));
-        }
         session.document.workspace_managed = true;
-        session.asset_id = Some(asset);
         let mut sources = self.sources.clone();
-        sources.insert(asset, document);
+        if let Some(asset) = asset {
+            if sources.insert(asset, document).is_some() {
+                return Err(EditorError::PrefabAlreadyOpen(asset));
+            }
+            session.asset_id = Some(asset);
+        }
         let projections = self.validate(&sources, &[(document, &session)], None, true)?;
         self.sources = sources;
         self.publish([(document, session)], projections);
@@ -692,47 +689,33 @@ impl DocumentWorkspace {
         let consumer_session = self.session(consumer)?;
         let prepared = consumer_session.prepare_override_to_layer(edit, layer_target)?;
         let target_asset = prepared.target_asset;
-        let target_source_doc = *self
-            .sources
-            .get(&target_asset)
-            .ok_or(EditorError::MissingPrefab(target_asset))?;
-        if target_source_doc == consumer {
-            return Err(EditorError::StalePrefabOverride);
-        }
-        let target_source_session = self.session(target_source_doc)?;
         let component = prepared.path.component();
-        let consumer_schema = consumer_session.registry.editable(component)?;
-        if target_source_session.registry.editable(component)? != consumer_schema {
-            return Err(EditorError::ReadOnlyComponent(component.clone()));
-        }
-
-        let mut updated_documents = BTreeMap::new();
-        let mut participant_docs = BTreeSet::from([consumer, target_source_doc]);
-        let mut intermediate_docs = Vec::new();
-        for (inter_asset, _doc_id, inter_after) in prepared.intermediate_updates {
-            let inter_doc = *self
+        let schema = consumer_session.registry.editable(component)?;
+        let resolve = |asset| {
+            let id = *self
                 .sources
-                .get(&inter_asset)
-                .ok_or(EditorError::MissingPrefab(inter_asset))?;
-            let inter_session = self.session(inter_doc)?;
-            if inter_session.registry.editable(component)? != consumer_schema {
+                .get(&asset)
+                .ok_or(EditorError::MissingPrefab(asset))?;
+            if id == consumer {
+                return Err(EditorError::StalePrefabOverride);
+            }
+            if self.session(id)?.registry.editable(component)? != schema {
                 return Err(EditorError::ReadOnlyComponent(component.clone()));
             }
-            participant_docs.insert(inter_doc);
-            intermediate_docs.push((inter_asset, inter_doc));
-            updated_documents.insert(inter_doc, inter_after);
+            Ok(id)
+        };
+        let target_source_doc = resolve(target_asset)?;
+        let mut updated_documents = BTreeMap::new();
+        let mut intermediate_docs = Vec::new();
+        for (asset, after) in prepared.intermediate_updates {
+            let id = resolve(asset)?;
+            intermediate_docs.push((asset, id));
+            updated_documents.insert(id, after);
         }
         updated_documents.insert(target_source_doc, prepared.target_after);
         updated_documents.insert(consumer, prepared.consumer_after);
-
-        let participant_sessions: Vec<&EditorSession> = participant_docs
-            .iter()
-            .map(|id| self.session(*id))
-            .collect::<Result<_, _>>()?;
-        self.check_pair_insertion(&participant_sessions)?;
-
-        let participants: Arc<[DocumentId]> =
-            participant_docs.into_iter().collect::<Vec<_>>().into();
+        let participants = updated_documents.keys().copied().collect();
+        self.check_participants(&updated_documents)?;
         let plan = PrefabApplyPlan {
             workspace: self.identity,
             target: PairedTransaction {
@@ -775,14 +758,7 @@ impl DocumentWorkspace {
             }
         }
         self.require_idle()?;
-        let participant_sessions: Vec<&EditorSession> = plan
-            .target
-            .participants
-            .iter()
-            .map(|id| self.session(*id))
-            .collect::<Result<_, _>>()?;
-        self.check_pair_insertion(&participant_sessions)?;
-
+        self.check_participants(&plan.updated_documents)?;
         let prepared = self
             .session(plan.target.scene)?
             .prepare_override_to_layer(&plan.edit, plan.layer_target)?;
@@ -792,7 +768,7 @@ impl DocumentWorkspace {
         {
             return Err(EditorError::StalePrefabApplyPlan);
         }
-        for (inter_asset, _, inter_after) in &prepared.intermediate_updates {
+        for (inter_asset, inter_after) in &prepared.intermediate_updates {
             let Some(&inter_doc) = self.sources.get(inter_asset) else {
                 return Err(EditorError::StalePrefabApplyPlan);
             };
@@ -813,29 +789,45 @@ impl DocumentWorkspace {
         Ok(transaction)
     }
 
+    fn stage_mutations<'a>(
+        &self,
+        mutations: impl Iterator<Item = (DocumentId, DocumentMutation<'a>)>,
+        check: impl FnOnce(&[(DocumentId, &EditorSession)], &Projections) -> Result<(), EditorError>,
+    ) -> Result<(Vec<(DocumentId, EditorSession)>, Projections), EditorError> {
+        let mut staged = Vec::with_capacity(mutations.size_hint().0);
+        for (id, mutation) in mutations {
+            let mut session = self.session(id)?.stage_edit();
+            session.commit_mutation(mutation);
+            staged.push((id, session));
+        }
+        let replacements = staged
+            .iter()
+            .map(|(id, session)| (*id, session))
+            .collect::<Vec<_>>();
+        let projections = self.validate(&self.sources, &replacements, None, true)?;
+        check(&replacements, &projections)?;
+        Ok((staged, projections))
+    }
+
     fn stage_apply(
         &self,
         plan: &PrefabApplyPlan,
         transaction: PairedTransactionId,
     ) -> Result<(Vec<(DocumentId, EditorSession)>, Projections), EditorError> {
-        let link =
-            HistoryTransactionLink::new(transaction, plan.target.participants.iter().copied());
-        let mut staged = Vec::with_capacity(plan.target.participants.len());
-        for &document in plan.target.participants.iter() {
-            let after = &plan.updated_documents[&document];
-            let mut session = self.sessions[&document].stage_edit();
-            let patch = ScenePatch::between(&session.document.scene, after);
-            session.history.push_paired(patch, link.clone());
-            session.document.scene.clone_from(after);
-            session.advance_revision();
-            staged.push((document, session));
-        }
-        let replacements: Vec<(DocumentId, &EditorSession)> =
-            staged.iter().map(|(id, session)| (*id, session)).collect();
-        let projections = self.validate(&self.sources, &replacements, None, true)?;
-        #[cfg(any(unix, windows))]
-        self.reject_save_cycles(&replacements, &plan.target)?;
-        Ok((staged, projections))
+        let link = HistoryTransactionLink {
+            transaction,
+            participants: plan.target.participants.clone(),
+        };
+        self.stage_mutations(
+            plan.updated_documents
+                .iter()
+                .map(|(&id, after)| (id, DocumentMutation::Apply(after, link.clone()))),
+            |_replacements, _| {
+                #[cfg(any(unix, windows))]
+                self.reject_save_cycles(_replacements, &plan.target)?;
+                Ok(())
+            },
+        )
     }
 
     pub(crate) fn review_revisions(
@@ -852,38 +844,37 @@ impl DocumentWorkspace {
             .collect()
     }
 
+    fn check_participants(
+        &self,
+        updated: &BTreeMap<DocumentId, SceneDocument>,
+    ) -> Result<(), EditorError> {
+        let tabs = updated
+            .keys()
+            .map(|&id| self.session(id))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.check_pair_insertion(&tabs)
+    }
+
     fn check_pair_insertion(&self, participants: &[&EditorSession]) -> Result<(), EditorError> {
         for session in participants {
             let self_doc = session.document.scene.id;
             for link in session.history.pairs_discarded_by_push() {
-                // Only safe to discard an earlier transaction if EVERY remaining open participant
-                // of that transaction is ALSO discarding it in this exact atomic step!
-                let mut blocking = None;
-                for partner_doc in link.partners(self_doc) {
-                    let partner_still_has_it = self.sessions.get(&partner_doc).is_some_and(|p| {
-                        p.history.entries.iter().any(|entry| {
-                            entry
-                                .pair
-                                .as_ref()
-                                .is_some_and(|entry| entry.transaction == link.transaction)
-                        })
-                    });
-                    if !partner_still_has_it {
+                // Every remaining partner must discard the same boundary in this step.
+                for blocking_doc in link.partners(self_doc) {
+                    let Some(partner) = self.sessions.get(&blocking_doc) else {
                         continue;
-                    }
-                    let partner_discarding_now = participants.iter().any(|candidate| {
-                        candidate.document.scene.id == partner_doc
-                            && candidate
+                    };
+                    if !partner.history.has_transaction(link.transaction)
+                        || (participants
+                            .iter()
+                            .any(|s| s.document.scene.id == blocking_doc)
+                            && partner
                                 .history
                                 .pairs_discarded_by_push()
-                                .any(|other| other.transaction == link.transaction)
-                    });
-                    if !partner_discarding_now {
-                        blocking = Some(partner_doc);
-                        break;
+                                .any(|other| other.transaction == link.transaction))
+                    {
+                        continue;
                     }
-                }
-                if let Some(blocking_doc) = blocking {
                     return Err(EditorError::PairedHistoryBlocked {
                         transaction: link.transaction,
                         blocking_doc,
@@ -909,46 +900,24 @@ impl DocumentWorkspace {
         edit: impl FnOnce(&mut EditorSession) -> Result<bool, EditorError>,
         validate_consumers: impl FnOnce(&Self, &Projections) -> Result<(), EditorError>,
     ) -> Result<bool, EditorError> {
-        let outcome = self.stage_local_edit(document, edit, validate_consumers)?;
-        if matches!(outcome, EditPublication::Local) {
-            self.notify(DocumentWorkspaceChange::Edited);
-        }
-        Ok(!matches!(outcome, EditPublication::Unchanged))
-    }
-
-    fn stage_local_edit(
-        &mut self,
-        document: DocumentId,
-        edit: impl FnOnce(&mut EditorSession) -> Result<bool, EditorError>,
-        validate_consumers: impl FnOnce(&Self, &Projections) -> Result<(), EditorError>,
-    ) -> Result<EditPublication, EditorError> {
         self.require_idle_for_edit()?;
         let local = self.session(document)?;
         let is_source = self.sources.values().any(|id| *id == document);
         if !is_source && local.history.pairs_discarded_by_push().next().is_none() {
-            return Ok(if edit(self.session_mut(document)?)? {
-                EditPublication::Local
-            } else {
-                EditPublication::Unchanged
-            });
+            let changed = edit(self.session_mut(document)?)?;
+            if changed {
+                self.notify(DocumentWorkspaceChange::Edited);
+            }
+            return Ok(changed);
         }
         let mut staged = local.stage_edit();
         if !edit(&mut staged)? {
-            return Ok(EditPublication::Unchanged);
+            return Ok(false);
         }
         if local
             .history
-            .entries
-            .iter()
-            .filter_map(|entry| entry.pair.as_ref())
-            .any(|link| {
-                !staged.history.entries.iter().any(|entry| {
-                    entry
-                        .pair
-                        .as_ref()
-                        .is_some_and(|retained| retained.transaction == link.transaction)
-                })
-            })
+            .pairs_discarded_by_push()
+            .any(|link| !staged.history.has_transaction(link.transaction))
         {
             self.check_pair_insertion(&[local])?;
         }
@@ -959,7 +928,7 @@ impl DocumentWorkspace {
         };
         validate_consumers(self, &projections)?;
         self.publish([(document, staged)], projections);
-        Ok(EditPublication::Published)
+        Ok(true)
     }
 
     fn partner_steps(
@@ -1005,48 +974,61 @@ impl DocumentWorkspace {
         };
         let partners = self.partner_steps(document, forward, &link)?;
         self.require_idle()?;
-        let stage = |session: &EditorSession, index: usize| {
-            let mut staged = session.stage_edit();
-            session.history.entries[index]
-                .patch()
-                .apply(&mut staged.document.scene, forward);
-            staged.history.cursor = index + usize::from(forward);
-            staged.advance_revision();
-            (staged.document.scene.id, staged)
-        };
-        let mut staged = Vec::with_capacity(1 + partners.len());
-        staged.push(stage(local, index));
-        for (partner, partner_index) in partners {
-            staged.push(stage(partner, partner_index));
-        }
-        let replacements: Vec<(DocumentId, &EditorSession)> =
-            staged.iter().map(|(id, session)| (*id, session)).collect();
-        let projections = self.validate(&self.sources, &replacements, None, true)?;
         let target = &self.pairs[&link.transaction];
-        if forward {
-            let (_, scene) = replacements
-                .iter()
-                .find(|(id, _)| *id == target.scene)
-                .expect("paired consumer staged");
-            target.validate_redo(
-                &scene.document.scene,
-                &scene.registry,
-                &projections[&target.scene],
-            )?;
-        }
-        if let Err(error) = self.check_baselines() {
-            self.note_history_conflict(&error);
-            return Err(error);
-        }
+        let steps = std::iter::once((local, index)).chain(partners);
+        let result = self.stage_mutations(
+            steps.map(|(session, index)| {
+                (
+                    session.document.scene.id,
+                    DocumentMutation::PairedReplay { index, forward },
+                )
+            }),
+            |replacements, projections| {
+                if forward {
+                    let (_, scene) = replacements
+                        .iter()
+                        .find(|(id, _)| *id == target.scene)
+                        .ok_or(EditorError::DocumentNotOpen(target.scene))?;
+                    target.validate_redo(
+                        &scene.document.scene,
+                        &scene.registry,
+                        &projections[&target.scene],
+                    )?;
+                }
+                self.check_baselines()?;
+                #[cfg(any(unix, windows))]
+                self.reject_save_cycles(replacements, target)?;
+                Ok(())
+            },
+        );
+        let (staged, projections) = match result {
+            Ok(staged) => staged,
+            Err(error) => {
+                self.note_history_conflict(&error);
+                return Err(error);
+            }
+        };
         #[cfg(any(unix, windows))]
         {
-            self.reject_save_cycles(&replacements, target)?;
             let target = target.clone();
             self.record_obligation(&target);
         }
         self.publish(staged, projections);
         self.prune_records();
         Ok(true)
+    }
+
+    fn session_overlay<'a>(
+        &'a self,
+        replacements: &[(DocumentId, &'a EditorSession)],
+    ) -> BTreeMap<DocumentId, &'a EditorSession> {
+        let mut sessions: BTreeMap<_, _> = self
+            .sessions
+            .iter()
+            .map(|(&id, session)| (id, session))
+            .collect();
+        sessions.extend(replacements.iter().copied());
+        sessions
     }
 
     fn publish(
@@ -1125,299 +1107,6 @@ impl DocumentWorkspace {
     pub fn save_prerequisites(&self, document: DocumentId) -> Result<Vec<DocumentId>, EditorError> {
         self.session(document)?;
         Ok(Vec::new())
-    }
-
-    /// Queries compact or opt-in field-level prefab provenance for an open document with strict
-    /// pagination and wire byte-budget enforcement.
-    pub fn query_prefab_provenance(
-        &self,
-        query: &nara_dev_protocol::editor_ipc::QueryPrefabProvenanceWire,
-    ) -> Result<
-        nara_dev_protocol::editor_ipc::PrefabProvenanceReplyWire,
-        (nara_dev_protocol::editor_ipc::EditorIpcErrorCode, String),
-    > {
-        use nara_dev_protocol::editor_ipc::{
-            ComponentProvenanceWire, EditorIpcErrorCode, EntityPrefabProvenanceWire,
-            FieldLayerContributionWire, PrefabEdgeKindWire, PrefabGraphEdgeWire,
-            PrefabProvenanceReplyWire,
-        };
-        use nara_scene::authoring::prefab::{
-            ExpandOptions, PrefabEdgeKind, expand_prefab_variant_for_editor_with_options,
-            expand_prefabs_for_editor_with_options,
-        };
-
-        let (limit, max_bytes) = query.validate_bounds().map_err(|code| {
-            (
-                code,
-                "Invalid limit or max_bytes for prefab provenance query".to_owned(),
-            )
-        })?;
-        let session = self.sessions.get(&query.document_id).ok_or_else(|| {
-            (
-                EditorIpcErrorCode::NotFound,
-                format!("Document {} is not open", query.document_id),
-            )
-        })?;
-
-        let owned_expanded;
-        let expanded = if query.include_field_provenance {
-            let mut library = session.prefabs.clone();
-            for (&asset, &doc_id) in &self.sources {
-                if let Some(source) = self.sessions.get(&doc_id) {
-                    library.insert(asset, source.document.scene.clone());
-                }
-            }
-            let scene = &session.document.scene;
-            let options = ExpandOptions::default().with_field_provenance(true);
-            if scene.variant.is_some() {
-                let variant_asset = session
-                    .asset_id
-                    .or_else(|| {
-                        self.sources
-                            .iter()
-                            .find(|&(_, &doc_id)| doc_id == scene.id)
-                            .map(|(&asset, _)| asset)
-                    })
-                    .or_else(|| AssetId::try_from_uuid(scene.id.as_uuid()).ok())
-                    .ok_or_else(|| {
-                        (
-                            EditorIpcErrorCode::Internal,
-                            "invalid document UUID for variant resolution".to_owned(),
-                        )
-                    })?;
-                owned_expanded = Some(
-                    expand_prefab_variant_for_editor_with_options(
-                        variant_asset,
-                        scene,
-                        session.registry.catalog(),
-                        options,
-                        |asset| {
-                            library
-                                .get(&asset)
-                                .cloned()
-                                .ok_or_else(|| format!("missing prefab {asset}"))
-                        },
-                    )
-                    .map_err(|err| (EditorIpcErrorCode::Internal, err.to_string()))?,
-                );
-                owned_expanded.as_ref()
-            } else if scene.entities.iter().any(|row| row.prefab.is_some()) {
-                owned_expanded = Some(
-                    expand_prefabs_for_editor_with_options(
-                        scene,
-                        session.registry.catalog(),
-                        options,
-                        |asset| {
-                            library
-                                .get(&asset)
-                                .cloned()
-                                .ok_or_else(|| format!("missing prefab {asset}"))
-                        },
-                    )
-                    .map_err(|err| (EditorIpcErrorCode::Internal, err.to_string()))?,
-                );
-                owned_expanded.as_ref()
-            } else {
-                None
-            }
-        } else {
-            session.expanded_scene()
-        };
-
-        let Some(expanded) = expanded else {
-            return Ok(PrefabProvenanceReplyWire {
-                document_id: query.document_id,
-                prefab_chains: Vec::new(),
-                entities: Vec::new(),
-                total_entities: 0,
-                next_cursor: None,
-                truncated: false,
-            });
-        };
-
-        let variant_root = session.document.scene.variant.as_ref().and_then(|_| {
-            expanded
-                .document
-                .entities
-                .iter()
-                .find(|row| row.parent.is_none())
-                .map(|row| row.id)
-        });
-        let all_ids: BTreeSet<EntityUuid> = expanded
-            .provenance
-            .keys()
-            .chain(expanded.entity_chains.keys())
-            .copied()
-            .collect();
-        let mut matching_ids: Vec<EntityUuid> = all_ids.into_iter().collect();
-        if let Some(target_entity) = query.entity {
-            matching_ids.retain(|&id| id == target_entity);
-        }
-        let total_entities = matching_ids.len() as u32;
-        let start = (query.cursor as usize).min(matching_ids.len());
-
-        let mut reply = PrefabProvenanceReplyWire {
-            document_id: query.document_id,
-            prefab_chains: Vec::new(),
-            entities: Vec::new(),
-            total_entities,
-            next_cursor: None,
-            truncated: false,
-        };
-
-        let map_kind = |kind: PrefabEdgeKind| match kind {
-            PrefabEdgeKind::Variant => PrefabEdgeKindWire::Variant,
-            PrefabEdgeKind::Mount => PrefabEdgeKindWire::Mount,
-        };
-
-        // Track an upper bound on serialized JSON bytes incrementally so pagination stays O(N)
-        // instead of re-serializing the full reply on every entity. Only invoke exact
-        // `encoded_json_bytes()` when the running bound reaches `max_bytes`.
-        const CURSOR_AND_TRUNCATED_OVERHEAD: usize = 40;
-        let mut running_bytes = reply
-            .encoded_json_bytes()
-            .saturating_add(CURSOR_AND_TRUNCATED_OVERHEAD);
-        let mut next_index = start;
-        for &entity_id in matching_ids[start..].iter().take(limit as usize) {
-            let origin = expanded.provenance.get(&entity_id);
-            let prefab_root = origin.map(|o| o.instance).or(variant_root);
-            let prefab_asset = origin
-                .and_then(|o| {
-                    expanded
-                        .mount_chain(o.instance, &o.child_path)
-                        .first()
-                        .map(|&(_, asset)| asset)
-                })
-                .or_else(|| {
-                    expanded
-                        .chain(entity_id)
-                        .and_then(|edges| edges.first())
-                        .map(|edge| edge.to)
-                })
-                .or_else(|| {
-                    session
-                        .document
-                        .scene
-                        .variant
-                        .as_ref()
-                        .map(|v| v.base_prefab)
-                });
-            let child_path = if let Some(origin) = origin {
-                origin.child_path.clone()
-            } else if Some(entity_id) == variant_root {
-                Vec::new()
-            } else {
-                vec![entity_id]
-            };
-
-            let prev_chains_len = reply.prefab_chains.len();
-            let mut added_chain_bytes = 0usize;
-            let prefab_chain_id = expanded.chain(entity_id).map(|edges| {
-                let wire_edges: Vec<PrefabGraphEdgeWire> = edges
-                    .iter()
-                    .map(|e| PrefabGraphEdgeWire {
-                        from: e.from,
-                        to: e.to,
-                        kind: map_kind(e.kind),
-                    })
-                    .collect();
-                if let Some(pos) = reply
-                    .prefab_chains
-                    .iter()
-                    .position(|existing| existing == &wire_edges)
-                {
-                    pos as u32
-                } else {
-                    let encoded_len =
-                        PrefabProvenanceReplyWire::encoded_chain_json_bytes(&wire_edges);
-                    added_chain_bytes = if prev_chains_len == 0 {
-                        encoded_len.saturating_add(20)
-                    } else {
-                        encoded_len.saturating_add(1)
-                    };
-                    let id = reply.prefab_chains.len() as u32;
-                    reply.prefab_chains.push(wire_edges);
-                    id
-                }
-            });
-
-            let mut field_provenance = BTreeMap::new();
-            if query.include_field_provenance
-                && let Some(components) = expanded.entity_field_provenance(entity_id)
-            {
-                for (comp_id, prov) in components {
-                    if let Some(filter) = &query.component
-                        && comp_id.as_str() != filter.as_str()
-                    {
-                        continue;
-                    }
-                    let fields = prov
-                        .fields
-                        .iter()
-                        .map(|(field_key, contribs)| {
-                            (
-                                field_key.clone(),
-                                contribs
-                                    .iter()
-                                    .map(|c| FieldLayerContributionWire {
-                                        asset: c.asset,
-                                        kind: map_kind(c.kind),
-                                        address: c.address.clone(),
-                                        overridden: c.overridden,
-                                    })
-                                    .collect(),
-                            )
-                        })
-                        .collect();
-                    field_provenance.insert(
-                        comp_id.as_str().to_owned(),
-                        ComponentProvenanceWire { fields },
-                    );
-                }
-            }
-
-            let entry = EntityPrefabProvenanceWire {
-                entity: entity_id,
-                prefab_root,
-                prefab_asset,
-                child_path,
-                prefab_chain_id,
-                override_count: expanded.override_count(entity_id),
-                field_provenance,
-            };
-            let entry_bytes = entry.encoded_json_bytes().saturating_add(1);
-            reply.entities.push(entry);
-            let remaining_after = next_index + 1 < matching_ids.len();
-            reply.next_cursor = remaining_after.then_some((next_index + 1) as u32);
-            reply.truncated = remaining_after;
-
-            let candidate_bytes = running_bytes
-                .saturating_add(added_chain_bytes)
-                .saturating_add(entry_bytes);
-            if candidate_bytes > max_bytes as usize {
-                let exact = reply.encoded_json_bytes();
-                if exact > max_bytes as usize {
-                    reply.entities.pop();
-                    reply.prefab_chains.truncate(prev_chains_len);
-                    if reply.entities.is_empty() {
-                        return Err((
-                            EditorIpcErrorCode::PayloadTooLarge,
-                            format!(
-                                "Single provenance record exceeds max_bytes={max_bytes}; narrow by entity/component or increase max_bytes"
-                            ),
-                        ));
-                    }
-                    reply.next_cursor = Some(next_index as u32);
-                    reply.truncated = true;
-                    break;
-                }
-                running_bytes = exact.saturating_add(CURSOR_AND_TRUNCATED_OVERHEAD);
-            } else {
-                running_bytes = candidate_bytes;
-            }
-            next_index += 1;
-        }
-        Ok(reply)
     }
 }
 
