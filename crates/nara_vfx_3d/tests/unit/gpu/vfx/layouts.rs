@@ -10,26 +10,23 @@ use wgpu::{BindGroupLayoutEntry, BindingType, BufferBindingType, ShaderStages};
 
 fn budget(groups: &[&[BindGroupLayoutEntry]], stage: ShaderStages) -> [u32; 5] {
     assert!(groups.len() <= 4);
-    let mut counts = [0; 5];
-    for group in groups {
-        for e in group.iter().filter(|e| e.visibility.contains(stage)) {
-            let class = match e.ty {
-                BindingType::Texture { .. } => 0,
-                BindingType::Sampler(_) => 1,
-                BindingType::Buffer {
-                    ty: BufferBindingType::Storage { .. },
-                    ..
-                } => 2,
-                BindingType::StorageTexture { .. } => 3,
-                BindingType::Buffer {
-                    ty: BufferBindingType::Uniform,
-                    ..
-                } => 4,
-                other => panic!("unexpected {other:?}"),
-            };
-            counts[class] += e.count.map_or(1, |n| n.get());
-        }
-    }
+    use nara_render_core::gpu::{PipelineRequirements, PipelineRequirementsExt};
+    let manual = manual_counts(groups, stage).expect("unexpected VFX binding type or array");
+    let requirements = PipelineRequirements::from_bind_group_layouts(groups);
+    let stage = match stage {
+        ShaderStages::VERTEX => requirements.vertex,
+        ShaderStages::FRAGMENT => requirements.fragment,
+        ShaderStages::COMPUTE => requirements.compute,
+        _ => panic!("expected one shader stage"),
+    };
+    let counts = [
+        stage.sampled_textures,
+        stage.samplers,
+        stage.storage_buffers + stage.writable_storage_buffers,
+        stage.storage_textures + stage.writable_storage_textures,
+        stage.uniform_buffers,
+    ];
+    assert_eq!(counts, manual);
     assert_webgpu_core_counts("3d effects", counts);
     counts
 }
@@ -47,6 +44,47 @@ fn webgpu_core_vfx_layouts() {
     );
     let scene = nara_render_3d::scene_lighting_layout_entries();
     let fog = [draw[4]];
+    use nara_render_core::gpu::PipelineTarget::{Compute, Raster};
+    use nara_render_core::gpu::adapter_matrix::check;
+    check(Compute, &[&compute], (7, 0), "Native-7");
+    check(Compute, &[&expansion], (3, 0), "Mali-like-3");
+    check(Compute, &[&trail], (6, 0), "Native-6");
+    for samples in [1, 4] {
+        let msaa = samples > 1;
+        for vertex_buffers in [0, 1, 2] {
+            let target = Raster {
+                colors: &[wgpu::TextureFormat::Rgba16Float],
+                depth: Some(wgpu::TextureFormat::Depth32Float),
+                samples,
+                vertex_buffers,
+            };
+            if vertex_buffers < 2 {
+                for ribbon in [false, true] {
+                    check(target, &[&scene, &draw_entries(ribbon)], (5, 2), "Native-6");
+                    let (count, first) = if ribbon {
+                        (3, "Mali-like-3")
+                    } else {
+                        (2, "Restricted-2")
+                    };
+                    check(target, &[&fog, &draw_entries(ribbon)], (count, 1), first);
+                }
+            }
+            if vertex_buffers > 0 {
+                check(
+                    target,
+                    &[&pipeline::view_layout(msaa), &pipeline::image_layout()],
+                    (0, 0),
+                    "Restricted-1",
+                );
+                check(
+                    target,
+                    &[&scene, &pipeline::lit_layout(msaa)],
+                    (5, 2),
+                    "Native-6",
+                );
+            }
+        }
+    }
     assert_eq!(budget(&[&compute], ShaderStages::COMPUTE), [6, 2, 7, 0, 1]);
     assert_eq!(budget(&[&trail], ShaderStages::COMPUTE), [0, 0, 6, 0, 1]);
     for ribbon in [false, true] {
@@ -129,4 +167,94 @@ fn webgpu_core_vfx_layouts() {
             }
         }
     }
+}
+
+fn manual_counts(groups: &[&[BindGroupLayoutEntry]], stage: ShaderStages) -> Option<[u32; 5]> {
+    let mut counts = [0; 5];
+    for entry in groups
+        .iter()
+        .flat_map(|g| g.iter())
+        .filter(|e| e.visibility.contains(stage))
+    {
+        if entry.count.is_some() {
+            return None;
+        }
+        let index = match entry.ty {
+            BindingType::Texture { .. } => 0,
+            BindingType::Sampler(_) => 1,
+            BindingType::Buffer {
+                ty: BufferBindingType::Storage { .. },
+                ..
+            } => 2,
+            BindingType::StorageTexture { .. } => 3,
+            BindingType::Buffer {
+                ty: BufferBindingType::Uniform,
+                ..
+            } => 4,
+            _ => return None,
+        };
+        counts[index] += 1;
+    }
+    Some(counts)
+}
+
+#[test]
+fn sparse_vertex_inputs_storage_access_and_non_vfx_bindings_are_checked() {
+    use nara_render_core::gpu::{
+        PipelineRequirementViolation as V, PipelineRequirements as Req, PipelineRequirementsExt,
+        storage_access_supported,
+    };
+    use wgpu::{
+        DownlevelFlags, Features, Limits, StorageTextureAccess as Access,
+        TextureFormatFeatureFlags as Flags,
+    };
+    let layout = wgpu::VertexBufferLayout {
+        array_stride: 32,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &wgpu::vertex_attr_array![15=>Float32x4],
+    };
+    let req = Req::default().with_vertex_layouts(&[layout]);
+    let check = |n, stride| {
+        req.check_against_device(
+            &Limits {
+                max_vertex_attributes: n,
+                max_vertex_buffer_array_stride: stride,
+                ..Default::default()
+            },
+            DownlevelFlags::all(),
+            Features::empty(),
+        )
+    };
+    assert_eq!(
+        check(15, 32),
+        Err(V::VertexLocation {
+            location: 15,
+            exclusive_limit: 15
+        })
+    );
+    assert_eq!(
+        check(0, 32),
+        Err(V::VertexAttributes {
+            required: 1,
+            available: 0
+        })
+    );
+    assert_eq!(
+        check(16, 16),
+        Err(V::VertexStride {
+            required: 32,
+            available: 16
+        })
+    );
+    check(16, 32).unwrap();
+    let mut caps = wgpu::TextureFormat::Rgba16Float.guaranteed_format_features(Features::empty());
+    assert!(storage_access_supported(caps, Access::WriteOnly));
+    caps.flags.remove(Flags::STORAGE_WRITE_ONLY);
+    assert!(!storage_access_supported(caps, Access::WriteOnly));
+    let mut entry = pipeline::image_layout()[0];
+    entry.count = std::num::NonZeroU32::new(2);
+    assert_eq!(manual_counts(&[&[entry]], ShaderStages::FRAGMENT), None);
+    entry.count = None;
+    entry.ty = BindingType::ExternalTexture;
+    assert_eq!(manual_counts(&[&[entry]], ShaderStages::FRAGMENT), None);
 }

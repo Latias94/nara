@@ -5,6 +5,37 @@ use crate::prepare_tests::{
 };
 
 #[test]
+fn pipeline_layout_counts_shared_dynamic_bindings_once_and_aligns_color_targets() {
+    use crate::gpu::PipelineTarget;
+    use wgpu::{BindGroupLayoutEntry, BindingType, BufferBindingType, ShaderStages, TextureFormat};
+    let shared = BindGroupLayoutEntry {
+        binding: 13,
+        visibility: ShaderStages::VERTEX_FRAGMENT,
+        ty: BindingType::Buffer {
+            ty: BufferBindingType::Uniform,
+            has_dynamic_offset: true,
+            min_binding_size: None,
+        },
+        count: None,
+    };
+    let req = PipelineTarget::Raster {
+        colors: &[TextureFormat::R8Unorm, TextureFormat::Rgba16Float],
+        depth: Some(TextureFormat::Depth32Float),
+        samples: 4,
+        vertex_buffers: 2,
+    }
+    .requirements(&[&[], &[shared]]);
+    assert_eq!(req.bind_groups, 2);
+    assert_eq!(req.max_binding_index, Some(13));
+    assert_eq!(req.dynamic_uniform_buffers, 1);
+    assert_eq!(req.fragment.uniform_buffers, 1);
+    assert_eq!(req.vertex.uniform_buffers, 1);
+    assert_eq!(req.vertex_buffers, 2);
+    assert_eq!(req.color_attachments, 2);
+    assert_eq!(req.color_bytes_per_sample, 10);
+}
+
+#[test]
 fn browser_preserves_supported_requirements_and_rejects_unavailable_ones() {
     use wgpu::{Features, Limits};
 
@@ -561,16 +592,7 @@ fn synthetic_adapter_matrix_admits_exact_stage_layouts() {
     };
     use GpuShaderContract::*;
     use wgpu::{Backend, DownlevelFlags as Flags, Limits};
-    for (name, buffers, storage, sampled, mrt, expected) in [
-        ("Restricted-1", 1, 1, 8, 1, Restricted),
-        ("Restricted-2", 2, 1, 16, 2, Restricted),
-        ("Mali-like-3", 3, 2, 16, 3, Restricted),
-        ("Mobile-4", 4, 2, 16, 4, Restricted),
-        ("Native-6", 6, 2, 16, 4, Restricted),
-        ("Native-7", 7, 2, 16, 4, Restricted),
-        ("Portable-Core", 8, 4, 16, 8, PortableWebGpu),
-        ("Native-High", 16, 8, 32, 8, Native),
-    ] {
+    for (name, buffers, storage, sampled, mrt, expected) in crate::gpu::adapter_matrix::ADAPTERS {
         let available = Limits {
             max_storage_buffers_per_shader_stage: buffers,
             max_storage_textures_per_shader_stage: storage,
@@ -724,13 +746,15 @@ fn stage_flags_and_non_binding_limits_are_independent() {
 fn msaa_color_requires_resolve_while_depth_only_needs_samples() {
     use wgpu::{TextureFormat as F, TextureFormatFeatureFlags as Flags};
     let samples = Flags::MULTISAMPLE_X4;
-    assert!(!supports_format_msaa_4x(F::Rgba16Float, samples));
-    assert!(supports_format_msaa_4x(F::Depth32Float, samples));
-    assert!(supports_format_msaa_4x(
+    assert!(!supports_sample_count(4, F::Rgba16Float, samples));
+    assert!(supports_sample_count(4, F::Depth32Float, samples));
+    assert!(supports_sample_count(
+        4,
         F::Rgba16Float,
         samples | Flags::MULTISAMPLE_RESOLVE
     ));
-    assert!(!supports_format_msaa_4x(
+    assert!(!supports_sample_count(
+        4,
         F::Rgba16Float,
         Flags::MULTISAMPLE_RESOLVE
     ));
@@ -979,7 +1003,8 @@ fn msaa_obeys_device_format_guarantees_and_usage() {
         F::Depth32FloatStencil8,
     ] {
         assert!(
-            !supports_attachment_msaa_4x(
+            !supports_attachment(
+                4,
                 features,
                 format,
                 format.guaranteed_format_features(features)
@@ -988,13 +1013,111 @@ fn msaa_obeys_device_format_guarantees_and_usage() {
         );
     }
     let mut caps = F::Rgba8Unorm.guaranteed_format_features(features);
-    assert!(supports_attachment_msaa_4x(features, F::Rgba8Unorm, caps));
-    assert!(!supports_attachment_msaa_4x(
+    assert!(supports_attachment(4, features, F::Rgba8Unorm, caps));
+    assert!(!supports_attachment(
+        4,
         features,
         F::Depth32FloatStencil8,
         caps
     ));
     caps.allowed_usages
         .remove(wgpu::TextureUsages::RENDER_ATTACHMENT);
-    assert!(!supports_attachment_msaa_4x(features, F::Rgba8Unorm, caps));
+    assert!(!supports_attachment(4, features, F::Rgba8Unorm, caps));
+}
+
+#[test]
+fn compute_dimensions_shared_bytes_and_ray_limits_are_stage_local() {
+    use crate::gpu::{
+        PipelineRequirementViolation as V, PipelineRequirements as Req, PipelineRequirementsExt,
+        PipelineStage, StageLimit,
+    };
+    use wgpu::{DownlevelFlags, Features, Limits, ShaderStages as S};
+    let check = |req: &Req, limits: &Limits| {
+        req.check_against_device(limits, DownlevelFlags::all(), Features::empty())
+    };
+    let compute = Req {
+        workgroup_size: Some([8, 8, 1]),
+        workgroup_storage_bytes: Some(256),
+        ..Default::default()
+    };
+    for (limits, expected) in [
+        (
+            Limits {
+                max_compute_invocations_per_workgroup: 32,
+                ..Default::default()
+            },
+            V::WorkgroupInvocations {
+                required: 64,
+                available: 32,
+            },
+        ),
+        (
+            Limits {
+                max_compute_workgroup_size_y: 4,
+                ..Default::default()
+            },
+            V::WorkgroupAxis {
+                axis: 1,
+                required: 8,
+                available: 4,
+            },
+        ),
+        (
+            Limits {
+                max_compute_workgroup_storage_size: 128,
+                ..Default::default()
+            },
+            V::WorkgroupStorage {
+                required: 256,
+                available: 128,
+            },
+        ),
+    ] {
+        assert_eq!(check(&compute, &limits), Err(expected));
+    }
+    let as_entry = wgpu::BindGroupLayoutEntry {
+        binding: 0,
+        visibility: S::FRAGMENT,
+        ty: wgpu::BindingType::AccelerationStructure {
+            vertex_return: false,
+        },
+        count: None,
+    };
+    let uniform = wgpu::BindGroupLayoutEntry {
+        binding: 1,
+        visibility: S::VERTEX,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    };
+    let mut limits = Limits {
+        max_buffers_and_acceleration_structures_per_shader_stage: 1,
+        ..Default::default()
+    };
+    let req = Req::from_bind_group_layouts(&[&[as_entry, uniform]]);
+    assert!(
+        matches!(check(&req,&limits),Err(V::Stage(PipelineStage::Fragment,e)) if e.limit==StageLimit::AccelerationStructures)
+    );
+    limits.max_acceleration_structures_per_shader_stage = 1;
+    check(&req, &limits).unwrap();
+    let both = Req::from_bind_group_layouts(&[&[
+        as_entry,
+        wgpu::BindGroupLayoutEntry {
+            visibility: S::FRAGMENT,
+            ..uniform
+        },
+    ]]);
+    assert!(
+        matches!(check(&both,&limits),Err(V::Stage(PipelineStage::Fragment,e)) if e.limit==StageLimit::CombinedBuffers)
+    );
+    let vertex_return = Req::from_bind_group_layouts(&[&[wgpu::BindGroupLayoutEntry {
+        ty: wgpu::BindingType::AccelerationStructure {
+            vertex_return: true,
+        },
+        ..as_entry
+    }]]);
+    assert_eq!(check(&vertex_return, &limits), Err(V::VertexReturn));
 }

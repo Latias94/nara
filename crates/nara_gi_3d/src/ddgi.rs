@@ -277,6 +277,22 @@ impl RenderFeature3d for DiffuseProbes {
             view.lighting.ambient_color.to_vec3(),
         );
         let key = (view.temporal.target, view.view.id);
+        if self.gpu.is_none() {
+            nara_render_core::gpu::PipelineTarget::admit_compute(
+                gpu.gpu_context(),
+                UPDATE,
+                &[&UPDATE_ENTRIES],
+                crate::shader::DDGI_UPDATE_MAIN_WORKGROUP_SIZE,
+                UPDATE_SHARED_BYTES,
+            )?;
+            nara_render_core::gpu::PipelineTarget::admit_compute(
+                gpu.gpu_context(),
+                RESOLVE,
+                &[&RESOLVE_ENTRIES],
+                crate::shader::DDGI_RESOLVE_MAIN_WORKGROUP_SIZE,
+                0,
+            )?;
+        }
         let pipelines = self.gpu.get_or_insert_with(|| Pipelines {
             update_rt: None,
             update: super::compute_pipeline(
@@ -753,3 +769,6 @@ fn resolve(
     );
     Ok(())
 }
+
+// Two 64-lane vec4 arrays, 256 scratch vectors and a 16-byte aligned dirty flag.
+const UPDATE_SHARED_BYTES: u32 = (2 * 64 + 256 + 1) * 16;

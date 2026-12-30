@@ -438,6 +438,40 @@ pub(super) struct WaterGpu {
     pub(super) foam_frames: Vec<FoamFrame>,
 }
 
+pub(super) fn admit_surface(
+    device: nara_render_core::gpu::PipelineDevice<'_>,
+    key: Option<PipelineKey>,
+    river: bool,
+) -> Result<(), nara_render_core::gpu::WgpuRenderError> {
+    let target = key.as_ref().map_or(
+        nara_render_core::gpu::PipelineTarget::Raster {
+            colors: &[],
+            depth: None,
+            samples: 1,
+            vertex_buffers: 0,
+        },
+        |key| key.target(1),
+    );
+    let layout = key.map(|_| {
+        if river {
+            super::river::VERTEX_LAYOUT
+        } else {
+            super::river::GRID_VERTEX_LAYOUT
+        }
+    });
+    target.admit_with_vertices(
+        device,
+        WATER_LABEL,
+        &[
+            &surface_entries(),
+            &WorldLighting::layout_entries(false),
+            &[],
+            &nara_render_3d::scene_lighting_layout_entries(),
+        ],
+        layout.as_slice(),
+    )
+}
+
 fn surface_entries() -> [wgpu::BindGroupLayoutEntry; 11] {
     let fragment = wgpu::ShaderStages::FRAGMENT;
     let both = wgpu::ShaderStages::VERTEX_FRAGMENT;
@@ -458,7 +492,7 @@ fn surface_entries() -> [wgpu::BindGroupLayoutEntry; 11] {
         texture(2, fragment, wgpu::TextureSampleType::Depth),
         texture(3, fragment, FILTERED),
         sampler_layout(4, fragment, wgpu::SamplerBindingType::Filtering),
-        texture_layout(5, both, FILTERED, ARRAY_VIEW),
+        texture_layout(5, wgpu::ShaderStages::VERTEX, FILTERED, ARRAY_VIEW),
         texture_layout(6, fragment, FILTERED, ARRAY_VIEW),
         sampler_layout(7, both, wgpu::SamplerBindingType::Filtering),
         texture_layout(8, fragment, FILTERED, ARRAY_VIEW),
@@ -470,6 +504,18 @@ fn surface_entries() -> [wgpu::BindGroupLayoutEntry; 11] {
 #[cfg(test)]
 #[test]
 fn webgpu_core_water_layout() {
+    crate::gpu::assert_visibility(WATER_3D(), 0, &surface_entries());
+    nara_render_core::gpu::adapter_matrix::check(
+        crate::gpu::raster_target(1),
+        &[
+            &surface_entries(),
+            &WorldLighting::layout_entries(false),
+            &[],
+            &nara_render_3d::scene_lighting_layout_entries(),
+        ],
+        (6, 3),
+        "Portable-Core",
+    );
     nara_render_3d::assert_webgpu_core_layout(
         WATER_LABEL,
         &[
@@ -627,6 +673,11 @@ impl WaterGpu {
         {
             self.oceans.remove(&entity);
             self.bindings.clear();
+        }
+        if self.cache.ocean_compute.is_none()
+            && super::ocean::admit(gpu.gpu_context().into()).is_err()
+        {
+            return false;
         }
         if !self.oceans.contains_key(&entity) {
             let bytes = OceanMaps::bytes(config.resolution);

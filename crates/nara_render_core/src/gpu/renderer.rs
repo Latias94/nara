@@ -420,9 +420,80 @@ pub struct RenderFrameOutput {
     pub images: Vec<(RenderImagePacket, WgpuImageOutput)>,
 }
 
-/// Optional ECS resource publishing current GPU memory pressure for mip streaming hysteresis.
+/// Optional game pressure floor, independent of platform warnings and suspension.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, nara_ecs::Resource)]
 pub struct RenderMemoryPressure(pub nara_core::MemoryPressureLevel);
+
+use nara_core::MemoryPressureLevel;
+
+#[derive(Default)]
+struct PressureState {
+    suspended: bool,
+    world: Option<nara_ecs::bevy_ecs::world::WorldId>,
+    serial: u64,
+    service: Option<(
+        nara_window::MemoryPressureLevel,
+        nara_ecs::bevy_ecs::change_detection::Tick,
+    )>,
+    platform: MemoryPressureLevel,
+    effective: MemoryPressureLevel,
+}
+
+fn map_pressure(level: nara_window::MemoryPressureLevel) -> MemoryPressureLevel {
+    use nara_window::MemoryPressureLevel as Platform;
+    match level {
+        Platform::Normal => MemoryPressureLevel::Nominal,
+        Platform::Warning => MemoryPressureLevel::Elevated,
+        Platform::Critical => MemoryPressureLevel::Critical,
+    }
+}
+impl PressureState {
+    fn observe(&mut self, world: &World, fallback: MemoryPressureLevel) -> MemoryPressureLevel {
+        use nara_window::{ApplicationPhase, LifecycleStateMachine, PlatformServiceState};
+        if self.world != Some(world.id()) {
+            *self = Self {
+                world: Some(world.id()),
+                suspended: self.suspended,
+                ..Default::default()
+            };
+        }
+        let machine = world.get_resource::<LifecycleStateMachine>();
+        let state = world.get_resource::<PlatformServiceState>();
+        let service = state
+            .zip(world.get_resource_change_ticks::<PlatformServiceState>())
+            .map(|(s, t)| (s.memory_pressure, t.changed));
+        let (serial, level, peak) = machine
+            .map(|m| m.cache_trims_since(self.serial))
+            .unwrap_or_default();
+        // A newly committed event wins over a stale frame-ingress mirror. Once consumed,
+        // an independent subsequent service write can override it in either direction.
+        if self.serial != serial && level.is_some() {
+            self.platform = map_pressure(level.unwrap_or_default());
+        } else if service != self.service || serial == 0 {
+            self.platform = map_pressure(service.map(|s| s.0).or(level).unwrap_or_default());
+        }
+        self.serial = serial;
+        self.service = service;
+        self.effective = if self.suspended
+            || machine.is_some_and(|m| {
+                matches!(
+                    m.application(),
+                    ApplicationPhase::Suspended | ApplicationPhase::Background
+                )
+            })
+            || state.is_some_and(|s| !s.is_foreground)
+        {
+            MemoryPressureLevel::Critical
+        } else {
+            self.platform.max(
+                world
+                    .get_resource::<RenderMemoryPressure>()
+                    .map_or(fallback, |p| p.0),
+            )
+        };
+        map_pressure(peak)
+    }
+}
 
 #[cfg(feature = "gpu-resource-stats")]
 use super::telemetry::profile;
@@ -459,6 +530,8 @@ pub struct Renderer<P = RenderPassRegistry> {
     error_cursor: u64,
     resources: GpuFrameResources,
     memory_budget: RenderMemoryBudget,
+    pressure_override: MemoryPressureLevel,
+    pressure: PressureState,
     idle_budget_override: Option<u64>,
     surface_pixels: HashMap<WindowId, u64>,
     canvas: CanvasPipelines,
@@ -494,6 +567,8 @@ impl<P> Renderer<P> {
             error_cursor: self.error_cursor,
             resources: self.resources,
             memory_budget: self.memory_budget,
+            pressure_override: self.pressure_override,
+            pressure: self.pressure,
             idle_budget_override: self.idle_budget_override,
             surface_pixels: self.surface_pixels,
             canvas: self.canvas,
@@ -569,6 +644,8 @@ impl Renderer {
             error_cursor: 0,
             resources,
             memory_budget: RenderMemoryBudget::for_target(),
+            pressure_override: MemoryPressureLevel::Nominal,
+            pressure: Default::default(),
             idle_budget_override: None,
             surface_pixels: HashMap::new(),
             canvas: CanvasPipelines::default(),
@@ -599,7 +676,47 @@ impl Renderer {
     /// clamps unpinned textures toward their tail). Overridden by [`RenderMemoryPressure`] when
     /// present in the ECS [`World`].
     pub fn set_memory_pressure(&mut self, pressure: nara_core::MemoryPressureLevel) {
-        self.resources.images.set_memory_pressure(pressure);
+        self.pressure_override = pressure;
+        self.resources.set_pressure(pressure);
+        self.refresh_memory_budget(None);
+    }
+
+    /// Apply host lifecycle changes even when there is no drawable surface.
+    pub fn sync_memory_pressure(&mut self, world: &World, suspended: bool) {
+        self.pressure.suspended = suspended;
+        self.update_memory_pressure(world);
+    }
+
+    pub fn effective_memory_pressure(&self) -> MemoryPressureLevel {
+        self.pressure.effective
+    }
+
+    fn update_memory_pressure(&mut self, world: &World) {
+        let peak = self.pressure.observe(world, self.pressure_override);
+        let budget = world
+            .get_resource::<RenderMemoryBudget>()
+            .copied()
+            .unwrap_or(self.memory_budget);
+        if peak > self.pressure.effective {
+            self.apply_pressure(peak, budget);
+        }
+        self.apply_pressure(self.pressure.effective, budget);
+    }
+
+    fn apply_pressure(&mut self, pressure: MemoryPressureLevel, budget: RenderMemoryBudget) {
+        self.resources.set_pressure(pressure);
+        self.refresh_memory_budget(Some(&budget));
+        self.passes
+            .apply_overlay_budget(budget.max_total_ui_atlas_bytes, pressure);
+    }
+
+    /// Retain host and game policy across a device epoch, never the old GPU caches.
+    pub fn replace_lost_device(&mut self, context: GpuContext) {
+        let mut old = std::mem::replace(self, Self::new(context));
+        self.pressure_override = old.pressure_override;
+        self.idle_budget_override = old.idle_budget_override;
+        self.pressure = std::mem::take(&mut old.pressure);
+        self.passes = old.retire_lost();
     }
 
     /// Returns sampled-image mip residency counters on this renderer.

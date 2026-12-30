@@ -390,7 +390,7 @@ impl<H> TexturePool<H> {
 
     fn trim_idle(&mut self, budget_bytes: u64, retired: &mut Vec<CachedTexture<H>>) {
         let mut idle_bytes = self.estimated_idle_bytes();
-        while idle_bytes > budget_bytes
+        while (idle_bytes > budget_bytes || budget_bytes == 0)
             && let Some(oldest) = self.textures.pop_front()
         {
             idle_bytes -= oldest.estimated_bytes;
@@ -709,6 +709,7 @@ impl Drop for TextureLease {
                     .saturating_sub(texture.as_ref().unwrap().estimated_bytes);
             }
             if self.is_live()
+                && idle.idle_budget_bytes > 0
                 && idle.max_active > 0
                 && let Some(remaining) = idle
                     .idle_budget_bytes

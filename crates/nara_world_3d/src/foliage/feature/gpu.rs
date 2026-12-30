@@ -841,20 +841,17 @@ fn layout_entries() -> FoliageLayoutEntries {
     let compute_buffers = [Uniform, read, read, write, write, read];
     let [trail_tex, trail_samp] = trail_motion_layout_entries();
     FoliageLayoutEntries {
-        compute: std::array::from_fn(|binding| wgpu::BindGroupLayoutEntry {
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ..buffer_layout(binding as u32, compute_buffers[binding])
+        compute: std::array::from_fn(|binding| {
+            buffer_layout(
+                binding as u32,
+                wgpu::ShaderStages::COMPUTE,
+                compute_buffers[binding],
+            )
         }),
-        scratch: [wgpu::BindGroupLayoutEntry {
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ..buffer_layout(0, write)
-        }],
+        scratch: [buffer_layout(0, wgpu::ShaderStages::COMPUTE, write)],
         render: [
-            buffer_layout(0, Uniform),
-            wgpu::BindGroupLayoutEntry {
-                visibility: wgpu::ShaderStages::VERTEX,
-                ..buffer_layout(1, read)
-            },
+            buffer_layout(0, wgpu::ShaderStages::VERTEX_FRAGMENT, Uniform),
+            buffer_layout(1, wgpu::ShaderStages::VERTEX, read),
         ],
         motion: [
             texture_layout(
@@ -864,10 +861,7 @@ fn layout_entries() -> FoliageLayoutEntries {
                 wgpu::TextureViewDimension::D2,
             ),
             sampler_layout(1, vertex, wgpu::SamplerBindingType::Filtering),
-            wgpu::BindGroupLayoutEntry {
-                visibility: vertex,
-                ..buffer_layout(2, read)
-            },
+            buffer_layout(2, vertex, read),
             trail_tex,
             trail_samp,
         ],
@@ -877,6 +871,29 @@ fn layout_entries() -> FoliageLayoutEntries {
 #[cfg(test)]
 #[test]
 fn webgpu_core_foliage_layouts() {
+    use nara_render_core::gpu::PipelineTarget::Compute;
+    use nara_render_core::gpu::adapter_matrix::check;
+    let e = layout_entries();
+    crate::gpu::assert_visibility(FOLIAGE_3D(), 0, &e.render);
+    crate::gpu::assert_visibility(FOLIAGE_3D(), 2, &e.motion);
+    check(Compute, &[&e.compute, &e.scratch], (6, 0), "Native-6");
+    check(
+        Compute,
+        &[&trail_compute_layout_entries()],
+        (1, 1),
+        "Restricted-1",
+    );
+    check(
+        crate::gpu::raster_target(0),
+        &[
+            &e.render,
+            &crate::gpu::WorldLighting::layout_entries(true),
+            &e.motion,
+            &nara_render_3d::scene_lighting_layout_entries(),
+        ],
+        (6, 3),
+        "Portable-Core",
+    );
     let entries = layout_entries();
     nara_render_3d::assert_webgpu_core_layout(
         "Foliage cull",
@@ -988,9 +1005,77 @@ fn repacked_blade_matches_48_byte_stride_and_exact_field_offsets() {
 }
 
 impl FoliageGpu {
-    pub(super) fn new(gpu: &GpuContext, heightfield_buffers: SharedHeightfieldBuffers) -> Self {
+    pub(super) fn admit_draw(
+        &self,
+        gpu: &GpuContext,
+        view: &RenderFeature3dView<'_>,
+        color: bool,
+        shadow: bool,
+    ) -> Result<(), WgpuRenderError> {
+        if self.pipelines.contains_key(&(
+            color.then_some(view.color_format),
+            view.sample_count,
+            shadow,
+            false,
+        )) {
+            return Ok(());
+        }
+        let entries = layout_entries();
+        if color {
+            crate::gpu::PipelineKey::from(view).target(0).admit(
+                gpu,
+                "nara_foliage3d_draw",
+                &[
+                    &entries.render,
+                    &crate::gpu::WorldLighting::layout_entries(true),
+                    &entries.motion,
+                    &nara_render_3d::scene_lighting_layout_entries(),
+                ],
+            )
+        } else {
+            crate::gpu::PipelineKey::depth(view, shadow)
+                .target(0)
+                .admit(
+                    gpu,
+                    "nara_foliage3d_depth",
+                    &[&entries.render, &[], &entries.motion],
+                )
+        }
+    }
+    pub(super) fn new(
+        gpu: &GpuContext,
+        heightfield_buffers: SharedHeightfieldBuffers,
+    ) -> Result<Self, WgpuRenderError> {
         let device = gpu.device();
         let entries = layout_entries();
+        use nara_render_core::gpu::PipelineTarget;
+        for (size, shared) in [
+            (FOLIAGE_CULL_3D_CS_COUNT_WORKGROUP_SIZE, 16),
+            (
+                FOLIAGE_CULL_3D_CS_SCAN_WORKGROUP_SIZE,
+                4 * FOLIAGE_CULL_3D_CS_SCAN_WORKGROUP_SIZE[0],
+            ),
+            (FOLIAGE_CULL_3D_CS_MAIN_WORKGROUP_SIZE, 16),
+        ] {
+            PipelineTarget::admit_compute(
+                gpu,
+                "nara_foliage3d_cull",
+                &[&entries.compute, &entries.scratch],
+                size,
+                shared,
+            )?;
+        }
+        PipelineTarget::Raster {
+            colors: &[],
+            depth: None,
+            samples: 1,
+            vertex_buffers: 0,
+        }
+        .admit(
+            gpu,
+            "nara_foliage3d_depth",
+            &[&entries.render, &[], &entries.motion],
+        )?;
         let compute_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nara_foliage3d_cull"),
             entries: &entries.compute,
@@ -1043,7 +1128,7 @@ impl FoliageGpu {
             bind_group_layouts: &[Some(&render_layout), None, Some(&motion_layout)],
             immediate_size: 0,
         });
-        Self {
+        Ok(Self {
             compute,
             compute_layout,
             scratch_layout,
@@ -1065,7 +1150,7 @@ impl FoliageGpu {
             next_splat_revision: 1,
             slots: Vec::new(),
             submission: 0,
-        }
+        })
     }
 
     pub(super) fn prepare_motion_buffers(

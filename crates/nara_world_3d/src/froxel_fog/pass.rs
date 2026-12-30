@@ -159,6 +159,14 @@ impl RenderFeature3d for VolumetricFogFeature3d {
         if variant == LIGHT && ctx.scene_lighting_layout.is_none() {
             return PsoPrewarmOutcome::Unsupported;
         }
+        // Both compute layouts are built even when prewarming a raster variant.
+        let supported =
+            |v| admit_fog(ctx.device.into(), v, composite, key.view.sample_count).is_ok();
+        if !supported(variant)
+            || (self.gpu.is_none() && ![INJECT, INTEGRATE].into_iter().all(supported))
+        {
+            return PsoPrewarmOutcome::Unsupported;
+        }
         let gpu = self.gpu.get_or_insert_with(|| FogGpu::new(ctx.device));
         gpu.pipelines
             .ensure(ctx, variant, composite, key.view.sample_count);
@@ -349,7 +357,24 @@ impl RenderFeature3d for VolumetricFogFeature3d {
             ));
         };
         let device = gpu.device();
-        let noise = fog.noise_revision.map(|_| self.shared.read(gpu));
+        for variant in [INJECT, LIGHT, INTEGRATE, COMPOSITE] {
+            if self
+                .gpu
+                .as_ref()
+                .is_none_or(|state| !state.pipelines.resident(variant, Some(view.into())))
+            {
+                admit_fog(
+                    gpu.gpu_context().into(),
+                    variant,
+                    Some(view.into()),
+                    view.sample_count,
+                )?;
+            }
+        }
+        let noise = fog
+            .noise_revision
+            .map(|_| self.shared.read(gpu))
+            .transpose()?;
         let state = self.gpu.get_or_insert_with(|| FogGpu::new(device));
         let FogGpu {
             pipelines,
@@ -909,10 +934,7 @@ fn fog_layout_entries() -> FogLayoutEntries {
         BufferBindingType, SamplerBindingType,
         TextureViewDimension::{D2, D3},
     };
-    let uniform = |visibility| wgpu::BindGroupLayoutEntry {
-        visibility,
-        ..buffer_layout(0, BufferBindingType::Uniform)
-    };
+    let uniform = |visibility| buffer_layout(0, visibility, BufferBindingType::Uniform);
     let storage = |binding| wgpu::BindGroupLayoutEntry {
         ty: wgpu::BindingType::StorageTexture {
             access: wgpu::StorageTextureAccess::WriteOnly,
@@ -926,19 +948,10 @@ fn fog_layout_entries() -> FogLayoutEntries {
     FogLayoutEntries {
         inject: [
             uniform(COMPUTE),
-            wgpu::BindGroupLayoutEntry {
-                visibility: COMPUTE,
-                ..buffer_layout(1, BufferBindingType::Storage { read_only: true })
-            },
+            buffer_layout(1, COMPUTE, BufferBindingType::Storage { read_only: true }),
             storage(2),
-            wgpu::BindGroupLayoutEntry {
-                visibility: COMPUTE,
-                ..buffer_layout(3, BufferBindingType::Storage { read_only: true })
-            },
-            wgpu::BindGroupLayoutEntry {
-                visibility: COMPUTE,
-                ..buffer_layout(4, BufferBindingType::Storage { read_only: true })
-            },
+            buffer_layout(3, COMPUTE, BufferBindingType::Storage { read_only: true }),
+            buffer_layout(4, COMPUTE, BufferBindingType::Storage { read_only: true }),
             sample(5, COMPUTE, D3),
             sampler_layout(6, COMPUTE, SamplerBindingType::Filtering),
         ],
@@ -964,10 +977,7 @@ fn composite_entries(multisampled: bool) -> [wgpu::BindGroupLayoutEntry; 3] {
         BufferBindingType, TextureSampleType,
         TextureViewDimension::{D2, D3},
     };
-    let uniform = |visibility| wgpu::BindGroupLayoutEntry {
-        visibility,
-        ..buffer_layout(0, BufferBindingType::Uniform)
-    };
+    let uniform = |visibility| buffer_layout(0, visibility, BufferBindingType::Uniform);
     [
         uniform(FRAGMENT),
         wgpu::BindGroupLayoutEntry {
@@ -993,6 +1003,25 @@ fn composite_entries(multisampled: bool) -> [wgpu::BindGroupLayoutEntry; 3] {
 #[cfg(test)]
 #[test]
 fn webgpu_core_froxel_layouts() {
+    use nara_render_core::gpu::PipelineTarget::Compute;
+    use nara_render_core::gpu::adapter_matrix::check as matrix;
+    let e = fog_layout_entries();
+    matrix(Compute, &[&e.inject], (3, 1), "Mali-like-3");
+    matrix(Compute, &[&e.integrate], (0, 2), "Mali-like-3");
+    matrix(
+        crate::gpu::raster_target(0),
+        &[&nara_render_3d::scene_lighting_layout_entries(), &e.light],
+        (5, 2),
+        "Native-6",
+    );
+    for msaa in [true, false] {
+        matrix(
+            crate::gpu::raster_target(0),
+            &[&composite_entries(msaa)],
+            (0, 1),
+            "Restricted-1",
+        );
+    }
     use nara_render_3d::assert_webgpu_core_layout as check;
     let entries = fog_layout_entries();
     check("Froxel inject", &[&entries.inject]);
@@ -1028,6 +1057,55 @@ fn webgpu_core_froxel_layouts() {
     check("Froxel integrate", &[&entries.integrate]);
     for multisampled in [false, true] {
         check("Froxel composite", &[&composite_entries(multisampled)]);
+    }
+}
+
+fn admit_fog(
+    device: nara_render_core::gpu::PipelineDevice<'_>,
+    variant: u64,
+    key: Option<PipelineKey>,
+    samples: u32,
+) -> Result<(), WgpuRenderError> {
+    use nara_render_core::gpu::PipelineTarget::Raster;
+    let entries = fog_layout_entries();
+    match variant {
+        INJECT => nara_render_core::gpu::PipelineTarget::admit_compute(
+            device,
+            "froxel injection",
+            &[&entries.inject],
+            crate::shader::builtin::FROXEL_INJECT_CS_MAIN_WORKGROUP_SIZE,
+            0,
+        ),
+        INTEGRATE => nara_render_core::gpu::PipelineTarget::admit_compute(
+            device,
+            "froxel integration",
+            &[&entries.integrate],
+            crate::shader::builtin::FROXEL_TEMPORAL_INTEGRATE_CS_MAIN_WORKGROUP_SIZE,
+            0,
+        ),
+        LIGHT => Raster {
+            colors: &[FORMAT],
+            samples: 1,
+            depth: None,
+            vertex_buffers: 0,
+        }
+        .admit(
+            device,
+            "froxel lighting",
+            &[
+                &nara_render_3d::scene_lighting_layout_entries(),
+                &entries.light,
+            ],
+        ),
+        COMPOSITE => key
+            .ok_or(WgpuRenderError::InvalidTarget("missing fog target"))?
+            .target(0)
+            .admit(
+                device,
+                "froxel composite",
+                &[&composite_entries(samples > 1)],
+            ),
+        _ => Err(WgpuRenderError::InvalidTarget("unknown fog variant")),
     }
 }
 

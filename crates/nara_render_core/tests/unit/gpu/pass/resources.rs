@@ -319,6 +319,54 @@ fn orthographic_camera_at_100m_has_exact_zero_relative_translation_error() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+fn persistent_textures_critical_pressure_releases_optional_history_and_recovers() {
+    use nara_core::MemoryPressureLevel::*;
+    let gpu = shared_gpu(None);
+    let mut res = GpuFrameResources::new(&gpu);
+    let key = PersistentTextureKey {
+        view: RenderViewId::try_acquire().unwrap(),
+        slot: "test.optional",
+        target: RenderTarget::PrimaryWindow,
+    };
+    let desc = PooledTextureDescriptor::target(
+        Extent2d::new(8, 8).unwrap(),
+        wgpu::TextureFormat::Rgba8Unorm,
+    );
+    let group = HistoryGroup {
+        requests: vec![(key, desc)],
+        optional: true,
+    };
+    let world = nara_ecs::World::new();
+    for (pressure, expected) in [(Nominal, 2), (Critical, 0), (Nominal, 2), (Nominal, 0)] {
+        res.set_pressure(pressure);
+        res.apply_budget(RenderMemoryBudget::for_target(), 0);
+        res.begin_frame(gpu.epoch());
+        res.plan_history(&gpu, world.id(), [&group].into_iter())
+            .unwrap();
+        if pressure == Critical {
+            assert!(res.skipped_history.contains(&key));
+            assert_eq!(res.persistent_textures.residency(), (0, 0));
+            continue;
+        }
+        let mut work = WgpuNativeWorkStats::default();
+        let pair = res
+            .acquire_persistent_texture(&gpu, &mut work, key, desc, false)
+            .unwrap();
+        assert_eq!(pair.history_valid, expected == 0);
+        assert_eq!(work.created_texture_calls, expected);
+        let mut retained = Vec::new();
+        res.retain_transients(&mut retained);
+        let owner = gpu.owner().unwrap();
+        let ticket = gpu.submit_owned(&owner, [], retained).unwrap().0;
+        res.end_frame(&gpu, &owner, Some(&ticket), None);
+        drop(owner);
+        wait_for_history(&gpu, &res);
+        assert_eq!(res.persistent_textures.residency().1, 2);
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
 fn persistent_textures_flip_only_on_submission_and_reclaim_inactive_views() {
     let gpu = shared_gpu(None);
     let mut resources = GpuFrameResources::new(&gpu);

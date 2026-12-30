@@ -22,6 +22,15 @@ impl From<&RenderFeature3dView<'_>> for PipelineKey {
 }
 
 impl PipelineKey {
+    pub(crate) fn target(&self, vertex_buffers: u32) -> nara_render_core::gpu::PipelineTarget<'_> {
+        nara_render_core::gpu::PipelineTarget::Raster {
+            colors: self.color.as_slice(),
+            depth: Some(self.depth),
+            samples: self.samples,
+            vertex_buffers,
+        }
+    }
+
     pub(crate) fn effect(view: nara_render_3d::EffectPsoView3d) -> Option<Self> {
         Some(Self {
             color: Some(view.color_format),
@@ -246,6 +255,25 @@ pub(crate) fn shader_module(
         label: Some(label),
         source: wgpu::ShaderSource::Wgsl(source.into()),
     })
+}
+
+pub(crate) fn single_group_compute(
+    device: &wgpu::Device,
+    cache: Option<&wgpu::PipelineCache>,
+    shader: &wgpu::ShaderModule,
+    entry: &'static str,
+    entries: &[wgpu::BindGroupLayoutEntry],
+) -> wgpu::ComputePipeline {
+    let group = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some(entry),
+        entries,
+    });
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(entry),
+        bind_group_layouts: &[Some(&group)],
+        immediate_size: 0,
+    });
+    compute_pipeline(device, cache, shader, Some(&layout), entry)
 }
 
 pub(crate) fn compute_pipeline(

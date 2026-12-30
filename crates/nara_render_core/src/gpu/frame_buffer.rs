@@ -46,6 +46,7 @@ pub struct FrameRingBuffer {
     max_cached_bytes: u64,
     max_single_bytes: u64,
     max_slots: usize,
+    pressure: nara_core::MemoryPressureLevel,
     hard_limit_bytes: u64,
     use_counter: u64,
 }
@@ -72,6 +73,7 @@ impl FrameRingBuffer {
             max_single_bytes,
             max_slots,
             hard_limit_bytes: Self::derive_hard_limit(max_cached_bytes, max_single_bytes),
+            pressure: Default::default(),
             use_counter: 0,
         }
     }
@@ -111,10 +113,35 @@ impl FrameRingBuffer {
         self.hard_limit_bytes
     }
 
+    // Retention must never lower admission for recording or mapped pairs.
+    pub(super) fn set_pressure(&mut self, pressure: nara_core::MemoryPressureLevel) {
+        if pressure != nara_core::MemoryPressureLevel::Nominal
+            && let Some(epoch) = self.epoch
+        {
+            // A suspended host may never enter begin_frame to recycle completed maps.
+            self.settle_mappings(epoch);
+        }
+        if pressure > self.pressure {
+            let keep = self.idle.len() / 2;
+            while self.idle.len() > keep {
+                self.evict_oldest();
+            }
+        }
+        self.pressure = pressure;
+        self.trim_idle();
+    }
+
     fn trim_idle(&mut self) {
+        use nara_core::MemoryPressureLevel::*;
+        let retained = match self.pressure {
+            Nominal => self.max_slots,
+            Elevated => self.max_slots / 4,
+            Critical => 0,
+        };
         let in_flight = self.recording.len() + self.mapping.len();
         while !self.idle.is_empty()
-            && (in_flight + self.idle.len() > self.max_slots
+            && (self.idle.len() > retained
+                || in_flight + self.idle.len() > self.max_slots
                 || self.cached_bytes > self.max_cached_bytes)
         {
             self.evict_oldest().expect("idle is nonempty");
@@ -145,10 +172,16 @@ impl FrameRingBuffer {
                 max_cached_bytes,
                 max_single_bytes,
                 max_slots,
+                pressure: self.pressure,
                 hard_limit_bytes,
                 ..Self::with_budget(max_cached_bytes, max_single_bytes, max_slots)
             };
         }
+        self.settle_mappings(epoch);
+        self.trim_idle();
+    }
+
+    fn settle_mappings(&mut self, epoch: GpuEpoch) {
         for (upload, map) in self
             .mapping
             .extract_if(.., |(_, map)| map.status(epoch) != GpuWorkStatus::Pending)
@@ -160,7 +193,6 @@ impl FrameRingBuffer {
             }
         }
         self.settle_uncached();
-        self.trim_idle();
     }
 
     pub(super) fn recording_staging(&self) -> impl Iterator<Item = &GpuMapBuffer> {

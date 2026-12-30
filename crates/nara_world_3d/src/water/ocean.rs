@@ -110,11 +110,30 @@ pub(super) struct OceanCompute {
     pipelines: [Option<wgpu::ComputePipeline>; 5],
 }
 
+pub(super) fn admit(
+    device: nara_render_core::gpu::PipelineDevice<'_>,
+) -> Result<(), nara_render_core::gpu::WgpuRenderError> {
+    use crate::shader::builtin::*;
+    for (size, shared) in [
+        (FFT_OCEAN_3D_INIT_H0_WORKGROUP_SIZE, 0),
+        (FFT_OCEAN_3D_EVOLVE_SPECTRUM_WORKGROUP_SIZE, 0),
+        (FFT_OCEAN_3D_IFFT_ROWS_WORKGROUP_SIZE, 256 * 32),
+        (FFT_OCEAN_3D_IFFT_COLS_WORKGROUP_SIZE, 256 * 32),
+        (FFT_OCEAN_3D_PACK_OCEAN_MAPS_WORKGROUP_SIZE, 0),
+    ] {
+        nara_render_core::gpu::PipelineTarget::admit_compute(
+            device,
+            OCEAN_LABEL,
+            &[&layout_entries()],
+            size,
+            shared,
+        )?;
+    }
+    Ok(())
+}
+
 fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
-    let buffer = |binding, ty| wgpu::BindGroupLayoutEntry {
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ..buffer_layout(binding, ty)
-    };
+    let buffer = |binding, ty| buffer_layout(binding, wgpu::ShaderStages::COMPUTE, ty);
     let storage = wgpu::BufferBindingType::Storage { read_only: false };
     [
         buffer(0, wgpu::BufferBindingType::Uniform),
@@ -128,6 +147,12 @@ fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
 #[cfg(test)]
 #[test]
 fn webgpu_core_ocean_layout() {
+    nara_render_core::gpu::adapter_matrix::check(
+        nara_render_core::gpu::PipelineTarget::Compute,
+        &[&layout_entries()],
+        (2, 2),
+        "Mali-like-3",
+    );
     nara_render_3d::assert_webgpu_core_layout(OCEAN_LABEL, &[&layout_entries()]);
 }
 

@@ -83,7 +83,113 @@ trait CameraEffect: Component + Copy {
 }
 impl CameraEffect for TaaSettings {}
 impl CameraEffect for MotionBlurSettings {}
-impl CameraEffect for SsrSettings {}
+impl CameraEffect for SsrSettings {
+    fn resolve<'a>(
+        world: &'a World,
+        _: &RenderFramePacket,
+        view: &nara_render_core::ExtractedView,
+    ) -> Option<&'a Self> {
+        use nara_render_3d::{Camera, MsaaSamples};
+        let settings = world.get::<Self>(view.camera_entity)?;
+        let msaa = world
+            .get::<Camera>(view.camera_entity)
+            .and_then(Camera::pbr)
+            .is_some_and(|c| c.msaa == MsaaSamples::X4);
+        ssr_admitted(world, view.viewport.extent(), msaa).then_some(settings)
+    }
+}
+
+// Decide before publishing surface demands or requesting a history pair. The
+// graph still accounts for the exact shared slots and any other active effects.
+fn ssr_admitted(world: &World, extent: Extent2d, msaa: bool) -> bool {
+    use nara_render_core::gpu::{RenderMemoryBudget, RenderQualityTier};
+    let budget = world
+        .get_resource::<RenderMemoryBudget>()
+        .copied()
+        .unwrap_or_else(RenderMemoryBudget::for_target);
+    if msaa
+        && (!budget.allow_ssr_with_msaa
+            || world.get_resource::<RenderQualityTier>() == Some(&RenderQualityTier::Low))
+    {
+        return false;
+    }
+    budget.max_active_texture_bytes.is_none_or(|limit| {
+        let pixels = u64::from(extent.width) * u64::from(extent.height);
+        let hdr = u64::from(HDR_SCENE_FORMAT.block_copy_size(None).unwrap());
+        // AfterOpaque writers can prevent center-sample replay. Reserve the full
+        // color + three reflectance MRTs, their resolves, depth and both histories.
+        let samples = if msaa { 4 } else { 1 };
+        let bytes = 4 * hdr * (samples + u64::from(msaa)) + 4 * samples + 2 * hdr;
+        pixels.saturating_mul(bytes) <= limit
+    })
+}
+
+fn ssr_mrt_supported(limits: &wgpu::Limits) -> bool {
+    use nara_render_core::gpu::{PipelineRequirementsExt, PipelineTarget};
+    PipelineTarget::Raster {
+        colors: &[HDR_SCENE_FORMAT; 3],
+        depth: None,
+        samples: 1,
+        vertex_buffers: 0,
+    }
+    .requirements(&[])
+    .check_against_device(
+        limits,
+        wgpu::DownlevelFlags::empty(),
+        wgpu::Features::empty(),
+    )
+    .is_ok()
+}
+
+#[test]
+fn ssr_policy_precedes_surface_demand_and_recovers() {
+    use nara_render_core::gpu::{RenderBudgetPreset, RenderMemoryBudget, RenderQualityTier};
+    let mut world = World::new();
+    let small = Extent2d::new(320, 180).unwrap();
+    world.insert_resource(RenderMemoryBudget::for_preset(
+        RenderBudgetPreset::CompactTbdr,
+    ));
+    assert!(!ssr_admitted(&world, small, true));
+    assert!(ssr_admitted(&world, small, false));
+    world.insert_resource(RenderMemoryBudget::for_preset(RenderBudgetPreset::Desktop));
+    world.insert_resource(RenderQualityTier::Low);
+    assert!(!ssr_admitted(&world, small, true));
+    world.insert_resource(RenderQualityTier::High);
+    let uhd = Extent2d::new(3840, 2160).unwrap();
+    assert!(!ssr_admitted(&world, uhd, true));
+    assert!(ssr_admitted(&world, uhd, false));
+    assert!(ssr_admitted(
+        &world,
+        Extent2d::new(1920, 1080).unwrap(),
+        true
+    ));
+    world
+        .resource_mut::<RenderMemoryBudget>()
+        .max_active_texture_bytes = Some(96 << 20);
+    assert!(ssr_admitted(&world, small, true));
+    world.insert_resource(RenderMemoryBudget::for_preset(
+        RenderBudgetPreset::BalancedUma,
+    ));
+    assert!(!ssr_admitted(
+        &world,
+        Extent2d::new(2560, 1440).unwrap(),
+        true
+    ));
+    for (targets, bytes, ok) in [(2, 32, false), (3, 23, false), (3, 24, true)] {
+        assert_eq!(
+            ssr_mrt_supported(&wgpu::Limits {
+                max_color_attachments: targets,
+                max_color_attachment_bytes_per_sample: bytes,
+                ..Default::default()
+            }),
+            ok
+        );
+    }
+    world
+        .resource_mut::<RenderMemoryBudget>()
+        .max_active_texture_bytes = Some(1);
+    assert!(!ssr_admitted(&world, small, false));
+}
 impl CameraEffect for DepthOfFieldSettings {
     fn resolve<'a>(
         world: &'a World,
@@ -633,7 +739,9 @@ camera_pass!(
         gpu: &GpuContext,
         invocation: PostProcessInvocation<'_>,
     ) -> Result<Option<Vec<PooledTextureDescriptor>>, WgpuRenderError> {
-        if !supports_effect(Kernel::Ssr, output.format, gpu.capabilities()) {
+        if !supports_effect(Kernel::Ssr, output.format, gpu.capabilities())
+            || !ssr_mrt_supported(&gpu.device().limits())
+        {
             return Ok(None);
         }
         Ok(invocation.view.map(|_| Vec::new()))
@@ -744,7 +852,7 @@ impl SsrPass {
                 previous.as_ref().unwrap_or(scene),
                 &current,
             ],
-        );
+        )?;
         if let Some(status) = &self.1.status {
             status.publish(match rt {
                 Ok(scene) => SsrTracingBackend::HybridScreenAndRayQuery {

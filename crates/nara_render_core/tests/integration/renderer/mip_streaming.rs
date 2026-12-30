@@ -360,6 +360,35 @@ fn mip_streaming_color_coded_10_mip_lifecycle_hysteresis_and_zero_steady_state_a
         px_demoted, MIP_COLORS[2],
         "demoted mid mip must sample Blue"
     );
+    use nara_window::{MemoryPressureLevel as Level, PlatformServiceState};
+    let mut previous_bytes = renderer.mip_residency_stats().active_bytes;
+    for (level, mip) in [
+        (Level::Normal, 0),
+        (Level::Warning, 1),
+        (Level::Critical, 3),
+        (Level::Normal, 0),
+    ] {
+        world.insert_resource(PlatformServiceState {
+            memory_pressure: level,
+            ..Default::default()
+        });
+        renderer.submit_mip_demand(ImageMipDemand::new(hash, 0, 100));
+        let _ = render_and_sample(&mut renderer, &world);
+        assert_eq!(renderer.image_resident_base_mip(hash), Some(mip));
+        let bytes = renderer.mip_residency_stats().active_bytes;
+        if level == Level::Normal {
+            assert!(bytes > previous_bytes);
+        } else {
+            assert!(bytes < previous_bytes);
+        }
+        previous_bytes = bytes;
+    }
+    for _ in 0..2 {
+        renderer.submit_mip_demand(ImageMipDemand::new(hash, 0, 100));
+        let (pixel, work) = render_and_sample(&mut renderer, &world);
+        assert_eq!(pixel, MIP_COLORS[0]);
+        assert_eq!(work.created_texture_calls, 0);
+    }
     wait(renderer.context().device(), None);
     renderer.poll_gpu().unwrap();
     assert_eq!(renderer.mip_residency_stats().unretired_bytes, 0);

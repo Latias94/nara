@@ -725,6 +725,12 @@ fn validate_prepared(
         candidate.draw_list(),
         admission.allows_backdrop(&transaction),
     );
+    let mut deferred = super::atlas::DeferredGlyphs::default();
+    let list = if super::atlas::drawable(admission.settings) {
+        list
+    } else {
+        deferred.without_text(list)
+    };
     transaction
         .prepare_with_resolver(
             &mut state,

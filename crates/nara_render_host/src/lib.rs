@@ -56,6 +56,25 @@ fn apply_render_config(world: &mut nara_ecs::World, facts: &AdapterFacts) {
     world.increment_change_tick();
 }
 
+#[cfg(any(
+    feature = "winit",
+    all(feature = "offscreen-runtime", not(target_family = "wasm"))
+))]
+fn sync_host_pressure(
+    renderer: &mut nara_render_core::gpu::Renderer,
+    world: &nara_ecs::World,
+    suspended: bool,
+    observed: &mut u64,
+    resume: u64,
+) {
+    // Suspension and resumption may both occur between maintenance ticks.
+    if !suspended && *observed != resume {
+        renderer.sync_memory_pressure(world, true);
+    }
+    *observed = resume;
+    renderer.sync_memory_pressure(world, suspended);
+}
+
 mod startup;
 pub use startup::{StartupPhase, StartupProgress};
 

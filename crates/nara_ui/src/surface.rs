@@ -363,6 +363,8 @@ impl Ui {
                 #[cfg(feature = "wgpu")]
                 text_settings: self.default_text_settings,
                 #[cfg(feature = "wgpu")]
+                effective_atlas_budget: self.default_text_settings.atlas_budget,
+                #[cfg(feature = "wgpu")]
                 reclaim_glyph_atlas: false,
                 #[cfg(feature = "wgpu")]
                 prewarm_batch: None,
@@ -658,6 +660,8 @@ pub(crate) struct Surface {
     pub(crate) work: UiFrameWork,
     #[cfg(feature = "wgpu")]
     pub(crate) text_settings: crate::UiTextRenderSettings,
+    #[cfg(feature = "wgpu")]
+    pub(crate) effective_atlas_budget: crate::GlyphAtlasBudget,
     #[cfg(feature = "wgpu")]
     pub(crate) reclaim_glyph_atlas: bool,
     #[cfg(feature = "wgpu")]

@@ -441,7 +441,19 @@ fn scaled_backdrop_admission_rejects_reload_and_keeps_warm_textures_drawable() {
 #[cfg(not(target_family = "wasm"))]
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+fn screen_overlay_compact_multi_surface_glyph_residency() {
+    render_surface_pair(true);
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+#[ignore = "requires a native WGPU adapter"]
 fn screen_overlay_submits_and_reuses_glyph_and_instance_data() {
+    render_surface_pair(false);
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn render_surface_pair(compact: bool) {
     use nara_asset::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat};
     use nara_render_core::gpu::{RenderInput, RenderTargetView, Renderer};
 
@@ -494,14 +506,46 @@ fn screen_overlay_submits_and_reuses_glyph_and_instance_data() {
     let mut renderer = Renderer::new(gpu.clone());
     ui.install_overlays(renderer.passes_mut()).unwrap();
     let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
-    let world = World::new();
+    let mut world = World::new();
+    if compact {
+        use nara_render_core::gpu::{RenderBudgetPreset, RenderMemoryBudget};
+        world.insert_resource(RenderMemoryBudget::for_preset(
+            RenderBudgetPreset::CompactTbdr,
+        ));
+    }
     let mut views = ExtractedViews::default();
     views.push(ExtractedView {
         viewport: ViewportRect::from_extent(extent).unwrap(),
         ..view(Mat4::IDENTITY)
     });
 
-    for index in 1..=3 {
+    let frames = if compact { 14 } else { 3 };
+    for index in 1..=frames {
+        use nara_core::MemoryPressureLevel::{Critical, Elevated};
+        use nara_render_core::gpu::RenderMemoryPressure;
+        use nara_render_core::gpu::{MIN_GLYPH_ATLAS_BYTES as PAGE, RenderMemoryBudget};
+        match index {
+            10..=13 => {
+                world
+                    .resource_mut::<RenderMemoryBudget>()
+                    .max_total_ui_atlas_bytes = Some(match index {
+                    10 => 0,
+                    11 => PAGE - 1,
+                    12 => PAGE,
+                    _ => 8 << 20,
+                });
+            }
+            4 => {
+                world.insert_resource(RenderMemoryPressure(Elevated));
+            }
+            6 => {
+                world.insert_resource(RenderMemoryPressure(Critical));
+            }
+            8 => {
+                world.remove_resource::<RenderMemoryPressure>();
+            }
+            _ => {}
+        }
         if index == 2 {
             let width = gpu.device().limits().max_texture_dimension_2d + 1;
             let image = ImageAsset::new(
@@ -544,9 +588,57 @@ fn screen_overlay_submits_and_reuses_glyph_and_instance_data() {
         renderer.check_errors().unwrap();
         let work = ui.work(panel).unwrap();
         assert!(work.draw_calls > 0 && work.glyphs > 0);
+        if (10..=12).contains(&index) {
+            let share = if index == 12 { PAGE } else { 0 };
+            assert_eq!(
+                ui.effective_glyph_atlas_budget(panel).unwrap().max_bytes,
+                share
+            );
+            assert_eq!(
+                ui.effective_glyph_atlas_budget(background)
+                    .unwrap()
+                    .max_bytes,
+                0
+            );
+            assert!(work.atlas_bytes <= share);
+            if share == 0 {
+                assert_eq!(
+                    work.glyph_atlas_pressure,
+                    crate::UiGlyphAtlasPressure::BudgetExhausted
+                );
+                assert!(work.has_deferred_glyphs);
+                assert_eq!(work.atlas_rasterizations, 0);
+            }
+            let pixels = readback(&gpu, &color, extent);
+            assert_eq!(
+                &pixels[4 * (102 * 320 + 52)..][..4],
+                &[0x38, 0xa8, 0x89, 0xff]
+            );
+            continue;
+        }
+        if index >= 13 {
+            assert!(work.atlas_bytes > 0 && !work.has_deferred_glyphs);
+        }
+        if compact {
+            for id in [panel, background] {
+                assert_eq!(
+                    ui.effective_glyph_atlas_budget(id).unwrap().max_bytes,
+                    match index {
+                        4 | 5 => 2 << 20,
+                        6 | 7 => 1 << 20,
+                        _ => 4 << 20,
+                    }
+                );
+                let stats = ui.work(id).unwrap();
+                assert!(stats.draw_calls > 0);
+                if matches!(index, 2 | 3 | 5 | 7 | 9 | 14) {
+                    assert_eq!((stats.new_buffers, stats.new_textures), (0, 0));
+                }
+            }
+        }
         if index == 1 {
             assert!(work.instance_upload_bytes > 0 && work.atlas_upload_bytes > 0);
-        } else {
+        } else if !matches!(index, 4 | 6 | 8 | 13) {
             assert_eq!(
                 (work.instance_upload_bytes, work.atlas_upload_bytes),
                 (0, 0)
@@ -1541,4 +1633,143 @@ fn frame_reads_exclude_hidden_and_layer_filtered_world_panels() {
         panic!("2D camera read a world panel")
     })
     .unwrap();
+}
+
+#[test]
+fn mounted_surfaces_share_the_atlas_limit_in_priority_order() {
+    use nara_core::MemoryPressureLevel::*;
+    use nara_render_core::gpu::{RenderBudgetPreset::*, RenderMemoryBudget, RenderPassRegistry};
+    let screen = UiSurfaceMode::ScreenOverlay {
+        target: RenderTarget::PrimaryWindow,
+    };
+    for count in [1, 2, 4] {
+        let mut ui = Ui::default();
+        let ids: Vec<_> = [
+            panel(Mat4::IDENTITY),
+            screen,
+            UiSurfaceMode::Offscreen(nara_render_core::RenderImage2d::allocate_handle().unwrap()),
+            screen,
+        ]
+        .into_iter()
+        .take(count)
+        .map(|mode| {
+            ui.mount(
+                UiDocument::from_fretb(include_bytes!("../../fixtures/overlay_text.fretb"), "Hud")
+                    .unwrap(),
+                mode,
+            )
+        })
+        .collect();
+        let mut pass = RenderPassRegistry::default();
+        ui.install_overlays(&mut pass).unwrap();
+        for preset in [CompactTbdr, BalancedUma, Desktop] {
+            let cap = RenderMemoryBudget::for_preset(preset)
+                .max_total_ui_atlas_bytes
+                .unwrap();
+            for (pressure, divisor) in [(Nominal, 1), (Elevated, 2), (Critical, 4), (Nominal, 1)] {
+                pass.apply_overlay_budget(Some(cap), pressure);
+                for &id in &ids {
+                    let budget = ui.effective_glyph_atlas_budget(id).unwrap();
+                    assert_eq!(budget.max_bytes, cap / divisor / count as u64);
+                    assert!(budget.max_pages > 0);
+                }
+            }
+        }
+        pass.apply_overlay_budget(None, Nominal);
+        assert_eq!(
+            ui.effective_glyph_atlas_budget(ids[0]),
+            Some(crate::GlyphAtlasBudget::default())
+        );
+        if count == 4 {
+            pass.apply_overlay_budget(Some(4001), Nominal);
+            assert_eq!(
+                ids.iter()
+                    .map(|&id| ui.effective_glyph_atlas_budget(id).unwrap().max_bytes)
+                    .collect::<Vec<_>>(),
+                [1000, 1001, 1000, 1000]
+            );
+        }
+        let mut settings = crate::UiTextRenderSettings::default();
+        settings.atlas_budget.max_bytes = 1024;
+        settings.atlas_budget.max_pages = 1;
+        ui.set_text_render_settings(ids[0], settings);
+        pass.apply_overlay_budget(Some(8 << 20), Nominal);
+        assert_eq!(
+            ui.effective_glyph_atlas_budget(ids[0]),
+            Some(settings.atlas_budget)
+        );
+        pass.apply_overlay_budget(Some(0), Critical);
+        assert_eq!(
+            ui.effective_glyph_atlas_budget(ids[0]).unwrap().max_bytes,
+            0
+        );
+    }
+}
+
+#[test]
+fn atlas_budget_is_global_across_tables_and_preserves_screen_priority() {
+    use nara_render_core::{
+        gpu::{MIN_GLYPH_ATLAS_BYTES as PAGE, RenderPassRegistry},
+        graph::PassId,
+    };
+    let mut world_ui = Ui::default();
+    let mut screen_ui = Ui::default();
+    let doc = || {
+        UiDocument::from_fretb(include_bytes!("../../fixtures/overlay_text.fretb"), "Hud").unwrap()
+    };
+    let world = world_ui.mount(doc(), panel(Mat4::IDENTITY));
+    let screen = screen_ui.mount_overlay(doc());
+    let mut registry = RenderPassRegistry::default();
+    world_ui.install_overlays(&mut registry).unwrap();
+    registry
+        .register_overlay(PassId("second.ui"), screen_ui.screen_overlay_pass())
+        .unwrap();
+    let budgets = || {
+        [
+            world_ui
+                .effective_glyph_atlas_budget(world)
+                .unwrap()
+                .max_bytes,
+            screen_ui
+                .effective_glyph_atlas_budget(screen)
+                .unwrap()
+                .max_bytes,
+        ]
+    };
+    registry.apply_overlay_budget(Some(PAGE), Default::default());
+    assert_eq!(budgets(), [0, PAGE]);
+    registry.apply_overlay_budget(Some(2 * PAGE + 1), Default::default());
+    assert_eq!(budgets(), [PAGE, PAGE + 1]);
+    registry.apply_overlay_budget(Some(2 * PAGE), nara_core::MemoryPressureLevel::Critical);
+    assert_eq!(budgets(), [0, 0]);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn screen_overlay_default_budget_and_explicit_unlimited_are_distinct() {
+    use nara_render_core::gpu::{RenderMemoryBudget, Renderer};
+    let mut renderer = Renderer::new(ui_gpu());
+    let mut ui = Ui::default();
+    let mut settings = ui.default_text_render_settings();
+    settings.atlas_budget.max_bytes = 128 << 20;
+    ui.set_default_text_render_settings(settings);
+    let id = ui.mount_overlay(
+        UiDocument::from_fretb(include_bytes!("../../fixtures/overlay_text.fretb"), "Hud").unwrap(),
+    );
+    ui.install_overlays(renderer.passes_mut()).unwrap();
+    let mut world = World::new();
+    renderer.sync_memory_pressure(&world, false);
+    assert_eq!(
+        Some(ui.effective_glyph_atlas_budget(id).unwrap().max_bytes),
+        RenderMemoryBudget::for_target().max_total_ui_atlas_bytes
+    );
+    world.insert_resource(RenderMemoryBudget {
+        max_total_ui_atlas_bytes: None,
+        ..Default::default()
+    });
+    renderer.sync_memory_pressure(&world, false);
+    assert_eq!(
+        ui.effective_glyph_atlas_budget(id).unwrap(),
+        settings.atlas_budget
+    );
 }

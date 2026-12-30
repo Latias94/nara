@@ -421,7 +421,7 @@ impl GpuDecals {
         let gpu = self.gpu.get_or_insert_with(|| {
             DecalPipelines::new(ctx.device, ctx.per_sample_shading, ctx.pipeline_cache)
         });
-        match gpu.get(view.color_format, view.sample_count, 0) {
+        match gpu.get(ctx.device.into(), view.color_format, view.sample_count, 0) {
             Ok(_) => Resident { cache_hit: false },
             Err(_) => Failed,
         }
@@ -511,7 +511,8 @@ impl GpuDecals {
                 context.pipeline_cache(),
             )
         });
-        let (pipeline, bind_group_layout) = gpu.get(color.format, samples, frame)?;
+        let (pipeline, bind_group_layout) =
+            gpu.get(context.gpu_context().into(), color.format, samples, frame)?;
         let (buffer, buffer_alloc) = context.upload_buffer_with_allocation(
             "nara_3d_decal_frame",
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::STORAGE,
@@ -923,6 +924,57 @@ fn begin_pass<'a>(
     )
 }
 
+#[test]
+fn decal_adapter_matrix() {
+    for samples in [1, 4] {
+        nara_render_core::gpu::adapter_matrix::check(
+            nara_render_core::gpu::PipelineTarget::Raster {
+                colors: &[wgpu::TextureFormat::Rgba16Float],
+                depth: None,
+                samples,
+                vertex_buffers: 0,
+            },
+            &[&decal_entries(samples > 1)],
+            (2, 0),
+            "Restricted-2",
+        );
+    }
+}
+
+fn decal_entries(multisampled: bool) -> [wgpu::BindGroupLayoutEntry; 7] {
+    use wgpu::{BindingType as B, BufferBindingType as Buffer};
+    let buffer = |ty| B::Buffer {
+        ty,
+        has_dynamic_offset: false,
+        min_binding_size: None,
+    };
+    let depth = B::Texture {
+        sample_type: wgpu::TextureSampleType::Depth,
+        view_dimension: wgpu::TextureViewDimension::D2,
+        multisampled,
+    };
+    let storage = buffer(Buffer::Storage { read_only: true });
+    let types = [
+        buffer(Buffer::Uniform),
+        depth,
+        storage,
+        storage,
+        depth,
+        B::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2Array,
+            multisampled: false,
+        },
+        B::Sampler(wgpu::SamplerBindingType::Filtering),
+    ];
+    std::array::from_fn(|i| wgpu::BindGroupLayoutEntry {
+        binding: i as u32,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: types[i],
+        count: None,
+    })
+}
+
 struct DecalPipelines {
     sample_shading: bool,
     shader: wgpu::ShaderModule,
@@ -954,6 +1006,7 @@ impl DecalPipelines {
 
     fn get(
         &mut self,
+        gpu: nara_render_core::gpu::PipelineDevice<'_>,
         format: wgpu::TextureFormat,
         count: u32,
         frame: u64,
@@ -968,7 +1021,26 @@ impl DecalPipelines {
         let pipeline_cache = self.pipeline_cache.as_ref();
         self.pipelines
             .get_or_try_create((format, count), frame, |device| {
+                let entries = decal_entries(multisampled);
+                nara_render_core::gpu::PipelineTarget::Raster {
+                    colors: &[format],
+                    samples: count,
+                    depth: None,
+                    vertex_buffers: 0,
+                }
+                .admit(gpu, LABEL, &[&entries])?;
+                let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some(LABEL),
+                    entries: &entries,
+                });
+                let pipeline_layout =
+                    device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some(LABEL),
+                        bind_group_layouts: &[Some(&layout)],
+                        immediate_size: 0,
+                    });
                 let pipeline = RasterPipeline {
+                    layout: Some(&pipeline_layout),
                     vertex: (
                         shader,
                         if multisampled {
@@ -995,7 +1067,6 @@ impl DecalPipelines {
                     )
                 }
                 .create(device);
-                let layout = pipeline.get_bind_group_layout(0);
                 Ok((pipeline, layout))
             })
     }

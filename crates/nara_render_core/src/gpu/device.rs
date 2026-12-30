@@ -76,10 +76,11 @@ fn device_supports_msaa_4x(
     format: wgpu::TextureFormat,
 ) -> bool {
     let caps = super::texture_cache::device_format_features(adapter, features, format);
-    supports_attachment_msaa_4x(features, format, caps)
+    supports_attachment(4, features, format, caps)
 }
 
-fn supports_attachment_msaa_4x(
+fn supports_attachment(
+    samples: u32,
     features: wgpu::Features,
     format: wgpu::TextureFormat,
     caps: wgpu::TextureFormatFeatures,
@@ -88,15 +89,17 @@ fn supports_attachment_msaa_4x(
         && caps
             .allowed_usages
             .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
-        && supports_format_msaa_4x(format, caps.flags)
+        && supports_sample_count(samples, format, caps.flags)
 }
 
-fn supports_format_msaa_4x(
+fn supports_sample_count(
+    samples: u32,
     format: wgpu::TextureFormat,
     flags: wgpu::TextureFormatFeatureFlags,
 ) -> bool {
-    flags.sample_count_supported(4)
-        && (format.is_depth_stencil_format()
+    flags.sample_count_supported(samples)
+        && (samples == 1
+            || format.is_depth_stencil_format()
             || flags.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE))
 }
 

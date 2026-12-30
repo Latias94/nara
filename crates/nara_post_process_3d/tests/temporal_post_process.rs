@@ -2328,6 +2328,42 @@ fn depth_of_field_tilt_shift_band_and_cutout_are_sharp() {
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+fn ssr_uses_compact_budget_before_requesting_msaa_inputs() {
+    use nara_render_core::gpu::{RenderBudgetPreset, RenderMemoryBudget};
+    let mut builder = fixture();
+    let primary = builder.primary_image();
+    let world = builder.app_mut().world_mut().unwrap();
+    world.insert_resource(RenderMemoryBudget::for_preset(
+        RenderBudgetPreset::CompactTbdr,
+    ));
+    let mut cam = camera(primary, PERSPECTIVE);
+    cam.pbr_mut().unwrap().msaa = MsaaSamples::X4;
+    world.spawn((
+        cam,
+        ssr_camera_pose(),
+        HdrSettings::linear(),
+        ssr_settings(),
+    ));
+    world.spawn((
+        floor_mesh(),
+        Transform::from_translation(Vec3::new(0., 0., -5.)),
+        glossy(),
+    ));
+    let mut runner = builder.start().unwrap();
+    for i in 0..6 {
+        let result = frame(&mut runner);
+        let passes = result.report.pass_ids(RenderFrameTarget::Image(primary));
+        assert!(!passes.is_empty());
+        assert!(!passes.contains(&PassId("3d.ssr_msaa_delta")), "{passes:?}");
+        assert!(!passes.contains(&PassId("nara.3d.ssr")), "{passes:?}");
+        if i >= 4 {
+            assert_no_allocations(&result);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
 fn ssr_reflects_dark_hits_and_preserves_msaa_samples() {
     use nara_render_3d::{ProceduralSky, Skybox};
     let mut builder = fixture();

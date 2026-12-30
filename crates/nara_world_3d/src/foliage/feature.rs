@@ -729,9 +729,13 @@ impl FoliageFeature3d {
             wgpu::BufferUsages::COPY_SRC,
             &self.upload_bytes,
         )?;
-        let state = self.gpu.get_or_insert_with(|| {
-            FoliageGpu::new(gpu.gpu_context(), self.heightfield_buffers.clone())
-        });
+        if self.gpu.is_none() {
+            self.gpu = Some(FoliageGpu::new(
+                gpu.gpu_context(),
+                self.heightfield_buffers.clone(),
+            )?);
+        }
+        let state = self.gpu.as_mut().expect("initialized foliage");
         state.prepare_motion_buffers(
             gpu,
             view,
@@ -794,6 +798,7 @@ impl FoliageFeature3d {
             .gpu
             .as_mut()
             .expect("prepared foliage has resident blades");
+        state.admit_draw(gpu.gpu_context(), view, color, shadow)?;
         let scene_lighting = if color {
             Some(
                 gpu.scene_lighting_layout()

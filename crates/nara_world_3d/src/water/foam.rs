@@ -57,6 +57,18 @@ pub(super) struct FoamCompute {
     pipeline: wgpu::ComputePipeline,
 }
 
+pub(super) fn admit(
+    device: nara_render_core::gpu::PipelineDevice<'_>,
+) -> Result<(), nara_render_core::gpu::WgpuRenderError> {
+    nara_render_core::gpu::PipelineTarget::admit_compute(
+        device,
+        FOAM_LABEL,
+        &[&layout_entries()],
+        crate::shader::builtin::FFT_OCEAN_3D_UPDATE_FOAM_WORKGROUP_SIZE,
+        0,
+    )
+}
+
 fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 7] {
     let compute = wgpu::ShaderStages::COMPUTE;
     let image = |binding| texture_layout(binding, compute, FILTERED, ARRAY_VIEW);
@@ -79,6 +91,12 @@ fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 7] {
 #[cfg(test)]
 #[test]
 fn webgpu_core_foam_layout() {
+    nara_render_core::gpu::adapter_matrix::check(
+        nara_render_core::gpu::PipelineTarget::Compute,
+        &[&layout_entries()],
+        (1, 1),
+        "Restricted-1",
+    );
     nara_render_3d::assert_webgpu_core_layout(FOAM_LABEL, &[&layout_entries()]);
 }
 

@@ -565,6 +565,7 @@ pub struct DesktopPresentationDriver {
     surfaces: BTreeMap<WindowId, SurfaceSlot>,
     image_retries: HashMap<Handle<RenderImage2d>, ImageRetry>,
     renderer: Option<Renderer>,
+    resume_serial: u64,
     #[cfg(all(feature = "timestamp-support", not(target_family = "wasm")))]
     stats: Option<PresentationStats>,
     device: DeviceLifecycle,
@@ -2327,6 +2328,7 @@ impl WinitPresentationDriver for DesktopPresentationDriver {
             return Ok(WinitPresentationProgress::default());
         }
         let generation = runtime.generation();
+        let resume = runtime.resume_simulation_report().resume_serial;
         let active = !matches!(
             runtime.simulation_availability(),
             nara_app::SimulationAvailability::Closing | nara_app::SimulationAvailability::Suspended
@@ -2346,6 +2348,15 @@ impl WinitPresentationDriver for DesktopPresentationDriver {
                         } else {
                             return Err(error);
                         }
+                    }
+                    if let Some(renderer) = &mut self.renderer {
+                        crate::sync_host_pressure(
+                            renderer,
+                            world,
+                            !active,
+                            &mut self.resume_serial,
+                            resume,
+                        );
                     }
                     let machine = world.get_resource_or_init::<Lifecycle>();
                     machine.advance_clock(now);
