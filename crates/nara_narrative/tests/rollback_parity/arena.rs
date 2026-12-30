@@ -38,7 +38,7 @@ fn simulation(exit_flag: &'static str) -> NaraSimulation<QuantizedInputFrame> {
         (move |time: Res<FixedTime>,
                state: Res<NarrativeState>,
                mut exit: ResMut<AppExitRequests>| {
-            if time.tick() == 100 && state.blackboard.get_bool(exit_flag) == Some(true) {
+            if time.tick() == 100 && state.blackboard().get_bool(exit_flag) == Some(true) {
                 exit.request_exit();
             }
         })
@@ -51,7 +51,7 @@ fn simulation(exit_flag: &'static str) -> NaraSimulation<QuantizedInputFrame> {
             let state = world.resource::<NarrativeState>();
             if world.contains_resource::<FailReplay>()
                 && world.resource::<FixedTime>().tick() == 102
-                && state.blackboard.get_bool("branch_b_selected") == Some(true)
+                && state.blackboard().get_bool("branch_b_selected") == Some(true)
             {
                 return Err(NetError::InvalidConfig("injected replay failure"));
             }
@@ -228,7 +228,7 @@ impl Peers {
         assert_eq!(
             world(&peers.delayed)
                 .resource::<NarrativeState>()
-                .blackboard
+                .blackboard()
                 .get_bool("alpha_escaped"),
             Some(true)
         );

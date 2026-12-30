@@ -36,7 +36,7 @@ struct DesktopWork<T, B> {
 pub struct DesktopSaveSlot<T, B = FileSaveBackend> {
     pub(super) closing: bool,
     session_lost: bool,
-    unreported_rejection: Option<SaveError>,
+    pub(super) unreported_rejection: Option<SaveError>,
     namespace: Arc<str>,
     role: Arc<str>,
     key: SaveSlotKey,
@@ -313,8 +313,10 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
             return Err(SaveError::SlotBusy);
         }
         if !self.writable {
-            self.view.request_state =
-                SaveRequestState::Rejected(SaveError::PermissionDenied.to_string());
+            if !self.has_pending_write() {
+                self.view.request_state =
+                    SaveRequestState::Rejected(SaveError::PermissionDenied.to_string());
+            }
             return Err(SaveError::PermissionDenied);
         }
         self.queued = Some((value, self.view.reload_generation));
@@ -326,7 +328,8 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
         self.task = None;
         self.retry_in = RETRY_INTERVAL;
         self.writable = session.store.backend().capabilities().writable;
-        let reject_queued = !self.writable && self.queued.take().is_some();
+        let reject_queued =
+            !self.writable && session.pending_operation().is_none() && self.queued.take().is_some();
         self.view
             .publish(&self.key, &mut session.view, reject_queued);
         self.idle = Some(session);
@@ -426,7 +429,10 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
         }
         let may_write =
             session.has_pending_write() || (self.has_migration && !session.refresh_import);
-        if may_write && self.view.status != SaveSlotStatus::Loading {
+        if may_write
+            && self.view.status != SaveSlotStatus::Loading
+            && session.pending_operation().is_none()
+        {
             if self.view.status == SaveSlotStatus::Ready {
                 self.view.status = SaveSlotStatus::Saving;
             }

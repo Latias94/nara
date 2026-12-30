@@ -22,7 +22,19 @@ pub trait TableRow: Sized {
 
     #[doc(hidden)]
     fn check_expansion(table: &DataTableAsset) -> Result<(), DataTableError> {
-        check_expanded_rows(table, |_| true)
+        check_expanded_rows(
+            table,
+            table.columns().iter().enumerate().map(|(index, column)| {
+                (
+                    column.name.as_str(),
+                    None,
+                    Source {
+                        column: Some(index),
+                        fallback: column.default.as_ref(),
+                    },
+                )
+            }),
+        )
     }
 
     fn from_row(row: TableRowRef<'_>) -> Result<Self, DataTableError>;
@@ -40,14 +52,11 @@ pub trait TableRow: Sized {
 
 impl<T: SchemaValue> TableRow for T {
     fn check_expansion(table: &DataTableAsset) -> Result<(), DataTableError> {
-        let members = record_members::<T>()?;
-        let offsets = column_offsets(table, &members);
-        check_expanded_rows(table, |index| offsets.contains(&Some(index)))
+        Projection::new::<T>(table)?.check(table)
     }
 
     fn validate_schema(table: &DataTableAsset) -> Result<(), DataTableError> {
-        let members = record_members::<T>()?;
-        validate_columns(table, &members, &column_offsets(table, &members))
+        Projection::new::<T>(table).map(|_| ())
     }
 
     fn from_row(row: TableRowRef<'_>) -> Result<Self, DataTableError> {
@@ -60,15 +69,73 @@ impl<T: SchemaValue> TableRow for T {
         table: &DataTableAsset,
     ) -> Result<impl Fn(TableRowRef<'_>) -> Result<Self, DataTableError> + use<T>, DataTableError>
     {
-        let members = record_members::<T>()?;
-        let offsets = column_offsets(table, &members);
-        check_expanded_rows(table, |index| offsets.contains(&Some(index)))?;
-        validate_columns(table, &members, &offsets)?;
-        let schema = ComponentRecordSchema::new(members);
+        let projection = Projection::new::<T>(table)?;
+        projection.check(table)?;
         Ok(bind_schema(table, move |row| {
-            let cell = |index: usize| row.cell(offsets[index]?).map(Into::into);
-            Ok(T::decode_record(&schema, cell, "<table row>")?)
+            let cell = |index: usize| projection.sources[index].resolve(row).map(Into::into);
+            Ok(T::decode_record(&projection.schema, cell, "<table row>")?)
         }))
+    }
+}
+
+struct Projection {
+    schema: ComponentRecordSchema,
+    sources: Vec<Source<ComponentValue>>,
+}
+
+struct Source<V> {
+    column: Option<usize>,
+    fallback: Option<V>,
+}
+
+impl Source<ComponentValue> {
+    fn resolve<'a>(&'a self, row: TableRowRef<'a>) -> Option<&'a ComponentValue> {
+        self.column
+            .and_then(|index| row.explicit_cell(index))
+            .or(self.fallback.as_ref())
+    }
+}
+
+impl Projection {
+    fn new<T: SchemaValue>(table: &DataTableAsset) -> Result<Self, DataTableError> {
+        let schema = ComponentRecordSchema::new(record_members::<T>()?);
+        schema
+            .validate()
+            .map_err(|err| DataTableError::TypedSchema(err.to_string()))?;
+        let sources = schema
+            .members()
+            .iter()
+            .map(|member| {
+                let column = table.0.schema.positions.get(&member.name).copied();
+                validate_column(table, member, column)?;
+                let column_default = column.and_then(|i| table.columns()[i].default.as_ref());
+                let fallback = member
+                    .resolve_cell(column_default.map(Into::into))
+                    .map(|v| v.to_owned());
+                Ok(Source { column, fallback })
+            })
+            .collect::<Result<_, DataTableError>>()?;
+        Ok(Self { schema, sources })
+    }
+
+    fn check(&self, table: &DataTableAsset) -> Result<(), DataTableError> {
+        check_expanded_rows(
+            table,
+            self.schema
+                .members()
+                .iter()
+                .zip(&self.sources)
+                .map(|(member, source)| {
+                    (
+                        member.name.as_str(),
+                        Some(&member.shape),
+                        Source {
+                            column: source.column,
+                            fallback: source.fallback.as_ref(),
+                        },
+                    )
+                }),
+        )
     }
 }
 
@@ -90,66 +157,58 @@ where
     }
 }
 
-fn column_offsets(table: &DataTableAsset, members: &[ComponentShapeMember]) -> Vec<Option<usize>> {
-    members
-        .iter()
-        .map(|member| table.0.schema.positions.get(&member.name).copied())
-        .collect()
-}
-
-fn validate_columns(
+fn validate_column(
     table: &DataTableAsset,
-    members: &[ComponentShapeMember],
-    offsets: &[Option<usize>],
+    member: &ComponentShapeMember,
+    offset: Option<usize>,
 ) -> Result<(), DataTableError> {
-    for (member, &offset) in members.iter().zip(offsets) {
-        let Some(column) = offset.map(|index| &table.columns()[index]) else {
-            if member.default_value.is_none() {
-                return Err(DataTableError::TypedSchema(format!(
-                    "missing column '{}'",
-                    member.name
-                )));
-            }
-            continue;
-        };
-        let field: &ComponentValueShape = match &member.shape {
-            ComponentValueShape::Optional { value } => value,
-            shape => shape,
-        };
-        if !compatible(field, &column.kind.shape()) {
+    let Some(column) = offset.map(|index| &table.columns()[index]) else {
+        if member.default_value.is_none() {
             return Err(DataTableError::TypedSchema(format!(
-                "column '{}' is incompatible with the row field",
-                column.name
+                "missing column '{}'",
+                member.name
             )));
         }
-        if let Some(default) = &column.default {
-            member.shape.validate_value(default).map_err(|source| {
-                DataTableError::InvalidValue {
-                    row_index: None,
-                    column: column.name.clone(),
-                    source: source.into(),
-                }
+        return Ok(());
+    };
+    let field: &ComponentValueShape = match &member.shape {
+        ComponentValueShape::Optional { value } => value,
+        shape => shape,
+    };
+    if !compatible(field, &column.kind.shape()) {
+        return Err(DataTableError::TypedSchema(format!(
+            "column '{}' is incompatible with the row field",
+            column.name
+        )));
+    }
+    if let Some(default) = &column.default {
+        member
+            .shape
+            .validate_value(default)
+            .map_err(|source| DataTableError::InvalidValue {
+                row_index: None,
+                column: column.name.clone(),
+                source: source.into(),
             })?;
-            if let ComponentValue::String(text) = default
-                && !member.choices.is_empty()
-                && !member.choices.contains(text)
-            {
-                return Err(DataTableError::TypedSchema(format!(
-                    "column '{}' has a default outside the row field's declared choices",
-                    column.name
-                )));
-            }
-        }
-        if !(column.required
-            || column.name == table.primary_key().name
-            || column.default.is_some()
-            || member.default_value.is_some())
+        if let ComponentValue::String(text) = default
+            && !member.choices.is_empty()
+            && !member.choices.contains(text)
         {
             return Err(DataTableError::TypedSchema(format!(
-                "column '{}' can be absent but the row field requires it",
+                "column '{}' has a default outside the row field's declared choices",
                 column.name
             )));
         }
+    }
+    if !(column.required
+        || column.name == table.primary_key().name
+        || column.default.is_some()
+        || member.default_value.is_some())
+    {
+        return Err(DataTableError::TypedSchema(format!(
+            "column '{}' can be absent but the row field requires it",
+            column.name
+        )));
     }
     Ok(())
 }
@@ -209,27 +268,68 @@ impl ExpandedRowBudget {
         Ok(())
     }
 
+    fn charge_elements(&mut self, count: usize, copies: usize) -> Result<(), DataTableError> {
+        self.elements = count
+            .checked_mul(copies)
+            .and_then(|cost| self.elements.checked_sub(cost))
+            .ok_or(DataTableError::Limit("typed table expanded elements"))?;
+        Ok(())
+    }
+
     fn charge_value(
         &mut self,
         value: &ComponentValue,
+        shape: Option<&ComponentValueShape>,
         copies: usize,
     ) -> Result<(), DataTableError> {
+        use ComponentValueShape as Shape;
+        if let Some(Shape::Optional { value: inner }) = shape {
+            return self.charge_value(value, Some(inner), copies);
+        }
         match value {
             ComponentValue::String(text) => self.charge_bytes(text.len(), copies)?,
             ComponentValue::List(values) => {
-                self.elements = values
-                    .len()
-                    .checked_mul(copies)
-                    .and_then(|cost| self.elements.checked_sub(cost))
-                    .ok_or(DataTableError::Limit("typed table expanded elements"))?;
+                self.charge_elements(values.len(), copies)?;
+                let item = match shape {
+                    Some(
+                        Shape::List { item } | Shape::KeyedList { item, .. } | Shape::Set { item },
+                    ) => Some(item.as_ref()),
+                    _ => None,
+                };
                 for value in values {
-                    self.charge_value(value, copies)?;
+                    self.charge_value(value, item, copies)?;
                 }
             }
+            ComponentValue::Bytes(values) => self.charge_bytes(values.len(), copies)?,
+            ComponentValue::PackedU16(values) => self.charge_elements(values.len(), copies)?,
+            ComponentValue::PackedU32(values) => self.charge_elements(values.len(), copies)?,
+            ComponentValue::PackedI32(values) => self.charge_elements(values.len(), copies)?,
+            ComponentValue::PackedF32(values) => self.charge_elements(values.len(), copies)?,
             ComponentValue::Map(fields) => {
-                for (name, value) in fields {
-                    self.charge_bytes(name.len(), copies)?;
-                    self.charge_value(value, copies)?;
+                if let Some(Shape::Record { members }) = shape {
+                    // Resolve the same borrowed cells as record decoding. Never materialize
+                    // the expanded tree or charge a default hidden by an explicit value.
+                    for member in members {
+                        if let Some(cell) =
+                            member.resolve_cell(fields.get(&member.name).map(Into::into))
+                        {
+                            self.charge_bytes(member.name.len(), copies)?;
+                            self.charge_value(cell.as_value(), Some(&member.shape), copies)?;
+                        }
+                    }
+                } else {
+                    for (name, value) in fields {
+                        let child = match shape {
+                            Some(Shape::Map { value }) => Some(value.as_ref()),
+                            Some(Shape::Enum { variants }) => variants
+                                .iter()
+                                .find(|v| v.name == *name)
+                                .and_then(|v| v.payload.as_ref()),
+                            _ => None,
+                        };
+                        self.charge_bytes(name.len(), copies)?;
+                        self.charge_value(value, child, copies)?;
+                    }
                 }
             }
             _ => {}
@@ -238,43 +338,45 @@ impl ExpandedRowBudget {
     }
 }
 
-fn check_expanded_rows(
+fn check_expanded_rows<'a>(
     table: &DataTableAsset,
-    projects: impl Fn(usize) -> bool,
+    sources: impl Iterator<
+        Item = (
+            &'a str,
+            Option<&'a ComponentValueShape>,
+            Source<&'a ComponentValue>,
+        ),
+    >,
 ) -> Result<(), DataTableError> {
     let mut budget = ExpandedRowBudget {
         bytes: MAX_TYPED_TABLE_EXPANDED_BYTES,
         elements: MAX_TYPED_TABLE_EXPANDED_ELEMENTS,
     };
-    // Charge inherited defaults in one pass per column, without materializing any row.
-    for (index, column) in table.columns().iter().enumerate() {
-        // The owned table also stores a separate copy of every string primary key.
-        if column.name == table.primary_key().name && column.kind == TableFieldType::String {
+    if table.primary_key().kind == TableFieldType::String {
+        for row in table.iter() {
+            if let TableKeyRef::String(key) = row.key() {
+                budget.charge_bytes(key.len(), 1)?;
+            }
+        }
+    }
+    for (name, shape, source) in sources {
+        let mut inherited = table.len();
+        if let Some(column) = source.column {
             for row in table.iter() {
-                if let TableKeyRef::String(key) = row.key() {
-                    budget.charge_bytes(key.len(), 1)?;
+                if let Some(value) = row.explicit_cell(column) {
+                    inherited -= 1;
+                    budget.charge_value(value, shape, 1)?;
                 }
             }
         }
-        if !projects(index) {
-            continue;
-        }
-        let mut absent = 0;
-        for row in &table.0.rows {
-            if matches!(row[index], ComponentValue::Null) {
-                absent += 1;
-            } else {
-                budget.charge_value(&row[index], 1)?;
-            }
-        }
-        let mut present = table.len() - absent;
-        if let Some(default) = &column.default
-            && absent != 0
+        if inherited > 0
+            && let Some(default) = source.fallback
         {
-            budget.charge_value(default, absent)?;
-            present += absent;
+            // Visit the shared fallback only once, multiplying each bounded charge.
+            budget.charge_value(default, shape, inherited)?;
+            inherited = 0;
         }
-        budget.charge_bytes(column.name.len(), present)?;
+        budget.charge_bytes(name.len(), table.len() - inherited)?;
     }
     Ok(())
 }

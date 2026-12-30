@@ -2,7 +2,7 @@
 
 use std::{
     borrow::Cow,
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     error::Error,
     fmt::{self, Display, Formatter},
 };
@@ -531,7 +531,7 @@ impl ComponentValue {
         path: &ComponentFieldPath,
         shape: &ComponentValueShape,
     ) -> Result<ComponentFieldPath, ComponentFieldPathError> {
-        self.resolve_segments_with_shape(path.segments(), Some(shape), false, false)
+        self.resolve_segments_with_shape(path.segments(), Some(shape), false, false, None)
     }
 
     /// Resolves a mutation path against a known root `shape`, allowing missing leaf map/optional
@@ -541,7 +541,7 @@ impl ComponentValue {
         path: &ComponentFieldPath,
         shape: &ComponentValueShape,
     ) -> Result<ComponentFieldPath, ComponentFieldPathError> {
-        self.resolve_segments_with_shape(path.segments(), Some(shape), true, true)
+        self.resolve_segments_with_shape(path.segments(), Some(shape), true, true, None)
     }
 
     /// Canonicalizes any `Index` segments targeting a declared `KeyedList` in `schema` into
@@ -738,6 +738,7 @@ impl ComponentValue {
             shape,
             allow_missing_leaf_field,
             forbid_key_member_mutation,
+            None,
         )?;
         let mut out = prefix.to_vec();
         out.extend(tail.into_segments());
@@ -750,6 +751,7 @@ impl ComponentValue {
         root_shape: Option<&ComponentValueShape>,
         allow_missing_leaf_field: bool,
         forbid_key_member_mutation: bool,
+        mut indexes: Option<&mut NestedIndexes>,
     ) -> Result<ComponentFieldPath, ComponentFieldPathError> {
         let mut current = self;
         let mut current_shape = root_shape;
@@ -837,12 +839,14 @@ impl ComponentValue {
                             path: parent_path(),
                         });
                     };
-                    let idx = find_keyed_item_index(items, &member.name, target_key).ok_or_else(
-                        || ComponentFieldPathError::KeyNotFound {
-                            path: child_path(),
-                            key: target_key.clone(),
-                        },
-                    )?;
+                    let idx = match indexes.as_deref_mut() {
+                        Some(cache) => cache.lookup(&out, items, &member.name, target_key),
+                        None => find_keyed_item_index(items, &member.name, target_key),
+                    }
+                    .ok_or_else(|| ComponentFieldPathError::KeyNotFound {
+                        path: child_path(),
+                        key: target_key.clone(),
+                    })?;
                     let index = u32::try_from(idx).map_err(|_| {
                         ComponentFieldPathError::IndexOutOfBounds {
                             path: child_path(),
@@ -1129,6 +1133,92 @@ fn step_list_shape(shape: Option<&ComponentValueShape>) -> Option<&ComponentValu
         | ComponentValueShape::KeyedList { item, .. }
         | ComponentValueShape::Set { item } => Some(item.as_ref()),
         _ => None,
+    }
+}
+
+/// Per-target indexes keyed by resolved locations, so numeric and keyed aliases
+/// share a cache. Only prefixes leading to accessed lists allocate nodes.
+#[derive(Default)]
+pub(crate) struct NestedIndexes {
+    #[cfg(test)]
+    builds: usize,
+    keys: Option<HashMap<ComponentPropertyKey, usize>>,
+    children: HashMap<ComponentFieldPathSegment, Self>,
+}
+
+impl NestedIndexes {
+    #[cfg(test)]
+    pub(crate) fn builds(&self) -> usize {
+        self.builds + self.children.values().map(Self::builds).sum::<usize>()
+    }
+
+    fn lookup(
+        &mut self,
+        prefix: &[ComponentFieldPathSegment],
+        items: &[ComponentValue],
+        member: &str,
+        key: &ComponentPropertyKey,
+    ) -> Option<usize> {
+        let mut node = self;
+        for segment in prefix {
+            node = node.children.entry(segment.clone()).or_default();
+        }
+        node.keys
+            .get_or_insert_with(|| {
+                #[cfg(test)]
+                {
+                    node.builds += 1;
+                }
+                let mut keys = HashMap::with_capacity(items.len());
+                for (i, item) in items.iter().enumerate() {
+                    if let Some(key) = item
+                        .get(member)
+                        .and_then(|v| ComponentPropertyKey::from_value(v.into()))
+                    {
+                        // Preserve first-match resolution until final validation rejects duplicates.
+                        keys.entry(key).or_insert(i);
+                    }
+                }
+                keys
+            })
+            .get(key)
+            .copied()
+    }
+
+    pub(crate) fn resolve_write(
+        &mut self,
+        target: &ComponentValue,
+        path: &ComponentFieldPath,
+        shape: &ComponentValueShape,
+    ) -> Result<ComponentFieldPath, ComponentFieldPathError> {
+        let resolved = target.resolve_segments_with_shape(
+            path.segments(),
+            Some(shape),
+            true,
+            true,
+            Some(self),
+        )?;
+        self.invalidate(resolved.segments());
+        Ok(resolved)
+    }
+
+    fn invalidate(&mut self, path: &[ComponentFieldPathSegment]) {
+        let Some((leaf, prefix)) = path.split_last() else {
+            *self = Self::default();
+            return;
+        };
+        let mut node = self;
+        for segment in prefix {
+            let Some(next) = node.children.get_mut(segment) else {
+                return;
+            };
+            node = next;
+        }
+        node.children.remove(leaf);
+        if matches!(leaf, ComponentFieldPathSegment::Index(_)) {
+            // Replacing a whole item can also change its identity in the parent list.
+            node.keys = None;
+        }
     }
 }
 
