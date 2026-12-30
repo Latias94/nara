@@ -246,6 +246,8 @@ impl PartitionChunkLedger {
             .unwrap_or(0)
     }
 
+    /// Returns the new revision, or zero on failure. Use [Self::try_record_region_mutated]
+    /// to distinguish revision exhaustion from admission errors.
     pub fn record_region_mutated(
         &mut self,
         region: RegionId,
@@ -253,11 +255,12 @@ impl PartitionChunkLedger {
         key: impl Into<String>,
         value: impl Into<String>,
     ) -> u64 {
-        let placement = self.resolve_placement_for_region(region, entity);
-        self.record_placement_mutated(placement, key, value)
+        self.try_record_region_mutated(region, entity, key, value)
+            .unwrap_or(0)
     }
 
-    /// Records a key-value mutation for an entity and returns its updated monotonic revision.
+    /// Returns the new revision, or zero on failure. Use [Self::try_record_mutated]
+    /// to propagate the error.
     pub fn record_mutated(
         &mut self,
         chunk: ChunkCoord2d,
@@ -266,8 +269,8 @@ impl PartitionChunkLedger {
         key: impl Into<String>,
         value: impl Into<String>,
     ) -> u64 {
-        let region = self.resolve_2d_write_region(chunk, scene);
-        self.record_region_mutated(region, entity, key, value)
+        self.try_record_mutated(chunk, scene, entity, key, value)
+            .unwrap_or(0)
     }
 
     /// Validates codec bounds before recording a key-value mutation for a persistent placement.
@@ -370,6 +373,7 @@ impl PartitionChunkLedger {
         self.try_record_region_mutated(region, entity, key, value)
     }
 
+    /// Returns the new revision, or zero on failure. See [Self::try_record_placement_mutated_in_world].
     pub fn record_placement_mutated_in_world(
         &mut self,
         world: &mut World,
@@ -377,13 +381,24 @@ impl PartitionChunkLedger {
         key: impl Into<String>,
         value: impl Into<String>,
     ) -> u64 {
-        let revision = self.record_placement_mutated(placement, key, value);
-        if revision != 0 {
-            self.sync_live_placement_component(world, placement, revision);
-        }
-        revision
+        self.try_record_placement_mutated_in_world(world, placement, key, value)
+            .unwrap_or(0)
     }
 
+    /// Updates live state only after the ledger accepts the mutation.
+    pub fn try_record_placement_mutated_in_world(
+        &mut self,
+        world: &mut World,
+        placement: PersistentPlacementId,
+        key: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Result<u64, PartitionLedgerError> {
+        let revision = self.try_record_placement_mutated(placement, key, value)?;
+        self.sync_live_placement_component(world, placement, revision);
+        Ok(revision)
+    }
+
+    /// Returns the new revision, or zero on failure. See [Self::try_record_region_mutated_in_world].
     pub fn record_region_mutated_in_world(
         &mut self,
         world: &mut World,
@@ -392,11 +407,25 @@ impl PartitionChunkLedger {
         key: impl Into<String>,
         value: impl Into<String>,
     ) -> u64 {
+        self.try_record_region_mutated_in_world(world, region, entity, key, value)
+            .unwrap_or(0)
+    }
+
+    /// Updates live state only after the ledger accepts the mutation.
+    pub fn try_record_region_mutated_in_world(
+        &mut self,
+        world: &mut World,
+        region: RegionId,
+        entity: EntityUuid,
+        key: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Result<u64, PartitionLedgerError> {
         let placement = self.resolve_placement_in_world(world, region, entity);
-        self.record_placement_mutated_in_world(world, placement, key, value)
+        self.try_record_placement_mutated_in_world(world, placement, key, value)
     }
 
     /// Records a mutation and updates [`ChunkEntityPersistedState`] on the live ECS entity.
+    /// Returns zero without updating either state on failure.
     pub fn record_mutated_in_world(
         &mut self,
         world: &mut World,
@@ -406,8 +435,8 @@ impl PartitionChunkLedger {
         key: impl Into<String>,
         value: impl Into<String>,
     ) -> u64 {
-        let region = self.resolve_2d_write_region(chunk, scene);
-        self.record_region_mutated_in_world(world, region, entity, key, value)
+        self.try_record_mutated_in_world(world, chunk, scene, entity, key, value)
+            .unwrap_or(0)
     }
 
     /// Validated counterpart to [`Self::record_mutated_in_world`].
@@ -421,10 +450,7 @@ impl PartitionChunkLedger {
         value: impl Into<String>,
     ) -> Result<u64, PartitionLedgerError> {
         let region = self.resolve_2d_write_region(chunk, scene);
-        let placement = self.resolve_placement_in_world(world, region, entity);
-        let revision = self.try_record_placement_mutated(placement, key, value)?;
-        self.sync_live_placement_component(world, placement, revision);
-        Ok(revision)
+        self.try_record_region_mutated_in_world(world, region, entity, key, value)
     }
 
     fn sync_live_placement_component(

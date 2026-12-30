@@ -339,6 +339,12 @@ fn budget(
 }
 impl GridRecord {
     fn pack(m: &GridMap3d) -> Result<Self, ComponentCodecError> {
+        if m.has_unloaded_chunks() {
+            return Err(ComponentCodecError::invalid_field(
+                "chunks",
+                "a complete GridMap3d (materialize unloaded chunks before saving)",
+            ));
+        }
         let mut refs = 0;
         m.visit_postcard_references(&mut |_| refs += 1)?;
         budget(

@@ -980,3 +980,64 @@ fn snapshot_coverage_is_order_independent_and_respects_explicit_pins() {
         );
     }
 }
+
+#[test]
+fn direct_visit_retains_coverage_through_retirement_acknowledgement() {
+    use crate::SceneActivationGate;
+    let mut app = app();
+    let grid = grid_with_cell(0);
+    let scene = grid.cells[0].scene;
+    let region = RegionId::new(scene, [0; 3]);
+    app.set_asset_source(RuntimeAssetSource::from_npak_archive(empty_scene_archive(
+        &[scene],
+    )))
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    world.insert_resource(grid);
+    load_asset_sync::<SceneAsset>(world, scene).unwrap();
+    let instance = world
+        .resource_mut::<SceneManager>()
+        .load_region_scene(region);
+    let snapshot = |app: &App| {
+        let state = app.world().resource::<WorldPartitionState>();
+        assert_eq!(state.instance_for_region(region), None);
+        state
+            .residency_snapshot(app.world().resource::<SceneManager>())
+            .unwrap()
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.world().resource::<SceneManager>().state(instance) != Some(&SceneLoadState::Ready) {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert!(Instant::now() < deadline);
+    }
+    let ready = snapshot(&app);
+    let row = ready.cells()[0];
+    let key = row.activation.unwrap();
+    assert_eq!((key.region, key.instance), (region, instance));
+    assert!(!row.pinned && !ready.is_released(row.bounds));
+
+    let world = app.world_mut().unwrap();
+    world
+        .resource_mut::<SceneActivationGate>()
+        .register_retire_participant("nav");
+    world.resource_mut::<SceneManager>().despawn_scene(instance);
+    for _ in 0..2 {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert!(
+            app.world()
+                .resource::<SceneActivationGate>()
+                .is_retire_pending(key)
+        );
+        let pending = snapshot(&app);
+        assert_eq!(pending.cells()[0].activation, None);
+        assert!(pending.cells()[0].pinned && !pending.is_released(row.bounds));
+    }
+    assert!(
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<SceneActivationGate>()
+            .ack_retire(key, "nav")
+    );
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert!(snapshot(&app).is_released(row.bounds));
+}

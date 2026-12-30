@@ -181,3 +181,50 @@ fn hex_coverage_uses_absolute_bounds_and_rejects_rollback_epoch_changes() {
         ));
     }
 }
+
+#[test]
+fn materialization_keeps_live_and_suspended_groups_independent() {
+    let mut map = pieces(Vec3::ONE, &[15, 48]);
+    let expected = map.cells().collect::<Vec<_>>();
+    let mut bridge = GridMapPartitionResidencyBridge::default();
+    let view = snapshot(32., &[(0, 0, false), (1, 1, false)]);
+    bridge.sync(&mut map, &view, [0.; 3]).unwrap();
+    let epoch = map.publication_epoch();
+    let stamp = map.ledger().stamp(C::default());
+    let complete = bridge.materialize_complete_map(&map).unwrap();
+    assert_eq!(complete.cells().collect::<Vec<_>>(), expected);
+    assert_eq!(complete.piece_spans().pins(C::default()), 1);
+    assert!(!complete.has_unloaded_chunks());
+    assert_eq!(map.publication_epoch(), epoch);
+    assert_eq!(map.ledger().stamp(C::default()), stamp);
+    assert_eq!(map.cells().count(), 12);
+    assert!(matches!(
+        bridge.materialize_complete_map(&map.clone()),
+        Err(GridMap3dError::StalePatch)
+    ));
+    bridge.sync(&mut map, &Default::default(), [0.; 3]).unwrap();
+    assert_eq!(map.cells().collect::<Vec<_>>(), expected);
+}
+
+#[test]
+fn reused_unloaded_generation_rejects_the_entire_mixed_batch() {
+    let mut map = pieces(Vec3::ONE, &[0, 16, 32]);
+    let mut bridge = GridMapPartitionResidencyBridge::default();
+    let release = snapshot(16., &[(0, 0, false), (1, 0, false)]);
+    bridge.sync(&mut map, &release, [0.; 3]).unwrap();
+    let [a, b, c] = [0, 1, 2].map(|x| C::new(x, 0, 0));
+    map.load_chunk(b).unwrap();
+    let _new_payload = map.unload_chunk(b).unwrap();
+    let stamps = [a, b, c].map(|coord| map.ledger().stamp(coord));
+    let mixed = snapshot(16., &[(2, 0, false)]);
+    assert!(matches!(
+        bridge.sync(&mut map, &mixed, [0.; 3]),
+        Err(GridMap3dError::StalePatch)
+    ));
+    assert!(matches!(
+        bridge.materialize_complete_map(&map),
+        Err(GridMap3dError::StalePatch)
+    ));
+    assert_eq!([a, b, c].map(|coord| map.ledger().stamp(coord)), stamps);
+    assert_eq!(map.occupied_chunks().collect::<Vec<_>>(), [c]);
+}
