@@ -9,6 +9,7 @@ use OverlapPolicy::*;
 use nara_core::Vec3;
 use nara_gridmap_3d::prelude::*;
 mod geometry;
+mod hex_prism;
 mod schema;
 mod symmetry;
 mod transactions;
