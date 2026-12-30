@@ -6,6 +6,7 @@ use std::num::NonZeroU32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub enum InteractionMode {
     Press,
     Hold,
@@ -23,6 +24,7 @@ pub enum CooldownScope {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub struct InteractableSpec {
     pub id: InteractableTemplateId,
     pub volume: HitShape,

@@ -69,6 +69,9 @@ pub const DEFAULT_MAX_STEP_OPS: u32 = 256;
 /// Default deterministic cascade operation budget for [`crate::QuestTracker::evaluate`].
 pub const DEFAULT_MAX_QUEST_CASCADE_OPS: u32 = 1_024;
 
+/// Independent cap on quest, prerequisite, objective and condition visits per evaluation.
+pub const MAX_QUEST_SCAN_OPS: usize = 262_144;
+
 /// Maximum size of a cooked `NDLG v1` payload in bytes (8 MiB).
 pub const MAX_NDLG_BYTES: usize = 8 * 1024 * 1024;
 

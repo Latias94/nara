@@ -131,7 +131,8 @@ impl ResilientWebSaveBackend {
     }
 
     /// Creates an empty, session-only store by explicit host choice. The host supplies the
-    /// reason, which is available through `fallback_reason`.
+    /// reason, which is available through `fallback_reason`. Managed slots bind their clones
+    /// to the configured namespace and role. Direct access stays in a separate, unbound store.
     #[must_use]
     pub fn memory_fallback(reason: SaveError) -> Self {
         Self {
@@ -144,12 +145,26 @@ impl ResilientWebSaveBackend {
         }
     }
 
-    /// The project or application namespace this IndexedDB backend is bound to, if persistent.
+    pub(crate) fn bind_fallback(
+        mut self,
+        namespace: Arc<str>,
+        role: Arc<str>,
+    ) -> Result<Self, SaveError> {
+        if let LockedBackend::MemoryFallback { backend, .. } = Arc::make_mut(&mut self.selected) {
+            SaveSlotKey::new(&role)?;
+            backend.bind_coordinates(namespace.clone(), role.clone());
+            self.namespace = Some(namespace);
+            self.role = Some(role);
+        }
+        Ok(self)
+    }
+
+    /// The project or application namespace this backend is bound to, if any.
     pub fn namespace(&self) -> Option<&str> {
         self.namespace.as_deref()
     }
 
-    /// The IndexedDB role this backend was opened with, if persistent.
+    /// The storage role this backend is bound to, if any.
     pub fn role(&self) -> Option<&str> {
         self.role.as_deref()
     }

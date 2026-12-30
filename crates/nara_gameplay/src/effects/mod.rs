@@ -1,5 +1,7 @@
 //! Absolute deadlines on the selected clock. Public operations stage their own
 //! branch. In a full tick they share the simulation's branch and mutation budget.
+pub(crate) mod budget;
+
 use crate::*;
 use sim::Draft;
 use std::num::NonZeroU32;
@@ -80,20 +82,24 @@ fn expiry(start: u64, duration: EffectDuration) -> Result<Option<u64>, GameplayE
     }
 }
 
-fn matching(
-    actor: &GameplayActor,
-    spec: &GameplayEffectSpec,
-    source: ActorKey,
-) -> Option<EffectInstanceId> {
-    actor
-        .effects
-        .values()
-        .find(|e| {
-            e.target == actor.key
-                && e.effect_id == spec.id
-                && (spec.scope == StackScope::ByTarget || e.source == source)
-        })
-        .map(|e| e.instance_id)
+// Keys are compared within one target actor. Independent instances never collide.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum StackKey<'a> {
+    Group(&'a str),
+    Scoped(&'a EffectId, Option<ActorKey>),
+}
+
+pub(crate) fn stack_key(spec: &GameplayEffectSpec, source: ActorKey) -> Option<StackKey<'_>> {
+    match spec.stacking.as_ref()? {
+        StackingPolicy::Independent => None,
+        StackingPolicy::ReplaceStrongest { group, .. } => Some(StackKey::Group(group)),
+        StackingPolicy::RejectDuplicate
+        | StackingPolicy::RefreshDuration
+        | StackingPolicy::Stack { .. } => Some(StackKey::Scoped(
+            &spec.id,
+            (spec.scope == StackScope::BySource).then_some(source),
+        )),
+    }
 }
 
 impl<'a> Draft<'a> {
@@ -159,15 +165,15 @@ impl<'a> Draft<'a> {
             .stacking
             .as_ref()
             .unwrap_or(&StackingPolicy::Independent);
-        if let StackingPolicy::ReplaceStrongest { group, strength } = policy {
+        let key = stack_key(spec, source);
+        if let StackingPolicy::ReplaceStrongest { strength, .. } = policy {
             // Exclusive groups are target-wide, independent of the applying actor or effect ID.
             for incumbent in actor.effects.values() {
                 let old = self.effect_spec(&incumbent.effect_id)?;
                 if let Some(StackingPolicy::ReplaceStrongest {
-                    group: other,
-                    strength: prior,
+                    strength: prior, ..
                 }) = &old.stacking
-                    && other == group
+                    && stack_key(old, incumbent.source) == key
                 {
                     if prior >= strength {
                         return Ok(Some(incumbent.instance_id));
@@ -176,9 +182,12 @@ impl<'a> Draft<'a> {
                     break;
                 }
             }
-        } else if *policy != StackingPolicy::Independent
-            && let Some(existing) = matching(actor, spec, source)
+        } else if key.is_some()
+            && let Some(existing) = actor.effects.values().find(|e| {
+                e.target == target && e.effect_id == spec.id && stack_key(spec, e.source) == key
+            })
         {
+            let existing = existing.instance_id;
             let active = self
                 .actor_mut(target)?
                 .effects

@@ -64,6 +64,10 @@ extern "C" {
     fn delete_test_database(database: &str) -> Promise;
 }
 
+pub(crate) fn block_open(backend: &IndexedDbSaveBackend) -> Function {
+    report_blocked_open(&backend.database)
+}
+
 /// Build the nara_save lib test artifact for wasm32 with web-save, generate web bindings,
 /// and await this export from a browser page. All writes use a dedicated test database.
 #[wasm_bindgen(
@@ -214,6 +218,13 @@ pub async fn run_indexed_db_browser_tests() {
     assert_eq!(recovered.kind(), WebSaveBackendKind::IndexedDb);
     assert_progress(&recovered.load_slot(&key).await.unwrap().unwrap(), receipt);
 
+    let mut existing = crate::SaveManager::<Progress>::open_named_with_store(
+        crate::SaveStore::with_backend(recovered.clone()),
+        key.as_str(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
     let next_version = DB_VERSION + 1;
     let blocking_connection = open_database(name, DB_VERSION, &location).await.unwrap();
     assert!(matches!(
@@ -226,12 +237,46 @@ pub async fn run_indexed_db_browser_tests() {
     let mut app = App::new();
     assert!(matches!(
         install_web_save_backend(&mut app, project, ROLE).await,
-        Err(WebSaveInstallError::Open(SaveError::VersionChange))
+        Err(WebSaveInstallError::Open(
+            SaveError::UnsupportedDatabaseVersion
+        ))
     ));
     assert!(!app.world().contains_resource::<WebSaveStatus>());
     assert!(!app.world().contains_resource::<ResilientWebSaveBackend>());
 
-    let ephemeral = ResilientWebSaveBackend::memory_fallback(SaveError::VersionChange);
+    let mut opening = crate::manager::WebSaveSlot::<Progress>::new(
+        crate::manager::SaveManagerConfig::new(project, key.clone()).with_role(ROLE),
+    )
+    .unwrap();
+    for slot in [&mut opening, existing.get_mut(key.as_str()).unwrap()] {
+        slot.checkpoint(Progress { checkpoint: 99 }).unwrap();
+        for _ in 0..32 {
+            drop(open_database(name, next_version, &location).await.unwrap());
+            slot.poll(std::time::Duration::ZERO);
+            if !slot.has_pending_write() {
+                break;
+            }
+        }
+        assert!(!slot.has_pending_write());
+        assert!(!slot.write_wait_timed_out(std::time::Duration::ZERO));
+        assert_eq!(
+            slot.request_state(),
+            &crate::manager::SaveRequestState::Rejected(
+                SaveError::UnsupportedDatabaseVersion.to_string()
+            )
+        );
+        slot.poll(std::time::Duration::from_secs(5));
+        assert!(matches!(
+            slot.delete(),
+            Err(SaveError::UnsupportedDatabaseVersion)
+        ));
+    }
+    assert_eq!(
+        existing.snapshot(key.as_str()).unwrap().checkpoint,
+        CHECKPOINT
+    );
+
+    let ephemeral = ResilientWebSaveBackend::memory_fallback(SaveError::UnsupportedDatabaseVersion);
     assert_eq!(
         ephemeral.capabilities().cross_session_persistence,
         SavePersistence::Ephemeral
@@ -241,7 +286,7 @@ pub async fn run_indexed_db_browser_tests() {
     assert_eq!(status.kind(), WebSaveBackendKind::MemoryFallback);
     assert!(matches!(
         status.fallback_reason(),
-        Some(SaveError::VersionChange)
+        Some(SaveError::UnsupportedDatabaseVersion)
     ));
 
     let database = open_database(name, next_version, &location).await.unwrap();

@@ -678,6 +678,26 @@ fn caps_snapshot_size_before_touching_storage_and_bounds_container_reads() {
 }
 
 #[test]
+fn truncated_primary_cannot_confirm_a_receipt() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::in_dir(temp.path());
+    let key = SaveSlotKey::new("slot").unwrap();
+    let receipt = store.save("slot", &Progress { checkpoint: 1 }).unwrap();
+    let path = slot_path(&store, "slot", ".slot.nsav");
+    let mut bytes = fs::read(&path).unwrap();
+    bytes.pop();
+    fs::write(&path, bytes).unwrap();
+    assert!(matches!(
+        block_on(store.backend().load_slot(&key)),
+        Err(SaveError::Corrupt { .. })
+    ));
+    assert!(matches!(
+        block_on(store.inspect_operation_async(&key, receipt.operation_id)),
+        Err(SaveError::Corrupt { .. })
+    ));
+}
+
+#[test]
 fn truncated_backup_preserves_primary_metadata_and_can_be_repaired() {
     let temp = tempfile::tempdir().unwrap();
     let store = Store::in_dir(temp.path());

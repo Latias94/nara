@@ -215,8 +215,10 @@ impl FileSaveBackend {
                 path
             };
             if create {
+                // Give relative paths an explicit parent. An absolute path replaces
+                // this prefix, so an unavailable drive root never falls back to it.
                 open_or_create_directory(
-                    path,
+                    &Path::new(".").join(path),
                     #[cfg(all(test, unix))]
                     self.create_pause.as_ref(),
                 )
@@ -312,6 +314,7 @@ impl FileSaveBackend {
         path: &Path,
         mut record: Option<SaveSlotRecord>,
         request: PreparedSaveCommit,
+        verified: Option<crate::VerifiedSavePrimary>,
     ) -> Result<SaveCommitReceipt, SaveError> {
         let incarnation = match &record {
             Some(record) => record.revision().incarnation,
@@ -320,11 +323,12 @@ impl FileSaveBackend {
                 id as u64 ^ (id >> 64) as u64
             }
         };
-        let receipt = SaveSlotRecord::apply(
+        let receipt = SaveSlotRecord::apply_verified(
             &mut record,
             incarnation,
             request,
             self.capabilities().durability,
+            verified,
         )?;
         let record = record.ok_or(SaveError::Aborted)?;
         let parent = parent_directory(path);
@@ -458,10 +462,19 @@ impl FileSaveBackend {
     ) -> Result<SaveCommitReceipt, SaveError> {
         let request = request.prepare_for(self.limits)?;
         let directory = self.prepare_directory(true)?;
-        let _lock = self.lock(&directory, request.key(), FILE_LOCK_TIMEOUT)?;
         let path = self.path(request.key(), SLOT_SUFFIX);
+        // Atomic replacement gives readers a stable snapshot. Re-read under the writer
+        // lock so a concurrent publication fails CAS instead of rotating stale bytes.
+        let verified = if request.may_rotate_primary()
+            && let Some(snapshot) = self.read_record(&directory, &path)?
+        {
+            request.verify_previous(&snapshot)?
+        } else {
+            None
+        };
+        let _lock = self.lock(&directory, request.key(), FILE_LOCK_TIMEOUT)?;
         let record = self.read_record(&directory, &path)?;
-        self.publish(&directory, &path, record, request)
+        self.publish(&directory, &path, record, request, verified)
     }
 
     pub(super) fn inspect_operation_sync(
@@ -603,8 +616,13 @@ fn open_or_create_directory(
     #[cfg(all(test, unix))] pause: Option<&FilePause>,
 ) -> Result<SafeDir, SaveError> {
     match open_directory(path) {
-        Err(SaveError::NotFound(_)) if path != Path::new(".") => {
-            let parent = parent_directory(path);
+        Err(error @ SaveError::NotFound(_)) => {
+            let Some(parent) = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty() && *p != path)
+            else {
+                return Err(error);
+            };
             let parent_dir = open_or_create_directory(
                 parent,
                 #[cfg(all(test, unix))]
@@ -692,6 +710,21 @@ fn path_error(path: &Path, source: io::Error) -> SaveError {
             path: path.to_owned(),
             source,
         },
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn missing_drive_root_preserves_not_found() {
+    for drive in ('D'..='Z').rev() {
+        let root = PathBuf::from(format!("{drive}:\\"));
+        if matches!(open_directory(&root), Err(SaveError::NotFound(_))) {
+            assert!(matches!(
+                open_or_create_directory(&root),
+                Err(SaveError::NotFound(_))
+            ));
+            return;
+        }
     }
 }
 

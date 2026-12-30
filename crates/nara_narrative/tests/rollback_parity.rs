@@ -28,6 +28,9 @@ use nara_save::round_trip_typed_snapshot;
 #[path = "rollback_parity/arena.rs"]
 mod arena;
 
+#[path = "rollback_parity/boundaries.rs"]
+mod boundaries;
+
 const STEP: Duration = Duration::from_millis(16);
 
 fn product_ref(suffix: u16) -> AssetProductRef {
@@ -696,15 +699,17 @@ fn restore_fixed_timeline_automatically_rolls_back_speculative_effects_without_m
             .remove_resource::<NarrativeConfirmedEffects>()
             .unwrap();
         let mut state = world.resource_mut::<NarrativeState>();
-        state.enqueue_effect(
-            50,
-            NarrativeEffectSource::DialogueCommand {
-                graph: dialogue_ref,
-                node_id: "early_ping".into(),
-            },
-            NarrativeCommand::new("pre_checkpoint_confirmed"),
-            &mut effects,
-        );
+        state
+            .enqueue_effect(
+                50,
+                NarrativeEffectSource::DialogueCommand {
+                    graph: dialogue_ref,
+                    node_id: "early_ping".into(),
+                },
+                NarrativeCommand::new("pre_checkpoint_confirmed"),
+                &mut effects,
+            )
+            .unwrap();
         let confirmed = effects.confirm_through(50);
         assert_eq!(confirmed.len(), 1);
         assert_eq!(confirmed[0].payload.command.id, "pre_checkpoint_confirmed");
@@ -721,15 +726,17 @@ fn restore_fixed_timeline_automatically_rolls_back_speculative_effects_without_m
             .remove_resource::<NarrativeConfirmedEffects>()
             .unwrap();
         let mut state = world.resource_mut::<NarrativeState>();
-        state.enqueue_effect(
-            90,
-            NarrativeEffectSource::DialogueCommand {
-                graph: dialogue_ref,
-                node_id: "pre_pending".into(),
-            },
-            NarrativeCommand::new("pre_checkpoint_pending"),
-            &mut effects,
-        );
+        state
+            .enqueue_effect(
+                90,
+                NarrativeEffectSource::DialogueCommand {
+                    graph: dialogue_ref,
+                    node_id: "pre_pending".into(),
+                },
+                NarrativeCommand::new("pre_checkpoint_pending"),
+                &mut effects,
+            )
+            .unwrap();
         world.insert_resource(effects);
     }
 
@@ -1191,16 +1198,18 @@ fn snapshot_restore_preserves_committed_effect_sequence_and_peer_digest_parity()
     // Source state with 5 prior committed effects and active dialogue ready at `cmd_node`.
     let mut source = NarrativeState::new();
     let mut source_effects = NarrativeConfirmedEffects::new();
-    source.register_quest_catalog(quest_ref, &catalog);
+    source.register_quest_catalog(quest_ref, &catalog).unwrap();
     for i in 0..5_u64 {
-        source.enqueue_effect(
-            i + 1,
-            NarrativeEffectSource::QuestReward {
-                quest_id: format!("prior_{i}"),
-            },
-            NarrativeCommand::new("prior_reward"),
-            &mut source_effects,
-        );
+        source
+            .enqueue_effect(
+                i + 1,
+                NarrativeEffectSource::QuestReward {
+                    quest_id: format!("prior_{i}"),
+                },
+                NarrativeCommand::new("prior_reward"),
+                &mut source_effects,
+            )
+            .unwrap();
     }
     assert_eq!(source.committed_effect_sequence, 5);
     source.start_dialogue(dialogue_ref, &graph);
@@ -1221,15 +1230,17 @@ fn snapshot_restore_preserves_committed_effect_sequence_and_peer_digest_parity()
     let mut peer_b = NarrativeState::new();
     let mut effects_b = NarrativeConfirmedEffects::new();
     for i in 0..12_u64 {
-        peer_b.enqueue_effect(
-            i + 1,
-            NarrativeEffectSource::DialogueCommand {
-                graph: dialogue_ref,
-                node_id: "cmd_node".into(),
-            },
-            NarrativeCommand::new("grant_badge"),
-            &mut effects_b,
-        );
+        peer_b
+            .enqueue_effect(
+                i + 1,
+                NarrativeEffectSource::DialogueCommand {
+                    graph: dialogue_ref,
+                    node_id: "cmd_node".into(),
+                },
+                NarrativeCommand::new("grant_badge"),
+                &mut effects_b,
+            )
+            .unwrap();
     }
     let _ = effects_b.confirm_through(6);
     assert_eq!(peer_b.committed_effect_sequence, 12);

@@ -326,8 +326,8 @@ impl SaveSlotRecord {
         Ok(())
     }
 
-    /// Applies a validated request under the caller's lock or storage transaction. An error
-    /// leaves the current record intact. Publish the updated record before acknowledging it.
+    /// Applies a request to an exclusively owned record. This can run user codecs.
+    /// Shared backends must verify outside the transaction and use [Self::apply_verified].
     pub fn apply(
         current: &mut Option<Self>,
         incarnation: u64,
@@ -549,7 +549,9 @@ impl SaveSlotRecord {
             }
             receipts.push_back(receipt);
         }
-        let primary = copies.get(..primary_len).unwrap_or(copies);
+        let primary = copies
+            .get(..primary_len)
+            .ok_or_else(|| corrupt("truncated save primary"))?;
         let backup = copies.get(primary_len..primary_len + backup_len);
         Ok(Self {
             revision,

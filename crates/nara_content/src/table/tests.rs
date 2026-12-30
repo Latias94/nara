@@ -5,6 +5,69 @@ use serde::Deserialize;
 use super::*;
 
 #[test]
+fn ron_rejects_repeated_default_keys_before_compiling_later_rows() {
+    let default = "d".repeat(4096);
+    let source = format!(
+        r#"(
+        version: 1, table_id: "items", primary_key: "id",
+        columns: [(name: "id", kind: String, default: Some("{default}"))],
+        rows: [{{}}, {{"id": "other"}}, {{}}, {{"id": 42}}],
+    )"#
+    );
+    assert!(matches!(
+        DataTableSource::from_ron(&source),
+        Err(DataTableSourceError::Table(DataTableError::DuplicatePrimaryKey {
+            first_row_index: 0, row_index: 2, key: TableKey::String(key),
+        })) if key == default
+    ));
+}
+
+#[test]
+fn explicit_primary_equal_to_default_counts_as_its_first_use() {
+    let source = r#"(
+        version: 1, table_id: "items", primary_key: "id",
+        columns: [(name: "id", kind: String, default: Some("shared"))],
+        rows: [{"id": "shared"}, {}, {}],
+    )"#;
+    assert!(matches!(
+        DataTableSource::from_ron(source),
+        Err(DataTableSourceError::Table(DataTableError::DuplicatePrimaryKey {
+            first_row_index: 0, row_index: 1, key: TableKey::String(key),
+        })) if key == "shared"
+    ));
+}
+
+#[test]
+fn explicit_csv_rejects_repeated_default_keys_before_compiling_later_rows() {
+    let default = "d".repeat(4096);
+    let column = |name: &str, kind, default| TableColumnDef {
+        name: name.to_owned(),
+        kind,
+        required: true,
+        indexed: false,
+        default,
+    };
+    let schema = CsvTableSchema::Explicit {
+        table_id: "items",
+        primary_key: "id",
+        columns: vec![
+            column(
+                "id",
+                TableFieldType::String,
+                Some(TableCellValue::String(default.clone())),
+            ),
+            column("cost", TableFieldType::U64, None),
+        ],
+    };
+    assert!(matches!(
+        parse_csv_table("id,cost\n,1\nother,2\n,3\n,invalid\n", schema),
+        Err(DataTableSourceError::Table(DataTableError::DuplicatePrimaryKey {
+            first_row_index: 0, row_index: 2, key: TableKey::String(key),
+        })) if key == default
+    ));
+}
+
+#[test]
 fn ron_literals_follow_the_column_schema() {
     use nara_asset::AssetProductRef;
 

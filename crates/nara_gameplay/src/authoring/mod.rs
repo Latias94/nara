@@ -18,7 +18,13 @@ pub fn parse_ron(source: &str) -> Result<GameplayCatalogSpec, GameplayError> {
             actual: source.len(),
         });
     }
-    normalize(ron::from_str(source).map_err(|error| GameplayError::Codec(error.to_string()))?)
+    // RON charges enum, variant, sequence and element per nested query. Reserve
+    // another 16 levels for the enclosing catalog, ability and combo.
+    let spec = ron::Options::default()
+        .with_recursion_limit(4 * GameplayLimits::MAX.max_tag_depth + 16)
+        .from_str(source)
+        .map_err(|error| GameplayError::Codec(error.to_string()))?;
+    normalize(spec)
 }
 
 pub(crate) fn normalize(
@@ -103,7 +109,37 @@ pub(crate) fn normalize(
 
 #[cfg(test)]
 mod tests {
-    use crate::{FacingQ15, GameplayCatalogSpec, SpatialUnits, fixture::sample_catalog_spec};
+    use super::parse_ron;
+    use crate::{
+        FacingQ15, GameplayCatalogSpec, GameplayError, GameplayLimits, SpatialUnits, TagId,
+        TagQuery, fixture::sample_catalog_spec,
+    };
+
+    #[test]
+    fn ron_rejects_unknown_catalog_and_nested_fields() {
+        let source = ron::to_string(&sample_catalog_spec()).unwrap();
+        for field in ["rules_version:", "pulse_interval:"] {
+            let bad = source.replacen(field, &format!("unexpected:0,{field}"), 1);
+            assert!(matches!(parse_ron(&bad), Err(GameplayError::Codec(_))));
+        }
+    }
+
+    #[test]
+    fn ron_allows_full_query_depth_but_rejects_excessive_parser_recursion() {
+        let mut spec = sample_catalog_spec();
+        let mut query = TagQuery::Has(TagId(1));
+        for _ in 1..GameplayLimits::MAX.max_tag_depth {
+            query = TagQuery::All(vec![query]);
+        }
+        spec.abilities[0].requires = Some(query);
+        let source = ron::to_string(&spec).unwrap();
+        assert_eq!(parse_ron(&source).unwrap(), spec);
+        let leaf = ron::to_string(&TagQuery::Has(TagId(1))).unwrap();
+        let nested = format!("{}{leaf}{}", "All([".repeat(8), "])".repeat(8));
+        let deep = source.replace(&leaf, &nested);
+        assert!(matches!(parse_ron(&deep), Err(GameplayError::Codec(_))));
+    }
+
     #[test]
     fn catalog_specs_round_trip_and_geometry_bounds_survive_deserialization() {
         let spec = sample_catalog_spec();

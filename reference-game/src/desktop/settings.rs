@@ -19,7 +19,7 @@ use nara::{
     render_wgpu::BloomSettings,
 };
 
-use crate::{audio::ARRIVAL_BUS, campaign::PROJECT_ID};
+use crate::audio::ARRIVAL_BUS;
 
 mod controls;
 #[cfg(all(test, feature = "source", not(target_arch = "wasm32")))]
@@ -110,14 +110,9 @@ struct SettingsStorage {
 }
 
 pub(super) fn save_config() -> Result<SaveManagerConfig<SettingsSnapshot>, SaveError> {
-    let project = PROJECT_ID
-        .parse()
-        .map_err(|_| SaveError::InvalidAppId(PROJECT_ID.into()))?;
-    Ok(
-        SaveManagerConfig::new(project, SaveSlotKey::new(SAVE_SLOT)?)
-            .with_migration::<snapshot::SettingsSnapshotV1>(|old| Ok(old.migrate()))
-            .with_merge(SettingsSnapshot::merge),
-    )
+    Ok(crate::campaign::save_config(SAVE_SLOT)?
+        .with_migration::<snapshot::SettingsSnapshotV1>(|old| Ok(old.migrate()))
+        .with_merge(SettingsSnapshot::merge))
 }
 
 pub(super) fn install(

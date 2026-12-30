@@ -2,10 +2,11 @@ use std::{
     borrow::Cow,
     collections::BTreeSet,
     fmt::{self, Write},
+    ops::Range,
 };
 
 use super::{
-    LocEntry, LocaleId, Localization, LocalizationCatalog, PluralCategory, locale::parent_tag,
+    LocEntry, LocaleId, Localization, LocalizationCatalog, PluralCategory, catalog::ValidatedEntry,
 };
 
 /// Maximum UTF-8 byte length returned by the argument-formatting APIs.
@@ -72,28 +73,22 @@ impl From<usize> for LocArg<'_> {
     }
 }
 
-enum Token<'a> {
-    Text(&'a str),
-    Placeholder(&'a str),
-}
-
-fn walk<'a>(
-    template: &'a str,
-    mut visit: impl FnMut(Token<'a>) -> Result<(), FormatError>,
+// Ranges include both delimiters. A two-byte range is an escaped brace, and all
+// other ranges enclose a nonempty placeholder name. Literal text lies between them.
+fn walk(
+    template: &str,
+    mut visit: impl FnMut(Range<usize>) -> Result<(), FormatError>,
 ) -> Result<(), FormatError> {
     let mut rest = template;
     while let Some(index) = rest.find(['{', '}']) {
-        let (text, tail) = rest.split_at(index);
-        visit(Token::Text(text))?;
+        let tail = &rest[index..];
+        let offset = template.len() - tail.len();
         if tail.starts_with("{{") || tail.starts_with("}}") {
-            visit(Token::Text(&tail[..1]))?;
+            visit(offset..offset + 2)?;
             rest = &tail[2..];
             continue;
         }
-        let invalid = |reason| FormatError::InvalidTemplate {
-            offset: template.len() - tail.len(),
-            reason,
-        };
+        let invalid = |reason| FormatError::InvalidTemplate { offset, reason };
         let placeholder = tail.strip_prefix('{').ok_or_else(|| invalid("stray '}'"))?;
         let (name, remaining) = placeholder
             .split_once('}')
@@ -109,58 +104,106 @@ fn walk<'a>(
         if !valid {
             return Err(invalid("expected a placeholder identifier or index"));
         }
-        visit(Token::Placeholder(name))?;
+        visit(offset..offset + name.len() + 2)?;
         rest = remaining;
     }
-    visit(Token::Text(rest))
+    Ok(())
 }
 
-pub(super) fn validate(template: &str) -> Result<(), FormatError> {
-    walk(template, |_| Ok(()))
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CompiledTemplate {
+    pub names: BTreeSet<String>,
+    substitutions: Box<[Range<usize>]>,
 }
 
-pub(super) fn placeholders(template: &str) -> BTreeSet<&str> {
+impl CompiledTemplate {
+    pub fn new(template: &str) -> Result<Self, FormatError> {
+        let mut substitutions = Vec::new();
+        let names = collect_names(template, |span| substitutions.push(span))?;
+        Ok(Self {
+            names,
+            substitutions: substitutions.into_boxed_slice(),
+        })
+    }
+}
+
+fn collect_names(
+    template: &str,
+    mut record: impl FnMut(Range<usize>),
+) -> Result<BTreeSet<String>, FormatError> {
     let mut names = BTreeSet::new();
-    // Catalog construction validates the syntax before the template can reach an audit.
-    let _ = walk(template, |token| {
-        if let Token::Placeholder(name) = token {
-            names.insert(name);
-        }
-        Ok(())
-    });
-    names
-}
-
-pub(super) fn render<'a>(
-    template: &str,
-    argument: impl FnMut(&str) -> Option<LocArg<'a>>,
-    lossy: bool,
-) -> Result<String, FormatError> {
-    render_with_limit(template, argument, lossy, MAX_FORMATTED_OUTPUT_BYTES)
-}
-
-fn render_with_limit<'a>(
-    template: &str,
-    mut argument: impl FnMut(&str) -> Option<LocArg<'a>>,
-    lossy: bool,
-    limit: usize,
-) -> Result<String, FormatError> {
-    let mut output = Output::new(template.len(), limit);
-    let result = walk(template, |token| match token {
-        Token::Text(text) => output.push(text),
-        Token::Placeholder(name) => match argument(name) {
-            Some(LocArg::Str(value)) => output.push(value),
-            Some(LocArg::Int(value)) => output.push_number(value),
-            Some(LocArg::Uint(value)) => output.push_number(value),
-            None if lossy => {
-                output.push("{")?;
-                output.push(name)?;
-                output.push("}")
+    walk(template, |span| {
+        if span.len() > 2 {
+            let name = &template[span.start + 1..span.end - 1];
+            if !names.contains(name) {
+                names.insert(name.to_owned());
             }
-            None => Err(FormatError::MissingArgument(name.to_owned())),
-        },
-    });
-    output.finish(result, lossy)
+        }
+        record(span);
+        Ok(())
+    })?;
+    Ok(names)
+}
+
+pub(super) struct TemplateRef<'a> {
+    pub category: Option<PluralCategory>,
+    pub text: &'a str,
+    pub compiled: &'a CompiledTemplate,
+}
+
+impl<'t> TemplateRef<'t> {
+    pub fn render<'a>(
+        &self,
+        argument: impl FnMut(&str) -> Option<LocArg<'a>>,
+        lossy: bool,
+    ) -> Result<String, FormatError> {
+        self.render_with_limit(argument, lossy, MAX_FORMATTED_OUTPUT_BYTES)
+    }
+
+    fn render_with_limit<'a>(
+        &self,
+        mut argument: impl FnMut(&str) -> Option<LocArg<'a>>,
+        lossy: bool,
+        limit: usize,
+    ) -> Result<String, FormatError> {
+        let template = self.text;
+        let mut output = Output::new(template.len(), limit);
+        let mut cursor = 0;
+        let result = self.compiled.substitutions.iter().try_for_each(|span| {
+            output.push(&template[cursor..span.start])?;
+            cursor = span.end;
+            if span.len() == 2 {
+                return output.push(&template[span.start..span.start + 1]);
+            }
+            let name = &template[span.start + 1..span.end - 1];
+            match argument(name) {
+                Some(LocArg::Str(value)) => output.push(value),
+                Some(LocArg::Int(value)) => output.push_number(value),
+                Some(LocArg::Uint(value)) => output.push_number(value),
+                None if lossy => {
+                    output.push("{")?;
+                    output.push(name)?;
+                    output.push("}")
+                }
+                None => Err(FormatError::MissingArgument(name.to_owned())),
+            }
+        });
+        let result = result.and_then(|()| output.push(&template[cursor..]));
+        output.finish(result, lossy)
+    }
+
+    pub fn unescape(&self) -> Cow<'t, str> {
+        if self
+            .compiled
+            .substitutions
+            .iter()
+            .any(|span| span.len() == 2)
+            && let Ok(text) = self.render_with_limit(|_| None, true, self.text.len())
+        {
+            return Cow::Owned(text);
+        }
+        Cow::Borrowed(self.text)
+    }
 }
 
 pub(super) fn render_missing_key(key: &str, lossy: bool) -> Result<String, FormatError> {
@@ -216,15 +259,6 @@ impl Write for Output {
     }
 }
 
-pub(super) fn unescape(template: &str) -> Cow<'_, str> {
-    if (template.contains("{{") || template.contains("}}"))
-        && let Ok(text) = render_with_limit(template, |_| None, true, template.len())
-    {
-        return Cow::Owned(text);
-    }
-    Cow::Borrowed(template)
-}
-
 /// Result of comparing placeholders declared in a template against supplied argument names.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PlaceholderCheck {
@@ -270,19 +304,12 @@ pub enum TemplateValidationError {
 
 /// Validates template placeholder syntax (`{name}`, `{0}`, and escaped `{{` / `}}`).
 pub fn validate_template(template: &str) -> Result<(), FormatError> {
-    validate(template)
+    walk(template, |_| Ok(()))
 }
 
 /// Validates template syntax and returns its sorted placeholder names.
 pub fn extract_placeholders(template: &str) -> Result<BTreeSet<String>, FormatError> {
-    let mut names = BTreeSet::new();
-    walk(template, |token| {
-        if let Token::Placeholder(name) = token {
-            names.insert(name.to_owned());
-        }
-        Ok(())
-    })?;
-    Ok(names)
+    collect_names(template, |_| {})
 }
 
 /// Validates `template` syntax and checks its placeholders against `supplied_args`.
@@ -320,212 +347,116 @@ fn find_arg<'a>(args: &[(&str, LocArg<'a>)], name: &str) -> Option<LocArg<'a>> {
         .map(|(_, value)| *value)
 }
 
-impl LocalizationCatalog {
-    /// Validates key existence, plural count requirement, placeholder parity, and output budget
-    /// (`MAX_FORMATTED_OUTPUT_BYTES`) for a concrete localization call against this catalog.
-    ///
-    /// Returns the strictly formatted string on success.
-    pub fn validate_template_call(
+impl ValidatedEntry {
+    fn format(
         &self,
+        locale: &LocaleId,
         key: &str,
         args: &[(&str, LocArg<'_>)],
         plural_count: Option<i64>,
     ) -> Result<String, TemplateValidationError> {
-        let locale = self.locale().clone();
-        let Some(entry) = self.get(key) else {
-            return Err(TemplateValidationError::MissingKey {
-                locale,
-                key: key.to_owned(),
-            });
-        };
-        let supplied: BTreeSet<&str> = args.iter().map(|(name, _)| *name).collect();
-        match entry {
-            LocEntry::Text(text) => {
-                let allow_count = plural_count.is_some();
-                let check =
-                    validate_placeholders(text, &supplied, allow_count).map_err(|source| {
-                        TemplateValidationError::Format {
-                            locale: locale.clone(),
-                            key: key.to_owned(),
-                            category: None,
-                            source,
-                        }
-                    })?;
-                if !check.is_ok() {
-                    return Err(TemplateValidationError::PlaceholderMismatch {
-                        locale,
-                        key: key.to_owned(),
-                        category: None,
-                        missing: check.missing,
-                        unexpected: check.unexpected,
-                    });
-                }
-                render(
-                    text,
-                    |name| {
-                        find_arg(args, name).or_else(|| {
-                            (name == "count")
-                                .then_some(plural_count)
-                                .flatten()
-                                .map(LocArg::Int)
-                        })
-                    },
-                    false,
-                )
-                .map_err(|source| TemplateValidationError::Format {
-                    locale,
-                    key: key.to_owned(),
-                    category: None,
-                    source,
-                })
-            }
-            LocEntry::Plural(forms) => {
-                let Some(count) = plural_count else {
-                    return Err(TemplateValidationError::MissingPluralCount {
-                        locale,
-                        key: key.to_owned(),
-                    });
-                };
-                let (category, text) = entry
-                    .template_form(PluralCategory::select(&locale, count))
-                    .ok_or_else(|| TemplateValidationError::MissingKey {
+        let selected = match &self.value {
+            LocEntry::Text(_) => PluralCategory::Other,
+            LocEntry::Plural(_) => {
+                let count =
+                    plural_count.ok_or_else(|| TemplateValidationError::MissingPluralCount {
                         locale: locale.clone(),
                         key: key.to_owned(),
                     })?;
-                let selected_required = placeholders(text);
-                let all_form_placeholders: BTreeSet<&str> =
-                    forms.values().flat_map(|form| placeholders(form)).collect();
-                let missing: BTreeSet<String> = selected_required
-                    .iter()
-                    .filter(|&&name| !supplied.contains(name) && name != "count")
-                    .map(|&name| name.to_owned())
-                    .collect();
-                let unexpected: BTreeSet<String> = supplied
-                    .iter()
-                    .filter(|&&name| !all_form_placeholders.contains(name))
-                    .map(|&name| name.to_owned())
-                    .collect();
-                if !missing.is_empty() || !unexpected.is_empty() {
-                    return Err(TemplateValidationError::PlaceholderMismatch {
-                        locale,
-                        key: key.to_owned(),
-                        category,
-                        missing,
-                        unexpected,
-                    });
-                }
-                render(
-                    text,
-                    |name| {
-                        find_arg(args, name)
-                            .or_else(|| (name == "count").then_some(LocArg::Int(count)))
-                    },
-                    false,
-                )
-                .map_err(|source| TemplateValidationError::Format {
-                    locale,
-                    key: key.to_owned(),
-                    category,
-                    source,
-                })
+                PluralCategory::select(locale, count)
             }
+        };
+        let form = self
+            .select(selected)
+            .ok_or_else(|| TemplateValidationError::MissingKey {
+                locale: locale.clone(),
+                key: key.to_owned(),
+            })?;
+        let category = form.category;
+        let argument = |name: &str| {
+            find_arg(args, name)
+                .or_else(|| plural_count.filter(|_| name == "count").map(LocArg::Int))
+        };
+        // Only the selected form requires arguments. A supplied argument may be used
+        // by any form, including one that isn't reachable for this particular count.
+        let missing: BTreeSet<_> = form
+            .compiled
+            .names
+            .iter()
+            .filter(|name| argument(name).is_none())
+            .cloned()
+            .collect();
+        let unexpected: BTreeSet<_> = args
+            .iter()
+            .filter(|(name, _)| !self.accepts(name))
+            .map(|(name, _)| (*name).to_owned())
+            .collect();
+        if !missing.is_empty() || !unexpected.is_empty() {
+            return Err(TemplateValidationError::PlaceholderMismatch {
+                locale: locale.clone(),
+                key: key.to_owned(),
+                category,
+                missing,
+                unexpected,
+            });
         }
+        form.render(argument, false)
+            .map_err(|source| TemplateValidationError::Format {
+                locale: locale.clone(),
+                key: key.to_owned(),
+                category,
+                source,
+            })
     }
 
-    /// Validates a call-site's declared argument names and plural-count availability against
-    /// every form of `key` in this catalog.
-    ///
-    /// Unlike a single formatted call, this inspects every plural category defined for the entry
-    /// so mismatches in rarely selected plural forms (such as `Few` or `Many`) are caught upfront.
-    pub fn validate_key_signature(
+    fn validate_signature(
         &self,
+        locale: &LocaleId,
         key: &str,
         arg_names: &[&str],
         has_plural_count: bool,
     ) -> Result<(), Vec<TemplateValidationError>> {
-        let locale = self.locale().clone();
-        let Some(entry) = self.get(key) else {
-            return Err(vec![TemplateValidationError::MissingKey {
-                locale,
-                key: key.to_owned(),
-            }]);
-        };
-        let supplied: BTreeSet<&str> = arg_names.iter().copied().collect();
         let mut errors = Vec::new();
-        match entry {
-            LocEntry::Text(text) => {
-                let required = placeholders(text);
-                let missing: BTreeSet<String> = required
-                    .iter()
-                    .filter(|&&name| {
-                        !supplied.contains(name) && !(has_plural_count && name == "count")
-                    })
-                    .map(|&name| name.to_owned())
-                    .collect();
-                let unexpected: BTreeSet<String> = supplied
-                    .iter()
-                    .filter(|&&name| !required.contains(name))
-                    .map(|&name| name.to_owned())
-                    .collect();
-                if !missing.is_empty() || !unexpected.is_empty() {
-                    errors.push(TemplateValidationError::PlaceholderMismatch {
-                        locale,
-                        key: key.to_owned(),
-                        category: None,
-                        missing,
-                        unexpected,
-                    });
-                }
+        if matches!(self.value, LocEntry::Plural(_)) && !has_plural_count {
+            errors.push(TemplateValidationError::MissingPluralCount {
+                locale: locale.clone(),
+                key: key.to_owned(),
+            });
+        }
+        let supplied: BTreeSet<_> = arg_names.iter().copied().collect();
+        let mut unexpected: BTreeSet<_> = supplied
+            .iter()
+            .filter(|name| !self.accepts(name))
+            .map(|&name| name.to_owned())
+            .collect();
+        for (category, form) in &self.forms {
+            let missing: BTreeSet<_> = form
+                .names
+                .iter()
+                .filter(|name| {
+                    !supplied.contains(name.as_str())
+                        && !(has_plural_count && name.as_str() == "count")
+                })
+                .cloned()
+                .collect();
+            if !missing.is_empty() {
+                errors.push(TemplateValidationError::PlaceholderMismatch {
+                    locale: locale.clone(),
+                    key: key.to_owned(),
+                    category: *category,
+                    missing,
+                    unexpected: std::mem::take(&mut unexpected),
+                });
             }
-            LocEntry::Plural(forms) => {
-                if !has_plural_count {
-                    errors.push(TemplateValidationError::MissingPluralCount {
-                        locale: locale.clone(),
-                        key: key.to_owned(),
-                    });
-                }
-                let all_form_placeholders: BTreeSet<&str> =
-                    forms.values().flat_map(|form| placeholders(form)).collect();
-                let unexpected: BTreeSet<String> = supplied
-                    .iter()
-                    .filter(|&&name| !all_form_placeholders.contains(name))
-                    .map(|&name| name.to_owned())
-                    .collect();
-                let mut reported_unexpected = false;
-                for (&category, text) in forms {
-                    let required = placeholders(text);
-                    let missing: BTreeSet<String> = required
-                        .iter()
-                        .filter(|&&name| {
-                            !supplied.contains(name) && !(has_plural_count && name == "count")
-                        })
-                        .map(|&name| name.to_owned())
-                        .collect();
-                    if !missing.is_empty() {
-                        errors.push(TemplateValidationError::PlaceholderMismatch {
-                            locale: locale.clone(),
-                            key: key.to_owned(),
-                            category: Some(category),
-                            missing,
-                            unexpected: if !reported_unexpected && !unexpected.is_empty() {
-                                reported_unexpected = true;
-                                unexpected.clone()
-                            } else {
-                                BTreeSet::new()
-                            },
-                        });
-                    }
-                }
-                if !reported_unexpected && !unexpected.is_empty() {
-                    errors.push(TemplateValidationError::PlaceholderMismatch {
-                        locale,
-                        key: key.to_owned(),
-                        category: None,
-                        missing: BTreeSet::new(),
-                        unexpected,
-                    });
-                }
-            }
+        }
+        if !unexpected.is_empty() {
+            errors.push(TemplateValidationError::PlaceholderMismatch {
+                locale: locale.clone(),
+                key: key.to_owned(),
+                category: None,
+                missing: BTreeSet::new(),
+                unexpected,
+            });
         }
         if errors.is_empty() {
             Ok(())
@@ -535,59 +466,85 @@ impl LocalizationCatalog {
     }
 }
 
-impl Localization {
-    fn resolve_catalog_for_key(&self, key: &str) -> Option<&LocalizationCatalog> {
-        let active = self.active_locale().as_str();
-        let mut pending = vec![self.default_fallback().as_str(), active];
-        let mut visited = BTreeSet::new();
-        while let Some(tag) = pending.pop() {
-            if !visited.insert(tag) {
-                continue;
-            }
-            pending.extend(parent_tag(tag));
-            if let Some(catalog) = self.catalog(tag) {
-                if catalog.get(key).is_some() {
-                    return Some(catalog);
-                }
-                pending.extend(catalog.fallbacks().iter().rev().map(LocaleId::as_str));
-            }
-        }
-        None
+impl LocalizationCatalog {
+    fn require_entry(&self, key: &str) -> Result<&ValidatedEntry, TemplateValidationError> {
+        self.validated(key)
+            .ok_or_else(|| TemplateValidationError::MissingKey {
+                locale: self.locale().clone(),
+                key: key.to_owned(),
+            })
     }
 
-    /// Resolves `key` through the active locale's fallback chain and validates placeholders,
-    /// plural count requirement, and output length budget against the winning catalog.
+    /// Validates the key, plural count, placeholders and output budget against this catalog.
+    pub fn validate_template_call(
+        &self,
+        key: &str,
+        args: &[(&str, LocArg<'_>)],
+        plural_count: Option<i64>,
+    ) -> Result<String, TemplateValidationError> {
+        self.require_entry(key)?
+            .format(self.locale(), key, args, plural_count)
+    }
+
+    /// Validates a call-site's declared argument names and plural-count availability against
+    /// every form of the key, including rarely selected plural categories.
+    pub fn validate_key_signature(
+        &self,
+        key: &str,
+        arg_names: &[&str],
+        has_plural_count: bool,
+    ) -> Result<(), Vec<TemplateValidationError>> {
+        self.require_entry(key)
+            .map_err(|error| vec![error])?
+            .validate_signature(self.locale(), key, arg_names, has_plural_count)
+    }
+}
+
+impl Localization {
+    fn resolve_strict(
+        &self,
+        key: &str,
+    ) -> Result<(&LocaleId, &ValidatedEntry), TemplateValidationError> {
+        self.resolve(key)
+            .ok_or_else(|| TemplateValidationError::MissingKey {
+                locale: self.active_locale().clone(),
+                key: key.to_owned(),
+            })
+    }
+
+    /// Formats a call through the active fallback chain, checking the selected form's
+    /// arguments and output budget without cloning the winning locale.
+    pub fn format_strict(
+        &self,
+        key: &str,
+        args: &[(&str, LocArg<'_>)],
+        plural_count: Option<i64>,
+    ) -> Result<String, TemplateValidationError> {
+        let (locale, entry) = self.resolve_strict(key)?;
+        entry.format(locale, key, args, plural_count)
+    }
+
+    /// Resolves the key and returns both the winning locale and strictly formatted text.
     pub fn validate_template_call(
         &self,
         key: &str,
         args: &[(&str, LocArg<'_>)],
         plural_count: Option<i64>,
     ) -> Result<(LocaleId, String), TemplateValidationError> {
-        let Some(catalog) = self.resolve_catalog_for_key(key) else {
-            return Err(TemplateValidationError::MissingKey {
-                locale: self.active_locale().clone(),
-                key: key.to_owned(),
-            });
-        };
-        let rendered = catalog.validate_template_call(key, args, plural_count)?;
-        Ok((catalog.locale().clone(), rendered))
+        let (locale, entry) = self.resolve_strict(key)?;
+        let rendered = entry.format(locale, key, args, plural_count)?;
+        Ok((locale.clone(), rendered))
     }
 
-    /// Resolves `key` through the active locale's fallback chain and validates a call-site's
-    /// argument signature across all forms defined in the winning catalog.
+    /// Validates the signature across all forms in the winning catalog.
     pub fn validate_key_signature(
         &self,
         key: &str,
         arg_names: &[&str],
         has_plural_count: bool,
     ) -> Result<LocaleId, Vec<TemplateValidationError>> {
-        let Some(catalog) = self.resolve_catalog_for_key(key) else {
-            return Err(vec![TemplateValidationError::MissingKey {
-                locale: self.active_locale().clone(),
-                key: key.to_owned(),
-            }]);
-        };
-        catalog.validate_key_signature(key, arg_names, has_plural_count)?;
-        Ok(catalog.locale().clone())
+        let (locale, entry) = self.resolve_strict(key).map_err(|error| vec![error])?;
+        entry.validate_signature(locale, key, arg_names, has_plural_count)?;
+        Ok(locale.clone())
     }
 }
