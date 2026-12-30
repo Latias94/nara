@@ -500,7 +500,6 @@ impl Gpu3dPass {
         let frame = self.frame;
         if !self.starting_pso() {
             let pipelines = &mut self.device_data(gpu)?.pipelines;
-            pipelines.reserve_keys(&keys);
             for key in keys {
                 pipelines.prewarm_one(key.1, None, key.0, frame, false);
             }
@@ -786,6 +785,7 @@ impl Gpu3dPass {
                 }
                 let mut queue = std::collections::VecDeque::new();
                 let mut plan = super::pipeline::WarmPlan::new(self.specialization_policy);
+                plan.limits = Some(super::binding_budget::limits(gpu));
                 for (&view, rows) in &target.pending {
                     let (format, samples, demand) = view;
                     let prewarm_target = PsoPrewarmTarget {
@@ -829,7 +829,6 @@ impl Gpu3dPass {
             let device = self.gpu.as_mut().expect("prewarm initialized");
 
             lane.recover();
-            device.pipelines.ensure_prewarm_capacity(&lane.capacity);
             let mut report = lane.queue.step_retryable(budget, |item, allow_dispatch| {
                 let (key, pass) = match item {
                     PrewarmKey3d::Mesh(key, pass) => (key, pass),

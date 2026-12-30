@@ -187,7 +187,71 @@ pub(crate) fn bake_shader(device: &wgpu::Device) -> wgpu::ShaderModule {
     bindings::shader(device, "nara_ibl_bake", IBL_BAKE())
 }
 
-pub(crate) fn bake_lut(context: &mut RenderPassContext<'_>) -> wgpu::Buffer {
+fn lut_requirements() -> nara_render_core::gpu::PipelineRequirements {
+    use nara_render_core::gpu::LayoutEntries as L;
+    let output = L(wgpu::ShaderStages::COMPUTE).at(5, L::storage::<[u32; 2]>(false, false));
+    crate::gpu::binding_budget::compute(&[output], IBL_BAKE_INTEGRATE_BRDF_WORKGROUP_SIZE, 0)
+}
+
+pub(in crate::gpu) fn supported(gpu: &nara_render_core::gpu::GpuContext) -> bool {
+    use nara_render_core::gpu::{LayoutEntries as L, PipelineTarget};
+    use wgpu::TextureViewDimension::*;
+    let l = L(wgpu::ShaderStages::COMPUTE);
+    let cube = l.at(
+        0,
+        L::storage_texture(
+            wgpu::StorageTextureAccess::WriteOnly,
+            super::cache::FORMAT,
+            D2Array,
+        ),
+    );
+    let sample = |i, d| {
+        l.at(
+            i,
+            L::sampled(
+                wgpu::TextureSampleType::Float { filterable: true },
+                d,
+                false,
+            ),
+        )
+    };
+    let sampler = l.at(4, L::FILTERING);
+    let radiance = sample(3, Cube);
+    let admit = |entries: &[_], size| {
+        PipelineTarget::admit_compute(gpu, "ibl_bake", &[entries], size, 0).is_ok()
+    };
+    lut_requirements()
+        .check(&crate::gpu::binding_budget::limits(gpu))
+        .is_ok()
+        && admit(
+            &[cube, sample(1, D2Array)],
+            IBL_BAKE_PROJECT_HDR_WORKGROUP_SIZE,
+        )
+        && admit(
+            &[cube, sample(2, D2), sampler],
+            IBL_BAKE_PROJECT_LDR_WORKGROUP_SIZE,
+        )
+        && admit(
+            &[cube, l.at(7, L::uniform::<()>(false))],
+            IBL_ATMOSPHERIC_PROJECT_PROJECT_ATMOSPHERIC_SKY_WORKGROUP_SIZE,
+        )
+        && admit(
+            &[cube, sampler, sample(8, D2Array)],
+            crate::shader::builtin::IBL_BAKE_PROJECT_CAPTURE_WORKGROUP_SIZE,
+        )
+        && admit(
+            &[radiance, sampler, l.at(6, L::storage::<()>(false, false))],
+            IBL_BAKE_PROJECT_DIFFUSE_WORKGROUP_SIZE,
+        )
+        && [
+            IBL_BAKE_DOWNSAMPLE_RADIANCE_WORKGROUP_SIZE,
+            IBL_BAKE_PREFILTER_SPECULAR_WORKGROUP_SIZE,
+        ]
+        .into_iter()
+        .all(|size| admit(&[cube, radiance, sampler], size))
+}
+
+pub(crate) fn bake_lut(context: &mut RenderPassContext<'_>, bake: bool) -> wgpu::Buffer {
     let buffer = bindings::buffer(
         context,
         "nara_ibl_brdf_lut",
@@ -196,7 +260,11 @@ pub(crate) fn bake_lut(context: &mut RenderPassContext<'_>) -> wgpu::Buffer {
     );
     // Without compute the renderer binds the black environment. Its zero-initialized
     // lookup table keeps the same storage layout without dispatching the integrator.
-    if !context.gpu_context().capabilities().supports_compute() {
+    if !bake
+        || lut_requirements()
+            .check(&crate::gpu::binding_budget::limits(context.gpu_context()))
+            .is_err()
+    {
         return buffer;
     }
     let shader = bake_shader(context.device);
@@ -343,4 +411,29 @@ fn upload_hdr(
         usage: Some(SAMPLED),
         ..Default::default()
     }))
+}
+
+#[test]
+fn lut_integrator_rejects_small_workgroups() {
+    use nara_render_core::gpu::{
+        PipelineRequirementViolation::WorkgroupInvocations, PipelineRequirementsExt,
+    };
+    let limits = wgpu::Limits {
+        max_compute_invocations_per_workgroup: 32,
+        ..Default::default()
+    };
+    let req = lut_requirements();
+    assert_eq!(req.compute.writable_storage_buffers, 1);
+    assert_eq!(req.max_binding_index, Some(5));
+    assert_eq!(
+        req.check_against_device(
+            &limits,
+            wgpu::DownlevelFlags::all(),
+            wgpu::Features::empty()
+        ),
+        Err(WorkgroupInvocations {
+            required: 64,
+            available: 32
+        })
+    );
 }

@@ -344,7 +344,8 @@ impl Gpu3dPass {
                 skip("oit", reason);
                 capture.scene.transparency = crate::TransparencyMode::Sorted;
             }
-            capture.scene.disable_ibl = !self.view_support.storage_compute;
+            capture.scene.disable_ibl =
+                !self.view_support.storage_compute || self.view_support.ibl_unsupported;
             use nara_render_core::gpu::post_process::{MOTION_VECTORS_DEMAND, TEMPORAL_AA_DEMAND};
             // Visibility, raster uploads and temporal metadata must agree before batching.
             for view in frame.views() {
@@ -594,6 +595,8 @@ impl Gpu3dPass {
         {
             let requests = capture.material_requests.get_mut();
             requests.begin();
+            requests.pre_skin =
+                !self.disable_pre_skin && super::skinning::supported(&self.view_support.limits);
             // Capture lights and lightmaps are known only after capture_probes.
             // Freeze the same lighting for request deduplication and face recording.
             requests.probe_specialization = super::pipeline::ResolvedLighting::new(

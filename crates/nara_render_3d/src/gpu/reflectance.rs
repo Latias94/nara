@@ -7,7 +7,7 @@ use nara_render_core::gpu::{
 
 use super::schedule::texture;
 
-use super::{DeviceData, DrawPass, ViewRecord, pipeline::RasterPipeline, set_viewport};
+use super::{DeviceData, DrawPass, ViewRecord, pso_delivery::Auxiliary, set_viewport};
 
 pub(super) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 pub(super) const FEATURE_NORMALS: super::schedule::SurfaceOutput = (
@@ -18,21 +18,53 @@ pub(super) const FEATURE_NORMALS: super::schedule::SurfaceOutput = (
 /// Trace and compose use separate layouts. The replay writes all three HDR
 /// attachments atomically, even when depth can alias the main raster depth.
 pub(super) fn check(
+    gpu: &nara_render_core::gpu::GpuContext,
+    limits: &nara_render_core::gpu::DeviceCapabilityLimits,
+) -> Result<(), super::pipeline::PipelineSkip3d> {
+    use super::binding_budget::{formats, storage};
+    check_layout(limits).map_err(super::pipeline::PipelineSkip3d::Layout)?;
+    storage(&[output()], |f| formats(gpu, f))
+}
+
+pub(super) fn check_layout(
     limits: &nara_render_core::gpu::DeviceCapabilityLimits,
 ) -> Result<(), nara_render_core::gpu::PipelineRequirementViolation> {
-    use super::binding_budget::{colors, storage_image};
-    colors(&[FORMAT; 3]).check(limits)?;
-    let mut trace = storage_image(8, 6);
-    trace.compute.samplers = 1;
-    trace.dynamic_uniform_buffers = 1;
-    trace.check(limits)?;
-    let mut compose = colors(&[FORMAT]);
-    compose.fragment = trace.compute;
-    compose.fragment.writable_storage_textures = 0;
-    compose.bind_groups = 1;
-    compose.dynamic_uniform_buffers = 1;
-    compose.max_binding_index = Some(7);
-    compose.check(limits)
+    use super::binding_budget::{compute, raster};
+    use nara_render_core::gpu::LayoutEntries as L;
+    use wgpu::{ShaderStages as S, TextureViewDimension::D2};
+    // Mirror nara_post_process_3d's camera inputs and cs_ssr workgroup.
+    let input = L::sampled(
+        wgpu::TextureSampleType::Float { filterable: true },
+        D2,
+        false,
+    );
+    let inputs = [
+        L::uniform::<()>(true),
+        input,
+        L::FILTERING,
+        L::depth(D2, false),
+        input,
+        input,
+        input,
+        input,
+    ];
+    raster(&[FORMAT; 3], &[]).check(limits)?;
+    let mut trace = L(S::COMPUTE).sequential(inputs).to_vec();
+    trace.push(output());
+    compute(&trace, [8, 8, 1], 16).check(limits)?;
+    raster(&[FORMAT], &[&L(S::FRAGMENT).sequential(inputs)]).check(limits)
+}
+
+fn output() -> wgpu::BindGroupLayoutEntry {
+    use nara_render_core::gpu::LayoutEntries as L;
+    L(wgpu::ShaderStages::COMPUTE).at(
+        8,
+        L::storage_texture(
+            wgpu::StorageTextureAccess::WriteOnly,
+            FORMAT,
+            wgpu::TextureViewDimension::D2,
+        ),
+    )
 }
 
 const LABEL: &str = "nara_3d_reflectance";
@@ -84,30 +116,9 @@ impl SurfaceReplay {
         let hit = slot.is_some();
         let pipeline = slot.get_or_insert_with(|| {
             let shader = bindings::shader(device, LABEL, crate::shader::builtin::SSR_RESOLVE());
-            let targets = [
-                Some(FORMAT.into()),
-                Some(FORMAT.into()),
-                Some(FORMAT.into()),
-            ];
-            let fragment = match self {
-                SurfaceReplay::Reflectance | SurfaceReplay::Center => "fs_main",
-                SurfaceReplay::Normals => "fs_normal",
-            };
-            let pipeline = RasterPipeline {
-                vertex: (&shader, "vs_main"),
-                cache,
-                ..RasterPipeline::fullscreen(
-                    LABEL,
-                    &shader,
-                    fragment,
-                    &targets[..self.target_count()],
-                )
-            }
-            .create(device);
-            ResolvePipeline {
-                layout: pipeline.get_bind_group_layout(0),
-                pipeline,
-            }
+            let (pipeline, layout) =
+                super::pso_delivery::Auxiliary::SurfaceResolve(self).build(device, cache, &shader);
+            ResolvePipeline { pipeline, layout }
         });
         (pipeline, hit)
     }
@@ -157,21 +168,9 @@ impl super::pipeline::Pipelines {
                 nara_render_core::shader::builtin::MSAA_DEPTH,
             );
             delta_targets().map(|target| {
-                let pipeline = RasterPipeline {
-                    samples: 4,
-                    cache,
-                    ..RasterPipeline::fullscreen(
-                        "nara_ssr_delta",
-                        &shader,
-                        "fs_color",
-                        &[Some(target)],
-                    )
-                }
-                .create(device);
-                ResolvePipeline {
-                    layout: pipeline.get_bind_group_layout(0),
-                    pipeline,
-                }
+                let (pipeline, layout) =
+                    Auxiliary::SsrDelta.build_with_target(device, cache, &shader, Some(target));
+                ResolvePipeline { layout, pipeline }
             })
         });
         (pair, hit)

@@ -217,10 +217,8 @@ fn raster_preflight_matches_stock_stage_visibility_without_requiring_compute() {
         max_storage_textures_per_shader_stage: 2,
         ..Default::default()
     };
-    let mut req = Default::default();
-    for group in [geometry.as_slice(), &lit_motion] {
-        crate::gpu::binding_budget::add_group(&mut req, group);
-    }
+    use nara_render_core::gpu::{PipelineRequirements, PipelineRequirementsExt};
+    let req = PipelineRequirements::from_bind_group_layouts(&[&geometry, &lit_motion]);
     let check = |flags| {
         req.check(&device_capability_limits(
             &limits,

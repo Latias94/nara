@@ -786,7 +786,7 @@ struct PackedScalars {
     reservation: GpuByteReservation,
 }
 
-struct ScalarPacker {
+pub(super) struct ScalarPacker {
     pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
 }
@@ -794,11 +794,10 @@ struct ScalarPacker {
 impl ScalarPacker {
     const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 
-    fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
-        use nara_render_core::gpu::{LayoutEntries, compute_pipeline};
+    pub(super) fn entries() -> [wgpu::BindGroupLayoutEntry; 3] {
+        use nara_render_core::gpu::LayoutEntries;
         use wgpu::TextureViewDimension::{D2, D2Array};
-        const LABEL: &str = "nara_pbr_pack_layer";
-        let entries = LayoutEntries(wgpu::ShaderStages::COMPUTE).sequential([
+        LayoutEntries(wgpu::ShaderStages::COMPUTE).sequential([
             LayoutEntries::sampled(
                 wgpu::TextureSampleType::Float { filterable: false },
                 D2,
@@ -810,7 +809,12 @@ impl ScalarPacker {
                 D2Array,
             ),
             LayoutEntries::uniform::<[u32; 8]>(false),
-        ]);
+        ])
+    }
+    fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
+        use nara_render_core::gpu::compute_pipeline;
+        const LABEL: &str = "nara_pbr_pack_layer";
+        let entries = Self::entries();
         let shader =
             super::bindings::shader(device, LABEL, crate::shader::builtin::PBR_PACK_LAYER());
         let layout = super::bindings::layout(device, LABEL, &entries);

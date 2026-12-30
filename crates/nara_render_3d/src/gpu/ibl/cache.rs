@@ -343,6 +343,7 @@ pub(in crate::gpu) struct IblCache {
     pub(crate) recorded: Arc<IblResidency>,
     staged: VecDeque<StagedTarget>,
     pub(crate) fallback: Option<Fallback>,
+    zero_lut: Option<wgpu::Buffer>,
     pub(crate) baker: Option<Baker>,
     pub(crate) captured: Vec<(TargetStamp, CaptureKey)>,
 }
@@ -712,10 +713,14 @@ impl IblCache {
         source: Option<IblSource<'_>>,
     ) -> GpuResult<IblBindings> {
         let sampler = context.image_sampler(SamplerDescriptor::LINEAR_CLAMP);
-        let brdf_lut = if let Some(lut) = &self.recorded.lut {
+        let brdf_lut = if source.is_none() && self.recorded.atlas.is_none() {
+            self.zero_lut
+                .get_or_insert_with(|| bake_lut(context, false))
+                .clone()
+        } else if let Some(lut) = &self.recorded.lut {
             lut.clone()
         } else {
-            let lut = bake_lut(context);
+            let lut = bake_lut(context, true);
             self.stage(context.frame).lut = Some(lut.clone());
             lut
         };

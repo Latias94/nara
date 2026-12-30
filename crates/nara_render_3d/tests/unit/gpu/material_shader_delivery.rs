@@ -217,6 +217,14 @@ fn constrained_prewarm_keeps_depth_and_skips_unsupported_variants() {
             .prewarm_pso_view(&gpu, &manifest, &target, Some(demand), |_| None)
             .unwrap();
         let stats = pass.frame_pso_stats();
+        pass.gpu
+            .as_mut()
+            .unwrap()
+            .pipelines
+            .assert_physical_reservations(colors, samples);
+        if colors == 2 {
+            assert!(report.unsupported >= 2, "{report:?}");
+        }
         if colors == 1 {
             let pipelines = &mut pass.gpu.as_mut().unwrap().pipelines;
             assert!(pipelines.admit_auxiliary(Auxiliary::Scalar).is_none());

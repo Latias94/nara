@@ -228,6 +228,15 @@ use std::{
     },
 };
 
+pub(super) fn supported(limits: &nara_render_core::gpu::DeviceCapabilityLimits) -> bool {
+    // Baking changes the instance upload for every pass. Leave room for the
+    // history stream and the custom material group even on a rest-pose frame.
+    limits.compute
+        && limits.vertex_attributes >= 15
+        && limits.vertex_buffers >= 4
+        && limits.max_bind_groups_plus_vertex_buffers >= 4 + limits.bind_groups.min(4)
+}
+
 type RasterPass = PreSkinPass<wgpu::ComputePipeline, wgpu::Buffer>;
 
 impl RasterPass {
@@ -478,12 +487,9 @@ impl Gpu3dPass {
         runtime.allocations.clear();
         runtime.history_draws = 0;
         runtime.dispatches = 0;
-        let limits = context.device.limits();
         let enabled = !self.disable_pre_skin
             && table.has_deformed_meshes()
-            && context.gpu_context().capabilities().supports_compute()
-            && limits.max_vertex_attributes >= 15
-            && limits.max_vertex_buffers >= 4;
+            && supported(&gpu.pipelines.limits);
         let mut distinct = HashMap::new();
         let mut active = HashSet::new();
         if enabled {

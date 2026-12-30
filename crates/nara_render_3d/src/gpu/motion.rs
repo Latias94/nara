@@ -26,7 +26,7 @@ use super::{
     custom_bindings::PreparedResourceKey,
     frame::Binding,
     instances::{DrawData, InstanceTable},
-    pipeline::{DEPTH_FORMAT, Pipelines, RasterPipeline, depth_state},
+    pipeline::Pipelines,
     scene::{Matrix, ViewGeometry, ViewSettings},
     set_viewport,
 };
@@ -923,9 +923,7 @@ impl MotionPipelines {
                     crate::shader::builtin::MOTION_FULLSCREEN(),
                 )
             });
-            let pipeline = fullscreen_pipeline(device, cache, shader, mode);
-            let layout = pipeline.get_bind_group_layout(0);
-            (pipeline, layout)
+            super::pso_delivery::Auxiliary::Motion(mode).build(device, cache, shader)
         });
     }
 
@@ -1199,38 +1197,6 @@ fn draw_fullscreen(
     pass.set_pipeline(pipeline);
     pass.set_bind_group(0, group, &[]);
     pass.draw(0..3, 0..1);
-}
-
-fn fullscreen_pipeline(
-    device: &wgpu::Device,
-    cache: Option<&wgpu::PipelineCache>,
-    shader: &wgpu::ShaderModule,
-    mode: Fullscreen,
-) -> wgpu::RenderPipeline {
-    let (fragment, samples, format) = match mode {
-        Fullscreen::Sky => ("fs_background", None, FORMAT),
-        Fullscreen::Surface => ("fs_surface", Some(MsaaSamples::Off), FORMAT),
-        Fullscreen::SurfaceMsaa => ("fs_surface_msaa", Some(MsaaSamples::X4), MSAA_FORMAT),
-        Fullscreen::Resolve => ("fs_resolve", None, FORMAT),
-    };
-    let vertex = if samples == Some(MsaaSamples::X4) {
-        "vs_fullscreen_msaa"
-    } else {
-        "vs_fullscreen"
-    };
-    RasterPipeline {
-        vertex: (shader, vertex),
-        depth: samples.map(|_| depth_state(DEPTH_FORMAT, false, wgpu::CompareFunction::Always)),
-        samples: samples.unwrap_or(MsaaSamples::Off).count(),
-        cache,
-        ..RasterPipeline::fullscreen(
-            "nara_3d_motion_fullscreen",
-            shader,
-            fragment,
-            &[Some(format.into())],
-        )
-    }
-    .create(device)
 }
 
 #[cfg(test)]

@@ -546,7 +546,7 @@ struct StockShaderEntry {
 
 pub(super) struct Pipelines {
     gpu: nara_render_core::gpu::GpuContext,
-    limits: nara_render_core::gpu::DeviceCapabilityLimits,
+    pub(super) limits: nara_render_core::gpu::DeviceCapabilityLimits,
     device: wgpu::Device,
     pipeline_cache: Option<wgpu::PipelineCache>,
     stock_shaders: HashMap<(MaterialPipelineKey, bool, bool), StockShaderEntry>,
@@ -630,16 +630,9 @@ impl Pipelines {
             materials: Default::default(),
             material_lean_bindless_layout: super::material::bindless_limits(gpu).map(
                 |(textures, samplers)| {
-                    use nara_render_core::gpu::{
-                        BindlessLeanSlots, bindless_material_group_layout_entries,
-                    };
                     layout(
                         "nara_3d_material_lean_bindless",
-                        &bindless_material_group_layout_entries(
-                            textures,
-                            samplers,
-                            size_of::<BindlessLeanSlots>() as u64,
-                        ),
+                        &admission::bindless_entries(textures, samplers),
                     )
                 },
             ),
@@ -733,8 +726,8 @@ impl Pipelines {
             return Ok(layout);
         }
         let entries = geometry_entries();
-        let mut req = Default::default();
-        super::binding_budget::add_group(&mut req, &entries);
+        use nara_render_core::gpu::{PipelineRequirements, PipelineRequirementsExt};
+        let req = PipelineRequirements::from_bind_group_layouts(&[&entries]);
         req.check(&self.limits)
             .map_err(|cause| WgpuRenderError::Device(format!("3D geometry: {cause:?}")))?;
         Ok(self
@@ -779,25 +772,11 @@ impl Pipelines {
             self.mrt_clears
                 .get_or_try_create((format, mrt), frame, |device| {
                     hit = false;
-                    let targets = mrt.background_targets(format);
-                    let pipeline = RasterPipeline {
-                        vertex: (shader, "vs_sky"),
-                        depth: Some(depth_state(
-                            DEPTH_FORMAT,
-                            false,
-                            wgpu::CompareFunction::Always,
-                        )),
-                        cache: self.pipeline_cache.as_ref(),
-                        ..RasterPipeline::fullscreen(
-                            "nara_mrt_clear",
-                            shader,
-                            mrt.background_entry(BackgroundPass::Clear),
-                            &targets[..mrt.count()],
-                        )
-                    }
-                    .create(device);
-                    let layout = pipeline.get_bind_group_layout(0);
-                    Ok((pipeline, layout))
+                    Ok(super::pso_delivery::Auxiliary::MrtClear(format, mrt).build(
+                        device,
+                        self.pipeline_cache.as_ref(),
+                        shader,
+                    ))
                 })?;
         Ok((pipeline, layout, hit))
     }

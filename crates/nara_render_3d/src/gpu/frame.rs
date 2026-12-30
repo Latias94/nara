@@ -691,7 +691,7 @@ impl FrameData {
         pipelines: &Pipelines,
         id: RenderViewId,
         key: PbrViewLayoutKey,
-        fog: (&wgpu::TextureView, Option<GpuAllocationId>),
+        fog: (Option<&wgpu::TextureView>, Option<GpuAllocationId>),
         (lighting, motion): (
             Option<&PbrLightingBindings>,
             Option<&super::motion::MotionGeometry>,
@@ -744,7 +744,7 @@ impl FrameData {
         if key.shading() {
             residency[2] = fog.1;
             entries.extend([
-                froxel_lut_entry(21, fog.0),
+                froxel_lut_entry(21, fog.0.required("unsupported froxel storage binding")?),
                 view.surface.entry(SURFACE_VIEW_BINDING, &self.buffer),
             ]);
         }

@@ -4,6 +4,7 @@
 use crate::gpu::GpuResult;
 mod atlas;
 mod baker;
+pub(super) use baker::supported;
 mod cache;
 mod capture;
 mod environment_map;

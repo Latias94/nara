@@ -115,6 +115,13 @@ pub(super) struct PipelineGroup {
     passes: HashMap<PassPipeline, PreparedPipeline>,
 }
 
+impl PassPipeline {
+    fn speculative(self) -> bool {
+        self.mesh()
+            .is_some_and(|mesh| mesh.stream != super::VertexStream::Rest)
+    }
+}
+
 impl PipelineGroup {
     fn covers(
         &self,
@@ -129,6 +136,12 @@ impl PipelineGroup {
                     return true;
                 }
                 let pass = pass.for_tier(self.material.tier);
+                if !self.passes.contains_key(&pass)
+                    && pass.speculative()
+                    && pipelines.check(pass, &self.material, Some(shader)).is_err()
+                {
+                    return true;
+                }
                 if live {
                     pass.mrt_variants().all(|variant| {
                         self.passes.contains_key(&variant)
@@ -720,11 +733,15 @@ impl Pipelines {
         if let Some(active) = active.filter(|active| active.covers(shader, passes, live, self)) {
             return Poll::Ready(Ok(Arc::clone(active)));
         }
+        let material = MaterialPipelineKey::custom(shader);
         let passes = passes
             .iter()
             .copied()
             .filter(|pass| pass.uses_hooks(shader))
-            .map(|pass| pass.for_tier(shader.options().tier));
+            .map(|pass| pass.for_tier(shader.options().tier))
+            .filter(|pass| {
+                !pass.speculative() || self.check(*pass, &material, Some(shader)).is_ok()
+            });
         // A live group must stay drawable across output changes while a replacement validates.
         let passes = if live {
             let pipelines = &*self;

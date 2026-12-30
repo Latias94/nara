@@ -48,6 +48,13 @@ pub fn contact_shadow_layout(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
+pub(super) fn check(gpu: &nara_render_core::gpu::GpuContext) -> GpuResult {
+    use super::binding_budget::{formats, storage};
+    storage(&[contact_shadow_layout(25)], |f| formats(gpu, f)).map_err(|e| {
+        nara_render_core::gpu::WgpuRenderError::Device(format!("3D contact shadow: {e:?}"))
+    })
+}
+
 /// Neutral one-texel values shared by stock and extension lighting layouts.
 pub struct ScreenLightingFallbacks {
     /// RGB irradiance is zero and alpha visibility is one.

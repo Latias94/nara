@@ -23,6 +23,7 @@ struct RequestInput {
 
 #[derive(Clone, Copy, PartialEq)]
 struct RequestShape {
+    pre_skin: bool,
     deformable: bool,
     uses_tier2: bool,
     demand: MeshPsoDemand,
@@ -35,6 +36,7 @@ pub(in crate::gpu) struct MaterialRequests {
     pub(in crate::gpu) concrete: Option<super::Concrete>,
     pub(in crate::gpu) indirect_shadows: bool,
     lit: bool,
+    pub(in crate::gpu) pre_skin: bool,
     inputs: Vec<RequestInput>,
     previous: Vec<RequestInput>,
     views: Vec<(CameraShading3d, bool, bool, bool)>,
@@ -252,6 +254,7 @@ impl MaterialRequests {
             self.specialization
         };
         let shape = RequestShape {
+            pre_skin: self.pre_skin,
             deformable: draw.multi.is_none()
                 && (draw.mesh.0.attributes().skin.is_some()
                     || !draw.mesh.0.morph_targets().is_empty()),
@@ -378,7 +381,7 @@ impl RequestShape {
         self.demand
             .resolve(scene_color)
             .visit(spec, None, &mut emit);
-        if self.deformable {
+        if self.pre_skin && self.deformable {
             let mut direct = self.demand;
             direct.mesh.indirect = false;
             let baked = direct
@@ -393,5 +396,50 @@ impl RequestShape {
                     .visit(spec, None, emit);
             }
         }
+    }
+}
+
+#[test]
+fn single_vertex_buffer_preserves_rest_material_request() {
+    use super::{MeshPipeline, VertexStream};
+    for buffers in [1, 4] {
+        let limits = nara_render_core::gpu::device_capability_limits(
+            &wgpu::Limits {
+                max_vertex_buffers: buffers,
+                ..Default::default()
+            },
+            wgpu::DownlevelFlags::all(),
+            wgpu::Features::empty(),
+        );
+        let shape = RequestShape {
+            pre_skin: crate::gpu::skinning::supported(&limits),
+            deformable: true,
+            uses_tier2: false,
+            spec: Default::default(),
+            demand: MeshPsoDemand {
+                mesh: MeshPipeline {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    alpha: nara_pbr_shader::PsoAlphaMode::Opaque,
+                    dithered: false,
+                    double_sided: false,
+                    reflected: false,
+                    indirect: false,
+                    has_aux: false,
+                    stream: VertexStream::Rest,
+                },
+                pass: DrawPass::Motion(crate::MsaaSamples::Off, false),
+                transmission: false,
+                transparent_with_z_write: false,
+                wireframe: false,
+                cloud: false,
+                view_reflected: false,
+                indirect_lod_dither: false,
+                occluded: false,
+            },
+        };
+        let mut streams = vec![];
+        shape.visit(false, |pass| streams.push(pass.mesh().unwrap().stream));
+        assert!(streams[0] == VertexStream::Rest);
+        assert_eq!(streams.len(), if buffers == 1 { 1 } else { 3 });
     }
 }
