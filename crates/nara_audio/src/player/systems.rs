@@ -20,6 +20,9 @@ pub fn setup_audio(world: &mut World, mixer: AudioMixer) {
             rebase_doppler.in_set(OriginRebaseHandlerSet::Audio),
         );
     }
+    world
+        .get_resource_or_init::<crate::mixer::OutputGenerations>()
+        .track(&mixer.pump);
     world.insert_resource(mixer);
 }
 
@@ -148,7 +151,7 @@ impl AudioPlayerUpdate<'_, '_> {
                 // Replay never kills, despawns or retargets a live presentation voice.
                 continue;
             }
-            if !simulation && playback.finish_pending {
+            if !simulation && !playback.finishes.is_empty() {
                 playback.notify_end(entity, player, &mut self.commands);
             }
             if clock.is_some_and(|mode| player.clock_mode != mode) {
@@ -276,6 +279,10 @@ impl AudioPlayerUpdate<'_, '_> {
                     self.states.as_deref(),
                     &self.mixer,
                     budget::Tick {
+                        product: self
+                            .server
+                            .as_ref()
+                            .and_then(|s| s.product(player.clip.id())),
                         delta,
                         virtualizes,
                         direct: clock.is_none() && !simulation,
@@ -328,7 +335,7 @@ pub fn reconcile_audio_voices(mut update: AudioPlayerUpdate) {
     }
     update.candidates.clear();
     for (entity, player, mut playback, ..) in &mut update.players {
-        if playback.finish_pending {
+        if !playback.finishes.is_empty() {
             playback.notify_end(entity, player, &mut update.commands);
         }
         playback.enqueue(

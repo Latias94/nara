@@ -74,11 +74,14 @@ fn failed_first_packet_and_worker_creation_release_reservations() {
         AudioStreamError::Decode("first packet".into()),
         AudioStreamError::DecoderThread(io::Error::other("spawn")),
     ] {
+        let reason = error.rejection();
         let failed = m
             .sound_bus(&AudioBusId::BGM)
             .unwrap()
             .play_stream(FailedDecoder(error), 1.);
         assert!(matches!(failed, Err(VoiceError::IntoSoundError(_))));
+        assert_eq!(m.voice_decisions().last().unwrap().reason, reason);
+        assert_ne!(reason, crate::VoiceDecisionReason::DecoderLimit);
         assert_eq!(m.voice_totals().streaming, 0);
         assert_eq!(m.render_control().unwrap().outstanding_resources(), 0);
     }

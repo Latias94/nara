@@ -29,6 +29,9 @@ pub enum VideoError {
     UnsupportedCodec,
     UnsupportedColorTransfer,
     Decoder,
+    DecoderStalled,
+    InsufficientOutputWindow { required: usize },
+    InsufficientInputWindow { required: usize },
     StaleGeneration,
     InvalidPacket,
 }
@@ -238,6 +241,14 @@ pub struct DecoderCapabilities {
     pub max_size: u32,
     pub max_frames: usize,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DecoderWait {
+    #[default]
+    NoProgress,
+    Input,
+    ExternalLease,
+    Callback,
+}
 /// Output credit includes callbacks and buffered output. Implementations must not
 /// produce more frames than the latest credit, even between calls to poll_frame.
 pub trait VideoDecoder {
@@ -245,6 +256,17 @@ pub trait VideoDecoder {
     fn capabilities(&self) -> DecoderCapabilities;
     fn configure(&mut self, config: &VideoStreamConfig) -> Result<(), VideoError>;
     fn set_output_credit(&mut self, frames: usize);
+    /// A backend with a pending callback must provide its own bounded timeout.
+    fn wait_reason(&self) -> DecoderWait {
+        DecoderWait::NoProgress
+    }
+    fn minimum_output_window(&self) -> usize {
+        1
+    }
+    /// Compressed packets required to make progress before any output is available.
+    fn minimum_input_window(&self) -> usize {
+        1
+    }
     /// Compressed packets still waiting inside the decoder (count, bytes).
     fn pending_packets(&self) -> (usize, usize) {
         (0, 0)

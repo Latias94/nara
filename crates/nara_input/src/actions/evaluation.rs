@@ -179,13 +179,8 @@ impl<'a> BindingEvaluator<'a> {
             self.maps.get(seat)
         };
         map.into_iter().flat_map(move |map| {
-            ordered(
-                self.maps,
-                seat,
-                map,
-                map.definition().affected_by_input(input),
-            )
-            .filter_map(move |slot| self.candidate(seat, map, slot, navigation, false))
+            ordered(self.maps, seat, map, input, None, navigation)
+                .filter_map(move |slot| self.candidate(seat, map, slot, navigation, false))
         })
     }
     pub fn effective_bindings<'q>(

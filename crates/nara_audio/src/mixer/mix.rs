@@ -2,6 +2,26 @@ use super::{plan::*, *};
 use crate::{AudioBusDef, AudioGraphError, AudioMixAsset, AudioMixSnapshot};
 use std::sync::atomic::AtomicU32;
 
+pub(super) struct PendingGraph {
+    graph: AudioMixGraph,
+    plan: RenderPlan,
+    format: DspFormat,
+    requested: usize,
+    ack: Arc<AtomicU32>,
+    runtime_bus: Option<AudioBusId>,
+}
+
+impl PendingGraph {
+    pub(super) fn removes(&self, id: &AudioBusId) -> bool {
+        !self
+            .graph
+            .source
+            .buses
+            .iter()
+            .any(|b| b.name == id.as_str())
+    }
+}
+
 impl AudioMixer {
     /// Runtime topology edits start with the latest control targets. A dry mixer
     /// enters the same compiled schedule when it receives its first sidechain.
@@ -61,6 +81,8 @@ impl AudioMixer {
 
     /// Validate the complete replacement before publishing any controls. A structural
     /// revision owns independent processors and delay lines through retirement.
+    /// Under memory pressure success accepts the replacement for publication by
+    /// subsequent sync_dsp calls. Check graph_change_pending before editing again.
     pub fn apply_mix(&mut self, mix: &AudioMixAsset) -> Result<(), AudioError> {
         let mut source = mix.source().clone();
         if source.reverb_sends.len() > self.sends.capacity() {
@@ -106,6 +128,13 @@ impl AudioMixer {
         self.install_graph(graph)
     }
     pub(super) fn install_graph(&mut self, graph: AudioMixGraph) -> Result<(), AudioError> {
+        self.install_topology(graph, None)
+    }
+    pub(super) fn install_topology(
+        &mut self,
+        graph: AudioMixGraph,
+        runtime_bus: Option<AudioBusId>,
+    ) -> Result<(), AudioError> {
         drop(self.render_control()?);
         drop(self.admission()?);
         self.reap_dsp();
@@ -117,7 +146,7 @@ impl AudioMixer {
             .as_ref()
             .map_or(&self.dry.exchange, |g| &g.exchange)
             .load(Ordering::Acquire);
-        if release == RELEASING {
+        if self.pending_graph.is_some() || matches!(release, RELEASE | RELEASING) {
             return Err(AudioError::GraphReleaseTimeout);
         }
         let same = release != RELEASED
@@ -156,7 +185,8 @@ impl AudioMixer {
                 format,
             ));
         }
-        let mut muted = release == RELEASED;
+        let muted =
+            release == RELEASED && self.graph.as_ref().is_none_or(|old| old.format == format);
         if let Err(error) = budget.check(requested) {
             let (ack, bytes) = if let Some(old) = &self.graph {
                 if same || old.format != format {
@@ -179,15 +209,70 @@ impl AudioMixer {
                 .compare_exchange(RUNNING, RELEASE, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                self.backend.graph_boundary(format.sample_rate());
+                #[cfg(test)]
+                let defer = self.graph.is_some() && self.dry.delay_receipt.load(Ordering::Acquire);
+                #[cfg(not(test))]
+                let defer = false;
+                if !defer {
+                    self.backend.graph_boundary(format.sample_rate());
+                }
             }
-            if !wait_for_release(&ack)? {
-                return Err(error);
-            }
+            self.pending_graph = Some(PendingGraph {
+                graph,
+                plan,
+                format,
+                requested,
+                ack,
+                runtime_bus,
+            });
             self.reap_dsp();
-            budget.check(requested)?;
-            muted = true;
+            return self.poll_graph_release();
         }
+        self.publish_graph(graph, plan, format, same, muted, runtime_bus)
+    }
+
+    /// An accepted mix can span several callback boundaries under memory pressure.
+    pub fn graph_change_pending(&self) -> bool {
+        self.pending_graph.is_some()
+    }
+
+    fn poll_graph_release(&mut self) -> Result<(), AudioError> {
+        let Some(pending) = &self.pending_graph else {
+            return Ok(());
+        };
+        if pending.ack.load(Ordering::Acquire) != RELEASED {
+            return Ok(());
+        }
+        self.reap_dsp();
+        let PendingGraph {
+            graph,
+            plan,
+            format,
+            requested,
+            runtime_bus,
+            ..
+        } = self.pending_graph.take().unwrap();
+        let budget = self.master.effects.budget();
+        if format != budget.format() {
+            return self.install_topology(graph, runtime_bus);
+        }
+        budget.check(requested)?;
+        drop(self.render_control()?);
+        drop(self.admission()?);
+        self.publish_graph(graph, plan, format, false, true, runtime_bus)
+    }
+
+    fn publish_graph(
+        &mut self,
+        graph: AudioMixGraph,
+        plan: RenderPlan,
+        format: DspFormat,
+        same: bool,
+        muted: bool,
+        runtime_bus: Option<AudioBusId>,
+    ) -> Result<(), AudioError> {
+        let source = &graph.source;
+        let budget = self.master.effects.budget().clone();
         let exchange = Arc::new(AtomicU32::new(RUNNING));
         let params = graph.parameters(format.sample_rate());
         let mut prepared = None;
@@ -202,6 +287,18 @@ impl AudioMixer {
             if let Some(bus) = self.buses.get(b.name.as_str()) {
                 slots.insert(b.name.clone(), bus.index);
                 used[bus.index] = true;
+            }
+        }
+        {
+            let pool = self.admission()?;
+            if self
+                .buses
+                .values()
+                .any(|bus| !used[bus.index] && pool.has_voice(bus.index))
+            {
+                return Err(
+                    AudioGraphError::InvalidParameter("removed bus has live voices").into(),
+                );
             }
         }
         let mut vacant = used
@@ -311,7 +408,7 @@ impl AudioMixer {
                         AudioBusId::new(name.clone()),
                         AudioBus {
                             binding: node.binding.clone(),
-                            authored: true,
+                            authored: runtime_bus.as_ref().is_none_or(|id| id.as_str() != name),
                             mix,
                             parent,
                             voices,
@@ -456,6 +553,10 @@ impl AudioMixer {
         ))
     }
     pub(super) fn sync_graph(&mut self) -> Result<(), AudioError> {
+        if self.pending_graph.is_some() {
+            self.reap_dsp();
+            return self.poll_graph_release();
+        }
         // A claimed dry release cannot be cancelled. If its receipt arrived
         // after timeout, rebuild the last committed controls just like a retired DAG.
         let rebuild = match &self.graph {
@@ -563,30 +664,18 @@ impl AudioMixer {
 
 // A callback which claimed RELEASE owns the old plan until RELEASED. Leave the
 // exchange intact on timeout so a late receipt can still be reaped on retry.
-fn wait_for_release(ack: &AtomicU32) -> Result<bool, AudioError> {
-    #[cfg(not(target_family = "wasm"))]
-    {
-        let until = std::time::Instant::now() + Duration::from_millis(20);
-        while matches!(ack.load(Ordering::Acquire), RELEASE | RELEASING)
-            && std::time::Instant::now() < until
-        {
-            std::thread::yield_now();
-        }
-    }
-    match ack.compare_exchange(RELEASE, RUNNING, Ordering::AcqRel, Ordering::Acquire) {
-        Ok(_) => Ok(false),
-        Err(RELEASED) => Ok(true),
-        Err(_) => Err(AudioError::GraphReleaseTimeout),
-    }
-}
 #[test]
 fn claimed_graph_release_is_bounded_and_accepts_late_receipt() {
-    let ack = AtomicU32::new(RELEASING);
+    let mut mixer = AudioMixer::mock().unwrap();
+    let ack = mixer.dry.exchange.clone();
+    ack.store(RELEASING, Ordering::Release);
+    let graph = || AudioMixGraph::compile(&crate::AudioMixSource::default()).unwrap();
     assert!(matches!(
-        wait_for_release(&ack),
+        mixer.install_graph(graph()),
         Err(AudioError::GraphReleaseTimeout)
     ));
     assert_eq!(ack.load(Ordering::Acquire), RELEASING);
     ack.store(RELEASED, Ordering::Release);
-    assert!(wait_for_release(&ack).unwrap());
+    mixer.install_graph(graph()).unwrap();
+    assert_eq!(mixer.graph_generation(), 1);
 }

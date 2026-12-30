@@ -37,6 +37,7 @@ pub struct AudioVoiceDiagnostics {
 }
 
 pub(super) struct Tick {
+    pub product: Option<nara_asset::AssetProductRef>,
     pub delta: Duration,
     pub direct: bool,
     pub virtualizes: bool,

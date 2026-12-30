@@ -74,6 +74,9 @@ impl PlatformCommands {
         generation: u64,
         command: PlatformCommand,
     ) -> Result<PlatformRequestId, PlatformError> {
+        if let PlatformCommand::Cloud(request) = &command {
+            request.validate()?;
+        }
         if let PlatformCommand::Presence(new) = &command {
             for (id, old) in &mut self.pending {
                 if id.provider_id == provider

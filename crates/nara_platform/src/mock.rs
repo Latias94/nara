@@ -73,11 +73,13 @@ impl State {
 pub struct MockPlatformAdapter {
     provider: String,
     state: Rc<RefCell<State>>,
+    clock: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 impl MockPlatformAdapter {
     pub fn new(provider: impl Into<String>) -> Self {
         Self {
             provider: provider.into(),
+            clock: Default::default(),
             state: Rc::new(RefCell::new(State {
                 status: CapabilityStatus::Available,
                 ..Default::default()
@@ -91,6 +93,8 @@ impl MockPlatformAdapter {
     pub fn switch_account(&self) {
         let mut s = self.state.borrow_mut();
         s.generation += 1;
+        self.clock
+            .store(s.generation, std::sync::atomic::Ordering::Release);
         s.presence.clear()
     }
     pub fn physical_attempts(&self) -> u64 {
@@ -160,8 +164,8 @@ impl PlatformAdapter for MockPlatformAdapter {
     fn provider(&self) -> String {
         self.provider.clone()
     }
-    fn account_generation(&self) -> u64 {
-        self.state.borrow().generation
+    fn account_clock(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+        self.clock.clone()
     }
     fn capabilities(&self) -> PlatformCapabilities {
         let c = self.state.borrow().status;
@@ -237,6 +241,7 @@ impl CloudStorageService for MockPlatformAdapter {
         request: CloudRequest,
     ) -> Result<(), PlatformError> {
         let mut s = self.state.borrow_mut();
+        request.validate()?;
         let generation = id.account_generation;
         let reply = match request {
             CloudRequest::Get { slot } => {

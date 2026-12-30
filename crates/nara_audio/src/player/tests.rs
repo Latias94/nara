@@ -604,6 +604,7 @@ fn idle_and_finished_players_skip_zone_scans_and_send_updates() {
     let pose = GlobalTransform::IDENTITY;
     let listener = ListenerPose3d::from_global(&pose, None).unwrap();
     let tick = || budget::Tick {
+        product: None,
         delta: Duration::ZERO,
         virtualizes: false,
         direct: true,

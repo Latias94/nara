@@ -11,12 +11,51 @@ use std::sync::{
 const TELEMETRY_HISTORY_CAP: usize = 240;
 const TELEMETRY_ATTEMPT_WINDOW: usize = 4096;
 
+/// Every writer, including late renderer reports, invalidates cached captures.
+#[derive(Debug)]
+pub struct FrameHistory {
+    samples: VecDeque<FrameSample>,
+    revision: u64,
+    observed: std::sync::atomic::AtomicBool,
+}
+impl FrameHistory {
+    fn change(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        *self.observed.get_mut() = false;
+    }
+    // Opening a frame starts one revision. Fixed steps and finish can keep
+    // writing it until a capture exposes an intermediate sample.
+    fn current_mut(&mut self) -> Option<&mut FrameSample> {
+        if *self.observed.get_mut() {
+            self.change();
+        }
+        self.samples.back_mut()
+    }
+    fn capture_revision(&self) -> u64 {
+        self.observed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.revision
+    }
+}
+impl std::ops::Deref for FrameHistory {
+    type Target = VecDeque<FrameSample>;
+    fn deref(&self) -> &Self::Target {
+        &self.samples
+    }
+}
+impl std::ops::DerefMut for FrameHistory {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.change();
+        &mut self.samples
+    }
+}
+
 #[derive(Debug, nara_ecs::Resource)]
 pub struct RuntimeTelemetry {
     pub frame: Option<FrameKey>,
-    pub history: VecDeque<FrameSample>,
+    pub history: FrameHistory,
     pub steps: Vec<RollbackStepKey>,
-    pub revision: u64,
+    gpu_epochs: GpuEpochs,
     current_step: u32,
     attempts_ring: Box<[Option<(u64, u32)>]>,
     attempts_max_tick: Option<u64>,
@@ -47,9 +86,13 @@ impl Default for RuntimeTelemetry {
     fn default() -> Self {
         Self {
             frame: None,
-            history: VecDeque::with_capacity(TELEMETRY_HISTORY_CAP),
+            history: FrameHistory {
+                samples: VecDeque::with_capacity(TELEMETRY_HISTORY_CAP),
+                revision: 0,
+                observed: Default::default(),
+            },
             steps: Vec::with_capacity(16),
-            revision: 0,
+            gpu_epochs: Default::default(),
             current_step: 0,
             attempts_ring: vec![None; TELEMETRY_ATTEMPT_WINDOW].into_boxed_slice(),
             attempts_max_tick: None,
@@ -91,17 +134,36 @@ impl RuntimeTelemetry {
         } else {
             Measurement::Measured(total.completed)
         });
-        if let Some(f) = self.history.iter_mut().find(|f| f.key == key)
-            && f.gpu_ns != next
+        if let Some(i) = self
+            .history
+            .iter()
+            .position(|f| f.key == key && f.gpu_ns != next)
         {
-            f.gpu_ns = next;
-            self.revision += 1;
+            self.history[i].gpu_ns = next;
+        }
+    }
+    /// A device retires only after all its owners exit. MAX closes the session.
+    pub fn retire_gpu_through(&mut self, session: u64, epoch: u64) {
+        self.gpu_epochs.retire((session, epoch));
+        self.evicted_through
+            .retain(|&k, _| !self.gpu_epochs.retired(k));
+        for i in 0..self.submissions.len() {
+            let (key, ticket, status) = self.submissions[i];
+            if status == Measurement::Pending
+                && self.gpu_epochs.retired((key.session_epoch, ticket.epoch))
+            {
+                let state = Measurement::Expired(ReasonCode::EpochReplaced);
+                self.submissions[i].2 = state;
+                self.gpu_owners.remove(&(key.session_epoch, ticket));
+                self.credit_gpu(key, state);
+            }
         }
     }
     /// Admit a report once. Keep the public ticket history independent of frame totals.
     pub fn register_gpu(&mut self, owner: u64, key: FrameKey, ticket: SubmissionTicket) -> bool {
         let session = key.session_epoch;
-        if !self.history.iter().any(|f| f.key == key)
+        if self.gpu_epochs.retired((session, ticket.epoch))
+            || !self.history.iter().any(|f| f.key == key)
             || self
                 .evicted_through
                 .get(&(session, ticket.epoch))
@@ -113,9 +175,20 @@ impl RuntimeTelemetry {
         {
             return false;
         }
+        if !self.gpu_epochs.admit((session, ticket.epoch), 1024) {
+            return false;
+        }
         while self.submissions.len() >= 1024 {
-            let (old, id, status) = self.submissions.pop_front().unwrap();
+            let index = self
+                .submissions
+                .iter()
+                .position(|(_, _, s)| *s != Measurement::Pending)
+                .unwrap_or(0);
+            let (old, id, status) = self.submissions.remove(index).unwrap();
             self.gpu_owners.remove(&(old.session_epoch, id));
+            if self.gpu_epochs.retired((old.session_epoch, id.epoch)) {
+                continue;
+            }
             let watermark = self
                 .evicted_through
                 .entry((old.session_epoch, id.epoch))
@@ -174,20 +247,25 @@ impl RuntimeTelemetry {
         }
     }
     pub fn presented(&mut self, key: FrameKey, wait: u64, at: Option<Instant>) {
-        if let Some(f) = self.history.iter_mut().find(|f| f.key == key) {
-            f.present_wait_ns = Measurement::Measured(wait);
-            if let Some(now) = at
-                && let Some(last) = self.last_present.replace(now)
-            {
-                f.present_interval_ns =
-                    Measurement::Measured(now.saturating_duration_since(last).as_nanos() as u64);
-            }
+        let Some(i) = self.history.iter().position(|f| f.key == key) else {
+            return;
+        };
+        let mut frame = self.history[i];
+        frame.present_wait_ns = Measurement::Measured(wait);
+        if let Some(now) = at
+            && let Some(last) = self.last_present.replace(now)
+        {
+            frame.present_interval_ns =
+                Measurement::Measured(now.saturating_duration_since(last).as_nanos() as u64);
+        }
+        if frame != self.history[i] {
+            self.history[i] = frame;
         }
     }
     pub fn capture(&self) -> PerfCapture {
         PerfCapture {
             capture_id: self.frame.map_or(0, |f| f.session_epoch),
-            revision: self.revision,
+            revision: self.history.capture_revision(),
             frames: self.history.iter().copied().collect(),
         }
     }
@@ -220,6 +298,11 @@ impl RuntimeTelemetry {
             source: FrameSource::Runtime(epoch),
             sequence: t.frame.map_or(1, |f| f.sequence + 1),
         };
+        if let Some(old) = t.frame
+            && old.session_epoch < epoch
+        {
+            t.retire_gpu_through(old.session_epoch, u64::MAX);
+        }
         t.frame = Some(key);
         t.steps.clear();
         t.current_step = 0;
@@ -228,7 +311,7 @@ impl RuntimeTelemetry {
             t.overflow_start = t.pool.overflow_count();
         }
         if t.history.len() >= TELEMETRY_HISTORY_CAP
-            && let Some(old) = t.history.pop_front()
+            && let Some(old) = t.history.samples.pop_front()
         {
             t.gpu_totals.remove(&old.key);
             while t
@@ -259,11 +342,11 @@ impl RuntimeTelemetry {
         let Some(mut t) = world.get_resource_mut::<Self>() else {
             return;
         };
-        if let Some(f) = t.history.back_mut() {
+        if let Some(f) = t.history.current_mut() {
             f.cpu_work_ns = Measurement::Measured(ns);
             f.entity_count = Measurement::Measured(entities);
         }
-        t.revision += 1;
+
         #[cfg(feature = "profiling")]
         {
             t.overflow_count = t.pool.overflow_count().saturating_sub(t.overflow_start);
@@ -276,15 +359,22 @@ impl RuntimeTelemetry {
             });
         }
     }
+    fn observe_tick(&mut self, tick: u64) -> bool {
+        if self.attempts_max_tick.is_none_or(|max| tick > max) {
+            self.attempts_max_tick = Some(tick);
+            self.expired_through = tick.checked_sub(TELEMETRY_ATTEMPT_WINDOW as u64);
+        }
+        self.expired_through.is_none_or(|end| tick > end)
+    }
     pub(crate) fn step(world: &mut World) {
         let tick = world.resource::<FixedTime>().tick();
         let Some(mut t) = world.get_resource_mut::<Self>() else {
             return;
         };
         let Some(frame_key) = t.frame else { return };
-        let expired = t.expired_through.is_some_and(|n| tick <= n);
+        let expired = !t.observe_tick(tick);
         t.current_step = 0;
-        if let Some(f) = t.history.back_mut() {
+        if let Some(f) = t.history.current_mut() {
             f.fixed_tick = tick;
             f.fixed_steps += 1;
             f.replay_history_incomplete |= expired;
@@ -292,16 +382,6 @@ impl RuntimeTelemetry {
         if expired {
             t.expired_steps += 1;
             return;
-        }
-        if let Some(max_tick) = t.attempts_max_tick {
-            if tick > max_tick {
-                t.attempts_max_tick = Some(tick);
-                if let Some(evict) = tick.checked_sub(TELEMETRY_ATTEMPT_WINDOW as u64) {
-                    t.expired_through = Some(t.expired_through.map_or(evict, |cur| cur.max(evict)));
-                }
-            }
-        } else {
-            t.attempts_max_tick = Some(tick);
         }
         let slot = &mut t.attempts_ring[(tick as usize) & (TELEMETRY_ATTEMPT_WINDOW - 1)];
         let attempt = match *slot {
@@ -324,7 +404,7 @@ impl RuntimeTelemetry {
         } else {
             t.expired_steps += 1;
         }
-        if let Some(f) = t.history.back_mut() {
+        if let Some(f) = t.history.current_mut() {
             f.replay_steps += u32::from(attempt > 0);
         }
     }
@@ -333,7 +413,7 @@ impl RuntimeTelemetry {
             t.current_step = 0;
         }
         if let Some(mut t) = world.get_resource_mut::<Self>()
-            && let Some(f) = t.history.back_mut()
+            && let Some(f) = t.history.current_mut()
         {
             f.fixed_sim_ns = Measurement::Measured(
                 f.fixed_sim_ns
@@ -461,6 +541,96 @@ mod tests {
 #[cfg(test)]
 mod regression {
     use super::*;
+    #[test]
+    fn frame_revision_batches_unobserved_writes_and_seals_intermediate_captures() {
+        let mut world = World::new();
+        world.init_resource::<RuntimeTelemetry>();
+        world.init_resource::<FixedTime>();
+        RuntimeTelemetry::open(&mut world);
+        RuntimeTelemetry::step(&mut world);
+        RuntimeTelemetry::finish(&mut world, Instant::now());
+        assert_eq!(world.resource::<RuntimeTelemetry>().capture().revision, 1);
+        RuntimeTelemetry::open(&mut world);
+        let opened = world.resource::<RuntimeTelemetry>().capture();
+        assert_eq!(opened.revision, 2);
+        RuntimeTelemetry::step(&mut world);
+        assert_eq!(world.resource::<RuntimeTelemetry>().capture().revision, 3);
+        RuntimeTelemetry::finish(&mut world, Instant::now());
+        assert_eq!(world.resource::<RuntimeTelemetry>().capture().revision, 4);
+    }
+    #[test]
+    fn late_present_changes_capture_revision() {
+        let mut t = RuntimeTelemetry::default();
+        t.history.push_back(FrameSample::default());
+        let before = t.capture();
+        t.presented(FrameKey::default(), 12, Some(Instant::now()));
+        let after = t.capture();
+        assert!(after.revision > before.revision);
+        assert_eq!(after.frames[0].present_wait_ns, Measurement::Measured(12));
+        assert_eq!(after.revision, t.capture().revision);
+    }
+    #[test]
+    fn first_high_tick_protects_its_ring_slot() {
+        let mut world = World::new();
+        world.init_resource::<RuntimeTelemetry>();
+        RuntimeTelemetry::open(&mut world);
+        for tick in [5000, 904, 5000] {
+            let mut fixed = FixedTime::default();
+            for _ in 0..tick {
+                fixed.advance_tick(FixedTime::DEFAULT_TIMESTEP);
+            }
+            world.insert_resource(fixed);
+            RuntimeTelemetry::step(&mut world);
+        }
+        let t = world.resource::<RuntimeTelemetry>();
+        assert_eq!(t.expired_steps, 1);
+        assert_eq!(t.steps[1].attempt, 1);
+    }
+    #[test]
+    fn live_old_device_survives_short_lived_device_churn() {
+        let mut t = RuntimeTelemetry::default();
+        t.history.push_back(FrameSample::default());
+        let key = FrameKey::default();
+        let ticket = |epoch| SubmissionTicket { epoch, serial: 1 };
+        assert!(t.register_gpu(1, key, ticket(1)));
+        for epoch in 2..2100 {
+            assert!(t.register_gpu(2, key, ticket(epoch)));
+            t.retire_gpu_through(0, epoch);
+        }
+        assert_eq!(t.submissions[0].2, Measurement::Pending);
+        t.resolve_gpu(1, 1, |_, _| Measurement::Measured(8));
+        assert_eq!(t.submissions[0].2, Measurement::Measured(8));
+        assert!(t.register_gpu(
+            1,
+            key,
+            SubmissionTicket {
+                epoch: 1,
+                serial: 2
+            }
+        ));
+    }
+    #[test]
+    fn retired_gpu_prefix_cannot_reopen_from_late_reports() {
+        let mut t = RuntimeTelemetry::default();
+        t.history.push_back(FrameSample::default());
+        for epoch in 1..1100 {
+            assert!(t.register_gpu(
+                1,
+                FrameKey::default(),
+                SubmissionTicket { epoch, serial: 1 }
+            ));
+            t.retire_gpu_through(0, epoch);
+        }
+        assert!(t.evicted_through.is_empty() && t.gpu_owners.is_empty());
+        assert!(!t.register_gpu(
+            1,
+            FrameKey::default(),
+            SubmissionTicket {
+                epoch: 1,
+                serial: 2
+            }
+        ));
+    }
     #[test]
     fn two_query_owners_share_world_and_only_retire_their_own_epoch() {
         let mut world = World::new();

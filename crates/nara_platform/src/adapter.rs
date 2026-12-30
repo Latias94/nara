@@ -11,7 +11,13 @@ pub trait PlatformEventSource {
 /// Advance account generation monotonically before servicing a different account.
 pub trait PlatformAdapter: PlatformEventSource {
     fn provider(&self) -> PlatformProviderId;
-    fn account_generation(&self) -> u64;
+    /// Shared generation counter. Publish account changes before making the new
+    /// account visible, including changes between host polls.
+    fn account_clock(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64>;
+    fn account_generation(&self) -> u64 {
+        self.account_clock()
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
     fn capabilities(&self) -> PlatformCapabilities;
     fn identity(&mut self) -> Option<&mut dyn UserIdentityService> {
         None

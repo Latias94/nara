@@ -199,6 +199,22 @@ pub enum PlaybackState {
     Failed,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FinishedClipId {
+    Product(nara_asset::AssetProductRef),
+    Anonymous(u64),
+}
+// Keep only the most recent rollback window of unpresented one-shots.
+const FINISH_WINDOW: usize = 256;
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PendingFinish {
+    identity: FinishedClipId,
+    clip: Handle<AudioClip>,
+    content: u64,
+    generation: u64,
+    despawn: bool,
+}
+
 /// Transport and status for an [`AudioPlayer`], inserted automatically with the player.
 ///
 /// Transport methods set the next update's command. When called several times between updates,
@@ -213,7 +229,11 @@ pub struct AudioPlayback {
     residency: Residency,
     resync: bool,
     pub(super) clock_paused: bool,
-    finish_pending: bool,
+    generation: u64,
+    finishes: std::collections::VecDeque<PendingFinish>,
+    // Presentation only. Ordered generations collapse delivered tombstones
+    // into one watermark, independent of fixed checkpoint restoration.
+    delivered_through: u64,
     sends: SpatialSendLevels,
     transport: Option<Transport>,
     command: Option<PlaybackCommand>,
@@ -242,7 +262,6 @@ impl AudioPlayback {
     fn reset(&mut self, state: PlaybackState) {
         self.voice = None;
         self.residency = Residency::Pending;
-        self.finish_pending = state == PlaybackState::Finished;
         self.resync = false;
         self.transport = None;
         self.state = state;
@@ -317,7 +336,9 @@ struct PlayerVoice {
     paused_seek: Option<Duration>,
 }
 
-/// Fired when an ECS player's clip reaches its end, before optional despawn.
+/// Fired once per playback generation before optional despawn. Replaying an
+/// already delivered generation does not repeat presentation side effects.
+/// Simulation-only runs retain the most recent 256 unpresented finishes per player.
 #[derive(EntityEvent, Clone, Copy, Debug)]
 pub struct AudioFinished {
     pub entity: Entity,
@@ -392,6 +413,7 @@ pub struct AudioPlayerUpdate<'w, 's> {
     simulation: Option<Res<'w, nara_app::FixedSimulation>>,
     clips: Res<'w, Assets<AudioClip>>,
     states: Option<Res<'w, AssetStates>>,
+    server: Option<Res<'w, nara_asset::AssetServer>>,
     listeners: Query<'w, 's, (Entity, PoseQuery2d), With<AudioListener2d>>,
     listeners_3d: Query<'w, 's, ListenerQuery3d, With<AudioListener3d>>,
     listener_poses_3d: Option<Res<'w, AudioListenerPoses3d>>,
