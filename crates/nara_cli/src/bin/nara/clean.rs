@@ -1,7 +1,19 @@
-use super::{Outcome, Path, Report};
+use super::{Diagnostic, Execution, FailureKind, Outcome, Path, Report};
 use nara_project::workflow::clean::{self, CleanOptions};
 pub(super) fn run(project: &Path, options: CleanOptions) -> Outcome {
-    let summary = clean::run(project, options)?;
+    let (summary, error) = match clean::run(project, options) {
+        Ok(summary) => (summary, None),
+        Err(error) => (*error.summary, Some(error.source)),
+    };
+    let applied = summary.removed_any;
+    let mut execution = Execution::known(applied);
+    if summary
+        .skipped
+        .iter()
+        .any(|skip| skip.reason == "pending_wal")
+    {
+        execution = execution.recovery();
+    }
     let uncoordinated_estimate = summary.uncoordinated_estimate;
     let scopes = &summary.scopes;
     let mut text = if summary.cleaned.is_empty() && summary.reclaimed_files == 0 {
@@ -35,12 +47,22 @@ pub(super) fn run(project: &Path, options: CleanOptions) -> Outcome {
         "project": project,
         "dry_run": options.dry_run,
         "uncoordinated_estimate":uncoordinated_estimate,
-        "applied": !options.dry_run && (summary.reclaimed_files != 0 || !summary.cleaned.is_empty()),
+        "applied": applied,
         "scopes": scopes,
         "reclaimed_bytes": summary.reclaimed_bytes,
         "reclaimed_files": summary.reclaimed_files,
         "cleaned": summary.cleaned,
         "skipped": summary.skipped,
     });
-    Ok(Report::new(data).text(text))
+    let mut report = Report::new(data).text(text).executed(execution);
+    if let Some(error) = error {
+        report = report
+            .with(vec![Diagnostic::error(
+                "nara.clean.failed",
+                "clean",
+                error.to_string(),
+            )])
+            .failed(FailureKind::Tool);
+    }
+    Ok(report)
 }

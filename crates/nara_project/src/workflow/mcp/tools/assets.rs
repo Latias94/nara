@@ -104,6 +104,7 @@ pub(super) fn sprite_atlas(
                 &json!({"out":options.out, "size":[page.width, page.height], "sprites":sprites}),
                 &[],
             )
+            .executed(super::Execution::known(true))
         }
         Err(error) => asset_error(error),
     }

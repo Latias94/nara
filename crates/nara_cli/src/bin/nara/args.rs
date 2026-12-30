@@ -886,7 +886,8 @@ pub(super) fn parse_with(
     input: impl IntoIterator<Item = OsString>,
     out: &mut Global,
 ) -> Result<Command, ParseError> {
-    let args = input;
+    let args: Vec<_> = input.into_iter().collect();
+    nara_capture_args::check_globals(&args).map_err(ParseError::Usage)?;
     let parsed =
         Cli::try_parse_from(std::iter::once(OsString::from("nara")).chain(args)).map_err(|e| {
             if e.use_stderr() {
@@ -1023,6 +1024,12 @@ pub(super) fn parse_with(
         },
         CliCommand::Find(a) => {
             let topic = a.topic.as_deref().and_then(FindTopic::parse);
+            if topic.is_none() && a.query.is_some() {
+                return Err(ParseError::Usage(format!(
+                    "unknown find topic {}",
+                    a.topic.as_deref().unwrap_or_default()
+                )));
+            }
             Command::Find(FindQuery {
                 topic,
                 query: if topic.is_some() {

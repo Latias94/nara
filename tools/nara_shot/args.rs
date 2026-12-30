@@ -83,6 +83,7 @@ pub enum Command {
     Budget(Box<Options>, Option<PathBuf>),
 }
 pub fn parse(arguments: Vec<OsString>) -> Result<Command, String> {
+    nara_capture_args::check_globals(&arguments)?;
     let cli =
         match Cli::try_parse_from(std::iter::once(OsString::from("nara-shot")).chain(arguments)) {
             Ok(c) => c,

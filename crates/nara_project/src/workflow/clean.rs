@@ -50,11 +50,42 @@ pub struct CleanSummary {
     pub uncoordinated_estimate: bool,
     pub reclaimed_bytes: u64,
     pub reclaimed_files: u64,
+    pub removed_any: bool,
     pub cleaned: Vec<CleanEntry>,
     pub skipped: Vec<SkippedEntry>,
 }
 
 impl CleanSummary {
+    fn remove_dir_if_empty(&mut self, path: &Path) -> io::Result<()> {
+        match fs::remove_dir(path) {
+            Ok(()) => {
+                self.removed_any = true;
+                Ok(())
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+                ) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn remove_file_checked(&mut self, path: &Path, allow_busy: bool) -> io::Result<bool> {
+        match fs::remove_file(path) {
+            Ok(()) => {
+                self.removed_any = true;
+                Ok(true)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+            Err(error) if allow_busy && is_busy_error(&error) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     fn record_cleaned(&mut self, scope: &'static str, path: String, bytes: u64, files: u64) {
         self.reclaimed_bytes = self.reclaimed_bytes.saturating_add(bytes);
         self.reclaimed_files = self.reclaimed_files.saturating_add(files);
@@ -133,15 +164,6 @@ fn probe_lock(dir: &SafeDir, name: &str) -> io::Result<LockProbe> {
     }
 }
 
-fn remove_file_checked(path: &Path, allow_busy: bool) -> io::Result<bool> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
-        Err(error) if allow_busy && is_busy_error(&error) => Ok(false),
-        Err(error) => Err(error),
-    }
-}
-
 fn is_busy_error(error: &io::Error) -> bool {
     let common = matches!(
         error.kind(),
@@ -157,21 +179,6 @@ fn is_busy_error(error: &io::Error) -> bool {
     #[cfg(not(windows))]
     {
         common
-    }
-}
-
-fn remove_dir_if_empty(path: &Path) -> io::Result<()> {
-    match fs::remove_dir(path) {
-        Ok(()) => Ok(()),
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
-            ) =>
-        {
-            Ok(())
-        }
-        Err(error) => Err(error),
     }
 }
 
@@ -255,7 +262,7 @@ fn clean_dir_entries(
                     )?;
                     drop(child_dir);
                     if !dry_run && !result.had_skipped {
-                        let _ = remove_dir_if_empty(&child_path);
+                        let _ = summary.remove_dir_if_empty(&child_path);
                     }
                     result
                 }
@@ -301,7 +308,7 @@ fn clean_dir_entries(
                 continue;
             }
             let len = meta.len();
-            if dry_run || remove_file_checked(&child_path, allow_busy_skip)? {
+            if dry_run || summary.remove_file_checked(&child_path, allow_busy_skip)? {
                 stats.bytes = stats.bytes.saturating_add(len);
                 stats.files = stats.files.saturating_add(1);
             } else {
@@ -350,6 +357,38 @@ fn clean_locked_subdir(
             return Ok(true);
         }
     };
+    // Keep the lock outside the tree being removed. Create it even for older
+    // trash directories so the first editor operation cannot race this walk.
+    let _trash_guard = if scope == "trash" {
+        let probe = if dry_run {
+            probe_lock(parent, "trash.lock")?
+        } else {
+            match parent.lock_file("trash.lock") {
+                Ok(lock) => match lock.try_lock() {
+                    Ok(()) => LockProbe::Acquired(lock),
+                    Err(TryLockError::WouldBlock) => LockProbe::Busy,
+                    Err(TryLockError::Error(error)) => return Err(error),
+                },
+                Err(error) if is_link_io_error(&error) => LockProbe::Symlink,
+                Err(error) => return Err(error),
+            }
+        };
+        match probe {
+            LockProbe::Acquired(lock) => Some(lock),
+            LockProbe::Absent => None,
+            LockProbe::Busy | LockProbe::Symlink => {
+                let (reason, detail) = if matches!(probe, LockProbe::Busy) {
+                    ("active_lock", "editor trash operation is active")
+                } else {
+                    ("symlink", "refusing to follow trash.lock")
+                };
+                summary.record_skipped(scope, display_path.to_owned(), reason, detail);
+                return Ok(true);
+            }
+        }
+    } else {
+        None
+    };
     let child_path = parent_path.join(child_name);
     let mut guards = Vec::with_capacity(lock_files.len());
     let mut has_preserved_lock = false;
@@ -395,7 +434,7 @@ fn clean_locked_subdir(
     drop(guards);
     drop(dir);
     if !dry_run && !has_preserved_lock && !stats.had_skipped {
-        remove_dir_if_empty(&child_path)?;
+        summary.remove_dir_if_empty(&child_path)?;
     }
     if stats.files > 0 || (!has_preserved_lock && !stats.had_skipped) {
         summary.record_cleaned(scope, display_path.to_owned(), stats.bytes, stats.files);
@@ -481,7 +520,7 @@ fn clean_leased_dir(
             && meta.is_file()
         {
             let len = meta.len();
-            if dry_run || remove_file_checked(&lease_path, true)? {
+            if dry_run || summary.remove_file_checked(&lease_path, true)? {
                 stats.bytes = stats.bytes.saturating_add(len);
                 stats.files = stats.files.saturating_add(1);
             } else {
@@ -497,7 +536,7 @@ fn clean_leased_dir(
     }
     drop(slot);
     if !dry_run && !stats.had_skipped {
-        remove_dir_if_empty(child_path)?;
+        summary.remove_dir_if_empty(child_path)?;
     }
     Ok(stats)
 }
@@ -584,7 +623,7 @@ fn clean_rebuild_dir(
             && meta.is_file()
         {
             let len = meta.len();
-            if dry_run || remove_file_checked(&child_path, true)? {
+            if dry_run || summary.remove_file_checked(&child_path, true)? {
                 total_bytes = total_bytes.saturating_add(len);
                 total_files = total_files.saturating_add(1);
                 cleaned_any_gen = true;
@@ -601,7 +640,7 @@ fn clean_rebuild_dir(
     }
     drop(rebuild_dir);
     if !dry_run && !any_skipped {
-        remove_dir_if_empty(&rebuild_path)?;
+        summary.remove_dir_if_empty(&rebuild_path)?;
     }
     if cleaned_any_gen || !any_skipped {
         summary.record_cleaned(
@@ -763,7 +802,7 @@ fn clean_run_tier(
                     )?;
                     drop(sub);
                     if !dry_run && !stats.had_skipped {
-                        remove_dir_if_empty(&child_path)?;
+                        summary.remove_dir_if_empty(&child_path)?;
                     }
                     any_skipped |= stats.had_skipped;
                     if stats.files > 0 || !stats.had_skipped {
@@ -786,7 +825,7 @@ fn clean_run_tier(
             && meta.is_file()
         {
             let len = meta.len();
-            if dry_run || remove_file_checked(&child_path, true)? {
+            if dry_run || summary.remove_file_checked(&child_path, true)? {
                 summary.record_cleaned("run", child_display, len, 1);
             } else {
                 summary.record_skipped(
@@ -802,7 +841,7 @@ fn clean_run_tier(
 
     drop(run_dir);
     if !dry_run && !any_skipped {
-        remove_dir_if_empty(&run_path)?;
+        summary.remove_dir_if_empty(&run_path)?;
     }
     Ok(())
 }
@@ -890,7 +929,7 @@ fn clean_run_locks(
                 } else {
                     let len = file.metadata()?.len();
                     drop(file);
-                    if dry_run || remove_file_checked(&child_path, true)? {
+                    if dry_run || summary.remove_file_checked(&child_path, true)? {
                         bytes = bytes.saturating_add(len);
                         files = files.saturating_add(1);
                     } else {
@@ -908,7 +947,7 @@ fn clean_run_locks(
     }
     drop(locks_dir);
     if !dry_run && !preserved_locks && !any_skipped {
-        remove_dir_if_empty(&locks_path)?;
+        summary.remove_dir_if_empty(&locks_path)?;
     }
     if files > 0 || (!preserved_locks && !any_skipped) {
         summary.record_cleaned(
@@ -1047,7 +1086,7 @@ fn clean_save_journal_dir(
     drop(lock);
     drop(dir);
     if !dry_run && !has_lock && !stats.had_skipped {
-        remove_dir_if_empty(&journal_path)?;
+        summary.remove_dir_if_empty(&journal_path)?;
     }
     if stats.files > 0 || (!has_lock && !stats.had_skipped) {
         summary.record_cleaned(
@@ -1125,7 +1164,7 @@ fn clean_tx_dir(
     drop(lock);
     drop(dir);
     if !dry_run && !has_lock {
-        remove_dir_if_empty(&tx_path)?;
+        summary.remove_dir_if_empty(&tx_path)?;
     }
     if !has_lock {
         summary.record_cleaned("local", ProjectWorkspaceLayout::TX_REL.to_owned(), 0, 0);
@@ -1189,6 +1228,9 @@ fn clean_local_tier(
             Ok(false) => {}
         }
 
+        if name.eq_ignore_ascii_case("trash.lock") {
+            continue;
+        }
         if name == ProjectWorkspaceLayout::SAVE_JOURNAL_DIR && entry.is_dir {
             any_skipped |= clean_save_journal_dir(&local_dir, &local_path, dry_run, summary)?;
         } else if name == ProjectWorkspaceLayout::TX_DIR && entry.is_dir {
@@ -1216,7 +1258,7 @@ fn clean_local_tier(
             && meta.is_file()
         {
             let len = meta.len();
-            if dry_run || remove_file_checked(&child_path, true)? {
+            if dry_run || summary.remove_file_checked(&child_path, true)? {
                 summary.record_cleaned("local", child_display, len, 1);
             } else {
                 summary.record_skipped(
@@ -1232,7 +1274,7 @@ fn clean_local_tier(
 
     drop(local_dir);
     if !dry_run && !any_skipped {
-        remove_dir_if_empty(&local_path)?;
+        summary.remove_dir_if_empty(&local_path)?;
     }
     Ok(())
 }
@@ -1496,7 +1538,7 @@ fn clean_os_cache(
         }
         let len = file.metadata()?.len();
         drop(file);
-        if dry_run || remove_file_checked(&child_path, true)? {
+        if dry_run || summary.remove_file_checked(&child_path, true)? {
             bytes = bytes.saturating_add(len);
             files = files.saturating_add(1);
         } else {
@@ -1516,7 +1558,23 @@ fn clean_os_cache(
     Ok(())
 }
 
-pub fn run(project: &Path, options: CleanOptions) -> io::Result<CleanSummary> {
+#[derive(Debug, thiserror::Error)]
+#[error("{source}")]
+pub struct CleanError {
+    pub summary: Box<CleanSummary>,
+    pub source: io::Error,
+}
+pub fn run(project: &Path, options: CleanOptions) -> Result<CleanSummary, CleanError> {
+    let mut summary = CleanSummary::default();
+    match run_into(project, options, &mut summary) {
+        Ok(()) => Ok(summary),
+        Err(source) => Err(CleanError {
+            summary: Box::new(summary),
+            source,
+        }),
+    }
+}
+fn run_into(project: &Path, options: CleanOptions, summary: &mut CleanSummary) -> io::Result<()> {
     let explicit = options.cache
         || options.cook
         || options.rebuild
@@ -1565,7 +1623,7 @@ pub fn run(project: &Path, options: CleanOptions) -> io::Result<CleanSummary> {
         }
     }
 
-    let mut summary = CleanSummary::default();
+    summary.scopes = scopes;
     let mut uncoordinated_estimate = false;
 
     if has_project_scopes {
@@ -1637,7 +1695,7 @@ pub fn run(project: &Path, options: CleanOptions) -> io::Result<CleanSummary> {
                                             dry_run: options.dry_run,
                                             allow_busy_skip: false,
                                         },
-                                        &mut summary,
+                                        summary,
                                     )?;
                                 }
                                 if clean_cook {
@@ -1652,7 +1710,7 @@ pub fn run(project: &Path, options: CleanOptions) -> io::Result<CleanSummary> {
                                             dry_run: options.dry_run,
                                             allow_busy_skip: false,
                                         },
-                                        &mut summary,
+                                        summary,
                                     )?;
                                 }
                                 if clean_schema {
@@ -1667,7 +1725,7 @@ pub fn run(project: &Path, options: CleanOptions) -> io::Result<CleanSummary> {
                                             dry_run: options.dry_run,
                                             allow_busy_skip: false,
                                         },
-                                        &mut summary,
+                                        summary,
                                     )?;
                                 }
                                 if clean_tools {
@@ -1676,7 +1734,7 @@ pub fn run(project: &Path, options: CleanOptions) -> io::Result<CleanSummary> {
                                         &derived_dir,
                                         &derived_path,
                                         options.dry_run,
-                                        &mut summary,
+                                        summary,
                                     )?;
                                 }
                                 if clean_rebuild {
@@ -1684,7 +1742,7 @@ pub fn run(project: &Path, options: CleanOptions) -> io::Result<CleanSummary> {
                                         &derived_dir,
                                         &derived_path,
                                         options.dry_run,
-                                        &mut summary,
+                                        summary,
                                     )?;
                                 }
                                 if clean_derived {
@@ -1706,7 +1764,7 @@ pub fn run(project: &Path, options: CleanOptions) -> io::Result<CleanSummary> {
                                         },
                                         &known,
                                         0,
-                                        &mut summary,
+                                        summary,
                                     )?;
                                     derived_skipped |= stray.had_skipped;
                                     if stray.files > 0 {
@@ -1720,7 +1778,7 @@ pub fn run(project: &Path, options: CleanOptions) -> io::Result<CleanSummary> {
                                 }
                                 drop(derived_dir);
                                 if !options.dry_run && !derived_skipped {
-                                    remove_dir_if_empty(&derived_path)?;
+                                    summary.remove_dir_if_empty(&derived_path)?;
                                 }
                             }
                             OpenChild::Missing => {}
@@ -1751,11 +1809,11 @@ pub fn run(project: &Path, options: CleanOptions) -> io::Result<CleanSummary> {
                                         dry_run: options.dry_run,
                                         allow_busy_skip: false,
                                     },
-                                    &mut summary,
+                                    summary,
                                 )?;
                                 drop(local_dir);
                                 if !options.dry_run {
-                                    remove_dir_if_empty(&local_path)?;
+                                    summary.remove_dir_if_empty(&local_path)?;
                                 }
                             }
                             OpenChild::Missing => {}
@@ -1772,17 +1830,17 @@ pub fn run(project: &Path, options: CleanOptions) -> io::Result<CleanSummary> {
                     }
 
                     if clean_local {
-                        clean_local_tier(&state_dir, &state_path, options.dry_run, &mut summary)?;
+                        clean_local_tier(&state_dir, &state_path, options.dry_run, summary)?;
                     }
 
                     if clean_run {
-                        clean_run_tier(&state_dir, &state_path, options.dry_run, &mut summary)?;
+                        clean_run_tier(&state_dir, &state_path, options.dry_run, summary)?;
                     }
 
                     drop(state_dir);
                     drop(project_dir);
                     if !options.dry_run && cleanup_guard.is_none() {
-                        remove_dir_if_empty(&state_path)?;
+                        summary.remove_dir_if_empty(&state_path)?;
                     }
                 }
             }
@@ -1795,7 +1853,7 @@ pub fn run(project: &Path, options: CleanOptions) -> io::Result<CleanSummary> {
             "shared-cache",
             OsCacheKind::SharedNic1,
             options.dry_run,
-            &mut summary,
+            summary,
         )?;
     }
 
@@ -1805,11 +1863,58 @@ pub fn run(project: &Path, options: CleanOptions) -> io::Result<CleanSummary> {
             "gpu-cache",
             OsCacheKind::GpuNplc,
             options.dry_run,
-            &mut summary,
+            summary,
         )?;
     }
 
-    summary.scopes = scopes;
     summary.uncoordinated_estimate = uncoordinated_estimate;
-    Ok(summary)
+    Ok(())
+}
+
+#[test]
+fn trash_backups_survive_cleanup_until_editor_finishes() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path();
+    let local = SafeDir::open_root(project)
+        .unwrap()
+        .ensure_durable_nested_dir(ProjectWorkspaceLayout::LOCAL_COMPONENTS)
+        .unwrap();
+    let guard = local.lock_file("trash.lock").unwrap();
+    guard.lock().unwrap();
+    let backup = project.join(".nara/local/trash/operation/asset");
+    fs::create_dir_all(backup.parent().unwrap()).unwrap();
+    fs::write(&backup, b"asset").unwrap();
+    for flags in [
+        CleanOptions {
+            trash: true,
+            ..Default::default()
+        },
+        CleanOptions {
+            local: true,
+            ..Default::default()
+        },
+        CleanOptions {
+            all: true,
+            ..Default::default()
+        },
+    ] {
+        let summary = run(project, flags).unwrap();
+        assert!(
+            summary
+                .skipped
+                .iter()
+                .any(|s| s.scope == "trash" && s.reason == "active_lock")
+        );
+        assert!(backup.exists());
+    }
+    drop(guard);
+    run(
+        project,
+        CleanOptions {
+            trash: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!backup.exists());
 }

@@ -124,6 +124,9 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for JsonObject<T> {
 struct SnapshotSeries {
     schema_version: Option<u32>,
     ok: Option<bool>,
+    exit_code: Option<u8>,
+    #[serde(default)]
+    suppressed_count: usize,
     failure_kind: Option<FailureKind>,
     #[serde(default)]
     diagnostics: Vec<Diagnostic>,
@@ -255,7 +258,11 @@ impl BudgetEvidence {
                 check_version(series.schema_version).map_err(report_invalid)?;
                 let ok = diagnostics_ok(&series.diagnostics);
                 if series.ok.unwrap_or(true) != ok
-                    || (!ok && series.failure_kind != Some(FailureKind::Domain))
+                    || series.failure_kind != (!ok).then_some(FailureKind::Domain)
+                    || series
+                        .exit_code
+                        .is_some_and(|code| code != u8::from(!ok) || series.ok.is_none())
+                    || series.suppressed_count != 0
                 {
                     return Err(report_invalid("the probe reported a failed capture".into()));
                 }

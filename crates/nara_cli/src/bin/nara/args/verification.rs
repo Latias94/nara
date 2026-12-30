@@ -148,8 +148,9 @@ pub(super) fn verify_command(
     budget.limits.max_frame_p95_ms = x.max_frame_p95_ms;
     budget.limits.max_resident_assets = x.max_resident_assets;
     budget.limits.max_steady_gpu_allocs = x.max_steady_gpu_allocs;
-    let runtime =
-        common.budget || (suite == VerifySuite::All && budget != BudgetOptions::default());
+    let runtime = common.budget
+        || (suite == VerifySuite::All
+            && (x.budget_file.is_some() || budget != BudgetOptions::default()));
     if !runtime
         && (budget != BudgetOptions::default()
             || (suite == VerifySuite::Gameplay

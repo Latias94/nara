@@ -8,7 +8,7 @@ fn main() {
         assert_eq!(args.len(), 4);
         let scene = args[3].to_str().unwrap();
         fs::write("live-budget-probe-ran", scene).unwrap();
-        println!(r#"{{"schema_version":1,"scene_id":"{scene}","snapshots":[{{"entity_count":11}}]}}"#);
+        println!(r#"{{"schema_version":1,"scene_id":"{scene}","snapshots":[{{"entity_count":11,"cpu_frame_ms":5.5}}]}}"#);
     } else {
         let arg = |flag| Path::new(&args[args.iter().position(|value| value == flag).unwrap() + 1]);
         assert_eq!(fs::read(arg("--archive")).unwrap(), fs::read("expected-capture.npak").unwrap());

@@ -46,7 +46,7 @@ fn output_matches_the_verifier_snapshot_schema() {
             resident_asset_count: Some(3),
         }
     );
-    let series = report(&BudgetCapture {
+    let mut capture = BudgetCapture {
         ok: true,
         scene_id: "0193a100-1111-7000-8000-000000000001".parse().unwrap(),
         archive_blake3: "0".repeat(64),
@@ -67,7 +67,8 @@ fn output_matches_the_verifier_snapshot_schema() {
             ..Default::default()
         },
         diagnostics: Vec::new(),
-    });
+    };
+    let series = serde_json::to_value(report(&capture)).unwrap();
     assert_eq!(series["schema_version"], 1);
     assert_eq!(series["scene_id"], "0193a100-1111-7000-8000-000000000001");
     assert_eq!(series["archive_blake3"], "0".repeat(64));
@@ -85,6 +86,59 @@ fn output_matches_the_verifier_snapshot_schema() {
     assert_eq!(decoded.len(), 2);
     assert_eq!(decoded[1].vram_bytes, None);
     assert_eq!(decoded[1].resident_asset_count, Some(4));
+    use nara_dev_protocol::visual_verification::{CaptureDiagnostic, CaptureSeverity};
+    use nara_project::workflow::{
+        shot::budget_capture_report,
+        verify::{BudgetOptions, VerifyOptions, VerifySuite, verify_project},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("series.json");
+    for strict in [false, true] {
+        if strict {
+            capture.ok = false;
+            capture.skipped_component_count = 1;
+            capture.diagnostics.push(CaptureDiagnostic {
+                code: "nara.shot.skipped_component".into(),
+                stage: "shot".into(),
+                severity: CaptureSeverity::Error,
+                message: "Skipped component".into(),
+                asset_id: None,
+            });
+        }
+        let bytes = serde_json::to_vec(&report(&capture)).unwrap();
+        let result = budget_capture_report(
+            serde_json::from_slice(&bytes).unwrap(),
+            Some(i32::from(strict)),
+        )
+        .unwrap();
+        assert_eq!(result.failure.is_some(), strict);
+        assert_eq!(result.sample_counts["nara.shot.gpu_timing.collected"], 2);
+        let mut outer = result.data;
+        outer["suppressed_count"] = 0.into();
+        outer["diagnostics"] = serde_json::to_value(result.diagnostics).unwrap();
+        for encoded in [bytes, serde_json::to_vec(&outer).unwrap()] {
+            std::fs::write(&path, encoded).unwrap();
+            let mut opts = BudgetOptions {
+                report_file: Some(path.clone()),
+                strict,
+                ..Default::default()
+            };
+            opts.limits.max_entities = Some(20);
+            let checked = verify_project(
+                dir.path(),
+                &VerifyOptions {
+                    suite: VerifySuite::Budget,
+                    budget: Some(opts),
+                    ..Default::default()
+                },
+                || false,
+                |_| {},
+                |_| {},
+            );
+            assert!(checked.budget.is_some(), "{:?}", checked.diagnostics);
+            assert_eq!(checked.ok, !strict, "{:?}", checked.diagnostics);
+        }
+    }
 }
 
 #[test]
@@ -99,8 +153,34 @@ fn missing_gpu_timing_reports_its_availability() {
         counts.record(state);
         let entries: Vec<_> = counts.diagnostics().collect();
         assert_eq!(entries.len(), 1);
-        let entry: Diagnostic = serde_json::from_value(entries[0].clone()).unwrap();
+        let entry: Diagnostic =
+            serde_json::from_value(serde_json::to_value(&entries[0]).unwrap()).unwrap();
         assert_eq!(entry.code, format!("nara.shot.gpu_timing.{wire}"));
         assert_eq!(entry.severity, DiagnosticSeverity::Info);
+    }
+}
+
+#[test]
+fn usage_errors_keep_machine_format() {
+    for args in [
+        "--json budget --json",
+        "--format=json budget --format human",
+        "budget --camera-2d --json",
+        "budget --camera-3d --format=json-lines",
+    ] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_nara-shot"))
+            .args(args.split_whitespace())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        let last = std::str::from_utf8(&out.stdout)
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(last).unwrap()["exit_code"],
+            2
+        );
     }
 }

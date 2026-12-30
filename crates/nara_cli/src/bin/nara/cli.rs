@@ -63,6 +63,7 @@ mod session;
 mod tools;
 use args::{Command, Global, InspectTarget, RunOptions};
 use nara_project::workflow::asset;
+use nara_project::workflow::operation::Execution;
 use nara_project::workflow::{catalog, probe};
 use render::Report;
 use serde_json::{Value, json};
@@ -88,6 +89,7 @@ pub(super) fn run() -> ExitCode {
         }
         previous_format = arg == "--format";
     }
+    let error_format = global.format;
     let mut root = std::path::PathBuf::from(".");
     let mut mutation = false;
     let mut report = match args::parse_with(input, &mut global) {
@@ -96,6 +98,7 @@ pub(super) fn run() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Err(args::ParseError::Usage(message)) => {
+            global.format = error_format;
             Report::error(FailureKind::Usage, "nara.cli.invalid_arguments", message)
         }
         Err(args::ParseError::Trust(action)) => Report::error(
@@ -126,12 +129,10 @@ pub(super) fn run() -> ExitCode {
             })
         }
     };
-    if mutation && global.machine() {
-        nara_project::workflow::operation::attach_receipt(
-            &mut report.data,
-            &report.diagnostics,
-            report.failure,
-        );
+    if mutation {
+        report
+            .execution
+            .get_or_insert_with(|| Execution::known(false));
     }
     report
         .emit(&global, &root, &mut io::stdout(), &mut io::stderr())
@@ -225,6 +226,7 @@ fn execute(command: Command, g: &Global) -> Outcome {
             Ok(Report::new(
                 json!({"destination":destination,"package":package,"template":template}),
             )
+            .executed(Execution::known(true))
             .text(format!("Created {}.", destination.display())))
         }
         Command::UiCompile {
@@ -344,6 +346,9 @@ fn execute(command: Command, g: &Global) -> Outcome {
             let report =
                 bake_project_lighting(&project, &options, || interrupted.load(Ordering::Relaxed));
             let mut result = Report::from_output(&report)?;
+            result.execution = Some(Execution::known(
+                !report.dry_run && !report.scenes.is_empty(),
+            ));
             if report.exit_code() == 3 {
                 result.failure = Some(FailureKind::Tool);
             }
@@ -565,7 +570,9 @@ fn compile_ui(input: &Path, output: &Path, check: bool, display: &Path) -> Outco
             format!("could not write {}: {error}", output.display()),
         )
     })?;
-    Ok(result.text(format!("Compiled {}.", output.display())))
+    Ok(result
+        .executed(Execution::known(true))
+        .text(format!("Compiled {}.", output.display())))
 }
 
 fn write_delivery_scenes(stdout: &mut impl io::Write, scenes: &[DeliveryScene]) -> io::Result<()> {
@@ -672,7 +679,10 @@ fn delivery_report(
             }
         }
     }
-    Ok(Report::new(data).with(ds).text(text))
+    Ok(Report::new(data)
+        .executed(Execution::known(true))
+        .with(ds)
+        .text(text))
 }
 fn watch_interrupt() -> Result<Arc<AtomicBool>, ctrlc::Error> {
     let interrupted = Arc::new(AtomicBool::new(false));

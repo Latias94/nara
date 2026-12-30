@@ -106,6 +106,7 @@ fn cancellation_notification_targets_the_matching_request() {
     let result = control.finish(
         Tool::Verify,
         ToolOutput {
+            execution: None,
             ok: true,
             value: json!({"ok": true, "diagnostics": []}),
         },
@@ -930,6 +931,7 @@ fn finish_polls_for_late_cancellation_and_timeout() {
         let output = control.finish(
             Tool::Inspect,
             ToolOutput {
+                execution: None,
                 ok: true,
                 value: json!({"ok":true,"diagnostics":[]}),
             },
@@ -1444,6 +1446,7 @@ fn graph_diagnostics_reach_shader_check_verify_and_inspect() {
     ] {
         let report = tool.execute(root, &options, None, args, &control);
         assert!(!report.ok);
+        assert!(report.value.get("receipt").is_none());
         assert!(
             report.value["diagnostics"]
                 .as_array()
@@ -1700,4 +1703,123 @@ version='0.1.0'
         );
     }
     assert!(!root.join(".nara").exists());
+}
+
+#[cfg(feature = "delivery")]
+#[test]
+fn embedded_relative_project_root_is_applied_once() {
+    use std::{fs, process::Command};
+    // Isolate cwd from other tests in the process.
+    if std::env::var_os("NARA_RELATIVE_MCP_TEST").is_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join("game/assets")).unwrap();
+        let result = Command::new(std::env::current_exe().unwrap())
+            .current_dir(tmp.path())
+            .env("NARA_RELATIVE_MCP_TEST", "1")
+            .args([
+                "--exact",
+                &format!(
+                    "{}::embedded_relative_project_root_is_applied_once",
+                    module_path!().split_once("::").unwrap().1
+                ),
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(tmp.path().join("game/assets/out.flipbook.ron").exists());
+        return;
+    }
+    fs::write(
+        "game/assets/image.png",
+        nara_asset::image::encode_rgba8_png(2, 2, &[255; 16]).unwrap(),
+    )
+    .unwrap();
+    let input=[
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"nara_asset","arguments":{"op":"sprite_slice","path":"assets/image.png","options":{"out":"assets/out.flipbook.ron","rows":1,"cols":1}}}}),
+    ].into_iter().map(|v|format!("{v}\n")).collect::<String>();
+    let mut out = vec![];
+    serve_io(
+        Path::new("game"),
+        &McpOptions {
+            trusted: true,
+            editor_ipc: false,
+        },
+        None,
+        io::Cursor::new(input),
+        &mut out,
+    )
+    .unwrap();
+    assert!(
+        Path::new("game/assets/out.flipbook.ron").is_file(),
+        "{}",
+        String::from_utf8_lossy(&out)
+    );
+    assert!(!Path::new("game/game").exists());
+}
+
+#[cfg(feature = "delivery")]
+#[test]
+fn cancelled_asset_publications_do_not_modify_sources() {
+    use crate::workflow::asset::{
+        SpriteOptions, TransactionOptions, sprite_controlled, transaction_controlled,
+    };
+    use std::{cell::Cell, fs};
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path();
+    fs::create_dir(project.join("assets")).unwrap();
+    fs::write(
+        project.join("nara.toml"),
+        "[project]\nname='Fixture'\nversion='1.0.0'\n",
+    )
+    .unwrap();
+    fs::write(
+        project.join("assets/image.png"),
+        nara_asset::image::encode_rgba8_png(2, 2, &[255; 16]).unwrap(),
+    )
+    .unwrap();
+    let polls = Cell::new(0);
+    let stop = || {
+        polls.set(polls.get() + 1);
+        polls.get() >= 3
+    };
+    let result = transaction_controlled(
+        project,
+        "apply",
+        TransactionOptions {
+            paths: vec!["assets/image.png".into()],
+            settings: Some("(color_space: Linear)".into()),
+            ..Default::default()
+        },
+        &stop,
+    )
+    .unwrap();
+    assert!(
+        result.failure.is_some() && polls.get() >= 3,
+        "{:?}",
+        result.diagnostics
+    );
+    assert!(!project.join("assets/image.png.meta").exists());
+    polls.set(0);
+    let result = sprite_controlled(
+        project,
+        "sprite-slice",
+        SpriteOptions {
+            paths: vec!["assets/image.png".into()],
+            cols: Some(1),
+            rows: Some(1),
+            ..Default::default()
+        },
+        &stop,
+    )
+    .unwrap();
+    assert!(result.failure.is_some() && polls.get() >= 3);
+    assert!(!project.join("assets/image.flipbook.ron").exists());
 }

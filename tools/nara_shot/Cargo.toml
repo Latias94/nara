@@ -22,7 +22,7 @@ windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader"] }
 blake3.workspace = true
 image.workspace = true
 nara = { version = "0.1.0", path = "../..", default-features = false, features = ["scene-cook", "render-2d", "gi-3d"] }
-nara_project = { workspace = true, features = ["replay"] }
+nara_project = { workspace = true, features = ["delivery"] }
 tempfile.workspace = true
 
 [[bin]]

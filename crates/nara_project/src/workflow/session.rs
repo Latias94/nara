@@ -1,7 +1,7 @@
 use super::{
     CargoPackage, ProjectTrust,
     diagnostics::{Diagnostic, FailureKind, collect_build_diagnostics},
-    operation::{Outcome, Report},
+    operation::{Execution, Outcome, Report},
 };
 use crate::dev_session::rebuild::{CandidateRebuildCoordinator, CandidateRebuildRequest};
 use crate::workflow::replay::read_recording;
@@ -187,9 +187,14 @@ pub fn control(project: &Path, options: SessionOptions) -> Outcome {
             let mut report =
                 Report::new(data.get("result").cloned().unwrap_or_else(|| data.clone()));
             if action == "rebuild" && data.get("result").is_some() {
-                return Report::from_output(&data["result"]).or_else(|e| {
-                    Ok(stage.failure(action, &nonce, mutating, "nara.session.reply_decode", e))
-                });
+                return Report::from_output(&data["result"])
+                    .map(|r| {
+                        let ok = super::diagnostics::diagnostics_ok(&r.diagnostics);
+                        r.executed(Execution::known(ok))
+                    })
+                    .or_else(|e| {
+                        Ok(stage.failure(action, &nonce, mutating, "nara.session.reply_decode", e))
+                    });
             }
             if data["outcome_unknown"] != true {
                 stage = RequestStage::Replied;
@@ -217,6 +222,15 @@ pub fn control(project: &Path, options: SessionOptions) -> Outcome {
                 report
                     .diagnostics
                     .push(Diagnostic::error(code, "session", message));
+            }
+            if mutating || data.get("execution").is_some_and(|e| !e.is_null()) {
+                report.execution = Some(if data["outcome_unknown"] == true {
+                    Execution::unknown()
+                } else if let Some(value) = data.get("execution").filter(|v| !v.is_null()) {
+                    serde_json::from_value(value.clone()).unwrap_or_else(|_| Execution::unknown())
+                } else {
+                    Execution::known(report.failure.is_none())
+                });
             }
             return Ok(report);
         }
@@ -266,6 +280,13 @@ impl RequestStage {
     ) -> Report {
         let mut report = Report::error(FailureKind::Tool, code, error.to_string());
         let unknown = mutating && matches!(self, Self::Published | Self::Claimed);
+        report.execution = mutating.then(|| {
+            if unknown {
+                Execution::unknown()
+            } else {
+                Execution::known(false)
+            }
+        });
         report.data = json!({"action":action,"nonce":nonce,"outcome_unknown":unknown});
         report
     }
@@ -331,7 +352,7 @@ fn dispatch_request(
             let outcome =
                 session.command_until(action, data["arguments"].clone(), deadline, shutdown)?;
             return Ok(Some(
-                json!({"result":outcome.value,"ok":outcome.ok,"error_code":outcome.error_code,"error":outcome.message}),
+                json!({"execution":outcome.execution,"result":outcome.value,"ok":outcome.ok,"error_code":outcome.error_code,"error":outcome.message}),
             ));
         }
         _ => {
@@ -524,7 +545,7 @@ pub fn supervise(
             let _ = coordinator.active().drain_events(&spool);
             if status == "stopped" {
                 coordinator.stop_and_cleanup()?;
-                return Ok(Report::new(reply.unwrap_or_default()));
+                return Ok(Report::new(reply.unwrap_or_default()).executed(Execution::known(true)));
             }
         }
         if last_poll.elapsed() > Duration::from_secs(1) {
@@ -544,7 +565,7 @@ pub fn supervise(
     coordinator.active().stop()?;
     let state = publish("stopped", coordinator.active());
     coordinator.stop_and_cleanup()?;
-    Ok(Report::new(state))
+    Ok(Report::new(state).executed(Execution::known(true)))
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -1002,6 +1023,11 @@ mod tests {
                 )
                 .unwrap();
                 assert_eq!(report.failure, Some(FailureKind::Domain));
+                if action == "patch" {
+                    let execution = report.execution.unwrap();
+                    assert_eq!(execution.committed_prefix, Some(2));
+                    assert_eq!(execution.applied, Some(true));
+                }
                 let mut output = report.data;
                 output["diagnostics"] = json!(report.diagnostics);
                 assert_eq!(output[key], expected);

@@ -1,13 +1,10 @@
 use super::{
     diagnostics::{Diagnostic, DiagnosticSeverity, FailureKind},
-    operation::{Outcome, Report},
+    operation::{Execution, Outcome, Report, transaction_failure},
     probe,
 };
-use serde_json::{Value, json};
-use std::{
-    env,
-    path::{Path, PathBuf},
-};
+use serde_json::json;
+use std::path::{Path, PathBuf};
 #[cfg(feature = "delivery")]
 use std::{fs, io};
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -48,6 +45,23 @@ pub fn probe_asset(
     plan: bool,
     target_height: Option<f32>,
 ) -> Outcome {
+    probe_controlled(project, path, ram, plan, target_height, &|| false)
+}
+fn probe_controlled(
+    project: &Path,
+    path: &str,
+    ram: Option<u64>,
+    plan: bool,
+    target_height: Option<f32>,
+    stop: &dyn Fn() -> bool,
+) -> Outcome {
+    let Some(worker) = probe::resolve_probe_worker_executable(None) else {
+        return Ok(Report::error(
+            FailureKind::Tool,
+            "nara.probe.worker_unavailable",
+            "Install nara alongside the host or set NARA_PROBE_BIN.",
+        ));
+    };
     let mut limits = ProbeLimits::default();
     if let Some(bytes) = ram {
         limits.max_worker_ram_bytes = bytes;
@@ -72,12 +86,8 @@ pub fn probe_asset(
         ),
         limits,
     };
-    let probe = probe::run_isolated_probe(
-        &env::current_exe()?,
-        &[PROBE_WORKER_SUBCOMMAND.into()],
-        &request,
-        || false,
-    );
+    let probe =
+        probe::run_isolated_probe(&worker, &[PROBE_WORKER_SUBCOMMAND.into()], &request, stop);
     let mut data = json!(probe);
     if plan {
         data["plan"] = probe::build_asset_plan(&probe, target_height);
@@ -230,8 +240,18 @@ fn sprite_paths(
 
 #[cfg(feature = "delivery")]
 pub fn run_sprite_action(project: &Path, action: &str, options: SpriteOptions) -> Outcome {
+    sprite_controlled(project, action, options, &|| false)
+}
+#[cfg(feature = "delivery")]
+pub(super) fn sprite_controlled(
+    project: &Path,
+    action: &str,
+    options: SpriteOptions,
+    stop: &dyn Fn() -> bool,
+) -> Outcome {
     use nara_cook::sprite_tools::{
-        SpriteAtlasRequest, SpriteSliceMode, SpriteSliceRequest, sprite_atlas, sprite_slice,
+        SpriteAtlasRequest, SpriteSliceMode, SpriteSliceRequest, sprite_atlas,
+        sprite_slice_interruptible,
     };
     if options.paths.len() != 1 {
         return Ok(Report::error(
@@ -300,7 +320,7 @@ pub fn run_sprite_action(project: &Path, action: &str, options: SpriteOptions) -
             dry_run: options.dry_run,
             overwrite: options.overwrite,
         };
-        return match sprite_slice(&request) {
+        return match sprite_slice_interruptible(&request, stop) {
             Ok(report) => Ok(Report::new(json!({
                 "project": project,
                 "action": action,
@@ -309,7 +329,8 @@ pub fn run_sprite_action(project: &Path, action: &str, options: SpriteOptions) -
                 "dry_run": request.dry_run,
                 "applied": !request.dry_run,
                 "report": report,
-            }))),
+            }))
+            .executed(Execution::known(!request.dry_run))),
             Err(error) => {
                 let kind = sprite_failure(&error);
                 Ok(Report::error(
@@ -391,6 +412,7 @@ pub fn run_sprite_action(project: &Path, action: &str, options: SpriteOptions) -
                 "applied": !request.dry_run,
                 "report": report,
             }))
+            .executed(Execution::known(!request.dry_run))
             .with(diagnostics))
         }
         Err(SpriteToolError::Oversized(issue)) => Ok(Report::new(json!({
@@ -438,6 +460,7 @@ pub fn codegen(project: &Path, check: bool, editor_ipc: Option<&Path>, _trusted:
                 "editor_ipc": editor_ipc,
                 "in_sync": report.in_sync,
                 "applied": !check && report.written_files > 0,
+                "transaction_id": report.transaction_id,
                 "written_files": report.written_files,
                 "unchanged_files": report.unchanged_files,
                 "coalesced_rebuild_triggers": report.coalesced_rebuild_triggers,
@@ -452,7 +475,10 @@ pub fn codegen(project: &Path, check: bool, editor_ipc: Option<&Path>, _trusted:
                 ));
                 out = out.with(diagnostics).failed(FailureKind::Domain);
             }
-            Ok(out)
+            Ok(out.executed(Execution::transaction(
+                report.written_files > 0,
+                report.transaction_id,
+            )))
         }
         Err(CodegenError::EditorConflict(conflicts)) => {
             let diagnostics = conflicts
@@ -473,6 +499,15 @@ pub fn codegen(project: &Path, check: bool, editor_ipc: Option<&Path>, _trusted:
             .failed(FailureKind::Domain))
         }
         Err(error) => {
+            if let CodegenError::Transaction(tx) = &error
+                && let Some(report) = transaction_failure(
+                    json!({"project":project,"check":check,"in_sync":false}),
+                    tx,
+                    None,
+                )
+            {
+                return Ok(report);
+            }
             let kind = match &error {
                 CodegenError::Project(nara_cook::project::ProjectCheckError::Read { .. }) => {
                     FailureKind::Tool
@@ -538,6 +573,14 @@ fn normalize_asset_rel_path(project: &Path, raw: &Path) -> Result<String, String
 }
 
 pub fn transaction(project: &Path, action: &str, options: TransactionOptions) -> Outcome {
+    transaction_controlled(project, action, options, &|| false)
+}
+pub(super) fn transaction_controlled(
+    project: &Path,
+    action: &str,
+    options: TransactionOptions,
+    stop: &dyn Fn() -> bool,
+) -> Outcome {
     use crate::workflow::codegen::{AuthoringLease, AuthoringLeaseError};
     use nara_cook::asset_ops::{
         AssetCpRequest, AssetMvRequest, AssetOpError, TxError, asset_apply_settings_with_hooks,
@@ -586,11 +629,19 @@ pub fn transaction(project: &Path, action: &str, options: TransactionOptions) ->
 
     let lease_slot: RefCell<Option<AuthoringLease>> = RefCell::new(None);
     let lease_error: RefCell<Option<AuthoringLeaseError>> = RefCell::new(None);
+    let running = || {
+        if stop() {
+            Err(TxError::Hook("Operation cancelled".into()))
+        } else {
+            Ok(())
+        }
+    };
     let mut acquire_hook = |paths: &[String]| -> Result<(), TxError> {
+        running()?;
         match AuthoringLease::acquire(project, options.editor_ipc.as_deref(), "asset-op", paths) {
             Ok(lease) => {
                 *lease_slot.borrow_mut() = lease;
-                Ok(())
+                running()
             }
             Err(err) => {
                 let message = err.to_string();
@@ -607,55 +658,37 @@ pub fn transaction(project: &Path, action: &str, options: TransactionOptions) ->
             *lease_error.borrow_mut() = Some(err);
             return Err(TxError::Hook(message));
         }
-        Ok(())
+        running()
     };
 
     if action == "recover" {
         let recovered = recover_pending_transactions_with_hook(project, &mut acquire_hook);
         lease_slot.borrow_mut().take();
-        if let Some(err) = lease_error.into_inner() {
-            return match err {
-                AuthoringLeaseError::Conflict(conflicts) => {
-                    let mut data = base_meta();
-                    data["conflicts"] = json!(conflicts);
-                    let diagnostics = conflicts
-                        .iter()
-                        .map(|c| {
-                            Diagnostic::error(
-                                "nara.editor.write_lease_conflict",
-                                "asset",
-                                &c.detail,
-                            )
-                            .at_path(c.path.clone())
-                        })
-                        .collect();
-                    Ok(Report::new(data)
-                        .with(diagnostics)
-                        .failed(FailureKind::Domain))
-                }
-                other => Ok(Report::new(base_meta())
-                    .with(vec![Diagnostic::error(
-                        "nara.editor.lease_failed",
-                        "asset",
-                        other.to_string(),
-                    )])
-                    .failed(FailureKind::Tool)),
-            };
-        }
+        let lease = lease_error.into_inner();
         return match recovered {
             Ok(report) => {
                 let mut data = serde_json::to_value(&report)?;
                 data["project"] = json!(project);
                 data["action"] = "recover".into();
                 data["applied"] = (report.recovered > 0 || report.cleaned_orphans > 0).into();
-                Ok(Report::new(data))
+                Ok(Report::new(data).executed(Execution::known(
+                    report.recovered > 0 || report.cleaned_orphans > 0,
+                )))
             }
             Err(error) => {
+                // Recovery processes journals in sequence. An error carries no completed count.
+                let mut data = base_meta();
+                data["applied"] = serde_json::Value::Null;
+                data["needs_recovery"] = true.into();
+                if let Some(err) = lease {
+                    data["lease_error"] = err.to_string().into();
+                }
                 let (kind, code) = match &error {
                     TxError::Conflict(_) => (FailureKind::Domain, "nara.asset.conflict"),
                     _ => (FailureKind::Tool, "nara.asset.recovery_failed"),
                 };
-                Ok(Report::new(base_meta())
+                Ok(Report::new(data)
+                    .executed(Execution::unknown().recovery())
                     .with(vec![Diagnostic::error(code, "asset", error.to_string())])
                     .failed(kind))
             }
@@ -693,7 +726,14 @@ pub fn transaction(project: &Path, action: &str, options: TransactionOptions) ->
     if action == "apply"
         && let Some(target_height) = options.target_height
     {
-        let probed = probe_asset(project, &norm_paths[0], None, true, Some(target_height))?;
+        let probed = probe_controlled(
+            project,
+            &norm_paths[0],
+            None,
+            true,
+            Some(target_height),
+            stop,
+        )?;
         if let Some(kind) = probed.failure {
             let mut data = base_meta();
             data["probe"] = probed.data;
@@ -717,7 +757,9 @@ pub fn transaction(project: &Path, action: &str, options: TransactionOptions) ->
             let mut data = base_meta();
             data["sidecar_changed"] = false.into();
             data["placement_advisory"] = placement.clone();
-            return Ok(Report::new(data).with(probed.diagnostics));
+            return Ok(Report::new(data)
+                .executed(Execution::known(false))
+                .with(probed.diagnostics));
         }
         plan_value = probed.data.get("plan").cloned();
         plan_diagnostics = probed.diagnostics;
@@ -759,7 +801,14 @@ pub fn transaction(project: &Path, action: &str, options: TransactionOptions) ->
     };
     lease_slot.borrow_mut().take();
 
-    if let Some(err) = lease_error.into_inner() {
+    let lease = lease_error.into_inner();
+    if let Err(AssetOpError::Transaction(error)) = &result
+        && let Some(report) =
+            transaction_failure(base_meta(), error, lease.as_ref().map(ToString::to_string))
+    {
+        return Ok(report);
+    }
+    if let Some(err) = lease {
         return match err {
             AuthoringLeaseError::Conflict(conflicts) => {
                 let mut data = base_meta();
@@ -806,23 +855,16 @@ pub fn transaction(project: &Path, action: &str, options: TransactionOptions) ->
             }
             let mut diagnostics = report.diagnostics;
             diagnostics.extend(plan_diagnostics);
-            Ok(Report::new(data).with(diagnostics))
+            Ok(Report::new(data)
+                .executed(Execution::transaction(
+                    report.applied,
+                    report.transaction_id,
+                ))
+                .with(diagnostics))
         }
         Err(error) => {
-            let mut data = base_meta();
+            let data = base_meta();
             let (kind, code) = match &error {
-                AssetOpError::Transaction(TxError::CommittedCleanup { id, .. }) => {
-                    data["applied"] = true.into();
-                    data["transaction_id"] = json!(id);
-                    data["needs_recovery"] = true.into();
-                    (FailureKind::Tool, "nara.asset.committed_cleanup_failed")
-                }
-                AssetOpError::Transaction(TxError::Rollback { .. }) => {
-                    data["applied"] = Value::Null;
-                    data["outcome"] = "indeterminate".into();
-                    data["needs_recovery"] = true.into();
-                    (FailureKind::Tool, "nara.asset.rollback_failed")
-                }
                 AssetOpError::InvalidPath { .. }
                 | AssetOpError::Transaction(TxError::InvalidPath { .. }) => {
                     (FailureKind::Usage, "nara.asset.invalid_path")
@@ -835,11 +877,7 @@ pub fn transaction(project: &Path, action: &str, options: TransactionOptions) ->
                     (FailureKind::Tool, "nara.asset.transaction_failed")
                 }
             };
-            let message = if data["needs_recovery"] == true {
-                format!("{error}. run 'nara asset recover'")
-            } else {
-                error.to_string()
-            };
+            let message = error.to_string();
             Ok(Report::new(data)
                 .with(vec![Diagnostic::error(code, "asset", message)])
                 .failed(kind))
@@ -890,4 +928,14 @@ pub fn shader_check(project: &Path, target: &str, mut stop: impl FnMut() -> bool
             .extend_from_slice(crate::workflow::inspect::InspectError::from(error).diagnostics()),
     }
     Report::new(json!({"asset_id":asset.id(), "path":asset.path()})).with(diagnostics)
+}
+
+#[cfg(not(feature = "delivery"))]
+pub(super) fn sprite_controlled(
+    project: &Path,
+    action: &str,
+    options: SpriteOptions,
+    _stop: &dyn Fn() -> bool,
+) -> Outcome {
+    run_sprite_action(project, action, options)
 }

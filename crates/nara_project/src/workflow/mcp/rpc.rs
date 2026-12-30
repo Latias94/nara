@@ -426,6 +426,7 @@ fn mcp_perf_default_and_focused_wire() {
         let mut p = PerfObservation::from_capture(&capture, &PerfQuery::default()).unwrap();
         p.spans = vec![SpanRecord::default(); 128];
         let mut result = ToolOutput {
+            execution: None,
             ok: true,
             value: json!({"data":{"profiler":p,"secret":"untrusted"},"stamp":{"session_epoch":88}}),
         };

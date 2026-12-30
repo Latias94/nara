@@ -24,7 +24,7 @@ fn path_base(path: &str, id: &str) -> Option<&'static str> {
         | "compare" | "wasm" | "replay" => Some("cwd"),
         "editor_ipc_dir" => Some("absolute"),
         "destination" if path == "new" => Some("cwd"),
-        "archive" => Some("cwd"),
+        "archive" => Some("project"),
         "asset" | "source_dir" | "scene" | "destination" | "file" | "path" | "settings"
         | "query"
             if !matches!(path, "find" | "help") =>
@@ -157,6 +157,16 @@ fn argument_schema(cmd: &clap::Command, path: &str, arg: &clap::Arg) -> Value {
         "defaults": arg.get_default_values().iter().map(|v| v.to_string_lossy()).collect::<Vec<_>>(),
         "conflicts": cmd.get_arg_conflicts_with(arg).iter().map(|a| a.get_id().as_str()).collect::<Vec<_>>(),
     });
+    match (path, id) {
+        ("session events", "channel") => {
+            value["values"] = json!(super::EventChannel::ALL.map(|channel| channel.as_str()))
+        }
+        (_, "timeout") => value["constraint"] = json!("duration"),
+        (_, "target_height") => value["constraint"] = json!("positive_f32"),
+        ("check", "fix") => value["requires_values"] = json!({"scope":["all","assets"]}),
+        ("verify budget", "helper") => value["conflicts"] = json!(["budget_report"]),
+        _ => (),
+    }
     if id == "format" {
         value["defaults"] = json!(["human"]);
     }

@@ -137,12 +137,17 @@ web = []
 
     def test_clap_schema_validates_commands_without_executing_them(self):
         for command in ("-p game build", "help capture scene --json", "verify static --scene main",
-                        "capture scene -o frame.png --timeout 500ms", "run --trusted -- --custom",
-                        "session events --channel first --channel second", "ui compile a.fret -o b.fretb",
+                        "capture scene -o frame.png --timeout 500ms",
+                        "capture scene -o x.png --compare ref.png --max-channel-diff 1", "run --trusted -- --custom",
+                        "session events --channel runtime --channel shader", "ui compile a.fret -o b.fretb",
                         "asset apply logo.png --settings file.ron", "completions powershell"):
             with self.subTest(command=command):
                 validate_nara(command.split())
-        for command in ("build cook", "build export", "verify replay compare a b", "cook", "check .",
+        for command in ("check --scope scenes --fix", "capture scene -o x.png --timeout 5",
+                        "capture scene -o x.png --compare ref.png", "capture scene -o x.png --channel-tolerance 1",
+                        "session events --channel first", "asset apply a --target-height 0",
+                        "asset apply a --target-height NaN", "verify budget --helper h --budget-report b",
+                        "build cook", "build export", "verify replay compare a b", "cook", "check .",
                         "check --scope old", "check --bogus", "capture scene", "session cancel",
                         "help capture live", "ui compile --out x", "asset apply logo.png", "new game",
                         "--json check --format short", "check --dry-run", "run --source --cooked",
@@ -157,6 +162,9 @@ web = []
         self.write("AGENTS.md", "")
         _, errors = check_documents(self.root)
         self.assertEqual(len(errors), 3)
+        self.write("README.md", "Try `cargo run -p nara_cli -- build cook` or `nara-shot shot`.\nnara-shot scene -o x.png\n")
+        with patch.object(CargoCatalog, "validate"):
+            self.assertEqual(len(check_documents(self.root)[1]), 3)
         self.assertTrue(any("unexpected nara argument 'cook'" in error for error in errors), errors)
         self.write("README.md", "cargo run --bin nara -- -pgame run -Fsource --trusted -- --custom\n")
         self.assertEqual(check_documents(self.root), (1, []))

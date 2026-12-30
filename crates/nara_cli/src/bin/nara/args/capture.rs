@@ -88,7 +88,7 @@ pub(super) fn capture_command(a: CaptureCommand, g: &Global) -> Result<Command, 
             helper,
         } => {
             let archive = match input.archive {
-                Some(path) => ArchiveSelection::Explicit(absolute(path)),
+                Some(path) => ArchiveSelection::Explicit(project.join(path)),
                 None if cook => ArchiveSelection::Cook(if g.trusted {
                     ProjectTrust::Trusted
                 } else {
@@ -152,10 +152,11 @@ pub(super) fn capture_command(a: CaptureCommand, g: &Global) -> Result<Command, 
             settings,
             helper,
         } => helper.auxiliary(AuxiliaryMode::Budget {
-            settings: settings.settings(true).map_err(ParseError::Usage)?,
+            settings: Box::new(settings.settings(true).map_err(ParseError::Usage)?),
+            project: input.archive.is_none().then(|| project.clone()),
             archive: input
                 .archive
-                .map(absolute)
+                .map(|path| project.join(path))
                 .unwrap_or_else(|| nara_cook::delivery::project_archive(&project)),
             scene: input.scene,
             profile_out: profile_out.map(absolute),

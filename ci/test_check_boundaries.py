@@ -1210,6 +1210,17 @@ class WorkspaceDagTests(unittest.TestCase):
             f'[package]\nname = "{name}"\nversion = "1.0.0"\n{dependencies}\n', encoding="utf-8",
         )
 
+    def test_nested_cli_member_has_one_inventory(self):
+        self.crate("cli", '[dependencies]\nargs = "1"')
+        (self.root / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/cli"]\n[workspace.dependencies]\nargs = {path="crates/cli/capture_args"}', encoding="utf-8")
+        member = self.root / "crates/cli/capture_args"
+        (member / "src").mkdir(parents=True)
+        (member / "Cargo.toml").write_text('[package]\nname = "args"', encoding="utf-8")
+        (member / "src/lib.rs").write_text("#[test] fn contract() {}", encoding="utf-8")
+        self.assertIn((member, "args", member / "src"), list(check_boundaries.workspace_members(self.root)))
+        self.assertEqual(check_boundaries.check_workspace_dag_health(self.root), (1, 1))
+        self.assertIn(("args", "contract"), [(binary, test) for binary, test, *_ in check_boundaries.workspace_test_cases(self.root)])
+
     def test_real_workspace(self):
         required, full = check_boundaries.check_workspace_dag_health(Path(__file__).resolve().parents[1])
         self.assertLessEqual(required, check_boundaries.MAX_REQUIRED_DEPTH)
@@ -2571,6 +2582,7 @@ class Dw10ManifestTests(unittest.TestCase):
             rejected("crates/nara_platform/Cargo.toml", lambda s: s + f'\n[lib]\ncrate-type=["{kind}"]\n', "dynamic")
         for owner in check_boundaries.DW10_CRATES:
             rejected(f"crates/{owner}/src/lib.rs", lambda s: s.replace("#![forbid", "// #![forbid"), "unsafe_code")
+        rejected("crates/nara_cli/capture_args/src/lib.rs", lambda s: s + "\n#[cfg(web_sys_unstable_apis)]", "unstable")
         rejected("crates/nara_video_web/src/lib.rs", lambda s: s + "\n#[cfg(web_sys_unstable_apis)]", "unstable")
 
     def test_asset_core_has_no_reflection_dependency(self):
@@ -2586,12 +2598,12 @@ class Dw10ManifestTests(unittest.TestCase):
         # extending the required graph or changing the real workspace manifests.
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        manifests = list((self.root / "crates").glob("*/Cargo.toml"))
+        members = list(check_boundaries.workspace_members(self.root))
         for name, target in (("hop1", "nara_cli"), ("hop2", "hop1")):
             path = Path(temporary.name) / name / "Cargo.toml"
             path.parent.mkdir()
             path.write_text(f'[package]\nname="{name}"\n[dependencies.{target}]\noptional=true\n', encoding="utf-8")
-            manifests.append(path)
+            members.append((path.parent, name, path.parent / "src"))
 
         for owner, dep, optional, error in (
             ("core", "telemetry", True, "Full DAG depth 18"), ("ecs", "telemetry", True, "Full DAG depth 18"),
@@ -2605,7 +2617,7 @@ class Dw10ManifestTests(unittest.TestCase):
                 return source + f'\n[dependencies.dw10_test]\npackage="nara_{dep}"\noptional={str(optional).lower()}\n'
             with self.subTest(owner=owner, dep=dep), self.mutation(f"crates/nara_{owner}/Cargo.toml", change), ExitStack() as stack:
                 if error.startswith("Full DAG"):
-                    stack.enter_context(patch.object(Path, "glob", return_value=manifests))
+                    stack.enter_context(patch.object(check_boundaries, "workspace_members", return_value=members))
                 with self.assertRaisesRegex(SystemExit, error):
                     check_boundaries.check_workspace_dag_health(self.root)
 

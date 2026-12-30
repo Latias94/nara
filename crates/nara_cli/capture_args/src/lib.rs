@@ -22,11 +22,11 @@ pub struct FrameArgs {
     camera: Vec<String>,
     #[arg(
         long = "camera-2d",
-        allow_hyphen_values = true,
+        allow_hyphen_values = true, value_parser = camera_spec,
         conflicts_with = "camera_3d"
     )]
     camera_2d: Option<String>,
-    #[arg(long = "camera-3d", allow_hyphen_values = true)]
+    #[arg(long = "camera-3d", allow_hyphen_values = true, value_parser = camera_spec)]
     camera_3d: Option<String>,
     #[arg(long)]
     default_light: bool,
@@ -161,4 +161,57 @@ impl DiffArgs {
             .then_some(t)
             .ok_or_else(|| "invalid visual tolerance".into())
     }
+}
+
+fn camera_spec(value: &str) -> Result<String, String> {
+    if value.starts_with("--") {
+        return Err("expected camera coordinates".into());
+    }
+    Ok(value.to_owned())
+}
+
+/// Check argv before clap propagates globals from the innermost command.
+pub fn check_globals(arguments: &[std::ffi::OsString]) -> Result<(), String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut record = |name: &'static str| {
+        if seen.insert(name) {
+            Ok(())
+        } else {
+            Err(format!("--{name} cannot be used more than once"))
+        }
+    };
+    for arg in arguments.iter().take_while(|arg| *arg != "--") {
+        let arg = arg.to_string_lossy();
+        if let Some(long) = arg.strip_prefix("--") {
+            for name in [
+                "project",
+                "format",
+                "json",
+                "color",
+                "quiet",
+                "verbose",
+                "deny-warnings",
+                "trusted",
+            ] {
+                if long.split('=').next() == Some(name) {
+                    record(name)?;
+                    break;
+                }
+            }
+        } else if let Some(short) = arg.strip_prefix('-') {
+            for ch in short.chars() {
+                match ch {
+                    'p' => {
+                        record("project")?;
+                        break;
+                    }
+                    'q' => record("quiet")?,
+                    'v' => record("verbose")?,
+                    // Other short options can consume the rest as a value.
+                    _ => break,
+                }
+            }
+        }
+    }
+    Ok(())
 }

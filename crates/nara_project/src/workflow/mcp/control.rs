@@ -316,7 +316,7 @@ impl<'a> Session<'a> {
         let worker = Worker(Arc::clone(&self.workers));
         let spool = self.spool.clone();
         let permit = self.permit.clone();
-        let status = self.ops.spawn(kind.clone(), move |cancel| {
+        let status = self.ops.spawn_with_execution(kind.clone(), move |cancel| {
             let _permit = permit;
             let _worker = worker;
             let mut control = ToolControl::new(&cancel, TOOL_TIMEOUT);
@@ -329,7 +329,10 @@ impl<'a> Session<'a> {
                 "{kind} {}",
                 if result.ok { "completed" } else { "failed" }
             ));
-            if result.ok { Ok(payload) } else { Err(payload) }
+            (
+                if result.ok { Ok(payload) } else { Err(payload) },
+                result.execution.map(|execution| *execution),
+            )
         });
         ToolOutput::report(
             &json!({ "async": true, "op_id": status.op_id, "state": status.state }),
@@ -1011,6 +1014,7 @@ fn rpc_error(error: DevSessionError, unknown: bool) -> (ToolOutput, bool) {
     );
     if unknown {
         out.value["outcome_unknown"] = json!(true);
+        out = out.executed(crate::workflow::operation::Execution::unknown());
     }
     (out, dead || unknown)
 }
@@ -1178,10 +1182,11 @@ pub(super) fn execute_rpc(
             let diagnostic = outcome
                 .error_code
                 .map(|code| Diagnostic::error(code, method, outcome.message.unwrap_or_default()));
-            (
-                ToolOutput::report(&outcome.value, diagnostic.as_slice()),
-                false,
-            )
+            let mut output = ToolOutput::report(&outcome.value, diagnostic.as_slice());
+            if let Some(execution) = outcome.execution {
+                output = output.executed(execution);
+            }
+            (output, false)
         }
         Err(error) => rpc_error(error, host.outcome_unknown()),
     }

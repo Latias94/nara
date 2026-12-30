@@ -2563,6 +2563,7 @@ fn wave_102a_asset_ops_codegen_and_check_fix_work_end_to_end() {
     let dry = payload(&out, true);
     assert_eq!(dry["applied"], false);
     assert_eq!(dry["preserved_asset_id"], HERO_ID);
+    assert!(dry["receipt"]["transaction_id"].is_null());
     assert_eq!(directory_contents(root), before);
 
     // 2. Real `asset mv` preserves UUID and moves both files atomically.
@@ -2579,6 +2580,11 @@ fn wave_102a_asset_ops_codegen_and_check_fix_work_end_to_end() {
     let moved = payload(&out, true);
     assert_eq!(moved["applied"], true);
     assert_eq!(moved["receipt"]["applied"], true);
+    assert!(
+        moved["transaction_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+    );
     assert_eq!(moved["receipt"]["transaction_id"], moved["transaction_id"]);
     assert_eq!(moved["preserved_asset_id"], HERO_ID);
     assert!(!root.join("assets/a/hero.png").exists());
@@ -2836,4 +2842,169 @@ fn graph_check_and_inspection_preserve_child_ports() {
         assert_eq!(d["node_id"], "1");
         assert_eq!(d["port"], "input[0]");
     }
+}
+
+#[test]
+fn rejected_globals_and_ambiguous_find_never_write() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    for dir in ["A", "B"] {
+        let path = root.join(dir);
+        fs::create_dir(&path).unwrap();
+        project(&path, "");
+        fs::create_dir_all(path.join(".nara/derived/import-cache")).unwrap();
+        fs::write(path.join(".nara/derived/import-cache/marker"), "keep").unwrap();
+    }
+    project(root, "");
+    fs::write(
+        root.join("assets/new.png"),
+        include_bytes!("../fixtures/power-cell.png"),
+    )
+    .unwrap();
+    let before = directory_contents(root);
+    for command in [
+        "-p A clean -p B --all --json",
+        "--project=A clean --project B --all --json",
+        "-pA asset mv assets/new.png assets/moved.png -pB --json",
+        "-q check --quiet --json",
+        "--verbose check -v --json",
+        "--deny-warnings check --deny-warnings --json",
+        "--color=auto check --color=never --json",
+        "-qpA clean --project=B --all --json",
+        "--format=json check --format=human --scope scenes --fix",
+        "--trusted check --trusted --json",
+        "--json find --json",
+        "find typo keyword --json",
+        "capture scene -o x.png --camera-2d --json",
+        "capture scene -o x.png --camera-3d --format=json-lines",
+    ] {
+        let out = cli(root).args(command.split_whitespace()).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{command}");
+        let last = std::str::from_utf8(&out.stdout)
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(last).unwrap()["exit_code"], 2);
+    }
+    assert_eq!(directory_contents(root), before);
+}
+
+#[test]
+fn pending_journal_prevents_safe_retry_even_when_recovery_fails() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    project(root, "");
+    fs::write(
+        root.join("assets/sample.png"),
+        include_bytes!("../fixtures/power-cell.png"),
+    )
+    .unwrap();
+    fs::create_dir_all(root.join(".nara/local/tx")).unwrap();
+    fs::write(root.join(".nara/local/tx/broken.journal"), "truncated").unwrap();
+    for cmd in [
+        "asset apply assets/sample.png --settings (color_space:Linear)",
+        "asset recover",
+    ] {
+        let out = cli(root)
+            .arg("--json")
+            .args(cmd.split_whitespace())
+            .output()
+            .unwrap();
+        let data = payload(&out, false);
+        let receipt = &data["receipt"];
+        assert_eq!(receipt["needs_recovery"], true, "{data}");
+        assert_eq!(receipt["retry_safe"], false);
+        assert_eq!(receipt["next_command"], "nara asset recover");
+        assert_eq!(receipt["outcome_unknown"], cmd == "asset recover");
+    }
+    assert!(!root.join("assets/sample.png.meta").exists());
+}
+
+#[cfg(feature = "delivery")]
+#[test]
+fn budget_and_scene_use_project_archive_and_resolve_the_entry_scene() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let game = root.join("game");
+    fs::create_dir(&game).unwrap();
+    let helper = shot_probe(root);
+    project(
+        &game,
+        "[delivery]\nscenes=['entry.scene.ron','another.scene.ron']\n",
+    );
+    let entry = "0193f300-657f-7000-8000-000000000101";
+    let second = "0193f300-657f-7000-8000-000000000102";
+    for (name, id) in [("entry", entry), ("another", second)] {
+        fs::write(
+            game.join(format!("assets/{name}.scene.ron")),
+            format!(r#"Scene(version:1,id:"{id}",entities:[])"#),
+        )
+        .unwrap();
+        fs::write(
+            game.join(format!("assets/{name}.scene.ron.meta")),
+            format!(r#"AssetMeta(id:"{id}",importer:"nara.scene",settings:())"#),
+        )
+        .unwrap();
+    }
+    fs::write(game.join("custom.npak"), b"project").unwrap();
+    fs::write(root.join("custom.npak"), b"cwd").unwrap();
+    for (flags, id) in [
+        (vec![], entry),
+        (vec!["--scene", "another.scene.ron"], second),
+        (vec!["--archive", "custom.npak", "--scene", entry], entry),
+    ] {
+        let out = cli(root)
+            .args([
+                "-p", "game", "capture", "budget", "--helper", &helper, "--json",
+            ])
+            .args(flags)
+            .output()
+            .unwrap();
+        let report = payload(&out, true);
+        assert_eq!(report["scene_id"], id);
+        assert_eq!(report["diagnostics"][0]["sample_count"], 1);
+        fs::write(root.join("series.json"), out.stdout).unwrap();
+        let verified = cli(root)
+            .args([
+                "verify",
+                "budget",
+                "--budget-report",
+                "series.json",
+                "--max-entities",
+                "2",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(payload(&verified, true)["budget"]["ok"], true);
+    }
+    fs::write(game.join("custom.npak"), b"archive fixture").unwrap();
+    fs::write(root.join("ref.png"), b"reference fixture").unwrap();
+    let out = cli(root)
+        .args([
+            "-p",
+            "game",
+            "capture",
+            "scene",
+            "--archive",
+            "custom.npak",
+            "--scene",
+            entry,
+            "--helper",
+            &helper,
+            "--compare",
+            "ref.png",
+            "--max-channel-diff",
+            "1",
+            "-o",
+            "check.png",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        payload(&out, false)["diagnostics"][0]["code"],
+        "nara.shot.fixture"
+    );
 }

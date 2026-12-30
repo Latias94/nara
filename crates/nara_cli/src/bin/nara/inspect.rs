@@ -45,7 +45,8 @@ pub(super) fn schema(project: &Path, refresh: bool, g: &Global) -> Outcome {
     Ok(
         Report::new(json!({"catalog":serde_json::from_str::<Value>(&raw)?}))
             .with(diagnostics)
-            .text(raw),
+            .text(raw)
+            .executed(Execution::known(refresh)),
     )
 }
 

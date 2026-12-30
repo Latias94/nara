@@ -52,7 +52,11 @@ fn main() -> std::process::ExitCode {
                     Ok(result) => {
                         let code = u8::from(!result.ok);
                         if output.machine() {
-                            return write_json(Ok(budget::report(&result)), code, output);
+                            return write_json(
+                                serde_json::to_value(budget::report(&result)),
+                                code,
+                                output,
+                            );
                         }
                         println!("Budget capture: {} samples", result.samples.len());
                         for diagnostic in result.diagnostics {

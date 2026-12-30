@@ -7,6 +7,8 @@ use std::io::IsTerminal;
 
 pub(super) struct Report {
     pub data: Value,
+    pub execution: Option<Execution>,
+    pub sample_counts: std::collections::BTreeMap<String, u32>,
     pub diagnostics: Vec<Diagnostic>,
     pub failure: Option<FailureKind>,
     pub human: Option<String>,
@@ -16,6 +18,8 @@ impl Report {
     pub fn new(data: Value) -> Self {
         Self {
             data,
+            execution: None,
+            sample_counts: Default::default(),
             diagnostics: vec![],
             failure: None,
             human: None,
@@ -32,6 +36,10 @@ impl Report {
     }
     pub fn with(mut self, diagnostics: Vec<Diagnostic>) -> Self {
         self.diagnostics = diagnostics;
+        self
+    }
+    pub fn executed(mut self, execution: Execution) -> Self {
+        self.execution = Some(execution);
         self
     }
     pub fn text(mut self, msg: impl Into<String>) -> Self {
@@ -65,6 +73,15 @@ impl Report {
             count(DiagnosticSeverity::Error),
             count(DiagnosticSeverity::Warning),
         );
+        if g.machine()
+            && let Some(execution) = self.execution
+        {
+            execution.attach(
+                &mut self.data,
+                failure.is_some(),
+                ds.iter().find_map(|d| d.suggested_command.as_deref()),
+            );
+        }
         let suppressed = cap_diagnostics(ds, self.limit.unwrap_or(usize::MAX));
         if g.machine() {
             let data = &mut self.data;
@@ -82,6 +99,9 @@ impl Report {
             }
             let encode_diagnostic = |d: &Diagnostic| {
                 let mut value = json!(d);
+                if let Some(count) = self.sample_counts.get(&d.code) {
+                    value["sample_count"] = (*count).into();
+                }
                 if d.stage == "fret" {
                     value["suggestion"] = json!(d.suggested_replacement);
                 }
@@ -247,7 +267,9 @@ fn snippet(w: &mut impl io::Write, root: &Path, s: &DiagnosticSpan, arrow: &str)
 impl From<nara_project::workflow::operation::Report> for Report {
     fn from(r: nara_project::workflow::operation::Report) -> Self {
         let mut out = Self::new(r.data).with(r.diagnostics);
+        out.execution = r.execution;
         out.failure = r.failure;
+        out.sample_counts = r.sample_counts;
         out
     }
 }
@@ -278,4 +300,31 @@ mod tests {
         assert!(rendered.contains("2 | let broken = 1;"), "{rendered}");
         assert!(rendered.contains("^^^^^^ here"), "{rendered}");
     }
+}
+
+#[test]
+fn warning_policy_does_not_erase_a_committed_write() {
+    let mut out = vec![];
+    let global = Global {
+        format: Format::Json,
+        deny_warnings: true,
+        ..Default::default()
+    };
+    let exit = Report::new(json!({"build":{},"web_wasm":{}}))
+        .with(vec![Diagnostic::new(
+            "nara.test.warning",
+            DiagnosticSeverity::Warning,
+            "test",
+            "warning",
+        )])
+        .executed(Execution::known(true))
+        .emit(&global, Path::new("."), &mut out, &mut Vec::new())
+        .unwrap();
+    assert_eq!(exit, ExitCode::from(1));
+    let data: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(data["ok"], false);
+    assert_eq!(data["receipt"]["outcome"], "failed");
+    assert_eq!(data["receipt"]["applied"], true);
+    assert_eq!(data["receipt"]["retry_safe"], false);
+    assert!(data["build"].is_object() && data["web_wasm"].is_object());
 }

@@ -4,6 +4,7 @@
 import argparse
 from functools import lru_cache
 import json
+import math
 from pathlib import Path
 import re
 import shlex
@@ -19,7 +20,7 @@ from tools.ci.cargo_commands import CargoCatalog, REPO, parse_command
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 COMMAND_LINE = re.compile(
     r"^\s*(?:(\$|PS>)\s+)?"
-    r"((?:[A-Za-z_][A-Za-z_0-9]*=(?:[^\s'\"]|'[^']*'|\"[^\"]*\")*\s+)*cargo(?:\s|$).*|nara\s+[a-z-].*)"
+    r"((?:[A-Za-z_][A-Za-z_0-9]*=(?:[^\s'\"]|'[^']*'|\"[^\"]*\")*\s+)*cargo(?:\s|$).*|nara(?:-shot)?\s+[a-z-].*)"
 )
 
 
@@ -79,8 +80,30 @@ def command_schema():
     return json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
 
 
-def validate_nara(words: list[str]) -> None:
+def validate_value(arg, value):
+    constraint = arg.get("constraint")
+    if constraint == "duration":
+        total = 0.0
+        rest = value
+        while rest:
+            match = re.match(r"([0-9.]+)(ms|s|m|h)", rest)
+            if not match:
+                raise ValueError(f"invalid duration {value!r}")
+            total += float(match[1]) * {"ms": .001, "s": 1, "m": 60, "h": 3600}[match[2]]
+            rest = rest[match.end():]
+        if not .001 <= total <= 3600:
+            raise ValueError("duration must be between 1ms and 1h")
+    if constraint == "positive_f32":
+        number = float(value)
+        if not math.isfinite(number) or not 0 < number <= 3.4028235e38:
+            raise ValueError("expected a positive finite height")
+
+
+def validate_nara(words: list[str], *, shot=False) -> None:
     root = node = command_schema()
+    if shot:
+        node = next(child for child in root["subcommands"] if child["name"] == "capture")
+    values = {}
     globals_ = [arg for arg in root["arguments"] if arg.get("global")]
     seen = set()
     idx = 0
@@ -90,6 +113,10 @@ def validate_nara(words: list[str]) -> None:
         word = words[idx]
         idx += 1
         args = node["arguments"] + globals_
+        if shot:
+            args = [a for a in args if a["id"] not in ("helper", "timeout", "cook") and
+                    (not a.get("global") or a["id"] in ("json", "format") or
+                     (a["id"] == "project" and node["name"] == "ui"))]
         if word == "--":
             if not any(a.get("last") for a in args):
                 raise ValueError(f"unexpected -- after nara {node['path']}")
@@ -106,7 +133,7 @@ def validate_nara(words: list[str]) -> None:
                 return
             if arg.get("takes_value"):
                 if not equals:
-                    if idx == len(words) or words[idx].startswith("-"):
+                    if idx == len(words) or (words[idx].startswith("-") and (arg["id"] not in ("camera_2d", "camera_3d") or words[idx].startswith("--"))):
                         raise ValueError(f"missing value for {flag}")
                     value = words[idx]
                     idx += 1
@@ -136,13 +163,26 @@ def validate_nara(words: list[str]) -> None:
             raise ValueError(f"invalid {name} value {value!r}")
         if name in seen and not arg.get("repeatable"):
             raise ValueError(f"duplicate nara argument {name}")
+        validate_value(arg, value)
+        values[name] = value
         seen.add(name)
     if node["subcommands"]:
         raise ValueError(f"missing subcommand after nara {node['path']}")
+    if node["path"] == "capture scene":
+        if shot and "archive" not in seen:
+            raise ValueError("nara-shot scene requires --archive")
+        limits = seen.intersection(("max_channel_diff", "max_mean_abs_error", "max_outlier_ratio"))
+        if "compare" in seen and not limits:
+            raise ValueError("--compare requires an explicit comparison limit")
+        if "compare" not in seen and (limits or "channel_tolerance" in seen):
+            raise ValueError("comparison tolerances require --compare")
     for arg in node["arguments"] + globals_:
         if arg.get("required") and arg["id"] not in seen:
             raise ValueError(f"missing required nara argument {arg['id']}")
         if arg["id"] in seen:
+            for key, choices in arg.get("requires_values", {}).items():
+                if key in values and values[key] not in choices:
+                    raise ValueError(f"invalid {key} for {arg['id']}")
             if seen.intersection(arg.get("conflicts", [])):
                 raise ValueError(f"conflicting nara argument {arg['id']}")
             if set(arg.get("requires", [])) - seen:
@@ -155,7 +195,13 @@ def validate_nara(words: list[str]) -> None:
 
 def inline_commands(text: str):
     for number, line in enumerate(text.splitlines(), 1):
-        for command in re.findall(r"`(nara [^`]+)`", line):
+        for command in re.findall(r"`((?:nara(?:-shot)?|cargo(?: +\+[^ ]+)? +run) [^`]+)`", line):
+            # The version handshake documents output, not an invocation. Cargo
+            # examples for generated games use manifests outside this workspace.
+            if command == "nara-shot <version>":
+                continue
+            if command.startswith("cargo ") and not re.search(r"\b(?:nara_cli|nara_shot|nara|nara-shot)(?=\s|$)", command):
+                continue
             yield number, command, False
 
 
@@ -185,8 +231,8 @@ def check_documents(root: Path) -> tuple[int, list[str]]:
                 if powershell:
                     lexer.escape = "`"
                 words = list(lexer)
-                if words[:1] == ["nara"]:
-                    validate_nara(words[1:])
+                if words and words[0] in ("nara", "nara-shot"):
+                    validate_nara(words[1:], shot=words[0] == "nara-shot")
                     continue
                 parsed = parse_command(command, powershell=powershell)
                 if any(parsed.options.values()) or "--all-features" in parsed.words:
@@ -196,8 +242,12 @@ def check_documents(root: Path) -> tuple[int, list[str]]:
                     else:
                         catalog.validate(parsed)
                 # Cargo selectors exclude the arguments passed through to the binary.
-                if "nara" in parsed.options["bins"] and "--" in words:
-                    validate_nara(words[words.index("--") + 1:])
+                if parsed.subcommand == "run" and "--" in words:
+                    bins = parsed.options["bins"]
+                    packages = parsed.options["packages"]
+                    for binary, package in (("nara", "nara_cli"), ("nara-shot", "nara_shot")):
+                        if binary in bins or (not bins and package in packages and not parsed.options["examples"]):
+                            validate_nara(words[words.index("--") + 1:], shot=binary == "nara-shot")
             except ValueError as error:
                 errors.append(f"{path.relative_to(root).as_posix()}:{number}: {error}")
     return count, errors

@@ -121,8 +121,8 @@ cargo run --locked --example platformer_demo --no-default-features --features 2d
   and headless `SyncTest`.
 - UUID sidecars identify assets. Baozi imports glTF, GLB, OBJ, PLY, and STL, with atomic hot reload
   and BC4, BC5, and BC7 mip baking. Adapters without BC support use CPU decoding. The `nara` CLI
-  provides `new`, `dev`, `check`, `schema`, `inspect`, `cook`, `bake-lighting`, `export`, `verify`,
-  `shot`, `replay`, `ui compile`, and `mcp serve`.
+  provides `new`, `check`, `run`, `build`, `export`, `clean`, `codegen`, `inspect`, `find`,
+  `explain`, `asset`, `ui`, `verify`, `replay`, `capture`, `session`, `mcp`, `completions`, and `help`.
 - `nara_ui` mounts hostless Fret `.fretb` documents (`UiDocument::from_fretb`, `UiOverlay`,
   `UiLivePreviewMode::Live`) as screen HUDs, offscreen images, and interactive ECS `WorldUi3d`
   panels sharing the game's input routing and WGPU device. The native `fret-host` + `dockspace`

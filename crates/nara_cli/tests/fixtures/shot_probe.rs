@@ -20,6 +20,13 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let path = |flag| Path::new(&args[args.iter().position(|value| value == flag).unwrap() + 1]);
+    if args.first().is_some_and(|arg|arg=="budget") {
+        let archive=path("--archive");
+        if archive.ends_with("custom.npak") {assert_eq!(std::fs::read(archive).unwrap(), b"project");}
+        let scene=path("--scene").to_str().unwrap();
+        println!(r#"{{"schema_version":1,"ok":true,"exit_code":0,"scene_id":"{scene}","archive_blake3":"{}","adapter":{{"name":"fixture","backend":"vulkan","device_type":"cpu","vendor_id":0,"device_id":0,"driver":"","driver_info":""}},"skipped_component_count":0,"skipped_dependency_count":0,"vram_bytes_source":"wgpu_allocator_reserved","diagnostics":[{{"severity":"info","stage":"budget","code":"nara.shot.gpu_timing.collected","message":"collected","sample_count":1}}],"snapshots":[{{"entity_count":1}}]}}"#,"0".repeat(64));
+        return ExitCode::SUCCESS;
+    }
     if args.iter().any(|arg| arg == "ui") {
         let file = path("ui");
         assert_eq!(

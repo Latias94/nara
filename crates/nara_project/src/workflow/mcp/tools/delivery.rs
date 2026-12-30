@@ -73,7 +73,9 @@ pub(super) fn bake_lighting(
         dry_run: args.dry_run,
     };
     let report = bake_project_lighting(project, &options, || control.stop());
-    ToolOutput::report(&report, &report.diagnostics)
+    ToolOutput::report(&report, &report.diagnostics).executed(super::Execution::known(
+        !report.scenes.is_empty() && !report.dry_run,
+    ))
 }
 
 pub(super) fn cook(project: &Path, control: &ToolControl<'_>) -> ToolOutput {
@@ -144,6 +146,7 @@ pub(super) fn cook_with_options(
         }),
         &diagnostics,
     )
+    .executed(super::Execution::known(true))
 }
 
 #[cfg(test)]

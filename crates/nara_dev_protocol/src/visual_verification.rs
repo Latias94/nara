@@ -733,6 +733,44 @@ fn camera_3d(value: &str) -> Result<CameraOverride, String> {
     Ok(camera)
 }
 
+/// Budget sampling includes informational timing counters, unlike image capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetSeverity {
+    Info,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct BudgetDiagnostic {
+    pub code: String,
+    pub stage: String,
+    pub message: String,
+    pub severity: BudgetSeverity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asset_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample_count: Option<u32>,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BudgetCaptureReport {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub exit_code: u8,
+    pub failure_kind: Option<String>,
+    pub scene_id: nara_core::AssetId,
+    pub archive_blake3: String,
+    pub adapter: CaptureAdapter,
+    pub skipped_component_count: usize,
+    pub skipped_dependency_count: usize,
+    pub vram_bytes_source: String,
+    pub diagnostics: Vec<BudgetDiagnostic>,
+    pub snapshots: Vec<serde_json::Value>,
+}
+
 /// The capture result exchanged by the standalone GPU helper and the CLI.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(crate = "serde")]

@@ -358,10 +358,11 @@ pub enum AuxiliaryMode {
         tolerance: nara_dev_protocol::visual_verification::VisualTolerance,
     },
     Budget {
+        project: Option<PathBuf>,
         archive: PathBuf,
         scene: Option<String>,
         profile_out: Option<PathBuf>,
-        settings: CaptureSettings,
+        settings: Box<CaptureSettings>,
     },
 }
 impl AuxiliaryMode {
@@ -393,6 +394,7 @@ impl AuxiliaryMode {
                 args
             }
             Self::Budget {
+                project: _,
                 archive,
                 scene,
                 profile_out,
@@ -416,8 +418,40 @@ impl AuxiliaryMode {
         }
     }
 }
+/// Convert a helper series only when its process and diagnostic outcomes agree.
+pub fn budget_capture_report(
+    wire: nara_dev_protocol::visual_verification::BudgetCaptureReport,
+    status: Option<i32>,
+) -> Option<crate::workflow::operation::Report> {
+    use nara_dev_protocol::visual_verification::BudgetSeverity;
+    if wire.schema_version != SCHEMA_VERSION
+        || status != Some(i32::from(wire.exit_code))
+        || wire.exit_code != u8::from(!wire.ok)
+        || wire.failure_kind.as_deref() != (!wire.ok).then_some("domain")
+    {
+        return None;
+    }
+    let mut report = crate::workflow::operation::Report::new(serde_json::to_value(&wire).ok()?);
+    report.data.as_object_mut()?.remove("diagnostics");
+    for entry in wire.diagnostics {
+        if let Some(count) = entry.sample_count {
+            report.sample_counts.insert(entry.code.clone(), count);
+        }
+        let severity = match entry.severity {
+            BudgetSeverity::Info => DiagnosticSeverity::Info,
+            BudgetSeverity::Warning => DiagnosticSeverity::Warning,
+            BudgetSeverity::Error => DiagnosticSeverity::Error,
+        };
+        let mut diagnostic = Diagnostic::new(entry.code, severity, &entry.stage, entry.message);
+        diagnostic.asset_id = entry.asset_id.and_then(|id| id.parse().ok());
+        report.diagnostics.push(diagnostic);
+    }
+    report.failure = (!wire.ok).then_some(FailureKind::Domain);
+    (diagnostics_ok(&report.diagnostics) == wire.ok).then_some(report)
+}
+
 pub fn capture_auxiliary(
-    options: AuxiliaryShot,
+    mut options: AuxiliaryShot,
     mut stop: impl FnMut() -> bool,
     mut stderr: impl FnMut(OutputLine),
 ) -> crate::workflow::operation::Report {
@@ -425,6 +459,29 @@ pub fn capture_auxiliary(
     use serde_json::{Value, json};
     let deadline = Instant::now() + options.timeout;
     let result = (|| {
+        let mut diagnostics = Vec::new();
+        if let AuxiliaryMode::Budget {
+            project: Some(project),
+            scene,
+            ..
+        } = &mut options.mode
+        {
+            let manifest =
+                read_manifest_config(project).map_err(|error| vec![Diagnostic::from(&error)])?;
+            let id = resolve_shot_scene(
+                project,
+                &manifest,
+                scene.as_deref(),
+                false,
+                &mut diagnostics,
+            )
+            .map_err(|error| error.diagnostics().to_vec())?;
+            if !diagnostics_ok(&diagnostics) {
+                return Err(diagnostics);
+            }
+            *scene = Some(id.to_string());
+        }
+        let budget = matches!(options.mode, AuxiliaryMode::Budget { .. });
         let helper = check_helper(options.helper.as_deref(), deadline, &mut stop, &mut stderr)
             .map_err(|e| vec![*e])?;
         let (mut data, status) = run_helper::<Value>(
@@ -443,8 +500,14 @@ pub fn capture_auxiliary(
         if data["schema_version"] != SCHEMA_VERSION || data["ok"] != status.success() {
             return Err(invalid());
         }
+        if budget && (status.success() || data.get("snapshots").is_some()) {
+            let wire = serde_json::from_value(data).map_err(|_| invalid())?;
+            let mut report = budget_capture_report(wire, status.code()).ok_or_else(invalid)?;
+            report.diagnostics.extend(diagnostics);
+            return Ok(report);
+        }
         let entries = serde_json::from_value(data["diagnostics"].take()).map_err(|_| invalid())?;
-        let diagnostics = helper_diagnostics(entries).collect::<Vec<_>>();
+        diagnostics.extend(helper_diagnostics(entries));
         if diagnostics_ok(&diagnostics) != status.success() {
             return Err(invalid());
         }
