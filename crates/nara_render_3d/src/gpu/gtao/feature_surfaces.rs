@@ -28,10 +28,10 @@ impl NormalPipelines {
         normal: bool,
         velocity: bool,
     ) -> GpuResult<(usize, bool)> {
-        let (index, fragment) = match (normal, velocity) {
-            (true, true) => (0, "fs_both"),
-            (true, false) => (1, "fs_normal"),
-            (false, true) => (2, "fs_velocity"),
+        let index = match (normal, velocity) {
+            (true, true) => 0,
+            (true, false) => 1,
+            (false, true) => 2,
             _ => {
                 return Err(WgpuRenderError::InvalidTarget(
                     "missing feature surface targets",
@@ -43,20 +43,7 @@ impl NormalPipelines {
         self.feature[index].get_or_insert_with(|| {
             let shader =
                 bindings::shader(device, label, crate::shader::builtin::FEATURE_SURFACES());
-            let targets = [
-                Some(NORMAL_FORMAT.into()),
-                Some(wgpu::TextureFormat::Rg16Float.into()),
-            ];
-            let pipeline = RasterPipeline::fullscreen(
-                label,
-                &shader,
-                fragment,
-                &targets[usize::from(!normal)..1 + usize::from(velocity)],
-            )
-            .with_cache(cache)
-            .create(device);
-            let layout = pipeline.get_bind_group_layout(0);
-            (pipeline, layout)
+            Auxiliary::FeatureSurface(normal, velocity).build(device, cache, &shader)
         });
         Ok((index, hit))
     }

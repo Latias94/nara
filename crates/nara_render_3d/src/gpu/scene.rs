@@ -178,6 +178,8 @@ impl Deref for Scene<'_> {
 pub(super) struct ViewSupport {
     pub(super) limits: nara_render_core::gpu::DeviceCapabilityLimits,
     pub(super) bindless: Option<(u32, u32)>,
+    pub(super) ibl_unsupported: bool,
+    ssr_error: Option<super::pipeline::PipelineSkip3d>,
     msaa_scene: bool,
     msaa_velocity: bool,
     msaa_outline: bool,
@@ -192,32 +194,62 @@ pub(super) struct ViewSupport {
 }
 
 impl ViewSupport {
+    pub(super) fn msaa_error(self, motion: bool, outline: bool) -> Option<wgpu::TextureFormat> {
+        if !self.msaa_scene {
+            Some(self.scene_format.unwrap_or(super::pipeline::DEPTH_FORMAT))
+        } else if motion && !self.msaa_velocity {
+            Some(super::motion::MSAA_FORMAT)
+        } else if outline && !self.msaa_outline {
+            Some(super::pipeline::OUTLINE_FORMAT)
+        } else {
+            None
+        }
+    }
+    pub(super) fn for_format(
+        mut self,
+        gpu: &nara_render_core::gpu::GpuContext,
+        format: wgpu::TextureFormat,
+    ) -> Self {
+        self.scene_format = Some(format);
+        self.msaa_scene = gpu.capabilities().msaa_4x
+            && gpu.supports_msaa_4x(&[format, super::pipeline::DEPTH_FORMAT]);
+        self
+    }
+
     pub(super) fn new(gpu: &nara_render_core::gpu::GpuContext) -> Self {
         let caps = gpu.capabilities();
         let limits = super::binding_budget::limits(gpu);
         use super::{
-            binding_budget::{colors, gtao},
-            pipeline::PipelineSkip3d::Layout,
+            binding_budget::raster, motion::Fullscreen::*, pipeline::PipelineSkip3d::Layout,
+            pso_delivery::Auxiliary::*,
         };
-        let error =
-            |req: nara_render_core::gpu::PipelineRequirements| req.check(&limits).err().map(Layout);
+        let check = |key: super::pso_delivery::Auxiliary| key.check(gpu, &limits).1;
+        let scene_format = gpu.linear_scene_format();
+        let format = scene_format.unwrap_or(super::reflectance::FORMAT);
         Self {
             limits,
-            oit_error: error(colors(&[
-                super::oit::ACCUM_FORMAT,
-                super::oit::REVEAL_FORMAT,
-            ])),
-            motion_error: error(super::pipeline::motion_requirements()),
-            gtao_error: error(gtao(0)),
-            history_error: error(gtao(2)),
-            exposure_error: super::binding_budget::exposure(gpu).err(),
-            scene_format: gpu.linear_scene_format(),
+            oit_error: raster(&[super::oit::ACCUM_FORMAT, super::oit::REVEAL_FORMAT], &[])
+                .check(&limits)
+                .map_err(Layout)
+                .and_then(|_| check(OitComposite(format, 1)))
+                .err(),
+            motion_error: super::pipeline::motion_requirements()
+                .check(&limits)
+                .map_err(Layout)
+                .and_then(|_| check(Motion(Surface)))
+                .err(),
+            gtao_error: check(Gtao(0)).and_then(|_| check(Gtao(1))).err(),
+            history_error: check(Gtao(2)).err(),
+            exposure_error: check(Exposure(0)).and_then(|_| check(Exposure(1))).err(),
+            ssr_error: super::reflectance::check(gpu, &limits).err(),
+            ibl_unsupported: !super::ibl::supported(gpu),
+            scene_format,
             bindless: super::material::bindless_limits(gpu),
             msaa_scene: caps.msaa_4x
-                && gpu.linear_scene_format().is_some_and(|color| {
+                && scene_format.is_some_and(|color| {
                     gpu.supports_msaa_4x(&[color, super::pipeline::DEPTH_FORMAT])
                 }),
-            msaa_velocity: gpu.supports_msaa_4x(&[super::motion::MSAA_FORMAT]),
+            msaa_velocity: check(Motion(SurfaceMsaa)).is_ok() && check(Motion(Resolve)).is_ok(),
             msaa_outline: gpu.supports_msaa_4x(&[super::pipeline::OUTLINE_FORMAT]),
             transient_saves_memory: gpu.transient_saves_memory(),
             storage_compute: caps.supports_compute_storage_textures(),
@@ -255,7 +287,7 @@ impl ViewSettings {
         outline: bool,
         mut skip: impl FnMut(&'static str, super::pipeline::PipelineSkip3d),
     ) {
-        use super::pipeline::PipelineSkip3d::{Layout, Msaa};
+        use super::pipeline::PipelineSkip3d::Msaa;
         if self.motion_vectors
             && let Some(reason) = support.motion_error
         {
@@ -277,9 +309,9 @@ impl ViewSettings {
             self.ssil = None;
         }
         if self.ssr
-            && let Err(reason) = super::reflectance::check(&support.limits)
+            && let Some(reason) = support.ssr_error
         {
-            skip("reflectance", Layout(reason));
+            skip("reflectance", reason);
             self.ssr = false;
         }
         if self.auto_exposure.is_some()
@@ -288,24 +320,11 @@ impl ViewSettings {
             skip("auto_exposure", reason);
             self.auto_exposure = None;
         }
-        if self.samples == MsaaSamples::X4 {
-            let unsupported = if !support.msaa_scene {
-                Some(
-                    support
-                        .scene_format
-                        .unwrap_or(super::pipeline::DEPTH_FORMAT),
-                )
-            } else if self.motion_vectors && !support.msaa_velocity {
-                Some(super::motion::MSAA_FORMAT)
-            } else if outline && !support.msaa_outline {
-                Some(super::pipeline::OUTLINE_FORMAT)
-            } else {
-                None
-            };
-            if let Some(format) = unsupported {
-                skip("msaa", Msaa(format));
-                self.samples = MsaaSamples::Off;
-            }
+        if self.samples == MsaaSamples::X4
+            && let Some(format) = support.msaa_error(self.motion_vectors, outline)
+        {
+            skip("msaa", Msaa(format));
+            self.samples = MsaaSamples::Off;
         }
         if !support.storage_compute {
             self.auto_exposure = None;

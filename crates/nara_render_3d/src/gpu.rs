@@ -357,67 +357,98 @@ impl Gpu3dPass {
         resolve_shader: impl Fn(AssetProductRef) -> Option<&'a Shader3dAsset>,
     ) -> GpuResult<PsoPrewarmReport> {
         let start = nara_app::profiling::TraceInstant::now();
-        let mut plan = pipeline::WarmPlan::new(self.specialization_policy);
-        for (manifest, target, demand) in views {
-            let indirect = self.prepare_prewarm(context, manifest.entries(), &target, demand)?;
-            plan.collect(
-                manifest.entries(),
-                &target,
-                |reference, _| resolve_shader(reference).ok_or(PsoPrewarmOutcome::Unsupported),
-                indirect,
-                demand,
-            );
+        if context.is_lost() {
+            return Err(WgpuRenderError::DeviceLost);
         }
         let frame = self.frame;
-        let mut report = self.device_data(context)?.pipelines.submit_prewarm(
-            plan,
-            frame,
-            &mut Default::default(),
-        );
+        self.device_data(context)?.pipelines.poll_groups(frame);
+        self.driven.prepare_device(context);
+        let indirect = self.driven.supports_indirect();
+        let gpu = self.gpu.as_mut().expect("3D device data initialized");
+        let mut plan = pipeline::WarmPlan::new(self.specialization_policy);
+        let support = scene::ViewSupport::new(context);
+        plan.limits = Some(support.limits);
+        let mut diagnostics = Vec::new();
+        let mut steps = std::collections::HashSet::new();
+        for (manifest, target, demand) in views {
+            let rows = manifest.entries();
+            for &format in &target.color_formats {
+                for &requested in &target.sample_counts {
+                    let mut samples = requested;
+                    if samples == MsaaSamples::X4
+                        && let Some(view) = demand
+                        && let Some(f) = support
+                            .for_format(context, format)
+                            .msaa_error(view.mrt.velocity, view.needs_outline(rows))
+                    {
+                        samples = MsaaSamples::Off;
+                        gpu.pipelines
+                            .stats
+                            .skipped
+                            .insert("msaa", pipeline::PipelineSkip3d::Msaa(f));
+                        diagnostics.push(PsoPrewarmOutcome::Unsupported);
+                    }
+                    let target = PsoPrewarmTarget {
+                        color_formats: vec![format],
+                        sample_counts: vec![samples],
+                    };
+                    Self::prepare_prewarm(rows, format, samples, demand, indirect, &mut steps);
+                    plan.collect(
+                        rows,
+                        &target,
+                        |reference, _| {
+                            resolve_shader(reference).ok_or(PsoPrewarmOutcome::Unsupported)
+                        },
+                        indirect,
+                        demand,
+                    );
+                }
+            }
+        }
+        for step in steps {
+            let outcome = step.prewarm(gpu, &mut self.driven, context, frame);
+            if matches!(
+                outcome,
+                PsoPrewarmOutcome::Unsupported | PsoPrewarmOutcome::Failed
+            ) {
+                diagnostics.push(outcome);
+            }
+        }
+        let mut report = gpu
+            .pipelines
+            .submit_prewarm(plan, frame, &mut Default::default());
+        for outcome in diagnostics {
+            report.record(outcome, 1);
+        }
         report.elapsed_ms = start.elapsed().as_millis() as u64;
         Ok(report)
     }
 
     fn prepare_prewarm(
-        &mut self,
-        context: &GpuContext,
         entries: &[nara_pbr_shader::PsoManifestEntry],
-        target: &PsoPrewarmTarget,
+        format: wgpu::TextureFormat,
+        samples: MsaaSamples,
         demand: Option<PsoPrewarmDemand>,
-    ) -> GpuResult<bool> {
-        let frame = self.frame;
-        if context.is_lost() {
-            return Err(WgpuRenderError::DeviceLost);
-        }
-        self.device_data(context)?;
-        self.driven.prepare_device(context);
-        let indirect = self.driven.supports_indirect();
-        let warm_opaque = target.sample_counts.contains(&MsaaSamples::Off)
-            && !target.color_formats.is_empty()
+        indirect: bool,
+        steps: &mut std::collections::HashSet<pso_delivery::Auxiliary>,
+    ) {
+        let warm_opaque = samples == MsaaSamples::Off
             && entries.iter().any(|entry| {
                 entry.passes.contains(nara_pbr_shader::PsoPassMask::MESH)
                     && entry.alpha.blend().is_none()
             });
         use pso_delivery::Auxiliary::*;
-        let gpu = self.gpu.as_mut().expect("3D device data initialized");
-        gpu.pipelines.poll_groups(frame);
-        let view = pipeline::ViewPrewarm::for_manifest(entries, demand);
-        let mut steps = std::collections::HashSet::new();
         let velocity = demand.is_none_or(|d| d.mrt.velocity);
-        for &format in &target.color_formats {
-            for &samples in &target.sample_counts {
-                view.steps(format, samples, |key| {
-                    steps.insert(key);
-                });
-                if samples == MsaaSamples::X4 {
-                    steps.insert(DepthResolve);
-                    if velocity {
-                        steps.extend([
-                            Motion(motion::Fullscreen::SurfaceMsaa),
-                            Motion(motion::Fullscreen::Resolve),
-                        ]);
-                    }
-                }
+        pipeline::ViewPrewarm::for_manifest(entries, demand).steps(format, samples, |key| {
+            steps.insert(key);
+        });
+        if samples == MsaaSamples::X4 {
+            steps.insert(DepthResolve);
+            if velocity {
+                steps.extend([
+                    Motion(motion::Fullscreen::SurfaceMsaa),
+                    Motion(motion::Fullscreen::Resolve),
+                ]);
             }
         }
         if warm_opaque {
@@ -435,10 +466,6 @@ impl Gpu3dPass {
             }
             steps.extend((0..3).map(Gtao));
         }
-        for step in steps {
-            step.prewarm(gpu, &mut self.driven, context, frame);
-        }
-        Ok(indirect)
     }
 
     /// Clears startup prewarming and its pending or failed validation.
@@ -707,7 +734,7 @@ struct DeviceData {
     indirect_shadow_map: std::collections::HashMap<shadow_pass::IndirectShadowKey, usize>,
     pending_shadow_groups: Vec<shadow_pass::PendingIndirectGroup>,
     shadow_fallback: Option<ShadowFallback>,
-    empty_froxel_lut: wgpu::TextureView,
+    empty_froxel_lut: Option<wgpu::TextureView>,
     screen_fallbacks: Option<screen_lighting::ScreenLightingFallbacks>,
     transmission: batch::TransmissionScratch,
     ibl: IblRenderer,
@@ -744,7 +771,11 @@ impl DeviceData {
             indirect_shadow_map: Default::default(),
             pending_shadow_groups: Vec::new(),
             shadow_fallback: None,
-            empty_froxel_lut: fog::empty_froxel_lut(device),
+            empty_froxel_lut: binding_budget::storage(&[fog::froxel_lut_layout(21)], |f| {
+                binding_budget::formats(context, f)
+            })
+            .ok()
+            .map(|_| fog::empty_froxel_lut(device)),
             screen_fallbacks: None,
             transmission: Default::default(),
             ibl: IblRenderer::default(),

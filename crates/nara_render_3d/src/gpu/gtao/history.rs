@@ -35,19 +35,7 @@ impl OpaqueHistory {
         cache: Option<&wgpu::PipelineCache>,
         shader: &wgpu::ShaderModule,
     ) -> Self {
-        let capture = create_pipeline(
-            device,
-            cache,
-            shader,
-            LABEL,
-            "fs_opaque_history",
-            &[
-                Some(FORMAT.into()),
-                Some(wgpu::TextureFormat::R32Float.into()),
-                Some(FORMAT.into()),
-            ],
-        );
-        let capture_layout = capture.get_bind_group_layout(0);
+        let (capture, capture_layout) = Auxiliary::Gtao(2).build(device, cache, shader);
         Self {
             capture,
             capture_layout,

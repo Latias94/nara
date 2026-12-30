@@ -3,8 +3,8 @@ use std::collections::HashMap;
 
 use nara_render_core::ViewportRect;
 use nara_render_core::gpu::{
-    BindGroupKind, GraphTexture, RasterPipeline, RenderPassContext, RenderTargetView,
-    bind_group_with_kind, color_attachment, sampler_binding, texture_binding,
+    BindGroupKind, GraphTexture, RenderPassContext, RenderTargetView, bind_group_with_kind,
+    color_attachment, sampler_binding, texture_binding,
 };
 
 pub(super) const ACCUM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -25,19 +25,10 @@ impl Composite {
         samples: u32,
     ) -> Self {
         let shader = bindings::shader(device, LABEL, nara_pbr_shader::builtin::OIT_COMPOSITE());
-        let targets = [Some(wgpu::ColorTargetState {
-            format,
-            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-            write_mask: wgpu::ColorWrites::ALL,
-        })];
-        let pipeline = RasterPipeline {
-            samples,
-            cache,
-            ..RasterPipeline::fullscreen(LABEL, &shader, "fs_composite", &targets)
-        }
-        .create(device);
+        let (pipeline, layout) = super::pso_delivery::Auxiliary::OitComposite(format, samples)
+            .build(device, cache, &shader);
         Self {
-            layout: pipeline.get_bind_group_layout(0),
+            layout,
             pipeline,
             sampler: device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some(LABEL),

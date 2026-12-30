@@ -1,3 +1,4 @@
+#[cfg(feature = "shader-reflect")]
 use crate::gpu::GpuResult;
 use crate::gpu::bindings;
 use nara_asset::BlendMode;
@@ -135,10 +136,8 @@ impl PipelineCompiler {
         let mrt = kind.mrt();
         let vertex = nara_pbr_shader::replay::vertex_entry(vertex, indirect, has_aux);
         use super::VertexStream;
-        let baked = stream != VertexStream::Rest;
         let history = kind.uses_motion() && stream == VertexStream::History;
         let fallback = kind.uses_motion() && stream == VertexStream::Deformed;
-        debug_assert!(!baked || !indirect);
         let suffix = if history {
             "_history"
         } else if fallback {
@@ -156,33 +155,7 @@ impl PipelineCompiler {
         let shader = replay.map_or(shader, |replay| &replay.module);
         let vertex = replay_vertex.as_deref().unwrap_or(vertex);
         let fragment = replay_fragment.as_deref().or(fragment);
-        // Slot 1 is shared by mutually exclusive indirect and deformed draws.
-        // On a history miss, fetch the prior pose's base from the same rest buffer.
-        let mut rest = Vertex::LAYOUT;
-        let mut attributes = [Vertex::LAYOUT.attributes[0]; 8];
-        if baked {
-            attributes[..5].copy_from_slice(&Vertex::LAYOUT.attributes[3..]);
-            for (i, attr) in attributes[5..].iter_mut().enumerate() {
-                *attr = Vertex::LAYOUT.attributes[i];
-                attr.shader_location = 12 + i as u32;
-            }
-            rest.attributes = &attributes[..if fallback { 8 } else { 5 }];
-        }
-        let mesh_buffers = [
-            Some(rest),
-            if baked {
-                Some(deformed_layout(false))
-            } else {
-                indirect.then_some(wgpu::VertexBufferLayout {
-                    array_stride: crate::gpu::gpu_driven::INDIRECT_INSTANCE_STRIDE,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![8 => Uint32x3],
-                })
-            },
-            has_aux.then_some(AuxVertex::LAYOUT),
-            history.then(|| deformed_layout(true)),
-        ];
-        let vertex_count = kind.vertex_count();
+        let (mesh_buffers, vertex_count) = kind.vertex_layouts();
         let (samples, targets, count) = kind.targets();
         let sky = matches!(kind, PassPipeline::Sky(..));
         let bind_groups = [
@@ -445,7 +418,7 @@ fn color_target(format: wgpu::TextureFormat, blend: Option<BlendMode>) -> wgpu::
 }
 
 impl PassPipeline {
-    fn mesh(self) -> Option<super::MeshPipeline> {
+    pub(super) fn mesh(self) -> Option<super::MeshPipeline> {
         use PassPipeline::*;
         match self {
             Sky(..) => None,
@@ -460,14 +433,62 @@ impl PassPipeline {
         }
     }
 
-    pub(super) fn vertex_count(self) -> usize {
+    pub(super) fn vertex_layouts(self) -> ([Option<wgpu::VertexBufferLayout<'static>>; 4], usize) {
         use super::VertexStream::*;
-        match self.mesh() {
-            None => 0,
-            Some(k) if self.uses_motion() && k.stream == History => 4,
-            Some(k) if k.has_aux => AuxVertex::BUFFER_SLOT as usize + 1,
-            Some(k) => 1 + usize::from(k.indirect || k.stream != Rest),
+        let Some(super::MeshPipeline {
+            stream,
+            indirect,
+            has_aux,
+            ..
+        }) = self.mesh()
+        else {
+            return Default::default();
+        };
+        let baked = stream != Rest;
+        debug_assert!(!baked || !indirect);
+        let history = self.uses_motion() && stream == History;
+        let fallback = self.uses_motion() && stream == Deformed;
+        // Slot 1 is shared by mutually exclusive indirect and deformed draws.
+        // On a history miss, fetch the prior pose's base from the same rest buffer.
+        let mut rest = Vertex::LAYOUT;
+        const ATTRIBUTES: [wgpu::VertexAttribute; 8] = {
+            let [
+                mut position,
+                mut normal,
+                mut tangent,
+                uv0,
+                uv1,
+                color,
+                joints,
+                weights,
+            ] = *Vertex::LAYOUT.attributes
+            else {
+                panic!("rest vertex layout")
+            };
+            position.shader_location = 12;
+            normal.shader_location = 13;
+            tangent.shader_location = 14;
+            [uv0, uv1, color, joints, weights, position, normal, tangent]
+        };
+        if baked {
+            rest.attributes = &ATTRIBUTES[..if fallback { 8 } else { 5 }];
         }
+        let slots = [
+            Some(rest),
+            if baked {
+                Some(deformed_layout(false))
+            } else {
+                indirect.then_some(wgpu::VertexBufferLayout {
+                    array_stride: crate::gpu::gpu_driven::INDIRECT_INSTANCE_STRIDE,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![8 => Uint32x3],
+                })
+            },
+            has_aux.then_some(AuxVertex::LAYOUT),
+            history.then(|| deformed_layout(true)),
+        ];
+        let occupied = slots.iter().rposition(Option::is_some).map_or(0, |i| i + 1);
+        (slots, occupied)
     }
 
     fn fragment(self) -> Option<&'static str> {

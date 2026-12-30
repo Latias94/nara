@@ -157,9 +157,12 @@ pub fn scene_lighting_layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
 
 impl Pipelines {
     pub(in crate::gpu) fn scene_layout(&self) -> Option<&wgpu::BindGroupLayout> {
-        let mut req = Default::default();
-        crate::gpu::binding_budget::add_group(&mut req, &scene_lighting_layout_entries());
-        req.check(&self.limits)
+        use nara_render_core::gpu::{PipelineRequirements, PipelineRequirementsExt};
+        let entries = scene_lighting_layout_entries();
+        use crate::gpu::binding_budget::{formats, storage};
+        storage(&entries, |f| formats(&self.gpu, f)).ok()?;
+        PipelineRequirements::from_bind_group_layouts(&[&entries])
+            .check(&self.limits)
             .ok()
             .map(|_| self.view_layout(PbrViewLayoutKey::LIT))
     }

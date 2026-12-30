@@ -188,13 +188,84 @@ pub(super) struct IndirectBatch {
     pub(super) instance_base: u32,
 }
 
-const CULL_WORKGROUP_BYTES: u32 =
-    crate::shader::builtin::culling::PBR_CULL_COMPACT_MAIN_REFLECTION.workgroup_storage_bytes;
-const _: () = assert!(
-    CULL_WORKGROUP_BYTES
-        == crate::shader::builtin::culling::PBR_CULL_COMPACT_RECOVERED_REFLECTION
-            .workgroup_storage_bytes
-);
+use super::binding_budget::compute;
+use nara_render_core::gpu::PipelineRequirements;
+
+fn hiz_output() -> wgpu::BindGroupLayoutEntry {
+    use nara_render_core::gpu::LayoutEntries as L;
+    L(wgpu::ShaderStages::COMPUTE).at(
+        3,
+        L::storage_texture(
+            wgpu::StorageTextureAccess::WriteOnly,
+            wgpu::TextureFormat::R32Float,
+            wgpu::TextureViewDimension::D2,
+        ),
+    )
+}
+
+pub(super) fn hiz_storage(gpu: &GpuContext) -> Result<(), super::pipeline::PipelineSkip3d> {
+    use super::binding_budget::{formats, storage};
+    storage(&[hiz_output()], |f| formats(gpu, f))
+}
+
+pub(super) fn driven(index: usize) -> PipelineRequirements {
+    use crate::shader::builtin::culling::*;
+    use nara_render_core::{gpu::LayoutEntries as L, shader::builtin::*};
+    if index < 4 {
+        let r = [
+            PBR_CULL_CULL_MAIN_REFLECTION,
+            PBR_CULL_CULL_RECOVER_REFLECTION,
+            PBR_CULL_COMPACT_MAIN_REFLECTION,
+            PBR_CULL_COMPACT_RECOVERED_REFLECTION,
+        ][index];
+        return compute(
+            &CullPipeline::entries(),
+            r.workgroup_size,
+            r.workgroup_storage_bytes,
+        );
+    }
+    // Mirror core HizPipelines' sparse seed and reduction layouts.
+    use wgpu::TextureViewDimension::D2;
+    let l = L(wgpu::ShaderStages::COMPUTE);
+    let out = hiz_output();
+    if index == 6 {
+        let input = L::sampled(
+            wgpu::TextureSampleType::Float { filterable: false },
+            D2,
+            false,
+        );
+        compute(
+            &[l.at(2, input), out],
+            DEPTH_PYRAMID_REDUCE_WORKGROUP_SIZE,
+            0,
+        )
+    } else {
+        let size = [
+            DEPTH_PYRAMID_SEED_WORKGROUP_SIZE,
+            DEPTH_PYRAMID_SEED_MSAA_WORKGROUP_SIZE,
+        ][index - 4];
+        compute(
+            &[
+                l.at((index - 4) as u32, L::depth(D2, index == 5)),
+                out,
+                l.at(4, L::uniform::<[u32; 2]>(false)),
+            ],
+            size,
+            0,
+        )
+    }
+}
+
+impl ShadowCullStage {
+    pub(super) fn requirements(self) -> PipelineRequirements {
+        let r = self.reflection();
+        compute(
+            &ShadowCullPipeline::entries(),
+            r.workgroup_size,
+            r.workgroup_storage_bytes,
+        )
+    }
+}
 
 /// Hardware limits and capacities supporting GPU-driven indirect culling on a device.
 #[derive(Clone, Copy)]
@@ -241,20 +312,33 @@ impl CullLimits {
             .min(u64::from(u32::MAX / 2)) as usize;
         let caps =
             nara_render_core::gpu::device_capability_limits(limits, flags, wgpu::Features::empty());
-        let stages = if layout == CommandLayout::RunCounts {
-            4
-        } else {
-            3
-        };
+        use crate::shader::builtin::culling::*;
+        let runs = [
+            (false, PBR_CULL_COMPACT_RUNS_MAIN_REFLECTION),
+            (false, PBR_CULL_COMPACT_RUNS_RECOVERED_REFLECTION),
+            (true, PBR_SHADOW_CULL_COMPACT_SHADOW_RUNS_REFLECTION),
+        ];
+        let stages = (0..7)
+            .map(driven)
+            .chain(ShadowCullStage::ALL.map(ShadowCullStage::requirements))
+            .chain(
+                runs.into_iter()
+                    .filter(|_| layout == CommandLayout::RunCounts)
+                    .map(|(shadow, r)| {
+                        compute(
+                            &RunPipeline::entries(shadow),
+                            r.workgroup_size,
+                            r.workgroup_storage_bytes,
+                        )
+                    }),
+            );
         (flags.contains(required)
             && format.contains(DepthPyramid::USAGE)
             && arguments > 0
             && instances > 0
             && limits.max_uniform_buffer_binding_size >= size_of::<Params>() as u64
             && limits.max_buffer_size >= size_of::<Params>() as u64
-            && super::binding_budget::culling()[..stages]
-                .iter()
-                .all(|req| req.check(&caps).is_ok())
+            && stages.into_iter().all(|req| req.check(&caps).is_ok())
             && limits.max_bind_groups_plus_vertex_buffers >= 5
             && limits.max_bind_groups >= 3
             && limits.max_vertex_buffers >= 2
@@ -262,25 +346,17 @@ impl CullLimits {
             && limits.max_compute_workgroups_per_dimension
                 >= limits.max_texture_dimension_2d.div_ceil(
                     nara_render_core::shader::builtin::DEPTH_PYRAMID_REDUCE_WORKGROUP_SIZE[0],
-                )
-            && limits.max_compute_workgroup_storage_size >= CULL_WORKGROUP_BYTES
-            && limits.max_compute_invocations_per_workgroup >= WORKGROUP_SIZE
-            && limits.max_compute_workgroup_size_x >= WORKGROUP_SIZE
-            && limits.max_compute_workgroup_size_y
-                >= nara_render_core::shader::builtin::DEPTH_PYRAMID_REDUCE_WORKGROUP_SIZE[1])
-            .then(|| Self {
-                pool: PageCapacity::for_tier(
-                    limits,
-                    nara_render_core::gpu::PlatformTier::for_target(),
-                ),
-                arguments,
-                instances,
-                max_storage_bytes: storage,
-                vertex_buffers: limits.max_vertex_buffers,
-                attributes: limits.max_vertex_attributes,
-                combined: limits.max_bind_groups_plus_vertex_buffers,
-                groups: limits.max_bind_groups,
-            })
+                ))
+        .then(|| Self {
+            pool: PageCapacity::for_tier(limits, nara_render_core::gpu::PlatformTier::for_target()),
+            arguments,
+            instances,
+            max_storage_bytes: storage,
+            vertex_buffers: limits.max_vertex_buffers,
+            attributes: limits.max_vertex_attributes,
+            combined: limits.max_bind_groups_plus_vertex_buffers,
+            groups: limits.max_bind_groups,
+        })
     }
 }
 
@@ -430,7 +506,9 @@ impl GpuDriven {
                 );
             *self = Self {
                 epoch: Some(gpu.epoch()),
-                limits: if gpu.capabilities().supports_compute_storage_textures() {
+                limits: if gpu.capabilities().supports_compute_storage_textures()
+                    && hiz_storage(gpu).is_ok()
+                {
                     CullLimits::new(
                         &gpu.device().limits(),
                         gpu.adapter().get_downlevel_capabilities().flags,

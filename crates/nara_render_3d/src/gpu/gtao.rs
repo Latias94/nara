@@ -16,7 +16,8 @@ use nara_render_data_3d::SsilSettings;
 use nara_render_data_3d::{GtaoSettings, view_geometry::ViewJitter3d};
 
 use super::bindings::{PassBindings, buffer_entry, depth_texture_entry, fullscreen};
-use nara_render_core::gpu::{RasterPipeline, validate_viewport};
+use super::pso_delivery::Auxiliary;
+use nara_render_core::gpu::validate_viewport;
 use nara_render_data_3d::view_geometry::CameraGeometry3d as Camera;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
@@ -98,17 +99,7 @@ impl GtaoPipelines {
         }
         let hit = self.variants[index].is_some();
         self.variants[index].get_or_insert_with(|| {
-            let (label, entry) = [(EVALUATE, "fs_gtao"), (BLUR, "fs_gtao_blur")][index];
-            let pipeline = create_pipeline(
-                device,
-                self.cache.as_ref(),
-                &self.shader,
-                label,
-                entry,
-                &[Some(FORMAT.into())],
-            );
-            let layout = pipeline.get_bind_group_layout(0);
-            (pipeline, layout)
+            Auxiliary::Gtao(index).build(device, self.cache.as_ref(), &self.shader)
         });
         hit
     }
@@ -296,16 +287,7 @@ impl NormalPipelines {
         let hit = self.pipeline.is_some();
         self.pipeline.get_or_insert_with(|| {
             let shader = crate::gpu::bindings::shader(device, NORMAL, GTAO());
-            let pipeline = create_pipeline(
-                device,
-                cache,
-                &shader,
-                NORMAL,
-                "fs_view_normal",
-                &[Some(NORMAL_FORMAT.into())],
-            );
-            let layout = pipeline.get_bind_group_layout(0);
-            (pipeline, layout)
+            Auxiliary::Normal.build(device, cache, &shader)
         });
         hit
     }
@@ -455,28 +437,6 @@ fn record_bound(
 ) {
     let color = color_attachment(output.view, load, None);
     fullscreen(context, label, viewport, pipeline, binding, &[color]);
-}
-
-fn create_pipeline(
-    device: &wgpu::Device,
-    cache: Option<&wgpu::PipelineCache>,
-    shader: &wgpu::ShaderModule,
-    label: &str,
-    fragment: &str,
-    targets: &[Option<wgpu::ColorTargetState>],
-) -> wgpu::RenderPipeline {
-    let group = crate::gpu::bindings::layout(device, label, &layout_entries(fragment));
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some(label),
-        bind_group_layouts: &[Some(&group)],
-        immediate_size: 0,
-    });
-    RasterPipeline {
-        layout: Some(&layout),
-        cache,
-        ..RasterPipeline::fullscreen(label, shader, fragment, targets)
-    }
-    .create(device)
 }
 
 pub(super) fn layout_entries(fragment: &str) -> Vec<wgpu::BindGroupLayoutEntry> {

@@ -358,6 +358,7 @@ impl DeviceData {
             irradiance_grids: Vec::new(),
         };
         let (ibl, probes) = self.ibl.capture_bindings(context)?;
+        crate::gpu::screen_lighting::check(context.gpu_context())?;
         let fallback = self.screen_fallbacks.get_or_insert_with(|| {
             crate::ScreenLightingFallbacks::new(context.device, context.queue)
         });
@@ -396,7 +397,7 @@ impl DeviceData {
                     &self.pipelines,
                     view,
                     key,
-                    (&self.empty_froxel_lut, None),
+                    (self.empty_froxel_lut.as_ref(), None),
                     (Some(&lighting), None),
                 )
             })?;

@@ -33,10 +33,18 @@ const DRAW_DATA_BYTES: u64 = 256;
 fn constrained_graph_preserves_shared_surfaces_without_ssr_targets() {
     use nara_render_3d::{GtaoSettings, MotionVectors3d, SsrSettings};
     use nara_render_core::gpu::GpuDeviceRequirements;
-    for colors in [1, 2, 3] {
+    for (colors, storage, invocations) in [
+        (1, 16384, 256),
+        (2, 16384, 256),
+        (3, 16384, 256),
+        (3, 0, 256),
+        (3, 16384, 32),
+    ] {
         let descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
         let limits = wgpu::Limits {
             max_color_attachments: colors,
+            max_compute_workgroup_storage_size: storage,
+            max_compute_invocations_per_workgroup: invocations,
             ..Default::default()
         };
         let gpu = GpuContext::request_with_requirements(
@@ -86,7 +94,7 @@ fn constrained_graph_preserves_shared_surfaces_without_ssr_targets() {
             let (_, report) = renderer.render_to_image(&world, &input).unwrap();
             let outputs = report.shared_outputs(packet.target());
             let passes = report.pass_ids(packet.target());
-            let ssr = enabled && colors >= 3;
+            let ssr = enabled && colors >= 3 && storage >= 16 && invocations >= 64;
             assert_eq!(
                 passes.contains(&PassId("3d.reflectance")),
                 ssr,

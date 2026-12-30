@@ -333,6 +333,7 @@ impl DeviceData {
                 ]
             }
         };
+        super::screen_lighting::check(context.gpu_context())?;
         let fallback = self.screen_fallbacks.get_or_insert_with(|| {
             crate::ScreenLightingFallbacks::new(context.device, context.queue)
         });
@@ -1051,13 +1052,13 @@ pub(super) struct ColorBindings {
     pub(super) groups: PbrViewGroups,
     lighting: Option<PbrLightingBindings>,
     motion: Option<super::motion::MotionGeometry>,
-    fog: (wgpu::TextureView, Option<GpuAllocationId>),
+    fog: (Option<wgpu::TextureView>, Option<GpuAllocationId>),
 }
 
 impl ColorBindings {
     pub(super) fn set_fog(&mut self, fog: nara_render_core::gpu::GraphTexture<'_>) {
-        if self.fog.0 != *fog.target.view || self.fog.1 != fog.allocation_id {
-            self.fog = (fog.target.view.clone(), fog.allocation_id);
+        if self.fog.0.as_ref() != Some(fog.target.view) || self.fog.1 != fog.allocation_id {
+            self.fog = (Some(fog.target.view.clone()), fog.allocation_id);
             self.groups = PbrViewGroups::default();
         }
     }
@@ -1074,7 +1075,7 @@ impl ColorBindings {
                 pipelines,
                 id,
                 key,
-                (&self.fog.0, self.fog.1),
+                (self.fog.0.as_ref(), self.fog.1),
                 (self.lighting.as_ref(), None),
             )
         })
@@ -1093,7 +1094,7 @@ impl ColorBindings {
                 pipelines,
                 record.view.id,
                 key,
-                (&self.fog.0, self.fog.1),
+                (self.fog.0.as_ref(), self.fog.1),
                 (self.lighting.as_ref(), self.motion.as_ref()),
             )
         })

@@ -111,9 +111,32 @@ pub(super) fn layout_entries() -> (
     (build, adapt)
 }
 
+pub(super) fn stage(
+    index: usize,
+) -> (
+    Vec<wgpu::BindGroupLayoutEntry>,
+    nara_render_core::gpu::PipelineRequirements,
+) {
+    use super::binding_budget::compute;
+    use crate::shader::builtin::*;
+    let (build, adapt) = layout_entries();
+    if index == 0 {
+        let bytes = size_of::<[u32; BIN_COUNT as usize]>() as u32;
+        (
+            build.to_vec(),
+            compute(&build, AUTO_EXPOSURE_BUILD_HISTOGRAM_WORKGROUP_SIZE, bytes),
+        )
+    } else {
+        (
+            adapt.to_vec(),
+            compute(&adapt, AUTO_EXPOSURE_ADAPT_EXPOSURE_WORKGROUP_SIZE, 0),
+        )
+    }
+}
+
 pub(super) struct Exposure {
     groups: super::bindings::PassBindings,
-    layouts: [wgpu::BindGroupLayout; 2],
+    layouts: [Option<wgpu::BindGroupLayout>; 2],
     shader: wgpu::ShaderModule,
     cache: Option<wgpu::PipelineCache>,
     pipelines: [Option<wgpu::ComputePipeline>; 2],
@@ -125,9 +148,6 @@ impl Exposure {
         self.groups.begin_frame();
     }
     pub(super) fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
-        let (build, adapt) = layout_entries();
-        let layouts = [build.as_slice(), adapt.as_slice()]
-            .map(|entries| bindings::layout(device, "nara_auto_exposure", entries));
         let shader = bindings::shader(
             device,
             "nara_auto_exposure",
@@ -137,7 +157,7 @@ impl Exposure {
             shader,
             cache: cache.cloned(),
             pipelines: Default::default(),
-            layouts,
+            layouts: Default::default(),
             histogram: None,
             groups: super::bindings::PassBindings::new(GROUP_CAPACITY, GROUP_TTL),
         }
@@ -146,10 +166,15 @@ impl Exposure {
     pub(super) fn prewarm(&mut self, device: &wgpu::Device, index: usize) -> bool {
         let hit = self.pipelines[index].is_some();
         self.pipelines[index].get_or_insert_with(|| {
+            let layout = self.layouts[index].insert(bindings::layout(
+                device,
+                ENTRY_POINTS[index],
+                &stage(index).0,
+            ));
             nara_render_core::gpu::compute_pipeline(
                 device,
                 &self.shader,
-                &self.layouts[index],
+                layout,
                 ENTRY_POINTS[index],
                 self.cache.as_ref(),
             )
@@ -195,7 +220,7 @@ impl Exposure {
         );
         let build = self.groups.group(
             context.device,
-            &self.layouts[0],
+            self.layouts[0].as_ref().unwrap(),
             (
                 BindGroupKind::Other,
                 "nara_auto_exposure_histogram",
@@ -209,7 +234,7 @@ impl Exposure {
         );
         let adapt = self.groups.group(
             context.device,
-            &self.layouts[1],
+            self.layouts[1].as_ref().unwrap(),
             (
                 BindGroupKind::Other,
                 "nara_auto_exposure_adapt",

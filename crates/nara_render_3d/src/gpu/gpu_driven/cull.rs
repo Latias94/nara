@@ -443,27 +443,30 @@ impl CullBuffers {
 pub(super) type CullPipeline = super::CullProgram<4, false>;
 
 impl CullPipeline {
-    pub(super) fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
+    pub(super) fn entries() -> [wgpu::BindGroupLayoutEntry; 8] {
         use super::{BufferBindingType::Uniform, READ, WRITE, cull_buffer};
+        [
+            cull_buffer(0, Uniform, size_of::<Params>() as u64),
+            cull_buffer(1, READ, size_of::<InstanceBounds>() as u64),
+            cull_buffer(2, READ, size_of::<DrawTemplate>() as u64),
+            cull_buffer(3, WRITE, ARG_STRIDE),
+            cull_buffer(4, WRITE, size_of::<u32>() as u64),
+            sampled_texture_layout(
+                5,
+                wgpu::TextureSampleType::Float { filterable: false },
+                false,
+            ),
+            cull_buffer(6, WRITE, super::INDIRECT_INSTANCE_STRIDE),
+            cull_buffer(7, WRITE, size_of::<u32>() as u64),
+        ]
+    }
+    pub(super) fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         Self::create(
             device,
             cache,
             "nara_3d_culling",
             PBR_CULL(),
-            &[
-                cull_buffer(0, Uniform, size_of::<Params>() as u64),
-                cull_buffer(1, READ, size_of::<InstanceBounds>() as u64),
-                cull_buffer(2, READ, size_of::<DrawTemplate>() as u64),
-                cull_buffer(3, WRITE, ARG_STRIDE),
-                cull_buffer(4, WRITE, size_of::<u32>() as u64),
-                sampled_texture_layout(
-                    5,
-                    wgpu::TextureSampleType::Float { filterable: false },
-                    false,
-                ),
-                cull_buffer(6, WRITE, super::INDIRECT_INSTANCE_STRIDE),
-                cull_buffer(7, WRITE, size_of::<u32>() as u64),
-            ],
+            &Self::entries(),
         )
     }
     pub(super) fn pipeline(&self, device: &wgpu::Device, index: usize) -> &wgpu::ComputePipeline {

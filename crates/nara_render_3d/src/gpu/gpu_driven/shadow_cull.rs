@@ -27,7 +27,7 @@ pub(in crate::gpu) enum ShadowCullStage {
 impl ShadowCullStage {
     pub(in crate::gpu) const ALL: [Self; 3] = [Self::Clear, Self::Cull, Self::Finalize];
 
-    fn reflection(self) -> &'static nara_render_core::ComputeEntryReflection {
+    pub(in crate::gpu) fn reflection(self) -> &'static nara_render_core::ComputeEntryReflection {
         match self {
             Self::Clear => &PBR_SHADOW_CULL_CLEAR_SHADOW_ARGS_REFLECTION,
             Self::Cull => &PBR_SHADOW_CULL_CULL_SHADOW_REFLECTION,
@@ -364,22 +364,25 @@ impl ShadowCullBuffers {
 pub(super) type ShadowCullPipeline = super::CullProgram<3, true>;
 
 impl ShadowCullPipeline {
-    pub(super) fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
+    pub(super) fn entries() -> [wgpu::BindGroupLayoutEntry; 7] {
         use super::{BufferBindingType::Uniform, READ, WRITE, cull_buffer};
+        [
+            cull_buffer(0, Uniform, size_of::<ShadowCullParams>() as u64),
+            cull_buffer(1, READ, size_of::<ShadowLayerCamera>() as u64),
+            cull_buffer(2, READ, size_of::<ShadowInstanceBounds>() as u64),
+            cull_buffer(3, READ, size_of::<ShadowHostGroup>() as u64),
+            cull_buffer(4, READ, size_of::<ShadowDrawTemplate>() as u64),
+            cull_buffer(5, WRITE, ARG_STRIDE),
+            cull_buffer(6, WRITE, INDIRECT_INSTANCE_STRIDE),
+        ]
+    }
+    pub(super) fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         Self::create(
             device,
             cache,
             "nara_3d_shadow_culling",
             PBR_SHADOW_CULL(),
-            &[
-                cull_buffer(0, Uniform, size_of::<ShadowCullParams>() as u64),
-                cull_buffer(1, READ, size_of::<ShadowLayerCamera>() as u64),
-                cull_buffer(2, READ, size_of::<ShadowInstanceBounds>() as u64),
-                cull_buffer(3, READ, size_of::<ShadowHostGroup>() as u64),
-                cull_buffer(4, READ, size_of::<ShadowDrawTemplate>() as u64),
-                cull_buffer(5, WRITE, ARG_STRIDE),
-                cull_buffer(6, WRITE, INDIRECT_INSTANCE_STRIDE),
-            ],
+            &Self::entries(),
         )
     }
     pub(super) fn pipeline(
