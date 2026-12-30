@@ -23,6 +23,8 @@ pub mod diagnostics;
 pub mod external_importer;
 #[cfg(feature = "3d")]
 pub mod graphs;
+#[cfg(feature = "3d")]
+pub mod gridmap_3d;
 mod heightfield;
 pub mod import_2d;
 #[cfg(feature = "spine2d")]

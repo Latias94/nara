@@ -12,7 +12,7 @@ spine2d = ["delivery", "dep:nara_spine2d"]
 default = ["2d", "3d", "baozi-importer", "web-export"]
 ai = ["dep:krisix-cook", "dep:krisix", "dep:krisix-spatial", "dep:krisix-htn", "dep:nara_ai"]
 2d = ["delivery", "dep:base64", "dep:quick-xml", "dep:ruzstd", "schema-2d", "dep:nara_render_2d", "nara_nav/2d", "nara_nav_bake/2d"]
-3d = ["delivery", "schema-3d", "dep:nara_pbr_shader", "nara_pbr_shader/graph-authoring", "nara_nav/3d", "nara_nav_bake/physics-3d"]
+3d = ["delivery", "schema-3d", "dep:nara_pbr_shader", "dep:nara_gridmap_3d", "nara_pbr_shader/graph-authoring", "nara_nav/3d", "nara_nav_bake/physics-3d"]
 baozi-importer = ["3d", "dep:nara_import_baozi"]
 schema-2d = ["dep:nara_physics2d", "nara_camera_rig/schema-2d"]
 schema-3d = ["dep:nara_physics3d", "dep:nara_render_data_3d", "nara_camera_rig/schema-3d", "nara_animation/skeletal-3d"]
@@ -60,6 +60,7 @@ nara_sprite_anim = { workspace = true, features = ["authoring"] }
 nara_core = { workspace = true, features = ["serde"] }
 nara_dev_protocol = { workspace = true, optional = true }
 nara_import_baozi = { workspace = true, optional = true }
+nara_gridmap_3d = { workspace = true, default-features = false, features = ["runtime"], optional = true }
 nara_manifest = { workspace = true, features = ["asset-scan"] }
 nara_narrative = { workspace = true, optional = true, features = ["cook"] }
 nara_nav = { workspace = true, optional = true }
