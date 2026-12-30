@@ -432,14 +432,16 @@ impl TrailGpuState {
 
 pub(super) fn trail_compute_layout_entries() -> [wgpu::BindGroupLayoutEntry; 4] {
     [
-        wgpu::BindGroupLayoutEntry {
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ..buffer_layout(0, wgpu::BufferBindingType::Uniform)
-        },
-        wgpu::BindGroupLayoutEntry {
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ..buffer_layout(1, wgpu::BufferBindingType::Storage { read_only: true })
-        },
+        buffer_layout(
+            0,
+            wgpu::ShaderStages::COMPUTE,
+            wgpu::BufferBindingType::Uniform,
+        ),
+        buffer_layout(
+            1,
+            wgpu::ShaderStages::COMPUTE,
+            wgpu::BufferBindingType::Storage { read_only: true },
+        ),
         texture_layout(
             2,
             wgpu::ShaderStages::COMPUTE,
@@ -964,6 +966,11 @@ impl FoliageTrailShared {
         }
         let epoch = target.gpu_context().epoch();
         if self.gpu.as_ref().is_none_or(|gpu| gpu.epoch != epoch) {
+            nara_render_core::gpu::PipelineTarget::Compute.admit(
+                target.gpu_context(),
+                "foliage trail",
+                &[&trail_compute_layout_entries()],
+            )?;
             self.gpu = Some(TrailGpuState::new(
                 target.gpu_context(),
                 target.pipeline_cache(),

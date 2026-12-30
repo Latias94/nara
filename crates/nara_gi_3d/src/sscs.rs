@@ -49,6 +49,12 @@ impl SscsRuntimeStatus {
 }
 
 const LABEL: &str = "nara_3d_contact_shadows";
+pub(super) const RT_ENTRIES: [wgpu::BindGroupLayoutEntry; 1] = [super::compute_entry(
+    0,
+    wgpu::BindingType::AccelerationStructure {
+        vertex_return: false,
+    },
+)];
 pub(super) const ENTRIES: [wgpu::BindGroupLayoutEntry; 3] = [
     super::compute_entry(0, super::uniform::<ContactView>()),
     super::compute_entry(1, super::sampled(wgpu::TextureSampleType::Depth)),
@@ -204,21 +210,20 @@ impl RenderFeature3d for ContactShadows {
             Ok(scene) => {
                 uniform_data.caster[1..]
                     .copy_from_slice(&view.raster_origin().to_array().map(f32::to_bits));
+                if self.pipeline_rt.is_none() {
+                    nara_render_core::gpu::PipelineTarget::Compute.admit(
+                        context,
+                        "nara_3d_contact_shadows_rt",
+                        &[&ENTRIES, &RT_ENTRIES],
+                    )?;
+                }
                 let pipeline = self.pipeline_rt.get_or_insert_with(|| {
                     super::compute_pipeline_with_groups(
                         gpu.device(),
                         gpu.pipeline_cache(),
                         "nara_3d_contact_shadows_rt",
                         crate::shader::SSCS_RT(),
-                        [
-                            &ENTRIES[..],
-                            &[super::compute_entry(
-                                0,
-                                wgpu::BindingType::AccelerationStructure {
-                                    vertex_return: false,
-                                },
-                            )],
-                        ],
+                        [&ENTRIES[..], &RT_ENTRIES],
                     )
                 });
                 let group = self
@@ -246,6 +251,13 @@ impl RenderFeature3d for ContactShadows {
             }
             Err(reason) => {
                 self.scene_groups.clear();
+                if self.pipeline.is_none() {
+                    nara_render_core::gpu::PipelineTarget::Compute.admit(
+                        context,
+                        LABEL,
+                        &[&ENTRIES],
+                    )?;
+                }
                 let pipeline = self.pipeline.get_or_insert_with(|| {
                     super::compute_pipeline(
                         gpu.device(),

@@ -137,9 +137,10 @@ impl NativeKernel {
         {
             self.clear();
         }
-        let device = self
-            .device
-            .get_or_insert_with(|| DeviceKernel::new(context, self.kind));
+        if self.device.is_none() {
+            self.device = Some(DeviceKernel::new(context, self.kind)?);
+        }
+        let device = self.device.as_mut().expect("initialized camera kernel");
         // Queue writes precede every encoded pass. Give each invocation, including those on
         // later image targets, its own aligned range until the renderer submits the frame.
         let offset = self.used * device.stride;
@@ -218,16 +219,52 @@ fn input_layout(stages: wgpu::ShaderStages) -> [wgpu::BindGroupLayoutEntry; 7] {
     })
 }
 
+const DOF_FORMATS: [wgpu::TextureFormat; 3] = [
+    HDR_SCENE_FORMAT,
+    HDR_SCENE_FORMAT,
+    wgpu::TextureFormat::Rg16Float,
+];
+
+fn raster_entries(kind: Kernel) -> Vec<wgpu::BindGroupLayoutEntry> {
+    let mut entries = input_layout(wgpu::ShaderStages::FRAGMENT).to_vec();
+    if matches!(kind, Kernel::Ssr) {
+        entries.push(texture_layout_entry(7));
+    }
+    entries
+}
+
 impl DeviceKernel {
-    fn new(context: &mut RenderPassContext<'_>, kind: Kernel) -> Self {
+    fn new(context: &mut RenderPassContext<'_>, kind: Kernel) -> Result<Self, WgpuRenderError> {
         let device = context.device;
         let stride = (size_of::<CameraUniform>() as u64).next_multiple_of(u64::from(
             device.limits().min_uniform_buffer_offset_alignment,
         ));
         let uniforms = uniform_buffer(context, stride);
-        let mut entries = input_layout(wgpu::ShaderStages::FRAGMENT).to_vec();
+        let entries = raster_entries(kind);
+        let (entry, secondary) = kind.entries();
+        let admit = |label, colors: &[wgpu::TextureFormat]| {
+            nara_render_core::gpu::PipelineTarget::Raster {
+                colors,
+                samples: 1,
+                depth: None,
+                vertex_buffers: 0,
+            }
+            .admit(context.gpu_context(), label, &[&entries])
+        };
+        admit(entry, &[HDR_SCENE_FORMAT])?;
+        if let Some((label, format)) = secondary {
+            admit(label, &[format])?;
+        }
+        if matches!(kind, Kernel::DepthOfField) {
+            admit("fs_dof_prefilter", &DOF_FORMATS)?;
+            admit("fs_dof_gather", &DOF_FORMATS[..2])?;
+        }
         if matches!(kind, Kernel::Ssr) {
-            entries.push(texture_layout_entry(7));
+            nara_render_core::gpu::PipelineTarget::Compute.admit(
+                context.gpu_context(),
+                "nara_ssr",
+                &[&ssr::ssr_layout_entries()],
+            )?;
         }
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nara_camera_post"),
@@ -252,8 +289,7 @@ impl DeviceKernel {
             }
             .create(device)
         };
-        let (entry, secondary) = kind.entries();
-        Self {
+        Ok(Self {
             epoch: context.epoch,
             stride,
             uniforms,
@@ -267,12 +303,7 @@ impl DeviceKernel {
             pipeline: pipeline(entry, HDR_SCENE_FORMAT),
             secondary: secondary.map(|(entry, format)| pipeline(entry, format)),
             dof: matches!(kind, Kernel::DepthOfField).then(|| {
-                let layer = Some(wgpu::ColorTargetState::from(HDR_SCENE_FORMAT));
-                let targets = [
-                    layer.clone(),
-                    layer,
-                    Some(wgpu::TextureFormat::Rg16Float.into()),
-                ];
+                let targets = DOF_FORMATS.map(|format| Some(format.into()));
                 [("fs_dof_prefilter", 3), ("fs_dof_gather", 2)].map(|(entry, count)| {
                     RasterPipeline {
                         vertex: (&shader, "vs_main"),
@@ -285,7 +316,7 @@ impl DeviceKernel {
             }),
             bindings: BindingCache::default(),
             ssr: matches!(kind, Kernel::Ssr).then(|| ssr::SsrKernel::new(device, pipeline_cache)),
-        }
+        })
     }
 }
 

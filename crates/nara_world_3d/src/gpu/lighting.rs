@@ -250,14 +250,12 @@ impl WorldLighting {
                     wgpu::TextureSampleType::Float { filterable: true },
                     wgpu::TextureViewDimension::D2Array,
                 ),
-                wgpu::BindGroupLayoutEntry {
-                    visibility: fragment,
-                    ..buffer_layout(6, wgpu::BufferBindingType::Uniform)
-                },
-                wgpu::BindGroupLayoutEntry {
-                    visibility: fragment,
-                    ..buffer_layout(7, wgpu::BufferBindingType::Storage { read_only: true })
-                },
+                buffer_layout(6, fragment, wgpu::BufferBindingType::Uniform),
+                buffer_layout(
+                    7,
+                    fragment,
+                    wgpu::BufferBindingType::Storage { read_only: true },
+                ),
             ]);
         }
         entries

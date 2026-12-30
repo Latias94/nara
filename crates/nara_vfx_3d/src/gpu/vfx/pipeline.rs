@@ -23,6 +23,30 @@ pub(super) struct PipelineKey {
 }
 
 impl PipelineKey {
+    pub(super) fn admit(
+        self,
+        gpu: nara_render_core::gpu::PipelineDevice<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        let target = nara_render_core::gpu::PipelineTarget::Raster {
+            colors: &[self.format],
+            depth: Some(wgpu::TextureFormat::Depth32Float),
+            samples: if self.mask { 1 } else { self.samples },
+            vertex_buffers: 1 + u32::from(self.mesh.is_some()),
+        };
+        let msaa = self.samples > 1;
+        if self.lit {
+            target.admit(
+                gpu,
+                "lit CPU effects",
+                &[
+                    &nara_render_3d::scene_lighting_layout_entries(),
+                    &lit_layout(msaa),
+                ],
+            )
+        } else {
+            target.admit(gpu, "nara_3d_vfx", &[&view_layout(msaa), &image_layout()])
+        }
+    }
     pub(super) fn mask(self) -> Self {
         Self {
             format: wgpu::TextureFormat::R8Unorm,

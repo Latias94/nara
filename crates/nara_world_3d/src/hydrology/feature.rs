@@ -534,6 +534,11 @@ impl HydrologyScope {
             .as_ref()
             .is_none_or(|producer| producer.epoch != epoch)
         {
+            nara_render_core::gpu::PipelineTarget::Compute.admit(
+                pass.gpu_context(),
+                "hydrology",
+                &[&hydrology_layout_entries()],
+            )?;
             self.gpu = Some(Producer::new(pass.device(), pass.pipeline_cache(), epoch));
         }
         let state = self.gpu.as_mut().unwrap();

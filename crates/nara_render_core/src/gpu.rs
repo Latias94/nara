@@ -13,6 +13,8 @@ mod allocation;
 mod bind_group;
 mod bindless;
 pub use bindless::*;
+#[cfg(any(test, feature = "shader-reflect"))]
+pub mod adapter_matrix;
 mod cache;
 mod canvas;
 pub mod compute;
@@ -92,11 +94,12 @@ pub use device::{
     AdapterFacts, GpuCapabilitiesSummary, GpuContext, GpuDeviceErrors, GpuDeviceRequirements,
     GpuFeatureTier, GpuMapBuffer, MAX_SAMPLER_BINDING_ARRAY_ELEMENTS,
     MAX_TEXTURE_BINDING_ARRAY_ELEMENTS, MIN_SAMPLER_BINDING_ARRAY_ELEMENTS,
-    MIN_TEXTURE_BINDING_ARRAY_ELEMENTS, MaterialSubmissionCaps, PipelineRequirementsExt,
-    PlatformLimitProfile, RenderConfigCustomizer, SharedGpuErrorObserver,
-    default_memory_hints_for_tier, device_capability_limits, recommended_budget_preset,
-    resolve_device_limits, resolve_device_limits_for_contract, resolve_device_limits_from_parts,
-    supports_safe_multi_draw_indirect_count, validate_custom_pipeline,
+    MIN_TEXTURE_BINDING_ARRAY_ELEMENTS, MaterialSubmissionCaps, PipelineDevice,
+    PipelineRequirementsExt, PipelineTarget, PlatformLimitProfile, RenderConfigCustomizer,
+    SharedGpuErrorObserver, default_memory_hints_for_tier, device_capability_limits,
+    recommended_budget_preset, resolve_device_limits, resolve_device_limits_for_contract,
+    resolve_device_limits_from_parts, supports_safe_multi_draw_indirect_count,
+    validate_custom_pipeline,
 };
 #[cfg(not(target_family = "wasm"))]
 pub use device::{GpuEnvConfig, NativeDeviceBundle, request_native_device_raw};
@@ -123,7 +126,8 @@ pub use nara_render_settings::{
     PlatformTier,
 };
 pub use nara_render_settings::{
-    GpuShaderContract, RenderBudgetPreset, ResolvedRenderConfig, RuntimeRenderProfile,
+    GpuShaderContract, RenderBudgetPreset, RenderQualityTier, ResolvedRenderConfig,
+    RuntimeRenderProfile,
 };
 pub use output::WgpuImageOutput;
 pub use pass::{

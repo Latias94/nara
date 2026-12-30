@@ -447,7 +447,10 @@ impl Reducer {
                     return Ok(STALE);
                 }
             }
-            MemoryPressure { level } => sink.emit(Effect::TrimCaches(level))?,
+            MemoryPressure { level } => {
+                sink.emit(Effect::TrimCaches(level))?;
+                self.trim_level = Some(level);
+            }
             RetryDue { ticket } => return self.retry(ticket, sink),
             RecoveryFinished { ticket, result } => return self.complete(ticket, result, sink),
             WindowCloseCommitted { window, .. } => self.close_window(window, sink)?,

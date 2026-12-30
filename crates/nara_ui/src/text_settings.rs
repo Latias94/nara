@@ -120,6 +120,14 @@ mod gpu {
     }
 
     impl Ui {
+        /// Last planned glyph cap. Compare with the requested text settings to detect clamping.
+        pub fn effective_glyph_atlas_budget(&self, id: UiId) -> Option<GlyphAtlasBudget> {
+            self.surfaces
+                .borrow()
+                .get(&id)
+                .map(|s| s.effective_atlas_budget)
+        }
+
         /// Sets the initial settings for subsequent mounts.
         pub fn set_default_text_render_settings(&mut self, settings: UiTextRenderSettings) {
             self.default_text_settings = settings.sanitized();

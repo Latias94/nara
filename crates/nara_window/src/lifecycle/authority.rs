@@ -111,6 +111,10 @@ impl LifecycleStateMachine {
     pub fn application(&self) -> ApplicationPhase {
         self.read().application
     }
+    /// Latest committed TrimCaches effect, including a return to Normal.
+    pub fn cache_trim_level(&self) -> Option<MemoryPressureLevel> {
+        self.read().trim_level
+    }
     pub fn viewport(&self, id: WindowId) -> Option<WindowViewportMetrics> {
         self.read().metrics.get(&id).copied()
     }

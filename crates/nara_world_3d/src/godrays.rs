@@ -303,6 +303,12 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
             wind: VolumeWind::new(view, wind),
             steps: [rays.ray_steps, 0, 0, 0],
         };
+        if self.gpu.is_none() {
+            use crate::gpu::{VolumePipelines, VolumeStage};
+            for stage in [VolumeStage::Raymarch, VolumeStage::Resolve] {
+                VolumePipelines::admit(gpu.gpu_context().into(), false, &raymarch_inputs(), stage)?;
+            }
+        }
         let state = self.gpu.get_or_insert_with(|| GodrayGpu::new(gpu));
         state.pass.prepare(
             view,

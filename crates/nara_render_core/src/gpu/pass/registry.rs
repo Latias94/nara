@@ -672,6 +672,15 @@ impl RenderPassRegistry {
             .record_submission(context, node.step)
     }
 
+    pub(in crate::gpu) fn apply_overlay_budget(
+        &mut self,
+        bytes: Option<u64>,
+        pressure: nara_core::MemoryPressureLevel,
+    ) {
+        self.overlays_mut()
+            .for_each(|pass| pass.apply_atlas_budget(bytes, pressure));
+    }
+
     pub(in crate::gpu) fn begin_overlays(&mut self) {
         self.overlays_mut().for_each(|pass| pass.begin_frame());
         self.post_process

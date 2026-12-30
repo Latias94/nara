@@ -4,7 +4,7 @@ use nara_render_core::{
 };
 
 use super::{BindingCache, CameraDraw, UNIFORM_SIZE, input_layout};
-use nara_render_core::gpu::ray_tracing::{RtGeometryMeta, RtSceneSnapshot};
+use nara_render_core::gpu::ray_tracing::{RtSceneSnapshot, scene_layout_entries};
 
 pub(super) struct SsrKernel {
     pipeline: wgpu::ComputePipeline,
@@ -65,32 +65,11 @@ fn hybrid(
     context: &RenderPassContext<'_>,
     inputs: &wgpu::BindGroupLayout,
 ) -> wgpu::ComputePipeline {
-    let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
-        binding,
-        ty,
-        visibility: wgpu::ShaderStages::COMPUTE,
-        count: None,
-    };
     let scene = context
         .device
         .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nara_ssr_rt_scene"),
-            entries: &[
-                entry(
-                    0,
-                    wgpu::BindingType::AccelerationStructure {
-                        vertex_return: false,
-                    },
-                ),
-                entry(
-                    1,
-                    wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(size_of::<RtGeometryMeta>() as u64),
-                    },
-                ),
-            ],
+            entries: &scene_layout_entries(),
         });
     pipeline(
         context.device,
@@ -139,7 +118,7 @@ impl CameraDraw<'_> {
         extent: Extent2d,
         scene: Option<&RtSceneSnapshot>,
         textures: [&wgpu::TextureView; 7],
-    ) {
+    ) -> Result<(), nara_render_core::gpu::WgpuRenderError> {
         use wgpu::BindingResource::{Buffer, Sampler, TextureView};
         let device = &mut *self.device;
         let ssr = device.ssr.as_mut().expect("SSR compute kernel");
@@ -168,6 +147,13 @@ impl CameraDraw<'_> {
                     bind_group(context.device, "nara_ssr", &ssr.layout, &entries)
                 });
         let (pipeline, scene_group, [x, y, _]) = if let Some(scene) = scene {
+            if ssr.pipeline_rt.is_none() {
+                nara_render_core::gpu::PipelineTarget::Compute.admit(
+                    context.gpu_context(),
+                    "nara_ssr_rt",
+                    &[&ssr_layout_entries(), &scene_layout_entries()],
+                )?;
+            }
             let pipeline = ssr
                 .pipeline_rt
                 .get_or_insert_with(|| hybrid(context, &ssr.layout));
@@ -212,5 +198,6 @@ impl CameraDraw<'_> {
             pass.set_bind_group(1, scene, &[]);
         }
         pass.dispatch_workgroups(extent.width.div_ceil(x), extent.height.div_ceil(y), 1);
+        Ok(())
     }
 }

@@ -300,6 +300,7 @@ struct VolumeBindings {
     composite: wgpu::BindGroup,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum VolumeStage {
     Raymarch,
     Resolve,
@@ -317,6 +318,24 @@ pub(crate) struct VolumePipelines {
     label: &'static str,
 }
 impl VolumePipelines {
+    pub(crate) fn admit(
+        device: nara_render_core::gpu::PipelineDevice<'_>,
+        checkerboard: bool,
+        inputs: &[wgpu::BindGroupLayoutEntry],
+        stage: VolumeStage,
+    ) -> Result<(), WgpuRenderError> {
+        use nara_render_core::gpu::PipelineTarget::Compute;
+        let entries = layout_entries(checkerboard, inputs);
+        match stage {
+            VolumeStage::Raymarch => Compute.admit(device, "raymarch", &[&entries.raymarch]),
+            VolumeStage::Resolve => Compute.admit(device, "resolve_history", &[&entries.resolve]),
+            VolumeStage::Composite(key) => {
+                key.target(0)
+                    .admit(device, "volume composite", &[&entries.composite])
+            }
+        }
+    }
+
     pub(crate) fn new(
         device: &wgpu::Device,
         pipeline_cache: Option<&wgpu::PipelineCache>,
@@ -435,10 +454,7 @@ fn layout_entries(
             wgpu::TextureViewDimension::D2,
         )
     };
-    let uniform = |visibility| wgpu::BindGroupLayoutEntry {
-        visibility,
-        ..buffer_layout(0, wgpu::BufferBindingType::Uniform)
-    };
+    let uniform = |visibility| buffer_layout(0, visibility, wgpu::BufferBindingType::Uniform);
     let mut raymarch_entries = vec![
         uniform(compute),
         depth(compute),
@@ -486,6 +502,20 @@ pub(crate) fn check_volume_layouts(
             .filter(|entry| matches!(entry.ty, wgpu::BindingType::StorageTexture { .. }))
             .count(),
         VolumePass::STORAGE_TEXTURES as usize
+    );
+    use nara_render_core::gpu::PipelineTarget::Compute;
+    use nara_render_core::gpu::adapter_matrix::check as matrix;
+    matrix(Compute, &[&entries.raymarch], (0, 2), "Mali-like-3");
+    if checkerboard {
+        matrix(Compute, &[&entries.resolve], (0, 2), "Mali-like-3");
+    } else {
+        matrix(Compute, &[&entries.resolve], (0, 1), "Restricted-1");
+    }
+    matrix(
+        crate::gpu::raster_target(0),
+        &[&entries.composite],
+        (0, 0),
+        "Restricted-1",
     );
     check(&format!("{name} raymarch"), &[&entries.raymarch]);
     check(&format!("{name} resolve"), &[&entries.resolve]);
@@ -586,6 +616,15 @@ impl VolumePass {
         uniform: impl FnOnce(bool, Extent2d) -> T,
     ) -> Result<(), WgpuRenderError> {
         let device = gpu.device();
+        let key = super::PipelineKey::from(view);
+        if !self.composite.resident(key) {
+            VolumePipelines::admit(
+                gpu.gpu_context().into(),
+                self.checkerboard,
+                &[],
+                VolumeStage::Composite(key),
+            )?;
+        }
         let raw = gpu.scratch_texture().ok_or(WgpuRenderError::InvalidTarget(
             "volume requires graph scratch",
         ))?;

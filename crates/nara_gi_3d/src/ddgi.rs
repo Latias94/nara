@@ -277,6 +277,11 @@ impl RenderFeature3d for DiffuseProbes {
             view.lighting.ambient_color.to_vec3(),
         );
         let key = (view.temporal.target, view.view.id);
+        if self.gpu.is_none() {
+            use nara_render_core::gpu::PipelineTarget::Compute;
+            Compute.admit(gpu.gpu_context(), UPDATE, &[&UPDATE_ENTRIES])?;
+            Compute.admit(gpu.gpu_context(), RESOLVE, &[&RESOLVE_ENTRIES])?;
+        }
         let pipelines = self.gpu.get_or_insert_with(|| Pipelines {
             update_rt: None,
             update: super::compute_pipeline(

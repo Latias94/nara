@@ -464,6 +464,7 @@ impl PresentationPermit {
 struct Reducer {
     presentations: BTreeMap<WindowId, PresentationOwner>,
     application: ApplicationPhase,
+    trim_level: Option<MemoryPressureLevel>,
     windows: BTreeMap<WindowId, WindowLifecycleState>,
     gpu: RecoveryState,
     audio: RecoveryState,
@@ -491,6 +492,7 @@ impl Default for Reducer {
         Self {
             presentations: BTreeMap::new(),
             application: ApplicationPhase::Starting,
+            trim_level: None,
             windows: BTreeMap::new(),
             gpu: idle,
             audio: idle,

@@ -42,8 +42,9 @@ pub fn device_capability_limits(
     }
 }
 
-/// Keep the portable layout contract independent of WGPU.
+/// Derive the portable contract from fixed bindings. Bindless descriptor arrays use separate native limits.
 pub trait PipelineRequirementsExt {
+    fn from_bind_group_layouts(groups: &[&[wgpu::BindGroupLayoutEntry]]) -> Self;
     fn check_against_device(
         &self,
         limits: &Limits,
@@ -52,6 +53,71 @@ pub trait PipelineRequirementsExt {
     ) -> Result<(), PipelineRequirementViolation>;
 }
 impl PipelineRequirementsExt for PipelineRequirements {
+    fn from_bind_group_layouts(groups: &[&[wgpu::BindGroupLayoutEntry]]) -> Self {
+        use wgpu::{BindingType as B, BufferBindingType as Buffer, ShaderStages as S};
+        let mut result = Self {
+            bind_groups: groups.len() as u32,
+            ..Self::default()
+        };
+        for entry in groups.iter().flat_map(|group| group.iter()) {
+            result.max_binding_index = result.max_binding_index.max(Some(entry.binding));
+            result.requires_compute |= entry.visibility.contains(S::COMPUTE);
+            if entry.count.is_some() {
+                continue;
+            }
+            if let B::Buffer {
+                ty,
+                has_dynamic_offset: true,
+                ..
+            } = entry.ty
+            {
+                match ty {
+                    Buffer::Uniform => result.dynamic_uniform_buffers += 1,
+                    Buffer::Storage { .. } => result.dynamic_storage_buffers += 1,
+                }
+            }
+            for (stage, limits) in [
+                (S::VERTEX, &mut result.vertex),
+                (S::FRAGMENT, &mut result.fragment),
+                (S::COMPUTE, &mut result.compute),
+            ] {
+                if !entry.visibility.contains(stage) {
+                    continue;
+                }
+                let field = match entry.ty {
+                    B::Buffer {
+                        ty: Buffer::Uniform,
+                        ..
+                    } => &mut limits.uniform_buffers,
+                    B::Buffer {
+                        ty: Buffer::Storage { read_only: true },
+                        ..
+                    } => &mut limits.storage_buffers,
+                    B::Buffer {
+                        ty: Buffer::Storage { read_only: false },
+                        ..
+                    } => &mut limits.writable_storage_buffers,
+                    B::Texture { .. } => &mut limits.sampled_textures,
+                    B::Sampler(_) => &mut limits.samplers,
+                    B::StorageTexture {
+                        access: wgpu::StorageTextureAccess::ReadOnly,
+                        ..
+                    } => &mut limits.storage_textures,
+                    B::StorageTexture { .. } => &mut limits.writable_storage_textures,
+                    // Native ray queries have a separate feature and combined-buffer check.
+                    B::AccelerationStructure { .. } => continue,
+                    B::ExternalTexture => {
+                        limits.sampled_textures = limits.sampled_textures.saturating_add(4);
+                        limits.samplers = limits.samplers.saturating_add(1);
+                        &mut limits.uniform_buffers
+                    }
+                };
+                *field = field.saturating_add(1);
+            }
+        }
+        result
+    }
+
     fn check_against_device(
         &self,
         limits: &Limits,
@@ -59,6 +125,122 @@ impl PipelineRequirementsExt for PipelineRequirements {
         features: wgpu::Features,
     ) -> Result<(), PipelineRequirementViolation> {
         self.check(&device_capability_limits(limits, flags, features))
+    }
+}
+
+/// Use the enabled device limits for prewarming. Recording also supplies adapter flags.
+#[derive(Clone, Copy)]
+pub struct PipelineDevice<'a> {
+    device: &'a wgpu::Device,
+    adapter: Option<&'a wgpu::Adapter>,
+}
+impl<'a> From<&'a super::GpuContext> for PipelineDevice<'a> {
+    fn from(gpu: &'a super::GpuContext) -> Self {
+        Self {
+            device: gpu.device(),
+            adapter: Some(gpu.adapter()),
+        }
+    }
+}
+impl<'a> From<&'a wgpu::Device> for PipelineDevice<'a> {
+    fn from(device: &'a wgpu::Device) -> Self {
+        Self {
+            device,
+            adapter: None,
+        }
+    }
+}
+
+/// Attachment and vertex inputs supplement the shared binding layout contract.
+#[derive(Clone, Copy)]
+pub enum PipelineTarget<'a> {
+    Compute,
+    Raster {
+        colors: &'a [wgpu::TextureFormat],
+        depth: Option<wgpu::TextureFormat>,
+        samples: u32,
+        vertex_buffers: u32,
+    },
+}
+
+impl PipelineTarget<'_> {
+    pub fn requirements(self, groups: &[&[wgpu::BindGroupLayoutEntry]]) -> PipelineRequirements {
+        let mut req = PipelineRequirements::from_bind_group_layouts(groups);
+        match self {
+            Self::Compute => req.requires_compute = true,
+            Self::Raster {
+                colors,
+                vertex_buffers,
+                ..
+            } => {
+                req.vertex_buffers = vertex_buffers;
+                req.color_attachments = colors.len() as u32;
+                for format in colors {
+                    req.color_bytes_per_sample = req
+                        .color_bytes_per_sample
+                        .next_multiple_of(format.target_component_alignment().unwrap_or(1))
+                        .saturating_add(format.target_pixel_byte_cost().unwrap_or_default());
+                }
+            }
+        }
+        req
+    }
+
+    pub fn admit<'a>(
+        self,
+        device: impl Into<PipelineDevice<'a>>,
+        label: &'static str,
+        groups: &[&[wgpu::BindGroupLayoutEntry]],
+    ) -> Result<(), WgpuRenderError> {
+        let PipelineDevice { device, adapter } = device.into();
+        let flags = adapter.map_or_else(Flags::all, |a| a.get_downlevel_capabilities().flags);
+        let limits = device.limits();
+        let features = device.features();
+        let mut caps = device_capability_limits(&limits, flags, features);
+        let mut acceleration = 0;
+        for entry in groups.iter().flat_map(|g| g.iter()) {
+            if entry.count.is_some() {
+                return Err(WgpuRenderError::Device(format!(
+                    "{label} requires bindless descriptor array admission"
+                )));
+            }
+            if matches!(entry.ty, wgpu::BindingType::AccelerationStructure { .. }) {
+                acceleration += 1;
+            }
+        }
+        if acceleration != 0 {
+            if !features.contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
+                return Err(WgpuRenderError::Device(format!(
+                    "{label} requires ray queries"
+                )));
+            }
+            caps.combined_buffers = caps
+                .combined_buffers
+                .map(|n| n.saturating_sub(acceleration));
+        }
+        self.requirements(groups)
+            .check(&caps)
+            .map_err(|violation| WgpuRenderError::PipelineRequirements { label, violation })?;
+        if let Self::Raster {
+            colors,
+            depth,
+            samples,
+            ..
+        } = self
+        {
+            for format in colors.iter().copied().chain(depth) {
+                let caps = adapter.map_or_else(
+                    || format.guaranteed_format_features(features),
+                    |a| super::super::texture_cache::device_format_features(a, features, format),
+                );
+                if !super::supports_attachment(samples, features, format, caps) {
+                    return Err(WgpuRenderError::Device(format!(
+                        "{label} unsupported attachment {format:?} at {samples} samples"
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 }
 

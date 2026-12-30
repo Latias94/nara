@@ -114,13 +114,15 @@ impl FramePolicy {
             .saturating_add(1)
             .saturating_mul(4)
             .saturating_add(u32::from(self.config.hysteresis_quarter_mips));
-        if critical || requested <= resident || quarters < threshold {
+        // Host pressure is already hysteretic. A one-mip bias would otherwise
+        // never cross the normal one-mip-plus-hysteresis demotion threshold.
+        if self.pressure != MemoryPressureLevel::Nominal {
             history.coarse_demand_frames = 0;
-            return if critical {
-                requested
-            } else {
-                requested.min(resident)
-            };
+            return requested;
+        }
+        if requested <= resident || quarters < threshold {
+            history.coarse_demand_frames = 0;
+            return requested.min(resident);
         }
         history.coarse_demand_frames = history.coarse_demand_frames.saturating_add(1);
         if history.coarse_demand_frames >= self.config.demote_grace_frames {

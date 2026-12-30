@@ -45,6 +45,14 @@ pub trait RenderPass: Any {
         Ok(())
     }
 
+    /// Update shared glyph residency even for overlays with no drawable destination.
+    fn apply_atlas_budget(
+        &mut self,
+        _bytes: Option<u64>,
+        _pressure: nara_core::MemoryPressureLevel,
+    ) {
+    }
+
     /// Starts recording a new submission.
     fn begin_frame(&mut self) {}
 

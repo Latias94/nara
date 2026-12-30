@@ -1,3 +1,51 @@
+#[cfg(test)]
+pub(crate) fn raster_target(vertex_buffers: u32) -> nara_render_core::gpu::PipelineTarget<'static> {
+    nara_render_core::gpu::PipelineTarget::Raster {
+        colors: &[wgpu::TextureFormat::Rgba16Float],
+        depth: Some(wgpu::TextureFormat::Depth32Float),
+        samples: 4,
+        vertex_buffers,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn assert_visibility(shader: &str, group: u32, entries: &[wgpu::BindGroupLayoutEntry]) {
+    let module = naga::front::wgsl::parse_str(shader).unwrap();
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    )
+    .validate(&module)
+    .unwrap();
+    for entry in entries {
+        let mut actual = wgpu::ShaderStages::empty();
+        for (index, ep) in module.entry_points.iter().enumerate() {
+            let usage = info.get_entry_point(index);
+            for (h, v) in module.global_variables.iter() {
+                if v.binding
+                    == Some(naga::ResourceBinding {
+                        group,
+                        binding: entry.binding,
+                    })
+                    && !usage[h].is_empty()
+                {
+                    actual |= match ep.stage {
+                        naga::ShaderStage::Vertex => wgpu::ShaderStages::VERTEX,
+                        naga::ShaderStage::Fragment => wgpu::ShaderStages::FRAGMENT,
+                        naga::ShaderStage::Compute => wgpu::ShaderStages::COMPUTE,
+                        _ => unreachable!(),
+                    };
+                }
+            }
+        }
+        assert_eq!(
+            actual, entry.visibility,
+            "group {group} binding {}",
+            entry.binding
+        );
+    }
+}
+
 mod extraction;
 mod lighting;
 mod pipeline;
@@ -15,7 +63,9 @@ pub(crate) use extraction::{
 pub(crate) use lighting::{
     CascadeUniform, ViewUniform, WorldLighting, bounded_celestial_radiance, rgb, shadow_view,
 };
-pub(crate) use pipeline::{PipelineKey, SurfacePipeline, compute_pipeline, shader_module};
+pub(crate) use pipeline::{
+    PipelineKey, SurfacePipeline, compute_pipeline, shader_module, single_group_compute,
+};
 pub(crate) use resources::{
     GpuInitialization, buffer_layout, copy_uniform, fallback_views, immutable_buffer,
     repeat_linear_sampler, sampler_entry, sampler_layout, storage_image_layout, texture_entry,

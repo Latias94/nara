@@ -1,5 +1,5 @@
 //! One periodic Perlin-Worley field per installed world and device epoch.
-use super::{GpuInitialization, compute_pipeline, shader_module, texture_entry};
+use super::{GpuInitialization, shader_module, single_group_compute, texture_entry};
 use crate::shader::builtin::{
     CLOUDS_NOISE_3D, CLOUDS_NOISE_3D_GENERATE_NOISE_WORKGROUP_SIZE, dispatch,
 };
@@ -42,6 +42,21 @@ struct Field {
     initialization: GpuInitialization,
 }
 
+pub(crate) fn noise_entry(index: usize) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        ty: wgpu::BindingType::StorageTexture {
+            access: wgpu::StorageTextureAccess::WriteOnly,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            view_dimension: if index == 0 {
+                wgpu::TextureViewDimension::D3
+            } else {
+                wgpu::TextureViewDimension::D2
+            },
+        },
+        ..super::storage_image_layout(index as u32)
+    }
+}
+
 impl Epoch {
     fn pipeline(
         &mut self,
@@ -49,7 +64,13 @@ impl Epoch {
         cache: Option<&wgpu::PipelineCache>,
     ) -> &wgpu::ComputePipeline {
         self.pipelines[index].get_or_insert_with(|| {
-            compute_pipeline(&self.device, cache, &self.shader, None, ENTRIES[index])
+            single_group_compute(
+                &self.device,
+                cache,
+                &self.shader,
+                ENTRIES[index],
+                &[noise_entry(index)],
+            )
         })
     }
 }
@@ -96,6 +117,12 @@ impl WorldVolumeNoise {
         if !ctx.allow_dispatch {
             return PsoPrewarmOutcome::Pending;
         }
+        if nara_render_core::gpu::PipelineTarget::Compute
+            .admit(ctx.device, ENTRIES[index], &[&[noise_entry(index)]])
+            .is_err()
+        {
+            return PsoPrewarmOutcome::Unsupported;
+        }
         Self::epoch(&mut state, ctx.device, None).pipeline(index, ctx.pipeline_cache);
         PsoPrewarmOutcome::Resident { cache_hit: false }
     }
@@ -137,9 +164,19 @@ impl WorldVolumeNoise {
         .clone()
     }
 
-    pub fn read(&self, gpu: &mut RenderFeature3dPrepare<'_, '_>) -> wgpu::TextureView {
+    pub fn read(
+        &self,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+    ) -> Result<wgpu::TextureView, nara_render_core::gpu::WgpuRenderError> {
         let mut state = self.0.lock().unwrap();
         let epoch = Self::epoch(&mut state, gpu.device(), Some(gpu.gpu_context().epoch()));
+        if epoch.pipelines[0].is_none() {
+            nara_render_core::gpu::PipelineTarget::Compute.admit(
+                gpu.gpu_context(),
+                ENTRIES[0],
+                &[&[noise_entry(0)]],
+            )?;
+        }
         let pipeline = epoch.pipeline(0, gpu.pipeline_cache()).clone();
         let field = epoch.field.get_or_insert_with(|| {
             let view = gpu
@@ -187,6 +224,6 @@ impl WorldVolumeNoise {
             );
             pass.dispatch_workgroups(x, y, z);
         });
-        field.view.clone()
+        Ok(field.view.clone())
     }
 }

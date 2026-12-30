@@ -81,7 +81,7 @@ fn output_layout(
     }
 }
 
-fn height_layout() -> [wgpu::BindGroupLayoutEntry; 3] {
+pub(super) fn height_layout() -> [wgpu::BindGroupLayoutEntry; 3] {
     [
         buffer_layout(
             0,
@@ -97,7 +97,7 @@ fn height_layout() -> [wgpu::BindGroupLayoutEntry; 3] {
     ]
 }
 
-fn accumulation_layout() -> [wgpu::BindGroupLayoutEntry; 5] {
+pub(super) fn accumulation_layout() -> [wgpu::BindGroupLayoutEntry; 5] {
     let sampled = |binding, dimension| {
         texture_layout(
             binding,
@@ -657,6 +657,12 @@ fn webgpu_core_surface_accumulation_layout() {
         ("export_height", height_layout().as_slice()),
         ("accumulate", accumulation_layout().as_slice()),
     ] {
+        nara_render_core::gpu::adapter_matrix::check(
+            nara_render_core::gpu::PipelineTarget::Compute,
+            &[layout],
+            (1, 1),
+            "Restricted-1",
+        );
         nara_render_3d::assert_webgpu_core_layout(name, &[layout]);
     }
     #[cfg(feature = "shader-reflect")]

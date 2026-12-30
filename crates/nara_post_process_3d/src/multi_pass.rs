@@ -221,6 +221,29 @@ impl MultiPassEffect {
         }
         let device = context.device;
         let label = self.label;
+        for (i, stage) in self.stages.iter().enumerate() {
+            let format = graph
+                .write(stage.output.map_or(0, |slot| 1 + slot))?
+                .target
+                .format;
+            if self
+                .gpu
+                .as_ref()
+                .is_none_or(|gpu| !gpu.stages[i].pipelines.contains_key(&format))
+            {
+                nara_render_core::gpu::PipelineTarget::Raster {
+                    colors: &[format],
+                    samples: 1,
+                    depth: None,
+                    vertex_buffers: 0,
+                }
+                .admit(
+                    context.gpu_context(),
+                    stage.fragment_entry,
+                    &[&stage.layout_entries(self.uniform_size)],
+                )?;
+            }
+        }
         let gpu = self.gpu.get_or_insert_with(|| {
             EffectGpu::new(
                 device,

@@ -420,9 +420,38 @@ pub struct RenderFrameOutput {
     pub images: Vec<(RenderImagePacket, WgpuImageOutput)>,
 }
 
-/// Optional ECS resource publishing current GPU memory pressure for mip streaming hysteresis.
+/// Optional game pressure floor, independent of platform warnings and suspension.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, nara_ecs::Resource)]
 pub struct RenderMemoryPressure(pub nara_core::MemoryPressureLevel);
+
+use nara_core::MemoryPressureLevel;
+
+impl RenderMemoryPressure {
+    fn effective(world: &World, fallback: MemoryPressureLevel) -> MemoryPressureLevel {
+        use nara_window::{ApplicationPhase, LifecycleStateMachine, PlatformServiceState};
+        let machine = world.get_resource::<LifecycleStateMachine>();
+        let state = world.get_resource::<PlatformServiceState>();
+        if machine.is_some_and(|m| {
+            matches!(
+                m.application(),
+                ApplicationPhase::Suspended | ApplicationPhase::Background
+            )
+        }) || state.is_some_and(|s| !s.is_foreground)
+        {
+            return MemoryPressureLevel::Critical;
+        }
+        let level = machine
+            .and_then(LifecycleStateMachine::cache_trim_level)
+            .or_else(|| state.map(|s| s.memory_pressure))
+            .unwrap_or_default();
+        let platform = match level {
+            nara_window::MemoryPressureLevel::Normal => MemoryPressureLevel::Nominal,
+            nara_window::MemoryPressureLevel::Warning => MemoryPressureLevel::Elevated,
+            nara_window::MemoryPressureLevel::Critical => MemoryPressureLevel::Critical,
+        };
+        platform.max(world.get_resource::<Self>().map_or(fallback, |p| p.0))
+    }
+}
 
 #[cfg(feature = "gpu-resource-stats")]
 use super::telemetry::profile;
@@ -459,6 +488,7 @@ pub struct Renderer<P = RenderPassRegistry> {
     error_cursor: u64,
     resources: GpuFrameResources,
     memory_budget: RenderMemoryBudget,
+    pressure_override: MemoryPressureLevel,
     idle_budget_override: Option<u64>,
     surface_pixels: HashMap<WindowId, u64>,
     canvas: CanvasPipelines,
@@ -494,6 +524,7 @@ impl<P> Renderer<P> {
             error_cursor: self.error_cursor,
             resources: self.resources,
             memory_budget: self.memory_budget,
+            pressure_override: self.pressure_override,
             idle_budget_override: self.idle_budget_override,
             surface_pixels: self.surface_pixels,
             canvas: self.canvas,
@@ -569,6 +600,7 @@ impl Renderer {
             error_cursor: 0,
             resources,
             memory_budget: RenderMemoryBudget::for_target(),
+            pressure_override: MemoryPressureLevel::Nominal,
             idle_budget_override: None,
             surface_pixels: HashMap::new(),
             canvas: CanvasPipelines::default(),
@@ -599,7 +631,24 @@ impl Renderer {
     /// clamps unpinned textures toward their tail). Overridden by [`RenderMemoryPressure`] when
     /// present in the ECS [`World`].
     pub fn set_memory_pressure(&mut self, pressure: nara_core::MemoryPressureLevel) {
-        self.resources.images.set_memory_pressure(pressure);
+        self.pressure_override = pressure;
+        self.resources.set_pressure(pressure);
+        self.refresh_memory_budget(None);
+    }
+
+    /// Apply host lifecycle changes even when there is no drawable surface.
+    pub fn sync_memory_pressure(&mut self, world: &World, suspended: bool) {
+        let pressure = if suspended {
+            MemoryPressureLevel::Critical
+        } else {
+            RenderMemoryPressure::effective(world, self.pressure_override)
+        };
+        self.resources.set_pressure(pressure);
+        self.refresh_memory_budget(world.get_resource());
+        let atlas_limit = world
+            .get_resource::<RenderMemoryBudget>()
+            .and_then(|b| b.max_total_ui_atlas_bytes);
+        self.passes.apply_overlay_budget(atlas_limit, pressure);
     }
 
     /// Returns sampled-image mip residency counters on this renderer.

@@ -110,11 +110,14 @@ pub(super) struct OceanCompute {
     pipelines: [Option<wgpu::ComputePipeline>; 5],
 }
 
+pub(super) fn admit(
+    device: nara_render_core::gpu::PipelineDevice<'_>,
+) -> Result<(), nara_render_core::gpu::WgpuRenderError> {
+    nara_render_core::gpu::PipelineTarget::Compute.admit(device, OCEAN_LABEL, &[&layout_entries()])
+}
+
 fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
-    let buffer = |binding, ty| wgpu::BindGroupLayoutEntry {
-        visibility: wgpu::ShaderStages::COMPUTE,
-        ..buffer_layout(binding, ty)
-    };
+    let buffer = |binding, ty| buffer_layout(binding, wgpu::ShaderStages::COMPUTE, ty);
     let storage = wgpu::BufferBindingType::Storage { read_only: false };
     [
         buffer(0, wgpu::BufferBindingType::Uniform),
@@ -128,6 +131,12 @@ fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
 #[cfg(test)]
 #[test]
 fn webgpu_core_ocean_layout() {
+    nara_render_core::gpu::adapter_matrix::check(
+        nara_render_core::gpu::PipelineTarget::Compute,
+        &[&layout_entries()],
+        (2, 2),
+        "Mali-like-3",
+    );
     nara_render_3d::assert_webgpu_core_layout(OCEAN_LABEL, &[&layout_entries()]);
 }
 

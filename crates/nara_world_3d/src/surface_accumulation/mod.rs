@@ -391,6 +391,17 @@ impl RenderFeature3d for SurfaceAccumulationFeature3d {
                 continue;
             }
             if field.gpu.as_ref().is_none_or(|state| state.epoch != epoch) {
+                use nara_render_core::gpu::PipelineTarget::Compute;
+                Compute.admit(
+                    gpu.gpu_context(),
+                    "surface height",
+                    &[&gpu::height_layout()],
+                )?;
+                Compute.admit(
+                    gpu.gpu_context(),
+                    "surface accumulation",
+                    &[&gpu::accumulation_layout()],
+                )?;
                 field.gpu = Some(AccumulationGpu::new(gpu, scope));
             }
             field.gpu.as_mut().unwrap().record(

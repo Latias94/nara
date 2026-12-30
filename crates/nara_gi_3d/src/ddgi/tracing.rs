@@ -1,9 +1,9 @@
 use std::sync::{Arc, Mutex};
 
-use super::{UPDATE_ENTRIES, compute_entry, shader};
+use super::{UPDATE_ENTRIES, shader};
 use nara_render_core::gpu::{
     GpuContext, bind_group,
-    ray_tracing::{ActiveRtScene, RtGeometryMeta, RtSceneSnapshot},
+    ray_tracing::{ActiveRtScene, RtSceneSnapshot, scene_layout_entries},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,22 +47,7 @@ pub(super) struct HardwareUpdate {
 
 impl HardwareUpdate {
     fn new(gpu: &GpuContext) -> Self {
-        let entries = [
-            compute_entry(
-                0,
-                wgpu::BindingType::AccelerationStructure {
-                    vertex_return: false,
-                },
-            ),
-            compute_entry(
-                1,
-                wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: wgpu::BufferSize::new(size_of::<RtGeometryMeta>() as u64),
-                },
-            ),
-        ];
+        let entries = scene_layout_entries();
         let pipeline = crate::compute_pipeline_with_groups(
             gpu.device(),
             gpu.pipeline_cache(),
@@ -124,6 +109,18 @@ pub(super) fn select<'a>(
         None => "no active ray tracing scene",
         Some(_) if !gpu.supports_inline_ray_query() => {
             "inline ray queries unavailable on this device"
+        }
+        Some(_)
+            if update_rt.is_none()
+                && nara_render_core::gpu::PipelineTarget::Compute
+                    .admit(
+                        gpu,
+                        "nara_3d_ddgi_update_rt",
+                        &[&UPDATE_ENTRIES, &scene_layout_entries()],
+                    )
+                    .is_err() =>
+        {
+            "DDGI ray query layout exceeds the device contract"
         }
         Some(active) => {
             if let Some(scene) = active.snapshot(gpu.epoch()) {

@@ -302,3 +302,38 @@ fn demand_beyond_tail_crosses_the_last_hysteresis_band() {
         assert_eq!(planner.candidates[0].target_mip, 3);
     }
 }
+
+#[test]
+fn pressure_bias_releases_resident_bytes_and_recovers_at_constant_demand() {
+    use MemoryPressureLevel::*;
+    for target in targets() {
+        let mut planner = Planner::default();
+        let mut history = DemandHistory::default();
+        let mut mip = 0;
+        for (pressure, bytes) in [
+            (Nominal, 64),
+            (Elevated, 16),
+            (Critical, 1),
+            (Nominal, 64),
+            (Nominal, 64),
+        ] {
+            planner.begin(cost(mip).1, 128);
+            planner.consider(
+                FramePolicy {
+                    pressure,
+                    ..policy()
+                },
+                resident(target, mip),
+                &mut history,
+                Some(ImageMipDemand::new(hash(1), 0, 1)),
+                |m| Some(cost(m)),
+            );
+            planner.finish(|_, m| Some(cost(m)));
+            assert_eq!(planner.candidates.len(), usize::from(bytes != cost(mip).1));
+            if let Some(candidate) = planner.candidates.first() {
+                mip = candidate.target_mip;
+            }
+            assert_eq!(cost(mip).1, bytes);
+        }
+    }
+}

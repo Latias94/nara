@@ -54,6 +54,7 @@ struct PersistentTextures {
     current: usize,
     temporal_generation: u64,
     last_written: u64,
+    optional: bool,
     written: bool,
 }
 
@@ -230,6 +231,8 @@ pub struct GpuFrameResources {
     // all unique history requests on top, even those first made during recording.
     submission_bytes: u64,
     active_byte_limit: Option<u64>,
+    pressure: nara_core::MemoryPressureLevel,
+    optional_history: HashSet<PersistentTextureKey>,
     planned_history: HistoryPlan,
     history_scratch: HistoryPlan,
     staged_pairs: Vec<(PersistentTextureKey, PersistentTextures)>,
@@ -265,6 +268,8 @@ impl GpuFrameResources {
             pending_persistent: HashMap::new(),
             submission_bytes: 0,
             active_byte_limit: None,
+            pressure: Default::default(),
+            optional_history: HashSet::new(),
             planned_history: HashMap::new(),
             history_scratch: HashMap::new(),
             staged_pairs: Vec::new(),
@@ -313,6 +318,23 @@ impl GpuFrameResources {
         )
     }
 
+    pub(in crate::gpu) fn set_pressure(&mut self, pressure: nara_core::MemoryPressureLevel) {
+        use nara_core::MemoryPressureLevel::*;
+        if pressure > self.pressure {
+            self.residency_bind_groups.clear();
+            for cache in [&self.textures, &self.persistent_textures] {
+                cache.set_idle_budget_bytes(cache.estimated_idle_bytes() / 2);
+            }
+        }
+        self.pressure = pressure;
+        self.images.set_memory_pressure(pressure);
+        self.uploads.set_pressure(pressure);
+        if pressure == Critical {
+            // Submissions own independent Arc leases until completion.
+            self.persistent.retain(|_, pair| !pair.optional);
+        }
+    }
+
     pub(in crate::gpu) fn apply_budget(&mut self, budget: RenderMemoryBudget, pixels: u64) {
         self.uploads.set_budget(
             budget.resolved_frame_ring_budget_bytes(),
@@ -330,7 +352,11 @@ impl GpuFrameResources {
             .unwrap_or(SAFETY_MAX_HISTORY_PAIRS)
             .clamp(1, SAFETY_MAX_HISTORY_PAIRS);
         self.persistent_textures.set_max_active(Some(2 * pairs));
-        let budget_bytes = budget.for_surfaces(pixels);
+        let budget_bytes = match self.pressure {
+            nara_core::MemoryPressureLevel::Nominal => budget.for_surfaces(pixels),
+            nara_core::MemoryPressureLevel::Elevated => budget.for_surfaces(pixels) / 4,
+            nara_core::MemoryPressureLevel::Critical => 0,
+        };
         let history_bytes = budget_bytes / 4;
         self.textures
             .set_idle_budget_bytes(budget_bytes - history_bytes);
@@ -372,6 +398,7 @@ impl GpuFrameResources {
         self.pending_temporal.clear();
         self.planned_history.clear();
         self.skipped_history.clear();
+        self.optional_history.clear();
         self.history_scratch.clear();
         self.staged_pairs.clear();
         self.in_flight_history.clear();
@@ -434,6 +461,7 @@ impl GpuFrameResources {
         }
         self.planned_history.clear();
         self.skipped_history.clear();
+        self.optional_history.clear();
     }
 
     pub(in crate::gpu) fn settle_in_flight_history(&mut self) -> bool {
@@ -545,6 +573,7 @@ impl GpuFrameResources {
         self.settle_in_flight_history();
         self.planned_history.clear();
         self.skipped_history.clear();
+        self.optional_history.clear();
         let add = |plan: &mut HistoryPlan, group: &HistoryGroup| {
             let mut valid = true;
             for &(key, desc) in &group.requests {
@@ -569,11 +598,19 @@ impl GpuFrameResources {
         self.history_pressure(&self.planned_history, switching)?;
         for group in groups.filter(|g| g.optional) {
             self.history_scratch.clone_from(&self.planned_history);
-            if add(&mut self.history_scratch, group)?
+            if self.pressure != nara_core::MemoryPressureLevel::Critical
+                && add(&mut self.history_scratch, group)?
                 && self
                     .history_pressure(&self.history_scratch, switching)
                     .is_ok()
             {
+                self.optional_history.extend(
+                    group
+                        .requests
+                        .iter()
+                        .map(|(key, _)| *key)
+                        .filter(|key| !self.planned_history.contains_key(key)),
+                );
                 std::mem::swap(&mut self.planned_history, &mut self.history_scratch);
             } else {
                 self.skipped_history
@@ -707,6 +744,7 @@ impl GpuFrameResources {
                     current: 0,
                     temporal_generation,
                     last_written: 0,
+                    optional: false,
                     written: false,
                 }
             };
@@ -714,6 +752,7 @@ impl GpuFrameResources {
                 entry.last_written = 0;
                 entry.temporal_generation = temporal_generation;
             }
+            entry.optional = self.optional_history.contains(&key);
             entry.written = false;
             staged.push((key, entry));
         }

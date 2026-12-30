@@ -5,6 +5,43 @@ use super::{input_layout, ssr::ssr_layout_entries};
 
 #[test]
 fn webgpu_core_post_process_layouts() {
+    use super::{DOF_FORMATS, Kernel, raster_entries};
+    use nara_render_core::gpu::adapter_matrix::check;
+    use nara_render_core::gpu::{
+        PipelineTarget::{Compute, Raster},
+        ray_tracing::scene_layout_entries,
+    };
+    for kind in [
+        Kernel::Taa,
+        Kernel::MotionBlur,
+        Kernel::DepthOfField,
+        Kernel::Ssr,
+    ] {
+        let entries = raster_entries(kind);
+        for (count, first) in [(1, "Restricted-1"), (2, "Restricted-2"), (3, "Mali-like-3")] {
+            if count > 1 && !matches!(kind, Kernel::DepthOfField) {
+                continue;
+            }
+            check(
+                Raster {
+                    colors: &DOF_FORMATS[..count],
+                    depth: None,
+                    samples: 1,
+                    vertex_buffers: 0,
+                },
+                &[&entries],
+                (0, 0),
+                first,
+            );
+        }
+    }
+    check(Compute, &[&ssr_layout_entries()], (0, 1), "Restricted-1");
+    check(
+        Compute,
+        &[&ssr_layout_entries(), &scene_layout_entries()],
+        (1, 1),
+        "Restricted-1",
+    );
     for (name, source) in crate::builtin::all_builtins() {
         if name == "SSR_RT" {
             assert!(source.contains("wgpu_ray_query"));

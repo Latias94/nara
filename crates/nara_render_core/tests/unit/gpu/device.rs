@@ -5,6 +5,37 @@ use crate::prepare_tests::{
 };
 
 #[test]
+fn pipeline_layout_counts_shared_dynamic_bindings_once_and_aligns_color_targets() {
+    use crate::gpu::PipelineTarget;
+    use wgpu::{BindGroupLayoutEntry, BindingType, BufferBindingType, ShaderStages, TextureFormat};
+    let shared = BindGroupLayoutEntry {
+        binding: 13,
+        visibility: ShaderStages::VERTEX_FRAGMENT,
+        ty: BindingType::Buffer {
+            ty: BufferBindingType::Uniform,
+            has_dynamic_offset: true,
+            min_binding_size: None,
+        },
+        count: None,
+    };
+    let req = PipelineTarget::Raster {
+        colors: &[TextureFormat::R8Unorm, TextureFormat::Rgba16Float],
+        depth: Some(TextureFormat::Depth32Float),
+        samples: 4,
+        vertex_buffers: 2,
+    }
+    .requirements(&[&[], &[shared]]);
+    assert_eq!(req.bind_groups, 2);
+    assert_eq!(req.max_binding_index, Some(13));
+    assert_eq!(req.dynamic_uniform_buffers, 1);
+    assert_eq!(req.fragment.uniform_buffers, 1);
+    assert_eq!(req.vertex.uniform_buffers, 1);
+    assert_eq!(req.vertex_buffers, 2);
+    assert_eq!(req.color_attachments, 2);
+    assert_eq!(req.color_bytes_per_sample, 10);
+}
+
+#[test]
 fn browser_preserves_supported_requirements_and_rejects_unavailable_ones() {
     use wgpu::{Features, Limits};
 
@@ -561,16 +592,7 @@ fn synthetic_adapter_matrix_admits_exact_stage_layouts() {
     };
     use GpuShaderContract::*;
     use wgpu::{Backend, DownlevelFlags as Flags, Limits};
-    for (name, buffers, storage, sampled, mrt, expected) in [
-        ("Restricted-1", 1, 1, 8, 1, Restricted),
-        ("Restricted-2", 2, 1, 16, 2, Restricted),
-        ("Mali-like-3", 3, 2, 16, 3, Restricted),
-        ("Mobile-4", 4, 2, 16, 4, Restricted),
-        ("Native-6", 6, 2, 16, 4, Restricted),
-        ("Native-7", 7, 2, 16, 4, Restricted),
-        ("Portable-Core", 8, 4, 16, 8, PortableWebGpu),
-        ("Native-High", 16, 8, 32, 8, Native),
-    ] {
+    for (name, buffers, storage, sampled, mrt, expected) in crate::gpu::adapter_matrix::ADAPTERS {
         let available = Limits {
             max_storage_buffers_per_shader_stage: buffers,
             max_storage_textures_per_shader_stage: storage,
@@ -724,13 +746,15 @@ fn stage_flags_and_non_binding_limits_are_independent() {
 fn msaa_color_requires_resolve_while_depth_only_needs_samples() {
     use wgpu::{TextureFormat as F, TextureFormatFeatureFlags as Flags};
     let samples = Flags::MULTISAMPLE_X4;
-    assert!(!supports_format_msaa_4x(F::Rgba16Float, samples));
-    assert!(supports_format_msaa_4x(F::Depth32Float, samples));
-    assert!(supports_format_msaa_4x(
+    assert!(!supports_sample_count(4, F::Rgba16Float, samples));
+    assert!(supports_sample_count(4, F::Depth32Float, samples));
+    assert!(supports_sample_count(
+        4,
         F::Rgba16Float,
         samples | Flags::MULTISAMPLE_RESOLVE
     ));
-    assert!(!supports_format_msaa_4x(
+    assert!(!supports_sample_count(
+        4,
         F::Rgba16Float,
         Flags::MULTISAMPLE_RESOLVE
     ));
@@ -979,7 +1003,8 @@ fn msaa_obeys_device_format_guarantees_and_usage() {
         F::Depth32FloatStencil8,
     ] {
         assert!(
-            !supports_attachment_msaa_4x(
+            !supports_attachment(
+                4,
                 features,
                 format,
                 format.guaranteed_format_features(features)
@@ -988,13 +1013,14 @@ fn msaa_obeys_device_format_guarantees_and_usage() {
         );
     }
     let mut caps = F::Rgba8Unorm.guaranteed_format_features(features);
-    assert!(supports_attachment_msaa_4x(features, F::Rgba8Unorm, caps));
-    assert!(!supports_attachment_msaa_4x(
+    assert!(supports_attachment(4, features, F::Rgba8Unorm, caps));
+    assert!(!supports_attachment(
+        4,
         features,
         F::Depth32FloatStencil8,
         caps
     ));
     caps.allowed_usages
         .remove(wgpu::TextureUsages::RENDER_ATTACHMENT);
-    assert!(!supports_attachment_msaa_4x(features, F::Rgba8Unorm, caps));
+    assert!(!supports_attachment(4, features, F::Rgba8Unorm, caps));
 }

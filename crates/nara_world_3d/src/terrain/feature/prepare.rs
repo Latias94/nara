@@ -128,6 +128,13 @@ impl TerrainFeature3d {
         if surfaces.is_empty() {
             return Ok(());
         }
+        if self
+            .gpu
+            .as_ref()
+            .is_none_or(|state| !state.pipeline.resident(key))
+        {
+            resources::admit(gpu, key, shade)?;
+        }
         let state = self
             .gpu
             .get_or_insert_with(|| TerrainGpu::new(gpu, self.submission));
@@ -272,6 +279,13 @@ impl TerrainFeature3d {
         if surfaces.peek().is_none() {
             self.local_shadow_tiles.push(draw_start..draw_start);
             return Ok(());
+        }
+        if self
+            .gpu
+            .as_ref()
+            .is_none_or(|state| !state.pipeline.resident(key))
+        {
+            resources::admit(gpu, key, false)?;
         }
         let state = self
             .gpu

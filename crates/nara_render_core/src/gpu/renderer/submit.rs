@@ -267,7 +267,7 @@ impl Renderer {
                 self.surface_pixels.insert(window.id, pixels);
             }
         }
-        self.refresh_memory_budget(world.get_resource());
+        self.sync_memory_pressure(world, false);
         self.prune_image_presentations(world);
         #[cfg(feature = "timestamp-support")]
         if self.timestamp_policy
@@ -579,9 +579,6 @@ impl Renderer {
         self.resources
             .images
             .set_asset_source(world.get_resource::<RuntimeAssetSource>());
-        if let Some(pressure) = world.get_resource::<RenderMemoryPressure>() {
-            self.resources.images.set_memory_pressure(pressure.0);
-        }
         self.resources.scope_history(world.id());
 
         for (frame, _) in &mut active_jobs {
@@ -1330,6 +1327,77 @@ mod admission_tests {
         descriptor.backend_options.noop = wgpu::NoopBackendOptions::enabled();
         descriptor.backend_options.noop.features = Some(wgpu::Features::empty());
         Renderer::new(GpuContext::request(wgpu::Instance::new(descriptor), None).unwrap())
+    }
+
+    #[test]
+    fn pressure_sources_trim_and_recover_without_overwriting_game_policy() {
+        use nara_core::MemoryPressureLevel::*;
+        use nara_window::{
+            LifecycleEvent, LifecycleStateMachine, MemoryPressureLevel as Platform,
+            PlatformServiceState,
+        };
+        let mut world = World::new();
+        let mut renderer = renderer();
+        let slot = PooledTextureDescriptor::target(
+            Extent2d::new(8, 8).unwrap(),
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        let populate = |r: &Renderer| {
+            drop(
+                (0..4)
+                    .map(|_| {
+                        r.resources
+                            .textures
+                            .acquire(r.context(), slot, &mut Default::default())
+                            .unwrap()
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+        populate(&renderer);
+        assert_eq!(renderer.estimated_idle_texture_bytes(), 1024);
+        world.insert_resource(PlatformServiceState {
+            memory_pressure: Platform::Warning,
+            ..Default::default()
+        });
+        renderer.sync_memory_pressure(&world, false);
+        assert_eq!(renderer.estimated_idle_texture_bytes(), 512);
+        world.insert_resource(RenderMemoryPressure(Elevated));
+        world.insert_resource(LifecycleStateMachine::default());
+        let record = |world: &World, event| {
+            world
+                .resource::<LifecycleStateMachine>()
+                .record(event)
+                .unwrap();
+        };
+        record(&world, LifecycleEvent::ApplicationResumed);
+        record(
+            &world,
+            LifecycleEvent::MemoryPressure {
+                level: Platform::Critical,
+            },
+        );
+        renderer.sync_memory_pressure(&world, false);
+        populate(&renderer);
+        assert_eq!(renderer.estimated_idle_texture_bytes(), 0);
+        record(
+            &world,
+            LifecycleEvent::MemoryPressure {
+                level: Platform::Normal,
+            },
+        );
+        assert_eq!(RenderMemoryPressure::effective(&world, Nominal), Elevated);
+        assert_eq!(world.resource::<RenderMemoryPressure>().0, Elevated);
+        world.remove_resource::<RenderMemoryPressure>();
+        for (event, expected) in [
+            (LifecycleEvent::ApplicationSuspended, 0),
+            (LifecycleEvent::ApplicationResumed, 1024),
+        ] {
+            record(&world, event);
+            renderer.sync_memory_pressure(&world, false);
+            populate(&renderer);
+            assert_eq!(renderer.estimated_idle_texture_bytes(), expected);
+        }
     }
 
     struct Ring;

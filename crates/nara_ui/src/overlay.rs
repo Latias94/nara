@@ -29,6 +29,7 @@ use crate::{
     WorldUiPresentation, surface::Surface,
 };
 
+mod atlas;
 mod density;
 mod glyphs;
 mod presentation;
@@ -115,7 +116,22 @@ impl SurfaceGpu {
     ) -> Result<(), WgpuRenderError> {
         if self.device != *device {
             *self = Self::new(device, adapter, settings)?;
-        } else if self.applied_settings != settings {
+        } else {
+            self.apply_settings(settings);
+        }
+        Ok(())
+    }
+
+    fn apply_settings(&mut self, settings: UiTextRenderSettings) {
+        if self.applied_settings != settings {
+            let shrinking =
+                settings.atlas_budget.max_bytes < self.applied_settings.atlas_budget.max_bytes;
+            if shrinking {
+                // Drop prepared pins before trimming. Recorded draws own their own leases.
+                for state in &mut self.states {
+                    state.purge_vram();
+                }
+            }
             apply_text_render_settings(&mut self.renderer, settings);
             if self.applied_settings.distance_field != settings.distance_field
                 || self.applied_settings.atlas_budget != settings.atlas_budget
@@ -124,8 +140,10 @@ impl SurfaceGpu {
             }
             self.wakes.reset_stalls();
             self.applied_settings = settings;
+            if shrinking {
+                self.renderer.reclaim_unused_glyph_pages();
+            }
         }
-        Ok(())
     }
 
     fn retire_unused_pass_states(&mut self, target: Option<RenderTarget>) {
@@ -310,6 +328,18 @@ impl RenderPass for FretOverlay {
         }
     }
 
+    fn apply_atlas_budget(&mut self, bytes: Option<u64>, pressure: nara_core::MemoryPressureLevel) {
+        let mut surfaces = self.surfaces.borrow_mut();
+        atlas::partition(&mut surfaces, bytes, pressure);
+        self.gpu.retain(|id, gpu| {
+            let Some(surface) = surfaces.get(id).filter(|s| self.kind.owns(s.mode)) else {
+                return false;
+            };
+            gpu.apply_settings(surface.render_settings());
+            true
+        });
+    }
+
     fn begin_frame(&mut self) {
         self.prepared_views.clear();
         self.recorded.clear();
@@ -405,16 +435,15 @@ impl RenderPass for FretOverlay {
             };
             let Some(draw) = draw else { continue };
             self.touched.push(id);
+            let settings = surface.render_settings();
             let before = native_counts(context.device);
             let gpu = match self.gpu.entry(id) {
                 Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => entry.insert(SurfaceGpu::new(
-                    context.device,
-                    context.adapter,
-                    surface.text_settings,
-                )?),
+                Entry::Vacant(entry) => {
+                    entry.insert(SurfaceGpu::new(context.device, context.adapter, settings)?)
+                }
             };
-            gpu.sync_renderer(context.device, context.adapter, surface.text_settings)?;
+            gpu.sync_renderer(context.device, context.adapter, settings)?;
             gpu.density = density;
             if std::mem::take(&mut surface.reclaim_glyph_atlas) {
                 gpu.prewarm = None;
@@ -456,7 +485,7 @@ impl RenderPass for FretOverlay {
             let [x, y, width, height] = scissor.map(|value| value as f32);
             let viewport = [x, y, width, height, 0.0, 1.0];
             let admission = RenderAdmission {
-                settings: surface.text_settings,
+                settings,
                 key,
                 attachment_size,
                 viewport,
