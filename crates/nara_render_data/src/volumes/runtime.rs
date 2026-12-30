@@ -164,7 +164,9 @@ fn freeze(
     let Some(generation) = grading.pending_generation() else {
         return;
     };
-    *snapshot = OverrideSnapshot::new(generation);
+    if snapshot.generation() != generation {
+        *snapshot = OverrideSnapshot::new(generation);
+    }
     snapshot.capture(&grading);
     // Packet ownership begins here. A failed or abandoned extraction leaves no live candidate.
     grading.discard(generation);
