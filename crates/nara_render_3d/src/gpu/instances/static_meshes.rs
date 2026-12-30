@@ -95,15 +95,21 @@ impl Store {
         let states = world.get_resource::<AssetStates>();
         let assets = world.get_resource::<Assets<T>>();
         let entries = || {
-            assets.into_iter().flat_map(Assets::iter).map(|(h, _)| {
-                let product = server
-                    .filter(|s| s.get_handle::<T>(h.id()).is_some())
-                    .and_then(|s| s.product(h.id()));
-                let state = states.and_then(|s| s.state(h.id()));
-                (
-                    product,
-                    state.map_or(Some(AssetVersion::ZERO), |s| s.usable_version()),
-                )
+            assets.into_iter().flat_map(|store| {
+                store.iter().map(move |(h, _)| {
+                    let product = server
+                        .filter(|s| s.get_handle::<T>(h.id()).is_some())
+                        .and_then(|s| s.product(h.id()));
+                    let version = match states {
+                        None => Some(AssetVersion::ZERO),
+                        Some(states) => match states.state(h.id()) {
+                            Some(s) => s.published_value_for::<T>(Some(store.slot_revision(h))),
+                            None if h.id().is_anonymous() => Some(AssetVersion::ZERO),
+                            None => None,
+                        },
+                    };
+                    (product, version)
+                })
             })
         };
         if !edited && self.bindings.iter().copied().eq(entries()) {
