@@ -1,0 +1,20 @@
+@fret(1)
+
+extern readonly view: String = "hud.view"
+extern readonly objective: String = "hud.objective"
+extern readonly lighting: String = "hud.lighting"
+
+export component CavernHud() {
+    col(margin: 20px, pad: 14px, gap: 6px, w: 300px, bg: #100f18ed, border_width: 1px, border_color: #51414a, radius: 7px, hit: .none) {
+        row(gap: 9px) {
+            frame(w: 3px, h: 19px, bg: #ffc075, radius: 1px)
+            text("EMBER CAVERN", color: #fff1dc, font_size: 17px, font_weight: 700)
+        }
+        text(objective, color: #ffd6a4, font_size: 14px)
+        text(view, color: #a0caca, font_size: 12px)
+        frame(w: 100%, h: 1px, bg: #403440)
+        text("A / D  Move    ·    W / ↑  Jump", color: #d1c5c9, font_size: 12px)
+        text("Space / E / Click  Throw    ·    R  Rewind", color: #d1c5c9, font_size: 12px)
+        text(lighting, color: #a0caca, font_size: 12px)
+    }
+}

@@ -98,6 +98,9 @@ jobs:
           - bucket: core-examples
             slugs: first_game platformer_demo neon_swarm_2d rollback_arena_2d pbr_demo game_ui
             cache_key: gallery-showcases-core
+          - bucket: ember_cavern_2d
+            slugs: ember_cavern_2d
+            cache_key: gallery-showcases-core
           - bucket: reference-games
             slugs: night_relay relay_vault
             cache_key: gallery-showcases-refs
