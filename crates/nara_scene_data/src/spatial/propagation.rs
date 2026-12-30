@@ -1,16 +1,15 @@
 use nara_core::Affine3A;
 use nara_ecs::{
-    Commands, Component, DetectChanges, DetectChangesMut, Entity, Local, On, Or, Query, QueryState,
-    Ref, Res, ResMut, Resource, SystemParam, With, Without, World,
+    Commands, Component, DetectChanges, DetectChangesMut, Entity, Local, On, Or, Query, Ref, Res,
+    ResMut, Resource, SystemParam, With, Without, World,
     bevy_ecs::{
         change_detection::{ContiguousMut, ContiguousRef, Tick},
         entity::{EntityHashMap, EntityHashSet},
+        entity_disabling::DefaultQueryFilters,
         lifecycle::{Insert, RemovedComponentReader, RemovedComponents},
-        query::{ArchetypeFilter, QueryData, QueryFilter},
-        system::{
-            ParamSet, SystemAccess, SystemChangeTick, SystemMeta, SystemParamValidationError,
-        },
-        world::unsafe_world_cell::UnsafeWorldCell,
+        query::ArchetypeFilter,
+        system::{ParamSet, SystemChangeTick, SystemState},
+        world::FromWorld,
     },
     query_including_disabled,
 };
@@ -120,60 +119,6 @@ pub fn effective_sub_order_2d(world: &World, entity: Entity) -> f32 {
     0.0
 }
 
-struct SpatialEdits<'w, 's, T: Component, F: QueryFilter = ()> {
-    world: UnsafeWorldCell<'w>,
-    state: &'s QueryState<(Entity, Ref<'static, T>), F>,
-    now: Tick,
-}
-
-// SAFETY: The read-only query declares all component access. Changing its detection
-// cursor does not change the data it can access.
-unsafe impl<T: Component, F: QueryFilter + 'static> SystemParam for SpatialEdits<'_, '_, T, F> {
-    type State = QueryState<(Entity, Ref<'static, T>), F>;
-    type Item<'w, 's> = SpatialEdits<'w, 's, T, F>;
-
-    fn init_state(world: &mut World) -> Self::State {
-        query_including_disabled(world)
-    }
-
-    fn init_access(
-        state: &Self::State,
-        meta: &mut SystemMeta,
-        access: &mut SystemAccess,
-        world: &mut World,
-    ) {
-        Query::<(Entity, Ref<'static, T>), F>::init_access(state, meta, access, world);
-    }
-
-    unsafe fn get_param<'w, 's>(
-        state: &'s mut Self::State,
-        meta: &SystemMeta,
-        world: UnsafeWorldCell<'w>,
-        tick: Tick,
-    ) -> Result<Self::Item<'w, 's>, SystemParamValidationError> {
-        // SAFETY: This is the read-only query with the access and world declared above.
-        unsafe { Query::<(Entity, Ref<'static, T>), F>::get_param(state, meta, world, tick)? };
-        Ok(SpatialEdits {
-            world,
-            state,
-            now: tick,
-        })
-    }
-}
-
-impl<T: Component, F: QueryFilter> SpatialEdits<'_, '_, T, F> {
-    fn query(&self, since: Option<Tick>) -> EditQuery<'_, '_, T, F> {
-        // SAFETY: get_param updated this same world's archetypes and registered read access.
-        unsafe {
-            self.state.query_unchecked_manual_with_ticks(
-                self.world,
-                since.unwrap_or_default(),
-                self.now,
-            )
-        }
-    }
-}
-
 type FlatRootData = (
     Ref<'static, Transform>,
     &'static mut GlobalTransform,
@@ -196,116 +141,62 @@ type NonFlatTransformFilter = Or<(
     Without<GlobalTransform>,
 )>;
 
-struct SpatialFlatRoots<'w, 's> {
-    world: UnsafeWorldCell<'w>,
-    state: &'s QueryState<FlatRootData, FlatRootFilter>,
-    now: Tick,
+/// Cached system state lets each caller use the same change cursor. Initialize queries
+/// once with disabling filters suspended so custom disabled branches also propagate.
+#[derive(SystemParam)]
+pub struct SpatialPropagation<'w, 's> {
+    world: &'w mut World,
+    pass: Local<'s, SpatialPass>,
 }
 
-// SAFETY: The query declares full read/write component access for flat roots and
-// hands out mutable query views only through `&mut self`.
-unsafe impl SystemParam for SpatialFlatRoots<'_, '_> {
-    type State = QueryState<FlatRootData, FlatRootFilter>;
-    type Item<'w, 's> = SpatialFlatRoots<'w, 's>;
+struct SpatialPass(SystemState<SpatialQueries<'static, 'static>>);
 
-    fn init_state(world: &mut World) -> Self::State {
-        query_including_disabled(world)
-    }
-
-    fn init_access(
-        state: &Self::State,
-        meta: &mut SystemMeta,
-        access: &mut SystemAccess,
-        world: &mut World,
-    ) {
-        Query::<FlatRootData, FlatRootFilter>::init_access(state, meta, access, world);
-    }
-
-    unsafe fn get_param<'w, 's>(
-        state: &'s mut Self::State,
-        meta: &SystemMeta,
-        world: UnsafeWorldCell<'w>,
-        tick: Tick,
-    ) -> Result<Self::Item<'w, 's>, SystemParamValidationError> {
-        // SAFETY: The caller supplies the world and access registered above.
-        unsafe { Query::<FlatRootData, FlatRootFilter>::get_param(state, meta, world, tick)? };
-        Ok(SpatialFlatRoots {
-            world,
-            state,
-            now: tick,
-        })
-    }
-}
-
-impl SpatialFlatRoots<'_, '_> {
-    fn query_mut(&mut self, since: Option<Tick>) -> Query<'_, '_, FlatRootData, FlatRootFilter> {
-        // SAFETY: get_param updated this same world's archetypes and registered the
-        // required read/write access; `&mut self` guarantees exclusive mutable access.
-        unsafe {
-            self.state.query_unchecked_manual_with_ticks(
-                self.world,
-                since.unwrap_or_default(),
-                self.now,
-            )
+impl FromWorld for SpatialPass {
+    fn from_world(world: &mut World) -> Self {
+        if world.contains_resource::<DefaultQueryFilters>() {
+            world.resource_scope::<DefaultQueryFilters, _>(|world, _| Self(SystemState::new(world)))
+        } else {
+            Self(SystemState::new(world))
         }
     }
 }
 
-struct SpatialQuery<'w, 's, D: QueryData, F: QueryFilter = ()>(Query<'w, 's, D, F>);
-
-// SAFETY: The same QueryState supplies the access declaration and every fetch.
-unsafe impl<D: QueryData + 'static, F: QueryFilter + 'static> SystemParam
-    for SpatialQuery<'_, '_, D, F>
-{
-    type State = QueryState<D, F>;
-    type Item<'w, 's> = SpatialQuery<'w, 's, D, F>;
-
-    fn init_state(world: &mut World) -> Self::State {
-        query_including_disabled(world)
-    }
-
-    fn init_access(
-        state: &Self::State,
-        meta: &mut SystemMeta,
-        access: &mut SystemAccess,
-        world: &mut World,
-    ) {
-        Query::<D, F>::init_access(state, meta, access, world);
-    }
-
-    unsafe fn get_param<'w, 's>(
-        state: &'s mut Self::State,
-        meta: &SystemMeta,
-        world: UnsafeWorldCell<'w>,
-        tick: Tick,
-    ) -> Result<Self::Item<'w, 's>, SystemParamValidationError> {
-        // SAFETY: The caller supplies the world and access registered by Query.
-        unsafe { Query::<D, F>::get_param(state, meta, world, tick) }.map(SpatialQuery)
+impl SpatialPropagation<'_, '_> {
+    fn run(mut self, apply: impl FnOnce(SpatialQueries)) {
+        let state = &mut self.pass.0;
+        let since = self
+            .world
+            .get_resource::<DirtySpatial>()
+            .and_then(|dirty| dirty.last_pass);
+        state.meta_mut().set_last_run(since.unwrap_or_default());
+        if let Ok(queries) = state.get_mut(self.world) {
+            apply(queries);
+            state.apply(self.world);
+        }
     }
 }
 
-/// Queries and change cursors used by the unified propagation pass.
 #[derive(SystemParam)]
-pub struct SpatialPropagation<'w, 's> {
-    transforms: SpatialEdits<'w, 's, Transform, NonFlatTransformFilter>,
-    overrides: SpatialEdits<'w, 's, SpatialAffineOverride>,
-    visibility: SpatialEdits<'w, 's, Visibility>,
-    orders: SpatialEdits<'w, 's, RenderOrder2d>,
+struct SpatialQueries<'w, 's> {
+    transforms: EditQuery<'w, 's, Transform, NonFlatTransformFilter>,
+    overrides: EditQuery<'w, 's, SpatialAffineOverride>,
+    visibility: EditQuery<'w, 's, Visibility>,
+    orders: EditQuery<'w, 's, RenderOrder2d>,
     active_orders: Res<'w, ActiveRenderOrders>,
-    orphans: SpatialQuery<'w, 's, Entity, (With<GlobalRenderOrder2d>, Without<RenderOrder2d>)>,
+    orphans: Query<'w, 's, Entity, (With<GlobalRenderOrder2d>, Without<RenderOrder2d>)>,
     removed_transforms: RemovedComponents<'w, 's, Transform>,
     removed_overrides: RemovedComponents<'w, 's, SpatialAffineOverride>,
     removed_visibility: RemovedComponents<'w, 's, Visibility>,
     removed_parents: RemovedComponents<'w, 's, ChildOf>,
     removed_orders: RemovedComponents<'w, 's, RenderOrder2d>,
     outputs: SpatialOutputs<'w, 's>,
-    nodes: SpatialQuery<'w, 's, SpatialNode>,
+    nodes: Query<'w, 's, SpatialNode>,
     derived: ParamSet<
         'w,
         's,
         (
-            SpatialQuery<'w, 's, DerivedSpatial>,
-            SpatialFlatRoots<'w, 's>,
+            Query<'w, 's, DerivedSpatial>,
+            Query<'w, 's, FlatRootData, FlatRootFilter>,
         ),
     >,
     dirty: ResMut<'w, DirtySpatial>,
@@ -320,7 +211,11 @@ pub fn propagate_spatial(spatial: SpatialPropagation) {
     propagate_spatial_inner(spatial, true);
 }
 
-fn propagate_spatial_inner(mut spatial: SpatialPropagation, allow_parallel: bool) {
+fn propagate_spatial_inner(spatial: SpatialPropagation, allow_parallel: bool) {
+    spatial.run(|queries| publish_changes(queries, allow_parallel));
+}
+
+fn publish_changes(mut spatial: SpatialQueries, allow_parallel: bool) {
     let now = spatial.ticks.this_run();
     let state = &mut *spatial.dirty;
     let dirty = &mut state.entities;
@@ -350,21 +245,20 @@ fn propagate_spatial_inner(mut spatial: SpatialPropagation, allow_parallel: bool
         | queue_removed(&spatial.removed_parents, &mut state.removed_parents, dirty);
     if missed {
         state.invalid.clear();
-        dirty.extend(spatial.outputs.0.iter());
+        dirty.extend(spatial.outputs.iter());
     }
     let since = state.last_pass.replace(now);
     let mut scanned = 0usize;
     let mut flat_updated = 0usize;
     if !missed {
         let mut flat_roots = spatial.derived.p1();
-        let mut flat_query = flat_roots.query_mut(since);
         let (flat_scanned, updated) =
-            propagate_flat_roots(&mut flat_query, since, now, allow_parallel);
+            propagate_flat_roots(&mut flat_roots, since, now, allow_parallel);
         scanned += flat_scanned;
         flat_updated = updated;
     }
     scanned += queue_changed(
-        &spatial.transforms.query(since),
+        &spatial.transforms,
         since,
         now,
         dirty,
@@ -378,7 +272,7 @@ fn propagate_spatial_inner(mut spatial: SpatialPropagation, allow_parallel: bool
     }
     let _ = (scanned, flat_updated);
     queue_changed(
-        &spatial.overrides.query(since),
+        &spatial.overrides,
         since,
         now,
         dirty,
@@ -386,15 +280,15 @@ fn propagate_spatial_inner(mut spatial: SpatialPropagation, allow_parallel: bool
         allow_parallel,
     );
     queue_changed(
-        &spatial.visibility.query(since),
+        &spatial.visibility,
         since,
         now,
         dirty,
         &mut spatial.work.scan_chunks,
         allow_parallel,
     );
-    let orders = active_orders.then(|| spatial.orders.query(since));
-    if let Some(orders) = orders.as_ref() {
+    let orders = active_orders.then_some(&spatial.orders);
+    if let Some(orders) = orders {
         queue_changed(
             orders,
             since,
@@ -405,12 +299,10 @@ fn propagate_spatial_inner(mut spatial: SpatialPropagation, allow_parallel: bool
         );
     }
     if !dirty.is_empty() {
-        spatial
-            .work
-            .find_branches(dirty, &spatial.nodes.0, orders.as_ref());
+        spatial.work.find_branches(dirty, &spatial.nodes, orders);
         dirty.clear();
     }
-    for entity in &spatial.orphans.0 {
+    for entity in &spatial.orphans {
         remove_orphan(&mut spatial.commands, entity);
     }
     apply_branches(spatial, false, allow_parallel);
@@ -430,17 +322,17 @@ pub fn propagate_dirty_entities(
 
 fn explicit_branches(
     roots: nara_ecs::bevy_ecs::system::InRef<[Entity]>,
-    mut spatial: SpatialPropagation,
+    spatial: SpatialPropagation,
     mut dirty: Local<EntityHashSet>,
 ) {
-    // Keep this set separate from the normal pass, which may have held every entity at startup.
-    dirty.extend(roots.0.iter().copied());
-    let orders = (spatial.active_orders.0 != 0).then(|| spatial.orders.query(None));
-    spatial
-        .work
-        .find_branches(&dirty, &spatial.nodes.0, orders.as_ref());
-    dirty.clear();
-    apply_branches(spatial, true, true);
+    spatial.run(|mut spatial| {
+        // Keep this set separate from the normal pass, which may have held every entity at startup.
+        dirty.extend(roots.0.iter().copied());
+        let orders = (spatial.active_orders.0 != 0).then_some(&spatial.orders);
+        spatial.work.find_branches(&dirty, &spatial.nodes, orders);
+        dirty.clear();
+        apply_branches(spatial, true, true);
+    });
 }
 
 fn remove_orphan(commands: &mut Commands, entity: Entity) {
@@ -453,9 +345,8 @@ fn remove_orphan(commands: &mut Commands, entity: Entity) {
     });
 }
 
-fn apply_branches(mut spatial: SpatialPropagation, explicit: bool, allow_parallel: bool) {
-    let orders = (spatial.active_orders.0 != 0).then(|| spatial.orders.query(None));
-    let orders = orders.as_ref();
+fn apply_branches(mut spatial: SpatialQueries, explicit: bool, allow_parallel: bool) {
+    let orders = (spatial.active_orders.0 != 0).then_some(&spatial.orders);
     let state = &mut *spatial.dirty;
     #[cfg(test)]
     {
@@ -463,8 +354,8 @@ fn apply_branches(mut spatial: SpatialPropagation, explicit: bool, allow_paralle
     }
     let mut invalid_visited = EntityHashSet::default();
     while let Some(entity) = spatial.work.invalid.pop() {
-        if let Ok((_, children, ..)) = spatial.nodes.0.get(entity) {
-            if explicit && spatial.orphans.0.contains(entity) {
+        if let Ok((_, children, ..)) = spatial.nodes.get(entity) {
+            if explicit && spatial.orphans.contains(entity) {
                 remove_orphan(&mut spatial.commands, entity);
             }
             let first = state.invalid.insert(entity);
@@ -492,8 +383,8 @@ fn apply_branches(mut spatial: SpatialPropagation, explicit: bool, allow_paralle
     if eval_chunks.len() < chunk_count {
         eval_chunks.resize_with(chunk_count, Default::default);
     }
-    let nodes = &spatial.nodes.0;
-    let orphans = &spatial.orphans.0;
+    let nodes = &spatial.nodes;
+    let orphans = &spatial.orphans;
     #[cfg(not(target_arch = "wasm32"))]
     let run_parallel = allow_parallel && branches.len() >= BRANCH_PAR_THRESHOLD;
     #[cfg(target_arch = "wasm32")]
@@ -553,7 +444,7 @@ fn apply_branches(mut spatial: SpatialPropagation, explicit: bool, allow_paralle
             if !node.found {
                 continue;
             }
-            if let Ok((global, visibility, global_order)) = derived.0.get_mut(node.entity) {
+            if let Ok((global, visibility, global_order)) = derived.get_mut(node.entity) {
                 if let Some(mut global) = global {
                     global.set_if_neq(node.global);
                 }
@@ -708,24 +599,11 @@ fn run_flat_root_table(
         let len = transforms.len();
         let chunk_count = len.div_ceil(FLAT_ROOT_CHUNK_SIZE);
         let mut results = vec![FlatChunkResult::default(); chunk_count];
-        let mut inh_vals_chunks = inherited
-            .as_ref()
-            .map(|_| Vec::<&mut [InheritedVisibility]>::with_capacity(chunk_count));
-        let mut inh_ticks_chunks = inherited
-            .as_ref()
-            .map(|_| Vec::<&mut [Tick]>::with_capacity(chunk_count));
-        if let Some((vals, ticks)) = inherited {
-            inh_vals_chunks
-                .as_mut()
-                .expect("allocated")
-                .extend(vals.chunks_mut(FLAT_ROOT_CHUNK_SIZE));
-            inh_ticks_chunks
-                .as_mut()
-                .expect("allocated")
-                .extend(ticks.chunks_mut(FLAT_ROOT_CHUNK_SIZE));
-        }
-        let mut inh_vals_iter = inh_vals_chunks.map(IntoIterator::into_iter);
-        let mut inh_ticks_iter = inh_ticks_chunks.map(IntoIterator::into_iter);
+        let mut inherited = inherited.map(|(values, ticks)| {
+            values
+                .chunks_mut(FLAT_ROOT_CHUNK_SIZE)
+                .zip(ticks.chunks_mut(FLAT_ROOT_CHUNK_SIZE))
+        });
         nara_app::tasks::compute_pool().scope(|scope| {
             for (chunk_idx, (((t_chunk, tt_chunk), (g_chunk, gt_chunk)), result_slot)) in transforms
                 .chunks(FLAT_ROOT_CHUNK_SIZE)
@@ -741,14 +619,7 @@ fn run_flat_root_table(
                 let start = chunk_idx * FLAT_ROOT_CHUNK_SIZE;
                 let end = start + t_chunk.len();
                 let vis_chunk = visibility.map(|v| &v[start..end]);
-                let inh_chunk = inh_vals_iter.as_mut().zip(inh_ticks_iter.as_mut()).map(
-                    |(vals_it, ticks_it)| {
-                        (
-                            vals_it.next().expect("chunk aligned"),
-                            ticks_it.next().expect("chunk aligned"),
-                        )
-                    },
-                );
+                let inh_chunk = inherited.as_mut().and_then(Iterator::next);
                 scope.spawn(async move {
                     *result_slot = update_flat_root_chunk(
                         start, t_chunk, tt_chunk, g_chunk, gt_chunk, vis_chunk, inh_chunk, since,
@@ -898,7 +769,7 @@ type DerivedSpatial = (
     Option<&'static mut GlobalRenderOrder2d>,
 );
 
-type SpatialOutputs<'w, 's> = SpatialQuery<
+type SpatialOutputs<'w, 's> = Query<
     'w,
     's,
     Entity,

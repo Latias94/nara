@@ -164,7 +164,9 @@ impl nara_ecs::bevy_ecs::world::FromWorld for SceneMemberIndex {
 }
 
 fn index_member(mut world: DeferredWorld, ctx: HookContext) {
-    let owner = world.get::<SceneMember>(ctx.entity).unwrap().0;
+    let Some(&SceneMember(owner)) = world.get::<SceneMember>(ctx.entity) else {
+        return;
+    };
     if let Some(mut index) = world.get_resource_mut::<SceneMemberIndex>() {
         index.0.entry(owner).or_default().insert(ctx.entity);
     }
@@ -172,7 +174,9 @@ fn index_member(mut world: DeferredWorld, ctx: HookContext) {
 
 // Bevy calls discard before both replacement and removal, with the old value still present.
 fn unindex_member(mut world: DeferredWorld, ctx: HookContext) {
-    let owner = world.get::<SceneMember>(ctx.entity).unwrap().0;
+    let Some(&SceneMember(owner)) = world.get::<SceneMember>(ctx.entity) else {
+        return;
+    };
     if let Some(mut index) = world.get_resource_mut::<SceneMemberIndex>()
         && let Some(set) = index.0.get_mut(&owner)
     {
@@ -625,7 +629,6 @@ pub struct SceneManager {
     region_instances: BTreeMap<RegionId, SceneInstanceId>,
     // A replacement may prepare while the previous generation still owns physical members.
     retiring_regions: BTreeMap<RegionId, SceneInstanceId>,
-    region_generations: BTreeMap<RegionId, u64>,
     persistent_world: BTreeMap<MigratedLeaseKey, migrate::PersistentWorldEntry>,
     main: Option<SceneInstanceId>,
     switching: Option<SceneInstanceId>,
@@ -672,7 +675,9 @@ impl SceneManager {
 
     /// Queues an additive scene instance to activate as soon as its assets pass validation.
     pub fn load_scene(&mut self, scene_id: AssetId) -> SceneInstanceId {
-        let instance = self.reserve_instance(scene_id);
+        let Ok(instance) = self.reserve_instance(scene_id) else {
+            return SceneInstanceId(0);
+        };
         self.pending.insert(instance, PendingScene::default());
         instance
     }
@@ -716,7 +721,9 @@ impl SceneManager {
         scene_id: AssetId,
         validate: Option<SceneValidator>,
     ) -> SceneInstanceId {
-        let instance = self.reserve_instance(scene_id);
+        let Ok(instance) = self.reserve_instance(scene_id) else {
+            return SceneInstanceId(0);
+        };
         self.pending.insert(
             instance,
             PendingScene {
@@ -728,36 +735,45 @@ impl SceneManager {
         instance
     }
 
-    fn next_id(&mut self) -> u64 {
-        self.next = self.next.wrapping_add(1);
-        self.next
+    fn next_id(&mut self) -> Option<u64> {
+        self.next = self.next.checked_add(1)?;
+        Some(self.next)
     }
 
-    fn next_region_generation(&mut self, region: RegionId) -> u64 {
-        let entry = self.region_generations.entry(region).or_insert(0);
-        *entry = entry.saturating_add(1);
-        *entry
-    }
-
-    fn reserve_instance(&mut self, scene_id: AssetId) -> SceneInstanceId {
-        self.reserve_region_instance(scene_id, None, 0)
+    fn reserve_instance(&mut self, scene_id: AssetId) -> Result<SceneInstanceId, SceneError> {
+        self.reserve_region_instance(scene_id, None)
     }
 
     fn reserve_region_instance(
         &mut self,
         scene_id: AssetId,
         region: Option<RegionId>,
-        generation: u64,
-    ) -> SceneInstanceId {
-        let instance = SceneInstanceId(self.next_id());
-        if let Some(region) = region {
+    ) -> Result<SceneInstanceId, SceneError> {
+        let Some(id) = self.next_id() else {
+            // Infallible queue APIs report terminal failure through the reserved zero ID.
+            // Never enqueue it, supersede a switch, or bind it to an owner.
+            let message = "scene instance IDs exhausted".to_owned();
+            let mut entry = Instance::loading_region(scene_id, None, 0);
+            entry.state = SceneLoadState::Failed(message.clone());
+            self.instances.insert(SceneInstanceId(0), entry);
+            return Err(SceneError::LoadFailed {
+                reference: AssetProductRef::primary(scene_id),
+                message,
+            });
+        };
+        let instance = SceneInstanceId(id);
+        // Instance IDs already form a monotonic clock. No per-region tombstones are needed.
+        let generation = if let Some(region) = region {
             self.region_instances.insert(region, instance);
-        }
+            id
+        } else {
+            0
+        };
         self.instances.insert(
             instance,
             Instance::loading_region(scene_id, region, generation),
         );
-        instance
+        Ok(instance)
     }
 
     /// Returns the immutable 3D [`RegionId`] captured for a partition-backed instance.
@@ -1617,5 +1633,28 @@ fn rollback_staging_retires_live_bridge_field_versions() {
             }
         ),
         "expected cleared field version after rollback_staging, got: {after:?}"
+    );
+}
+
+#[test]
+fn exhausted_ids_cannot_replace_live_regions_or_enqueue_zero() {
+    let scene = AssetId::try_from_bytes([1; 16]).unwrap();
+    let region = RegionId::new(scene, [0; 3]);
+    let mut manager = SceneManager {
+        next: u64::MAX - 1,
+        ..Default::default()
+    };
+    let last = manager.load_region_scene(region);
+    assert_eq!(manager.generation(last), Some(u64::MAX));
+    let failed = manager.load_region_scene(RegionId::new(scene, [1; 3]));
+    assert!(manager.state(failed).is_some_and(SceneLoadState::is_failed));
+    assert_eq!(manager.load_region_scene(region), last);
+    assert_eq!(manager.pending.len(), 1);
+    assert_eq!(manager.region_instances.len(), 1);
+    let preload = manager.preload_scene(scene);
+    assert!(
+        manager
+            .preload_progress(preload)
+            .is_some_and(SceneLoadProgress::is_failed)
     );
 }
