@@ -2,7 +2,7 @@ use crate::{Sprite3d, Sprite3dShadowPolicy};
 use nara_app::{App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
 use nara_asset::{AssetSnapshots, image::ImageAsset};
 use nara_core::{Aabb3d, Vec3};
-use nara_ecs::{CachedQuery, Entity, EntityRef, Res, ResMut, Resource, World};
+use nara_ecs::{CachedQuery, Entity, EntityRef, Res, ResMut, World};
 use nara_render_3d::{
     CameraGeometry3d, FeatureDescriptor, FeatureFlags, FeatureHook, FeatureSurfaceOutputs,
     FeatureTextureRead, Gpu3dPass, ProjectedLightMask, RenderFeature3d, RenderFeature3dAppExt,
@@ -15,7 +15,7 @@ use nara_render_core::{
     gpu::{GraphResourceKey, WgpuRenderError},
 };
 use nara_render_data::{CameraPresentationPoses, RenderLayers};
-use nara_render_data_3d::{Sprite3dPickQuad, Sprite3dPickSnapshot};
+use nara_render_data_3d::{PresentedSpriteQuads, Sprite3dPickBatch, Sprite3dPickSnapshot};
 use nara_scene::spatial::{GlobalTransform, InheritedVisibility, is_origin_exempt};
 use std::{
     collections::HashMap,
@@ -60,36 +60,13 @@ impl Plugin for Sprite3dRenderPlugin {
     }
 }
 
-// Rendering borrows the world immutably. Deliver only submitted views before input ingress.
-enum CommittedPickOp {
-    Publish(Vec<Sprite3dPickQuad>),
-    Retire,
-}
-#[derive(Clone, Default, Resource)]
-pub(crate) struct CommittedPicks(Arc<Mutex<HashMap<RenderViewId, CommittedPickOp>>>);
-impl CommittedPicks {
-    fn enqueue(&self, view: RenderViewId, op: CommittedPickOp) {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(view, op);
-    }
-}
+pub(crate) type CommittedPicks = PresentedSpriteQuads<RenderPresentationStamp>;
+// Refresh the borrowed-slice API for editor clients. Ray queries pin the submission directly.
 pub(crate) fn publish_views(
     queue: Res<CommittedPicks>,
     mut snapshot: ResMut<Sprite3dPickSnapshot>,
 ) {
-    for (id, op) in queue
-        .0
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .drain()
-    {
-        match op {
-            CommittedPickOp::Publish(quads) => snapshot.set_view_quads(id, quads),
-            CommittedPickOp::Retire => snapshot.retire_view(id),
-        }
-    }
+    queue.sync_views(&mut snapshot);
 }
 
 // Only demand crosses feature boundaries. Prepared handles live on the view blackboard.
@@ -124,6 +101,7 @@ impl RenderFeature3d for Silhouettes {
 // An adapted window may have an image attachment but a window presentation lifetime.
 #[derive(Clone, Copy)]
 struct SubmittedView {
+    presentation: RenderTarget,
     attachment: RenderFrameTarget,
     target: RenderTarget,
     stamp: RenderPresentationStamp,
@@ -149,10 +127,10 @@ pub struct Sprite3dFeature {
 }
 impl Sprite3dFeature {
     fn retire(&mut self, id: RenderViewId) {
-        if self.targets.remove(&id).is_some()
+        if let Some(owner) = self.targets.remove(&id)
             && let Some(queue) = &self.picks
         {
-            queue.enqueue(id, CommittedPickOp::Retire);
+            queue.retire(owner.presentation, owner.stamp, id);
         }
         self.views.remove(&id);
         self.silhouettes.active().remove(&id);
@@ -272,11 +250,12 @@ impl RenderFeature3d for Sprite3dFeature {
                 let scale = crate::geometry::card_scale(&transform, entity.get());
                 let card = sprite.resolve(&transform, scale, toward, entity.get(), entity.get());
                 let image = self.images.resolve(world, &sprite.image);
-                let Some(quad) = card.quad(entity.id(), &sprite, layers, image) else {
+                let Some(quad) = card.pick_quad(entity.id(), &sprite, layers, image) else {
                     continue;
                 };
                 items.push(Item {
                     origin_exempt: is_origin_exempt(world, entity.id()),
+                    pose: card.pose,
                     quad,
                     normal: sprite
                         .normal_map
@@ -359,22 +338,40 @@ impl RenderFeature3d for Sprite3dFeature {
                 }
                 continue;
             }
-            if let Some(items) = self.views.get(&v.id) {
-                self.targets.insert(
+            if self.views.contains_key(&v.id)
+                && let Some(previous) = self.targets.insert(
                     v.id,
                     SubmittedView {
+                        presentation: frame.presentation_target(),
                         attachment: frame.target(),
                         target,
                         stamp: frame.presentation_stamp(),
                     },
-                );
-                if let Some(queue) = &self.picks {
-                    queue.enqueue(
-                        v.id,
-                        CommittedPickOp::Publish(items.iter().map(|i| i.quad.clone()).collect()),
-                    );
-                }
+                )
+                && previous.presentation != frame.presentation_target()
+                && let Some(queue) = &self.picks
+            {
+                queue.retire(previous.presentation, previous.stamp, v.id);
             }
+        }
+        if submitted && let Some(queue) = &self.picks {
+            let views = frame
+                .views()
+                .iter()
+                .filter_map(|v| {
+                    let mut batch = Sprite3dPickBatch::default();
+                    for item in self.views.get(&v.id)? {
+                        let pose = item.pose();
+                        batch.push(item.quad.clone(), pose.anchor, pose.local_center_offset);
+                    }
+                    Some((v.id, Arc::new(batch)))
+                })
+                .collect();
+            queue.publish(
+                frame.presentation_target(),
+                frame.presentation_stamp(),
+                views,
+            );
         }
     }
     fn finish_frame_extraction(&mut self, submitted: bool) {

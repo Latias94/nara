@@ -199,6 +199,10 @@ fn excluded_camera_picks_nothing_even_with_live_fallback() {
     snapshot.set_fallback_quads(vec![quad(entity)]);
     snapshot.set_view_quads(views[0], vec![]);
     snapshot.set_view_quads(views[1], vec![quad(entity)]);
+    snapshot.retire_view(views[1]);
+    assert!(snapshot.quads_for_view(Some(views[1])).is_empty());
+    assert_eq!(snapshot.quads_for_view(None)[0].entity, entity);
+    snapshot.set_view_quads(views[1], vec![quad(entity)]);
     world.insert_resource(snapshot);
     let presentation = RenderPresentationStamp {
         source_generation: RenderFrameSourceGeneration::try_acquire().unwrap(),
@@ -206,6 +210,19 @@ fn excluded_camera_picks_nothing_even_with_live_fallback() {
         submission_id: Some(1.try_into().unwrap()),
     };
     let target = RenderTarget::Window(WindowId::PRIMARY);
+    let table = nara_render_data_3d::PresentedSpriteQuads::default();
+    let mut batch = nara_render_data_3d::Sprite3dPickBatch::default();
+    batch.push(quad(entity), Vec3::ZERO, Vec3::ZERO);
+    let batches = std::collections::HashMap::from([
+        (views[0], Default::default()),
+        (views[1], std::sync::Arc::new(batch)),
+    ]);
+    let stale = RenderPresentationStamp {
+        submission_id: Some(2.try_into().unwrap()),
+        ..presentation
+    };
+    table.publish(target, stale, batches.clone());
+    world.insert_resource(table.clone());
     world.init_resource::<PresentedMeshes3d>();
     world.resource::<PresentedMeshes3d>().publish(
         target,
@@ -231,6 +248,23 @@ fn excluded_camera_picks_nothing_even_with_live_fallback() {
         };
         let mut state = SystemState::<RayPickQuery3d>::new(&mut world);
         let query = state.get(&world).unwrap();
+        table.publish(target, stale, batches.clone());
+        assert!(
+            query
+                .cast_presented(ray, RayPick3d::default(), RenderLayers::ALL)
+                .is_none()
+        );
+        assert!(query.occluder_distance(ray, RenderLayers::ALL).is_none());
+        assert_eq!(
+            query.try_cast_presented(ray, RayPick3d::default(), RenderLayers::ALL),
+            Err(nara_picking::PickUnavailable::MissingPresentation)
+        );
+        assert_eq!(
+            query.try_occluder_distance(ray, RenderLayers::ALL),
+            Err(nara_picking::PickUnavailable::MissingPresentation)
+        );
+        table.publish(target, presentation, batches.clone());
+        table.retire(target, stale, view);
         assert_eq!(
             query
                 .cast_presented(ray, RayPick3d::default(), RenderLayers::ALL)

@@ -188,9 +188,11 @@ impl Canvas2d {
     }
 
     pub fn draw_line_aa(&mut self, a: Vec2, b: Vec2, width: f32, color: Color) {
-        let r = Vec2::splat(width * 0.5);
-        self.draw(a.min(b) - r, a.max(b) + r, color, |p| {
-            sdf::sd_capsule(p, a, b, width * 0.5)
+        let w = self.width();
+        capsule_pixels(a, b, width, w, self.height(), |x, y| {
+            let d = sdf::sd_capsule(center(x, y), a, b, width * 0.5);
+            let p = &mut self.pixels[(y * w + x) as usize];
+            *p = BlendMode2d::Normal.blend(*p, covered(color, d));
         });
     }
 
@@ -208,4 +210,54 @@ fn covered(color: Color, d: f32) -> Color {
         a: color.a * sdf::coverage(d, 1.),
         ..color
     }
+}
+
+fn capsule_pixels(a: Vec2, b: Vec2, width: f32, w: u32, h: u32, mut pixel: impl FnMut(u32, u32)) {
+    let vertical = (b.y - a.y).abs() > (b.x - a.x).abs();
+    let axes = |p: Vec2| if vertical { Vec2::new(p.y, p.x) } else { p };
+    let (a, b) = (axes(a), axes(b));
+    let (major, minor) = if vertical { (h, w) } else { (w, h) };
+    let radius = width * 0.5;
+    let lo = a.min(b) - Vec2::splat(radius);
+    let hi = a.max(b) + Vec2::splat(radius);
+    // A capsule lies in the expanded strip of its supporting line. Clamping the
+    // projected coordinate to the segment also bounds both round caps.
+    let delta = b.as_dvec2() - a.as_dvec2();
+    let slope = if delta.x == 0. { 0. } else { delta.y / delta.x };
+    let pad = (f64::from(radius) + 0.5) * slope.hypot(1.)
+        + f64::from(a.abs().max(b.abs()).max_element()) * 8. * f64::from(f32::EPSILON);
+    for i in lo.x.floor() as u32..major.min(hi.x.ceil() as u32) {
+        let x = (f64::from(i) + 0.5).clamp(f64::from(a.x.min(b.x)), f64::from(a.x.max(b.x)));
+        let y = f64::from(a.y) + (x - f64::from(a.x)) * slope;
+        let start = (lo.y.floor() as u32).max((y - pad).floor() as u32);
+        let end = minor.min(hi.y.ceil() as u32).min((y + pad).ceil() as u32);
+        for j in start..end {
+            if vertical { pixel(j, i) } else { pixel(i, j) }
+        }
+    }
+}
+#[test]
+fn scanlines_match_capsule_and_scale_with_length() {
+    for (a, b) in [
+        (Vec2::splat(5.3), Vec2::splat(5.3)),
+        (Vec2::new(-8., 12.), Vec2::new(33., 3.)),
+        (Vec2::new(4.2, 31.), Vec2::new(14., -8.)),
+        (Vec2::ZERO, Vec2::splat(32.)),
+    ] {
+        for width in [0.25, 1., 4.4, 12.] {
+            let mut actual = Canvas2d::new(32, 32).unwrap();
+            let mut expected = Canvas2d::new(32, 32).unwrap();
+            actual.draw_line_aa(a, b, width, Color::WHITE);
+            let r = Vec2::splat(width * 0.5);
+            expected.draw(a.min(b) - r, a.max(b) + r, Color::WHITE, |p| {
+                sdf::sd_capsule(p, a, b, r.x)
+            });
+            assert_eq!(actual.pixels, expected.pixels);
+        }
+    }
+    let mut visits = 0;
+    capsule_pixels(Vec2::ZERO, Vec2::splat(4096.), 1., 4096, 4096, |_, _| {
+        visits += 1
+    });
+    assert!(visits > 4096 && visits <= 4096 * 5);
 }

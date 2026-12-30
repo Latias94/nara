@@ -574,3 +574,31 @@ fn add_mesh_by_submesh_compacts_each_submesh_independently_and_fails_atomically(
         }
     }
 }
+
+#[test]
+fn partitions_many_submeshes_without_cross_generation_indices() {
+    let mut source = MeshAssembly3d::new();
+    let count = 256;
+    for i in 0..count {
+        let slot = source
+            .add_slot(AssemblySlotDesc::new(format!("part{i}")))
+            .unwrap();
+        source
+            .add_builder(
+                slot,
+                unit_box_builder(),
+                Affine3A::from_translation(Vec3::X * (i as f32 * 2.)),
+            )
+            .unwrap();
+    }
+    let mesh = source.build_combined().unwrap().mesh;
+    assert_eq!(mesh.submeshes().len(), count);
+    let mut target = MeshAssembly3d::new();
+    let slot = target.add_slot(AssemblySlotDesc::new("all")).unwrap();
+    target
+        .add_mesh_by_submesh(&mesh, Affine3A::IDENTITY, |_| Ok(slot))
+        .unwrap();
+    let result = target.build_combined().unwrap().mesh;
+    assert_eq!(result.positions(), mesh.positions());
+    assert_eq!(result.indices(), mesh.indices());
+}

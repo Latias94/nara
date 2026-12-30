@@ -159,3 +159,105 @@ fn every_frame_including_plain_frames_requires_a_layout_flag() {
     bytes.push(2);
     assert!(SpriteAnimationSet::from_cooked(&bytes).is_err());
 }
+
+#[cfg(feature = "scene")]
+#[test]
+fn authored_missing_clip_clears_sample_and_waits() {
+    use nara_asset::{AssetProductRef, AssetServer, Assets};
+    use nara_scene::components::SpriteAnimatorSource;
+    let mut app = nara_app::App::new();
+    app.add_plugins((nara_asset::AssetPlugin, SpriteAnimationPlugin))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let id = "41000000-0000-4000-8000-000000000001".parse().unwrap();
+    let handle = world
+        .resource_mut::<AssetServer>()
+        .reserve_product(AssetProductRef::primary(id))
+        .unwrap();
+    let clip = Clip::new(PlaybackMode::Loop, [sample_frame()]).unwrap();
+    world.resource_mut::<Assets<SpriteAnimationSet>>().insert(
+        handle,
+        SpriteAnimationSet::new([("walk".into(), clip)]).unwrap(),
+    );
+    let e = world
+        .spawn(SpriteAnimatorSource {
+            set: id,
+            clip: "walk".into(),
+        })
+        .id();
+    app.update_with_delta(Duration::from_millis(1)).unwrap();
+    assert!(
+        app.world()
+            .get::<SpriteFrameState>(e)
+            .unwrap()
+            .layout
+            .is_some()
+    );
+    app.world_mut()
+        .unwrap()
+        .get_mut::<SpriteAnimatorSource>(e)
+        .unwrap()
+        .clip = "missing".into();
+    app.update_with_delta(Duration::from_millis(12)).unwrap();
+    let a = app.world().get::<SpriteAnimator>(e).unwrap();
+    assert_eq!(a.clip(), "missing");
+    assert!(!a.is_playing());
+    assert_eq!(a.elapsed(), Duration::ZERO);
+    assert_eq!(
+        app.world().get::<SpriteFrameState>(e).unwrap(),
+        &SpriteFrameState::default()
+    );
+}
+#[cfg(feature = "runtime")]
+#[test]
+fn repeated_markers_are_shared_and_bounded_per_step() {
+    let mut app = nara_app::App::new();
+    app.add_plugins((nara_asset::AssetPlugin, SpriteAnimationPlugin))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let frame = Frame::new(TextureRegion::FULL, Duration::from_nanos(1))
+        .unwrap()
+        .with_event("hit")
+        .unwrap();
+    let clip = Clip::new(PlaybackMode::Loop, [frame]).unwrap();
+    let set = nara_asset::add_asset(
+        world,
+        SpriteAnimationSet::new([("walk".into(), clip)]).unwrap(),
+    )
+    .unwrap();
+    for _ in 0..8 {
+        world.spawn(SpriteAnimator::new(set, "walk"));
+    }
+    app.update_with_delta(Duration::from_millis(10)).unwrap();
+    let messages = app
+        .world()
+        .resource::<nara_ecs::Messages<SpriteAnimationEvent>>();
+    let mut cursor = messages.get_cursor();
+    let events: Vec<_> = cursor.read(messages).collect();
+    assert_eq!(events.len(), MAX_STEP_MARKERS);
+    let diagnostics = app
+        .world()
+        .resource::<nara_ecs::Messages<SpriteMarkerOverflow>>();
+    assert_eq!(
+        diagnostics
+            .get_cursor()
+            .read(diagnostics)
+            .copied()
+            .collect::<Vec<_>>(),
+        [SpriteMarkerOverflow {
+            truncated_animators: 8
+        }]
+    );
+    let SpriteAnimationEvent::FrameMarker { clip, marker, .. } = events[0] else {
+        panic!()
+    };
+    for e in &events[..MAX_STEP_MARKERS] {
+        let SpriteAnimationEvent::FrameMarker {
+            clip: c, marker: m, ..
+        } = e
+        else {
+            panic!()
+        };
+        assert!(Arc::ptr_eq(clip, c) && Arc::ptr_eq(marker, m));
+    }
+}

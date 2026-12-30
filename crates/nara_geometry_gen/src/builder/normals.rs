@@ -95,15 +95,19 @@ impl MeshBuilder3d {
                 sums[components.root(face_id * 3 + corner)] += contribution;
             }
         }
-        let roots = self.split_by_component((0..self.indices.len()).map(|i| components.root(i)))?;
-        for (vertex, root) in self.vertices.iter_mut().zip(roots) {
+        let mut staged = self.clone();
+        let roots =
+            staged.split_by_component((0..self.indices.len()).map(|i| components.root(i)))?;
+        for (vertex, root) in staged.vertices.iter_mut().zip(roots) {
             vertex.normal = sums[root]
                 .try_normalize()
                 .unwrap_or_else(|| normals[root / 3].normalize())
                 .as_vec3();
         }
-        self.sync_geometric_normals();
-        Ok(self.generate_tangents())
+        staged.sync_geometric_normals();
+        staged.recompute_tangents()?;
+        *self = staged;
+        Ok(self)
     }
 
     /// Transfers smooth normals from overlapping proxy volumes in builder coordinates.

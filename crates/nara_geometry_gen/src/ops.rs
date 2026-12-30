@@ -72,8 +72,8 @@ pub fn uv_project(mesh: &mut MeshBuilder3d, mode: UvProjection) -> Result<()> {
                 output.push_triangle(base, base + 1, base + 2)?;
             }
             output.face_groups.clone_from(&mesh.face_groups);
-            output.uv1 = gather(&mesh.uv1, &mesh.indices);
-            output.aux = gather(&mesh.aux, &mesh.indices);
+            output.uv1 = gather(&mesh.uv1, &mesh.indices)?;
+            output.aux = gather(&mesh.aux, &mesh.indices)?;
             *mesh = output;
             Ok(())
         }
@@ -143,12 +143,14 @@ pub fn uv_project(mesh: &mut MeshBuilder3d, mode: UvProjection) -> Result<()> {
                     if angle.is_some() {
                         *slot = Some(*index);
                     }
+                    sources.try_reserve(1)?;
+                    output.vertices.try_reserve(1)?;
                     sources.push(i as u32);
                     output.vertices.push(v);
                 }
             }
-            output.uv1 = gather(&mesh.uv1, &sources);
-            output.aux = gather(&mesh.aux, &sources);
+            output.uv1 = gather(&mesh.uv1, &sources)?;
+            output.aux = gather(&mesh.aux, &sources)?;
             *mesh = output;
             Ok(())
         }
@@ -179,6 +181,14 @@ pub fn deform_positions(
         ..Default::default()
     };
     output.replace_vertices(vertices)?;
+    output.seams = mesh
+        .seams
+        .iter()
+        .copied()
+        .filter(|&(a, b)| {
+            output.vertices[a as usize].position == output.vertices[b as usize].position
+        })
+        .collect();
     if recompute_normals {
         output.recompute_smooth_normals()?;
     }

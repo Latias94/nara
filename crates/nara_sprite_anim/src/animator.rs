@@ -263,7 +263,8 @@ impl SpriteAnimator {
 
     fn advance(
         &mut self,
-        clip: &Clip,
+        (name, clip): &(Arc<str>, Clip),
+        budget: &mut MarkerBudget,
         entity: Entity,
         delta: Duration,
         events: &mut impl FnMut(SpriteAnimationEvent),
@@ -276,19 +277,27 @@ impl SpriteAnimator {
         } else {
             elapsed
         };
-        clip.visit_markers(previous, elapsed, |marker| {
-            events(SpriteAnimationEvent::FrameMarker {
-                entity,
-                clip: self.clip.clone(),
-                marker: marker.to_owned(),
-            });
-        });
+        if clip.visit_shared(
+            previous,
+            elapsed,
+            budget.remaining.min(crate::MAX_MARKERS_PER_STEP),
+            |marker| {
+                budget.remaining -= 1;
+                events(SpriteAnimationEvent::FrameMarker {
+                    entity,
+                    clip: name.clone(),
+                    marker: marker.clone(),
+                });
+            },
+        ) {
+            budget.truncated += 1;
+        }
         self.elapsed = Some(elapsed);
         if sample.finished {
             self.state = PlaybackState::Completed;
             events(SpriteAnimationEvent::Completed {
                 entity,
-                clip: self.clip.clone(),
+                clip: name.clone(),
             });
         }
         sample
@@ -319,24 +328,32 @@ pub struct SpriteAnimationSpeedError(pub f32);
 /// A marker crossed or a clip completed by a [`SpriteAnimator`].
 ///
 /// Markers are sent in playback order on entering a frame, including the initial frame and
-/// cycle wraps. Each step sends up to [`super::MAX_MARKERS_PER_STEP`] markers per animator;
-/// the elapsed time and sampled frame include the entire step. `Once` sends one completion after
+/// cycle wraps. Each step shares [`MAX_STEP_MARKERS`] in entity order, with up to
+/// [`super::MAX_MARKERS_PER_STEP`] markers per animator.
+/// The elapsed time and sampled frame include the entire step. `Once` sends one completion after
 /// its final frame's duration, after that step's markers. Read messages after
 /// [`SpriteAnimationUpdateSet`] within the animator's schedule, or in a later schedule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpriteAnimationEvent {
     FrameMarker {
         entity: Entity,
-        clip: String,
-        marker: String,
+        clip: Arc<str>,
+        marker: Arc<str>,
     },
     Completed {
         entity: Entity,
-        clip: String,
+        clip: Arc<str>,
     },
 }
 
 impl Message for SpriteAnimationEvent {}
+
+/// One diagnostic per truncated step, delivered on the same clock as playback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpriteMarkerOverflow {
+    pub truncated_animators: usize,
+}
+impl Message for SpriteMarkerOverflow {}
 
 /// Advances animators and writes sprite regions and messages in `Update` and `FixedUpdate`.
 /// In `FixedUpdate`, this set runs in [`SpatialFixedSet::SpriteAnimation`].
@@ -363,6 +380,8 @@ impl Plugin for SpriteAnimationPlugin {
         app.register_fixed_checkpoint::<SpriteAnimator>()?;
         app.register_asset_loader(SpriteAnimationLoader)?
             .add_rollback_message::<nara_app::FixedMessage<SpriteAnimationEvent>>()?
+            .add_rollback_message::<nara_app::FixedMessage<SpriteMarkerOverflow>>()?
+            .init_resource::<Messages<SpriteMarkerOverflow>>()?
             .init_resource::<Messages<SpriteAnimationEvent>>()?
             .init_resource::<SampledSpriteFrames>()?
             .configure_sets(
@@ -386,7 +405,11 @@ impl Plugin for SpriteAnimationPlugin {
             )?
             .add_systems(
                 FrameCleanup,
-                |mut events: ResMut<Messages<SpriteAnimationEvent>>| events.update(),
+                |mut events: ResMut<Messages<SpriteAnimationEvent>>,
+                 mut overflow: ResMut<Messages<SpriteMarkerOverflow>>| {
+                    events.update();
+                    overflow.update();
+                },
             )?;
         let resample = resample_animations
             .in_set(nara_scene::spatial::SpatialTaskSet::SpriteSample)
@@ -461,14 +484,23 @@ fn resample_animations(
     }
 }
 
+type AnimationMessages<'w> = (
+    ResMut<'w, Messages<SpriteAnimationEvent>>,
+    ResMut<'w, Messages<SpriteMarkerOverflow>>,
+);
+type FixedAnimationMessages<'w> = (
+    ResMut<'w, Messages<nara_app::FixedMessage<SpriteAnimationEvent>>>,
+    ResMut<'w, Messages<nara_app::FixedMessage<SpriteMarkerOverflow>>>,
+);
+
 fn advance_virtual(
     time: Res<VirtualTime>,
     assets: Res<Assets<SpriteAnimationSet>>,
     frames: AnimatedFrames,
     mut sampled: ResMut<SampledSpriteFrames>,
-    mut events: ResMut<Messages<SpriteAnimationEvent>>,
+    (mut events, mut overflow): AnimationMessages<'_>,
 ) {
-    advance_animations(
+    if let Some(diagnostic) = advance_animations(
         SpriteAnimationClock::Virtual,
         time.delta,
         &assets,
@@ -477,19 +509,21 @@ fn advance_virtual(
         &mut |event| {
             events.write(event);
         },
-    );
+    ) {
+        overflow.write(diagnostic);
+    }
 }
 
 fn advance_fixed(
     time: Res<FixedTime>,
     simulation: Option<Res<nara_app::FixedSimulation>>,
-    mut fixed: ResMut<Messages<nara_app::FixedMessage<SpriteAnimationEvent>>>,
+    (mut fixed, mut fixed_overflow): FixedAnimationMessages<'_>,
     assets: Res<Assets<SpriteAnimationSet>>,
     frames: AnimatedFrames,
     mut sampled: ResMut<SampledSpriteFrames>,
-    mut events: ResMut<Messages<SpriteAnimationEvent>>,
+    (mut events, mut overflow): AnimationMessages<'_>,
 ) {
-    advance_animations(
+    if let Some(diagnostic) = advance_animations(
         SpriteAnimationClock::Fixed,
         time.delta(),
         &assets,
@@ -501,9 +535,20 @@ fn advance_fixed(
             }
             fixed.write(nara_app::FixedMessage(event));
         },
-    );
+    ) {
+        if simulation.is_none() {
+            overflow.write(diagnostic);
+        }
+        fixed_overflow.write(nara_app::FixedMessage(diagnostic));
+    }
 }
 
+/// Maximum number of marker events across all animators in one clock step.
+pub const MAX_STEP_MARKERS: usize = 4096;
+struct MarkerBudget {
+    remaining: usize,
+    truncated: usize,
+}
 fn advance_animations(
     clock: SpriteAnimationClock,
     delta: Duration,
@@ -511,28 +556,44 @@ fn advance_animations(
     mut frames: AnimatedFrames,
     sampled: &mut SampledSpriteFrames,
     events: &mut impl FnMut(SpriteAnimationEvent),
-) {
+) -> Option<SpriteMarkerOverflow> {
     sampled.0.clear();
-    for (entity, mut animator, state) in &mut frames {
-        if animator.clock != clock {
+    let mut budget = MarkerBudget {
+        remaining: MAX_STEP_MARKERS,
+        truncated: 0,
+    };
+    sampled.0.extend(
+        frames
+            .iter()
+            .filter(|(_, animator, _)| {
+                animator.clock == clock && assets.get(animator.set).is_some()
+            })
+            .map(|(e, _, _)| e),
+    );
+    sampled.0.sort_unstable();
+    for &entity in &sampled.0 {
+        let Ok((_, mut animator, state)) = frames.get_mut(entity) else {
             continue;
-        }
+        };
         let Some(set) = assets.get(animator.set) else {
             continue;
         };
-        let clip = set.get(&animator.clip);
-        sync_clip_state(&mut animator, clip.is_some());
-        let frame = clip.map(|clip| {
+        let entry = set.entry(&animator.clip);
+        sync_clip_state(&mut animator, entry.is_some());
+        let frame = entry.map(|entry| {
+            let clip = &entry.1;
             let sample = if animator.is_playing() {
-                animator.advance(clip, entity, delta, events)
+                animator.advance(entry, &mut budget, entity, delta, events)
             } else {
                 clip.sample(animator.elapsed())
             };
             (clip, sample.index)
         });
         apply_frame(state, frame);
-        sampled.0.push(entity);
     }
+    (budget.truncated > 0).then_some(SpriteMarkerOverflow {
+        truncated_animators: budget.truncated,
+    })
 }
 
 impl nara_app::FixedCheckpoint for SpriteAnimator {

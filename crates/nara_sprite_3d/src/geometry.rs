@@ -33,14 +33,22 @@ impl Sprite3dDirectionalSet {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Pose {
-    pub center: Vec3,
+pub struct Pose {
+    pub anchor: Vec3,
+    pub local_center_offset: Vec3,
     pub right: Vec3,
     pub up: Vec3,
 }
 
+impl Pose {
+    pub fn relative_center(self, origin: Vec3) -> Vec3 {
+        ((self.anchor.as_dvec3() - origin.as_dvec3()) + self.local_center_offset.as_dvec3())
+            .as_vec3()
+    }
+}
+
 #[derive(Clone, Copy)]
-pub(crate) struct Card<'a> {
+pub struct Card<'a> {
     pub pose: Pose,
     pub foot_y: f32,
     pub region: TextureRegion,
@@ -102,6 +110,23 @@ fn axes(
 }
 
 impl Sprite3d {
+    /// Preserve local mirror signs even under rotated or scaled parents.
+    pub fn resolve_card<'a>(
+        &self,
+        transform: &GlobalTransform,
+        local: Option<&Transform>,
+        toward: Vec3,
+        directions: Option<&'a Sprite3dDirectionalSet>,
+        frame: Option<&SpriteFrameState>,
+    ) -> Card<'a> {
+        self.sanitized().resolve(
+            transform,
+            card_scale(transform, local),
+            toward,
+            directions,
+            frame,
+        )
+    }
     pub(crate) fn resolve<'a>(
         &self,
         transform: &GlobalTransform,
@@ -143,7 +168,8 @@ impl Sprite3d {
                 - x.y * pivot.x * self.size.x
                 - y.y * (pivot.y + 0.5) * self.size.y,
             pose: Pose {
-                center: transform.translation() + x * offset.x + y * offset.y,
+                anchor: transform.translation(),
+                local_center_offset: x * offset.x + y * offset.y,
                 right: x * (extent.x * 0.5),
                 up: y * (extent.y * 0.5),
             },
@@ -170,10 +196,21 @@ impl Sprite3d {
         directions: Option<&Sprite3dDirectionalSet>,
         frame: Option<&SpriteFrameState>,
     ) -> Option<Vec3> {
+        self.resolve_socket_with_local(name, transform, None, toward_view, directions, frame)
+    }
+    pub fn resolve_socket_with_local(
+        &self,
+        name: &str,
+        transform: &GlobalTransform,
+        local: Option<&Transform>,
+        toward_view: Vec3,
+        directions: Option<&Sprite3dDirectionalSet>,
+        frame: Option<&SpriteFrameState>,
+    ) -> Option<Vec3> {
         let sprite = self.sanitized();
         let card = sprite.resolve(
             transform,
-            card_scale(transform, None),
+            card_scale(transform, local),
             toward_view,
             directions,
             frame,
@@ -183,7 +220,10 @@ impl Sprite3d {
             .and_then(|s| s.sockets.iter().find(|p| p.name == name))
         {
             let p = socket.offset * 2. * mirror(card.flip_x, card.flip_y);
-            return Some(card.pose.center + card.pose.right * p.x + card.pose.up * p.y);
+            return Some(
+                card.pose.anchor
+                    + (card.pose.local_center_offset + card.pose.right * p.x + card.pose.up * p.y),
+            );
         }
         let p =
             frame?.socket_local_point(name, sprite.size, sprite.pivot, card.flip_x, card.flip_y)?

@@ -14,6 +14,8 @@ pub enum GeometryGenError {
     UnsupportedMesh,
     #[error("mesh builder exceeds the u32 vertex or index limit")]
     IndexLimit,
+    #[error("geometry exceeds the {0} budget")]
+    Capacity(&'static str),
     #[error("invalid primitive dimension: {0}")]
     InvalidDimension(&'static str),
     #[error("primitive {0} requires at least {1} segments")]

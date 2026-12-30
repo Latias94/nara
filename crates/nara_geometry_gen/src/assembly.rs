@@ -6,7 +6,7 @@ use glam::DVec3;
 use nara_asset_formats::model::{GlbExportMaterial, GlbExportMesh, MeshAsset, export_scene_to_glb};
 use nara_core::{Aabb3d, Affine3A, Mat4, Vec4};
 
-use crate::builder::{BuiltMesh3d, MeshBuilder3d, gather, index_budget};
+use crate::builder::{BuiltMesh3d, MeshBuilder3d, budget, gather};
 use crate::{GeometryGenError, Invalid, Result};
 
 /// Stable deterministic identifier for a slot registered on a [`MeshAssembly3d`].
@@ -256,7 +256,7 @@ impl MeshAssembly3d {
         compacted.transform(transform.into())?;
         compacted.ensure_tangents()?;
         let (total_v, total_i) = self.total_counts();
-        index_budget(
+        budget(
             total_v.saturating_add(compacted.vertices.len()),
             total_i.saturating_add(compacted.indices.len()),
         )?;
@@ -281,7 +281,7 @@ impl MeshAssembly3d {
         staged.add_mesh(mesh, transform, slot.raw())?;
         let compacted = compact_builder(&staged, &staged.indices, slot.raw())?;
         let (total_v, total_i) = self.total_counts();
-        index_budget(
+        budget(
             total_v.saturating_add(compacted.vertices.len()),
             total_i.saturating_add(compacted.indices.len()),
         )?;
@@ -318,25 +318,26 @@ impl MeshAssembly3d {
             partitions[group as usize].extend_from_slice(tri);
         }
 
-        let mut staged_parts = Vec::new();
+        let mut staged_parts = std::collections::BTreeMap::new();
+        let mut scratch = PartitionScratch::new(&imported)?;
         let (mut total_v, mut total_i) = self.total_counts();
         for ((_, slot, slot_index), indices) in target_slots.into_iter().zip(partitions) {
             if indices.is_empty() {
                 continue;
             }
-            let mut compacted = compact_builder(&imported, &indices, slot.raw())?;
+            let mut compacted = scratch.compact(&imported, &indices, slot.raw())?;
             compacted.transform(transform.into())?;
             compacted.ensure_tangents()?;
             total_v = total_v.saturating_add(compacted.vertices.len());
             total_i = total_i.saturating_add(compacted.indices.len());
-            index_budget(total_v, total_i)?;
-            staged_parts.push((slot_index, compacted));
+            budget(total_v, total_i)?;
+            let builder = staged_parts
+                .entry(slot_index)
+                .or_insert_with(|| self.slots[slot_index].builder.clone());
+            builder.merge(compacted, Affine3A::IDENTITY)?;
         }
-
         for (slot_index, part) in staged_parts {
-            self.slots[slot_index]
-                .builder
-                .merge(part, Affine3A::IDENTITY)?;
+            self.slots[slot_index].builder = part;
         }
         Ok(self)
     }
@@ -396,7 +397,7 @@ impl MeshAssembly3d {
             part.ensure_tangents()?;
             total_v = total_v.saturating_add(part.vertices.len());
             total_i = total_i.saturating_add(part.indices.len());
-            index_budget(total_v, total_i)?;
+            budget(total_v, total_i)?;
             staged_geometry.push((target_index, part));
         }
 
@@ -532,77 +533,108 @@ fn validate_affine(transform: Affine3A) -> Result<Mat4> {
     Ok(matrix)
 }
 
+struct PartitionScratch {
+    generation: u32,
+    remap: Vec<(u32, u32)>,
+    adjacent: std::collections::HashMap<u32, Vec<u32>>,
+}
 fn compact_builder(
     source: &MeshBuilder3d,
     indices: &[u32],
     group_id: u32,
 ) -> Result<MeshBuilder3d> {
-    if indices.is_empty() || !indices.len().is_multiple_of(3) {
-        return Err(GeometryGenError::UnsupportedMesh);
-    }
-    for (tri_idx, tri) in indices.as_chunks::<3>().0.iter().enumerate() {
-        let [a, b, c] = *tri;
-        let va = source
-            .vertices
-            .get(a as usize)
-            .ok_or(Invalid("index out of bounds"))?;
-        let vb = source
-            .vertices
-            .get(b as usize)
-            .ok_or(Invalid("index out of bounds"))?;
-        let vc = source
-            .vertices
-            .get(c as usize)
-            .ok_or(Invalid("index out of bounds"))?;
-        let cross = (vb.position.as_dvec3() - va.position.as_dvec3())
-            .cross(vc.position.as_dvec3() - va.position.as_dvec3());
-        if !cross.is_finite() || cross == DVec3::ZERO {
-            return Err(GeometryGenError::DegenerateTriangle(tri_idx));
+    PartitionScratch::new(source)?.compact(source, indices, group_id)
+}
+impl PartitionScratch {
+    fn new(source: &MeshBuilder3d) -> Result<Self> {
+        let mut remap = Vec::new();
+        remap.try_reserve_exact(source.vertices.len())?;
+        remap.resize(source.vertices.len(), (0, 0));
+        let mut adjacent = std::collections::HashMap::<_, Vec<_>>::new();
+        for &(a, b) in &source.seams {
+            adjacent.entry(a).or_default().push(b);
         }
-    }
-
-    let mut remap = vec![u32::MAX; source.vertices.len()];
-    let mut kept = Vec::new();
-    let mut new_indices = Vec::new();
-    new_indices.try_reserve_exact(indices.len())?;
-    for &old in indices {
-        let mapped = &mut remap[old as usize];
-        if *mapped == u32::MAX {
-            *mapped = kept.len() as u32;
-            kept.push(old);
-        }
-        new_indices.push(*mapped);
-    }
-    index_budget(kept.len(), new_indices.len())?;
-
-    let mut vertices = Vec::new();
-    vertices.try_reserve_exact(kept.len())?;
-    for &old in &kept {
-        vertices.push(source.vertices[old as usize]);
-    }
-    let uv1 = gather(&source.uv1, &kept);
-    let aux = gather(&source.aux, &kept);
-    let tangents = gather(&source.tangents, &kept);
-    let seams = source
-        .seams
-        .iter()
-        .filter_map(|&(a, b)| {
-            let ma = *remap.get(a as usize)?;
-            let mb = *remap.get(b as usize)?;
-            (ma != u32::MAX && mb != u32::MAX).then_some((ma, mb))
+        Ok(Self {
+            generation: 0,
+            remap,
+            adjacent,
         })
-        .collect();
-    let mut face_groups = Vec::new();
-    face_groups.try_reserve_exact(new_indices.len() / 3)?;
-    face_groups.resize(new_indices.len() / 3, group_id);
+    }
+    fn compact(
+        &mut self,
+        source: &MeshBuilder3d,
+        indices: &[u32],
+        group_id: u32,
+    ) -> Result<MeshBuilder3d> {
+        if indices.is_empty() || !indices.len().is_multiple_of(3) {
+            return Err(GeometryGenError::UnsupportedMesh);
+        }
+        for (tri_idx, tri) in indices.as_chunks::<3>().0.iter().enumerate() {
+            let [a, b, c] = *tri;
+            let va = source
+                .vertices
+                .get(a as usize)
+                .ok_or(Invalid("index out of bounds"))?;
+            let vb = source
+                .vertices
+                .get(b as usize)
+                .ok_or(Invalid("index out of bounds"))?;
+            let vc = source
+                .vertices
+                .get(c as usize)
+                .ok_or(Invalid("index out of bounds"))?;
+            let cross = (vb.position.as_dvec3() - va.position.as_dvec3())
+                .cross(vc.position.as_dvec3() - va.position.as_dvec3());
+            if !cross.is_finite() || cross == DVec3::ZERO {
+                return Err(GeometryGenError::DegenerateTriangle(tri_idx));
+            }
+        }
 
-    Ok(MeshBuilder3d {
-        vertices,
-        indices: new_indices,
-        face_groups,
-        uv1,
-        aux,
-        tangents,
-        seams,
-    })
+        self.generation += 1;
+        let generation = self.generation;
+        let remap = &mut self.remap;
+        let mut kept = Vec::new();
+        let mut new_indices = Vec::new();
+        new_indices.try_reserve_exact(indices.len())?;
+        for &old in indices {
+            let mapped = &mut remap[old as usize];
+            if mapped.0 != generation {
+                *mapped = (generation, kept.len() as u32);
+                kept.push(old);
+            }
+            new_indices.push(mapped.1);
+        }
+        budget(kept.len(), new_indices.len())?;
+
+        let mut vertices = Vec::new();
+        vertices.try_reserve_exact(kept.len())?;
+        for &old in &kept {
+            vertices.push(source.vertices[old as usize]);
+        }
+        let uv1 = gather(&source.uv1, &kept)?;
+        let aux = gather(&source.aux, &kept)?;
+        let tangents = gather(&source.tangents, &kept)?;
+        let mut seams = Vec::new();
+        for &a in &kept {
+            for &b in self.adjacent.get(&a).into_iter().flatten() {
+                let (stamp, j) = remap[b as usize];
+                if stamp == generation {
+                    seams.push((remap[a as usize].1, j));
+                }
+            }
+        }
+        let mut face_groups = Vec::new();
+        face_groups.try_reserve_exact(new_indices.len() / 3)?;
+        face_groups.resize(new_indices.len() / 3, group_id);
+
+        Ok(MeshBuilder3d {
+            vertices,
+            indices: new_indices,
+            face_groups,
+            uv1,
+            aux,
+            tangents,
+            seams,
+        })
+    }
 }

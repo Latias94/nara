@@ -3,7 +3,7 @@ use std::{collections::HashMap, sync::Arc};
 use nara_asset::image::{ImageAsset, ImageFormat, ImageMip, f16_to_f32};
 use nara_core::{Ray3d, Vec2, Vec3};
 use nara_ecs::{Entity, Resource};
-use nara_render_frame::RenderViewId;
+use nara_render_frame::{RenderTarget, RenderViewId};
 
 use nara_render_data::RenderLayers;
 
@@ -58,6 +58,14 @@ impl Sprite3dPickQuad {
     /// `image` is present and `alpha_cutoff > 0.0`.
     #[must_use]
     pub fn intersect_ray(&self, ray: Ray3d, max_distance: f32) -> Option<Sprite3dPickHit> {
+        self.intersect_relative(ray, max_distance, self.center - ray.origin())
+    }
+    fn intersect_relative(
+        &self,
+        ray: Ray3d,
+        max_distance: f32,
+        relative: Vec3,
+    ) -> Option<Sprite3dPickHit> {
         if !max_distance.is_finite() || max_distance < 0.0 {
             return None;
         }
@@ -88,7 +96,7 @@ impl Sprite3dPickQuad {
         if !self.double_sided && denom > 0.0 {
             return None;
         }
-        let distance = (self.center - ray.origin()).dot(normal) / denom;
+        let distance = relative.dot(normal) / denom;
         if !distance.is_finite() || distance < 0.0 || distance > max_distance {
             return None;
         }
@@ -96,7 +104,7 @@ impl Sprite3dPickQuad {
             normal = -normal;
         }
         let point = ray.point_at(distance);
-        let offset = point - self.center;
+        let offset = ray.direction() * distance - relative;
         let rhs_x = offset.dot(self.right_half);
         let rhs_y = offset.dot(self.up_half);
         let local_x = (c * rhs_x - b * rhs_y) / gram_det;
@@ -265,6 +273,114 @@ fn sample_uncompressed_alpha(
     top + (bottom - top) * ty
 }
 
+/// Quad geometry and optional split centers in matching draw order.
+#[derive(Clone, Debug, Default)]
+pub struct Sprite3dPickBatch {
+    quads: Vec<Sprite3dPickQuad>,
+    centers: Vec<(Vec3, Vec3)>,
+}
+impl Sprite3dPickBatch {
+    pub fn push(&mut self, quad: Sprite3dPickQuad, anchor: Vec3, offset: Vec3) {
+        self.quads.push(quad);
+        self.centers.push((anchor, offset));
+    }
+    pub fn quads(&self) -> &[Sprite3dPickQuad] {
+        &self.quads
+    }
+    pub fn intersect(&self, index: usize, ray: Ray3d, limit: f32) -> Option<Sprite3dPickHit> {
+        let quad = self.quads.get(index)?;
+        let (anchor, offset) = self
+            .centers
+            .get(index)
+            .copied()
+            .unwrap_or((quad.center, Vec3::ZERO));
+        quad.intersect_relative(
+            ray,
+            limit,
+            ((anchor.as_dvec3() - ray.origin().as_dvec3()) + offset.as_dvec3()).as_vec3(),
+        )
+    }
+}
+
+/// The producer supplies the stamp type so headless data users need no frame runtime.
+type TargetViews<S> = HashMap<RenderTarget, (S, HashMap<RenderViewId, Arc<Sprite3dPickBatch>>)>;
+#[derive(Clone, Resource)]
+pub struct PresentedSpriteQuads<S: Send + Sync + 'static>(Arc<std::sync::RwLock<TargetViews<S>>>);
+impl<S: Send + Sync + 'static> Default for PresentedSpriteQuads<S> {
+    fn default() -> Self {
+        Self(Default::default())
+    }
+}
+impl<S: Send + Sync + Copy + Eq + 'static> PresentedSpriteQuads<S> {
+    /// Swap all views of a physical presentation together, including empty draws.
+    pub fn publish(
+        &self,
+        target: RenderTarget,
+        stamp: S,
+        views: HashMap<RenderViewId, Arc<Sprite3dPickBatch>>,
+    ) {
+        let mut targets = self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if views.is_empty() {
+            targets.remove(&target);
+        } else {
+            targets.insert(target, (stamp, views));
+        }
+    }
+    pub fn retire(&self, target: RenderTarget, stamp: S, view: RenderViewId) {
+        let mut targets = self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((current, views)) = targets.get_mut(&target)
+            && *current == stamp
+        {
+            views.remove(&view);
+            if views.is_empty() {
+                targets.remove(&target);
+            }
+        }
+    }
+    pub fn snapshot(
+        &self,
+        target: RenderTarget,
+        view: RenderViewId,
+        stamp: S,
+    ) -> Option<Arc<Sprite3dPickBatch>> {
+        let targets = self
+            .0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (current, views) = targets.get(&target)?;
+        if *current != stamp {
+            return None;
+        }
+        views.get(&view).cloned()
+    }
+    pub fn presentations(&self) -> Vec<(RenderTarget, S)> {
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(&target, (s, _))| (target, *s))
+            .collect()
+    }
+    pub fn sync_views(&self, snapshot: &mut Sprite3dPickSnapshot) {
+        let targets = self
+            .0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        snapshot.views.clear();
+        for (_, views) in targets.values() {
+            snapshot
+                .views
+                .extend(views.iter().map(|(&id, b)| (id, b.clone())));
+        }
+    }
+}
+
 /// GPU-free per-view snapshot of committed `Sprite3d` quads for 3D ray picking and editor selection.
 ///
 /// Explicitly committed empty views remain present as empty slices so picking against a view
@@ -272,19 +388,25 @@ fn sample_uncompressed_alpha(
 /// Call [`Self::retire_view`] or [`Self::retain_views`] when a view target is retired.
 #[derive(Clone, Debug, Default, Resource)]
 pub struct Sprite3dPickSnapshot {
-    views: HashMap<RenderViewId, Vec<Sprite3dPickQuad>>,
-    fallback: Vec<Sprite3dPickQuad>,
+    views: HashMap<RenderViewId, Arc<Sprite3dPickBatch>>,
+    fallback: Sprite3dPickBatch,
 }
 
 impl Sprite3dPickSnapshot {
     pub fn clear(&mut self) {
         self.views.clear();
-        self.fallback.clear();
+        self.begin_simulation();
     }
 
     /// Publishes the exact committed quad set for `view`, preserving empty committed views.
     pub fn set_view_quads(&mut self, view: RenderViewId, quads: Vec<Sprite3dPickQuad>) {
-        self.views.insert(view, quads);
+        self.views.insert(
+            view,
+            Arc::new(Sprite3dPickBatch {
+                quads,
+                ..Default::default()
+            }),
+        );
     }
 
     /// Removes `view`'s committed snapshot when that view or render target is retired.
@@ -303,25 +425,32 @@ impl Sprite3dPickSnapshot {
     }
 
     pub fn set_fallback_quads(&mut self, quads: Vec<Sprite3dPickQuad>) {
-        self.fallback = quads;
+        self.fallback = Sprite3dPickBatch {
+            quads,
+            ..Default::default()
+        };
+    }
+    pub fn begin_simulation(&mut self) -> &mut Sprite3dPickBatch {
+        self.fallback.quads.clear();
+        self.fallback.centers.clear();
+        &mut self.fallback
+    }
+    pub fn batch(&self, view: Option<RenderViewId>) -> Option<&Sprite3dPickBatch> {
+        match view {
+            None => Some(&self.fallback),
+            Some(id) => self.views.get(&id).map(Arc::as_ref),
+        }
     }
 
-    /// Returns the committed quad list for `view` when present (including an empty committed
-    /// view), falling back to the simulation fallback quads only for uncommitted or viewless
-    /// queries.
+    /// Passing `None` explicitly selects simulation. A missing or retired view is empty.
     #[must_use]
     pub fn quads_for_view(&self, view: Option<RenderViewId>) -> &[Sprite3dPickQuad] {
-        if let Some(id) = view
-            && let Some(quads) = self.views.get(&id)
-        {
-            return quads;
-        }
-        &self.fallback
+        self.batch(view).map_or(&[], Sprite3dPickBatch::quads)
     }
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.fallback.is_empty() && self.views.is_empty()
+        self.fallback.quads.is_empty() && self.views.is_empty()
     }
 }
 

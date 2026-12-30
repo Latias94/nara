@@ -344,36 +344,26 @@ fn acquire(owner: Weak<()>, build_tree: impl FnOnce() -> MeshBvh) -> (Arc<MeshBv
     (Arc::clone(tree), retained)
 }
 
-/// Keep consecutive instances off the global lock. Only nonresident trees need a per-ray
-/// table for reuse across nonconsecutive hosts and submitted draws.
+/// Keep a bounded set of coarse hits alive. Once full, new identities use the
+/// exact linear visitor, so no geometry can trigger a second build in this ray.
 #[derive(Default)]
 pub(super) struct QueryBvhs {
-    current: Option<Resident>,
-    transient: HashMap<usize, Resident>,
+    // One pin per distinct coarse hit for this ray, independent of global LRU eviction.
+    pinned: HashMap<usize, Resident>,
 }
-
 impl QueryBvhs {
     fn tree(&mut self, mesh: &MeshAsset) -> &MeshBvh {
         let owner = mesh.geometry_identity();
-        let key = owner.as_ptr() as usize;
-        if self
-            .current
-            .as_ref()
-            .is_none_or(|entry| !entry.owner.ptr_eq(&owner))
-        {
-            let entry = self.transient.get(&key).cloned().unwrap_or_else(|| {
-                let (tree, retained) = acquire(owner.clone(), || MeshBvh::new(mesh));
-                let entry = Resident { owner, tree };
-                if !retained {
-                    self.transient.insert(key, entry.clone());
-                }
-                entry
+        let entry = self
+            .pinned
+            .entry(owner.as_ptr() as usize)
+            .or_insert_with(|| {
+                let (tree, _) = acquire(owner.clone(), || MeshBvh::new(mesh));
+                Resident { owner, tree }
             });
-            self.current = Some(entry);
-        }
-        &self.current.as_ref().unwrap().tree
+        debug_assert!(entry.owner.ptr_eq(&mesh.geometry_identity()));
+        &entry.tree
     }
-
     pub(super) fn visit(
         &mut self,
         mesh: &MeshAsset,
@@ -382,6 +372,17 @@ impl QueryBvhs {
         mut limit: f64,
         mut test: impl FnMut(u32, [u32; 3], &mut f64),
     ) {
+        const MAX_PINNED: usize = 64;
+        if self.pinned.len() >= MAX_PINNED
+            && !self
+                .pinned
+                .contains_key(&(mesh.geometry_identity().as_ptr() as usize))
+        {
+            for (ordinal, vertices) in mesh.draw_triangles().enumerate() {
+                test(ordinal as u32, vertices, &mut limit);
+            }
+            return;
+        }
         self.tree(mesh)
             .visit(0, origin, direction, &mut limit, &mut test);
     }

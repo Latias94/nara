@@ -52,13 +52,14 @@ pub struct MeshBuilder3d {
 }
 
 pub(crate) fn budget(vertices: usize, indices: usize) -> Result<()> {
+    index_budget(vertices, indices)?;
     if vertices > MAX_VERTICES || indices > MAX_INDICES {
-        return Err(Invalid("mesh exceeds vertex or index budget"));
+        return Err(GeometryGenError::Capacity("runtime mesh"));
     }
     Ok(())
 }
 
-pub(crate) fn index_budget(vertices: usize, indices: usize) -> Result<()> {
+fn index_budget(vertices: usize, indices: usize) -> Result<()> {
     if u32::try_from(vertices).is_err() || u32::try_from(indices).is_err() {
         return Err(GeometryGenError::IndexLimit);
     }
@@ -141,6 +142,7 @@ impl MeshBuilder3d {
         {
             return Err(Invalid("invalid position, UV or linear color"));
         }
+        self.reserve_vertices(1)?;
         self.vertices.push(Vertex3d {
             position,
             normal: unit(normal)?,
@@ -171,6 +173,8 @@ impl MeshBuilder3d {
         for tri in indices.as_chunks::<3>().0 {
             face(self.triangle(tri))?;
         }
+        self.indices.try_reserve(indices.len())?;
+        self.face_groups.try_reserve(indices.len() / 3)?;
         self.indices.extend_from_slice(indices);
         self.face_groups.resize(self.indices.len() / 3, 0);
         if let Some(rows) = &mut self.tangents {
@@ -215,10 +219,23 @@ impl MeshBuilder3d {
         self.extend(grid)
     }
 
+    fn reserve_vertices(&mut self, added: usize) -> Result<()> {
+        self.vertices.try_reserve(added)?;
+        if let Some(rows) = &mut self.uv1 {
+            rows.try_reserve(added)?;
+        }
+        if let Some(rows) = &mut self.aux {
+            rows.try_reserve(added)?;
+        }
+        if let Some(rows) = &mut self.tangents {
+            rows.try_reserve(added)?;
+        }
+        Ok(())
+    }
     fn extend(&mut self, mut other: Self) -> Result<()> {
         let base = self.vertices.len();
         let added = other.vertices.len();
-        index_budget(
+        budget(
             base.saturating_add(added),
             self.indices.len().saturating_add(other.indices.len()),
         )?;
@@ -232,18 +249,34 @@ impl MeshBuilder3d {
         if self.tangents.is_some() && other.tangents.is_none() && !other.indices.is_empty() {
             other.recompute_tangents()?;
         } else if self.tangents.is_none() && other.tangents.is_some() && !self.indices.is_empty() {
-            self.recompute_tangents()?;
+            let mut staged = self.clone();
+            staged.recompute_tangents()?;
+            staged.extend(other)?;
+            *self = staged;
+            return Ok(());
         }
         let base = self.vertices.len();
         let added = other.vertices.len();
-        index_budget(
+        budget(
             base.saturating_add(added),
             self.indices.len().saturating_add(other.indices.len()),
         )?;
-        self.vertices.try_reserve(added)?;
         self.indices.try_reserve(other.indices.len())?;
         self.face_groups.try_reserve(other.face_groups.len())?;
         self.seams.try_reserve(other.seams.len())?;
+        self.reserve_vertices(added)?;
+        let uv = missing_rows(&self.uv1, &other.uv1, base, added)?;
+        let aux = missing_rows(&self.aux, &other.aux, base, added)?;
+        let tangents = missing_rows(&self.tangents, &other.tangents, base, added)?;
+        if uv.is_some() {
+            self.uv1 = uv;
+        }
+        if aux.is_some() {
+            self.aux = aux;
+        }
+        if tangents.is_some() {
+            self.tangents = tangents;
+        }
         append_rows(&mut self.uv1, other.uv1, base, added);
         append_rows(&mut self.aux, other.aux, base, added);
         append_rows(&mut self.tangents, other.tangents, base, added);
@@ -356,8 +389,9 @@ impl MeshBuilder3d {
     }
 
     pub fn recompute_flat_normals(&mut self) -> Result<()> {
-        index_budget(self.indices.len(), self.indices.len())?;
-        let mut vertices = Vec::with_capacity(self.indices.len());
+        budget(self.indices.len(), self.indices.len())?;
+        let mut vertices = Vec::new();
+        vertices.try_reserve_exact(self.indices.len())?;
         for tri in self.indices.as_chunks::<3>().0 {
             let corners = self.triangle(tri);
             let normal = face(corners)?.normalize().as_vec3();
@@ -366,12 +400,15 @@ impl MeshBuilder3d {
         if vertices.is_empty() {
             return Err(Invalid("no triangles"));
         }
-        self.aux = gather(&self.aux, &self.indices);
-        self.uv1 = gather(&self.uv1, &self.indices);
+        let aux = gather(&self.aux, &self.indices)?;
+        self.uv1 = gather(&self.uv1, &self.indices)?;
+        self.aux = aux;
         self.vertices = vertices;
         self.sync_geometric_normals();
         self.seams.clear();
-        self.indices = (0..self.vertices.len() as u32).collect();
+        for (i, index) in self.indices.iter_mut().enumerate() {
+            *index = i as u32;
+        }
         self.tangents = None;
         Ok(())
     }
@@ -388,6 +425,11 @@ impl MeshBuilder3d {
                 sums[i as usize] += cross;
             }
         }
+        merge_seams(
+            &mut sums,
+            self.seams.iter().map(|&(i, j)| (i as usize, j as usize)),
+            |a, b| *a += b,
+        );
         for n in &mut sums {
             *n = n.try_normalize().ok_or(Invalid("degenerate normal"))?;
         }
@@ -408,28 +450,41 @@ impl MeshBuilder3d {
         let mut copies = std::collections::BTreeMap::new();
         let mut sources = Vec::new();
         let mut keys = Vec::new();
-        let mut indices = Vec::with_capacity(self.indices.len());
+        let mut indices = Vec::new();
+        indices.try_reserve_exact(self.indices.len())?;
         for (&id, key) in self.indices.iter().zip(components) {
-            let index = *copies.entry((id, key)).or_insert_with(|| {
-                sources.push(id);
-                keys.push(key);
-                (sources.len() - 1) as u32
-            });
+            let index = match copies.entry((id, key)) {
+                std::collections::btree_map::Entry::Occupied(e) => *e.get(),
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    budget(sources.len() + 1, self.indices.len())?;
+                    sources.try_reserve(1)?;
+                    keys.try_reserve(1)?;
+                    sources.push(id);
+                    keys.push(key);
+                    *e.insert((sources.len() - 1) as u32)
+                }
+            };
             indices.push(index);
         }
-        index_budget(sources.len(), indices.len())?;
+        budget(sources.len(), indices.len())?;
         let mut seams = Vec::new();
         for &(a, b) in &self.seams {
             for (&(_, key), &first) in copies.range((a, 0)..=(a, usize::MAX)) {
                 if let Some(&second) = copies.get(&(b, key)) {
+                    seams.try_reserve(1)?;
                     seams.push((first, second));
                 }
             }
         }
-        self.vertices = sources.iter().map(|&i| self.vertices[i as usize]).collect();
-        self.tangents = gather(&self.tangents, &sources);
-        self.aux = gather(&self.aux, &sources);
-        self.uv1 = gather(&self.uv1, &sources);
+        let mut vertices = Vec::new();
+        vertices.try_reserve_exact(sources.len())?;
+        vertices.extend(sources.iter().map(|&i| self.vertices[i as usize]));
+        let tangents = gather(&self.tangents, &sources)?;
+        let aux = gather(&self.aux, &sources)?;
+        self.uv1 = gather(&self.uv1, &sources)?;
+        self.aux = aux;
+        self.tangents = tangents;
+        self.vertices = vertices;
         self.indices = indices;
         self.seams = seams;
         Ok(keys)
@@ -455,22 +510,29 @@ impl MeshBuilder3d {
         match &self.tangents {
             None => self.recompute_tangents_inner(None),
             Some(rows) if rows.iter().all(Option::is_some) => Ok(()),
-            Some(_) => {
-                let preserved = self.tangents.take();
-                self.recompute_tangents_inner(preserved)
+            Some(rows) => {
+                let mut preserved = Vec::new();
+                preserved.try_reserve_exact(self.vertices.len())?;
+                preserved.extend_from_slice(rows);
+                self.recompute_tangents_inner(Some(preserved))
             }
         }
     }
 
     fn recompute_tangents_inner(&mut self, mut preserved: Option<Vec<Option<Vec4>>>) -> Result<()> {
         if self.indices.is_empty() {
-            self.tangents = preserved;
             return Err(Invalid("no triangles"));
         }
-        let mut indices = self.indices.clone();
-        let mut charts = vec![[None; 2]; self.vertices.len()];
+        let mut indices = Vec::new();
+        indices.try_reserve_exact(self.indices.len())?;
+        indices.extend_from_slice(&self.indices);
+        let mut charts = Vec::new();
+        charts.try_reserve_exact(self.vertices.len())?;
+        charts.resize(self.vertices.len(), [None; 2]);
         let mut splits = Vec::new();
-        let mut sums = vec![(DVec3::ZERO, DVec3::ZERO); self.vertices.len()];
+        let mut sums = Vec::new();
+        sums.try_reserve_exact(self.vertices.len())?;
+        sums.resize(self.vertices.len(), (DVec3::ZERO, DVec3::ZERO));
         for tri in indices.as_chunks_mut::<3>().0 {
             let [a, b, c] = self.triangle(tri);
             let e = b.position.as_dvec3() - a.position.as_dvec3();
@@ -490,10 +552,9 @@ impl MeshBuilder3d {
                     existing
                 } else {
                     let next = if chart[1 - side].is_some() {
-                        if let Err(err) = index_budget(sums.len() + 1, self.indices.len()) {
-                            self.tangents = preserved;
-                            return Err(err);
-                        }
+                        budget(sums.len() + 1, self.indices.len())?;
+                        splits.try_reserve(1)?;
+                        sums.try_reserve(1)?;
                         splits.push(*index as usize);
                         sums.push((DVec3::ZERO, DVec3::ZERO));
                         (sums.len() - 1) as u32
@@ -508,8 +569,7 @@ impl MeshBuilder3d {
                 sum.1 += bitangent;
             }
         }
-        // Reduce each periodic chart to its representative, then broadcast in
-        // reverse order so all four corners of a doubly wrapped grid agree.
+        // Unify periodic charts only within a matching UV handedness.
         let pairs = || {
             self.seams.iter().flat_map(|&(i, j)| {
                 charts[i as usize]
@@ -519,14 +579,16 @@ impl MeshBuilder3d {
                     .map(|(a, b)| (a as usize, b as usize))
             })
         };
-        for (i, j) in pairs() {
-            let (t, b) = sums[j];
-            sums[i].0 += t;
-            sums[i].1 += b;
+        merge_seams(&mut sums, pairs(), |a, b| {
+            a.0 += b.0;
+            a.1 += b.1;
+        });
+        self.reserve_vertices(splits.len())?;
+        if let Some(rows) = &mut preserved {
+            rows.try_reserve(splits.len())?;
         }
-        for (i, j) in pairs().rev() {
-            sums[j] = sums[i];
-        }
+        let mut tangents = Vec::new();
+        tangents.try_reserve_exact(sums.len())?;
         for i in splits {
             self.vertices.push(self.vertices[i]);
             if let Some(rows) = &mut preserved {
@@ -541,7 +603,7 @@ impl MeshBuilder3d {
         }
         self.indices = indices;
         let preserved_rows = preserved.as_deref();
-        self.tangents = Some(
+        tangents.extend(
             self.vertices
                 .iter()
                 .zip(sums)
@@ -558,9 +620,9 @@ impl MeshBuilder3d {
                             1.
                         }),
                     )
-                })
-                .collect(),
+                }),
         );
+        self.tangents = Some(tangents);
         Ok(())
     }
 
@@ -623,6 +685,20 @@ fn validate_triangles(vertices: &[Vertex3d], indices: &[u32]) -> Result<()> {
     Ok(())
 }
 
+fn missing_rows<T>(
+    dest: &Option<Vec<Option<T>>>,
+    source: &Option<Vec<Option<T>>>,
+    base: usize,
+    added: usize,
+) -> Result<Option<Vec<Option<T>>>> {
+    if dest.is_some() || source.is_none() {
+        return Ok(None);
+    }
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(base + added)?;
+    rows.resize_with(base, || None);
+    Ok(Some(rows))
+}
 fn append_rows<T>(
     dest: &mut Option<Vec<Option<T>>>,
     src: Option<Vec<Option<T>>>,
@@ -630,16 +706,10 @@ fn append_rows<T>(
     added: usize,
 ) {
     if let Some(rows) = src {
-        dest.get_or_insert_with(|| (0..base).map(|_| None).collect())
-            .extend(rows);
+        dest.as_mut().unwrap().extend(rows);
     } else if let Some(rows) = dest {
         rows.resize_with(base + added, || None);
     }
-}
-
-pub(crate) fn gather<T: Copy>(rows: &Option<Vec<T>>, sources: &[u32]) -> Option<Vec<T>> {
-    rows.as_ref()
-        .map(|rows| sources.iter().map(|&i| rows[i as usize]).collect())
 }
 
 fn default_aux(normal: Vec3) -> MeshAuxVertex {
@@ -680,4 +750,106 @@ fn edges(vertices: [u32; 3]) -> impl Iterator<Item = (usize, usize)> {
                 (end, start)
             }
         })
+}
+
+fn merge_seams<T: Copy>(
+    values: &mut [T],
+    pairs: impl Iterator<Item = (usize, usize)>,
+    merge: impl Fn(&mut T, T),
+) {
+    let mut pairs = pairs.peekable();
+    if pairs.peek().is_none() {
+        return;
+    }
+    let mut components = Components::new(values.len());
+    for (a, b) in pairs {
+        components.join(a, b);
+    }
+    for i in 0..values.len() {
+        let root = components.root(i);
+        if i != root {
+            let v = values[i];
+            merge(&mut values[root], v);
+        }
+    }
+    for i in 0..values.len() {
+        values[i] = values[components.root(i)];
+    }
+}
+pub(crate) fn gather<T: Copy>(rows: &Option<Vec<T>>, sources: &[u32]) -> Result<Option<Vec<T>>> {
+    let Some(rows) = rows else { return Ok(None) };
+    let mut result = Vec::new();
+    result.try_reserve_exact(sources.len())?;
+    result.extend(sources.iter().map(|&i| rows[i as usize]));
+    Ok(Some(result))
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+    fn grid(n: u32) -> MeshBuilder3d {
+        let mut b = MeshBuilder3d::new();
+        b.push_grid(n, n, |x, y| {
+            (
+                Vec3::new(x as f32 / n as f32, y as f32 / n as f32, 0.),
+                Vec3::Z,
+                Vec2::ZERO,
+            )
+        })
+        .unwrap();
+        b
+    }
+    #[test]
+    fn large_planar_ao_needs_no_candidates() {
+        let mut b = grid(256);
+        b.bake_vertex_ao_with_budget(2., 0).unwrap();
+        assert!(b.vertices.iter().all(|v| v.color == Some(Vec4::ONE)));
+    }
+    #[test]
+    fn rejected_ao_keeps_all_vertex_colors() {
+        let mut b = grid(2);
+        b.vertices[4].position.z = 0.5;
+        b.vertices[0].color = Some(Vec4::splat(0.25));
+        let before = b.vertices.clone();
+        assert!(matches!(
+            b.bake_vertex_ao_with_budget(2., 1),
+            Err(GeometryGenError::Capacity("AO candidates"))
+        ));
+        assert_eq!(b.vertices, before);
+    }
+    #[test]
+    fn flat_expansion_rejected_before_mutation() {
+        let mut b = grid(1023);
+        assert!(matches!(
+            b.recompute_flat_normals(),
+            Err(GeometryGenError::Capacity(_))
+        ));
+        assert_eq!(b.vertices.len(), MAX_VERTICES);
+        assert_eq!(b.indices.len(), 1023 * 1023 * 6);
+    }
+    #[test]
+    fn coincident_distinct_uvs_skip_comparisons() {
+        let mut b = MeshBuilder3d::new();
+        for i in 0..4096 {
+            b.push_vertex(Vec3::ZERO, Vec3::Z, Vec2::X * i as f32, None)
+                .unwrap();
+        }
+        assert_eq!(b.weld_with_budget(0.1, 0).unwrap(), 0);
+        b.push_vertex(Vec3::ZERO, Vec3::Z, Vec2::ZERO, None)
+            .unwrap();
+        assert!(matches!(
+            b.weld_with_budget(0.1, 0),
+            Err(GeometryGenError::Capacity(_))
+        ));
+        assert_eq!(b.vertices.len(), 4097);
+    }
+    #[test]
+    fn identity_deform_preserves_periodic_seams() {
+        let mut b = crate::cylinder_between(Vec3::ZERO, Vec3::Y, 1., 1., 6, false).unwrap();
+        crate::deform_positions(&mut b, |p, _, _| p, true).unwrap();
+        assert_eq!(b.seams.len(), 2);
+        for &(i, j) in &b.seams {
+            assert_eq!(b.vertices[i as usize].normal, b.vertices[j as usize].normal);
+        }
+    }
 }

@@ -96,7 +96,10 @@ fn committed_motion_and_directional_picks_survive_inspection_rejection_and_rebas
         let history = &feature.histories[&id];
         let origin = Vec3::X * (-10000.);
         assert_eq!(
-            history.previous(entity, origin, false).unwrap().center,
+            history
+                .previous(entity, origin, false)
+                .unwrap()
+                .relative_center(Vec3::ZERO),
             Vec3::ZERO
         );
         assert!(history.previous(entity, origin, true).is_none());
@@ -279,7 +282,7 @@ fn rebase_only_moves_regular_history_and_domain_changes_reject_motion() {
     let previous = |entity| {
         history
             .previous(entity, Vec3::ZERO, false)
-            .map(|p| p.center.x)
+            .map(|p| p.relative_center(Vec3::ZERO).x)
     };
     assert_eq!(previous(regular), Some(-5000.));
     assert_eq!(previous(exempt), Some(0.));

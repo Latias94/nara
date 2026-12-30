@@ -317,3 +317,75 @@ fn live_slots_restore_named_tracks_and_skin_without_replacing_mesh_ownership() {
         &original
     ));
 }
+
+#[test]
+fn fixed_catchup_can_publish_only_the_last_pose() {
+    let mut app = App::new();
+    app.add_plugins(Spine2dPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    world
+        .resource_mut::<FixedTime>()
+        .set_timestep(Duration::from_millis(10))
+        .unwrap();
+    let e = world
+        .spawn(
+            SpinePlayer::new(empty(), SimClock::Fixed)
+                .with_publish_mode(SpinePublishMode::Coalesced),
+        )
+        .id();
+    app.update_with_delta(Duration::from_millis(46)).unwrap();
+    let p = app.world().get::<SpinePlayer>(e).unwrap();
+    assert_eq!((p.pose_revision(), p.published_mesh_revision()), (4, 4));
+    assert_eq!(app.world().get::<DynamicMesh2d>(e).unwrap().revision, 1);
+}
+#[cfg(feature = "json")]
+#[test]
+fn page_rebind_and_republication_keep_active_mix() {
+    use nara_asset::{Assets, allocate_anonymous_handle};
+    let export = r#"{"skeleton":{"spine":"4.3.00"},"bones":[{"name":"root"}],"animations":{"idle":{},"slide":{}}}"#;
+    let asset =
+        SpineAsset::from_json(export, ATLAS, LoadLimits::default(), |_| Some(texture())).unwrap();
+    let rebound = SpineAsset::bind(
+        asset.data().clone(),
+        Arc::new(Atlas::parse(ATLAS).unwrap()),
+        LoadLimits::default(),
+        |_| Some(texture()),
+    )
+    .unwrap();
+    let mut app = App::new();
+    app.add_plugins(Spine2dPlugin).unwrap();
+    let handle = allocate_anonymous_handle().unwrap();
+    let mut p = SpinePlayer::new(asset, SimClock::Virtual).with_source_handle(handle);
+    p.mix_data_mut().set_default_mix(1.).unwrap();
+    p.set_animation(0, "idle", true);
+    let e = app.world_mut().unwrap().spawn(p).id();
+    app.update_with_delta(Duration::from_millis(10)).unwrap();
+    app.world_mut()
+        .unwrap()
+        .get_mut::<SpinePlayer>(e)
+        .unwrap()
+        .set_animation(0, "slide", true);
+    app.update_with_delta(Duration::from_millis(10)).unwrap();
+    let reparsed =
+        SpineAsset::from_json(export, ATLAS, LoadLimits::default(), |_| Some(texture())).unwrap();
+    let initial_data = app
+        .world()
+        .get::<SpinePlayer>(e)
+        .unwrap()
+        .asset()
+        .data()
+        .clone();
+    assert_ne!(initial_data.id(), reparsed.data().id());
+    for updated in [rebound.clone(), rebound, reparsed] {
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<Assets<SpineAsset>>()
+            .insert(handle, updated.clone());
+        app.update_with_delta(Duration::from_millis(10)).unwrap();
+        let player = app.world().get::<SpinePlayer>(e).unwrap();
+        assert!(Arc::ptr_eq(&initial_data, player.asset().data()));
+        assert!(player.asset().same_pages(&updated));
+        let state = player.state();
+        assert!(state.track(0).unwrap().mixing_from(state).is_some());
+    }
+}

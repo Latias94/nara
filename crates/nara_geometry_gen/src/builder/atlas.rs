@@ -61,8 +61,10 @@ impl MeshBuilder3d {
         let placed = pack(&charts, side, padding).ok_or(GeometryGenError::InvalidParameter(
             "UV atlas is too small for the chart gutters",
         ))?;
+        let mut uv1 = Vec::new();
+        uv1.try_reserve_exact(self.indices.len().min(super::MAX_VERTICES))?;
         let keys = self.split_by_component(chart_ids.into_iter().flat_map(|id| [id; 3]))?;
-        let mut uv1 = Vec::with_capacity(keys.len());
+
         for (vertex, chart_id) in self.vertices.iter().zip(keys) {
             let chart = charts[chart_id];
             let (origin, extent) = placed[chart_id];

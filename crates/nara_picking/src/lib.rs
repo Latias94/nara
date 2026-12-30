@@ -7,6 +7,8 @@ mod focus;
 #[cfg(any(feature = "2d", feature = "3d"))]
 mod origin;
 #[cfg(any(feature = "2d", feature = "3d"))]
+pub use origin::{OriginHistory, PickOriginLease, PickUnavailable};
+#[cfg(any(feature = "2d", feature = "3d"))]
 mod pointer;
 
 #[cfg(any(feature = "2d", feature = "3d"))]

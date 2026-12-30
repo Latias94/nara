@@ -61,7 +61,7 @@ struct AnimatorRequest {
     id: AssetId,
     source_generation: u64,
     handle: Option<Handle<SpriteAnimationSet>>,
-    applied_clip: Option<String>,
+    requested_clip: Option<String>,
     token: AnimatorSourceToken,
     previous_frame: Option<SpriteFrameState>,
     sibling: bool,
@@ -171,7 +171,7 @@ fn hydrate_animators(
                 id,
                 source_generation,
                 handle: None,
-                applied_clip: None,
+                requested_clip: None,
                 token: AnimatorSourceToken::fresh(),
                 previous_frame: None,
                 sibling,
@@ -197,7 +197,7 @@ fn hydrate_animators(
                     }
                 });
             if request.id != id || request.handle != handle {
-                request.applied_clip = None;
+                request.requested_clip = None;
             }
             request.id = id;
             request.source_generation = source_generation;
@@ -206,13 +206,11 @@ fn hydrate_animators(
 
         if request.sibling != sibling {
             request.sibling = sibling;
-            request.applied_clip = None;
+            request.requested_clip = None;
         }
         if let Some(handle) = request.handle
-            && (request.applied_clip.as_deref() != Some(clip) || animator.is_none())
-            && assets
-                .get(handle)
-                .is_some_and(|set| set.get(clip).is_some())
+            && (request.requested_clip.as_deref() != Some(clip) || animator.is_none())
+            && assets.get(handle).is_some()
         {
             if let Some(animator) = animator.as_deref_mut() {
                 animator.apply_source(handle, clip);
@@ -222,7 +220,7 @@ fn hydrate_animators(
                 request.previous_frame = frame.cloned();
                 commands.entity(entity).insert_if_new(animator);
             }
-            request.applied_clip = Some(clip.to_owned());
+            request.requested_clip = Some(clip.to_owned());
         }
         if let Some(next) = next {
             commands.entity(entity).try_insert(next);

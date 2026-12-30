@@ -1,4 +1,4 @@
-use super::{MeshBuilder3d, Vertex3d, default_aux, index_budget};
+use super::{MeshBuilder3d, Vertex3d, budget, default_aux};
 use crate::{GeometryGenError, Result};
 use nara_asset_formats::model::{Indices, MeshAsset, MeshAuxVertex, MeshTopology, SubMeshRange};
 use nara_core::{Affine3A, Vec2, Vec3, Vec4};
@@ -48,7 +48,7 @@ impl MeshBuilder3d {
             .draw_index_ranges()
             .try_fold(0usize, |sum, range| sum.checked_add(range.len()))
             .ok_or(GeometryGenError::IndexLimit)?;
-        index_budget(
+        budget(
             self.vertices.len().saturating_add(count),
             self.indices.len().saturating_add(drawn),
         )?;
@@ -67,13 +67,8 @@ impl MeshBuilder3d {
                 color: attributes.colors.as_ref().map(|v| v[i]),
             });
         }
-        part.uv1 = attributes
-            .tex_coords_1
-            .as_ref()
-            .map(|rows| rows.iter().copied().map(Some).collect());
-        part.aux = mesh
-            .aux()
-            .map(|rows| rows.iter().copied().map(Some).collect());
+        part.uv1 = copy_rows(attributes.tex_coords_1.as_deref())?;
+        part.aux = copy_rows(mesh.aux())?;
         for (slot, range) in mesh.draw_index_ranges().enumerate() {
             part.face_groups
                 .extend(std::iter::repeat_n(material_group(slot), range.len() / 3));
@@ -83,10 +78,7 @@ impl MeshBuilder3d {
         if attributes.normals.is_none() {
             part.fill_missing_normals();
         } else {
-            part.tangents = attributes
-                .tangents
-                .as_ref()
-                .map(|rows| rows.iter().copied().map(Some).collect());
+            part.tangents = copy_rows(attributes.tangents.as_deref())?;
         }
         part.ensure_tangents()?;
         self.merge(part, transform)
@@ -198,4 +190,12 @@ impl MeshBuilder3d {
             material_groups,
         })
     }
+}
+
+fn copy_rows<T: Copy>(rows: Option<&[T]>) -> Result<Option<Vec<Option<T>>>> {
+    let Some(rows) = rows else { return Ok(None) };
+    let mut values = Vec::new();
+    values.try_reserve_exact(rows.len())?;
+    values.extend(rows.iter().copied().map(Some));
+    Ok(Some(values))
 }

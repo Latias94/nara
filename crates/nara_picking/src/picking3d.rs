@@ -122,6 +122,7 @@ impl Default for RayPick3d {
 /// Direct 3D scene queries for tools and hosts that supply their own rays.
 #[derive(SystemParam)]
 pub struct RayPickQuery3d<'w, 's> {
+    submitted: Option<Res<'w, nara_render_data_3d::PresentedSpriteQuads<RenderPresentationStamp>>>,
     sprites: Option<Res<'w, nara_render_data_3d::Sprite3dPickSnapshot>>,
     meshes: MeshPicker<'w, 's>,
     pointer: WorldPointer<'w, 's>,
@@ -145,6 +146,7 @@ pub struct RayPickQuery3d<'w, 's> {
 struct PresentedSceneView<'a> {
     ray: PresentedRay3d,
     draws: Option<&'a [PresentedMeshDraw]>,
+    sprites: Option<&'a nara_render_data_3d::Sprite3dPickBatch>,
     shift: PresentationShift<'a>,
 }
 
@@ -181,9 +183,17 @@ impl RayPickQuery3d<'_, '_> {
     pub fn cast_presented(
         &self,
         ray: PresentedRay3d,
-        mut options: RayPick3d,
+        options: RayPick3d,
         layers: RenderLayers,
     ) -> Option<RayPickHit3d> {
+        self.try_cast_presented(ray, options, layers).ok().flatten()
+    }
+    pub fn try_cast_presented(
+        &self,
+        ray: PresentedRay3d,
+        mut options: RayPick3d,
+        layers: RenderLayers,
+    ) -> Result<Option<RayPickHit3d>, crate::PickUnavailable> {
         let layers = layers.intersection(ray.view_layers.into());
         if let Some(far) = ray.far_distance
             && far < options.max_distance
@@ -192,38 +202,61 @@ impl RayPickQuery3d<'_, '_> {
         }
         self.with_presented_view(ray, |view| {
             self.cast_with_layers(ray.ray, options, Some(layers), Some(view))
-        })?
+        })
     }
 
     fn with_presented_view<T>(
         &self,
         ray: PresentedRay3d,
         query: impl FnOnce(PresentedSceneView) -> T,
-    ) -> Option<T> {
+    ) -> Result<T, crate::PickUnavailable> {
+        use crate::PickUnavailable::MissingPresentation;
         let current = self
             .origin
             .as_ref()
             .map_or([0.0; 3], |origin| origin.accumulated_offset);
         let shift = |presented| {
             self.history.as_ref().map_or_else(
-                || PresentationShift::without_history(presented, current),
-                |history| history.for_packet(ray.frame_index, presented, current),
+                || Ok(PresentationShift::without_history(presented, current)),
+                |history| history.for_packet(ray, presented, current),
             )
         };
         if ray.presentation.submission_id.is_some() {
-            self.meshes.with_presented_draws(ray, |draws, presented| {
-                query(PresentedSceneView {
-                    ray,
-                    draws: Some(draws),
-                    shift: shift(presented),
+            let sprites = match &self.submitted {
+                Some(table) => Some(
+                    table
+                        .snapshot(ray.target, ray.view, ray.presentation)
+                        .ok_or(MissingPresentation)?,
+                ),
+                None if self.sprites.as_ref().is_some_and(|s| !s.is_empty()) => {
+                    return Err(MissingPresentation);
+                }
+                None => None,
+            };
+            self.meshes
+                .with_presented_draws(ray, |draws, presented| {
+                    Ok(query(PresentedSceneView {
+                        ray,
+                        draws: Some(draws),
+                        sprites: sprites.as_deref(),
+                        shift: shift(presented)?,
+                    }))
                 })
-            })
+                .ok_or(MissingPresentation)?
         } else {
-            let presented = self.pointer.world_origin_offset(ray)?;
-            Some(query(PresentedSceneView {
+            let presented = self
+                .pointer
+                .world_origin_offset(ray)
+                .ok_or(MissingPresentation)?;
+            let sprites = self
+                .submitted
+                .as_ref()
+                .and_then(|table| table.snapshot(ray.target, ray.view, ray.presentation));
+            Ok(query(PresentedSceneView {
                 ray,
                 draws: None,
-                shift: shift(presented),
+                sprites: sprites.as_deref(),
+                shift: shift(presented)?,
             }))
         }
     }
@@ -268,21 +301,22 @@ impl RayPickQuery3d<'_, '_> {
         layers: Option<RenderLayers>,
         presented: Option<PresentedSceneView>,
     ) -> Option<RayPickHit3d> {
-        let snapshot = self.sprites.as_ref()?;
-        let view = presented.map(|v| v.ray.view);
-        let committed = view.is_some_and(|id| snapshot.has_committed_view(id));
-        // A committed empty slice records a view that drew no sprites.
-        let quads = snapshot.quads_for_view(view);
-        quads
+        let batch = match presented {
+            Some(view) => view.sprites?,
+            None => self.sprites.as_ref()?.batch(None)?,
+        };
+        batch
+            .quads()
             .iter()
-            .filter_map(|quad| {
+            .enumerate()
+            .filter_map(|(index, quad)| {
                 if layers.is_some_and(|mask| !mask.intersects(quad.render_layers))
                     || !self.meshes.entities.contains_spawned(quad.entity)
                 {
                     return None;
                 }
                 let live = self.meshes.live_ray(quad.entity, ray, presented)?;
-                let hit = quad.intersect_ray(if committed { ray } else { live }, limit)?;
+                let hit = batch.intersect(index, ray, limit)?;
                 Some((hit, live))
             })
             .min_by(|(a, _), (b, _)| {
@@ -308,6 +342,13 @@ impl RayPickQuery3d<'_, '_> {
     /// `DefaultPlugins`).
     #[must_use]
     pub fn occluder_distance(&self, ray: PresentedRay3d, layers: RenderLayers) -> Option<f32> {
+        self.try_occluder_distance(ray, layers).ok().flatten()
+    }
+    pub fn try_occluder_distance(
+        &self,
+        ray: PresentedRay3d,
+        layers: RenderLayers,
+    ) -> Result<Option<f32>, crate::PickUnavailable> {
         let layers = layers.intersection(ray.view_layers.into());
         let far = ray.far_distance.unwrap_or(f32::MAX);
         self.with_presented_view(ray, |view| {
@@ -337,7 +378,7 @@ impl RayPickQuery3d<'_, '_> {
                     .occluder_distance(ray.ray, far, layers, Some(view))
                     .or(sprite)
             }
-        })?
+        })
     }
 
     #[cfg(feature = "physics-3d")]

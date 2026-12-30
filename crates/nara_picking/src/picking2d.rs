@@ -315,6 +315,27 @@ impl RayPickQuery2d {
         })
     }
 
+    /// Check the capture epoch of an externally retained packet before picking its frozen geometry.
+    pub fn try_pick_presented_pointer(
+        world: &World,
+        target: nara_render_frame::RenderTarget,
+        stamp: nara_render_frame::RenderPresentationStamp,
+        view: RenderViewId,
+        screen_position: Vec2,
+        epoch: u64,
+    ) -> Result<Option<RayPickHit2d>, crate::PickUnavailable> {
+        world
+            .get_resource::<crate::OriginHistory>()
+            .ok_or(crate::PickUnavailable::MissingPresentation)?
+            .require_epoch(epoch)?;
+        Ok(Self::pick_presented_pointer(
+            world,
+            target,
+            stamp,
+            view,
+            screen_position,
+        ))
+    }
     /// Picks submitted geometry from a successfully rendered 2D view, including an offscreen image.
     /// Geometry is frozen at submission. Despawns and pick locks apply in painter order.
     /// Use the physical target and stamp from the render report or image lease, and pass
@@ -473,13 +494,12 @@ mod plugin {
         // CPU-only packets have no submitted geometry. Keep policy changes until
         // the displayed windows have advanced past the corresponding extraction.
         without_parallax: BTreeMap<u64, Vec<RenderViewId>>,
-        retained: BTreeMap<WindowId, (RenderPresentationStamp, PickOrigin)>,
     }
 
     #[derive(Clone, Copy, PartialEq)]
     struct PickOrigin {
         offset: [f64; 3],
-        cursor: usize,
+        cursor: u64,
     }
 
     fn capture_parallax(
@@ -545,8 +565,6 @@ mod plugin {
     fn rebase_pointer_routes(
         event: Res<WorldOriginRebaseEvent>,
         poses: Res<WorldOriginRebasePoses3d>,
-        pointer: WorldPointer,
-        windows: Query<&Window>,
         mut state: ResMut<PickWindows2d>,
         mut routes: ResMut<PointerRoutes<RayPickHit2d>>,
         history: Res<OriginHistory>,
@@ -561,22 +579,8 @@ mod plugin {
                 .truncate();
         });
         state
-            .retained
-            .retain(|window, (stamp, _)| pointer.presentation_stamp(*window) == Some(*stamp));
-        for window in &windows {
-            if let Some(stamp) = pointer.presentation_stamp(window.id) {
-                state.retained.entry(window.id).or_insert((
-                    stamp,
-                    PickOrigin {
-                        offset: subtract(
-                            event.accumulated_offset,
-                            event.delta.as_dvec3().to_array(),
-                        ),
-                        cursor: history.cursor() - 1,
-                    },
-                ));
-            }
-        }
+            .captured
+            .retain(|_, sample| history.is_live(sample.cursor));
     }
 
     fn capture_window_focus(
@@ -769,22 +773,25 @@ mod plugin {
             .range(..=projected.frame_index)
             .next_back()
             .map(|(_, sample)| *sample);
-        let retained = state
-            .retained
-            .get(&window)
-            .filter(|(stamp, _)| *stamp == projected.presentation)
-            .map(|(_, origin)| *origin);
+        let retained = sources
+            .history
+            .window_origin(window, projected.presentation)
+            .map(|(cursor, offset)| PickOrigin { cursor, offset });
         let shift = captured
             .or(retained)
-            .map_or_else(PresentationShift::default, |origin| {
-                let current = sources
-                    .world_origin
-                    .as_ref()
-                    .map_or([0.0; 3], |offset| offset.accumulated_offset);
-                sources
-                    .history
-                    .since(origin.cursor, subtract(origin.offset, current))
-            });
+            .map_or_else(
+                || Ok(PresentationShift::default()),
+                |origin| {
+                    let current = sources
+                        .world_origin
+                        .as_ref()
+                        .map_or([0.0; 3], |offset| offset.accumulated_offset);
+                    sources
+                        .history
+                        .since(origin.cursor, subtract(origin.offset, current))
+                },
+            )
+            .ok()?;
         Some(PointerPick2d {
             window,
             camera: projected.camera,
