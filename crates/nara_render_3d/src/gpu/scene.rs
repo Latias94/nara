@@ -176,24 +176,80 @@ impl Deref for Scene<'_> {
 
 #[derive(Default, Clone, Copy)]
 pub(super) struct ViewSupport {
+    pub(super) limits: nara_render_core::gpu::DeviceCapabilityLimits,
     pub(super) bindless: Option<(u32, u32)>,
+    pub(super) ibl_unsupported: bool,
+    ssr_error: Option<super::pipeline::PipelineSkip3d>,
     msaa_scene: bool,
     msaa_velocity: bool,
     msaa_outline: bool,
+    pub(super) oit_error: Option<super::pipeline::PipelineSkip3d>,
+    motion_error: Option<super::pipeline::PipelineSkip3d>,
+    gtao_error: Option<super::pipeline::PipelineSkip3d>,
+    pub(super) history_error: Option<super::pipeline::PipelineSkip3d>,
+    exposure_error: Option<super::pipeline::PipelineSkip3d>,
+    scene_format: Option<wgpu::TextureFormat>,
     pub(super) transient_saves_memory: bool,
     pub(super) storage_compute: bool,
 }
 
 impl ViewSupport {
+    pub(super) fn msaa_error(self, motion: bool, outline: bool) -> Option<wgpu::TextureFormat> {
+        if !self.msaa_scene {
+            Some(self.scene_format.unwrap_or(super::pipeline::DEPTH_FORMAT))
+        } else if motion && !self.msaa_velocity {
+            Some(super::motion::MSAA_FORMAT)
+        } else if outline && !self.msaa_outline {
+            Some(super::pipeline::OUTLINE_FORMAT)
+        } else {
+            None
+        }
+    }
+    pub(super) fn for_format(
+        mut self,
+        gpu: &nara_render_core::gpu::GpuContext,
+        format: wgpu::TextureFormat,
+    ) -> Self {
+        self.scene_format = Some(format);
+        self.msaa_scene = gpu.capabilities().msaa_4x
+            && gpu.supports_msaa_4x(&[format, super::pipeline::DEPTH_FORMAT]);
+        self
+    }
+
     pub(super) fn new(gpu: &nara_render_core::gpu::GpuContext) -> Self {
         let caps = gpu.capabilities();
+        let limits = super::binding_budget::limits(gpu);
+        use super::{
+            binding_budget::raster, motion::Fullscreen::*, pipeline::PipelineSkip3d::Layout,
+            pso_delivery::Auxiliary::*,
+        };
+        let check = |key: super::pso_delivery::Auxiliary| key.check(gpu, &limits).1;
+        let scene_format = gpu.linear_scene_format();
+        let format = scene_format.unwrap_or(super::reflectance::FORMAT);
         Self {
+            limits,
+            oit_error: raster(&[super::oit::ACCUM_FORMAT, super::oit::REVEAL_FORMAT], &[])
+                .check(&limits)
+                .map_err(Layout)
+                .and_then(|_| check(OitComposite(format, 1)))
+                .err(),
+            motion_error: super::pipeline::motion_requirements()
+                .check(&limits)
+                .map_err(Layout)
+                .and_then(|_| check(Motion(Surface)))
+                .err(),
+            gtao_error: check(Gtao(0)).and_then(|_| check(Gtao(1))).err(),
+            history_error: check(Gtao(2)).err(),
+            exposure_error: check(Exposure(0)).and_then(|_| check(Exposure(1))).err(),
+            ssr_error: super::reflectance::check(gpu, &limits).err(),
+            ibl_unsupported: !super::ibl::supported(gpu),
+            scene_format,
             bindless: super::material::bindless_limits(gpu),
             msaa_scene: caps.msaa_4x
-                && gpu.linear_scene_format().is_some_and(|color| {
+                && scene_format.is_some_and(|color| {
                     gpu.supports_msaa_4x(&[color, super::pipeline::DEPTH_FORMAT])
                 }),
-            msaa_velocity: gpu.supports_msaa_4x(&[super::motion::MSAA_FORMAT]),
+            msaa_velocity: check(Motion(SurfaceMsaa)).is_ok() && check(Motion(Resolve)).is_ok(),
             msaa_outline: gpu.supports_msaa_4x(&[super::pipeline::OUTLINE_FORMAT]),
             transient_saves_memory: gpu.transient_saves_memory(),
             storage_compute: caps.supports_compute_storage_textures(),
@@ -225,11 +281,49 @@ pub(super) struct ViewSettings {
 }
 
 impl ViewSettings {
-    pub(super) fn resolve_device_settings(&mut self, support: ViewSupport, outline: bool) {
-        if !support.msaa_scene
-            || (self.motion_vectors && !support.msaa_velocity)
-            || (outline && !support.msaa_outline)
+    pub(super) fn resolve_device_settings(
+        &mut self,
+        support: ViewSupport,
+        outline: bool,
+        mut skip: impl FnMut(&'static str, super::pipeline::PipelineSkip3d),
+    ) {
+        use super::pipeline::PipelineSkip3d::Msaa;
+        if self.motion_vectors
+            && let Some(reason) = support.motion_error
         {
+            skip("motion", reason);
+            self.motion_vectors = false;
+            self.taa = false;
+        }
+        if (self.gtao.is_some() || self.ssil.is_some())
+            && let Some(reason) = support.gtao_error
+        {
+            skip("gtao", reason);
+            self.gtao = None;
+            self.ssil = None;
+        }
+        if self.ssil.is_some()
+            && let Some(reason) = support.history_error
+        {
+            skip("opaque_history", reason);
+            self.ssil = None;
+        }
+        if self.ssr
+            && let Some(reason) = support.ssr_error
+        {
+            skip("reflectance", reason);
+            self.ssr = false;
+        }
+        if self.auto_exposure.is_some()
+            && let Some(reason) = support.exposure_error
+        {
+            skip("auto_exposure", reason);
+            self.auto_exposure = None;
+        }
+        if self.samples == MsaaSamples::X4
+            && let Some(format) = support.msaa_error(self.motion_vectors, outline)
+        {
+            skip("msaa", Msaa(format));
             self.samples = MsaaSamples::Off;
         }
         if !support.storage_compute {
@@ -448,12 +542,8 @@ impl SceneWorld {
                         .and_then(|mapping| mapping.camera_world_position())
                         .or_else(|| {
                             let global = world.get::<GlobalTransform>(view.camera_entity)?;
-                            let pose = world
-                                .get_resource::<nara_render_data::CameraPresentationPoses>()
-                                .map_or_else(
-                                    || global.affine(),
-                                    |poses| poses.resolve(view.camera_entity, global),
-                                );
+                            let pose =
+                                crate::gpu::presentation_pose(world, view.camera_entity, global);
                             Some(pose.translation.into())
                         }),
                     camera_origin_exempt: is_origin_exempt(
@@ -553,7 +643,15 @@ impl SceneWorld {
             target.has_outlines =
                 !outlined.is_empty() && self.instances.set_outline_colors(outlined);
         }
-        target.quality = world.get_resource().copied().unwrap_or_default();
+        target.quality = world
+            .get_resource()
+            .copied()
+            .or_else(|| {
+                world
+                    .get_resource::<nara_render_settings::ResolvedRenderConfig>()
+                    .map(|c| c.quality)
+            })
+            .unwrap_or_default();
         target.shadow_filter = world.get_resource().copied().unwrap_or_default();
         target.transparency = world.get_resource().copied().unwrap_or_default();
         target.shadow_config = world

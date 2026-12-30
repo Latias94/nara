@@ -412,3 +412,136 @@ fn named_sync_rejects_nested_blends_for_authored_and_runtime_bindings() {
     ));
     assert_eq!(player(&app, e).sync_group_cycles("g"), None);
 }
+
+#[test]
+fn identical_reinsertion_changes_only_cache_validity_before_the_next_tick() {
+    let run = |extra_writes| {
+        let mut app = app();
+        let w = app.world_mut().unwrap();
+        let clip = clip(1000, Loop, [], &[]);
+        let h = add_asset(w, clip.clone()).unwrap();
+        let graph = AnimationGraph::new(ClipNode::new(h).into(), []).unwrap();
+        let g = add_asset(w, graph.clone()).unwrap();
+        for _ in 0..extra_writes {
+            w.resource_mut::<Assets<PropertyAnimationClip>>()
+                .insert(h, clip.clone());
+            w.resource_mut::<Assets<AnimationGraph>>()
+                .insert(g, graph.clone());
+        }
+        let e = w.spawn(AnimationGraphPlayer::new(g)).id();
+        let encode = |app: &App| {
+            let mut out = FixedBytes::new(&|e| Some(e.to_bits()));
+            player(app, e).encode(app.world(), e, &mut out);
+            out.finish()
+        };
+        app.step_fixed_simulation(ms(500)).unwrap();
+        let current = encode(&app);
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<Assets<PropertyAnimationClip>>()
+            .insert(h, clip);
+        let stale_clip = encode(&app);
+        assert_ne!(current, stale_clip);
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<Assets<AnimationGraph>>()
+            .insert(g, graph);
+        let stale_both = encode(&app);
+        assert_ne!(stale_clip, stale_both);
+        (current, stale_clip, stale_both)
+    };
+    assert_eq!(run(0), run(3));
+}
+
+#[test]
+fn property_spring_clears_when_the_new_pose_has_no_transform_channels() {
+    let mut app = app();
+    let w = app.world_mut().unwrap();
+    let a = once(w, 1000, [translation(None, [(0, Vec3::ZERO)])]);
+    let b = once(w, 1000, [translation(None, [(0, 8.0 * Vec3::X)])]);
+    let empty = once(w, 1000, []);
+    let g = graph(
+        w,
+        machine([("a", a), ("b", b), ("empty", empty)], vec![]),
+        [],
+    );
+    let e = w
+        .spawn((Transform::IDENTITY, AnimationGraphPlayer::new(g)))
+        .id();
+    app.step_fixed_simulation(ms(25)).unwrap();
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AnimationGraphPlayer>(e)
+        .unwrap()
+        .inertialize_state("root", "b", 0.12)
+        .unwrap();
+    app.step_fixed_simulation(ms(25)).unwrap();
+    assert!(player(&app, e).is_inertializing());
+    let mut p = app
+        .world_mut()
+        .unwrap()
+        .get_mut::<AnimationGraphPlayer>(e)
+        .unwrap();
+    p.set_update_cadence(AnimationUpdateCadence::offscreen());
+    p.travel_state("root", "empty").unwrap();
+    app.step_fixed_simulation(ms(25)).unwrap();
+    assert_eq!(player(&app, e).current_state(), Some("empty"));
+    assert!(player(&app, e).is_inertializing());
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AnimationGraphPlayer>(e)
+        .unwrap()
+        .set_update_cadence(AnimationUpdateCadence::EVERY_TICK);
+    app.step_fixed_simulation(ms(25)).unwrap();
+    assert!(!player(&app, e).is_inertializing());
+}
+
+#[test]
+fn extreme_speed_and_elapsed_overflow_leave_playback_resumable() {
+    for mode in [Loop, nara_animation::PropertyPlaybackMode::PingPong] {
+        let mut app = app();
+        let w = app.world_mut().unwrap();
+        let h = add_asset(
+            w,
+            clip(
+                100,
+                mode,
+                [translation(None, [(0, Vec3::ZERO), (100, Vec3::X)])],
+                &[],
+            ),
+        )
+        .unwrap();
+        let mut p = AnimationPlayer::new(h);
+        p.set_speed(f32::MAX).unwrap();
+        let e = w.spawn((Transform::IDENTITY, p)).id();
+        let g = graph(w, ClipNode::new(h).with_speed(f32::MAX).into(), []);
+        let ge = w
+            .spawn((Transform::IDENTITY, AnimationGraphPlayer::new(g)))
+            .id();
+        app.step_fixed_simulation(ms(10)).unwrap();
+        assert!(player(&app, ge).error().is_none());
+        assert_eq!(pose(&app, ge).translation, Vec3::ZERO);
+        let w = app.world_mut().unwrap();
+        let mut p = w.get_mut::<AnimationPlayer>(e).unwrap();
+        assert_eq!(p.elapsed(), Duration::ZERO);
+        p.set_speed(1.).unwrap();
+        app.step_fixed_simulation(ms(10)).unwrap();
+        assert_eq!(
+            app.world().get::<AnimationPlayer>(e).unwrap().elapsed(),
+            ms(10)
+        );
+        let start = Duration::MAX - ms(1);
+        app.world_mut()
+            .unwrap()
+            .get_mut::<AnimationPlayer>(e)
+            .unwrap()
+            .seek(start);
+        app.step_fixed_simulation(ms(10)).unwrap();
+        let period = if mode == Loop { ms(100) } else { ms(200) };
+        let expected = Duration::from_nanos_u128(start.as_nanos() % period.as_nanos()) + ms(10);
+        assert_eq!(
+            app.world().get::<AnimationPlayer>(e).unwrap().elapsed(),
+            expected
+        );
+    }
+}

@@ -373,8 +373,8 @@ impl Plugin for AnimationPlugin {
             .add_systems(
                 CoreStage::FixedUpdate,
                 (
-                    advance_fixed.in_set(SpatialFixedSet::AnimationPlayer),
-                    graph::advance_fixed.in_set(SpatialFixedSet::AnimationGraph),
+                    advance_players::<true>.in_set(SpatialFixedSet::AnimationPlayer),
+                    graph::advance::<true>.in_set(SpatialFixedSet::AnimationGraph),
                 )
                     .chain()
                     .in_set(AnimationSet::Fixed),
@@ -385,7 +385,7 @@ impl Plugin for AnimationPlugin {
             )?
             .add_systems(
                 CoreStage::Update,
-                (advance_frame, graph::advance_frame)
+                (advance_players::<false>, graph::advance::<false>)
                     .chain()
                     .in_set(AnimationSet::Frame),
             )?;
@@ -509,30 +509,47 @@ impl nara_ecs::FromWorld for PlayerScratch {
     }
 }
 
-pub(super) fn advance_fixed(
-    world: &mut World,
-    query: &mut ActivePlayers,
-    scratch: Local<PlayerScratch>,
-) {
-    let deltas = ClockDeltas::fixed(world);
-    advance_players(world, query, scratch, deltas);
+pub(super) fn scaled_delta(delta: Duration, speed: f32) -> Option<Duration> {
+    Duration::try_from_secs_f64(delta.as_secs_f64() * f64::from(speed)).ok()
 }
 
-pub(super) fn advance_frame(
-    world: &mut World,
-    query: &mut ActivePlayers,
-    scratch: Local<PlayerScratch>,
-) {
-    let deltas = ClockDeltas::frame(world);
-    advance_players(world, query, scratch, deltas);
+pub(super) fn playback_interval(
+    before: Duration,
+    delta: Option<Duration>,
+    duration: Duration,
+    mode: PropertyPlaybackMode,
+) -> (Duration, Duration) {
+    // A Once traversal clamps the raw end to its duration after computing crossing times.
+    // Cyclic clocks must never commit an unrepresentable step as a saturated elapsed time.
+    if mode == PropertyPlaybackMode::Once {
+        return (
+            before,
+            before.saturating_add(delta.unwrap_or(Duration::MAX)),
+        );
+    }
+    let Some(delta) = delta else {
+        return (before, before);
+    };
+    if let Some(after) = before.checked_add(delta) {
+        return (before, after);
+    }
+    // Rebase both ends together so marker offsets and PingPong direction survive overflow.
+    let period = duration.as_nanos()
+        * if mode == PropertyPlaybackMode::PingPong {
+            2
+        } else {
+            1
+        };
+    let phase = Duration::from_nanos_u128(before.as_nanos() % period.max(1));
+    (phase, phase.checked_add(delta).unwrap_or(phase))
 }
 
-fn advance_players(
+pub(super) fn advance_players<const FIXED: bool>(
     world: &mut World,
     query: &mut ActivePlayers,
     mut scratch: Local<PlayerScratch>,
-    deltas: ClockDeltas,
 ) {
+    let deltas = ClockDeltas::read::<FIXED>(world);
     // A graph or a disabling component can suspend sampling after stop was requested.
     let PlayerScratch { pending, entities } = &mut *scratch;
     entities.clear();
@@ -557,9 +574,7 @@ fn advance_players(
             continue;
         };
         let clock = player.clock;
-        let scaled_delta =
-            Duration::try_from_secs_f64(delta.as_secs_f64() * f64::from(player.speed))
-                .unwrap_or(Duration::MAX);
+        let scaled_delta = scaled_delta(delta, player.speed);
         let assets = world.resource::<Assets<PropertyAnimationClip>>();
         let Some(step) = player.playback.step(assets, scaled_delta) else {
             continue;

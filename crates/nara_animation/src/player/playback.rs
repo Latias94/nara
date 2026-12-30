@@ -229,13 +229,15 @@ impl Playback {
     pub(super) fn step(
         &self,
         assets: &Assets<PropertyAnimationClip>,
-        delta: Duration,
+        scaled: Option<Duration>,
     ) -> Option<PlaybackStep> {
         let Self::Blended(blend) = self else {
-            let step = ClipStep::new(*self.primary(), assets, delta)?;
+            let step = ClipStep::new(*self.primary(), assets, scaled)?;
             return step.changed().then_some(PlaybackStep::Single(step));
         };
         let fade = blend.fade;
+        // The fade has a finite endpoint even if a cyclic clip cannot represent this step.
+        let delta = scaled.unwrap_or(Duration::MAX);
         let mut changed = fade.is_some() && !delta.is_zero();
         let mut clips = Vec::with_capacity(blend.clips.len());
         for (index, clip) in blend.clips.iter().enumerate() {
@@ -247,7 +249,7 @@ impl Playback {
             let remaining = fade
                 .filter(|f| index != f.destination)
                 .map(|f| f.duration - f.elapsed);
-            let clip_delta = remaining.map_or(delta, |time| time.min(delta));
+            let clip_delta = remaining.map(|time| time.min(delta)).or(scaled);
             let Some(step) = ClipStep::new(clip.state, assets, clip_delta) else {
                 // An unloaded source cannot emit events, but must not stall the destination.
                 if remaining.is_some_and(|time| delta >= time) {
@@ -353,12 +355,14 @@ pub(super) struct ClipStep {
 
 impl ClipStep {
     fn new(
-        before: ClipState,
+        mut before: ClipState,
         assets: &Assets<PropertyAnimationClip>,
-        delta: Duration,
+        delta: Option<Duration>,
     ) -> Option<Self> {
         let clip = assets.get(before.clip)?.clone();
-        let mut elapsed = before.elapsed.saturating_add(delta);
+        let (start, mut elapsed) =
+            super::playback_interval(before.elapsed, delta, clip.duration(), clip.mode());
+        before.elapsed = start;
         let once = clip.mode() == PropertyPlaybackMode::Once;
         if once {
             elapsed = elapsed.min(clip.duration());

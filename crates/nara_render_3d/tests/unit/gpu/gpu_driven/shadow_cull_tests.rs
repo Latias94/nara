@@ -135,7 +135,7 @@ fn shadow_counts_only_consume_storage_for_native_multi_draw() {
         let stride = layout.stride();
         assert_eq!(stride, regions * ARG_STRIDE);
         let grow =
-            |count| ShadowCapacities::default().grow(2560, layout, (1, 1, 1, count, count, 1));
+            |count| ShadowCapacities::default().grow(2560, layout, [1, 1, 1, count, count, 1]);
         assert_eq!(
             grow(32).unwrap().flat_commands * stride,
             64.min(u64::from(max)) * regions * ARG_STRIDE

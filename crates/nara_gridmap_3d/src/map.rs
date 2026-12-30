@@ -1,6 +1,8 @@
+mod residency;
 use crate::{GridCellCoord as P, GridChunkCoord as C, GridMap3dError as E, *};
 use nara_core::Vec3;
 use nara_ecs::Component;
+pub use residency::UnloadedChunkGroups;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::atomic::{AtomicU64, Ordering},
@@ -173,6 +175,10 @@ impl GridMap3d {
             .iter()
             .flat_map(|(&c, ch)| ch.iter().map(move |(i, v)| (c.cell(i).unwrap(), v)))
     }
+    /// Includes unloaded destinations that had no occupied cells.
+    pub fn has_unloaded_chunks(&self) -> bool {
+        !self.ledger.unloaded_chunks.is_empty()
+    }
     pub fn residency(&self, c: C) -> ChunkResidency {
         self.ledger.stamp(c).residency
     }
@@ -248,34 +254,9 @@ impl GridMap3d {
     }
     pub fn unload_chunks(&mut self, coords: &[C]) -> Result<UnloadedChunks, E> {
         let set = self.transitions(coords, ChunkResidency::Unloaded)?;
-        for span in self.spans.0.values() {
-            if let Some(&c) = span.intersection(&set).next()
-                && !span.is_subset(&set)
-            {
-                return Err(E::ChunkPinned(c));
-            }
-        }
-        let mut batch = UnloadedChunks {
-            incarnation: self.map_incarnation,
-            epoch: self.rollback_epoch,
-            generations: BTreeMap::new(),
-            chunks: BTreeMap::new(),
-            spans: PieceSpanIndex::default(),
-        };
-        batch.spans.0.extend(
-            self.spans
-                .0
-                .extract_if(.., |a, _| set.contains(&a.chunk_coord())),
-        );
-        for c in set {
-            self.transition(c, ChunkResidency::Unloaded);
-            batch
-                .generations
-                .insert(c, self.ledger.stamp(c).residency_gen);
-            if let Some(ch) = self.chunks.remove(&c) {
-                batch.chunks.insert(c, ch);
-            }
-        }
+        let destinations = set.into_iter().map(|c| (c, 0)).collect();
+        let mut batch = UnloadedChunks::empty(self);
+        self.detach_groups(destinations, std::slice::from_mut(&mut batch))?;
         Ok(batch)
     }
     /// Load empty destinations for a fresh stream.
@@ -290,6 +271,11 @@ impl GridMap3d {
     }
     /// Restore an evicted footprint without exposing intermediate empty chunks.
     pub fn reload_chunks(&mut self, batch: UnloadedChunks) -> Result<(), E> {
+        self.validate_reload(&batch)?;
+        self.install_batch(batch);
+        Ok(())
+    }
+    fn validate_reload(&self, batch: &UnloadedChunks) -> Result<(), E> {
         if batch.incarnation != self.map_incarnation || batch.epoch != self.rollback_epoch {
             return Err(E::StalePatch);
         }
@@ -301,6 +287,9 @@ impl GridMap3d {
             next(s.revision)?;
             next(s.residency_gen)?;
         }
+        Ok(())
+    }
+    fn install_batch(&mut self, batch: UnloadedChunks) {
         for &c in batch.generations.keys() {
             self.transition(c, ChunkResidency::Loaded);
         }
@@ -310,7 +299,6 @@ impl GridMap3d {
             self.chunks.insert(c, ch);
         }
         self.spans.0.extend(batch.spans.0);
-        Ok(())
     }
     fn transitions(&self, coords: &[C], target: ChunkResidency) -> Result<BTreeSet<C>, E> {
         let mut set = BTreeSet::new();

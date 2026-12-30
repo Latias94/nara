@@ -1,5 +1,6 @@
 //! GPU-driven 3D Hi-Z culling, LOD bucketing, and indirect shadow culling.
 
+use crate::gpu::GpuResult;
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
     mem::size_of,
@@ -31,6 +32,114 @@ use super::{
 #[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../../../tests/unit/gpu/gpu_driven/render_tests.rs"]
 mod render_tests;
+
+// A camera and a shadow culler each own one layout and compile their stages lazily.
+struct CullProgram<const N: usize, const SHADOW: bool> {
+    layout: wgpu::BindGroupLayout,
+    shader: wgpu::ShaderModule,
+    cache: Option<wgpu::PipelineCache>,
+    runs: std::sync::OnceLock<RunPipeline>,
+    variants: [std::sync::OnceLock<wgpu::ComputePipeline>; N],
+}
+
+impl<const N: usize, const SHADOW: bool> CullProgram<N, SHADOW> {
+    fn create(
+        device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
+        label: &str,
+        source: &str,
+        entries: &[wgpu::BindGroupLayoutEntry],
+    ) -> Self {
+        use super::bindings;
+        Self {
+            layout: bindings::layout(device, label, entries),
+            shader: bindings::shader(device, label, source),
+            cache: cache.cloned(),
+            runs: Default::default(),
+            variants: std::array::from_fn(|_| Default::default()),
+        }
+    }
+
+    fn run_pipeline(&self, device: &wgpu::Device) -> &RunPipeline {
+        self.runs
+            .get_or_init(|| RunPipeline::new(device, &self.shader, self.cache.as_ref(), SHADOW))
+    }
+
+    fn stage(
+        &self,
+        device: &wgpu::Device,
+        index: usize,
+        entry: &str,
+    ) -> (&wgpu::ComputePipeline, bool) {
+        let slot = &self.variants[index];
+        let hit = slot.get().is_some();
+        let pipeline = slot.get_or_init(|| {
+            nara_render_core::gpu::compute_pipeline(
+                device,
+                &self.shader,
+                &self.layout,
+                entry,
+                self.cache.as_ref(),
+            )
+        });
+        (pipeline, hit)
+    }
+
+    fn dispatch_stages(
+        &self,
+        context: &mut RenderPassContext<'_>,
+        label: &str,
+        group: &wgpu::BindGroup,
+        stages: &[(&wgpu::ComputePipeline, u32)],
+        runs: Option<&RunBuffer>,
+        (recover, layers): (bool, u32),
+    ) {
+        let limit = context.device.limits().max_compute_workgroups_per_dimension;
+        let mut pass = context
+            .encoder
+            .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(label),
+                timestamp_writes: None,
+            });
+        pass.set_bind_group(0, group, &[]);
+        for &(pipeline, workgroups) in stages {
+            let x = workgroups.min(limit).max(1);
+            pass.set_pipeline(pipeline);
+            pass.dispatch_workgroups(x, workgroups.div_ceil(x), 1);
+        }
+        if let Some(runs) = runs {
+            runs.dispatch(
+                &mut pass,
+                self.run_pipeline(context.device),
+                recover,
+                layers,
+                limit,
+            );
+        }
+    }
+}
+
+// Keep upload caches paired with their buffers. Command growth invalidates the run table.
+macro_rules! resize_cull {
+    ($slot:ident, $context:ident, $cap:ident, $commands:ident, $prefix:literal, $params:ty,
+     inputs { $($input:ident: $row:ty => $count:expr),* $(,)? }
+     outputs { $($output:ident: $usage:expr => $bytes:expr),* $(,)? }
+     $($extra:ident: $value:expr),* $(,)?) => {{
+        let mut alloc = super::cull::CullAllocator($context);
+        let mut old = $slot.take();
+        $slot.insert(Self {
+            capacities: $cap,
+            runs: old.as_mut().filter(|b| b.capacities.$commands == $cap.$commands).and_then(|b| b.runs.take()),
+            params: old.as_mut().map(|b| b.params.reuse()).unwrap_or_else(|| {
+                alloc.make(concat!($prefix, "params"), size_of::<$params>() as u64, bindings::UNIFORM_UPLOAD)
+            }),
+            $($input: alloc.input::<$row>(concat!($prefix, stringify!($input)), $count, old.as_mut().map(|b| b.$input.reuse())),)*
+            $($output: alloc.output(concat!($prefix, stringify!($output)), $bytes, $usage, old.as_ref().map(|b| b.$output.clone())),)*
+            bind_group: None,
+            $($extra: $value,)*
+        })
+    }};
+}
 
 mod cull;
 mod runs;
@@ -79,13 +188,84 @@ pub(super) struct IndirectBatch {
     pub(super) instance_base: u32,
 }
 
-const CULL_WORKGROUP_BYTES: u32 =
-    crate::shader::builtin::culling::PBR_CULL_COMPACT_MAIN_REFLECTION.workgroup_storage_bytes;
-const _: () = assert!(
-    CULL_WORKGROUP_BYTES
-        == crate::shader::builtin::culling::PBR_CULL_COMPACT_RECOVERED_REFLECTION
-            .workgroup_storage_bytes
-);
+use super::binding_budget::compute;
+use nara_render_core::gpu::PipelineRequirements;
+
+fn hiz_output() -> wgpu::BindGroupLayoutEntry {
+    use nara_render_core::gpu::LayoutEntries as L;
+    L(wgpu::ShaderStages::COMPUTE).at(
+        3,
+        L::storage_texture(
+            wgpu::StorageTextureAccess::WriteOnly,
+            wgpu::TextureFormat::R32Float,
+            wgpu::TextureViewDimension::D2,
+        ),
+    )
+}
+
+pub(super) fn hiz_storage(gpu: &GpuContext) -> Result<(), super::pipeline::PipelineSkip3d> {
+    use super::binding_budget::{formats, storage};
+    storage(&[hiz_output()], |f| formats(gpu, f))
+}
+
+pub(super) fn driven(index: usize) -> PipelineRequirements {
+    use crate::shader::builtin::culling::*;
+    use nara_render_core::{gpu::LayoutEntries as L, shader::builtin::*};
+    if index < 4 {
+        let r = [
+            PBR_CULL_CULL_MAIN_REFLECTION,
+            PBR_CULL_CULL_RECOVER_REFLECTION,
+            PBR_CULL_COMPACT_MAIN_REFLECTION,
+            PBR_CULL_COMPACT_RECOVERED_REFLECTION,
+        ][index];
+        return compute(
+            &CullPipeline::entries(),
+            r.workgroup_size,
+            r.workgroup_storage_bytes,
+        );
+    }
+    // Mirror core HizPipelines' sparse seed and reduction layouts.
+    use wgpu::TextureViewDimension::D2;
+    let l = L(wgpu::ShaderStages::COMPUTE);
+    let out = hiz_output();
+    if index == 6 {
+        let input = L::sampled(
+            wgpu::TextureSampleType::Float { filterable: false },
+            D2,
+            false,
+        );
+        compute(
+            &[l.at(2, input), out],
+            DEPTH_PYRAMID_REDUCE_WORKGROUP_SIZE,
+            0,
+        )
+    } else {
+        let size = [
+            DEPTH_PYRAMID_SEED_WORKGROUP_SIZE,
+            DEPTH_PYRAMID_SEED_MSAA_WORKGROUP_SIZE,
+        ][index - 4];
+        compute(
+            &[
+                l.at((index - 4) as u32, L::depth(D2, index == 5)),
+                out,
+                l.at(4, L::uniform::<[u32; 2]>(false)),
+            ],
+            size,
+            0,
+        )
+    }
+}
+
+impl ShadowCullStage {
+    pub(super) fn requirements(self) -> PipelineRequirements {
+        let r = self.reflection();
+        compute(
+            &ShadowCullPipeline::entries(),
+            r.workgroup_size,
+            r.workgroup_storage_bytes,
+        )
+    }
+}
 
 /// Hardware limits and capacities supporting GPU-driven indirect culling on a device.
 #[derive(Clone, Copy)]
@@ -130,17 +310,35 @@ impl CullLimits {
         let instances = (storage / INSTANCE_STRIDE)
             .min(workgroups.saturating_mul(u64::from(WORKGROUP_SIZE)))
             .min(u64::from(u32::MAX / 2)) as usize;
+        let caps =
+            nara_render_core::gpu::device_capability_limits(limits, flags, wgpu::Features::empty());
+        use crate::shader::builtin::culling::*;
+        let runs = [
+            (false, PBR_CULL_COMPACT_RUNS_MAIN_REFLECTION),
+            (false, PBR_CULL_COMPACT_RUNS_RECOVERED_REFLECTION),
+            (true, PBR_SHADOW_CULL_COMPACT_SHADOW_RUNS_REFLECTION),
+        ];
+        let stages = (0..7)
+            .map(driven)
+            .chain(ShadowCullStage::ALL.map(ShadowCullStage::requirements))
+            .chain(
+                runs.into_iter()
+                    .filter(|_| layout == CommandLayout::RunCounts)
+                    .map(|(shadow, r)| {
+                        compute(
+                            &RunPipeline::entries(shadow),
+                            r.workgroup_size,
+                            r.workgroup_storage_bytes,
+                        )
+                    }),
+            );
         (flags.contains(required)
             && format.contains(DepthPyramid::USAGE)
             && arguments > 0
             && instances > 0
             && limits.max_uniform_buffer_binding_size >= size_of::<Params>() as u64
             && limits.max_buffer_size >= size_of::<Params>() as u64
-            && limits.max_bindings_per_bind_group
-                >= 8 + u32::from(layout == CommandLayout::RunCounts)
-            && limits.max_sampled_textures_per_shader_stage >= 1
-            && limits.max_storage_buffers_per_shader_stage >= 6
-            && limits.max_storage_textures_per_shader_stage >= 1
+            && stages.into_iter().all(|req| req.check(&caps).is_ok())
             && limits.max_bind_groups_plus_vertex_buffers >= 5
             && limits.max_bind_groups >= 3
             && limits.max_vertex_buffers >= 2
@@ -148,25 +346,17 @@ impl CullLimits {
             && limits.max_compute_workgroups_per_dimension
                 >= limits.max_texture_dimension_2d.div_ceil(
                     nara_render_core::shader::builtin::DEPTH_PYRAMID_REDUCE_WORKGROUP_SIZE[0],
-                )
-            && limits.max_compute_workgroup_storage_size >= CULL_WORKGROUP_BYTES
-            && limits.max_compute_invocations_per_workgroup >= WORKGROUP_SIZE
-            && limits.max_compute_workgroup_size_x >= WORKGROUP_SIZE
-            && limits.max_compute_workgroup_size_y
-                >= nara_render_core::shader::builtin::DEPTH_PYRAMID_REDUCE_WORKGROUP_SIZE[1])
-            .then(|| Self {
-                pool: PageCapacity::for_tier(
-                    limits,
-                    nara_render_core::gpu::PlatformTier::for_target(),
-                ),
-                arguments,
-                instances,
-                max_storage_bytes: storage,
-                vertex_buffers: limits.max_vertex_buffers,
-                attributes: limits.max_vertex_attributes,
-                combined: limits.max_bind_groups_plus_vertex_buffers,
-                groups: limits.max_bind_groups,
-            })
+                ))
+        .then(|| Self {
+            pool: PageCapacity::for_tier(limits, nara_render_core::gpu::PlatformTier::for_target()),
+            arguments,
+            instances,
+            max_storage_bytes: storage,
+            vertex_buffers: limits.max_vertex_buffers,
+            attributes: limits.max_vertex_attributes,
+            combined: limits.max_bind_groups_plus_vertex_buffers,
+            groups: limits.max_bind_groups,
+        })
     }
 }
 
@@ -316,7 +506,9 @@ impl GpuDriven {
                 );
             *self = Self {
                 epoch: Some(gpu.epoch()),
-                limits: if gpu.capabilities().supports_compute_storage_textures() {
+                limits: if gpu.capabilities().supports_compute_storage_textures()
+                    && hiz_storage(gpu).is_ok()
+                {
                     CullLimits::new(
                         &gpu.device().limits(),
                         gpu.adapter().get_downlevel_capabilities().flags,
@@ -336,15 +528,6 @@ impl GpuDriven {
         }
     }
 
-    pub(super) fn prewarm_culling(
-        &mut self,
-        device: &wgpu::Device,
-        cache: Option<&wgpu::PipelineCache>,
-    ) {
-        for index in 0..7 {
-            self.prewarm_variant(device, cache, index);
-        }
-    }
     pub(super) fn prewarm_variant(
         &mut self,
         device: &wgpu::Device,
@@ -629,8 +812,8 @@ impl GpuDriven {
             &mut CullScratch,
             &mut MeshPool,
             &mut Vec<MegaIndirectRun>,
-        ) -> Result<(), WgpuRenderError>,
-    ) -> Result<(), WgpuRenderError> {
+        ) -> GpuResult,
+    ) -> GpuResult {
         let layout = self.command_layout();
         let device = context.device;
         let (cull, hiz) = self.pipelines.get_or_insert_with(|| {
@@ -726,7 +909,7 @@ impl GpuDriven {
                 &mut buffers.runs,
                 context,
                 cull.run_pipeline(device),
-                &buffers.params,
+                &buffers.params.buffer,
                 &buffers.arguments,
                 &entry.runs,
                 &mut self.run_rows,
@@ -755,7 +938,7 @@ impl GpuDriven {
         id: RenderViewId,
         (depth, residency): (RenderTargetView<'_>, Option<GpuAllocationId>),
         multisampled: bool,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         let entry = self
             .views
             .get_mut(&(context.frame.target().logical_id(), id))
@@ -769,7 +952,7 @@ impl GpuDriven {
                 hiz,
                 (depth.view, residency),
                 multisampled,
-                &buffers.params,
+                &buffers.params.buffer,
             )
         });
         Ok(())
@@ -779,7 +962,7 @@ impl GpuDriven {
         &mut self,
         context: &mut RenderPassContext<'_>,
         id: RenderViewId,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         let (cull, _) = self.pipelines.as_ref().ok_or(missing_cull_data())?;
         let entry = self
             .views
@@ -812,7 +995,7 @@ impl GpuDriven {
         &self,
         context: &RenderPassContext<'_>,
         id: RenderViewId,
-    ) -> Result<&CullView, WgpuRenderError> {
+    ) -> GpuResult<&CullView> {
         self.views
             .recording(&(context.frame.target().logical_id(), id))
             .ok_or(missing_cull_data())
@@ -825,7 +1008,7 @@ impl GpuDriven {
         target: ShadowTarget,
         camera_origin: Vec3,
         lod_distance_scale: f32,
-    ) -> Result<ShadowIndirectView<'_>, WgpuRenderError> {
+    ) -> GpuResult<ShadowIndirectView<'_>> {
         let layout = self.command_layout();
         let device = context.device;
         let pipeline = self
@@ -861,7 +1044,7 @@ impl GpuDriven {
                 &mut buffers.runs,
                 context,
                 pipeline.run_pipeline(device),
-                &buffers.params,
+                &buffers.params.buffer,
                 &buffers.arguments,
                 &self.shadow_scratch.runs,
                 &mut self.run_rows,
@@ -884,7 +1067,7 @@ impl GpuDriven {
         &self,
         context: &RenderPassContext<'_>,
         id: RenderViewId,
-    ) -> Result<IndirectView<'_>, WgpuRenderError> {
+    ) -> GpuResult<IndirectView<'_>> {
         let entry = self.recorded_view(context, id)?;
         let buffers = entry.buffers.as_ref().ok_or(missing_cull_data())?;
         Ok(IndirectView {
@@ -1149,7 +1332,7 @@ pub(super) fn cull_main(
     (view, samples): (&ExtractedView, MsaaSamples),
     (batches, scene, slots): (&ViewBatches, &Scene, &[u32]),
     vertices: &mut Vec<Vertex>,
-) -> Result<(), WgpuRenderError> {
+) -> GpuResult {
     let shared = driven.shared_first_instance;
     driven.cull_main(
         context,
@@ -1175,7 +1358,7 @@ pub(super) fn append_bounds(
     instances: &[u32],
     lod_group_plus_one: u32,
     screen_outline_view: Option<(Mat4, Vec3)>,
-) -> Result<(), WgpuRenderError> {
+) -> GpuResult {
     let mut remaining = instances;
     while let Some((&slot, tail)) = remaining.split_first() {
         let screen_outline = screen_outline_view.filter(|_| {
@@ -1215,7 +1398,7 @@ fn fill_views(
     (pool, vertices): (&mut MeshPool, &mut Vec<Vertex>),
     runs: &mut Vec<MegaIndirectRun>,
     shared: bool,
-) -> Result<(), WgpuRenderError> {
+) -> GpuResult {
     runs.clear();
     let mut previous = None;
     let batches_iter = || {
@@ -1268,7 +1451,7 @@ fn fill_views(
             });
         let merge = key.is_some() && key == previous;
         previous = key;
-        let instances = &slots[batch.instances.start as usize..batch.instances.end as usize];
+        let instances = batch.slots(slots);
         let mut lod_meshes = [None, None];
         let mut transitions = [[f32::INFINITY, 0.0]; 2];
         let mut lod_count = 1u32;

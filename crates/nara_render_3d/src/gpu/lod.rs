@@ -10,7 +10,15 @@ use nara_ecs::{
     },
 };
 use nara_render_core::{RenderFramePacket, RenderTarget, RenderViewId};
-use nara_render_data::{CameraPresentationPoses, RenderLayers};
+use nara_render_data::RenderLayers;
+
+pub(super) fn nonnegative(value: f32) -> f32 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        0.0
+    }
+}
 use nara_render_data_3d::{NotShadowCaster, view_geometry::CameraGeometry3d as Camera};
 use nara_scene::spatial::GlobalTransform;
 use nara_window::{PrimaryWindowId, WindowId};
@@ -63,12 +71,7 @@ impl LodViews {
                             world
                                 .get::<GlobalTransform>(view.camera_entity)
                                 .map(|global| -> Vec3 {
-                                    world
-                                        .get_resource::<CameraPresentationPoses>()
-                                        .map_or_else(
-                                            || global.affine(),
-                                            |poses| poses.resolve(view.camera_entity, global),
-                                        )
+                                    crate::gpu::presentation_pose(world, view.camera_entity, global)
                                         .translation
                                         .into()
                                 })
@@ -290,21 +293,10 @@ impl LodFrame {
         let assets = self.resident.as_deref().unwrap_or(&self.assets);
         let resident = |index| assets.get(index).is_some_and(Option::is_some);
         let settings = entity.get::<LodSettings3d>().copied().unwrap_or_default();
-        let transform = world.get_resource::<CameraPresentationPoses>().map_or_else(
-            || transform.affine(),
-            |poses| poses.resolve(entity.id(), transform),
-        );
-        let transition_width = if settings.transition_width.is_finite() {
-            settings.transition_width.max(0.0)
-        } else {
-            0.0
-        };
+        let transform = crate::gpu::presentation_pose(world, entity.id(), transform);
+        let transition_width = nonnegative(settings.transition_width);
         let config = (group.last_changed(), transition_width.to_bits());
-        let margin = if group.hysteresis.is_finite() {
-            group.hysteresis.max(0.0)
-        } else {
-            0.0
-        };
+        let margin = nonnegative(group.hysteresis);
         let mut primary_selection = Selection::Authored;
         for (i, view) in views.active.iter().enumerate() {
             let visible = layers.intersects(view.layers);

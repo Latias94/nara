@@ -91,18 +91,7 @@ impl Plugin for Render3dCorePlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        nara_render_data::register_render_data_schemas(app).map_err(|error| {
-            PluginError::SetupFailed {
-                plugin: RENDER_3D_CORE_PLUGIN_ID,
-                message: error.to_string(),
-            }
-        })?;
-        nara_render_data_3d::register_render_data_3d_schemas(app).map_err(|error| {
-            PluginError::SetupFailed {
-                plugin: RENDER_3D_CORE_PLUGIN_ID,
-                message: error.to_string(),
-            }
-        })?;
+        register_schemas(app)?;
         if let Some(server) = app.world().get_resource::<AssetServer>()
             && !server.loader_registry().contains::<Shader3dAsset>()
         {
@@ -163,26 +152,24 @@ impl Plugin for Render3dCorePlugin {
         world.init_non_send::<RenderPassRegistry>();
         Gpu3dPass::with_view_jitters(jitters)
             .register(&mut world.non_send_mut::<RenderPassRegistry>())
-            .map_err(|error| PluginError::SetupFailed {
-                plugin: RENDER_3D_CORE_PLUGIN_ID,
-                message: error.to_string(),
-            })
+            .map_err(setup_error)
     }
 
     fn finish(&self, app: &mut App) -> Result<(), PluginError> {
-        nara_render_data::register_render_data_schemas(app).map_err(|error| {
-            PluginError::SetupFailed {
-                plugin: RENDER_3D_CORE_PLUGIN_ID,
-                message: error.to_string(),
-            }
-        })?;
-        nara_render_data_3d::register_render_data_3d_schemas(app).map_err(|error| {
-            PluginError::SetupFailed {
-                plugin: RENDER_3D_CORE_PLUGIN_ID,
-                message: error.to_string(),
-            }
-        })
+        register_schemas(app)
     }
+}
+
+fn setup_error(error: impl std::fmt::Display) -> PluginError {
+    PluginError::SetupFailed {
+        plugin: RENDER_3D_CORE_PLUGIN_ID,
+        message: error.to_string(),
+    }
+}
+
+fn register_schemas(app: &mut App) -> Result<(), PluginError> {
+    nara_render_data::register_render_data_schemas(app).map_err(setup_error)?;
+    nara_render_data_3d::register_render_data_3d_schemas(app).map_err(setup_error)
 }
 
 impl Gpu3dPass {

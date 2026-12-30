@@ -123,7 +123,20 @@ impl SceneManager {
         scene_id: AssetId,
         options: SceneInstantiateOptions,
     ) -> ScenePreloadId {
-        let preload = ScenePreloadId(self.next_id());
+        let Some(id) = self.next_id() else {
+            let failed = ScenePreloadId(0);
+            self.preloads.insert(
+                failed,
+                Preload {
+                    scene_id,
+                    progress: SceneLoadProgress::Failed("scene instance IDs exhausted".into()),
+                    request: None,
+                    failure: None,
+                },
+            );
+            return failed;
+        };
+        let preload = ScenePreloadId(id);
         self.preloads.insert(
             preload,
             Preload {
@@ -174,16 +187,25 @@ impl SceneManager {
         preload: ScenePreloadId,
         region: nara_scene_data::RegionId,
     ) -> Result<SceneInstanceId, SceneError> {
-        let (scene_id, mut request) = self.take_preloaded(preload)?;
-        debug_assert_eq!(scene_id, region.scene);
+        let (scene_id, request) = self.take_preloaded(preload)?;
+        if scene_id != region.scene {
+            return Err(SceneError::ActivationCancelled { scene_id });
+        }
+        self.queue_region(region, request)
+    }
+
+    fn queue_region(
+        &mut self,
+        region: nara_scene_data::RegionId,
+        mut request: PendingScene,
+    ) -> Result<SceneInstanceId, SceneError> {
         if let Some(&existing) = self.region_instances.get(&region) {
             return Ok(existing);
         }
-        let generation = self.next_region_generation(region);
-        let instance = self.reserve_region_instance(scene_id, Some(region), generation);
+        let instance = self.reserve_region_instance(region.scene, Some(region))?;
         request.authored_world_space = true;
         request.region = Some(region);
-        request.generation = generation;
+        request.generation = instance.raw();
         self.pending.insert(instance, request);
         Ok(instance)
     }
@@ -193,21 +215,8 @@ impl SceneManager {
     /// off-world budgeted preparation, pre-`Ready` ledger restoration, lifecycle events, and
     /// [`crate::SceneActivationGate`].
     pub fn load_region_scene(&mut self, region: nara_scene_data::RegionId) -> SceneInstanceId {
-        if let Some(&existing) = self.region_instances.get(&region) {
-            return existing;
-        }
-        let generation = self.next_region_generation(region);
-        let instance = self.reserve_region_instance(region.scene, Some(region), generation);
-        self.pending.insert(
-            instance,
-            PendingScene {
-                authored_world_space: true,
-                region: Some(region),
-                generation,
-                ..PendingScene::default()
-            },
-        );
-        instance
+        self.queue_region(region, PendingScene::default())
+            .unwrap_or(SceneInstanceId(0))
     }
 
     /// Consumes a ready preload and queues a replacement for the main scene. Like
@@ -236,7 +245,7 @@ impl SceneManager {
         validate: Option<SceneValidator>,
     ) -> Result<SceneInstanceId, SceneError> {
         let (scene_id, mut request) = self.take_preloaded(preload)?;
-        let instance = self.reserve_instance(scene_id);
+        let instance = self.reserve_instance(scene_id)?;
         request.validate = validate;
         self.pending.insert(instance, request);
         if switch {

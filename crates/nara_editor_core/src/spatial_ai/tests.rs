@@ -106,6 +106,39 @@ fn box_entity(
 }
 
 #[test]
+fn raycast_skips_cycles_and_preserves_scene_order_for_equal_hits() {
+    use nara_scene::{authoring::SceneDocument, spatial::Transform};
+
+    let mut scene = SceneDocument::new("3a66a71f-f13a-4d5b-8c0c-b561f7839001".parse().unwrap());
+    let [child, a, b, first, last] = [1, 2, 3, 4, 5].map(spatial_entity_id);
+    for (id, parent) in [
+        (child, Some(a)),
+        (a, Some(b)),
+        (b, Some(a)),
+        (first, None),
+        (last, None),
+    ] {
+        let center = if parent.is_some() {
+            Vec3::ZERO
+        } else {
+            Vec3::X * 4.0
+        };
+        let mut row = box_entity(id, "Box", Transform::from_translation(center), Vec3::ONE);
+        row.parent = parent;
+        scene.entities.push(row);
+    }
+    let query = LocalSceneSpatialQuery::default();
+    let ray = Ray3d::new(Vec3::NEG_X * 3.0, Vec3::X).unwrap();
+    let hit = |ignore| {
+        query
+            .raycast(&scene, ray, 10.0, ignore)
+            .map(|hit| hit.entity)
+    };
+    assert_eq!(hit(None), Some(last));
+    assert_eq!(hit(Some(last)), Some(first));
+}
+
+#[test]
 fn local_scene_spatial_query_pinpoints_narrow_and_low_doorway_capsule_clearance_failures() {
     use nara_scene::{authoring::SceneDocument, spatial::Transform};
 
@@ -601,5 +634,59 @@ fn sheared_box_bounds_only_produce_an_unknown_overlap() {
             matches!(result, SpatialQueryResult::Unknown { .. }),
             "{result:?}"
         );
+    }
+}
+
+#[test]
+fn invalid_capsule_path_is_blocked_even_in_an_empty_scene() {
+    let scene = nara_scene::authoring::SceneDocument::new(
+        "3a66a71f-f13a-4d5b-8c0c-b561f7839001".parse().unwrap(),
+    );
+    let report = LocalSceneSpatialQuery::default().probe_capsule_path(
+        &scene,
+        Vec3::ZERO,
+        Vec3::X,
+        1.0,
+        f32::NAN,
+        3,
+        None,
+    );
+    assert!(!report.clear);
+    assert_eq!(report.clearance, f32::NEG_INFINITY);
+    assert_eq!(report.clearance_deficit, f32::INFINITY);
+}
+
+#[test]
+fn cylinder_and_capsule_rays_start_inside_or_hit_the_nearest_wall() {
+    use nara_scene::{
+        authoring::{SceneDocument, SceneEntity},
+        components::Collider3dSource,
+        spatial::Transform,
+    };
+    let query = LocalSceneSpatialQuery::default();
+    for shape in ["cylinder_y", "capsule_y"] {
+        let mut scene = SceneDocument::new("3a66a71f-f13a-4d5b-8c0c-b561f7839001".parse().unwrap());
+        let mut entity = SceneEntity::new(spatial_entity_id(1), "Pillar");
+        entity.set(&Transform::default()).unwrap();
+        entity
+            .set(&Collider3dSource {
+                shape: shape.into(),
+                half_height: 2.0,
+                radius: 1.0,
+                ..Default::default()
+            })
+            .unwrap();
+        scene.entities.push(entity);
+        for direction in [Vec3::X, Vec3::Y] {
+            let ray = Ray3d::new(Vec3::ZERO, direction).unwrap();
+            let hit = query.raycast(&scene, ray, 0.0, None).unwrap();
+            assert_eq!(hit.distance, 0.0);
+            assert_eq!(hit.point, Vec3::ZERO);
+            assert!(hit.normal.is_normalized());
+        }
+        let ray = Ray3d::new(Vec3::X * 3.0, Vec3::NEG_X).unwrap();
+        let hit = query.raycast(&scene, ray, 5.0, None).unwrap();
+        assert_eq!(hit.distance, 2.0);
+        assert_eq!(hit.normal, Vec3::X);
     }
 }

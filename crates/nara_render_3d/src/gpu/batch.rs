@@ -1,3 +1,4 @@
+use crate::gpu::{GpuResult, Required};
 use nara_asset::{
     BlendMode, Handle,
     image::{ImageContentHash, MipmapFilterMode},
@@ -340,30 +341,10 @@ impl ViewDraws {
                         &mut batches.batches,
                     )?
                 };
-            batches.outlines.clear();
-            batches.outline_materials.clear();
-            if scene.has_outlines
+            let outline = scene.has_outlines
                 && index >= scene.first_outline_view
-                && settings.is_none_or(|view| view.outline.is_active())
-            {
-                outline_batches(
-                    scene,
-                    &frustum,
-                    &batches.batches,
-                    &self.instances,
-                    &mut batches.outlines,
-                    &mut batches.outline_materials,
-                )?;
-            }
-            batches.partition_layers(scene);
-            batches.mtoon_outlines.clear();
-            if draws_mtoon_outlines(shading) {
-                mtoon_outline_batches(
-                    scene,
-                    &batches.batches[..batches.transparent_z_write],
-                    &mut batches.mtoon_outlines,
-                )?;
-            }
+                && settings.is_none_or(|view| view.outline.is_active());
+            batches.finish_layers(scene, &self.instances, outline)?;
             batches.uses_scene_color = false;
             batches.stock_transmission = false;
             batches.has_pbr = false;
@@ -649,8 +630,7 @@ impl ViewDraws {
                 .try_reserve(indices.len())
                 .map_err(|_| "3D visible draws")?;
             for batch in &view.batches {
-                let slots =
-                    &self.instances[batch.instances.start as usize..batch.instances.end as usize];
+                let slots = batch.slots(&self.instances);
                 self.scratch.visible.extend(slots.iter().map(|&index| {
                     let index = index as usize;
                     let draw = &scene.instances.draws[index];
@@ -683,41 +663,19 @@ impl ViewDraws {
                 &mut self.instances,
                 &mut view.batches,
             )?;
-            if !view.outlines.is_empty() {
-                view.outlines.clear();
-                view.outline_materials.clear();
-                outline_batches(
-                    scene,
-                    &view.frustum,
-                    &view.batches,
-                    &self.instances,
-                    &mut view.outlines,
-                    &mut view.outline_materials,
-                )?;
-            }
-            view.partition_layers(scene);
-            view.mtoon_outlines.clear();
-            if draws_mtoon_outlines(view.shading) {
-                mtoon_outline_batches(
-                    scene,
-                    &view.batches[..view.transparent_z_write],
-                    &mut view.mtoon_outlines,
-                )?;
-            }
+            view.finish_layers(scene, &self.instances, !view.outlines.is_empty())?;
         }
         Ok(())
     }
 
-    pub(super) fn view(&self, id: RenderViewId) -> Result<&ViewBatches, WgpuRenderError> {
+    pub(super) fn view(&self, id: RenderViewId) -> GpuResult<&ViewBatches> {
         if let Some(error) = self.capacity_error {
             return Err(WgpuRenderError::Capacity(error));
         }
         self.views
             .get(&id)
             .map(|&slot| &self.batches[slot])
-            .ok_or(WgpuRenderError::InvalidTarget(
-                "3D pass requires a valid 3D projection and frustum",
-            ))
+            .required("3D pass requires a valid 3D projection and frustum")
     }
 
     pub(super) fn uses_scene_color(&self) -> bool {
@@ -875,19 +833,42 @@ impl ViewBatches {
             })
             .all(|draw| self.shadows.lod(scene, draw) == other.shadows.lod(scene, draw))
     }
+    fn finish_layers(
+        &mut self,
+        scene: &Scene,
+        indices: &[u32],
+        outline: bool,
+    ) -> Result<(), &'static str> {
+        self.outlines.clear();
+        self.outline_materials.clear();
+        if outline {
+            outline_batches(
+                scene,
+                &self.frustum,
+                &self.batches,
+                indices,
+                &mut self.outlines,
+                &mut self.outline_materials,
+            )?;
+        }
+        self.partition_layers(scene);
+        self.mtoon_outlines.clear();
+        if draws_mtoon_outlines(self.shading) {
+            mtoon_outline_batches(
+                scene,
+                &self.batches[..self.transparent_z_write],
+                &mut self.mtoon_outlines,
+            )?;
+        }
+        Ok(())
+    }
+
     fn partition_layers(&mut self, scene: &Scene) {
-        self.scene_color_opaque = self
-            .batches
-            .partition_point(|batch| batch.layer == DrawLayer::Opaque);
-        self.transmission_opaque = self
-            .batches
-            .partition_point(|batch| batch.layer < DrawLayer::TransmissionOpaque);
-        self.transparent_z_write = self
-            .batches
-            .partition_point(|batch| batch.layer < DrawLayer::TransparentWithZWrite);
-        self.transparent = self
-            .batches
-            .partition_point(|batch| batch.layer < DrawLayer::Transparent);
+        let first = |layer| self.batches.partition_point(|batch| batch.layer < layer);
+        self.scene_color_opaque = first(DrawLayer::SceneColorOpaque);
+        self.transmission_opaque = first(DrawLayer::TransmissionOpaque);
+        self.transparent_z_write = first(DrawLayer::TransparentWithZWrite);
+        self.transparent = first(DrawLayer::Transparent);
         self.oit = if scene.transparency == crate::TransparencyMode::Sorted {
             self.batches.len()
         } else {
@@ -965,7 +946,8 @@ impl ViewBatches {
         instances: &'a [u32],
     ) -> impl Iterator<Item = (usize, bool)> + 'a {
         self.batches.iter().flat_map(|batch| {
-            instances[batch.instances.start as usize..batch.instances.end as usize]
+            batch
+                .slots(instances)
                 .iter()
                 .map(move |&index| (index as usize, batch.indirect.is_some()))
         })
@@ -1030,8 +1012,12 @@ pub(super) struct DrawBatch {
 }
 
 impl DrawBatch {
+    pub(super) fn slots<'a>(&self, indices: &'a [u32]) -> &'a [u32] {
+        &indices[self.instances.start as usize..self.instances.end as usize]
+    }
+
     pub(super) fn has_decal_exclusions(&self, scene: &Scene, indices: &[u32]) -> bool {
-        indices[self.instances.start as usize..self.instances.end as usize]
+        self.slots(indices)
             .iter()
             .any(|&slot| scene.instances.draws[slot as usize].no_decal_receiver)
     }
@@ -1321,104 +1307,69 @@ fn record_draw_mip_demands(
     demands: &mut HashMap<ImageContentHash, ImageMipDemand>,
 ) {
     let fallback_px = viewport[0].max(viewport[1]).max(1.0);
-    let screen_px = if let Some(all) = dense_bounds {
-        let mut max_px = 0.0f32;
-        for bounds in all {
-            match bounds.aabb() {
-                Some(aabb) => {
-                    let eff = super::instances::screen_outline_bounds(
-                        aabb,
-                        clip,
-                        camera_forward,
-                        draw.route.screen_outline_width,
-                    )
-                    .unwrap_or(aabb);
-                    if frustum.intersects_aabb(eff) {
-                        max_px = max_px.max(projected_screen_extent_px(eff, clip, viewport));
-                    }
-                }
-                None => {
-                    max_px = max_px.max(fallback_px);
-                }
+    let extent = |bounds| projected_screen_extent_px(bounds, clip, viewport);
+    let dense_px = dense_bounds
+        .into_iter()
+        .flatten()
+        .map(|bounds| {
+            let Some(aabb) = bounds.aabb() else {
+                return fallback_px;
+            };
+            let bounds = super::instances::screen_outline_bounds(
+                aabb,
+                clip,
+                camera_forward,
+                draw.route.screen_outline_width,
+            )
+            .unwrap_or(aabb);
+            if frustum.intersects_aabb(bounds) {
+                extent(bounds)
+            } else {
+                0.0
             }
-        }
-        if max_px > 0.0 {
-            max_px
-        } else {
-            draw.effective_bounds(clip, camera_forward)
-                .map_or(fallback_px, |bounds| {
-                    projected_screen_extent_px(bounds, clip, viewport)
-                })
-        }
+        })
+        .fold(0.0, f32::max);
+    let screen_px = if dense_px > 0.0 {
+        dense_px
     } else {
         draw.effective_bounds(clip, camera_forward)
-            .map_or(fallback_px, |bounds| {
-                projected_screen_extent_px(bounds, clip, viewport)
-            })
+            .map_or(fallback_px, extent)
+    };
+    let mut request = |image: &nara_asset::image::ImageAsset, pinned, scale: f32| {
+        let hash = image.content_hash();
+        let demand = if pinned || image.mip_level_count() <= 1 {
+            ImageMipDemand::pinned(hash)
+        } else {
+            let extent = image.extent();
+            let pixels = extent.width.max(extent.height) as f32 * scale;
+            let lod = (pixels / screen_px).max(1.0).log2();
+            let priority = screen_px.clamp(1.0, 65_535.0) as u32;
+            ImageMipDemand::from_lod(hash, lod, image.mip_level_count() - 1, priority)
+        };
+        demands
+            .entry(hash)
+            .and_modify(|d| *d = d.merge(demand))
+            .or_insert(demand);
     };
     let tier = material.tier();
-    let priority = screen_px.clamp(1.0, 65_535.0) as u32;
     for (slot_index, slot) in material.images.slots.iter().enumerate() {
         let Some(image) = slot.image.as_ref() else {
             continue;
         };
-        let hash = image.content_hash();
         let is_scalar = tier == crate::material::MaterialLayoutTier::FullPbr
             && nara_render_data_3d::surface_packing::SCALAR_MAPS
                 .iter()
                 .any(|&(s, _)| s == slot_index);
-        let demand = if is_scalar
-            || slot.sampler.mipmap_filter == MipmapFilterMode::BaseOnly
-            || image.mip_level_count() <= 1
-        {
-            ImageMipDemand::pinned(hash)
-        } else {
-            let uv_scale = material_slot_uv_scale(material, slot_index);
-            let tex_extent = image.extent().width.max(image.extent().height) as f32 * uv_scale;
-            let lod = (tex_extent / screen_px).max(1.0).log2().max(0.0);
-            ImageMipDemand::from_lod(
-                hash,
-                lod,
-                image.mip_level_count().saturating_sub(1),
-                priority,
-            )
-        };
-        demands
-            .entry(hash)
-            .and_modify(|existing| *existing = existing.merge(demand))
-            .or_insert(demand);
+        let pinned = is_scalar || slot.sampler.mipmap_filter == MipmapFilterMode::BaseOnly;
+        request(image, pinned, material_slot_uv_scale(material, slot_index));
     }
     if let Some(custom) = material.custom.as_ref() {
         for entry in custom.resource_layout().bindings() {
             let Some(resource) = custom.resource(entry.binding) else {
                 continue;
             };
-            if matches!(
-                resource,
-                crate::material::CustomResource::Storage { .. }
-                    | crate::material::CustomResource::Sampler(_)
-            ) {
-                continue;
-            }
-            let base_only_sampler = custom_base_only(custom, entry.binding);
             let mut push_custom = |image: &nara_asset::image::ImageAsset| {
-                let hash = image.content_hash();
-                let demand = if base_only_sampler || image.mip_level_count() <= 1 {
-                    ImageMipDemand::pinned(hash)
-                } else {
-                    let tex_extent = image.extent().width.max(image.extent().height) as f32;
-                    let lod = (tex_extent / screen_px).max(1.0).log2().max(0.0);
-                    ImageMipDemand::from_lod(
-                        hash,
-                        lod,
-                        image.mip_level_count().saturating_sub(1),
-                        priority,
-                    )
-                };
-                demands
-                    .entry(hash)
-                    .and_modify(|existing| *existing = existing.merge(demand))
-                    .or_insert(demand);
+                request(image, custom_base_only(custom, entry.binding), 1.0)
             };
             match resource {
                 crate::material::CustomResource::Texture { source, resident } => {

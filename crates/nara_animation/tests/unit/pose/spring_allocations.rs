@@ -18,6 +18,7 @@ thread_local! {
 struct CountingAllocator;
 
 // SAFETY: Allocation requests and their matching deallocations are forwarded to System.
+#[expect(unsafe_code, reason = "test-only GlobalAlloc forwarding to System")]
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let _ = ALLOCATIONS.try_with(|count| {

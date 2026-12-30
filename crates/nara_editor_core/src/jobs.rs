@@ -466,7 +466,7 @@ impl<T> JobSubmitter<T> {
 }
 
 impl<T> EditorJobScheduler<T> {
-    /// Revoke all work synchronously. Run the returned join barrier off the UI thread.
+    /// Revoke all work synchronously. Run or drop the returned join barrier off the UI thread.
     pub fn retire(&mut self) -> impl FnOnce() + use<T> {
         let mut state = self.queue.lock();
         state.closed = true;
@@ -474,15 +474,37 @@ impl<T> EditorJobScheduler<T> {
         let wake = state.wake.take();
         drop(state);
         self.queue.changed.notify_all();
-        let workers = std::mem::take(&mut self.workers);
-        move || {
-            drop((retired, wake));
+        // Drop queued captures before joining. The guard also runs if the host
+        // drops the barrier without calling it or a captured destructor unwinds.
+        let retirement = (
+            retired,
+            wake,
+            WorkerJoins(std::mem::take(&mut self.workers)),
+        );
+        move || drop(retirement)
+    }
+}
+
+struct WorkerJoins(Vec<JoinHandle<()>>);
+
+impl Drop for WorkerJoins {
+    fn drop(&mut self) {
+        let current = thread::current().id();
+        let in_pool = self.0.iter().any(|worker| worker.thread().id() == current);
+        let workers = std::mem::take(&mut self.0);
+        let join = move || {
             for worker in workers {
-                // A caller could pass the retirement barrier back to a running job.
-                if worker.thread().id() != thread::current().id() {
-                    let _ = worker.join();
-                }
+                let _ = worker.join();
             }
+        };
+        if in_pool {
+            // A sibling may depend on a resource still held by this job. If spawning
+            // fails, dropping the handles detaches them without blocking the worker.
+            let _ = thread::Builder::new()
+                .name("nara-editor-reaper".into())
+                .spawn(join);
+        } else {
+            join();
         }
     }
 }
@@ -494,297 +516,9 @@ impl<T> Drop for EditorJobScheduler<T> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use JobLane::*;
-    use std::sync::mpsc;
-
-    #[test]
-    fn coalescing_never_overlaps_and_preserves_latest_and_progress() {
-        let scheduler = EditorJobScheduler::new().unwrap();
-        let (started, ready) = mpsc::channel();
-        let (release, wait) = mpsc::channel();
-        scheduler
-            .submitter()
-            .submit_coalesced(IoBounded, "scene", "first", move |job| {
-                job.set_progress(0.5);
-                started.send(()).unwrap();
-                wait.recv().unwrap();
-                0
-            });
-        ready.recv().unwrap();
-        for i in 1..=100 {
-            scheduler
-                .submitter()
-                .submit_coalesced(IoBounded, "scene", "snapshot", move |_| i);
-        }
-        let status = scheduler.progress_snapshot();
-        release.send(()).unwrap();
-        assert_eq!((status.active_count, status.queued_count), (1, 1));
-        assert_eq!(status.items[0].progress, 0.5);
-        scheduler.wait_for_lane(IoBounded);
-        assert_eq!(
-            scheduler
-                .poll_completions()
-                .into_iter()
-                .map(|c| c.result.unwrap())
-                .collect::<Vec<_>>(),
-            [0, 100]
-        );
-    }
-
-    #[test]
-    fn fifo_jobs_separate_coalescing_intervals() {
-        let scheduler = EditorJobScheduler::new().unwrap();
-        let (release, wait) = mpsc::channel();
-        scheduler
-            .submitter()
-            .submit(IoBounded, Some("s".into()), "gate", move |_| {
-                wait.recv().unwrap();
-                0
-            });
-        scheduler
-            .submitter()
-            .submit_coalesced(IoBounded, "s", "before", |_| 1);
-        scheduler
-            .submitter()
-            .submit(IoBounded, Some("s".into()), "fifo", |_| 2);
-        scheduler
-            .submitter()
-            .submit_coalesced(IoBounded, "s", "old", |_| 3);
-        scheduler
-            .submitter()
-            .submit_coalesced(IoBounded, "s", "new", |_| 4);
-        release.send(()).unwrap();
-        scheduler.wait_for_lane(IoBounded);
-        assert_eq!(
-            scheduler
-                .poll_completions()
-                .into_iter()
-                .map(|c| c.result.unwrap())
-                .collect::<Vec<_>>(),
-            [0, 1, 2, 4]
-        );
-    }
-
-    #[test]
-    fn stale_submitter_cannot_enqueue_in_a_new_project() {
-        let scheduler = EditorJobScheduler::new().unwrap();
-        let old = scheduler.submitter();
-        scheduler.advance_project_generation();
-        let rejected = old.clone().submit(IoBounded, None, "stale", |_| 1);
-        assert!(rejected.cancelled());
-        assert_eq!(rejected.project_generation, 0);
-        scheduler.wait_for_lane(IoBounded);
-        assert!(scheduler.poll_completions().is_empty());
-    }
-
-    #[test]
-    fn generation_discards_ready_running_and_queued_work_and_cancel_fences_delivery() {
-        let scheduler = EditorJobScheduler::new().unwrap();
-        scheduler
-            .submitter()
-            .submit(BackgroundCompute, None, "ready", |_| 1);
-        scheduler.wait_for_lane(BackgroundCompute);
-        let (started, ready) = mpsc::channel();
-        let wait = Arc::new(std::sync::Barrier::new(3));
-        let mut running = Vec::new();
-        for key in ["import", "autosave"] {
-            let notify = started.clone();
-            let wait = wait.clone();
-            running.push(scheduler.submitter().submit(
-                IoBounded,
-                Some(key.into()),
-                key,
-                move |_| {
-                    notify.send(()).unwrap();
-                    wait.wait();
-                    2
-                },
-            ));
-        }
-        ready.recv().unwrap();
-        ready.recv().unwrap();
-        let queued = scheduler
-            .submitter()
-            .submit(IoBounded, None, "queued", |_| 3);
-        let generation = scheduler.advance_project_generation();
-        wait.wait();
-        assert!(queued.cancelled());
-        assert!(running.iter().all(JobContext::cancelled));
-        let cancel = scheduler
-            .submitter()
-            .submit(BackgroundCompute, None, "cancel", |_| 4);
-        scheduler.cancel(cancel.request_id);
-        let new = scheduler
-            .submitter()
-            .submit(IoBounded, None, "current", |_| 5);
-        scheduler.wait_for_lane(IoBounded);
-        scheduler.wait_for_lane(BackgroundCompute);
-        let mut results = scheduler.poll_completions();
-        assert_eq!(results.len(), 1);
-        let result = results.pop().unwrap();
-        assert_eq!(
-            (result.project_generation, result.request_id),
-            (generation, new.request_id)
-        );
-        assert_eq!(result.result.unwrap(), 5);
-    }
-
-    #[test]
-    fn shutdown_cancels_and_joins_the_exclusive_worker() {
-        let scheduler = EditorJobScheduler::new().unwrap();
-        let (tx, rx) = mpsc::channel();
-        scheduler
-            .submitter()
-            .submit(ExclusiveProcess, None, "play", move |job| {
-                tx.send("started").unwrap();
-                while !job.cancelled() {
-                    thread::yield_now();
-                }
-                tx.send("stopped").unwrap();
-            });
-        assert_eq!(rx.recv().unwrap(), "started");
-        let queued = scheduler
-            .submitter()
-            .submit(ExclusiveProcess, None, "cook", |_| {
-                panic!("must stay queued")
-            });
-        drop(scheduler);
-        assert_eq!(rx.try_recv().unwrap(), "stopped");
-        assert!(queued.cancelled());
-    }
-}
+#[path = "../tests/unit/jobs.rs"]
+mod tests;
 
 #[cfg(test)]
-mod shutdown_tests {
-    use super::*;
-    struct Probe(Box<dyn Fn() + Send + Sync>);
-    impl Drop for Probe {
-        fn drop(&mut self) {
-            (self.0)();
-        }
-    }
-
-    #[test]
-    fn callbacks_pending_tasks_and_results_reenter_unlocked_queue() {
-        // No workers race the probe for the mutex during this test.
-        let scheduler = EditorJobScheduler::<Probe>::with_lanes([]).unwrap();
-        let probe = || {
-            let submitter = scheduler.submitter();
-            Probe(Box::new(move || {
-                assert!(submitter.queue.state.try_lock().is_ok());
-                submitter.submit(JobLane::IoBounded, None, "reentrant", |_| unreachable!());
-            }))
-        };
-        let callback = probe();
-        scheduler.set_wake(Some(Arc::new(move || {
-            let _ = &callback;
-        })));
-        scheduler.set_wake(None);
-        let submitter = scheduler.submitter();
-        let mut ids = Vec::new();
-        for _ in 0..2 {
-            let captured = probe();
-            ids.push(
-                submitter
-                    .submit_coalesced(JobLane::IoBounded, "same", "test", move |_| captured)
-                    .request_id,
-            );
-        }
-        scheduler.cancel(ids[1]);
-        let ctx = submitter.submit(JobLane::IoBounded, None, "test", |_| unreachable!());
-        let result = probe();
-        scheduler.queue.lock().ready.push((ctx, Ok(result)));
-        scheduler.advance_project_generation();
-    }
-
-    #[test]
-    fn poisoned_shutdown_revokes_cloned_submitter() {
-        let scheduler = EditorJobScheduler::<()>::new().unwrap();
-        let handle = scheduler.submitter().clone();
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = handle.queue.state.lock().unwrap();
-            panic!("poison");
-        }));
-        drop(scheduler);
-        assert!(
-            handle
-                .submit(JobLane::IoBounded, None, "late", |_| unreachable!())
-                .cancelled()
-        );
-    }
-
-    #[test]
-    fn cancelled_capture_and_result_panicking_on_drop_preserve_lane_and_scope() {
-        struct PanicOnDrop(bool);
-        impl Drop for PanicOnDrop {
-            fn drop(&mut self) {
-                if self.0 {
-                    panic!("capture drop panicked");
-                }
-            }
-        }
-
-        let scheduler =
-            EditorJobScheduler::<PanicOnDrop>::with_lanes([JobLane::ExclusiveProcess]).unwrap();
-        let submitter = scheduler.submitter();
-        let (started_tx, started_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-
-        // 1. Block the single lane worker so the next task is dequeued already cancelled.
-        submitter.submit(
-            JobLane::ExclusiveProcess,
-            Some("scope".into()),
-            "blocker",
-            move |_| {
-                started_tx.send(()).unwrap();
-                let _ = release_rx.recv();
-                PanicOnDrop(false)
-            },
-        );
-        started_rx.recv().unwrap();
-
-        let captured = PanicOnDrop(true);
-        let doomed = submitter.submit(
-            JobLane::ExclusiveProcess,
-            Some("scope".into()),
-            "cancelled-capture",
-            move |_| {
-                let _keep = captured;
-                PanicOnDrop(false)
-            },
-        );
-        // Flip the cancellation flag directly (leaving the task queued until the blocker releases)
-        // so Queue::run hits the cancelled-before-run branch and drops `task.work`.
-        doomed.cancellation.store(true, Ordering::Release);
-
-        // 2. Also test a task whose result value panics on drop when cancelled mid-execution.
-        submitter.submit(
-            JobLane::ExclusiveProcess,
-            Some("scope".into()),
-            "cancelled-result",
-            move |ctx| {
-                ctx.cancellation.store(true, Ordering::Release);
-                PanicOnDrop(true)
-            },
-        );
-
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        submitter.submit(
-            JobLane::ExclusiveProcess,
-            Some("scope".into()),
-            "survivor",
-            move |_| {
-                done_tx.send(()).unwrap();
-                PanicOnDrop(false)
-            },
-        );
-
-        drop(release_tx);
-        done_rx
-            .recv_timeout(std::time::Duration::from_secs(2))
-            .expect("lane worker must survive panic-on-drop captures and results");
-        scheduler.wait_for_lane(JobLane::ExclusiveProcess);
-    }
-}
+#[path = "../tests/unit/jobs_shutdown.rs"]
+mod shutdown_tests;

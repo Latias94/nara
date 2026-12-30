@@ -1,3 +1,5 @@
+use crate::gpu::GpuResult;
+use crate::gpu::bindings;
 use std::collections::HashMap;
 
 use nara_asset::model::MeshAsset;
@@ -149,7 +151,7 @@ impl MorphArena {
         frame: &MorphFrame,
         staging: &wgpu::Buffer,
         offset: u64,
-    ) -> Result<Option<wgpu::Buffer>, WgpuRenderError> {
+    ) -> GpuResult<Option<wgpu::Buffer>> {
         if frame.capacity_exceeded {
             return Err(WgpuRenderError::Capacity("3D morph streams"));
         }
@@ -178,14 +180,12 @@ impl MorphArena {
                     .is_none_or(|weak| weak.as_ptr() != Arc::as_ptr(&key.0))
             })
         {
-            let buffer = context.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("nara_3d_morph_arena"),
-                size: size.next_power_of_two().min(max),
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_DST
-                    | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
+            let buffer = bindings::buffer(
+                context,
+                "nara_3d_morph_arena",
+                size.next_power_of_two().min(max),
+                bindings::STORAGE_UPLOAD | wgpu::BufferUsages::COPY_SRC,
+            );
             // Repack existing ranges on the GPU. Keep the weak references alive until
             // all pointer comparisons are complete, including on asset replacement.
             let previous: HashMap<_, _> = self

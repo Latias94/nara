@@ -5,10 +5,9 @@ use std::{
 
 use nara_asset::{AssetProductRef, AssetRef, ImportedProductId};
 use nara_core::{AssetId, EntityUuid, Vec3};
-use nara_reflect::SchemaValue;
 use nara_reflect::{
-    ComponentValue, ComponentValueKind, ComponentValueShape, decode_asset_reference_value,
-    encode_asset_reference_value,
+    ComponentShapeMember, ComponentValue, ComponentValueKind, ComponentValueShape, SchemaValue,
+    decode_asset_reference_value, encode_asset_reference_value,
 };
 
 #[derive(Default, Clone, Debug, PartialEq)]
@@ -119,91 +118,59 @@ impl ValueDraft {
     }
 
     pub fn from_value(shape: &ComponentValueShape, source: Option<&ComponentValue>) -> Self {
-        if array_text(shape) {
-            return Self::Text {
-                text: source.map_or_else(String::new, |v| scalar_text(shape, v)),
-                entered: source.is_some(),
-            };
-        }
-        match shape {
-            ComponentValueShape::Scalar {
-                kind: ComponentValueKind::Null,
-                ..
-            } => Self::Null,
-            ComponentValueShape::Scalar {
-                kind: ComponentValueKind::Bool,
-                ..
-            } => Self::Bool(source.and_then(ComponentValue::as_bool)),
-            ComponentValueShape::EntityRef
-            | ComponentValueShape::Scalar { .. }
-            | ComponentValueShape::Bitmask { .. }
-            | ComponentValueShape::AssetRef { .. }
-            | ComponentValueShape::AssetProductRef { .. }
-            | ComponentValueShape::StableAssetRef { .. } => Self::Text {
+        let child = |shape: &ComponentValueShape, value: &ComponentValue| {
+            ChildDraft::new(Self::from_value(shape, Some(value)))
+        };
+        match DraftKind::of(shape) {
+            DraftKind::Null => Self::Null,
+            DraftKind::Bool => Self::Bool(source.and_then(ComponentValue::as_bool)),
+            DraftKind::Text(_) => Self::Text {
                 text: source.map_or_else(String::new, |value| scalar_text(shape, value)),
                 entered: source.is_some(),
             },
-            ComponentValueShape::Record { members } => Self::Record {
+            DraftKind::Record(members) => Self::Record {
                 members: members
                     .iter()
                     .map(|member| {
-                        (
-                            member.name.clone(),
-                            Self::from_value(
-                                &member.shape,
-                                source
-                                    .and_then(|value| value.get(&member.name))
-                                    .or(member.default_value.as_ref()),
-                            ),
-                        )
+                        let value = source
+                            .and_then(|value| value.get(&member.name))
+                            .or(member.default_value.as_ref());
+                        (member.name.clone(), Self::from_value(&member.shape, value))
                     })
                     .collect(),
                 confirmed: source.is_some() || !members.is_empty(),
             },
-            ComponentValueShape::Optional { value: shape } => Self::Optional {
+            DraftKind::Optional(shape) => Self::Optional {
                 value: source
                     .filter(|value| **value != ComponentValue::Null)
-                    .map(|value| Box::new(ChildDraft::new(Self::from_value(shape, Some(value))))),
+                    .map(|value| Box::new(child(shape, value))),
                 pending: None,
                 chosen: source.is_some(),
             },
-            ComponentValueShape::List { item } => Self::List {
-                items: match source {
-                    Some(ComponentValue::List(values)) => values
-                        .iter()
-                        .map(|value| ChildDraft::new(Self::from_value(item, Some(value))))
-                        .collect(),
-                    _ => Vec::new(),
-                },
+            DraftKind::List(item) => Self::List {
+                items: source
+                    .and_then(ComponentValue::as_list)
+                    .into_iter()
+                    .flatten()
+                    .map(|value| child(item, value))
+                    .collect(),
                 pending: None,
                 confirmed: source.is_some(),
             },
-            ComponentValueShape::Map { value: shape } => Self::Map {
-                entries: match source {
-                    Some(ComponentValue::Map(values)) => values
-                        .iter()
-                        .map(|(key, value)| {
-                            (
-                                key.clone(),
-                                ChildDraft::new(Self::from_value(shape, Some(value))),
-                            )
-                        })
-                        .collect(),
-                    _ => BTreeMap::new(),
-                },
+            DraftKind::Map(item) => Self::Map {
+                entries: source
+                    .and_then(ComponentValue::as_map)
+                    .into_iter()
+                    .flatten()
+                    .map(|(key, value)| (key.clone(), child(item, value)))
+                    .collect(),
                 pending: None,
                 confirmed: source.is_some(),
             },
-            ComponentValueShape::DynamicMap { .. } => Self::Text {
+            DraftKind::Unsupported => Self::Text {
                 text: String::new(),
                 entered: false,
             },
-            ComponentValueShape::Opaque { .. }
-            | ComponentValueShape::KeyedList { .. }
-            | ComponentValueShape::Set { .. }
-            | ComponentValueShape::Enum { .. } => {
-                unreachable!("unsupported shapes never open a draft")
-            }
         }
     }
 
@@ -312,55 +279,94 @@ impl ValueDraft {
 }
 
 pub fn array_text(shape: &ComponentValueShape) -> bool {
-    matches!(shape,ComponentValueShape::List{item} if Vec3::value_shape().as_ref().ok()==Some(item.as_ref()))
-        || matches!(
-            shape.value_kind(),
-            ComponentValueKind::PackedU32 | ComponentValueKind::PackedF32
-        )
+    match shape {
+        ComponentValueShape::List { item } => {
+            Vec3::value_shape().as_ref().ok() == Some(item.as_ref())
+        }
+        ComponentValueShape::Scalar {
+            kind: ComponentValueKind::PackedU32 | ComponentValueKind::PackedF32,
+            ..
+        } => true,
+        _ => false,
+    }
+}
+
+/// The schema determines the control even when no value exists yet.
+#[derive(Clone, Copy)]
+pub(crate) enum DraftKind<'a> {
+    Null,
+    Bool,
+    Text(ComponentValueKind),
+    Record(&'a [ComponentShapeMember]),
+    Optional(&'a ComponentValueShape),
+    List(&'a ComponentValueShape),
+    Map(&'a ComponentValueShape),
+    Unsupported,
+}
+
+impl<'a> DraftKind<'a> {
+    pub(crate) fn of(shape: &'a ComponentValueShape) -> Self {
+        use ComponentValueShape as Shape;
+        match shape {
+            Shape::Optional { value } => Self::Optional(value),
+            _ if array_text(shape) => Self::Text(shape.value_kind()),
+            Shape::Record { members } => Self::Record(members),
+            Shape::List { item } => Self::List(item),
+            Shape::Map { value } => Self::Map(value),
+            _ => Self::scalar(shape),
+        }
+    }
+
+    fn scalar(shape: &ComponentValueShape) -> Self {
+        use ComponentValueShape as Shape;
+        match shape {
+            Shape::Scalar { kind, .. } => match kind {
+                ComponentValueKind::Null => Self::Null,
+                ComponentValueKind::Bool => Self::Bool,
+                _ => Self::Text(*kind),
+            },
+            Shape::Bitmask { .. }
+            | Shape::EntityRef
+            | Shape::AssetRef { .. }
+            | Shape::AssetProductRef { .. }
+            | Shape::StableAssetRef { .. } => Self::Text(shape.value_kind()),
+            _ => Self::Unsupported,
+        }
+    }
+
+    fn supported(self) -> bool {
+        use ComponentValueKind as Kind;
+        match self {
+            Self::Null | Self::Bool => true,
+            Self::Text(kind) => !matches!(kind, Kind::PackedU16 | Kind::PackedI32 | Kind::Bytes),
+            Self::Optional(inner) => supported(inner),
+            Self::Record(members) => members.iter().all(|member| supported(&member.shape)),
+            // Collection controls only admit scalar rows, optionally wrapped in Some.
+            Self::List(item) | Self::Map(item) => {
+                Self::scalar(unwrap_optional_shape(item)).supported()
+            }
+            Self::Unsupported => false,
+        }
+    }
 }
 
 pub fn supported(shape: &ComponentValueShape) -> bool {
-    if array_text(shape) {
-        return true;
-    }
-    match shape {
-        ComponentValueShape::Scalar { .. }
-        | ComponentValueShape::Bitmask { .. }
-        | ComponentValueShape::EntityRef
-        | ComponentValueShape::AssetRef { .. }
-        | ComponentValueShape::AssetProductRef { .. }
-        | ComponentValueShape::StableAssetRef { .. } => !matches!(
-            shape.value_kind(),
-            ComponentValueKind::PackedU16
-                | ComponentValueKind::PackedI32
-                | ComponentValueKind::Bytes
-        ),
-        ComponentValueShape::Optional { value } => supported(value),
-        ComponentValueShape::Record { members } => {
-            members.iter().all(|member| supported(&member.shape))
-        }
-        ComponentValueShape::List { item } => scalar_item(item),
-        ComponentValueShape::Map { value } => scalar_item(value),
-        // Collection controls currently support scalar items, not keyed Record rows.
-        ComponentValueShape::DynamicMap { .. }
-        | ComponentValueShape::Opaque { .. }
-        | ComponentValueShape::Enum { .. }
-        | ComponentValueShape::Set { .. }
-        | ComponentValueShape::KeyedList { .. } => false,
-    }
+    DraftKind::of(shape).supported()
 }
 
-fn scalar_item(shape: &ComponentValueShape) -> bool {
-    match shape {
-        ComponentValueShape::Scalar { .. }
-        | ComponentValueShape::Bitmask { .. }
-        | ComponentValueShape::EntityRef
-        | ComponentValueShape::AssetRef { .. }
-        | ComponentValueShape::AssetProductRef { .. }
-        | ComponentValueShape::StableAssetRef { .. } => supported(shape),
-        ComponentValueShape::Optional { value } => scalar_item(value),
-        _ => false,
+pub(crate) fn unwrap_optional_shape(mut shape: &ComponentValueShape) -> &ComponentValueShape {
+    while let ComponentValueShape::Optional { value } = shape {
+        shape = value;
     }
+    shape
+}
+
+fn packed_text(values: &[impl ToString]) -> String {
+    values
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn scalar_text(shape: &ComponentValueShape, value: &ComponentValue) -> String {
@@ -382,16 +388,8 @@ fn scalar_text(shape: &ComponentValueShape, value: &ComponentValue) -> String {
             .unwrap_or_default();
     }
     match value {
-        ComponentValue::PackedU32(values) => values
-            .iter()
-            .map(u32::to_string)
-            .collect::<Vec<_>>()
-            .join(" "),
-        ComponentValue::PackedF32(values) => values
-            .iter()
-            .map(f32::to_string)
-            .collect::<Vec<_>>()
-            .join(" "),
+        ComponentValue::PackedU32(values) => packed_text(values),
+        ComponentValue::PackedF32(values) => packed_text(values),
         ComponentValue::List(values) if array_text(shape) => values
             .iter()
             .map(|v| {
@@ -413,6 +411,8 @@ fn scalar_text(shape: &ComponentValueShape, value: &ComponentValue) -> String {
     }
 }
 
+/// Parses text without applying numeric intervals. Draft confirmation validates the
+/// assembled value against its schema, including any containing record constraints.
 pub fn parse_scalar(shape: &ComponentValueShape, text: &str) -> Result<ComponentValue, String> {
     if matches!(
         shape,

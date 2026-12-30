@@ -513,7 +513,7 @@ fn delete_retains_trash_backup_when_rollback_fails_on_conflict() {
             calls += 1;
             if calls == 2 {
                 // Asset was deleted in step 1; replace it with conflicting bytes so rollback
-                // fails with TxError::Conflict and leaves the pending journal on disk.
+                // fails with TxError::Rollback(TxError::Conflict) and leaves the pending journal on disk.
                 fs::write(root.join("assets/sprites/a.png"), [99])?;
                 return Err(TxError::Hook("interrupted before sidecar delete".into()));
             }
@@ -522,7 +522,8 @@ fn delete_retains_trash_backup_when_rollback_fails_on_conflict() {
         .unwrap_err();
     assert!(matches!(
         err,
-        AssetFileError::Transaction(TxError::Conflict(_))
+        AssetFileError::Transaction(TxError::Rollback { ref source, .. })
+            if matches!(source.as_ref(), TxError::Conflict(_))
     ));
     let trashed = trashed_assets(root).unwrap();
     assert_eq!(

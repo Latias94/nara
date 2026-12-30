@@ -112,6 +112,16 @@ impl ChunkLedger {
 #[derive(Clone, Debug, Default)]
 pub struct PieceSpanIndex(pub(crate) BTreeMap<P, BTreeSet<C>>);
 impl PieceSpanIndex {
+    /// Edges from each anchor chunk to the other chunks containing its followers.
+    pub fn chunk_links(&self) -> impl Iterator<Item = (C, C)> + '_ {
+        self.0.iter().flat_map(|(anchor, span)| {
+            let a = anchor.chunk_coord();
+            span.iter()
+                .copied()
+                .filter(move |&b| a != b)
+                .map(move |b| (a, b))
+        })
+    }
     pub fn pins(&self, c: C) -> usize {
         self.0.values().filter(|span| span.contains(&c)).count()
     }
@@ -125,7 +135,7 @@ pub enum GridCellState {
 
 /// Detached whole pieces. Only this map can reinstall a batch, once, while
 /// every destination is still in its original unloaded generation.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct UnloadedChunks {
     pub(crate) incarnation: u64,
     pub(crate) epoch: u64,

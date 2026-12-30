@@ -1,29 +1,29 @@
 mod brush;
+mod dispatch;
 mod gpu;
+mod input;
+mod overlay;
 mod spatial;
 
 use std::{path::Path, rc::Rc};
 
-use fret_core::input::{CaptureRequest, CursorIcon, InputDeviceId, PointerCapture, PointerId};
-use fret_core::{
-    InputEvent, InputResponse, KeyCode, NodeId, PointerButton, TextureResolution, UiTree,
-};
+use fret_core::{NodeId, PointerButton, TextureResolution, UiTree};
 use fret_host::SharedGpuContext;
 use nara_core::{EntityUuid, Vec2, Vec3};
 use nara_editor_core::{EditorSession, TileBrushMode, ToolMode};
 use nara_editor_core::{
     viewport::{
-        CameraFramingGuide2d, Gizmo2D, GizmoDrag2D, GizmoSelection2D, GizmoSnap, GridSnap,
-        PanelPoint, PanelSize, Pick2dPolicy, PickEntry2D, TileBrushState, TileGrid, TileStroke,
-        ViewportCamera2D, WorldPoint, selected_tilemap,
+        CameraFramingGuide2d, GizmoSnap, GridSnap, PanelPoint, PanelSize, Pick2dPolicy,
+        PickEntry2D, TileBrushState, TileGrid, TileStroke, ViewportCamera2D, WorldPoint,
+        selected_tilemap,
     },
     viewport3d::{GizmoSelection3d, ViewportCamera3D, ViewportProjection3D},
 };
 use nara_editor_gizmo::OverlayFrame;
 use nara_editor_viewport_wgpu::ai_overlay::AiOverlaySnapshot;
 use nara_editor_viewport_wgpu::{
-    OverlaySettings2d, OverlayTool2d, PreviewAssets, PreviewError, PreviewScene, PreviewStamp,
-    TileBrushOverlay, ViewportError, ViewportLayout, ViewportSnapshot, is_3d, physical_extent,
+    PreviewAssets, PreviewError, PreviewScene, PreviewStamp, TileBrushOverlay, ViewportError,
+    ViewportLayout, ViewportSnapshot, is_3d, physical_extent,
 };
 use nara_render_2d::sprite_render::SpriteRenderStats;
 use nara_render_3d::CameraShading3d;
@@ -34,7 +34,9 @@ use nara_render_core::{
 use nara_scene::authoring::SceneDocument;
 
 use crate::workspace::Workspace;
+use dispatch::{ActiveDrag, DragAction, Start};
 use gpu::HostedViewportGpu;
+use nara_editor_core::{EditorTool, ToolActionOutcome, level_tools::TransformTool};
 use spatial::SpatialDrag;
 pub use spatial::read_layout;
 
@@ -62,110 +64,6 @@ pub struct ViewportStats {
     pub texture_cache: TextureCacheStats,
     pub extraction: SpriteRenderStats,
     pub residency: Option<nara_render_core::gpu::GpuResidencySnapshot>,
-}
-
-enum Start {
-    Miss,
-    Started(DragAction),
-    Rejected,
-}
-
-enum DragAction {
-    Tiles {
-        stroke: Box<TileStroke>,
-        grid: TileGrid,
-        layout: ViewportLayout,
-        camera: ViewportCamera2D,
-    },
-    Marquee {
-        frame: Rc<ViewportSnapshot>,
-        start: PanelPoint,
-    },
-    Fly {
-        last: Vec2,
-        keys: [bool; 4],
-    },
-    Spatial(Box<SpatialDrag>),
-    Pan {
-        last: Vec2,
-    },
-    Orbit3D {
-        last: Vec2,
-    },
-    Gizmo {
-        drag: GizmoDrag2D,
-        selection: GizmoSelection2D,
-    },
-}
-
-impl DragAction {
-    fn sample_gizmo(
-        &mut self,
-        workspace: &mut Workspace,
-        tree: &UiTree,
-        node: NodeId,
-        point: [f32; 2],
-        snap: GizmoSnap,
-    ) -> bool {
-        match self {
-            Self::Spatial(drag) => drag.sample(workspace, drag.layout.local(point), snap),
-            Self::Gizmo { drag, selection } => {
-                let Some(bounds) = tree.bounds(node) else {
-                    return false;
-                };
-                let local = PanelPoint(Vec2::new(point[0] - bounds.x, point[1] - bounds.y));
-                let Some(delta) = drag.update(local, snap) else {
-                    return false;
-                };
-                let document = workspace.active_tab().id;
-                match selection.apply_in_workspace(&mut workspace.documents, document, delta) {
-                    Ok(changed) => changed,
-                    Err(error) => {
-                        workspace.warn(error.to_string());
-                        false
-                    }
-                }
-            }
-            _ => false,
-        }
-    }
-
-    fn finish(self, workspace: &mut Workspace, commit: bool) -> bool {
-        let id = workspace.active_tab().id;
-        let result = match self {
-            Self::Tiles { stroke, .. } => {
-                if let Err(error) = stroke.finish(&mut workspace.documents, commit) {
-                    workspace.warn(error.to_string());
-                }
-                return true;
-            }
-            Self::Gizmo { selection, .. } => {
-                selection.finish_in_workspace(&mut workspace.documents, id, commit)
-            }
-            Self::Spatial(spatial) => {
-                spatial
-                    .selection
-                    .finish_in_workspace(&mut workspace.documents, id, commit)
-            }
-            _ => return false,
-        };
-        if let Err(error) = result {
-            workspace.warn(error.to_string());
-        }
-        true
-    }
-}
-
-struct ActiveDragInput {
-    device: InputDeviceId,
-    pointer: PointerId,
-    button: PointerButton,
-}
-struct ActiveDrag {
-    device: InputDeviceId,
-    pointer: PointerId,
-    button: PointerButton,
-    action: DragAction,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -539,12 +437,8 @@ impl EditorViewport {
     }
 
     pub fn on_gpu_recovered(&mut self) {
-        self.stats.residency = None;
-        self.pending_snapshot = None;
-        self.presented_snapshot = None;
-        self.gpu = None;
+        self.purge_gpu_resources();
         self.stats.gpu_recoveries += 1;
-        self.dirty = true;
     }
 
     pub fn snap_grid_step(&self) -> f32 {
@@ -1059,30 +953,6 @@ impl EditorViewport {
         }
     }
 
-    fn build_overlay(&self, session: &EditorSession) -> OverlayFrame {
-        let tool = if self.brushing() {
-            OverlayTool2d::TileBrush {
-                hover: self.tile_brush_overlay(session),
-            }
-        } else {
-            OverlayTool2d::Gizmo(self.tool)
-        };
-        self.scene.overlay_2d(
-            self.camera_2d,
-            session.selection().entities(),
-            OverlaySettings2d {
-                show_grid: self.show_grid,
-                show_colliders: self.show_colliders,
-                framing_guide: self.framing_guide_2d,
-                tool,
-            },
-        )
-    }
-
-    fn active_gizmo(&self, session: &EditorSession) -> Option<Gizmo2D> {
-        self.scene.active_gizmo_2d(session.selection().entities())
-    }
-
     fn targets_busy(&mut self) {
         self.stats.targets_busy += 1;
         self.requested_frames = self.requested_frames.max(1);
@@ -1107,491 +977,6 @@ impl EditorViewport {
                 self.initial_camera = Some(self.camera_3d);
             }
         }
-    }
-
-    pub fn cancel_if_resized(
-        &mut self,
-        tree: &mut UiTree,
-        node: NodeId,
-        scale: f32,
-        ws: &mut Workspace,
-    ) -> bool {
-        let captured = match self.drag.as_ref().map(|d| &d.action) {
-            Some(DragAction::Tiles { layout, .. }) => *layout,
-            Some(DragAction::Spatial(drag)) => drag.layout,
-            Some(DragAction::Marquee { frame, .. }) => frame.layout,
-            _ => return false,
-        };
-        if read_layout(tree, node, scale) == Some(captured) {
-            return false;
-        }
-        let active = self.drag.take().expect("captured drag");
-        let _ = tree.release_pointer_capture_for_device(active.device, active.pointer, node);
-        active.action.finish(ws, false);
-        self.dirty = true;
-        true
-    }
-
-    pub fn dragging(&self) -> bool {
-        self.drag.is_some()
-    }
-
-    pub fn flying(&self) -> bool {
-        matches!(self.drag.as_ref().map(|d| &d.action), Some(DragAction::Fly { keys, .. }) if keys.contains(&true))
-    }
-
-    pub fn tick_fly(&mut self, seconds: f32) {
-        if let Some(DragAction::Fly {
-            keys: [w, a, s, d], ..
-        }) = self.drag.as_ref().map(|d| &d.action)
-        {
-            let velocity = Vec3::new(
-                f32::from(*d) - f32::from(*a),
-                0.,
-                f32::from(*s) - f32::from(*w),
-            );
-            if velocity != Vec3::ZERO
-                && self
-                    .camera_3d
-                    .fly_move(velocity.normalize() * 6., seconds.min(0.1))
-                    .is_some()
-            {
-                self.dirty = true;
-            }
-        }
-    }
-
-    fn begin_transform(&mut self, workspace: &mut Workspace, point: PanelPoint) -> Start {
-        if self
-            .presented_snapshot
-            .as_ref()
-            .is_some_and(|frame| frame.mode != self.mode)
-        {
-            self.request_frames(1);
-            return Start::Rejected;
-        }
-        if self.mode == ViewportMode::ThreeD {
-            return self.spatial_start(workspace, point);
-        }
-        if self.presented_snapshot.as_ref().is_none_or(|frame| {
-            frame.stamp != workspace.preview_revision()
-                || Some(frame.stamp) != self.last_revision
-                || frame.selection != workspace.session().selection().entities()
-                || frame.tool != self.tool
-        }) {
-            self.request_frames(1);
-            return Start::Rejected;
-        }
-        let Some(gizmo) = self.active_gizmo(workspace.session()) else {
-            return Start::Miss;
-        };
-        let Some(drag) = gizmo.begin_drag(&self.camera_2d, self.tool, point) else {
-            return Start::Miss;
-        };
-        let id = workspace.active_tab().id;
-        match GizmoSelection2D::begin_in_workspace(&mut workspace.documents, id, gizmo, |p| {
-            self.scene.world_3d(p)
-        }) {
-            Ok(Some(selection)) => Start::Started(DragAction::Gizmo { drag, selection }),
-            Ok(None) => Start::Miss,
-            Err(error) => {
-                workspace.warn(error.to_string());
-                Start::Rejected
-            }
-        }
-    }
-
-    /// Handles pointer and keyboard interactions targeting the scene viewport node.
-    /// Returns `(changed, optional_selection)`.
-    pub fn handle_input(
-        &mut self,
-        tree: &mut UiTree,
-        viewport_node: NodeId,
-        event: &InputEvent,
-        response: &mut InputResponse,
-        workspace: &mut Workspace,
-    ) -> (bool, Option<Vec<EntityUuid>>) {
-        let device = response.pointer_device;
-        let scale = self.layout.map_or(1., |l| l.scale);
-        if self.cancel_if_resized(tree, viewport_node, scale, workspace) {
-            response.consumed = true;
-            return (true, None);
-        }
-        if let Some(DragAction::Fly { keys, .. }) = self.drag.as_mut().map(|d| &mut d.action)
-            && let InputEvent::KeyDown { stroke, .. } | InputEvent::KeyUp { stroke } = event
-            && let KeyCode::Character(c) = &stroke.key
-            && let Some(index) = ["w", "a", "s", "d"]
-                .iter()
-                .position(|key| c.eq_ignore_ascii_case(key))
-        {
-            let down = matches!(event, InputEvent::KeyDown { .. });
-            if down
-                && (response.consumed
-                    || response.suppressed
-                    || response.accepts_text
-                    || response.ime_owned
-                    || stroke.modifiers.ctrl
-                    || stroke.modifiers.meta
-                    || stroke.modifiers.alt)
-            {
-                return (false, None);
-            }
-            keys[index] = down;
-            response.consumed = true;
-            return (true, None);
-        }
-        if let Some(active) = &self.drag {
-            match event {
-                InputEvent::PointerDown { .. } => return (false, None),
-                InputEvent::PointerMove { id, .. }
-                | InputEvent::PointerUp { id, .. }
-                | InputEvent::PointerCancel { id }
-                    if device != active.device || *id != active.pointer =>
-                {
-                    return (false, None);
-                }
-                InputEvent::PointerUp { button, .. } if *button != active.button => {
-                    return (false, None);
-                }
-                _ => {}
-            }
-        }
-        let hit = response
-            .viewport_hit
-            .and_then(|(node, local)| (node == viewport_node).then_some(local));
-        let mut changed = false;
-        let mut new_selection = None;
-        if self.brushing() {
-            let pointer = match event {
-                InputEvent::PointerMove { .. }
-                | InputEvent::PointerDown { .. }
-                | InputEvent::PointerUp { .. } => hit.map(|p| PanelPoint(Vec2::from_array(p))),
-                InputEvent::PointerCancel { .. } | InputEvent::WindowFocus(false) => None,
-                _ => self.brush_pointer,
-            };
-            let alt = tree.input_modifiers().alt;
-            if self.brush_pointer != pointer || self.quick_erase != alt {
-                self.brush_pointer = pointer;
-                self.quick_erase = alt;
-                changed = true;
-                self.dirty = true;
-            }
-        }
-
-        if self.is_3d_game_camera() {
-            return (false, None);
-        }
-
-        match event {
-            InputEvent::Wheel { .. } | InputEvent::TrackpadScroll { .. } => {
-                if self.drag.as_ref().is_some_and(|d| {
-                    matches!(
-                        d.action,
-                        DragAction::Tiles { .. }
-                            | DragAction::Spatial(_)
-                            | DragAction::Marquee { .. }
-                    )
-                }) {
-                    response.consumed = true;
-                    return (false, None);
-                }
-                if let Some([lx, ly]) = hit
-                    && let Some([_, dy]) = event.scroll_delta()
-                    && dy != 0.0
-                {
-                    let factor = (-dy * 0.002).exp().clamp(0.5, 2.0);
-                    match self.mode {
-                        ViewportMode::TwoD => {
-                            let _ = self
-                                .camera_2d
-                                .zoom_at(PanelPoint(Vec2::new(lx, ly)), factor);
-                        }
-                        ViewportMode::ThreeD => {
-                            self.cancel_initial_frame();
-                            let _ = self.camera_3d.zoom(factor);
-                        }
-                    }
-                    self.dirty = true;
-                    response.consumed = true;
-                    changed = true;
-                }
-            }
-            InputEvent::PointerDown { id, button, .. }
-                if self.brushing()
-                    && !response.suppressed
-                    && hit.is_some()
-                    && matches!(button, PointerButton::Primary | PointerButton::Secondary)
-                    && selected_tilemap(workspace.session()).is_some() =>
-            {
-                response.consumed = true;
-                if let Some(layout) = read_layout(tree, viewport_node, scale) {
-                    self.start_brush(
-                        workspace,
-                        layout,
-                        tree.input_modifiers().shift,
-                        ActiveDragInput {
-                            device,
-                            pointer: *id,
-                            button: *button,
-                        },
-                        tree,
-                        viewport_node,
-                    );
-                }
-                self.dirty = true;
-                changed = true;
-            }
-            InputEvent::PointerDown { id, button, point }
-                if hit.is_some()
-                    && !response.suppressed
-                    && (matches!(button, PointerButton::Middle | PointerButton::Secondary)
-                        || (*button == PointerButton::Primary
-                            && self.mode == ViewportMode::ThreeD
-                            && tree.input_modifiers().alt)) =>
-            {
-                if tree.capture_pointer(
-                    CaptureRequest::pointer(PointerCapture {
-                        id: *id,
-                        button: *button,
-                        target: viewport_node,
-                        pointer_lock: false,
-                        cancel_on_escape: true,
-                    })
-                    .with_device(device),
-                ) {
-                    if self.mode == ViewportMode::ThreeD {
-                        self.cancel_initial_frame();
-                    }
-                    let last = Vec2::from_array(*point);
-                    let action = if *button == PointerButton::Secondary
-                        && self.mode == ViewportMode::ThreeD
-                    {
-                        DragAction::Fly {
-                            last,
-                            keys: [false; 4],
-                        }
-                    } else if *button == PointerButton::Primary {
-                        DragAction::Orbit3D { last }
-                    } else {
-                        DragAction::Pan { last }
-                    };
-                    self.drag = Some(ActiveDrag {
-                        device,
-                        pointer: *id,
-                        button: *button,
-                        action,
-                    });
-                    response.consumed = true;
-                }
-            }
-            InputEvent::PointerDown {
-                id,
-                button: PointerButton::Primary,
-                point,
-            } if !response.suppressed => {
-                if hit.is_some() {
-                    if self.mode == ViewportMode::ThreeD
-                        && let Some(frame) = self
-                            .presented_snapshot
-                            .as_ref()
-                            .filter(|s| Some(s.layout) == read_layout(tree, viewport_node, scale))
-                        && let Some(axis) = frame.orientation_axis_at(*point)
-                    {
-                        let changed = self.snap_orientation_axis(axis);
-                        response.consumed = true;
-                        return (changed, None);
-                    }
-                    let Some(frame) = self
-                        .presented_snapshot
-                        .as_ref()
-                        .filter(|s| Some(s.layout) == read_layout(tree, viewport_node, scale))
-                    else {
-                        self.request_frames(1);
-                        response.consumed = true;
-                        return (true, None);
-                    };
-                    let panel_pt = frame.layout.local(*point);
-                    let modifiers = tree.input_modifiers();
-                    let action = match self.begin_transform(workspace, panel_pt) {
-                        Start::Rejected => {
-                            response.consumed = true;
-                            return (true, None);
-                        }
-                        Start::Started(action) => Some(action),
-                        Start::Miss
-                            if self.mode == ViewportMode::ThreeD
-                                && self.tool == ToolMode::Select =>
-                        {
-                            self.presented_snapshot
-                                .clone()
-                                .map(|frame| DragAction::Marquee {
-                                    frame,
-                                    start: panel_pt,
-                                })
-                        }
-                        Start::Miss => None,
-                    };
-                    if let Some(action) = action {
-                        if tree.capture_pointer(
-                            CaptureRequest::pointer(PointerCapture {
-                                id: *id,
-                                button: PointerButton::Primary,
-                                target: viewport_node,
-                                pointer_lock: false,
-                                cancel_on_escape: true,
-                            })
-                            .with_device(response.pointer_device),
-                        ) {
-                            self.drag = Some(ActiveDrag {
-                                device,
-                                pointer: *id,
-                                button: PointerButton::Primary,
-                                action,
-                            });
-                        } else {
-                            action.finish(workspace, false);
-                        }
-                        response.consumed = true;
-                    } else {
-                        let picked = match self.mode {
-                            ViewportMode::TwoD => self.pick_2d(panel_pt),
-                            ViewportMode::ThreeD => self.pick_3d(panel_pt),
-                        };
-                        let next = if modifiers.shift {
-                            let mut list = workspace.session().selection().entities().to_vec();
-                            if let Some(entity) = picked {
-                                if let Some(pos) = list.iter().position(|e| *e == entity) {
-                                    list.remove(pos);
-                                } else {
-                                    list.push(entity);
-                                }
-                            }
-                            list
-                        } else {
-                            picked.into_iter().collect()
-                        };
-                        new_selection = Some(next);
-                        response.consumed = true;
-                        changed = true;
-                    }
-                }
-            }
-            InputEvent::PointerMove { point, .. } => {
-                let current = Vec2::new(point[0], point[1]);
-                let modifiers = tree.input_modifiers();
-                let snap = self.gizmo_snap(modifiers.shift);
-                match self.drag.as_mut().map(|drag| &mut drag.action) {
-                    Some(action @ DragAction::Tiles { .. }) => {
-                        action.sample_tiles(workspace, *point);
-                        self.dirty = true;
-                        changed = true;
-                        response.consumed = true;
-                    }
-                    Some(DragAction::Pan { last }) => {
-                        let delta = current - *last;
-                        *last = current;
-                        match self.mode {
-                            ViewportMode::TwoD => {
-                                let _ = self.camera_2d.pan(delta);
-                            }
-                            ViewportMode::ThreeD => {
-                                let _ = self.camera_3d.pan(delta);
-                            }
-                        }
-                        self.dirty = true;
-                        response.consumed = true;
-                        changed = true;
-                    }
-                    Some(DragAction::Fly { last, .. }) => {
-                        let _ = self.camera_3d.fly_look(current - *last);
-                        *last = current;
-                        self.dirty = true;
-                        changed = true;
-                        response.consumed = true;
-                    }
-                    Some(DragAction::Marquee { .. }) => {
-                        response.consumed = true;
-                    }
-                    Some(DragAction::Orbit3D { last }) => {
-                        let delta = current - *last;
-                        *last = current;
-                        let _ = self.camera_3d.orbit(delta);
-                        self.dirty = true;
-                        response.consumed = true;
-                        changed = true;
-                    }
-                    Some(action @ (DragAction::Spatial(_) | DragAction::Gizmo { .. })) => {
-                        changed = action.sample_gizmo(workspace, tree, viewport_node, *point, snap);
-                        self.dirty |= changed;
-                        response.consumed = true;
-                    }
-                    None => {}
-                }
-            }
-            InputEvent::PointerUp { .. }
-            | InputEvent::PointerCancel { .. }
-            | InputEvent::WindowFocus(false)
-            | InputEvent::KeyDown { .. }
-                if self.drag.is_some()
-                    && !matches!(event, InputEvent::KeyDown{stroke,..} if stroke.key != KeyCode::Escape) =>
-            {
-                let mut active = self.drag.take().expect("active pointer");
-                if let InputEvent::PointerUp { point, .. } = event {
-                    let shift = tree.input_modifiers().shift;
-                    match &mut active.action {
-                        action @ DragAction::Tiles { .. } => action.sample_tiles(workspace, *point),
-                        action @ (DragAction::Spatial(_) | DragAction::Gizmo { .. }) => {
-                            action.sample_gizmo(
-                                workspace,
-                                tree,
-                                viewport_node,
-                                *point,
-                                self.gizmo_snap(shift),
-                            );
-                        }
-                        DragAction::Marquee { frame, start }
-                            if frame.stamp == workspace.preview_revision() =>
-                        {
-                            new_selection =
-                                Some(frame.select(*start, frame.layout.local(*point), shift));
-                            changed = true;
-                        }
-                        _ => {}
-                    }
-                }
-                let _ = tree.release_pointer_capture_for_device(
-                    active.device,
-                    active.pointer,
-                    viewport_node,
-                );
-                if active
-                    .action
-                    .finish(workspace, matches!(event, InputEvent::PointerUp { .. }))
-                {
-                    self.dirty = true;
-                    changed = true;
-                }
-                response.consumed = true;
-            }
-            _ => {}
-        }
-
-        if let Ok(mut node) = tree.node_mut(viewport_node) {
-            let cursor = match self.drag.as_ref().map(|drag| &drag.action) {
-                Some(
-                    DragAction::Pan { .. } | DragAction::Fly { .. } | DragAction::Orbit3D { .. },
-                ) => CursorIcon::Grabbing,
-                Some(DragAction::Gizmo { .. } | DragAction::Spatial(_)) => CursorIcon::Move,
-                Some(DragAction::Tiles { .. } | DragAction::Marquee { .. }) => {
-                    CursorIcon::Crosshair
-                }
-                None if hit.is_some() => CursorIcon::Crosshair,
-                None => CursorIcon::Default,
-            };
-            let _ = node.set_cursor(Some(cursor));
-        }
-
-        (changed, new_selection)
     }
 }
 

@@ -5,7 +5,7 @@ use std::{
 
 use nara_app::{
     App, CoreStage, FixedSimSet, FixedTime, FixedUpdateSet, Plugin, PluginCategory,
-    PluginDeclaration, PluginError, PluginId, RealTime, SimClock, VirtualTime,
+    PluginDeclaration, PluginError, PluginId, RealTime, SimClock,
 };
 use nara_asset::{
     AssetAppExt, AssetDependencyEdge, AssetDependencyKind, AssetLoadContext, AssetLoader,
@@ -29,7 +29,9 @@ use super::{
 };
 
 mod activation;
+mod checkpoint;
 mod clock;
+mod events;
 mod fixed;
 mod output;
 mod portable;
@@ -391,7 +393,7 @@ impl Plugin for TimelinePlugin {
             .add_systems(
                 CoreStage::Update,
                 (
-                    prepare_frame.in_set(TimelineUpdateSet::Prepare),
+                    prepare::<false>.in_set(TimelineUpdateSet::Prepare),
                     commit.in_set(TimelineUpdateSet::Commit),
                 ),
             )?
@@ -427,7 +429,7 @@ fn install_fixed(app: &mut App) -> Result<(), PluginError> {
         .add_systems(
             CoreStage::FixedUpdate,
             (
-                prepare_fixed.in_set(TimelineUpdateSet::Prepare),
+                prepare::<true>.in_set(TimelineUpdateSet::Prepare),
                 commit.in_set(TimelineUpdateSet::Commit),
                 clean_up
                     .in_set(SpatialFixedSet::TimelineCleanup)
@@ -678,48 +680,33 @@ impl FromWorld for Players {
     }
 }
 
-fn prepare_fixed(world: &mut World, mut query: Local<Players>, scratch: Local<Vec<Entity>>) {
-    let time = world.resource::<FixedTime>();
-    let (tick, delta) = (time.tick(), time.delta());
-    output::reset(world);
-    world
-        .resource_mut::<TimelineRuntime>()
-        .fixed_messages
-        .begin(tick);
-    prepare(world, &mut query.0, scratch, true, |clock| {
-        (clock == SimClock::Fixed).then_some(delta)
-    });
-}
-
-fn prepare_frame(world: &mut World, mut query: Local<Players>, scratch: Local<Vec<Entity>>) {
-    let virtual_delta = world.resource::<VirtualTime>().delta;
-    let real = world.resource::<RealTime>();
-    let (frame, real_delta) = (real.frame, real.delta);
-    world
-        .resource_mut::<TimelineRuntime>()
-        .frame_messages
-        .begin(frame);
-    prepare(world, &mut query.0, scratch, false, |clock| match clock {
-        SimClock::Virtual => Some(virtual_delta),
-        SimClock::Real => Some(real_delta),
-        SimClock::Fixed => None,
-    });
-}
-
-fn prepare(
+fn prepare<const FIXED: bool>(
     world: &mut World,
-    query: &mut QueryState<Entity, With<TimelinePlayer>>,
+    mut query: Local<Players>,
     mut scratch: Local<Vec<Entity>>,
-    fixed: bool,
-    delta: impl Fn(SimClock) -> Option<Duration>,
 ) {
+    let deltas = crate::ClockDeltas::read::<FIXED>(world);
+    if FIXED {
+        let tick = world.resource::<FixedTime>().tick();
+        output::reset(world);
+        world
+            .resource_mut::<TimelineRuntime>()
+            .fixed_messages
+            .begin(tick);
+    } else {
+        let frame = world.resource::<RealTime>().frame;
+        world
+            .resource_mut::<TimelineRuntime>()
+            .frame_messages
+            .begin(frame);
+    }
     clean_up(world);
     scratch.clear();
-    scratch.extend(query.iter(world));
+    scratch.extend(query.0.iter(world));
     scratch.sort_unstable_by_key(|&e| crate::animation_order(world, e));
     world.resource_scope(|world, mut runtime: Mut<TimelineRuntime>| {
         let runtime = &mut *runtime;
-        let budget = if fixed {
+        let budget = if FIXED {
             &mut runtime.fixed_messages
         } else {
             &mut runtime.frame_messages
@@ -739,7 +726,7 @@ fn prepare(
             {
                 continue;
             }
-            let Some(delta) = delta(player.clock) else {
+            let Some(delta) = deltas.get(player.clock) else {
                 continue;
             };
             let sample = match PendingStep::new(world, entity, player, delta) {
@@ -903,322 +890,4 @@ fn clean_up(world: &mut World) {
             }
         }
     });
-}
-
-impl PendingStep {
-    fn apply(
-        self,
-        world: &mut World,
-        activations: &mut Activations,
-        current: &mut BTreeSet<Entity>,
-    ) {
-        let mut desired = BTreeMap::new();
-        let time = self.step.cursor.time;
-        for (track, data) in self.asset.tracks().iter().enumerate() {
-            if let TimelineTrack::Activation {
-                target,
-                intervals,
-                restore_on_stop,
-            } = data
-                && let Some(target) = resolve_target(world, self.entity, target)
-            {
-                if let Some(start) = self.initial_activation {
-                    let (start, active) = match start {
-                        InitialActivation::Fixed(cursor) => (
-                            Duration::from_nanos(cursor.nanos).as_secs_f64(),
-                            cursor.active(intervals),
-                        ),
-                        InitialActivation::Frame(time) => (time, active_at(intervals, time)),
-                    };
-                    if active == world.get::<Disabled>(target).is_some() {
-                        self.emit_activation(world, track, u32::MAX, target, start, active);
-                    }
-                }
-                desired.insert(
-                    target,
-                    Activation {
-                        active: self
-                            .step
-                            .fixed
-                            .map_or_else(|| active_at(intervals, time), |c| c.active(intervals)),
-                        restore: *restore_on_stop,
-                    },
-                );
-            }
-        }
-        activations.apply(world, self.entity, current, desired);
-        for &crossing in &self.step.crossings {
-            self.emit_crossing(world, crossing);
-        }
-        if self.step.finished {
-            self.emit(
-                world,
-                u32::MAX,
-                0,
-                TimelineOutput::Finished(TimelineFinished {
-                    entity: self.entity,
-                    timeline: self.controls.timeline,
-                    time_secs: time,
-                }),
-            );
-        }
-    }
-
-    fn emit_activation(
-        &self,
-        world: &mut World,
-        track: usize,
-        marker_index: u32,
-        target: Entity,
-        time_secs: f64,
-        active: bool,
-    ) {
-        self.emit(
-            world,
-            track as u32,
-            marker_index,
-            TimelineOutput::Activation(TimelineActivationEvent {
-                entity: self.entity,
-                timeline: self.controls.timeline,
-                track,
-                target,
-                time_secs,
-                active,
-            }),
-        );
-    }
-
-    fn emit_crossing(&self, world: &mut World, crossing: Crossing) {
-        let entity = self.entity;
-        let timeline = self.controls.timeline;
-        match (&self.asset.tracks()[crossing.track], crossing.kind) {
-            (TimelineTrack::Signal { name, markers }, CrossingKind::Marker(index)) => {
-                self.emit(
-                    world,
-                    crossing.track as u32,
-                    crossing.marker_index,
-                    TimelineOutput::Signal(TimelineSignalEvent {
-                        entity,
-                        timeline,
-                        track: name.clone(),
-                        marker: markers[index].clone(),
-                    }),
-                );
-            }
-            (TimelineTrack::AudioCue { markers }, CrossingKind::Marker(index)) => {
-                let marker = markers[index].clone();
-                let target = resolve_target(world, entity, &marker.target);
-                self.emit(
-                    world,
-                    crossing.track as u32,
-                    crossing.marker_index,
-                    TimelineOutput::AudioCue(TimelineAudioCueEvent {
-                        entity,
-                        timeline,
-                        target,
-                        marker,
-                    }),
-                );
-            }
-            (TimelineTrack::CameraCut { markers }, CrossingKind::Marker(index)) => {
-                let marker = markers[index].clone();
-                let camera = resolve_target(world, entity, &marker.camera);
-                self.emit(
-                    world,
-                    crossing.track as u32,
-                    crossing.marker_index,
-                    TimelineOutput::CameraCut(TimelineCameraCutEvent {
-                        entity,
-                        timeline,
-                        camera,
-                        marker,
-                        clock: self.controls.clock,
-                    }),
-                );
-            }
-            (TimelineTrack::Activation { target, .. }, CrossingKind::Activation(active)) => {
-                if let Some(target) = resolve_target(world, entity, target) {
-                    self.emit_activation(
-                        world,
-                        crossing.track,
-                        crossing.marker_index,
-                        target,
-                        crossing.time,
-                        active,
-                    );
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-impl nara_app::FixedCheckpoint for TimelinePlayer {
-    const KEY: &'static str = "nara.timeline.v1";
-    fn same_fixed_state(&self, saved: &Self) -> bool {
-        let seek = |seek: Seek| ((seek.time + 0.0).to_bits(), seek.fire_events);
-        self.clock == saved.clock
-            && self.timeline == saved.timeline
-            && self.state == saved.state
-            && (self.time_secs + 0.0).to_bits() == (saved.time_secs + 0.0).to_bits()
-            && (self.speed + 0.0).to_bits() == (saved.speed + 0.0).to_bits()
-            && self.loop_mode == saved.loop_mode
-            && self.sampling == saved.sampling
-            && self.revision == saved.revision
-            && self.fixed == saved.fixed
-            && self.rate == saved.rate
-            && self.incarnation == saved.incarnation
-            && self.ordinals == saved.ordinals
-            && self.cursor == saved.cursor
-            && self.seek.map(seek) == saved.seek.map(seek)
-            && self.error.as_ref().map(ToString::to_string)
-                == saved.error.as_ref().map(ToString::to_string)
-    }
-    fn fixed(&self) -> bool {
-        self.clock == SimClock::Fixed
-    }
-    fn related(&self, w: &World, e: Entity, out: &mut Vec<Entity>) {
-        if let Some(b) = w.get::<TimelineBindings>(e) {
-            out.extend(b.entities.values().chain(b.named.values()).copied());
-        }
-        if let Some(asset) = assets(w).get(self.timeline) {
-            for track in asset.tracks() {
-                if let TimelineTrack::Activation { target, .. }
-                | TimelineTrack::Property { target, .. } = track
-                    && let Some(target) = resolve_target(w, e, target)
-                {
-                    out.push(target);
-                }
-            }
-        }
-    }
-    fn encode(&self, w: &World, e: Entity, out: &mut nara_app::FixedBytes<'_>) {
-        crate::checkpoint::asset(w, self.timeline, out);
-        out.option(assets(w).get(self.timeline), |o, a| {
-            o.cached_asset_bytes(crate::checkpoint::key(w, self.timeline), |o| {
-                o.encoded_bytes(a.encode_cooked());
-            })
-        });
-        out.u64(self.incarnation.into());
-        out.option(self.fixed, |o, c| c.encode(o));
-        out.option(self.rate, |o, (n, d)| {
-            o.u64(n as u64);
-            o.u64(d.into());
-        });
-        out.len_prefix(self.ordinals.len());
-        for (&(track, marker), &next) in &self.ordinals {
-            out.u64(track.into());
-            out.u64(marker.into());
-            out.u64(next);
-        }
-        out.tag(self.state as u8);
-        out.f32(self.time_secs);
-        out.f32(self.speed);
-        out.tag(self.loop_mode as u8);
-        out.flag(self.sampling);
-        out.flag(self.revision.is_some());
-        out.option(self.cursor, |o, c| {
-            o.f64(c.time);
-            o.flag(c.ping_forward);
-            o.f64(c.correction);
-        });
-        out.option(self.seek, |o, s| {
-            o.f64(s.time);
-            o.flag(s.fire_events);
-        });
-        out.option(self.error.as_ref(), |o, e| o.text(&e.to_string()));
-        out.option(w.get::<TimelineBindings>(e), |o, b| {
-            o.len_prefix(b.entities.len());
-            for (id, &target) in &b.entities {
-                o.bytes(id.as_uuid().as_bytes());
-                o.entity(target);
-            }
-            o.len_prefix(b.named.len());
-            for (name, &target) in &b.named {
-                o.text(name);
-                o.entity(target);
-            }
-        });
-        w.resource::<TimelineRuntime>()
-            .activations
-            .encode(w, e, out);
-    }
-    fn encode_shared(w: &World, out: &mut nara_app::FixedBytes<'_>) {
-        out.option(w.get_resource::<TimelineOutputs>(), |o, v| v.encode(o));
-    }
-    fn capture_related_restore(w: &World, owners: &[Entity]) -> nara_app::FixedComponentRestore {
-        use nara_app::FixedRestorePhase;
-
-        let outputs = w.get_resource::<TimelineOutputs>().cloned();
-        let bindings = crate::checkpoint::save_components::<TimelineBindings>(w, owners);
-        let runtime = w.resource::<TimelineRuntime>();
-        let mut fixed: BTreeSet<_> = owners.iter().copied().collect();
-        fixed.extend(
-            runtime
-                .players
-                .iter()
-                .filter(|(_, p)| p.clock == SimClock::Fixed)
-                .map(|(&e, _)| e),
-        );
-        let activations = runtime.activations.snapshot(w, &fixed);
-        let discarded = w
-            .resource::<DiscardedPlayers>()
-            .0
-            .intersection(&fixed)
-            .copied()
-            .collect::<Vec<_>>();
-        let players: Vec<_> = runtime
-            .players
-            .iter()
-            .filter(|(e, _)| fixed.contains(e))
-            .map(|(&e, p)| (e, p.timeline, p.activations.clone()))
-            .collect();
-        Box::new(move |world, phase, extra| {
-            bindings(world, phase);
-            if phase == FixedRestorePhase::Finalize {
-                world.resource_mut::<DiscardedPlayers>().0.retain(|entity| {
-                    extra.binary_search(entity).is_err() || discarded.binary_search(entity).is_ok()
-                });
-            }
-            if phase != FixedRestorePhase::Write {
-                return Ok(());
-            }
-            if let Some(outputs) = &outputs {
-                output::reset(world);
-                world.insert_resource(outputs.clone());
-            }
-            world.resource_scope(|world, mut runtime: Mut<TimelineRuntime>| {
-                // Pose bindings are transient. Only rebuild fixed players.
-                let mut replaced = fixed.clone();
-                runtime.players.retain(|&e, p| {
-                    if p.clock != SimClock::Fixed && !fixed.contains(&e) {
-                        return true;
-                    }
-                    replaced.insert(e);
-                    p.pose = None;
-                    false
-                });
-                for (e, timeline, claims) in &players {
-                    runtime.players.insert(
-                        *e,
-                        RuntimePlayer {
-                            clock: SimClock::Fixed,
-                            timeline: *timeline,
-                            pose: None,
-                            activations: claims.clone(),
-                        },
-                    );
-                }
-                runtime.activations.restore(world, &replaced, &activations);
-                runtime.fixed_messages = MessageBudget::default();
-                runtime
-                    .pending
-                    .retain(|p| p.controls.clock != SimClock::Fixed);
-                let mut pending = world.resource_mut::<DiscardedPlayers>();
-                pending.0.retain(|e| !replaced.contains(e));
-                pending.0.extend(discarded.iter().copied());
-            });
-            Ok(())
-        })
-    }
 }
