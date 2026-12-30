@@ -3,6 +3,8 @@
 use std::collections::BTreeMap;
 const MAX_DIMENSION: u32 = 256;
 const MAX_VOXELS: usize = 4 * 1024 * 1024;
+const MAX_INSTANCES: usize = 65_536;
+const MAX_EXPANSION_WORK: usize = 262_144;
 const MAX_CHUNKS: usize = 65_536;
 const MAX_STRING: usize = 1 << 20;
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -698,6 +700,12 @@ impl VoxScene {
                 .models
                 .get(index as usize)
                 .ok_or(VoxError::MissingModel(index))?;
+            if model.voxels.is_empty() {
+                return Ok(());
+            }
+            if output.len() >= MAX_INSTANCES {
+                return Err(VoxError::Limit);
+            }
             budget = budget
                 .checked_sub(model.voxels.len())
                 .ok_or(VoxError::Limit)?;
@@ -707,6 +715,7 @@ impl VoxScene {
             } else {
                 model.size.map(|n| (n / 2) as i32)
             };
+            output.try_reserve(1).map_err(|_| VoxError::Limit)?;
             output.push(Instance {
                 model,
                 basis,
@@ -716,7 +725,15 @@ impl VoxScene {
             });
             Ok::<_, VoxError>(())
         };
+        // Charge nodes when scheduled, before growing the stack. Repeated DAG edges
+        // and even empty or unselected model references consume expansion work.
+        let mut remaining = MAX_EXPANSION_WORK;
+        let mut charge = |count| {
+            remaining = remaining.checked_sub(count).ok_or(VoxError::Limit)?;
+            Ok::<_, VoxError>(())
+        };
         if self.nodes.is_empty() {
+            charge(self.models.len())?;
             for i in 0..self.models.len() {
                 add(i as i32, IDENTITY, [0; 3])?
             }
@@ -728,18 +745,14 @@ impl VoxScene {
             .filter(|l| l.hidden)
             .map(|l| l.id)
             .collect();
+        charge(self.roots.len())?;
         let mut stack: Vec<_> = self
             .roots
             .iter()
             .rev()
             .map(|&id| (id, IDENTITY, [0; 3]))
             .collect();
-        let mut visits = 0;
         while let Some((id, b, t)) = stack.pop() {
-            visits += 1;
-            if visits + stack.len() > MAX_CHUNKS * 4 {
-                return Err(VoxError::Limit);
-            }
             match nodes.get(&id).ok_or(VoxError::MissingNode(id, id))? {
                 VoxNode::Transform(node) => {
                     if hidden.contains(&node.layer_id)
@@ -747,6 +760,7 @@ impl VoxScene {
                     {
                         continue;
                     }
+                    charge(1 + node.frames.len())?;
                     let f = node
                         .frames
                         .iter()
@@ -759,9 +773,11 @@ impl VoxScene {
                     stack.push((node.child, compose(b, r), transform(b, f.translation, t)?));
                 }
                 VoxNode::Group(node) => {
+                    charge(node.children.len())?;
                     stack.extend(node.children.iter().rev().map(|&child| (child, b, t)))
                 }
                 VoxNode::Shape(node) => {
+                    charge(node.models.len())?;
                     let mut keyed = None;
                     for (model, attrs) in &node.models {
                         if let Some(index) = attrs.get("_f") {
@@ -916,6 +932,38 @@ mod tests {
             .concat(),
             &[],
         )
+    }
+    fn repeated_dag(xyzi: &[u8], references: i32) -> VoxScene {
+        let mut chunks = vec![
+            chunk(b"SIZE", &ints(&[1; 3]), &[]),
+            chunk(b"XYZI", xyzi, &[]),
+        ];
+        // Ten shared levels visit one shape 1,024 times with a tiny DFS stack.
+        for id in 0..10 {
+            chunks.push(chunk(b"nGRP", &ints(&[id, 0, 2, id + 1, id + 1]), &[]));
+        }
+        let mut shape = ints(&[10, 0, references]);
+        shape.resize(shape.len() + references as usize * 8, 0);
+        chunks.push(chunk(b"nSHP", &shape, &[]));
+        parse(&file(chunks)).unwrap()
+    }
+    #[test]
+    fn empty_model_dag_charges_every_reference_without_allocating_instances() {
+        let empty = ints(&[0]);
+        let scene = repeated_dag(&empty, 128);
+        assert_eq!(scene.instances(0).unwrap().capacity(), 0);
+        assert!(matches!(
+            repeated_dag(&empty, 256).samples(0),
+            Err(VoxError::Limit)
+        ));
+    }
+    #[test]
+    fn nonempty_dag_limits_instances_independently_of_voxel_count() {
+        let single = [1, 0, 0, 0, 0, 0, 0, 1];
+        assert!(matches!(
+            repeated_dag(&single, 65).instances(0),
+            Err(VoxError::Limit)
+        ));
     }
     #[test]
     fn scene_and_palette() {
