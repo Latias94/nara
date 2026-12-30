@@ -493,6 +493,7 @@ mod rapier_platformer {
                 )
             };
             run(PlatformerSweep {
+                world: self,
                 shape,
                 config,
                 length_unit: self.pixels_per_meter(),
@@ -505,6 +506,7 @@ mod rapier_platformer {
     }
 
     struct PlatformerSweep<'a> {
+        world: &'a RapierWorld2d,
         shape: &'a SharedShape,
         config: PlatformerConfig,
         length_unit: f32,
@@ -516,6 +518,7 @@ mod rapier_platformer {
 
     #[derive(Clone, Copy)]
     struct GroundHit {
+        rank: nara_physics::HitRank<crate::simulation::BodyOrder>,
         collider: ColliderHandle,
         time_of_impact: f32,
         normal: Vector,
@@ -527,7 +530,7 @@ mod rapier_platformer {
     impl GroundHit {
         fn nearer(first: Option<Self>, second: Option<Self>) -> Option<Self> {
             match (first, second) {
-                (Some(first), Some(second)) if first.time_of_impact <= second.time_of_impact => {
+                (Some(first), Some(second)) if first.rank.compare(&second.rank).is_le() => {
                     Some(first)
                 }
                 (first, second) => second.or(first),
@@ -664,6 +667,7 @@ mod rapier_platformer {
                 queries.with_filter(queries.filter.exclude_collider(handle))
             };
             Self {
+                world: self.world,
                 shape: self.shape,
                 config: self.config,
                 length_unit: self.length_unit,
@@ -746,7 +750,6 @@ mod rapier_platformer {
         ) -> SweepMovement {
             let config = self.config;
             let up = native_vector(config.up);
-            let shape = self.shape.as_ref();
             let mut translation = Vector::ZERO;
             let mut remaining = desired;
             let mut previous = Vector::ZERO;
@@ -765,11 +768,13 @@ mod rapier_platformer {
                 }
                 let dir = remaining / dist;
                 let current_pose = Pose::from_translation(translation) * pose;
-                let Some((handle, hit)) = self.solids.cast_shape(
+                let Some((handle, hit)) = self.world.stable_cast(
+                    &self.solids,
+                    self.shape,
                     &current_pose,
                     dir,
-                    shape,
                     cast_options(config.margin, dist),
+                    up,
                 ) else {
                     translation += remaining;
                     break;
@@ -1004,18 +1009,35 @@ mod rapier_platformer {
             distance: f32,
         ) -> Option<GroundHit> {
             let options = cast_options(self.config.margin, distance);
-            let solid = solids
-                .cast_shape(pose, direction, self.shape.as_ref(), options)
-                .map(|(collider, hit)| {
+            let solid = self
+                .world
+                .stable_cast(
+                    solids,
+                    self.shape,
+                    pose,
+                    direction,
+                    options,
+                    native_vector(self.config.up),
+                )
+                .and_then(|(collider, hit)| {
                     let hit_pose = Pose::from_translation(direction * hit.time_of_impact) * *pose;
-                    GroundHit {
+                    let normal = self.refine_hit_normal(collider, &hit, &hit_pose, direction);
+                    Some(GroundHit {
+                        rank: nara_physics::HitRank {
+                            distance: hit.time_of_impact,
+                            quality: normal.dot(native_vector(self.config.up)),
+                            order: self
+                                .world
+                                .body_order_key(self.world.collider_entity(collider)?),
+                            part: hit.subshape1,
+                        },
                         collider,
                         time_of_impact: hit.time_of_impact,
-                        normal: self.refine_hit_normal(collider, &hit, &hit_pose, direction),
+                        normal,
                         point: hit.witness1,
                         rise_to_top: 0.0,
                         outward: native_vector(self.config.up),
-                    }
+                    })
                 });
             let one_way = self.one_way.and_then(|mut queries| {
                 queries.filter.flags |= solids.filter.flags & QueryFilterFlags::EXCLUDE_DYNAMIC;
@@ -1115,6 +1137,10 @@ mod rapier_platformer {
                 if only.is_some_and(|only| only != handle) {
                     continue;
                 }
+                let Some(entity) = self.world.collider_entity(handle) else {
+                    continue;
+                };
+                let order = self.world.body_order_key(entity);
                 let collider_pose = collider.position();
                 let surface = self.surfaces.surface(handle);
                 let outward = surface.map_or(up, |surface| surface.normal(collider_pose));
@@ -1150,6 +1176,12 @@ mod rapier_platformer {
                             return;
                         }
                         Some(GroundHit {
+                            rank: nara_physics::HitRank {
+                                distance: 0.,
+                                quality: hit.normal1.dot(up),
+                                order,
+                                part: index,
+                            },
                             collider: handle,
                             time_of_impact: 0.0,
                             point: hit.point1,
@@ -1170,6 +1202,12 @@ mod rapier_platformer {
                         .ok()
                         .flatten()
                         .map(|hit| GroundHit {
+                            rank: nara_physics::HitRank {
+                                distance: hit.time_of_impact,
+                                quality: (part_pose.rotation * hit.normal1).dot(up),
+                                order,
+                                part: index,
+                            },
                             collider: handle,
                             time_of_impact: hit.time_of_impact,
                             normal: part_pose.rotation * hit.normal1,
@@ -1187,10 +1225,7 @@ mod rapier_platformer {
                                 && hit.normal.dot(direction) < -motion_epsilon))
                         && (matches!(cast, SupportCast::OneWayMovement)
                             || hit.normal.dot(up) >= GROUND_DOT)
-                        && nearest.is_none_or(|old| {
-                            (hit.time_of_impact, handle.into_raw_parts())
-                                < (old.time_of_impact, old.collider.into_raw_parts())
-                        })
+                        && nearest.is_none_or(|old| hit.rank.compare(&old.rank).is_lt())
                     {
                         nearest = Some(hit);
                     }

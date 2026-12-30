@@ -1,6 +1,39 @@
 use nara_app::{FixedBytes, FixedCheckpoint};
 use nara_ecs::{Component, Entity, World};
 
+/// Select the writer before restoring interpolation or applying an authored edit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PoseSource {
+    Teleport,
+    Motor,
+    ExternalEdit,
+    Simulation,
+}
+
+impl PoseSource {
+    pub const fn resolve(teleport: bool, motor: bool, edited: bool) -> Self {
+        if teleport {
+            Self::Teleport
+        } else if motor {
+            Self::Motor
+        } else if edited {
+            Self::ExternalEdit
+        } else {
+            Self::Simulation
+        }
+    }
+}
+
+/// Shape-space decision. The residual tracks rounding of the adjustable half-height,
+/// independently of the world-space position error accumulated by each motor.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PostureAdjustment {
+    pub target_height: f32,
+    pub next_half: f32,
+    pub clearance: f32,
+    remainder: f64,
+}
+
 /// Optional fixed-step motor posture for upright boxes and Y capsules. Heights include
 /// both caps. The collider stores the current height. Restore this component, the
 /// collider, controller and transform alongside a physics checkpoint.
@@ -14,7 +47,11 @@ pub struct CharacterPosture {
     pub crouching: bool,
     /// Updated by the motor independently of movement ceiling hits.
     pub stand_blocked: bool,
+    half_remainder: f64,
 }
+
+/// The last word preserves the exact half-height residual.
+pub type PostureSnapshot = (f32, f32, Option<f32>, bool, bool, u64);
 
 impl CharacterPosture {
     #[must_use]
@@ -25,11 +62,45 @@ impl CharacterPosture {
             speed: None,
             crouching: false,
             stand_blocked: false,
+            half_remainder: 0.0,
         }
     }
 
-    /// Returns the next full height, or None for an invalid configuration.
-    pub fn next_height(self, current: f32, minimum: f32, seconds: f32) -> Option<f32> {
+    pub fn snapshot(self) -> Option<PostureSnapshot> {
+        let state = (
+            self.standing_height,
+            self.crouched_height,
+            self.speed,
+            self.crouching,
+            self.stand_blocked,
+            self.half_remainder.to_bits(),
+        );
+        Self::from_snapshot(state).map(|_| state)
+    }
+
+    pub fn from_snapshot(state: PostureSnapshot) -> Option<Self> {
+        let (standing_height, crouched_height, speed, crouching, stand_blocked, bits) = state;
+        let half_remainder = f64::from_bits(bits);
+        (standing_height.is_finite()
+            && standing_height > crouched_height
+            && crouched_height > 0.
+            && speed.is_none_or(|s| s.is_finite() && s > 0.)
+            && half_remainder.abs() <= f64::from(f32::MAX) * f64::from(f32::EPSILON)
+            && (!stand_blocked || half_remainder == 0.))
+            .then_some(Self {
+                standing_height,
+                crouched_height,
+                speed,
+                crouching,
+                stand_blocked,
+                half_remainder,
+            })
+    }
+
+    /// Check the requested pose in full before committing any part of a rise.
+    pub fn adjustment(self, half: f32, radius: f32, seconds: f32) -> Option<PostureAdjustment> {
+        let minimum = 2.0 * radius;
+        let current = 2.0 * (half + radius);
         if !(self.standing_height.is_finite()
             && self.standing_height > self.crouched_height
             && self.crouched_height > 0.0
@@ -46,14 +117,35 @@ impl CharacterPosture {
         } else {
             self.standing_height
         };
-        match self.speed {
-            None => Some(target),
+        let goal = target * 0.5 - radius;
+        let delta = f64::from(goal) - f64::from(half);
+        let pending = match self.speed {
+            None => delta,
             Some(speed) if speed.is_finite() && speed > 0.0 => {
-                let step = speed * seconds;
-                Some(target.clamp(current - step, current + step))
+                let step = f64::from(speed) * f64::from(seconds) * 0.5;
+                self.half_remainder + step.copysign(delta)
             }
-            _ => None,
-        }
+            _ => return None,
+        };
+        // Keep the residual separate from the absolute height until rounding. Even
+        // increments below the precision of an f64 sum at this height accumulate.
+        let change = pending.clamp(delta.min(0.), delta.max(0.));
+        let next_half = (f64::from(half) + change) as f32;
+        Some(PostureAdjustment {
+            target_height: target,
+            next_half,
+            clearance: 2.0 * (goal - half).max(0.0),
+            remainder: if next_half == goal {
+                0.
+            } else {
+                pending - (f64::from(next_half) - f64::from(half))
+            },
+        })
+    }
+
+    pub fn commit_adjustment(&mut self, step: PostureAdjustment, blocked: bool) {
+        self.stand_blocked = blocked;
+        self.half_remainder = if blocked { 0.0 } else { step.remainder };
     }
 }
 
@@ -106,7 +198,7 @@ impl CharacterPush {
 }
 
 impl FixedCheckpoint for CharacterPosture {
-    const KEY: &'static str = "nara.character-posture.v1";
+    const KEY: &'static str = "nara.character-posture.v2";
     fn same_fixed_state(&self, saved: &Self) -> bool {
         self == saved
     }
@@ -115,6 +207,7 @@ impl FixedCheckpoint for CharacterPosture {
         out.option(self.speed, |out, speed| out.f32(speed));
         out.flag(self.crouching);
         out.flag(self.stand_blocked);
+        out.u64(self.half_remainder.to_bits());
     }
 }
 
@@ -141,6 +234,58 @@ impl CharacterPush {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn posture_snapshot_is_bit_exact_and_rejects_invalid_settings() {
+        let mut state = CharacterPosture::new(2., 1.).snapshot().unwrap();
+        for bits in [(-0.0_f64).to_bits(), 1, (-1e-9_f64).to_bits()] {
+            state.5 = bits;
+            assert_eq!(
+                CharacterPosture::from_snapshot(state).unwrap().snapshot(),
+                Some(state)
+            );
+        }
+        for bits in [
+            f64::NAN.to_bits(),
+            f64::INFINITY.to_bits(),
+            f64::MAX.to_bits(),
+        ] {
+            state.5 = bits;
+            assert!(CharacterPosture::from_snapshot(state).is_none());
+        }
+        state.5 = 0;
+        state.2 = Some(-1.);
+        assert!(CharacterPosture::from_snapshot(state).is_none());
+    }
+    #[test]
+    fn pending_writers_preempt_lower_priority_sources() {
+        use PoseSource::*;
+        for (inputs, source) in [
+            ((true, true, true), Teleport),
+            ((false, true, true), Motor),
+            ((false, false, true), ExternalEdit),
+            ((false, false, false), Simulation),
+        ] {
+            let (teleport, motor, edited) = inputs;
+            assert_eq!(PoseSource::resolve(teleport, motor, edited), source);
+        }
+    }
+
+    #[test]
+    fn slow_posture_accounts_for_rounding_in_both_directions() {
+        let mut posture = CharacterPosture::new(3., 1.);
+        posture.speed = Some(1e-7);
+        let mut half = 1.;
+        for crouching in [false, true] {
+            posture.crouching = crouching;
+            for _ in 0..1000 {
+                let step = posture.adjustment(half, 0., 0.1).unwrap();
+                posture.commit_adjustment(step, false);
+                half = step.next_half;
+            }
+            assert_eq!(half, if crouching { 1. } else { 1.000005 });
+        }
+    }
+
     #[test]
     fn push_is_bounded_and_rejects_invalid_inputs() {
         let push = CharacterPush {

@@ -197,26 +197,18 @@ impl FixedInput for nara_physics3d::Sleeping3d {
 }
 
 impl FixedInput for CharacterPosture {
-    type Value = (f32, f32, Option<f32>, bool, bool);
+    type Value = nara_physics::PostureSnapshot;
     fn value(&self) -> Result<Self::Value, NetError> {
-        Ok((
-            self.standing_height,
-            self.crouched_height,
-            self.speed,
-            self.crouching,
-            self.stand_blocked,
-        ))
+        self.snapshot().ok_or_else(invalid_posture)
     }
-    fn install(&mut self, values: Self::Value) -> Result<(), NetError> {
-        (
-            self.standing_height,
-            self.crouched_height,
-            self.speed,
-            self.crouching,
-            self.stand_blocked,
-        ) = values;
+    fn install(&mut self, state: Self::Value) -> Result<(), NetError> {
+        *self = Self::from_snapshot(state).ok_or_else(invalid_posture)?;
         Ok(())
     }
+}
+
+fn invalid_posture() -> NetError {
+    NetError::PortableCheckpoint("invalid character posture".into())
 }
 
 impl FixedInput for CharacterPush {

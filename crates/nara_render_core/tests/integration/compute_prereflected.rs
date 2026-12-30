@@ -86,7 +86,14 @@ fn checks_core_and_reduced_device_workgroup_limits() {
 
 #[test]
 fn checks_binding_indices_buffer_sizes_and_all_stage_counts() {
-    const ALL: Entry = Entry {
+    use nara_render_core::{
+        gpu::compute::TypedComputeEntry,
+        shader::{
+            ComputeShaderBinding as B, ComputeShaderBindingKind as K,
+            ComputeShaderStorageAccess as A,
+        },
+    };
+    const SLOTS: Entry = Entry {
         bindings: &[
             INPUT,
             OUTPUT,
@@ -108,6 +115,38 @@ fn checks_binding_indices_buffer_sizes_and_all_stage_counts() {
         ],
         ..ENTRY
     };
+    assert!(matches!(
+        SPEC.validate_prereflected(&Limits::default(), &SLOTS),
+        Err(WgpuRenderError::Validation(_))
+    ));
+    const ALL: TypedComputeEntry = TypedComputeEntry::new(
+        SLOTS,
+        &[
+            B {
+                group: 0,
+                binding: 1,
+                kind: K::SampledTexture {
+                    view: K::D2,
+                    sample: K::FLOAT,
+                    multisampled: false,
+                },
+            },
+            B {
+                group: 0,
+                binding: 2,
+                kind: K::StorageTexture {
+                    view: K::D2,
+                    format: K::RGBA8UNORM,
+                    access: A::WriteOnly,
+                },
+            },
+            B {
+                group: 0,
+                binding: 3,
+                kind: K::Sampler { comparison: false },
+            },
+        ],
+    );
     assert!(SPEC.validate_prereflected(&Limits::default(), &ALL).is_ok());
     for limits in [
         Limits {
@@ -168,4 +207,163 @@ fn checks_binding_indices_buffer_sizes_and_all_stage_counts() {
         ..Default::default()
     };
     assert!(SPEC.validate_prereflected(&browser, &ALL).is_ok());
+}
+
+#[cfg(feature = "shader-reflect")]
+#[test]
+fn compute_handle_abi_agrees_across_static_dynamic_and_cooked_entries() {
+    use nara_render_core::{
+        gpu::compute::TypedComputeEntry,
+        shader::{
+            ComputeShaderAsset, ComputeShaderBinding as B, ComputeShaderBindingKind as K,
+            ComputeShaderStorageAccess as A,
+        },
+    };
+    const SOURCE: &str = "
+        @group(0) @binding(0) var tex: texture_2d<f32>;
+        @group(0) @binding(1) var smp: sampler;
+        @group(0) @binding(2) var depth: texture_depth_2d_array;
+        @group(0) @binding(3) var cmp: sampler_comparison;
+        @group(0) @binding(4) var output_tex: texture_storage_3d<rgba8unorm, write>;
+        @group(0) @binding(5) var ms: texture_multisampled_2d<u32>;
+        @compute @workgroup_size(1) fn main() {
+            _ = depth; _ = cmp; _ = ms;
+            textureStore(output_tex,vec3i(0),textureSampleLevel(tex,smp,vec2f(0.),0.));
+        }";
+    const fn binding(binding: u32, kind: Kind) -> Binding {
+        Binding {
+            group: 0,
+            binding,
+            kind,
+        }
+    }
+    const fn handle(binding: u32, kind: K) -> B {
+        B {
+            group: 0,
+            binding,
+            kind,
+        }
+    }
+    const TYPED: TypedComputeEntry = TypedComputeEntry::new(
+        Entry {
+            entry_point: "main",
+            workgroup_size: [1; 3],
+            workgroup_storage_bytes: 0,
+            bindings: &[
+                binding(0, Kind::SampledTexture),
+                binding(1, Kind::Sampler),
+                binding(2, Kind::SampledTexture),
+                binding(3, Kind::Sampler),
+                binding(4, Kind::StorageTexture(ComputeStorageAccess::WriteOnly)),
+                binding(5, Kind::SampledTexture),
+            ],
+        },
+        &[
+            handle(
+                0,
+                K::SampledTexture {
+                    view: K::D2,
+                    sample: K::FILTERABLE_FLOAT,
+                    multisampled: false,
+                },
+            ),
+            handle(1, K::Sampler { comparison: false }),
+            handle(
+                2,
+                K::SampledTexture {
+                    view: K::D2_ARRAY,
+                    sample: K::DEPTH,
+                    multisampled: false,
+                },
+            ),
+            handle(3, K::Sampler { comparison: true }),
+            handle(
+                4,
+                K::StorageTexture {
+                    view: K::D3,
+                    format: K::RGBA8UNORM,
+                    access: A::WriteOnly,
+                },
+            ),
+            handle(
+                5,
+                K::SampledTexture {
+                    view: K::D2,
+                    sample: K::UINT,
+                    multisampled: true,
+                },
+            ),
+        ],
+    );
+    let spec = ComputePipelineSpec {
+        source: SOURCE,
+        ..SPEC
+    };
+    let limits = Limits::default();
+    let expected = spec.check_static(&limits, &TYPED).unwrap();
+    let dynamic = spec.reflect(&limits).unwrap();
+    let asset =
+        ComputeShaderAsset::from_cooked(&ComputeShaderAsset::cook_wgsl(SOURCE).unwrap()).unwrap();
+    assert_eq!(asset.primary_entry().bindings, TYPED.resources);
+    let cooked = spec
+        .check_asset_entry(&limits, asset.primary_entry())
+        .unwrap();
+    assert_eq!(expected.resources, dynamic.resources);
+    assert_eq!(expected.resources, cooked.resources);
+    for (from, to, index) in [
+        (
+            "textureSampleLevel(tex,smp,vec2f(0.),0.)",
+            "textureLoad(tex,vec2i(0),0)",
+            0,
+        ),
+        ("texture_depth_2d_array", "texture_depth_cube", 2),
+        ("texture_depth_2d_array", "texture_2d_array<f32>", 2),
+        ("sampler_comparison", "sampler", 3),
+        ("rgba8unorm", "rgba16float", 4),
+        ("texture_multisampled_2d<u32>", "texture_2d<u32>", 5),
+        (
+            "texture_multisampled_2d<u32>",
+            "texture_multisampled_2d<i32>",
+            5,
+        ),
+    ] {
+        let source = SOURCE
+            .replace(from, to)
+            .replace("_ = depth;", "_ = smp; _ = depth;");
+        let changed = ComputePipelineSpec {
+            source: &source,
+            ..spec
+        };
+        let dynamic = changed.reflect(&limits).unwrap();
+        let asset =
+            ComputeShaderAsset::from_cooked(&ComputeShaderAsset::cook_wgsl(&source).unwrap())
+                .unwrap();
+        let cooked = changed
+            .check_asset_entry(&limits, asset.primary_entry())
+            .unwrap();
+        assert_eq!(dynamic.groups, expected.groups);
+        assert_eq!(dynamic.resources, cooked.resources);
+        assert_ne!(
+            dynamic.resources[&(0, index)],
+            expected.resources[&(0, index)]
+        );
+    }
+    const BAD: &[&[B]] = &[
+        &[],
+        &[handle(0, K::Sampler { comparison: false })],
+        &[handle(
+            4,
+            K::StorageTexture {
+                view: K::D3,
+                format: K::RGBA8UNORM,
+                access: A::ReadOnly,
+            },
+        )],
+    ];
+    for &resources in BAD {
+        assert!(
+            spec.check_static(&limits, &TypedComputeEntry::new(*TYPED, resources))
+                .is_err()
+        );
+    }
 }

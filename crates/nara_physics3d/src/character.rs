@@ -326,6 +326,7 @@ mod rapier_impl {
             let pose = validate_sweep(&rapier.shape, pose, displacement)?;
             self.with_queries(filter, |queries| {
                 rapier.sweep(
+                    self,
                     queries,
                     pose,
                     native_vector(displacement),
@@ -360,11 +361,18 @@ mod rapier_impl {
             }
             let mut hits = Vec::new();
             let movement = self.with_queries_matching(filter, &include, |queries| {
-                rapier.sweep(queries, pose, native_vector(displacement), seconds, |hit| {
-                    if push.is_some() {
-                        hits.push(hit);
-                    }
-                })
+                rapier.sweep(
+                    self,
+                    queries,
+                    pose,
+                    native_vector(displacement),
+                    seconds,
+                    |hit| {
+                        if push.is_some() {
+                            hits.push(hit);
+                        }
+                    },
+                )
             })?;
             if let Some(push) = push {
                 self.push_hits(push, &hits);
@@ -377,23 +385,15 @@ mod rapier_impl {
 
     #[derive(Clone, Copy)]
     struct GroundHit {
+        rank: nara_physics::HitRank<nara_scene::EntityOrderKey>,
         collider: ColliderHandle,
         normal: Vector,
         point: Vector,
-        distance: f32,
     }
 
     impl GroundHit {
-        fn prefer(self, other: Self, up: Vector) -> Self {
-            if (
-                other.distance,
-                -other.normal.dot(up),
-                other.collider.into_raw_parts(),
-            ) < (
-                self.distance,
-                -self.normal.dot(up),
-                self.collider.into_raw_parts(),
-            ) {
+        fn prefer(self, other: Self) -> Self {
+            if other.rank.compare(&self.rank).is_lt() {
                 other
             } else {
                 self
@@ -416,6 +416,7 @@ mod rapier_impl {
     impl RapierCharacter3d {
         fn sweep(
             &self,
+            world: &RapierWorld3d,
             queries: QueryPipeline<'_>,
             pose: Pose,
             desired: Vector,
@@ -427,7 +428,32 @@ mod rapier_impl {
             let mut sweep_segment = |query: &QueryPipeline, pose: &Pose, desired| {
                 let mut incident = IncidentMotion::new(desired, seconds);
                 self.native
-                    .move_shape(0.0, query, self.shape.as_ref(), pose, desired, |hit| {
+                    .move_shape(0.0, query, self.shape.as_ref(), pose, desired, |mut hit| {
+                        // Resolve reported obstacles and push recipients across equal-TOI contacts.
+                        let direction = hit.translation_remaining.try_normalize().or_else(|| {
+                            (hit.translation_applied - incident.previous).try_normalize()
+                        });
+                        if let Some(direction) = direction {
+                            let start = Pose::from_translation(incident.previous) * *pose;
+                            let options = rapier3d::parry::query::ShapeCastOptions {
+                                target_distance: self.margin,
+                                stop_at_penetration: false,
+                                max_time_of_impact: hit.hit.time_of_impact.next_up(),
+                                compute_impact_geometry_on_penetration: true,
+                            };
+                            if let Some((handle, candidate)) = world.stable_cast(
+                                query,
+                                &self.shape,
+                                &start,
+                                direction,
+                                options,
+                                up,
+                            ) && candidate.time_of_impact == hit.hit.time_of_impact
+                            {
+                                hit.handle = handle;
+                                hit.hit = candidate;
+                            }
+                        }
                         movement.collision_count += 1;
                         let collider = query.colliders.get(hit.handle);
                         let normal = collider.map_or(hit.hit.normal1, |collider| {
@@ -451,7 +477,7 @@ mod rapier_impl {
                     })
             };
 
-            let starting_ground = self.ground(&queries, &pose, None);
+            let starting_ground = self.ground(world, &queries, &pose, None);
             let vertical = up * desired.dot(up);
             let horizontal = desired - vertical;
             let non_slip_ground = starting_ground.filter(|support| {
@@ -474,7 +500,8 @@ mod rapier_impl {
                     && desired.dot(up) < 0.0
                     && !swept.is_sliding_down_slope
                     && non_slip_ground.is_some_and(|support| {
-                        support.distance >= 0.0 && support.distance <= self.margin + 1.0e-4
+                        support.rank.distance >= 0.0
+                            && support.rank.distance <= self.margin + 1.0e-4
                     });
                 let translation = if settled_idle {
                     Vector::ZERO
@@ -490,7 +517,7 @@ mod rapier_impl {
             let mut ground = if taking_off {
                 None
             } else {
-                self.ground(&queries, &end, None)
+                self.ground(world, &queries, &end, None)
             };
             let mut carry = Vector::ZERO;
             if let Some(support) = starting_ground
@@ -509,13 +536,13 @@ mod rapier_impl {
                     carry = carried.translation;
                     sliding |= carried.is_sliding_down_slope;
                     let carried_end = Pose::from_translation(carry) * end;
-                    ground = self.ground(&obstacles, &carried_end, None);
+                    ground = self.ground(world, &obstacles, &carried_end, None);
                     if !taking_off {
                         let relative_end = Pose::from_translation(carry - displacement) * end;
                         if let Some(hit) =
-                            self.ground(&queries, &relative_end, Some(support.collider))
+                            self.ground(world, &queries, &relative_end, Some(support.collider))
                         {
-                            ground = Some(ground.map_or(hit, |other| hit.prefer(other, up)));
+                            ground = Some(ground.map_or(hit, |other| hit.prefer(other)));
                         }
                     }
                 }
@@ -564,6 +591,7 @@ mod rapier_impl {
 
         fn ground(
             &self,
+            world: &RapierWorld3d,
             queries: &QueryPipeline,
             pose: &Pose,
             only: Option<ColliderHandle>,
@@ -576,6 +604,9 @@ mod rapier_impl {
                 if only.is_some_and(|only| only != handle) {
                     continue;
                 }
+                let Some(entity) = world.collider_entity(handle) else {
+                    continue;
+                };
                 manifolds.clear();
                 let relative = collider.position().inv_mul(pose);
                 if DefaultQueryDispatcher
@@ -601,13 +632,17 @@ mod rapier_impl {
                             .filter(|point| point.dist <= prediction)
                     {
                         let hit = GroundHit {
+                            rank: nara_physics::HitRank {
+                                distance: point.dist,
+                                quality: normal.dot(self.native.up),
+                                order: world.entity_order(entity),
+                                part: manifold.subshape1,
+                            },
                             collider: handle,
                             normal,
                             point: part * point.local_p1,
-                            distance: point.dist,
                         };
-                        ground =
-                            Some(ground.map_or(hit, |other| hit.prefer(other, self.native.up)));
+                        ground = Some(ground.map_or(hit, |other| hit.prefer(other)));
                     }
                 }
             }

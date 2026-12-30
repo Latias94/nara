@@ -63,7 +63,7 @@ pub(crate) fn step_physics(
     (bodies, disabled, area_inputs, mut drop_throughs): StepQueries,
     joints: JointInputs,
     mut messages: PhysicsMessages2d<'_>,
-    mut commands: Commands,
+    (teleports, mut commands): (Query<nara_ecs::Entity, With<crate::Teleport2d>>, Commands),
     mut scratch: BackendStepScratch,
 ) -> Result<(), nara_ecs::BevyError> {
     let physics = &mut *physics;
@@ -109,6 +109,16 @@ pub(crate) fn step_physics(
                 time.tick(),
             );
         }
+    }
+    // Backends consume the marker only on success. Run after their deferred removals.
+    for entity in &teleports {
+        commands.queue(move |world: &mut nara_ecs::World| {
+            if world.get::<crate::Teleport2d>(entity).is_none() {
+                world
+                    .resource_mut::<PhysicsWorld2d>()
+                    .remove_posture_residual(entity);
+            }
+        });
     }
     #[cfg(feature = "reelback")]
     if physics.is_networked_baryx() {

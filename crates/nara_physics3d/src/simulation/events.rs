@@ -142,14 +142,8 @@ impl RapierWorld3d {
                 let geometry = ContactGeometry::read(&self.native.colliders, first, second, None);
                 self.contact_pair(first, second, true, geometry)
             });
-        let mut contacts: Vec<_> = solids.chain(sensors).collect();
-        contacts.sort_unstable_by_key(|pair| {
-            (
-                self.entity_order(pair.a),
-                self.entity_order(pair.b),
-                pair.is_sensor,
-            )
-        });
+        let mut contacts = Vec::new();
+        nara_physics::merge_contacts(&mut contacts, solids, sensors, |e| self.entity_order(e));
         contacts
     }
 
@@ -302,22 +296,26 @@ impl RapierEvents {
     }
 
     fn collect_contacts(&mut self, physics: &mut RapierWorld3d) {
-        for (event, geometry) in self
-            .collector
-            .collisions
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .drain(..)
-        {
-            let is_sensor = event.sensor();
-            let Some(pair) =
-                physics.contact_pair(event.collider1(), event.collider2(), is_sensor, geometry)
-            else {
-                continue;
-            };
-            self.contacts
-                .extend(physics.active_contacts.transition(pair, event.started()));
-        }
+        let start = self.contacts.len();
+        self.contacts.extend(
+            self.collector
+                .collisions
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .drain(..)
+                .filter_map(|(event, geometry)| {
+                    let pair = physics.contact_pair(
+                        event.collider1(),
+                        event.collider2(),
+                        event.sensor(),
+                        geometry,
+                    )?;
+                    Some((pair, event.started()))
+                }),
+        );
+        physics
+            .active_contacts
+            .reconstruct(&mut self.contacts, start);
     }
 
     pub(crate) fn queue_rebase_contacts(&mut self, physics: &mut RapierWorld3d) {
@@ -337,44 +335,31 @@ impl RapierEvents {
         });
         messages.write_contacts(contacts);
 
-        self.forces.extend(
-            self.collector
-                .forces
-                .get_mut()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .drain(..)
-                .enumerate()
-                .filter_map(|(index, (force, mut impact))| {
-                    let a = physics.collider_entity(force.collider1)?;
-                    let b = physics.collider_entity(force.collider2)?;
-                    let (a, b, sign) = if physics.entity_order(a) <= physics.entity_order(b) {
-                        (a, b, 1.0)
-                    } else {
-                        (b, a, -1.0)
-                    };
-                    impact.normal *= sign;
-                    Some((
-                        index,
-                        ContactForceEvent3d {
-                            a,
-                            b,
-                            total_force: scene_vector(force.total_force) * sign,
-                            total_force_magnitude: force.total_force_magnitude,
-                            max_force_direction: scene_vector(force.max_force_direction) * sign,
-                            max_force_magnitude: force.max_force_magnitude,
-                        },
-                        impact,
-                    ))
-                }),
+        let callbacks = self
+            .collector
+            .forces
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain(..)
+            .filter_map(|(force, impact)| {
+                Some((
+                    ContactForceEvent3d {
+                        a: physics.collider_entity(force.collider1)?,
+                        b: physics.collider_entity(force.collider2)?,
+                        total_force: scene_vector(force.total_force),
+                        total_force_magnitude: force.total_force_magnitude,
+                        max_force_direction: scene_vector(force.max_force_direction),
+                        max_force_magnitude: force.max_force_magnitude,
+                    },
+                    impact,
+                ))
+            });
+        nara_physics::normalize_forces(
+            &mut self.forces,
+            callbacks,
+            |e| physics.entity_order(e),
+            |impact| &mut impact.normal,
         );
-        // Keep callback order for equal pairs without stable sort scratch.
-        self.forces.sort_unstable_by_key(|(index, event, _)| {
-            (
-                physics.entity_order(event.a),
-                physics.entity_order(event.b),
-                *index,
-            )
-        });
         for (_, force, impact) in self.forces.drain(..) {
             if impact.peak > 0.0 {
                 let accumulated =

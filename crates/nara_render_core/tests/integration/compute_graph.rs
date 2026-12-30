@@ -925,3 +925,70 @@ fn record_asset_job(gpu: &GpuContext) -> (ComputeBuffer, [u32; 70]) {
     expected[64..69].copy_from_slice(&[4, 8, 12, 16, 20]);
     (values, expected)
 }
+
+#[test]
+fn noop_compute_rejects_incompatible_sampler_on_all_three_paths() {
+    use nara_render_core::{
+        ComputeBindingKind as Kind, ComputeBindingReflection, ComputeEntryReflection,
+        gpu::{ComputeShader, compute::TypedComputeEntry},
+        shader::{ComputeShaderAsset, ComputeShaderBinding, ComputeShaderBindingKind},
+    };
+    const SOURCE: &str = "@group(0) @binding(0) var s: sampler_comparison; @compute @workgroup_size(1) fn main(){ _=s; }";
+    const ENTRY: TypedComputeEntry = TypedComputeEntry::new(
+        ComputeEntryReflection {
+            entry_point: "main",
+            workgroup_size: [1; 3],
+            workgroup_storage_bytes: 0,
+            bindings: &[ComputeBindingReflection {
+                group: 0,
+                binding: 0,
+                kind: Kind::Sampler,
+            }],
+        },
+        &[ComputeShaderBinding {
+            group: 0,
+            binding: 0,
+            kind: ComputeShaderBindingKind::Sampler { comparison: true },
+        }],
+    );
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    descriptor.backends = wgpu::Backends::NOOP;
+    descriptor.backend_options.noop.enable = true;
+    let gpu = GpuContext::request(wgpu::Instance::new(descriptor), None).unwrap();
+    let spec = pipeline(SOURCE);
+    let asset =
+        ComputeShaderAsset::from_cooked(&ComputeShaderAsset::cook_wgsl(SOURCE).unwrap()).unwrap();
+    let ordinary = gpu.device().create_sampler(&Default::default());
+    let comparison = gpu.device().create_sampler(&wgpu::SamplerDescriptor {
+        compare: Some(wgpu::CompareFunction::Less),
+        ..Default::default()
+    });
+    for shader in [
+        spec.compile_prereflected(&gpu, &ENTRY).unwrap(),
+        spec.compile(&gpu).unwrap(),
+        ComputeShader::from_asset(&gpu, &asset, None).unwrap(),
+    ] {
+        let bind = |sampler: &wgpu::Sampler| {
+            GpuComputeGraph::new().add_pass(
+                &gpu,
+                ComputePassSpec {
+                    label: "comparison",
+                    pipeline: &shader,
+                    workgroups: [1; 3],
+                    bind_groups: &[ComputeBindGroup {
+                        group: 0,
+                        bindings: &[ComputeBinding::Sampler {
+                            binding: 0,
+                            sampler,
+                        }],
+                    }],
+                },
+            )
+        };
+        assert!(matches!(
+            bind(&ordinary),
+            Err(WgpuRenderError::Validation(_))
+        ));
+        bind(&comparison).unwrap();
+    }
+}

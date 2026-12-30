@@ -13,10 +13,36 @@ impl ShaderValueType {
     }
 }
 
+pub(super) const NORMALIZE_MIN_LEN_SQ: f32 = 1e-12;
+
+fn flush(v: f32) -> f32 {
+    if v.is_subnormal() { 0. } else { v }
+}
+
+// Scale by an exact power of two before squaring. A scaled squared length of
+// one represents 2^128, beyond the finite range of the original dot product.
+fn normalized_lane(mut input: [f32; 4], i: usize) -> f32 {
+    if input
+        .iter()
+        .any(|v| !v.is_finite() || v.abs() >= f32::from_bits(0x5f80_0000))
+    {
+        return 0.;
+    }
+    let large = input.iter().any(|v| v.abs() >= f32::from_bits(0x5e80_0000));
+    if large {
+        input = input.map(|v| flush(v * f32::from_bits(0x1f80_0000)));
+    }
+    let len2 = input.iter().fold(0., |sum, v| sum + v * v);
+    if (large && len2 >= 1.) || (!large && len2 <= NORMALIZE_MIN_LEN_SQ) {
+        return 0.;
+    }
+    flush(input[i] / len2.sqrt())
+}
+
 type Lanes = Vec<Option<f32>>;
 
 impl ShaderGraphIr {
-    pub(super) fn validate_constants(&self, plan: &Plan) -> Result<(), Error> {
+    pub(super) fn validate_constants(&self, plan: &mut Plan) -> Result<(), Error> {
         let mut values = BTreeMap::new();
         for &id in &plan.order {
             let Some(ty) = plan.types[&id] else { continue };
@@ -28,6 +54,11 @@ impl ShaderGraphIr {
                     return Err(Error::NonFinite(id));
                 }
                 result.push(value);
+            }
+            if matches!(op, Normalize(_))
+                && let Some(folded) = result.iter().copied().collect::<Option<Vec<_>>>()
+            {
+                plan.normalized.insert(id, folded);
             }
             values.insert(id, result);
         }
@@ -109,14 +140,12 @@ impl ShaderNodeOp {
                     .map(|((x, y), (z, w))| x * y - z * w)
             }
             Normalize(a) => {
-                let length = dot(a, a).map(f32::sqrt);
-                if length == Some(0.) {
-                    return Err(Error::InvalidDomain(id));
+                let mut input = [0.; 4];
+                for (target, lane) in input.iter_mut().zip(get(a)) {
+                    let Some(v) = *lane else { return Ok(None) };
+                    *target = flush(v);
                 }
-                if length.is_some_and(|v| !v.is_finite()) {
-                    return Err(Error::NonFinite(id));
-                }
-                lane(a).zip(length).map(|(x, l)| x / l)
+                Some(normalized_lane(input, i))
             }
             Fresnel {
                 normal,

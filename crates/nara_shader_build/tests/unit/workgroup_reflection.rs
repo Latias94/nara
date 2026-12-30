@@ -24,12 +24,22 @@ fn opt_in_emits_typed_constants_and_checks_only_compute_overrides() {
     };
     assert!(!reflect(source).unwrap().contains("REFLECTION"));
     let generated = generate(source).unwrap();
-    assert!(generated.contains("TEST_RUN_REFLECTION: ::gpu::ComputeEntryReflection"));
+    assert!(generated.contains("TEST_RUN_REFLECTION: ::gpu::gpu::compute::TypedComputeEntry"));
     assert!(generated.contains("workgroup_size: TEST_RUN_WORKGROUP_SIZE"));
     assert!(
         generated
             .contains("::gpu::ComputeBindingKind::StorageBuffer { read_only: false, min_size: 4 }")
     );
+    let handles = generate(
+        r"
+        @group(1) @binding(0) var tex: texture_depth_2d_array;
+        @group(1) @binding(1) var cmp: sampler_comparison;
+        @compute @workgroup_size(1) fn run(){ _=tex; _=cmp; }
+    ",
+    )
+    .unwrap();
+    assert!(handles.contains("group: 1, binding: 0, kind: ::gpu::shader::ComputeShaderBindingKind::SampledTexture { view: ::gpu::shader::ComputeShaderBindingKind::D2_ARRAY, sample: ::gpu::shader::ComputeShaderBindingKind::DEPTH, multisampled: false }"));
+    assert!(handles.contains("group: 1, binding: 1, kind: ::gpu::shader::ComputeShaderBindingKind::Sampler { comparison: true }"));
     assert!(!generated.contains("TEST_FS_REFLECTION"));
     assert!(
         generate(&source.replace("dst = 2.0", "dst = gain"))

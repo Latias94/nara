@@ -265,6 +265,7 @@ impl ShaderNodeOp {
 }
 #[derive(Default)]
 struct Plan {
+    normalized: BTreeMap<ShaderNodeId, Vec<f32>>,
     order: Vec<ShaderNodeId>,
     types: BTreeMap<ShaderNodeId, Option<ShaderValueType>>,
     vertex: Option<ShaderNodeId>,
@@ -340,7 +341,7 @@ impl ShaderGraphIr {
         {
             return Err(Error::VertexViewDirection(id));
         }
-        self.validate_constants(&plan)?;
+        self.validate_constants(&mut plan)?;
         Ok(plan)
     }
     fn live(&self, root: ShaderNodeId) -> std::collections::BTreeSet<ShaderNodeId> {

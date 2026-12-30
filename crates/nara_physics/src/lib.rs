@@ -17,11 +17,14 @@ pub use area::{
     submerged_fraction,
 };
 pub use body::{RigidBodyMode, parented_collider_rotation_2d};
-pub use character::{CharacterPosture, CharacterPush};
+pub use character::{
+    CharacterPosture, CharacterPush, PoseSource, PostureAdjustment, PostureSnapshot,
+};
 pub use collision_filter::{CollisionGroups2d, CollisionGroups3d, CollisionLayerMask};
 pub use contacts::{
-    ContactLifecycle, ContactManifold, ContactPoint, canonical_entity_pair,
-    drain_contact_transitions,
+    ContactForceEvent, ContactLifecycle, ContactManifold, ContactPoint, HitRank,
+    canonical_entity_pair, drain_contact_transitions, merge_contacts, nearest_hit,
+    normalize_forces,
 };
 pub use interpolation::{collect_writeback_candidates, commit_pose, interpolation_weight};
 pub use jumping::{CoyoteTimer, JumpBuffer, JumpTimers};
@@ -218,4 +221,33 @@ pub fn install_physics_schedule(app: &mut App) -> Result<(), PluginError> {
         )?
         .init_resource::<SharedPhysicsInstalled>()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod param_hygiene {
+    use nara_ecs::{Local, SystemParam, bevy_ecs::world::FromWorld};
+    trait Fetch<'s, 'a> {}
+    impl Fetch<'_, '_> for u32 {}
+    trait Flag<const N: usize> {}
+    impl Flag<1> for u32 {}
+    macro_rules! flag {
+        ('s) => {
+            1
+        };
+    }
+
+    #[derive(SystemParam)]
+    #[system_param(builder)]
+    struct P<'s, PBuilder: Send + FromWorld + 'static>(Local<'s, PBuilder>)
+    where
+        &'s PBuilder: 's,
+        PBuilder: for<'a> Fetch<'s, 'a> + Flag<{ flag!('s) }>;
+
+    #[test]
+    fn local_param_supports_borrow_bounds_and_builder_names() {
+        fn check<T: nara_ecs::bevy_ecs::system::SystemParam>() {}
+        check::<P<'static, u32>>();
+        let _builder = PBuilder(nara_ecs::bevy_ecs::system::ParamBuilder);
+        let _read = |p: P<'_, u32>| *p.0;
+    }
 }

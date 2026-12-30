@@ -86,18 +86,8 @@ pub struct ImpactEvent2d {
     pub total_tangent_impulse: f32,
 }
 
-/// Solver forces on a fixed tick. Vectors point from `a` toward `b` in identity order.
-#[derive(Message, Clone, Copy, Debug, PartialEq)]
-pub struct ContactForceEvent2d {
-    pub a: Entity,
-    pub b: Entity,
-    /// Vector sum of the forces at the pair's contact points.
-    pub total_force: Vec2,
-    /// Sum of the scalar magnitudes of the contact point forces.
-    pub total_force_magnitude: f32,
-    pub max_force_direction: Vec2,
-    pub max_force_magnitude: f32,
-}
+/// Solver forces in stable collider identity order.
+pub type ContactForceEvent2d = nara_physics::ContactForceEvent<Vec2>;
 
 /// A dynamic body entered or left an enabled area. Exits can refer to despawned entities.
 #[derive(Message, Clone, Copy, Debug, PartialEq, Eq)]

@@ -5,6 +5,7 @@ mod baryx_parity;
 mod contacts;
 #[cfg(feature = "debug-draw")]
 mod debug_draw;
+mod derive_contracts;
 mod fixed_physics;
 mod headless_simulation;
 mod interpolation;
