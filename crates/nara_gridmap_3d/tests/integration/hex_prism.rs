@@ -87,7 +87,7 @@ fn projection_ranges_and_cube_rejection() {
 fn cliff_has_six_quads_two_caps_and_a_closed_welded_collider() {
     for t in BOTH {
         let size = Vec3::new(1.25, 2., 0.75);
-        let mut map = GridMap3d::new(size, t, palette()).unwrap();
+        let mut map = GridMap3d::new(size, t, hex_palette(t)).unwrap();
         let cells: Vec<_> = (0..10).map(|i| P::new(-17, i - 16, 19)).collect();
         put(&mut map, &cells, 1);
         let snap = map.snapshot(cells[0].chunk_coord()).unwrap();
@@ -252,7 +252,7 @@ fn oracle(
 fn four_plane_dda_matches_independent_triangles() {
     let size = Vec3::new(1.75, 1.5, 0.875);
     for t in BOTH {
-        let mut map = GridMap3d::new(size, t, palette()).unwrap();
+        let mut map = GridMap3d::new(size, t, hex_palette(t)).unwrap();
         let cells = [
             P::new(-17, -2, 16),
             P::new(-16, 3, -17),
@@ -321,7 +321,7 @@ fn four_plane_dda_matches_independent_triangles() {
 #[test]
 fn closed_ties_floor_slice_and_cross_chunk_followers() {
     for t in BOTH {
-        let mut m = GridMap3d::new(Vec3::ONE, t, palette()).unwrap();
+        let mut m = GridMap3d::new(Vec3::ONE, t, hex_palette(t)).unwrap();
         put(&mut m, &[P::default()], 1);
         let (axis, face) = if t == HexPointyPrism {
             (Vec3::Z, HexFace::Side4)
@@ -388,7 +388,7 @@ fn closed_ties_floor_slice_and_cross_chunk_followers() {
 #[test]
 fn stair_treads_risers_and_inverted_slab() {
     for t in BOTH {
-        let mut m = GridMap3d::new(Vec3::ONE, t, palette()).unwrap();
+        let mut m = GridMap3d::new(Vec3::ONE, t, hex_palette(t)).unwrap();
         put(&mut m, &[P::default()], 4);
         let extent = if t == HexPointyPrism {
             1.
@@ -434,7 +434,7 @@ fn stair_treads_risers_and_inverted_slab() {
 #[test]
 fn tactical_overpass_and_directional_cover() {
     for t in BOTH {
-        let mut m = GridMap3d::new(Vec3::ONE, t, palette()).unwrap();
+        let mut m = GridMap3d::new(Vec3::ONE, t, hex_palette(t)).unwrap();
         let p = P::new(-16, -1, 15);
         let mut lower = vec![p];
         lower.extend(
@@ -493,7 +493,7 @@ fn tactical_overpass_and_directional_cover() {
 fn kit_basis_matches_all_twenty_four_orientations() {
     for t in BOTH {
         let size = Vec3::new(2., 3., 0.75);
-        let mut m = GridMap3d::new(size, t, palette()).unwrap();
+        let mut m = GridMap3d::new(size, t, hex_palette(t)).unwrap();
         let mut e = GridPaletteEntry::new(pid(10), "kit", Solid);
         e.visual = VisualRepr::KitMesh {
             mesh: nara_asset::AssetProductRef::primary(
@@ -542,7 +542,7 @@ fn halo_masks_align_before_culling_and_keep_non_solid_collision() {
     for t in BOTH {
         for face in [HexFace::Side0, HexFace::PosY] {
             for matched in [false, true] {
-                let mut m = GridMap3d::new(Vec3::ONE, t, palette()).unwrap();
+                let mut m = GridMap3d::new(Vec3::ONE, t, hex_palette(t)).unwrap();
                 let p = P::new(15, 15, 8);
                 let q = p.hex_neighbor(face).unwrap();
                 let r = GridOrientation::from_raw_hex(33).unwrap();
@@ -603,7 +603,7 @@ fn halo_masks_align_before_culling_and_keep_non_solid_collision() {
 fn uv_phase_survives_rebasing_and_wall_policy_splits() {
     for t in BOTH {
         let size = Vec3::new(1.25, 0.875, 1.75);
-        let mut m = GridMap3d::new(size, t, palette()).unwrap();
+        let mut m = GridMap3d::new(size, t, hex_palette(t)).unwrap();
         let mut e = GridPaletteEntry::new(pid(10), "no shadow", Solid);
         e.cast_shadow = false;
         e.visual = VisualRepr::ProceduralBlock {
@@ -659,7 +659,7 @@ fn uv_phase_survives_rebasing_and_wall_policy_splits() {
 #[test]
 fn distant_origin_does_not_stall_plane_counters() {
     for t in BOTH {
-        let mut map = GridMap3d::new(Vec3::ONE, t, palette()).unwrap();
+        let mut map = GridMap3d::new(Vec3::ONE, t, hex_palette(t)).unwrap();
         put(&mut map, &[P::new(4, 0, 4)], 1);
         let ray = Ray3d::new(Vec3::new(f32::MAX, 0.5, 0.), -Vec3::X).unwrap();
         assert!(
@@ -667,5 +667,49 @@ fn distant_origin_does_not_stall_plane_counters() {
                 .unwrap()
                 .is_none()
         );
+    }
+}
+
+#[test]
+fn procedural_collision_uses_oriented_hex_envelopes_and_rejects_thin_solids() {
+    for t in BOTH {
+        for id in [1, 2, 4, 5] {
+            let mut m = GridMap3d::new(Vec3::ONE, t, hex_palette(t)).unwrap();
+            put(&mut m, &[P::new(2, 1, 3)], id);
+            let mut s = m.snapshot(C::default()).unwrap();
+            let collision = synthesize_chunk_collision(&s).unwrap();
+            assert!(collision.cuboids.is_empty() && collision.hulls.is_empty());
+            let reference = bake_hex_chunk(&s).unwrap().collision.unwrap();
+            assert_eq!(collision.trimesh.vertices, reference.vertices);
+            assert_eq!(collision.trimesh.indices, reference.indices);
+            if id == 4 {
+                s.cell_size.z = 0.008;
+                assert!(matches!(
+                    synthesize_chunk_collision(&s),
+                    Err(E::InvalidGeometry(_))
+                ));
+                s.cell_size.z = 1.;
+            }
+            s.cell_size.y = if id == 1 { 0.004 } else { 0.01 };
+            assert!(matches!(
+                synthesize_chunk_collision(&s),
+                Err(E::InvalidGeometry(_))
+            ));
+        }
+        for id in [3, 6, 7] {
+            let mut m = grid();
+            let mut pal = GridCellPalette::for_topology(t);
+            assert!(matches!(
+                pal.insert(m.palette().get(pid(id)).unwrap().clone()),
+                Err(E::InvalidEntry(_))
+            ));
+            put(&mut m, &[P::default()], id);
+            let mut s = m.snapshot(C::default()).unwrap();
+            s.topology = t;
+            assert!(matches!(
+                synthesize_chunk_collision(&s),
+                Err(E::UnsupportedTopology)
+            ));
+        }
     }
 }

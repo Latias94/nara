@@ -40,16 +40,19 @@ struct Piece<'a> {
     anchor: ResolvedAnchor,
 }
 impl<'a> Piece<'a> {
-    fn at(s: &'a ResolvedChunkSnapshot, p: Cell) -> Option<Self> {
+    fn lookup(s: &'a ResolvedChunkSnapshot, p: Cell) -> Option<Self> {
         let ResolvedCell::Occupied { anchor, local } = s.cell(p.array())? else {
             return None;
         };
         let entry = s.palette().get(anchor.value.palette_id)?;
-        (!entry.occlusion.is_open(local)).then_some(Self {
+        Some(Self {
             entry,
             local,
             anchor,
         })
+    }
+    fn at(s: &'a ResolvedChunkSnapshot, p: Cell) -> Option<Self> {
+        Self::lookup(s, p).filter(|piece| !piece.entry.occlusion.is_open(piece.local))
     }
     fn mask(self, t: GridTopology, f: HexFace) -> Mask {
         let mask = self.entry.occlusion.0.get(&self.local).map_or_else(
@@ -135,20 +138,12 @@ struct Surface {
 }
 impl Surface {
     fn push(&mut self, points: &[Vec3]) {
-        let ids: Vec<_> = points
-            .iter()
-            .map(|&v| {
-                let key = v.to_array().map(|x| if x == 0. { 0 } else { x.to_bits() });
-                *self.weld.entry(key).or_insert_with(|| {
-                    let id = self.data.vertices.len() as u32;
-                    self.data.vertices.push(v);
-                    id
-                })
-            })
-            .collect();
-        for i in 2..ids.len() {
-            self.data.indices.push([ids[0], ids[i - 1], ids[i]]);
-        }
+        push_welded(
+            points,
+            &mut self.weld,
+            &mut self.data.vertices,
+            &mut self.data.indices,
+        );
     }
 }
 
@@ -165,6 +160,7 @@ struct Streams {
     walk: Surface,
     kits: Vec<GridKitInstance>,
     absolute: Point,
+    vertex_ao: bool,
 }
 
 #[derive(PartialEq)]
@@ -254,7 +250,9 @@ impl Streams {
             self.normals.push(normal);
             self.tangents.push(u.extend(1.));
             self.uvs.push(uv);
-            self.colors.push(Vec3::ONE.extend(ao));
+            if self.vertex_ao {
+                self.colors.push(Vec3::ONE.extend(ao));
+            }
         }
         Ok(())
     }
@@ -276,7 +274,7 @@ impl Streams {
             let attrs = MeshAttributes {
                 normals: Some(self.normals),
                 tangents: Some(self.tangents),
-                colors: Some(self.colors),
+                colors: self.vertex_ao.then_some(self.colors),
                 tex_coords_0: Some(self.uvs),
                 ..Default::default()
             };
@@ -308,7 +306,7 @@ impl Streams {
     }
 }
 
-fn kit_transform(
+pub(crate) fn kit_transform(
     s: &ResolvedChunkSnapshot,
     a: ResolvedAnchor,
     pivot: Vec3,
@@ -346,14 +344,14 @@ fn kit_transform(
     Ok(transform)
 }
 
-fn polygon(
+fn visibility(
     s: &ResolvedChunkSnapshot,
     p: Cell,
     piece: Piece<'_>,
-    facet: Facet,
-) -> Result<Option<Polygon>, Error> {
+    facet: &Facet,
+    proxies: Option<&GridKitCollisionProxies>,
+) -> (bool, bool) {
     let e = piece.entry;
-    let block = e.visual.block();
     let mut hidden = false;
     let mut blocked = false;
     if facet.boundary
@@ -372,9 +370,53 @@ fn polygon(
                 mask
             }
         };
-        blocked =
-            other.entry.solid_collider && proxy(e, own).culled_by(proxy(other.entry, opposing));
+        blocked = other.entry.solid_collider
+            && !(other.entry.visual.block().is_none()
+                && proxies.is_some_and(|kits| kits.0.contains_key(&other.entry.id)))
+            && proxy(e, own).culled_by(proxy(other.entry, opposing));
     }
+    (hidden, blocked)
+}
+
+pub(crate) fn collision_faces(
+    s: &ResolvedChunkSnapshot,
+    p: Cell,
+    proxies: &GridKitCollisionProxies,
+    mut emit: impl FnMut(&[Vec3]) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let [x, y, z] = p.local();
+    let local = Cell::new(x, y, z);
+    let piece = Piece::at(s, local).ok_or(Error::InvalidPiece(p))?;
+    let shape = piece.entry.visual.block().map_or(Solid, |v| v.0);
+    envelope::check_thickness(shape, s, piece.anchor.value.orientation, p)?;
+    let base = s
+        .topology
+        .local_origin(local, s.cell_size)
+        .ok_or(Error::InvalidCellSize)?;
+    for facet in envelope::facets(s.topology, piece.anchor.value.orientation, shape, p)? {
+        if visibility(s, local, piece, &facet, Some(proxies)).1 {
+            continue;
+        }
+        let vertices: Vec<_> = facet
+            .points
+            .into_iter()
+            .map(|point| Vec3::from_array(project(base, point, s.cell_size).map(|x| x as f32)))
+            .collect();
+        emit(&vertices)?;
+    }
+    Ok(())
+}
+
+fn polygon(
+    s: &ResolvedChunkSnapshot,
+    p: Cell,
+    piece: Piece<'_>,
+    facet: Facet,
+    options: &BakeOptions,
+) -> Result<Option<Polygon>, Error> {
+    let e = piece.entry;
+    let block = e.visual.block();
+    let (hidden, blocked) = visibility(s, p, piece, &facet, None);
     let slot = block.filter(|_| !hidden).map(|(_, faces, _)| {
         let mut binding = s
             .palette()
@@ -385,9 +427,13 @@ fn polygon(
     let policy = Policy {
         slot,
         scale: block.map_or(1., |b| b.2),
-        collision: !blocked && e.solid_collider,
-        nav: !blocked && (e.solid_collider || e.walkable_nav),
-        walk: !blocked && e.walkable_nav && facet.local == PosY && facet.world == PosY,
+        collision: options.simulation && !blocked && e.solid_collider,
+        nav: options.simulation && !blocked && (e.solid_collider || e.walkable_nav),
+        walk: options.simulation
+            && !blocked
+            && e.walkable_nav
+            && facet.local == PosY
+            && facet.world == PosY,
     };
     if slot.is_none() && !policy.nav {
         return Ok(None);
@@ -398,13 +444,14 @@ fn polygon(
         .ok_or(Error::InvalidCellSize)?;
     let mut vertices = Vec::with_capacity(facet.points.len());
     let mut alpha = Vec::with_capacity(facet.points.len());
+    let sample_ao = slot.is_some_and(|b| options.ao_for(b.slot));
     for point in facet.points {
         let v = Vec3::from_array(project(base, point, s.cell_size).map(|x| x as f32));
         if !v.is_finite() {
             return Err(Error::InvalidGeometry(piece.anchor.coord));
         }
         vertices.push(v);
-        alpha.push(if slot.is_some() {
+        alpha.push(if sample_ao {
             ao(s, p, facet.world, point)
         } else {
             1.
@@ -428,42 +475,27 @@ pub fn bake_hex_chunk(s: &ResolvedChunkSnapshot) -> Result<GridChunkBakeOutput, 
     if !s.topology.is_hex() {
         return Err(Error::UnsupportedTopology);
     }
-    let base = s.token.chunk.origin().ok_or(Error::CoordinateOverflow)?;
-    let absolute = s
-        .topology
-        .local_origin(base, s.cell_size)
-        .ok_or(Error::InvalidCellSize)?;
-    let origin = Vec3::from_array(absolute.map(|x| x as f32));
-    if !origin.is_finite() {
-        return Err(Error::InvalidGeometry(base));
-    }
+    bake_chunk(s)
+}
+
+pub(crate) fn bake_prepared(
+    s: &ResolvedChunkSnapshot,
+    options: &BakeOptions,
+    base: Cell,
+    absolute: Point,
+    origin: Vec3,
+) -> Result<GridChunkBakeOutput, Error> {
     let mut out = Streams {
         absolute,
+        vertex_ao: options.vertex_ao,
         ..Default::default()
     };
-    // Bound worst-case tread expansion before allocating streams and weld maps.
-    let mut budget = 256 * 1024 * 1024usize / 1536;
-    for (_, c) in s.interior() {
-        if let Some(a) = c.anchor() {
-            let entry = s
-                .palette()
-                .get(a.value.palette_id)
-                .ok_or(Error::UnknownEntry(a.value.palette_id.get()))?;
-            let count = match entry.visual.block() {
-                Some((Stairs { steps }, _, _)) => 2 + 8 * usize::from(steps),
-                _ => 8,
-            };
-            budget = budget
-                .checked_sub(count)
-                .ok_or(Error::BakeBudgetExceeded(s.token.chunk))?;
-        }
-    }
     for z in 0..16 {
         for x in 0..16 {
             let mut walls: [Option<Polygon>; 6] = Default::default();
             for y in 0..16 {
                 let local = Cell::new(x, y, z);
-                let Some(piece) = Piece::at(s, local) else {
+                let Some(piece) = Piece::lookup(s, local) else {
                     continue;
                 };
                 let p = base
@@ -496,23 +528,19 @@ pub fn bake_hex_chunk(s: &ResolvedChunkSnapshot) -> Result<GridChunkBakeOutput, 
                         double_sided,
                     });
                 }
-                let shape = e.visual.block().map_or(Solid, |v| v.0);
-                let thickness = match shape {
-                    Slab { height } => height,
-                    BridgeDeck { thickness } => thickness,
-                    Stairs { steps } => 1. / f32::from(steps),
-                    _ => 1.,
-                };
-                if e.solid_collider
-                    && (s.cell_size.min_element().min(thickness * s.cell_size.y)
-                        < MIN_SOLID_THICKNESS_3D)
+                if e.occlusion.is_open(piece.local)
+                    || (!options.simulation && e.visual.block().is_none())
                 {
-                    return Err(Error::InvalidGeometry(p));
+                    continue;
+                }
+                let shape = e.visual.block().map_or(Solid, |v| v.0);
+                if options.simulation && e.solid_collider {
+                    envelope::check_thickness(shape, s, piece.anchor.value.orientation, p)?;
                 }
                 for facet in envelope::facets(s.topology, piece.anchor.value.orientation, shape, p)?
                 {
                     let side = facet.world as usize;
-                    let Some(poly) = polygon(s, local, piece, facet)? else {
+                    let Some(poly) = polygon(s, local, piece, facet, options)? else {
                         continue;
                     };
                     if shape == Solid && side < 6 {

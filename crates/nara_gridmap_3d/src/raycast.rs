@@ -1,4 +1,4 @@
-use crate::{GridCellCoord as P, GridChunkCoord as C, GridMap3dError as E, *};
+use crate::{GridCellCoord as P, GridMap3dError as E, *};
 use nara_core::{Ray3d, Vec3};
 /// Closed interval in map-local world units.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -34,11 +34,9 @@ impl GridRay {
     fn traverse(
         &self,
         [mut start, end]: [f64; 2],
-        stride: i32,
-        bounds: Option<C>,
+        base: P,
         mut visit: impl FnMut([i32; 3], [f64; 2]) -> Result<Option<GridRayHit>, E>,
     ) -> Result<Option<GridRayHit>, E> {
-        let scale = f64::from(stride);
         let mut cell = [0; 3];
         let mut step = [0; 3];
         let mut times = [f64::INFINITY; 3];
@@ -47,25 +45,28 @@ impl GridRay {
             if d == 0. {
                 f64::INFINITY
             } else {
-                ((f64::from(k) + if d > 0. { 1. } else { 0. }) * scale - self.origin[i]) / d
+                ((f64::from(k) + if d > 0. { 1. } else { 0. }) - self.origin[i]) / d
             }
         };
         for i in 0..3 {
             let d = self.direction[i];
-            let pos = d.mul_add(start, self.origin[i]) / scale;
+            let pos = d.mul_add(start, self.origin[i]);
             step[i] = if d < 0. { -1 } else { 1 };
-            let mut k = if d < 0. { pos.ceil() - 1. } else { pos.floor() };
-            if let Some(c) = bounds {
-                let min = f64::from(c.origin().unwrap().array()[i]);
-                k = k.clamp(min, min + 15.);
-            }
-            if k < f64::from(i32::MIN) || k > f64::from(i32::MAX) {
+            let k = if d < 0. { pos.ceil() - 1. } else { pos.floor() };
+            let min = f64::from(base.array()[i]);
+            let max = min + f64::from(CHUNK_SIZE);
+            // At a zero-length contact only the chunk entered by the ray owns
+            // the event. Clamping an exiting ray would synthesize a hit behind it.
+            if (d > 0. && (max - self.origin[i]) / d <= start)
+                || (d < 0. && (min - self.origin[i]) / d <= start)
+            {
                 return Ok(None);
             }
-            cell[i] = k as i32;
+            cell[i] = k.clamp(min, max - 1.) as i32;
             times[i] = crossing(i, cell[i]);
         }
-        loop {
+        // Each crossing advances at least one axis in this clipped 16³ chunk.
+        for _ in 0..=3 * CHUNK_SIZE {
             let plane = times.into_iter().fold(f64::INFINITY, f64::min);
             let next = plane.min(end);
             if next >= start
@@ -172,31 +173,31 @@ pub fn raycast_grid(
             return Ok(None);
         }
     }
-    if map.chunks.is_empty() {
-        return Ok(None);
-    }
-    for i in 0..3 {
-        if !ray.clip(
-            i,
-            f64::from(i32::MIN),
-            f64::from(i32::MAX) + 1.,
-            &mut interval,
-        ) {
-            return Ok(None);
+    // Clip in cell space, where integer planes stay exact under anisotropic scale.
+    // Separate occupied bounds also skip arbitrarily large gaps between chunks.
+    let mut best = None;
+    for (&c, ch) in &map.chunks {
+        let base = c.origin().ok_or(E::CoordinateOverflow)?;
+        let mut range = interval;
+        if !base.array().into_iter().enumerate().all(|(i, v)| {
+            let lo = f64::from(v);
+            let hi = lo + f64::from(CHUNK_SIZE);
+            // Stationary rays on a boundary belong to the positive-side cell.
+            !(ray.direction[i] == 0. && ray.origin[i] == hi) && ray.clip(i, lo, hi, &mut range)
+        }) {
+            continue;
         }
-    }
-    ray.traverse(interval, 16, None, |[x, y, z], range| {
-        let c = C::new(x, y, z);
-        let Some(ch) = map.chunk(c) else {
-            return Ok(None);
-        };
-        ray.traverse(range, 1, Some(c), |[x, y, z], span| {
+        if let Some(hit) = ray.traverse(range, base, |[x, y, z], span| {
             let p = P::new(x, y, z);
             if p.chunk_coord() == c && ch.occupied(p.index()) {
                 ray.refine(map, p, span)
             } else {
                 Ok(None)
             }
-        })
-    })
+        })? {
+            interval[1] = hit.distance;
+            best = Some(hit);
+        }
+    }
+    Ok(best)
 }

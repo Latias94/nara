@@ -503,3 +503,43 @@ fn initial_grid_mounts_the_baked_agent_envelope_with_grid_seam_policy() {
         f64::from(config.portal_height_tolerance)
     );
 }
+
+#[test]
+fn gridmap_hex_tiles_bake_beyond_cartesian_chunk_bounds() {
+    use nara_gridmap_3d::{GridCellCoord as P, prelude::*};
+    use nara_nav_bake::{GridMapNavSnapshot, GridMapNavTileBaker};
+    for topology in [GridTopology::HexPointyPrism, GridTopology::HexFlatPrism] {
+        let mut map = GridMap3d::new(Vec3::ONE, topology, GridCellPalette::new()).unwrap();
+        let id = PaletteId::new(1).unwrap();
+        map.insert_palette_entry(GridPaletteEntry::new(id, "floor", GridBlockShape::Solid))
+            .unwrap();
+        GridMap3dPatch::new()
+            .fill_box(
+                &map,
+                P::new(7, 0, 7),
+                P::new(15, 0, 15),
+                GridCellValue::new(id),
+            )
+            .unwrap()
+            .apply(&mut map)
+            .unwrap();
+        let snapshot = GridMapNavSnapshot::from_map(&map).unwrap();
+        let baker =
+            GridMapNavTileBaker::new(snapshot.into(), NavBake3dSettings::default()).unwrap();
+        let min = if topology == GridTopology::HexPointyPrism {
+            Vec2::new(26., 17.)
+        } else {
+            Vec2::new(17., 26.)
+        };
+        let request = NavTileBakeRequest {
+            bounds: NavTileBounds {
+                min,
+                max: min + Vec2::splat(4.),
+            },
+            border_margin: 0.,
+            obstacles: vec![],
+            generation: 1,
+        };
+        assert!(baker.bake(CENTER, request).unwrap().is_some());
+    }
+}

@@ -270,7 +270,7 @@ fn lattice_embedding_and_hex_followers() {
         if t == GridTopology::Cube {
             continue;
         }
-        let mut m = GridMap3d::new(size, t, palette()).unwrap();
+        let mut m = GridMap3d::new(size, t, hex_palette(t)).unwrap();
         let p = P::new(-1, -1, 0);
         for orientation in GridOrientation::all(t) {
             let mut v = value(8);

@@ -171,6 +171,9 @@ impl GridPaletteEntry {
                 GridBlockShape::Slab { height: h }
                 | GridBlockShape::BridgeDeck { thickness: h } => h > 0. && h <= 1.,
                 GridBlockShape::Stairs { steps } => steps > 0,
+                GridBlockShape::Slope
+                | GridBlockShape::CornerInner
+                | GridBlockShape::CornerOuter => !t.is_hex(),
                 _ => true,
             };
             if !valid
@@ -230,6 +233,7 @@ pub struct GridCellPalette {
     entries: BTreeMap<PaletteId, GridPaletteEntry>,
     bindings: BTreeMap<GridMaterialSlotId, GridMaterialBinding>,
     topology: GridTopology,
+    pub(crate) has_logical_tiles: bool,
 }
 impl GridCellPalette {
     pub fn new() -> Self {
@@ -253,6 +257,7 @@ impl GridCellPalette {
         if self.entries.contains_key(&e.id) {
             return Err(GridMap3dError::DuplicateEntry(e.id.get()));
         }
+        self.has_logical_tiles |= matches!(e.visual, VisualRepr::AutoTileLogical { .. });
         self.entries.insert(e.id, e);
         Ok(())
     }

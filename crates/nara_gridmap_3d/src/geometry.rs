@@ -134,6 +134,34 @@ pub fn uv_phase(origin: [f64; 3], axis: Vec3, scale: f32) -> f32 {
         * f64::from(scale))
     .fract() as f32
 }
+/// Emit a triangle fan, sharing equal positions across faces and signed zeros.
+pub(crate) fn push_welded(
+    polygon: &[Vec3],
+    weld: &mut std::collections::BTreeMap<[u32; 3], u32>,
+    vertices: &mut Vec<Vec3>,
+    indices: &mut Vec<[u32; 3]>,
+) {
+    let mut first = 0;
+    let mut previous = 0;
+    for (i, &point) in polygon.iter().enumerate() {
+        let key = point
+            .to_array()
+            .map(|x| if x == 0. { 0 } else { x.to_bits() });
+        let current = *weld.entry(key).or_insert_with(|| {
+            let id = vertices.len() as u32;
+            vertices.push(point);
+            id
+        });
+        if i == 0 {
+            first = current;
+        }
+        if i >= 2 {
+            indices.push([first, previous, current]);
+        }
+        previous = current;
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NavBakeSourceGeometry {
     pub vertices: Vec<Vec3>,

@@ -50,6 +50,16 @@ fn palette() -> GridCellPalette {
     }
     pal
 }
+fn hex_palette(t: GridTopology) -> GridCellPalette {
+    let mut hex = GridCellPalette::for_topology(t);
+    for entry in palette()
+        .iter()
+        .filter(|e| !matches!(e.id.get(), 3 | 6 | 7))
+    {
+        hex.insert(entry.clone()).unwrap();
+    }
+    hex
+}
 fn grid() -> GridMap3d {
     GridMap3d::new(Vec3::ONE, GridTopology::Cube, palette()).unwrap()
 }

@@ -224,6 +224,10 @@ impl GridMap3dPatch {
                 }
             }
         }
+        // A resolved halo cell can read one more authored neighbor. Logical entries
+        // also cover snapshots captured with an externally compiled resolver.
+        let resolves_neighbors = !m.rules.rules.is_empty() || m.palette.has_logical_tiles;
+        let radius = if resolves_neighbors { 2 } else { 1 };
         let mut dirty = BTreeMap::<C, D>::new();
         let mut spans = BTreeMap::new();
         let mut followers = 0;
@@ -299,8 +303,12 @@ impl GridMap3dPatch {
                         domains |= D::NAV_TACTICAL;
                     }
                 }
+                if resolves_neighbors {
+                    // The target may enable products absent on the edited cell.
+                    domains = D::ALL;
+                }
                 *dirty.entry(p.chunk_coord()).or_default() |= domains;
-                for c in halo_chunks(p) {
+                for c in halo_chunks(p, radius) {
                     if c != p.chunk_coord() && m.chunks.contains_key(&c) {
                         *dirty.entry(c).or_default() |= domains | D::RENDER_TERRAIN;
                     }
@@ -366,10 +374,10 @@ fn check_volume(min: P, max: P) -> Result<(), E> {
         Err(E::EditBudgetExceeded)
     }
 }
-fn halo_chunks(p: P) -> impl Iterator<Item = C> {
+fn halo_chunks(p: P, radius: i32) -> impl Iterator<Item = C> {
     let [x, y, z] = p.local().map(|n| match n {
-        0 => -1..=0,
-        15 => 0..=1,
+        n if n < radius => -1..=0,
+        n if n >= CHUNK_SIZE as i32 - radius => 0..=1,
         _ => 0..=0,
     });
     x.flat_map(move |i| {
