@@ -105,6 +105,7 @@ impl crate::PhysicsWorld3d {
     pub fn enable_compound_seams(&mut self, entity: Entity) {
         use crate::backend::WorldInner3d;
         use rapier3d::prelude::ActiveHooks;
+        #[allow(clippy::infallible_destructuring_match)]
         let world = match &mut self.inner {
             WorldInner3d::Rapier(world) => world,
             #[cfg(feature = "baryx")]

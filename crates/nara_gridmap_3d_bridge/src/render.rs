@@ -8,8 +8,9 @@ use nara_ecs::{
     Query, Ref, ResMut, Resource,
 };
 use nara_gridmap_3d::{
-    ChunkDirtyDomains as Dirty, GridChunkCoord, GridMap3d, GridMap3dError, GridMaterialBinding,
-    GridMaterialSlotId, PublicationToken, TerrainMeshingMode, bake_render_chunk,
+    BakeOptions, ChunkDirtyDomains as Dirty, GridChunkCoord, GridMap3d, GridMap3dError,
+    GridMaterialBinding, GridMaterialSlotId, PublicationToken, TerrainMeshingMode,
+    bake_chunk_with_options,
 };
 use nara_render_data_3d::{Mesh3d, NotShadowCaster, StandardMaterial};
 use nara_scene::spatial::{SpatialSet, Transform};
@@ -134,10 +135,50 @@ impl MapState {
         c: GridChunkCoord,
     ) -> Result<(), GridMap3dError> {
         let snapshot = map.snapshot(c)?;
-        let output = if map.topology().is_hex() {
-            nara_gridmap_3d::bake_hex_chunk(&snapshot)?
+        let slot_vertex_ao = if self.config.enable_vertex_ao {
+            let mut blocked = BTreeSet::new();
+            let mut all_slots = BTreeSet::new();
+            for entry in map.palette().iter() {
+                if let Some((_, materials, _)) = entry.visual.block() {
+                    all_slots.extend([
+                        materials.top,
+                        materials.bottom,
+                        materials.pos_x,
+                        materials.neg_x,
+                        materials.pos_z,
+                        materials.neg_z,
+                    ]);
+                }
+            }
+            for binding in map.palette().bindings() {
+                all_slots.insert(binding.slot);
+            }
+            if let Some(p) = palette {
+                all_slots.extend(p.0.keys().copied());
+            }
+            for &slot in &all_slots {
+                let binding = map.palette().binding(slot);
+                let is_cooked = match palette.and_then(|p| p.0.get(&slot)) {
+                    Some(mat) => mat.0.inline_asset().is_none(),
+                    None => binding.material.is_some(),
+                };
+                if is_cooked && !binding.vertex_alpha_as_ao {
+                    blocked.insert(slot);
+                }
+            }
+            (!blocked.is_empty()).then(|| all_slots.difference(&blocked).copied().collect())
         } else {
-            bake_render_chunk(&snapshot, self.config.meshing, self.config.enable_vertex_ao)?
+            None
+        };
+        let output = match self.config.meshing {
+            TerrainMeshingMode::CulledOnly => bake_chunk_with_options(
+                &snapshot,
+                BakeOptions {
+                    simulation: false,
+                    vertex_ao: self.config.enable_vertex_ao,
+                    slot_vertex_ao,
+                },
+            )?,
         };
         let mut parts = Vec::new();
         if let Some(mesh) = output.mesh {

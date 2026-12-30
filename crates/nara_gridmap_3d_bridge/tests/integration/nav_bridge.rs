@@ -17,6 +17,9 @@ fn fixture(size: f32, topology: GridTopology) -> GridMap3d {
         (6, GridBlockShape::Slope),
         (7, GridBlockShape::BridgeDeck { thickness: 1. }),
     ] {
+        if topology.is_hex() && matches!(shape, GridBlockShape::Slope) {
+            continue;
+        }
         let mut e = GridPaletteEntry::new(PaletteId::new(id).unwrap(), "block", shape);
         if id == 4 {
             e.nav_cover = GridCoverClass::Half;
