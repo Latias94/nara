@@ -67,6 +67,44 @@ impl ConfiguredSurface {
     }
 }
 
+// The frame exclusively borrows its surface's cached configuration. Even errors
+// before permit creation discard it, as Vulkan cannot return an unpresented slot.
+struct SwapchainSlot<'a, T>(Option<&'a mut Option<T>>);
+
+impl<'a, T> SwapchainSlot<'a, T> {
+    fn acquire(configured: &'a mut Option<T>) -> Self {
+        Self(Some(configured))
+    }
+    fn configuration(&self) -> &T {
+        self.0
+            .as_deref()
+            .and_then(Option::as_ref)
+            .expect("live swapchain slot")
+    }
+    fn presented(mut self) {
+        self.0 = None;
+    }
+}
+impl<T> Drop for SwapchainSlot<'_, T> {
+    fn drop(&mut self) {
+        if let Some(configured) = self.0.take() {
+            *configured = None;
+        }
+    }
+}
+
+#[test]
+fn unpresented_slot_forces_same_configuration_to_be_rebuilt() {
+    let mut configured = Some(42);
+    {
+        let _frame = SwapchainSlot::acquire(&mut configured);
+    }
+    assert_eq!(configured, None);
+    configured = Some(42);
+    SwapchainSlot::acquire(&mut configured).presented();
+    assert_eq!(configured, Some(42));
+}
+
 struct Acquisition<'a> {
     lease: &'a WindowSurfaceLease,
     permit: nara_window::PresentationPermit,
@@ -89,11 +127,9 @@ pub enum SurfaceAcquisition<'surface> {
 /// A drawable frame that keeps its surface borrowed through presentation or discard.
 pub struct SurfaceFrame<'surface> {
     texture: wgpu::SurfaceTexture,
-    format: wgpu::TextureFormat,
-    present_mode: wgpu::PresentMode,
     presentation_sequence: u64,
-    _surface: &'surface wgpu::Surface<'static>,
     acquisition: Acquisition<'surface>,
+    slot: SwapchainSlot<'surface, ConfiguredSurface>,
     _image: SurfaceImageLease,
 }
 
@@ -133,7 +169,7 @@ impl SurfaceFrameTarget for SurfaceFrame<'_> {
 
 impl SurfaceFrame<'_> {
     pub fn format(&self) -> wgpu::TextureFormat {
-        self.format
+        self.slot.configuration().format
     }
 
     #[cfg(feature = "winit")]
@@ -142,7 +178,7 @@ impl SurfaceFrame<'_> {
     }
 
     pub fn present_mode(&self) -> wgpu::PresentMode {
-        self.present_mode
+        self.slot.configuration().present_mode
     }
 
     pub fn extent(&self) -> Extent2d {
@@ -215,6 +251,7 @@ impl SurfaceFrame<'_> {
                 #[cfg(feature = "gpu-resource-stats")]
                 let start = bevy_platform::time::Instant::now();
                 queue.present(self.texture);
+                self.slot.presented();
                 #[cfg(feature = "gpu-resource-stats")]
                 {
                     *wait_ns += start.elapsed().as_nanos() as u64;
@@ -380,7 +417,7 @@ impl DesktopSurface {
 fn acquire_with_boundary<'surface>(
     handle: &'surface wgpu::Surface<'static>,
     lease: &'surface WindowSurfaceLease,
-    configured_slot: &mut Option<ConfiguredSurface>,
+    configured_slot: &'surface mut Option<ConfiguredSurface>,
     next_presentation_sequence: &mut u64,
     context: &GpuContext,
     current: WindowSurfaceLifecycle,
@@ -389,8 +426,7 @@ fn acquire_with_boundary<'surface>(
 ) -> Result<SurfaceAcquisition<'surface>, SurfaceError> {
     use wgpu::CurrentSurfaceTexture;
 
-    let Some(configured) =
-        (*configured_slot).filter(|config| config.matches(&current, context.epoch()))
+    let Some(_) = (*configured_slot).filter(|config| config.matches(&current, context.epoch()))
     else {
         return Ok(SurfaceAcquisition::Reconfigure);
     };
@@ -424,6 +460,7 @@ fn acquire_with_boundary<'surface>(
         }
         CurrentSurfaceTexture::Validation => return Err(SurfaceError::Validation),
     };
+    let slot = SwapchainSlot::acquire(configured_slot);
     let presentation_sequence = *next_presentation_sequence;
     *next_presentation_sequence = presentation_sequence
         .checked_add(1)
@@ -433,10 +470,8 @@ fn acquire_with_boundary<'surface>(
         .ok_or(SurfaceError::Validation)?;
     Ok(SurfaceAcquisition::Ready(SurfaceFrame {
         texture,
-        format: configured.format,
-        present_mode: configured.present_mode,
         presentation_sequence,
-        _surface: handle,
+        slot,
         acquisition: Acquisition { lease, permit },
         _image: owner.track_surface_image(),
     }))

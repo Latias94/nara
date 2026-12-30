@@ -82,7 +82,10 @@ fn builtin_fira_is_installed_only_once_across_all_registration_paths() {
     document.register_font_face(&builtin);
     document.register_font(Blob::new(builtin.shared_bytes()));
     document.replace_resources(Arc::new(UiResources {
-        fonts: [("fonts/builtin.ttf".into(), builtin)].into(),
+        static_resources: Arc::new(crate::mounted_asset::StaticUiResources {
+            fonts: [("fonts/builtin.ttf".into(), builtin)].into(),
+            ..Default::default()
+        }),
         ..Default::default()
     }));
 
@@ -119,7 +122,10 @@ export component Hud() {
     let resource = FontFace::from_bytes(INTER.to_vec(), 0).unwrap();
     let explicit = FontFace::from_bytes(MONO.to_vec(), 0).unwrap();
     let resources = Arc::new(UiResources {
-        fonts: [("fonts/inter.ttf".into(), resource)].into(),
+        static_resources: Arc::new(crate::mounted_asset::StaticUiResources {
+            fonts: [("fonts/inter.ttf".into(), resource)].into(),
+            ..Default::default()
+        }),
         ..Default::default()
     });
     document.replace_resources(Arc::clone(&resources));
@@ -196,7 +202,10 @@ fn one_registration_per_container_populates_all_generic_stacks() {
     doc.register_font_face(&first);
     assert_eq!(scope, doc.inner.text.font_scope());
     doc.replace_resources(Arc::new(UiResources {
-        fonts: [("pair.ttc".into(), first.clone())].into(),
+        static_resources: Arc::new(crate::mounted_asset::StaticUiResources {
+            fonts: [("pair.ttc".into(), first.clone())].into(),
+            ..Default::default()
+        }),
         ..Default::default()
     }));
     for document in [&doc, &doc.detached().unwrap()] {
@@ -285,7 +294,10 @@ fn language_reorders_in_place_and_restores_all_regional_defaults() {
     let glyph = doc.draw_list().glyphs()[0];
     assert!(doc.font(glyph.key.font_id).unwrap().data == MONO_FACE);
     doc.replace_resources(Arc::new(UiResources {
-        fonts: [("inter.ttf".into(), inter.clone())].into(),
+        static_resources: Arc::new(crate::mounted_asset::StaticUiResources {
+            fonts: [("inter.ttf".into(), inter.clone())].into(),
+            ..Default::default()
+        }),
         ..Default::default()
     }));
     for document in [&mut doc.detached().unwrap(), &mut doc] {

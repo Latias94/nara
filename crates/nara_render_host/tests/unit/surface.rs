@@ -171,6 +171,23 @@ fn host_customization_refreshes_defaults_and_preserves_live_overrides() {
     );
 }
 
+#[test]
+fn explicit_game_policy_wins_before_host_install() {
+    use nara_render_settings::{RenderMemoryBudget, RenderQualityTier};
+    let mut world = nara_ecs::World::new();
+    let budget = RenderMemoryBudget {
+        max_active_texture_bytes: Some(123456),
+        ..Default::default()
+    };
+    world.insert_resource(budget);
+    world.insert_resource(RenderQualityTier::Low);
+    crate::apply_render_config(&mut world, &integrated_adapter());
+    let snapshot = world.resource::<crate::ResolvedRenderConfig>();
+    assert_eq!(snapshot.memory, budget);
+    assert_eq!(snapshot.quality, RenderQualityTier::Low);
+    assert_eq!(snapshot.memory, *world.resource::<RenderMemoryBudget>());
+}
+
 fn integrated_adapter() -> crate::AdapterFacts {
     use nara_render_settings::GpuShaderContract;
     crate::AdapterFacts {

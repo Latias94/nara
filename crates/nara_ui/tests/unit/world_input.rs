@@ -137,6 +137,11 @@ export component Hud() {{
         let ui_id = ui.mount(document, mode);
         let mut surfaces = ui.surfaces.borrow_mut();
         let surface = surfaces.get_mut(&ui_id).unwrap();
+        surface.screen_receipt = Some(crate::surface::ScreenReceipt::fixture(
+            1,
+            surface.binding_generation,
+            surface.document.settled_layout_revision(),
+        ));
         surface.presented = Some(UiPresentation {
             window: self.window.id,
             frame_index: 1,
@@ -371,6 +376,11 @@ export component Hud() {
                     surface.publish_world_view(target, stamp, updated, None);
                 } else {
                     surface.document.prepare(metrics, 1.0, 0.0).unwrap();
+                    surface.screen_receipt = Some(crate::surface::ScreenReceipt::fixture(
+                        1,
+                        surface.binding_generation,
+                        surface.document.settled_layout_revision(),
+                    ));
                 }
             }
             fixture.tick(16);
@@ -569,6 +579,62 @@ fn world_routing_rejects_rays_from_a_different_render_source_or_target() {
         assert_eq!(fixture.click(true), actions);
         assert_eq!(fixture.capture(panel), None);
     }
+}
+
+#[test]
+fn surface_retirement_restores_world_pointer_and_keyboard_on_first_new_receipt() {
+    let mut fixture = Fixture::new();
+    let id = fixture.mount("panel", panel(0.5, true), fixture.view);
+    let target = RenderTarget::Window(fixture.window.id);
+    let geometry = fixture
+        .app
+        .world()
+        .non_send::<Ui>()
+        .world_presentation(id, target, fixture.view, fixture.presentation)
+        .unwrap();
+    assert_eq!(fixture.click(false), ["panel"]);
+    fixture.send(
+        [InputEdgeKind::Window(InputWindowEvent::SurfaceRetired)],
+        false,
+    );
+    fixture.assert_focus(id, false);
+    assert!(fixture.click(false).is_empty());
+    let mut views = ExtractedViews::default();
+    views.push(ExtractedView {
+        load: ViewLoadOp::Clear(Color::BLACK),
+        ..geometry.view
+    });
+    let frame = build_render_frame_packet_for_source(
+        fixture.presentation.source_generation,
+        2,
+        Some(fixture.window.id),
+        [&fixture.window],
+        &views,
+        None,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    let world = fixture.app.world_mut().unwrap();
+    publish_presented_world_frame(world, &frame, Some(WorldInputMapping2d::identity()));
+    world
+        .non_send::<Ui>()
+        .surfaces
+        .borrow_mut()
+        .get_mut(&id)
+        .unwrap()
+        .publish_world_view(target, frame.presentation_stamp(), geometry, None);
+    assert_eq!(fixture.click(false), ["panel"]);
+    assert_eq!(
+        fixture.send(
+            [InputEdgeKind::Key {
+                key: KeyCode::Enter,
+                phase: Pressed
+            }],
+            true
+        ),
+        ["panel"]
+    );
 }
 
 #[test]

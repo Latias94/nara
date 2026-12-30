@@ -28,12 +28,20 @@ fn shortcuts_toggle_separate_overlays_and_inspect_presented_game_geometry() {
             target: RenderTarget::PrimaryWindow,
         },
     );
-    ui.surfaces.borrow_mut().get_mut(&game).unwrap().presented = Some(UiPresentation {
+    let mut surfaces = ui.surfaces.borrow_mut();
+    let surface = surfaces.get_mut(&game).unwrap();
+    surface.screen_receipt = Some(crate::surface::ScreenReceipt::fixture(
+        1,
+        surface.binding_generation,
+        surface.document.settled_layout_revision(),
+    ));
+    surface.presented = Some(UiPresentation {
         window: WindowId::PRIMARY,
         frame_index: 1,
         work: UiFrameWork::default(),
     });
 
+    drop(surfaces);
     let press = |key| InputEdgeKind::Key {
         key,
         phase: ButtonTransitionPhase::Pressed,
@@ -393,6 +401,11 @@ fn present_metrics(app: &mut App) -> (UiId, Vec2) {
         }
         nodes.extend_from_slice(tree.children(node));
     };
+    surface.screen_receipt = Some(crate::surface::ScreenReceipt::fixture(
+        1,
+        surface.binding_generation,
+        surface.document.settled_layout_revision(),
+    ));
     surface.presented = Some(UiPresentation {
         window: WindowId::PRIMARY,
         frame_index: 1,

@@ -30,6 +30,7 @@ impl FretOverlay {
                         .presentation
                         .geometry_valid = false;
                     surface.presented = None;
+                    surface.screen_receipt = None;
                 }
                 if !world_overlay && surface.screen_owner == Some(window) {
                     surface.screen_owner = None;
@@ -71,8 +72,9 @@ impl FretOverlay {
                 if let Some(window) = window {
                     surface.document.inner.observation.presentation =
                         crate::UiPresentationSnapshot {
-                            geometry_valid: record.layout_revision
-                                == surface.document.layout_revision(),
+                            geometry_valid: record.binding_generation == surface.binding_generation
+                                && record.layout_revision
+                                    == surface.document.settled_layout_revision(),
                             layout_revision: record.layout_revision,
                             frame_index: stamp.frame_index,
                             presentation_sequence: stamp
@@ -80,6 +82,24 @@ impl FretOverlay {
                                 .map_or(stamp.frame_index, |id| id.get()),
                             ..Default::default()
                         };
+                    if !world_overlay {
+                        surface.screen_owner = Some(window);
+                        if !surface
+                            .document
+                            .inner
+                            .observation
+                            .presentation
+                            .geometry_valid
+                        {
+                            continue;
+                        }
+                        surface.screen_receipt = Some(crate::surface::ScreenReceipt {
+                            stamp,
+                            binding: record.binding_generation,
+                            layout: record.layout_revision,
+                            native: None,
+                        });
+                    }
                     // publish cleared this window's previous receipt before matching records.
                     if let Some(receipt) = &mut surface.presented
                         && receipt.window == window
@@ -91,9 +111,6 @@ impl FretOverlay {
                             frame_index: stamp.frame_index,
                             work: record.work,
                         });
-                    }
-                    if !world_overlay {
-                        surface.screen_owner = Some(window);
                     }
                 }
                 if let Some(view) = record.world.filter(|_| surface.world.interactive) {
@@ -197,6 +214,9 @@ impl RenderPresentationHook for FretOverlay {
                     .filter(|last| last.frame_index == stamp.frame_index)
                 {
                     p.presentation_sequence = last.presentation_sequence;
+                    if let Some(receipt) = &mut surface.screen_receipt {
+                        receipt.native = Some(last);
+                    }
                 }
             }
             if let Some(metrics) = metrics {
@@ -328,6 +348,7 @@ impl RenderPresentationHook for FretOverlay {
                     .presentation
                     .geometry_valid = false;
                 surface.presented = None;
+                surface.screen_receipt = None;
             }
         }
         match self.kind {

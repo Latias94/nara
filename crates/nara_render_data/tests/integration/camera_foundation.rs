@@ -59,6 +59,13 @@ fn grading_identity_dual_top_two_and_unavailable() {
     assert!(id.lut_identity_mix);
     assert_eq!(id.lut, Some(b.clone()));
     assert_eq!(id.lut_blend, 0.25);
+    let baseline = ColorGradingSettings {
+        lut_blend: 0.2,
+        ..id
+    };
+    let blended = blend_color_grading(&baseline, &[(0.5, &region)], |_| true, &mut stats);
+    assert!(blended.lut_identity_mix);
+    assert_eq!(blended.lut_blend_weight(), 0.6);
     let one = ColorGradingSettings {
         lut: Some(a.clone()),
         ..base.clone()

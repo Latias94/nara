@@ -4,16 +4,20 @@ use std::{collections::HashMap, hash::Hash};
 /// Per-target resources. Recording may reuse committed scratch, but replacements stay private
 /// until their exact submission succeeds. Keep temporal writes double buffered in `T`.
 pub struct ViewResourceMap<K, T> {
+    temporal: HashMap<RenderViewId, Vec<K>>,
     live: HashMap<K, T>,
     staged: HashMap<K, (RenderPresentationStamp, T)>,
-    retired: Vec<K>,
+    retired: std::collections::HashSet<K>,
+    epoch: Option<crate::gpu::GpuEpoch>,
 }
 impl<K, T> Default for ViewResourceMap<K, T> {
     fn default() -> Self {
         Self {
+            temporal: HashMap::new(),
             live: HashMap::new(),
             staged: HashMap::new(),
-            retired: Vec::new(),
+            retired: Default::default(),
+            epoch: None,
         }
     }
 }
@@ -24,6 +28,16 @@ impl<K, T> std::ops::Deref for ViewResourceMap<K, T> {
     }
 }
 impl<K: Copy + Eq + Hash, T> ViewResourceMap<K, T> {
+    /// Cut device-local resources before reuse. The caller can clear dependent bindings
+    /// when this returns true, including after abandoning a staged replacement.
+    pub fn bind_epoch(&mut self, epoch: crate::gpu::GpuEpoch) -> bool {
+        let changed = self.epoch != Some(epoch);
+        if changed {
+            self.clear();
+            self.epoch = Some(epoch);
+        }
+        changed
+    }
     pub fn prepare(
         &mut self,
         key: K,
@@ -31,29 +45,52 @@ impl<K: Copy + Eq + Hash, T> ViewResourceMap<K, T> {
         reusable: impl FnOnce(&T) -> bool,
         create: impl FnOnce() -> T,
     ) -> &mut T {
+        self.try_prepare(key, stamp, reusable, || {
+            Ok::<_, std::convert::Infallible>(create())
+        })
+        .unwrap()
+    }
+    pub fn try_prepare<E>(
+        &mut self,
+        key: K,
+        stamp: RenderPresentationStamp,
+        reusable: impl FnOnce(&T) -> bool,
+        create: impl FnOnce() -> Result<T, E>,
+    ) -> Result<&mut T, E> {
         if let Some(value) = self.live.get_mut(&key)
             && reusable(value)
             && !self.retired.contains(&key)
             && !self.staged.contains_key(&key)
         {
-            return value;
+            return Ok(value);
         }
-        if self.staged.get(&key).is_some_and(|entry| entry.0 != stamp) {
-            self.staged.remove(&key);
+        if self.staged.get(&key).is_none_or(|entry| entry.0 != stamp) {
+            let value = create()?;
+            self.staged.insert(key, (stamp, value));
         }
-        &mut self
-            .staged
-            .entry(key)
-            .or_insert_with(|| (stamp, create()))
-            .1
+        Ok(&mut self.staged.get_mut(&key).unwrap().1)
     }
     /// Commit only the matching recording. A late callback cannot take a newer entry.
     pub fn finish(&mut self, key: K, stamp: RenderPresentationStamp, submitted: bool) {
+        self.finish_with_retirement(key, stamp, submitted, drop);
+    }
+    /// Only a committed replacement retires the old resource. The callback may retain it
+    /// until the corresponding queue ticket completes or invalidate cached bindings.
+    pub fn finish_with_retirement(
+        &mut self,
+        key: K,
+        stamp: RenderPresentationStamp,
+        submitted: bool,
+        retire: impl FnOnce(T),
+    ) {
         if self.staged.get(&key).is_some_and(|entry| entry.0 == stamp)
             && let Some((_, value)) = self.staged.remove(&key)
             && submitted
         {
-            self.live.insert(key, value);
+            self.retired.remove(&key);
+            if let Some(old) = self.live.insert(key, value) {
+                retire(old);
+            }
         }
     }
     pub fn recording(&self, key: &K) -> Option<&T> {
@@ -79,12 +116,13 @@ impl<K: Copy + Eq + Hash, T> ViewResourceMap<K, T> {
         self.live.clear();
     }
     pub fn abort(&mut self) {
+        self.temporal.clear();
         self.staged.clear();
         self.retired.clear();
     }
     pub fn finish_retirements(&mut self, submitted: bool) {
         if submitted {
-            for k in self.retired.drain(..) {
+            for k in self.retired.drain() {
                 self.live.remove(&k);
             }
         } else {
@@ -134,6 +172,11 @@ impl<T> ViewResourceMap<(RenderTarget, RenderViewId), T> {
         mut retained_target: impl FnMut(RenderTarget) -> bool,
     ) {
         self.abort();
+        if matches!(scope, ViewTarget::Temporal) {
+            for &key in self.live.keys() {
+                self.temporal.entry(key.1).or_default().push(key);
+            }
+        }
         let mut active = std::collections::HashSet::new();
         if complete && !self.live.is_empty() {
             active.extend(frames.iter().map(|f| scope.of(f)));
@@ -159,12 +202,20 @@ impl<T> ViewResourceMap<(RenderTarget, RenderViewId), T> {
             && frame
                 .image_registration()
                 .is_none_or(|image| image.is_live());
-        if publish && matches!(scope, ViewTarget::Temporal) {
-            self.live
-                .retain(|&(t, id), _| t == target || !frame.views().iter().any(|v| v.id == id));
-        }
         for view in frame.views() {
-            self.finish((target, view.id), stamp, publish);
+            let key = (target, view.id);
+            self.finish(key, stamp, publish);
+            if publish && matches!(scope, ViewTarget::Temporal) {
+                let owners = self.temporal.entry(view.id).or_default();
+                for old in owners.drain(..) {
+                    if old != key {
+                        self.live.remove(&old);
+                    }
+                }
+                if self.live.contains_key(&key) {
+                    owners.push(key);
+                }
+            }
         }
         publish
     }

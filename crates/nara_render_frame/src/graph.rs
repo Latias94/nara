@@ -19,13 +19,13 @@ pub struct ResourceId(usize, &'static str);
 pub struct PassIndex(usize);
 
 /// Pass and resource declarations for one command sequence.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Hash, Debug, PartialEq, Eq)]
 pub struct RenderGraph<D = (), N = ()> {
     resources: Vec<Resource<D>>,
     passes: Vec<Pass<N>>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Hash, Debug, PartialEq, Eq)]
 struct Resource<D> {
     label: &'static str,
     previous: Option<ResourceId>,
@@ -35,7 +35,7 @@ struct Resource<D> {
     output: bool,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Hash, Debug, PartialEq, Eq)]
 struct Pass<N> {
     side_effect: bool,
     record: CompiledPass<N>,
@@ -527,7 +527,7 @@ fn dependency_cycle(
 }
 
 /// A pass instance and its ordered attachment bindings.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Hash, Clone, Debug, PartialEq, Eq)]
 pub struct CompiledPass<N> {
     pub id: PassId,
     pub node: N,

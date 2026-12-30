@@ -39,15 +39,24 @@ impl UiDocument {
 }
 
 #[cfg(feature = "wgpu")]
+#[derive(Debug, Default)]
+pub(super) struct AtlasScratch {
+    pending: Vec<NodeId>,
+    mapped: std::collections::HashSet<NodeId>,
+    pub(super) originals: Vec<(NodeId, NodeKind, TextureResource)>,
+}
+
+#[cfg(feature = "wgpu")]
 pub(super) struct ViewportAtlasRestore<'a> {
     pub(super) tree: &'a mut UiTree,
-    pub(super) originals: Vec<(NodeId, NodeKind, TextureResource)>,
+    pub(super) scratch: &'a mut AtlasScratch,
 }
 
 #[cfg(feature = "wgpu")]
 impl Drop for ViewportAtlasRestore<'_> {
     fn drop(&mut self) {
-        for (id, original, resource) in self.originals.drain(..) {
+        self.scratch.mapped.clear();
+        for (id, original, resource) in self.scratch.originals.drain(..) {
             if let Ok(mut node) = self.tree.node_mut(id) {
                 let _ = node.set_kind(original);
                 let _ = self.tree.set_texture_resource(id, resource);
@@ -79,9 +88,15 @@ pub(super) fn map_atlas_nodes(
     root: NodeId,
     regions: &AtlasRegions,
     sprite_resources: &mut HashMap<NodeId, SpriteAtlasBinding>,
-    originals: &mut Vec<(NodeId, NodeKind, TextureResource)>,
+    scratch: &mut AtlasScratch,
 ) {
-    let mut pending = vec![root];
+    let AtlasScratch {
+        pending,
+        mapped: visited,
+        originals,
+    } = scratch;
+    pending.clear();
+    pending.push(root);
     while let Some(id) = pending.pop() {
         pending.extend_from_slice(tree.children(id));
         let resource = tree.texture_resource(id).copied().unwrap_or_default();
@@ -132,7 +147,7 @@ pub(super) fn map_atlas_nodes(
                     interactive,
                 },
             ) => {
-                if originals.iter().any(|(mapped, _, _)| *mapped == id) {
+                if visited.contains(&id) {
                     continue;
                 }
                 let Some((page, region)) = resource
@@ -158,6 +173,7 @@ pub(super) fn map_atlas_nodes(
                     interactive: *interactive,
                 };
                 if let Ok(mut node) = tree.node_mut(id) {
+                    visited.insert(id);
                     originals.push((id, original, resource));
                     let _ = node.set_kind(mapped);
                     let _ = tree.set_texture_resource(

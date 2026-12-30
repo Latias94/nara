@@ -392,6 +392,9 @@ mod tests {
             _: &RenderFramePacket,
         ) -> Result<(), WgpuRenderError> {
             self.0.lock().unwrap().push(10 + ID);
+            if ID == 9 {
+                return Err(WgpuRenderError::InvalidTarget("failed presentation"));
+            }
             Ok(())
         }
     }
@@ -421,5 +424,12 @@ mod tests {
         registry.on_submitted(&world, packet, None);
         registry.on_presented(&mut world, packet).unwrap();
         assert_eq!(*log.lock().unwrap(), [13, 11, 13, 3, 1]);
+        log.lock().unwrap().clear();
+        registry
+            .register_overlay(PassId("failed"), Overlay::<9>(log.clone()))
+            .unwrap();
+        registry.on_submitted(&world, packet, None);
+        assert!(registry.on_presented(&mut world, packet).is_err());
+        assert_eq!(*log.lock().unwrap(), [13, 11, 13, 19]);
     }
 }
