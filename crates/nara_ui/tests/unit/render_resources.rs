@@ -28,7 +28,7 @@ fn texture_transaction_keeps_the_warm_pass_and_metadata_on_failure() {
     let context = ui_gpu();
     let device = context.device();
     let queue = context.queue();
-    let mut gpu = SurfaceGpu::new(device, context.adapter()).unwrap();
+    let mut gpu = SurfaceGpu::new(device, context.adapter(), Default::default()).unwrap();
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let target = PassTargetKey::new(format)
         .with_sample_count(1, &gpu.renderer)
@@ -331,4 +331,63 @@ fn deferred_contract_commit_refreshes_projection_and_diagnostics_before_cleanup_
             .any(|e| e.issue == UiBindingIssue::MissingAction || e.path == "rows")
     );
     assert!(!host.gpu_contract_changed.get());
+}
+
+#[test]
+fn scene_linear_encoding_and_display_compensation_are_independent() {
+    use ColorTransfer::{Linear, Srgb};
+    use wgpu::TextureFormat::*;
+    let coverage = crate::UiGlyphCoveragePolicy {
+        hdr_white_scale: 2.75,
+        ..Default::default()
+    };
+    let world = UiSurface::WorldSpace3D {
+        width: 16.,
+        height: 16.,
+        pixels_per_unit: 1.,
+        raster_scale: 1.,
+        model_matrix: nara_core::Mat4::IDENTITY.to_cols_array_2d(),
+    };
+    let screen_surface = UiSurface::ScreenOverlay {
+        width: 16.,
+        height: 16.,
+        scale_factor: 1.,
+    };
+    let offscreen = UiSurface::Offscreen {
+        width: 16.,
+        height: 16.,
+        scale_factor: 1.,
+    };
+    for (format, screen) in [
+        (Rgba16Float, Linear),
+        (Rgba8Unorm, Srgb),
+        (Bgra8Unorm, Srgb),
+        (Rgba8UnormSrgb, Linear),
+    ] {
+        assert_eq!(
+            output_transfers(world, format, coverage),
+            (Linear, Linear, 2.75)
+        );
+        assert_eq!(
+            output_transfers(screen_surface, format, coverage),
+            (screen, Srgb, 2.75)
+        );
+        assert_eq!(
+            output_transfers(offscreen, format, coverage),
+            (Linear, Linear, 1.)
+        );
+        let custom = crate::UiGlyphCoveragePolicy {
+            screen_display_transfer: Linear,
+            world_display_transfer: Srgb,
+            ..coverage
+        };
+        assert_eq!(
+            output_transfers(world, format, custom),
+            (Linear, Srgb, 2.75)
+        );
+        assert_eq!(
+            output_transfers(screen_surface, format, custom),
+            (screen, Linear, 2.75)
+        );
+    }
 }

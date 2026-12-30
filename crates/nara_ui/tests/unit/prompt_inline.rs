@@ -138,3 +138,61 @@ fn sprite_hold_updates_paint_without_changing_accessible_content() {
         Some("Hold A")
     );
 }
+
+#[test]
+fn keycap_height_scales_only_generated_bindings() {
+    let mut catalog = PromptCatalog::default();
+    let size = |catalog: &PromptCatalog| {
+        catalog
+            .binding(PromptPart::Unbound)
+            .unwrap()
+            .token(0)
+            .size()
+    };
+    assert_eq!(catalog.keycap_height(), 24.);
+    assert_eq!(size(&catalog), [82., 24.]);
+    assert_eq!(size(&catalog.clone().with_keycap_height(12.)), [41., 12.]);
+    let binding = catalog.binding(PromptPart::Unbound).unwrap();
+    catalog.register(PromptPart::Unbound, binding);
+    catalog.set_keycap_height(36.);
+    assert_eq!(size(&catalog), [82., 24.]);
+    assert_eq!(
+        catalog
+            .binding(PromptPart::Separator)
+            .unwrap()
+            .token(0)
+            .size(),
+        [33., 36.]
+    );
+    for (font, height) in [(1., 12.), (14., 19.), (100., 64.)] {
+        assert_eq!(
+            PromptCatalog::default()
+                .with_font_size(font)
+                .keycap_height(),
+            height
+        );
+    }
+}
+
+#[test]
+fn invalid_sizing_preserves_the_catalog_and_extremes_keep_finite_keycaps() {
+    let mut catalog = PromptCatalog::default().with_keycap_height(32.);
+    for size in [0., -10., f32::NAN, f32::INFINITY] {
+        catalog.set_keycap_height(size);
+        assert_eq!(catalog.clone().with_font_size(size).keycap_height(), 32.);
+    }
+    for (input, height, font_height) in [(f32::MAX, 1024., 64.), (f32::from_bits(1), 1., 12.)] {
+        catalog.set_keycap_height(input);
+        let [width, actual] = catalog
+            .binding(PromptPart::Unbound)
+            .unwrap()
+            .token(0)
+            .size();
+        assert!(width.is_finite() && width > 0.);
+        assert_eq!(height, actual);
+        assert_eq!(
+            catalog.clone().with_font_size(input).keycap_height(),
+            font_height
+        );
+    }
+}

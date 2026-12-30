@@ -260,6 +260,11 @@ fn split_screen_and_rtt_present_each_world_ui_billboard_and_reuse_gpu_resources(
                 presented
             })
             .collect();
+        let mut work = presentations[0].work;
+        work.accumulate(presentations[1].work);
+        assert_eq!(ui.presentation(id).unwrap().work, work);
+        work.accumulate(presentations[2].work);
+        assert_eq!(ui.work(id).unwrap(), work);
         if index > 3 {
             assert!(rendered_frames > 0);
             assert_eq!(output.report.work.created_buffer_calls, 0);
@@ -861,5 +866,198 @@ impl RenderViewPass for DepthClear {
                 ..Default::default()
             });
         Ok(())
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn projected_text_uses_both_cameras_before_layout_and_preserves_view_stats() {
+    let gpu = ui_gpu();
+    let mut renderer = Renderer::new(gpu.clone());
+    let mut ui = Ui::default();
+    let mut world = World::new();
+    let mode = UiSurfaceMode::WorldSpace3d {
+        transform: Mat4::IDENTITY,
+        size_meters: Vec2::splat(2.),
+        resolution: Extent2d::new(224, 96).unwrap(),
+        double_sided: true,
+        depth_test: true,
+    };
+    let id = ui.mount(
+        UiDocument::from_fretb(include_bytes!("../../fixtures/overlay_text.fretb"), "Hud").unwrap(),
+        mode,
+    );
+    ui.set_text_render_settings(
+        id,
+        UiTextRenderSettings {
+            world_density: crate::WorldTextDensity::Quantized {
+                min: 1.,
+                max: 4.,
+                hysteresis: 0.1,
+            },
+            ..Default::default()
+        },
+    );
+    ui.install_overlays(renderer.passes_mut()).unwrap();
+    renderer
+        .passes_mut()
+        .register_view_pass(nara_render_core::ViewPipelineId::RENDER_3D, DepthClear)
+        .unwrap();
+    let window = Window {
+        resolution: WindowResolution::new(448, 96),
+        ..Default::default()
+    };
+    let extent = Extent2d::new(448, 96).unwrap();
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let color = gpu.device().create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: 448,
+            height: 96,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let output = color.create_view(&Default::default());
+    let target = RenderTargetView {
+        view: &output,
+        extent,
+        format,
+    };
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let image = RenderImagePacket::new(
+        RenderImage2d::allocate_handle().unwrap(),
+        Extent2d::new(224, 96).unwrap(),
+    )
+    .unwrap();
+    let mut targets = RenderImageTargets::default();
+    targets.insert(image);
+    world.insert_resource(targets);
+    let cameras = [
+        world.spawn_empty().id(),
+        world.spawn_empty().id(),
+        world.spawn_empty().id(),
+    ];
+    let ids = cameras.map(|_| RenderViewId::try_acquire().unwrap());
+    for (index, (zoom, rtt_zoom, expected)) in [
+        (2.0, 1., 2.),
+        (2.28, 1., 2.),
+        (2.4, 1., 2.5),
+        (1., 3., 3.),
+        (3.5, 1., 3.5),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut views = ExtractedViews::default();
+        for (i, scale) in [1., zoom, rtt_zoom].into_iter().enumerate() {
+            let radius = 1. / scale;
+            views.push(ExtractedView::from_camera(
+                ids[i],
+                cameras[i],
+                nara_core::RenderLayerMask::DEFAULT,
+                if i == 2 {
+                    RenderTarget::Image(image.image())
+                } else {
+                    RenderTarget::PrimaryWindow
+                },
+                ViewportRect::new((i as u32 % 2) * 224, 0, 224, 96).unwrap(),
+                ViewMapping3d::from_camera(
+                    Mat4::from_translation(Vec3::Z * 4.),
+                    directx::orthographic(-radius, radius, -radius, radius, 10., 0.1),
+                )
+                .unwrap(),
+                i as i32,
+                (i != 1).then_some(Color::BLACK),
+            ));
+        }
+        let mut batch = RenderFrameBuilder::new(generation, index as u64 + 1, &views);
+        batch.primary_window(Some(window.id));
+        batch.add_window(&window, true);
+        batch.add_image(image);
+        let batch = batch.build().unwrap();
+        let window_packet = batch
+            .packets()
+            .iter()
+            .find(|p| matches!(p.target(), RenderFrameTarget::Window(_)))
+            .unwrap();
+        let image_packet = batch
+            .packets()
+            .iter()
+            .find(|p| matches!(p.target(), RenderFrameTarget::Image(_)))
+            .unwrap();
+        for order in [[window_packet, image_packet], [image_packet, window_packet]] {
+            let mut overlay = FretOverlay::new(&ui, OverlayKind::World);
+            overlay.begin_frame();
+            for packet in order {
+                overlay.prepare(&world, packet);
+            }
+            assert_eq!(overlay.prepared_views.len(), 3);
+            let peak = overlay
+                .kind
+                .max_density(&ui.surfaces.borrow()[&id], &overlay.prepared_views);
+            assert!((peak - zoom.max(rtt_zoom)).abs() < 0.001);
+            let mut density = density::PanelDensity::default();
+            for packet in order {
+                let (scale, wake) =
+                    density.for_panel(&ui.surfaces.borrow()[&id], &overlay.prepared_views, packet);
+                assert_eq!(scale, UiSurface::world_raster_scale(peak));
+                assert!(!wake);
+            }
+            overlay.abort_frame();
+            assert!(overlay.prepared_views.is_empty());
+        }
+        let result = renderer
+            .render_frame(&world, &batch, &[(window.id, target)])
+            .unwrap();
+        let packet = result
+            .report
+            .presented_packet(window_packet.target())
+            .unwrap();
+        renderer
+            .passes_mut()
+            .on_presented(&mut world, packet)
+            .unwrap();
+        gpu.device()
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        renderer.check_errors().unwrap();
+        assert_eq!(ui.document(id).unwrap().scale_factor(), expected);
+        let [a, b, image_work] = ids.map(|camera| {
+            ui.world_presentation(
+                id,
+                if camera == ids[2] {
+                    RenderTarget::Image(image.image())
+                } else {
+                    RenderTarget::Window(window.id)
+                },
+                camera,
+                packet.presentation_stamp(),
+            )
+            .unwrap()
+            .work
+        });
+        assert!(a.draw_calls > 0 && b.draw_calls > 0);
+        let total = ui.presentation(id).unwrap().work;
+        let mut all = total;
+        all.accumulate(image_work);
+        assert!(image_work.draw_calls > 0);
+        assert_eq!(ui.work(id).unwrap(), all);
+        assert_eq!(total.draw_calls, a.draw_calls + b.draw_calls);
+        assert_eq!(
+            total.atlas_rasterizations,
+            a.atlas_rasterizations + b.atlas_rasterizations
+        );
+        assert_eq!(total.atlas_pages, a.atlas_pages.max(b.atlas_pages));
+        assert_eq!(total.atlas_bytes, a.atlas_bytes.max(b.atlas_bytes));
+        if index == 0 {
+            assert!(all.atlas_rasterizations > 0);
+            assert_eq!(b.atlas_rasterizations, 0);
+        }
     }
 }

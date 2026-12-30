@@ -96,6 +96,7 @@ pub(crate) struct UiDocumentInner {
     layout_revision: u64,
     prepared_inputs: (u64, u64),
     resources: Arc<UiResources>,
+    font_containers: std::collections::HashSet<blake3::Hash>,
     registered_fonts: Vec<(crate::FontFaceId, Blob<u8>)>,
     language: Option<UiLanguageProfile>,
     input_handler: Option<DocumentInputHandler>,

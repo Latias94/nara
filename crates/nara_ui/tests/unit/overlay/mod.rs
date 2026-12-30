@@ -13,6 +13,9 @@ use crate::UiDocument;
 
 #[cfg(all(not(target_family = "wasm"), feature = "world-ui"))]
 mod multiview;
+#[cfg(not(target_family = "wasm"))]
+mod screen_overlay_text;
+mod text;
 
 #[test]
 fn single_sided_panel_faces_the_camera_even_when_its_center_is_behind_the_eye() {
@@ -227,9 +230,10 @@ fn begin_frame_evicts_unmounted_or_reassigned_world_panel_gpu_state() {
     let retained = ui.mount(document(), world_panel);
     let mut overlay = FretOverlay::new(&ui, OverlayKind::World);
     for id in [unmounted, reassigned, retained] {
-        overlay
-            .gpu
-            .insert(id, SurfaceGpu::new(gpu.device(), gpu.adapter()).unwrap());
+        overlay.gpu.insert(
+            id,
+            SurfaceGpu::new(gpu.device(), gpu.adapter(), Default::default()).unwrap(),
+        );
     }
     ui.unmount(unmounted).unwrap();
     assert!(ui.set_surface(
@@ -249,7 +253,7 @@ fn begin_frame_evicts_unmounted_or_reassigned_world_panel_gpu_state() {
 #[ignore = "requires a native WGPU adapter"]
 fn shrunk_view_count_releases_unused_pass_states() {
     let context = ui_gpu();
-    let mut gpu = SurfaceGpu::new(context.device(), context.adapter()).unwrap();
+    let mut gpu = SurfaceGpu::new(context.device(), context.adapter(), Default::default()).unwrap();
     let window = RenderTarget::Window(WindowId::PRIMARY);
     let mask = RenderTarget::Image(RenderImage2d::allocate_handle().unwrap());
     gpu.states
@@ -570,7 +574,7 @@ pub(super) fn readback(
     texture: &wgpu::Texture,
     extent: Extent2d,
 ) -> Vec<u8> {
-    let row_bytes = extent.width * 4;
+    let row_bytes = extent.width * texture.format().block_copy_size(None).unwrap();
     let stride = row_bytes.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let device = gpu.device();
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {

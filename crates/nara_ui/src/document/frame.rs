@@ -1,4 +1,9 @@
-use std::{mem, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    mem,
+    sync::{Arc, LazyLock, Mutex},
+    time::Duration,
+};
 
 use fret_base::UiSurfaceRuntime;
 use fret_core::{
@@ -16,14 +21,52 @@ use fret_render::{DrawList, FontResolver, FontSource, UiSurface};
 use super::atlas::{ViewportAtlasRestore, map_atlas_nodes};
 use super::{DocumentMount, UiDocument};
 use crate::{FontFaceId, mounted_asset::UiResources};
-
-static FIRA_ID: std::sync::LazyLock<FontFaceId> =
-    std::sync::LazyLock::new(|| FontFaceId::for_face(FIRA_SANS, 0));
+use skrifa::raw::{CollectionRef, FontRef, TableProvider};
 
 pub(super) const FIRA_SANS: &[u8] = include_bytes!("../../assets/FiraSans-Regular.ttf");
 
+fn register_container(
+    text: &mut TextLayoutCache,
+    seen: &mut HashSet<blake3::Hash>,
+    blob: Blob<u8>,
+) -> bool {
+    let hash = blake3::hash(blob.data());
+    if !seen.insert(hash) {
+        return false;
+    }
+    if CollectionRef::new(blob.data()).is_ok_and(|collection| collection.len() > 1) {
+        // Snapshots and remounts have independent font databases but share this diagnostic.
+        static WARNED: LazyLock<Mutex<HashSet<blake3::Hash>>> = LazyLock::new(Default::default);
+        let first = WARNED.lock().unwrap().insert(hash);
+        if first {
+            tracing::warn!(%hash, "Fret scans all TTC faces until upstream supports single-face registration");
+        }
+    }
+    text.register_font_blob(blob) > 0
+}
+
+// Stable partition keeps resource order within each pitch class. A TTC may mix both.
+fn prioritize_fixed_pitch(text: &mut TextLayoutCache) {
+    let fonts = text.font_collection_mut();
+    let mut ids: Vec<_> = fonts.generic_families(GenericFamily::Monospace).collect();
+    ids.sort_by_cached_key(|&id| {
+        !fonts.family(id).is_some_and(|family| {
+            family.fonts().iter().any(|face| {
+                face.load(None).is_some_and(|data| {
+                    FontRef::from_index(data.data(), face.index())
+                        .and_then(|font| font.post())
+                        .is_ok_and(|post| post.is_fixed_pitch() != 0)
+                })
+            })
+        })
+    });
+    for generic in [GenericFamily::Monospace, GenericFamily::UiMonospace] {
+        fonts.set_generic_families(generic, ids.iter().copied());
+    }
+}
+
 impl UiDocument {
-    /// Registers a validated game font as a sans-serif fallback or named family.
+    /// Registers a validated game font for named and generic family selection.
     pub fn register_font_face(&mut self, font: &crate::FontFace) {
         self.register_face(font.id(), || Blob::new(font.shared_bytes()));
     }
@@ -37,30 +80,21 @@ impl UiDocument {
 
     pub(super) fn install_fonts(&mut self, resources: &UiResources) {
         self.inner.text = TextLayoutCache::new();
-        let fonts = self.inner.text.font_collection_mut();
-        let families = fonts.register_fonts(Blob::new(Arc::new(FIRA_SANS)), None);
-        fonts.set_generic_families(
-            GenericFamily::SansSerif,
-            families.into_iter().map(|(id, _)| id),
-        );
-        // Mounted resource fonts precede explicit registrations, which the live path appends.
-        let extra = resources
-            .fonts
-            .values()
-            .map(|font| (font.id(), Blob::new(font.shared_bytes())))
-            .chain(self.inner.registered_fonts.iter().cloned());
-        let mut seen = std::collections::HashSet::new();
-        for (id, font) in extra {
-            if id == *FIRA_ID || !seen.insert(id) {
-                continue;
-            }
-            let families = fonts.register_fonts(font, None);
-            fonts.append_generic_families(
-                GenericFamily::SansSerif,
-                families.into_iter().map(|(id, _)| id),
-            );
+        let inner = &mut *self.inner;
+        inner.font_containers.clear();
+        let fonts = std::iter::once(Blob::new(Arc::new(FIRA_SANS)))
+            .chain(
+                resources
+                    .fonts
+                    .values()
+                    .map(|font| Blob::new(font.shared_bytes())),
+            )
+            .chain(inner.registered_fonts.iter().map(|(_, blob)| blob.clone()));
+        for blob in fonts {
+            register_container(&mut inner.text, &mut inner.font_containers, blob);
         }
-        self.prioritize_language_fonts();
+        prioritize_fixed_pitch(&mut inner.text);
+        self.apply_language_fonts();
     }
 
     #[cfg(feature = "wgpu")]
@@ -118,12 +152,12 @@ impl UiDocument {
         }
     }
 
-    /// Registers font faces by name and appends their families to the sans-serif fallbacks.
+    /// Registers a font container for named and generic family selection.
     pub fn register_font(&mut self, font: Blob<u8>) {
         self.register_face(FontFaceId::for_face(font.data(), 0), || font);
     }
 
-    fn register_face(&mut self, id: FontFaceId, blob: impl FnOnce() -> Blob<u8>) {
+    pub(super) fn register_face(&mut self, id: FontFaceId, blob: impl FnOnce() -> Blob<u8>) {
         if self
             .inner
             .registered_fonts
@@ -135,23 +169,10 @@ impl UiDocument {
         let font = blob();
         self.inner.registered_fonts.push((id, font.clone()));
         // Keep the explicit registration if a reload later drops the document resource.
-        if id == *FIRA_ID
-            || self
-                .inner
-                .resources
-                .fonts
-                .values()
-                .any(|face| face.id() == id)
-        {
-            return;
+        if register_container(&mut self.inner.text, &mut self.inner.font_containers, font) {
+            prioritize_fixed_pitch(&mut self.inner.text);
+            self.apply_language_fonts();
         }
-        let fonts = self.inner.text.font_collection_mut();
-        let families = fonts.register_fonts(font, None);
-        fonts.append_generic_families(
-            GenericFamily::SansSerif,
-            families.into_iter().map(|(id, _)| id),
-        );
-        self.prioritize_language_fonts();
     }
 
     /// Last successfully prepared logical size, or zero before the first layout.
@@ -431,6 +452,9 @@ impl UiDocument {
         // Keep inspection read-only even when the host holds a document borrow.
         let mut cache = TextLayoutCache::new();
         *cache.font_collection_mut() = self.inner.text.font_collection().clone();
+        if let Some(profile) = &self.inner.language {
+            super::language::apply_language_profile_to_cache(&mut cache, profile);
+        }
         cache
     }
 

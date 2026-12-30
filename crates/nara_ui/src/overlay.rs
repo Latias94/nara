@@ -6,7 +6,9 @@ use std::{
 
 use fret_core::layout::{Edges, ViewportMetrics};
 use fret_render::{DrawCmd, DrawList, DrawListCacheKey, UiSurface};
-use fret_wgpu::{BackdropSource, PassTargetKey, UiPassState, UiRenderPass, WgpuUiRenderer};
+use fret_wgpu::{
+    BackdropSource, GlyphAtlasPressure, PassTargetKey, UiPassState, UiRenderPass, WgpuUiRenderer,
+};
 use nara_core::{Mat3, Mat4, Vec2, Vec3, Vec4};
 use nara_ecs::{DetectChangesMut, World};
 use nara_render_core::{
@@ -23,10 +25,14 @@ use nara_window::{
 #[cfg(feature = "world-ui")]
 use crate::world_ui::{BillboardCamera, billboard_transform};
 use crate::{
-    Ui, UiFrameWork, UiId, UiSafeAreaMode, UiSurfaceMode, WorldUiPresentation, surface::Surface,
+    Ui, UiFrameWork, UiId, UiSafeAreaMode, UiSurfaceMode, UiTextRenderSettings,
+    WorldUiPresentation, surface::Surface,
 };
 
+mod density;
+mod glyphs;
 mod presentation;
+use glyphs::{GlyphWakes, PrewarmCursor, apply_text_render_settings};
 mod resources;
 use resources::{RenderAdmission, RenderResources};
 
@@ -63,6 +69,8 @@ pub(crate) struct FretOverlay {
     touched: Vec<UiId>,
     order: Vec<PanelOrder>,
     projected: HashMap<UiId, WorldProjection>,
+    planned_views: std::cell::RefCell<density::PlannedViews>,
+    prepared_views: Vec<ExtractedView>,
 }
 
 struct RecordedSurface {
@@ -78,6 +86,10 @@ struct RecordedSurface {
 struct SurfaceGpu {
     device: wgpu::Device,
     renderer: WgpuUiRenderer,
+    applied_settings: UiTextRenderSettings,
+    density: density::PanelDensity,
+    wakes: GlyphWakes,
+    prewarm: Option<PrewarmCursor>,
     states: Vec<UiPassState>,
     prepared_targets: usize,
     target_slots: Vec<(RenderTarget, usize)>,
@@ -85,7 +97,37 @@ struct SurfaceGpu {
     backdrop_fallback: BackdropFallback,
 }
 
+fn release_peer_pins(states: &mut Vec<UiPassState>, wakes: &mut GlyphWakes, slot: usize) {
+    states.truncate(slot + 1);
+    wakes.retain_slots(states.len());
+    // Earlier draws already transferred their recorded leases to the encoder.
+    for peer in &mut states[..slot] {
+        peer.purge_vram();
+    }
+}
+
 impl SurfaceGpu {
+    fn sync_renderer(
+        &mut self,
+        device: &wgpu::Device,
+        adapter: &wgpu::Adapter,
+        settings: UiTextRenderSettings,
+    ) -> Result<(), WgpuRenderError> {
+        if self.device != *device {
+            *self = Self::new(device, adapter, settings)?;
+        } else if self.applied_settings != settings {
+            apply_text_render_settings(&mut self.renderer, settings);
+            if self.applied_settings.distance_field != settings.distance_field
+                || self.applied_settings.atlas_budget != settings.atlas_budget
+            {
+                self.prewarm = None;
+            }
+            self.wakes.reset_stalls();
+            self.applied_settings = settings;
+        }
+        Ok(())
+    }
+
     fn retire_unused_pass_states(&mut self, target: Option<RenderTarget>) {
         if let Some(target) = target {
             if self.prepared_targets == 0 {
@@ -100,31 +142,42 @@ impl SurfaceGpu {
                 self.target_slots.push((target, self.prepared_targets));
             }
         }
+        self.trim_pass_states();
+    }
+
+    fn trim_pass_states(&mut self) {
         let retained = self
             .target_slots
             .iter()
             .map(|&(_, slots)| slots)
             .max()
             .unwrap_or(0);
+        if self.states.len() > retained {
+            self.wakes.reset_stalls();
+        }
         self.states.truncate(retained);
+        self.wakes.retain_slots(retained);
     }
 
     fn retire_target_pass_states(&mut self, target: RenderTarget) {
         self.target_slots.retain(|(entry, _)| *entry != target);
-        let retained = self
-            .target_slots
-            .iter()
-            .map(|&(_, slots)| slots)
-            .max()
-            .unwrap_or(0);
-        self.states.truncate(retained);
+        self.trim_pass_states();
     }
 
-    fn new(device: &wgpu::Device, adapter: &wgpu::Adapter) -> Result<Self, WgpuRenderError> {
-        let renderer = WgpuUiRenderer::new(device, adapter).map_err(validation)?;
+    fn new(
+        device: &wgpu::Device,
+        adapter: &wgpu::Adapter,
+        settings: UiTextRenderSettings,
+    ) -> Result<Self, WgpuRenderError> {
+        let mut renderer = WgpuUiRenderer::new(device, adapter).map_err(validation)?;
+        apply_text_render_settings(&mut renderer, settings);
         Ok(Self {
             device: device.clone(),
             renderer,
+            applied_settings: settings,
+            density: Default::default(),
+            wakes: Default::default(),
+            prewarm: None,
             states: Vec::new(),
             prepared_targets: 0,
             target_slots: Vec::new(),
@@ -178,6 +231,8 @@ impl FretOverlay {
             touched: Vec::new(),
             order: Vec::new(),
             projected: HashMap::new(),
+            planned_views: Default::default(),
+            prepared_views: Vec::new(),
         }
     }
 }
@@ -205,6 +260,9 @@ impl RenderPass for FretOverlay {
         frame: &RenderFramePacket,
         read: &mut dyn FnMut(nara_asset::Handle<nara_asset::RenderImage2d>),
     ) -> Result<(), WgpuRenderError> {
+        if matches!(self.kind, OverlayKind::World) {
+            self.planned_views.borrow_mut().observe(frame);
+        }
         let normalize = |target| {
             if target == RenderTarget::PrimaryWindow {
                 RenderTarget::Window(WindowId::PRIMARY)
@@ -237,7 +295,23 @@ impl RenderPass for FretOverlay {
         }
         Ok(())
     }
+    fn prepare(&mut self, _: &World, frame: &RenderFramePacket) {
+        if matches!(self.kind, OverlayKind::World) {
+            if self.prepared_views.is_empty() {
+                self.planned_views
+                    .get_mut()
+                    .take_for(frame, &mut self.prepared_views);
+            }
+            for view in frame.composited_views() {
+                if !self.prepared_views.contains(view) {
+                    self.prepared_views.push(*view);
+                }
+            }
+        }
+    }
+
     fn begin_frame(&mut self) {
+        self.prepared_views.clear();
         self.recorded.clear();
         self.touched.clear();
         let surfaces = self.surfaces.borrow();
@@ -251,10 +325,13 @@ impl RenderPass for FretOverlay {
             // Submissions retain their own leases. Hidden surfaces may never bind again.
             gpu.resources.release_frame_owners();
             gpu.prepared_targets = 0;
+            gpu.density.begin_frame();
         }
     }
 
     fn abort_frame(&mut self) {
+        self.prepared_views.clear();
+        *self.planned_views.get_mut() = Default::default();
         for gpu in self.gpu.values() {
             gpu.resources.release_frame_owners();
         }
@@ -274,8 +351,15 @@ impl RenderPass for FretOverlay {
         let window = context.frame.presentation_window();
         let stamp = context.frame.presentation_stamp();
         let view = context.active_view().copied();
-        #[cfg(feature = "world-ui")]
-        let camera = view.and_then(|view| BillboardCamera::from_mapping(view.mapping_3d()?));
+        if matches!(self.kind, OverlayKind::World)
+            && let Some(view) = view
+            && !self.prepared_views.is_empty()
+            && !self.prepared_views.contains(&view)
+        {
+            // A host may execute a later target without calling prepare for it.
+            self.prepared_views.push(view);
+        }
+        let mut redraw = false;
         let mut surfaces = self.surfaces.borrow_mut();
         self.kind
             .draw_order(&surfaces, view.as_ref(), &mut self.order);
@@ -284,51 +368,58 @@ impl RenderPass for FretOverlay {
             let Some(surface) = surfaces.get_mut(&id) else {
                 continue;
             };
+            let mut density = self
+                .gpu
+                .get(&id)
+                .filter(|gpu| {
+                    gpu.device == *context.device
+                        && gpu.applied_settings.world_density == surface.text_settings.world_density
+                })
+                .map(|gpu| gpu.density)
+                .unwrap_or_default();
             let (mode, draw) = if let Some(view) = view
                 && matches!(surface.mode, UiSurfaceMode::WorldSpace3d { .. })
             {
+                let (raster_scale, wake) =
+                    density.for_panel(surface, &self.prepared_views, context.frame);
+                redraw |= wake;
                 let key = WorldProjectionKey {
+                    raster_scale: raster_scale.to_bits(),
                     mode: surface.mode,
                     view,
                     #[cfg(feature = "world-ui")]
                     billboard: surface.world.billboard,
-                    #[cfg(feature = "world-ui")]
-                    camera,
                     depth: context.view_depth().is_some(),
                 };
                 if let Some(cached) = self.projected.get(&id).filter(|c| c.key == key) {
                     (cached.mode, cached.draw)
                 } else {
-                    #[cfg(feature = "world-ui")]
-                    let mut mode = key.mode;
-                    #[cfg(not(feature = "world-ui"))]
-                    let mode = key.mode;
-                    #[cfg(feature = "world-ui")]
-                    if key.billboard != crate::WorldUiBillboard::None
-                        && mode.world_surface().is_some()
-                        && let UiSurfaceMode::WorldSpace3d { transform, .. } = &mut mode
-                    {
-                        *transform = billboard_transform(*transform, key.billboard, key.camera);
-                    }
-                    let draw = self.kind.project(mode, context)?;
+                    let mode = density::panel_mode(surface, &view);
+                    let draw = self.kind.project(mode, context, raster_scale)?;
                     self.projected
                         .insert(id, WorldProjection { key, mode, draw });
                     (mode, draw)
                 }
             } else {
-                (surface.mode, self.kind.project(surface.mode, context)?)
+                (surface.mode, self.kind.project(surface.mode, context, 1.0)?)
             };
             let Some(draw) = draw else { continue };
             self.touched.push(id);
             let before = native_counts(context.device);
             let gpu = match self.gpu.entry(id) {
                 Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => {
-                    entry.insert(SurfaceGpu::new(context.device, context.adapter)?)
-                }
+                Entry::Vacant(entry) => entry.insert(SurfaceGpu::new(
+                    context.device,
+                    context.adapter,
+                    surface.text_settings,
+                )?),
             };
-            if gpu.device != *context.device {
-                *gpu = SurfaceGpu::new(context.device, context.adapter)?;
+            gpu.sync_renderer(context.device, context.adapter, surface.text_settings)?;
+            gpu.density = density;
+            if std::mem::take(&mut surface.reclaim_glyph_atlas) {
+                gpu.prewarm = None;
+                gpu.wakes.reset_stalls();
+                gpu.renderer.reclaim_unused_glyph_pages();
             }
             let elapsed = context
                 .frame
@@ -365,6 +456,7 @@ impl RenderPass for FretOverlay {
             let [x, y, width, height] = scissor.map(|value| value as f32);
             let viewport = [x, y, width, height, 0.0, 1.0];
             let admission = RenderAdmission {
+                settings: surface.text_settings,
                 key,
                 attachment_size,
                 viewport,
@@ -398,17 +490,40 @@ impl RenderPass for FretOverlay {
                 surface.document.draw_list(),
                 admission.allows_backdrop(&gpu.renderer),
             );
+            let fonts = fret_render::font_resolver(|id| surface.document.font(id));
+            if slot == 0
+                && let Some(batch) = surface.prewarm_batch
+            {
+                let cursor = gpu.prewarm.get_or_insert_with(|| PrewarmCursor::new(list));
+                let result = cursor.visit(list, batch, |matrix, glyphs| {
+                    gpu.renderer
+                        .prewarm_glyphs(
+                            context.queue,
+                            list.font_scope(),
+                            (draw.surface, matrix.to_cols_array_2d()),
+                            glyphs.iter().copied(),
+                            &fonts,
+                        )
+                        .map_err(validation)?;
+                    Ok(())
+                });
+                match result {
+                    Ok(true) => redraw = true,
+                    done => {
+                        if let Err(error) = done {
+                            tracing::warn!(?id, %error, "Skipping optional glyph prewarm");
+                        }
+                        surface.prewarm_batch = None;
+                        gpu.prewarm = None;
+                    }
+                }
+            }
             let stats = gpu
                 .renderer
-                .prepare_with_resolver(
-                    state,
-                    context.queue,
-                    list,
-                    key,
-                    draw.surface,
-                    &fret_render::font_resolver(|id| surface.document.font(id)),
-                )
+                .prepare_with_resolver(state, context.queue, list, key, draw.surface, &fonts)
                 .map_err(validation)?;
+            let pressure = state.glyph_atlas_pressure();
+            let has_deferred = state.has_deferred_glyphs();
             if stats.draw_calls > 0 {
                 let texture = context.target.view.texture();
                 let backdrop = if state.backdrop_count() > 0
@@ -468,17 +583,53 @@ impl RenderPass for FretOverlay {
                         .map_err(validation)?;
                 }
             }
-            gpu.prepared_targets += 1;
-            context.record_ui_draws(stats.draw_calls as usize);
+            let final_stats = if stats.draw_calls > 0 {
+                state.last_stats()
+            } else {
+                stats
+            };
+            // Recreating the same peer slots each frame is not forward progress.
+            let retry = gpu.wakes.retry(
+                slot,
+                gpu.states.len() - 1,
+                list.cache_key(),
+                pressure,
+                final_stats,
+            );
+            if pressure == GlyphAtlasPressure::PinnedByPeer {
+                release_peer_pins(&mut gpu.states, &mut gpu.wakes, slot);
+            }
+            if pressure == GlyphAtlasPressure::AwaitingSubmit
+                || (pressure == GlyphAtlasPressure::PinnedByPeer && slot > 0 && retry)
+            {
+                gpu.wakes.after_submit(context);
+            } else {
+                redraw |= retry;
+            }
+            context.record_ui_draws(final_stats.draw_calls as usize);
             let after = native_counts(context.device);
-            surface.work = UiFrameWork {
+            let view_work = UiFrameWork {
                 new_buffers: (after.0 - before.0).max(0),
                 new_textures: (after.1 - before.1).max(0),
-                instance_upload_bytes: stats.instance_upload_bytes,
-                atlas_upload_bytes: stats.atlas_upload_bytes,
-                draw_calls: stats.draw_calls,
-                glyphs: surface.document.draw_list().glyphs().len(),
+                instance_upload_bytes: final_stats.instance_upload_bytes,
+                atlas_upload_bytes: final_stats.atlas_upload_bytes,
+                draw_calls: final_stats.draw_calls,
+                glyphs: list.glyphs().len(),
+                atlas_rasterizations: final_stats.atlas_rasterizations,
+                atlas_pages: final_stats.atlas_pages,
+                atlas_bytes: final_stats.atlas_bytes,
+                glyph_evictions: final_stats.glyph_evictions,
+                reclaimed_tiles: final_stats.reclaimed_tiles,
+                deferred_glyph_rasters: final_stats.deferred_glyph_rasters,
+                has_deferred_glyphs: has_deferred,
+                glyph_atlas_pressure: pressure.into(),
             };
+            if slot == 0 {
+                surface.work = view_work;
+            } else {
+                surface.work.accumulate(view_work);
+            }
+            gpu.prepared_targets += 1;
             if view.is_some() || window.is_some() || cfg!(feature = "ui-inspect") {
                 self.recorded.push(RecordedSurface {
                     layout_revision: surface.document.settled_layout_revision(),
@@ -488,17 +639,21 @@ impl RenderPass for FretOverlay {
                         |window| RenderTarget::Window(window.id),
                     ),
                     stamp,
-                    work: surface.work,
+                    work: view_work,
                     world: view.map(|view| WorldUiPresentation {
                         painter_depth: entry.distance,
                         view,
                         mode,
-                        work: surface.work,
+                        work: view_work,
                         layout_revision: surface.document.settled_layout_revision(),
                     }),
                     world_input_revision: surface.world_input_revision,
                 });
             }
+        }
+        drop(surfaces);
+        if redraw && let Some(waker) = context.gpu_context().callbacks().redraw_waker() {
+            waker.wake();
         }
         Ok(())
     }
@@ -549,8 +704,7 @@ struct WorldProjectionKey {
     view: ExtractedView,
     #[cfg(feature = "world-ui")]
     billboard: crate::WorldUiBillboard,
-    #[cfg(feature = "world-ui")]
-    camera: Option<BillboardCamera>,
+    raster_scale: u32,
     depth: bool,
 }
 struct WorldProjection {
@@ -636,6 +790,7 @@ impl OverlayKind {
         self,
         mode: UiSurfaceMode,
         context: &RenderPassContext<'_>,
+        raster_scale: f32,
     ) -> Result<Option<DrawSurface>, WgpuRenderError> {
         if !self.owns(mode) {
             return Ok(None);
@@ -651,7 +806,8 @@ impl OverlayKind {
             let Some(view) = context.active_view() else {
                 return Ok(None);
             };
-            let Some((surface, double_sided)) = mode.world_surface() else {
+            let Some((surface, double_sided)) = mode.world_surface_with_raster_scale(raster_scale)
+            else {
                 return Ok(None);
             };
             let Some(camera) = view.mapping_3d() else {
