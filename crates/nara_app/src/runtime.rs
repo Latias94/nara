@@ -102,6 +102,7 @@ impl RuntimeControlTicket {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuntimeControlFailure {
+    Cancelled,
     SupersededByStop,
     RuntimeFaulted,
     CloseFailed,
@@ -201,11 +202,33 @@ impl RuntimeScheduleError {
 }
 
 pub struct RuntimeDriverScope<'a> {
+    pending: &'a mut Option<(RuntimeControlTicket, RuntimeControl)>,
+    recent: &'a mut VecDeque<(RuntimeControlTicket, RuntimeControlStatus)>,
     world: &'a mut World,
     state: RuntimeState,
 }
 
+fn cancel_control(
+    pending: &mut Option<(RuntimeControlTicket, RuntimeControl)>,
+    recent: &mut VecDeque<(RuntimeControlTicket, RuntimeControlStatus)>,
+    ticket: RuntimeControlTicket,
+) -> bool {
+    if !matches!(*pending, Some((id, RuntimeControl::Pause | RuntimeControl::Resume | RuntimeControl::StepHostFrame | RuntimeControl::StepFixedTick)) if id == ticket)
+    {
+        return false;
+    }
+    let Some((_, status)) = recent.iter_mut().rev().find(|(id, _)| *id == ticket) else {
+        return false;
+    };
+    *status = RuntimeControlStatus::Failed(RuntimeControlFailure::Cancelled);
+    *pending = None;
+    true
+}
 impl RuntimeDriverScope<'_> {
+    /// Withdraw a pending simulation control without cancelling retirement.
+    pub fn cancel_pending_control(&mut self, ticket: RuntimeControlTicket) -> bool {
+        cancel_control(self.pending, self.recent, ticket)
+    }
     pub const fn state(&self) -> RuntimeState {
         self.state
     }
@@ -452,6 +475,8 @@ impl RuntimeInstance {
             self.app.world.increment_change_tick();
             self.app.world.check_change_ticks();
             let output = operation(&mut RuntimeDriverScope {
+                pending: &mut self.pending,
+                recent: &mut self.recent,
                 world: &mut self.app.world,
                 state,
             });
@@ -585,6 +610,10 @@ impl RuntimeInstance {
         Accepted(ticket)
     }
 
+    /// Withdraw a pending simulation control. Stale tickets and retirement controls are ignored.
+    pub fn cancel_pending_control(&mut self, ticket: RuntimeControlTicket) -> bool {
+        cancel_control(&mut self.pending, &mut self.recent, ticket)
+    }
     /// The next control to be applied at the drive boundary, if any.
     pub fn pending_control(&self) -> Option<RuntimeControl> {
         self.pending.map(|(_, control)| control)

@@ -50,6 +50,75 @@ pub(crate) enum ImageProfile {
     },
 }
 
+const IMAGE_ARTIFACT_LIMIT: u64 = 512 * 1024 * 1024;
+#[derive(Default)]
+struct ArtifactBudget(u64);
+impl ArtifactBudget {
+    fn charge(
+        &mut self,
+        identity: &str,
+        profile: ImageProfile,
+        (mut w, mut h): (u32, u32),
+    ) -> Result<(), ImportError> {
+        let fail = || {
+            ImportError::adapter(crate::ModelImportError::ImageVariantBudgetExceeded {
+                identity: identity.into(),
+                profile: profile.to_string(),
+                limit: IMAGE_ARTIFACT_LIMIT,
+            })
+        };
+        // BC5 and BC7 have identical block sizes. Coverage mips always remain RGBA8.
+        let compressed = w.is_multiple_of(4)
+            && h.is_multiple_of(4)
+            && !matches!(profile, ImageProfile::AlphaCoverage { .. });
+        let mut bytes = 256u64;
+        loop {
+            let (units, stride) = if compressed {
+                (
+                    u64::from(w.div_ceil(4)) * u64::from(h.div_ceil(4)),
+                    if profile == ImageProfile::Occlusion {
+                        8
+                    } else {
+                        16
+                    },
+                )
+            } else {
+                (u64::from(w) * u64::from(h), 4)
+            };
+            bytes = units
+                .checked_mul(stride)
+                .and_then(|n| n.checked_add(64))
+                .and_then(|n| bytes.checked_add(n))
+                .ok_or_else(fail)?;
+            if w <= 1 && h <= 1 {
+                break;
+            }
+            w = (w / 2).max(1);
+            h = (h / 2).max(1);
+        }
+        self.0 = self
+            .0
+            .checked_add(bytes)
+            .filter(|n| *n <= IMAGE_ARTIFACT_LIMIT)
+            .ok_or_else(fail)?;
+        Ok(())
+    }
+}
+#[test]
+fn sixty_four_cutoffs_exceed_artifact_limit_before_decode() {
+    let mut budget = ArtifactBudget::default();
+    let err = (1..=64)
+        .try_for_each(|cutoff| {
+            budget.charge(
+                "gltf:42",
+                ImageProfile::AlphaCoverage { cutoff },
+                (4096, 4096),
+            )
+        })
+        .unwrap_err();
+    assert!(err.to_string().contains("gltf:42"));
+    assert!(budget.0 <= IMAGE_ARTIFACT_LIMIT);
+}
 impl ImageProfile {
     pub(crate) fn for_binding(
         role: TextureRole,
@@ -191,6 +260,19 @@ impl<'scene> Images<'scene> {
         Ok((identity, key, slot))
     }
 
+    pub(super) fn resolve(
+        &self,
+        scene: &Scene,
+        format: &str,
+        id: ImageId,
+        profile: ImageProfile,
+    ) -> Result<AssetProductRef, ImportError> {
+        let (_, _, slot) = self.keys(scene, format, id, profile)?;
+        self.slots
+            .get(&slot)
+            .copied()
+            .ok_or_else(|| ImportError::adapter("image missing from material plan"))
+    }
     pub(super) fn request(
         &mut self,
         scene: &'scene Scene,
@@ -242,11 +324,27 @@ impl<'scene> Images<'scene> {
         Some(format!("gltf:{source_index}"))
     }
 
+    pub(crate) fn admit(&self, format: &str) -> Result<(), ImportError> {
+        let mut budget = ArtifactBudget::default();
+        for (identity, variants) in &self.variants {
+            let dimensions = variants.dimensions(format).map_err(|source| {
+                ImportError::adapter(ImageConversionError {
+                    identity: identity.clone(),
+                    source,
+                })
+            })?;
+            for &profile in variants.products.keys() {
+                budget.charge(identity, profile, dimensions)?;
+            }
+        }
+        Ok(())
+    }
     pub(super) fn encode(
         self,
         format: &str,
         products: &mut Vec<ImportedProduct>,
     ) -> Result<BTreeMap<String, AssetProductRef>, ImportError> {
+        self.admit(format)?;
         for (identity, variants) in self.variants {
             variants.encode(format, products).map_err(|source| {
                 ImportError::adapter(ImageConversionError { identity, source })
@@ -257,6 +355,29 @@ impl<'scene> Images<'scene> {
 }
 
 impl ImageVariants<'_> {
+    fn dimensions(&self, format: &str) -> Result<(u32, u32), ImageError> {
+        let ImageData::Encoded {
+            bytes, media_type, ..
+        } = &self.source.data
+        else {
+            return Err(ImageError::UnsupportedFormat);
+        };
+        if bytes.starts_with(KTX2) {
+            let (w, h, _, _) = ktx2(bytes).map_err(ImageError::Ktx2)?;
+            Ok((w, h))
+        } else {
+            Ok(raster_decoder(
+                bytes,
+                if format == "obj" {
+                    None
+                } else {
+                    media_type.as_deref()
+                },
+            )?
+            .1
+            .dimensions())
+        }
+    }
     fn encode(self, format: &str, products: &mut Vec<ImportedProduct>) -> Result<(), ImageError> {
         let ImageData::Encoded {
             bytes, media_type, ..

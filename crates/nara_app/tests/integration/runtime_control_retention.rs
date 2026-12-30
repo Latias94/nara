@@ -147,3 +147,29 @@ fn ordinary_history_expires_while_current_and_foreign_observations_stay_distinct
     assert_eq!(current, Some(RuntimeControlStatus::Applied));
     assert_eq!(foreign, None);
 }
+
+#[test]
+fn cancellation_is_ticket_specific_and_final() {
+    let mut rt = RuntimeInstance::start(App::new()).unwrap();
+    let RuntimeControlRequestResult::Accepted(pause) = rt.request_control(RuntimeControl::Pause)
+    else {
+        panic!()
+    };
+    rt.drive(Duration::ZERO).unwrap();
+    for command in [RuntimeControl::StepFixedTick, RuntimeControl::Resume] {
+        let RuntimeControlRequestResult::Accepted(ticket) = rt.request_control(command) else {
+            panic!()
+        };
+        assert!(!rt.cancel_pending_control(pause));
+        assert!(rt.cancel_pending_control(ticket));
+        assert!(!rt.cancel_pending_control(ticket));
+        assert_eq!(
+            rt.control_status(ticket),
+            Some(RuntimeControlStatus::Failed(
+                RuntimeControlFailure::Cancelled
+            ))
+        );
+        rt.drive(Duration::from_millis(50)).unwrap();
+        assert_eq!(rt.state(), RuntimeState::Paused);
+    }
+}

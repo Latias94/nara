@@ -69,9 +69,9 @@ fn runtime_event_overflow_is_counted_once_across_stamps() {
     let sent = AtomicBool::new(false);
     session.mutate(|w| {
         w.resource_mut::<DevRuntimeProviders>()
-            .add_event_drain(Arc::new(move |_| {
+            .add_event_drain(Arc::new(move |_, _| {
                 if sent.swap(true, Ordering::Relaxed) {
-                    return Vec::new();
+                    return Default::default();
                 }
                 let mut burst = vec![
                     DevEventEnvelope {
@@ -91,7 +91,7 @@ fn runtime_event_overflow_is_counted_once_across_stamps() {
                 oversize.message =
                     "x".repeat(nara_dev_protocol::dev_channel::MAX_DEV_PAYLOAD_BYTES);
                 burst.insert(0, oversize);
-                burst
+                burst.into()
             }))
     });
     session.poll();
@@ -104,5 +104,99 @@ fn runtime_event_overflow_is_counted_once_across_stamps() {
             .stamp
             .runtime_dropped_events,
         8
+    );
+}
+
+#[test]
+fn consecutive_perf_details_arrive_before_content_readiness() {
+    use nara_dev_protocol::dev_channel::{DETAIL_TOPIC, DevFrameEncoding};
+    let mut session = Session::start(App::new());
+    let request = || DevChannelFrame::request(DETAIL_TOPIC, DevFrameEncoding::Binary, vec![]);
+    let first = session.peer.send_frame(request()).unwrap();
+    let second = session.peer.send_frame(request()).unwrap();
+    for seq in [first, second] {
+        let reply = session.receive(seq);
+        assert_eq!(reply.topic, DETAIL_TOPIC);
+        assert!(!reply.payload.is_empty());
+        assert!(!session.host.readiness().is_ready());
+    }
+}
+#[test]
+fn oversized_event_data_is_metered_before_projection() {
+    use nara_dev_protocol::events::{EventChannel, EventLevel};
+    let mut session = Session::start(App::new());
+    session.mutate(|w| {
+        w.resource_mut::<DevRuntimeProviders>()
+            .add_event_drain(std::sync::Arc::new(|_, _| {
+                vec![DevEventEnvelope {
+                    channel: EventChannel::Runtime,
+                    level: EventLevel::Info,
+                    session_epoch: None,
+                    fixed_tick: None,
+                    frame_index: None,
+                    scene_revision: None,
+                    code: None,
+                    message: String::new(),
+                    data_json: Some(" ".repeat(MAX_EVENT_DATA_BYTES + 1)),
+                }]
+                .into()
+            }))
+    });
+    session.poll();
+    assert_eq!(
+        session.host.dropped_event_bytes(),
+        (MAX_EVENT_DATA_BYTES + 1) as u64
+    );
+}
+
+#[test]
+fn burst_production_is_bounded_and_tail_metered() {
+    use nara_dev_protocol::events::{EventChannel, EventLevel};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let mut s = Session::start(App::new());
+    let produced = Arc::new(AtomicUsize::new(0));
+    let counter = produced.clone();
+    s.mutate(|w| {
+        w.resource_mut::<DevRuntimeProviders>()
+            .add_event_drain(Arc::new(move |_, budget| {
+                if counter.load(Ordering::Relaxed) != 0 {
+                    return Default::default();
+                }
+                let count = budget.count.min(budget.bytes / 5).min(100_000);
+                let events = (0..count)
+                    .map(|_| {
+                        counter.fetch_add(1, Ordering::Relaxed);
+                        DevEventEnvelope {
+                            channel: EventChannel::Runtime,
+                            level: EventLevel::Info,
+                            session_epoch: None,
+                            fixed_tick: None,
+                            frame_index: None,
+                            scene_revision: None,
+                            code: None,
+                            message: "burst".into(),
+                            data_json: None,
+                        }
+                    })
+                    .collect();
+                let dropped = 100_000 - count as u64;
+                nara_dev_runtime::EventBatch {
+                    events,
+                    dropped,
+                    dropped_bytes: 5 * dropped,
+                }
+            }))
+    });
+    s.poll();
+    assert_eq!(produced.load(Ordering::Relaxed), 512);
+    assert_eq!(s.host.dropped_event_bytes(), 5 * (100_000 - 256));
+    assert_eq!(
+        s.observe(ObserveView::Status, Default::default())
+            .stamp
+            .runtime_dropped_events,
+        100_000 - 256
     );
 }

@@ -68,3 +68,45 @@ fn cramped_charts_report_the_deficit_and_subpixel_faces_are_uncovered() {
     assert_eq!(tiny.uncovered_triangles, [0, 1]);
     assert!(!tiny.ready);
 }
+
+#[test]
+fn stacked_charts_count_unique_pairs_with_bounded_examples() {
+    let mesh = charts(&[3.; 10000]);
+    let report = preflight_lightmap_uvs(&mesh, Default::default(), 16, 0);
+    assert_eq!(report.overlap_count, 49_995_000);
+    assert_eq!(report.overlapping_triangles.len(), 1024);
+    assert!(report.pairs_truncated);
+    assert_eq!(report.overlap_heatmap_cells.len(), 3);
+    assert!(matches!(
+        preflight_with_cancel(&mesh, Default::default(), 16, 0, &|| true),
+        Err(crate::BakeError::Interrupted)
+    ));
+}
+
+#[test]
+fn full_overlap_preserves_confirmed_pair_when_scan_stops() {
+    let mesh = MeshAsset::new(
+        vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+        vec![0, 1, 2, 0, 1, 2],
+        MeshAttributes {
+            tex_coords_1: Some(vec![Vec2::ZERO, Vec2::X, Vec2::Y]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let report = preflight_lightmap_uvs(&mesh, Default::default(), 2048, 0);
+    assert!(report.scan_incomplete && !report.pairs_truncated && !report.ready);
+    assert_eq!(report.overlap_count, 1);
+    assert_eq!(report.overlapping_triangles, [[0, 1]]);
+    assert!(
+        report
+            .rebake_reasons
+            .contains(&LightmapUvRebakeReason::BudgetExceeded)
+    );
+    assert_eq!(report.overlap_heatmap_cells.len(), 1_048_576);
+    assert!(
+        report
+            .overlap_heatmap_cells
+            .is_sorted_by_key(|&[x, y]| (y, x))
+    );
+}

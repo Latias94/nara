@@ -172,7 +172,7 @@ pub(crate) fn cook_pose_database_from_scene(
     let morph_layout = CanonicalMorphLayout::from_scene(scene)?;
     for clip in &mut extracted_clips {
         morph_layout.remap_clip(clip)?;
-        normalize_raw_clip_sampling(&mut clip.raw);
+        normalize_raw_clip_sampling(&mut clip.raw)?;
     }
     let cook_cfg = build_skeletal_cook_config(scene, &pb_skeleton);
 
@@ -273,18 +273,25 @@ pub(crate) fn cook_pose_database_from_scene(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct Targets<'a> {
+    pub nodes: &'a [ModelNode],
+    pub node_to_model: &'a [u32],
+    pub instance_nodes: &'a [usize],
+}
 pub(super) fn encode(
     scene: &Scene,
     ctx: &ImportContext<'_>,
-    nodes: &[ModelNode],
-    node_to_model: &[u32],
-    instance_nodes: &[usize],
-    bounds: &crate::bounds::ModelBounds,
+    targets: Targets<'_>,
+    mut bounds: Option<crate::bounds::ModelBounds<'_>>,
     lenient: bool,
     products: &mut Vec<ImportedProduct>,
     warnings: &mut Vec<ModelImportWarning>,
 ) -> Result<(Vec<ModelImportAnimation>, Vec<ModelTypedClip>), ImportError> {
+    let Targets {
+        nodes,
+        node_to_model,
+        instance_nodes,
+    } = targets;
     let mut name_counts = HashMap::new();
     for name in scene
         .animations
@@ -348,19 +355,30 @@ pub(super) fn encode(
             Vec::new(),
         ));
 
-        let mut report_entry = bounds.sample(
-            nodes,
-            &animation,
-            clip.name.clone(),
-            reference,
-            clip.duration as f32,
-        )?;
-
+        let mut report_entry = if let Some(bounds) = &mut bounds {
+            bounds.sample(
+                nodes,
+                &animation,
+                clip.name.clone(),
+                reference,
+                clip.duration as f32,
+            )?
+        } else {
+            ModelImportAnimation {
+                name: None,
+                clip: reference,
+                skeletal_clip: None,
+                duration_secs: clip.duration as f32,
+                sampled_bounds: None,
+                bounds_drift_ratio: None,
+                root_motion_displacement: None,
+            }
+        };
         if let Some((pb_skeleton, cook_cfg, clip_cfg, morph_layout)) = &skeletal_context {
             let mut extracted = extract_prepose_clip(scene, pb_skeleton, id.index(), clip_cfg)
                 .map_err(ImportError::adapter)?;
             morph_layout.remap_clip(&mut extracted)?;
-            normalize_raw_clip_sampling(&mut extracted.raw);
+            normalize_raw_clip_sampling(&mut extracted.raw)?;
             let diag_report = diagnose_clip(&pb_skeleton.raw, &extracted.raw);
             push_asset_diagnostics(
                 id.index(),
@@ -526,14 +544,15 @@ const GRID_SNAP_TOLERANCE_SEC: f64 = 1e-5;
 /// Normalizes a `RawClip`'s rational sample rate, snaps `f32`-widened timestamps within `1e-5` s
 /// onto exact uniform-grid instants, and ensures the final grid frame covers `>= max_sparse_time`
 /// so `prepose-cook`'s uniform resampler never truncates `STEP` final keys or collapses short clips.
-fn normalize_raw_clip_sampling(raw: &mut RawClip) {
+fn normalize_raw_clip_sampling(raw: &mut RawClip) -> Result<(), ImportError> {
     let max_sparse = max_sparse_timestamp(raw);
     let max_time = max_sparse.max(raw.duration_sec.unwrap_or(0.0));
-    if !max_time.is_finite() || max_time <= 0.0 {
-        return;
+    if max_time <= 0.0 {
+        return Ok(());
     }
 
     let (num, den) = choose_sample_rate(max_time, raw.sample_rate_num, raw.sample_rate_den);
+    validate_grid(max_time, num, den)?;
     raw.sample_rate_num = num;
     raw.sample_rate_den = den;
 
@@ -551,19 +570,41 @@ fn normalize_raw_clip_sampling(raw: &mut RawClip) {
 
     if snapped_max_sparse > 0.0 {
         let effective_duration = raw.duration_sec.unwrap_or(0.0).max(snapped_max_sparse);
-        let rounded_last = (effective_duration * rate).round() as usize;
+        let rounded_last = validate_grid(effective_duration, num, den)?.round() as usize;
         if rounded_last == 0 || exact_frame_time(rounded_last as f64, num, den) < snapped_max_sparse
         {
-            let mut ceil_last = (snapped_max_sparse * rate).ceil().max(1.0) as usize;
-            while exact_frame_time(ceil_last as f64, num, den) < snapped_max_sparse {
-                ceil_last += 1;
+            let mut last = validate_grid(snapped_max_sparse, num, den)?.ceil().max(1.) as usize;
+            if exact_frame_time(last as f64, num, den) < snapped_max_sparse {
+                last = last
+                    .checked_add(1)
+                    .ok_or_else(|| ImportError::adapter("animation frame overflow"))?;
             }
-            let max_last = PreposeValidationLimits::default()
-                .max_frames
-                .saturating_sub(1) as usize;
-            let final_last = ceil_last.min(max_last);
-            raw.duration_sec = Some(exact_frame_time(final_last as f64, num, den));
+            if last >= PreposeValidationLimits::default().max_frames as usize
+                || exact_frame_time(last as f64, num, den) < snapped_max_sparse
+            {
+                return Err(ImportError::adapter("sparse animation exceeds frame limit"));
+            }
+            raw.duration_sec = Some(exact_frame_time(last as f64, num, den));
         }
+    }
+    Ok(())
+}
+fn validate_grid(time: f64, num: u32, den: u32) -> Result<f64, ImportError> {
+    let frames = time * (f64::from(num) / f64::from(den));
+    let last = f64::from(
+        PreposeValidationLimits::default()
+            .max_frames
+            .saturating_sub(1),
+    );
+    if !frames.is_finite() || frames < 0. || frames > last {
+        return Err(ImportError::adapter("sparse animation exceeds frame limit"));
+    }
+    Ok(frames)
+}
+#[test]
+fn extreme_sparse_time_rejected_before_integer_conversion() {
+    for t in [usize::MAX as f64, f64::MAX, f64::INFINITY] {
+        assert!(validate_grid(t, 30, 1).is_err());
     }
 }
 

@@ -218,6 +218,36 @@ impl Light {
         self
     }
 
+    pub(super) fn extent(&self) -> Option<(Vec3, Vec3)> {
+        let (center, offsets, range) = match self.kind {
+            LightKind::Directional(_) => return None,
+            LightKind::Local {
+                position, range, ..
+            } => (position, [Vec3::ZERO; 4], range),
+            LightKind::Area {
+                center,
+                offsets,
+                range,
+                ..
+            } => (center, offsets, range),
+        };
+        // Invert the two rounded operations in (center - origin) + offset.
+        // Enclose the intermediate difference before adding the center in f64.
+        let mut min = Vec3::splat(f32::INFINITY);
+        let mut max = -min;
+        for offset in offsets {
+            for i in 0..3 {
+                let r = f64::from(range.next_up());
+                let x = f64::from(center[i]);
+                let d = f64::from(offset[i]);
+                let lo = ((d - r) as f32).next_down();
+                let hi = ((d + r) as f32).next_up();
+                min[i] = min[i].min(((x + f64::from(lo)) as f32).next_down());
+                max[i] = max[i].max(((x + f64::from(hi)) as f32).next_up());
+            }
+        }
+        Some((min, max))
+    }
     pub(super) fn samples_at(&self, origin: Vec3) -> impl Iterator<Item = LightSample> + '_ {
         let count = if matches!(self.kind, LightKind::Area { .. }) {
             4
@@ -292,24 +322,55 @@ impl Light {
     }
 }
 
-pub(super) fn shadowmask_lights(lights: &[Light], layers: RenderLayers) -> Vec<EntityUuid> {
-    let mut identities = std::collections::BTreeMap::new();
-    for light in lights {
-        if let Some(uuid) = light.uuid {
-            let eligible = light.shadows_enabled && light.layers.intersects(layers);
-            // Each channel addresses a single runtime emitter. Entities with two emitters
-            // share a UUID and therefore keep their real-time visibility.
-            identities
-                .entry(uuid)
-                .and_modify(|eligible| *eligible = false)
-                .or_insert(eligible);
+/// The first four unique eligible emitters per layer suffice for any layer union.
+#[derive(Default)]
+pub(super) struct ShadowIndex(std::collections::BTreeMap<u32, Vec<EntityUuid>>);
+impl ShadowIndex {
+    pub(super) fn build(
+        lights: &[Light],
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Self, super::BakeError> {
+        let mut identities = std::collections::BTreeMap::new();
+        for (i, light) in lights.iter().enumerate() {
+            if i % 128 == 0 && stop() {
+                return Err(super::BakeError::Interrupted);
+            }
+            if let Some(id) = light.uuid {
+                identities.entry(id).and_modify(|mask| *mask = 0).or_insert(
+                    if light.shadows_enabled {
+                        light.layers.bits()
+                    } else {
+                        0
+                    },
+                );
+            }
         }
+        let mut index = Self::default();
+        for (i, (id, mut mask)) in identities.into_iter().enumerate() {
+            if i % 128 == 0 && stop() {
+                return Err(super::BakeError::Interrupted);
+            }
+            while mask != 0 {
+                let bucket = index.0.entry(mask.trailing_zeros()).or_default();
+                if bucket.len() < 4 {
+                    bucket.push(id);
+                }
+                mask &= mask - 1;
+            }
+        }
+        Ok(index)
     }
-    identities
-        .into_iter()
-        .filter_map(|(uuid, eligible)| eligible.then_some(uuid))
-        .take(4)
-        .collect()
+    pub(super) fn select(&self, layers: RenderLayers) -> Vec<EntityUuid> {
+        let mut ids = std::collections::BTreeSet::new();
+        let mut bits = layers.bits();
+        while bits != 0 {
+            if let Some(bucket) = self.0.get(&bits.trailing_zeros()) {
+                ids.extend(bucket.iter().copied());
+            }
+            bits &= bits - 1;
+        }
+        ids.into_iter().take(4).collect()
+    }
 }
 
 fn range_window(ratio: f32) -> Option<f32> {

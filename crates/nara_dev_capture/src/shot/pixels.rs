@@ -134,7 +134,9 @@ impl StagedPng {
 
 impl Drop for StagedPng {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        if !self.0.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.0);
+        }
     }
 }
 
@@ -145,10 +147,71 @@ pub struct PngBatch {
     files: Vec<PendingPng>,
 }
 
+struct OriginalBackup {
+    path: PathBuf,
+    needed: bool,
+}
+impl Drop for OriginalBackup {
+    fn drop(&mut self) {
+        if !self.needed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+#[derive(Debug)]
+pub struct RestoreFailure {
+    pub target: PathBuf,
+    pub backup: Option<PathBuf>,
+    pub error: io::Error,
+}
+#[derive(Debug, thiserror::Error)]
+pub enum BatchFailure {
+    #[error("PNG publish failed for {target:?}: {source}, rollback failures: {rollback:?}")]
+    Publish {
+        target: PathBuf,
+        source: io::Error,
+        rollback: Vec<RestoreFailure>,
+    },
+    #[error("PNG directory sync failed for {target:?}: {source}, rollback failures: {rollback:?}")]
+    Sync {
+        target: PathBuf,
+        source: io::Error,
+        rollback: Vec<RestoreFailure>,
+    },
+}
 struct PendingPng {
     target: PathBuf,
     staged: StagedPng,
-    backup: Option<StagedPng>,
+    backup: Option<OriginalBackup>,
+}
+
+impl PendingPng {
+    fn prepare(&mut self) -> io::Result<()> {
+        match open_regular(&self.target) {
+            Ok(_) => {
+                let path = self
+                    .target
+                    .with_file_name(format!(".nara-shot-{}.bak", try_uuid_v7()?));
+                fs::hard_link(&self.target, &path)?;
+                self.backup = Some(OriginalBackup {
+                    path,
+                    needed: false,
+                });
+                Ok(())
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+    fn publish(&mut self) -> io::Result<()> {
+        if let Some(backup) = &mut self.backup {
+            fs::rename(&self.staged.0, &self.target)?;
+            backup.needed = true;
+            Ok(())
+        } else {
+            fs::hard_link(&self.staged.0, &self.target)
+        }
+    }
 }
 
 impl PngBatch {
@@ -162,44 +225,74 @@ impl PngBatch {
         Ok(())
     }
 
-    pub fn commit(mut self) -> io::Result<()> {
-        for file in &mut self.files {
-            match open_regular(&file.target) {
-                Ok(mut original) => {
-                    file.backup = Some(StagedPng::create(&file.target, |copy| {
-                        io::copy(&mut original, copy).map(|_| ())
-                    })?);
+    pub fn commit(self) -> io::Result<()> {
+        self.commit_with(|from, to| fs::rename(from, to))
+    }
+    fn commit_with(mut self, restore: impl Fn(&Path, &Path) -> io::Result<()>) -> io::Result<()> {
+        let mut targets = std::collections::HashSet::new();
+        let mut published = 0;
+        let result = (|| {
+            for file in &mut self.files {
+                if !targets.insert(file.target.clone()) {
+                    return Err((
+                        false,
+                        file.target.clone(),
+                        io::Error::new(io::ErrorKind::AlreadyExists, "duplicate PNG target"),
+                    ));
                 }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
             }
-        }
-        for (index, file) in self.files.iter().enumerate() {
-            let result = if file.backup.is_some() {
-                fs::rename(&file.staged.0, &file.target)
-            } else {
-                // Atomic no-replace publication. The staging name is unlinked on drop.
-                fs::hard_link(&file.staged.0, &file.target)
-            };
-            if let Err(error) = result {
-                let mut failure = error;
-                for previous in self.files[..index].iter().rev() {
-                    let restored = match &previous.backup {
-                        Some(backup) => fs::rename(&backup.0, &previous.target),
-                        None => fs::remove_file(&previous.target),
-                    };
-                    if let Err(restore) = restored {
-                        failure = io::Error::other(format!(
-                            "{failure}, could not restore {}: {restore}",
-                            previous.target.display()
-                        ));
+            for file in &mut self.files {
+                file.prepare()
+                    .map_err(|e| (false, file.target.clone(), e))?;
+            }
+            for file in &mut self.files {
+                file.publish()
+                    .map_err(|e| (false, file.target.clone(), e))?;
+                published += 1;
+            }
+            let mut synced = std::collections::HashSet::new();
+            for file in &self.files {
+                if synced.insert(file.target.parent()) {
+                    sync_parent_directory(&file.target)
+                        .map_err(|e| (true, file.target.clone(), e))?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err((sync, target, source)) = result {
+            let mut rollback = Vec::new();
+            for file in self.files[..published].iter_mut().rev() {
+                let outcome = match &mut file.backup {
+                    Some(b) => restore(&b.path, &file.target).map(|()| b.needed = false),
+                    None => fs::remove_file(&file.target),
+                };
+                if let Err(error) = outcome {
+                    rollback.push(RestoreFailure {
+                        target: file.target.clone(),
+                        backup: file.backup.as_ref().map(|b| b.path.clone()),
+                        error,
+                    });
+                }
+            }
+            return Err(io::Error::new(
+                source.kind(),
+                if sync {
+                    BatchFailure::Sync {
+                        target,
+                        source,
+                        rollback,
                     }
-                }
-                return Err(failure);
-            }
+                } else {
+                    BatchFailure::Publish {
+                        target,
+                        source,
+                        rollback,
+                    }
+                },
+            ));
         }
-        if let Some(file) = self.files.first() {
-            sync_parent_directory(&file.target)?;
+        for backup in self.files.iter_mut().filter_map(|f| f.backup.as_mut()) {
+            backup.needed = false;
         }
         Ok(())
     }
@@ -371,6 +464,60 @@ mod tests {
     }
 
     #[test]
+    fn rollback_preserves_permissions_and_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("old.png");
+        let alias = dir.path().join("alias");
+        fs::write(&original, b"old").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&original, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let perms = fs::metadata(&original).unwrap().permissions();
+        fs::hard_link(&original, &alias).unwrap();
+        let mut batch = PngBatch::default();
+        batch.stage(&original, b"new").unwrap();
+        batch
+            .stage(&dir.path().join("missing.png"), b"missing")
+            .unwrap();
+        fs::remove_file(&batch.files[1].staged.0).unwrap();
+        assert!(batch.commit().is_err());
+        assert_eq!(fs::read(&original).unwrap(), b"old");
+        assert_eq!(fs::metadata(&original).unwrap().permissions(), perms);
+        fs::write(alias, b"linked").unwrap();
+        assert_eq!(fs::read(original).unwrap(), b"linked");
+    }
+    #[test]
+    fn failed_restore_keeps_original_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("original.png");
+        fs::write(&path, b"original").unwrap();
+        let mut batch = PngBatch::default();
+        batch.stage(&path, b"new").unwrap();
+        batch
+            .stage(&dir.path().join("missing.png"), b"missing")
+            .unwrap();
+        fs::remove_file(&batch.files[1].staged.0).unwrap();
+        let err = batch
+            .commit_with(|_, _| Err(io::ErrorKind::PermissionDenied.into()))
+            .unwrap_err();
+        let BatchFailure::Publish { rollback, .. } = err
+            .get_ref()
+            .unwrap()
+            .downcast_ref::<BatchFailure>()
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(rollback.len(), 1);
+        assert_eq!(rollback[0].target, path);
+        assert_eq!(
+            fs::read(rollback[0].backup.as_ref().unwrap()).unwrap(),
+            b"original"
+        );
+    }
+    #[test]
     fn strict_batch_rolls_back_a_failed_rename() {
         let temp = tempfile::tempdir().unwrap();
         let original = temp.path().join("previous.png");
@@ -379,7 +526,7 @@ mod tests {
         let mut batch = PngBatch::default();
         batch.stage(&original, b"replacement").unwrap();
         batch.stage(&new_file, b"new").unwrap();
-        // Force a no-replace collision after publishing both earlier files.
+        // Duplicate targets fail before publishing either file.
         batch.stage(&new_file, b"duplicate").unwrap();
         assert!(batch.commit().is_err());
         assert_eq!(std::fs::read(&original).unwrap(), b"old");

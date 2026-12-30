@@ -21,7 +21,7 @@ pub use protocol::{DevRuntimeDriver, DevRuntimeHost, MutationLease};
 pub use providers::{
     DEV_RUNTIME_BINDINGS_PLUGIN_ID, DevOutputStatus, DevRuntimeBindingsPlugin,
     DevRuntimeControlProvider, DevRuntimeObservationProvider, DevRuntimeOutputDriver,
-    DevRuntimeProviders, DevSyncPoll,
+    DevRuntimeProviders, DevSyncPoll, EventBatch, EventBudget,
 };
 pub use simulation::{SimulationRunner, SimulationRunnerError};
 

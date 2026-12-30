@@ -259,6 +259,9 @@ fn gltf_mask_override_slots_use_canonical_quantized_keys() {
 }
 
 fn import_mask_primitives(ctx: &ImportContext<'_>, alphas: &[[f32; 3]]) -> ModelImportReport {
+    import_with_report(&mask_bytes(alphas), ctx).unwrap()
+}
+fn mask_bytes(alphas: &[[f32; 3]]) -> Vec<u8> {
     let mesh = MeshAsset::from_streams(
         [Vec3::ZERO, Vec3::X, Vec3::Y].repeat(alphas.len()),
         Indices::U16((0..(3 * alphas.len()) as u16).collect()),
@@ -283,7 +286,7 @@ fn import_mask_primitives(ctx: &ImportContext<'_>, alphas: &[[f32; 3]]) -> Model
             .collect(),
     )
     .unwrap();
-    let bytes = export_mesh_to_glb(
+    export_mesh_to_glb(
         &mesh,
         &GlbExportMaterial {
             name: "Leaves",
@@ -299,8 +302,7 @@ fn import_mask_primitives(ctx: &ImportContext<'_>, alphas: &[[f32; 3]]) -> Model
             ..Default::default()
         },
     )
-    .unwrap();
-    import_with_report(&bytes, ctx).unwrap()
+    .unwrap()
 }
 
 #[test]
@@ -399,5 +401,23 @@ fn varying_vertex_alpha_accepts_only_the_mask_slot_override() {
                 slot: SRGB_SLOT.into(),
             }]
         );
+    }
+}
+
+#[test]
+fn default_replacement_does_not_hide_unreadable_vertex_alpha_variant() {
+    let meta=AssetMeta::from_ron(r#"AssetMeta(id:"0193a100-1111-7000-8000-000000000001",importer:"nara.baozi",settings:(texture_overrides:{"image:srgb-mask-128:gltf:0":(source:"0193a100-1111-7000-8000-000000000023",product:(kind:"primary"))}))"#).unwrap();
+    let path = AssetSourcePath::new("leaves.glb").unwrap();
+    let ctx = ImportContext::new(&meta, "pc").with_source_path(&path);
+    for (alpha, valid) in [(1., true), (2. / 3., false)] {
+        let mut bytes = mask_bytes(&[[alpha; 3]]);
+        let at = bytes
+            .windows(8)
+            .position(|v| v == b"\x89PNG\r\n\x1a\n")
+            .unwrap();
+        bytes[at] = 0;
+        let report = crate::preflight_gltf_bytes(&bytes, &ctx).unwrap();
+        assert_eq!(report.check(&Default::default()).is_ok(), valid);
+        assert_eq!(import_with_report(&bytes, &ctx).is_ok(), valid);
     }
 }

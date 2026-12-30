@@ -14,8 +14,8 @@ pub struct ComposedContactSheet {
     pub png: Vec<u8>,
 }
 
-const BORDER: u32 = 2;
-const HEADER: u32 = 13;
+pub(crate) const BORDER: u32 = 2;
+pub(crate) const HEADER: u32 = 13;
 const INVALID: CaptureError =
     CaptureError::Invalid("invalid contact sheet dimensions or RGBA length");
 

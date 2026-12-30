@@ -84,7 +84,7 @@ fn direct_light_walk_polls_even_when_all_lights_are_filtered_out() {
     let lights = (0..80)
         .map(|_| Light::directional(Vec3::NEG_Z, Vec3::ONE, RenderLayers::DEFAULT, false))
         .collect();
-    let tracer = Tracer::new(Vec::new(), lights, Vec::new(), 1, 1, true, 1);
+    let tracer = Tracer::new(Vec::new(), lights, Vec::new(), (1, 1, true), 1, &|| false).unwrap();
     let polls = std::cell::Cell::new(0);
     let stop = || {
         polls.set(polls.get() + 1);

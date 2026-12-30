@@ -295,17 +295,41 @@ fn capture_2d_sprites_cutout_and_why_invisible() {
     assert_eq!(ids[at(-0.55, 2.45)], hit(v, 9));
     assert_eq!(v.coverage.submitted_draws, 7);
     assert_eq!(v.coverage.covered_2d, 6);
+    let mut renderer = Renderer::new(gpu());
+    for aov in [
+        CaptureAovKind::Color,
+        CaptureAovKind::Normal,
+        CaptureAovKind::EntityId,
+        CaptureAovKind::Depth,
+    ] {
+        let plan = CapturePlan {
+            cameras: vec![v.camera.clone()],
+            aovs: [aov].into_iter().collect(),
+            contact_sheet_columns: None,
+        };
+        let single = capture_diagnostic_views(
+            &world,
+            &mut renderer,
+            &snapshot,
+            &plan,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(single.views[0].rgba.len(), 1);
+        assert_eq!(single.views[0].rgba[&aov], v.rgba[&aov]);
+    }
     let reports = diagnose_why_invisible(
         &snapshot,
         &v.camera,
         Some(ids),
+        Some(&v.depth),
         Some(&v.rgba[&CaptureAovKind::Color]),
         &(1..=6).map(uuid).collect::<Vec<_>>(),
     );
     use WhyInvisibleReason::*;
     for (r, reason) in reports.iter().zip([
         Visible,
-        OccludedByDepth,
+        DrawOrderOverlay,
         Visible,
         OutsideFrustum,
         HiddenVisibility,

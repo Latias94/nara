@@ -25,7 +25,10 @@ pub(super) struct AtlasBake {
 }
 
 pub(super) fn check_budget(size: u32, pages: usize) -> Result<(), BakeError> {
-    let bytes_per_page = (size as usize).pow(2) * size_of::<[u16; 4]>();
+    let bytes_per_page = (size as usize)
+        .checked_pow(2)
+        .and_then(|n| n.checked_mul(size_of::<[u16; 4]>()))
+        .ok_or_else(|| invalid("atlas size overflow"))?;
     if pages
         .checked_mul(bytes_per_page)
         .is_none_or(|bytes| bytes >= MAX_NPAK_ENTRY_BYTES)
@@ -54,6 +57,7 @@ pub(super) fn bake(
             atlas: None,
         });
     };
+    let lighting_plan = tracer.resolve(&layout);
     let coefficient_count = if layout.directional { 4 } else { 1 };
     let mut pages = (0..layout.pages_per_set() as usize)
         .map(|page| {
@@ -93,7 +97,7 @@ pub(super) fn bake(
                     texel.bary,
                     (start + local) as u64,
                     environment,
-                    &layout,
+                    &lighting_plan,
                     cancelled,
                 )?;
                 for (page, coefficient) in output[..coefficient_count]
@@ -132,7 +136,7 @@ fn rasterize(
         if stop() {
             return Err(BakeError::Interrupted);
         }
-        let covered = visit_texels(triangle, size, |x, y, bary| {
+        let covered = visit_texels(triangle, size, stop, |x, y, bary| {
             let texel = &mut texels[y * size + x];
             if texel.is_some() {
                 return Err(invalid(format!(
@@ -157,21 +161,24 @@ fn rasterize(
 pub(super) fn visit_texels(
     triangle: &UvTriangle,
     size: usize,
+    stop: &dyn Fn() -> bool,
     mut visit: impl FnMut(usize, usize, Vec2) -> Result<(), BakeError>,
 ) -> Result<bool, BakeError> {
-    let [a, b, c] = triangle.uv.map(|uv| uv * size as f32);
-    let area = (b - a).perp_dot(c - a);
-    if area == 0.0 {
-        return Ok(false);
-    }
-    let min = (a.min(b).min(c) - Vec2::splat(0.5)).ceil().max(Vec2::ZERO);
-    let max = (a.max(b).max(c) - Vec2::splat(0.5))
+    let [a, b, c] = triangle.uv.map(|v| v.as_dvec2() * size as f64);
+    let area = super::input::uv_area(triangle.uv)
+        .ok_or_else(|| invalid("degenerate lightmap UVs"))?
+        * (size as f64).powi(2);
+    let min = (a.min(b).min(c) - 0.5).ceil().max(Vec2::ZERO.as_dvec2());
+    let max = (a.max(b).max(c) - 0.5)
         .floor()
-        .min(Vec2::splat((size - 1) as f32));
+        .min(Vec2::splat((size - 1) as f32).as_dvec2());
     let mut covered = false;
     for y in min.y as usize..=max.y as usize {
+        if stop() {
+            return Err(BakeError::Interrupted);
+        }
         for x in min.x as usize..=max.x as usize {
-            let p = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
+            let p = Vec2::new(x as f32 + 0.5, y as f32 + 0.5).as_dvec2();
             let w = [
                 (c - b).perp_dot(p - b),
                 (a - c).perp_dot(p - c),
@@ -184,7 +191,7 @@ pub(super) fn visit_texels(
                 let edge = edge * area.signum();
                 w > 0.0 || w == 0.0 && (edge.y > 0.0 || edge.y == 0.0 && edge.x < 0.0)
             }) {
-                visit(x, y, Vec2::new(w[1], w[2]) / area)?;
+                visit(x, y, Vec2::new((w[1] / area) as f32, (w[2] / area) as f32))?;
                 covered = true;
             }
         }

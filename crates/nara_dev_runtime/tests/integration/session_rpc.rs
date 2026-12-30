@@ -252,7 +252,7 @@ fn event_pressure_does_not_starve_pause_and_stop() {
     let mut s = Session::start(App::new());
     s.mutate(|w| {
         w.resource_mut::<DevRuntimeProviders>()
-            .add_event_drain(std::sync::Arc::new(|_| {
+            .add_event_drain(std::sync::Arc::new(|_, _| {
                 vec![
                     DevEventEnvelope {
                         channel: EventChannel::Runtime,
@@ -267,6 +267,7 @@ fn event_pressure_does_not_starve_pause_and_stop() {
                     };
                     32
                 ]
+                .into()
             }))
     });
     for control in [Command::Pause, Command::Stop] {

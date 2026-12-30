@@ -17,7 +17,7 @@ mod scene_meshes;
 mod som;
 
 pub use capture::{CaptureError, backends, load_preview, run, run_with_setup};
-pub use pixels::PixelError;
+pub use pixels::{BatchFailure, PixelError, RestoreFailure};
 pub use preview::{UiPreviewFailure, UiPreviewRequest, capture_ui_preview};
 
 #[derive(Debug)]

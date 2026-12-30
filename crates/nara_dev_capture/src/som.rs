@@ -44,12 +44,26 @@ impl Phase {
         }
     }
 }
+pub(crate) fn texture_key(s: &Surface) -> impl Eq + std::hash::Hash + use<> {
+    (
+        Phase::of(s),
+        s.image.as_ref().map(|i| i.content_hash()),
+        s.sampler,
+    )
+}
+pub(crate) fn hit_bytes(d: &Draw) -> u64 {
+    size_of::<SomHitSummary>() as u64
+        + d.key
+            .as_ref()
+            .map_or(0, |k| k.address.entity_uuid.len() as u64)
+        + d.name.as_ref().map_or(0, |s| s.len() as u64)
+}
 const PASS: PassId = PassId("nara.dev.capture");
-const STRIDE: u64 = 64;
+pub(crate) const STRIDE: u64 = 64;
 
 pub(crate) struct Raster {
-    pub ids: wgpu::Texture,
-    pub normals: wgpu::Texture,
+    pub ids: Option<wgpu::Texture>,
+    pub normals: Option<wgpu::Texture>,
     pub depth: wgpu::Texture,
     bytes: Vec<u8>,
     batches: Vec<(std::ops::Range<u32>, Surface)>,
@@ -59,6 +73,7 @@ impl Raster {
         device: &wgpu::Device,
         snapshot: &FrozenCaptureSnapshot,
         lens: Lens,
+        aovs: &std::collections::BTreeSet<crate::CaptureAovKind>,
         size: wgpu::Extent3d,
     ) -> Result<(Self, SomCoverageStats), CaptureError> {
         let limits = device.limits();
@@ -119,8 +134,12 @@ impl Raster {
             })
         };
         let mut pass = Self {
-            ids: attachment("capture IDs", Format::R32Uint),
-            normals: attachment("capture normals", Format::Rgba8Unorm),
+            ids: aovs
+                .contains(&crate::CaptureAovKind::EntityId)
+                .then(|| attachment("capture IDs", Format::R32Uint)),
+            normals: aovs
+                .contains(&crate::CaptureAovKind::Normal)
+                .then(|| attachment("capture normals", Format::Rgba8Unorm)),
             depth: attachment("capture depth", Format::Depth32Float),
             bytes,
             batches: Vec::new(),
@@ -213,17 +232,23 @@ impl RenderViewPass for Raster {
                 ..Default::default()
             })
         };
-        let normals = view(&self.normals);
-        let ids = view(&self.ids);
+        let normals = self.normals.as_ref().map(view);
+        let ids = self.ids.as_ref().map(view);
         let depth = view(&self.depth);
         let mut groups = HashMap::new();
         let mut draws = Vec::new();
         for (range, s) in &self.batches {
             let phase = Phase::of(s);
-            let pipeline = pipelines
-                .entry(phase)
-                .or_insert_with(|| pipeline(device, color.format, phase));
-            let key = (phase, s.image.as_ref().map(|i| i.content_hash()), s.sampler);
+            let pipeline = pipelines.entry(phase).or_insert_with(|| {
+                pipeline(
+                    device,
+                    color.format,
+                    phase,
+                    normals.is_some(),
+                    ids.is_some(),
+                )
+            });
+            let key = texture_key(s);
             let binding = groups
                 .entry(key)
                 .or_insert_with(|| bind(device, ctx.queue, pipeline, s));
@@ -234,7 +259,8 @@ impl RenderViewPass for Raster {
         } else {
             Some(ctx.upload_buffer("capture triangles", wgpu::BufferUsages::VERTEX, &self.bytes)?)
         };
-        let attachments = [color.view, &normals, &ids].map(|view| {
+        let attachments = [Some(color.view), normals.as_ref(), ids.as_ref()].map(|view| {
+            let view = view?;
             Some(wgpu::RenderPassColorAttachment {
                 view,
                 depth_slice: None,
@@ -344,7 +370,13 @@ fn bind(
         ],
     })
 }
-fn pipeline(device: &wgpu::Device, format: Format, phase: Phase) -> wgpu::RenderPipeline {
+fn pipeline(
+    device: &wgpu::Device,
+    format: Format,
+    phase: Phase,
+    normals: bool,
+    ids: bool,
+) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("capture MRT shader"),
         source: wgpu::ShaderSource::Wgsl(builtin::ENTITY_ID.into()),
@@ -372,8 +404,8 @@ fn pipeline(device: &wgpu::Device, format: Format, phase: Phase) -> wgpu::Render
     };
     let targets = [
         target(format, blend),
-        target(Format::Rgba8Unorm, None),
-        target(Format::R32Uint, None),
+        target(Format::Rgba8Unorm, None).filter(|_| normals),
+        target(Format::R32Uint, None).filter(|_| ids),
     ];
     let attributes = wgpu::vertex_attr_array![
         0 => Float32x4, 1 => Float32x2, 2 => Float32x3, 3 => Float32x4,
@@ -437,7 +469,8 @@ pub(crate) fn summarize(
     snapshot: &FrozenCaptureSnapshot,
     ids: &mut [u32],
     width: u32,
-) -> Vec<SomHitSummary> {
+    remaining: &mut u64,
+) -> Result<Vec<SomHitSummary>, CaptureError> {
     let mut stats = BTreeMap::new();
     // Resolve winning draw tokens to public stable IDs only after attributing
     // each pixel to its actual submitted source (including imported siblings).
@@ -457,9 +490,12 @@ pub(crate) fn summarize(
         *r = x.max(*r);
         *b = y.max(*b);
     }
-    let mut hits = Vec::new();
+    let mut hits = Vec::with_capacity(stats.len());
     for (d, pixel_count, l, t, r, b) in stats.into_values() {
         if let Some(key) = &d.key {
+            *remaining = remaining
+                .checked_sub(hit_bytes(d))
+                .ok_or(CaptureError::Invalid("diagnostic memory budget exceeded"))?;
             hits.push(SomHitSummary {
                 som_id: d.id,
                 key: key.clone(),
@@ -471,8 +507,7 @@ pub(crate) fn summarize(
             });
         }
     }
-    hits.sort_by_key(|h| h.som_id);
-    hits
+    Ok(hits)
 }
 
 #[cfg(all(test, feature = "3d"))]
@@ -529,7 +564,7 @@ fn multimesh_hit_json_tracks_only_the_edited_scene_buffer() {
             })
         });
         let mut pixels: Vec<_> = (1..=12).collect();
-        let hits = summarize(&snapshot, &mut pixels, 4);
+        let hits = summarize(&snapshot, &mut pixels, 4, &mut { u64::MAX }).unwrap();
         assert_eq!(hits.len(), 12);
         assert_eq!(snapshot.ids().len(), 12);
         for hit in hits.iter().filter(|h| !h.key.identity_verified) {
@@ -559,4 +594,31 @@ fn multimesh_hit_json_tracks_only_the_edited_scene_buffer() {
             );
         }
     }
+}
+
+#[test]
+fn shared_image_is_charged_once_per_blend_phase() {
+    use nara_asset::image::{ImageAsset, ImageExtent, ImageFormat, SamplerDescriptor};
+    let mut surface = Surface {
+        image: Some(std::sync::Arc::new(
+            ImageAsset::new(
+                ImageExtent::new(1, 1),
+                ImageFormat::Rgba8,
+                ImageColorSpace::Linear,
+                vec![255; 4],
+            )
+            .unwrap(),
+        )),
+        sampler: SamplerDescriptor::LINEAR_CLAMP,
+        alpha: AlphaMode::Blend(BlendMode::Straight),
+        cull: false,
+        missing: false,
+        max_alpha: 1.,
+    };
+    let mut keys = std::collections::HashSet::new();
+    assert!(keys.insert(texture_key(&surface)));
+    assert!(!keys.insert(texture_key(&surface)));
+    surface.alpha = AlphaMode::Blend(BlendMode::Additive);
+    assert!(keys.insert(texture_key(&surface)));
+    assert_eq!(keys.len(), 2);
 }

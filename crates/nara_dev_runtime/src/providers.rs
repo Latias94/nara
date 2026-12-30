@@ -156,7 +156,28 @@ pub type ActionHandler =
 pub type ConditionHandler =
     Arc<dyn Fn(&World, &StepUntilCondition) -> Result<bool, String> + Send + Sync>;
 pub type SceneRevisionHandler = Arc<dyn Fn(&World) -> u64 + Send + Sync>;
-pub type EventDrainHandler = Arc<dyn Fn(&mut World) -> Vec<DevEventEnvelope> + Send + Sync>;
+/// Remaining work for one producer. Leave excess events queued or aggregate drops.
+#[derive(Clone, Copy)]
+pub struct EventBudget {
+    pub count: usize,
+    pub bytes: usize,
+}
+#[derive(Default)]
+pub struct EventBatch {
+    pub events: Vec<DevEventEnvelope>,
+    pub dropped: u64,
+    pub dropped_bytes: u64,
+}
+impl From<Vec<DevEventEnvelope>> for EventBatch {
+    fn from(events: Vec<DevEventEnvelope>) -> Self {
+        Self {
+            events,
+            ..Default::default()
+        }
+    }
+}
+/// Produce at most the supplied count and bytes, without scanning the unused tail.
+pub type EventDrainHandler = Arc<dyn Fn(&mut World, EventBudget) -> EventBatch + Send + Sync>;
 
 #[derive(Default, Resource)]
 pub struct DevRuntimeProviders {
@@ -170,6 +191,7 @@ pub struct DevRuntimeProviders {
     pub(crate) sync_begin: Option<SyncBeginHandler>,
     pub(crate) sync_poll: Option<SyncPollHandler>,
     pub(crate) sync_idle: Option<SyncIdleHandler>,
+    pub(crate) frame_observer_installed: bool,
     pub(crate) replay_observer: Option<ReplayObserver>,
     pub(crate) input_handler: Option<InputHandler>,
     pub(crate) action_handler: Option<ActionHandler>,
@@ -269,7 +291,7 @@ impl DevRuntimeProviders {
 
     pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
         app.init_resource::<Self>()?;
-        Self::register_frame_observer(app);
+        Self::register_frame_observer(app)?;
         app.add_systems(CoreStage::TaskUpdate, pump_maintenance)?;
         Ok(())
     }
@@ -299,6 +321,7 @@ impl Plugin for DevRuntimeBindingsPlugin {
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         app.init_resource::<DevRuntimeProviders>()?;
+        DevRuntimeProviders::register_frame_observer(app)?;
         crate::bindings::install(&mut app.world_mut()?.resource_mut::<DevRuntimeProviders>());
         Ok(())
     }

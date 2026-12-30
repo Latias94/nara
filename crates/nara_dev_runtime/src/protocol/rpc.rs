@@ -4,6 +4,12 @@ use SessionRpcResponse as Response;
 use nara_app::{FixedTime, RuntimeTimeSettings};
 use serde_json::{Value, json};
 
+fn event_bytes(event: &DevEventEnvelope) -> usize {
+    event.message.len()
+        + event.data_json.as_ref().map_or(0, String::len)
+        + event.scene_revision.as_ref().map_or(0, String::len)
+        + event.code.as_ref().map_or(0, String::len)
+}
 fn valid_causal(q: &ObserveRequest, c: &CausalObserveQuery) -> bool {
     let f = &q.filter;
     let compatible = matches!(
@@ -40,6 +46,8 @@ fn valid_causal(q: &ObserveRequest, c: &CausalObserveQuery) -> bool {
 }
 const MAX_SESSION_CHECKPOINTS: usize = 16;
 const MAX_PENDING_EVENTS: usize = 256;
+const EVENT_BYTES: usize = 8 * 1024 * 1024;
+const POLL_BYTES: usize = 4 * 1024 * 1024;
 
 pub(super) fn error(code: &str, message: impl ToString) -> Response {
     Response::Error {
@@ -111,23 +119,24 @@ impl DevRuntimeHost {
         }
     }
     pub(super) fn respond(&mut self, seq: u64, r: Response) {
-        if let Ok(frame) = wire::encode_response(seq, &r)
-            .or_else(|e| wire::encode_response(seq, &error("response_too_large", e)))
-        {
-            self.rpc_replies.push_back(frame);
-        }
+        let frame = wire::encode_response(seq, &r).unwrap_or_else(|_| {
+            // Encoding the fixed error cannot fail for a valid request sequence.
+            wire::encode_response(
+                seq,
+                &error("response_too_large", "response exceeds RPC byte budget"),
+            )
+            .expect("fixed error fits session response budget")
+        });
+        self.rpc_replies.push_back(frame);
     }
     pub(super) fn send_rpc(&mut self) -> io::Result<bool> {
         let Some(c) = &self.channel else {
             return Ok(true);
         };
-        while let Some(frame) = self.rpc_replies.front() {
-            match c.sender().send_frame(frame.clone()) {
-                Ok(_) => {
-                    self.rpc_replies.pop_front();
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
-                Err(e) => return Err(e),
+        while let Some(frame) = self.rpc_replies.pop_front() {
+            if let Err(frame) = c.sender().try_send_owned(frame)? {
+                self.rpc_replies.push_front(frame);
+                return Ok(false);
             }
         }
         Ok(true)
@@ -135,16 +144,37 @@ impl DevRuntimeHost {
     pub(super) fn poll_rpc(&mut self, rt: &mut impl DevRuntimeDriver) -> io::Result<()> {
         if self.send_rpc()? {
             for _ in 0..8 {
+                if !self.perf.detail_available() {
+                    break;
+                }
                 let Some(frame) = self.channel.as_ref().unwrap().try_recv_rpc()? else {
                     break;
                 };
-                if frame.topic == nara_dev_protocol::dev_channel::DETAIL_TOPIC {
-                    self.perf.request(&frame, || {
-                        rt.world()
-                            .get_resource::<nara_app::RuntimeTelemetry>()
-                            .map(|t| t.capture())
-                    });
+                use nara_dev_protocol::dev_channel::{
+                    DETAIL_TOPIC, DevFrameEncoding, TOPIC_SESSION_RPC,
+                };
+                if frame.kind != DevFrameKind::Request {
                     continue;
+                }
+                match frame.topic.as_str() {
+                    DETAIL_TOPIC => {
+                        self.perf.request(&frame, || {
+                            rt.world()
+                                .get_resource::<nara_app::RuntimeTelemetry>()
+                                .map(|t| t.capture())
+                        });
+                        continue;
+                    }
+                    TOPIC_SESSION_RPC => (),
+                    _ => {
+                        self.rpc_replies.push_back(DevChannelFrame::ack(
+                            frame.sequence,
+                            &frame.topic,
+                            DevFrameEncoding::Json,
+                            br#"{"error":"unsupported_topic"}"#.to_vec(),
+                        ));
+                        continue;
+                    }
                 }
                 let seq = frame.sequence;
                 let reply = match wire::decode_request(&frame) {
@@ -185,41 +215,72 @@ impl DevRuntimeHost {
             }
         }
         self.send_rpc()?;
-        let drains = rt
+        let (total, drains) = rt
             .world()
             .get_resource::<DevRuntimeProviders>()
-            .map(|p| p.event_drains.clone())
+            .map(|p| {
+                let all = &p.event_drains;
+                let drains = (0..all.len().min(32))
+                    .map(|offset| all[(self.drain_cursor + offset) % all.len()].clone())
+                    .collect::<Vec<_>>();
+                (all.len(), drains)
+            })
             .unwrap_or_default();
         if !drains.is_empty() {
             let stamp = self.stamp(rt.world());
             let _ = scoped(rt, |w| {
-                for mut event in drains.iter().flat_map(|f| f(w)) {
-                    if self.pending_events.len() == MAX_PENDING_EVENTS {
-                        self.runtime_dropped_events = self.runtime_dropped_events.saturating_add(1);
-                        continue;
+                let mut remaining = POLL_BYTES;
+                let mut work = 512usize;
+                for drain in drains {
+                    if work == 0 || remaining == 0 {
+                        break;
                     }
-                    if event.message.len() >= nara_dev_protocol::dev_channel::MAX_DEV_PAYLOAD_BYTES
-                    {
-                        self.runtime_dropped_events = self.runtime_dropped_events.saturating_add(1);
-                        continue;
-                    }
-                    event.project_diagnostic();
-                    event.session_epoch = Some(self.session_epoch);
-                    event.fixed_tick.get_or_insert(stamp.fixed_tick);
-                    event.frame_index.get_or_insert(stamp.frame_index);
-                    event
-                        .scene_revision
-                        .get_or_insert_with(|| stamp.scene_revision.to_string());
-                    match wire::encode_event(&event) {
-                        Ok(frame)
-                            if frame.payload.len()
-                                <= nara_dev_protocol::dev_channel::MAX_DEV_PAYLOAD_BYTES =>
+                    self.drain_cursor = (self.drain_cursor + 1) % total;
+                    let batch = drain(
+                        w,
+                        crate::EventBudget {
+                            count: work,
+                            bytes: remaining,
+                        },
+                    );
+                    self.runtime_dropped_events = self
+                        .runtime_dropped_events
+                        .saturating_add(batch.dropped)
+                        .saturating_add(batch.events.len().saturating_sub(work) as u64);
+                    self.dropped_bytes = self.dropped_bytes.saturating_add(batch.dropped_bytes);
+                    for mut event in batch.events.into_iter().take(work) {
+                        let size = event_bytes(&event);
+                        work -= 1;
+                        if self.pending_events.len() >= MAX_PENDING_EVENTS
+                            || size >= POLL_BYTES
+                            || size > remaining
+                            || event
+                                .data_json
+                                .as_ref()
+                                .is_some_and(|s| s.len() > MAX_EVENT_DATA_BYTES)
                         {
-                            self.pending_events.push_back(frame)
+                            self.drop_event(size);
+                            continue;
                         }
-                        _ => {
-                            self.runtime_dropped_events =
-                                self.runtime_dropped_events.saturating_add(1)
+
+                        remaining -= size;
+                        event.project_diagnostic();
+                        event.session_epoch = Some(self.session_epoch);
+                        event.fixed_tick.get_or_insert(stamp.fixed_tick);
+                        event.frame_index.get_or_insert(stamp.frame_index);
+                        event
+                            .scene_revision
+                            .get_or_insert_with(|| stamp.scene_revision.to_string());
+                        match wire::encode_event(&event) {
+                            Ok(frame)
+                                if frame.payload.len() <= POLL_BYTES
+                                    && frame.payload.len() <= EVENT_BYTES - self.pending_bytes =>
+                            {
+                                self.pending_bytes += frame.payload.len();
+                                self.pending_events.push_back(frame)
+                            }
+                            Ok(frame) => self.drop_event(frame.payload.len()),
+                            Err(_) => self.drop_event(size),
                         }
                     }
                 }
@@ -233,13 +294,28 @@ impl DevRuntimeHost {
             return Ok(());
         };
         let sender = channel.sender();
-        while let Some(frame) = self.pending_events.front() {
-            match sender.send_frame(frame.clone()) {
-                Ok(_) => {
-                    self.pending_events.pop_front();
+        let mut budget = POLL_BYTES;
+        for _ in 0..64 {
+            let Some(frame) = self.pending_events.pop_front() else {
+                break;
+            };
+            let size = frame.payload.len();
+            if size > budget {
+                self.pending_events.push_front(frame);
+                break;
+            }
+            match sender.try_send_owned(frame) {
+                Ok(Ok(_)) => {
+                    self.pending_bytes -= size;
+                    budget -= size;
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Ok(Err(frame)) => {
+                    self.pending_events.push_front(frame);
+                    break;
+                }
                 Err(e) => {
+                    self.drop_event(size);
+                    self.pending_bytes -= size;
                     self.discard_pending_events();
                     return Err(e);
                 }
@@ -247,10 +323,16 @@ impl DevRuntimeHost {
         }
         Ok(())
     }
+    fn drop_event(&mut self, size: usize) {
+        self.runtime_dropped_events = self.runtime_dropped_events.saturating_add(1);
+        self.dropped_bytes = self.dropped_bytes.saturating_add(size as u64);
+    }
     pub(super) fn discard_pending_events(&mut self) {
         self.runtime_dropped_events = self
             .runtime_dropped_events
             .saturating_add(self.pending_events.len() as u64);
+        self.dropped_bytes = self.dropped_bytes.saturating_add(self.pending_bytes as u64);
+        self.pending_bytes = 0;
         self.pending_events.clear();
     }
     fn dispatch(
@@ -636,12 +718,27 @@ impl DevRuntimeHost {
                     "session checkpoint capacity ({MAX_SESSION_CHECKPOINTS}) reached; drop an existing checkpoint"
                 ))
             }
-            CheckpointOp::Capture { .. } => rt
+            CheckpointOp::Capture {
+                label: Some(ref label),
+            } if label.len() > 128
+                || label.trim().is_empty()
+                || label.chars().any(char::is_control) =>
+            {
+                Err("invalid checkpoint label".into())
+            }
+            CheckpointOp::Capture { ref label } => rt
                 .capture_fixed_timeline()
                 .map(|snap| {
                     let key = self.next_checkpoint_id;
                     self.next_checkpoint_id += 1;
-                    self.checkpoints.insert(key, snap);
+                    self.checkpoints.insert(
+                        key,
+                        SessionCheckpoint {
+                            timeline: snap,
+                            replay_order: self.replay_order,
+                            label: label.clone(),
+                        },
+                    );
                     id = Some(key);
                     S::Captured
                 })
@@ -651,7 +748,11 @@ impl DevRuntimeHost {
                 self.checkpoints
                     .get(&checkpoint_id)
                     .ok_or_else(|| "unknown checkpoint".to_string())
-                    .and_then(|snap| rt.restore_fixed_timeline(snap).map_err(|e| e.to_string()))
+                    .and_then(|snap| {
+                        rt.restore_fixed_timeline(&snap.timeline)
+                            .map(|()| self.replay_order = snap.replay_order)
+                            .map_err(|e| e.to_string())
+                    })
                     .map(|()| S::Restored)
             }
         };
