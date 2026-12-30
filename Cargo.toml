@@ -507,6 +507,10 @@ name = "hodox_gate_b"
 required-features = ["nav-bake-2d", "nav-bake-3d", "ai-nav-2d", "ai-nav-3d", "net-baryx-3d", "scene-cooked"]
 
 [[test]]
+name = "wave123_cross_track"
+required-features = ["net-rollback", "net-simnet", "nav-bake-2d", "ai-nav-2d", "animation-3d", "camera-rig-2d", "audio"]
+
+[[test]]
 name = "ai_net_pressure"
 required-features = ["ai", "ai-htn", "ai-spatial", "ai-crowd", "net-baryx-3d", "net-simnet", "net-relay", "net-trace", "net-udp"]
 

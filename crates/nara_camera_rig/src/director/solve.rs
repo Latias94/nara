@@ -200,10 +200,12 @@ impl CameraBrain {
             delta
         }
     }
-    // Replaying across the start of a fixed blend reconstructs its origin at
-    // elapsed zero. Resume the same displayed transition without leaking host
-    // time into fixed sampling. A changed tick, destination or curve starts fresh.
+    // Replaying across or inside a fixed blend rewinds the checkpointed
+    // transition elapsed time. Resume the same displayed transition
+    // monotonically without leaking host time into fixed sampling. A changed
+    // tick, source, occurrence, destination or curve starts fresh.
     pub(crate) fn presentation_delta(&mut self, delta: f64, starting: bool) -> f64 {
+        let delta = if delta.is_finite() { delta.max(0.) } else { 0. };
         let Some(id) = self.state.fixed_blend else {
             self.presented.blend = None;
             return if starting { 0. } else { delta };
@@ -211,13 +213,20 @@ impl CameraBrain {
         let Some(blend) = self.transition() else {
             return delta;
         };
-        let delta = match self.presented.blend {
-            Some((last, elapsed)) if last == id && blend.elapsed == 0. => elapsed + delta,
+        let target = match self.presented.blend {
+            Some((last, elapsed)) if last == id && elapsed >= blend.elapsed => {
+                (elapsed + delta).min(blend.duration)
+            }
             _ if starting => 0.,
-            _ => delta,
+            _ => (blend.elapsed + delta).min(blend.duration),
         };
-        self.presented.blend = Some((id, (blend.elapsed + delta).min(blend.duration)));
-        delta
+        let advance = if target >= blend.duration {
+            blend.duration
+        } else {
+            (target - blend.elapsed).max(0.)
+        };
+        self.presented.blend = Some((id, target));
+        advance
     }
 
     pub(crate) fn select_shot(

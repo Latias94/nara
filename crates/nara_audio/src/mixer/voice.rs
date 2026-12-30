@@ -140,7 +140,7 @@ impl VoiceStatus {
         let _ = self.gate.try_cancel();
         let _ = self
             .state
-            .compare_exchange(ACTIVE, state, Ordering::Relaxed, Ordering::Relaxed);
+            .compare_exchange(ACTIVE, state, Ordering::Release, Ordering::Relaxed);
     }
 
     fn is_paused(&self, pause_gate: &PauseGate) -> bool {
@@ -219,7 +219,11 @@ impl<H> RoutedVoice<H> {
     }
 
     pub(crate) fn was_stolen(&self) -> bool {
-        self.status.state.load(Ordering::Relaxed) >= STOLEN
+        self.status.state.load(Ordering::Acquire) >= STOLEN
+    }
+
+    pub(crate) fn is_finished(&self) -> bool {
+        self.status.state.load(Ordering::Acquire) == FINISHED
     }
 
     pub(crate) fn release(&self) {
@@ -519,7 +523,7 @@ impl Sound for RoutedSound {
             }
             self.sound.process(out, dt, info);
             if self.correction.apply(out) {
-                self.status.end(FINISHED);
+                self.status.end(CANCELLED);
             }
             if let Some(effect) = &mut self.effect {
                 effect.process(out, dt, info);

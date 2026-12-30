@@ -929,3 +929,48 @@ fn descriptor_identity_includes_kind_even_for_the_same_resource_type() {
         assert_eq!(app.fixed_checkpoint_keys().count(), 1);
     }
 }
+
+#[test]
+fn update_display_frame_advances_presentation_without_mutating_fixed_clock() {
+    use crate::{RealTime, RuntimeTimeSettings, VirtualTime};
+    use std::time::Duration;
+
+    let mut app = App::new();
+    let step = Duration::from_millis(16);
+    app.step_fixed(step).unwrap();
+    let fixed_before = app.capture_fixed_clock().unwrap();
+
+    let display = app.update_display_frame(step, false).unwrap();
+    assert_eq!(display.status.fixed_steps, 0);
+    assert_eq!(display.status.real_delta, step);
+    assert_eq!(display.status.virtual_delta, step);
+    assert_eq!(app.capture_fixed_clock().unwrap(), fixed_before);
+    assert_eq!(app.world().resource::<RealTime>().delta, step);
+    assert_eq!(app.world().resource::<VirtualTime>().delta, step);
+
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<RuntimeTimeSettings>()
+        .set_time_scale(0.5)
+        .unwrap();
+    let scaled = app.update_display_frame(step, false).unwrap();
+    assert_eq!(scaled.status.fixed_steps, 0);
+    assert_eq!(scaled.status.virtual_delta, Duration::from_millis(8));
+    assert_eq!(app.capture_fixed_clock().unwrap(), fixed_before);
+
+    let paused = app.update_display_frame(step, true).unwrap();
+    assert_eq!(paused.status.fixed_steps, 0);
+    assert_eq!(paused.status.virtual_delta, Duration::ZERO);
+    assert!(paused.status.simulation_paused);
+    assert_eq!(app.capture_fixed_clock().unwrap(), fixed_before);
+
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<RuntimeTimeSettings>()
+        .set_paused(true);
+    let policy_paused = app.update_display_frame(step, false).unwrap();
+    assert_eq!(policy_paused.status.fixed_steps, 0);
+    assert_eq!(policy_paused.status.virtual_delta, Duration::ZERO);
+    assert!(policy_paused.status.simulation_paused);
+    assert_eq!(app.capture_fixed_clock().unwrap(), fixed_before);
+}

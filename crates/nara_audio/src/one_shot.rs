@@ -437,7 +437,7 @@ impl OneShot {
         };
         if voice.was_stolen() {
             PlaybackState::Stopped
-        } else if voice.handle.state() == KiraPlaybackState::Stopped {
+        } else if voice.is_finished() || voice.handle.state() == KiraPlaybackState::Stopped {
             PlaybackState::Finished
         } else if voice.is_paused() {
             PlaybackState::Paused

@@ -250,6 +250,15 @@ fn t15_render_start_arbitrates_silent_cancel_and_grace() {
         assert_eq!(pcm.iter().any(|s| *s != 0.), started);
         assert!(pcm[300..].iter().all(|s| *s == 0.));
         assert_eq!(ledger.physical_starts(c.key), u32::from(started));
+        if started {
+            let shot = ledger
+                .voice(c.key)
+                .expect("started cancelled voice kept in ledger");
+            assert_eq!(shot.state(), PlaybackState::Stopped);
+            assert!(!shot.is_playing());
+        } else {
+            assert!(ledger.voice(c.key).is_none());
+        }
     }
 }
 

@@ -33,6 +33,9 @@ pub(crate) enum FrameDrive {
     DisplayBoundary {
         paused: bool,
     },
+    Presentation {
+        paused: bool,
+    },
 }
 
 pub(crate) struct FrameTime {
@@ -44,6 +47,7 @@ pub(crate) struct FrameTime {
     pub(crate) resuming: bool,
     pub(super) clamped: bool,
     pub(super) exact_step: Option<Duration>,
+    pub(super) presentation: bool,
 }
 
 impl FrameTime {
@@ -84,6 +88,22 @@ impl FrameTime {
             FrameDrive::DisplayBoundary { paused } => {
                 fixed.reset_frame(FixedFrame::Elapsed);
                 (Duration::ZERO, 0, paused, None)
+            }
+            FrameDrive::Presentation { paused } => {
+                fixed.active_frame = Some(FixedFrame::Elapsed);
+                let effective_paused = paused || settings.paused();
+                let virtual_delta = if effective_paused || clamped.is_zero() {
+                    Duration::ZERO
+                } else {
+                    ScaledTimeRemainder::default()
+                        .advance(clamped, settings.time_scale)
+                        .ok_or(TimeFrameError::VirtualDeltaOverflow {
+                            clamped_real_delta: clamped,
+                            time_scale: settings.time_scale,
+                        })?
+                        .0
+                };
+                (virtual_delta, 0, effective_paused, None)
             }
             FrameDrive::Elapsed { paused } if paused || settings.paused() => {
                 fixed.reset_frame(FixedFrame::Elapsed);
@@ -136,6 +156,7 @@ impl FrameTime {
             paused,
             exact_step,
             resuming: false,
+            presentation: matches!(drive, FrameDrive::Presentation { .. }),
         })
     }
 
@@ -189,7 +210,11 @@ impl FrameTime {
             *get_mut::<RealTime>(world)? = self.real;
             *get_mut::<VirtualTime>(world)? = self.virtual_time;
         }
-        self.fixed.finish_frame(self.exact_step.is_some());
+        if self.presentation {
+            self.fixed.active_frame = None;
+        } else {
+            self.fixed.finish_frame(self.exact_step.is_some());
+        }
         *get_mut::<FixedTime>(world)? = self.fixed;
         if self.exact_step.is_none() {
             get_mut::<RenderTime>(world)?.update_from_fixed(&self.fixed);
@@ -200,13 +225,21 @@ impl FrameTime {
             virtual_delta: self.virtual_time.delta,
             real_delta_clamped: self.clamped,
             simulation_paused: self.paused,
-            fixed_steps: self.fixed.steps_this_frame(),
-            fixed_steps_capped: self.fixed.capped_this_frame(),
+            fixed_steps: if self.presentation {
+                0
+            } else {
+                self.fixed.steps_this_frame()
+            },
+            fixed_steps_capped: !self.presentation && self.fixed.capped_this_frame(),
             fixed_tick: self.fixed.tick(),
             fixed_elapsed: self.fixed.elapsed(),
             fixed_remainder: self.fixed.remainder(),
             fixed_debt: self.fixed.debt(),
-            fixed_discarded: self.fixed.discarded_this_frame(),
+            fixed_discarded: if self.presentation {
+                Duration::ZERO
+            } else {
+                self.fixed.discarded_this_frame()
+            },
         };
         *get_mut::<RuntimeFrameStatus>(world)? = status;
         Ok(status)
