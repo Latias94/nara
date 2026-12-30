@@ -808,37 +808,19 @@ impl NarrativeState {
             }
             (None, _) => None,
         };
-        let (quests, _) = snapshot.restore_quest_tracker(quest_catalogs, policy)?;
-
-        let loaded: BTreeMap<_, _> = quest_catalogs
-            .iter()
-            .map(|&c| (c.catalog_id(), c))
-            .collect();
-        let mut digests = BTreeMap::new();
-        let mut bound_quest_ids = BTreeSet::new();
-        for record in &snapshot.quest_catalogs {
-            let catalog = loaded.get(record.catalog_id.as_str()).ok_or_else(|| {
-                NarrativeRestoreError::MissingQuestCatalog {
-                    catalog_id: record.catalog_id.clone(),
-                }
-            })?;
-            bound_quest_ids.extend(catalog.quests().iter().map(|q| q.quest_id.clone()));
-            digests.insert(
-                record.catalog_id.clone(),
-                (record.catalog, catalog.content_digest()),
-            );
-        }
-
+        let restored = snapshot.reconcile_quests(quest_catalogs, policy)?;
         let dialogue_seq = active_dialogue
             .as_ref()
             .map_or(0, DialogueSession::sequence);
-        self.blackboard = snapshot.blackboard.clone();
-        self.active_dialogue = active_dialogue;
-        self.quests = quests;
-        self.quest_catalog_digests = digests;
-        self.bound_quest_ids = Arc::new(bound_quest_ids);
-        self.committed_effect_sequence = snapshot.committed_effect_sequence.max(dialogue_seq);
-        self.last_step_outcome = None;
+        *self = Self {
+            blackboard: snapshot.blackboard.clone(),
+            active_dialogue,
+            quests: restored.tracker,
+            quest_catalog_digests: restored.digests,
+            bound_quest_ids: Arc::new(restored.bound_ids),
+            committed_effect_sequence: snapshot.committed_effect_sequence.max(dialogue_seq),
+            last_step_outcome: None,
+        };
         Ok(())
     }
 

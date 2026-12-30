@@ -248,3 +248,151 @@ fn mounted_assets_follow_eviction_remount_and_explicit_unmount() {
     assert!(library.dialogue(d).is_none());
     assert!(library.quest_catalog(q).is_none());
 }
+
+#[test]
+fn removed_quests_cannot_leak_into_a_later_binding() {
+    use nara_narrative::QuestState;
+    let mut quest = reactor_quests().quests()[0].clone();
+    quest.start_condition = None;
+    let id = quest.quest_id.clone();
+    let original = QuestCatalogAsset::new("original", vec![quest.clone()]).unwrap();
+    let updated = QuestCatalogAsset::new("original", vec![]).unwrap();
+    let unrelated = QuestCatalogAsset::new("unrelated", vec![quest]).unwrap();
+    let mut state = NarrativeState::new();
+    state
+        .start_quest(product_ref(1), &original, &id, None)
+        .unwrap();
+    let mut saved = state.capture_snapshot().unwrap();
+    let before = state.clone();
+    assert_eq!(
+        state.restore_snapshot(
+            &saved,
+            None,
+            &[&updated],
+            ContentMismatchPolicy::ResumeIfNodeExists
+        ),
+        Err(NarrativeRestoreError::MissingQuest {
+            quest_id: id.clone()
+        })
+    );
+    assert_eq!(state, before);
+    state
+        .restore_snapshot(
+            &saved,
+            None,
+            &[&updated, &unrelated],
+            ContentMismatchPolicy::ResetToEntry,
+        )
+        .unwrap();
+    assert!(state.quests.states().is_empty());
+    assert_eq!(
+        state
+            .start_quest(product_ref(2), &unrelated, &id, None)
+            .unwrap()
+            .len(),
+        1
+    );
+    for terminal in [QuestState::Completed, QuestState::Failed] {
+        saved.quests.insert(id.clone(), terminal.clone());
+        state
+            .restore_snapshot(&saved, None, &[&original], ContentMismatchPolicy::Error)
+            .unwrap();
+        assert_eq!(state.quests.state(&id), &terminal);
+        state
+            .restore_snapshot(
+                &saved,
+                None,
+                &[&updated],
+                ContentMismatchPolicy::ResumeIfNodeExists,
+            )
+            .unwrap();
+        assert!(state.quests.states().is_empty());
+        assert_eq!(
+            state
+                .start_quest(product_ref(2), &unrelated, &id, None)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+}
+
+#[test]
+fn quest_growth_stops_before_it_can_break_a_persistent_snapshot() {
+    let mut template = reactor_quests().quests()[0].clone();
+    template.start_condition = None;
+    template.auto_start = false;
+    let objective = template.stages[0].objectives[0].clone();
+    template.stages[0].objectives = (0..32)
+        .map(|i| {
+            let mut obj = objective.clone();
+            obj.objective_id = format!("o{i}");
+            obj
+        })
+        .collect();
+    let mut state = NarrativeState::new();
+    let mut rejected = false;
+    for batch in 0..2 {
+        let quests = (0..1000)
+            .map(|i| {
+                let mut q = template.clone();
+                q.quest_id = format!("q{batch}_{i}");
+                q
+            })
+            .collect();
+        let catalog = QuestCatalogAsset::new(format!("batch_{batch}"), quests).unwrap();
+        for quest in catalog.quests() {
+            let result = state.start_quest(product_ref(batch + 1), &catalog, &quest.quest_id, None);
+            if let Err(QuestError::CollectionBudgetExceeded { actual }) = result {
+                assert!(actual > nara_narrative::MAX_SNAPSHOT_COLLECTION_ELEMENTS);
+                assert!(!state.quests.states().contains_key(&quest.quest_id));
+                let before = state.clone();
+                assert_eq!(
+                    state.start_quest(product_ref(batch + 1), &catalog, &quest.quest_id, None),
+                    result
+                );
+                assert_eq!(state, before);
+                rejected = true;
+                break;
+            }
+            result.unwrap();
+        }
+    }
+    assert!(rejected);
+    // A narrow first stage still fits. A wide second stage must leave the
+    // completed objective, lifecycle hooks and effect queue untouched on failure.
+    template.quest_id = "staged".into();
+    let mut narrow = template.stages[0].clone();
+    narrow.stage_id = "narrow".into();
+    narrow.objectives.truncate(1);
+    narrow
+        .on_complete
+        .push(nara_narrative::NarrativeMutation::Set {
+            key: "advanced".into(),
+            value: true.into(),
+        });
+    template.stages.insert(0, narrow);
+    let staged = QuestCatalogAsset::new("staged", vec![template]).unwrap();
+    state
+        .start_quest(product_ref(3), &staged, "staged", None)
+        .unwrap();
+    state
+        .record_quest_progress(&staged, "staged", "o0", 3, None)
+        .unwrap();
+    let before = state.clone();
+    let mut effects = NarrativeConfirmedEffects::new();
+    assert!(matches!(
+        state.evaluate_quests(1, product_ref(3), &staged, &mut effects, None, None),
+        Err(QuestError::CollectionBudgetExceeded { .. })
+    ));
+    assert_eq!(state, before);
+    assert_eq!(effects.pending_count(), 0);
+    for i in 0..nara_narrative::MAX_BLACKBOARD_ENTRIES {
+        state.blackboard.set(format!("k{i}"), true).unwrap();
+    }
+    let root = super::PeerSaveRoot {
+        narrative: state.capture_snapshot().unwrap(),
+    };
+    assert!(root.narrative.total_collection_elements() > 65000);
+    assert_eq!(nara_save::round_trip_typed_snapshot(&root).unwrap(), root);
+}

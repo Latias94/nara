@@ -337,32 +337,18 @@ pub struct SaveStore<B> {
     historical: BTreeMap<(TypeId, SaveSchema), Box<dyn Any + Send + Sync>>,
     #[cfg(any(unix, windows))]
     blocking_baselines: Mutex<BTreeMap<SaveSlotKey, Arc<turn::Slot>>>,
+    #[cfg(any(unix, windows))]
+    reservations: std::sync::OnceLock<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
-enum OperationRecovery {
-    Confirmed(SaveCommitReceipt),
-    ReceiptPresentButUnconfirmed,
-    AbsentWithUnchangedBaseline,
-    Conflict(Option<SaveRevision>),
-}
-
-impl OperationRecovery {
-    fn into_result(self, operation_id: SaveOperationId) -> Result<SaveCommitReceipt, SaveError> {
-        match self {
-            Self::Confirmed(receipt) => Ok(receipt),
-            Self::ReceiptPresentButUnconfirmed | Self::AbsentWithUnchangedBaseline => {
-                Err(SaveError::Indeterminate { operation_id })
-            }
-            Self::Conflict(current_revision) => Err(SaveError::Conflict { current_revision }),
-        }
-    }
-}
+mod recovery;
+pub(crate) use recovery::{CommitIo, Recovery};
 
 #[cfg(any(unix, windows))]
 #[derive(Debug, Default)]
 struct BlockingBaseline {
     revision: Option<SaveRevision>,
-    unresolved: Option<SaveCommitRequest>,
+    unresolved: Option<(SaveCommitRequest, Reservation)>,
 }
 
 #[cfg(any(unix, windows))]
@@ -384,6 +370,8 @@ impl<B: SaveBackend> SaveStore<B> {
             historical: BTreeMap::new(),
             #[cfg(any(unix, windows))]
             blocking_baselines: Mutex::new(BTreeMap::new()),
+            #[cfg(any(unix, windows))]
+            reservations: std::sync::OnceLock::new(),
         }
     }
 
@@ -597,67 +585,10 @@ impl<B: SaveBackend> SaveStore<B> {
         expected_revision: Option<SaveRevision>,
         operation_id: SaveOperationId,
     ) -> Result<SaveCommitReceipt, SaveError> {
-        self.observe_operation(key, expected_revision, operation_id)
-            .await?
-            .into_result(operation_id)
-    }
-
-    async fn observe_operation(
-        &self,
-        key: &SaveSlotKey,
-        expected_revision: Option<SaveRevision>,
-        operation_id: SaveOperationId,
-    ) -> Result<OperationRecovery, SaveError> {
-        let inspect = || async {
-            match self.backend.inspect_operation(key, operation_id).await {
-                Ok(receipt) => Ok(receipt.map(OperationRecovery::Confirmed)),
-                Err(SaveError::ReceiptPresentButUnconfirmed { .. }) => {
-                    Ok(Some(OperationRecovery::ReceiptPresentButUnconfirmed))
-                }
-                Err(error) => Err(error),
-            }
-        };
-        if let Some(recovery) = inspect().await? {
-            return Ok(recovery);
-        }
-        let current_revision = self.backend.load_slot(key).await?.map(|slot| slot.revision);
-        let unchanged = match expected_revision {
-            Some(expected) => current_revision == Some(expected),
-            None => current_revision.is_none_or(|current| current.revision == 0),
-        };
-        if unchanged {
-            Ok(OperationRecovery::AbsentWithUnchangedBaseline)
-        } else {
-            // The original publication may have landed between the lookup and revision read.
-            Ok(inspect()
-                .await?
-                .unwrap_or(OperationRecovery::Conflict(current_revision)))
-        }
-    }
-
-    pub(crate) async fn recover_request(
-        &self,
-        request: &SaveCommitRequest,
-    ) -> Result<SaveCommitReceipt, SaveError> {
-        let recover = || {
-            self.observe_operation(
-                &request.key,
-                request.expected_revision,
-                request.operation_id,
-            )
-        };
-        match recover().await? {
-            OperationRecovery::AbsentWithUnchangedBaseline => {
-                // Publication can race this retry. The original ID and CAS protect both attempts.
-                match self.backend.commit(request.clone()).await {
-                    Err(SaveError::Conflict { .. } | SaveError::OperationAlreadyCommitted(_)) => {
-                        recover().await?.into_result(request.operation_id)
-                    }
-                    result => result,
-                }
-            }
-            recovery => recovery.into_result(request.operation_id),
-        }
+        CommitIo::new(&self.backend, false)
+            .recover(key, expected_revision, operation_id, None)
+            .await
+            .into_result()
     }
 
     pub async fn export_verified_async<T: Schema>(
@@ -761,6 +692,41 @@ impl<B: SaveBackend> SaveStore<B> {
 mod turn;
 
 #[cfg(any(unix, windows))]
+#[derive(Debug)]
+struct Reservation(Arc<std::sync::atomic::AtomicUsize>);
+#[cfg(any(unix, windows))]
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(any(unix, windows))]
+struct Lease<'a> {
+    slots: &'a Mutex<BTreeMap<SaveSlotKey, Arc<turn::Slot>>>,
+    key: SaveSlotKey,
+    slot: Option<Arc<turn::Slot>>,
+}
+#[cfg(any(unix, windows))]
+impl Lease<'_> {
+    async fn acquire(&self) -> turn::Turn<'_> {
+        self.slot.as_ref().expect("live lease").acquire().await
+    }
+}
+#[cfg(any(unix, windows))]
+impl Drop for Lease<'_> {
+    fn drop(&mut self) {
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        // Release the reference inside the same lock as the last-user check.
+        drop(self.slot.take());
+        let slot = &slots[&self.key];
+        if Arc::strong_count(slot) == 1 && slot.releasable(false) {
+            slots.remove(&self.key);
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
 impl<B: SaveBackend + Sync> SaveStore<B> {
     /// The blocking convenience methods remember the baseline of their last successful load
     /// or commit on this store. Without a baseline, `save` can only create a new slot.
@@ -848,11 +814,8 @@ impl<B: SaveBackend + Sync> SaveStore<B> {
         crate::wait_for_io(async {
             let mut turn = baseline.acquire().await;
             let baseline = &mut turn.value;
-            let loaded = match if self.backend.supports_direct_blocking() {
-                self.backend.load_slot_blocking(&key)
-            } else {
-                self.backend.load_slot(&key).await
-            }? {
+            let io = CommitIo::new(&self.backend, self.backend.supports_direct_blocking());
+            let loaded = match io.load(&key).await? {
                 Some(raw) => self.decode_registered(&raw.with_limits(self.limits), recover)?,
                 None => self.missing(),
             };
@@ -861,12 +824,49 @@ impl<B: SaveBackend + Sync> SaveStore<B> {
         })
     }
 
-    fn slot_baseline(&self, key: &SaveSlotKey) -> Result<Arc<turn::Slot>, SaveError> {
-        let mut baselines = self
+    /// End a blocking CAS session, including a revision-zero or tombstone observation.
+    /// A subsequent save is create-only until a new load. Active and unresolved slots
+    /// cannot be released. At most 4096 sessions and 8 replay payloads can be resident.
+    pub fn release_baseline(&self, slot: &str) -> Result<(), SaveError> {
+        let key = SaveSlotKey::new(slot)?;
+        let mut slots = self
             .blocking_baselines
             .lock()
             .map_err(|_| SaveError::Aborted)?;
-        Ok(Arc::clone(baselines.entry(key.clone()).or_default()))
+        if let Some(slot) = slots.get(&key)
+            && (Arc::strong_count(slot) != 1 || !slot.releasable(true))
+        {
+            return Err(SaveError::SlotBusy);
+        }
+        slots.remove(&key);
+        Ok(())
+    }
+
+    fn slot_baseline(&self, key: &SaveSlotKey) -> Result<Lease<'_>, SaveError> {
+        let mut slots = self
+            .blocking_baselines
+            .lock()
+            .map_err(|_| SaveError::Aborted)?;
+        if slots.len() >= 4096 && !slots.contains_key(key) {
+            return Err(SaveError::BaselineLimit);
+        }
+        Ok(Lease {
+            slots: &self.blocking_baselines,
+            key: key.clone(),
+            slot: Some(slots.entry(key.clone()).or_default().clone()),
+        })
+    }
+
+    /// Resolve a retained request without submitting a successor or reserving another slot.
+    pub fn recover_pending(&self, slot: &str) -> Result<Option<SaveCommitReceipt>, SaveError> {
+        let lease = self.slot_baseline(&SaveSlotKey::new(slot)?)?;
+        crate::wait_for_io(async {
+            let mut turn = lease.acquire().await;
+            if turn.value.unresolved.is_none() {
+                return Ok(None);
+            }
+            self.recover_baseline(&mut turn.value).await.map(Some)
+        })
     }
 
     fn blocking_write(
@@ -880,48 +880,38 @@ impl<B: SaveBackend + Sync> SaveStore<B> {
         crate::wait_for_io(async {
             let mut turn = baseline.acquire().await;
             let baseline = &mut turn.value;
-            let direct = self.backend.supports_direct_blocking();
+            let io = CommitIo::new(&self.backend, self.backend.supports_direct_blocking());
             if observe_if_unknown
                 && baseline.revision.is_none()
                 && baseline.unresolved.is_none()
-                && let Some(raw) = if direct {
-                    self.backend.load_slot_blocking(&key)
-                } else {
-                    self.backend.load_slot(&key).await
-                }?
+                && let Some(raw) = io.load(&key).await?
             {
                 baseline.revision = Some(raw.revision);
             }
             if baseline.unresolved.is_some() {
                 self.recover_baseline(baseline).await?;
             }
+            // Reserve before submitting. No uncertain commit can be evicted by a later write.
+            use std::sync::atomic::Ordering::Relaxed;
+            let count = self.reservations.get_or_init(Default::default);
+            count
+                .try_update(Relaxed, Relaxed, |n| (n < 8).then_some(n + 1))
+                .map_err(|_| SaveError::RecoveryLimit)?;
+            let reservation = Reservation(count.clone());
             let mut request = request(key, baseline.revision)?;
-            let commit = |request| async move {
-                if direct {
-                    self.backend.commit_blocking(request)
-                } else {
-                    self.backend.commit(request).await
-                }
-            };
-            let mut result = commit(request.clone()).await;
-            for _ in 0..ID_RETRIES {
-                if !matches!(result, Err(SaveError::OperationAlreadyCommitted(_))) {
-                    break;
-                }
-                request.operation_id = SaveOperationId::generate()?;
-                result = commit(request.clone()).await;
+            let decision = io
+                .fresh(&mut request, |_| SaveOperationId::generate(), false)
+                .await;
+            if matches!(
+                decision,
+                Recovery::AwaitingReceipt { .. } | Recovery::Indeterminate { .. }
+            ) {
+                baseline.unresolved = Some((request, reservation));
+                return self.recover_baseline(baseline).await;
             }
-            match result {
-                Err(SaveError::Indeterminate { .. }) => {
-                    baseline.unresolved = Some(request);
-                    self.recover_baseline(baseline).await
-                }
-                result => {
-                    let receipt = result?;
-                    baseline.revision = Some(receipt.revision);
-                    Ok(receipt)
-                }
-            }
+            let receipt = decision.into_result()?;
+            baseline.revision = Some(receipt.revision);
+            Ok(receipt)
         })
     }
 
@@ -929,14 +919,12 @@ impl<B: SaveBackend + Sync> SaveStore<B> {
         &self,
         baseline: &mut BlockingBaseline,
     ) -> Result<SaveCommitReceipt, SaveError> {
-        let request = baseline.unresolved.as_ref().expect("pending save request");
-        let result = if self.backend.supports_direct_blocking() {
-            self.recover_request_blocking(request)
-        } else {
-            self.recover_request(request).await
-        };
-        match &result {
-            Ok(receipt) => {
+        let (request, _) = baseline.unresolved.as_ref().expect("pending save request");
+        let decision = CommitIo::new(&self.backend, self.backend.supports_direct_blocking())
+            .resume(request, true)
+            .await;
+        match &decision {
+            Recovery::Committed(receipt) => {
                 let latest = match baseline.revision {
                     Some(observed)
                         if observed.incarnation == receipt.revision.incarnation
@@ -951,80 +939,54 @@ impl<B: SaveBackend + Sync> SaveStore<B> {
                 };
                 *baseline = BlockingBaseline::confirmed(latest);
             }
-            Err(SaveError::Conflict { .. }) => baseline.unresolved = None,
-            Err(_) => {}
+            Recovery::DefinitivelyRejected(_) => baseline.unresolved = None,
+            _ => {}
         }
-        result
+        decision.into_result()
     }
 }
 
-#[cfg(any(unix, windows))]
-impl<B: SaveBackend> SaveStore<B> {
-    pub(crate) fn recover_request_blocking(
-        &self,
-        request: &SaveCommitRequest,
-    ) -> Result<SaveCommitReceipt, SaveError> {
-        let recover = || {
-            self.observe_operation_blocking(
-                &request.key,
-                request.expected_revision,
-                request.operation_id,
-            )
-        };
-        match recover()? {
-            OperationRecovery::AbsentWithUnchangedBaseline => {
-                match self.backend.commit_blocking(request.clone()) {
-                    Err(SaveError::Conflict { .. } | SaveError::OperationAlreadyCommitted(_)) => {
-                        recover()?.into_result(request.operation_id)
-                    }
-                    result => result,
-                }
-            }
-            recovery => recovery.into_result(request.operation_id),
-        }
+#[cfg(all(test, any(unix, windows)))]
+#[test]
+fn blocking_residency_preserves_observed_incarnations_and_bounds_probes() {
+    use crate::{MemorySaveBackend, memory_tests::Progress};
+    let store = SaveStore::with_backend(MemorySaveBackend::default());
+    let value = Progress { checkpoint: 1 };
+    for i in 0..4096 {
+        let key = format!("slot{i}");
+        assert!(matches!(
+            store.load::<Progress>(&key),
+            Err(SaveError::NotFound(_))
+        ));
     }
-
-    pub(crate) fn recover_commit_blocking(
-        &self,
-        key: &SaveSlotKey,
-        expected: Option<SaveRevision>,
-        id: SaveOperationId,
-    ) -> Result<SaveCommitReceipt, SaveError> {
-        self.observe_operation_blocking(key, expected, id)?
-            .into_result(id)
+    assert!(matches!(
+        store.load::<Progress>("overflow"),
+        Err(SaveError::BaselineLimit)
+    ));
+    store.backend().wipe().unwrap();
+    assert!(matches!(
+        store.save("slot0", &value),
+        Err(SaveError::Conflict { .. })
+    ));
+    for i in 0..4096 {
+        store.release_baseline(&format!("slot{i}")).unwrap();
     }
-
-    fn observe_operation_blocking(
-        &self,
-        key: &SaveSlotKey,
-        expected_revision: Option<SaveRevision>,
-        operation_id: SaveOperationId,
-    ) -> Result<OperationRecovery, SaveError> {
-        let inspect = || -> Result<Option<OperationRecovery>, SaveError> {
-            match self.backend.inspect_operation_blocking(key, operation_id) {
-                Ok(Some(receipt)) => Ok(Some(OperationRecovery::Confirmed(receipt))),
-                Ok(None) => Ok(None),
-                Err(SaveError::ReceiptPresentButUnconfirmed { .. }) => {
-                    Ok(Some(OperationRecovery::ReceiptPresentButUnconfirmed))
-                }
-                Err(error) => Err(error),
-            }
-        };
-        if let Some(recovery) = inspect()? {
-            return Ok(recovery);
-        }
-        let current_revision = self
-            .backend
-            .load_slot_blocking(key)?
-            .map(|slot| slot.revision);
-        let unchanged = match expected_revision {
-            Some(expected) => current_revision == Some(expected),
-            None => current_revision.is_none_or(|current| current.revision == 0),
-        };
-        if unchanged {
-            Ok(OperationRecovery::AbsentWithUnchangedBaseline)
-        } else {
-            Ok(inspect()?.unwrap_or(OperationRecovery::Conflict(current_revision)))
-        }
+    for i in 0..2048 {
+        let key = format!("deleted{i}");
+        store.delete(&key).unwrap();
+        assert!(matches!(
+            store.load::<Progress>(&key),
+            Err(SaveError::NotFound(_))
+        ));
+        store.release_baseline(&key).unwrap();
+        let lease = store
+            .slot_baseline(&SaveSlotKey::new(&key).unwrap())
+            .unwrap();
+        assert!(matches!(
+            store.release_baseline(&key),
+            Err(SaveError::SlotBusy)
+        ));
+        drop(lease);
+        assert!(store.blocking_baselines.lock().unwrap().is_empty());
     }
 }

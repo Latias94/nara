@@ -338,3 +338,143 @@ fn immediate_close_recovers_import_receipt_without_resubmission() {
         .unwrap();
     assert_eq!(receipt.revision.revision, 1);
 }
+
+#[derive(Default, Clone)]
+struct QuotaGate {
+    backend: MemorySaveBackend,
+    blocked: Arc<AtomicBool>,
+}
+impl SaveBackend for QuotaGate {
+    fn capabilities(&self) -> SaveCapabilities {
+        self.backend.capabilities()
+    }
+    fn load_slot<'a>(
+        &'a self,
+        key: &'a SaveSlotKey,
+    ) -> SaveFuture<'a, Result<Option<LoadedSaveSlot>, SaveError>> {
+        self.backend.load_slot(key)
+    }
+    fn inspect_operation<'a>(
+        &'a self,
+        key: &'a SaveSlotKey,
+        id: SaveOperationId,
+    ) -> SaveFuture<'a, Result<Option<SaveCommitReceipt>, SaveError>> {
+        self.backend.inspect_operation(key, id)
+    }
+    fn commit(
+        &self,
+        request: SaveCommitRequest,
+    ) -> SaveFuture<'_, Result<SaveCommitReceipt, SaveError>> {
+        Box::pin(async move {
+            let result = self.backend.commit(request).await;
+            if self.blocked.load(Ordering::Relaxed) {
+                self.backend
+                    .fail_next_commit(MemorySaveFault::QuotaExceeded)
+                    .unwrap();
+            }
+            result
+        })
+    }
+}
+
+#[test]
+fn unresolved_checkpoint_survives_quota_failure_during_close() {
+    let backend = QuotaGate::default();
+    let mut slot =
+        DesktopSaveSlot::with_store_blocking(config(), SaveStore::with_backend(backend.clone()));
+    backend.blocked.store(true, Ordering::Relaxed);
+    backend
+        .backend
+        .fail_next_commit(MemorySaveFault::Indeterminate)
+        .unwrap();
+    let Err(SaveError::Indeterminate { operation_id }) =
+        slot.checkpoint_blocking(Progress::new(4, 2))
+    else {
+        panic!("quota cannot disprove the original submission")
+    };
+    assert!(
+        matches!(slot.request_state(), SaveRequestState::Indeterminate {operation_id:id,..} if *id == operation_id)
+    );
+    assert!(slot.has_pending_write());
+    let mut app = App::new();
+    app.add_plugin(SavePlugin::default().with_backend_slots::<Progress, QuotaGate>())
+        .unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<SaveManager<Progress, QuotaGate>>()
+        .try_insert(slot)
+        .unwrap();
+    let runtime =
+        RuntimeInstance::start_with_close_policy(app, RuntimeClosePolicy::new(Duration::ZERO))
+            .unwrap();
+    let mut closing = runtime.finish().unwrap_err();
+    assert!(!closing.close_evidence().has_terminal_failure());
+    backend.blocked.store(false, Ordering::Relaxed);
+    let start = Instant::now();
+    while closing.drive_retirement() != RuntimeCandidateRetirementState::Retired {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!closing.close_evidence().has_terminal_failure());
+    let receipt = block_on(backend.inspect_operation(&config().slot, operation_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.revision.revision, 1);
+    assert_eq!(
+        SaveStore::with_backend(backend)
+            .load::<Progress>("progress")
+            .unwrap(),
+        Progress::new(4, 2)
+    );
+}
+
+#[test]
+fn recovery_capacity_is_reserved_before_submission_and_released_on_confirmation() {
+    let backend = QuotaGate::default();
+    let store = SaveStore::with_backend(backend.clone());
+    backend.blocked.store(true, Ordering::Relaxed);
+    let mut first = None;
+    for i in 0..8 {
+        backend
+            .backend
+            .fail_next_commit(MemorySaveFault::Indeterminate)
+            .unwrap();
+        let Err(SaveError::Indeterminate { operation_id }) =
+            store.save(&format!("slot{i}"), &Progress::new(i, 0))
+        else {
+            panic!("expected a retained write")
+        };
+        first.get_or_insert(operation_id);
+    }
+    assert!(matches!(
+        store.release_baseline("slot0"),
+        Err(SaveError::SlotBusy)
+    ));
+    assert!(matches!(
+        store.save("overflow", &Progress::new(9, 0)),
+        Err(SaveError::RecoveryLimit)
+    ));
+    backend.blocked.store(false, Ordering::Relaxed);
+    assert!(matches!(
+        store.recover_pending("slot0"),
+        Err(SaveError::Indeterminate { .. })
+    ));
+    assert_eq!(
+        store
+            .recover_pending("slot0")
+            .unwrap()
+            .unwrap()
+            .operation_id,
+        first.unwrap()
+    );
+    assert_eq!(store.recover_pending("slot0").unwrap(), None);
+    store.release_baseline("slot0").unwrap();
+    assert_eq!(
+        store
+            .save("overflow", &Progress::new(9, 0))
+            .unwrap()
+            .revision
+            .revision,
+        1
+    );
+}

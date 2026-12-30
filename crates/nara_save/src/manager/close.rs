@@ -45,16 +45,15 @@ impl<T: Schema, B: ManagedBackend> ManagedSaveSlot<T, B> {
         let Some(session) = &self.idle else {
             return SaveCloseOutcome::Rejected;
         };
-        if session.indeterminate() {
+        if session.recovery_stalled() {
             return SaveCloseOutcome::Indeterminate;
-        }
-        if self.queued.is_none() && matches!(self.request_state(), SaveRequestState::Rejected(_)) {
-            return SaveCloseOutcome::Rejected;
         }
         if self.has_pending_write() {
             return SaveCloseOutcome::Pending;
         }
         match self.request_state() {
+            SaveRequestState::Rejected(_) => SaveCloseOutcome::Rejected,
+            SaveRequestState::Indeterminate { .. } => SaveCloseOutcome::Indeterminate,
             SaveRequestState::Committed(receipt) => SaveCloseOutcome::Committed(*receipt),
             _ => SaveCloseOutcome::Idle,
         }

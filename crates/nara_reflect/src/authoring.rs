@@ -413,16 +413,22 @@ pub fn decode_record_cell<T: SchemaValue>(
     member: &crate::ComponentShapeMember,
 ) -> Result<T, ComponentCodecError> {
     check_optional_nesting(T::HAS_NESTED_OPTION)?;
-    T::decode(record_cell(value, member)?, &member.name)
+    let cell = member
+        .resolve_cell(value)
+        .ok_or_else(|| ComponentCodecError::missing_field(&member.name))?;
+    T::decode(cell, &member.name)
 }
 
-fn record_cell<'a>(
-    value: Option<ComponentValueRef<'a>>,
-    member: &'a crate::ComponentShapeMember,
-) -> Result<ComponentValueRef<'a>, ComponentCodecError> {
-    value
-        .or_else(|| member.default_value.as_ref().map(Into::into))
-        .ok_or_else(|| ComponentCodecError::missing_field(&member.name))
+impl crate::ComponentShapeMember {
+    /// Apply the reflected default to an absent record cell. An explicit null
+    /// remains a value, distinct from a missing cell.
+    #[must_use]
+    pub fn resolve_cell<'a>(
+        &'a self,
+        value: Option<ComponentValueRef<'a>>,
+    ) -> Option<ComponentValueRef<'a>> {
+        value.or_else(|| self.default_value.as_ref().map(Into::into))
+    }
 }
 
 /// Numeric primitives supported by the derive's scalar range literals.

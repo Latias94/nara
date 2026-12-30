@@ -368,6 +368,10 @@ pub enum SaveError {
     OperationAlreadyCommitted(SaveOperationId),
     #[error("managed save slot is busy or has no verified baseline")]
     SlotBusy,
+    #[error("blocking save baseline limit reached, release an idle slot")]
+    BaselineLimit,
+    #[error("blocking save recovery capacity exhausted, recover a pending slot")]
+    RecoveryLimit,
     #[error("save admission closed")]
     Closing,
 

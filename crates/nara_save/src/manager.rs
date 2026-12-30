@@ -740,6 +740,11 @@ pub enum SaveRequestState {
     Accepted,
     Opening,
     Writing,
+    /// The original submission can still commit. Recovery retains its identity.
+    Indeterminate {
+        operation_id: SaveOperationId,
+        reason: String,
+    },
     Retrying {
         reason: String,
     },

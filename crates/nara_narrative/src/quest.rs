@@ -25,7 +25,7 @@ use crate::{
         DEFAULT_MAX_QUEST_CASCADE_OPS, MAX_MUTATIONS_PER_NODE, MAX_NODE_ARGS, MAX_OBJECTIVE_TARGET,
         MAX_QUEST_PREREQUISITES, MAX_QUEST_REWARD_COMMANDS, MAX_QUEST_SCAN_OPS, MAX_QUEST_STAGES,
         MAX_QUEST_TRACKER_ENTRIES, MAX_QUESTS, MAX_STAGE_OBJECTIVES, NarrativeValidationError,
-        validate_identifier,
+        SnapshotElements, validate_identifier,
     },
 };
 
@@ -587,6 +587,8 @@ pub enum QuestError {
     StartConditionNotMet { quest_id: String },
     #[error("quest tracker exceeded capacity of {MAX_QUEST_TRACKER_ENTRIES} quests")]
     TrackerCapacityExceeded,
+    #[error("quest transition requires {actual} snapshot elements including reserved capacity")]
+    CollectionBudgetExceeded { actual: usize },
     #[error("integer overflow updating objective '{objective_id}' on quest '{quest_id}'")]
     ProgressOverflow {
         quest_id: String,
@@ -649,6 +651,7 @@ impl ScanBudget {
 /// Deterministic tracker over quest states keyed by stable `quest_id`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct QuestTracker {
+    elements: SnapshotElements,
     states: BTreeMap<String, QuestState>,
 }
 
@@ -658,8 +661,44 @@ impl QuestTracker {
         Self::default()
     }
 
-    pub(crate) fn from_states(states: BTreeMap<String, QuestState>) -> Self {
-        Self { states }
+    pub(crate) fn from_states(states: BTreeMap<String, QuestState>) -> Result<Self, usize> {
+        let elements = SnapshotElements::count(states.values()).admit()?;
+        Ok(Self { states, elements })
+    }
+
+    fn projected_elements(
+        &self,
+        id: &str,
+        next: &QuestState,
+    ) -> Result<SnapshotElements, QuestError> {
+        let old = self.states.get(id).map_or(0, SnapshotElements::quest);
+        self.elements
+            .replace(old, SnapshotElements::quest(next))
+            .map_err(|actual| QuestError::CollectionBudgetExceeded { actual })
+    }
+
+    fn transition(&mut self, id: &str, next: QuestState) -> Result<(), QuestError> {
+        self.elements = self.projected_elements(id, &next)?;
+        self.states.insert(id.to_owned(), next);
+        Ok(())
+    }
+
+    fn enter_stage(
+        &mut self,
+        id: &str,
+        stage: &QuestStageDef,
+        blackboard: &mut NarrativeBlackboard,
+        undo: &mut Vec<(String, Option<crate::NarrativeValue>)>,
+    ) -> Result<(), QuestError> {
+        let next = QuestState::Active {
+            stage_id: stage.stage_id.clone(),
+            progress: initial_stage_progress(stage),
+        };
+        let elements = self.projected_elements(id, &next)?;
+        blackboard.apply_batch_recording_undo(&stage.on_enter, undo)?;
+        self.elements = elements;
+        self.states.insert(id.to_owned(), next);
+        Ok(())
     }
 
     #[must_use]
@@ -728,15 +767,11 @@ impl QuestTracker {
             });
         }
         let first = quest.first_stage();
-        blackboard.apply_batch(&first.on_enter)?;
-        let progress = initial_stage_progress(first);
-        self.states.insert(
-            quest.quest_id.clone(),
-            QuestState::Active {
-                stage_id: first.stage_id.clone(),
-                progress,
-            },
-        );
+        let mut undo = Vec::new();
+        if let Err(error) = self.enter_stage(quest_id, first, blackboard, &mut undo) {
+            blackboard.rollback_undo(undo);
+            return Err(error);
+        }
         Ok(vec![QuestEvent::Started {
             quest_id: quest.quest_id.clone(),
             stage_id: first.stage_id.clone(),
@@ -790,6 +825,12 @@ impl QuestTracker {
         if clamped == current {
             return Ok(None);
         }
+        if !progress.contains_key(objective_id) {
+            self.elements = self
+                .elements
+                .replace(0, 1)
+                .map_err(|actual| QuestError::CollectionBudgetExceeded { actual })?;
+        }
         progress.insert(objective_id.to_owned(), clamped);
         Ok(Some(QuestEvent::ObjectiveProgressed {
             quest_id: quest.quest_id.clone(),
@@ -822,7 +863,7 @@ impl QuestTracker {
         blackboard: &mut NarrativeBlackboard,
         max_ops: u32,
     ) -> Result<Vec<QuestEvent>, QuestError> {
-        let saved_states = self.states.clone();
+        let saved = self.clone();
         let mut undo: Vec<(String, Option<crate::blackboard::NarrativeValue>)> = Vec::new();
         let mut events = Vec::new();
         let mut ops: u32 = 0;
@@ -864,15 +905,7 @@ impl QuestTracker {
                                 return Err(QuestError::TrackerCapacityExceeded);
                             }
                             let first = quest.first_stage();
-                            blackboard.apply_batch_recording_undo(&first.on_enter, &mut undo)?;
-                            let progress = initial_stage_progress(first);
-                            self.states.insert(
-                                quest.quest_id.clone(),
-                                QuestState::Active {
-                                    stage_id: first.stage_id.clone(),
-                                    progress,
-                                },
-                            );
+                            self.enter_stage(&quest.quest_id, first, blackboard, &mut undo)?;
                             events.push(QuestEvent::Started {
                                 quest_id: quest.quest_id.clone(),
                                 stage_id: first.stage_id.clone(),
@@ -916,13 +949,13 @@ impl QuestTracker {
                                 }
                             }
                             if progress_updated {
-                                self.states.insert(
-                                    quest.quest_id.clone(),
+                                self.transition(
+                                    &quest.quest_id,
                                     QuestState::Active {
                                         stage_id: stage_id.clone(),
                                         progress: progress.clone(),
                                     },
-                                );
+                                )?;
                             }
 
                             // 2. Explicit Conflict Precedence: Failure BEFORE Completion.
@@ -937,8 +970,7 @@ impl QuestTracker {
                             )? {
                                 consume_op(&mut ops)?;
                                 blackboard.apply_batch_recording_undo(&quest.on_fail, &mut undo)?;
-                                self.states
-                                    .insert(quest.quest_id.clone(), QuestState::Failed);
+                                self.transition(&quest.quest_id, QuestState::Failed)?;
                                 events.push(QuestEvent::Failed {
                                     quest_id: quest.quest_id.clone(),
                                 });
@@ -974,8 +1006,7 @@ impl QuestTracker {
                                     .apply_batch_recording_undo(&stage.on_complete, &mut undo)?;
                                 blackboard
                                     .apply_batch_recording_undo(&quest.on_complete, &mut undo)?;
-                                self.states
-                                    .insert(quest.quest_id.clone(), QuestState::Completed);
+                                self.transition(&quest.quest_id, QuestState::Completed)?;
                                 events.push(QuestEvent::Completed {
                                     quest_id: quest.quest_id.clone(),
                                     reward_commands: quest.reward_commands.clone(),
@@ -986,16 +1017,12 @@ impl QuestTracker {
                                 blackboard
                                     .apply_batch_recording_undo(&stage.on_complete, &mut undo)?;
                                 let next_stage = &quest.stages[stage_idx + 1];
-                                blackboard
-                                    .apply_batch_recording_undo(&next_stage.on_enter, &mut undo)?;
-                                let next_progress = initial_stage_progress(next_stage);
-                                self.states.insert(
-                                    quest.quest_id.clone(),
-                                    QuestState::Active {
-                                        stage_id: next_stage.stage_id.clone(),
-                                        progress: next_progress,
-                                    },
-                                );
+                                self.enter_stage(
+                                    &quest.quest_id,
+                                    next_stage,
+                                    blackboard,
+                                    &mut undo,
+                                )?;
                                 events.push(QuestEvent::StageAdvanced {
                                     quest_id: quest.quest_id.clone(),
                                     from_stage_id: stage.stage_id.clone(),
@@ -1014,7 +1041,7 @@ impl QuestTracker {
         })();
 
         if let Err(err) = result {
-            self.states = saved_states;
+            *self = saved;
             blackboard.rollback_undo(undo);
             return Err(err);
         }

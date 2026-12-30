@@ -282,6 +282,10 @@ impl<'a> TableRowRef<'a> {
         self.cell(*self.schema.positions.get(column)?)
     }
 
+    pub(super) fn explicit_cell(self, column: usize) -> Option<&'a ComponentValue> {
+        TableSchema::explicit_cell(self.cells, column)
+    }
+
     pub(super) fn cell(self, column: usize) -> Option<&'a ComponentValue> {
         self.schema.resolve_cell(self.cells, column)
     }

@@ -724,6 +724,40 @@ mod fixtures {
     }
 
     #[test]
+    fn reflected_member_defaults_are_bounded_before_row_decoding() {
+        #[derive(SchemaValue)]
+        struct TextRow {
+            id: u64,
+            #[schema(default = "x".repeat(4096))]
+            caption: String,
+        }
+        #[derive(SchemaValue)]
+        struct ListRow {
+            id: u64,
+            #[schema(default = vec![vec![1_i64; 53]])]
+            items: Vec<Vec<i64>>,
+        }
+        let mut schema = 0_u32.to_le_bytes().to_vec();
+        schema.extend(1_u32.to_le_bytes());
+        column(&mut schema, "id", 2, 0);
+        let mut rows = Vec::new();
+        for id in 0..10_000_u64 {
+            rows.push(1);
+            rows.extend(id.to_le_bytes());
+        }
+        let table =
+            DataTableAsset::from_cooked(&ntbl("only_keys", &schema, 10_000, &rows)).unwrap();
+        assert!(matches!(
+            TextRow::prepare_decoder(&table),
+            Err(DataTableError::Limit("typed table expanded bytes"))
+        ));
+        assert!(matches!(
+            TypedDataTable::<u64, ListRow>::decode(&table),
+            Err(DataTableError::Limit("typed table expanded elements"))
+        ));
+    }
+
+    #[test]
     fn typed_expansion_charges_string_defaults_per_inheriting_row() {
         #[derive(SchemaValue)]
         struct Payload {

@@ -20,6 +20,13 @@ pub(super) struct Turn<'a> {
     pub(super) value: BlockingBaseline,
 }
 impl Slot {
+    pub(super) fn releasable(&self, explicit: bool) -> bool {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        !state.busy
+            && state.waiting.is_empty()
+            && state.value.unresolved.is_none()
+            && (explicit || state.value.revision.is_none())
+    }
     pub(super) async fn acquire(&self) -> Turn<'_> {
         let waiter = Waiter(self, Arc::new(()));
         std::future::poll_fn(|cx| {

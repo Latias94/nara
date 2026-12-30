@@ -139,3 +139,47 @@ pub fn validate_text(value: &str, kind: &'static str) -> Result<(), NarrativeVal
     }
     Ok(())
 }
+
+/// One entry per tracked quest plus each active objective. Independently mutable
+/// collections reserve their legal maxima so a later board write, catalog bind,
+/// or dialogue step can never invalidate a previously accepted quest transition.
+/// A session waits for either choices or a single command with its arguments.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SnapshotElements(usize);
+
+impl SnapshotElements {
+    pub(crate) fn quest(state: &crate::QuestState) -> usize {
+        match state {
+            crate::QuestState::Active { progress, .. } => 1 + progress.len(),
+            _ => 1,
+        }
+    }
+
+    pub(crate) fn count<'a>(states: impl Iterator<Item = &'a crate::QuestState>) -> Self {
+        Self(states.map(Self::quest).sum())
+    }
+
+    pub(crate) fn total(self, board: usize, catalogs: usize, dialogue: usize) -> usize {
+        self.0
+            .saturating_add(board)
+            .saturating_add(catalogs)
+            .saturating_add(dialogue)
+    }
+
+    pub(crate) fn replace(self, old: usize, new: usize) -> Result<Self, usize> {
+        Self(self.0 - old + new).admit()
+    }
+
+    pub(crate) fn admit(self) -> Result<Self, usize> {
+        let total = self.total(
+            MAX_BLACKBOARD_ENTRIES,
+            MAX_CATALOG_RECORDS,
+            MAX_NODE_CHOICES.max(1 + MAX_COMMAND_ARGS),
+        );
+        if total > MAX_SNAPSHOT_COLLECTION_ELEMENTS {
+            Err(total)
+        } else {
+            Ok(self)
+        }
+    }
+}

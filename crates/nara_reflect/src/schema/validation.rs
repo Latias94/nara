@@ -610,14 +610,12 @@ fn validate_record_members<'a>(
 ) -> Result<(), ComponentShapeError> {
     let mut relative = Vec::new();
     for (index, member) in members.iter().enumerate() {
-        let value = cell(index, member)
-            .or_else(|| member.default_value.as_ref().map(Into::into))
-            .ok_or_else(|| {
-                shape_error(
-                    path,
-                    ComponentShapeErrorKind::MissingMember(member.name.clone()),
-                )
-            })?;
+        let value = member.resolve_cell(cell(index, member)).ok_or_else(|| {
+            shape_error(
+                path,
+                ComponentShapeErrorKind::MissingMember(member.name.clone()),
+            )
+        })?;
         validate_member_value(member, value, absolute_depth + 1, &mut relative).map_err(
             |error| ComponentShapeError {
                 path: path

@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     error::Error,
     fmt::{self, Display, Formatter},
 };
@@ -123,6 +123,9 @@ pub enum KeyedListPatchError {
         key: ComponentPropertyKey,
         member: String,
     },
+    EmptyFieldGroup {
+        key: ComponentPropertyKey,
+    },
     EmptyPatchFieldPath {
         key: ComponentPropertyKey,
     },
@@ -173,6 +176,7 @@ impl Display for KeyedListPatchError {
                 formatter,
                 "keyed list patch cannot mutate declared key member '{member}' on item {key}"
             ),
+            Self::EmptyFieldGroup { key } => write!(formatter, "empty field group for key {key}"),
             Self::EmptyPatchFieldPath { key } => write!(
                 formatter,
                 "keyed list patch field path for key {key} must not be empty"
@@ -189,6 +193,105 @@ impl Display for KeyedListPatchError {
 
 impl Error for KeyedListPatchError {}
 
+// Stable node indices make every splice independent of the distance moved.
+// Node zero is the boundary of a circular list. Only insertion advances cursors.
+#[derive(Default)]
+struct Node {
+    prev: usize,
+    next: usize,
+    after: Option<usize>,
+    value: ComponentValue,
+}
+struct Order {
+    indices: HashMap<ComponentPropertyKey, usize>,
+    nodes: Vec<Node>,
+}
+impl Order {
+    fn with_capacity(len: usize) -> Self {
+        let mut nodes = Vec::with_capacity(len + 1);
+        nodes.push(Node::default());
+        Self {
+            indices: HashMap::with_capacity(len),
+            nodes,
+        }
+    }
+    fn index(&self, key: &ComponentPropertyKey) -> Result<usize, KeyedListPatchError> {
+        self.indices
+            .get(key)
+            .copied()
+            .ok_or_else(|| KeyedListPatchError::MissingKey { key: key.clone() })
+    }
+    fn place(
+        &mut self,
+        index: usize,
+        anchor: &InsertAnchor,
+        inserting: bool,
+    ) -> Result<(), KeyedListPatchError> {
+        let lookup = |key: &ComponentPropertyKey| {
+            self.indices
+                .get(key)
+                .copied()
+                .ok_or_else(|| KeyedListPatchError::MissingAnchor {
+                    anchor: key.clone(),
+                })
+        };
+        let prev = match anchor {
+            InsertAnchor::Start => 0,
+            InsertAnchor::End => self.nodes[0].prev,
+            InsertAnchor::Before(key) => self.nodes[lookup(key)?].prev,
+            InsertAnchor::After(key) => {
+                let pos = lookup(key)?;
+                if inserting {
+                    self.nodes[pos].after.replace(index).unwrap_or(pos)
+                } else {
+                    pos
+                }
+            }
+        };
+        let next = self.nodes[prev].next;
+        self.nodes[index].prev = prev;
+        self.nodes[index].next = next;
+        self.nodes[prev].next = index;
+        self.nodes[next].prev = index;
+        Ok(())
+    }
+    fn insert(
+        &mut self,
+        key: ComponentPropertyKey,
+        value: ComponentValue,
+        anchor: &InsertAnchor,
+    ) -> Result<(), KeyedListPatchError> {
+        if self.indices.contains_key(&key) {
+            return Err(KeyedListPatchError::InsertKeyAlreadyExists { key });
+        }
+        let index = self.nodes.len();
+        self.nodes.push(Node {
+            value,
+            ..Default::default()
+        });
+        self.place(index, anchor, true)?;
+        self.indices.insert(key, index);
+        Ok(())
+    }
+    fn reorder(&mut self, op: &KeyedListReorder) -> Result<(), KeyedListPatchError> {
+        let index = self.index(&op.key)?;
+        let Node { prev, next, .. } = self.nodes[index];
+        self.nodes[prev].next = next;
+        self.nodes[next].prev = prev;
+        self.place(index, &op.anchor, false)
+    }
+    fn finish(mut self) -> ComponentValue {
+        let mut values = Vec::with_capacity(self.indices.len());
+        let mut index = self.nodes[0].next;
+        while index != 0 {
+            let node = &mut self.nodes[index];
+            values.push(std::mem::take(&mut node.value));
+            index = node.next;
+        }
+        ComponentValue::List(values)
+    }
+}
+
 impl KeyedListPatch {
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -200,7 +303,9 @@ impl KeyedListPatch {
 
     #[must_use]
     pub fn op_count(&self) -> usize {
-        let patch_ops: usize = self.patch.values().map(BTreeMap::len).sum();
+        let patch_ops = self.patch.values().fold(0usize, |ops, fields| {
+            ops.saturating_add(fields.len().max(1))
+        });
         self.remove
             .len()
             .saturating_add(self.insert.len())
@@ -236,7 +341,7 @@ impl KeyedListPatch {
 
         // Pre-validate conflict matrix across all phases before mutating.
         let mut insert_entries = Vec::with_capacity(self.insert.len());
-        let mut seen_inserts = BTreeSet::new();
+        let mut seen_inserts = HashSet::new();
         for ins in &self.insert {
             item.validate_value(&ins.value)
                 .map_err(|err| KeyedListPatchError::Validation(err.to_string()))?;
@@ -259,7 +364,7 @@ impl KeyedListPatch {
             insert_entries.push((ins_key, ins));
         }
 
-        let mut seen_reorders = BTreeSet::new();
+        let mut seen_reorders = HashSet::new();
         for reorder in &self.reorder {
             if self.remove.contains(&reorder.key) {
                 return Err(KeyedListPatchError::ConflictingKeyOperation {
@@ -291,6 +396,11 @@ impl KeyedListPatch {
         }
 
         for (target_key, field_patches) in &self.patch {
+            if field_patches.is_empty() {
+                return Err(KeyedListPatchError::EmptyFieldGroup {
+                    key: target_key.clone(),
+                });
+            }
             if self.remove.contains(target_key) {
                 return Err(KeyedListPatchError::ConflictingKeyOperation {
                     key: target_key.clone(),
@@ -315,9 +425,8 @@ impl KeyedListPatch {
         }
 
         // Phase 1: Remove.
-        let mut working: Vec<(ComponentPropertyKey, ComponentValue)> =
-            Vec::with_capacity(source_items.len() + insert_entries.len());
-        let mut removed_present = BTreeSet::new();
+        let mut working = Order::with_capacity(source_items.len() + insert_entries.len());
+        let mut removed: HashSet<_> = self.remove.iter().collect();
         for value in source_items {
             let item_key = value
                 .get(&member.name)
@@ -328,101 +437,23 @@ impl KeyedListPatch {
                         member.name
                     ))
                 })?;
-            if self.remove.contains(&item_key) {
-                removed_present.insert(item_key);
-            } else {
-                working.push((item_key, value.clone()));
+            if !removed.remove(&item_key) {
+                working.insert(item_key, value.clone(), &InsertAnchor::End)?;
             }
         }
-        for key in &self.remove {
-            if !removed_present.contains(key) {
-                return Err(KeyedListPatchError::MissingKey { key: key.clone() });
-            }
+        if let Some(key) = self.remove.iter().find(|key| removed.contains(*key)) {
+            return Err(KeyedListPatchError::MissingKey { key: key.clone() });
         }
 
-        // Phase 2: Insert (deterministic placement in declaration order; multiple inserts sharing
-        // `After(a)` follow `a` in order by advancing the cursor past prior inserts on `a`).
-        let mut after_cursors: BTreeMap<ComponentPropertyKey, ComponentPropertyKey> =
-            BTreeMap::new();
-        for (ins_key, ins) in insert_entries {
-            if working.iter().any(|(existing, _)| existing == &ins_key) {
-                return Err(KeyedListPatchError::InsertKeyAlreadyExists { key: ins_key });
-            }
-            let pos = match &ins.anchor {
-                InsertAnchor::Start => 0,
-                InsertAnchor::End => working.len(),
-                InsertAnchor::Before(anchor) => {
-                    if self.remove.contains(anchor) {
-                        return Err(KeyedListPatchError::MissingAnchor {
-                            anchor: anchor.clone(),
-                        });
-                    }
-                    working
-                        .iter()
-                        .position(|(k, _)| k == anchor)
-                        .ok_or_else(|| KeyedListPatchError::MissingAnchor {
-                            anchor: anchor.clone(),
-                        })?
-                }
-                InsertAnchor::After(anchor) => {
-                    if self.remove.contains(anchor) {
-                        return Err(KeyedListPatchError::MissingAnchor {
-                            anchor: anchor.clone(),
-                        });
-                    }
-                    let effective = after_cursors.get(anchor).unwrap_or(anchor);
-                    let idx = working
-                        .iter()
-                        .position(|(k, _)| k == effective)
-                        .ok_or_else(|| KeyedListPatchError::MissingAnchor {
-                            anchor: anchor.clone(),
-                        })?;
-                    after_cursors.insert(anchor.clone(), ins_key.clone());
-                    idx + 1
-                }
-            };
-            working.insert(pos, (ins_key, ins.value.clone()));
+        for (key, ins) in insert_entries {
+            working.insert(key, ins.value.clone(), &ins.anchor)?;
         }
-
-        // Phase 3: Reorder.
         for reorder in &self.reorder {
-            let from = working
-                .iter()
-                .position(|(k, _)| k == &reorder.key)
-                .ok_or_else(|| KeyedListPatchError::MissingKey {
-                    key: reorder.key.clone(),
-                })?;
-            let entry = working.remove(from);
-            let pos = match &reorder.anchor {
-                InsertAnchor::Start => 0,
-                InsertAnchor::End => working.len(),
-                InsertAnchor::Before(anchor) => working
-                    .iter()
-                    .position(|(k, _)| k == anchor)
-                    .ok_or_else(|| KeyedListPatchError::MissingAnchor {
-                        anchor: anchor.clone(),
-                    })?,
-                InsertAnchor::After(anchor) => {
-                    working
-                        .iter()
-                        .position(|(k, _)| k == anchor)
-                        .ok_or_else(|| KeyedListPatchError::MissingAnchor {
-                            anchor: anchor.clone(),
-                        })?
-                        + 1
-                }
-            };
-            working.insert(pos, entry);
+            working.reorder(reorder)?;
         }
-
-        // Phase 4: Patch fields inside surviving/inserted elements.
         for (target_key, field_patches) in &self.patch {
-            let (_, target_val) = working
-                .iter_mut()
-                .find(|(k, _)| k == target_key)
-                .ok_or_else(|| KeyedListPatchError::MissingKey {
-                    key: target_key.clone(),
-                })?;
+            let index = working.index(target_key)?;
+            let target_val = &mut working.nodes[index].value;
             for (field_path, replacement) in field_patches {
                 let resolved = target_val
                     .resolve_set_path_with_shape(field_path, item)
@@ -447,7 +478,7 @@ impl KeyedListPatch {
             }
         }
 
-        let result = ComponentValue::List(working.into_iter().map(|(_, v)| v).collect());
+        let result = working.finish();
         shape
             .validate_value(&result)
             .map_err(|err| KeyedListPatchError::Validation(err.to_string()))?;
@@ -753,6 +784,103 @@ mod keyed_list_tests {
         assert_eq!(
             rack.read_path_with_schema(&key_path, &schema).unwrap(),
             ComponentValue::I64(99)
+        );
+    }
+
+    #[test]
+    fn empty_groups_are_charged_and_rejected() {
+        let mut patch = KeyedListPatch::default();
+        let empty = ComponentValue::List(Vec::new());
+        patch
+            .patch
+            .insert(ComponentPropertyKey::U64(0), BTreeMap::new());
+        assert_eq!(patch.op_count(), 1);
+        assert!(matches!(
+            patch.validate_and_apply(&empty, &socket_shape()),
+            Err(KeyedListPatchError::EmptyFieldGroup { .. })
+        ));
+        for i in 1..=MAX_KEYED_LIST_PATCH_OPS {
+            patch
+                .patch
+                .insert(ComponentPropertyKey::U64(i as u64), BTreeMap::new());
+        }
+        assert!(matches!(
+            patch.validate_and_apply(&empty, &socket_shape()),
+            Err(KeyedListPatchError::OperationLimitExceeded { .. })
+        ));
+    }
+
+    #[test]
+    fn indexed_batch_moves_and_updates_every_item_atomically() {
+        let count = MAX_KEYED_LIST_PATCH_OPS / 2;
+        let key = |i: usize| ComponentPropertyKey::String(format!("s{i:04}"));
+        let original = ComponentValue::List(
+            (0..count)
+                .map(|i| socket_item(&format!("s{i:04}"), 0, "slot"))
+                .collect(),
+        );
+        let base = original.clone();
+        let mut patch = KeyedListPatch::default();
+        for i in 0..count {
+            patch.reorder.push(KeyedListReorder {
+                key: key(i),
+                anchor: InsertAnchor::Start,
+            });
+            patch.patch.insert(
+                key(i),
+                BTreeMap::from([(
+                    ComponentFieldPath::from_fields(["damage"]),
+                    ComponentValue::I64(i as i64),
+                )]),
+            );
+        }
+        assert_eq!(patch.op_count(), MAX_KEYED_LIST_PATCH_OPS);
+        let result = patch.validate_and_apply(&base, &socket_shape()).unwrap();
+        assert_eq!(
+            result,
+            ComponentValue::List(
+                (0..count)
+                    .rev()
+                    .map(|i| socket_item(&format!("s{i:04}"), i as i64, "slot"))
+                    .collect()
+            )
+        );
+        patch.patch.insert(
+            key(count - 1),
+            BTreeMap::from([(
+                ComponentFieldPath::from_fields(["missing"]),
+                ComponentValue::I64(0),
+            )]),
+        );
+        assert!(patch.validate_and_apply(&base, &socket_shape()).is_err());
+        assert_eq!(base, original);
+    }
+
+    #[test]
+    fn after_cursors_follow_insertions_but_moves_use_the_actual_anchor() {
+        let key = |s: &str| ComponentPropertyKey::String(s.into());
+        let list =
+            |ids: &[&str]| ComponentValue::List(ids.iter().map(|s| socket_item(s, 0, s)).collect());
+        let patch = KeyedListPatch {
+            insert: [("x", "a"), ("z", "x"), ("y", "a")]
+                .map(|(id, anchor)| KeyedListInsert {
+                    value: socket_item(id, 0, id),
+                    anchor: InsertAnchor::After(key(anchor)),
+                })
+                .into(),
+            reorder: ["b", "c"]
+                .map(|id| KeyedListReorder {
+                    key: key(id),
+                    anchor: InsertAnchor::After(key("a")),
+                })
+                .into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            patch
+                .validate_and_apply(&list(&["a", "b", "c"]), &socket_shape())
+                .unwrap(),
+            list(&["a", "c", "b", "x", "y", "z"])
         );
     }
 

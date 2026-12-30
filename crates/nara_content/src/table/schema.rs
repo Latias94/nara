@@ -253,9 +253,12 @@ impl TableSchema {
         row: &'a [ComponentValue],
         column: usize,
     ) -> Option<&'a ComponentValue> {
+        Self::explicit_cell(row, column).or(self.columns[column].default.as_ref())
+    }
+
+    pub(super) fn explicit_cell(row: &[ComponentValue], column: usize) -> Option<&ComponentValue> {
         row.get(column)
             .filter(|value| !matches!(value, ComponentValue::Null))
-            .or(self.columns[column].default.as_ref())
     }
 }
 

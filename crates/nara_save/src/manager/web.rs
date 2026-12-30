@@ -263,12 +263,12 @@ impl<T: Schema, B: ManagedBackend> WebSaveSlot<T, B> {
                     self.backend_name = session.store.backend().backend_name();
                     let writable = !session.unsupported_database_version
                         && session.store.backend().capabilities().writable;
-                    let reject_queued = !writable && self.queued.take().is_some();
+                    let reject_queued = !writable
+                        && session.pending_operation().is_none()
+                        && self.queued.take().is_some();
                     if reject_queued {
                         self.write_wait.complete(self.write_wait.request);
-                    } else if !session.has_pending_write()
-                        || matches!(session.view.request_state, SaveRequestState::Rejected(_))
-                    {
+                    } else if !session.has_pending_write() {
                         self.write_wait.complete(request);
                     }
                     self.view
@@ -412,7 +412,9 @@ impl<T: Schema, B: ManagedBackend> WebSaveSlot<T, B> {
                 .is_some_and(|s| s.unsupported_database_version)
         {
             let error = SaveError::UnsupportedDatabaseVersion;
-            self.view.request_state = SaveRequestState::Rejected(error.to_string());
+            if !self.has_pending_write() {
+                self.view.request_state = SaveRequestState::Rejected(error.to_string());
+            }
             return Err(error);
         }
         if self
@@ -428,8 +430,10 @@ impl<T: Schema, B: ManagedBackend> WebSaveSlot<T, B> {
             .as_ref()
             .is_some_and(|session| !session.store.backend().capabilities().writable)
         {
-            self.view.request_state =
-                SaveRequestState::Rejected(SaveError::PermissionDenied.to_string());
+            if !self.has_pending_write() {
+                self.view.request_state =
+                    SaveRequestState::Rejected(SaveError::PermissionDenied.to_string());
+            }
             return Err(SaveError::PermissionDenied);
         }
         if self.task.is_none()
@@ -481,7 +485,7 @@ impl<T: Schema, B: ManagedBackend> WebSaveSlot<T, B> {
             }
             None => {}
         }
-        if has_write {
+        if has_write && session.pending_operation().is_none() {
             if self.view.status == SaveSlotStatus::Ready {
                 self.view.status = SaveSlotStatus::Saving;
             }
