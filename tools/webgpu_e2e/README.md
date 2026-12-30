@@ -10,7 +10,7 @@ an executable.
 python tools/webgpu_e2e/qualify.py --scenarios all --artifacts-dir ../webgpu-artifacts --scratch-dir ../webgpu-scratch
 ```
 
-Select `first_game`, `multi_wasm`, `waves_10b_10e`, `wave11`, `dw5_wt` or
+Select `first_game`, `multi_wasm`, `waves_10b_10e`, `wave11`, `font_phase0`, `dw5_wt` or
 `dw5_ws_fallback` individually or as a comma-separated list. The CLI and native
 fixture builds honor `CARGO_TARGET_DIR`. The web fixture
 exports share a target directory in scratch, overridable with
@@ -63,6 +63,21 @@ raw stderr log are created in the scratch directory used by the run.
 - `multi_wasm` checks the boot module, the companion Wasm result, the exact
   entry and successful return of `nara_segmented_start`, and a `206 Partial Content`
   response for the boot pack.
+- `font_phase0` boots `full-3d` with `SegmentBudgetConfig::wasm_standard()` and a
+  cooked boot pack. It rejects OPFS root access and COOP/COEP response headers.
+  The generator copies the callsign Noto Sans SC and JP subsets and JetBrains
+  Mono into the temporary project. Its build script compiles the two Fret
+  components before Wasm startup. Both draw lists must use all three faces
+  without missing glyphs.
+- The left MTSDF HUD uses explicit gamma, a 14 px inline Enter prompt, prewarm
+  and one new raster per prepare. Frame zero must report `WorkQuota`. The right
+  panel uses depth-tested world UI with quantized density and linear coverage
+  before tone mapping. CDP captures `webgpu_font_phase0_before.png` when both
+  static panels settle in `ja-JP`, switches to `zh-Hans` and captures
+  `webgpu_font_phase0.png` by frame 96. Both images must show contrasting
+  strokes inside each panel. The report includes `font_phase0` (also exposed as
+  `window.__naraWebgpuTelemetry`) and `state.gpu.frames` with per-surface work,
+  draw list revisions, preserved font namespaces and GPU completion receipts.
 - `waves_10b_10e` renders a coastal scene from two distinct camera trajectories.
   At frame 30 only the left camera cuts. The host submits frames 29–30 and 49–50
   in pairs on live animation ticks. The report includes camera matrices and the

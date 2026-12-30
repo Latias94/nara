@@ -8,9 +8,10 @@ import {
   isTransientProfileRemovalError, launchOverrides, measureExposure, redactDiagnostics, sanitizeReport,
   verifyCameraHistory, verifyCloudHistory, verifyDefaultSandbox, verifySteadyEffects, verifyWave11,
   verifyWave11Allocations, verifyWave11Pixels, wave11FrameComplete,
+  verifyFontPhase0, verifyFontPixels,
   WAVE11_BEFORE_FRAME, WAVE11_REBASE_FRAME, WAVE11_NEUTRAL_FRAME, WAVE11_FINAL_FRAME,
 } from "./checks.mjs";
-import { compare, measureStripeDisplacement } from "./pixels.mjs";
+import { compare, fontPixels, measureStripeDisplacement } from "./pixels.mjs";
 import { installTelemetry } from "./telemetry.mjs";
 
 const wave11Limits = { maxSampledTexturesPerShaderStage: 16, maxSamplersPerShaderStage: 16,
@@ -97,6 +98,68 @@ function page(scenario = "first_game") {
   runInNewContext(`(${installTelemetry.toString()})(${JSON.stringify(scenario)}, 64)`, browser);
   return { ...browser, api: browser.__nara_e2e };
 }
+
+test("font qualification requires actual throttling, two settled presentations and stable namespaces", async () => {
+  const { GPUAdapter, GPUCanvasContext, api, __naraWebgpuTelemetry: font } = page("font_phase0");
+  const device = await new GPUAdapter({ vendor: "test" }).requestDevice();
+  const canvas = new GPUCanvasContext();
+  canvas.configure({ device });
+  api.fontBudget({ transfer: 1048576, decode: 100663296, resident: 134217728, staging: 16777216 });
+  for (let frame = 0; frame < 3; frame++) {
+    api.beginFrame(frame, 0);
+    canvas.getCurrentTexture();
+    const proof = device.createBuffer({ label: "nara_submission_proof", size: 4 });
+    device.queue.submit([]);
+    await proof.mapAsync(1);
+    proof.getMappedRange();
+    const panel = { locale: frame < 2 ? "ja-JP" : "zh-Hans", namespace: "1", revision: "2", glyphs: 12,
+      draws: 2, rasters: 1, has_deferred_glyphs: false, pending: 0, pressure: "None" };
+    api.fontPanel("screen", frame ? panel : { ...panel, has_deferred_glyphs: true, pending: 9, pressure: "WorkQuota" });
+    api.fontPanel("world", { ...panel, namespace: "2" });
+    api.presented(frame, frame, frame, frame, frame, false);
+    api.submission(frame, frame, "complete");
+    assert.equal(font.settled, frame !== 0);
+    assert.equal(api.lastFrame, frame || 64);
+  }
+  const state = structuredClone(api.state);
+  assert.equal(verifyFontPhase0(state, 1).initial_pending, 9);
+  for (const mutate of [
+    (s) => { s.gpu.frames[0].screen.pressure = "None"; },
+    (s) => { s.gpu.frames[1].screen.revision = "3"; },
+    (s) => { s.gpu.frames[2].world.namespace = "3"; },
+    (s) => { s.gpu.frames[2].world.glyphs = 0; },
+    (s) => { s.gpu.frames[2].screen.has_deferred_glyphs = true; },
+    (s) => { s.gpu.frames[2].proofVerified = false; },
+    (s) => { s.font_phase0.opfs_calls++; },
+  ]) {
+    const broken = structuredClone(state);
+    mutate(broken);
+    assert.throws(() => verifyFontPhase0(broken, 1));
+  }
+});
+
+test("font pixel checks reject blank panels and solid foreground blocks on either side", () => {
+  const image = { width: 1280, height: 720, channels: 3, data: Buffer.alloc(1280 * 720 * 3) };
+  const paint = (left, step) => {
+    for (let y = 270; y < 405; y++) {
+      for (let x = left; x < left + 160; x += step) {
+        const i = (y * image.width + x) * 3;
+        image.data.fill(255, i, i + 3);
+      }
+    }
+  };
+  paint(150, 4);
+  assert.throws(() => verifyFontPixels(fontPixels(image)), /world/);
+  paint(750, 4);
+  assert.throws(() => verifyFontPixels(fontPixels(image)), /keycap/);
+  for (let y = 433; y < 443; y++) {
+    const i = (y * image.width + 190) * 3;
+    image.data.fill(255, i, i + 30);
+  }
+  verifyFontPixels(fontPixels(image));
+  paint(150, 1);
+  assert.throws(() => verifyFontPixels(fontPixels(image)), /screen/);
+});
 
 async function submitProof(marker) {
   const { GPUAdapter, GPUCanvasContext, api } = page();

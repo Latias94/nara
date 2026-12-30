@@ -18,7 +18,7 @@ FIXTURES = HERE / "fixtures"
 TOOLCHAIN = "1.100.0"
 CARGO = ["cargo", f"+{TOOLCHAIN}"]
 LIVE = ("dw5_wt", "dw5_ws_fallback")
-SCENARIOS = ("first_game", "multi_wasm", "waves_10b_10e", "wave11", *LIVE)
+SCENARIOS = ("first_game", "multi_wasm", "waves_10b_10e", "wave11", "font_phase0", *LIVE)
 
 
 def run(command, cwd, env):
@@ -50,7 +50,7 @@ def live_dependencies(browser):
 
 
 def generate_project(project: Path, scenario: str):
-    is_3d = scenario in ("waves_10b_10e", "wave11")
+    is_3d = scenario in ("waves_10b_10e", "wave11", "font_phase0")
     shutil.copytree(FIXTURES / "common", project)
     fixture = "dw5_live" if scenario in LIVE else scenario if is_3d else "first_game"
     shutil.copytree(FIXTURES / fixture, project, dirs_exist_ok=True)
@@ -69,6 +69,15 @@ def generate_project(project: Path, scenario: str):
             'js-sys = "0.3"\n'
             'web-sys = { version = "0.3", features = ["Document", "HtmlCanvasElement", "Window"] }\n'
         )
+    if scenario == "font_phase0":
+        ui = REPO / "crates/nara_ui"
+        extra_dependencies += (
+            "\n[build-dependencies]\n"
+            f'nara_ui = {{ path = {json.dumps(ui.as_posix(), ensure_ascii=False)}, features = ["fret-source"] }}\n'
+        )
+        for region in ("SC", "JP"):
+            shutil.copy2(REPO / f"reference-game/assets/fonts/NotoSans{region}-Callsign.otf", project / "src")
+        shutil.copy2(ui / "assets/fret-ui-app/fonts/JetBrainsMonoVariable.ttf", project / "src")
     if scenario == "waves_10b_10e":
         render_frame = json.dumps((REPO / "crates/nara_render_frame").as_posix(), ensure_ascii=False)
         extra_dependencies += (

@@ -154,6 +154,34 @@ export function countPixels(image, left, top, right, bottom, matches) {
   return count;
 }
 
+export function fontPixels(image) {
+  // Stay inside the two panels, away from borders. Count horizontal ink transitions
+  // as well as bright and dark pixels so a solid rectangle cannot stand in for text.
+  function strokes(left) {
+    let foreground = 0, background = 0, edges = 0;
+    for (let y = 245; y < 475; y++) {
+      let ink = false;
+      for (let x = left; x < left + 390; x++) {
+        const i = rgbOffset(image, x, y);
+        const luma = (image.data[i] + 2 * image.data[i + 1] + image.data[i + 2]) / 4;
+        if (luma >= 160) foreground++;
+        if (luma <= 90) background++;
+        if (ink !== (luma >= 128)) edges++;
+        ink = luma >= 128;
+      }
+    }
+    const line = (top, bottom) => countPixels(image, left, top, left + 290, bottom, (_, g) => g > 140);
+    return { foreground, background, edges,
+      mono: line(265, 300), latin: line(305, 365), cjk: line(370, 417) };
+  }
+  // The generated Enter keycap has a black fill on the blue HUD and a white caption.
+  const keycap = (predicate) => countPixels(image, 178, 429, 221, 448, predicate);
+  return { screen: strokes(130), world: strokes(730), keycap: {
+    fill: keycap((r, g, b) => Math.max(r, g, b) < 12),
+    ink: keycap((r, g, b) => Math.min(r, g, b) > 140),
+  } };
+}
+
 export function firstGamePixels(image) {
   let player = 0, playerX = 0, wall = 0, hud = 0;
   for (let y = Math.floor(image.height * 0.43); y < image.height * 0.57; y += 1) {
