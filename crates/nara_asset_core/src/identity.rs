@@ -21,7 +21,23 @@ impl AssetHandleId {
     }
 
     pub(crate) fn allocate() -> Result<Self, crate::AssetError> {
-        Self::allocate_from(&NEXT_RUNTIME_ASSET_ID)
+        // Keep provenance available even when the server is temporarily
+        // borrowed out of the World. IDs are opaque and process-local.
+        let sequence = Self::allocate_from(&NEXT_RUNTIME_ASSET_ID)?;
+        sequence
+            .0
+            .checked_mul(2)
+            .map(Self)
+            .ok_or(crate::AssetError::IdSpaceExhausted)
+    }
+
+    pub(crate) fn allocate_anonymous() -> Result<Self, crate::AssetError> {
+        Self::allocate().map(|id| Self(id.0 | 1))
+    }
+
+    #[must_use]
+    pub const fn is_anonymous(self) -> bool {
+        self.0 & 1 != 0
     }
 
     fn allocate_from(allocator: &AtomicU64) -> Result<Self, crate::AssetError> {

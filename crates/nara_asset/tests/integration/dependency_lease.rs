@@ -967,3 +967,27 @@ mod cooked {
         assert_eq!(gets.load(Ordering::Relaxed), 1);
     }
 }
+
+#[cfg(feature = "runtime")]
+#[test]
+fn eviction_returns_reentrant_values_and_pin_snapshots_without_lock_guards() {
+    use std::sync::Arc;
+    let pins = Arc::new(AssetLeaseRegistry::new());
+    let root = product(1);
+    let other = product(2);
+    let mut store = nara_asset::Assets::default();
+    let handle = nara_asset::allocate_anonymous_handle().unwrap();
+    store.insert(handle, pins.acquire(other));
+    let lease = pins.acquire(root);
+    let snapshot = AssetLeaseRegistry::pinned_products(vec![pins.clone(), pins.clone()]);
+    assert!(pins.take_unleased(root, &mut store, handle).is_none());
+    drop(lease);
+    let removed = pins.take_unleased(root, &mut store, handle).unwrap();
+    assert_eq!(pins.lease_count(other), 1);
+    let again = pins.acquire(root);
+    drop(removed);
+    assert!(!pins.is_leased(other));
+    drop(again);
+    assert_eq!(snapshot.into_iter().collect::<Vec<_>>(), [root, other]);
+    assert!(pins.leased_products().is_empty());
+}

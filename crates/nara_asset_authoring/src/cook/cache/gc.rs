@@ -14,6 +14,10 @@ use super::{
 
 pub const DEFAULT_MAX_CACHE_BYTES: u64 = 512 * 1024 * 1024;
 
+// Idle sweeps retain a bounded oldest-first window. Explicit prune still
+// reports a complete pass. A full window schedules another idle pass.
+const IDLE_CANDIDATES: usize = 512;
+const IDLE_LOCK_BATCH: usize = 256;
 const STAGING_GRACE: Duration = Duration::from_hours(1);
 
 /// Limits for project-local import bundles. Hits refresh the age at a bounded frequency.
@@ -47,7 +51,7 @@ pub struct ImportCacheGcReport {
 
 // Maintain eviction order while visiting, so shutdown never waits for a
 // whole-directory sort under the coordination lock. Staging files come first.
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct EvictionKey {
     bundle: bool,
     modified: SystemTime,
@@ -61,6 +65,16 @@ struct Candidates {
 }
 
 impl Candidates {
+    fn trim_idle_window(&mut self) -> bool {
+        if self.sizes.len() > IDLE_CANDIDATES {
+            // All recognized bytes still count against capacity, including
+            // newer entries outside this pass's eviction window.
+            self.sizes.pop_last();
+            return true;
+        }
+        false
+    }
+
     fn insert(&mut self, name: String, entry: CacheEntry, staging: bool) {
         let key = EvictionKey {
             bundle: !staging,
@@ -70,6 +84,16 @@ impl Candidates {
         let previous = self.sizes.insert(key, entry.bytes).unwrap_or_default();
         self.retained = self.retained - u128::from(previous) + u128::from(entry.bytes);
     }
+}
+
+#[derive(Default)]
+pub(crate) struct IdleCursor(Option<EvictionKey>);
+
+#[cfg(feature = "runtime")]
+pub(crate) enum IdleProgress {
+    Contended,
+    MoreWorkPending,
+    Complete,
 }
 
 impl ImportCache {
@@ -83,18 +107,28 @@ impl ImportCache {
         &self,
         policy: ImportCacheGcPolicy,
     ) -> io::Result<Option<ImportCacheGcReport>> {
-        self.try_prune_until(policy, || false)
-    }
-
-    pub(crate) fn try_prune_until(
-        &self,
-        policy: ImportCacheGcPolicy,
-        stop: impl FnMut() -> bool,
-    ) -> io::Result<Option<ImportCacheGcReport>> {
         let Some(directory) = missing_as_none(self.directory(false))? else {
             return Ok(Some(ImportCacheGcReport::default()));
         };
-        try_prune_directory(directory, policy, stop)
+        try_prune_directory(directory, policy, None, &mut IdleCursor::default())
+    }
+
+    #[cfg(feature = "runtime")]
+    pub(crate) fn try_prune_idle(
+        &self,
+        cursor: &mut IdleCursor,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> io::Result<IdleProgress> {
+        let Some(directory) = missing_as_none(self.directory(false))? else {
+            return Ok(IdleProgress::Complete);
+        };
+        Ok(
+            match try_prune_directory(directory, self.gc_policy(), Some(stop), cursor)? {
+                None => IdleProgress::Contended,
+                Some(_) if cursor.0.is_some() => IdleProgress::MoreWorkPending,
+                Some(_) => IdleProgress::Complete,
+            },
+        )
     }
 }
 
@@ -108,13 +142,17 @@ pub fn prune_shared_ddc(
     let Some(directory) = open_shared_ddc_dir(dir, false)? else {
         return Ok(ImportCacheGcReport::default());
     };
-    Ok(try_prune_directory(directory, policy, || false)?.unwrap_or_default())
+    Ok(
+        try_prune_directory(directory, policy, None, &mut IdleCursor::default())?
+            .unwrap_or_default(),
+    )
 }
 
 fn try_prune_directory(
     mut directory: SourceDirectory,
     policy: ImportCacheGcPolicy,
-    mut stop: impl FnMut() -> bool,
+    mut cancel: Option<&mut dyn FnMut() -> bool>,
+    cursor: &mut IdleCursor,
 ) -> io::Result<Option<ImportCacheGcReport>> {
     let mut report = ImportCacheGcReport::default();
     let lock = coordination_file(&directory)?;
@@ -123,43 +161,109 @@ fn try_prune_directory(
         Err(TryLockError::WouldBlock) => return Ok(None),
         Err(TryLockError::Error(error)) => return Err(error),
     }
+    // Bound each idle lock hold, including enumeration. Resume at the visitor's
+    // current cursor. Eviction rechecks metadata after each handoff.
+    let idle = cancel.is_some();
+    let mut truncated = false;
+    let mut remaining = IDLE_LOCK_BATCH;
+    let mut busy = false;
+    let mut stop = || {
+        let Some(cancel) = cancel.as_mut() else {
+            return false;
+        };
+        if cancel() {
+            return true;
+        }
+        if remaining == 0 {
+            if lock.unlock().is_err() {
+                return true;
+            }
+            std::thread::yield_now();
+            if let Err(error) = lock.try_lock() {
+                busy = matches!(error, TryLockError::WouldBlock);
+                return true;
+            }
+            remaining = IDLE_LOCK_BATCH;
+        }
+        remaining -= 1;
+        false
+    };
     let mut candidates = Candidates::default();
+    let now = SystemTime::now();
+    let mut next = None;
     if stop() {
         return Err(io::ErrorKind::Interrupted.into());
     }
-    directory.visit_dir_entries(|directory, entry| {
-        if stop() {
-            return Err(io::ErrorKind::Interrupted.into());
-        }
-        if entry.name == LOCK_FILE {
-            return Ok(());
-        }
-        report.scanned_entries += 1;
-        let name = match entry.name.into_string() {
-            Ok(name) if !entry.is_dir => name,
-            _ => {
-                report.skipped_entries += 1;
+    let result = directory
+        .visit_dir_entries(|directory, entry| {
+            if stop() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            if entry.name == LOCK_FILE {
                 return Ok(());
             }
-        };
-        let staging = is_staging_filename(&name);
-        if (staging || is_bundle_filename(&name))
-            && let Ok(entry) = directory.file_entry(&name)
-        {
-            candidates.insert(name, entry, staging);
-        } else {
-            report.skipped_entries += 1;
-        }
-        Ok(())
-    })?;
-    sweep(
-        candidates,
-        policy,
-        SystemTime::now(),
-        &mut report,
-        stop,
-        |name, entry, staging| directory.remove_file_entry(name, entry, staging),
-    )?;
+            report.scanned_entries += 1;
+            let name = match entry.name.into_string() {
+                Ok(name) if !entry.is_dir => name,
+                _ => {
+                    report.skipped_entries += 1;
+                    return Ok(());
+                }
+            };
+            let staging = is_staging_filename(&name);
+            if (staging || is_bundle_filename(&name))
+                && let Ok(entry) = directory.file_entry(&name)
+            {
+                let young = staging
+                    && now.duration_since(entry.modified).unwrap_or_default() < STAGING_GRACE;
+                let visited = cursor.0.as_ref().is_some_and(|last| {
+                    (!staging, entry.modified, &name) <= (last.bundle, last.modified, &last.name)
+                });
+                if young || visited {
+                    candidates.retained += u128::from(entry.bytes);
+                    report.skipped_entries += 1;
+                    return Ok(());
+                }
+                candidates.insert(name, entry, staging);
+                if idle {
+                    truncated |= candidates.trim_idle_window();
+                }
+            } else {
+                report.skipped_entries += 1;
+            }
+            Ok(())
+        })
+        .and_then(|()| {
+            if truncated {
+                next = candidates
+                    .sizes
+                    .last_key_value()
+                    .map(|(key, _)| key.clone());
+            }
+            sweep(
+                candidates,
+                policy,
+                now,
+                &mut report,
+                stop,
+                |name, entry, staging| directory.remove_file_entry(name, entry, staging),
+            )
+        });
+    if busy {
+        return Ok(None);
+    }
+    result?;
+    // If the last bundle is already young and within budget, every
+    // subsequent bundle is too. Skipped/locked files still advance the cursor.
+    cursor.0 = next.filter(|key| {
+        !key.bundle
+            || report.retained_bytes > policy.max_bytes
+            || now
+                .duration_since(key.modified)
+                .ok()
+                .zip(policy.max_age)
+                .is_some_and(|(age, max)| age > max)
+    });
     Ok(Some(report))
 }
 

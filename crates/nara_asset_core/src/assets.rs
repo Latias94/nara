@@ -26,7 +26,7 @@ pub struct Handle<T> {
 
 /// Allocates a typed identity without registering it with an asset server.
 pub fn allocate_anonymous_handle<T>() -> Result<Handle<T>, AssetError> {
-    AssetHandleId::allocate().map(Handle::new)
+    AssetHandleId::allocate_anonymous().map(Handle::new)
 }
 
 impl<T> Handle<T> {

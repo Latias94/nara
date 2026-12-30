@@ -383,7 +383,7 @@ impl AssetServer {
     }
 
     pub fn reserve_anonymous<T: 'static>(&mut self) -> Result<Handle<T>, AssetError> {
-        let id = AssetHandleId::allocate()?;
+        let id = AssetHandleId::allocate_anonymous()?;
         self.type_claims
             .insert(id, (TypeId::of::<T>(), std::any::type_name::<T>()));
         Ok(Handle::new(id))

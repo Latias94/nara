@@ -603,7 +603,7 @@ fn watched_project_product<'w>(
         return None;
     }
     let current = match slot {
-        Some(slot) => loader.0.slot_revision(world, handle).as_ref() == Some(slot),
+        Some(_) => is_runtime_asset_resident(world, handle),
         None => {
             matches!(states.state(handle)?.load_state(), LoadState::Failed { .. })
                 && loader.0.slot_revision(world, handle).is_none()
@@ -647,7 +647,7 @@ impl ProjectReload {
             let id = reference.source_id();
             // Overlays deliberately bypass project load observations.
             if source.has_product_override(reference) {
-                if state.usable_version().is_some()
+                if is_runtime_asset_resident(world, handle)
                     && changed.is_none_or(|inputs| inputs.contains(&ProjectInput::Source(id)))
                 {
                     overrides.push(reference);

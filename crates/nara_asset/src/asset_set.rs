@@ -123,11 +123,7 @@ impl Closure {
 
 fn live_version(world: &World, id: crate::AssetHandleId) -> Option<AssetVersion> {
     let states = world.resource::<AssetStates>();
-    let slot = states.published_slot_revision(id)?;
-    if crate::runtime_asset_slot_revision(world, id)? != *slot {
-        return None;
-    }
-    states.version(id)
+    states.published_version_in(world, id)
 }
 
 fn probe(

@@ -64,6 +64,9 @@ impl AssetPrefetches {
         if !matches!(result, Ok(false)) {
             jobs.remove(&reference);
         }
+        if result.is_err() {
+            self.pins.remove(&reference);
+        }
         result
     }
 }

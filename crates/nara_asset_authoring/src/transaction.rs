@@ -68,6 +68,14 @@ pub enum TxError {
         #[source]
         source: Box<TxError>,
     },
+    #[error(
+        "transaction {id} committed but journal durability is uncertain, run recovery: {source}"
+    )]
+    CommittedSyncUncertain {
+        id: String,
+        #[source]
+        source: Box<TxError>,
+    },
     #[error("transaction rollback failed after {operation}: {source}")]
     Rollback {
         operation: String,
@@ -103,7 +111,13 @@ pub struct AuthoringTransaction {
     path: CanonicalPath,
     root: SafeDir,
     ops: Vec<TxOp>,
-    guards: Vec<(String, Option<Digest>)>,
+    guards: Vec<InputGuard>,
+}
+
+struct InputGuard {
+    path: String,
+    digest: Option<Digest>,
+    mode: Option<u32>,
 }
 
 type Digest = [u8; 32];
@@ -111,6 +125,8 @@ const MAX_JOURNAL: usize = 16 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 struct Journal {
+    #[serde(default)]
+    version: u8,
     phase: TxPhase,
     entries: Vec<Entry>,
     #[serde(default)]
@@ -124,7 +140,7 @@ struct Entry {
     after: Option<Digest>,
     #[serde(default)]
     mode: Option<u32>,
-    #[serde(skip)]
+    #[serde(default)]
     publish_mode: Option<u32>,
     #[serde(skip)]
     identity: Option<FileIdentity>,
@@ -152,7 +168,11 @@ impl AuthoringTransaction {
 
     /// Bind derived edits to the observed inputs. None requires the path to remain absent.
     pub fn expect_digest(&mut self, path: &str, expected: Option<Digest>) {
-        self.guards.push((path.into(), expected));
+        self.guards.push(InputGuard {
+            path: path.into(),
+            digest: expected,
+            mode: None,
+        });
     }
 
     /// Open a regular input without following links in any component.
@@ -162,10 +182,13 @@ impl AuthoringTransaction {
     }
 
     fn verify_inputs(&self) -> Result<(), TxError> {
-        for (path, expected) in &self.guards {
-            validate(path)?;
-            if digest(&self.root, path)? != *expected {
-                return Err(changed(path));
+        for guard in &self.guards {
+            let mut file = self.open_input(&guard.path)?;
+            if file.as_mut().map(hash_file).transpose()?.map(Digest::from) != guard.digest
+                || (guard.mode.is_some()
+                    && file.as_ref().map(file_mode).transpose()?.flatten() != guard.mode)
+            {
+                return Err(changed(&guard.path));
             }
         }
         Ok(())
@@ -186,15 +209,7 @@ impl AuthoringTransaction {
         let mut observe = |path: &str, overwrite: bool| -> Result<_, TxError> {
             let mut file = paths.reserve(&self.root, path)?;
             let identity = file.as_ref().map(FileIdentity::of).transpose()?;
-            #[cfg(unix)]
-            let mode = {
-                use std::os::unix::fs::PermissionsExt;
-                file.as_ref()
-                    .map(|f| f.metadata().map(|m| m.permissions().mode()))
-                    .transpose()?
-            };
-            #[cfg(not(unix))]
-            let mode = None;
+            let mode = file.as_ref().map(file_mode).transpose()?.flatten();
             let prior = file.as_mut().map(hash_file).transpose()?.map(Into::into);
             if !overwrite && prior.is_some() {
                 return Err(TxError::Conflict(format!("'{path}' already exists")));
@@ -217,6 +232,7 @@ impl AuthoringTransaction {
                 } => {
                     let mut entry = observe(rel_path, *overwrite)?;
                     entry.after = Some(blake3::hash(bytes).into());
+                    entry.publish_mode = entry.mode;
                     entries.push(entry);
                 }
                 TxOp::DeleteFile { rel_path } => {
@@ -248,6 +264,7 @@ impl AuthoringTransaction {
         }
         self.verify_inputs()?;
         Ok(Journal {
+            version: 1,
             phase: TxPhase::Prepared,
             entries,
             created_dirs: vec![],
@@ -311,12 +328,21 @@ impl AuthoringTransaction {
                 let name = format!("new-{i}");
                 match op {
                     TxOp::WriteFile { bytes, .. } => {
-                        stage(&dir, &name, bytes.as_slice(), journal.entries[i].payload()?)?;
+                        let entry = &mut journal.entries[i];
+                        let mut file = dir.open_file_with(&name, FileAccess::PublicStage)?;
+                        copy_verified(bytes.as_slice(), &mut file, entry.payload()?)?;
+                        if entry.publish_mode.is_none() {
+                            entry.publish_mode = file_mode(&file)?;
+                        }
                         fault(TxFaultPoint::AfterPayload(i))?;
                     }
                     TxOp::CopyFile { from_rel_path, .. } => {
                         let expected = journal.entries[i].payload()?;
-                        self.guards.push((from_rel_path.clone(), Some(expected)));
+                        self.guards.push(InputGuard {
+                            path: from_rel_path.clone(),
+                            digest: Some(expected),
+                            mode: journal.entries[i].publish_mode,
+                        });
                         self.verify_inputs()?;
                         stage(&dir, &name, open(&self.root, from_rel_path)?, expected)?;
                         fault(TxFaultPoint::AfterPayload(i))?;
@@ -348,12 +374,14 @@ impl AuthoringTransaction {
                 let e = &journal.entries[i];
                 e.publish(&self.root, &dir, &id, i, false, &mut || {
                     self.verify_inputs()?;
-                    before_publish()
+                    before_publish()?;
+                    self.verify_inputs()
                 })?;
                 // Guards on an already published path now refer to our own generation.
-                for (path, expected) in &mut self.guards {
-                    if path == &e.path {
-                        *expected = e.after;
+                for guard in &mut self.guards {
+                    if guard.path == e.path {
+                        guard.digest = e.after;
+                        guard.mode = e.publish_mode;
                     }
                 }
                 applied = i + 1;
@@ -362,8 +390,7 @@ impl AuthoringTransaction {
             }
             journal.verify(&self.root, true)?;
             journal.phase = TxPhase::Committed;
-            journal.save(&tx, &id)?;
-            fault(TxFaultPoint::BeforeCleanup)
+            journal.publish_record(&tx, &id)
         })();
         if let Err(error) = result {
             #[cfg(test)]
@@ -374,17 +401,22 @@ impl AuthoringTransaction {
                 .undo_set(&self.root, &dir, applied)
                 .and_then(|undo| journal.restore(&self.root, &dir, &id, undo))
                 .and_then(|()| journal.prune_dirs(&self.root, &self.path))
-                .map_err(|source| match source {
-                    TxError::Conflict(_) => source,
-                    _ => TxError::Rollback {
-                        operation: error.to_string(),
-                        source: Box::new(source),
-                    },
+                .and_then(|()| cleanup(&self.path, &tx, &id, dir))
+                .map_err(|source| TxError::Rollback {
+                    operation: error.to_string(),
+                    source: Box::new(source),
                 })?;
-            cleanup(&self.path, &tx, &id, dir)?;
             return Err(error);
         }
-        // Once Committed is durable, never attempt rollback after unlinking any undo data.
+        // The rename is the point of no return. A directory sync failure leaves
+        // both the visible record and immutable undo data for recovery.
+        fault(TxFaultPoint::CommittedSync)
+            .and_then(|()| Ok(tx.sync_entries()?))
+            .map_err(|source| TxError::CommittedSyncUncertain {
+                id: id.clone(),
+                source: Box::new(source),
+            })?;
+        fault(TxFaultPoint::BeforeCleanup)?;
         cleanup(&self.path, &tx, &id, dir).map_err(|source| TxError::CommittedCleanup {
             id: id.clone(),
             source: Box::new(source),
@@ -550,7 +582,30 @@ fn stage(dir: &SafeDir, name: &str, input: impl io::Read, expected: Digest) -> R
     let mut file = dir.open_file_with(name, FileAccess::Stage)?;
     copy_verified(input, &mut file, expected)
 }
+#[cfg(unix)]
+fn file_mode(file: &File) -> io::Result<Option<u32>> {
+    use std::os::unix::fs::PermissionsExt;
+    Ok(Some(file.metadata()?.permissions().mode() & 0o7777))
+}
+#[cfg(not(unix))]
+fn file_mode(_: &File) -> io::Result<Option<u32>> {
+    Ok(None)
+}
+
 impl Entry {
+    fn observed(&self, root: &SafeDir) -> io::Result<(Option<Digest>, Option<u32>)> {
+        let Some(mut file) = optional_not_found(open(root, &self.path))? else {
+            return Ok((None, None));
+        };
+        Ok((Some(hash_file(&mut file)?.into()), file_mode(&file)?))
+    }
+    fn expected(&self, after: bool) -> (Option<Digest>, Option<u32>) {
+        if after {
+            (self.after, self.publish_mode)
+        } else {
+            (self.before, self.mode)
+        }
+    }
     fn payload(&self) -> Result<Digest, TxError> {
         self.after.ok_or_else(|| invalid("missing staged payload"))
     }
@@ -563,11 +618,11 @@ impl Entry {
         restore: bool,
         check: &mut TxBeforePublishHook<'_>,
     ) -> Result<(), TxError> {
-        let expected = if restore { self.after } else { self.before };
+        let expected = self.expected(restore);
         let identity = FileIdentity::of(target)?;
         let entry = dir.file_entry(name)?;
         if (!restore && Some(identity) != self.identity)
-            || Some(hash_file(target)?.into()) != expected
+            || (Some(hash_file(target)?.into()), file_mode(target)?) != expected
         {
             return Err(changed(&self.path));
         }
@@ -575,7 +630,10 @@ impl Entry {
         let Some(named) = optional_not_found(dir.open_file(name))? else {
             return Err(changed(&self.path));
         };
-        if FileIdentity::of(&named)? != identity || dir.file_entry(name)? != entry {
+        if FileIdentity::of(&named)? != identity
+            || dir.file_entry(name)? != entry
+            || file_mode(&named)? != expected.1
+        {
             return Err(changed(&self.path));
         }
         Ok(())
@@ -696,6 +754,10 @@ impl Journal {
         self.entries.iter().map(|e| e.path.clone()).collect()
     }
     fn save(&self, tx: &SafeDir, id: &str) -> Result<(), TxError> {
+        self.publish_record(tx, id)?;
+        Ok(tx.sync_entries()?)
+    }
+    fn publish_record(&self, tx: &SafeDir, id: &str) -> Result<(), TxError> {
         let body = ron::to_string(self).map_err(|e| invalid(&e.to_string()))?;
         if body.len() + 32 > MAX_JOURNAL {
             return Err(invalid("transaction exceeds journal budget"));
@@ -707,10 +769,9 @@ impl Journal {
         file.file().sync_all()?;
         fault(TxFaultPoint::BeforeJournalPublish(self.phase))?;
         file.publish(&format!("{id}.journal"), self.phase != TxPhase::Prepared)?;
-        tx.sync_entries()?;
         Ok(())
     }
-    fn read(tx: &SafeDir, id: &str) -> Result<Self, TxError> {
+    fn read(root: &SafeDir, tx: &SafeDir, id: &str) -> Result<Self, TxError> {
         let bytes = read_bounded(&mut tx.open_file(&format!("{id}.journal"))?, MAX_JOURNAL)?;
         let (sum, body) = bytes
             .split_at_checked(32)
@@ -718,10 +779,28 @@ impl Journal {
         if sum != blake3::hash(body).as_bytes() {
             return Err(invalid("journal checksum mismatch"));
         }
-        let journal: Self = ron::de::from_bytes(body).map_err(|e| invalid(&e.to_string()))?;
+        let mut journal: Self = ron::de::from_bytes(body).map_err(|e| invalid(&e.to_string()))?;
+        if journal.version > 1 {
+            return Err(invalid("unsupported transaction journal version"));
+        }
         let mut paths = BTreeSet::new();
-        for e in &journal.entries {
+        for e in &mut journal.entries {
             validate(&e.path)?;
+            if journal.version == 0 {
+                // Pre-versioned Unix writers stored st_mode and omitted the
+                // publish mode. Bind that unknown mode to the digest-matching
+                // live file for this recovery attempt, including rechecks.
+                e.mode = e.mode.map(|mode| mode & 0o7777);
+                if e.after.is_some()
+                    && e.publish_mode.is_none()
+                    && journal.phase != TxPhase::Prepared
+                {
+                    let (digest, mode) = e.observed(root)?;
+                    if digest == e.after {
+                        e.publish_mode = mode;
+                    }
+                }
+            }
             reserve(&mut paths, &e.path)?;
             if e.before.is_none() && e.after.is_none() {
                 return Err(invalid("empty mutation"));
@@ -741,7 +820,7 @@ impl Journal {
     }
     fn matches(&self, root: &SafeDir, after: bool) -> io::Result<bool> {
         for e in &self.entries {
-            if digest(root, &e.path)? != if after { e.after } else { e.before } {
+            if e.observed(root)? != e.expected(after) {
                 return Ok(false);
             }
         }
@@ -768,11 +847,11 @@ impl Journal {
         // backups until the journal is durably unlinked so rollback can itself restart.
         let mut undo = Vec::new();
         for (i, e) in self.entries.iter().take(count).enumerate() {
-            let current = digest(root, &e.path)?;
-            if current == e.before {
+            let current = e.observed(root)?;
+            if current == e.expected(false) {
                 continue;
             }
-            if current != e.after {
+            if current != e.expected(true) {
                 return Err(changed(&e.path));
             }
             if e.before.is_some() && digest(dir, &format!("old-{i}"))? != e.before {
@@ -901,9 +980,13 @@ pub fn recover_pending_transactions_with_hook(
     let mut paths = vec![];
     for id in ids {
         let journal = if optional_not_found(tx.open_file(&format!("{id}.journal")))?.is_some() {
-            let journal = Journal::read(&tx, &id)?;
+            let journal = Journal::read(root, &tx, &id)?;
             let rollback = match journal.phase {
-                TxPhase::Committed | TxPhase::Prepared => false,
+                TxPhase::Committed => {
+                    journal.verify(root, true)?;
+                    false
+                }
+                TxPhase::Prepared => false,
                 TxPhase::Committing => !journal.matches(root, true)?,
             };
             if rollback {
@@ -969,6 +1052,7 @@ enum TxFaultPoint {
     AfterIntent,
     BeforePublish(usize),
     DuringApplyAt(usize),
+    CommittedSync,
     BeforeCleanup,
 }
 #[cfg(test)]

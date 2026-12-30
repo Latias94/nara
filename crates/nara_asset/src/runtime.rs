@@ -491,9 +491,7 @@ pub fn set_runtime_asset_source(
     if world.contains_resource::<AssetStates>() {
         let deferred = world.resource_scope(|world, mut states: nara_ecs::Mut<AssetStates>| {
             let generation = world.resource::<AssetServer>().runtime_source_generation();
-            states.reset_source_outcomes(generation, |id| {
-                runtime_asset_slot_revision(world, id).is_some()
-            })
+            states.reset_source_outcomes(generation, |id| runtime_asset_slot_revision(world, id))
         });
         let mut server = world.resource_mut::<AssetServer>();
         for handle in deferred {
@@ -601,22 +599,20 @@ pub fn evict_runtime_asset<T: Asset>(
         return Ok(None);
     }
     let leases = server.leases().clone();
-    // Direct resource access does not run ECS commands or lifecycle hooks while pinned counts
-    // are locked. The removed value is returned to the caller and drops outside the lock.
-    leases
-        .if_unleased(reference, || {
-            let (mut states, mut events) = crate::plugin::publication_resources(world);
-            let ticket = states.prepare_commit(handle)?;
-            states.commit_removal(ticket, AssetStates::reserve_removal_epoch()?, &mut events)?;
-            let removed = world.resource_mut::<Assets<T>>().remove(handle);
-            world
-                .resource_mut::<AssetServer>()
-                .dependency_graph_mut()
-                .remove_owner(reference);
-            Ok(removed)
-        })
-        .transpose()
-        .map(Option::flatten)
+    let ticket = world.resource::<AssetStates>().prepare_commit(handle)?;
+    let epoch = AssetStates::reserve_removal_epoch()?;
+    let Some(removed) =
+        leases.take_unleased(reference, &mut world.resource_mut::<Assets<T>>(), handle)
+    else {
+        return Ok(None);
+    };
+    let (mut states, mut events) = crate::plugin::publication_resources(world);
+    states.commit_removal(ticket, epoch, &mut events)?;
+    world
+        .resource_mut::<AssetServer>()
+        .dependency_graph_mut()
+        .remove_owner(reference);
+    Ok(Some(removed))
 }
 
 /// Checks that a runtime load still has a usable state and a value in its typed asset storage.
@@ -625,9 +621,8 @@ pub fn evict_runtime_asset<T: Asset>(
 pub fn is_runtime_asset_resident(world: &World, id: AssetHandleId) -> bool {
     world
         .get_resource::<AssetStates>()
-        .and_then(|states| states.published_slot_revision(id))
+        .and_then(|states| states.published_version_in(world, id))
         .is_some()
-        && runtime_asset_slot_revision(world, id).is_some()
 }
 
 /// Returns the exact current typed storage revision, including direct store mutations.
@@ -654,8 +649,8 @@ pub fn runtime_assets_ready(world: &World) -> bool {
             .get_resource::<AssetRequests>()
             .is_none_or(|requests| !requests.has_pending())
         && world.get_resource::<AssetStates>().is_none_or(|states| {
-            states.iter().all(|(_, state)| {
-                state.usable_version().is_some()
+            states.iter().all(|(id, state)| {
+                states.published_version_in(world, id).is_some()
                     || matches!(state.load_state(), crate::LoadState::Removed)
             })
         })
@@ -733,7 +728,7 @@ fn publish_loads(world: &mut World) {
         if pending::contains(world, request.handle) {
             continue;
         }
-        let resident = loader.0.slot_revision(world, request.handle).is_some();
+        let resident = is_runtime_asset_resident(world, request.handle);
         world
             .resource_mut::<AssetStates>()
             .set_loading(request.handle, resident);

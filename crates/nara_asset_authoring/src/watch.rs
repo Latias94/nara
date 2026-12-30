@@ -399,7 +399,7 @@ fn relevant_change(
         {
             ignore_changed = true;
         }
-        if let Some(relative) = relative_under(root, &path)
+        if let Some(relative) = nara_core::vfs::strip_prefix_under(root, &path)
             && !relative.as_os_str().is_empty()
             && relative
                 .components()
@@ -457,32 +457,8 @@ impl DirectoryWatches {
     }
 }
 
-fn relative_under(base: &Path, candidate: &Path) -> Option<PathBuf> {
-    #[cfg(not(windows))]
-    {
-        candidate.strip_prefix(base).ok().map(Path::to_path_buf)
-    }
-    #[cfg(windows)]
-    {
-        let base = nara_core::vfs::strip_verbatim_prefix(base);
-        let candidate = nara_core::vfs::strip_verbatim_prefix(candidate);
-        let mut base_components = base.components();
-        let mut candidate_components = candidate.components();
-        for expected in &mut base_components {
-            let actual = candidate_components.next()?;
-            if !expected
-                .as_os_str()
-                .eq_ignore_ascii_case(actual.as_os_str())
-            {
-                return None;
-            }
-        }
-        Some(candidate_components.as_path().to_path_buf())
-    }
-}
-
 fn directory_suffix(directory: &Path, anchor: &Path) -> notify::Result<PathBuf> {
-    relative_under(anchor, directory)
+    nara_core::vfs::strip_prefix_under(anchor, directory)
         .filter(|suffix| {
             suffix
                 .components()
