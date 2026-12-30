@@ -757,7 +757,7 @@ fn prefab_publish_refuses_a_pending_project_transaction() {
 }
 
 #[test]
-fn variant_only_mount_loads_base_and_added_child_on_open_and_reload() {
+fn variant_only_mount_loads_publishes_and_reloads_base_and_added_child() {
     use nara_scene::authoring::prefab::PrefabVariant;
     let directory = project();
     let assets = directory.path().join("assets");
@@ -823,7 +823,16 @@ fn variant_only_mount_loads_base_and_added_child_on_open_and_reload() {
     ));
     parent.entities[0].name = "New base".into();
     child.entities[0].name = "New child".into();
-    parent.write(assets.join("base.prefab.ron")).unwrap();
+    let catalog = ComponentSchemaCatalog::default();
+    project
+        .write_prefab(base, &parent, &opened, &catalog)
+        .unwrap();
+    let mut expected = opened;
+    expected.insert(base, parent.clone());
+    derived.variant.as_mut().unwrap().added_children[0].name = "Changed mount".into();
+    project
+        .write_prefab(variant, &derived, &expected, &catalog)
+        .unwrap();
     child.write(assets.join("nested.prefab.ron")).unwrap();
     assert_eq!(
         project

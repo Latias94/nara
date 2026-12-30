@@ -30,7 +30,10 @@ pub(super) enum DragAction {
     Orbit3D {
         last: Vec2,
     },
-    Gizmo(TransformTool<GizmoDrag2D, GizmoSelection2D>),
+    Gizmo {
+        tool: TransformTool<GizmoDrag2D, GizmoSelection2D>,
+        layout: ViewportLayout,
+    },
 }
 
 pub(super) struct ActiveDrag {
@@ -89,7 +92,7 @@ impl DragAction {
     /// Gestures projected against a fixed frame must also block camera zoom.
     pub(super) fn captured_layout(&self) -> Option<ViewportLayout> {
         match self {
-            Self::Tiles { layout, .. } => Some(*layout),
+            Self::Tiles { layout, .. } | Self::Gizmo { layout, .. } => Some(*layout),
             Self::Spatial(drag) => Some(drag.layout),
             Self::Marquee { frame, .. } => Some(frame.layout),
             _ => None,
@@ -99,20 +102,13 @@ impl DragAction {
     pub(super) fn cursor(&self) -> CursorIcon {
         match self {
             Self::Pan { .. } | Self::Fly { .. } | Self::Orbit3D { .. } => CursorIcon::Grabbing,
-            Self::Gizmo(_) | Self::Spatial(_) => CursorIcon::Move,
+            Self::Gizmo { .. } | Self::Spatial(_) => CursorIcon::Move,
             Self::Tiles { .. } | Self::Marquee { .. } => CursorIcon::Crosshair,
         }
     }
 
     // Move and release must sample through the same projection and snapping path.
-    pub(super) fn sample(
-        &mut self,
-        ws: &mut Workspace,
-        tree: &UiTree,
-        node: NodeId,
-        point: [f32; 2],
-        snap: GizmoSnap,
-    ) -> bool {
+    pub(super) fn sample(&mut self, ws: &mut Workspace, point: [f32; 2], snap: GizmoSnap) -> bool {
         let documents = (&mut ws.documents).into();
         let outcome = match self {
             Self::Tiles {
@@ -133,12 +129,8 @@ impl DragAction {
             Self::Spatial(drag) => drag
                 .tool
                 .update_preview(documents, (drag.layout.local(point), snap)),
-            Self::Gizmo(tool) => {
-                let Some(bounds) = tree.bounds(node) else {
-                    return false;
-                };
-                let local = PanelPoint(Vec2::new(point[0] - bounds.x, point[1] - bounds.y));
-                tool.update_preview(documents, (local, snap))
+            Self::Gizmo { tool, layout } => {
+                tool.update_preview(documents, (layout.local(point), snap))
             }
             _ => return false,
         };
@@ -161,7 +153,7 @@ impl DragAction {
             Self::Tiles { stroke, .. } => {
                 EditorTool::finish(*stroke, documents, commit).map_err(GizmoTransformError::from)
             }
-            Self::Gizmo(tool) => tool.finish(documents, commit),
+            Self::Gizmo { tool, .. } => tool.finish(documents, commit),
             Self::Spatial(drag) => drag.tool.finish(documents, commit),
             _ => return false,
         };
@@ -227,13 +219,16 @@ impl EditorViewport {
         workspace: &mut Workspace,
         point: PanelPoint,
     ) -> Start {
-        if self.presented_snapshot.as_ref().is_none_or(|frame| {
-            frame.mode != self.mode
-                || frame.stamp != workspace.preview_revision()
-                || Some(frame.stamp) != self.last_revision
-                || frame.selection != workspace.session().selection().entities()
-                || frame.tool != self.tool
-        }) {
+        let Some(frame) = self.presented_snapshot.as_ref() else {
+            self.request_frames(1);
+            return Start::Rejected;
+        };
+        if frame.mode != self.mode
+            || frame.stamp != workspace.preview_revision()
+            || Some(frame.stamp) != self.last_revision
+            || frame.selection != workspace.session().selection().entities()
+            || frame.tool != self.tool
+        {
             self.request_frames(1);
             return Start::Rejected;
         }
@@ -250,7 +245,10 @@ impl EditorViewport {
         match GizmoSelection2D::begin_in_workspace(&mut workspace.documents, id, gizmo, |p| {
             self.scene.world_3d(p)
         }) {
-            Ok(Some(selection)) => Start::Started(DragAction::Gizmo(drag.bind(id, selection))),
+            Ok(Some(selection)) => Start::Started(DragAction::Gizmo {
+                tool: drag.bind(id, selection),
+                layout: frame.layout,
+            }),
             Ok(None) => Start::Miss,
             Err(error) => {
                 workspace.warn(error.to_string());

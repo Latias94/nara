@@ -62,6 +62,13 @@ impl super::flipbook::FlipbookInspector {
 }
 
 impl Transport {
+    fn focused_key(&self, editor: &nara_editor_core::AnimationTimelineSession) -> Option<usize> {
+        let track = editor.selected_track_index()?;
+        let key = editor.selected_key_index(tick(editor.playhead()).as_i64() as u64)?;
+        let implicit = editor.selected_key_count() == 0 && !self.multi;
+        (implicit || editor.key_selected(track, key)).then_some(key)
+    }
+
     fn cursor_time(&self) -> Duration {
         Duration::from_secs_f64(self.cursor / 1000.)
     }
@@ -522,4 +529,107 @@ fn fractional_frame_navigation_and_ping_pong_match_runtime_samples() {
         assert_eq!(panel.transport.frame(), clip.sample(time).index);
     }
     assert_eq!(panel.transport.frame(), 0);
+}
+
+#[cfg(test)]
+fn timeline_fixture(ws: &mut Workspace, name: &str) {
+    let path = nara_core::vfs::VfsPath::new(name).unwrap();
+    std::fs::write(
+        ws.project.asset_directory().join(path.as_str()),
+        r#"(duration_ns: 1000000000, tracks: [
+            (component: "game.Test", path: "a", keyframes: [
+                (time_ns: 0, value: F32(1.0)), (time_ns: 500000000, value: F32(2.0)),
+            ]),
+        ])"#,
+    )
+    .unwrap();
+    ws.selected_asset = Some(path);
+}
+
+#[test]
+fn timeline_inputs_belong_to_the_current_source_and_only_consumed_fields_clear() {
+    use crate::panels::get_str;
+    let (_tmp, mut ws) = crate::workspace::fixture();
+    let mut panel = InspectorPanel::default();
+    let mut store = DataStore::new();
+    InspectorPanel::seed_timeline(&mut store);
+    let time = "nara.anim.time_input";
+    let value = "nara.anim.value_input";
+    timeline_fixture(&mut ws, "first.anim.ron");
+    panel.sync_timeline(&mut store, &ws, 0., true);
+    set_str(&mut store, time, "500");
+    set_str(&mut store, value, "7");
+    panel
+        .run_timeline_command("scrub", &mut store, &mut ws)
+        .unwrap();
+    assert_eq!(get_str(&store, time), Some(""));
+    assert_eq!(get_str(&store, value), Some("7"));
+    set_str(&mut store, time, "123");
+    timeline_fixture(&mut ws, "second.anim.ron");
+    panel.sync_timeline(&mut store, &ws, 0., false);
+    assert_eq!(get_str(&store, time), Some(""));
+    assert_eq!(get_str(&store, value), Some(""));
+    set_str(&mut store, time, "123");
+    set_str(&mut store, value, "bad");
+    assert!(
+        panel
+            .run_timeline_command("value", &mut store, &mut ws)
+            .is_err()
+    );
+    assert_eq!(get_str(&store, value), Some("bad"));
+    set_str(&mut store, value, "7");
+    panel
+        .run_timeline_command("value", &mut store, &mut ws)
+        .unwrap();
+    assert_eq!(get_str(&store, time), Some("123"));
+    assert_eq!(get_str(&store, value), Some(""));
+}
+
+#[test]
+fn playback_refreshes_key_focus_between_keys_and_at_the_next_key() {
+    use crate::panels::get_bool;
+    let (_tmp, mut ws) = crate::workspace::fixture();
+    timeline_fixture(&mut ws, "focus.anim.ron");
+    let mut panel = InspectorPanel::default();
+    let mut store = DataStore::new();
+    InspectorPanel::seed_timeline(&mut store);
+    panel.sync_timeline(&mut store, &ws, 0., true);
+    assert_eq!(panel.transport.selected, Some(0));
+    panel.timeline_command("play", &mut store, &mut ws);
+    for focus in [None, Some(1)] {
+        panel.sync_timeline(&mut store, &ws, 0.25, false);
+        assert!(panel.timeline_playing());
+        assert_eq!(panel.transport.selected, focus);
+        assert_eq!(
+            get_bool(&store, "nara.timeline.single"),
+            Some(focus.is_some())
+        );
+        let lanes = store.path("nara.timeline.lanes");
+        let row = &store.get(lanes).unwrap().as_list().unwrap()[0];
+        let diamonds = row.as_object().unwrap()["diamonds"].as_list().unwrap();
+        for (i, diamond) in diamonds.iter().enumerate() {
+            assert_eq!(
+                diamond.as_object().unwrap()["active"],
+                UiValue::Bool(focus == Some(i))
+            );
+        }
+    }
+    set_str(&mut store, "nara.anim.value_input", "7");
+    panel
+        .run_timeline_command("value", &mut store, &mut ws)
+        .unwrap();
+    let keys = panel
+        .animation
+        .editor
+        .as_ref()
+        .unwrap()
+        .selected_track_keys();
+    assert_eq!(
+        keys[0].value,
+        nara_editor_core::animation_timeline::KeyframeValue::F32(1.)
+    );
+    assert_eq!(
+        keys[1].value,
+        nara_editor_core::animation_timeline::KeyframeValue::F32(7.)
+    );
 }

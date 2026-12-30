@@ -100,9 +100,9 @@ pub(in crate::document) fn revert_to_layer(
 
     // Remap EntityRefs from `target_step`'s local namespace into the consumer's override namespace.
     let outermost_mount_asset = target_step.outermost_asset(&chain);
-    let is_variant_scene = scene.variant.is_some();
+    let scope = OverrideScope::consumer(scene, &without_local, edit.instance);
     let remap_from_target = |val: &mut ComponentValue| -> Result<(), EditorError> {
-        if is_variant_scene {
+        if matches!(scope, OverrideScope::Document) {
             return Ok(());
         }
         remap_references(val, &mut |reference| {
@@ -144,14 +144,18 @@ pub(in crate::document) fn revert_to_layer(
         }
     }
 
-    let immediate_val =
+    let mut immediate_val =
         resolve_consumer_value(scene, &without_local, edit.instance, &edit.path, catalog)?;
+    scope.remap_in_place(&mut immediate_val)?;
     let immediate_matches = if let Some(ref geometry) = target_geometry {
-        let immediate_geom = without_target
+        let mut immediate_geom = without_target
             .components
             .get(edit.path.component())
             .and_then(SceneComponent::value)
             .map(|v| collider::geometry(edit.path.component(), v));
+        if let Some(geometry) = &mut immediate_geom {
+            scope.remap_in_place(geometry)?;
+        }
         nara_reflect::same_representation(&immediate_val, &target_val)
             && immediate_geom
                 .as_ref()
@@ -165,7 +169,6 @@ pub(in crate::document) fn revert_to_layer(
 
     // Immediate parent shadows the target layer; write override(s) restoring `target_val` (and
     // collider geometry companion fields when reverting a collider discriminator).
-    let scope = OverrideScope::consumer(scene, &without_local, edit.instance);
     let assets = scene.assets.clone();
     let context = OverrideContext {
         scope,

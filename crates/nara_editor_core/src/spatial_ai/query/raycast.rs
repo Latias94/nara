@@ -4,15 +4,16 @@ use super::{
     Vec3, project_axes,
 };
 
-fn side_intersection(qa: f32, qb: f32, qc: f32, limit: f32) -> Option<f32> {
-    if qa > 1.0e-10 {
-        let disc = qb * qb - 4.0 * qa * qc;
-        if disc >= 0.0 {
-            let t = (-qb - disc.sqrt()) / (2.0 * qa);
-            return (0.0..=limit).contains(&t).then_some(t);
-        }
-    }
-    None
+fn side_intersections(qa: f32, qb: f32, qc: f32, limit: f32) -> impl Iterator<Item = f32> {
+    let disc = qb * qb - 4.0 * qa * qc;
+    (qa > 1.0e-10 && disc >= 0.0)
+        .then(|| {
+            let root = disc.sqrt();
+            [(-qb - root) / (2.0 * qa), (-qb + root) / (2.0 * qa)]
+        })
+        .into_iter()
+        .flatten()
+        .filter(move |t| (0.0..=limit).contains(t))
 }
 
 pub(super) fn raycast_colliders(
@@ -118,6 +119,10 @@ fn ray_vs_shape(
                     &LocalColliderShape3d::Sphere { center: a, radius },
                 );
             }
+            let closest = a + ab * ((ray.origin() - a).dot(ab) / len_sq).clamp(0.0, 1.0);
+            if (ray.origin() - closest).length_squared() <= radius * radius {
+                return Some((0.0, ray.origin(), -ray.direction()));
+            }
             let axis = ab / len_sq.sqrt();
             let height = len_sq.sqrt();
             let mut best: Option<(f32, Vec3, Vec3)> = None;
@@ -129,7 +134,7 @@ fn ray_vs_shape(
             let qa = d_perp.dot(d_perp);
             let qb = 2.0 * oa_perp.dot(d_perp);
             let qc = oa_perp.dot(oa_perp) - radius * radius;
-            if let Some(t) = side_intersection(qa, qb, qc, max_distance) {
+            for t in side_intersections(qa, qb, qc, max_distance) {
                 let pt = ray.point_at(t);
                 let proj = (pt - a).dot(axis);
                 if (0.0..=height).contains(&proj) {
@@ -137,6 +142,7 @@ fn ray_vs_shape(
                         .try_normalize()
                         .unwrap_or(-ray.direction());
                     best = Some((t, pt, normal));
+                    break;
                 }
             }
             // End hemispheres.
@@ -168,7 +174,10 @@ fn ray_vs_shape(
             let qa = ld.x * ld.x + ld.z * ld.z;
             let qb = 2.0 * (lo.x * ld.x + lo.z * ld.z);
             let qc = lo.x * lo.x + lo.z * lo.z - radius * radius;
-            if let Some(t) = side_intersection(qa, qb, qc, max_distance) {
+            if qc <= 0.0 && lo.y.abs() <= half_height {
+                return Some((0.0, ray.origin(), -ray.direction()));
+            }
+            for t in side_intersections(qa, qb, qc, max_distance) {
                 let y = lo.y + ld.y * t;
                 if y.abs() <= half_height {
                     let lx = lo.x + ld.x * t;
@@ -177,6 +186,7 @@ fn ray_vs_shape(
                         .try_normalize()
                         .unwrap_or(-ray.direction());
                     best = Some((t, ray.point_at(t), normal));
+                    break;
                 }
             }
             // Top & bottom caps.

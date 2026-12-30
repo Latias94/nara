@@ -136,3 +136,28 @@ fn asset_reference_drafts_preserve_source_and_explicit_product_ids() {
         assert!(parse_scalar(&stable, &text).is_err());
     }
 }
+
+#[test]
+fn optional_packed_arrays_distinguish_none_from_some_empty() {
+    use nara_editor_core::value_draft::array_text;
+    for (kind, empty) in [
+        (
+            ComponentValueKind::PackedU32,
+            ComponentValue::PackedU32(vec![]),
+        ),
+        (
+            ComponentValueKind::PackedF32,
+            ComponentValue::PackedF32(vec![]),
+        ),
+    ] {
+        let inner = ComponentValueShape::scalar(kind);
+        assert!(array_text(&inner));
+        let shape = ComponentValueShape::optional(inner);
+        assert!(!array_text(&shape));
+        for value in [ComponentValue::Null, empty] {
+            let draft = ValueDraft::from_value(&shape, Some(&value));
+            assert!(matches!(draft, ValueDraft::Optional { .. }));
+            assert_eq!(draft.value(&shape).unwrap(), value);
+        }
+    }
+}

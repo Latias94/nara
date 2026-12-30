@@ -514,6 +514,11 @@ fn relay_curve_insertion_is_one_undo_and_round_trips_with_disk_guard() {
             time_ms: 800,
         })
         .unwrap();
+    editor.select_key(0, 0, false).unwrap();
+    editor
+        .select_key(0, tick(Duration::from_millis(800)).as_i64() as u64, true)
+        .unwrap();
+    let selection = editor.selection_addresses().unwrap();
     let sampled = original.tracks()[0].sample(Duration::from_millis(800));
     assert_eq!(&editor.selected_track_keys()[1].value, sampled.as_ref());
     let value = KeyframeValue::Vec3(Vec3::new(1.30, 0.90, 1.0));
@@ -525,6 +530,8 @@ fn relay_curve_insertion_is_one_undo_and_round_trips_with_disk_guard() {
         })
         .unwrap();
     let edited = editor.to_clip().unwrap();
+    assert_eq!(editor.selection_addresses().unwrap(), selection);
+    assert!(editor.key_selected(0, 1));
     assert_eq!(edited.tracks()[0].keyframes()[1].value, value);
     assert_eq!(edited.tracks()[0].keyframes()[1].easing, Easing::SineInOut);
     assert_eq!(edited.mode(), PropertyPlaybackMode::PingPong);
@@ -722,4 +729,34 @@ fn rejected_channel_edit_keeps_provisional_insert_and_duration_in_one_step() {
     assert!(!editor.can_undo());
     assert!(editor.redo().unwrap());
     assert_eq!(editor.clip(), &after);
+}
+
+#[test]
+fn failed_coalesced_commit_restores_insert_and_ordered_key_selection() {
+    let mut editor = session();
+    let at = Duration::from_millis(250);
+    editor
+        .apply(InsertAt {
+            track_index: 0,
+            time: at,
+        })
+        .unwrap();
+    editor
+        .select_key(0, tick(at).as_i64() as u64, false)
+        .unwrap();
+    let before = editor.to_clip().unwrap();
+    // Fail settings diff after the internal undo, before applying the replacement.
+    let settings = editor.settings;
+    editor.settings = editor.markers;
+    let change = SetKeyValue {
+        track_index: 0,
+        key_index: 1,
+        value: KeyframeValue::F32(8.),
+    };
+    assert!(matches!(editor.apply(change), Err(Error::InvalidBinding)));
+    editor.settings = settings;
+    assert_eq!(editor.to_clip().unwrap(), before);
+    assert_eq!(editor.selected_key_count(), 1);
+    assert!(editor.key_selected(0, 1));
+    assert!(!editor.can_redo());
 }

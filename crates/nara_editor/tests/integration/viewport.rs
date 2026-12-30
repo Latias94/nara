@@ -487,10 +487,7 @@ fn secondary_release_keeps_drag_open_and_primary_release_samples_final_position(
     nara_editor::blueprints::with_workbench_stack(exercise_interleaved_buttons).unwrap();
 }
 
-fn exercise_interleaved_buttons() {
-    let (_copy, mut ws) = super::projects::fixture();
-    let entity = ws.create(Vec2::ZERO, None, None).unwrap();
-    assert!(ws.save(0).failures.is_empty());
+fn planar_viewport(ws: &Workspace) -> EditorViewport {
     let mut viewport = EditorViewport::new().unwrap();
     let assets = PreviewAssets::load(
         ws.session().preview_scene(),
@@ -507,6 +504,14 @@ fn exercise_interleaved_buttons() {
     );
     assert!(viewport.last_error.is_none(), "{:?}", viewport.last_error);
 
+    viewport
+}
+
+fn exercise_interleaved_buttons() {
+    let (_copy, mut ws) = super::projects::fixture();
+    let entity = ws.create(Vec2::ZERO, None, None).unwrap();
+    assert!(ws.save(0).failures.is_empty());
+    let mut viewport = planar_viewport(&ws);
     let (mut ui, _mount, node) = scene_pane();
     let bounds = ui.tree.bounds(node).unwrap();
     viewport.camera_2d = ViewportCamera2D::new(
@@ -767,6 +772,50 @@ impl SpatialPane {
             },
         );
     }
+}
+
+#[test]
+fn planar_drag_blocks_zoom_and_rolls_back_on_layout_change() {
+    nara_editor::blueprints::with_workbench_stack(|| {
+        let (_copy, mut ws) = super::projects::fixture();
+        ws.create(Vec2::ZERO, None, None).unwrap();
+        let doc = ws.active_tab().id;
+        let depth = ws.documents.undo_status(doc).depth;
+        let before = ws.session().preview_scene().clone();
+        let (ui, mount, node) = scene_pane();
+        let layout = read_layout(&ui.tree, node, 1.).unwrap();
+        let mut viewport = planar_viewport(&ws);
+        viewport.camera_2d =
+            ViewportCamera2D::new(layout.size, WorldPoint(Vec2::ZERO), 1.).unwrap();
+        viewport.present_headless(ws.session(), layout).unwrap();
+        let mut pane = SpatialPane {
+            viewport,
+            ui,
+            _mount: mount,
+            node,
+            center: layout.origin + layout.size.as_vec2() * 0.5,
+        };
+        pane.press(&mut ws, PointerButton::Primary, Vec2::ZERO);
+        pane.move_by(&mut ws, Vec2::X * 40.);
+        assert_ne!(ws.session().preview_scene(), &before);
+        let camera = pane.viewport.camera_2d;
+        let wheel = InputEvent::Wheel {
+            id: PointerId::Mouse,
+            point: pane.center.to_array(),
+            delta: [0., 120.],
+            modifiers: Default::default(),
+        };
+        assert!(pane.send(&mut ws, wheel).consumed);
+        assert_eq!(pane.viewport.camera_2d, camera);
+        assert!(
+            pane.viewport
+                .cancel_if_resized(&mut pane.ui.tree, node, 2., &mut ws)
+        );
+        assert_eq!(ws.session().preview_scene(), &before);
+        assert_eq!(ws.documents.undo_status(doc).depth, depth);
+        assert!(!ws.session().gesture_active());
+    })
+    .unwrap();
 }
 
 #[test]

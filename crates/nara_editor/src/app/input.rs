@@ -784,24 +784,6 @@ impl EditorApp {
                                 mutated = true;
                             }
                         }
-                        action
-                            if action.starts_with("nara.inspector.")
-                                || matches!(
-                                    action,
-                                    "nara.import.edit"
-                                        | "nara.flipbook.edit"
-                                        | "nara.assets.manage"
-                                        | "nara.timeline.command"
-                                ) =>
-                        {
-                            mutated |= self.inspector_trigger(
-                                id,
-                                ui,
-                                action,
-                                payload.as_ref().and_then(UiValue::as_str),
-                                &mut commands,
-                            );
-                        }
                         "nara.assets.select" => {
                             if let (Some(key), Some(ws)) = (
                                 payload.as_ref().and_then(UiValue::as_u64),
@@ -960,7 +942,17 @@ impl EditorApp {
                                 mutated = true;
                             }
                         }
-                        _ => {}
+                        action => {
+                            mutated |= self
+                                .inspector_trigger(
+                                    id,
+                                    ui,
+                                    action,
+                                    payload.as_ref().and_then(UiValue::as_str),
+                                    &mut commands,
+                                )
+                                .unwrap_or(false);
+                        }
                     }
                 }
                 UiAction::SetPath {

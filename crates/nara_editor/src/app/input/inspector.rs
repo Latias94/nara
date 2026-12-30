@@ -1,14 +1,15 @@
 use super::*;
 
 impl EditorApp {
-    pub(super) fn inspector_trigger(
+    /// Returns whether the handler mutated editor state, or None for unrelated triggers.
+    pub(in crate::app) fn inspector_trigger(
         &mut self,
         id: SurfaceId,
         ui: &mut HostedSurface,
         name: &str,
         payload: Option<&str>,
         commands: &mut Vec<HostCommand>,
-    ) -> bool {
+    ) -> Option<bool> {
         let mut mutated = false;
         match name {
             "nara.inspector.link" => {
@@ -48,7 +49,7 @@ impl EditorApp {
                     let shape = match shape {
                         "box" => nara_editor_core::Collider2dShape::Box,
                         "circle" => nara_editor_core::Collider2dShape::Circle,
-                        _ => return false,
+                        _ => return Some(false),
                     };
                     mutated |= self.inspector_panel.switch_collider_2d(shape, ws);
                 }
@@ -66,7 +67,7 @@ impl EditorApp {
                     } else {
                         let Some(path) = payload.and_then(|s| nara_core::vfs::VfsPath::new(s).ok())
                         else {
-                            return false;
+                            return Some(false);
                         };
                         Some(path)
                     };
@@ -153,7 +154,7 @@ impl EditorApp {
                         commands::animation_graph::update(ws, &mut ui.store, 0., Some(action));
                         self.panels.mark(ANIMATION);
                         commands.push(HostCommand::Redraw(ANIMATION));
-                        return false;
+                        return Some(false);
                     }
                     self.inspector_panel
                         .timeline_command(action, &mut ui.store, ws);
@@ -166,12 +167,11 @@ impl EditorApp {
                 }
             }
             name if id == INSPECTOR => {
-                if let Some(action) = name.strip_prefix("nara.inspector.anim.") {
-                    mutated |= self.animation_command(action, payload, &mut ui.store);
-                }
+                let action = name.strip_prefix("nara.inspector.anim.")?;
+                mutated |= self.animation_command(action, payload, &mut ui.store);
             }
-            _ => {}
+            _ => return None,
         }
-        mutated
+        Some(mutated)
     }
 }

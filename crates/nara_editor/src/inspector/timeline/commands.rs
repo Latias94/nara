@@ -147,7 +147,7 @@ impl InspectorPanel {
                 } else {
                     let id = key.parse()?;
                     editor.select_key(index, id, t.multi)?;
-                    t.selected = editor.selected_key_index(id);
+                    t.selected = t.focused_key(editor);
                     t.cursor = millis(editor.playhead());
                 }
                 return Ok(());
@@ -189,9 +189,10 @@ impl InspectorPanel {
             if input || matches!(action, "prev" | "next") {
                 t.returning = false;
             }
-            if input {
-                set_str(store, "nara.anim.time_input", "");
+            if action == "value" {
                 set_str(store, "nara.anim.value_input", "");
+            } else if input {
+                set_str(store, "nara.anim.time_input", "");
             }
         } else if let Some(editor) = &mut self.flipbook.editor {
             let mut seek = match action {
@@ -252,8 +253,8 @@ impl Transport {
             "scrub" => Ok(Cmd::SetPlayhead(time)),
             "add" => Ok(Cmd::InsertAt { track_index, time }),
             _ => {
-                let key_index = editor
-                    .selected_key_index(tick(editor.playhead()).as_i64() as u64)
+                let key_index = self
+                    .focused_key(editor)
                     .ok_or_else(|| anyhow::anyhow!("Select a keyframe"))?;
                 if action == "move" {
                     return Ok(Cmd::MoveTo {

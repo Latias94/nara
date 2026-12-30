@@ -3,7 +3,7 @@
 use std::{borrow::Cow, collections::BTreeSet};
 
 use nara_reflect::ComponentSchemaCatalog;
-use nara_scene::authoring::{SceneDocument, prefab::expand_prefabs_for_editor};
+use nara_scene::authoring::{SceneDocument, prefab::expand_prefab_variant_for_editor};
 
 use super::*;
 use crate::{
@@ -166,7 +166,7 @@ impl EditorProject {
             let (dependent_path, _, source) = files
                 .get(&asset)
                 .ok_or(ProjectError::MissingDocument(asset))?;
-            let expanded = expand_prefabs_for_editor(source, catalog, |target| {
+            let expanded = expand_prefab_variant_for_editor(asset, source, catalog, |target| {
                 files
                     .get(&target)
                     .filter(|(_, is_prefab, _)| *is_prefab)

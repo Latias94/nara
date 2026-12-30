@@ -214,7 +214,7 @@ impl EditorViewport {
                             let _ = self.camera_3d.orbit(delta(last));
                             true
                         }
-                        action => action.sample(workspace, tree, viewport_node, *point, snap),
+                        action => action.sample(workspace, *point, snap),
                     };
                     changed |= moved;
                     self.dirty |= moved;
@@ -237,13 +237,9 @@ impl EditorViewport {
                                 changed = true;
                             }
                         } else {
-                            active.action.sample(
-                                workspace,
-                                tree,
-                                viewport_node,
-                                *point,
-                                self.gizmo_snap(shift),
-                            );
+                            active
+                                .action
+                                .sample(workspace, *point, self.gizmo_snap(shift));
                         }
                     }
                     if active.release(
