@@ -1004,3 +1004,67 @@ fn full_history_pool_preserves_resized_original_on_recording_failure() {
     assert!(previous.history_valid);
     assert_eq!(previous.prev_residency, Some(original));
 }
+
+#[test]
+fn new_history_and_field_pairs_share_admission_before_allocation() {
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = wgpu::Backends::NOOP;
+    descriptor.backend_options.noop = wgpu::NoopBackendOptions::enabled();
+    let gpu = GpuContext::request(wgpu::Instance::new(descriptor), None).unwrap();
+    let world = nara_ecs::World::new();
+    let mut resources = GpuFrameResources::new(&gpu);
+    let desc = PooledTextureDescriptor::target(
+        Extent2d::new(8, 8).unwrap(),
+        wgpu::TextureFormat::Rgba8Unorm,
+    );
+    let key = PersistentTextureKey {
+        view: RenderViewId::try_acquire().unwrap(),
+        slot: "test.history",
+        target: RenderTarget::PrimaryWindow,
+    };
+    let field = crate::gpu::GraphResourceKey::new("test", "field");
+    let bytes = resources
+        .submission_fields
+        .check_updates(
+            world.id(),
+            gpu.epoch(),
+            |_| true,
+            [(field, desc)].into_iter(),
+            std::iter::empty(),
+        )
+        .unwrap();
+    assert_eq!(bytes, 512);
+    assert!(matches!(
+        resources.admit_submission_bytes(bytes, Some(511)),
+        Err(WgpuRenderError::ByteBudget {
+            requested: 512,
+            limit: 511,
+            ..
+        })
+    ));
+    resources.admit_submission_bytes(bytes, Some(1023)).unwrap();
+    let mut group = HistoryGroup {
+        requests: vec![(key, desc), (key, desc)],
+        optional: false,
+    };
+    assert!(matches!(
+        resources.plan_history(&gpu, world.id(), std::iter::once(&group)),
+        Err(WgpuRenderError::ByteBudget {
+            requested: 1024,
+            limit: 1023,
+            ..
+        })
+    ));
+    group.optional = true;
+    resources
+        .plan_history(&gpu, world.id(), std::iter::once(&group))
+        .unwrap();
+    assert!(resources.skipped_history.contains(&key));
+    assert_eq!(resources.persistent_textures.stats().created, 0);
+    assert_eq!(resources.submission_fields.active_textures(), 0);
+    resources.admit_submission_bytes(bytes, Some(1024)).unwrap();
+    resources
+        .plan_history(&gpu, world.id(), std::iter::once(&group))
+        .unwrap();
+    assert_eq!(resources.planned_history.len(), 1);
+}

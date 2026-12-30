@@ -390,6 +390,7 @@ pub const HDR_SCENE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Flo
 #[derive(Default)]
 pub(super) struct SceneComposite {
     native: Option<NativePostProcess>,
+    present: Option<PresentPass>,
 }
 
 impl SceneComposite {
@@ -412,6 +413,10 @@ impl SceneComposite {
     }
 
     pub(super) fn begin_frame(&mut self) {
+        if let Some(present) = &mut self.present {
+            present.frame = present.frame.saturating_add(1);
+            present.sources.prune(present.frame);
+        }
         if let Some(native) = &mut self.native {
             native.bindings.begin_frame();
         }
@@ -429,20 +434,20 @@ impl SceneComposite {
         source: RenderTargetView<'_>,
         target: RenderTargetView<'_>,
     ) {
-        let native = self
-            .native
-            .get_or_insert_with(|| NativePostProcess::new(context.device));
-        let pipeline = native.presentation.entry(target.format).or_insert_with(|| {
-            let shader = context
-                .device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("nara_present_srgb"),
-                    source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::PRESENT_SRGB.into()),
-                });
+        let device = context.device;
+        if self
+            .present
+            .as_ref()
+            .is_some_and(|pass| &pass.device != device)
+        {
+            self.present = None;
+        }
+        let present = self.present.get_or_insert_with(|| PresentPass::new(device));
+        let pipeline = present.pipelines.entry(target.format).or_insert_with(|| {
             FullscreenPipeline::new(
-                context.device,
-                &shader,
-                &native.bindings.layouts.sample,
+                device,
+                &present.shader,
+                &present.layout,
                 target.format,
                 "nara_present_srgb",
                 ["vs_main", "fs_present"],
@@ -450,8 +455,12 @@ impl SceneComposite {
                 context.pipeline_cache(),
             )
         });
-        let source = native.bindings.texture(context, source.view);
-        pipeline.draw_to(context.encoder, target.view, &[&source]);
+        let source = present
+            .sources
+            .get_or_create(source.view, present.frame, || {
+                pipeline::bind_unfiltered_texture(&present.texture, device, source.view)
+            });
+        pipeline.draw_to(context.encoder, target.view, &[source]);
         context.record_draw_calls(1);
     }
 
@@ -589,11 +598,45 @@ fn set_scissor(pass: &mut wgpu::RenderPass<'_>, viewport: ViewportRect) {
     );
 }
 
+/// Immutable UNORM presentation only loads texels from group zero.
+struct PresentPass {
+    device: wgpu::Device,
+    texture: wgpu::BindGroupLayout,
+    layout: wgpu::PipelineLayout,
+    shader: wgpu::ShaderModule,
+    pipelines: HashMap<wgpu::TextureFormat, FullscreenPipeline>,
+    sources: BindingCache<wgpu::TextureView, wgpu::BindGroup>,
+    frame: u64,
+}
+
+impl PresentPass {
+    fn new(device: &wgpu::Device) -> Self {
+        let texture = pipeline::unfiltered_layout(device);
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("nara_present_srgb"),
+            bind_group_layouts: &[Some(&texture)],
+            immediate_size: 0,
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("nara_present_srgb"),
+            source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::PRESENT_SRGB.into()),
+        });
+        Self {
+            device: device.clone(),
+            texture,
+            layout,
+            shader,
+            pipelines: HashMap::new(),
+            sources: BindingCache::default(),
+            frame: 0,
+        }
+    }
+}
+
 struct NativePostProcess {
     device: wgpu::Device,
     shader: wgpu::ShaderModule,
     bloom: BloomPipelines,
-    presentation: HashMap<wgpu::TextureFormat, FullscreenPipeline>,
     copies: HashMap<(wgpu::TextureFormat, bool), FullscreenPipeline>,
     composites: HashMap<(wgpu::TextureFormat, CompositeKind, bool), FullscreenPipeline>,
     bindings: PostProcessBindings,
@@ -609,7 +652,6 @@ impl NativePostProcess {
                 source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::POST_PROCESS.into()),
             }),
             bloom: BloomPipelines::default(),
-            presentation: HashMap::new(),
             copies: HashMap::new(),
             composites: HashMap::new(),
             bindings: PostProcessBindings::new(device),

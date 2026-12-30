@@ -637,7 +637,7 @@ fn synthetic_adapter_matrix_admits_exact_stage_layouts() {
                 color_bytes_per_sample: 8,
                 ..Default::default()
             };
-            let result = layout.check_against_device(&limits, flags);
+            let result = layout.check_against_device(&limits, flags, wgpu::Features::empty());
             if required <= buffers {
                 result.unwrap();
             } else {
@@ -657,7 +657,7 @@ fn synthetic_adapter_matrix_admits_exact_stage_layouts() {
             ..Default::default()
         };
         assert!(matches!(
-            excess.check_against_device(&limits, flags),
+            excess.check_against_device(&limits, flags, wgpu::Features::empty()),
             Err(PipelineRequirementViolation::ColorAttachments { .. })
         ));
     }
@@ -680,7 +680,7 @@ fn stage_flags_and_non_binding_limits_are_independent() {
             ..Default::default()
         };
         assert_eq!(
-            layout.check_against_device(&Limits::default(), flags),
+            layout.check_against_device(&Limits::default(), flags, wgpu::Features::empty()),
             Err(error)
         );
         assert!(
@@ -796,4 +796,205 @@ fn mandatory_features_survive_disabled_native_submission_or_fail_explicitly() {
     assert!(
         validate_native_request(&cpu, F::MULTI_DRAW_INDIRECT_COUNT, F::all(), &limits).is_err()
     );
+}
+
+#[test]
+fn writable_storage_requires_stage_support_and_shares_the_read_limit() {
+    use crate::gpu::{
+        PipelineRequirementViolation as Error, PipelineRequirements, StageLimit, StageRequirements,
+    };
+    use wgpu::{DownlevelFlags as Flags, Features, Limits};
+    let limits = Limits::default();
+    let flags = Flags::all() - Flags::FRAGMENT_WRITABLE_STORAGE;
+    let read = StageRequirements {
+        storage_buffers: 1,
+        storage_textures: 1,
+        ..Default::default()
+    };
+    let mut layout = PipelineRequirements {
+        vertex: read,
+        fragment: read,
+        ..Default::default()
+    };
+    layout
+        .check_against_device(&limits, flags, Features::empty())
+        .unwrap();
+    assert!(
+        matches!(validate_core(&limits, flags), Err(WgpuRenderError::Device(reason)) if reason.contains("FRAGMENT_WRITABLE_STORAGE"))
+    );
+    for (buffers, textures) in [(1, 0), (0, 1)] {
+        let write = StageRequirements {
+            writable_storage_buffers: buffers,
+            writable_storage_textures: textures,
+            ..read
+        };
+        layout.fragment = write;
+        assert_eq!(
+            layout.check_against_device(&limits, flags, Features::empty()),
+            Err(Error::FragmentWritableStorage)
+        );
+        layout.vertex = write;
+        assert_eq!(
+            layout.check_against_device(&limits, Flags::all(), Features::empty()),
+            Err(Error::VertexWritableStorage)
+        );
+        layout
+            .check_against_device(&limits, Flags::all(), Features::VERTEX_WRITABLE_STORAGE)
+            .unwrap();
+        layout.vertex = read;
+    }
+    layout.fragment.storage_textures = limits.max_storage_textures_per_shader_stage;
+    assert!(
+        matches!(layout.check_against_device(&limits, Flags::all(), Features::empty()), Err(Error::Stage(_, err)) if err.limit == StageLimit::StorageTextures)
+    );
+}
+
+#[test]
+fn layout_limits_count_shared_bindings_once_and_bound_sparse_indices() {
+    use crate::gpu::{
+        PipelineRequirementViolation as Error, PipelineRequirements, StageRequirements,
+    };
+    let limits = wgpu::Limits {
+        max_dynamic_uniform_buffers_per_pipeline_layout: 1,
+        max_dynamic_storage_buffers_per_pipeline_layout: 1,
+        max_vertex_buffers: 2,
+        max_bind_groups_plus_vertex_buffers: 3,
+        max_bindings_per_bind_group: 8,
+        ..Default::default()
+    };
+    let caps = device_capability_limits(
+        &limits,
+        wgpu::DownlevelFlags::all(),
+        wgpu::Features::empty(),
+    );
+    let shared = StageRequirements {
+        uniform_buffers: 1,
+        storage_buffers: 1,
+        ..Default::default()
+    };
+    let base = PipelineRequirements {
+        vertex: shared,
+        fragment: shared,
+        bind_groups: 1,
+        vertex_buffers: 2,
+        dynamic_uniform_buffers: 1,
+        dynamic_storage_buffers: 1,
+        max_binding_index: Some(7),
+        ..Default::default()
+    };
+    base.check(&caps).unwrap();
+    for (layout, error) in [
+        (
+            PipelineRequirements {
+                dynamic_uniform_buffers: 2,
+                ..base
+            },
+            Error::DynamicUniformBuffers {
+                required: 2,
+                available: 1,
+            },
+        ),
+        (
+            PipelineRequirements {
+                dynamic_storage_buffers: 2,
+                ..base
+            },
+            Error::DynamicStorageBuffers {
+                required: 2,
+                available: 1,
+            },
+        ),
+        (
+            PipelineRequirements {
+                vertex_buffers: 3,
+                ..base
+            },
+            Error::VertexBuffers {
+                required: 3,
+                available: 2,
+            },
+        ),
+        (
+            PipelineRequirements {
+                bind_groups: 2,
+                ..base
+            },
+            Error::BindGroupsPlusVertexBuffers {
+                required: 4,
+                available: 3,
+            },
+        ),
+        (
+            PipelineRequirements {
+                max_binding_index: Some(8),
+                ..base
+            },
+            Error::BindingIndex {
+                index: 8,
+                exclusive_limit: 8,
+            },
+        ),
+    ] {
+        assert_eq!(layout.check(&caps), Err(error));
+    }
+}
+
+#[test]
+fn generic_optional_features_never_enable_experimental_ray_queries() {
+    use wgpu::Features as F;
+    let requested = F::EXPERIMENTAL_RAY_QUERY | F::TEXTURE_COMPRESSION_BC | F::TIMESTAMP_QUERY;
+    let supported = requested - F::TIMESTAMP_QUERY;
+    assert_eq!(
+        stable_optional_features(supported, requested),
+        F::TEXTURE_COMPRESSION_BC
+    );
+}
+
+#[test]
+fn transient_backing_requires_a_metal_memoryless_guarantee() {
+    let mut slot = crate::gpu::PooledTextureDescriptor::target(
+        crate::Extent2d::new(8, 8).unwrap(),
+        wgpu::TextureFormat::Rgba8Unorm,
+    );
+    slot.usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TRANSIENT_ATTACHMENT;
+    for (backend, hint, bytes) in [
+        (wgpu::Backend::Metal, true, 0),
+        (wgpu::Backend::Metal, false, 256),
+        (wgpu::Backend::Vulkan, true, 256),
+    ] {
+        let mut info = adapter(backend, wgpu::DeviceType::IntegratedGpu, "", "");
+        info.transient_saves_memory = Some(hint);
+        assert_eq!(slot.backing_bytes(guarantees_memoryless(&info)), bytes);
+    }
+}
+
+#[test]
+fn msaa_obeys_device_format_guarantees_and_usage() {
+    use wgpu::{Features, TextureFormat as F};
+    let features = Features::empty();
+    for format in [
+        F::R32Float,
+        F::Rgba8Uint,
+        F::Rgba8Sint,
+        F::Depth32FloatStencil8,
+    ] {
+        assert!(
+            !supports_attachment_msaa_4x(
+                features,
+                format,
+                format.guaranteed_format_features(features)
+            ),
+            "{format:?}"
+        );
+    }
+    let mut caps = F::Rgba8Unorm.guaranteed_format_features(features);
+    assert!(supports_attachment_msaa_4x(features, F::Rgba8Unorm, caps));
+    assert!(!supports_attachment_msaa_4x(
+        features,
+        F::Depth32FloatStencil8,
+        caps
+    ));
+    caps.allowed_usages
+        .remove(wgpu::TextureUsages::RENDER_ATTACHMENT);
+    assert!(!supports_attachment_msaa_4x(features, F::Rgba8Unorm, caps));
 }

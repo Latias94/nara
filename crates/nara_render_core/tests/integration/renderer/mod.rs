@@ -1369,6 +1369,8 @@ fn immutable_unorm_window_encodes_linear_gray_after_graph_admission() {
     use nara_render_core::gpu::RenderMemoryBudget;
     let mut renderer = gpu();
     let gpu = renderer.context().clone();
+    let info = gpu.adapter().get_info();
+    eprintln!("Immutable UNORM on {:?} {}", info.backend, info.name);
     let extent = Extent2d::new(8, 8).unwrap();
     let mut world = World::new();
     let packet = window_packet(extent, None, Color::rgb(0.5, 0.18, 0.0));

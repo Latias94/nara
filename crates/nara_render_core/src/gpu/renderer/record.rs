@@ -110,7 +110,7 @@ impl Renderer {
                     encoder: recording.encoder,
                     work: recording.work,
                     resources: &mut self.resources,
-                    remaining: plan.new_leases,
+                    remaining: *plan,
                     committed: entry.state.committed.as_ref().map(|(output, _)| output),
                 };
                 let production = inputs.produce(entry.producer.as_mut(), &mut context)?;
@@ -177,10 +177,7 @@ impl Renderer {
             };
             let lease = self.resources.textures.acquire(
                 &self.context,
-                PooledTextureDescriptor::target(
-                    packet.extent(),
-                    WgpuImageOutput::format_for(packet),
-                ),
+                PooledTextureDescriptor::image_output(packet),
                 recording.work,
             )?;
             Some((packet, WgpuImageOutput::new(lease)?))

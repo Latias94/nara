@@ -483,11 +483,13 @@ impl ComputePipelineSpec<'_> {
             sampled_textures,
             storage_textures,
             samplers,
+            ..Default::default()
         };
         stage
             .check(&super::device_capability_limits(
                 &limits,
                 wgpu::DownlevelFlags::COMPUTE_SHADERS,
+                wgpu::Features::empty(),
             ))
             .map_err(|error| {
                 WgpuRenderError::Capacity(match error.limit {

@@ -2,11 +2,14 @@
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StageRequirements {
+    /// Read-only and writable bindings share the stage limit.
     pub storage_buffers: u32,
+    pub writable_storage_buffers: u32,
     pub sampled_textures: u32,
     pub uniform_buffers: u32,
     pub samplers: u32,
     pub storage_textures: u32,
+    pub writable_storage_textures: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -17,6 +20,12 @@ pub struct PipelineRequirements {
     pub bind_groups: u32,
     pub color_attachments: u32,
     pub color_bytes_per_sample: u32,
+    /// Count dynamic bindings once per layout, regardless of visibility.
+    pub dynamic_uniform_buffers: u32,
+    pub dynamic_storage_buffers: u32,
+    pub vertex_buffers: u32,
+    /// Highest binding number across all groups, including sparse layouts.
+    pub max_binding_index: Option<u32>,
     pub requires_vertex_storage: bool,
     pub requires_fragment_storage: bool,
     pub requires_compute: bool,
@@ -30,6 +39,13 @@ pub struct DeviceCapabilityLimits {
     pub bind_groups: u32,
     pub color_attachments: u32,
     pub color_bytes_per_sample: u32,
+    pub dynamic_uniform_buffers: u32,
+    pub dynamic_storage_buffers: u32,
+    pub vertex_buffers: u32,
+    pub max_bind_groups_plus_vertex_buffers: u32,
+    pub max_bindings_per_bind_group: u32,
+    pub vertex_writable_storage: bool,
+    pub fragment_writable_storage: bool,
     pub vertex_storage: bool,
     pub fragment_storage: bool,
     pub compute: bool,
@@ -65,6 +81,13 @@ pub enum PipelineRequirementViolation {
     BindGroups { required: u32, available: u32 },
     ColorAttachments { required: u32, available: u32 },
     ColorBytesPerSample { required: u32, available: u32 },
+    DynamicUniformBuffers { required: u32, available: u32 },
+    DynamicStorageBuffers { required: u32, available: u32 },
+    VertexBuffers { required: u32, available: u32 },
+    BindGroupsPlusVertexBuffers { required: u64, available: u32 },
+    BindingIndex { index: u32, exclusive_limit: u32 },
+    VertexWritableStorage,
+    FragmentWritableStorage,
     VertexStorage,
     FragmentStorage,
     Compute,
@@ -72,21 +95,31 @@ pub enum PipelineRequirementViolation {
 
 impl StageRequirements {
     fn uses_storage(self) -> bool {
-        self.storage_buffers != 0 || self.storage_textures != 0
+        self.storage_buffers != 0 || self.storage_textures != 0 || self.writes_storage()
+    }
+
+    fn writes_storage(self) -> bool {
+        self.writable_storage_buffers != 0 || self.writable_storage_textures != 0
     }
 
     pub fn check(self, limits: &DeviceCapabilityLimits) -> Result<(), StageLimitViolation> {
         use StageLimit::*;
         let max = limits.per_stage;
+        let buffers = self
+            .storage_buffers
+            .saturating_add(self.writable_storage_buffers);
+        let textures = self
+            .storage_textures
+            .saturating_add(self.writable_storage_textures);
         for (limit, required, available) in [
-            (StorageBuffers, self.storage_buffers, max.storage_buffers),
+            (StorageBuffers, buffers, max.storage_buffers),
             (SampledTextures, self.sampled_textures, max.sampled_textures),
             (UniformBuffers, self.uniform_buffers, max.uniform_buffers),
             (Samplers, self.samplers, max.samplers),
-            (StorageTextures, self.storage_textures, max.storage_textures),
+            (StorageTextures, textures, max.storage_textures),
             (
                 CombinedBuffers,
-                self.storage_buffers.saturating_add(self.uniform_buffers),
+                buffers.saturating_add(self.uniform_buffers),
                 limits.combined_buffers.unwrap_or(u32::MAX),
             ),
         ] {
@@ -116,6 +149,12 @@ impl PipelineRequirements {
         {
             return Err(FragmentStorage);
         }
+        if self.vertex.writes_storage() && !limits.vertex_writable_storage {
+            return Err(VertexWritableStorage);
+        }
+        if self.fragment.writes_storage() && !limits.fragment_writable_storage {
+            return Err(FragmentWritableStorage);
+        }
         if (self.requires_compute || self.compute != StageRequirements::default())
             && !limits.compute
         {
@@ -125,6 +164,39 @@ impl PipelineRequirements {
             return Err(BindGroups {
                 required: self.bind_groups,
                 available: limits.bind_groups,
+            });
+        }
+        if self.dynamic_uniform_buffers > limits.dynamic_uniform_buffers {
+            return Err(DynamicUniformBuffers {
+                required: self.dynamic_uniform_buffers,
+                available: limits.dynamic_uniform_buffers,
+            });
+        }
+        if self.dynamic_storage_buffers > limits.dynamic_storage_buffers {
+            return Err(DynamicStorageBuffers {
+                required: self.dynamic_storage_buffers,
+                available: limits.dynamic_storage_buffers,
+            });
+        }
+        if self.vertex_buffers > limits.vertex_buffers {
+            return Err(VertexBuffers {
+                required: self.vertex_buffers,
+                available: limits.vertex_buffers,
+            });
+        }
+        let combined = u64::from(self.bind_groups) + u64::from(self.vertex_buffers);
+        if combined > u64::from(limits.max_bind_groups_plus_vertex_buffers) {
+            return Err(BindGroupsPlusVertexBuffers {
+                required: combined,
+                available: limits.max_bind_groups_plus_vertex_buffers,
+            });
+        }
+        if let Some(index) = self.max_binding_index
+            && index >= limits.max_bindings_per_bind_group
+        {
+            return Err(BindingIndex {
+                index,
+                exclusive_limit: limits.max_bindings_per_bind_group,
             });
         }
         if self.color_attachments > limits.color_attachments {
@@ -162,6 +234,7 @@ mod tests {
             sampled_textures: 8,
             storage_textures: 1,
             samplers: 4,
+            ..Default::default()
         };
         let limits = DeviceCapabilityLimits {
             per_stage,
@@ -172,6 +245,8 @@ mod tests {
             bind_groups: 4,
             color_attachments: 2,
             color_bytes_per_sample: 16,
+            max_bind_groups_plus_vertex_buffers: 4,
+            ..Default::default()
         };
         let mut layout = PipelineRequirements {
             vertex: per_stage,

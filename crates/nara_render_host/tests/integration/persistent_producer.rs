@@ -27,10 +27,11 @@ struct State {
 }
 struct Source(Rc<State>, Vec<Arc<TextureLease>>);
 impl PersistentImageProducer for Source {
-    fn plan(&self, _: &ImagePlanContext<'_>) -> Result<ImageProducerPlan, WgpuRenderError> {
-        Ok(ImageProducerPlan {
-            new_leases: usize::from(self.0.mode.get() == Mode::Update && self.1.len() < 2),
-        })
+    fn plan(&self, ctx: &ImagePlanContext<'_>) -> Result<ImageProducerPlan, WgpuRenderError> {
+        Ok(ImageProducerPlan::outputs(
+            ctx.image,
+            usize::from(self.0.mode.get() == Mode::Update && self.1.len() < 2),
+        ))
     }
 
     fn record(

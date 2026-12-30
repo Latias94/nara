@@ -18,21 +18,42 @@ pub fn install_render_config(world: &mut nara_ecs::World, gpu: &nara_render_core
 
 #[cfg(feature = "wgpu")]
 fn apply_render_config(world: &mut nara_ecs::World, facts: &AdapterFacts) {
+    use nara_ecs::bevy_ecs::change_detection::Tick;
+
+    #[derive(Clone, Copy, Default, nara_ecs::Resource)]
+    struct HostDefaults {
+        memory: Option<Tick>,
+        quality: Option<Tick>,
+    }
+
+    fn install<T: nara_ecs::Resource>(
+        world: &mut nara_ecs::World,
+        value: T,
+        installed: Option<Tick>,
+    ) -> Option<Tick> {
+        if world
+            .get_resource_change_ticks::<T>()
+            .is_some_and(|ticks| Some(ticks.changed) != installed)
+        {
+            return None;
+        }
+        world.insert_resource(value);
+        world
+            .get_resource_change_ticks::<T>()
+            .map(|ticks| ticks.changed)
+    }
+
     let config = facts.resolve_config(world.get_resource());
-    let previous = world.get_resource::<ResolvedRenderConfig>().copied();
-    if world
-        .get_resource()
-        .is_none_or(|m| Some(*m) == previous.map(|old| old.memory))
-    {
-        world.insert_resource(config.memory);
-    }
-    if world
-        .get_resource()
-        .is_none_or(|q| Some(*q) == previous.map(|old| old.quality))
-    {
-        world.insert_resource(config.quality);
-    }
+    let mut defaults = world
+        .get_resource::<HostDefaults>()
+        .copied()
+        .unwrap_or_default();
+    defaults.memory = install(world, config.memory, defaults.memory);
+    defaults.quality = install(world, config.quality, defaults.quality);
+    world.insert_resource(defaults);
     world.insert_resource(config);
+    // A game may write the same value immediately, before the next schedule runs.
+    world.increment_change_tick();
 }
 
 mod startup;

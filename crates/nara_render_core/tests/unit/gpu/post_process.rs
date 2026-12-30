@@ -287,3 +287,30 @@ fn intermediate_settings_distinguish_hdr_and_normalized_outputs() {
     assert_eq!(limit(hdr), HALF_FLOAT_MAX);
     assert_eq!(limit(ldr), 1.0);
 }
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn present_pipeline_needs_one_group_one_texture_and_no_sampler() {
+    let (device, _) = wgpu::Device::noop(&wgpu::DeviceDescriptor {
+        required_limits: wgpu::Limits {
+            max_bind_groups: 1,
+            max_bindings_per_bind_group: 1,
+            max_sampled_textures_per_shader_stage: 1,
+            max_samplers_per_shader_stage: 0,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    assert_eq!(device.limits().max_bind_groups, 1);
+    let pass = PresentPass::new(&device);
+    let _pipeline = FullscreenPipeline::new(
+        &device,
+        &pass.shader,
+        &pass.layout,
+        wgpu::TextureFormat::Rgba8Unorm,
+        "nara_present_srgb",
+        ["vs_main", "fs_present"],
+        None,
+        None,
+    );
+}

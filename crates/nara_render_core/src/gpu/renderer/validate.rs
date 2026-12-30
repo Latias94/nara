@@ -139,7 +139,9 @@ impl Renderer {
                 committed: entry.state.committed.as_ref().map(|(output, _)| output),
             })?;
             if entry.state.committed.is_none() {
+                let fallback = crate::gpu::ImageProducerPlan::outputs(image, 1);
                 plan.new_leases = plan.new_leases.max(1);
+                plan.new_lease_bytes = plan.new_lease_bytes.max(fallback.new_lease_bytes);
             }
             return Ok(TargetPlan::Producer(plan));
         }

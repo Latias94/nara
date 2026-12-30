@@ -10,20 +10,6 @@ struct SubmissionLeases {
 }
 
 impl SubmissionLeases {
-    fn check_backing(&self, budget: Option<u64>) -> Result<(), WgpuRenderError> {
-        if let Some(limit) = budget
-            && self.backing_bytes > limit
-        {
-            return Err(WgpuRenderError::ByteBudget {
-                resource: "active render graph attachments",
-                requested: self.backing_bytes,
-                used: 0,
-                limit,
-            });
-        }
-        Ok(())
-    }
-
     fn include_target(&mut self, slots: &[PooledTextureDescriptor], memoryless: bool) {
         let mut remaining = self.reusable.len();
         for slot in slots {
@@ -428,7 +414,8 @@ impl Renderer {
             nara_app::profile_scope!("nara.render.plan");
             context.callbacks().check_submission_capacity()?;
             let submission = self.passes.plan_submission(world, &frames)?;
-            submission.check_updates(&mut self.resources, world.id(), context.epoch())?;
+            leases.backing_bytes =
+                submission.check_updates(&mut self.resources, world.id(), context.epoch())?;
             let mut plans = Vec::with_capacity(jobs.len());
             for (frame, target) in &jobs {
                 let format = match target {
@@ -450,13 +437,26 @@ impl Renderer {
                 )?;
                 match &plan {
                     TargetPlan::Graph(graph) => {
-                        leases.count += usize::from(target.is_none());
+                        if target.is_none() {
+                            let RenderFrameTarget::Image(image) = frame.packet.target() else {
+                                return Err(WgpuRenderError::InvalidTarget(
+                                    "missing window attachment for frame",
+                                ));
+                            };
+                            let output = PooledTextureDescriptor::image_output(image);
+                            leases.backing_bytes = leases
+                                .backing_bytes
+                                .saturating_add(output.backing_bytes(false));
+                            leases.count += 1;
+                        }
                         leases.include_target(
                             graph.graph.slot_descriptors(),
-                            context.transient_saves_memory(),
+                            context.memoryless_attachments(),
                         );
                     }
                     TargetPlan::Producer(plan) => {
+                        leases.backing_bytes =
+                            leases.backing_bytes.saturating_add(plan.new_lease_bytes);
                         leases.count = leases
                             .count
                             .checked_add(plan.new_leases)
@@ -469,7 +469,8 @@ impl Renderer {
             let budget = world
                 .get_resource::<RenderMemoryBudget>()
                 .unwrap_or(&self.memory_budget);
-            leases.check_backing(budget.max_active_texture_bytes)?;
+            self.resources
+                .admit_submission_bytes(leases.backing_bytes, budget.max_active_texture_bytes)?;
             self.resources.textures.check_available(leases.count)?;
             self.resources.plan_history(
                 context,
@@ -1298,7 +1299,7 @@ fn graph_backing_admission_precedes_checkout_and_counts_physical_slots_once() {
     assert_eq!(transient.backing_bytes(true), 0);
     assert_eq!(transient.backing_bytes(false), 65536);
     assert!(matches!(
-        leases.check_backing(Some(40959)),
+        GpuFrameResources::check_backing(leases.backing_bytes, Some(40959)),
         Err(WgpuRenderError::ByteBudget {
             requested: 40960,
             used: 0,
@@ -1306,10 +1307,114 @@ fn graph_backing_admission_precedes_checkout_and_counts_physical_slots_once() {
             ..
         })
     ));
-    leases.check_backing(Some(40960)).unwrap();
-    leases.check_backing(None).unwrap();
+    GpuFrameResources::check_backing(leases.backing_bytes, Some(40960)).unwrap();
+    GpuFrameResources::check_backing(leases.backing_bytes, None).unwrap();
     color.usage |= TextureUsages::COPY_DST;
     leases.include_target(&[color], true);
     leases.include_target(&[color], true);
     assert_eq!(leases.backing_bytes, 81920);
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod admission_tests {
+    use super::*;
+    use crate::gpu::{
+        ImagePlanContext, ImageProducerContext, ImageProducerPlan, ImageProduction,
+        PersistentImageProducer,
+    };
+    use crate::{ExtractedViews, RenderFrameBuilder, RenderFrameSourceGeneration};
+
+    fn renderer() -> Renderer {
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = wgpu::Backends::NOOP;
+        descriptor.backend_options.noop = wgpu::NoopBackendOptions::enabled();
+        descriptor.backend_options.noop.features = Some(wgpu::Features::empty());
+        Renderer::new(GpuContext::request(wgpu::Instance::new(descriptor), None).unwrap())
+    }
+
+    struct Ring;
+    impl PersistentImageProducer for Ring {
+        fn plan(&self, ctx: &ImagePlanContext<'_>) -> Result<ImageProducerPlan, WgpuRenderError> {
+            Ok(ImageProducerPlan::outputs(ctx.image, 3))
+        }
+        fn record(
+            &mut self,
+            _: &mut ImageProducerContext<'_>,
+        ) -> Result<ImageProduction, WgpuRenderError> {
+            panic!("over-budget ring reached recording")
+        }
+        fn clear_caches(&mut self) {}
+        fn commit(&mut self, _: &GpuSubmission) {
+            unreachable!()
+        }
+        fn abort(&mut self) {}
+    }
+
+    fn reject_before_checkout(producer: bool, bytes: u64) {
+        let mut renderer = renderer();
+        let mut world = World::new();
+        let image = RenderImagePacket::new(
+            RenderImage2d::allocate_handle().unwrap(),
+            Extent2d::new(3840, 2160).unwrap(),
+        )
+        .unwrap();
+        if producer {
+            renderer
+                .passes_mut()
+                .register_image_producer(image.image(), Ring)
+                .unwrap();
+        }
+        let views = ExtractedViews::default();
+        let mut frame = RenderFrameBuilder::new(
+            RenderFrameSourceGeneration::try_acquire().unwrap(),
+            1,
+            &views,
+        );
+        frame.add_image(image);
+        world.insert_resource(RenderMemoryBudget {
+            max_active_texture_bytes: Some(bytes - 1),
+            ..Default::default()
+        });
+        let before = renderer.texture_cache_stats();
+        let result = renderer.render_frame(&world, &frame.build().unwrap(), &[]);
+        assert!(
+            matches!(result, Err(WgpuRenderError::ByteBudget { requested, limit, .. }) if requested == bytes && limit == bytes - 1),
+            "{:?}",
+            result.err()
+        );
+        assert_eq!(renderer.texture_cache_stats(), before);
+    }
+
+    #[test]
+    fn offscreen_output_is_admitted_before_checkout() {
+        reject_before_checkout(false, 3840 * 2160 * 4);
+    }
+
+    #[test]
+    fn producer_ring_is_admitted_before_recording() {
+        reject_before_checkout(true, 3 * 3840 * 2160 * 4);
+    }
+
+    #[test]
+    fn explicit_zero_idle_survives_world_budget_refreshes() {
+        let mut renderer = renderer();
+        let mut world = World::new();
+        world.insert_resource(RenderMemoryBudget::desktop());
+        renderer.set_idle_texture_budget_bytes(0);
+        let slot = PooledTextureDescriptor::target(
+            Extent2d::new(8, 8).unwrap(),
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        for _ in 0..2 {
+            renderer.refresh_memory_budget(world.get_resource());
+            drop(
+                renderer
+                    .resources
+                    .textures
+                    .acquire(renderer.context(), slot, &mut Default::default())
+                    .unwrap(),
+            );
+            assert_eq!(renderer.estimated_idle_texture_bytes(), 0);
+        }
+    }
 }

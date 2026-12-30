@@ -639,7 +639,8 @@ impl PhysicalImageRevision {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Resource)]
 pub struct RenderMemoryBudget {
     pub idle_texture_budget_bytes: u64,
-    /// Physical backing for graph slots in one submission. None disables byte admission.
+    /// Per-submission backing for graph slots, internal images, new producer leases and
+    /// new or resized history and field pairs. None disables byte admission.
     pub max_active_texture_bytes: Option<u64>,
     /// Aggregate glyph atlas ceiling across UI surfaces, reserved for the UI allocator.
     pub max_total_ui_atlas_bytes: Option<u64>,

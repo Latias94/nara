@@ -136,29 +136,9 @@ fn immutable_unorm_surface_uses_the_base_format() {
 
 #[test]
 fn host_customization_refreshes_defaults_and_preserves_live_overrides() {
-    use nara_render_settings::{GpuShaderContract, RenderMemoryBudget, RenderQualityTier};
+    use nara_render_settings::{RenderMemoryBudget, RenderQualityTier};
     let mut world = nara_ecs::World::new();
-    let mut facts = crate::AdapterFacts {
-        info: wgpu::AdapterInfo {
-            name: String::new(),
-            vendor: 0,
-            device: 0,
-            device_type: wgpu::DeviceType::IntegratedGpu,
-            device_pci_bus_id: String::new(),
-            driver: String::new(),
-            driver_info: String::new(),
-            backend: wgpu::Backend::Vulkan,
-            subgroup_min_size: 0,
-            subgroup_max_size: 0,
-            transient_saves_memory: None,
-            limit_bucket: None,
-        },
-        limits: Default::default(),
-        features: Default::default(),
-        downlevel: Default::default(),
-        transient_saves_memory: false,
-        contract: GpuShaderContract::PortableWebGpu,
-    };
+    let mut facts = integrated_adapter();
     world.insert_resource(crate::RenderConfigCustomizer(std::sync::Arc::new(
         |facts, config| {
             config.memory.max_active_texture_bytes = Some(facts.limits.max_buffer_size);
@@ -189,4 +169,73 @@ fn host_customization_refreshes_defaults_and_preserves_live_overrides() {
         *world.resource::<RenderQualityTier>(),
         RenderQualityTier::Low
     );
+}
+
+fn integrated_adapter() -> crate::AdapterFacts {
+    use nara_render_settings::GpuShaderContract;
+    crate::AdapterFacts {
+        info: wgpu::AdapterInfo {
+            name: String::new(),
+            vendor: 0,
+            device: 0,
+            device_type: wgpu::DeviceType::IntegratedGpu,
+            device_pci_bus_id: String::new(),
+            driver: String::new(),
+            driver_info: String::new(),
+            backend: wgpu::Backend::Vulkan,
+            subgroup_min_size: 0,
+            subgroup_max_size: 0,
+            transient_saves_memory: None,
+            limit_bucket: None,
+        },
+        limits: Default::default(),
+        features: Default::default(),
+        downlevel: Default::default(),
+        transient_saves_memory: false,
+        contract: GpuShaderContract::PortableWebGpu,
+    }
+}
+
+#[test]
+fn recovery_preserves_explicit_equal_values_and_refreshes_only_host_defaults() {
+    use nara_render_settings::{RenderMemoryBudget, RenderQualityTier};
+    let mut facts = integrated_adapter();
+    for override_quality in [true, false] {
+        let mut world = nara_ecs::World::new();
+        facts.info.device_type = wgpu::DeviceType::IntegratedGpu;
+        crate::apply_render_config(&mut world, &facts);
+        let old = *world.resource::<RenderMemoryBudget>();
+        assert_eq!(
+            *world.resource::<RenderQualityTier>(),
+            RenderQualityTier::Medium
+        );
+        if override_quality {
+            world.insert_resource(RenderQualityTier::Medium);
+        } else {
+            *world.resource_mut::<RenderMemoryBudget>() = old;
+        }
+        facts.info.device_type = wgpu::DeviceType::DiscreteGpu;
+        for _ in 0..2 {
+            crate::apply_render_config(&mut world, &facts);
+            let desktop = facts.resolve_config(None);
+            assert_eq!(desktop.quality, RenderQualityTier::High);
+            assert_ne!(old, desktop.memory);
+            assert_eq!(
+                *world.resource::<RenderQualityTier>(),
+                if override_quality {
+                    RenderQualityTier::Medium
+                } else {
+                    desktop.quality
+                }
+            );
+            assert_eq!(
+                *world.resource::<RenderMemoryBudget>(),
+                if override_quality {
+                    desktop.memory
+                } else {
+                    old
+                }
+            );
+        }
+    }
 }

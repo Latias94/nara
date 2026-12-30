@@ -70,6 +70,27 @@ pub struct GpuCapabilitiesSummary {
     pub material_submission: MaterialSubmissionCaps,
 }
 
+fn device_supports_msaa_4x(
+    adapter: &wgpu::Adapter,
+    features: wgpu::Features,
+    format: wgpu::TextureFormat,
+) -> bool {
+    let caps = super::texture_cache::device_format_features(adapter, features, format);
+    supports_attachment_msaa_4x(features, format, caps)
+}
+
+fn supports_attachment_msaa_4x(
+    features: wgpu::Features,
+    format: wgpu::TextureFormat,
+    caps: wgpu::TextureFormatFeatures,
+) -> bool {
+    features.contains(format.required_features())
+        && caps
+            .allowed_usages
+            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+        && supports_format_msaa_4x(format, caps.flags)
+}
+
 fn supports_format_msaa_4x(
     format: wgpu::TextureFormat,
     flags: wgpu::TextureFormatFeatureFlags,
@@ -144,12 +165,7 @@ impl GpuCapabilitiesSummary {
             &device.limits(),
             device.features(),
             adapter.get_info().transient_saves_memory == Some(true),
-            supports_format_msaa_4x(
-                wgpu::TextureFormat::Rgba16Float,
-                adapter
-                    .get_texture_format_features(wgpu::TextureFormat::Rgba16Float)
-                    .flags,
-            ),
+            device_supports_msaa_4x(adapter, device.features(), wgpu::TextureFormat::Rgba16Float),
             cap,
         )
     }
@@ -202,7 +218,20 @@ fn try_store_managed_pipeline_cache(
     slot.set(ManagedPipelineCache { cache, path }).is_ok()
 }
 
+fn stable_optional_features(
+    supported: wgpu::Features,
+    requested: wgpu::Features,
+) -> wgpu::Features {
+    (supported & requested) - wgpu::Features::all_experimental_mask()
+}
+
+fn guarantees_memoryless(info: &wgpu::AdapterInfo) -> bool {
+    // Vulkan may fall back to ordinary memory for a particular image.
+    info.backend == wgpu::Backend::Metal && info.transient_saves_memory == Some(true)
+}
+
 struct DeviceBinding {
+    memoryless_attachments: bool,
     capabilities: GpuCapabilitiesSummary,
     queue: wgpu::Queue,
     device: wgpu::Device,
@@ -428,6 +457,7 @@ impl GpuContext {
         let cap = None;
         Self {
             binding: Arc::new(DeviceBinding {
+                memoryless_attachments: guarantees_memoryless(&adapter.get_info()),
                 capabilities: GpuCapabilitiesSummary::capture(&adapter, &device, cap),
                 instance,
                 adapter,
@@ -563,6 +593,7 @@ impl GpuContext {
         } else {
             optional_features
         };
+        let optional_features = stable_optional_features(supported_features, optional_features);
         let supported_limits = adapter.limits();
         #[cfg(not(target_family = "wasm"))]
         if env.force_no_compute {
@@ -593,7 +624,7 @@ impl GpuContext {
             )?;
             requirements.required_features = submission::negotiate_native_material_submission(
                 &info,
-                supported_features & optional_features,
+                optional_features,
                 &supported_limits,
                 flags,
                 env.force_tier1
@@ -644,6 +675,7 @@ impl GpuContext {
             .map_err(|error| WgpuRenderError::Device(error.to_string()))?;
 
         let binding = Arc::new(DeviceBinding {
+            memoryless_attachments: guarantees_memoryless(&adapter.get_info()),
             capabilities: GpuCapabilitiesSummary::capture(
                 &adapter,
                 &device,
@@ -690,19 +722,21 @@ impl GpuContext {
             .transient_saves_memory
     }
 
+    pub(super) fn memoryless_attachments(&self) -> bool {
+        self.binding.memoryless_attachments
+    }
+
     pub fn capabilities(&self) -> GpuCapabilitiesSummary {
         self.binding.capabilities
     }
 
-    /// Returns whether every format in `formats` supports 4x multisampled attachments on this adapter.
+    /// Checks attachment and color resolve support on the opened device.
     #[must_use]
     pub fn supports_msaa_4x(&self, formats: &[wgpu::TextureFormat]) -> bool {
-        formats.iter().all(|&format| {
-            supports_format_msaa_4x(
-                format,
-                self.adapter().get_texture_format_features(format).flags,
-            )
-        })
+        let features = self.device().features();
+        formats
+            .iter()
+            .all(|&format| device_supports_msaa_4x(self.adapter(), features, format))
     }
 
     pub fn feature_tier(&self) -> GpuFeatureTier {

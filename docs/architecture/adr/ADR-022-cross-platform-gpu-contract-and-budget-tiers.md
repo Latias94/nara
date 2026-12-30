@@ -51,19 +51,28 @@ preset paths use the table. A caller-supplied idle limit always bounds the scale
    features. For an owned device, intersect adaptive ceilings with adapter limits, including
    alignment, compute and attachment constraints. Strict portable requests report missing
    limits and stage flags. Required features succeed or return an error. Optional features
-   pass through adapter and submission policy. Report the effective contract after opening.
+   pass through adapter and submission policy. Generic optional features exclude experimental
+   bits. Ray queries need explicit opt-in. Report the effective contract after opening.
 2. **Preset factories.** The host considers mobile OS, browser deployment, device type and
    the tile memory hint. A game can resolve any pairing into a mutable `ResolvedRenderConfig`.
    Quality supplies defaults for effects selected by the game.
 3. **Game policy.** Install one optional `RenderConfigCustomizer` resource. On device installation
    it receives immutable `AdapterFacts` and mutable defaults. Explicit world budgets and quality
-   take precedence. Live player graphics settings and per-viewport or per-camera overrides
+   take precedence. On recovery, refresh each host default only while its ECS change tick
+   matches the installation tick. This preserves even an explicit write of the same value.
+   Live player graphics settings and per-viewport or per-camera overrides
    select quality within the available device and shared memory limits.
 4. **Runtime pressure and admission.** Account for physical graph slots before acquisition,
    including mips, layers and samples. Reuse compatible slots across sequential destinations.
-   Exclusive uploads count separately. Verified memoryless transient attachments cost zero.
-   A byte-budget error reports requested and allowed bytes before allocation. Idle transient
-   and history pools share a fixed ceiling regardless of window size.
+   The per-submission `max_active_texture_bytes` limit includes exclusive uploads, internal
+   image outputs, new producer leases and both halves of new or resized history and field pairs.
+   Reused resident pairs and producer slots incur no new charge. Optional histories may skip
+   as a group. Check late history requests before acquiring their pairs.
+   Only Metal with `transient_saves_memory` guarantees zero backing for `TRANSIENT_ATTACHMENT`.
+   Charge full estimated bytes on Vulkan even with that hint, since an image may require
+   ordinary memory. Apply the same rule to idle retention. A byte-budget error reports
+   requested and allowed bytes before allocation. Idle transient and history pools share
+   the smaller of the world ceiling and any explicit renderer cap, including zero.
 
 ### Static and live configuration
 
@@ -74,15 +83,18 @@ response may retry a smaller graph after admission fails. Existing GPU leases re
 
 `nara_render_frame` owns GPU-free `PipelineRequirements` and stage counts for Cook, CI and
 runtime. Check each visible stage across groups, attachment count and bytes per sample,
-vertex and fragment storage, and compute support. Core converts live device limits to the
-same snapshot. Four-sample color needs both sample support and resolve. Depth needs sample support.
+storage access and compute support. Strict Core requires fragment writes. Vertex writes need
+`VERTEX_WRITABLE_STORAGE`. Count dynamic bindings once per layout. Check vertex buffers, their
+sum with groups and the maximum binding index. Use enabled format features and device-effective
+attachment usages for four samples. Color also requires resolve. Depth only needs sample support.
 
 ### Presentation and delivery
 
 Prefer a native sRGB surface. For plain UNORM with SURFACE_VIEW_FORMATS, use the compatible
 sRGB view. On immutable UNORM, composite the window, canvas and overlays into a pooled target,
 then encode linear RGB to sRGB in the final pass and preserve alpha. Image outputs retain
-their declared color space. The extra pass participates in graph admission.
+their declared color space. The extra pass participates in graph admission and lazily creates
+one group with one non-filtering texture binding, independent of the post-processing layouts.
 
 Cook selects a single NIMG variant per target package, using BC5/BC7 on qualified desktops,
 ASTC on supported mobile devices or ETC2 where appropriate. Select a compatible package
