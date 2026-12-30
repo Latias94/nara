@@ -6,18 +6,16 @@ pub(super) mod events;
 
 #[cfg(feature = "baryx-2d")]
 use nara_app::FixedBytes;
-use nara_app::FixedCheckpoint;
-use nara_ecs::{Entity, World};
 use nara_physics::{CharacterPosture, CharacterPush};
 #[cfg(feature = "baryx-2d")]
 use nara_physics2d::{CompoundCollider2d, JointMotor2d, PhysicsDisablePolicy2d};
 
 use crate::{
     NetError,
-    participant::PortableParticipant,
     rollback::{
         RollbackWorldRunner,
-        scope::{entities_with, sort_entities},
+        scope::entities_with,
+        topology::{FixedInput, Section, register_input},
     },
 };
 
@@ -121,7 +119,6 @@ pub(super) fn register(runner: &mut RollbackWorldRunner) -> Result<(), NetError>
     }
     register_input::<CharacterPosture>(runner)?;
     register_input::<CharacterPush>(runner)?;
-    register_input::<nara_scene_data::DespawnAfter>(runner)?;
     #[cfg(feature = "baryx-2d")]
     if planar {
         if runner
@@ -156,27 +153,10 @@ pub(super) fn register(runner: &mut RollbackWorldRunner) -> Result<(), NetError>
     Ok(())
 }
 
-fn register_input<T: FixedInput + FixedCheckpoint>(
-    runner: &mut RollbackWorldRunner,
-) -> Result<(), NetError> {
-    if runner
-        .app()
-        .fixed_checkpoint_keys()
-        .any(|key| key == T::KEY)
-    {
-        runner.register_portable(Section::<T> {
-            key: T::KEY,
-            include: |world, e, value| value.fixed_in_world(world, e),
-        })?;
-    }
-    Ok(())
-}
-
+#[cfg(feature = "baryx-2d")]
 fn mismatch() -> NetError {
     NetError::PortableCheckpoint("incompatible fixed input or topology".into())
 }
-
-use super::super::topology::FixedInput;
 
 #[cfg(feature = "baryx-2d")]
 impl FixedInput for nara_physics2d::Velocity2d {
@@ -315,11 +295,6 @@ impl FixedInput for CompoundCollider2d {
     }
 }
 
-struct Section<T> {
-    key: &'static str,
-    include: fn(&World, Entity, &T) -> bool,
-}
-
 impl<T: FixedInput> Section<T> {
     // Native import restores the solver and companion. The ECS mirrors must agree before
     // the next dirty pass, or it would misinterpret a stale local pose as a teleport.
@@ -345,55 +320,5 @@ impl<T: FixedInput> Section<T> {
                 matched
             },
         }
-    }
-
-    fn owners(&self, world: &World) -> Result<Vec<Entity>, NetError> {
-        let mut owners = entities_with::<T>(world)
-            .filter(|&e| {
-                world
-                    .get::<T>(e)
-                    .is_some_and(|v| (self.include)(world, e, v))
-            })
-            .collect();
-        sort_entities(world, &mut owners)?;
-        Ok(owners)
-    }
-}
-
-use super::super::topology::identity;
-
-impl<T: FixedInput> PortableParticipant for Section<T> {
-    fn section_id(&self) -> &'static str {
-        self.key
-    }
-
-    fn export(&self, world: &World) -> Result<Vec<u8>, NetError> {
-        let mut bytes = Vec::new();
-        for entity in self.owners(world)? {
-            bytes.extend(identity(world, entity)?);
-            bytes.extend(postcard::to_stdvec(
-                &world.get::<T>(entity).ok_or_else(mismatch)?.value()?,
-            )?);
-        }
-        Ok(bytes)
-    }
-
-    fn import(&self, world: &mut World, mut bytes: &[u8]) -> Result<(), NetError> {
-        // Bound all reads by the local topology. Only the disposable candidate is edited.
-        for entity in self.owners(world)? {
-            let payload = bytes
-                .strip_prefix(&identity(world, entity)?)
-                .ok_or_else(mismatch)?;
-            let (value, rest) = postcard::take_from_bytes::<T::Value>(payload)?;
-            world
-                .get_mut::<T>(entity)
-                .ok_or_else(mismatch)?
-                .install(value)?;
-            bytes = rest;
-        }
-        if !bytes.is_empty() {
-            return Err(mismatch());
-        }
-        Ok(())
     }
 }

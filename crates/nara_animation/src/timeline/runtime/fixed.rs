@@ -158,7 +158,7 @@ impl FixedTimelineCursor {
     }
 }
 
-fn validate(asset: &TimelineAsset, step: u64) -> Result<(), Error> {
+pub(super) fn validate(asset: &TimelineAsset, step: u64) -> Result<(), Error> {
     let q = |t: f32| quantize(f64::from(t), step);
     if q(asset.duration()) == u64::MAX {
         return Err(Error::FixedClockOverflow);

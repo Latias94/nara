@@ -32,6 +32,7 @@ mod activation;
 mod clock;
 mod fixed;
 mod output;
+mod portable;
 mod pose;
 pub use fixed::{FixedTimelineCursor, TimelineSeek};
 use output::assets;
@@ -39,6 +40,7 @@ pub use output::{
     StrictTimelinePlugin, TimelineOccurrence, TimelineOutput, TimelineOutputs,
     timeline_activation_owner,
 };
+pub use portable::{TimelinePortableError, TimelinePortableSnapshot};
 use std::time::Duration;
 
 const ACTIVATION_BYTES: usize = 96;
