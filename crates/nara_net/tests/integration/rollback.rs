@@ -26,6 +26,121 @@ fn config() -> (Duration, reelback_core::RollbackConfig) {
     crate::scenario::setup(STEP, 2, 12, 0)
 }
 
+#[test]
+fn raw_reelback_session_observation_batches_reuse_the_protocol_digest() {
+    use nara_net::{
+        input::{NaraInputPredictor, QuantizedInputFrame},
+        rollback::ForensicsConfig,
+    };
+    use reelback_core::{
+        BeforeFrame, CompletedTick, NoopTelemetrySink, ReconcileOutcome, SimulationPass,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Resource, Default)]
+    struct DigestCalls(AtomicUsize);
+
+    let mut app = App::new();
+    app.add_plugins(InputPlugin)
+        .unwrap()
+        .init_resource::<DigestCalls>()
+        .unwrap();
+    let mut runner = RollbackWorldRunner::new(app).unwrap();
+    runner
+        .register_digest("encode-count", |world, _| {
+            world
+                .resource::<DigestCalls>()
+                .0
+                .fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })
+        .unwrap();
+    let mut scenario = crate::scenario::Scenario::start(config(), runner).unwrap();
+    scenario.sim.enable_forensics(ForensicsConfig::default());
+    scenario.sim.set_step_observer(|_, tick| tick.nara_tick);
+    for _ in 0..3 {
+        scenario
+            .core
+            .submit_local_input(QuantizedInputFrame::default())
+            .unwrap();
+        scenario
+            .sim
+            .advance_session(
+                &mut scenario.core,
+                &NaraInputPredictor,
+                &mut NoopTelemetrySink,
+            )
+            .unwrap();
+    }
+    let encodes = |scenario: &crate::scenario::Scenario| {
+        scenario
+            .app()
+            .world()
+            .resource::<DigestCalls>()
+            .0
+            .load(Ordering::Relaxed)
+    };
+    assert_eq!(encodes(&scenario), 3);
+    assert!(scenario.sim.drain_step_observations::<u32>().is_err());
+    assert_eq!(
+        scenario
+            .sim
+            .drain_step_observations::<u64>()
+            .unwrap()
+            .into_iter()
+            .map(|step| step.value)
+            .collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+
+    let remote =
+        QuantizedInputFrame::from_recorded_actions(&held(REMOTE, "move"), false, vec![]).unwrap();
+    for frame in 0..3 {
+        scenario
+            .core
+            .try_receive_remote_input(1, BeforeFrame(frame), remote.clone())
+            .unwrap();
+    }
+    let outcome = scenario
+        .sim
+        .reconcile_session(
+            &mut scenario.core,
+            &NaraInputPredictor,
+            &mut NoopTelemetrySink,
+        )
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        ReconcileOutcome::Replayed {
+            restore_frame: BeforeFrame(0),
+            replayed_steps: 3,
+            ..
+        }
+    ));
+    assert_eq!(encodes(&scenario), 6);
+    let steps = scenario.sim.drain_step_observations::<u64>().unwrap();
+    assert_eq!(steps.len(), 3);
+    for (index, step) in steps.iter().enumerate() {
+        assert_eq!(step.tick.completed_tick, CompletedTick(index as u64));
+        assert_eq!(step.tick.pass, SimulationPass::Replay);
+        assert_eq!(step.tick.restore_generation, 1);
+        assert_eq!(step.value, index as u64 + 1);
+    }
+    let recorder = scenario.sim.forensics().unwrap();
+    assert_eq!(recorder.records().len(), 3);
+    for record in recorder.records() {
+        assert_eq!(
+            record.digest.as_ref().unwrap().root,
+            scenario
+                .core
+                .settled_log()
+                .get(record.tick.completed_tick)
+                .unwrap()
+                .state_digest
+        );
+    }
+}
+
 fn sample(
     session: &mut crate::scenario::Scenario,
     seats: &[InputSeatId],

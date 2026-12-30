@@ -102,6 +102,101 @@ fn asset_cache_distinguishes_kinds_ids_revisions_and_digest_lifetimes() {
     assert_eq!(count, 8);
 }
 
+#[derive(Resource, Default)]
+struct SharedAssetProbe(AtomicUsize);
+
+fn encode_shared_asset(world: &World, out: &mut FixedBytes<'_>) {
+    out.cached_asset_bytes(AssetDigestKey::new::<SharedAssetProbe>(1, 5), |out| {
+        world
+            .resource::<SharedAssetProbe>()
+            .0
+            .fetch_add(1, Ordering::Relaxed);
+        out.bytes(b"one shared asset");
+    });
+}
+
+#[derive(Component, Clone)]
+struct AssetRow;
+
+impl FixedCheckpoint for AssetRow {
+    const KEY: &'static str = "test.asset-row";
+
+    fn same_fixed_state(&self, _: &Self) -> bool {
+        true
+    }
+    fn fixed(&self) -> bool {
+        true
+    }
+    fn encode(&self, world: &World, _: Entity, out: &mut FixedBytes<'_>) {
+        encode_shared_asset(world, out);
+    }
+}
+
+impl FixedResourceCheckpoint for SharedAssetProbe {
+    const KEY: &'static str = "test.shared-asset";
+
+    fn capture(&self, _: &World) -> Result<FixedCapturedResource, FixedCheckpointError> {
+        Ok(FixedCapturedResource {
+            preflight: None,
+            restore: Box::new(|_, _| Ok(())),
+        })
+    }
+
+    fn encode(&self, world: &World, out: &mut FixedBytes<'_>) {
+        encode_shared_asset(world, out);
+    }
+}
+
+#[test]
+fn descriptor_leaves_are_exact_slices_and_share_the_root_asset_cache() {
+    let mut app = App::new();
+    app.init_resource::<SharedAssetProbe>().unwrap();
+    app.register_fixed_checkpoint::<AssetRow>().unwrap();
+    app.register_resource_checkpoint::<SharedAssetProbe>()
+        .unwrap();
+    let entity = app.world_mut().unwrap().spawn(AssetRow).id();
+    let mut with_leaves = FixedBytes::new(&|_| Some(7));
+    with_leaves.tag(42);
+    let mut visited = Vec::new();
+    app.encode_fixed_checkpoints_with_leaves(&[entity], &mut with_leaves, |key, bytes| {
+        visited.push((key, bytes.to_vec()));
+    });
+    let encodes = &app.world().resource::<SharedAssetProbe>().0;
+    assert_eq!(encodes.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        visited.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
+        [AssetRow::KEY, SharedAssetProbe::KEY]
+    );
+    let mut row = FixedBytes::new(&|_| Some(7));
+    row.text(AssetRow::KEY);
+    row.flag(true);
+    row.entity(entity);
+    row.bytes(b"one shared asset");
+    row.flag(false);
+    assert_eq!(visited[0].1, row.finish());
+    let mut resource = FixedBytes::new(&|_| None);
+    resource.text(SharedAssetProbe::KEY);
+    resource.flag(false);
+    resource.bytes(b"one shared asset");
+    assert_eq!(visited[1].1, resource.finish());
+    assert_eq!(
+        visited
+            .into_iter()
+            .flat_map(|(_, bytes)| bytes)
+            .collect::<Vec<_>>(),
+        &with_leaves.as_bytes()[1..]
+    );
+
+    let mut plain = FixedBytes::new(&|_| Some(7));
+    plain.tag(42);
+    app.encode_fixed_checkpoints(&[entity], &mut plain);
+    assert_eq!(encodes.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        with_leaves.try_finish().unwrap(),
+        plain.try_finish().unwrap()
+    );
+}
+
 #[derive(Clone, Component, Default)]
 struct Required(u8);
 
