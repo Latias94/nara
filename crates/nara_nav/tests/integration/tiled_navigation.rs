@@ -1526,3 +1526,66 @@ fn sloped_seams_admit_partial_and_crossing_intervals_on_independent_layers() {
         }
     }
 }
+
+#[test]
+fn procedural_river_bridge_stitches_and_withdraws_portals_atomically() {
+    use hodox::{
+        TileOwner,
+        identity::{AgentProfile, WallClearanceConvention},
+    };
+    let profile = AgentProfile::humanoid_default();
+    let tile = |x: i32| {
+        let min = (x - 1) as f32 * 4.;
+        let max = min + 4.;
+        let mesh = NavMesh3dAsset::new_with_profile(
+            vec![
+                point(min, 0.),
+                point(max, 0.),
+                point(max, 4.),
+                point(min, 4.),
+            ],
+            vec![[0, 1, 2], [0, 2, 3]],
+            hodox_cook::ProfileProduct {
+                profile,
+                wall_clearance: WallClearanceConvention::ErodedAgentCenter,
+            },
+        )
+        .unwrap();
+        (NavTileCoord::new(x, 1), NavMeshTile3d::new(mesh))
+    };
+    let mut grid = TiledNavMesh3d::new_with_profile(config(), profile).unwrap();
+    let owner = TileOwner {
+        region: 1,
+        instance: 1,
+        generation: 1,
+    };
+    let bridge = NavTileCoord::new(2, 1);
+    let crosses = |g: &TiledNavMesh3d| g.find_path(point(2., 2.), point(10., 2.), 0.).is_some();
+    grid.prepare_batch([tile(1), tile(3)], owner).unwrap();
+    grid.decide_batch(true).unwrap();
+    assert!(!crosses(&grid));
+    grid.prepare_tile_replacement([tile(2)], owner, []).unwrap();
+    assert!(!crosses(&grid));
+    grid.decide_batch(true).unwrap();
+    assert!(crosses(&grid));
+
+    // Replace one bank and remove the bridge in the same transaction.
+    let next = TileOwner {
+        generation: 2,
+        ..owner
+    };
+    for accept in [false, true] {
+        grid.prepare_tile_replacement([tile(1)], next, [(bridge, owner)])
+            .unwrap();
+        assert!(crosses(&grid));
+        grid.decide_batch(accept).unwrap();
+        assert_eq!(crosses(&grid), !accept);
+        assert_eq!(grid.tile(bridge).is_some(), !accept);
+    }
+    for x in [2., 10.] {
+        assert!(
+            grid.find_path(point(x, 2.), point(x + 1., 2.), 0.)
+                .is_some()
+        );
+    }
+}

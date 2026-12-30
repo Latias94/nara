@@ -1,192 +1,347 @@
-use crate::{
-    GridCellCoord, GridCellPalette, GridCellValue, GridChunkCoord, GridFace, GridPaletteEntry,
-};
+use crate::{GridCellCoord as P, GridChunkCoord as C, GridMap3dError as E, *};
 use nara_core::Vec3;
 use nara_ecs::Component;
-use std::collections::{BTreeMap, BTreeSet};
-
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::atomic::{AtomicU64, Ordering},
+};
 #[derive(Debug, thiserror::Error)]
 pub enum GridMap3dError {
-    #[error("cell size must be positive and finite")]
+    #[error("cell dimensions must be positive and finite")]
     InvalidCellSize,
-    #[error("chunk size must be between 1 and 64")]
-    InvalidChunkSize,
-    #[error("invalid shape dimensions or UV scale for palette entry {0}")]
+    #[error("invalid palette entry {0}")]
     InvalidEntry(u16),
     #[error("duplicate palette entry {0}")]
     DuplicateEntry(u16),
     #[error("unknown palette entry {0}")]
     UnknownEntry(u16),
-    #[error("patch precondition failed at {0:?}")]
-    Conflict(GridCellCoord),
-    #[error("chunk revision exhausted")]
+    #[error("stale patch at {0:?}")]
+    Conflict(P),
+    #[error("map or palette changed")]
+    StalePatch,
+    #[error("grid counter exhausted")]
     RevisionOverflow,
-    #[error("geometry cannot be represented at {0:?}")]
-    InvalidGeometry(GridCellCoord),
-    #[error("chunk {0:?} exceeds the geometry bake budget")]
-    BakeBudgetExceeded(GridChunkCoord),
+    #[error("invalid geometry at {0:?}")]
+    InvalidGeometry(P),
+    #[error("chunk {0:?} exceeds bake budget")]
+    BakeBudgetExceeded(C),
+    #[error("invalid orientation for lattice")]
+    InvalidOrientation,
+    #[error("coordinate overflow")]
+    CoordinateOverflow,
+    #[error("invalid piece at {0:?}")]
+    InvalidPiece(P),
+    #[error("chunk {0:?} is unloaded")]
+    ChunkUnloaded(C),
+    #[error("chunk {0:?} is pinned")]
+    ChunkPinned(C),
+    #[error("occupied at {0:?}")]
+    Overlap(P),
+    #[error("use place_piece for a multi-cell entry")]
+    MultiCellRequiresPlacePiece,
+    #[error("box exceeds edit budget")]
+    EditBudgetExceeded,
+    #[error("operation requires cubic topology")]
+    UnsupportedTopology,
+    #[error("invalid ray interval")]
+    InvalidRay,
     #[error(transparent)]
     Mesh(#[from] nara_asset::model::MeshAssetError),
+    #[error(transparent)]
+    Assembly(#[from] nara_geometry_gen::GeometryGenError),
 }
-
-#[derive(Debug, Clone, Default)]
-struct Chunk {
-    members: BTreeSet<GridCellCoord>,
-    revision: u64,
+pub(crate) fn next(value: u64) -> Result<u64, E> {
+    value.checked_add(1).ok_or(E::RevisionOverflow)
 }
-
-/// Sparse authored cells. Only patch application mutates cells and the derived chunk index.
-#[derive(Component, Clone, Debug)]
+fn incarnation() -> Result<u64, E> {
+    static ID: AtomicU64 = AtomicU64::new(1);
+    ID.try_update(Ordering::Relaxed, Ordering::Relaxed, |i| i.checked_add(1))
+        .map_err(|_| E::RevisionOverflow)
+}
+#[derive(Component, Debug)]
+#[require(nara_scene::spatial::Transform)]
 pub struct GridMap3d {
-    cell_size: Vec3,
-    chunk_size: u32,
-    palette: GridCellPalette,
-    cells: BTreeMap<GridCellCoord, GridCellValue>,
-    chunks: BTreeMap<GridChunkCoord, Chunk>,
+    pub(crate) topology: GridTopology,
+    pub(crate) cell_size: Vec3,
+    pub(crate) palette: GridCellPalette,
+    pub(crate) chunks: BTreeMap<C, Chunk16>,
+    pub(crate) ledger: ChunkLedger,
+    pub(crate) spans: PieceSpanIndex,
+    pub(crate) map_incarnation: u64,
+    pub(crate) rollback_epoch: u64,
+    pub(crate) palette_revision: u64,
+    pub(crate) rules_revision: u64,
+    pub(crate) rules: RuleTileResolver,
 }
-
 impl Default for GridMap3d {
     fn default() -> Self {
+        Self::new(Vec3::ONE, GridTopology::Cube, GridCellPalette::new())
+            .expect("map incarnation exhausted")
+    }
+}
+impl Clone for GridMap3d {
+    fn clone(&self) -> Self {
         Self {
-            cell_size: Vec3::ONE,
-            chunk_size: 8,
-            palette: GridCellPalette::default(),
-            cells: BTreeMap::new(),
-            chunks: BTreeMap::new(),
+            map_incarnation: incarnation().expect("map incarnation exhausted"),
+            topology: self.topology,
+            cell_size: self.cell_size,
+            palette: self.palette.clone(),
+            chunks: self.chunks.clone(),
+            ledger: self.ledger.clone(),
+            spans: self.spans.clone(),
+            rollback_epoch: self.rollback_epoch,
+            palette_revision: self.palette_revision,
+            rules_revision: self.rules_revision,
+            rules: self.rules.clone(),
         }
     }
 }
-
 impl GridMap3d {
     pub fn new(
         cell_size: Vec3,
-        chunk_size: u32,
-        palette: GridCellPalette,
-    ) -> Result<Self, GridMap3dError> {
-        if !cell_size.is_finite() || cell_size.min_element() <= 0.0 {
-            return Err(GridMap3dError::InvalidCellSize);
+        topology: GridTopology,
+        mut palette: GridCellPalette,
+    ) -> Result<Self, E> {
+        if !cell_size.is_finite() || cell_size.min_element() <= 0. {
+            return Err(E::InvalidCellSize);
         }
-        if !(1..=64).contains(&chunk_size) {
-            return Err(GridMap3dError::InvalidChunkSize);
-        }
+        palette.validate_for(topology)?;
         Ok(Self {
+            topology,
             cell_size,
-            chunk_size,
             palette,
-            ..Self::default()
+            chunks: Default::default(),
+            ledger: Default::default(),
+            spans: Default::default(),
+            map_incarnation: incarnation()?,
+            rollback_epoch: 0,
+            palette_revision: 0,
+            rules_revision: 0,
+            rules: Default::default(),
         })
     }
     pub fn cell_size(&self) -> Vec3 {
         self.cell_size
     }
-    pub fn chunk_size(&self) -> u32 {
-        self.chunk_size
+    pub fn topology(&self) -> GridTopology {
+        self.topology
     }
     pub fn palette(&self) -> &GridCellPalette {
         &self.palette
     }
-    pub fn insert_palette_entry(&mut self, entry: GridPaletteEntry) -> Result<(), GridMap3dError> {
-        self.palette.insert(entry)
+    pub fn palette_revision(&self) -> u64 {
+        self.palette_revision
     }
-    pub fn cells(&self) -> &BTreeMap<GridCellCoord, GridCellValue> {
-        &self.cells
+    pub fn rules_revision(&self) -> u64 {
+        self.rules_revision
     }
-    pub fn cell(&self, p: GridCellCoord) -> Option<GridCellValue> {
-        self.cells.get(&p).copied()
+    pub fn ledger(&self) -> &ChunkLedger {
+        &self.ledger
     }
-    /// Occupied coordinates in an inclusive box, ordered by X, Y, then Z.
-    pub fn cells_in_box(
-        &self,
-        min: GridCellCoord,
-        max: GridCellCoord,
-    ) -> impl Iterator<Item = GridCellCoord> + '_ {
-        self.cells
-            .range(min..=max.max(min))
-            .map(|(&p, _)| p)
-            .filter(move |p| p.inside(min, max))
+    pub fn piece_spans(&self) -> &PieceSpanIndex {
+        &self.spans
     }
-    pub fn chunk_revision(&self, c: GridChunkCoord) -> u64 {
-        self.chunks.get(&c).map_or(0, |chunk| chunk.revision)
+    pub fn chunk(&self, c: C) -> Option<&Chunk16> {
+        self.chunks.get(&c)
     }
-    pub fn occupied_chunks(&self) -> impl Iterator<Item = GridChunkCoord> + '_ {
+    pub fn chunk_revision(&self, c: C) -> u64 {
+        self.ledger.stamp(c).revision
+    }
+    pub fn advance_rollback_epoch(&mut self) -> Result<(), E> {
+        self.rollback_epoch = next(self.rollback_epoch)?;
+        Ok(())
+    }
+    pub fn insert_palette_entry(&mut self, e: GridPaletteEntry) -> Result<(), E> {
+        let rev = next(self.palette_revision)?;
+        self.palette.insert(e)?;
+        self.palette_revision = rev;
+        Ok(())
+    }
+    pub fn bind_material(&mut self, b: GridMaterialBinding) -> Result<(), E> {
+        self.palette_revision = next(self.palette_revision)?;
+        self.palette.bind(b);
+        for ch in self.chunks.values_mut() {
+            ch.dirty |= ChunkDirtyDomains::RENDER_TERRAIN;
+        }
+        Ok(())
+    }
+    pub fn occupied_chunks(&self) -> impl Iterator<Item = C> + '_ {
+        self.chunks.keys().copied()
+    }
+    pub fn cells(&self) -> impl Iterator<Item = (P, PackedCell)> + '_ {
         self.chunks
             .iter()
-            .filter(|(_, chunk)| !chunk.members.is_empty())
-            .map(|(&c, _)| c)
+            .flat_map(|(&c, ch)| ch.iter().map(move |(i, v)| (c.cell(i).unwrap(), v)))
     }
-    pub(crate) fn chunk_cells(
-        &self,
-        c: GridChunkCoord,
-    ) -> impl Iterator<Item = (GridCellCoord, GridCellValue)> + '_ {
-        self.chunks
-            .get(&c)
-            .into_iter()
-            .flat_map(|chunk| &chunk.members)
-            .map(|&p| (p, self.cells[&p]))
+    pub fn residency(&self, c: C) -> ChunkResidency {
+        self.ledger.stamp(c).residency
     }
-    pub(crate) fn write(&mut self, p: GridCellCoord, v: Option<GridCellValue>) {
-        let chunk = self
-            .chunks
-            .entry(p.chunk_coord(self.chunk_size))
-            .or_default();
-        if let Some(value) = v {
-            self.cells.insert(p, value);
-            chunk.members.insert(p);
+    pub fn state(&self, p: P) -> GridCellState {
+        if self.residency(p.chunk_coord()) == ChunkResidency::Unloaded {
+            GridCellState::Unavailable
         } else {
-            self.cells.remove(&p);
-            chunk.members.remove(&p);
+            self.packed(p)
+                .map_or(GridCellState::Air, GridCellState::Occupied)
         }
     }
-    pub(crate) fn bump(&mut self, c: GridChunkCoord) {
-        self.chunks.entry(c).or_default().revision += 1;
+    pub fn packed(&self, p: P) -> Option<PackedCell> {
+        let ch = self.chunk(p.chunk_coord())?;
+        let i = p.index();
+        ch.occupied(i).then(|| ch.cells()[i])
     }
-    pub(crate) fn entry_at(&self, p: GridCellCoord) -> Option<&GridPaletteEntry> {
-        self.palette.get(self.cell(p)?.palette_id)
+    pub fn anchor_at(&self, p: P) -> Option<(P, GridCellValue)> {
+        let cell = self.packed(p)?;
+        if let Some(delta) = cell.offset() {
+            let a = p.checked_add(delta.map(i32::from))?;
+            Some((a, self.packed(a)?.value()?))
+        } else {
+            Some((p, cell.value()?))
+        }
     }
-
-    /// Hash authored inputs and boundary occlusion, independently of insertion order and history.
-    pub fn chunk_digest(&self, c: GridChunkCoord) -> [u8; 32] {
-        let mut h = blake3::Hasher::new();
-        h.update(b"nara.GridMap3d.chunk.v1");
-        h.update(&self.chunk_size.to_le_bytes());
-        for size in self.cell_size.to_array() {
-            h.update(&size.to_le_bytes());
+    pub fn cell(&self, p: P) -> Option<GridCellValue> {
+        Some(self.anchor_at(p)?.1)
+    }
+    pub(crate) fn entry(&self, v: GridCellValue) -> Result<&GridPaletteEntry, E> {
+        GridOrientation::decode(self.topology, v.orientation.raw()).ok_or(E::InvalidOrientation)?;
+        self.palette
+            .get(v.palette_id)
+            .ok_or(E::UnknownEntry(v.palette_id.get()))
+    }
+    pub(crate) fn expand(
+        &self,
+        a: P,
+        v: GridCellValue,
+        mut visit: impl FnMut(P, PackedCell) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let e = self.entry(v)?;
+        if e.footprint == [1; 3] {
+            return visit(a, PackedCell::anchor(v));
         }
-        for axis in [c.x, c.y, c.z] {
-            h.update(&axis.to_le_bytes());
+        for local in e.offsets() {
+            let d = v
+                .orientation
+                .transform_offset(self.topology, local)
+                .ok_or(E::InvalidOrientation)?;
+            let p = a.checked_add(d).ok_or(E::CoordinateOverflow)?;
+            let cell = if a == p {
+                PackedCell::anchor(v)
+            } else {
+                PackedCell::follower(d.map(|x| (-x) as i8), e.blocks_los)
+                    .ok_or(E::InvalidPiece(p))?
+            };
+            visit(p, cell)?
         }
-        let count = self
-            .chunks
-            .get(&c)
-            .map_or(0, |chunk| chunk.members.len() as u32);
-        h.update(&count.to_le_bytes());
-        let mut ids = BTreeSet::new();
-        for (p, v) in self.chunk_cells(c) {
-            for axis in [p.x, p.y, p.z] {
-                h.update(&axis.to_le_bytes());
+        Ok(())
+    }
+    /// Acknowledge only work built from the current generation.
+    pub fn acknowledge(&mut self, token: &PublicationToken, domains: ChunkDirtyDomains) -> bool {
+        if !self.is_token_current(token) {
+            return false;
+        }
+        if let Some(chunk) = self.chunks.get_mut(&token.chunk) {
+            chunk.dirty.remove(domains);
+        }
+        true
+    }
+    pub fn unload_chunk(&mut self, c: C) -> Result<UnloadedChunks, E> {
+        self.unload_chunks(&[c])
+    }
+    pub fn unload_chunks(&mut self, coords: &[C]) -> Result<UnloadedChunks, E> {
+        let set = self.transitions(coords, ChunkResidency::Unloaded)?;
+        for span in self.spans.0.values() {
+            if let Some(&c) = span.intersection(&set).next()
+                && !span.is_subset(&set)
+            {
+                return Err(E::ChunkPinned(c));
             }
-            h.update(&v.palette_id.to_le_bytes());
-            h.update(&[v.orientation as u8, v.layer]);
-            ids.insert(v.palette_id);
-            let mut mask = [0; 6];
-            if self.entry_at(p).is_some_and(GridPaletteEntry::occluder) {
-                for face in GridFace::ALL {
-                    if let Some(q) = p.neighbor(face)
-                        && q.chunk_coord(self.chunk_size) != c
-                        && let Some(other) = self.entry_at(q).filter(|e| e.occluder())
-                    {
-                        mask[face as usize] = 1 + other.solid_collider as u8;
-                    }
-                }
-            }
-            h.update(&mask);
         }
-        h.update(&(ids.len() as u32).to_le_bytes());
-        for id in ids {
-            if let Some(entry) = self.palette.get(id) {
-                entry.hash_into(&mut h);
+        let mut batch = UnloadedChunks {
+            incarnation: self.map_incarnation,
+            epoch: self.rollback_epoch,
+            generations: BTreeMap::new(),
+            chunks: BTreeMap::new(),
+            spans: PieceSpanIndex::default(),
+        };
+        batch.spans.0.extend(
+            self.spans
+                .0
+                .extract_if(.., |a, _| set.contains(&a.chunk_coord())),
+        );
+        for c in set {
+            self.transition(c, ChunkResidency::Unloaded);
+            batch
+                .generations
+                .insert(c, self.ledger.stamp(c).residency_gen);
+            if let Some(ch) = self.chunks.remove(&c) {
+                batch.chunks.insert(c, ch);
             }
         }
-        *h.finalize().as_bytes()
+        Ok(batch)
+    }
+    /// Load empty destinations for a fresh stream.
+    pub fn load_chunk(&mut self, c: C) -> Result<(), E> {
+        self.load_chunks(&[c])
+    }
+    pub fn load_chunks(&mut self, coords: &[C]) -> Result<(), E> {
+        for c in self.transitions(coords, ChunkResidency::Loaded)? {
+            self.transition(c, ChunkResidency::Loaded);
+        }
+        Ok(())
+    }
+    /// Restore an evicted footprint without exposing intermediate empty chunks.
+    pub fn reload_chunks(&mut self, batch: UnloadedChunks) -> Result<(), E> {
+        if batch.incarnation != self.map_incarnation || batch.epoch != self.rollback_epoch {
+            return Err(E::StalePatch);
+        }
+        for (&c, &g) in &batch.generations {
+            let s = self.ledger.stamp(c);
+            if s.residency != ChunkResidency::Unloaded || s.residency_gen != g {
+                return Err(E::StalePatch);
+            }
+            next(s.revision)?;
+            next(s.residency_gen)?;
+        }
+        for &c in batch.generations.keys() {
+            self.transition(c, ChunkResidency::Loaded);
+        }
+        for (c, mut ch) in batch.chunks {
+            ch.revision = self.chunk_revision(c);
+            ch.dirty = ChunkDirtyDomains::ALL;
+            self.chunks.insert(c, ch);
+        }
+        self.spans.0.extend(batch.spans.0);
+        Ok(())
+    }
+    fn transitions(&self, coords: &[C], target: ChunkResidency) -> Result<BTreeSet<C>, E> {
+        let mut set = BTreeSet::new();
+        for &c in coords {
+            c.origin().ok_or(E::CoordinateOverflow)?;
+            let s = self.ledger.stamp(c);
+            if s.residency != target {
+                next(s.revision)?;
+                next(s.residency_gen)?;
+                set.insert(c);
+            }
+        }
+        Ok(set)
+    }
+    fn transition(&mut self, c: C, residency: ChunkResidency) {
+        let s = self.ledger.stamps.entry(c).or_default();
+        s.revision += 1;
+        s.residency_gen += 1;
+        s.residency = residency;
+        self.ledger.emptied_chunks.remove(&c);
+        if residency == ChunkResidency::Unloaded {
+            self.ledger.unloaded_chunks.insert(c);
+        } else {
+            self.ledger.unloaded_chunks.remove(&c);
+        }
+        for d in P::new(-1, -1, -1).through(P::new(1, 1, 1)) {
+            if let Some(n) = c.checked_add(d.array())
+                && let Some(ch) = self.chunks.get_mut(&n)
+            {
+                ch.dirty = ChunkDirtyDomains::ALL;
+            }
+        }
     }
 }

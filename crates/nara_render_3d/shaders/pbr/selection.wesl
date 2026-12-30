@@ -1,5 +1,5 @@
 import package::core::math::unit;
-import package::pbr::bindings::{SHARP_BILINEAR, USE_VERTEX_COLORS};
+import package::pbr::bindings::{SHARP_BILINEAR, USE_VERTEX_COLORS, VERTEX_ALPHA_AS_AO};
 import package::pbr::fragment::{TextureCoordinates, sample_material, sharp_bilinear_uv};
 
 struct Draw { clip: mat4x4f, skin: vec4u }
@@ -41,6 +41,11 @@ struct MaskVertex {
 @group(1) @binding(1) var base_image: texture_2d<f32>;
 @group(1) @binding(2) var base_sampler: sampler;
 
+fn coverage_alpha(mask: Cutout, color: vec4f) -> f32 {
+    let use_alpha = (mask.flags & (USE_VERTEX_COLORS | VERTEX_ALPHA_AS_AO)) == USE_VERTEX_COLORS;
+    return mask.alpha_cutoff.x * select(1.0, color.a, use_alpha);
+}
+
 @vertex fn vs_mask(@location(0) position: vec3f, @location(3) uv0: vec2f,
                    @location(4) uv1: vec2f, @location(5) color: vec4f,
                    @location(6) ids: vec4u, @location(7) weights: vec4f,
@@ -50,7 +55,7 @@ struct MaskVertex {
     let mask = cutouts[draw.skin.w - 1u];
     let raw_uv = vec3f(select(uv0, uv1, mask.uv1 != 0u), 1.0);
     let uv = vec2f(dot(mask.u.xyz, raw_uv), dot(mask.v.xyz, raw_uv));
-    let alpha = mask.alpha_cutoff.x * select(1.0, color.a, (mask.flags & USE_VERTEX_COLORS) != 0u);
+    let alpha = coverage_alpha(mask, color);
     return MaskVertex(vertex.clip, vertex.coverage, uv, vec2f(alpha, mask.alpha_cutoff.y), mask.flags);
 }
 
@@ -114,7 +119,7 @@ fn mask_pose(draw: Draw, ids: vec4u, weights: vec4f) -> mat4x4f {
     let cofactors = mat3x3f(cross(model[1].xyz, model[2].xyz),
                             cross(model[2].xyz, model[0].xyz),
                             cross(model[0].xyz, model[1].xyz));
-    let alpha = mask.alpha_cutoff.x * select(1.0, color.a, (mask.flags & USE_VERTEX_COLORS) != 0u);
+    let alpha = coverage_alpha(mask, color);
     return ProjectedVertex(draw.clip * local, f32(draw.skin.z), (mask.model * local).xyz,
                            unit(cofactors * normal, vec3f(0.0)), vec2f(alpha, mask.alpha_cutoff.y),
                            mask.u, mask.v, mask.flags);

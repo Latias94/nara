@@ -112,7 +112,7 @@ fn configure(app: &mut App, target: RenderTarget) -> Demo {
         Transform::default(),
         CameraOcclusionTarget3d::new(hero),
         CameraOcclusionHits3d::default(),
-        CameraOcclusionFade3d::default().with_fade_opacity(0.36),
+        CameraOcclusionFade3d::default().with_fade_opacity(0.25),
         HdrSettings::aces(),
         Fog3d {
             mode: FogMode3d::Linear {

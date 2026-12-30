@@ -27,6 +27,7 @@ pub mod tilemap;
 pub use tilemap::{HexAxial, TileCoord, TileGridProjection2d, TileStaggerAxis, TileStaggerIndex};
 pub mod vfx;
 pub mod video;
+pub mod vox;
 pub use alpha::{AlphaMode, BlendMode};
 #[cfg(feature = "runtime")]
 pub use asset_slot::resolve_slot;

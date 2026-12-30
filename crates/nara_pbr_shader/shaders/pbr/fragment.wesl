@@ -1,5 +1,5 @@
 import package::core::math::{unit};
-import package::pbr::bindings::{BASE_COLOR_PREMULTIPLIED, DIRECTIONAL, Light, SHARP_BILINEAR, SPOT, surfaces, UvRows, USE_VERTEX_COLORS, view};
+import package::pbr::bindings::{BASE_COLOR_PREMULTIPLIED, DIRECTIONAL, Light, SHARP_BILINEAR, SPOT, surfaces, UvRows, USE_VERTEX_COLORS, VERTEX_ALPHA_AS_AO, INSTANCE_CUSTOM_X_AS_AO, view};
 @if(!BINDLESS_MATERIALS) import package::pbr::bindings::{base_image, base_sampler};
 @if(BINDLESS_MATERIALS) import package::pbr::bindings::{bindless_textures, bindless_samplers, bindless_material_slots};
 @if(PBR_LIT) import package::pbr::area_light::{AREA, area_light_center};
@@ -59,7 +59,11 @@ fn base_color(input: Varyings, surface_index: u32, g: MaterialGradients, n: vec3
         }
         sampled = vec4f(straight, sampled.a);
     }
-    let vertex_color = select(vec4f(1.0), input.color, (surfaces[surface_index].flags.w & USE_VERTEX_COLORS) != 0u);
+    let flags = surfaces[surface_index].flags.w;
+    var vertex_color = select(vec4f(1.0), input.color, (flags & USE_VERTEX_COLORS) != 0u);
+    if (flags & VERTEX_ALPHA_AS_AO) != 0u {
+        vertex_color.a = 1.0;
+    }
     return sampled * surfaces[surface_index].base_color * input.instance_color * vertex_color;
 }
 
@@ -403,7 +407,13 @@ fn material_surface(input: Varyings, raw_uv: vec4f, surface_index: u32, g: Mater
     @if(PBR_LIT && !BINDLESS_MATERIALS) let occlusion = sample_material(occlusion_image, occlusion_sampler, material_coordinates(input, surface_index, g, 3u)).r;
     @if(BINDLESS_MATERIALS) let occlusion = sample_bindless_slot(surface_index, 3u, material_coordinates(input, surface_index, g, 3u), false).r;
     @if(!PBR_LIT) let occlusion = 1.0;
-    let ao = mix(1.0, occlusion, surfaces[surface_index].surface.w);
+    var ao = mix(1.0, occlusion, surfaces[surface_index].surface.w);
+    if (surfaces[surface_index].flags.w & VERTEX_ALPHA_AS_AO) != 0u {
+        ao *= clamp(input.color.a, 0.0, 1.0);
+    }
+    if (surfaces[surface_index].flags.w & INSTANCE_CUSTOM_X_AS_AO) != 0u {
+        ao *= clamp(input.instance_custom.x, 0.0, 1.0);
+    }
     @if(PBR_LIT && !BINDLESS_MATERIALS) let emissive_sample = sample_surface_map(surface_index, emissive_image, emissive_sampler, material_coordinates(input, surface_index, g, 4u)).rgb;
     @if(BINDLESS_MATERIALS) let emissive_sample = sample_bindless_slot(surface_index, 4u, material_coordinates(input, surface_index, g, 4u), true).rgb;
     @if(!PBR_LIT) let emissive_sample = vec3f(1.0);

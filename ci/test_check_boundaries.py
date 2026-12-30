@@ -19,6 +19,34 @@ GIT_SOURCE = "git+https://github.com/fret-ui/fret"
 PINNED_SOURCE = f"{GIT_SOURCE}?rev={PIN}#{PIN}"
 
 
+class GridMapBridgeBoundaryTests(unittest.TestCase):
+    def test_adapter_and_profile_bans(self):
+        bridge = "nara_gridmap_3d_bridge"
+        graphs = {
+            (bridge, "render"): {"nara_gridmap_3d", "nara_render_data", "nara_render_data_3d"},
+            (bridge, "physics,nara_physics3d/baryx"): {"nara_gridmap_3d", "nara_physics3d", "baryx-3d"},
+            (bridge, "nav"): {"nara_gridmap_3d", "nara_nav"},
+            ("nara", "gridmap-3d"): {bridge},
+        }
+        for package, features, forbidden in (
+            (bridge, "render", ("wgpu", "winit", "nara_render_3d")),
+            (bridge, "physics,nara_physics3d/baryx", ("rapier3d",)),
+            (bridge, "nav", ("nara_nav_bake", "rerecast", "spade", "hodox-grid")),
+            ("nara", "gridmap-3d", ("nara_physics3d", "nara_nav")),
+            ("nara", "2d", (bridge,)), ("nara", "full-2d", (bridge,)),
+            ("nara", "headless", (bridge,)), ("nara_cook", "2d", (bridge,)),
+        ):
+            for bad in forbidden:
+                def packages(*args, edges):
+                    key = args[1], args[args.index("--features") + 1]
+                    return graphs.get(key, set()) | ({bad} if key == (package, features) else set())
+
+                with self.subTest(package=package, features=features, bad=bad), patch.object(
+                    check_boundaries, "packages", side_effect=packages,
+                ), self.assertRaisesRegex(SystemExit, f"includes forbidden packages: {bad}$"):
+                    check_boundaries.check_gridmap_3d_bridge_boundaries()
+
+
 class Wave113DependencyBoundaryTests(unittest.TestCase):
     def test_normal_and_build_edges_only(self):
         for owner, bad in {
@@ -1653,7 +1681,7 @@ class CoreDependencyTests(unittest.TestCase):
                 elif profile == standalone:
                     banned |= {"wgpu", "winit", "nara_editor_core", "nara_asset_authoring", "nara_cook", "nara_nav"}
                 elif profile in (flat, flat_nav):
-                    banned |= {"nara_render_3d", "nara_physics3d", "nara_sprite_3d", "nara_gridmap_3d",
+                    banned |= {"nara_render_3d", "nara_physics3d", "nara_sprite_3d", "nara_gridmap_3d", "nara_gridmap_3d_bridge",
                                "nara_pbr_shader", "rerecast", "afterpose-baryx"}
                 elif profile in (spatial, spatial_nav):
                     banned |= {"baryx-2d", "spade"}

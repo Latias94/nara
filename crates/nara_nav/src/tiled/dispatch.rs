@@ -154,6 +154,9 @@ impl Default for TiledNavMesh3dPlugin {
 }
 
 impl TiledNavMesh3dPlugin {
+    /// Stable prerequisite for plugins that consume the tiled grid.
+    pub const ID: PluginId = PluginId::new("nara.nav.tiled.3d");
+
     /// Identifies the default grid scheduler used by a game plugin group.
     pub fn definition(deterministic: bool) -> nara_app::PluginDefinition {
         if deterministic {
@@ -196,7 +199,7 @@ impl TiledNavMesh3dPlugin {
 impl Plugin for TiledNavMesh3dPlugin {
     fn declaration() -> &'static PluginDeclaration {
         const DECLARATION: PluginDeclaration =
-            PluginDeclaration::new(PluginId::new("nara.nav.tiled.3d"), PluginCategory::Runtime)
+            PluginDeclaration::new(TiledNavMesh3dPlugin::ID, PluginCategory::Runtime)
                 .with_rollback_compatibility(nara_app::RollbackCompatibility::Checkpointable);
         &DECLARATION
     }

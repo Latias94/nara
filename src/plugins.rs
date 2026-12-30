@@ -439,7 +439,7 @@ impl PluginGroup for DefaultPlugins {
         #[cfg(feature = "world-3d")]
         let plugins = if_render!(plugins, nara_world_3d::World3dRenderPlugin);
         #[cfg(feature = "gridmap-3d")]
-        let plugins = plugins.add_default::<nara_gridmap_3d::GridMap3dPlugin>();
+        let plugins = plugins.add_group(nara_gridmap_3d_bridge::GridMap3dPlugins);
         #[cfg(feature = "sprite-3d-sim")]
         let plugins = plugins.add_default::<nara_sprite_3d::Sprite3dSimulationPlugin>();
         #[cfg(feature = "sprite-3d")]

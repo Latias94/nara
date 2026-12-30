@@ -1,0 +1,503 @@
+use nara_app::App;
+use nara_core::{Vec3, source::AssetProductRef};
+use nara_ecs::{ChildOf, Entity, With, World};
+use nara_gridmap_3d::{GridCellCoord as P, GridChunkCoord as C, prelude::*};
+use nara_gridmap_3d_bridge::{GridMap3dPlugins, render::*};
+use nara_render_data_3d::{
+    Mesh3d, MultiMesh3d, NotShadowCaster, RenderData3dPlugin, StandardMaterial,
+};
+use nara_scene::{
+    FloatingOrigin3d, WorldOriginOffset3d,
+    spatial::{GlobalTransform, SpatialPlugin, Transform},
+};
+use std::{sync::Arc, time::Duration};
+
+fn frame(app: &mut App) -> &mut World {
+    app.update_with_delta(Duration::ZERO).unwrap();
+    app.world_mut().unwrap()
+}
+fn app() -> App {
+    let mut app = App::new();
+    app.add_plugins((SpatialPlugin, RenderData3dPlugin))
+        .unwrap();
+    app.add_plugins(GridMap3dPlugins).unwrap();
+    app
+}
+fn proxies(w: &mut World) -> Vec<Entity> {
+    w.query_filtered::<Entity, With<GridMapRenderProxy>>()
+        .iter(w)
+        .collect()
+}
+fn id(i: u16) -> PaletteId {
+    PaletteId::new(i).unwrap()
+}
+fn map() -> GridMap3d {
+    let mut palette = GridCellPalette::new();
+    for i in 1..=4 {
+        let mut e = GridPaletteEntry::new(id(i), "piece", GridBlockShape::Solid);
+        if i >= 3 {
+            e.visual = VisualRepr::KitMesh {
+                mesh: AssetProductRef::from_bytes([7; 32]).unwrap(),
+                pivot_offset: Vec3::X * 0.25,
+                visual_bounds_overshoot: Vec3::Y * 0.5,
+                double_sided: false,
+            };
+            e.cast_shadow = false;
+            if i == 4 {
+                e.footprint = [2, 1, 1];
+            }
+        }
+        palette.insert(e).unwrap();
+    }
+    GridMap3d::new(Vec3::splat(0.5), GridTopology::Cube, palette).unwrap()
+}
+fn put(map: &mut GridMap3d, x: i32, i: u16, mirror: bool) {
+    let mut v = GridCellValue::new(id(i));
+    v.orientation = GridOrientation::IDENTITY.with_mirror_x(mirror);
+    GridMap3dPatch::new()
+        .place_piece(map, P::new(x, 0, 0), v, OverlapPolicy::Reject)
+        .unwrap()
+        .apply(map)
+        .unwrap();
+}
+fn clear(map: &mut GridMap3d, x: i32) {
+    GridMap3dPatch::new()
+        .clear_cell(map, P::new(x, 0, 0))
+        .unwrap()
+        .apply(map)
+        .unwrap();
+}
+
+#[test]
+fn terrain_budget_materials_dirty_halo_and_component_retirement() {
+    let mut app = app();
+    let mut grid = map();
+    put(&mut grid, 15, 1, false);
+    put(&mut grid, 16, 2, false);
+    let product = AssetProductRef::from_bytes([8; 32]).unwrap();
+    grid.bind_material(GridMaterialBinding {
+        slot: GridMaterialSlotId(2),
+        material: Some(product),
+        cast_shadow: false,
+        vertex_alpha_as_ao: true,
+    })
+    .unwrap();
+    let mut palette = GridMaterialPalette::default();
+    palette.0.insert(
+        GridMaterialSlotId(1),
+        StandardMaterial::default().roughness(0.42),
+    );
+    let owner = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            grid,
+            palette,
+            GridMapRenderConfig {
+                max_chunks_per_frame: 1,
+                ..Default::default()
+            },
+        ))
+        .id();
+    let w = frame(&mut app);
+    let [first] = proxies(w)[..] else {
+        panic!("one budgeted proxy")
+    };
+    assert_eq!(w.get::<ChildOf>(first).unwrap().parent(), owner);
+    let desc = w
+        .get::<StandardMaterial>(first)
+        .unwrap()
+        .0
+        .inline_asset()
+        .unwrap()
+        .descriptor();
+    assert!(desc.vertex_alpha_as_ao);
+    assert_eq!(desc.roughness, 0.42);
+    let mesh = w.get::<Mesh3d>(first).unwrap().0.inline_asset().unwrap();
+    assert_eq!(mesh.draw_triangles().count(), 10);
+    assert!(mesh.attributes().colors.is_some());
+    let dirty = w
+        .get::<GridMap3d>(owner)
+        .unwrap()
+        .chunk(C::default())
+        .unwrap()
+        .dirty;
+    assert!(dirty.contains(ChunkDirtyDomains::PHYSICS_COLLIDER));
+    assert!(!dirty.contains(ChunkDirtyDomains::RENDER_TERRAIN));
+    let w = frame(&mut app);
+    let ids = proxies(w);
+    assert_eq!(ids.len(), 2);
+    let second = ids.into_iter().find(|&e| e != first).unwrap();
+    assert!(w.get::<NotShadowCaster>(second).is_some());
+    assert_eq!(
+        w.get::<StandardMaterial>(second).unwrap().0.product_ref(),
+        Some(product)
+    );
+    clear(&mut w.get_mut::<GridMap3d>(owner).unwrap(), 16);
+    let w = frame(&mut app);
+    assert_eq!(proxies(w), [first]);
+    assert_eq!(
+        w.get::<Mesh3d>(first)
+            .unwrap()
+            .0
+            .inline_asset()
+            .unwrap()
+            .draw_triangles()
+            .count(),
+        12
+    );
+    w.get_mut::<GridMapRenderConfig>(owner)
+        .unwrap()
+        .enable_vertex_ao = false;
+    let w = frame(&mut app);
+    assert!(
+        w.get::<Mesh3d>(first)
+            .unwrap()
+            .0
+            .inline_asset()
+            .unwrap()
+            .attributes()
+            .colors
+            .is_none()
+    );
+    assert!(
+        !w.get::<StandardMaterial>(first)
+            .unwrap()
+            .0
+            .inline_asset()
+            .unwrap()
+            .descriptor()
+            .vertex_alpha_as_ao
+    );
+    w.entity_mut(owner).remove::<GridMap3d>();
+    assert!(proxies(frame(&mut app)).is_empty());
+}
+
+#[test]
+fn unload_reload_rejects_aba_and_rebase_keeps_the_mesh_allocation() {
+    let mut app = app();
+    let mut grid = map();
+    put(&mut grid, -1, 1, false);
+    let c = C::new(-1, 0, 0);
+    let token = grid.snapshot(c).unwrap().token;
+    let owner = app.world_mut().unwrap().spawn(grid).id();
+    let w = frame(&mut app);
+    let first = proxies(w)[0];
+    let mesh = w
+        .get::<Mesh3d>(first)
+        .unwrap()
+        .0
+        .inline_asset()
+        .unwrap()
+        .clone();
+    w.spawn((FloatingOrigin3d, Transform::from_xyz(8000., 0., 0.)));
+    let w = frame(&mut app);
+    assert_eq!(w.resource::<WorldOriginOffset3d>().generation, 1);
+    assert_eq!(
+        w.get::<GlobalTransform>(first).unwrap().translation().x,
+        -8008.
+    );
+    assert_eq!(w.get::<Transform>(first).unwrap().translation.x, -8.);
+    assert!(Arc::ptr_eq(
+        &mesh,
+        w.get::<Mesh3d>(first).unwrap().0.inline_asset().unwrap()
+    ));
+    let batch = w
+        .get_mut::<GridMap3d>(owner)
+        .unwrap()
+        .unload_chunk(c)
+        .unwrap();
+    let w = frame(&mut app);
+    assert!(proxies(w).is_empty());
+    {
+        let mut grid = w.get_mut::<GridMap3d>(owner).unwrap();
+        grid.reload_chunks(batch).unwrap();
+        assert!(!grid.acknowledge(&token, ChunkDirtyDomains::RENDER_TERRAIN));
+        assert!(
+            grid.chunk(c)
+                .unwrap()
+                .dirty
+                .contains(ChunkDirtyDomains::RENDER_TERRAIN)
+        );
+    }
+    let w = frame(&mut app);
+    let next = proxies(w)[0];
+    assert_ne!(first, next);
+    w.despawn(owner);
+    assert!(proxies(frame(&mut app)).is_empty());
+}
+
+#[test]
+fn dense_kit_regions_reflection_and_revision_safe_compaction() {
+    let mut app = app();
+    let mut grid = map();
+    for (x, i, mirror) in [
+        (-1, 3, false),
+        (15, 4, false),
+        (33, 3, false),
+        (63, 3, true),
+        (64, 3, false),
+    ] {
+        put(&mut grid, x, i, mirror);
+    }
+    let owner = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            grid,
+            Transform {
+                scale: Vec3::new(-1., 1., 1.),
+                ..Default::default()
+            },
+        ))
+        .id();
+    let w = frame(&mut app);
+    let mut dense = None;
+    let mut count = 0;
+    assert_eq!(proxies(w).len(), 4);
+    for (entity, multi, picks, t, global) in w
+        .query::<(
+            Entity,
+            &MultiMesh3d,
+            &GridKitPickMap,
+            &Transform,
+            &GlobalTransform,
+        )>()
+        .iter(w)
+    {
+        assert!(!multi.cast_shadows);
+        assert_eq!(multi.displacement_margin, 0.5);
+        assert!(
+            multi
+                .material
+                .as_ref()
+                .unwrap()
+                .inline_asset()
+                .unwrap()
+                .descriptor()
+                .instance_custom_x_as_ao
+        );
+        let revision = multi.instances.revision();
+        for (index, record) in multi.instances.as_slice().iter().enumerate() {
+            count += 1;
+            let p = picks.resolve(entity, revision, index as u32).unwrap();
+            assert_ne!(p.x, 16, "follower must not emit a draw");
+            assert_eq!(t.translation.x, p.x.div_euclid(64) as f32 * 32.);
+            assert!((0.35..=1.).contains(&record.custom.x));
+            let world = global.affine() * record.transform;
+            assert_eq!(world.matrix3.determinant() < 0., picks.effective_reflected);
+            assert_eq!(picks.effective_reflected, p.x != 63);
+            let pivot = if p.x == 63 { 0.75 } else { 0.25 };
+            assert_eq!(world.translation.x, -(p.x as f32 + pivot) * 0.5);
+            if p.x == 15 {
+                assert_eq!(picks.resolve(entity, revision, 1), Some(P::new(33, 0, 0)));
+                assert_eq!(picks.resolve(owner, revision, 0), None);
+                dense = Some((entity, revision));
+            }
+        }
+    }
+    assert_eq!(count, 5);
+    let (batch, stale) = dense.unwrap();
+    clear(&mut w.get_mut::<GridMap3d>(owner).unwrap(), 16);
+    let w = frame(&mut app);
+    let picks = w.get::<GridKitPickMap>(batch).unwrap();
+    assert_eq!(picks.resolve(batch, stale, 0), None);
+    assert_eq!(
+        picks.resolve(batch, picks.instances_revision, 0),
+        Some(P::new(33, 0, 0))
+    );
+    assert_eq!(picks.resolve(batch, picks.instances_revision, 1), None);
+    w.get_mut::<Transform>(owner).unwrap().scale.x = 1.;
+    let w = frame(&mut app);
+    for (multi, picks) in w.query::<(&MultiMesh3d, &GridKitPickMap)>().iter(w) {
+        assert_eq!(
+            multi.instances.as_slice()[0]
+                .transform
+                .matrix3
+                .determinant()
+                < 0.,
+            picks.effective_reflected
+        );
+    }
+    w.entity_mut(owner).remove::<GridMap3d>();
+    assert!(proxies(frame(&mut app)).is_empty());
+}
+
+#[test]
+fn kit_ao_tracks_terrain_edits_without_republishing_other_regions() {
+    let mut app = app();
+    let mut grid = map();
+    put(&mut grid, 15, 3, false);
+    put(&mut grid, 70, 3, false);
+    let owner = app.world_mut().unwrap().spawn(grid).id();
+    let w = frame(&mut app);
+    let mut by_x = w
+        .query::<(Entity, &GridKitPickMap)>()
+        .iter(w)
+        .map(|(e, p)| {
+            (
+                p.resolve(e, p.instances_revision, 0).unwrap().x,
+                e,
+                p.instances_revision,
+            )
+        })
+        .collect::<Vec<_>>();
+    by_x.sort();
+    let [(_, near, revision), (_, far, stable)] = by_x[..] else {
+        panic!("two regions")
+    };
+    let ao = |w: &World| {
+        w.get::<MultiMesh3d>(near).unwrap().instances.as_slice()[0]
+            .custom
+            .x
+    };
+    let geometry = w
+        .get::<MultiMesh3d>(near)
+        .unwrap()
+        .instances
+        .geometry_revision();
+    assert_eq!(ao(w), 1.);
+    put(&mut w.get_mut::<GridMap3d>(owner).unwrap(), 16, 1, false);
+    let w = frame(&mut app);
+    assert!((ao(w) - 0.9).abs() < 1e-6);
+    assert_eq!(
+        geometry,
+        w.get::<MultiMesh3d>(near)
+            .unwrap()
+            .instances
+            .geometry_revision()
+    );
+    assert_ne!(
+        w.get::<GridKitPickMap>(near).unwrap().instances_revision,
+        revision
+    );
+    assert_eq!(
+        w.get::<GridKitPickMap>(far).unwrap().instances_revision,
+        stable
+    );
+    w.entity_mut(owner).insert(GridMapRenderConfig {
+        region_chunks: 8,
+        ..Default::default()
+    });
+    let w = frame(&mut app);
+    assert_eq!(
+        w.query::<&MultiMesh3d>()
+            .single(w)
+            .unwrap()
+            .instances
+            .as_slice()
+            .len(),
+        2
+    );
+    w.get_mut::<Transform>(owner).unwrap().scale.x = 0.;
+    let w = frame(&mut app);
+    assert_eq!(w.query::<&MultiMesh3d>().iter(w).count(), 0);
+    w.get_mut::<Transform>(owner).unwrap().scale.x = 1.;
+    let w = frame(&mut app);
+    assert_eq!(w.query::<&MultiMesh3d>().iter(w).count(), 1);
+}
+
+#[test]
+fn all_kit_orientations_match_unit_geometry_under_nonuniform_scale() {
+    let template = map();
+    let size = Vec3::new(2., 3., 5.);
+    let mut grid = GridMap3d::new(size, GridTopology::Cube, template.palette().clone()).unwrap();
+    let mut patch = GridMap3dPatch::new();
+    for (i, orientation) in GridOrientation::all(GridTopology::Cube).enumerate() {
+        let mut value = GridCellValue::new(id(3));
+        value.orientation = orientation;
+        patch
+            .set_cell(&grid, P::new(i as i32 % 16 - 16, 2, i as i32 / 16), value)
+            .unwrap();
+    }
+    patch.apply(&mut grid).unwrap();
+    let output = bake_chunk(&grid.snapshot(C::new(-1, 0, 0)).unwrap()).unwrap();
+    assert_eq!(output.kit_instances.len(), 48);
+    for piece in output.kit_instances {
+        let r = grid.cell(piece.anchor).unwrap().orientation;
+        assert_eq!(piece.reflected, r.is_reflected());
+        let local = Vec3::from_array(piece.anchor.local().map(|v| v as f32));
+        for point in [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z] {
+            assert_eq!(
+                piece.local_transform.transform_point3(point),
+                (local + r.transform_unit_point(point + Vec3::X * 0.25)) * size
+            );
+        }
+    }
+}
+
+#[test]
+fn hex_terrain_proxy_uses_axial_chunk_origin() {
+    for topology in [GridTopology::HexPointyPrism, GridTopology::HexFlatPrism] {
+        let mut app = app();
+        let mut grid =
+            GridMap3d::new(Vec3::ONE, topology, GridCellPalette::for_topology(topology)).unwrap();
+        grid.insert_palette_entry(GridPaletteEntry::new(id(1), "prism", GridBlockShape::Solid))
+            .unwrap();
+        put(&mut grid, -17, 1, false);
+        app.world_mut().unwrap().spawn(grid);
+        let world = frame(&mut app);
+        let proxy = proxies(world)[0];
+        let expected = topology.local_origin(P::new(-32, 0, 0), Vec3::ONE).unwrap();
+        assert_eq!(
+            world.get::<Transform>(proxy).unwrap().translation,
+            Vec3::from_array(expected.map(|v| v as f32))
+        );
+    }
+}
+
+#[test]
+fn changed_halo_token_requeues_even_when_dirty_bits_are_clean() {
+    let mut app = app();
+    let mut grid = map();
+    let mut rule = GridPaletteEntry::new(id(5), "edge", GridBlockShape::Solid);
+    rule.visual = VisualRepr::AutoTileLogical {
+        ruleset_id: 1,
+        fallback_shape: GridBlockShape::Solid,
+        faces: FaceMaterialSlots::all(GridMaterialSlotId(1)),
+        uv_scale: 1.,
+    };
+    grid.insert_palette_entry(rule).unwrap();
+    grid.insert_palette_entry(GridPaletteEntry::new(
+        id(6),
+        "half",
+        GridBlockShape::Slab { height: 0.5 },
+    ))
+    .unwrap();
+    grid.set_rules(RuleTileResolver {
+        rules: vec![RuleTile {
+            ruleset_id: 1,
+            required: 1 << CubeFace::PosX as u8,
+            forbidden: 0,
+            target: id(6),
+            yaw: Yaw4::Rot0,
+        }],
+    })
+    .unwrap();
+    put(&mut grid, 15, 1, false);
+    put(&mut grid, 16, 5, false);
+    let owner = app.world_mut().unwrap().spawn(grid).id();
+    let w = frame(&mut app);
+    let first = proxies(w)
+        .into_iter()
+        .find(|&e| w.get::<Transform>(e).unwrap().translation == Vec3::ZERO)
+        .unwrap();
+    let triangles = |w: &World| {
+        w.get::<Mesh3d>(first)
+            .unwrap()
+            .0
+            .inline_asset()
+            .unwrap()
+            .draw_triangles()
+            .count()
+    };
+    assert_eq!(triangles(w), 10);
+    let mut grid = w.get_mut::<GridMap3d>(owner).unwrap();
+    put(&mut grid, 17, 1, false);
+    let token = grid.publication_token(C::default()).unwrap();
+    assert!(grid.acknowledge(
+        &token,
+        ChunkDirtyDomains::RENDER_TERRAIN | ChunkDirtyDomains::RENDER_INSTANCES
+    ));
+    assert_eq!(triangles(frame(&mut app)), 12);
+}

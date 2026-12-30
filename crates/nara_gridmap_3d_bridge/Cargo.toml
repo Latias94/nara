@@ -1,0 +1,27 @@
+[package]
+name = "nara_gridmap_3d_bridge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Optional runtime adapters for GridMap3d products."
+
+[dependencies]
+nara_app.workspace = true
+nara_core.workspace = true
+nara_ecs.workspace = true
+nara_gridmap_3d = { workspace = true, default-features = false, features = ["scene-runtime"] }
+nara_scene = { workspace = true, features = ["runtime"] }
+nara_render_data = { workspace = true, optional = true }
+nara_render_data_3d = { workspace = true, features = ["runtime"], optional = true }
+nara_physics3d = { workspace = true, default-features = false, optional = true }
+nara_nav = { workspace = true, optional = true }
+
+[features]
+default = []
+render = ["dep:nara_render_data", "dep:nara_render_data_3d"]
+physics = ["dep:nara_physics3d"]
+physics-rapier = ["physics", "nara_physics3d/rapier"]
+physics-baryx = ["physics", "nara_physics3d/baryx"]
+nav = ["dep:nara_nav", "nara_nav/3d"]

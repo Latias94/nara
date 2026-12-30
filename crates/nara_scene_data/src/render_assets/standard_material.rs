@@ -246,7 +246,19 @@ impl StandardMaterial {
         })
     }
 
-    /// Controls whether vertex RGBA multiplies the base color.
+    /// Reserves vertex alpha for indirect occlusion, independently of vertex RGB tinting.
+    #[must_use]
+    pub fn vertex_alpha_as_ao(self, enabled: bool) -> Self {
+        self.edit_sanitized(|descriptor| descriptor.vertex_alpha_as_ao = enabled)
+    }
+
+    /// Multiplies indirect lighting by the instance's custom X channel (1 is neutral).
+    #[must_use]
+    pub fn instance_custom_x_as_ao(self, enabled: bool) -> Self {
+        self.edit_sanitized(|descriptor| descriptor.instance_custom_x_as_ao = enabled)
+    }
+
+    /// Multiplies base color by vertex RGBA, excluding alpha when reserved for AO.
     #[must_use]
     pub fn use_vertex_colors(self, enabled: bool) -> Self {
         self.edit_sanitized(|descriptor| descriptor.use_vertex_colors = enabled)

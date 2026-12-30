@@ -1571,3 +1571,208 @@ fn pbr_tier2_streamable_custom_material_texture_promotes_and_invalidates_bind_gr
     let (_, steady) = render_center(&mut renderer, 9);
     assert_eq!(steady.created_texture_calls, 0);
 }
+
+#[test]
+#[ignore = "requires a headless Metal or Vulkan adapter"]
+fn stock_ao_attenuates_only_indirect_radiance_and_preserves_mask_coverage() {
+    use nara_render_3d::{AmbientLight, MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
+    let mut fixture = Fixture::new(false, 16);
+    for indirect in [false, true] {
+        let light = if indirect {
+            fixture
+                .world
+                .spawn(AmbientLight {
+                    color: Color::WHITE,
+                    intensity: 0.6,
+                })
+                .id()
+        } else {
+            fixture
+                .world
+                .spawn((
+                    DirectionalLight {
+                        color: Color::WHITE,
+                        intensity: 1.5,
+                        shadows_enabled: false,
+                    },
+                    pose(Vec3::ZERO, 0.),
+                ))
+                .id()
+        };
+        for vertex in [false, true] {
+            let mut sample = |ao: f32| {
+                let alpha = if vertex { ao } else { 1. };
+                let mesh = MeshAsset::new(
+                    vec![Vec3::new(-1., -1., 0.), Vec3::new(1., -1., 0.), Vec3::Y],
+                    vec![0, 1, 2],
+                    MeshAttributes {
+                        normals: Some(vec![Vec3::Z; 3]),
+                        colors: Some(vec![Vec4::new(1., 1., 1., alpha); 3]),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let instance = MultiMesh3dInstance {
+                    custom: Vec4::X * if vertex { 1. } else { ao },
+                    ..Default::default()
+                };
+                let mut multi = MultiMesh3d::from_mesh(
+                    mesh,
+                    MultiMesh3dInstances::new(vec![instance]).unwrap(),
+                );
+                multi.material = Some(
+                    StandardMaterial::matte(Color::WHITE, 1.)
+                        .alpha_mode(AlphaMode::Mask { cutoff: 0.5 })
+                        .use_vertex_colors(true)
+                        .vertex_alpha_as_ao(vertex)
+                        .instance_custom_x_as_ao(!vertex)
+                        .0,
+                );
+                let entity = fixture
+                    .world
+                    .spawn((
+                        multi,
+                        pose(Vec3::NEG_Z * 3., 0.),
+                        InheritedVisibility::VISIBLE,
+                    ))
+                    .id();
+                let name = format!("stock-ao-indirect-{indirect}-vertex-{vertex}-{ao}");
+                let pixels = fixture.render(MsaaSamples::Off, &name, false);
+                fixture.world.despawn(entity);
+                let [r, g, b, a] = fixture.pixel(&pixels, SIDE / 2, SIDE / 2);
+                assert_eq!(a, 255);
+                Color::from_srgb_u8(r, g, b, a).r
+            };
+            let neutral = sample(1.);
+            let shaded = sample(0.25);
+            let ratio = shaded / neutral;
+            let expected = if indirect { 0.25 } else { 1. };
+            eprintln!(
+                "indirect={indirect} vertex={vertex} linear={shaded}/{neutral} ratio={ratio}"
+            );
+            assert!((0.1..0.95).contains(&neutral));
+            assert!(
+                (ratio - expected).abs() < 0.025,
+                "ratio {ratio} vs {expected}"
+            );
+        }
+        fixture.world.despawn(light);
+    }
+}
+
+#[test]
+#[ignore = "requires a headless Metal or Vulkan adapter"]
+fn grid_e8_kit_mirror_preserves_bitangent_and_double_reflection_restores_winding() {
+    use nara_core::Affine3A;
+    use nara_render_3d::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
+    let mut f = Fixture::new(false, 16);
+    // Grazing light from +Y. A reversed bitangent points the normal away from it.
+    f.world.spawn((
+        DirectionalLight {
+            color: Color::WHITE,
+            intensity: 2.,
+            shadows_enabled: false,
+        },
+        GlobalTransform::from_transform(Transform {
+            rotation: Quat::from_rotation_x(-PI / 3.),
+            ..Default::default()
+        }),
+    ));
+    let normal = f.map(211, &[[128, 230, 204, 255]]);
+    let mut sample = |parent: f32, instance: f32, handedness: f32| {
+        let mesh = MeshAsset::new(
+            vec![
+                Vec3::new(-0.9, -0.8, 0.),
+                Vec3::new(-0.1, -0.8, 0.),
+                Vec3::new(-0.5, 0.8, 0.),
+            ],
+            vec![0, 1, 2],
+            MeshAttributes {
+                normals: Some(vec![Vec3::Z; 3]),
+                tangents: Some(vec![Vec3::X.extend(handedness); 3]),
+                tex_coords_0: Some(vec![Vec2::ZERO, Vec2::X, Vec2::new(0.5, 1.)]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let record = MultiMesh3dInstance {
+            transform: Affine3A::from_scale(Vec3::new(instance, 1., 1.)),
+            custom: Vec4::X,
+            ..Default::default()
+        };
+        let mut multi =
+            MultiMesh3d::from_mesh(mesh, MultiMesh3dInstances::new(vec![record]).unwrap());
+        multi.material = Some(
+            StandardMaterial::default()
+                .normal_map(normal.clone())
+                .instance_custom_x_as_ao(true)
+                .0,
+        );
+        let e = f
+            .world
+            .spawn((
+                multi,
+                GlobalTransform::from_transform(Transform {
+                    scale: Vec3::new(parent, 1., 1.),
+                    ..Transform::from_xyz(0., 0., -3.)
+                }),
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+        let name = format!("grid-e8-kit-{parent}-{instance}-{handedness}");
+        let pixels = f.render(MsaaSamples::Off, &name, false);
+        f.world.despawn(e);
+        [16, 48].map(|x| f.pixel(&pixels, x, 32)[0])
+    };
+    let [lit, empty] = sample(1., 1., 1.);
+    let [wrong, _] = sample(1., 1., -1.);
+    let [left, mirrored] = sample(1., -1., 1.);
+    let [restored, right] = sample(-1., -1., 1.);
+    assert!(lit > 100 && wrong < lit / 3, "lit={lit} wrong={wrong}");
+    assert!(empty < 3 && left < 3 && right < 3);
+    assert!(
+        lit.abs_diff(mirrored) <= 3 && lit.abs_diff(restored) <= 3,
+        "lit={lit} mirrored={mirrored} restored={restored}"
+    );
+}
+
+#[test]
+#[ignore = "requires a headless Metal or Vulkan adapter"]
+fn grid_e8_terrain_vertex_ao_multiplies_packed_orm_occlusion() {
+    use nara_render_3d::AmbientLight;
+    let mut f = Fixture::new(false, 16);
+    f.world.spawn(AmbientLight {
+        color: Color::WHITE,
+        intensity: 0.6,
+    });
+    // Fixture vertices carry 0.25 alpha. Leave RGB tint disabled as on terrain.
+    let panel = f.mesh(Vec2::splat(0.8), Vec3::NEG_Z * 3., 0., Default::default());
+    let mut sample = |red: u8, vertex: bool| {
+        let orm = f.map(red, &[[red, 255, 0, 255]]);
+        f.update(
+            panel,
+            Material3dDescriptor {
+                vertex_alpha_as_ao: vertex,
+                metallic_roughness_texture: Some(orm.clone()),
+                occlusion_texture: Some(orm),
+                ..Default::default()
+            },
+        );
+        let pixels = f.render(
+            MsaaSamples::Off,
+            &format!("grid-e8-orm-{red}-{vertex}"),
+            false,
+        );
+        let [r, g, b, a] = f.pixel(&pixels, 32, 32);
+        Color::from_srgb_u8(r, g, b, a).r
+    };
+    let reference = sample(255, false);
+    assert!((0.1..0.95).contains(&reference));
+    for (red, vertex, expected) in [(128, false, 0.5), (255, true, 0.25), (128, true, 0.125)] {
+        let ratio = sample(red, vertex) / reference;
+        assert!(
+            (ratio - expected).abs() < 0.02,
+            "orm={red} vertex={vertex} ratio={ratio} expected={expected}"
+        );
+    }
+}

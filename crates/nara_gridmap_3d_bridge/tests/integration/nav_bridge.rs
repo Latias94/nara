@@ -1,0 +1,464 @@
+use nara_app::{App, CoreStage, FixedSimSet};
+use nara_core::Vec3;
+use nara_ecs::{IntoScheduleConfigs, Res, ResMut, Resource};
+use nara_gridmap_3d::{GridCellCoord as P, prelude::*};
+use nara_gridmap_3d_bridge::{GridMap3dNavBridgePlugin, nav::*};
+use nara_nav::{NavTileCoord, TiledNavMesh3d, TiledNavMesh3dPlugin};
+use nara_scene::WorldOriginOffset3d;
+
+fn fixture(size: f32, topology: GridTopology) -> GridMap3d {
+    let mut palette = GridCellPalette::for_topology(topology);
+    for (id, shape) in [
+        (1, GridBlockShape::Solid),
+        (2, GridBlockShape::BridgeDeck { thickness: 0.5 }),
+        (3, GridBlockShape::Slab { height: 0.5 }),
+        (4, GridBlockShape::Solid),
+        (5, GridBlockShape::Stairs { steps: 4 }),
+        (6, GridBlockShape::Slope),
+        (7, GridBlockShape::BridgeDeck { thickness: 1. }),
+    ] {
+        if topology.is_hex() && matches!(shape, GridBlockShape::Slope) {
+            continue;
+        }
+        let mut e = GridPaletteEntry::new(PaletteId::new(id).unwrap(), "block", shape);
+        if id == 4 {
+            e.nav_cover = GridCoverClass::Half;
+        }
+        palette.insert(e).unwrap();
+    }
+    GridMap3d::new(Vec3::splat(size), topology, palette).unwrap()
+}
+fn edit(map: &mut GridMap3d, a: P, b: P, id: u16) {
+    let mut patch = GridMap3dPatch::new();
+    if id == 0 {
+        patch.clear_box(map, a, b).unwrap();
+    } else {
+        patch
+            .fill_box(map, a, b, GridCellValue::new(PaletteId::new(id).unwrap()))
+            .unwrap();
+    }
+    patch.apply(map).unwrap();
+}
+fn cell(map: &mut GridMap3d, p: P, id: u16) {
+    edit(map, p, p, id);
+}
+fn span(a: i32, b: i32, floor_substeps: i64) -> TacticalSpanId {
+    TacticalSpanId {
+        column: ColumnCoord { a, b },
+        floor_substeps,
+    }
+}
+#[test]
+fn stacked_decks_high_y_cover_peek_and_reverse_invalidation() {
+    let mut map = fixture(1., GridTopology::Cube);
+    edit(&mut map, P::new(-1, 0, -1), P::new(1, 0, 1), 1);
+    cell(&mut map, P::new(0, 4, 0), 2);
+    cell(&mut map, P::new(0, 4, -1), 7);
+    cell(&mut map, P::new(-1, 4, 0), 1);
+    cell(&mut map, P::new(0, 5000, 2), 1);
+    cell(&mut map, P::new(1, 1, 0), 1);
+    cell(&mut map, P::new(-1, 1, 0), 3);
+    cell(&mut map, P::new(0, 1, 1), 4);
+    cell(&mut map, P::new(2, 0, -1), 1);
+    let rules = TacticalRules::default();
+    let mut graph = TacticalGridGraph::build_from_map(&map, &rules);
+    let start = span(0, 0, 8);
+    assert_eq!(
+        graph.span(start).unwrap().clearance,
+        TacticalClearance::Bounded(28)
+    );
+    assert_eq!(
+        graph.span(span(-1, 0, 12)).unwrap().clearance,
+        TacticalClearance::Bounded(20)
+    );
+    assert_eq!(
+        graph.span(span(0, 0, 40)).unwrap().clearance,
+        TacticalClearance::Unbounded
+    );
+    assert!(graph.has_clearance(span(0, 2, 40008), u32::MAX));
+    assert_eq!(
+        graph.span(span(0, -1, 8)).unwrap().clearance,
+        TacticalClearance::Bounded(24)
+    );
+    assert_eq!(graph.directional_cover(start, 0), (GridCoverClass::Full, 1));
+    for d in [2, 3] {
+        assert_eq!(graph.directional_cover(start, d), (GridCoverClass::Half, 0));
+    }
+    let edge = graph
+        .neighbors(start)
+        .iter()
+        .find(|e| e.direction == 0)
+        .unwrap();
+    assert_eq!(
+        (edge.move_kind, edge.cover, edge.corner_peek_mask),
+        (TacticalMoveKind::StepUp(8), GridCoverClass::Full, 1)
+    );
+    assert!(!graph.line_of_sight(start, span(2, -1, 8), 6, None));
+    assert!(graph.line_of_sight(start, span(2, -1, 8), 6, Some(0)));
+    let bridge = span(0, 0, 40);
+    assert!(
+        graph
+            .neighbors(span(-1, 0, 40))
+            .iter()
+            .any(|e| e.target == bridge)
+    );
+    cell(&mut map, P::new(0, 4, 0), 0);
+    graph.update_dirty_columns(&map, &[start.column], &rules);
+    assert!(graph.neighbors(span(-1, 0, 40)).is_empty());
+    assert_eq!(graph, TacticalGridGraph::build_from_map(&map, &rules));
+}
+#[test]
+fn axial_jump_launchers_refresh_at_maximum_reach() {
+    let mut map = fixture(1., GridTopology::HexPointyPrism);
+    let rules = TacticalRules {
+        max_jump_gap: 2,
+        ..Default::default()
+    };
+    cell(&mut map, P::new(-3, 0, 3), 1);
+    cell(&mut map, P::new(0, 0, 0), 1);
+    let mut graph = TacticalGridGraph::build_from_map(&map, &rules);
+    let start = span(-3, 3, 8);
+    let edge = graph.neighbors(start)[0];
+    assert_eq!(edge.direction, 1);
+    assert_eq!(
+        edge.move_kind,
+        TacticalMoveKind::JumpGap {
+            horizontal: 2,
+            dy_substeps: 0
+        }
+    );
+    assert_eq!(graph.cost(&edge), 24);
+    cell(&mut map, P::new(0, 0, 0), 0);
+    graph.update_dirty_columns(&map, &[ColumnCoord::default()], &rules);
+    assert!(graph.neighbors(start).is_empty());
+}
+fn point(x: f32, y: f32) -> Vec3 {
+    Vec3::new(x, y, 1.5)
+}
+fn crosses(grid: &TiledNavMesh3d) -> bool {
+    grid.find_path(point(1., 1.), point(11., 1.), 0.01)
+        .is_some()
+}
+fn river() -> GridMap3d {
+    let mut map = fixture(1., GridTopology::Cube);
+    edit(&mut map, P::new(0, 0, 0), P::new(3, 0, 3), 1);
+    edit(&mut map, P::new(8, 0, 0), P::new(11, 0, 3), 1);
+    map
+}
+fn bridge(map: &mut GridMap3d, id: u16) {
+    edit(map, P::new(4, 0, 0), P::new(7, 0, 3), id);
+}
+fn config() -> GridMapNavBridgeConfig {
+    GridMapNavBridgeConfig {
+        tile_size: 4.,
+        ..Default::default()
+    }
+}
+#[derive(Resource, Default)]
+struct Observed(Vec<bool>);
+fn plan(grid: Res<TiledNavMesh3d>, mut seen: ResMut<Observed>) {
+    seen.0.push(crosses(&grid));
+}
+#[test]
+fn fixed_tick_hydration_connects_and_invalidates_crossers() {
+    let mut app = App::new();
+    app.insert_resource(config().create_grid().unwrap())
+        .unwrap();
+    app.add_plugin(GridMap3dPlugin).unwrap();
+    app.add_plugin(TiledNavMesh3dPlugin::default()).unwrap();
+    app.add_plugin(GridMap3dNavBridgePlugin).unwrap();
+    app.init_resource::<Observed>()
+        .unwrap()
+        .add_systems(CoreStage::FixedUpdate, plan.in_set(FixedSimSet::NavPlan))
+        .unwrap();
+    let entity = app.world_mut().unwrap().spawn((river(), config())).id();
+    let step = |app: &mut App| {
+        app.step_fixed(std::time::Duration::from_millis(16))
+            .unwrap()
+    };
+    step(&mut app);
+    assert_eq!(app.world().resource::<TiledNavMesh3d>().tile_count(), 2);
+    bridge(
+        &mut app
+            .world_mut()
+            .unwrap()
+            .get_mut::<GridMap3d>(entity)
+            .unwrap(),
+        2,
+    );
+    step(&mut app);
+    let grid = app.world().resource::<TiledNavMesh3d>();
+    let path = grid.find_path(point(1., 1.), point(11., 1.), 0.01).unwrap();
+    assert!(grid.is_path_current(&path));
+    bridge(
+        &mut app
+            .world_mut()
+            .unwrap()
+            .get_mut::<GridMap3d>(entity)
+            .unwrap(),
+        0,
+    );
+    step(&mut app);
+    let grid = app.world().resource::<TiledNavMesh3d>();
+    assert!(!crosses(grid));
+    assert!(!grid.is_path_current(&path));
+    assert!(grid.find_nearest_point(point(6., 1.), 0.1).is_none());
+    assert_eq!(app.world().resource::<Observed>().0, [false, false, true]);
+    let state = app.world().get::<GridMapTacticalState>(entity).unwrap();
+    assert_eq!(state.generation, 3);
+    assert!(state.graph.span(span(5, 1, 8)).is_none());
+    app.world_mut().unwrap().despawn(entity);
+    step(&mut app);
+    assert_eq!(app.world().resource::<TiledNavMesh3d>().tile_count(), 0);
+}
+fn publish(
+    state: &mut GridMapTacticalState,
+    map: &mut GridMap3d,
+    grid: &mut TiledNavMesh3d,
+    config: GridMapNavBridgeConfig,
+) {
+    state
+        .prepare(map, config, Vec3::ZERO, Default::default(), grid)
+        .unwrap()
+        .unwrap()
+        .decide(map, true)
+        .unwrap();
+}
+#[test]
+fn mixed_withdrawal_rejection_and_aba_leave_previous_generation_intact() {
+    let mut map = river();
+    bridge(&mut map, 2);
+    let mut state = GridMapTacticalState::default();
+    let mut grid = config().create_grid().unwrap();
+    publish(&mut state, &mut map, &mut grid, config());
+    bridge(&mut map, 0);
+    cell(&mut map, P::new(3, 0, 1), 0);
+    let c = map.occupied_chunks().next().unwrap();
+    let batch = state
+        .prepare(&map, config(), Vec3::ZERO, Default::default(), &mut grid)
+        .unwrap()
+        .unwrap();
+    assert!(crosses(batch.grid()));
+    batch.decide(&mut map, false).unwrap();
+    assert!(crosses(&grid));
+    let batch = state
+        .prepare(&map, config(), Vec3::ZERO, Default::default(), &mut grid)
+        .unwrap()
+        .unwrap();
+    bridge(&mut map, 2);
+    bridge(&mut map, 0);
+    assert!(matches!(
+        batch.decide(&mut map, true),
+        Err(GridMapNavError::Stale)
+    ));
+    assert!(crosses(&grid));
+    assert_eq!(state.generation, 1);
+    assert!(
+        map.chunk(c)
+            .unwrap()
+            .dirty
+            .contains(ChunkDirtyDomains::NAV_TACTICAL)
+    );
+    publish(&mut state, &mut map, &mut grid, config());
+    assert!(!crosses(&grid));
+    assert_eq!(grid.tile_count(), 2);
+    assert!(
+        !map.chunk(c)
+            .unwrap()
+            .dirty
+            .contains(ChunkDirtyDomains::NAV_TACTICAL)
+    );
+    assert!(
+        map.chunk(c)
+            .unwrap()
+            .dirty
+            .contains(ChunkDirtyDomains::PHYSICS_COLLIDER)
+    );
+}
+#[test]
+fn clearance_across_y_chunks_and_distinct_overpass_sheets() {
+    let mut map = fixture(1., GridTopology::Cube);
+    for y in [14, 18] {
+        edit(
+            &mut map,
+            P::new(0, y, 0),
+            P::new(7, y, 2),
+            if y == 14 { 1 } else { 2 },
+        );
+    }
+    let mut state = GridMapTacticalState::default();
+    let mut grid = config().create_grid().unwrap();
+    publish(&mut state, &mut map, &mut grid, config());
+    for h in [15., 19.] {
+        assert!(grid.find_path(point(1., h), point(7., h), 0.01).is_some());
+    }
+    assert!(
+        grid.find_path(point(1., 15.), point(7., 19.), 0.01)
+            .is_none()
+    );
+    edit(&mut map, P::new(3, 16, 0), P::new(4, 16, 2), 1);
+    publish(&mut state, &mut map, &mut grid, config());
+    assert!(grid.find_nearest_point(point(3.5, 15.), 0.1).is_none());
+    assert!(grid.find_nearest_point(point(1., 15.), 0.1).is_some());
+    assert!(
+        grid.find_path(point(1., 15.), point(7., 15.), 0.01)
+            .is_none()
+    );
+    assert!(
+        grid.find_path(point(1., 19.), point(7., 19.), 0.01)
+            .is_some()
+    );
+}
+#[test]
+fn half_meter_chunks_share_tiles_and_rebases_preserve_source_coordinates() {
+    let mut map = fixture(0.5, GridTopology::Cube);
+    edit(&mut map, P::new(-2, 0, 0), P::new(35, 0, 5), 1);
+    let mut state = GridMapTacticalState::default();
+    let mut grid = TiledNavMesh3d::default();
+    let first = WorldOriginOffset3d {
+        accumulated_offset: [64., 2., -16.],
+        ..Default::default()
+    };
+    let second = WorldOriginOffset3d {
+        accumulated_offset: [-128., -4., 32.],
+        generation: 2,
+        ..Default::default()
+    };
+    let local = |o: WorldOriginOffset3d| o.world_f64_to_local([0.; 3]);
+    let mut batch = state
+        .prepare(&map, Default::default(), local(first), first, &mut grid)
+        .unwrap()
+        .unwrap();
+    batch.sync_world_origin(&second);
+    batch.decide(&mut map, true).unwrap();
+    assert_eq!(grid.tile_count(), 3);
+    for x in [-1, 0, 1] {
+        assert!(grid.tile(NavTileCoord::new(x, 0)).is_some());
+    }
+    let path = |grid: &TiledNavMesh3d| {
+        grid.find_path(
+            local(second) + point(-0.5, 0.5),
+            local(second) + point(17., 0.5),
+            0.01,
+        )
+    };
+    assert!(path(&grid).is_some());
+    edit(&mut map, P::new(16, 0, 0), P::new(16, 0, 5), 0);
+    state
+        .prepare(&map, Default::default(), local(second), second, &mut grid)
+        .unwrap()
+        .unwrap()
+        .decide(&mut map, true)
+        .unwrap();
+    assert!(path(&grid).is_none());
+    assert!(
+        grid.find_nearest_point(local(second) + point(1., 0.5), 0.01)
+            .is_some()
+    );
+}
+
+#[test]
+fn withdrawal_of_last_chunk_checks_rollback_epoch_and_releases_staged_batch() {
+    let mut map = river();
+    let mut state = GridMapTacticalState::default();
+    let mut grid = config().create_grid().unwrap();
+    publish(&mut state, &mut map, &mut grid, config());
+    let unloaded = map.unload_chunk(GridChunkCoord::default()).unwrap();
+    let batch = state
+        .prepare(&map, config(), Vec3::ZERO, Default::default(), &mut grid)
+        .unwrap()
+        .unwrap();
+    map.advance_rollback_epoch().unwrap();
+    assert!(matches!(
+        batch.decide(&mut map, true),
+        Err(GridMapNavError::Stale)
+    ));
+    assert_eq!(grid.tile_count(), 2);
+    assert!(grid.provisional_view().is_none());
+    publish(&mut state, &mut map, &mut grid, config());
+    assert_eq!(grid.tile_count(), 0);
+    assert!(state.graph.column(ColumnCoord::default()).is_none());
+    assert!(map.reload_chunks(unloaded).is_err());
+}
+
+#[test]
+fn fractional_boundaries_clip_faces_and_moving_the_root_retires_old_bounds() {
+    let mut map = fixture(1., GridTopology::Cube);
+    edit(&mut map, P::new(0, 0, 0), P::new(6, 0, 2), 1);
+    let cfg = GridMapNavBridgeConfig {
+        tile_size: 2.5,
+        ..Default::default()
+    };
+    let mut grid = cfg.create_grid().unwrap();
+    let mut state = GridMapTacticalState::default();
+    publish(&mut state, &mut map, &mut grid, cfg);
+    let path =
+        |g: &TiledNavMesh3d, x: f32| g.find_path(point(x + 0.5, 1.), point(x + 6.5, 1.), 0.01);
+    assert!(path(&grid, 0.).is_some());
+    state
+        .prepare(&map, cfg, Vec3::X * 20.25, Default::default(), &mut grid)
+        .unwrap()
+        .unwrap()
+        .decide(&mut map, true)
+        .unwrap();
+    assert!(path(&grid, 0.).is_none());
+    assert!(path(&grid, 20.25).is_some());
+    assert!(grid.tile(NavTileCoord::default()).is_none());
+}
+
+#[test]
+fn profile_rejects_steep_slopes_and_stairs_only_publish_treads() {
+    let mut map = fixture(1., GridTopology::Cube);
+    cell(&mut map, P::new(0, 0, 0), 5);
+    cell(&mut map, P::new(2, 0, 0), 6);
+    let cfg = GridMapNavBridgeConfig {
+        agent_profile: NavMeshProfile::new(0.2, 1.4, 0.4, 0.4).unwrap(),
+        ..config()
+    };
+    let mut grid = cfg.create_grid().unwrap();
+    let mut state = GridMapTacticalState::default();
+    publish(&mut state, &mut map, &mut grid, cfg);
+    let mesh = grid.tile(NavTileCoord::default()).unwrap().mesh();
+    assert_eq!(mesh.agent_profile(), cfg.agent_profile);
+    assert_eq!(mesh.triangles().len(), 8);
+    assert!(
+        grid.find_nearest_point(Vec3::new(2.5, 0.5, 0.5), 0.01)
+            .is_none()
+    );
+    for i in 0..4 {
+        let p = Vec3::new(0.5, (i as f32 + 1.) / 4., (i as f32 + 0.5) / 4.);
+        assert!(grid.find_nearest_point(p, 0.01).is_some());
+    }
+}
+
+#[test]
+fn hex_tiles_cover_translated_negative_axial_chunks() {
+    for topology in [GridTopology::HexPointyPrism, GridTopology::HexFlatPrism] {
+        let mut map = fixture(1., topology);
+        let p = P::new(-18, 0, 19);
+        cell(&mut map, p, 1);
+        let mut grid = config().create_grid().unwrap();
+        let mut state = GridMapTacticalState::default();
+        let translation = Vec3::new(1., 2., 3.);
+        state
+            .prepare(&map, config(), translation, Default::default(), &mut grid)
+            .unwrap()
+            .unwrap()
+            .decide(&mut map, true)
+            .unwrap();
+        let center = topology.local_origin(p, Vec3::ONE).unwrap();
+        let top = translation + Vec3::from_array(center.map(|v| v as f32)) + Vec3::Y;
+        assert!(
+            grid.find_nearest_point(top, 0.01).is_some(),
+            "{topology:?} {top}"
+        );
+        cell(&mut map, p, 0);
+        state
+            .prepare(&map, config(), translation, Default::default(), &mut grid)
+            .unwrap()
+            .unwrap()
+            .decide(&mut map, true)
+            .unwrap();
+        assert_eq!(grid.tile_count(), 0);
+    }
+}

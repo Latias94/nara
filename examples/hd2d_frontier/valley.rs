@@ -1,51 +1,52 @@
-//! The walkable causeway lies at y = 0. Each finish bakes to shared half-meter cells.
+//! The walkable causeway lies at y = 0. All three finishes share one half-meter grid.
 use super::{art::*, *};
 use nara::gridmap_3d::GridCellCoord as P;
 use nara::world3d::{FoliageSettings3d, WaterPreset3d};
-
-struct Layer {
-    map: GridMap3d,
-    patch: GridMap3dPatch,
-}
-impl Layer {
-    fn new() -> Demo<Self> {
-        let mut palette = GridCellPalette::new();
-        let mut entry = GridPaletteEntry::new(0, "masonry", GridBlockShape::Solid);
-        entry.uv_scale = 0.5;
-        palette.insert(entry)?;
-        Ok(Self {
-            map: GridMap3d::new(Vec3::splat(0.5), 16, palette)?,
-            patch: GridMap3dPatch::new(),
-        })
-    }
-    fn fill(&mut self, a: [i32; 3], b: [i32; 3]) {
-        let point = |[x, y, z]: [i32; 3]| P::new(x, y, z);
-        self.patch
-            .fill_box(&self.map, point(a), point(b), GridCellValue::new(0));
-    }
-    fn bake(mut self, world: &mut World, mat: &StandardMaterial) -> Demo {
-        self.patch.apply(&mut self.map)?;
-        for chunk in bake_all_chunks(&self.map)? {
-            if let Some(part) = chunk.mesh {
-                let mesh = Mesh3d::from_mesh(part.mesh);
-                world.spawn((mesh, mat.clone(), Transform::default()));
-            }
-        }
-        Ok(())
-    }
-}
+use nara_gridmap_3d_bridge::render::{GridMapRenderConfig, GridMaterialPalette};
 
 fn ground(world: &mut World, stone: &StandardMaterial) -> Demo {
-    let mut cliffs = Layer::new()?;
-    let mut moss = Layer::new()?;
-    let mut path = Layer::new()?;
-    path.fill([-23, -1, -3], [22, -1, 2]);
+    let cliff = PaletteId::try_new(1)?;
+    let moss = PaletteId::try_new(2)?;
+    let path = PaletteId::try_new(3)?;
+    let mut palette = GridCellPalette::new();
+    let mut materials = GridMaterialPalette::default();
+    for (id, name, material) in [
+        (cliff, "stone", stone.clone()),
+        (
+            moss,
+            "moss",
+            tile([0x51613a, 0x6e7d3d, 0x859840, 0x708548, 0x8e9b42], [8, 8])?,
+        ),
+        (
+            path,
+            "path",
+            tile([0x4e5640, 0x788356, 0xb09981, 0xa09184, 0xcdbda1], [8, 8])?,
+        ),
+    ] {
+        let mut entry = GridPaletteEntry::new(id, name, GridBlockShape::Solid);
+        let slot = GridMaterialSlotId(id.get());
+        entry.visual = VisualRepr::ProceduralBlock {
+            shape: GridBlockShape::Solid,
+            faces: FaceMaterialSlots::all(slot),
+            uv_scale: 0.5,
+        };
+        palette.insert(entry)?;
+        materials.0.insert(slot, material.vertex_alpha_as_ao(true));
+    }
+    let mut map = GridMap3d::new(Vec3::splat(0.5), GridTopology::Cube, palette)?;
+    let mut patch = GridMap3dPatch::new();
+    let point = |[x, y, z]: [i32; 3]| P::new(x, y, z);
+    let mut fill = |id, a, b| -> Demo {
+        patch.fill_box(&map, point(a), point(b), GridCellValue::new(id))?;
+        Ok(())
+    };
+    fill(path, [-23, -1, -3], [22, -1, 2])?;
     for side in [-1i32, 1] {
         let mirror = |i: i32| if side == 1 { i } else { -i - 1 };
         for i in 0..8 {
             let x = mirror(i);
             let bottom = [-2, -2, -2, -3, -3, -4, -5, -6][i as usize];
-            cliffs.fill([x, bottom, -3], [x, -2, 2]);
+            fill(cliff, [x, bottom, -3], [x, -2, 2])?;
         }
         for z in -36i32..22 {
             let n = noise(z.div_euclid(3) as u32, side as u32);
@@ -70,24 +71,24 @@ fn ground(world: &mut World, stone: &StandardMaterial) -> Demo {
                     _ => (-z - 10) / 3 + (noise(i as u32 / 4, n) % 3) as i32,
                 };
                 if !(-3..3).contains(&z) {
-                    moss.fill([x, top, z], [x, top, z]);
+                    fill(moss, [x, top, z], [x, top, z])?;
                 }
                 let end = if (-3..3).contains(&z) { top } else { top - 1 };
-                cliffs.fill([x, -6, z], [x, end, z]);
+                fill(cliff, [x, -6, z], [x, end, z])?;
             }
         }
     }
-    cliffs.fill([-11, -6, -36], [10, 5, -28]);
-    cliffs.fill([-11, 6, -36], [10, 13, -34]);
-    cliffs.bake(world, stone)?;
-    moss.bake(
-        world,
-        &tile([0x51613a, 0x6e7d3d, 0x859840, 0x708548, 0x8e9b42], [8, 8])?,
-    )?;
-    path.bake(
-        world,
-        &tile([0x4e5640, 0x788356, 0xb09981, 0xa09184, 0xcdbda1], [8, 8])?,
-    )?;
+    // Write the waterfall wall last. Its upper ledge rises above all 15
+    // overlapping moss caps at z = -36..=-34. Other caps remain exposed.
+    fill(cliff, [-11, -6, -36], [10, 5, -28])?;
+    fill(cliff, [-11, 6, -36], [10, 13, -34])?;
+    patch.apply(&mut map)?;
+    // Publish the entire small static valley before its first camera shot.
+    let config = GridMapRenderConfig {
+        max_chunks_per_frame: map.occupied_chunks().count(),
+        ..Default::default()
+    };
+    world.spawn((map, materials, config));
     world.spawn((
         Water3d {
             size: Vec2::new(25., 48.),
@@ -342,5 +343,44 @@ pub fn build(world: &mut World) -> Demo {
         let w = 0.22 + (n / 737 % 8) as f32 * 0.09;
         b.block(Stone, [x, -2.56, z], [w, w * 0.78, w]);
     }
+    Ok(())
+}
+
+#[test]
+fn unified_ground_culls_internal_material_boundaries() -> Demo {
+    use nara_gridmap_3d_bridge::{GridMap3dPlugins, render::GridMapRenderProxy};
+    let mut app = App::new();
+    app.add_plugin(nara_render_data_3d::RenderData3dPlugin)?;
+    app.add_plugins(GridMap3dPlugins)?;
+    ground(app.world_mut()?, &StandardMaterial::default())?;
+    app.update_with_delta(std::time::Duration::ZERO)?;
+    let world = app.world_mut()?;
+    let (grid, palette) = world
+        .query::<(&GridMap3d, &GridMaterialPalette)>()
+        .single(world)?;
+    assert_eq!(palette.0.len(), 3);
+    for z in -36..=-34 {
+        for (x, y) in [(-8, 8), (-9, 9), (-10, 9), (-11, 9), (10, 8)] {
+            assert_eq!(grid.cell(P::new(x, y, z)).unwrap().palette_id.get(), 1);
+        }
+    }
+    let mut triangles = 0;
+    for (mesh, material) in world
+        .query_filtered::<(&Mesh3d, &StandardMaterial), With<GridMapRenderProxy>>()
+        .iter(world)
+    {
+        let mesh = mesh.0.inline_asset().unwrap();
+        assert!(mesh.attributes().colors.is_some());
+        assert!(
+            material
+                .0
+                .inline_asset()
+                .unwrap()
+                .descriptor()
+                .vertex_alpha_as_ao
+        );
+        triangles += mesh.draw_triangles().count();
+    }
+    assert_eq!(triangles, 2 * 10_554);
     Ok(())
 }

@@ -1,3 +1,5 @@
+mod seams;
+
 use std::collections::HashMap;
 
 use nara_app::{FixedBytes, FixedTime, SpatialDiscontinuity};
@@ -645,7 +647,31 @@ impl RapierWorld3d {
             refresh_vehicle_queries(&mut self.native, changed);
             vehicles.apply(self, vehicle_inputs, dt);
         }
-        self.native.step_with_events(&(), events.handler());
+        // The hook cannot borrow the mutable joint sets during the step.
+        let contacts_disabled = self
+            .native
+            .impulse_joints
+            .iter()
+            .filter(|(_, joint)| !joint.data.contacts_enabled)
+            .map(|(_, joint)| (joint.body1(), joint.body2()))
+            .collect();
+        // An articulation may filter self-contacts across nonadjacent links.
+        // Keep native manifolds for those bodies without affecting unrelated pairs.
+        let articulated = self
+            .native
+            .multibody_joints
+            .multibodies()
+            .flat_map(|body| body.links().map(|link| link.rigid_body_handle()))
+            .collect();
+        self.native.step_with_events(
+            &seams::CompoundSeams {
+                contacts: &self.active_contacts,
+                bodies: &self.bodies,
+                contacts_disabled,
+                articulated,
+            },
+            events.handler(),
+        );
         vehicles.restore(self);
         vehicles.publish(vehicle_inputs);
         self.areas.restore_authored(&mut self.native);

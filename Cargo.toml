@@ -52,6 +52,7 @@ members = [
     "crates/nara_editor_viewport_wgpu",
     "crates/nara_geometry_gen",
     "crates/nara_gridmap_3d",
+    "crates/nara_gridmap_3d_bridge",
     "crates/nara_import_baozi",
     "crates/nara_input",
     "crates/nara_manifest",
@@ -146,6 +147,7 @@ nara_editor_gizmo = { version = "0.1.0", path = "crates/nara_editor_gizmo" }
 nara_editor_viewport_wgpu = { version = "0.1.0", path = "crates/nara_editor_viewport_wgpu" }
 nara_geometry_gen = { version = "0.1.0", path = "crates/nara_geometry_gen", default-features = false }
 nara_gridmap_3d = { version = "0.1.0", path = "crates/nara_gridmap_3d", default-features = false }
+nara_gridmap_3d_bridge = { version = "0.1.0", path = "crates/nara_gridmap_3d_bridge", default-features = false }
 nara_import_baozi = { version = "0.1.0", path = "crates/nara_import_baozi" }
 nara_input = { version = "0.1.0", path = "crates/nara_input" }
 nara_manifest = { version = "0.1.0", path = "crates/nara_manifest" }
@@ -306,6 +308,7 @@ nara_core = { workspace = true, optional = true }
 nara_ecs = { workspace = true, optional = true }
 nara_geometry_gen = { workspace = true, optional = true }
 nara_gridmap_3d = { workspace = true, optional = true }
+nara_gridmap_3d_bridge = { workspace = true, optional = true }
 nara_input = { workspace = true, optional = true }
 nara_narrative = { workspace = true, optional = true }
 nara_nav = { workspace = true, optional = true }
@@ -443,8 +446,8 @@ ragdoll = ["physics-3d", "animation-3d", "nara_physics3d/ragdoll"]
 audio-occlusion-3d = ["audio", "physics-3d", "nara_audio/occlusion-3d"]
 world-3d-sim = ["scene-3d", "dep:nara_render_data", "dep:nara_render_data_3d", "nara_render_data_3d/runtime", "dep:nara_world_3d", "nara_dev_runtime?/render-data-3d"]
 sprite-3d-sim = ["scene-3d", "sprite-anim", "dep:nara_render_data", "dep:nara_render_data_3d", "nara_render_data_3d/runtime", "dep:nara_sprite_3d", "nara_sprite_3d/runtime", "nara_dev_runtime?/render-data-3d"]
-gridmap-3d = ["scene-3d", "dep:nara_render_data", "dep:nara_render_data_3d", "nara_render_data_3d/runtime", "dep:nara_gridmap_3d", "nara_gridmap_3d/runtime", "nara_dev_runtime?/render-data-3d"]
-render-3d = ["sprite-anim", "animation-3d", "render-wgpu", "dep:nara_render_data_3d", "nara_render_data_3d/runtime", "dep:nara_pbr_shader", "dep:nara_post_process_3d", "nara_render_3d/wgpu", "nara_vfx_3d/wgpu", "nara_dev_runtime?/render-data-3d"]
+gridmap-3d = ["scene-3d", "dep:nara_gridmap_3d_bridge", "nara_gridmap_3d_bridge?/render", "dep:nara_render_data", "dep:nara_render_data_3d", "nara_render_data_3d/runtime", "dep:nara_gridmap_3d", "nara_gridmap_3d/runtime", "nara_dev_runtime?/render-data-3d"]
+render-3d = ["nara_gridmap_3d_bridge?/render", "sprite-anim", "animation-3d", "render-wgpu", "dep:nara_render_data_3d", "nara_render_data_3d/runtime", "dep:nara_pbr_shader", "dep:nara_post_process_3d", "nara_render_3d/wgpu", "nara_vfx_3d/wgpu", "nara_dev_runtime?/render-data-3d"]
 sprite-3d = ["render-3d", "sprite-3d-sim", "nara_sprite_3d/wgpu"]
 world-3d = ["render-3d", "world-3d-sim", "nara_world_3d/render"]
 gi-3d = ["render-3d", "dep:nara_gi_3d"]
@@ -481,9 +484,9 @@ audio-authoring = ["audio", "nara_audio/authoring"]
 audio-device = ["audio", "nara_audio/device"]
 audio-pipewire = ["audio-device", "nara_audio/pipewire"]
 physics-2d = ["runtime-core", "dep:nara_physics2d", "nara_picking?/physics-2d", "nara_net?/physics-2d", "nara_dev_runtime?/physics-2d"]
-physics-3d = ["scene-3d", "dep:nara_physics3d", "nara_camera_rig?/physics-3d", "nara_picking?/physics-3d", "nara_world_3d?/physics", "nara_net?/physics-3d", "nara_dev_runtime?/physics-3d"]
+physics-3d = ["nara_gridmap_3d_bridge?/physics", "scene-3d", "dep:nara_physics3d", "nara_camera_rig?/physics-3d", "nara_picking?/physics-3d", "nara_world_3d?/physics", "nara_net?/physics-3d", "nara_dev_runtime?/physics-3d"]
 nav-2d = ["runtime-core", "nara_nav/2d", "nara_net?/nav-2d"]
-nav-3d = ["scene-3d", "nara_nav/3d", "nara_net?/nav-3d"]
+nav-3d = ["nara_gridmap_3d_bridge?/nav", "scene-3d", "nara_nav/3d", "nara_net?/nav-3d"]
 nav-bake-2d = ["nav-2d", "nara_nav_bake/2d"]
 nav-bake-3d = ["nav-3d", "nara_nav_bake/3d", "nara_nav_bake/physics-3d"]
 gamepad = ["runtime-input", "nara_input/gamepad"]

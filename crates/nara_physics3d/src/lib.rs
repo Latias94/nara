@@ -148,9 +148,12 @@ pub mod prelude {
     pub use crate::{PhysicsDebugDraw3dConfig, PhysicsDebugDraw3dPlugin};
 }
 
+/// Stable registration key available to adapters before a solver backend is selected.
+pub const PHYSICS_3D_PLUGIN_KEY: &str = "nara.physics3d";
+
 /// Stable ID for this plugin in Nara plugin groups.
 #[cfg(any(feature = "rapier", feature = "baryx"))]
-pub const PHYSICS_3D_PLUGIN_ID: PluginId = PluginId::new("nara.physics3d");
+pub const PHYSICS_3D_PLUGIN_ID: PluginId = PluginId::new(PHYSICS_3D_PLUGIN_KEY);
 #[cfg(feature = "rapier")]
 pub const RAPIER_PHYSICS_PROVENANCE: nara_physics::PhysicsProvenance =
     nara_physics::PhysicsProvenance::rapier("rapier3d", rapier3d::VERSION, "dim3");

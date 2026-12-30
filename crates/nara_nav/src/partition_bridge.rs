@@ -855,7 +855,7 @@ impl Bridge for PartitionNav3dBridgeState {
         if !tiles.is_empty() || !old.is_empty() {
             world
                 .resource_mut::<TiledNavMesh3d>()
-                .prepare_replacement(tiles, owner, old.into_iter())
+                .prepare_tile_replacement(tiles, owner, old)
                 .map_err(|e| format!("{e:?}"))?;
             self.staged = Some(owner);
         }

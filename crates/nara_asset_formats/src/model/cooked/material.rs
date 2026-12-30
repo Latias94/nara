@@ -21,14 +21,19 @@ const VERSION: u16 = 1;
 const FLAG_USE_VERTEX_COLORS: u8 = 1 << 0;
 const FLAG_SHARP_BILINEAR: u8 = 1 << 1;
 const FLAG_HAS_CUSTOM_SHADER: u8 = 1 << 2;
-const ALLOWED_MATERIAL_FLAGS: u8 =
-    FLAG_HAS_CUSTOM_SHADER | FLAG_USE_VERTEX_COLORS | FLAG_SHARP_BILINEAR;
+const FLAG_VERTEX_ALPHA_AS_AO: u8 = 1 << 3;
+const FLAG_INSTANCE_CUSTOM_X_AS_AO: u8 = 1 << 4;
+const ALLOWED_MATERIAL_FLAGS: u8 = FLAG_HAS_CUSTOM_SHADER
+    | FLAG_USE_VERTEX_COLORS
+    | FLAG_SHARP_BILINEAR
+    | FLAG_VERTEX_ALPHA_AS_AO
+    | FLAG_INSTANCE_CUSTOM_X_AS_AO;
 
 impl Material3dAsset {
     /// Encodes NMAT v1 with a six-byte header (`NMAT` and a little-endian `u16` version)
     /// immediately followed by little-endian `f32` factors. Base material values come first,
     /// followed by clearcoat, sheen, transmission, IOR, volume, subsurface, anisotropy, and height.
-    /// The vertex-color flag, alpha tag (0 opaque, 1 mask followed by a cutoff `f32`, 2 blend),
+    /// The material flags byte, alpha tag (0 opaque, 1 mask followed by a cutoff `f32`, 2 blend),
     /// double-sided boolean, and shading model tag (0 PBR, 1 unlit, 2 MToon) follow the factors.
     ///
     /// Fifteen texture options follow in descriptor order. Each starts with a 0/1 presence byte.
@@ -40,6 +45,7 @@ impl Material3dAsset {
     /// section follows immediately after the fifteen base texture slots, leaving PBR and unlit
     /// wire bytes bit-identical. Bit 2 appends the custom shader product, optional interface
     /// digest, sorted parameters and texture bindings after the native material sections.
+    /// Bits 3 and 4 reserve vertex alpha and instance custom X for indirect occlusion.
     pub fn encode_cooked(&self) -> Result<Vec<u8>, CookedModelAssetError> {
         let descriptor = self.descriptor();
         let Color { r, g, b, a } = descriptor.base_color;
@@ -85,6 +91,8 @@ impl Material3dAsset {
             ],
         );
         let material_flags = (u8::from(descriptor.use_vertex_colors) * FLAG_USE_VERTEX_COLORS)
+            | (u8::from(descriptor.vertex_alpha_as_ao) * FLAG_VERTEX_ALPHA_AS_AO)
+            | (u8::from(descriptor.instance_custom_x_as_ao) * FLAG_INSTANCE_CUSTOM_X_AS_AO)
             | (u8::from(descriptor.sharp_bilinear) * FLAG_SHARP_BILINEAR)
             | (u8::from(descriptor.custom_shader.is_some()) * FLAG_HAS_CUSTOM_SHADER);
         bytes.push(material_flags);
@@ -222,6 +230,8 @@ impl Material3dAsset {
             anisotropy_rotation,
             height_scale,
             use_vertex_colors,
+            vertex_alpha_as_ao: material_flags & FLAG_VERTEX_ALPHA_AS_AO != 0,
+            instance_custom_x_as_ao: material_flags & FLAG_INSTANCE_CUSTOM_X_AS_AO != 0,
             sharp_bilinear,
             base_color_texture,
             metallic_roughness_texture,
