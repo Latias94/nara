@@ -785,3 +785,41 @@ mod gpu {
         exercise_reference_viewports(SubmissionMode::Continuous);
     }
 }
+
+#[test]
+fn inspector_handlers_accept_the_declared_triggers() {
+    with_workbench_stack(|| {
+        let mut ui = Workbench::build(None);
+        let mut commands = Vec::new();
+        let mut route = |name| {
+            ui.app
+                .inspector_trigger(INSPECTOR, &mut ui.inspector, name, None, &mut commands)
+        };
+        for source in [
+            include_str!("../../ui/editor.fret"),
+            include_str!("../../ui/bindings.fret"),
+            include_str!("../../ui/asset_controls.fret"),
+        ] {
+            for line in source.lines().filter(|line| line.starts_with("action ")) {
+                let Some(name) = line.split('"').nth(1) else {
+                    continue;
+                };
+                // Asset drops use the drag event path, not UiAction::Trigger.
+                if name != "nara.inspector.asset_drop"
+                    && (name.starts_with("nara.inspector.")
+                        || matches!(
+                            name,
+                            "nara.import.edit"
+                                | "nara.flipbook.edit"
+                                | "nara.assets.manage"
+                                | "nara.timeline.command"
+                        ))
+                {
+                    assert!(route(name).is_some(), "unhandled trigger {name}");
+                }
+            }
+        }
+        assert_eq!(route("nara.unrelated"), None);
+    })
+    .unwrap();
+}

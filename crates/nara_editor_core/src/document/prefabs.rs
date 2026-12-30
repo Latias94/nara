@@ -128,21 +128,21 @@ impl EditorSession {
     fn overrides_for(&self, entity: EntityUuid) -> Option<Vec<PrefabFieldOverride>> {
         let expanded = self.expanded_scene()?;
         let scene = &self.document.scene;
-        let (instance, asset, child_path) = if let Some(variant) = &scene.variant {
-            let root = resolved_root_for_variant(scene, &self.prefabs)?;
-            (
-                root,
-                variant.base_prefab,
-                Cow::Owned(variant_relative_path(expanded, root, entity)),
-            )
-        } else {
-            let origin = expanded.provenance.get(&entity)?;
-            let mount = row(scene, origin.instance)?.prefab.as_ref()?;
-            (
-                origin.instance,
-                mount.asset,
-                Cow::Borrowed(&origin.child_path),
-            )
+        let origin = expanded.provenance.get(&entity);
+        let instance = origin.map_or(entity, |o| o.instance);
+        let (instance, asset, child_path) = match OverrideOwner::resolve(scene, instance)? {
+            OverrideOwner::Mount(index) => {
+                let mount = OverrideOwner::mount_at(scene, index)?;
+                (instance, mount.asset, Cow::Borrowed(&origin?.child_path))
+            }
+            OverrideOwner::Variant => {
+                let root = resolved_root_for_variant(scene, &self.prefabs)?;
+                (
+                    root,
+                    scene.variant.as_ref()?.base_prefab,
+                    Cow::Owned(variant_relative_path(expanded, root, entity)),
+                )
+            }
         };
         let overrides = consumer_overrides(scene, instance, asset)?;
         Some(
@@ -172,7 +172,7 @@ impl EditorSession {
         let scene = &self.document.scene;
         let path = OverrideScope::consumer(scene, expanded, instance)
             .parse(address, self.registry.catalog())?;
-        if scene.variant.is_some()
+        if OverrideOwner::is_variant(scene, instance)
             && resolve_variant_expanded_entity(expanded, instance, path.child_path()).is_none()
         {
             return Err(EditorError::StalePrefabOverride);
@@ -266,7 +266,7 @@ fn resolve_consumer_entity<'a>(
     instance: EntityUuid,
     child_path: &[EntityUuid],
 ) -> Option<&'a SceneEntity> {
-    if scene.variant.is_some() {
+    if OverrideOwner::is_variant(scene, instance) {
         resolve_variant_expanded_entity(expanded, instance, child_path)
     } else {
         expanded.resolve_target(instance, child_path)
@@ -280,7 +280,7 @@ pub(super) fn resolve_consumer_value(
     path: &PrefabOverridePath,
     catalog: &nara_reflect::ComponentSchemaCatalog,
 ) -> Result<ComponentValue, EditorError> {
-    if scene.variant.is_some() {
+    if OverrideOwner::is_variant(scene, instance) {
         let target = resolve_variant_expanded_entity(expanded, instance, path.child_path())
             .ok_or(EditorError::StalePrefabOverride)?;
         let record = target
@@ -389,12 +389,13 @@ fn resolve_layer_chain<'a>(
         }
         asset = entity.prefab.as_ref().ok_or_else(stale)?.asset;
         if consumed && !root_mount {
-            expanded_mount = if consumer.variant.is_some() && expanded_mount == instance {
-                entity.id
-            } else {
-                nara_scene::authoring::prefab::child_id(expanded_mount, entity.id)
-                    .ok_or_else(stale)?
-            };
+            expanded_mount =
+                if expanded_mount == instance && OverrideOwner::is_variant(consumer, instance) {
+                    entity.id
+                } else {
+                    nara_scene::authoring::prefab::child_id(expanded_mount, entity.id)
+                        .ok_or_else(stale)?
+                };
         }
     }
 }
@@ -569,6 +570,54 @@ pub(crate) fn variant_relative_path(
     }
 }
 
+/// Index into the authored rows of this document (added children for a variant).
+/// Inherited mounts have no local row, so their edits belong to the variant itself.
+enum OverrideOwner {
+    Mount(usize),
+    Variant,
+}
+
+impl OverrideOwner {
+    fn resolve(scene: &SceneDocument, instance: EntityUuid) -> Option<Self> {
+        if let Some(variant) = &scene.variant {
+            return match variant.added_children.iter().position(|r| r.id == instance) {
+                Some(index) => variant.added_children[index]
+                    .prefab
+                    .as_ref()
+                    .map(|_| Self::Mount(index)),
+                None => Some(Self::Variant),
+            };
+        }
+        let index = authored_index(scene, instance).ok()?;
+        scene.entities[index]
+            .prefab
+            .as_ref()
+            .map(|_| Self::Mount(index))
+    }
+
+    fn mount_at(scene: &SceneDocument, index: usize) -> Option<&PrefabInstance> {
+        let rows = scene
+            .variant
+            .as_ref()
+            .map_or(&scene.entities, |v| &v.added_children);
+        rows.get(index)?.prefab.as_ref()
+    }
+
+    fn is_variant(scene: &SceneDocument, instance: EntityUuid) -> bool {
+        matches!(Self::resolve(scene, instance), Some(Self::Variant))
+    }
+}
+
+pub(crate) fn authored_mount(
+    scene: &SceneDocument,
+    instance: EntityUuid,
+) -> Option<&PrefabInstance> {
+    let OverrideOwner::Mount(index) = OverrideOwner::resolve(scene, instance)? else {
+        return None;
+    };
+    OverrideOwner::mount_at(scene, index)
+}
+
 /// A mount addresses references in its own namespace. A variant stores base-relative paths.
 #[derive(Clone, Copy)]
 enum OverrideScope<'a> {
@@ -578,7 +627,7 @@ enum OverrideScope<'a> {
 
 impl<'a> OverrideScope<'a> {
     fn consumer(scene: &SceneDocument, expanded: &'a ExpandedScene, instance: EntityUuid) -> Self {
-        if scene.variant.is_some() {
+        if OverrideOwner::is_variant(scene, instance) {
             Self::Document
         } else {
             Self::Mount(expanded, instance)
@@ -655,14 +704,24 @@ impl<'a> OverrideMaps<'a> {
         }
     }
     fn consumer(scene: &'a mut SceneDocument, instance: EntityUuid) -> Result<Self, EditorError> {
-        if scene.variant.is_none() {
-            return Ok(Self::mount(instance_mut(scene, instance)?));
+        match OverrideOwner::resolve(scene, instance).ok_or(EditorError::StalePrefabOverride)? {
+            OverrideOwner::Mount(index) => {
+                let rows = scene
+                    .variant
+                    .as_mut()
+                    .map_or(&mut scene.entities, |v| &mut v.added_children);
+                let mount = rows[index]
+                    .prefab
+                    .as_mut()
+                    .ok_or(EditorError::NotPrefabInstance(instance))?;
+                Ok(Self::mount(mount))
+            }
+            OverrideOwner::Variant => scene
+                .variant
+                .as_mut()
+                .map(Self::variant)
+                .ok_or(EditorError::StalePrefabOverride),
         }
-        scene
-            .variant
-            .as_mut()
-            .map(Self::variant)
-            .ok_or(EditorError::StalePrefabOverride)
     }
     fn remove(&mut self, address: &str) {
         self.overrides.remove(address);
@@ -682,11 +741,15 @@ pub(super) fn consumer_overrides(
     instance: EntityUuid,
     asset: AssetId,
 ) -> Option<&BTreeMap<String, RawRon>> {
-    let (actual, overrides) = if let Some(variant) = &scene.variant {
-        (variant.base_prefab, &variant.overrides)
-    } else {
-        let mount = row(scene, instance)?.prefab.as_ref()?;
-        (mount.asset, &mount.overrides)
+    let (actual, overrides) = match OverrideOwner::resolve(scene, instance)? {
+        OverrideOwner::Mount(index) => {
+            let mount = OverrideOwner::mount_at(scene, index)?;
+            (mount.asset, &mount.overrides)
+        }
+        OverrideOwner::Variant => {
+            let variant = scene.variant.as_ref()?;
+            (variant.base_prefab, &variant.overrides)
+        }
     };
     (actual == asset).then_some(overrides)
 }

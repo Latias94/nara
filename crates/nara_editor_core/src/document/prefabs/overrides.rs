@@ -356,6 +356,37 @@ pub(super) fn store_keyed_list_patch_into_maps(
         assets,
     )?;
 
+    // Normalize equivalent addresses before capturing a baseline from the patched row.
+    let equivalent = |addr: &&String| parse_addr(addr).is_ok_and(|p| p == *override_path);
+    let aliases: Vec<_> = override_baselines
+        .keys()
+        .filter(equivalent)
+        .filter(|addr| **addr != key)
+        .cloned()
+        .collect();
+    for alias in aliases {
+        if let Some(base) = override_baselines.remove(&alias) {
+            override_baselines.entry(key.clone()).or_insert(base);
+        }
+    }
+    let addresses: Vec<_> = keyed_list_patches
+        .keys()
+        .filter(equivalent)
+        .cloned()
+        .collect();
+    let mut prior = KeyedListPatch::default();
+    for addr in addresses {
+        let Some(raw) = keyed_list_patches.remove(&addr) else {
+            continue;
+        };
+        let (_, patch) = decode_keyed_list_patch(override_path, &addr, &raw, catalog, assets)?;
+        prior = if prior.is_empty() {
+            patch
+        } else {
+            compose(&key, &prior, &patch, &list_shape, None, None)?
+        };
+    }
+
     // 2. Absorb any strict child overrides under `override_path` from `overrides` into `seed_patch`
     //    and recover the un-overridden base list baseline BEFORE removing child baselines.
     let child_overrides = context.overlapping(overrides.keys(), override_path);
@@ -381,30 +412,6 @@ pub(super) fn store_keyed_list_patch_into_maps(
             seed_patch = compose(&key, &seed_patch, &delta, &list_shape, None, None)?;
         }
     }
-
-    // 3. Compose against any existing `keyed_list_patches` entry at `override_path`.
-    let existing_entry = keyed_list_patches.iter().find_map(|(addr, raw_patch)| {
-        let existing = parse_addr(addr).ok()?;
-        (existing == *override_path).then(|| (addr.clone(), raw_patch.clone()))
-    });
-    let mut prior = if let Some((existing_addr, existing_raw)) = existing_entry {
-        if existing_addr != key {
-            keyed_list_patches.remove(&existing_addr);
-            if let Some(base) = override_baselines.remove(&existing_addr) {
-                override_baselines.entry(key.clone()).or_insert(base);
-            }
-        }
-        decode_keyed_list_patch(
-            override_path,
-            &existing_addr,
-            &existing_raw,
-            catalog,
-            assets,
-        )?
-        .1
-    } else {
-        KeyedListPatch::default()
-    };
 
     if !seed_patch.is_empty() {
         prior = compose(&key, &prior, &seed_patch, &list_shape, None, None)?;

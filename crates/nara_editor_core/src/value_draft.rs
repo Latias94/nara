@@ -283,10 +283,11 @@ pub fn array_text(shape: &ComponentValueShape) -> bool {
         ComponentValueShape::List { item } => {
             Vec3::value_shape().as_ref().ok() == Some(item.as_ref())
         }
-        _ => matches!(
-            shape.value_kind(),
-            ComponentValueKind::PackedU32 | ComponentValueKind::PackedF32
-        ),
+        ComponentValueShape::Scalar {
+            kind: ComponentValueKind::PackedU32 | ComponentValueKind::PackedF32,
+            ..
+        } => true,
+        _ => false,
     }
 }
 
@@ -307,8 +308,8 @@ impl<'a> DraftKind<'a> {
     pub(crate) fn of(shape: &'a ComponentValueShape) -> Self {
         use ComponentValueShape as Shape;
         match shape {
-            _ if array_text(shape) => Self::Text(shape.value_kind()),
             Shape::Optional { value } => Self::Optional(value),
+            _ if array_text(shape) => Self::Text(shape.value_kind()),
             Shape::Record { members } => Self::Record(members),
             Shape::List { item } => Self::List(item),
             Shape::Map { value } => Self::Map(value),

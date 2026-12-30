@@ -489,11 +489,22 @@ struct WorkerJoins(Vec<JoinHandle<()>>);
 
 impl Drop for WorkerJoins {
     fn drop(&mut self) {
-        for worker in self.0.drain(..) {
-            // A caller could pass the barrier back to a running job.
-            if worker.thread().id() != thread::current().id() {
+        let current = thread::current().id();
+        let in_pool = self.0.iter().any(|worker| worker.thread().id() == current);
+        let workers = std::mem::take(&mut self.0);
+        let join = move || {
+            for worker in workers {
                 let _ = worker.join();
             }
+        };
+        if in_pool {
+            // A sibling may depend on a resource still held by this job. If spawning
+            // fails, dropping the handles detaches them without blocking the worker.
+            let _ = thread::Builder::new()
+                .name("nara-editor-reaper".into())
+                .spawn(join);
+        } else {
+            join();
         }
     }
 }

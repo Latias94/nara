@@ -30,6 +30,7 @@ impl<'a> Destination<'a> {
         let in_variant = scene.variant.is_some();
         let origin = inherited.and_then(|expanded| expanded.provenance.get(&entity));
         let owner = origin.map_or(entity, |origin| origin.instance);
+        let override_owner = OverrideOwner::resolve(scene, owner);
         let mut context = OverrideContext {
             scope: OverrideScope::Document,
             catalog: registry.catalog(),
@@ -53,10 +54,8 @@ impl<'a> Destination<'a> {
             let added = &variant.added_children;
             if let Some(index) = added.iter().position(|r| r.id == entity) {
                 (&mut variant.added_children[index], target, Vec::new())
-            } else if let Some(origin) = origin
-                && let Some(index) = added
-                    .iter()
-                    .position(|r| r.id == owner && r.prefab.is_some())
+            } else if let (Some(origin), Some(OverrideOwner::Mount(index))) =
+                (origin, override_owner)
             {
                 (
                     &mut variant.added_children[index],
@@ -84,7 +83,9 @@ impl<'a> Destination<'a> {
             let target = expanded
                 .resolve_target(owner, &origin.child_path)
                 .ok_or_else(missing)?;
-            let index = authored_index(scene, owner)?;
+            let Some(OverrideOwner::Mount(index)) = override_owner else {
+                return Err(EditorError::NotPrefabInstance(owner));
+            };
             (
                 &mut scene.entities[index],
                 target,

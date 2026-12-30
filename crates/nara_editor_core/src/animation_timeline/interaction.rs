@@ -172,16 +172,45 @@ impl AnimationTimelineSession {
         Ok(())
     }
 
-    pub(super) fn select_copies(&mut self, copies: Vec<(usize, Tick)>) {
+    // Undo can invalidate handles. Preserve selection order, including the primary key.
+    pub(super) fn selection_addresses(&self) -> Result<Vec<(usize, Tick)>> {
+        let selected = &self.workspace.session().selection.keys;
+        if selected.is_empty() {
+            return Ok(Vec::new());
+        }
+        let lanes: HashMap<_, _> = self
+            .bindings
+            .iter()
+            .enumerate()
+            .map(|(index, binding)| (binding.tracks[0], index))
+            .collect();
+        selected
+            .iter()
+            .map(|&(lane, key)| {
+                let index = *lanes.get(&lane).ok_or(Error::InvalidBinding)?;
+                let dense = match self.kind(lane)? {
+                    TrackKind::Curve(curve) => curve.dense_index(key),
+                    TrackKind::Discrete(discrete) => discrete.dense_index(key),
+                    _ => None,
+                }
+                .ok_or(Error::InvalidBinding)?;
+                let key = self
+                    .track(index)?
+                    .keyframes()
+                    .get(dense)
+                    .ok_or(Error::InvalidBinding)?;
+                Ok((index, tick(key.time)))
+            })
+            .collect()
+    }
+
+    pub(super) fn restore_selection(&mut self, addresses: Vec<(usize, Tick)>) {
         self.clear_key_selection();
-        for (index, at) in copies {
-            let track = self.bindings[index].tracks[0];
-            let Ok(TrackKind::Curve(curve)) = self.kind(track) else {
-                continue;
-            };
-            if let Ok(i) = curve.times().binary_search(&at) {
-                let id = curve.dense_to_key()[i];
-                // Copies are unique by construction and the previous selection was cleared.
+        for (index, at) in addresses {
+            if let Ok(i) = self.key_at_tick(index, at.as_i64() as u64)
+                && let Ok((track, ids)) = self.handles(index)
+                && let Some(&id) = ids.get(i)
+            {
                 self.workspace
                     .session_mut()
                     .selection

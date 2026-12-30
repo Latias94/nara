@@ -289,13 +289,18 @@ impl AnimationTimelineSession {
         // A sampled key and its first value edit share one history step. Rebuild
         // the neighbouring handles against the previous head, after validation.
         let merge = plan.updated.is_some() && plan.updated == self.fresh_key;
-        if merge {
+        let selection = if merge {
+            let addresses = self.selection_addresses()?;
             self.workspace.undo()?;
-        }
+            Some(addresses)
+        } else {
+            None
+        };
         let label = if merge { "Insert key" } else { label };
         if let Err(error) = self.commit(&next, selected, label, plan.changes, ops) {
-            if merge {
+            if let Some(addresses) = selection {
                 self.workspace.redo()?;
+                self.restore_selection(addresses);
             }
             return Err(error);
         }
@@ -304,8 +309,10 @@ impl AnimationTimelineSession {
         self.dirty = next != self.saved;
         self.current = next;
         self.seek(playhead);
-        if !plan.copies.is_empty() {
-            self.select_copies(plan.copies);
+        if let Some(addresses) = selection {
+            self.restore_selection(addresses);
+        } else if !plan.copies.is_empty() {
+            self.restore_selection(plan.copies);
         }
         Ok(true)
     }

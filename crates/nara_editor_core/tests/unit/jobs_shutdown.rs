@@ -127,3 +127,34 @@ fn cancelled_capture_and_result_panicking_on_drop_preserve_lane_and_scope() {
         .expect("lane worker must survive panic-on-drop captures and results");
     scheduler.wait_for_lane(JobLane::ExclusiveProcess);
 }
+
+#[test]
+fn worker_dropping_retirement_can_still_release_its_sibling() {
+    use std::{sync::mpsc, time::Duration};
+    let lane = JobLane::IoBounded;
+    let mut scheduler = EditorJobScheduler::with_lanes([lane, lane]).unwrap();
+    let submitter = scheduler.submitter();
+    let (started, ready) = mpsc::channel();
+    let (send_guard, guard) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let (done, result) = mpsc::channel();
+    let sibling = started.clone();
+    submitter.submit(lane, None, "wait for peer", move |_| {
+        sibling.send(()).unwrap();
+        done.send(wait.recv_timeout(Duration::from_secs(5)))
+            .unwrap();
+    });
+    submitter.submit(lane, None, "drop barrier", move |_| {
+        started.send(()).unwrap();
+        drop(guard.recv().unwrap());
+        let _ = release.send(());
+    });
+    for _ in 0..2 {
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    send_guard.send(scheduler.retire()).unwrap();
+    result
+        .recv_timeout(Duration::from_secs(6))
+        .unwrap()
+        .unwrap();
+}

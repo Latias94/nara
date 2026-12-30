@@ -197,18 +197,6 @@ impl LocalSceneSpatialQuery {
         probe: CapsuleProbe3d,
         ignore: Option<EntityUuid>,
     ) -> CapsuleClearanceReport3d {
-        if !probe.is_valid() {
-            return CapsuleClearanceReport3d {
-                probe_center: probe.center,
-                clear: false,
-                clearance: f32::NEG_INFINITY,
-                clearance_deficit: f32::INFINITY,
-                blocking_entity: None,
-                contact_point: None,
-                contact_normal: None,
-                block_kind: Some(ClearanceBlockKind::SolidOverlap),
-            };
-        }
         let colliders = extract_scene_colliders(scene);
         self.check_capsule_against(&colliders, probe, ignore)
     }
@@ -273,6 +261,18 @@ impl LocalSceneSpatialQuery {
         probe: CapsuleProbe3d,
         ignore: Option<EntityUuid>,
     ) -> CapsuleClearanceReport3d {
+        if !probe.is_valid() {
+            return CapsuleClearanceReport3d {
+                probe_center: probe.center,
+                clear: false,
+                clearance: f32::NEG_INFINITY,
+                clearance_deficit: f32::INFINITY,
+                blocking_entity: None,
+                contact_point: None,
+                contact_normal: None,
+                block_kind: Some(ClearanceBlockKind::SolidOverlap),
+            };
+        }
         let seg_a = probe.center - Vec3::Y * probe.half_height;
         let seg_b = probe.center + Vec3::Y * probe.half_height;
         let mut worst_clearance = f32::INFINITY;

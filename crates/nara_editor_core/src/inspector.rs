@@ -737,17 +737,7 @@ impl MountOverrides {
         expanded: &ExpandedScene,
         registry: &EditorRegistry,
     ) -> Option<Self> {
-        let instance = authored_row(authored, mount)
-            .or_else(|| {
-                authored
-                    .variant
-                    .as_ref()?
-                    .added_children
-                    .iter()
-                    .find(|row| row.id == mount)
-            })?
-            .prefab
-            .as_ref()?;
+        let instance = crate::document::authored_mount(authored, mount)?;
         Some(Self::index(
             instance.asset,
             instance

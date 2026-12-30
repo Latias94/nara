@@ -319,6 +319,27 @@ fn apply_value_to_variant(
     }
 
     let current_expanded = expand(doc, prefabs, registry)?;
+    // Applying from a scene into a variant must use the same mount and relative
+    // address as an edit made directly in the variant's Inspector.
+    if let [mount, rest @ ..] = relative_child_path
+        && authored_mount(doc, *mount).is_some()
+    {
+        let expanded = current_expanded
+            .as_deref()
+            .ok_or(EditorError::StalePrefabOverride)?;
+        let target = expanded
+            .resolve_target(*mount, rest)
+            .ok_or(EditorError::StalePrefabOverride)?;
+        let mut destination =
+            Destination::resolve(doc, registry, Some(expanded), target.id, schema)?;
+        destination.set_field(field, value)?;
+        if let Some(fields) = collider_geometry.and_then(ComponentValue::as_map) {
+            for (name, value) in fields {
+                destination.set_field(&ComponentFieldPath::from_fields([name.as_str()]), value)?;
+            }
+        }
+        return Ok(());
+    }
     let current_target = current_expanded
         .as_deref()
         .and_then(|exp| {
@@ -411,13 +432,12 @@ fn clear_shadowed_override_in_layer(
                     .starts_with(applied_path.field().segments())
         })
     };
-    let (maps, sub_path) = if let Some(variant) = doc.variant.as_mut() {
-        (OverrideMaps::variant(variant), step.relative_child_path)
-    } else if let Ok(mount) = instance_mut(doc, step.local_entity) {
-        (OverrideMaps::mount(mount), step.nested_path())
-    } else {
-        return Ok(false);
+    let sub_path = match OverrideOwner::resolve(doc, step.local_entity) {
+        Some(OverrideOwner::Mount(_)) => step.nested_path(),
+        Some(OverrideOwner::Variant) => step.relative_child_path,
+        None => return Ok(false),
     };
+    let maps = OverrideMaps::consumer(doc, step.local_entity)?;
     let before = maps.overrides.len();
     maps.overrides.retain(|addr, _| {
         if !matches_target(addr, sub_path) {

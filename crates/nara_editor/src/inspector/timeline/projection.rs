@@ -105,10 +105,12 @@ impl InspectorPanel {
             } else {
                 self.transport.advance(delta);
             }
+            let mut focus_changed = false;
             if let Some(editor) = &mut self.animation.editor {
                 let _ = editor.apply(Cmd::SetPlayhead(self.transport.cursor_time()));
+                focus_changed = self.transport.focused_key(editor) != self.transport.selected;
             }
-            if !force && self.transport.playing {
+            if !force && self.transport.playing && !focus_changed {
                 self.transport.publish_clock(store);
                 return;
             }
@@ -120,6 +122,8 @@ impl InspectorPanel {
         self.flipbook.load(ws);
         let t = &mut self.transport;
         if t.source != ws.selected_asset {
+            set_str(store, "nara.anim.time_input", "");
+            set_str(store, "nara.anim.value_input", "");
             *t = Transport {
                 source: ws.selected_asset.clone(),
                 binding: ws.session().selection().active().or_else(|| {
@@ -162,7 +166,7 @@ impl InspectorPanel {
                 t.cursor = millis(editor.playhead());
             }
             selection = editor.selected_key_count();
-            let playhead = tick(editor.playhead());
+            t.selected = t.focused_key(editor);
             for (index, track) in editor.track_summaries().into_iter().enumerate() {
                 let active = editor.selected_track_index() == Some(index);
                 if active {
@@ -175,14 +179,13 @@ impl InspectorPanel {
                 let mut diamonds = Vec::new();
                 for (i, key) in keys.iter().enumerate() {
                     let id = tick(key.time);
-                    let focused = active && id == playhead;
+                    let focused = active && t.selected == Some(i);
                     let selected = if selection == 0 && !t.multi {
                         focused
                     } else {
                         editor.key_selected(index, i)
                     };
-                    if selected && focused {
-                        t.selected = Some(i);
+                    if focused {
                         cycle = track.editable_easing && selection <= 1;
                         summary = format!(
                             "{} · {:?} · {} ms",

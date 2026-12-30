@@ -929,3 +929,207 @@ fn inspector_clears_nested_target_after_ancestor_and_descendant_writes() {
         mods
     );
 }
+
+#[test]
+fn added_mount_in_variant_owns_inspector_revert_and_apply() {
+    let reg = audit_registry();
+    let mut base = SceneDocument::new(doc_id(1));
+    base.entities.push(SceneEntity::new(ent(1), "Base"));
+    let mut source = SceneDocument::new(doc_id(2));
+    let mut child = SceneEntity::new(ent(3), "Child");
+    child.parent = Some(ent(2));
+    child
+        .components
+        .insert(stats_comp(), stats_record(10, 5, None));
+    source.entities = vec![SceneEntity::new(ent(2), "Source"), child];
+    let mut derived = SceneDocument::new(doc_id(3));
+    let mut variant = PrefabVariant::new(asset(1));
+    let mut mount = SceneEntity::new(ent(4), "Added mount");
+    mount.parent = Some(ent(1));
+    mount.prefab = Some(PrefabInstance::new(asset(2)));
+    variant.added_children.push(mount);
+    derived.variant = Some(variant);
+    let mut ws = DocumentWorkspace::new();
+    ws.open_prefab(asset(1), open_session(base, &reg)).unwrap();
+    let upstream = ws
+        .open_prefab(asset(2), open_session(source, &reg))
+        .unwrap();
+    let tab = ws
+        .open_prefab(asset(3), open_session(derived, &reg))
+        .unwrap();
+    let id = nara_scene::authoring::prefab::child_id(ent(4), ent(3)).unwrap();
+    let edit = || EditorCommand::SetField {
+        entities: vec![id],
+        component: stats_comp(),
+        path: ComponentFieldPath::from_fields(["vital", "hp"]),
+        value: ComponentValue::U64(42),
+    };
+    ws.apply(tab, edit()).unwrap();
+    let session = ws.session(tab).unwrap();
+    let inspector = InspectorModel::for_session_targets(session, &[id]);
+    assert!(
+        inspector
+            .components
+            .iter()
+            .flat_map(|c| &c.fields)
+            .any(|f| f.state.targets[0].persistent_source
+                == Some(PersistentSource::PrefabOverride {
+                    prefab_id: asset(2)
+                }))
+    );
+    let field = session.prefab_overrides(id).pop().unwrap();
+    assert!(session.can_apply_to_prefab(&field));
+    ws.apply(tab, EditorCommand::RevertPrefabOverride(field))
+        .unwrap();
+    assert!(ws.session(tab).unwrap().prefab_overrides(id).is_empty());
+    ws.apply(tab, edit()).unwrap();
+    let field = ws.session(tab).unwrap().prefab_overrides(id).pop().unwrap();
+    let plan = ws.prepare_prefab_apply(tab, &field).unwrap();
+    ws.confirm_prefab_apply(plan).unwrap();
+    assert!(ws.session(tab).unwrap().prefab_overrides(id).is_empty());
+    let source = ws.session(upstream).unwrap().preview_scene();
+    let child = source.entities.iter().find(|e| e.id == ent(3)).unwrap();
+    assert_eq!(
+        child.components[&stats_comp()]
+            .value()
+            .unwrap()
+            .read_path(&"vital.hp".parse().unwrap())
+            .unwrap(),
+        ComponentValue::U64(42)
+    );
+
+    // Apply in the opposite direction, from a scene into the variant and then
+    // past it. The intermediate override must be discoverable and clearable.
+    let mut scene = SceneDocument::new(doc_id(4));
+    let mut host = SceneEntity::new(ent(5), "Host");
+    host.prefab = Some(PrefabInstance::new(asset(3)));
+    scene.entities.push(host);
+    let host = ws.open_scene(open_session(scene, &reg)).unwrap();
+    let child = ws
+        .session(host)
+        .unwrap()
+        .preview_scene()
+        .entities
+        .iter()
+        .find(|e| e.name == "Child")
+        .unwrap()
+        .id;
+    for (hp, layer) in [
+        (43, PrefabLayerTarget::Immediate),
+        (44, PrefabLayerTarget::RootBase),
+    ] {
+        ws.apply(
+            host,
+            EditorCommand::SetField {
+                entities: vec![child],
+                component: stats_comp(),
+                path: ComponentFieldPath::from_fields(["vital", "hp"]),
+                value: ComponentValue::U64(hp),
+            },
+        )
+        .unwrap();
+        let field = ws
+            .session(host)
+            .unwrap()
+            .prefab_overrides(child)
+            .pop()
+            .unwrap();
+        let plan = ws
+            .prepare_prefab_apply_to_layer(host, &field, layer)
+            .unwrap();
+        ws.confirm_prefab_apply(plan).unwrap();
+        let overrides = ws.session(tab).unwrap().prefab_overrides(id);
+        assert_eq!(
+            overrides.len(),
+            usize::from(layer == PrefabLayerTarget::Immediate)
+        );
+    }
+}
+
+#[test]
+fn root_base_revert_removes_equivalent_expanded_child_reference() {
+    let reg = audit_registry();
+    let mut base = SceneDocument::new(doc_id(1));
+    let mut root = SceneEntity::new(ent(1), "Base");
+    root.components.insert(
+        link_comp(),
+        SceneComponent::known(
+            ComponentSchemaVersion::ONE,
+            ComponentValue::map([("target", ComponentValue::EntityReference(ent(2)))]),
+        ),
+    );
+    let mut child = SceneEntity::new(ent(2), "Child");
+    child.parent = Some(ent(1));
+    base.entities = vec![root, child];
+    let mut mid = SceneDocument::new(doc_id(2));
+    mid.variant = Some(PrefabVariant::new(asset(1)));
+    let mut scene = SceneDocument::new(doc_id(3));
+    let mut mount = SceneEntity::new(ent(3), "Mount");
+    mount.prefab = Some(PrefabInstance::new(asset(2)));
+    scene.entities.push(mount);
+    let mut session = open_session(scene, &reg);
+    session
+        .set_prefabs(BTreeMap::from([(asset(1), base), (asset(2), mid)]))
+        .unwrap();
+    let original = session.document().scene().clone();
+    session
+        .apply(EditorCommand::SetField {
+            entities: vec![ent(3)],
+            component: link_comp(),
+            path: ComponentFieldPath::from_fields(["target"]),
+            value: ComponentValue::Null,
+        })
+        .unwrap();
+    let edit = session.prefab_overrides(ent(3)).pop().unwrap();
+    session
+        .apply(EditorCommand::RevertPrefabOverrideToLayer {
+            edit,
+            target: PrefabLayerTarget::RootBase,
+        })
+        .unwrap();
+    assert_eq!(session.document().scene(), &original);
+}
+
+#[test]
+fn keyed_list_alias_migration_retains_unpatched_baseline() {
+    let mut session = mounted_loadout_session();
+    session.apply(slot_insertions(1)).unwrap();
+    let mut scene = session.document().scene().clone();
+    let mount = scene.entities[0].prefab.as_mut().unwrap();
+    let key = "game.Loadout.slots";
+    let alias = "game.Loadout::slots";
+    let original = mount.override_baselines.remove(key).unwrap();
+    let patch = mount.keyed_list_patches.remove(key).unwrap();
+    mount
+        .override_baselines
+        .insert(alias.into(), original.clone());
+    mount.keyed_list_patches.insert(alias.into(), patch);
+    let mut reopened = open_session(scene, &audit_registry());
+    reopened
+        .set_prefabs(session.prefab_sources().clone())
+        .unwrap();
+    reopened
+        .apply(EditorCommand::PatchField {
+            entities: vec![ent(11)],
+            component: loadout_comp(),
+            path: ComponentFieldPath::from_fields(["slots"]),
+            patch: InspectorPatch::KeyedList(KeyedListPatch {
+                insert: vec![KeyedListInsert {
+                    anchor: InsertAnchor::End,
+                    value: slot("more", "Arrow", 2),
+                }],
+                ..Default::default()
+            }),
+        })
+        .unwrap();
+    let mount = reopened.document().scene().entities[0]
+        .prefab
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        mount.override_baselines,
+        BTreeMap::from([(key.into(), original)])
+    );
+    assert_eq!(mount.keyed_list_patches.len(), 1);
+    assert!(mount.keyed_list_patches.contains_key(key));
+}

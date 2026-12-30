@@ -75,7 +75,7 @@ pub use prefab_stage::{
     PrefabVariantSummary,
 };
 pub use prefabs::{PrefabFieldOverride, PrefabLayerTarget, check_editable_field};
-pub(crate) use prefabs::{prefab_references, variant_relative_path};
+pub(crate) use prefabs::{authored_mount, prefab_references, variant_relative_path};
 
 static NEXT_DOCUMENT_REVISION: AtomicU64 = AtomicU64::new(1);
 
