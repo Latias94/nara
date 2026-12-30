@@ -1,4 +1,7 @@
 //! Sparse tactical columns. Heights are absolute, independent of render origins and chunk order.
+mod search;
+pub use search::*;
+
 use crate::{
     CHUNK_SIZE, GridBlockShape, GridCellCoord, GridCoverClass, GridMap3d, GridTopology,
     ResolvedCell,

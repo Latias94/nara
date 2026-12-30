@@ -13,6 +13,7 @@ mod geometry;
 mod hex_prism;
 mod schema;
 mod symmetry;
+mod tactical_search;
 mod transactions;
 fn pid(i: u16) -> PaletteId {
     PaletteId::new(i).unwrap()

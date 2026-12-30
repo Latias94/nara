@@ -16,6 +16,7 @@ pub struct GridRayHit {
 struct GridRay {
     origin: [f64; 3],
     direction: [f64; 3],
+    los_only: bool,
 }
 impl GridRay {
     fn clip(&self, axis: usize, lo: f64, hi: f64, interval: &mut [f64; 2]) -> bool {
@@ -99,7 +100,7 @@ impl GridRay {
             return Ok(None);
         };
         let e = map.entry(anchor.value)?;
-        if e.occlusion.is_open(local) {
+        if e.occlusion.is_open(local) || (self.los_only && !e.blocks_los) {
             return Ok(None);
         }
         let shape = e.visual.block().map_or(GridBlockShape::Solid, |v| v.0);
@@ -153,6 +154,75 @@ pub fn raycast_grid(
     max_distance: f64,
     slice: Option<ActiveFloorSlice>,
 ) -> Result<Option<GridRayHit>, E> {
+    raycast_grid_filtered(map, ray, max_distance, slice, false)
+}
+
+/// Cast a normalized map-local line-of-sight ray, ignoring cells with `blocks_los == false`.
+pub fn raycast_grid_los(
+    map: &GridMap3d,
+    ray: Ray3d,
+    max_distance: f64,
+    slice: Option<ActiveFloorSlice>,
+) -> Result<Option<GridRayHit>, E> {
+    raycast_grid_filtered(map, ray, max_distance, slice, true)
+}
+
+/// Topology-agnostic 3D line-of-sight visibility test between two map-local points.
+///
+/// Works on both Cube and Hex-Prism maps, skips cells where `blocks_los == false`,
+/// and returns `Ok(false)` when either endpoint lies strictly inside an opaque cell.
+pub fn has_line_of_sight(map: &GridMap3d, from: Vec3, to: Vec3) -> Result<bool, E> {
+    if !from.is_finite() || !to.is_finite() {
+        return Err(E::InvalidRay);
+    }
+    let delta = to.as_dvec3() - from.as_dvec3();
+    let dist = delta.length();
+    if !dist.is_finite() {
+        return Err(E::InvalidRay);
+    }
+    let dir = if dist <= 1e-9 {
+        Vec3::Y
+    } else {
+        let unit = (delta / dist).as_vec3();
+        if !unit.is_finite() || unit.length_squared() <= 1e-12 {
+            Vec3::Y
+        } else {
+            unit
+        }
+    };
+    let ray = Ray3d::new(from, dir).ok_or(E::InvalidRay)?;
+    let hit = if map.topology.is_hex() {
+        crate::hex::raycast_hex_grid_los(map, ray, dist, None)?.map(|h| (h.distance, h.normal))
+    } else {
+        raycast_grid_los(map, ray, dist, None)?.map(|h| (h.distance, h.normal))
+    };
+    if hit.is_some() {
+        return Ok(false);
+    }
+    // If both points lie strictly inside a closed opaque cell volume, no surface is crossed
+    // within `dist`, yet extending the ray hits an outward-facing exit surface first.
+    let probe = if map.topology.is_hex() {
+        crate::hex::raycast_hex_grid_los(map, ray, f64::MAX / 4., None)?
+            .map(|h| (h.distance, h.normal))
+    } else {
+        raycast_grid_los(map, ray, f64::MAX / 4., None)?.map(|h| (h.distance, h.normal))
+    };
+    if let Some((distance, normal)) = probe
+        && distance > 1e-6
+        && normal.dot(ray.direction()) > 1e-5
+    {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn raycast_grid_filtered(
+    map: &GridMap3d,
+    ray: Ray3d,
+    max_distance: f64,
+    slice: Option<ActiveFloorSlice>,
+    los_only: bool,
+) -> Result<Option<GridRayHit>, E> {
     if map.topology != GridTopology::Cube {
         return Err(E::UnsupportedTopology);
     }
@@ -163,6 +233,7 @@ pub fn raycast_grid(
     let ray = GridRay {
         origin: (ray.origin().as_dvec3() / size).to_array(),
         direction: (ray.direction().as_dvec3() / size).to_array(),
+        los_only,
     };
     let mut interval = [0., max_distance];
     if let Some(s) = slice {

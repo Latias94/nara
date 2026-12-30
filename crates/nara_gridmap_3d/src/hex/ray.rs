@@ -58,6 +58,7 @@ struct Cast<'a> {
     origin: Point,
     direction: Point,
     range: [f64; 2],
+    los_only: bool,
     best: Option<HexRayHit>,
 }
 impl Cast<'_> {
@@ -66,7 +67,7 @@ impl Cast<'_> {
             return Ok(());
         };
         let e = self.map.entry(anchor.value)?;
-        if e.occlusion.is_open(local) {
+        if e.occlusion.is_open(local) || (self.los_only && !e.blocks_los) {
             return Ok(());
         }
         let shape = e.visual.block().map_or(GridBlockShape::Solid, |v| v.0);
@@ -216,6 +217,26 @@ pub fn raycast_hex_grid(
     max_distance: f64,
     slice: Option<ActiveFloorSlice>,
 ) -> Result<Option<HexRayHit>, Error> {
+    raycast_hex_grid_filtered(map, ray, max_distance, slice, false)
+}
+
+/// Cast a normalized map-local Hex line-of-sight ray, ignoring cells with `blocks_los == false`.
+pub fn raycast_hex_grid_los(
+    map: &GridMap3d,
+    ray: Ray3d,
+    max_distance: f64,
+    slice: Option<ActiveFloorSlice>,
+) -> Result<Option<HexRayHit>, Error> {
+    raycast_hex_grid_filtered(map, ray, max_distance, slice, true)
+}
+
+fn raycast_hex_grid_filtered(
+    map: &GridMap3d,
+    ray: Ray3d,
+    max_distance: f64,
+    slice: Option<ActiveFloorSlice>,
+    los_only: bool,
+) -> Result<Option<HexRayHit>, Error> {
     if !map.topology.is_hex() {
         return Err(Error::UnsupportedTopology);
     }
@@ -243,6 +264,7 @@ pub fn raycast_hex_grid(
         origin,
         direction,
         range,
+        los_only,
         best: None,
     };
     let o = axial(map.topology, origin);
