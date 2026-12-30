@@ -690,6 +690,7 @@ fn request_image(
 }
 
 fn sync_grid(map: &mut Tilemap, source: &TilemapSource, orientations: Option<&TileOrientations>) {
+    map.set_projection(source.projection);
     map.tile_size = source.tile_size;
     map.mutations.snapshot().set_tile_size(source.tile_size);
     map.layer = TileLayer::new(source.layer);

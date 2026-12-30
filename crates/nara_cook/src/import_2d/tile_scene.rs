@@ -2,7 +2,7 @@
 //! Y-up layer offsets, visibility handling, and configurable semantic lowering.
 //! Each plane selects one exact tileset product. No scene RON or JSON is shipped.
 
-use nara_asset::tilemap::TileSetAsset;
+use nara_asset::tilemap::{TileGridProjection2d, TileSetAsset, TileStaggerIndex};
 use nara_scene::components::{Spline2d, TilemapTerrainIntent};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -55,11 +55,15 @@ pub fn lower_tiled_scene(
     if map.tilesets.is_empty() {
         return Err(ImportError::adapter("missing Tiled tileset"));
     }
+    let tile_size = Vec2::new(map.tile_width as f32, map.tile_height as f32);
+    let (projection, grid_offset) = y_up_grid(map, tile_size);
     let mut lowerer = TiledLowerer {
+        projection,
+        grid_offset,
         scene: MapScene::new(id)?,
         config,
         map,
-        tile_size: Vec2::new(map.tile_width as f32, map.tile_height as f32),
+        tile_size,
         next_tile_layer: 0,
         seen_layer_ids: BTreeSet::new(),
         seen_object_ids: BTreeSet::new(),
@@ -113,7 +117,62 @@ pub(super) fn lower_ldtk_with_sets(
     lowerer.scene.finish(config.mode)
 }
 
+// Global row r becomes -1-r, even for chunks and odd-height layers. This
+// reverses row parity. A shifted column moves down in Tiled, so complement
+// its parity too and translate the whole grid down by half a tile.
+fn y_up_grid(map: &ImportedTiledMap, size: Vec2) -> (TileGridProjection2d, Vec2) {
+    use TileGridProjection2d::*;
+    let flip = |index| match index {
+        TileStaggerIndex::Even => TileStaggerIndex::Odd,
+        TileStaggerIndex::Odd => TileStaggerIndex::Even,
+    };
+    let half = size.y * 0.5;
+    match map.projection {
+        Orthogonal => (Orthogonal, Vec2::ZERO),
+        IsometricDiamond => (
+            IsometricDiamond,
+            Vec2::new(map.height as f32 * size.x * 0.5, -half),
+        ),
+        IsometricStaggered { axis, index } => (
+            IsometricStaggered {
+                axis,
+                index: flip(index),
+            },
+            Vec2::new(0., -half),
+        ),
+        HexFlat {
+            stagger_index,
+            hex_side_length,
+        } => (
+            HexFlat {
+                stagger_index: flip(stagger_index),
+                hex_side_length,
+            },
+            Vec2::new(0., -half),
+        ),
+        HexPointy {
+            stagger_index,
+            hex_side_length,
+        } => {
+            let side = if hex_side_length > 0. {
+                hex_side_length
+            } else {
+                half
+            };
+            (
+                HexPointy {
+                    stagger_index: flip(stagger_index),
+                    hex_side_length,
+                },
+                Vec2::new(0., side * 0.5 - half),
+            )
+        }
+    }
+}
+
 struct TiledLowerer<'a> {
+    projection: TileGridProjection2d,
+    grid_offset: Vec2,
     scene: MapScene,
     config: &'a MapImportSemanticConfig,
     map: &'a ImportedTiledMap,
@@ -162,7 +221,7 @@ impl TiledLowerer<'_> {
                         continue;
                     }
                     let base = format!("tilemap/tiled/layer/{layer_id}");
-                    let world_offset = y_up_offset(offset[0], offset[1]);
+                    let world_offset = y_up_offset(offset[0], offset[1]) + self.grid_offset;
                     let mut lower =
                         |key: &str,
                          origin: [i32; 2],
@@ -202,6 +261,7 @@ impl TiledLowerer<'_> {
                                     product,
                                 )?;
                                 grid.origin = origin;
+                                grid.projection = self.projection;
                                 for (i, local, tile) in tiles {
                                     grid.tiles[i] = (
                                         (local + 1) as u16,
@@ -1030,6 +1090,7 @@ struct Flips {
 }
 
 struct Layer {
+    projection: TileGridProjection2d,
     product: AssetProductRef,
     origin: [i32; 2],
     intent: Option<TilemapTerrainIntent>,
@@ -1054,6 +1115,7 @@ impl Layer {
             height,
             product,
             origin: [0, -(height as i32)],
+            projection: TileGridProjection2d::Orthogonal,
             intent: None,
             index: index as i32,
             tile_size,
@@ -1079,6 +1141,7 @@ impl Layer {
         }
         (
             TilemapSource {
+                projection: self.projection,
                 tileset: self.product,
                 tile_size: self.tile_size,
                 width: self.width,

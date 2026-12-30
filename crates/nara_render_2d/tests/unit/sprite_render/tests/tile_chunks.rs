@@ -307,3 +307,248 @@ fn camera(height: f32) -> Camera {
         ..Default::default()
     }
 }
+
+#[test]
+fn projected_tiles_rebuild_and_sort_across_chunks_with_live_sprites() {
+    use crate::tilemap::{TileGridProjection2d::*, TileStaggerIndex::Odd};
+    let mut app = sprite_app();
+    let world = app.world_mut().unwrap();
+    world.spawn(camera(128.));
+    let mut map = Tilemap::new(Vec2::new(16., 8.)).with_projection(IsometricDiamond);
+    let coords = [
+        TileCoord::new(-1, 0),
+        TileCoord::new(0, 0),
+        TileCoord::new(1, 0),
+        TileCoord::new(-1, -1),
+    ];
+    for coord in coords {
+        map.set_cell(coord, TileCell::new(TileIndex(0)));
+    }
+    let entity = world.spawn(map).id();
+    let actor = world
+        .spawn((
+            Sprite::from_color(Vec2::ONE, Color::WHITE).with_y_sort_anchor(Vec2::ZERO),
+            Transform::from_xy(0., 6.),
+        ))
+        .id();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world();
+    let queue = world.resource::<QueuedSpriteItems>().as_slice();
+    assert_eq!(
+        queue
+            .iter()
+            .map(|i| (i.entity, i.world_sort_y))
+            .collect::<Vec<_>>(),
+        [
+            (entity, 8.),
+            (actor, 6.),
+            (entity, 4.),
+            (entity, 4.),
+            (entity, 0.)
+        ]
+    );
+    assert!(queue[2].instance.center.x < queue[3].instance.center.x);
+    let centers = |world: &World| {
+        world
+            .resource::<ExtractedSprites>()
+            .as_slice()
+            .iter()
+            .filter(|s| s.entity == entity)
+            .map(|s| s.world_center)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        centers(world),
+        [
+            Vec2::new(-8., 4.),
+            Vec2::new(0., 8.),
+            Vec2::new(8., 4.),
+            Vec2::new(16., 0.)
+        ]
+    );
+    let world = app.world_mut().unwrap();
+    let mut map = world.get_mut::<Tilemap>(entity).unwrap();
+    map.projection = HexPointy {
+        stagger_index: Odd,
+        hex_side_length: 4.,
+    };
+    map.y_sort_anchor = Some(Vec2::new(0., -1.));
+    world.get_mut::<Transform>(entity).unwrap().translation.y = 5.;
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let world = app.world();
+    assert_eq!(
+        centers(world),
+        [
+            Vec2::new(0., 3.),
+            Vec2::new(-8., 9.),
+            Vec2::new(8., 9.),
+            Vec2::new(24., 9.)
+        ]
+    );
+    let queue = world.resource::<QueuedSpriteItems>().as_slice();
+    assert_eq!(
+        queue.iter().map(|i| i.world_sort_y).collect::<Vec<_>>(),
+        [8., 8., 8., 6., 2.]
+    );
+    assert_eq!(queue[3].entity, actor);
+    let map = world.get::<Tilemap>(entity).unwrap();
+    let global = world.get::<GlobalTransform>(entity).unwrap();
+    let point = Vec2::new(0., 3.);
+    assert_eq!(map.cell_to_world(coords[3], global), Some(point));
+    assert_eq!(map.world_to_cell(point, global), Some(coords[3]));
+}
+
+#[test]
+fn projected_chunk_culling_keeps_overhang_at_negative_chunk_boundary() {
+    use crate::tilemap::{TileGridProjection2d::*, TileStaggerIndex::Even};
+    for projection in [
+        IsometricDiamond,
+        HexFlat {
+            stagger_index: Even,
+            hex_side_length: 6.,
+        },
+        HexPointy {
+            stagger_index: Even,
+            hex_side_length: 2.,
+        },
+    ] {
+        let mut app = sprite_app();
+        let world = app.world_mut().unwrap();
+        world.spawn(camera(8.));
+        let coord = TileCoord::new(-32, -1);
+        let mut map = Tilemap::new(Vec2::new(16., 8.)).with_projection(projection);
+        map.sprite_size = Some(Vec2::new(16., 24.));
+        map.set_cell(coord, TileCell::new(TileIndex(0)));
+        map.set_cell(TileCoord::new(80, 80), TileCell::new(TileIndex(0)));
+        let center = map.cell_center_local(coord);
+        let id = world
+            .spawn((map, Transform::from_xy(-center.x, -center.y - 15.)))
+            .id();
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let items = app.world().resource::<QueuedSpriteItems>().as_slice();
+        assert_eq!(items.len(), 1, "{projection:?}");
+        assert_eq!(
+            items[0].tile_chunk.as_ref().unwrap().change.coord,
+            coord.chunk()
+        );
+        app.world_mut()
+            .unwrap()
+            .get_mut::<Transform>(id)
+            .unwrap()
+            .translation
+            .y -= 2.;
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert!(app.world().resource::<QueuedSpriteItems>().is_empty());
+    }
+}
+
+// Rasterize the submitted quads with independent polygon masks. Every interior
+// pixel must pick the same cell, even where adjacent sprite rectangles overlap.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn projected_quad_pixels_agree_with_picking() {
+    use crate::tilemap::{
+        TileGridProjection2d::*,
+        TileStaggerAxis::{X, Y},
+        TileStaggerIndex::Odd,
+    };
+    const SIDE: usize = 256;
+    const WIDTH: usize = SIDE * 3;
+    let mut pixels = [18, 26, 42, 255].repeat(WIDTH * SIDE * 2);
+    for (panel, (projection, size)) in [
+        (Orthogonal, Vec2::splat(30.)),
+        (IsometricDiamond, Vec2::new(32., 16.)),
+        (
+            IsometricStaggered {
+                axis: Y,
+                index: Odd,
+            },
+            Vec2::new(32., 32.),
+        ),
+        (
+            IsometricStaggered {
+                axis: X,
+                index: Odd,
+            },
+            Vec2::new(32., 32.),
+        ),
+        (
+            HexPointy {
+                stagger_index: Odd,
+                hex_side_length: 0.,
+            },
+            Vec2::new(28., 32.),
+        ),
+        (
+            HexFlat {
+                stagger_index: Odd,
+                hex_side_length: 0.,
+            },
+            Vec2::new(32., 28.),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut app = sprite_app();
+        let world = app.world_mut().unwrap();
+        world.spawn(camera(SIDE as f32));
+        let mut map = Tilemap::new(size).with_projection(projection);
+        for x in -3..=3 {
+            for y in -3..=3 {
+                map.set_cell(TileCoord::new(x, y), TileCell::new(TileIndex(0)));
+            }
+        }
+        let origin = size * -0.5;
+        world.spawn((map, Transform::from_xy(origin.x, origin.y)));
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let world = app.world();
+        let extracted = world.resource::<ExtractedSprites>().as_slice();
+        let items = world.resource::<QueuedSpriteItems>().as_slice();
+        assert_eq!(items.len(), 49);
+        for item in items {
+            let ExtractedSpriteKind::TilemapCell { coord, .. } =
+                extracted[item.source_order as usize].kind
+            else {
+                unreachable!()
+            };
+            let center = item.instance.center * 128.;
+            let half = Vec2::new(item.instance.x_axis.x, item.instance.y_axis.y) * 128.;
+            assert_eq!(half, size * 0.5);
+            for j in 0..size.y as usize {
+                for i in 0..size.x as usize {
+                    let d = Vec2::new(i as f32 + 0.5, j as f32 + 0.5) - half;
+                    let v = d.abs() / half;
+                    let radius = match projection {
+                        Orthogonal => v.max_element(),
+                        IsometricDiamond | IsometricStaggered { .. } => v.x + v.y,
+                        HexPointy { .. } => v.x.max(v.y + v.x * 0.5),
+                        HexFlat { .. } => v.y.max(v.x + v.y * 0.5),
+                    };
+                    if radius >= 0.96 {
+                        continue;
+                    }
+                    let pos = center + d;
+                    assert_eq!(
+                        projection.world_to_cell_local(pos - origin, size),
+                        Some(coord),
+                        "{projection:?} at {pos:?}"
+                    );
+                    let x = panel % 3 * SIDE + (128. + pos.x) as usize;
+                    let y = panel / 3 * SIDE + (128. - pos.y) as usize;
+                    let k = 4 * (y * WIDTH + x);
+                    let color = if coord == TileCoord::new(0, 0) {
+                        [255, 190, 88]
+                    } else {
+                        [[39, 127, 155], [56, 158, 168], [92, 192, 185]]
+                            [(coord.x - coord.y).rem_euclid(3) as usize]
+                    };
+                    pixels[k..k + 3].copy_from_slice(&color);
+                }
+            }
+        }
+    }
+    if let Some(path) = std::env::var_os("NARA_TILE_PROJECTION_PNG") {
+        nara_render_host::write_rgba8_png(path, WIDTH as u32, (SIDE * 2) as u32, &pixels).unwrap();
+    }
+}

@@ -2,8 +2,8 @@ use super::{
     Import2dError, Invalid, TilesetCompanionMapPaths, TilesetGrid, cells, dimensions, parse,
 };
 use nara_asset::tilemap::{
-    TileAnimationFrame, TileAnimationSequence, TileDefinition, TileSetAsset, TileSetMaps,
-    validate_tile_animations,
+    TileAnimationFrame, TileAnimationSequence, TileDefinition, TileGridProjection2d, TileSetAsset,
+    TileSetMaps, TileStaggerAxis, TileStaggerIndex, validate_tile_animations,
 };
 use nara_core::AssetId;
 use serde::{Deserialize, de};
@@ -19,6 +19,8 @@ const fn default_opacity() -> f32 {
 
 #[derive(Debug)]
 pub struct ImportedTiledMap {
+    /// Projection in Tiled's original Y-down coordinate system.
+    pub projection: TileGridProjection2d,
     pub infinite: bool,
     pub width: u32,
     pub height: u32,
@@ -274,7 +276,11 @@ impl TiledLayer {
 
 #[derive(Deserialize)]
 pub(super) struct Map {
-    pub(super) orientation: String,
+    #[serde(default)]
+    pub(super) orientation: serde_json::Value,
+    pub(super) staggeraxis: Option<serde_json::Value>,
+    pub(super) staggerindex: Option<serde_json::Value>,
+    pub(super) hexsidelength: Option<serde_json::Value>,
     #[serde(default)]
     pub(super) infinite: bool,
     pub(super) width: u32,
@@ -536,15 +542,71 @@ impl TiledParseCtx<'_> {
     }
 }
 
-/// Imports orthogonal maps with embedded atlas tilesets and dense or chunked JSON arrays.
+impl Map {
+    fn projection(&self) -> Result<TileGridProjection2d, Import2dError> {
+        use TileGridProjection2d::*;
+        use TileStaggerAxis::{X, Y};
+        let axis = match self.staggeraxis.as_ref().map(serde_json::Value::as_str) {
+            None => None,
+            Some(Some("x")) => Some(X),
+            Some(Some("y")) => Some(Y),
+            _ => return Err(Invalid("Tiled staggeraxis must be x or y")),
+        };
+        let index = match self.staggerindex.as_ref().map(serde_json::Value::as_str) {
+            None => None,
+            Some(Some("odd")) => Some(TileStaggerIndex::Odd),
+            Some(Some("even")) => Some(TileStaggerIndex::Even),
+            _ => return Err(Invalid("Tiled staggerindex must be odd or even")),
+        };
+        let side = match &self.hexsidelength {
+            None => 0,
+            Some(value) => value
+                .as_u64()
+                .ok_or(Invalid("Tiled hexsidelength must be a nonnegative integer"))?,
+        };
+        let hex = match self.orientation.as_str() {
+            Some("orthogonal") => return Ok(Orthogonal),
+            Some("isometric") => return Ok(IsometricDiamond),
+            Some("staggered") => false,
+            Some("hexagonal") => true,
+            _ => return Err(Invalid("missing or unsupported Tiled orientation")),
+        };
+        let axis = axis.ok_or(Invalid("missing Tiled staggeraxis"))?;
+        let index = index.ok_or(Invalid("missing Tiled staggerindex"))?;
+        if !hex {
+            return Ok(IsometricStaggered { axis, index });
+        }
+        let span = if axis == X {
+            self.tilewidth
+        } else {
+            self.tileheight
+        };
+        if side > u64::from(span) {
+            return Err(Invalid(
+                "Tiled hexsidelength exceeds tile span on staggeraxis",
+            ));
+        }
+        let hex_side_length = side as f32;
+        Ok(match axis {
+            X => HexFlat {
+                stagger_index: index,
+                hex_side_length,
+            },
+            Y => HexPointy {
+                stagger_index: index,
+                hex_side_length,
+            },
+        })
+    }
+}
+
+/// Imports maps with embedded atlas tilesets and dense or chunked JSON arrays.
 pub fn import_tiled_json(bytes: &[u8]) -> Result<ImportedTiledMap, Import2dError> {
     finish_map(parse(bytes)?)
 }
 
 pub(super) fn finish_map(map: Map) -> Result<ImportedTiledMap, Import2dError> {
-    if map.orientation != "orthogonal" {
-        return Err(Invalid("expected an orthogonal map"));
-    }
+    let projection = map.projection()?;
     if !map.infinite {
         cells(map.width, map.height)?;
     }
@@ -677,6 +739,7 @@ pub(super) fn finish_map(map: Map) -> Result<ImportedTiledMap, Import2dError> {
     };
     let layers = ctx.parse_layers(map.layers)?;
     Ok(ImportedTiledMap {
+        projection,
         infinite: map.infinite,
         width: map.width,
         height: map.height,

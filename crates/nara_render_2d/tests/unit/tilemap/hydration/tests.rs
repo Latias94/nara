@@ -97,6 +97,7 @@ fn hydrated_terrain_resolves_runtime_neighbors_with_the_persisted_seed() {
         }],
     };
     let source = TilemapSource {
+        projection: Default::default(),
         tileset: AssetProductRef::primary("0193f100-2222-7000-8000-000000000032".parse().unwrap()),
         tile_size: Vec2::ONE,
         width: 2,
@@ -210,6 +211,7 @@ fn tileset_reload_resolves_painted_terrain_and_source_edits_preserve_it() {
     let world = app.world_mut().unwrap();
     let entity = world
         .spawn(TilemapSource {
+            projection: Default::default(),
             tileset: AssetProductRef::primary(tileset_id),
             tile_size: Vec2::ONE,
             width: 2,
@@ -338,6 +340,7 @@ fn removing_a_tilemap_source_only_removes_the_generated_instance() {
     load_asset_sync::<TileSetAsset>(world, tileset_id).unwrap();
     load_asset_sync::<ImageAsset>(world, image_id).unwrap();
     let source = TilemapSource {
+        projection: Default::default(),
         tileset: AssetProductRef::primary(tileset_id),
         tile_size: Vec2::ONE,
         width: 1,
@@ -420,6 +423,7 @@ fn removing_a_tilemap_source_only_removes_the_generated_instance() {
 fn orientation_plane_hydrates_all_boundary_cells_and_can_be_removed() {
     use crate::tilemap::TileRotation;
     let source = TilemapSource {
+        projection: Default::default(),
         tileset: AssetProductRef::primary("0193f100-2222-7000-8000-000000000032".parse().unwrap()),
         width: 4,
         height: 2,
@@ -447,6 +451,15 @@ fn orientation_plane_hydrates_all_boundary_cells_and_can_be_removed() {
         assert_eq!(cell.flip_y, if i < 4 { i & 1 != 0 } else { i & 2 != 0 });
     }
     sync_grid(&mut map, &source, None);
+    map.clear_dirty_chunks();
+    let mut source = source;
+    source.projection = crate::tilemap::TileGridProjection2d::IsometricDiamond;
+    sync_grid(&mut map, &source, None);
+    assert_eq!(map.projection, source.projection);
+    assert_eq!(map.dirty_chunks().count(), 1);
+    map.clear_dirty_chunks();
+    sync_grid(&mut map, &source, None);
+    assert_eq!(map.dirty_chunks().count(), 0);
     assert!(
         map.cells()
             .all(|(_, cell)| !cell.flip_x && !cell.flip_y && cell.rotation == TileRotation::None)
@@ -573,6 +586,7 @@ fn two_state_leased_hydration_handles_companion_maps_pending_failure_revisions_a
 
     let entity = world
         .spawn(TilemapSource {
+            projection: Default::default(),
             tileset: AssetProductRef::primary(tileset_v1_id),
             tile_size: Vec2::ONE,
             width: 1,
@@ -844,6 +858,7 @@ fn terrain_refresh_rejection_does_not_requeue_hydration_until_revision_or_grid_c
         .world_mut()
         .unwrap()
         .spawn(TilemapSource {
+            projection: Default::default(),
             tileset: AssetProductRef::primary(tileset_id),
             tile_size: Vec2::ONE,
             width: 2,
@@ -999,6 +1014,7 @@ fn dual_grid_hydration_covers_empty_edges_without_adopting_cached_atlas_collisio
         }],
     };
     let source = TilemapSource {
+        projection: Default::default(),
         tileset: AssetProductRef::primary("0193f100-2222-7000-8000-000000000032".parse().unwrap()),
         tile_size: Vec2::ONE,
         width: 3,

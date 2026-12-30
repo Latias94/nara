@@ -1776,6 +1776,7 @@ fn tilemap_app() -> (App, Entity) {
     load_asset_sync::<TileSetAsset>(world, tileset).unwrap();
     let map = world
         .spawn(TilemapSource {
+            projection: Default::default(),
             tileset: nara_asset::AssetProductRef::primary(tileset),
             tile_size: Vec2::new(3.0, 0.25),
             width: 2,

@@ -625,6 +625,7 @@ mod tests {
 
     fn map() -> TilemapSource {
         TilemapSource {
+            projection: Default::default(),
             tileset: nara_asset::AssetProductRef::primary(
                 "ac46193e-2e80-4a44-934a-000000000011".parse().unwrap(),
             ),

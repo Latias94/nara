@@ -13,12 +13,6 @@ use nara_ecs::Component;
 use nara_render_core::image::ImageAsset;
 use nara_scene::spatial::{GlobalTransform, Transform};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum TileChunkSizeError {
-    #[error("tile chunk size must be positive, got {0}")]
-    NonPositive(i32),
-}
-
 pub use crate::material::SpriteMaterial as TileSetMaterial;
 #[cfg(feature = "tilemap-source-hydration")]
 pub use hydration::{TilemapSourceHydrationPlugin, TilemapSourceHydrationSet};
@@ -26,12 +20,13 @@ use nara_asset::tilemap::{LogicalTile, TilemapTerrainConfig};
 use terrain::VisualPlane;
 
 pub use nara_asset::tilemap::{
-    MAX_TILESET_SOURCE_BYTES, MAX_TILESET_TILES, TerrainGroupMask, TileAtlasLayout,
-    TileAtlasRegion, TileAutoLayerDef, TileAutotileRule, TileDefinition, TileGridTopology,
-    TileIndex, TileNeighborMatch, TileRect, TileRotation, TileRuleCandidate, TileRuleNeighbors,
+    HexAxial, MAX_TILESET_SOURCE_BYTES, MAX_TILESET_TILES, TerrainGroupMask, TileAtlasLayout,
+    TileAtlasRegion, TileAutoLayerDef, TileAutotileRule, TileChunkCoord, TileChunkSizeError,
+    TileCoord, TileDefinition, TileGridProjection2d, TileGridTopology, TileIndex,
+    TileNeighborMatch, TileRect, TileRotation, TileRuleCandidate, TileRuleNeighbors,
     TileRuleSymmetry, TileSetAsset, TileSetAssetError, TileSetLoader, TileSetLoaderError,
-    TileSetMaps, TileTerrain, TileTerrainId, TileTransform, TilemapConsumer, TilemapDirtyRegion,
-    TilemapMutationLog, TilemapSnapshot, TilemapSyncRevisions,
+    TileSetMaps, TileStaggerAxis, TileStaggerIndex, TileTerrain, TileTerrainId, TileTransform,
+    TilemapConsumer, TilemapDirtyRegion, TilemapMutationLog, TilemapSnapshot, TilemapSyncRevisions,
 };
 
 pub use nara_render_data::{
@@ -70,61 +65,6 @@ impl TileAnimationClock {
 
 pub const DEFAULT_TILE_SIZE: Vec2 = Vec2::new(16.0, 16.0);
 pub const DEFAULT_CHUNK_SIZE: i32 = nara_asset::tilemap::SYNC_CHUNK_SIDE;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct TileCoord {
-    pub x: i32,
-    pub y: i32,
-}
-
-impl TileCoord {
-    #[must_use]
-    pub const fn new(x: i32, y: i32) -> Self {
-        Self { x, y }
-    }
-
-    #[must_use]
-    fn point(self) -> (i32, i32) {
-        (self.x, self.y)
-    }
-
-    #[must_use]
-    pub fn chunk(self) -> TileChunkCoord {
-        TileChunkCoord {
-            x: self.x.div_euclid(DEFAULT_CHUNK_SIZE),
-            y: self.y.div_euclid(DEFAULT_CHUNK_SIZE),
-        }
-    }
-
-    pub fn chunk_with_size(self, chunk_size: i32) -> Result<TileChunkCoord, TileChunkSizeError> {
-        TileChunkCoord::from_tile_coord(self, chunk_size)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct TileChunkCoord {
-    pub x: i32,
-    pub y: i32,
-}
-
-impl TileChunkCoord {
-    #[must_use]
-    pub const fn new(x: i32, y: i32) -> Self {
-        Self { x, y }
-    }
-
-    pub fn from_tile_coord(coord: TileCoord, chunk_size: i32) -> Result<Self, TileChunkSizeError> {
-        if chunk_size <= 0 {
-            return Err(TileChunkSizeError::NonPositive(chunk_size));
-        }
-        Ok(Self {
-            x: coord.x.div_euclid(chunk_size),
-            y: coord.y.div_euclid(chunk_size),
-        })
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -506,11 +446,15 @@ pub struct Tilemap {
     #[cfg(feature = "tilemap-source-hydration")]
     authored_tileset: Option<TileSet>,
     pub tile_size: Vec2,
+    pub projection: TileGridProjection2d,
+    /// Optional centered quad size in local units for art that overhangs a cell.
+    pub sprite_size: Option<Vec2>,
     pub layer: TileLayer,
     /// Explicit sort group within a layer. Y sorting never crosses this key.
     pub sort_key: i32,
     /// Local offset from each cell center used for descending world-Y order.
-    /// `None` participates at world Y = 0 and keeps authored order with equal anchors.
+    /// Without an anchor, orthogonal cells keep authored order at Y = 0.
+    /// Projected cells use their local Y for painter ordering.
     pub y_sort_anchor: Option<Vec2>,
     cells: BTreeMap<TileCoord, TileCell>,
     planes: Vec<VisualPlane>,
@@ -528,6 +472,8 @@ impl Clone for Tilemap {
             #[cfg(feature = "tilemap-source-hydration")]
             authored_tileset: self.authored_tileset.clone(),
             tile_size: self.tile_size,
+            projection: self.projection,
+            sprite_size: self.sprite_size,
             layer: self.layer,
             sort_key: self.sort_key,
             y_sort_anchor: self.y_sort_anchor,
@@ -547,6 +493,8 @@ impl PartialEq for Tilemap {
         self.tileset == other.tileset
             && self.authored_tileset() == other.authored_tileset()
             && self.tile_size == other.tile_size
+            && self.projection == other.projection
+            && self.sprite_size == other.sprite_size
             && self.layer == other.layer
             && self.sort_key == other.sort_key
             && self.y_sort_anchor == other.y_sort_anchor
@@ -578,6 +526,8 @@ impl Tilemap {
             #[cfg(feature = "tilemap-source-hydration")]
             authored_tileset: None,
             tile_size,
+            projection: TileGridProjection2d::Orthogonal,
+            sprite_size: None,
             layer: TileLayer::default(),
             sort_key: 0,
             y_sort_anchor: None,
@@ -651,10 +601,35 @@ impl Tilemap {
         self
     }
 
-    /// Finds the grid cell containing a world point. Cells include their lower edges and
-    /// exclude their upper edges in map-local space, including at negative coordinates.
+    #[must_use]
+    pub fn with_projection(mut self, projection: TileGridProjection2d) -> Self {
+        self.set_projection(projection);
+        self
+    }
+
+    pub fn set_projection(&mut self, projection: TileGridProjection2d) {
+        if self.projection != projection {
+            self.projection = projection;
+            for chunk in self
+                .chunks
+                .values_mut()
+                .filter(|chunk| chunk.cell_count != 0)
+            {
+                chunk.revision = self.next_dirty_revision;
+                self.next_dirty_revision = self.next_dirty_revision.saturating_add(1);
+                chunk.dirty = true;
+            }
+        }
+    }
+
     #[must_use]
     pub fn world_to_tile(&self, world_pos: Vec2, global: &GlobalTransform) -> Option<TileCoord> {
+        self.world_to_cell(world_pos, global)
+    }
+
+    /// Finds the projected cell containing a world point, including empty cells.
+    #[must_use]
+    pub fn world_to_cell(&self, world_pos: Vec2, global: &GlobalTransform) -> Option<TileCoord> {
         if !self.valid_tile_size() || !world_pos.is_finite() {
             return None;
         }
@@ -666,21 +641,26 @@ impl Tilemap {
         let det = x.perp_dot(y);
         local.x = relative.perp_dot(y) / det;
         local.y = x.perp_dot(relative) / det;
-        let cell = (local / self.tile_size.as_dvec2()).floor();
-        let in_range = |value: f64| (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&value);
-        (in_range(cell.x) && in_range(cell.y)).then(|| TileCoord::new(cell.x as i32, cell.y as i32))
+        self.projection
+            .world_to_cell_local_f64(local.to_array(), self.tile_size)
+    }
+
+    #[must_use]
+    pub fn tile_to_world(&self, coord: TileCoord, global: &GlobalTransform) -> Option<Vec2> {
+        self.cell_to_world(coord, global)
     }
 
     /// Returns the center of a grid cell in world space, including unoccupied cells.
     #[must_use]
-    pub fn tile_to_world(&self, coord: TileCoord, global: &GlobalTransform) -> Option<Vec2> {
+    pub fn cell_to_world(&self, coord: TileCoord, global: &GlobalTransform) -> Option<Vec2> {
         let world =
-            crate::projected_affine(global)?.transform_point2(self.local_tile_center(coord));
+            crate::projected_affine(global)?.transform_point2(self.cell_center_local(coord));
         (self.valid_tile_size() && world.is_finite()).then_some(world)
     }
 
-    pub(crate) fn local_tile_center(&self, coord: TileCoord) -> Vec2 {
-        Vec2::new(coord.x as f32 + 0.5, coord.y as f32 + 0.5) * self.tile_size
+    #[must_use]
+    pub fn cell_center_local(&self, coord: TileCoord) -> Vec2 {
+        self.projection.cell_center_local(coord, self.tile_size)
     }
 
     fn valid_tile_size(&self) -> bool {

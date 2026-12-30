@@ -524,6 +524,7 @@ fn ending_a_promoted_gesture_without_a_document_change_leaves_it_pending() {
     let mut scene = source();
     scene.entities[0]
         .set(&nara_scene::components::TilemapSource {
+            projection: Default::default(),
             tileset: nara_asset::AssetProductRef::primary(
                 AssetId::try_from_uuid(entity(99).as_uuid()).unwrap(),
             ),

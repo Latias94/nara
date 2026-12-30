@@ -9,7 +9,7 @@ use crate::camera::parallax::ParallaxPlacement;
 use crate::sprite::{SpriteMaterial, compare_world_sort_y};
 use crate::tilemap::{
     DEFAULT_CHUNK_SIZE, DirtyTileChunk, TileAtlasLayout, TileChunkCoord, TileCoord,
-    TileGridTopology, TileIndex, TileRotation, TileSet, Tilemap,
+    TileGridProjection2d, TileGridTopology, TileIndex, TileRotation, TileSet, Tilemap,
 };
 
 use super::{
@@ -62,6 +62,8 @@ impl TileChunkCache {
                 .collect(),
             affine: affine.to_cols_array().map(f32::to_bits),
             tile_size: map.tile_size.to_array().map(f32::to_bits),
+            projection: map.projection,
+            sprite_size: map.sprite_size,
             y_sort_anchor: map
                 .y_sort_anchor
                 .map(|anchor| anchor.to_array().map(f32::to_bits)),
@@ -161,6 +163,8 @@ struct ChunkGeometryKey {
     planes: Vec<(u16, TileGridTopology, i32)>,
     affine: [u32; 6],
     tile_size: [u32; 2],
+    projection: TileGridProjection2d,
+    sprite_size: Option<Vec2>,
     y_sort_anchor: Option<[u32; 2]>,
     tint: [u32; 4],
     textured: bool,
@@ -341,9 +345,11 @@ impl TileChunkGeometry {
         has_normal_map: bool,
         old_geometry: Option<&Arc<[SpriteInstance]>>,
     ) -> Self {
+        let projected = map.projection != TileGridProjection2d::Orthogonal;
+        let sprite_size = map.sprite_size.unwrap_or(map.tile_size);
         let [local_x, local_y] = [
-            Vec2::new(map.tile_size.x * 0.5, 0.0),
-            Vec2::new(0.0, map.tile_size.y * 0.5),
+            Vec2::new(sprite_size.x * 0.5, 0.0),
+            Vec2::new(0.0, sprite_size.y * 0.5),
         ];
         let [world_x, world_y] = [
             affine.transform_vector2(local_x),
@@ -353,6 +359,23 @@ impl TileChunkGeometry {
         let mut local_bounds = ChunkBounds::EMPTY;
         let mut world_bounds = ChunkBounds::EMPTY;
         let mut relative_bounds = ChunkBounds::EMPTY;
+        if projected {
+            let (min, mut max) = map.projection.chunk_bounds_local(
+                (change.coord.x, change.coord.y),
+                DEFAULT_CHUNK_SIZE,
+                map.tile_size,
+                sprite_size,
+            );
+            if map
+                .auto_layers()
+                .any(|layer| layer.topology == TileGridTopology::DualGrid)
+            {
+                max += map.tile_size * 0.5;
+            }
+            local_bounds = ChunkBounds { min, max };
+            relative_bounds = local_bounds.transformed(affine, Vec2::ZERO);
+            world_bounds = local_bounds.transformed(affine, affine.translation);
+        }
         let mut invalid_tile_regions = 0;
         let mut invalid_texture_regions = 0;
         let mut tiles = Vec::new();
@@ -379,7 +402,7 @@ impl TileChunkGeometry {
             };
             let valid_uv = uv.is_valid();
             invalid_texture_regions += usize::from(!valid_uv);
-            let local_center = map.local_tile_center(coord)
+            let local_center = map.cell_center_local(coord)
                 + match topology {
                     TileGridTopology::Standard => Vec2::ZERO,
                     TileGridTopology::DualGrid => map.tile_size * 0.5,
@@ -393,9 +416,11 @@ impl TileChunkGeometry {
                 TileRotation::Ccw270 => (-world_y, world_x),
             };
             // Quarter turns permute or negate the same two basis vectors.
-            local_bounds.include_quad(local_center, local_x, local_y);
-            world_bounds.include_quad(center, x_axis, y_axis);
-            relative_bounds.include_quad(center_from_entity, x_axis, y_axis);
+            if !projected {
+                local_bounds.include_quad(local_center, local_x, local_y);
+                world_bounds.include_quad(center, x_axis, y_axis);
+                relative_bounds.include_quad(center_from_entity, x_axis, y_axis);
+            }
             let anchor = map.y_sort_anchor.map(|offset| local_center + offset);
             let column_offset = &mut columns.entry(rank).or_default()[column_index(coord)];
             tiles.push((
@@ -405,7 +430,10 @@ impl TileChunkGeometry {
                     tile: cell.tile,
                     valid_uv,
                     column_offset: *column_offset,
-                    world_sort_y: anchor.map_or(0.0, |anchor| affine.transform_point2(anchor).y),
+                    world_sort_y: anchor
+                        .map_or(if projected { local_center.y } else { 0.0 }, |anchor| {
+                            affine.transform_point2(anchor).y
+                        }),
                     sort_y_from_entity: anchor.map(|anchor| affine.transform_vector2(anchor).y),
                     center_from_entity,
                 },
@@ -552,6 +580,22 @@ impl ChunkBounds {
         } else {
             self.min = self.min.min(min);
             self.max = self.max.max(max);
+        }
+    }
+
+    // Transform both extrema per basis vector. Pad before cancellation, since
+    // the GPU transforms the center and the two half-axes separately.
+    fn transformed(self, affine: Affine2, translation: Vec2) -> Self {
+        let x = affine.matrix2.x_axis;
+        let y = affine.matrix2.y_axis;
+        let extent = self.min.abs().max(self.max.abs());
+        let margin =
+            (x.abs() * extent.x + y.abs() * extent.y + translation.abs()) * (8.0 * f32::EPSILON);
+        let (x0, x1) = (x * self.min.x, x * self.max.x);
+        let (y0, y1) = (y * self.min.y, y * self.max.y);
+        Self {
+            min: x0.min(x1) + y0.min(y1) + translation - margin,
+            max: x0.max(x1) + y0.max(y1) + translation + margin,
         }
     }
 

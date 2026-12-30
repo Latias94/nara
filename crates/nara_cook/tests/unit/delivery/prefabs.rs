@@ -553,6 +553,7 @@ fn delivery_validates_auxiliary_prefab_slots_and_attributes_links_to_the_product
         fs::write(assets.join(format!("{name}.meta")), format!(r#"AssetMeta(id: "{id}", importer: "{importer}", settings: ())"#)).unwrap();
     }
     let mut tilemap = TilemapSource {
+        projection: Default::default(),
         tileset: nara_asset::AssetProductRef::primary(tileset.parse().unwrap()),
         tile_size: Vec2::ONE,
         width: 1,

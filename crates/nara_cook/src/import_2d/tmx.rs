@@ -571,7 +571,7 @@ fn external(bytes: &[u8], path: &str, firstgid: u32, limits: &mut Limits) -> Par
     Ok(set)
 }
 
-/// Parse an orthogonal TMX. The callback receives normalized map-relative TSX
+/// Parse a TMX map. The callback receives normalized map-relative TSX
 /// names. Returned tileset images and file properties are also map-relative.
 pub fn import_tiled_tmx(
     bytes: &[u8],
@@ -595,7 +595,13 @@ pub(super) fn parse_scoped(
     let mut xml = Xml::new(bytes, &mut limits)?;
     let s = xml.root("map")?;
     let mut map = Map {
-        orientation: s.value("orientation")?,
+        orientation: s.get("orientation").into(),
+        staggeraxis: s.get("staggeraxis").map(Into::into),
+        staggerindex: s.get("staggerindex").map(Into::into),
+        hexsidelength: s
+            .opt::<u32>("hexsidelength")
+            .map_err(|_| Invalid("Tiled hexsidelength must be a nonnegative integer"))?
+            .map(Into::into),
         infinite: s.flag("infinite", false)?,
         width: s.value("width")?,
         height: s.value("height")?,

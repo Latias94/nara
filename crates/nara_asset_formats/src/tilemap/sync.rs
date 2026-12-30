@@ -12,7 +12,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
-pub const SYNC_CHUNK_SIDE: i32 = 32;
+use super::SYNC_CHUNK_SIDE;
 pub type TilePoint = (i32, i32);
 type Chunk = BTreeMap<TilePoint, TileDefinition>;
 

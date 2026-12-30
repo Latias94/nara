@@ -82,6 +82,7 @@ pub mod tilemap;
 pub use nara_asset_formats::video;
 #[cfg(feature = "runtime")]
 pub use nara_ecs::World as AssetWorld;
+pub use tilemap::{HexAxial, TileCoord, TileGridProjection2d, TileStaggerAxis, TileStaggerIndex};
 #[cfg(feature = "runtime")]
 mod video_asset;
 pub use model::{export_mesh_to_glb, export_scene_to_glb};

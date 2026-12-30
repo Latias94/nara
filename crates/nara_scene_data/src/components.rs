@@ -2,7 +2,10 @@
 
 use nara_asset::{
     AssetProductRef,
-    tilemap::{ResolvedRuleTile, TileSetAsset, TileSetAssetError, TileTerrainId, TileTransform},
+    tilemap::{
+        ResolvedRuleTile, TileGridProjection2d, TileSetAsset, TileSetAssetError, TileTerrainId,
+        TileTransform,
+    },
 };
 use nara_core::{AssetId, Color, Vec2, Vec4};
 use nara_ecs::Component;
@@ -360,6 +363,7 @@ impl TilemapTerrainIntent {
     version = 1,
     alias = "Tilemap"
 )]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TilemapSource {
     #[schema(capabilities(scene, inspect, edit, asset_ref))]
     pub tileset: AssetProductRef,
@@ -368,13 +372,25 @@ pub struct TilemapSource {
     pub width: u32,
     pub height: u32,
     #[schema(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub origin_x: i32,
     #[schema(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub origin_y: i32,
     #[schema(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
     pub layer: i32,
+    #[cfg_attr(feature = "serde", serde(with = "TilemapCells"))]
     pub cells: PackedU16,
+    #[schema(default)]
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub projection: TileGridProjection2d,
 }
+
+#[cfg(feature = "serde")]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(remote = "PackedU16")]
+struct TilemapCells(Vec<u16>);
 
 /// Borrowed view of the compact grid and optional per-cell orientation plane.
 /// Occupancy, terrain edits and solid collision always use the same one-based IDs.
@@ -420,6 +436,18 @@ impl TilemapSource {
     pub fn validate(&self) -> Result<(), TilemapSourceError> {
         if !self.tile_size.is_finite() || self.tile_size.min_element() <= 0.0 {
             return Err(TilemapSourceError::TileSize);
+        }
+        let hex = match self.projection {
+            TileGridProjection2d::HexPointy {
+                hex_side_length, ..
+            } => Some((hex_side_length, self.tile_size.y)),
+            TileGridProjection2d::HexFlat {
+                hex_side_length, ..
+            } => Some((hex_side_length, self.tile_size.x)),
+            _ => None,
+        };
+        if hex.is_some_and(|(side, span)| !side.is_finite() || side > span) {
+            return Err(TilemapSourceError::HexSideLength);
         }
         let expected = u64::from(self.width) * u64::from(self.height);
         if self.cells.0.len() as u64 != expected {
@@ -483,6 +511,8 @@ pub enum TilemapSourceError {
     },
     #[error("tile size must be finite and positive")]
     TileSize,
+    #[error("hex side length must be finite and cannot exceed the tile span on the stagger axis")]
+    HexSideLength,
     #[error("expected {expected} tile cells, found {actual}")]
     CellCount { expected: u64, actual: usize },
     #[error("the tile grid exceeds representable coordinates")]

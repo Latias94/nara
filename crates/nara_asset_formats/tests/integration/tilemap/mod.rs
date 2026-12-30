@@ -4,6 +4,7 @@ use TileRuleSymmetry::{All8, Rotate4};
 use nara_asset_formats::tilemap::*;
 use nara_core::Vec2;
 
+mod projection;
 mod resolution;
 mod symmetry;
 mod wire;

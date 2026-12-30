@@ -617,6 +617,7 @@ fn tilemap_terrain_intent_cooks_validates_and_matches_editor_preview_bit_for_bit
     ];
     let intent = TilemapTerrainIntent::from_terrains(42_019, &terrains);
     let mut map = TilemapSource {
+        projection: Default::default(),
         tileset: AssetProductRef::primary(TILESET_ID.parse().unwrap()),
         tile_size: Vec2::splat(16.0),
         width: 4,

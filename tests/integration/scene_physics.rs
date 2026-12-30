@@ -95,6 +95,7 @@ fn cooked_tiles_rebuild_only_dirty_render_chunks_and_generate_merged_colliders()
         "Tiles",
     );
     row.set(&TilemapSource {
+        projection: Default::default(),
         tileset: nara::asset::AssetProductRef::primary(tileset_id),
         tile_size: Vec2::ONE,
         width: 33,
@@ -330,6 +331,7 @@ fn tilemap_recovers_an_evicted_image_and_tileset_on_the_same_mount() {
     let image = load_asset_sync::<ImageAsset>(world, image_id).unwrap();
     let entity = world
         .spawn(TilemapSource {
+            projection: Default::default(),
             tileset: nara::asset::AssetProductRef::primary(tileset_id),
             tile_size: Vec2::ONE,
             width: 2,

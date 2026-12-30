@@ -242,6 +242,7 @@ fn handwritten_schema_decoders_reject_undeclared_keys() {
 #[test]
 fn authored_tilemap_keeps_packed_cells_and_its_tileset_reference_through_cook() {
     let source = TilemapSource {
+        projection: Default::default(),
         tileset: AssetProductRef::named(asset(101), "terrain").unwrap(),
         tile_size: Vec2::new(8.0, 16.0),
         width: 3,
@@ -937,6 +938,7 @@ fn orientation_planes_and_collider_variants_round_trip_through_ron_and_cook() {
     let mut plane = TileOrientations::default();
     plane.set(4, true, false, 3);
     let map = TilemapSource {
+        projection: Default::default(),
         tileset: AssetProductRef::primary(asset(101)),
         width: 5,
         height: 1,
@@ -1276,4 +1278,31 @@ fn unrepresentable_camera_matrices_are_rejected_at_decode_and_cook() {
         assert!(cook_flattened_scene(&doc, &catalog()).is_err());
         assert!(cook_prefab(asset(80), &doc, &catalog(), |_| Err("unexpected")).is_err());
     }
+}
+
+#[test]
+fn tilemap_ron_without_projection_defaults_and_projected_edits_round_trip() {
+    use nara_asset::{TileGridProjection2d, TileStaggerIndex};
+    let mut scene = SceneDocument::parse(r#"Scene(
+        version: 1,
+        id: "f1c2a96d-38f4-4c7a-92eb-03ab7843dd02",
+        assets: {"deck": (id: "0193f100-2222-7000-8000-000000000104", hint: "deck.tileset.ron")},
+        entities: [(
+            id: "4f99b201-2a5e-4872-8d3d-000000000001",
+            name: "Deck",
+            components: { "nara.TilemapSource": (tileset: "@deck", tile_size: (32.0, 16.0), width: 1, height: 1, cells: [1]) },
+        )],
+    )"#).unwrap();
+    let mut map = scene.entities[0].typed::<TilemapSource>().unwrap().unwrap();
+    assert_eq!(map.projection, TileGridProjection2d::Orthogonal);
+    map.projection = TileGridProjection2d::HexPointy {
+        stagger_index: TileStaggerIndex::Even,
+        hex_side_length: 5.,
+    };
+    scene.entities[0].set(&map).unwrap();
+    let reloaded = SceneDocument::parse(&scene.to_ron().unwrap()).unwrap();
+    assert_eq!(
+        reloaded.entities[0].typed::<TilemapSource>().unwrap(),
+        Some(map)
+    );
 }

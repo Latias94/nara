@@ -238,6 +238,7 @@ fn tilemap_shadow_hydration_tracks_cells_and_collision_only_tileset_reload() {
     sun.set(&DirectionalLight2d::default()).unwrap();
     let mut tilemap = SceneEntity::new(map_id, "Wall tiles");
     let mut source = TilemapSource {
+        projection: Default::default(),
         tileset: nara_asset::AssetProductRef::primary(tileset_id),
         tile_size: Vec2::splat(8.0),
         width: 2,
@@ -567,6 +568,7 @@ fn preview_loads_and_binds_tileset_companion_surface_maps_from_ron_and_tiled() {
     let mut ron_row = SceneEntity::new(entity_id(520), "RonMap");
     ron_row
         .set(&TilemapSource {
+            projection: Default::default(),
             tileset: nara_asset::AssetProductRef::primary(ron_ts_id),
             tile_size: Vec2::ONE,
             width: 1,
@@ -580,6 +582,7 @@ fn preview_loads_and_binds_tileset_companion_surface_maps_from_ron_and_tiled() {
     let mut tiled_row = SceneEntity::new(entity_id(521), "TiledMap");
     tiled_row
         .set(&TilemapSource {
+            projection: Default::default(),
             tileset: nara_asset::AssetProductRef::primary(tiled_ts_id),
             tile_size: Vec2::ONE,
             width: 1,

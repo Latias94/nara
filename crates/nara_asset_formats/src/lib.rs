@@ -20,6 +20,7 @@ pub mod spine2d;
 pub use spine2d::{CookedSpine2d, CookedSpineError, CookedSpinePage};
 mod texture_ref;
 pub mod tilemap;
+pub use tilemap::{HexAxial, TileCoord, TileGridProjection2d, TileStaggerAxis, TileStaggerIndex};
 pub mod vfx;
 pub mod video;
 pub use alpha::{AlphaMode, BlendMode};
