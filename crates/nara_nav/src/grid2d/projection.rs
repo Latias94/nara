@@ -1,0 +1,161 @@
+//! Signed tile storage and world geometry for Hodox movement graphs.
+use glam::Vec2;
+use hodox_grid::{
+    GridCell, GridProjection, GridTopology, HexOffsetAdapter, StaggerAxis, StaggerParity,
+    StaggeredIsoAdapter, verim::DVec2,
+};
+use nara_asset::{
+    HexAxial, TileCoord, TileGridProjection2d, TileStaggerAxis, TileStaggerIndex, tilemap::TileRect,
+};
+
+#[must_use]
+pub const fn hex_axial_to_cell(axial: HexAxial) -> GridCell {
+    GridCell::axial(axial.q, axial.r)
+}
+
+#[must_use]
+pub const fn cell_to_hex_axial(cell: GridCell) -> HexAxial {
+    HexAxial {
+        q: cell.q(),
+        r: cell.r(),
+    }
+}
+
+/// Maps Nara tile storage to signed Hodox cells. Integer conversions are independent
+/// of tile dimensions and return `None` if the result would overflow `i32`.
+pub trait TileGridProjectionExt {
+    fn storage_to_logical(&self, coord: TileCoord) -> Option<GridCell>;
+    fn logical_to_storage(&self, cell: GridCell) -> Option<TileCoord>;
+    /// Tight inclusive bounds, or `None` for inverted or unrepresentable rectangles.
+    fn dirty_rect_to_logical_bounds(&self, rect: TileRect) -> Option<(GridCell, GridCell)>;
+    /// Hex maps always use the six axial neighbors.
+    fn topology(&self, diagonal: bool) -> GridTopology;
+    /// Translate tilemap-local coordinates by `origin`. Hodox requires regular
+    /// hexagons, accepting relative errors up to 0.1% in span and side length.
+    fn hodox_projection(&self, tile_size: Vec2, origin: DVec2) -> Option<GridProjection>;
+}
+
+enum Storage {
+    Orthogonal,
+    Diamond,
+    Staggered(StaggeredIsoAdapter),
+    Hex(HexOffsetAdapter),
+}
+
+fn storage(projection: TileGridProjection2d) -> Storage {
+    let parity = |index| match index {
+        TileStaggerIndex::Odd => StaggerParity::Odd,
+        TileStaggerIndex::Even => StaggerParity::Even,
+    };
+    match projection {
+        TileGridProjection2d::Orthogonal => Storage::Orthogonal,
+        TileGridProjection2d::IsometricDiamond => Storage::Diamond,
+        TileGridProjection2d::IsometricStaggered { axis, index } => {
+            Storage::Staggered(StaggeredIsoAdapter {
+                axis: match axis {
+                    TileStaggerAxis::X => StaggerAxis::X,
+                    TileStaggerAxis::Y => StaggerAxis::Y,
+                },
+                parity: parity(index),
+            })
+        }
+        TileGridProjection2d::HexPointy { stagger_index, .. } => Storage::Hex(HexOffsetAdapter {
+            axis: StaggerAxis::Y,
+            parity: parity(stagger_index),
+        }),
+        TileGridProjection2d::HexFlat { stagger_index, .. } => Storage::Hex(HexOffsetAdapter {
+            axis: StaggerAxis::X,
+            parity: parity(stagger_index),
+        }),
+    }
+}
+
+fn regular_radius(diameter: f64, span: f64, side: f32) -> Option<f64> {
+    const TOLERANCE: f64 = 1e-3;
+    let radius = diameter * 0.5;
+    let close = |value: f64, expected: f64| (value - expected).abs() <= TOLERANCE * expected;
+    (close(span, 3.0_f64.sqrt() * radius) && (side == 0.0 || close(side.into(), radius)))
+        .then_some(radius)
+}
+
+impl TileGridProjectionExt for TileGridProjection2d {
+    fn storage_to_logical(&self, TileCoord { x, y }: TileCoord) -> Option<GridCell> {
+        match storage(*self) {
+            Storage::Orthogonal => Some(GridCell::new(x, y)),
+            // Nara's +X goes down-right, opposite Hodox's +Y.
+            Storage::Diamond => Some(GridCell::new(y, x.checked_neg()?)),
+            Storage::Staggered(a) => a.offset_to_logical(x, y),
+            Storage::Hex(a) => a.offset_to_logical(x, y),
+        }
+    }
+
+    fn logical_to_storage(&self, cell: GridCell) -> Option<TileCoord> {
+        let (x, y) = match storage(*self) {
+            Storage::Orthogonal => (cell.x, cell.y),
+            Storage::Diamond => (cell.y.checked_neg()?, cell.x),
+            Storage::Staggered(a) => a.logical_to_offset(cell)?,
+            Storage::Hex(a) => a.logical_to_offset(cell)?,
+        };
+        Some(TileCoord::new(x, y))
+    }
+
+    fn dirty_rect_to_logical_bounds(&self, rect: TileRect) -> Option<(GridCell, GridCell)> {
+        let ((x0, y0), (x1, y1)) = (rect.min, rect.max);
+        if x0 > x1 || y0 > y1 {
+            return None;
+        }
+        match storage(*self) {
+            Storage::Orthogonal => Some((GridCell::new(x0, y0), GridCell::new(x1, y1))),
+            Storage::Diamond => Some((
+                GridCell::new(y0, x1.checked_neg()?),
+                GridCell::new(y1, x0.checked_neg()?),
+            )),
+            Storage::Staggered(a) => a.dirty_rect_to_logical_bounds(x0, y0, x1, y1),
+            Storage::Hex(a) => a.dirty_rect_to_logical_bounds(x0, y0, x1, y1),
+        }
+    }
+
+    fn topology(&self, diagonal: bool) -> GridTopology {
+        match self {
+            Self::HexPointy { .. } | Self::HexFlat { .. } => GridTopology::Hex,
+            _ if diagonal => super::TOPOLOGY,
+            _ => GridTopology::Square4,
+        }
+    }
+
+    fn hodox_projection(&self, tile_size: Vec2, origin: DVec2) -> Option<GridProjection> {
+        if !origin.is_finite() || !tile_size.is_finite() || tile_size.min_element() <= 0.0 {
+            return None;
+        }
+        let [w, h] = tile_size.to_array().map(f64::from);
+        // All adapters anchor storage zero at logical zero. Nara includes the
+        // even-line stagger in its center. Hodox anchors diamonds at the bottom
+        // vertex and hexagons at the center.
+        let zero = self.cell_center_local(TileCoord::new(0, 0), tile_size);
+        let center = DVec2::new(zero.x.into(), zero.y.into());
+        Some(match self {
+            Self::Orthogonal => GridProjection::Orthogonal {
+                origin,
+                cell_size: DVec2::new(w, h),
+            },
+            Self::IsometricDiamond | Self::IsometricStaggered { .. } => {
+                GridProjection::IsoDiamond {
+                    origin: origin + (center - DVec2::new(0.0, h * 0.5)),
+                    tile_size: DVec2::new(w, h),
+                }
+            }
+            Self::HexPointy {
+                hex_side_length, ..
+            } => GridProjection::HexPointy {
+                origin: origin + center,
+                radius: regular_radius(h, w, *hex_side_length)?,
+            },
+            Self::HexFlat {
+                hex_side_length, ..
+            } => GridProjection::HexFlat {
+                origin: origin + center,
+                radius: regular_radius(w, h, *hex_side_length)?,
+            },
+        })
+    }
+}

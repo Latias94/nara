@@ -90,6 +90,7 @@ pub use grid2d::{
     FlowField2d, GlobalGridCell, GridCell, GridFlowField, GridNav2d, GridNavError, GridPath2d,
     GridPathOptions, GridScratch, GridSnapshot2d, NavChunkCoord2d, PartitionedGridNav2d,
     PartitionedGridNavError, PartitionedGridPath2d, PartitionedGridSnapshot2d,
+    TileGridProjectionExt, cell_to_hex_axial, hex_axial_to_cell,
 };
 #[cfg(feature = "3d")]
 pub use query::{
@@ -135,6 +136,7 @@ pub mod prelude {
         FlowField2d, GlobalGridCell, GridCell, GridFlowField, GridNav2d, GridNavError, GridPath2d,
         GridPathOptions, GridScratch, GridSnapshot2d, NavChunkCoord2d, PartitionedGridNav2d,
         PartitionedGridNavError, PartitionedGridPath2d, PartitionedGridSnapshot2d,
+        TileGridProjectionExt, cell_to_hex_axial, hex_axial_to_cell,
     };
     #[cfg(all(feature = "2d", feature = "scene-runtime"))]
     pub use crate::partition_bridge::{

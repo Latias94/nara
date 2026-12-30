@@ -4,6 +4,7 @@ use glam::Vec2;
 use hodox_grid::{CellData, ChunkCoord, ChunkedGrid, CornerCutting, GridChunk, GridTopology};
 
 mod partition;
+mod projection;
 mod queries;
 mod search;
 mod tilemap;
@@ -11,6 +12,7 @@ pub use partition::{
     GlobalGridCell, NavChunkCoord2d, PartitionedGridNav2d, PartitionedGridNavError,
     PartitionedGridPath2d, PartitionedGridSnapshot2d,
 };
+pub use projection::{TileGridProjectionExt, cell_to_hex_axial, hex_axial_to_cell};
 pub use search::{GridPath2d, GridPathOptions};
 pub(crate) use tilemap::sync_tilemap_grids;
 

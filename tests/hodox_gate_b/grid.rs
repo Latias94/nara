@@ -1,4 +1,8 @@
-use nara_asset::tilemap::{TileDefinition, TilemapMutationLog};
+use nara_asset::{
+    HexAxial, TileCoord, TileGridProjection2d as Layout, TileStaggerAxis as Axis,
+    TileStaggerIndex as Index,
+    tilemap::{TileDefinition, TileRect, TilemapMutationLog},
+};
 use nara_core::Vec2;
 use nara_nav::{
     hodox_avoid as avoid,
@@ -380,4 +384,298 @@ fn sparse_halo_respects_tangent_and_unchanged_obstacles() {
     log.record((2048, 1), TileDefinition::default());
     nav.update_tilemap_region(&log, f32::MAX).unwrap();
     assert!(nav.is_walkable(Cell::new(0, 1), 1));
+}
+
+#[test]
+fn tile_storage_and_world_centers_agree_for_all_layouts() {
+    let size = Vec2::new(27.5, 13.25);
+    check_projection(Layout::Orthogonal, size, false);
+    check_projection(Layout::IsometricDiamond, size, false);
+    for index in [Index::Odd, Index::Even] {
+        for axis in [Axis::X, Axis::Y] {
+            check_projection(Layout::IsometricStaggered { axis, index }, size, false);
+        }
+        for hex_side_length in [0., 8.] {
+            let span = 3.0_f32.sqrt() * 8.;
+            check_projection(
+                Layout::HexPointy {
+                    stagger_index: index,
+                    hex_side_length,
+                },
+                Vec2::new(span, 16.),
+                true,
+            );
+            check_projection(
+                Layout::HexFlat {
+                    stagger_index: index,
+                    hex_side_length,
+                },
+                Vec2::new(16., span),
+                true,
+            );
+        }
+    }
+}
+
+fn check_projection(layout: Layout, size: Vec2, hex: bool) {
+    let origin = DVec2::new(-103.25, 57.125);
+    let projection = layout.hodox_projection(size, origin).unwrap();
+    for diagonal in [false, true] {
+        let expected = if hex {
+            h::GridTopology::Hex
+        } else if diagonal {
+            h::GridTopology::Square8 {
+                corner_cutting: h::CornerCutting::Never,
+            }
+        } else {
+            h::GridTopology::Square4
+        };
+        assert_eq!(layout.topology(diagonal), expected);
+        projection.validate(expected).unwrap();
+    }
+    let dirty = TileRect {
+        min: (-5, -2),
+        max: (4, 5),
+    };
+    let mut lo = Cell::new(i32::MAX, i32::MAX);
+    let mut hi = Cell::new(i32::MIN, i32::MIN);
+    for y in -5..=5 {
+        for x in -5..=5 {
+            let tile = TileCoord::new(x, y);
+            let cell = layout.storage_to_logical(tile).unwrap();
+            assert_eq!(layout.logical_to_storage(cell), Some(tile));
+            if hex {
+                let axial = HexAxial::from_offset(tile, layout);
+                assert_eq!(hex_axial_to_cell(axial), cell);
+                assert_eq!(cell_to_hex_axial(cell), axial);
+                assert_eq!(axial.to_offset(layout), tile);
+            }
+            let local = layout.cell_center_local(tile, size);
+            let world = origin + DVec2::new(local.x.into(), local.y.into());
+            let center = projection.cell_center(cell);
+            assert!(
+                (center - world).length() < 1e-5,
+                "{layout:?} {tile:?}: {center:?} vs {world:?}"
+            );
+            assert_eq!(projection.world_to_cell(world), Some(cell));
+            assert_eq!(layout.world_to_cell_local(local, size), Some(tile));
+            let delta = center - origin;
+            assert_eq!(
+                layout.world_to_cell_local_f64([delta.x, delta.y], size),
+                Some(tile)
+            );
+            if dirty.contains(tile.point()) {
+                lo = Cell::new(lo.x.min(cell.x), lo.y.min(cell.y));
+                hi = Cell::new(hi.x.max(cell.x), hi.y.max(cell.y));
+            }
+        }
+    }
+    assert_eq!(layout.dirty_rect_to_logical_bounds(dirty), Some((lo, hi)));
+    assert_eq!(
+        layout.dirty_rect_to_logical_bounds(TileRect {
+            min: (1, 0),
+            max: (0, 1)
+        }),
+        None
+    );
+}
+
+#[test]
+fn stretched_hexes_keep_checked_storage_without_projecting_distorted_geometry() {
+    let span = 3.0_f32.sqrt() * 10.;
+    for hex_side_length in [0., 10., 10.005, 10.02, -1., f32::NAN, f32::INFINITY] {
+        let stagger_index = Index::Even;
+        for (layout, size) in [
+            (
+                Layout::HexPointy {
+                    stagger_index,
+                    hex_side_length,
+                },
+                Vec2::new(span, 20.),
+            ),
+            (
+                Layout::HexFlat {
+                    stagger_index,
+                    hex_side_length,
+                },
+                Vec2::new(20., span),
+            ),
+        ] {
+            let tile = TileCoord::new(-7, 4);
+            let cell = layout.storage_to_logical(tile).unwrap();
+            assert_eq!(layout.logical_to_storage(cell), Some(tile));
+            assert_eq!(layout.hodox_projection(Vec2::splat(20.), DVec2::ZERO), None);
+            assert_eq!(
+                layout.hodox_projection(size, DVec2::ZERO).is_some(),
+                matches!(hex_side_length, 0. | 10. | 10.005)
+            );
+        }
+    }
+    for size in [
+        Vec2::ZERO,
+        Vec2::NEG_X,
+        Vec2::splat(f32::NAN),
+        Vec2::splat(f32::INFINITY),
+    ] {
+        assert_eq!(Layout::Orthogonal.hodox_projection(size, DVec2::ZERO), None);
+    }
+    assert_eq!(
+        Layout::IsometricDiamond.hodox_projection(Vec2::ONE, DVec2::splat(f64::NAN)),
+        None
+    );
+}
+
+#[test]
+fn storage_conversions_reject_overflow_in_both_directions() {
+    let diamond = Layout::IsometricDiamond;
+    assert_eq!(
+        diamond.storage_to_logical(TileCoord::new(i32::MIN, 1)),
+        None
+    );
+    assert_eq!(diamond.logical_to_storage(Cell::new(1, i32::MIN)), None);
+    assert_eq!(
+        diamond.dirty_rect_to_logical_bounds(TileRect::cell(i32::MIN, 0)),
+        None
+    );
+    assert_eq!(
+        diamond.storage_to_logical(TileCoord::new(i32::MAX, i32::MIN)),
+        Some(Cell::new(i32::MIN, -i32::MAX))
+    );
+    let max = i32::MAX;
+    let min = i32::MIN;
+    for index in [Index::Odd, Index::Even] {
+        for (layout, tile, cell) in [
+            (
+                Layout::HexPointy {
+                    stagger_index: index,
+                    hex_side_length: 0.,
+                },
+                TileCoord::new(max, -2),
+                Cell::new(max, 2),
+            ),
+            (
+                Layout::HexFlat {
+                    stagger_index: index,
+                    hex_side_length: 0.,
+                },
+                TileCoord::new(-2, max),
+                Cell::new(2, max),
+            ),
+            (
+                Layout::IsometricStaggered {
+                    axis: Axis::Y,
+                    index,
+                },
+                TileCoord::new(max, 2),
+                Cell::new(max, 1),
+            ),
+            (
+                Layout::IsometricStaggered {
+                    axis: Axis::X,
+                    index,
+                },
+                TileCoord::new(2, max),
+                Cell::new(max, min),
+            ),
+        ] {
+            assert_eq!(layout.storage_to_logical(tile), None);
+            assert_eq!(
+                layout.dirty_rect_to_logical_bounds(TileRect::cell(tile.x, tile.y)),
+                None
+            );
+            assert_eq!(layout.logical_to_storage(cell), None);
+        }
+    }
+}
+
+#[test]
+fn staggered_and_hex_tile_obstacles_guide_paths_flow_and_projected_walls() {
+    // Both storage layouts describe a barrier at logical (3, 3) between (1, 3) and (5, 3).
+    for (layout, size, tiles, detour_cost) in [
+        (
+            Layout::IsometricStaggered {
+                axis: Axis::Y,
+                index: Index::Even,
+            },
+            Vec2::new(8., 4.),
+            [(-1, 4), (0, 6), (1, 8)],
+            60,
+        ),
+        (
+            Layout::HexPointy {
+                stagger_index: Index::Even,
+                hex_side_length: 2.,
+            },
+            Vec2::new(3.0_f32.sqrt() * 2., 4.),
+            [(3, 3), (5, 3), (7, 3)],
+            50,
+        ),
+    ] {
+        let origin = DVec2::new(73., -41.);
+        let projection = layout.hodox_projection(size, origin).unwrap();
+        let mut grid = h::ChunkedGrid::from_dimensions(layout.topology(false), 7, 7, 7).unwrap();
+        let [start, obstacle, goal] =
+            tiles.map(|(x, y)| layout.storage_to_logical(TileCoord::new(x, y)).unwrap());
+        assert_eq!(obstacle, Cell::new(3, 3));
+        grid.set_rect_blocked(obstacle, obstacle, true).unwrap();
+        let mut scratch = GridScratch::with_capacity(49);
+        let rule = h::AreaMaskRule::default();
+        let path = grid
+            .find_path_astar(start, goal, &rule, Default::default(), &mut scratch)
+            .unwrap()
+            .unwrap();
+        assert_eq!(path.total_cost, detour_cost);
+        assert!(!path.cells.contains(&obstacle));
+        let flow = h::compute_flow_field(
+            &grid,
+            &[goal],
+            None,
+            u64::MAX,
+            &rule,
+            Default::default(),
+            &mut scratch,
+        )
+        .unwrap();
+        assert_eq!(flow.integration_cost(start), Some(detour_cost));
+        assert_eq!(flow.integration_cost(obstacle), None);
+        let world = |cell| {
+            let local = layout.cell_center_local(layout.logical_to_storage(cell).unwrap(), size);
+            origin + DVec2::new(local.x.into(), local.y.into())
+        };
+        let mut cell = start;
+        for step in 0..detour_cost / 10 {
+            assert_eq!(flow.integration_cost(cell), Some(detour_cost - 10 * step));
+            let next = flow.best_neighbor(cell).unwrap();
+            let direction =
+                h::sample_flow_direction(&flow, &grid, projection, world(cell), u32::MAX);
+            let expected = (world(next) - world(cell)).normalize_or_zero();
+            assert!(
+                (DVec2::new(direction.x.into(), direction.y.into()) - expected).length() < 1e-5
+            );
+            cell = next;
+        }
+        assert_eq!(cell, goal);
+        let mut walls = Vec::with_capacity(64);
+        h::extract_wall_segments_into(
+            &grid,
+            projection,
+            world(obstacle),
+            2.,
+            u32::MAX,
+            h::GridWallClearance::SolidBoundary,
+            &mut scratch,
+            &mut walls,
+        )
+        .unwrap();
+        // The isolated obstacle's edges run clockwise, with free space on the left.
+        let (corners, count) = projection.cell_corners(obstacle);
+        assert_eq!(walls.len(), count);
+        for i in 0..count {
+            assert!(
+                walls
+                    .iter()
+                    .any(|w| w.start == corners[(i + 1) % count] && w.end == corners[i])
+            );
+        }
+    }
 }
