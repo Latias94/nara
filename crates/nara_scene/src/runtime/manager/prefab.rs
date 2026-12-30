@@ -262,7 +262,7 @@ fn instantiate_prefab_asset(
     let skipped_components = prepared.skipped_components().to_vec();
     let instance = {
         let mut manager = world.resource_mut::<SceneManager>();
-        let instance = manager.reserve_instance(prefab_id);
+        let instance = manager.reserve_instance(prefab_id)?;
         manager.set_prefab_targets(instance, prefab_targets);
         instance
     };
@@ -420,7 +420,8 @@ impl PrefabCommandsExt for Commands<'_, '_> {
                 && world.contains_resource::<Messages<SceneEvent>>()
                 && let Some(mut manager) = world.get_resource_mut::<SceneManager>()
             {
-                let instance = attempted.unwrap_or_else(|| SceneInstanceId(manager.next_id()));
+                let instance =
+                    attempted.unwrap_or_else(|| SceneInstanceId(manager.next_id().unwrap_or(0)));
                 emit(
                     world,
                     SceneEvent::Failed {

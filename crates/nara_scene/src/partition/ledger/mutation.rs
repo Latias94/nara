@@ -57,20 +57,6 @@ impl PartitionChunkLedger {
         Ok(usage)
     }
 
-    fn state_map(&self, p: PersistentPlacementId) -> Option<&BTreeMap<String, String>> {
-        match self.entity_state(p.home_region, p.entity)? {
-            ChunkEntityState::Mutated { state, .. } => Some(state),
-            ChunkEntityState::Migrated { destination } => match destination {
-                OwnershipTarget::Region(r) => self.inbound_record(*r, p),
-                OwnershipTarget::PersistentWorld => self.persistent_world_record(p),
-            }?
-            .persisted_state
-            .as_ref()
-            .map(|s| &s.state),
-            ChunkEntityState::Despawned => None,
-        }
-    }
-
     fn resolve_placement_for_region(
         &self,
         region: RegionId,
@@ -131,7 +117,7 @@ impl PartitionChunkLedger {
         placement: PersistentPlacementId,
     ) -> Result<(), PartitionLedgerError> {
         let mut usage = self.with_placement(placement)?;
-        if let Some(state) = self.state_map(placement) {
+        if let Some((_, state)) = self.persisted_fields(placement) {
             let mut removed = 0;
             measure_state_map(&mut removed, state)?;
             usage.bytes -= removed;
@@ -260,64 +246,6 @@ impl PartitionChunkLedger {
             .unwrap_or(0)
     }
 
-    fn apply_mutation(
-        &mut self,
-        placement: PersistentPlacementId,
-        key: String,
-        value: String,
-    ) -> u64 {
-        let existing_dest = self
-            .regions
-            .get(&placement.home_region)
-            .and_then(|record| record.persisted_entities.get(&placement.entity))
-            .and_then(|state| match state {
-                ChunkEntityState::Migrated { destination } => Some(*destination),
-                _ => None,
-            });
-        if let Some(dest) = existing_dest {
-            let inbound_opt = match dest {
-                OwnershipTarget::Region(dest_region) => self
-                    .regions
-                    .get_mut(&dest_region)
-                    .and_then(|r| r.inbound_entities.get_mut(&placement)),
-                OwnershipTarget::PersistentWorld => self.persistent_world.get_mut(&placement),
-            };
-            if let Some(inbound) = inbound_opt {
-                let persisted = inbound
-                    .persisted_state
-                    .get_or_insert_with(PersistedEntityState::default);
-                persisted.revision = persisted.revision.saturating_add(1);
-                persisted.state.insert(key, value);
-                let rev = persisted.revision;
-                self.bump_revision();
-                return rev;
-            }
-        }
-        let record = self.regions.entry(placement.home_region).or_default();
-        let entry = record
-            .persisted_entities
-            .entry(placement.entity)
-            .or_insert_with(|| ChunkEntityState::Mutated {
-                revision: 0,
-                state: BTreeMap::new(),
-            });
-        let rev = match entry {
-            ChunkEntityState::Mutated { revision, state } => {
-                *revision = revision.saturating_add(1);
-                state.insert(key, value);
-                *revision
-            }
-            ChunkEntityState::Despawned | ChunkEntityState::Migrated { .. } => {
-                let mut state = BTreeMap::new();
-                state.insert(key, value);
-                *entry = ChunkEntityState::Mutated { revision: 1, state };
-                1
-            }
-        };
-        self.bump_revision();
-        rev
-    }
-
     pub fn record_region_mutated(
         &mut self,
         region: RegionId,
@@ -355,7 +283,12 @@ impl PartitionChunkLedger {
             return Err(PartitionLedgerError::LimitExceeded("string length"));
         }
         let mut usage = self.with_placement(placement)?;
-        let state = self.state_map(placement);
+        let fields = self.persisted_fields(placement);
+        let revision = fields
+            .map_or(0, |(revision, _)| revision)
+            .checked_add(1)
+            .ok_or(PartitionLedgerError::LimitExceeded("entity revision"))?;
+        let state = fields.map(|(_, state)| state);
         if let Some(old) = state.and_then(|map| map.get(&key)) {
             usage.bytes -= old.len();
         } else {
@@ -370,8 +303,46 @@ impl PartitionChunkLedger {
             add_payload_bytes(&mut usage.bytes, 8 + key.len())?;
         }
         add_payload_bytes(&mut usage.bytes, value.len())?;
+        match self.entity_state(placement.home_region, placement.entity) {
+            Some(ChunkEntityState::Migrated { destination }) => {
+                let inbound = match *destination {
+                    OwnershipTarget::Region(region) => self
+                        .regions
+                        .get_mut(&region)
+                        .and_then(|r| r.inbound_entities.get_mut(&placement)),
+                    OwnershipTarget::PersistentWorld => self.persistent_world.get_mut(&placement),
+                }
+                .ok_or(PartitionLedgerError::InconsistentMigrationState)?;
+                let fields = inbound.persisted_state.get_or_insert_default();
+                fields.revision = revision;
+                fields.state.insert(key, value);
+            }
+            _ => {
+                let entry = self
+                    .regions
+                    .entry(placement.home_region)
+                    .or_default()
+                    .persisted_entities
+                    .entry(placement.entity)
+                    .or_insert(ChunkEntityState::Despawned);
+                if let ChunkEntityState::Mutated {
+                    revision: current,
+                    state,
+                } = entry
+                {
+                    *current = revision;
+                    state.insert(key, value);
+                } else {
+                    *entry = ChunkEntityState::Mutated {
+                        revision,
+                        state: BTreeMap::from([(key, value)]),
+                    };
+                }
+            }
+        }
         self.usage = usage;
-        Ok(self.apply_mutation(placement, key, value))
+        self.bump_revision();
+        Ok(revision)
     }
 
     /// Validates codec bounds before recording a key-value mutation.

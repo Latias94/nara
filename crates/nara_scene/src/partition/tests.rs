@@ -566,6 +566,13 @@ fn shared_cameras_teleport_and_reload_without_leaking_partition_leases() {
             .resource::<WorldPartitionState>()
             .instance(scene)
     };
+    let snapshot = |app: &App| {
+        app.world()
+            .resource::<WorldPartitionState>()
+            .residency_snapshot(app.world().resource::<SceneManager>())
+            .unwrap()
+    };
+    let mut generation = 0;
     let mut previous = None;
     for cycle in 1..=3 {
         teleport(&mut app, a, 1.);
@@ -596,6 +603,11 @@ fn shared_cameras_teleport_and_reload_without_leaking_partition_leases() {
             Some(handle)
         );
         assert_eq!(state(&app).pinned_count, 1);
+        let view = snapshot(&app);
+        let ready = view.resident_cells().next().unwrap().activation.unwrap();
+        assert_eq!(ready.instance, current);
+        assert!(ready.generation > generation);
+        generation = ready.generation;
         teleport(&mut app, b, 1.);
         advance(&mut app, 1);
         teleport(&mut app, a, 500.);
@@ -604,6 +616,7 @@ fn shared_cameras_teleport_and_reload_without_leaking_partition_leases() {
         let lease = app.world().resource::<AssetServer>().acquire_lease(product);
         teleport(&mut app, b, -500.);
         advance(&mut app, 4);
+        assert_eq!(snapshot(&app).resident_cells().count(), 0);
         assert!(instance(&app).is_none());
         assert!(
             app.world()
@@ -910,5 +923,60 @@ fn multiple_cells_share_a_canonical_region_across_reordering() {
         assert_eq!(index.region_at([-1.5, 0.5, 0.5]), Some(expected));
         assert_eq!(index.owner(scene), expected);
         grid.cells.reverse();
+    }
+}
+
+#[test]
+fn region_lookup_does_not_clamp_out_of_range_coordinates_to_edge_cells() {
+    let mut grid = grid_with_cell(0);
+    grid.cells[0].coord = [i32::MAX, 0, 0];
+    let mut index = PartitionIndex::default();
+    index.update(&grid, &mut 0);
+    let edge = f64::from(i32::MAX) * f64::from(grid.cell_size);
+    assert!(index.region_at([edge, 0., 0.]).is_some());
+    assert_eq!(index.region_at([edge * 2., 0., 0.]), None);
+    assert_eq!(index.region_at([f64::NAN, 0., 0.]), None);
+}
+
+#[test]
+fn snapshot_coverage_is_order_independent_and_respects_explicit_pins() {
+    let cell = grid_with_cell(0).cells[0];
+    let mut rows: Vec<_> = (-20..20)
+        .map(|x| {
+            (
+                WorldPartitionCell {
+                    coord: [x, 0, 0],
+                    ..cell
+                },
+                None,
+                false,
+            )
+        })
+        .collect();
+    let bounds = WorldPartitionBounds3d::new([-0.5, 0., 0.], [0.5, 1., 1.]).unwrap();
+    rows.push((
+        WorldPartitionCell {
+            coord: [100, 0, 0],
+            bounds: Some(bounds),
+            ..cell
+        },
+        None,
+        true,
+    ));
+    let snapshot = PartitionResidencySnapshot::from_cells(1., rows.iter().copied()).unwrap();
+    rows.reverse();
+    assert_eq!(
+        snapshot,
+        PartitionResidencySnapshot::from_cells(1., rows).unwrap()
+    );
+    assert_eq!(snapshot.pinned_cells().count(), 1);
+    for x in -21..21 {
+        let bounds =
+            WorldPartitionBounds3d::new([f64::from(x), 0., 0.], [f64::from(x + 1), 1., 1.])
+                .unwrap();
+        assert_eq!(
+            snapshot.is_released(bounds),
+            (-20..20).contains(&x) && !(-1..=0).contains(&x)
+        );
     }
 }
