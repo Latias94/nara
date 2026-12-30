@@ -101,9 +101,9 @@ pub use gpu::{
     BindlessAdmissionStats, CameraGeometry3d, CascadeRedraw, CascadeStats, DepthEffectDiagnostics,
     Gpu3dPass, GpuDrivenConfig, GpuDrivenMode, GpuDrivenStats, LightAtlasAdmission, LightAtlasDrop,
     LightAtlasFallback, LightAtlasSource, MaterialSubmissionStats, MultiMesh3dUpdateMetrics,
-    PbrSpecialization, PbrSpecializationPolicy, PsoPrewarmDemand, PsoPrewarmOutcome,
-    PsoPrewarmReport, PsoPrewarmTarget, ScalarAtlasStats, SelectionMask3dPass, SelectionMesh3d,
-    SelectionSnapshot3d, ViewVisibility, configure_pso_prewarm,
+    PbrSpecialization, PbrSpecializationPolicy, PipelineSkip3d, PsoPrewarmDemand,
+    PsoPrewarmOutcome, PsoPrewarmReport, PsoPrewarmTarget, ScalarAtlasStats, SelectionMask3dPass,
+    SelectionMesh3d, SelectionSnapshot3d, ViewVisibility, configure_pso_prewarm,
 };
 #[cfg(feature = "wgpu")]
 pub use gpu::{clusters, fog as view_fog};

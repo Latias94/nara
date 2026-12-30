@@ -199,7 +199,7 @@ impl<'a> Evaluation<'a, '_> {
     ) -> Result<Pose, EvalError> {
         let fade_end = span
             .start
-            .saturating_add(fade.duration - fade.elapsed)
+            .saturating_add(fade.duration.saturating_sub(fade.elapsed))
             .min(span.end);
         let shared = Span {
             end: fade_end,
@@ -265,20 +265,7 @@ impl<'a> Evaluation<'a, '_> {
             pose.phase_cycles += phase_cycles;
             return Ok(pose);
         }
-        let pose = if inputs.len() == 1 {
-            Ok(inputs.pop().unwrap().1)
-        } else {
-            let fields = self
-                .bindings
-                .with_pending(&self.scratch.pending_bindings)
-                .with_world(self.world, None);
-            self.scratch.poses.crossfade(&mut inputs, fields)
-        };
-        self.scratch.poses.recycle_inputs(inputs);
-        let mut pose = pose?;
-        pose.motion = motion;
-        pose.phase_cycles = phase_cycles;
-        Ok(pose)
+        self.finish_mix(inputs, motion, phase_cycles, true)
     }
 
     fn transition(

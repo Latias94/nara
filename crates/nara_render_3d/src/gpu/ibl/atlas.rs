@@ -1,3 +1,4 @@
+use crate::gpu::GpuResult;
 use nara_render_core::gpu::{RenderPassContext, WgpuRenderError};
 
 use super::cache::{CUBE_LAYERS, CUBE_MIPS, CUBE_SIZE, FORMAT, OUTPUT, SAMPLED, STORAGE, square};
@@ -19,21 +20,20 @@ impl SpecularAtlas {
         current: Option<&Self>,
         required_slots: u32,
         occupied: impl Iterator<Item = u32>,
-    ) -> Result<Self, WgpuRenderError> {
+    ) -> GpuResult<Self> {
         let maximum = Self::max_slots(context.device);
         if required_slots > maximum {
             return Err(WgpuRenderError::Capacity("3D environment cube array"));
         }
         let slots = required_slots.next_power_of_two().min(maximum);
         let texture = context.create_texture(&wgpu::TextureDescriptor {
-            label: Some("nara_ibl_specular_array"),
-            size: square(CUBE_SIZE, slots * CUBE_LAYERS),
             mip_level_count: CUBE_MIPS,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: FORMAT,
-            usage: OUTPUT | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
+            ..crate::gpu::bindings::texture(
+                "nara_ibl_specular_array",
+                square(CUBE_SIZE, slots * CUBE_LAYERS),
+                FORMAT,
+                OUTPUT | wgpu::TextureUsages::COPY_DST,
+            )
         });
         let view = cube_array_view(&texture);
         let atlas = Self {

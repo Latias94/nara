@@ -272,30 +272,15 @@ pub(super) fn merge_sorted_spans(a: Vec<Range<usize>>, b: Vec<Range<usize>>) -> 
             out.push(span);
         }
     };
-    loop {
-        match (ia.peek(), ib.peek()) {
-            (Some(sa), Some(sb)) => {
-                if sa.start <= sb.start {
-                    push(ia.next().unwrap());
-                } else {
-                    push(ib.next().unwrap());
-                }
-            }
-            (Some(_), None) => {
-                for span in ia {
-                    push(span);
-                }
-                break;
-            }
-            (None, Some(_)) => {
-                for span in ib {
-                    push(span);
-                }
-                break;
-            }
-            (None, None) => break,
-        }
+    while let (Some(left), Some(right)) = (ia.peek(), ib.peek()) {
+        let next = if left.start <= right.start {
+            &mut ia
+        } else {
+            &mut ib
+        };
+        push(next.next().expect("peeked span"));
     }
+    ia.chain(ib).for_each(push);
     out
 }
 

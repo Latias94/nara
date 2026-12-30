@@ -67,23 +67,30 @@ fn two_bone(chain: &Chain, target: Vec2, solver: &TwoBoneIk2d) -> Option<[f32; 2
     Some([clamp(root, solver.root_limit), clamp(mid, solver.mid_limit)])
 }
 
-fn fabrik(chain: &Chain, target: Vec2, solver: &FabrikIk2d) -> Option<Vec<f32>> {
+fn fabrik<'a>(
+    chain: &Chain,
+    target: Vec2,
+    solver: &FabrikIk2d,
+    storage: &'a mut [f32],
+) -> Option<&'a [f32]> {
     if !solver.tolerance.is_finite() {
         return None;
     }
     let n = chain.links.len();
-    let mut p = vec![Vec2::ZERO; n + 1];
-    let mut lengths = Vec::with_capacity(n);
+    let mut points = [Vec2::ZERO; super::chain::MAX_JOINTS + 1];
+    let p = points.get_mut(..=n)?;
+    let mut sizes = [0.; super::chain::MAX_JOINTS];
+    let lengths = sizes.get_mut(..n)?;
     let mut basis = Affine2::IDENTITY;
     for (i, link) in chain.links.iter().enumerate() {
         let v = link.vector(basis, link.angle);
         v.try_normalize()?;
-        lengths.push(v.length());
+        lengths[i] = v.length();
         p[i + 1] = p[i] + v;
         basis = link.advance(basis, link.angle);
     }
     let reach = lengths.iter().sum::<f32>();
-    if !reach.is_finite() {
+    if !reach.is_finite() || reach <= 0. {
         return None;
     }
     let straight = target.length() >= reach;
@@ -116,7 +123,7 @@ fn fabrik(chain: &Chain, target: Vec2, solver: &FabrikIk2d) -> Option<Vec<f32>> 
             p[i + 1] = p[i] + Vec2::from_angle(angle).rotate(axis) * length;
         }
     }
-    let mut angles = vec![0.; n];
+    let angles = storage.get_mut(..n)?;
     for _ in 0..solver.iterations.clamp(1, 64) {
         if !straight {
             p[n] = target;
@@ -153,14 +160,16 @@ fn fabrik(chain: &Chain, target: Vec2, solver: &FabrikIk2d) -> Option<Vec<f32>> 
     Some(angles)
 }
 
+type Owner = (usize, (nara_scene_data::EntityOrderKey, Entity), bool);
 pub(super) fn solve(
     world: &mut World,
     two: &mut QueryState<(Entity, &TwoBoneIk2d)>,
     multi: &mut QueryState<(Entity, &FabrikIk2d)>,
+    mut owners: nara_ecs::Local<Vec<Owner>>,
+    mut path: nara_ecs::Local<Vec<Entity>>,
 ) {
     let _fp = verim::fp_guard::DeterministicFpGuard::enter();
-    let mut owners = Vec::new();
-    let mut path = Vec::new();
+    owners.clear();
     let mut push = |owner, root: PoseEntity2d, is_multi| {
         if let Some(root) = root.resolve(world, owner)
             && hierarchy_into(world, root, &mut path)
@@ -183,14 +192,15 @@ pub(super) fn solve(
     }
     owners.sort_unstable();
     world.resource_scope(|world, mut cache: Mut<PoseCache>| {
-        for (_, (_, owner), is_multi) in owners {
+        for (_, (_, owner), is_multi) in owners.drain(..) {
             if is_multi {
                 if let Some(s) = world.get::<FabrikIk2d>(owner)
                     && let Some(chain) = Chain::resolve(world, owner, &s.joints, 0.)
                     && let Some(target) = chain.target(world, owner, s.target)
-                    && let Some(angles) = fabrik(&chain, target, s)
+                    && let Some(angles) =
+                        fabrik(&chain, target, s, &mut [0.; super::chain::MAX_JOINTS])
                 {
-                    cache.apply(world, &chain, &angles, s.weight);
+                    cache.apply(world, &chain, angles, s.weight);
                 }
             } else if let Some(s) = world.get::<TwoBoneIk2d>(owner)
                 && let Some(chain) = Chain::resolve(world, owner, &[s.root, s.mid, s.tip], 0.)

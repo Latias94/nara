@@ -22,8 +22,8 @@ impl Fixture {
         Self {
             world,
             entity,
-            bound: Bindings::new(),
-            pending: Bindings::new(),
+            bound: Bindings::default(),
+            pending: Bindings::default(),
         }
     }
 
@@ -177,12 +177,9 @@ fn blends_combine_whole_vectors_and_axes_with_per_channel_coverage() {
             fixture.pose([("translation", vector(50., 60., 72.), vector(20., 30., 42.))]);
         let mut inputs = vec![(0.25, left), (0.25, middle), (0.5, right)];
         let mut scratch = PoseScratch::default();
-        let pose = if crossfade {
-            scratch.crossfade(&mut inputs, fixture.fields())
-        } else {
-            scratch.blend(&mut inputs, fixture.fields())
-        }
-        .unwrap();
+        let pose = scratch
+            .blend(&mut inputs, fixture.fields(), crossfade)
+            .unwrap();
 
         assert!(!pose.fields.contains_key(&x));
         assert_eq!(pose.fields[&whole].value, vector(35., 43., 55.));
@@ -205,7 +202,7 @@ fn layered_rotation_axes_preserve_raw_channels_when_blended_with_a_whole_quatern
     let (right, _) = fixture.pose([("rotation", identity.clone(), identity)]);
     let mut scratch = PoseScratch::default();
     let pose = scratch
-        .crossfade(&mut vec![(0.5, left), (0.5, right)], fixture.fields())
+        .blend(&mut vec![(0.5, left), (0.5, right)], fixture.fields(), true)
         .unwrap();
 
     assert_eq!(
@@ -308,7 +305,7 @@ fn an_axis_mixes_with_each_whole_rotation_channel() {
     let (third, _) = fixture.pose([("rotation.x", Value::F32(0.0), Value::F32(0.0))]);
     let mut inputs = vec![(0.25, first), (0.25, second), (0.5, third)];
     let mut scratch = PoseScratch::default();
-    let pose = scratch.blend(&mut inputs, fixture.fields()).unwrap();
+    let pose = scratch.blend(&mut inputs, fixture.fields(), false).unwrap();
     assert_eq!(
         pose.fields[&whole].value,
         Value::Vec4(Vec4::new(0.25, 0.0, 0.0, 0.5))
@@ -472,12 +469,9 @@ fn crossfade_orders_rotation_values_and_references_while_blend_stays_weighted() 
                 (weights[i], pose)
             })
             .collect();
-        let pose = if crossfade {
-            scratch.crossfade(&mut inputs, fixture.fields())
-        } else {
-            scratch.blend(&mut inputs, fixture.fields())
-        }
-        .unwrap();
+        let pose = scratch
+            .blend(&mut inputs, fixture.fields(), crossfade)
+            .unwrap();
         let sample = &pose.fields[&0];
         for ([a, b, c], actual) in [(rotations, &sample.value), (references, &sample.reference)] {
             let expected = if crossfade {
@@ -490,5 +484,26 @@ fn crossfade_orders_rotation_values_and_references_while_blend_stays_weighted() 
             };
             assert!(actual.dot(expected).abs() > 1.0 - 1e-6);
         }
+    }
+}
+
+impl Pose {
+    fn layer(
+        &mut self,
+        overlay: &mut Self,
+        mode: LayerMode,
+        weight: f64,
+        mask: Option<&BoneMask>,
+        fields: BindingFields<'_>,
+    ) -> Result<(), AnimationGraphError> {
+        self.layer_with_skeletal_mask(
+            overlay,
+            mode,
+            weight,
+            mask,
+            #[cfg(feature = "skeletal-3d")]
+            None,
+            fields,
+        )
     }
 }

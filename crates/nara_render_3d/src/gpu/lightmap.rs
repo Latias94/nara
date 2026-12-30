@@ -5,7 +5,7 @@ use nara_asset::image::{ImageAsset, ImageContentHash};
 use nara_core::{Diagnostic, DiagnosticSeverity, EntityUuid, Vec2};
 use nara_ecs::Entity;
 use nara_render_core::gpu::{GpuAllocation, GpuAllocationId, RenderPassContext};
-use nara_render_data_3d::{CookieAtlasRegion, CookiePixels, LightmapAtlas3d, LightmapUvSet};
+use nara_render_data_3d::{CookieAtlasRegion, CookiePixels, LightmapUvSet};
 use nara_scene::SceneInstanceId;
 
 use super::instances::{DrawLightmap, InstanceTable};
@@ -321,15 +321,12 @@ impl LightmapCache {
                     LightAtlasSource::Lightmap { layer, .. } => {
                         let atlas = pages[&source].1;
                         for relative in 0..atlas.page_layout().pages_per_set() {
-                            upload_page(
+                            super::bindings::write_layer(
                                 context,
                                 &array.texture,
-                                atlas,
-                                layer + relative,
-                                CookieAtlasRegion {
-                                    layer: region.layer + relative,
-                                    ..region
-                                },
+                                region.layer + relative,
+                                region.rect,
+                                bytemuck::cast_slice(atlas.half_pixels(layer + relative)),
                             );
                         }
                     }
@@ -339,26 +336,12 @@ impl LightmapCache {
                             failed.push(source);
                             continue;
                         };
-                        let [x, y, width, height] = region.rect;
-                        context.write_texture(
-                            wgpu::TexelCopyTextureInfo {
-                                origin: wgpu::Origin3d {
-                                    x,
-                                    y,
-                                    z: region.layer,
-                                },
-                                ..array.texture.as_image_copy()
-                            },
+                        super::bindings::write_layer(
+                            context,
+                            &array.texture,
+                            region.layer,
+                            region.rect,
                             bytemuck::cast_slice(&pixels.pixels),
-                            wgpu::TexelCopyBufferLayout {
-                                bytes_per_row: Some(width * 8),
-                                ..Default::default()
-                            },
-                            wgpu::Extent3d {
-                                width,
-                                height,
-                                depth_or_array_layers: 1,
-                            },
                         );
                     }
                     LightAtlasSource::Cookie(hash) => {
@@ -581,26 +564,12 @@ fn upload_cookie(
             let rows = (height - row).min(rows_per_upload);
             scratch.clear();
             scratch.extend(pixels.take((width * rows) as usize));
-            context.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture,
-                    origin: wgpu::Origin3d {
-                        x,
-                        y: y + row,
-                        z: region.layer,
-                    },
-                    ..texture.as_image_copy()
-                },
+            super::bindings::write_layer(
+                context,
+                texture,
+                region.layer,
+                [x, y + row, width, rows],
                 bytemuck::cast_slice(scratch),
-                wgpu::TexelCopyBufferLayout {
-                    bytes_per_row: Some(width * BYTES_PER_TEXEL as u32),
-                    ..Default::default()
-                },
-                wgpu::Extent3d {
-                    width,
-                    height: rows,
-                    depth_or_array_layers: 1,
-                },
             );
         }
     });
@@ -644,16 +613,12 @@ fn array_size(backend: wgpu::Backend, width: u32, height: u32, layers: u32) -> w
 }
 
 fn create_array(context: &mut RenderPassContext<'_>, size: wgpu::Extent3d) -> LightmapArray {
-    let texture = context.create_texture(&wgpu::TextureDescriptor {
-        label: Some(LABEL),
+    let texture = context.create_texture(&crate::gpu::bindings::texture(
+        LABEL,
         size,
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba16Float,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
+        wgpu::TextureFormat::Rgba16Float,
+        wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+    ));
     let view = texture.create_view(&wgpu::TextureViewDescriptor {
         dimension: Some(wgpu::TextureViewDimension::D2Array),
         ..Default::default()
@@ -664,37 +629,6 @@ fn create_array(context: &mut RenderPassContext<'_>, size: wgpu::Extent3d) -> Li
         allocation: GpuAllocation::default(),
         regions: HashMap::new(),
     }
-}
-
-fn upload_page(
-    context: &mut RenderPassContext<'_>,
-    texture: &wgpu::Texture,
-    atlas: &LightmapAtlas3d,
-    layer: u32,
-    region: CookieAtlasRegion,
-) {
-    let [x, y, width, height] = region.rect;
-    context.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture,
-            origin: wgpu::Origin3d {
-                x,
-                y,
-                z: region.layer,
-            },
-            ..texture.as_image_copy()
-        },
-        bytemuck::cast_slice(atlas.half_pixels(layer)),
-        wgpu::TexelCopyBufferLayout {
-            bytes_per_row: Some(width * 8),
-            ..Default::default()
-        },
-        wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-    );
 }
 
 #[test]

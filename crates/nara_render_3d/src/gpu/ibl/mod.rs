@@ -1,8 +1,10 @@
 //! Device-local image-based lighting and reflection probes. The graph lends radiance scratch,
 //! and the scene renderer rasterizes the requested faces without owning their residency.
 
+use crate::gpu::GpuResult;
 mod atlas;
 mod baker;
+pub(super) use baker::supported;
 mod cache;
 mod capture;
 mod environment_map;
@@ -10,8 +12,7 @@ mod reflections;
 
 use nara_core::Vec3;
 use nara_render_core::{
-    RenderFramePacket, RenderPresentationStamp, RenderTarget, RenderViewId,
-    gpu::{RenderPassContext, WgpuRenderError},
+    RenderFramePacket, RenderPresentationStamp, RenderTarget, RenderViewId, gpu::RenderPassContext,
 };
 
 pub(super) use cache::{
@@ -78,7 +79,7 @@ impl IblRenderer {
         scratch: &wgpu::Texture,
         environments: &'a Environments,
         camera: impl Fn(RenderViewId) -> Option<IblSource<'a>>,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         for source in environments.sources(camera) {
             self.cache
                 .bake(context, source, scratch, environments.keys())?;
@@ -91,7 +92,7 @@ impl IblRenderer {
         &'a mut self,
         context: &mut RenderPassContext<'_>,
         environments: &'a Environments,
-    ) -> Result<impl Iterator<Item = &'a Probe> + Clone + use<'a>, WgpuRenderError> {
+    ) -> GpuResult<impl Iterator<Item = &'a Probe> + Clone + use<'a>> {
         for request in environments.captures() {
             self.cache
                 .restore_capture(context, request.key(), environments.keys())?;
@@ -105,7 +106,7 @@ impl IblRenderer {
         view: RenderViewId,
         inputs: ProbeInputs<'a>,
         camera: impl Fn(RenderViewId) -> Option<IblSource<'a>>,
-    ) -> Result<(IblBindings, ProbeBinding), WgpuRenderError> {
+    ) -> GpuResult<(IblBindings, ProbeBinding)> {
         let probes = self
             .probes
             .upload(context, &mut self.cache, inputs, &camera)?;
@@ -157,7 +158,7 @@ impl IblRenderer {
     pub(super) fn capture_bindings(
         &mut self,
         context: &mut RenderPassContext<'_>,
-    ) -> Result<(IblBindings, ProbeBinding), WgpuRenderError> {
+    ) -> GpuResult<(IblBindings, ProbeBinding)> {
         Ok((
             self.cache.capture_bindings(context)?,
             self.probes.empty(context),
@@ -169,7 +170,7 @@ impl IblRenderer {
         context: &mut RenderPassContext<'_>,
         work: CaptureWork,
         scratch: &wgpu::Texture,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         self.cache.finish_capture(context, &work, scratch)
     }
 

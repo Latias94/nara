@@ -62,7 +62,7 @@ pub use source::{
 pub use state_machine::StateMachineBuilder;
 
 #[cfg(feature = "runtime")]
-pub(super) use playback::{advance_fixed, advance_frame};
+pub(super) use playback::advance;
 #[cfg(feature = "runtime")]
 pub(super) use root_motion::publish_fixed_root_motion;
 
@@ -216,9 +216,13 @@ pub struct AnimationPlayId(SimClock, u64);
 
 #[cfg(feature = "runtime")]
 impl AnimationPlayId {
-    fn allocate(clock: SimClock, last: &mut u64) -> Self {
-        *last = last.checked_add(1).expect("animation play IDs exhausted");
-        Self(clock, *last)
+    fn allocate(clock: SimClock, last: &mut u64) -> Result<Self, AnimationGraphError> {
+        *last = last
+            .checked_add(1)
+            .ok_or(AnimationGraphError::InvalidGraph(
+                "animation play IDs exhausted",
+            ))?;
+        Ok(Self(clock, *last))
     }
 }
 

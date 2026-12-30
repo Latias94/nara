@@ -137,12 +137,12 @@ fn advance_slot(
     }
 }
 
-pub(super) fn advance_single<T: SingleTween>(
+pub(super) fn advance_single<T: SingleTween, const FIXED: bool>(
     world: &mut World,
     query: &mut QueryState<Entity, With<T>>,
     mut scratch: Local<Vec<Entity>>,
-    deltas: ClockDeltas,
 ) {
+    let deltas = ClockDeltas::read::<FIXED>(world);
     scratch.clear();
     scratch.extend(query.iter(world));
     scratch.sort_unstable_by_key(|&e| crate::animation_order(world, e));
@@ -161,12 +161,12 @@ pub(super) struct ConcurrentScratch {
     ids: Vec<TweenId>,
 }
 
-pub(super) fn advance_concurrent_tweens(
+pub(super) fn advance_concurrent_tweens<const FIXED: bool>(
     world: &mut World,
     query: &mut ActiveConcurrentTweens,
     mut scratch: Local<ConcurrentScratch>,
-    deltas: ClockDeltas,
 ) {
+    let deltas = ClockDeltas::read::<FIXED>(world);
     let ConcurrentScratch { entities, ids } = &mut *scratch;
     entities.clear();
     entities.extend(query.iter(world));
@@ -294,12 +294,12 @@ impl SequencePeriod {
     }
 }
 
-pub(super) fn advance_tween_sequences(
+pub(super) fn advance_tween_sequences<const FIXED: bool>(
     world: &mut World,
     query: &mut ActiveTweenSequences,
     mut scratch: Local<Vec<Entity>>,
-    deltas: ClockDeltas,
 ) {
+    let deltas = ClockDeltas::read::<FIXED>(world);
     scratch.clear();
     scratch.extend(query.iter(world));
     scratch.sort_unstable_by_key(|&e| crate::animation_order(world, e));

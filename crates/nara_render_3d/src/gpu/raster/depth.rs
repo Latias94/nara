@@ -1,4 +1,5 @@
 use super::*;
+use crate::gpu::GpuResult;
 use crate::gpu::begin_depth_pass_with_load;
 use crate::gpu::mesh_replay::MeshReplayExecutor;
 
@@ -20,7 +21,7 @@ impl DeviceData {
             &mut [FeatureSlice<'_>],
             &mut ViewMetadata,
         )>,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         let batches = record.batches.opaque();
         let recovery = matches!(phase, DepthPhase::Recovery);
         let exclusions_only = matches!(phase, DepthPhase::DecalExclusions);
@@ -51,36 +52,33 @@ impl DeviceData {
             (None, None),
         )?;
 
-        let mut features = features.map(|(base, features, metadata)| {
-            let view = base.build(context.target.format, None, None, None);
-            (base.active_cascades.is_some(), view, features, metadata)
-        });
-        if let Some((has_csm, view, features, metadata)) = &mut features {
-            let mut gpu = RenderFeature3dPrepare {
-                context,
-                scratch: None,
-                scene_lighting_layout: None,
-            };
-            for (index, feature) in features
-                .iter_mut()
-                .flat_map(|stage| stage.iter_mut().enumerate())
-                .filter(|(_, f)| {
-                    f.descriptor()
-                        .flags
-                        .contains(crate::FeatureFlags::DEPTH_PREPASS)
-                        && schedule::feature_active(f.as_ref(), view.view, *has_csm)
-                })
-            {
-                let mut board = ViewBlackboard::new(
+        let camera = features
+            .as_ref()
+            .map(|(base, _, _)| base.build(context.target.format, None, None, None));
+        let active = |_: usize, f: &dyn RenderFeature3d| {
+            f.descriptor()
+                .flags
+                .contains(crate::FeatureFlags::DEPTH_PREPASS)
+                && schedule::feature_active(
+                    f,
+                    record.view,
+                    record.batches.shadows.cascades.is_some(),
+                )
+        };
+        let mut operation =
+            features
+                .zip(camera.as_ref())
+                .map(|((_, features, metadata), camera)| FeatureOperation {
+                    features,
                     metadata,
                     graph,
-                    view,
-                    feature.as_ref(),
-                    index,
-                    FeatureHook::DepthPrepare,
-                );
-                feature.prepare_depth_prepass(&mut gpu, &mut board)?;
-            }
+                    camera,
+                });
+        if let Some(op) = &mut operation {
+            let mut gpu = crate::gpu::record::feature_prepare(context);
+            op.visit(FeatureHook::DepthPrepare, active, |f, board| {
+                f.prepare_depth_prepass(&mut gpu, board)
+            })?;
         }
         let load = if clear.is_some() || recovery {
             wgpu::LoadOp::Load
@@ -103,8 +101,7 @@ impl DeviceData {
         draws += executor.draw_with(&mut pass, recorded, |command, state, pass, batch| {
             let mut draws = 0;
             if exclusions_only {
-                let slots = &record.draw_indices
-                    [batch.instances.start as usize..batch.instances.end as usize];
+                let slots = batch.slots(record.draw_indices);
                 let excludes =
                     |slot: u32| record.scene.instances.draws[slot as usize].no_decal_receiver;
                 let mut start = batch.instances.start;
@@ -120,28 +117,11 @@ impl DeviceData {
             }
             draws
         })?;
-        if let Some((has_csm, view, features, metadata)) = features {
-            for (index, feature) in features
-                .iter_mut()
-                .flat_map(|stage| stage.iter_mut().enumerate())
-                .filter(|(_, f)| {
-                    f.descriptor()
-                        .flags
-                        .contains(crate::FeatureFlags::DEPTH_PREPASS)
-                        && schedule::feature_active(f.as_ref(), view.view, has_csm)
-                })
-            {
-                set_viewport(&mut pass, view.viewport);
-                let mut board = ViewBlackboard::new(
-                    metadata,
-                    graph,
-                    &view,
-                    feature.as_ref(),
-                    index,
-                    FeatureHook::DepthDraw,
-                );
-                feature.depth_prepass(&mut pass, &mut board)?;
-            }
+        if let Some(mut op) = operation {
+            op.visit(FeatureHook::DepthDraw, active, |f, board| {
+                set_viewport(&mut pass, record.view.viewport);
+                f.depth_prepass(&mut pass, board)
+            })?;
         }
         drop(pass);
         self.finish_replay(context, draws);
@@ -154,7 +134,7 @@ impl DeviceData {
         record: ViewRecord<'_>,
         graph: ViewPassResources<'_>,
         first: bool,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         let batches = &record.batches.outlines;
         let load = if first {
             wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)

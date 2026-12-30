@@ -1,4 +1,5 @@
 use super::{ARG_STRIDE, READ, UploadCache, WRITE, cull_buffer};
+use crate::gpu::bindings;
 use nara_render_core::gpu::{RenderPassContext, bind_group, binding, compute_pipeline};
 use std::ops::Range;
 
@@ -73,28 +74,28 @@ pub(super) struct RunPipeline {
 }
 
 impl RunPipeline {
+    pub(super) fn entries(shadow: bool) -> [wgpu::BindGroupLayoutEntry; 3] {
+        [
+            cull_buffer(
+                0,
+                wgpu::BufferBindingType::Uniform,
+                if shadow {
+                    size_of::<super::ShadowCullParams>()
+                } else {
+                    size_of::<super::Params>()
+                } as u64,
+            ),
+            cull_buffer(if shadow { 8 } else { 3 }, WRITE, ARG_STRIDE),
+            cull_buffer(if shadow { 7 } else { 8 }, READ, 8),
+        ]
+    }
     pub(super) fn new(
         device: &wgpu::Device,
         shader: &wgpu::ShaderModule,
         cache: Option<&wgpu::PipelineCache>,
         shadow: bool,
     ) -> Self {
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("nara_3d_compact_runs"),
-            entries: &[
-                cull_buffer(
-                    0,
-                    wgpu::BufferBindingType::Uniform,
-                    if shadow {
-                        size_of::<super::ShadowCullParams>()
-                    } else {
-                        size_of::<super::Params>()
-                    } as u64,
-                ),
-                cull_buffer(if shadow { 8 } else { 3 }, WRITE, ARG_STRIDE),
-                cull_buffer(if shadow { 7 } else { 8 }, READ, 8),
-            ],
-        });
+        let layout = bindings::layout(device, "nara_3d_compact_runs", &Self::entries(shadow));
         let make = |name| compute_pipeline(device, shader, &layout, name, cache);
         Self {
             main: make(if shadow {
@@ -141,12 +142,12 @@ impl RunBuffer {
                 .map(|old| old.table)
                 .filter(|t| t.size() >= size)
                 .unwrap_or_else(|| {
-                    context.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("nara_3d_run_table"),
-                        size: size.next_power_of_two(),
-                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    })
+                    bindings::buffer(
+                        context,
+                        "nara_3d_run_table",
+                        size.next_power_of_two(),
+                        bindings::STORAGE_UPLOAD,
+                    )
                 });
             let group = bind_group(
                 context.device,

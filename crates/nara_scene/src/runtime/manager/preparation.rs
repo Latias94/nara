@@ -787,11 +787,12 @@ pub(super) fn instantiate_pending(
             .map_err(|message| SceneError::ValidationFailed { scene_id, message })?;
     }
     let retain_on_failure = instance.is_some();
-    let instance = instance.unwrap_or_else(|| {
-        world
+    let instance = match instance {
+        Some(instance) => instance,
+        None => world
             .resource_mut::<SceneManager>()
-            .reserve_instance(scene_id)
-    });
+            .reserve_instance(scene_id)?,
+    };
     commit_scene(
         world,
         Activation {

@@ -1,3 +1,5 @@
+use crate::gpu::bindings;
+use crate::gpu::{GpuResult, Required};
 use std::{
     collections::{HashMap, hash_map::Entry},
     sync::Arc,
@@ -8,9 +10,7 @@ use nara_asset::{Handle, RenderImage2d, image::SamplerDescriptor};
 use nara_pbr_shader::{Material3dBindingKind, Material3dResourceLayout};
 use nara_render_core::{
     RenderTarget, RenderViewId,
-    gpu::{
-        GpuAllocationId, GraphTexture, PhysicalImageRevision, RenderPassContext, WgpuRenderError,
-    },
+    gpu::{GpuAllocationId, GraphTexture, PhysicalImageRevision, RenderPassContext},
 };
 
 use crate::{
@@ -36,7 +36,7 @@ impl DeviceData {
         (material, bindless): (&Material, bool),
         (snapshot, mips): SceneColorViews<'_>,
         frame: u64,
-    ) -> Result<(DrawPipeline, Option<wgpu::BindGroup>), WgpuRenderError> {
+    ) -> GpuResult<(DrawPipeline, Option<wgpu::BindGroup>)> {
         // Resolve the layout before selecting either shader or bindings. FullPbr requires
         // a compute-packed scalar array, even for an otherwise empty material.
         let (tier, custom) = material_layout(
@@ -192,7 +192,7 @@ impl PreparedResources {
         material: &ShaderMaterial3d,
         key: Arc<PreparedResourceKey>,
         frame: u64,
-    ) -> Result<Self, WgpuRenderError> {
+    ) -> GpuResult<Self> {
         material.validate_resources()?;
         let limits = context.device.limits();
         let mut entries = Vec::with_capacity(material.resource_layout().bindings().len());
@@ -431,12 +431,12 @@ impl CustomBindings {
                 slot
             }
             Entry::Vacant(entry) => {
-                let buffer = context.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("nara_3d_material_uniform"),
-                    size: bytes.len() as u64,
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
+                let buffer = bindings::buffer(
+                    context,
+                    "nara_3d_material_uniform",
+                    bytes.len() as u64,
+                    bindings::UNIFORM_UPLOAD,
+                );
                 context.write_buffer(&buffer, 0, bytes);
                 entry.insert(UniformSlot {
                     buffer,
@@ -459,7 +459,7 @@ impl CustomBindings {
         parameters: Option<&Arc<[u8]>>,
         previous_binding: Option<u32>,
         frame: u64,
-    ) -> Result<wgpu::BindGroup, WgpuRenderError> {
+    ) -> GpuResult<wgpu::BindGroup> {
         let mut entries = resources.entries.clone();
         let transient = resources.scene_color_slot.is_some() || !resources.frame_images.is_empty();
         let target = context.frame.temporal_target();
@@ -496,9 +496,7 @@ impl CustomBindings {
             if let Some(binding) = previous_binding {
                 let view = context
                     .active_view_id()
-                    .ok_or(WgpuRenderError::InvalidTarget(
-                        "material parameter replay requires a view",
-                    ))?;
+                    .required("material parameter replay requires a view")?;
                 let key = UniformKey {
                     entity,
                     target,

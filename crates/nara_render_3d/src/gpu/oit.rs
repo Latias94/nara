@@ -1,17 +1,17 @@
+use crate::gpu::bindings;
 use std::collections::HashMap;
 
 use nara_render_core::ViewportRect;
 use nara_render_core::gpu::{
-    BindGroupKind, GraphTexture, RasterPipeline, RenderPassContext, RenderTargetView,
-    begin_raster_pass, bind_group_with_kind, color_attachment, sampler_binding, set_viewport,
-    texture_binding,
+    BindGroupKind, GraphTexture, RenderPassContext, RenderTargetView, bind_group_with_kind,
+    color_attachment, sampler_binding, texture_binding,
 };
 
 pub(super) const ACCUM_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 pub(super) const REVEAL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
 const LABEL: &str = "3d.oit_composite";
 
-struct Composite {
+pub(super) struct Composite {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -24,23 +24,11 @@ impl Composite {
         format: wgpu::TextureFormat,
         samples: u32,
     ) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(LABEL),
-            source: wgpu::ShaderSource::Wgsl(nara_pbr_shader::builtin::OIT_COMPOSITE().into()),
-        });
-        let targets = [Some(wgpu::ColorTargetState {
-            format,
-            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-            write_mask: wgpu::ColorWrites::ALL,
-        })];
-        let pipeline = RasterPipeline {
-            samples,
-            cache,
-            ..RasterPipeline::fullscreen(LABEL, &shader, "fs_composite", &targets)
-        }
-        .create(device);
+        let shader = bindings::shader(device, LABEL, nara_pbr_shader::builtin::OIT_COMPOSITE());
+        let (pipeline, layout) = super::pso_delivery::Auxiliary::OitComposite(format, samples)
+            .build(device, cache, &shader);
         Self {
-            layout: pipeline.get_bind_group_layout(0),
+            layout,
             pipeline,
             sampler: device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some(LABEL),
@@ -56,31 +44,19 @@ pub(super) struct OitComposite {
 }
 
 impl OitComposite {
-    fn composite(
+    pub(super) fn composite(
         &mut self,
         device: &wgpu::Device,
         cache: Option<&wgpu::PipelineCache>,
         format: wgpu::TextureFormat,
         samples: u32,
     ) -> (&Composite, bool) {
-        use std::collections::hash_map::Entry;
-        match self.pipelines.entry((format, samples)) {
-            Entry::Occupied(entry) => (entry.into_mut(), true),
-            Entry::Vacant(entry) => (
-                entry.insert(Composite::new(device, cache, format, samples)),
-                false,
-            ),
-        }
-    }
-
-    pub(super) fn prewarm(
-        &mut self,
-        device: &wgpu::Device,
-        cache: Option<&wgpu::PipelineCache>,
-        format: wgpu::TextureFormat,
-        samples: u32,
-    ) -> bool {
-        self.composite(device, cache, format, samples).1
+        let mut hit = true;
+        let pipeline = self.pipelines.entry((format, samples)).or_insert_with(|| {
+            hit = false;
+            Composite::new(device, cache, format, samples)
+        });
+        (pipeline, hit)
     }
 
     pub(super) fn record(
@@ -117,12 +93,13 @@ impl OitComposite {
         };
         let resolve = resolve.map(|output| (output.view, wgpu::StoreOp::Discard));
         let target = color_attachment(color.view, wgpu::LoadOp::Load, resolve);
-        let mut pass = begin_raster_pass(context.encoder, LABEL, &[target], None);
-        set_viewport(&mut pass, viewport);
-        pass.set_pipeline(&composite.pipeline);
-        pass.set_bind_group(0, &group, &[]);
-        pass.draw(0..3, 0..1);
-        drop(pass);
-        context.record_draw_calls(1);
+        bindings::fullscreen(
+            context,
+            LABEL,
+            viewport,
+            &composite.pipeline,
+            &group,
+            &[target],
+        );
     }
 }

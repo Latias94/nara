@@ -156,3 +156,44 @@ fn oversized_v2_chunk_rejected_even_with_complete_payload() {
     encoded.extend(payload.encode_value_postcard().unwrap());
     assert!(GridMap3d::decode_postcard(&encoded).is_err());
 }
+
+#[test]
+fn full_saves_require_all_suspended_pieces_and_preserve_the_live_stream() {
+    use nara_reflect::ComponentCodecError;
+    let mut map = grid();
+    put(&mut map, &[P::new(-1, 0, 0), P::new(48, 0, 0)], 1);
+    GridMap3dPatch::new()
+        .place_piece(&map, P::new(15, 0, 0), value(8), Reject)
+        .unwrap()
+        .apply(&mut map)
+        .unwrap();
+    let bytes = map.encode_postcard().unwrap();
+    let expected = map.cells().collect::<Vec<_>>();
+    let [a, b, c] = [0, 1, 3].map(|x| C::new(x, 0, 0));
+    let mut groups = UnloadedChunkGroups::default();
+    assert!(matches!(
+        groups.sync(&mut map, &[vec![c], vec![a], vec![b]], &Default::default()),
+        Err(E::ChunkPinned(_))
+    ));
+    assert_eq!(map.encode_postcard().unwrap(), bytes);
+    groups
+        .sync(&mut map, &[vec![a, b], vec![c]], &Default::default())
+        .unwrap();
+    assert!(map.has_unloaded_chunks());
+    assert!(
+        matches!(map.encode_postcard(), Err(ComponentCodecError::InvalidField { field, .. }) if field == "chunks")
+    );
+    assert!(
+        matches!(map.encode_component(), Err(ComponentCodecError::InvalidField { field, .. }) if field == "chunks")
+    );
+    let complete = groups.materialize_complete_map(&map).unwrap();
+    assert!(!complete.has_unloaded_chunks());
+    let encoded = complete.encode_postcard().unwrap();
+    assert_eq!(encoded, bytes);
+    let decoded = GridMap3d::decode_postcard(&encoded).unwrap();
+    assert_eq!(decoded.cells().collect::<Vec<_>>(), expected);
+    assert_eq!(decoded.piece_spans().pins(b), 1);
+    assert_eq!(map.cells().count(), 1);
+    groups.sync(&mut map, &[], &[a, c].into()).unwrap();
+    assert_eq!(map.encode_postcard().unwrap(), bytes);
+}

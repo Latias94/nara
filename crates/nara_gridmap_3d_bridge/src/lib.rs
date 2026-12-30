@@ -7,6 +7,7 @@ pub mod nav;
 pub mod physics;
 #[cfg(feature = "render")]
 pub mod render;
+pub mod streaming;
 
 #[cfg(any(feature = "render", feature = "physics", feature = "nav"))]
 use nara_app::{

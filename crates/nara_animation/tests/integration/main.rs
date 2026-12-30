@@ -39,4 +39,9 @@ mod soak;
 mod timeline;
 mod timeline_preview;
 #[cfg(feature = "runtime")]
+mod timeline_scrub;
+#[cfg(feature = "runtime")]
 mod world_origin;
+
+#[cfg(all(feature = "runtime", feature = "skeletal-3d"))]
+mod blend_replay;

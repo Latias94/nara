@@ -4,6 +4,7 @@ use nara_core::{Quat, Vec3};
 use nara_reflect::{ComponentSchemaCatalog, Schema};
 use nara_scene::{authoring::SceneDocument, spatial::Transform};
 
+use super::review::{check_reads, derived_reads};
 use super::*;
 use crate::{EditorDocument, EditorRegistry};
 

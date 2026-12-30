@@ -20,313 +20,92 @@ use nara_scene_data::spatial::Transform;
 
 use crate::skeletal_clip::{afterpose_to_nara_transform, nara_to_afterpose_transform};
 
-/// A semantic humanoid joint. Each rig supplies its own names for these slots.
-///
-/// Nara's 56-variant VRM 1.0 humanoid table maps losslessly onto `afterpose::retarget::HumanoidBone`
-/// (55 variants: `Root => None`, and VRM 1.0 `ThumbMetacarpal/Proximal/Distal` ->
-/// `ThumbProximal/Intermediate/Distal`) via [`Self::to_afterpose`] and [`Self::from_afterpose`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, SchemaValue)]
-pub enum HumanoidBone {
-    #[schema(discriminant = 0)]
-    Root,
-    #[schema(discriminant = 1)]
-    Hips,
-    #[schema(discriminant = 2)]
-    Spine,
-    #[schema(discriminant = 3)]
-    Chest,
-    #[schema(discriminant = 4)]
-    UpperChest,
-    #[schema(discriminant = 5)]
-    Neck,
-    #[schema(discriminant = 6)]
-    Head,
-    #[schema(discriminant = 7)]
-    LeftShoulder,
-    #[schema(discriminant = 8)]
-    LeftUpperArm,
-    #[schema(discriminant = 9)]
-    LeftLowerArm,
-    #[schema(discriminant = 10)]
-    LeftHand,
-    #[schema(discriminant = 11)]
-    RightShoulder,
-    #[schema(discriminant = 12)]
-    RightUpperArm,
-    #[schema(discriminant = 13)]
-    RightLowerArm,
-    #[schema(discriminant = 14)]
-    RightHand,
-    #[schema(discriminant = 15)]
-    LeftUpperLeg,
-    #[schema(discriminant = 16)]
-    LeftLowerLeg,
-    #[schema(discriminant = 17)]
-    LeftFoot,
-    #[schema(discriminant = 18)]
-    LeftToes,
-    #[schema(discriminant = 19)]
-    RightUpperLeg,
-    #[schema(discriminant = 20)]
-    RightLowerLeg,
-    #[schema(discriminant = 21)]
-    RightFoot,
-    #[schema(discriminant = 22)]
-    RightToes,
-    #[schema(discriminant = 23)]
-    LeftEye,
-    #[schema(discriminant = 24)]
-    RightEye,
-    #[schema(discriminant = 25)]
-    Jaw,
-    #[schema(discriminant = 26)]
-    LeftThumbMetacarpal,
-    #[schema(discriminant = 27)]
-    LeftThumbProximal,
-    #[schema(discriminant = 28)]
-    LeftThumbDistal,
-    #[schema(discriminant = 29)]
-    LeftIndexProximal,
-    #[schema(discriminant = 30)]
-    LeftIndexIntermediate,
-    #[schema(discriminant = 31)]
-    LeftIndexDistal,
-    #[schema(discriminant = 32)]
-    LeftMiddleProximal,
-    #[schema(discriminant = 33)]
-    LeftMiddleIntermediate,
-    #[schema(discriminant = 34)]
-    LeftMiddleDistal,
-    #[schema(discriminant = 35)]
-    LeftRingProximal,
-    #[schema(discriminant = 36)]
-    LeftRingIntermediate,
-    #[schema(discriminant = 37)]
-    LeftRingDistal,
-    #[schema(discriminant = 38)]
-    LeftLittleProximal,
-    #[schema(discriminant = 39)]
-    LeftLittleIntermediate,
-    #[schema(discriminant = 40)]
-    LeftLittleDistal,
-    #[schema(discriminant = 41)]
-    RightThumbMetacarpal,
-    #[schema(discriminant = 42)]
-    RightThumbProximal,
-    #[schema(discriminant = 43)]
-    RightThumbDistal,
-    #[schema(discriminant = 44)]
-    RightIndexProximal,
-    #[schema(discriminant = 45)]
-    RightIndexIntermediate,
-    #[schema(discriminant = 46)]
-    RightIndexDistal,
-    #[schema(discriminant = 47)]
-    RightMiddleProximal,
-    #[schema(discriminant = 48)]
-    RightMiddleIntermediate,
-    #[schema(discriminant = 49)]
-    RightMiddleDistal,
-    #[schema(discriminant = 50)]
-    RightRingProximal,
-    #[schema(discriminant = 51)]
-    RightRingIntermediate,
-    #[schema(discriminant = 52)]
-    RightRingDistal,
-    #[schema(discriminant = 53)]
-    RightLittleProximal,
-    #[schema(discriminant = 54)]
-    RightLittleIntermediate,
-    #[schema(discriminant = 55)]
-    RightLittleDistal,
+// Keep schema IDs, enumeration order and both VRM conversions in one table.
+macro_rules! humanoid_bones {
+    ($($id:tt $name:ident => $external:ident),+ $(,)?) => {
+        /// A semantic VRM 1.0 joint. Each rig supplies its own names for these slots.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, SchemaValue)]
+        pub enum HumanoidBone {
+            #[schema(discriminant = 0)]
+            Root,
+            $(#[schema(discriminant = $id)] $name,)+
+        }
+        impl HumanoidBone {
+            /// All 56 Nara humanoid slots in discriminant order.
+            pub const ALL: [Self; 56] = [Self::Root, $(Self::$name,)+];
+            /// Maps VRM thumb names to afterpose. Only the extra root has no counterpart.
+            #[must_use]
+            pub const fn to_afterpose(self) -> Option<AfterHumanoidBone> {
+                match self {
+                    Self::Root => None,
+                    $(Self::$name => Some(AfterHumanoidBone::$external),)+
+                }
+            }
+            /// Inverse mapping for all 55 afterpose bones.
+            #[must_use]
+            pub const fn from_afterpose(bone: AfterHumanoidBone) -> Self {
+                match bone { $(AfterHumanoidBone::$external => Self::$name,)+ }
+            }
+        }
+    };
 }
 
-impl HumanoidBone {
-    /// All 56 Nara humanoid slots in discriminant order.
-    pub const ALL: [Self; 56] = [
-        Self::Root,
-        Self::Hips,
-        Self::Spine,
-        Self::Chest,
-        Self::UpperChest,
-        Self::Neck,
-        Self::Head,
-        Self::LeftShoulder,
-        Self::LeftUpperArm,
-        Self::LeftLowerArm,
-        Self::LeftHand,
-        Self::RightShoulder,
-        Self::RightUpperArm,
-        Self::RightLowerArm,
-        Self::RightHand,
-        Self::LeftUpperLeg,
-        Self::LeftLowerLeg,
-        Self::LeftFoot,
-        Self::LeftToes,
-        Self::RightUpperLeg,
-        Self::RightLowerLeg,
-        Self::RightFoot,
-        Self::RightToes,
-        Self::LeftEye,
-        Self::RightEye,
-        Self::Jaw,
-        Self::LeftThumbMetacarpal,
-        Self::LeftThumbProximal,
-        Self::LeftThumbDistal,
-        Self::LeftIndexProximal,
-        Self::LeftIndexIntermediate,
-        Self::LeftIndexDistal,
-        Self::LeftMiddleProximal,
-        Self::LeftMiddleIntermediate,
-        Self::LeftMiddleDistal,
-        Self::LeftRingProximal,
-        Self::LeftRingIntermediate,
-        Self::LeftRingDistal,
-        Self::LeftLittleProximal,
-        Self::LeftLittleIntermediate,
-        Self::LeftLittleDistal,
-        Self::RightThumbMetacarpal,
-        Self::RightThumbProximal,
-        Self::RightThumbDistal,
-        Self::RightIndexProximal,
-        Self::RightIndexIntermediate,
-        Self::RightIndexDistal,
-        Self::RightMiddleProximal,
-        Self::RightMiddleIntermediate,
-        Self::RightMiddleDistal,
-        Self::RightRingProximal,
-        Self::RightRingIntermediate,
-        Self::RightRingDistal,
-        Self::RightLittleProximal,
-        Self::RightLittleIntermediate,
-        Self::RightLittleDistal,
-    ];
-
-    /// Lossless mapping from Nara's 56-variant `HumanoidBone` (`Root` + VRM 1.0 thumb naming)
-    /// to `afterpose::retarget::HumanoidBone`'s 55 variants (`ThumbProximal/Intermediate/Distal`).
-    #[must_use]
-    pub const fn to_afterpose(self) -> Option<AfterHumanoidBone> {
-        match self {
-            Self::Root => None,
-            Self::Hips => Some(AfterHumanoidBone::Hips),
-            Self::Spine => Some(AfterHumanoidBone::Spine),
-            Self::Chest => Some(AfterHumanoidBone::Chest),
-            Self::UpperChest => Some(AfterHumanoidBone::UpperChest),
-            Self::Neck => Some(AfterHumanoidBone::Neck),
-            Self::Head => Some(AfterHumanoidBone::Head),
-            Self::LeftShoulder => Some(AfterHumanoidBone::LeftShoulder),
-            Self::LeftUpperArm => Some(AfterHumanoidBone::LeftUpperArm),
-            Self::LeftLowerArm => Some(AfterHumanoidBone::LeftLowerArm),
-            Self::LeftHand => Some(AfterHumanoidBone::LeftHand),
-            Self::RightShoulder => Some(AfterHumanoidBone::RightShoulder),
-            Self::RightUpperArm => Some(AfterHumanoidBone::RightUpperArm),
-            Self::RightLowerArm => Some(AfterHumanoidBone::RightLowerArm),
-            Self::RightHand => Some(AfterHumanoidBone::RightHand),
-            Self::LeftUpperLeg => Some(AfterHumanoidBone::LeftUpperLeg),
-            Self::LeftLowerLeg => Some(AfterHumanoidBone::LeftLowerLeg),
-            Self::LeftFoot => Some(AfterHumanoidBone::LeftFoot),
-            Self::LeftToes => Some(AfterHumanoidBone::LeftToes),
-            Self::RightUpperLeg => Some(AfterHumanoidBone::RightUpperLeg),
-            Self::RightLowerLeg => Some(AfterHumanoidBone::RightLowerLeg),
-            Self::RightFoot => Some(AfterHumanoidBone::RightFoot),
-            Self::RightToes => Some(AfterHumanoidBone::RightToes),
-            Self::LeftEye => Some(AfterHumanoidBone::LeftEye),
-            Self::RightEye => Some(AfterHumanoidBone::RightEye),
-            Self::Jaw => Some(AfterHumanoidBone::Jaw),
-            Self::LeftThumbMetacarpal => Some(AfterHumanoidBone::LeftThumbProximal),
-            Self::LeftThumbProximal => Some(AfterHumanoidBone::LeftThumbIntermediate),
-            Self::LeftThumbDistal => Some(AfterHumanoidBone::LeftThumbDistal),
-            Self::LeftIndexProximal => Some(AfterHumanoidBone::LeftIndexProximal),
-            Self::LeftIndexIntermediate => Some(AfterHumanoidBone::LeftIndexIntermediate),
-            Self::LeftIndexDistal => Some(AfterHumanoidBone::LeftIndexDistal),
-            Self::LeftMiddleProximal => Some(AfterHumanoidBone::LeftMiddleProximal),
-            Self::LeftMiddleIntermediate => Some(AfterHumanoidBone::LeftMiddleIntermediate),
-            Self::LeftMiddleDistal => Some(AfterHumanoidBone::LeftMiddleDistal),
-            Self::LeftRingProximal => Some(AfterHumanoidBone::LeftRingProximal),
-            Self::LeftRingIntermediate => Some(AfterHumanoidBone::LeftRingIntermediate),
-            Self::LeftRingDistal => Some(AfterHumanoidBone::LeftRingDistal),
-            Self::LeftLittleProximal => Some(AfterHumanoidBone::LeftLittleProximal),
-            Self::LeftLittleIntermediate => Some(AfterHumanoidBone::LeftLittleIntermediate),
-            Self::LeftLittleDistal => Some(AfterHumanoidBone::LeftLittleDistal),
-            Self::RightThumbMetacarpal => Some(AfterHumanoidBone::RightThumbProximal),
-            Self::RightThumbProximal => Some(AfterHumanoidBone::RightThumbIntermediate),
-            Self::RightThumbDistal => Some(AfterHumanoidBone::RightThumbDistal),
-            Self::RightIndexProximal => Some(AfterHumanoidBone::RightIndexProximal),
-            Self::RightIndexIntermediate => Some(AfterHumanoidBone::RightIndexIntermediate),
-            Self::RightIndexDistal => Some(AfterHumanoidBone::RightIndexDistal),
-            Self::RightMiddleProximal => Some(AfterHumanoidBone::RightMiddleProximal),
-            Self::RightMiddleIntermediate => Some(AfterHumanoidBone::RightMiddleIntermediate),
-            Self::RightMiddleDistal => Some(AfterHumanoidBone::RightMiddleDistal),
-            Self::RightRingProximal => Some(AfterHumanoidBone::RightRingProximal),
-            Self::RightRingIntermediate => Some(AfterHumanoidBone::RightRingIntermediate),
-            Self::RightRingDistal => Some(AfterHumanoidBone::RightRingDistal),
-            Self::RightLittleProximal => Some(AfterHumanoidBone::RightLittleProximal),
-            Self::RightLittleIntermediate => Some(AfterHumanoidBone::RightLittleIntermediate),
-            Self::RightLittleDistal => Some(AfterHumanoidBone::RightLittleDistal),
-        }
-    }
-
-    /// Exact inverse of [`Self::to_afterpose`] for all 55 `afterpose::retarget::HumanoidBone` variants.
-    #[must_use]
-    pub const fn from_afterpose(bone: AfterHumanoidBone) -> Self {
-        match bone {
-            AfterHumanoidBone::Hips => Self::Hips,
-            AfterHumanoidBone::Spine => Self::Spine,
-            AfterHumanoidBone::Chest => Self::Chest,
-            AfterHumanoidBone::UpperChest => Self::UpperChest,
-            AfterHumanoidBone::Neck => Self::Neck,
-            AfterHumanoidBone::Head => Self::Head,
-            AfterHumanoidBone::LeftShoulder => Self::LeftShoulder,
-            AfterHumanoidBone::LeftUpperArm => Self::LeftUpperArm,
-            AfterHumanoidBone::LeftLowerArm => Self::LeftLowerArm,
-            AfterHumanoidBone::LeftHand => Self::LeftHand,
-            AfterHumanoidBone::RightShoulder => Self::RightShoulder,
-            AfterHumanoidBone::RightUpperArm => Self::RightUpperArm,
-            AfterHumanoidBone::RightLowerArm => Self::RightLowerArm,
-            AfterHumanoidBone::RightHand => Self::RightHand,
-            AfterHumanoidBone::LeftUpperLeg => Self::LeftUpperLeg,
-            AfterHumanoidBone::LeftLowerLeg => Self::LeftLowerLeg,
-            AfterHumanoidBone::LeftFoot => Self::LeftFoot,
-            AfterHumanoidBone::LeftToes => Self::LeftToes,
-            AfterHumanoidBone::RightUpperLeg => Self::RightUpperLeg,
-            AfterHumanoidBone::RightLowerLeg => Self::RightLowerLeg,
-            AfterHumanoidBone::RightFoot => Self::RightFoot,
-            AfterHumanoidBone::RightToes => Self::RightToes,
-            AfterHumanoidBone::LeftEye => Self::LeftEye,
-            AfterHumanoidBone::RightEye => Self::RightEye,
-            AfterHumanoidBone::Jaw => Self::Jaw,
-            AfterHumanoidBone::LeftThumbProximal => Self::LeftThumbMetacarpal,
-            AfterHumanoidBone::LeftThumbIntermediate => Self::LeftThumbProximal,
-            AfterHumanoidBone::LeftThumbDistal => Self::LeftThumbDistal,
-            AfterHumanoidBone::LeftIndexProximal => Self::LeftIndexProximal,
-            AfterHumanoidBone::LeftIndexIntermediate => Self::LeftIndexIntermediate,
-            AfterHumanoidBone::LeftIndexDistal => Self::LeftIndexDistal,
-            AfterHumanoidBone::LeftMiddleProximal => Self::LeftMiddleProximal,
-            AfterHumanoidBone::LeftMiddleIntermediate => Self::LeftMiddleIntermediate,
-            AfterHumanoidBone::LeftMiddleDistal => Self::LeftMiddleDistal,
-            AfterHumanoidBone::LeftRingProximal => Self::LeftRingProximal,
-            AfterHumanoidBone::LeftRingIntermediate => Self::LeftRingIntermediate,
-            AfterHumanoidBone::LeftRingDistal => Self::LeftRingDistal,
-            AfterHumanoidBone::LeftLittleProximal => Self::LeftLittleProximal,
-            AfterHumanoidBone::LeftLittleIntermediate => Self::LeftLittleIntermediate,
-            AfterHumanoidBone::LeftLittleDistal => Self::LeftLittleDistal,
-            AfterHumanoidBone::RightThumbProximal => Self::RightThumbMetacarpal,
-            AfterHumanoidBone::RightThumbIntermediate => Self::RightThumbProximal,
-            AfterHumanoidBone::RightThumbDistal => Self::RightThumbDistal,
-            AfterHumanoidBone::RightIndexProximal => Self::RightIndexProximal,
-            AfterHumanoidBone::RightIndexIntermediate => Self::RightIndexIntermediate,
-            AfterHumanoidBone::RightIndexDistal => Self::RightIndexDistal,
-            AfterHumanoidBone::RightMiddleProximal => Self::RightMiddleProximal,
-            AfterHumanoidBone::RightMiddleIntermediate => Self::RightMiddleIntermediate,
-            AfterHumanoidBone::RightMiddleDistal => Self::RightMiddleDistal,
-            AfterHumanoidBone::RightRingProximal => Self::RightRingProximal,
-            AfterHumanoidBone::RightRingIntermediate => Self::RightRingIntermediate,
-            AfterHumanoidBone::RightRingDistal => Self::RightRingDistal,
-            AfterHumanoidBone::RightLittleProximal => Self::RightLittleProximal,
-            AfterHumanoidBone::RightLittleIntermediate => Self::RightLittleIntermediate,
-            AfterHumanoidBone::RightLittleDistal => Self::RightLittleDistal,
-        }
-    }
+humanoid_bones! {
+    1 Hips => Hips,
+    2 Spine => Spine,
+    3 Chest => Chest,
+    4 UpperChest => UpperChest,
+    5 Neck => Neck,
+    6 Head => Head,
+    7 LeftShoulder => LeftShoulder,
+    8 LeftUpperArm => LeftUpperArm,
+    9 LeftLowerArm => LeftLowerArm,
+    10 LeftHand => LeftHand,
+    11 RightShoulder => RightShoulder,
+    12 RightUpperArm => RightUpperArm,
+    13 RightLowerArm => RightLowerArm,
+    14 RightHand => RightHand,
+    15 LeftUpperLeg => LeftUpperLeg,
+    16 LeftLowerLeg => LeftLowerLeg,
+    17 LeftFoot => LeftFoot,
+    18 LeftToes => LeftToes,
+    19 RightUpperLeg => RightUpperLeg,
+    20 RightLowerLeg => RightLowerLeg,
+    21 RightFoot => RightFoot,
+    22 RightToes => RightToes,
+    23 LeftEye => LeftEye,
+    24 RightEye => RightEye,
+    25 Jaw => Jaw,
+    26 LeftThumbMetacarpal => LeftThumbProximal,
+    27 LeftThumbProximal => LeftThumbIntermediate,
+    28 LeftThumbDistal => LeftThumbDistal,
+    29 LeftIndexProximal => LeftIndexProximal,
+    30 LeftIndexIntermediate => LeftIndexIntermediate,
+    31 LeftIndexDistal => LeftIndexDistal,
+    32 LeftMiddleProximal => LeftMiddleProximal,
+    33 LeftMiddleIntermediate => LeftMiddleIntermediate,
+    34 LeftMiddleDistal => LeftMiddleDistal,
+    35 LeftRingProximal => LeftRingProximal,
+    36 LeftRingIntermediate => LeftRingIntermediate,
+    37 LeftRingDistal => LeftRingDistal,
+    38 LeftLittleProximal => LeftLittleProximal,
+    39 LeftLittleIntermediate => LeftLittleIntermediate,
+    40 LeftLittleDistal => LeftLittleDistal,
+    41 RightThumbMetacarpal => RightThumbProximal,
+    42 RightThumbProximal => RightThumbIntermediate,
+    43 RightThumbDistal => RightThumbDistal,
+    44 RightIndexProximal => RightIndexProximal,
+    45 RightIndexIntermediate => RightIndexIntermediate,
+    46 RightIndexDistal => RightIndexDistal,
+    47 RightMiddleProximal => RightMiddleProximal,
+    48 RightMiddleIntermediate => RightMiddleIntermediate,
+    49 RightMiddleDistal => RightMiddleDistal,
+    50 RightRingProximal => RightRingProximal,
+    51 RightRingIntermediate => RightRingIntermediate,
+    52 RightRingDistal => RightRingDistal,
+    53 RightLittleProximal => RightLittleProximal,
+    54 RightLittleIntermediate => RightLittleIntermediate,
+    55 RightLittleDistal => RightLittleDistal,
 }
 
 /// Scales the twist part of a converted delta while preserving its swing.
@@ -606,11 +385,9 @@ impl AnimationRetargetMap {
                 .transpose()?;
             let src_bone = src_remap.old_to_new[source_joint];
             let tgt_bone = tgt_remap.old_to_new[target_joint];
-            let is_root_trans = root_motion
-                .as_ref()
-                .is_some_and(|(t, _, _)| *t == target_joint);
-            let trans_mode = if is_root_trans {
-                let ratio = root_motion.as_ref().unwrap().1;
+            let root = root_motion.as_ref().filter(|(t, _, _)| *t == target_joint);
+            let is_root_trans = root.is_some();
+            let trans_mode = if let Some(&(_, ratio, _)) = root {
                 TranslationRetargetMode::ScaledDelta { scale: Some(ratio) }
             } else {
                 TranslationRetargetMode::None
@@ -862,17 +639,7 @@ impl BoundAnimationRetargetMap {
                 });
             }
         }
-        // Validate every mapped source transform before touching output.
-        for rule in &self.rules {
-            let s = source[rule.source];
-            if !s.rotation.is_finite()
-                || !s.scale.is_finite()
-                || (rule.root.is_some() && !s.translation.is_finite())
-            {
-                return Err(AnimationRetargetError::InvalidPose(rule.source));
-            }
-        }
-
+        // Required bones include all mapped sources and their ancestors.
         let mut src_pose = AfterPose::from_rest(&self.src_skeleton);
         for (idx, &local) in source.iter().enumerate() {
             if self.src_required[idx] {
@@ -974,160 +741,9 @@ pub enum AnimationRetargetError {
     PreposeClip(String),
 }
 
-/// A transform between a joint's immediate parent and its parent in the skeleton palette.
-#[derive(Clone, Copy)]
-pub struct RetargetFrame {
-    pub(crate) affine: Affine3A,
-}
-
-impl RetargetFrame {
-    /// The frame for a joint with no intervening transforms.
-    pub const IDENTITY: Self = Self {
-        affine: Affine3A::IDENTITY,
-    };
-
-    /// Prepends the next parent transform while climbing the hierarchy toward the palette joint.
-    pub fn with_parent(self, local: Transform) -> Option<Self> {
-        let affine = local.affine() * self.affine;
-        (affine.is_finite() && local.rotation.is_finite()).then_some(Self { affine })
-    }
-}
-
-/// Reads the skeleton's finite, nonsingular local bind transforms in palette order.
-/// `name` identifies the skeleton in a bind error.
-pub fn skeleton_bind_pose(
-    skeleton: &SkeletonAsset,
-    name: &'static str,
-) -> Result<Vec<Transform>, AnimationRetargetError> {
-    skeleton
-        .joints()
-        .iter()
-        .enumerate()
-        .map(|(index, joint)| bind_local(joint, name, index))
-        .collect()
-}
-
-fn bind_local(
-    joint: &SkeletonJoint,
-    skeleton: &'static str,
-    index: usize,
-) -> Result<Transform, AnimationRetargetError> {
-    Transform::try_from_affine(joint.local_transform)
-        .filter(|local| !local.scale.to_array().contains(&0.0))
-        .ok_or(AnimationRetargetError::InvalidBind {
-            skeleton,
-            joint: index,
-        })
-}
-
-fn build_name_index(joints: &[SkeletonJoint]) -> BTreeMap<&str, Option<usize>> {
-    let mut names = BTreeMap::new();
-    for (index, joint) in joints.iter().enumerate() {
-        names
-            .entry(joint.name.as_str())
-            .and_modify(|slot| *slot = None)
-            .or_insert(Some(index));
-    }
-    names
-}
-
-fn lookup_joint(
-    names: &BTreeMap<&str, Option<usize>>,
-    skeleton: &'static str,
-    name: &str,
-) -> Result<usize, AnimationRetargetError> {
-    match names.get(name) {
-        Some(Some(index)) => Ok(*index),
-        Some(None) => Err(AnimationRetargetError::AmbiguousJoint {
-            skeleton,
-            name: name.into(),
-        }),
-        None => Err(AnimationRetargetError::MissingJoint {
-            skeleton,
-            name: name.into(),
-        }),
-    }
-}
-
-fn mark_ancestors(joints: &[SkeletonJoint], start: usize, required: &mut [bool]) {
-    let mut cursor = Some(start);
-    while let Some(index) = cursor {
-        if required[index] {
-            break;
-        }
-        required[index] = true;
-        cursor = joints[index].parent.map(|p| p as usize);
-    }
-}
-
-fn build_afterpose_skeleton(
-    joints: &[SkeletonJoint],
-    required: &[bool],
-    name: &'static str,
-) -> Result<(AfterSkeleton, SkeletonRemap), AnimationRetargetError> {
-    let mut builder = SkeletonBuilder::new(CoordSystem::RH_Y_UP);
-    for (index, joint) in joints.iter().enumerate() {
-        let local = if required[index] {
-            nara_to_afterpose_transform(bind_local(joint, name, index)?)
-        } else {
-            AfterTransform::IDENTITY
-        };
-        let parent = joint.parent.map(|p| p as u16);
-        builder.add_bone(parent, local);
-    }
-    builder
-        .build()
-        .map_err(|_| AnimationRetargetError::InvalidBind {
-            skeleton: name,
-            joint: 0,
-        })
-}
-
-fn measure_hip_height(
-    skeleton: &AfterSkeleton,
-    bone: BoneId,
-    override_value: Option<f32>,
-    name: &'static str,
-) -> Result<Option<f64>, AnimationRetargetError> {
-    let height = match override_value {
-        Some(h) => h,
-        None => skeleton.rest_model(bone).translation.y,
-    };
-    if height.is_finite() && height > 0.0 {
-        Ok(Some(f64::from(height)))
-    } else if override_value.is_some() {
-        Err(AnimationRetargetError::InvalidHipHeight(name))
-    } else {
-        Ok(None)
-    }
-}
-
-fn apply_bind_twist(bind_rot: Quat, solved_rot: Quat, twist: RetargetTwist) -> Quat {
-    let delta = (bind_rot.conjugate() * solved_rot).normalize();
-    let (swing, twist_q) = swing_twist_decompose(delta, twist.axis);
-    let weighted_twist = Quat::IDENTITY.slerp(twist_q, twist.weight);
-    (bind_rot * swing * weighted_twist).normalize()
-}
-
-fn adjust_scale_sign_rotation(rot: Quat, bind_scale: Vec3, runtime_scale: Vec3) -> Quat {
-    let bind_signs = (bind_scale.x < 0.0, bind_scale.y < 0.0, bind_scale.z < 0.0);
-    let rt_signs = (
-        runtime_scale.x < 0.0,
-        runtime_scale.y < 0.0,
-        runtime_scale.z < 0.0,
-    );
-    if bind_signs == rt_signs {
-        return rot;
-    }
-    let sign_q = |s: Vec3| match (s.y < 0.0, s.z < 0.0) {
-        (false, false) => Quat::IDENTITY,
-        (true, true) => Quat::from_xyzw(1.0, 0.0, 0.0, 0.0),
-        (false, true) => Quat::from_xyzw(0.0, 1.0, 0.0, 0.0),
-        (true, false) => Quat::from_xyzw(0.0, 0.0, 1.0, 0.0),
-    };
-    (rot * sign_q(bind_scale) * sign_q(runtime_scale).conjugate()).normalize()
-}
-
+mod binding;
+use binding::*;
+pub use binding::{RetargetFrame, skeleton_bind_pose};
 #[derive(Clone, Copy, Debug)]
 struct RootTranslation {
     source_rest: Vec3,

@@ -9,8 +9,10 @@ use thiserror::Error;
 
 #[cfg(feature = "cooked")]
 mod cooked;
+#[cfg(feature = "cooked")]
+pub(crate) use cooked::ValueKind;
 mod interpolation;
-pub(crate) use interpolation::cubic_sample;
+pub(crate) use interpolation::{cubic_sample, valid_tangent};
 #[cfg(feature = "runtime")]
 mod loader;
 #[cfg(feature = "authoring")]
@@ -234,8 +236,8 @@ impl PropertyTrack {
             if keyframe.tangents.is_some() != first.tangents.is_some()
                 || keyframe.tangents.as_ref().is_some_and(|tangents| {
                     keyframe.easing != Easing::Linear
-                        || !interpolation::valid_tangent(&keyframe.value, &tangents.incoming)
-                        || !interpolation::valid_tangent(&keyframe.value, &tangents.outgoing)
+                        || !valid_tangent(&keyframe.value, &tangents.incoming)
+                        || !valid_tangent(&keyframe.value, &tangents.outgoing)
                 })
             {
                 return Err(PropertyAnimationClipError::InvalidTangents(index));

@@ -1,6 +1,9 @@
+use ComponentValueShape as Shape;
+use StructureOperation as Op;
+use ValueDraft as Draft;
 use nara_reflect::{ComponentValue, ComponentValueKind, ComponentValueShape};
 
-use crate::value_draft::{self, ChildDraft, RootDraft, ValueDraft};
+use crate::value_draft::{self, ChildDraft, DraftKind as Kind, RootDraft, ValueDraft};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct DraftPath(Vec<PathSegment>);
@@ -85,410 +88,318 @@ pub enum StructuredRow {
     },
 }
 
+const READ_ONLY: &str = "This field shape is read-only in the generic Inspector";
+const DUPLICATE: &str = "This key already exists";
+
 pub fn rows(root: &RootDraft, shape: &ComponentValueShape) -> Vec<StructuredRow> {
-    let mut rows = Vec::new();
+    let mut rows = Rows::default();
+    let path = DraftPath::default();
     if !value_draft::supported(shape) {
-        rows.push(StructuredRow::Label(
-            "This field shape is read-only in the generic Inspector".to_owned(),
-        ));
+        rows.label(READ_ONLY);
     } else if let Some(node) = &root.node {
-        node_rows(&mut rows, &DraftPath::default(), "root", node, shape);
+        rows.node(&path, "root", node, shape);
     } else {
-        button(
-            &mut rows,
-            &DraftPath::default(),
-            "root",
-            StructureOperation::Open,
-            "Edit value",
-            true,
-        );
+        rows.button(&path, "root", Op::Open, "Edit value", true);
     }
-    rows
+    rows.0
 }
 
-fn button(
-    rows: &mut Vec<StructuredRow>,
-    path: &DraftPath,
-    display_path: &str,
-    operation: StructureOperation,
-    label: &'static str,
-    enabled: bool,
-) {
-    rows.push(StructuredRow::Button {
-        action: DraftAction {
-            path: path.clone(),
-            operation,
-        },
-        label,
-        name: format!("{display_path}: {label}"),
-        enabled,
-    });
-}
+#[derive(Default)]
+struct Rows(Vec<StructuredRow>);
 
-fn node_rows(
-    rows: &mut Vec<StructuredRow>,
-    path: &DraftPath,
-    display_path: &str,
-    node: &ValueDraft,
-    shape: &ComponentValueShape,
-) {
-    match (node, shape) {
-        (
-            ValueDraft::Null,
-            ComponentValueShape::Scalar {
-                kind: ComponentValueKind::Null,
-                ..
+impl Rows {
+    fn label(&mut self, label: impl Into<String>) {
+        self.0.push(StructuredRow::Label(label.into()));
+    }
+
+    fn button(
+        &mut self,
+        path: &DraftPath,
+        display: &str,
+        operation: Op,
+        label: &'static str,
+        enabled: bool,
+    ) {
+        self.0.push(StructuredRow::Button {
+            action: DraftAction {
+                path: path.clone(),
+                operation,
             },
-        ) => rows.push(StructuredRow::Label(format!("{display_path}: Null"))),
-        (
-            ValueDraft::Bool(value),
-            ComponentValueShape::Scalar {
-                kind: ComponentValueKind::Bool,
-                ..
-            },
-        ) => {
-            rows.push(StructuredRow::Label(display_path.to_owned()));
-            rows.push(StructuredRow::Label(
-                value
-                    .map_or(
-                        "Choose a boolean",
-                        |value| if value { "true" } else { "false" },
-                    )
-                    .to_owned(),
-            ));
-            for (value, label) in [(true, "true"), (false, "false")] {
-                button(
-                    rows,
+            label,
+            name: format!("{display}: {label}"),
+            enabled,
+        });
+    }
+
+    fn node(&mut self, path: &DraftPath, display: &str, node: &ValueDraft, shape: &Shape) {
+        let kind = Kind::of(shape);
+        match (node, kind) {
+            (Draft::Null, Kind::Null) => self.label(format!("{display}: Null")),
+            (Draft::Bool(value), Kind::Bool) => {
+                self.label(display);
+                self.label(value.map_or_else(|| "Choose a boolean".to_owned(), |v| v.to_string()));
+                for (value, label) in [(true, "true"), (false, "false")] {
+                    self.button(path, display, Op::Boolean(value), label, true);
+                }
+            }
+            (Draft::Text { text, entered }, Kind::Text(kind)) => {
+                self.0.push(StructuredRow::Text {
+                    input: DraftInput::Value(path.clone()),
+                    label: display.to_owned(),
+                    text: text.clone(),
+                });
+                if !entered {
+                    self.label("Enter a value before confirming");
+                    if kind == ComponentValueKind::String {
+                        self.button(path, display, Op::EmptyString, "Use empty string", true);
+                    }
+                }
+            }
+            (
+                Draft::Record {
+                    members: values,
+                    confirmed,
+                },
+                Kind::Record(members),
+            ) => {
+                self.label(display);
+                if !confirmed {
+                    self.button(path, display, Op::EmptyRecord, "Use empty record", true);
+                }
+                for member in members {
+                    if let Some((name, child)) =
+                        values.iter().find(|(name, _)| name == &member.name)
+                    {
+                        self.label(name);
+                        self.node(
+                            &path.member(name),
+                            &format!("{display}.{name}"),
+                            child,
+                            &member.shape,
+                        );
+                    }
+                }
+            }
+            (
+                Draft::Optional {
+                    value,
+                    pending,
+                    chosen,
+                },
+                Kind::Optional(inner),
+            ) => {
+                self.label(display);
+                self.label(match (value, *chosen) {
+                    (Some(_), _) => "Some",
+                    (None, true) => "Null",
+                    (None, false) => "Choose Null or Some",
+                });
+                self.button(path, display, Op::SetNull, "Set Null", true);
+                self.button(path, display, Op::BeginSome, "Some...", pending.is_none());
+                if let Some(child) = value {
+                    self.node(
+                        &path.child(child, ChildRole::Some),
+                        &format!("{display}.some"),
+                        &child.node,
+                        inner,
+                    );
+                }
+            }
+            (
+                Draft::List {
+                    items,
+                    pending,
+                    confirmed,
+                },
+                Kind::List(item),
+            ) => {
+                self.label(display);
+                for (index, child) in items.iter().enumerate() {
+                    self.label(format!("Item {index}"));
+                    let name = format!("{display}[{index}]");
+                    self.node(
+                        &path.child(child, ChildRole::ListItem),
+                        &name,
+                        &child.node,
+                        item,
+                    );
+                    self.button(path, &name, Op::RemoveItem(child.id), "Remove item", true);
+                }
+                if !confirmed {
+                    self.button(path, display, Op::EmptyList, "Use empty list", true);
+                }
+                self.button(path, display, Op::BeginItem, "Add...", pending.is_none());
+            }
+            (
+                Draft::Map {
+                    entries,
+                    pending,
+                    confirmed,
+                },
+                Kind::Map(value),
+            ) => {
+                self.label(display);
+                for (key, child) in entries {
+                    self.label(key);
+                    let name = format!("{display}[{key:?}]");
+                    self.node(
+                        &path.child(child, ChildRole::MapEntry),
+                        &name,
+                        &child.node,
+                        value,
+                    );
+                    self.button(path, &name, Op::RemoveEntry(child.id), "Remove entry", true);
+                }
+                if !confirmed {
+                    self.button(path, display, Op::EmptyMap, "Use empty map", true);
+                }
+                self.button(
                     path,
-                    display_path,
-                    StructureOperation::Boolean(value),
-                    label,
-                    true,
+                    display,
+                    Op::BeginEntry,
+                    "Insert...",
+                    pending.is_none(),
                 );
             }
+            _ => self.label("The field shape changed; cancel and reopen the draft"),
         }
-        (ValueDraft::Text { text, entered, .. }, _) if text_shape(shape) => {
-            rows.push(StructuredRow::Text {
-                input: DraftInput::Value(path.clone()),
-                label: display_path.to_owned(),
-                text: text.clone(),
+        if let Some(pending) = Pending::get(node, kind) {
+            self.pending(path, display, pending);
+        }
+    }
+
+    fn pending(&mut self, parent: &DraftPath, display: &str, pending: Pending<'_>) {
+        let path = parent.child(pending.child, pending.role);
+        let (title, confirm, cancel) = match pending.role {
+            ChildRole::PendingSome => (
+                "Some value",
+                (Op::ConfirmSome, "Use Some"),
+                (Op::CancelSome, "Cancel Some"),
+            ),
+            ChildRole::PendingListItem => (
+                "list item",
+                (Op::ConfirmItem, "Add value"),
+                (Op::CancelItem, "Cancel item"),
+            ),
+            ChildRole::PendingMapEntry => (
+                "map entry",
+                (Op::ConfirmEntry, "Insert value"),
+                (Op::CancelEntry, "Cancel entry"),
+            ),
+            _ => return,
+        };
+        self.label(format!("New {title} (unconfirmed)"));
+        if let Some((key, entered)) = pending.key {
+            self.0.push(StructuredRow::Text {
+                input: DraftInput::MapKey {
+                    parent: parent.clone(),
+                    child: pending.child.id,
+                },
+                label: format!("{display}.key"),
+                text: key.to_owned(),
             });
             if !entered {
-                rows.push(StructuredRow::Label(
-                    "Enter a value before confirming".to_owned(),
-                ));
-                if matches!(
-                    shape,
-                    ComponentValueShape::Scalar {
-                        kind: ComponentValueKind::String,
-                        ..
-                    }
-                ) {
-                    button(
-                        rows,
-                        path,
-                        display_path,
-                        StructureOperation::EmptyString,
-                        "Use empty string",
-                        true,
-                    );
-                }
+                self.button(&path, display, Op::EmptyKey, "Use empty key", true);
             }
         }
-        (
-            ValueDraft::Record {
-                members: values,
-                confirmed,
-            },
-            ComponentValueShape::Record { members },
-        ) => {
-            rows.push(StructuredRow::Label(display_path.to_owned()));
-            if !confirmed {
-                button(
-                    rows,
-                    path,
-                    display_path,
-                    StructureOperation::EmptyRecord,
-                    "Use empty record",
-                    true,
-                );
-            }
-            for member in members {
-                if let Some((name, child)) = values.iter().find(|(name, _)| name == &member.name) {
-                    rows.push(StructuredRow::Label(name.clone()));
-                    node_rows(
-                        rows,
-                        &path.member(name),
-                        &format!("{display_path}.{name}"),
-                        child,
-                        &member.shape,
-                    );
-                }
-            }
+        self.node(
+            &path,
+            &format!("{display}.new"),
+            &pending.child.node,
+            pending.shape,
+        );
+        let admission = pending.validate();
+        let enabled = admission.require().is_ok();
+        for error in admission.errors() {
+            self.label(error);
         }
-        (
-            ValueDraft::Optional {
+        self.button(&path, display, confirm.0, confirm.1, enabled);
+        self.button(&path, display, cancel.0, cancel.1, true);
+    }
+}
+
+/// A borrowed child can be checked without retiring its identity or losing invalid text.
+struct Pending<'a> {
+    role: ChildRole,
+    child: &'a ChildDraft,
+    shape: &'a Shape,
+    key: Option<(&'a str, bool)>,
+    duplicate: bool,
+}
+
+impl<'a> Pending<'a> {
+    fn get(node: &'a ValueDraft, kind: Kind<'a>) -> Option<Self> {
+        let (role, child, shape, key, duplicate) = match (node, kind) {
+            (ValueDraft::Optional { pending, .. }, Kind::Optional(value)) => (
+                ChildRole::PendingSome,
+                pending.as_deref()?,
                 value,
-                pending,
-                chosen,
-            },
-            ComponentValueShape::Optional { value: shape },
-        ) => {
-            rows.push(StructuredRow::Label(display_path.to_owned()));
-            rows.push(StructuredRow::Label(
-                if value.is_some() {
-                    "Some"
-                } else if *chosen {
-                    "Null"
-                } else {
-                    "Choose Null or Some"
-                }
-                .to_owned(),
-            ));
-            button(
-                rows,
-                path,
-                display_path,
-                StructureOperation::SetNull,
-                "Set Null",
-                true,
-            );
-            button(
-                rows,
-                path,
-                display_path,
-                StructureOperation::BeginSome,
-                "Some...",
-                pending.is_none(),
-            );
-            if let Some(child) = value {
-                node_rows(
-                    rows,
-                    &path.child(child, ChildRole::Some),
-                    &format!("{display_path}.some"),
-                    &child.node,
-                    shape,
-                );
+                None,
+                false,
+            ),
+            (ValueDraft::List { pending, .. }, Kind::List(item)) => (
+                ChildRole::PendingListItem,
+                pending.as_deref()?,
+                item,
+                None,
+                false,
+            ),
+            (
+                ValueDraft::Map {
+                    entries, pending, ..
+                },
+                Kind::Map(value),
+            ) => {
+                let (key, entered, child) = pending.as_ref()?;
+                (
+                    ChildRole::PendingMapEntry,
+                    child.as_ref(),
+                    value,
+                    Some((key.as_str(), *entered)),
+                    entries.contains_key(key),
+                )
             }
-            if let Some(child) = pending {
-                let pending_path = path.child(child, ChildRole::PendingSome);
-                rows.push(StructuredRow::Label(
-                    "New Some value (unconfirmed)".to_owned(),
-                ));
-                node_rows(
-                    rows,
-                    &pending_path,
-                    &format!("{display_path}.new"),
-                    &child.node,
-                    shape,
-                );
-                let admission = child.node.value(shape);
-                if let Err(error) = &admission {
-                    rows.push(StructuredRow::Label(error.clone()));
-                }
-                button(
-                    rows,
-                    &pending_path,
-                    display_path,
-                    StructureOperation::ConfirmSome,
-                    "Use Some",
-                    admission.is_ok(),
-                );
-                button(
-                    rows,
-                    &pending_path,
-                    display_path,
-                    StructureOperation::CancelSome,
-                    "Cancel Some",
-                    true,
-                );
-            }
+            _ => return None,
+        };
+        Some(Self {
+            role,
+            child,
+            shape,
+            key,
+            duplicate,
+        })
+    }
+
+    fn validate(&self) -> Admission {
+        Admission {
+            missing_key: matches!(self.key, Some((_, false))),
+            invalid: self.child.node.value(self.shape).err(),
+            duplicate: self.duplicate,
         }
-        (
-            ValueDraft::List {
-                items,
-                pending,
-                confirmed,
-            },
-            ComponentValueShape::List { item },
-        ) => {
-            rows.push(StructuredRow::Label(display_path.to_owned()));
-            for (index, child) in items.iter().enumerate() {
-                let child_display = format!("{display_path}[{index}]");
-                rows.push(StructuredRow::Label(format!("Item {index}")));
-                node_rows(
-                    rows,
-                    &path.child(child, ChildRole::ListItem),
-                    &child_display,
-                    &child.node,
-                    item,
-                );
-                button(
-                    rows,
-                    path,
-                    &child_display,
-                    StructureOperation::RemoveItem(child.id),
-                    "Remove item",
-                    true,
-                );
-            }
-            if !confirmed {
-                button(
-                    rows,
-                    path,
-                    display_path,
-                    StructureOperation::EmptyList,
-                    "Use empty list",
-                    true,
-                );
-            }
-            button(
-                rows,
-                path,
-                display_path,
-                StructureOperation::BeginItem,
-                "Add...",
-                pending.is_none(),
-            );
-            if let Some(child) = pending {
-                let pending_path = path.child(child, ChildRole::PendingListItem);
-                rows.push(StructuredRow::Label(
-                    "New list item (unconfirmed)".to_owned(),
-                ));
-                node_rows(
-                    rows,
-                    &pending_path,
-                    &format!("{display_path}.new"),
-                    &child.node,
-                    item,
-                );
-                let admission = child.node.value(item);
-                if let Err(error) = &admission {
-                    rows.push(StructuredRow::Label(error.clone()));
-                }
-                button(
-                    rows,
-                    &pending_path,
-                    display_path,
-                    StructureOperation::ConfirmItem,
-                    "Add value",
-                    admission.is_ok(),
-                );
-                button(
-                    rows,
-                    &pending_path,
-                    display_path,
-                    StructureOperation::CancelItem,
-                    "Cancel item",
-                    true,
-                );
-            }
+    }
+}
+
+struct Admission {
+    missing_key: bool,
+    invalid: Option<String>,
+    duplicate: bool,
+}
+
+impl Admission {
+    fn errors(&self) -> impl Iterator<Item = &str> {
+        self.invalid
+            .as_deref()
+            .into_iter()
+            .chain(self.duplicate.then_some(DUPLICATE))
+    }
+
+    fn require(&self) -> Result<(), &str> {
+        // The preview offers an explicit empty-key control and shows all other errors.
+        // On confirmation a missing key takes precedence over the child and duplicate.
+        if self.missing_key {
+            return Err("Enter a key explicitly");
         }
-        (
-            ValueDraft::Map {
-                entries,
-                pending,
-                confirmed,
-            },
-            ComponentValueShape::Map { value: shape },
-        ) => {
-            rows.push(StructuredRow::Label(display_path.to_owned()));
-            for (key, child) in entries {
-                let child_display = format!("{display_path}[{key:?}]");
-                rows.push(StructuredRow::Label(key.clone()));
-                node_rows(
-                    rows,
-                    &path.child(child, ChildRole::MapEntry),
-                    &child_display,
-                    &child.node,
-                    shape,
-                );
-                button(
-                    rows,
-                    path,
-                    &child_display,
-                    StructureOperation::RemoveEntry(child.id),
-                    "Remove entry",
-                    true,
-                );
-            }
-            if !confirmed {
-                button(
-                    rows,
-                    path,
-                    display_path,
-                    StructureOperation::EmptyMap,
-                    "Use empty map",
-                    true,
-                );
-            }
-            button(
-                rows,
-                path,
-                display_path,
-                StructureOperation::BeginEntry,
-                "Insert...",
-                pending.is_none(),
-            );
-            if let Some((key, key_entered, child)) = pending {
-                let pending_path = path.child(child, ChildRole::PendingMapEntry);
-                rows.push(StructuredRow::Label(
-                    "New map entry (unconfirmed)".to_owned(),
-                ));
-                rows.push(StructuredRow::Text {
-                    input: DraftInput::MapKey {
-                        parent: path.clone(),
-                        child: child.id,
-                    },
-                    label: format!("{display_path}.key"),
-                    text: key.clone(),
-                });
-                if !key_entered {
-                    button(
-                        rows,
-                        &pending_path,
-                        display_path,
-                        StructureOperation::EmptyKey,
-                        "Use empty key",
-                        true,
-                    );
-                }
-                node_rows(
-                    rows,
-                    &pending_path,
-                    &format!("{display_path}.new"),
-                    &child.node,
-                    shape,
-                );
-                let admission = child.node.value(shape);
-                if let Err(error) = &admission {
-                    rows.push(StructuredRow::Label(error.clone()));
-                }
-                let duplicate = entries.contains_key(key);
-                if duplicate {
-                    rows.push(StructuredRow::Label("This key already exists".to_owned()));
-                }
-                button(
-                    rows,
-                    &pending_path,
-                    display_path,
-                    StructureOperation::ConfirmEntry,
-                    "Insert value",
-                    admission.is_ok() && !duplicate && *key_entered,
-                );
-                button(
-                    rows,
-                    &pending_path,
-                    display_path,
-                    StructureOperation::CancelEntry,
-                    "Cancel entry",
-                    true,
-                );
-            }
-        }
-        _ => rows.push(StructuredRow::Label(
-            "The field shape changed; cancel and reopen the draft".to_owned(),
-        )),
+        self.errors().next().map_or(Ok(()), Err)
     }
 }
 
@@ -499,119 +410,104 @@ pub fn apply(
     action: &DraftAction,
 ) -> Result<(), String> {
     if !value_draft::supported(shape) {
-        return Err("This field shape is read-only in the generic Inspector".to_owned());
+        return Err(READ_ONLY.to_owned());
     }
-    if action.operation == StructureOperation::Open {
-        if !action.path.0.is_empty() || root.node.is_some() {
+    let operation = action.operation;
+    let path = action.path.0.as_slice();
+    if operation == Op::Open {
+        if !path.is_empty() || root.node.is_some() {
             return Err(unavailable());
         }
         root.node = Some(ValueDraft::from_value(shape, source));
         return Ok(());
     }
-    let pending_role = match action.operation {
-        StructureOperation::ConfirmSome | StructureOperation::CancelSome => {
-            Some(ChildRole::PendingSome)
+    let (segments, target) = match operation {
+        Op::ConfirmSome
+        | Op::CancelSome
+        | Op::ConfirmItem
+        | Op::CancelItem
+        | Op::ConfirmEntry
+        | Op::CancelEntry
+        | Op::EmptyKey => {
+            let [parent @ .., PathSegment::Child { id, role }] = path else {
+                return Err(unavailable());
+            };
+            (parent, Some((*id, *role)))
         }
-        StructureOperation::ConfirmItem | StructureOperation::CancelItem => {
-            Some(ChildRole::PendingListItem)
-        }
-        StructureOperation::ConfirmEntry
-        | StructureOperation::CancelEntry
-        | StructureOperation::EmptyKey => Some(ChildRole::PendingMapEntry),
-        _ => None,
-    };
-    let (segments, pending_id) = if let Some(expected) = pending_role {
-        match action.path.0.split_last() {
-            Some((PathSegment::Child { id, role }, parent)) if *role == expected => {
-                (parent, Some(*id))
-            }
-            _ => return Err(unavailable()),
-        }
-    } else {
-        (action.path.0.as_slice(), None)
+        _ => (path, None),
     };
     let shape = shape_at(shape, segments).ok_or_else(unavailable)?;
     let node = node_mut(root, segments).ok_or_else(unavailable)?;
-    match (node, shape, action.operation) {
+    let kind = Kind::of(shape);
+    if let Some((id, role)) = target {
+        let pending = Pending::get(node, kind)
+            .filter(|p| p.child.id == id && p.role == role)
+            .ok_or_else(unavailable)?;
+        match (role, operation) {
+            (ChildRole::PendingSome, Op::ConfirmSome)
+            | (ChildRole::PendingListItem, Op::ConfirmItem)
+            | (ChildRole::PendingMapEntry, Op::ConfirmEntry) => pending.validate().require()?,
+            (ChildRole::PendingSome, Op::CancelSome)
+            | (ChildRole::PendingListItem, Op::CancelItem)
+            | (ChildRole::PendingMapEntry, Op::CancelEntry | Op::EmptyKey) => {}
+            _ => return Err(unavailable()),
+        }
+    }
+    let begin = |shape: &Shape| Box::new(ChildDraft::new(ValueDraft::new(shape)));
+    match (node, kind, operation) {
+        (Draft::Bool(value), Kind::Bool, Op::Boolean(next)) => *value = Some(next),
         (
-            ValueDraft::Bool(value),
-            ComponentValueShape::Scalar {
-                kind: ComponentValueKind::Bool,
-                ..
+            Draft::Text {
+                entered: confirmed, ..
             },
-            StructureOperation::Boolean(next),
-        ) => {
-            *value = Some(next);
+            Kind::Text(ComponentValueKind::String),
+            Op::EmptyString,
+        )
+        | (Draft::Record { confirmed, .. }, Kind::Record(_), Op::EmptyRecord)
+        | (Draft::List { confirmed, .. }, Kind::List(_), Op::EmptyList)
+        | (Draft::Map { confirmed, .. }, Kind::Map(_), Op::EmptyMap)
+            if !*confirmed =>
+        {
+            *confirmed = true
         }
         (
-            ValueDraft::Text { entered, .. },
-            ComponentValueShape::Scalar {
-                kind: ComponentValueKind::String,
-                ..
-            },
-            StructureOperation::EmptyString,
-        ) if !*entered => {
-            *entered = true;
-        }
-        (
-            ValueDraft::Record { confirmed, .. },
-            ComponentValueShape::Record { .. },
-            StructureOperation::EmptyRecord,
-        ) if !*confirmed => {
-            *confirmed = true;
-        }
-        (
-            ValueDraft::Optional {
+            Draft::Optional {
                 value,
                 pending,
                 chosen,
             },
-            ComponentValueShape::Optional { value: shape },
-            operation,
-        ) => match operation {
-            StructureOperation::SetNull => {
+            Kind::Optional(inner),
+            op,
+        ) => match op {
+            Op::SetNull => {
                 *value = None;
                 *pending = None;
                 *chosen = true;
             }
-            StructureOperation::BeginSome if pending.is_none() => {
-                *pending = Some(Box::new(ChildDraft::new(ValueDraft::new(shape))));
-            }
-            StructureOperation::ConfirmSome => {
-                pending_child(pending, pending_id)?.node.value(shape)?;
+            Op::BeginSome if pending.is_none() => *pending = Some(begin(inner)),
+            Op::ConfirmSome => {
                 *value = pending.take();
                 *chosen = true;
             }
-            StructureOperation::CancelSome => {
-                pending_child(pending, pending_id)?;
-                *pending = None;
-            }
+            Op::CancelSome => *pending = None,
             _ => return Err(unavailable()),
         },
         (
-            ValueDraft::List {
+            Draft::List {
                 items,
                 pending,
                 confirmed,
             },
-            ComponentValueShape::List { item },
-            operation,
-        ) => match operation {
-            StructureOperation::EmptyList if !*confirmed => *confirmed = true,
-            StructureOperation::BeginItem if pending.is_none() => {
-                *pending = Some(Box::new(ChildDraft::new(ValueDraft::new(item))));
-            }
-            StructureOperation::ConfirmItem => {
-                pending_child(pending, pending_id)?.node.value(item)?;
-                let child = pending.take().ok_or_else(unavailable)?;
-                items.push(*child);
+            Kind::List(item),
+            op,
+        ) => match op {
+            Op::BeginItem if pending.is_none() => *pending = Some(begin(item)),
+            Op::ConfirmItem => {
+                items.push(*pending.take().ok_or_else(unavailable)?);
                 *confirmed = true;
             }
-            StructureOperation::CancelItem => {
-                pending_child(pending, pending_id)?;
-                *pending = None;
-            }
-            StructureOperation::RemoveItem(id) => {
+            Op::CancelItem => *pending = None,
+            Op::RemoveItem(id) => {
                 let index = items
                     .iter()
                     .position(|child| child.id == id)
@@ -621,48 +517,24 @@ pub fn apply(
             _ => return Err(unavailable()),
         },
         (
-            ValueDraft::Map {
+            Draft::Map {
                 entries,
                 pending,
                 confirmed,
             },
-            ComponentValueShape::Map { value: shape },
-            operation,
-        ) => match operation {
-            StructureOperation::EmptyMap if !*confirmed => *confirmed = true,
-            StructureOperation::BeginEntry if pending.is_none() => {
-                *pending = Some((
-                    String::new(),
-                    false,
-                    Box::new(ChildDraft::new(ValueDraft::new(shape))),
-                ));
+            Kind::Map(value),
+            op,
+        ) => match op {
+            Op::BeginEntry if pending.is_none() => {
+                *pending = Some((String::new(), false, begin(value)))
             }
-            StructureOperation::ConfirmEntry => {
-                let (key, key_entered, child) = pending
-                    .as_ref()
-                    .filter(|(_, _, child)| Some(child.id) == pending_id)
-                    .ok_or_else(unavailable)?;
-                if !key_entered {
-                    return Err("Enter a key explicitly".to_owned());
-                }
-                child.node.value(shape)?;
-                if entries.contains_key(key) {
-                    return Err("This key already exists".to_owned());
-                }
+            Op::ConfirmEntry => {
                 let (key, _, child) = pending.take().ok_or_else(unavailable)?;
                 entries.insert(key, *child);
                 *confirmed = true;
             }
-            StructureOperation::CancelEntry => {
-                if pending
-                    .as_ref()
-                    .is_none_or(|(_, _, child)| Some(child.id) != pending_id)
-                {
-                    return Err(unavailable());
-                }
-                *pending = None;
-            }
-            StructureOperation::RemoveEntry(id) => {
+            Op::CancelEntry => *pending = None,
+            Op::RemoveEntry(id) => {
                 let key = entries
                     .iter()
                     .find(|(_, child)| child.id == id)
@@ -670,15 +542,12 @@ pub fn apply(
                     .ok_or_else(unavailable)?;
                 entries.remove(&key);
             }
-            StructureOperation::EmptyKey => {
-                let (_, key_entered, _) = pending
+            Op::EmptyKey => {
+                let (_, entered, _) = pending
                     .as_mut()
-                    .filter(|(_, _, child)| Some(child.id) == pending_id)
+                    .filter(|(_, entered, _)| !*entered)
                     .ok_or_else(unavailable)?;
-                if *key_entered {
-                    return Err(unavailable());
-                }
-                *key_entered = true;
+                *entered = true;
             }
             _ => return Err(unavailable()),
         },
@@ -687,35 +556,8 @@ pub fn apply(
     Ok(())
 }
 
-fn pending_child(
-    pending: &Option<Box<ChildDraft>>,
-    id: Option<u64>,
-) -> Result<&ChildDraft, String> {
-    pending
-        .as_deref()
-        .filter(|child| Some(child.id) == id)
-        .ok_or_else(unavailable)
-}
-
 fn unavailable() -> String {
     "This draft action is no longer available".to_owned()
-}
-
-fn text_shape(shape: &ComponentValueShape) -> bool {
-    if crate::value_draft::array_text(shape) {
-        return true;
-    }
-    match shape {
-        ComponentValueShape::Scalar { kind, .. } => {
-            !matches!(kind, ComponentValueKind::Null | ComponentValueKind::Bool)
-        }
-        ComponentValueShape::EntityRef
-        | ComponentValueShape::Bitmask { .. }
-        | ComponentValueShape::AssetRef { .. }
-        | ComponentValueShape::AssetProductRef { .. }
-        | ComponentValueShape::StableAssetRef { .. } => true,
-        _ => false,
-    }
 }
 
 pub fn is_entity_reference(shape: &ComponentValueShape, input: &DraftInput) -> bool {
@@ -761,7 +603,7 @@ fn shape_at<'a>(
 
 // Keep role and identity checks identical for rendering and editing a draft.
 macro_rules! draft_traversal {
-    ($name:ident, $borrow:ident, $deref:ident, $iter:ident, $values:ident $(, $mut:ident)?) => {
+    ($name:ident, $input:ident, $borrow:ident, $deref:ident, $iter:ident, $values:ident $(, $mut:ident)?) => {
         fn $name<'a>(root: &'a $($mut)? RootDraft, segments: &[PathSegment]) -> Option<&'a $($mut)? ValueDraft> {
             let mut node = root.node.$borrow()?;
             for segment in segments {
@@ -787,45 +629,89 @@ macro_rules! draft_traversal {
             }
             Some(node)
         }
+
+        fn $input<'a>(root: &'a $($mut)? RootDraft, input: &DraftInput)
+            -> Option<(&'a $($mut)? String, &'a $($mut)? bool)>
+        {
+            match input {
+                DraftInput::Value(path) => match $name(root, &path.0)? {
+                    ValueDraft::Text { text, entered } => Some((text, entered)),
+                    _ => None,
+                },
+                DraftInput::MapKey { parent, child } => match $name(root, &parent.0)? {
+                    ValueDraft::Map { pending: Some((key, entered, pending)), .. }
+                        if pending.id == *child => Some((key, entered)),
+                    _ => None,
+                },
+            }
+        }
     };
 }
 
-draft_traversal!(node, as_ref, as_deref, iter, values);
-draft_traversal!(node_mut, as_mut, as_deref_mut, iter_mut, values_mut, mut);
+draft_traversal!(node, input_text, as_ref, as_deref, iter, values);
+draft_traversal!(
+    node_mut,
+    input_text_mut,
+    as_mut,
+    as_deref_mut,
+    iter_mut,
+    values_mut,
+    mut
+);
 
 pub fn text<'a>(root: &'a RootDraft, input: &DraftInput) -> Option<&'a str> {
-    match input {
-        DraftInput::Value(path) => match node(root, &path.0)? {
-            ValueDraft::Text { text, .. } => Some(text),
-            _ => None,
-        },
-        DraftInput::MapKey { parent, child } => match node(root, &parent.0)? {
-            ValueDraft::Map {
-                pending: Some((key, _, pending)),
-                ..
-            } if pending.id == *child => Some(key),
-            _ => None,
-        },
-    }
+    input_text(root, input).map(|(text, _)| text.as_str())
 }
 
 pub fn set_text(root: &mut RootDraft, input: &DraftInput, text: &str) -> Result<(), String> {
-    let (target, entered) = match input {
-        DraftInput::Value(path) => match node_mut(root, &path.0) {
-            Some(ValueDraft::Text { text, entered, .. }) => (text, entered),
-            _ => return Err("This draft input is no longer available".to_owned()),
-        },
-        DraftInput::MapKey { parent, child } => match node_mut(root, &parent.0) {
-            Some(ValueDraft::Map {
-                pending: Some((key, entered, pending)),
-                ..
-            }) if pending.id == *child => (key, entered),
-            _ => return Err("This draft input is no longer available".to_owned()),
-        },
-    };
-    *target = text.to_owned();
+    let (target, entered) = input_text_mut(root, input)
+        .ok_or_else(|| "This draft input is no longer available".to_owned())?;
+    text.clone_into(target);
     *entered = true;
     Ok(())
+}
+
+#[test]
+fn numeric_domain_failure_disables_confirmation_without_consuming_the_child() {
+    use nara_reflect::ComponentNumericDomain;
+    let item =
+        Shape::scalar(ComponentValueKind::U64).with_numeric_domain(ComponentNumericDomain::U8);
+    let error = item
+        .validate_value(&ComponentValue::U64(256))
+        .unwrap_err()
+        .to_string();
+    let child = ChildDraft::new(Draft::new(&item));
+    let path = DraftPath::default().child(&child, ChildRole::PendingListItem);
+    let input = DraftInput::Value(path.clone());
+    let confirm = DraftAction {
+        path,
+        operation: Op::ConfirmItem,
+    };
+    let shape = Shape::list(item);
+    let mut root = RootDraft {
+        node: Some(Draft::List {
+            items: Vec::new(),
+            pending: Some(Box::new(child)),
+            confirmed: false,
+        }),
+    };
+    set_text(&mut root, &input, "256").unwrap();
+    let preview = rows(&root, &shape);
+    assert!(
+        preview
+            .iter()
+            .any(|row| matches!(row, StructuredRow::Label(label) if label == &error))
+    );
+    assert!(preview.iter().any(|row| matches!(row, StructuredRow::Button { action, enabled: false, .. } if action == &confirm)));
+    let before = root.clone();
+    assert_eq!(apply(&mut root, &shape, None, &confirm), Err(error));
+    assert_eq!(root, before);
+    set_text(&mut root, &input, "255").unwrap();
+    apply(&mut root, &shape, None, &confirm).unwrap();
+    assert_eq!(
+        root.node.unwrap().value(&shape).unwrap(),
+        ComponentValue::List(vec![ComponentValue::U64(255)])
+    );
 }
 
 #[cfg(test)]

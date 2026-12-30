@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Scene authoring documents, component schemas, and headless spatial propagation.
 
 /// Largest supported source scene or prefab document, in bytes.

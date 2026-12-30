@@ -30,6 +30,7 @@ mod determinism;
 pub(crate) mod fixtures;
 mod layers;
 mod markers;
+mod notify_windows;
 mod reload;
 mod reload_regressions;
 mod root_motion;
