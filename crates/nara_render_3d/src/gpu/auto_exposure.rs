@@ -1,7 +1,9 @@
+use crate::gpu::GpuResult;
+use crate::gpu::bindings;
 use bytemuck::{Pod, Zeroable};
 use nara_render_core::{
     Extent2d, ExtractedView, ViewportRect,
-    gpu::{PooledTextureDescriptor, RenderPassContext, ViewTemporalContext, WgpuRenderError},
+    gpu::{PooledTextureDescriptor, RenderPassContext, ViewTemporalContext},
 };
 
 use nara_render_data_3d::AutoExposure3d;
@@ -74,7 +76,7 @@ const ENTRY_POINTS: [&str; 2] = ["build_histogram", "adapt_exposure"];
 const GROUP_CAPACITY: usize = 512;
 const GROUP_TTL: u64 = 8;
 
-fn layout_entries() -> (
+pub(super) fn layout_entries() -> (
     [wgpu::BindGroupLayoutEntry; 3],
     [wgpu::BindGroupLayoutEntry; 4],
 ) {
@@ -124,16 +126,13 @@ impl Exposure {
     }
     pub(super) fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         let (build, adapt) = layout_entries();
-        let layouts = [build.as_slice(), adapt.as_slice()].map(|entries| {
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("nara_auto_exposure"),
-                entries,
-            })
-        });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("nara_auto_exposure"),
-            source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::AUTO_EXPOSURE().into()),
-        });
+        let layouts = [build.as_slice(), adapt.as_slice()]
+            .map(|entries| bindings::layout(device, "nara_auto_exposure", entries));
+        let shader = bindings::shader(
+            device,
+            "nara_auto_exposure",
+            crate::shader::builtin::AUTO_EXPOSURE(),
+        );
         Self {
             shader,
             cache: cache.cloned(),
@@ -164,7 +163,7 @@ impl Exposure {
         hdr: nara_render_core::gpu::GraphTexture<'_>,
         temporal: ViewTemporalContext,
         settings: AutoExposure3d,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         for i in 0..2 {
             self.prewarm(context.device, i);
         }
@@ -176,20 +175,17 @@ impl Exposure {
         let (previous, current, valid) =
             (pair.prev.cloned(), pair.current.clone(), pair.history_valid);
         let histogram = self.histogram.get_or_insert_with(|| {
-            context.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("nara_luminance_histogram"),
-                size: BIN_COUNT * 4,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
+            bindings::buffer(
+                context,
+                "nara_luminance_histogram",
+                BIN_COUNT * 4,
+                bindings::STORAGE_UPLOAD,
+            )
         });
         let mut params = Params::new(settings, viewport, temporal.delta_seconds);
         params.history_valid = valid.into();
-        let (uniform, uniform_id) = context.upload_buffer_with_allocation(
-            "nara_auto_exposure",
-            wgpu::BufferUsages::UNIFORM,
-            bytemuck::bytes_of(&params),
-        )?;
+        let (uniform, uniform_id) =
+            crate::gpu::bindings::uniform(context, "nara_auto_exposure", &params)?;
         use nara_render_core::gpu::{BindGroupKind, binding, buffer_binding, texture_binding};
         let params = buffer_binding(
             0,

@@ -1,5 +1,7 @@
 //! Compute deformation for consumers of local-space vertex streams. The existing
 //! multi-palette indirect path continues to resolve its palette per instance.
+use crate::gpu::GpuResult;
+use crate::gpu::bindings;
 use crate::shader::builtin::culling::{DEFORM_PRE_SKIN, DEFORM_PRE_SKIN_PRE_SKIN_REFLECTION};
 use nara_core::{Mat4, Vec3, Vec4};
 use nara_render_core::gpu::{
@@ -26,7 +28,7 @@ async fn upload<T: bytemuck::Pod>(
     gpu: &GpuContext,
     label: &str,
     values: &[T],
-) -> Result<ComputeBuffer, WgpuRenderError> {
+) -> GpuResult<ComputeBuffer> {
     let buffer = ComputeBuffer::new_async(
         gpu,
         label,
@@ -39,7 +41,7 @@ async fn upload<T: bytemuck::Pod>(
 }
 
 impl Source {
-    fn pack(mesh: &MeshKey) -> Result<(Vec<u32>, Vec<u32>), WgpuRenderError> {
+    fn pack(mesh: &MeshKey) -> GpuResult<(Vec<u32>, Vec<u32>)> {
         let streams = mesh.0.attributes();
         let mut words = Vec::with_capacity(mesh.0.positions().len() * 16);
         for (i, p) in mesh.0.positions().iter().enumerate() {
@@ -63,7 +65,7 @@ impl Source {
         }
         Ok((words, morph))
     }
-    async fn new(gpu: &GpuContext, mesh: &MeshKey) -> Result<Self, WgpuRenderError> {
+    async fn new(gpu: &GpuContext, mesh: &MeshKey) -> GpuResult<Self> {
         let (words, morph) = Self::pack(mesh)?;
         Ok(Self {
             rest: upload(gpu, "nara_skin_rest", &words).await?,
@@ -80,7 +82,7 @@ pub struct PreSkinPass<P = ComputeShader, B = ComputeBuffer> {
     pool: DeformedVertexPool,
 }
 impl PreSkinPass {
-    pub async fn new(gpu: &GpuContext, budget: u64) -> Result<Self, WgpuRenderError> {
+    pub async fn new(gpu: &GpuContext, budget: u64) -> GpuResult<Self> {
         let reflection = &DEFORM_PRE_SKIN_PRE_SKIN_REFLECTION;
         let shader = ComputePipelineSpec {
             label: "nara_deform_pre_skin",
@@ -100,13 +102,13 @@ impl PreSkinPass {
     pub fn output(&self) -> &ComputeBuffer {
         self.pool.buffer().expect("initialized pre-skin pool")
     }
-    pub fn commit(&mut self, ticket: SubmissionTicket) -> Result<(), WgpuRenderError> {
+    pub fn commit(&mut self, ticket: SubmissionTicket) -> GpuResult {
         self.pool.commit(ticket)
     }
     pub fn discard(&mut self) {
         self.pool.discard();
     }
-    pub fn release(&mut self, key: &DeformationKey) -> Result<(), WgpuRenderError> {
+    pub fn release(&mut self, key: &DeformationKey) -> GpuResult {
         self.pool.release(key)?;
         self.sources.remove(&key.mesh);
         Ok(())
@@ -120,7 +122,7 @@ impl PreSkinPass {
         key: &DeformationKey,
         palette: &[Mat4],
         weights: &[f32],
-    ) -> Result<DeformedAllocation, WgpuRenderError> {
+    ) -> GpuResult<DeformedAllocation> {
         if gpu.epoch() != self.shader.epoch() {
             return Err(WgpuRenderError::StaleSubmission);
         }
@@ -229,7 +231,7 @@ use std::{
 type RasterPass = PreSkinPass<wgpu::ComputePipeline, wgpu::Buffer>;
 
 impl RasterPass {
-    fn in_frame(context: &mut RenderPassContext<'_>) -> Result<Self, WgpuRenderError> {
+    fn in_frame(context: &mut RenderPassContext<'_>) -> GpuResult<Self> {
         let limits = context.device.limits();
         let reflection = &DEFORM_PRE_SKIN_PRE_SKIN_REFLECTION;
         let spec = ComputePipelineSpec {
@@ -241,12 +243,7 @@ impl RasterPass {
         let mut pool =
             DeformedVertexPool::new(context.epoch, limits.max_buffer_size.min(32 << 20), &limits)?;
         pool.prepare_in_frame(context)?;
-        let module = context
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(spec.label),
-                source: wgpu::ShaderSource::Wgsl(spec.source.into()),
-            });
+        let module = bindings::shader(context.device, spec.label, spec.source);
         let shader = nara_render_core::gpu::create_compute_pipeline(
             context.device,
             &wgpu::ComputePipelineDescriptor {
@@ -271,7 +268,7 @@ impl RasterPass {
         key: &DeformationKey,
         table: &InstanceTable,
         slot: usize,
-    ) -> Result<DeformedAllocation, WgpuRenderError> {
+    ) -> GpuResult<DeformedAllocation> {
         let draw = table.data[slot];
         let count = key.mesh.0.positions().len() as u32;
         let limits = context.device.limits();
@@ -296,12 +293,12 @@ impl RasterPass {
                 }
                 let mut upload = |label, words: &[u32]| {
                     let bytes = bytemuck::cast_slice(words);
-                    let buffer = context.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some(label),
-                        size: bytes.len() as u64,
-                        mapped_at_creation: false,
-                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    });
+                    let buffer = bindings::buffer(
+                        context,
+                        label,
+                        bytes.len() as u64,
+                        bindings::STORAGE_UPLOAD,
+                    );
                     context.write_buffer(&buffer, 0, bytes);
                     buffer
                 };
@@ -452,10 +449,7 @@ impl Gpu3dPass {
         self.last_pre_skin().map_or(0, |r| r.history_draws)
     }
 
-    pub(super) fn prepare_skinning(
-        &mut self,
-        context: &mut RenderPassContext<'_>,
-    ) -> Result<(), WgpuRenderError> {
+    pub(super) fn prepare_skinning(&mut self, context: &mut RenderPassContext<'_>) -> GpuResult {
         let gpu = self.gpu.as_mut().expect("3D device prepared");
         let runtime = &mut gpu.pre_skin;
         let frame = self.frame;

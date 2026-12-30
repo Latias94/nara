@@ -1,4 +1,5 @@
 use crate::gpu::screen_lighting::{INDIRECT_FORMAT as FORMAT, NEUTRAL_INDIRECT};
+use crate::gpu::{GpuResult, Required};
 use crate::shader::builtin::GTAO;
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Mat4, Vec3};
@@ -7,15 +8,15 @@ use nara_render_core::{
     Extent2d, ExtractedView, ViewportRect,
     gpu::{
         BindGroupKind, GraphTexture, PooledTextureDescriptor, RenderPassContext, RenderTargetView,
-        ViewTemporalContext, WgpuRenderError, begin_color_pass, buffer_binding, texture_binding,
+        ViewTemporalContext, WgpuRenderError, buffer_binding, color_attachment, texture_binding,
     },
 };
 
 use nara_render_data_3d::SsilSettings;
 use nara_render_data_3d::{GtaoSettings, view_geometry::ViewJitter3d};
 
-use super::bindings::{PassBindings, buffer_entry, depth_texture_entry};
-use nara_render_core::gpu::{RasterPipeline, set_viewport, validate_viewport};
+use super::bindings::{PassBindings, buffer_entry, depth_texture_entry, fullscreen};
+use nara_render_core::gpu::{RasterPipeline, validate_viewport};
 use nara_render_data_3d::view_geometry::CameraGeometry3d as Camera;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
@@ -76,10 +77,7 @@ pub(super) enum SsilHistoryAdmission {
 
 impl GtaoPipelines {
     pub(super) fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(EVALUATE),
-            source: wgpu::ShaderSource::Wgsl(GTAO().into()),
-        });
+        let shader = crate::gpu::bindings::shader(device, EVALUATE, GTAO());
         Self {
             shader,
             cache: cache.cloned(),
@@ -134,7 +132,7 @@ impl GtaoPipelines {
             RenderTargetView<'_>,
         ),
         neutral: &wgpu::TextureView,
-    ) -> Result<(SsilHistoryAdmission, Evaluation), WgpuRenderError> {
+    ) -> GpuResult<(SsilHistoryAdmission, Evaluation)> {
         let extent = raw_extent(view.viewport, depth.extent, ao);
         validate_viewport(view.viewport, depth.extent)?;
         if raw.extent != extent || raw.format != FORMAT || depth.format != DEPTH_FORMAT {
@@ -149,9 +147,7 @@ impl GtaoPipelines {
             ao.map_or(0.0, |ao| ao.intensity),
             jitter,
         )
-        .ok_or(WgpuRenderError::InvalidTarget(
-            "3D screen-space lighting requires a valid camera",
-        ))?;
+        .required("3D screen-space lighting requires a valid camera")?;
         uniform.half_resolution = u32::from(half);
         let history = if ssil.is_some() {
             history::OpaqueHistory::previous(context, view, temporal, neutral)?
@@ -186,11 +182,8 @@ impl GtaoPipelines {
             || (std::array::from_fn(|_| neutral.clone()), [None; 3]),
             |history| (history.views, history.residencies),
         );
-        let (uniform, uniform_alloc) = context.upload_buffer_with_allocation(
-            "nara_3d_gtao_view",
-            wgpu::BufferUsages::UNIFORM,
-            bytemuck::bytes_of(&uniform),
-        )?;
+        let (uniform, uniform_alloc) =
+            crate::gpu::bindings::uniform(context, "nara_3d_gtao_view", &uniform)?;
         self.prewarm(context.device, 0);
         let (pipeline, layout) = self.variants[0].as_ref().expect("prepared GTAO pipeline");
         let entries = [
@@ -246,7 +239,7 @@ impl GtaoPipelines {
             uniform_alloc,
             extent,
         }: Evaluation,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         validate_attachments(view.viewport, depth, raw, extent, filtered)?;
         self.prewarm(context.device, 1);
         let (pipeline, layout) = self.variants[1].as_ref().expect("prepared GTAO pipeline");
@@ -278,7 +271,7 @@ impl GtaoPipelines {
         inputs: history::OpaqueHistoryInputs<'_>,
         exposure: f32,
         neutral: &wgpu::TextureView,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         self.prewarm(context.device, 2);
         self.history
             .as_mut()
@@ -302,10 +295,7 @@ impl NormalPipelines {
     ) -> bool {
         let hit = self.pipeline.is_some();
         self.pipeline.get_or_insert_with(|| {
-            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(NORMAL),
-                source: wgpu::ShaderSource::Wgsl(GTAO().into()),
-            });
+            let shader = crate::gpu::bindings::shader(device, NORMAL, GTAO());
             let pipeline = create_pipeline(
                 device,
                 cache,
@@ -330,15 +320,8 @@ impl NormalPipelines {
         (view, jitter): (&ExtractedView, ViewJitter3d),
         (depth, normal): (GraphTexture<'_>, RenderTargetView<'_>),
         preserve: bool,
-    ) -> Result<(), WgpuRenderError> {
-        let settings = GtaoView::for_reconstruction(view, 0.0, 0.0, jitter).ok_or(
-            WgpuRenderError::InvalidTarget("3D normal reconstruction requires a valid camera"),
-        )?;
-        let (uniform, residency) = context.upload_buffer_with_allocation(
-            NORMAL,
-            wgpu::BufferUsages::UNIFORM,
-            bytemuck::bytes_of(&settings),
-        )?;
+    ) -> GpuResult {
+        let (uniform, residency) = normal_uniform(context, view, jitter)?;
         self.prewarm(context.device, context.pipeline_cache());
         let (pipeline, layout) = self.pipeline.as_ref().unwrap();
         let entries = [
@@ -351,16 +334,25 @@ impl NormalPipelines {
             (BindGroupKind::PostProcess, NORMAL, &entries),
             [Some(residency), depth.allocation_id],
         );
-        let mut raster =
-            begin_color_pass(context.encoder, normal.view, NORMAL, normal_load(preserve));
-        set_viewport(&mut raster, view.viewport);
-        raster.set_pipeline(pipeline);
-        raster.set_bind_group(0, &binding, &[]);
-        raster.draw(0..3, 0..1);
-        drop(raster);
-        context.record_draw_calls(1);
+        record_bound(
+            context,
+            (pipeline, NORMAL, normal_load(preserve)),
+            view.viewport,
+            &binding,
+            normal,
+        );
         Ok(())
     }
+}
+
+fn normal_uniform(
+    context: &mut RenderPassContext<'_>,
+    view: &ExtractedView,
+    jitter: ViewJitter3d,
+) -> GpuResult<(wgpu::Buffer, GpuAllocationId)> {
+    let settings = GtaoView::for_reconstruction(view, 0.0, 0.0, jitter)
+        .required("3D normal reconstruction requires a valid camera")?;
+    crate::gpu::bindings::uniform(context, NORMAL, &settings)
 }
 
 fn normal_load(preserve: bool) -> wgpu::LoadOp<wgpu::Color> {
@@ -439,7 +431,7 @@ fn validate_attachments(
     raw: RenderTargetView<'_>,
     extent: Extent2d,
     output: RenderTargetView<'_>,
-) -> Result<(), WgpuRenderError> {
+) -> GpuResult {
     validate_viewport(viewport, output.extent)?;
     if output.format != FORMAT
         || depth.format != DEPTH_FORMAT
@@ -461,14 +453,8 @@ fn record_bound(
     binding: &wgpu::BindGroup,
     output: RenderTargetView<'_>,
 ) {
-    {
-        let mut pass = begin_color_pass(context.encoder, output.view, label, load);
-        set_viewport(&mut pass, viewport);
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, binding, &[]);
-        pass.draw(0..3, 0..1);
-    }
-    context.record_draw_calls(1);
+    let color = color_attachment(output.view, load, None);
+    fullscreen(context, label, viewport, pipeline, binding, &[color]);
 }
 
 fn create_pipeline(
@@ -479,10 +465,7 @@ fn create_pipeline(
     fragment: &str,
     targets: &[Option<wgpu::ColorTargetState>],
 ) -> wgpu::RenderPipeline {
-    let group = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some(label),
-        entries: &layout_entries(fragment),
-    });
+    let group = crate::gpu::bindings::layout(device, label, &layout_entries(fragment));
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(label),
         bind_group_layouts: &[Some(&group)],
@@ -496,7 +479,7 @@ fn create_pipeline(
     .create(device)
 }
 
-fn layout_entries(fragment: &str) -> Vec<wgpu::BindGroupLayoutEntry> {
+pub(super) fn layout_entries(fragment: &str) -> Vec<wgpu::BindGroupLayoutEntry> {
     let stage = wgpu::ShaderStages::FRAGMENT;
     let uniform = wgpu::BufferBindingType::Uniform;
     let depth = depth_texture_entry(1, wgpu::TextureViewDimension::D2);

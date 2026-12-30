@@ -184,10 +184,8 @@ fn webgpu_core_stock_and_custom_pipeline_layouts() {
 
 #[test]
 fn raster_preflight_matches_stock_stage_visibility_without_requiring_compute() {
-    use crate::gpu::pipeline::{
-        RASTER_BUFFERS, RASTER_TEXTURES, check_raster_storage, geometry_entries,
-    };
-    use nara_render_core::gpu::WgpuRenderError;
+    use crate::gpu::pipeline::geometry_entries;
+    use nara_render_core::gpu::{PipelineRequirementViolation as Error, device_capability_limits};
     use wgpu::{BindingType, BufferBindingType, DownlevelFlags, ShaderStages};
     let geometry = geometry_entries();
     let lit_motion = PbrViewLayoutKey::new(PbrViewPass::LitMotion, false, false).entries();
@@ -208,9 +206,9 @@ fn raster_preflight_matches_stock_stage_visibility_without_requiring_compute() {
                 _ => {}
             }
         }
-        assert_eq!(buffers, RASTER_BUFFERS);
+        assert_eq!(buffers, 7);
         if stage == ShaderStages::FRAGMENT {
-            assert_eq!(textures, RASTER_TEXTURES);
+            assert_eq!(textures, 2);
         }
     }
     let flags = DownlevelFlags::VERTEX_STORAGE | DownlevelFlags::FRAGMENT_STORAGE;
@@ -219,16 +217,26 @@ fn raster_preflight_matches_stock_stage_visibility_without_requiring_compute() {
         max_storage_textures_per_shader_stage: 2,
         ..Default::default()
     };
-    check_raster_storage(&limits, flags).unwrap();
-    for partial in [
-        DownlevelFlags::VERTEX_STORAGE,
-        DownlevelFlags::FRAGMENT_STORAGE,
-    ] {
-        assert!(matches!(
-            check_raster_storage(&limits, partial),
-            Err(WgpuRenderError::Device(_))
-        ));
+    let mut req = Default::default();
+    for group in [geometry.as_slice(), &lit_motion] {
+        crate::gpu::binding_budget::add_group(&mut req, group);
     }
+    let check = |flags| {
+        req.check(&device_capability_limits(
+            &limits,
+            flags,
+            wgpu::Features::empty(),
+        ))
+    };
+    assert_eq!(check(flags), Ok(()));
+    assert_eq!(
+        check(DownlevelFlags::VERTEX_STORAGE),
+        Err(Error::FragmentStorage)
+    );
+    assert_eq!(
+        check(DownlevelFlags::FRAGMENT_STORAGE),
+        Err(Error::VertexStorage)
+    );
     for (buffers, textures) in [(0, 2), (4, 2), (5, 2), (6, 2), (7, 1)] {
         let limited = wgpu::Limits {
             max_storage_buffers_per_shader_stage: buffers,
@@ -236,8 +244,12 @@ fn raster_preflight_matches_stock_stage_visibility_without_requiring_compute() {
             ..Default::default()
         };
         assert!(matches!(
-            check_raster_storage(&limited, flags),
-            Err(WgpuRenderError::Capacity(_))
+            req.check(&device_capability_limits(
+                &limited,
+                flags,
+                wgpu::Features::empty()
+            )),
+            Err(Error::Stage(..))
         ));
     }
 }

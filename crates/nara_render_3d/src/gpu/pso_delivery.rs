@@ -1,3 +1,4 @@
+use crate::gpu::GpuResult;
 use std::{
     cell::RefCell,
     collections::{BTreeSet, HashMap, HashSet},
@@ -91,6 +92,81 @@ pub(super) enum Auxiliary {
     Normal,
     Exposure(usize),
     Scalar,
+}
+
+impl Auxiliary {
+    pub(super) fn prewarm(
+        self,
+        device: &mut super::DeviceData,
+        driven: &mut super::GpuDriven,
+        gpu: &GpuContext,
+        frame: u64,
+    ) -> Outcome {
+        use Auxiliary::*;
+        let pipelines = &mut device.pipelines;
+        let Some(name) = pipelines.admit_auxiliary(self) else {
+            return Outcome::Unsupported;
+        };
+        if matches!(self, Driven(_)) && driven.cull_limits().is_none()
+            || matches!(self, ShadowCull(_)) && driven.shadow_limits().is_none()
+        {
+            pipelines
+                .stats
+                .skipped
+                .insert(name, super::pipeline::PipelineSkip3d::Indirect);
+            return Outcome::Unsupported;
+        }
+        let cache = device.pipeline_cache.as_ref().or(gpu.pipeline_cache());
+        let start = nara_app::profiling::TraceInstant::now();
+        let d = gpu.device();
+        let cache_hit = match self {
+            Driven(i) => driven.prewarm_variant(d, cache, i),
+            ShadowCull(stage) => driven.prewarm_shadow_cull(d, cache, stage),
+            OitComposite(f, s) => device.oit.composite(d, cache, f, s).1,
+            SsrDelta => pipelines.ssr_delta_pipelines(d, cache).1,
+            SurfaceResolve(output) => {
+                output
+                    .resolve_pipeline(&mut device.surface_replay_resolve, d, cache)
+                    .1
+            }
+            Gtao(i) => device
+                .gtao
+                .get_or_insert_with(|| super::GtaoPipelines::new(d, cache))
+                .prewarm(d, i),
+            Motion(mode) => device.motion.prewarm_surface(d, cache, mode),
+            Normal => device.normal.prewarm(d, cache),
+            Exposure(i) => device
+                .auto_exposure
+                .get_or_insert_with(|| super::auto_exposure::Exposure::new(d, cache))
+                .prewarm(d, i),
+            FeatureSurface(n, v) => match device.normal.prewarm_feature(d, cache, n, v) {
+                Ok((_, hit)) => hit,
+                Err(_) => return Outcome::Unsupported,
+            },
+            MrtClear(f, mrt) => match pipelines.mrt_clear_entry(f, mrt, frame) {
+                Ok((_, _, hit)) => hit,
+                Err(_) => return Outcome::Failed,
+            },
+            Color(..) | DepthResolve | DepthClear | OutlineClear => {
+                let msaa = device
+                    .msaa
+                    .get_or_insert_with(|| super::MsaaPipelines::new(d, cache));
+                match self {
+                    Color(f, s, clear) => match msaa.prewarm_color(f, s, clear, frame) {
+                        Ok(hit) => hit,
+                        Err(_) => return Outcome::Failed,
+                    },
+                    DepthResolve => msaa.prewarm_depth(d),
+                    DepthClear => msaa.prewarm_depth_clear(d),
+                    _ => msaa.prewarm_outline_clear(d),
+                }
+            }
+            Scalar => device.images.prewarm_scalar_packer(d, cache),
+        };
+        let outcome = Outcome::Resident { cache_hit };
+        pipelines.effect_outcome(name, true, outcome, start.elapsed().as_nanos());
+        outcome
+    }
 }
 
 impl super::pipeline::ViewPrewarm {
@@ -420,7 +496,7 @@ impl Gpu3dPass {
         &mut self,
         gpu: &GpuContext,
         keys: HashSet<PipelineKey>,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         let frame = self.frame;
         if !self.starting_pso() {
             let pipelines = &mut self.device_data(gpu)?.pipelines;
@@ -461,7 +537,7 @@ impl Gpu3dPass {
         Ok(())
     }
 
-    pub(super) fn prewarm_incremental(&mut self, gpu: &GpuContext) -> Result<(), WgpuRenderError> {
+    pub(super) fn prewarm_incremental(&mut self, gpu: &GpuContext) -> GpuResult {
         self.advance_prewarm(
             gpu,
             if self.starting_pso() {
@@ -583,7 +659,7 @@ impl Gpu3dPass {
         &mut self,
         gpu: &GpuContext,
         budget: usize,
-    ) -> Result<Option<PsoPrewarmReport>, WgpuRenderError> {
+    ) -> GpuResult<Option<PsoPrewarmReport>> {
         self.advance_prewarm(gpu, Priority::BackgroundLazy, Some(budget))
     }
 
@@ -591,7 +667,7 @@ impl Gpu3dPass {
         &mut self,
         gpu: &GpuContext,
         budget: Option<usize>,
-    ) -> Result<Option<PsoPrewarmReport>, WgpuRenderError> {
+    ) -> GpuResult<Option<PsoPrewarmReport>> {
         self.advance_prewarm(gpu, Priority::StartupCritical, budget)
     }
 
@@ -600,7 +676,7 @@ impl Gpu3dPass {
         gpu: &GpuContext,
         priority: Priority,
         budget: Option<usize>,
-    ) -> Result<Option<PsoPrewarmReport>, WgpuRenderError> {
+    ) -> GpuResult<Option<PsoPrewarmReport>> {
         if self.startup_prewarm.is_none() {
             self.reset_device_epoch(gpu);
             return Ok(None);
@@ -674,7 +750,7 @@ impl Gpu3dPass {
             });
         }
         for &key in lane.auxiliary.get_mut().iter() {
-            if (key != Auxiliary::Scalar || gpu.capabilities().supports_compute_storage_textures())
+            if (!matches!(key, Auxiliary::Driven(_)) || self.driven.supports_indirect())
                 && (!matches!(key, Auxiliary::ShadowCull(_))
                     || self.driven.shadow_limits().is_some())
                 && lane.scheduled_auxiliary.insert(key)
@@ -751,9 +827,9 @@ impl Gpu3dPass {
                 target.pending.clear();
             }
             let device = self.gpu.as_mut().expect("prewarm initialized");
-            let pipelines = &mut device.pipelines;
+
             lane.recover();
-            pipelines.ensure_prewarm_capacity(&lane.capacity);
+            device.pipelines.ensure_prewarm_capacity(&lane.capacity);
             let mut report = lane.queue.step_retryable(budget, |item, allow_dispatch| {
                 let (key, pass) = match item {
                     PrewarmKey3d::Mesh(key, pass) => (key, pass),
@@ -762,97 +838,10 @@ impl Gpu3dPass {
                         if !allow_dispatch {
                             return Some(Outcome::Failed);
                         }
-                        let cache = device.pipeline_cache.as_ref().or(gpu.pipeline_cache());
-                        let start = nara_app::profiling::TraceInstant::now();
-                        let d = gpu.device();
-                        let (name, cache_hit) = match *key {
-                            Auxiliary::Driven(i) => {
-                                ("gpu_driven", self.driven.prewarm_variant(d, cache, i))
-                            }
-                            Auxiliary::ShadowCull(stage) => (
-                                "shadow_cull",
-                                self.driven.prewarm_shadow_cull(d, cache, stage),
-                            ),
-                            Auxiliary::OitComposite(format, samples) => (
-                                "oit_composite",
-                                device.oit.prewarm(d, cache, format, samples),
-                            ),
-                            Auxiliary::SsrDelta => {
-                                ("ssr_delta", pipelines.ssr_delta_pipelines(d, cache).1)
-                            }
-                            Auxiliary::SurfaceResolve(output) => (
-                                "surface_resolve",
-                                output
-                                    .resolve_pipeline(&mut device.surface_replay_resolve, d, cache)
-                                    .1,
-                            ),
-                            Auxiliary::Gtao(i) => (
-                                "gtao",
-                                device
-                                    .gtao
-                                    .get_or_insert_with(|| super::GtaoPipelines::new(d, cache))
-                                    .prewarm(d, i),
-                            ),
-                            Auxiliary::Motion(mode) => (
-                                "motion_surface",
-                                device.motion.prewarm_surface(d, cache, mode),
-                            ),
-                            Auxiliary::Normal => ("normal", device.normal.prewarm(d, cache)),
-                            Auxiliary::Exposure(index) => (
-                                "auto_exposure",
-                                device
-                                    .auto_exposure
-                                    .get_or_insert_with(|| {
-                                        super::auto_exposure::Exposure::new(d, cache)
-                                    })
-                                    .prewarm(d, index),
-                            ),
-                            Auxiliary::FeatureSurface(normal, velocity) => {
-                                match device.normal.prewarm_feature(d, cache, normal, velocity) {
-                                    Ok((_, hit)) => ("feature_surface", hit),
-                                    Err(_) => return Some(Outcome::Unsupported),
-                                }
-                            }
-                            Auxiliary::MrtClear(format, mrt) => {
-                                match pipelines.mrt_clear_pipeline(format, mrt, frame) {
-                                    Ok((_, hit)) => ("mrt_clear", hit),
-                                    Err(_) => return Some(Outcome::Failed),
-                                }
-                            }
-                            Auxiliary::Color(format, samples, clear) => match device
-                                .msaa
-                                .get_or_insert_with(|| super::MsaaPipelines::new(d, cache))
-                                .prewarm_color(format, samples, clear, frame)
-                            {
-                                Ok(hit) => ("msaa_color", hit),
-                                Err(_) => return Some(Outcome::Failed),
-                            },
-                            Auxiliary::DepthResolve
-                            | Auxiliary::DepthClear
-                            | Auxiliary::OutlineClear => {
-                                let msaa = device
-                                    .msaa
-                                    .get_or_insert_with(|| super::MsaaPipelines::new(d, cache));
-                                match *key {
-                                    Auxiliary::DepthResolve => {
-                                        ("depth_resolve", msaa.prewarm_depth(d))
-                                    }
-                                    Auxiliary::DepthClear => {
-                                        ("depth_clear", msaa.prewarm_depth_clear(d))
-                                    }
-                                    _ => ("outline_clear", msaa.prewarm_outline_clear(d)),
-                                }
-                            }
-                            Auxiliary::Scalar => (
-                                "scalar_packer",
-                                device.images.prewarm_scalar_packer(d, cache),
-                            ),
-                        };
-                        let outcome = Outcome::Resident { cache_hit };
-                        pipelines.effect_outcome(name, true, outcome, start.elapsed().as_nanos());
-                        return Some(outcome);
+                        return Some(key.prewarm(device, &mut self.driven, gpu, frame));
                     }
                     PrewarmKey3d::Effect(recipe) => {
+                        let pipelines = &mut device.pipelines;
                         let ctx = crate::EffectPsoContext3d {
                             per_sample_shading: gpu
                                 .adapter()
@@ -860,9 +849,7 @@ impl Gpu3dPass {
                                 .flags
                                 .contains(wgpu::DownlevelFlags::MULTISAMPLED_SHADING),
                             device: gpu.device(),
-                            scene_lighting_layout: Some(
-                                pipelines.view_layout(super::pipeline::PbrViewLayoutKey::LIT),
-                            ),
+                            scene_lighting_layout: pipelines.scene_layout(),
                             pipeline_cache: device.pipeline_cache.as_ref().or(gpu.pipeline_cache()),
                             allow_dispatch,
                         };
@@ -890,6 +877,7 @@ impl Gpu3dPass {
                         return Some(outcome);
                     }
                 };
+                let pipelines = &mut device.pipelines;
                 let physical = PipelineKey(*pass, key.clone());
                 if !allow_dispatch {
                     if pipelines.is_resident(&physical, frame) {
@@ -946,7 +934,7 @@ pub fn configure_pso_prewarm(
     world: &mut nara_ecs::World,
     manifest: Option<PsoManifest>,
     source: &RuntimeAssetSource,
-) -> Result<(), WgpuRenderError> {
+) -> GpuResult {
     let pass = world
         .get_non_send_mut::<RenderPassRegistry>()
         .and_then(|passes| {

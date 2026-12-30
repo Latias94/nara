@@ -13,40 +13,21 @@ struct RigidJob {
     local_bounds: Aabb3d,
 }
 
-fn precompute_rigid_chunk(jobs: &[RigidJob], out: &mut [PrecomputedRigid]) {
-    for (job, slot) in jobs.iter().zip(out) {
-        slot.data = DrawData::from_transform(job.transform, Vec3::ZERO);
-        if slot.data.is_some() {
-            slot.bounds = world_bounds(Some(job.local_bounds), job.transform, Vec3::ZERO);
-        }
-    }
-}
-
 fn precompute_rigid_jobs(jobs: &[RigidJob], out: &mut Vec<PrecomputedRigid>, allow_parallel: bool) {
-    out.clear();
-    out.resize_with(jobs.len(), PrecomputedRigid::default);
-    #[cfg(not(target_arch = "wasm32"))]
-    if allow_parallel && jobs.len() >= RIGID_EXTRACT_PAR_THRESHOLD {
-        nara_app::tasks::compute_pool().scope(|scope| {
-            for (job_chunk, out_chunk) in jobs
-                .chunks(RIGID_EXTRACT_CHUNK_SIZE)
-                .zip(out.chunks_mut(RIGID_EXTRACT_CHUNK_SIZE))
-            {
-                scope.spawn(async move {
-                    precompute_rigid_chunk(job_chunk, out_chunk);
-                });
-            }
-        });
-        return;
-    }
-    #[cfg(target_arch = "wasm32")]
-    let _ = allow_parallel;
-    for (job_chunk, out_chunk) in jobs
-        .chunks(RIGID_EXTRACT_CHUNK_SIZE)
-        .zip(out.chunks_mut(RIGID_EXTRACT_CHUNK_SIZE))
-    {
-        precompute_rigid_chunk(job_chunk, out_chunk);
-    }
+    crate::gpu::map_chunks(
+        jobs,
+        out,
+        RIGID_EXTRACT_CHUNK_SIZE,
+        allow_parallel && jobs.len() >= RIGID_EXTRACT_PAR_THRESHOLD,
+        |job| {
+            let data = DrawData::from_transform(job.transform, Vec3::ZERO);
+            let bounds = data
+                .as_ref()
+                .map(|_| world_bounds(Some(job.local_bounds), job.transform, Vec3::ZERO))
+                .unwrap_or_default();
+            PrecomputedRigid { data, bounds }
+        },
+    );
 }
 
 type MeshQuery = (
@@ -72,21 +53,7 @@ fn collect_changes<T: Component>(
     now: Tick,
     tables_cache: &mut HashMap<u32, CachedTable>,
 ) -> bool {
-    if column.is_none() {
-        *column = QueryState::try_new(world);
-    }
-    let Some(query) = column else { return true };
-    let Ok(tables) = query.contiguous_iter(world) else {
-        return false;
-    };
-    for (entities, values) in tables {
-        let (_, ticks) = ContiguousRef::split(values);
-        let id = world.entity(entities[0]).location().table_id.as_u32();
-        if let Some(cached) = tables_cache.get_mut(&id) {
-            cached.collect(ticks.changed(), since, now);
-        }
-    }
-    true
+    StaticMeshes::visit(column, tables_cache, world, since, now, |_, _, _| {})
 }
 
 #[derive(Default)]
@@ -191,6 +158,33 @@ impl StaticMeshes {
         since: Tick,
         now: Tick,
     ) -> bool {
+        Self::visit(
+            column,
+            cache,
+            world,
+            since,
+            now,
+            |rows, entities, values| {
+                for (row, (&entity, authored)) in entities.iter().zip(values).enumerate() {
+                    if rows.offsets[row] == rows.offsets[row + 1] {
+                        continue;
+                    }
+                    if differs(entity, authored, rows.offsets[row]) {
+                        rows.dirty.push(row);
+                    }
+                }
+            },
+        )
+    }
+
+    fn visit<T: Component>(
+        column: &mut Column<T>,
+        cache: &mut HashMap<u32, CachedTable>,
+        world: &World,
+        since: Tick,
+        now: Tick,
+        mut visit: impl FnMut(&mut CachedTable, &[Entity], &[T]),
+    ) -> bool {
         if column.is_none() {
             *column = QueryState::try_new(world);
         }
@@ -200,21 +194,13 @@ impl StaticMeshes {
         };
         for (entities, values) in tables {
             let id = world.entity(entities[0]).location().table_id.as_u32();
-            let Some(rows) = cache.get_mut(&id) else {
-                continue;
-            };
-            if rows.dynamic || rows.entities != entities {
-                continue;
-            }
-            let (values, ticks) = ContiguousRef::split(values);
-            rows.collect(ticks.changed(), since, now);
-            for (row, (&entity, authored)) in entities.iter().zip(values).enumerate() {
-                if rows.offsets[row] == rows.offsets[row + 1] {
-                    continue;
-                }
-                if differs(entity, authored, rows.offsets[row]) {
-                    rows.dirty.push(row);
-                }
+            if let Some(rows) = cache.get_mut(&id)
+                && !rows.dynamic
+                && rows.entities == entities
+            {
+                let (values, ticks) = ContiguousRef::split(values);
+                rows.collect(ticks.changed(), since, now);
+                visit(rows, entities, values);
             }
         }
         true
@@ -515,9 +501,7 @@ impl InstanceTable {
             let Some(mesh) = self.mesh_snapshots.resolve(world, &mesh.0) else {
                 return Ok(false);
             };
-            let transform = world
-                .get_resource::<CameraPresentationPoses>()
-                .map_or_else(|| transform.affine(), |poses| poses.resolve(id, transform));
+            let transform = crate::gpu::presentation_pose(world, id, transform);
             (mesh, transform, None)
         };
         self.commit_draw(

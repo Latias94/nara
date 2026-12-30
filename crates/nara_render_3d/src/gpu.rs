@@ -14,6 +14,63 @@ use nara_render_core::{
     },
 };
 
+type GpuResult<T = ()> = Result<T, WgpuRenderError>;
+
+/// A missing resource promised by the view plan is a target error.
+trait Required<T> {
+    fn required(self, reason: &'static str) -> GpuResult<T>;
+}
+
+impl<T> Required<T> for Option<T> {
+    fn required(self, reason: &'static str) -> GpuResult<T> {
+        self.ok_or(WgpuRenderError::InvalidTarget(reason))
+    }
+}
+
+fn presentation_pose(
+    world: &nara_ecs::World,
+    entity: Entity,
+    transform: &nara_scene::spatial::GlobalTransform,
+) -> nara_core::Affine3A {
+    world
+        .get_resource::<nara_render_data::CameraPresentationPoses>()
+        .map_or_else(
+            || transform.affine(),
+            |poses| poses.resolve(entity, transform),
+        )
+}
+
+/// The same ordered partition is used by parallel extraction and serial Wasm.
+fn map_chunks<T: Sync, U: Default + Send>(
+    input: &[T],
+    out: &mut Vec<U>,
+    chunk: usize,
+    parallel: bool,
+    evaluate: impl Fn(&T) -> U + Sync,
+) {
+    out.clear();
+    out.resize_with(input.len(), U::default);
+    let fill = |(src, dst): (&[T], &mut [U])| {
+        for (from, to) in src.iter().zip(dst) {
+            *to = evaluate(from);
+        }
+    };
+    let chunks = input.chunks(chunk).zip(out.chunks_mut(chunk));
+    #[cfg(not(target_arch = "wasm32"))]
+    if parallel {
+        let fill = &fill;
+        nara_app::tasks::compute_pool().scope(|scope| {
+            for pair in chunks {
+                scope.spawn(async move { fill(pair) });
+            }
+        });
+        return;
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = parallel;
+    chunks.for_each(fill);
+}
+
 mod auto_exposure;
 mod binding_budget;
 mod bindings;
@@ -107,7 +164,7 @@ pub use nara_render_core::gpu::{PsoPrewarmOutcome, PsoPrewarmReport};
 pub use nara_render_settings::{BindlessAdmissionStats, MaterialSubmissionStats};
 use pipeline::{DEPTH_FORMAT, MaterialRequests, Pipelines};
 pub use pipeline::{
-    PbrSpecialization, PbrSpecializationPolicy, PsoPrewarmDemand, PsoPrewarmTarget,
+    PbrSpecialization, PbrSpecializationPolicy, PipelineSkip3d, PsoPrewarmDemand, PsoPrewarmTarget,
 };
 use pso_delivery::StartupPrewarm;
 pub use pso_delivery::configure_pso_prewarm;
@@ -149,6 +206,8 @@ pub struct Gpu3dPass {
     depth_effect_diagnostics: Vec<DepthEffectDiagnostics>,
     has_hdr_format: bool,
     view_support: scene::ViewSupport,
+    view_skips:
+        view_pass::PlanState<std::collections::BTreeMap<&'static str, pipeline::PipelineSkip3d>>,
     #[cfg(test)]
     force_bindful: bool,
     frame: u64,
@@ -269,7 +328,7 @@ impl Gpu3dPass {
         manifest: &PsoManifest,
         target: &PsoPrewarmTarget,
         resolve_shader: impl Fn(AssetProductRef) -> Option<&'a Shader3dAsset>,
-    ) -> Result<PsoPrewarmReport, WgpuRenderError> {
+    ) -> GpuResult<PsoPrewarmReport> {
         self.prewarm_pso_view(context, manifest, target, None, resolve_shader)
     }
 
@@ -282,7 +341,7 @@ impl Gpu3dPass {
         target: &PsoPrewarmTarget,
         demand: Option<PsoPrewarmDemand>,
         resolve_shader: impl Fn(AssetProductRef) -> Option<&'a Shader3dAsset>,
-    ) -> Result<PsoPrewarmReport, WgpuRenderError> {
+    ) -> GpuResult<PsoPrewarmReport> {
         self.prewarm_pso_views(
             context,
             [(manifest, target.clone(), demand)],
@@ -296,7 +355,7 @@ impl Gpu3dPass {
         context: &GpuContext,
         views: impl IntoIterator<Item = (&'m PsoManifest, PsoPrewarmTarget, Option<PsoPrewarmDemand>)>,
         resolve_shader: impl Fn(AssetProductRef) -> Option<&'a Shader3dAsset>,
-    ) -> Result<PsoPrewarmReport, WgpuRenderError> {
+    ) -> GpuResult<PsoPrewarmReport> {
         let start = nara_app::profiling::TraceInstant::now();
         let mut plan = pipeline::WarmPlan::new(self.specialization_policy);
         for (manifest, target, demand) in views {
@@ -325,7 +384,7 @@ impl Gpu3dPass {
         entries: &[nara_pbr_shader::PsoManifestEntry],
         target: &PsoPrewarmTarget,
         demand: Option<PsoPrewarmDemand>,
-    ) -> Result<bool, WgpuRenderError> {
+    ) -> GpuResult<bool> {
         let frame = self.frame;
         if context.is_lost() {
             return Err(WgpuRenderError::DeviceLost);
@@ -339,74 +398,45 @@ impl Gpu3dPass {
                 entry.passes.contains(nara_pbr_shader::PsoPassMask::MESH)
                     && entry.alpha.blend().is_none()
             });
-        if warm_opaque && demand.is_none_or(|d| d.indirect) {
-            self.driven
-                .prewarm_culling(context.device(), context.pipeline_cache());
-        }
+        use pso_delivery::Auxiliary::*;
         let gpu = self.gpu.as_mut().expect("3D device data initialized");
         gpu.pipelines.poll_groups(frame);
-        let pipeline_cache = gpu.pipeline_cache.as_ref().or(context.pipeline_cache());
         let view = pipeline::ViewPrewarm::for_manifest(entries, demand);
-        if view.shadow_cull && !target.sample_counts.is_empty() && !target.color_formats.is_empty()
-        {
-            for stage in gpu_driven::ShadowCullStage::ALL {
-                self.driven
-                    .prewarm_shadow_cull(context.device(), pipeline_cache, stage);
-            }
-        }
-        if view.oit {
-            for &format in &target.color_formats {
-                for &samples in &target.sample_counts {
-                    gpu.oit
-                        .prewarm(context.device(), pipeline_cache, format, samples.count());
-                }
-            }
-        }
-        if target.sample_counts.contains(&MsaaSamples::X4) && !target.color_formats.is_empty() {
-            if view.surface_resolve {
-                for output in [
-                    reflectance::SurfaceReplay::Reflectance,
-                    reflectance::SurfaceReplay::Normals,
-                ] {
-                    output.resolve_pipeline(
-                        &mut gpu.surface_replay_resolve,
-                        context.device(),
-                        pipeline_cache,
-                    );
-                }
-            }
-            gpu.msaa
-                .get_or_insert_with(|| MsaaPipelines::new(context.device(), pipeline_cache))
-                .prewarm_depth(context.device());
-            if demand.is_none_or(|d| d.mrt.velocity) {
-                for mode in [motion::Fullscreen::SurfaceMsaa, motion::Fullscreen::Resolve] {
-                    gpu.motion
-                        .prewarm_surface(context.device(), pipeline_cache, mode);
+        let mut steps = std::collections::HashSet::new();
+        let velocity = demand.is_none_or(|d| d.mrt.velocity);
+        for &format in &target.color_formats {
+            for &samples in &target.sample_counts {
+                view.steps(format, samples, |key| {
+                    steps.insert(key);
+                });
+                if samples == MsaaSamples::X4 {
+                    steps.insert(DepthResolve);
+                    if velocity {
+                        steps.extend([
+                            Motion(motion::Fullscreen::SurfaceMsaa),
+                            Motion(motion::Fullscreen::Resolve),
+                        ]);
+                    }
                 }
             }
         }
         if warm_opaque {
-            if context.capabilities().supports_compute_storage_textures()
-                && entries
-                    .iter()
-                    .any(|entry| entry.tier == nara_pbr_shader::MaterialLayoutTier::FullPbr)
+            if indirect && demand.is_none_or(|d| d.indirect) {
+                steps.extend((0..7).map(Driven));
+            }
+            if entries
+                .iter()
+                .any(|e| e.tier == nara_pbr_shader::MaterialLayoutTier::FullPbr)
             {
-                gpu.images
-                    .prewarm_scalar_packer(context.device(), pipeline_cache);
+                steps.insert(Scalar);
             }
-            if demand.is_none_or(|view| view.mrt.velocity) {
-                gpu.motion.prewarm_surface(
-                    context.device(),
-                    pipeline_cache,
-                    motion::Fullscreen::Surface,
-                );
+            if velocity {
+                steps.insert(Motion(motion::Fullscreen::Surface));
             }
-            let gtao = gpu
-                .gtao
-                .get_or_insert_with(|| GtaoPipelines::new(context.device(), pipeline_cache));
-            for i in 0..3 {
-                gtao.prewarm(context.device(), i);
-            }
+            steps.extend((0..3).map(Gtao));
+        }
+        for step in steps {
+            step.prewarm(gpu, &mut self.driven, context, frame);
         }
         Ok(indirect)
     }
@@ -580,7 +610,7 @@ impl Gpu3dPass {
         }
     }
 
-    fn device_data(&mut self, context: &GpuContext) -> Result<&mut DeviceData, WgpuRenderError> {
+    fn device_data(&mut self, context: &GpuContext) -> GpuResult<&mut DeviceData> {
         self.reset_device_epoch(context);
         if let Some(ref mut gpu) = self.gpu {
             return Ok(gpu);
@@ -694,15 +724,8 @@ struct DeviceData {
 }
 
 impl DeviceData {
-    fn new(
-        context: &GpuContext,
-        pipeline_cache: Option<wgpu::PipelineCache>,
-    ) -> Result<Self, WgpuRenderError> {
+    fn new(context: &GpuContext, pipeline_cache: Option<wgpu::PipelineCache>) -> GpuResult<Self> {
         let device = context.device();
-        pipeline::check_raster_storage(
-            &device.limits(),
-            context.adapter().get_downlevel_capabilities().flags,
-        )?;
         Ok(Self {
             epoch: context.epoch(),
             device: device.clone(),

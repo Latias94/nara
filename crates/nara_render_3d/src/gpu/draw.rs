@@ -1,3 +1,4 @@
+use crate::gpu::GpuResult;
 use nara_render_core::gpu::mesh_asset::{AuxVertex, PooledMesh, index_ranges};
 use std::ops::Range;
 
@@ -36,6 +37,23 @@ impl<'a> MeshDrawContext<'a> {
     }
 }
 
+impl DrawPass {
+    pub(super) const OIT_OUTLINE: Self =
+        Self::MToonOutline(super::oit::ACCUM_FORMAT, MsaaSamples::Off, DrawLayer::Oit);
+
+    pub(super) fn outline(
+        format: wgpu::TextureFormat,
+        samples: MsaaSamples,
+        layer: DrawLayer,
+    ) -> Self {
+        if layer == DrawLayer::Oit {
+            Self::OIT_OUTLINE
+        } else {
+            Self::MToonOutline(format, samples, layer)
+        }
+    }
+}
+
 impl DeviceData {
     pub(super) fn command(
         &mut self,
@@ -52,7 +70,7 @@ impl DeviceData {
         pass: DrawPass,
         scene_color: SceneColorViews<'_>,
         indirect: bool,
-    ) -> Result<DrawCommand, WgpuRenderError> {
+    ) -> GpuResult<DrawCommand> {
         let draw = &scene.instances.draws[index];
         let material = scene.instances.materials.get(draw.material);
         let motion = matches!(pass, DrawPass::Motion(..))
@@ -146,7 +164,7 @@ impl DeviceData {
         batch: &DrawBatch,
         pass: DrawPass,
         scene_color: SceneColorViews<'_>,
-    ) -> Result<DrawCommand, WgpuRenderError> {
+    ) -> GpuResult<DrawCommand> {
         let indirect = batch.indirect.is_some() && record.indirect.is_some();
         let draw = record.mesh_draw_context();
         let mut command = self.command(context, draw, batch.draw, pass, scene_color, indirect)?;
@@ -162,7 +180,7 @@ impl DeviceData {
                 .is_empty()
         {
             let start = batch.instances.start;
-            let slots = &record.draw_indices[start as usize..batch.instances.end as usize];
+            let slots = batch.slots(record.draw_indices);
             if self.pre_skin.has_streams(slots) {
                 debug_assert_eq!(batch.draw, slots[0] as usize);
                 let tail = slots[1..]
@@ -184,7 +202,7 @@ impl DeviceData {
         batches: impl IntoIterator<Item = &'a DrawBatch>,
         pass: DrawPass,
         scene_color: SceneColorViews<'_>,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         let batches = batches.into_iter();
         self.commands.clear();
         self.commands
@@ -243,7 +261,7 @@ impl DeviceData {
         pass: DrawPass,
         scene_color: SceneColorViews<'_>,
         transparent_outlines: Option<DrawPass>,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         let Some(outline_pass) = transparent_outlines else {
             return self.prepare_commands(context, record, batches, pass, scene_color);
         };
@@ -257,20 +275,18 @@ impl DeviceData {
             .map_err(|_| WgpuRenderError::Capacity("3D draw commands"))?;
         for (batch_index, batch) in batches.iter().enumerate() {
             let has_outline = has_mtoon_outline_draw(record.scene, record.batches.shading, batch);
+            let mut push = |kind| -> GpuResult {
+                let mut command = self.batch_command(context, record, batch, kind, scene_color)?;
+                command.batch = batch_index;
+                self.commands.push(command);
+                Ok(())
+            };
             if has_outline && outline_first {
-                let mut outline =
-                    self.batch_command(context, record, batch, outline_pass, scene_color)?;
-                outline.batch = batch_index;
-                self.commands.push(outline);
+                push(outline_pass)?;
             }
-            let mut body = self.batch_command(context, record, batch, pass, scene_color)?;
-            body.batch = batch_index;
-            self.commands.push(body);
+            push(pass)?;
             if has_outline && !outline_first {
-                let mut outline =
-                    self.batch_command(context, record, batch, outline_pass, scene_color)?;
-                outline.batch = batch_index;
-                self.commands.push(outline);
+                push(outline_pass)?;
             }
         }
         Ok(())
@@ -485,13 +501,7 @@ impl DrawCommand {
                 }
             }
         }
-        let mut draws = 0;
-        for range in index_ranges(&scene.instances.draws[self.index].mesh.0) {
-            state.stats.direct_draw_calls += 1;
-            pass.draw_indexed(range, 0, instances.clone());
-            draws += 1;
-        }
-        draws
+        self.draw_bound_lod(state, pass, scene, instances, 0)
     }
 
     // The third extra mesh is reserved for C2 and never participates in distance LOD.
@@ -499,7 +509,7 @@ impl DrawCommand {
         &mut self,
         context: &mut RenderPassContext<'_>,
         scene: &Scene,
-    ) -> Result<f32, WgpuRenderError> {
+    ) -> GpuResult<f32> {
         let draw = &scene.instances.draws[self.index];
         if draw.multi.is_some()
             && let Some(proxy) = scene.instances.shadow_proxy(draw.entity)

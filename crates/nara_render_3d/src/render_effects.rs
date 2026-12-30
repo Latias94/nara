@@ -107,6 +107,29 @@ pub trait SortedTransparency3d: 'static {
     fn draw_before(&mut self, pass: &mut wgpu::RenderPass<'_>, depth: f32) -> usize;
 }
 
+// Features and effects expose the same optional prewarm contract.
+macro_rules! effect_pso_hooks {
+    () => {
+        fn collect_pso_recipes(
+            &self,
+            _view: &crate::EffectPsoView3d,
+            _out: &mut Vec<crate::EffectPsoRecipeKey3d>,
+        ) {
+        }
+        fn prewarm_pso(
+            &mut self,
+            _ctx: &crate::EffectPsoContext3d<'_>,
+            _recipe: &crate::EffectPsoRecipeKey3d,
+        ) -> crate::PsoPrewarmOutcome {
+            crate::PsoPrewarmOutcome::Unsupported
+        }
+        fn pso_shader_fingerprint(&self) -> [u8; 32] {
+            [0; 32]
+        }
+    };
+}
+pub(crate) use effect_pso_hooks;
+
 /// Optional raster effects with positions fixed by the scene color and depth graph.
 /// Decals project onto opaque depth before scene-color sampling. Sorted transparency
 /// draws into the stock transparent pass with matching color and read-only reverse-Z depth.
@@ -137,22 +160,7 @@ pub trait RenderEffects3d: Send + Sync + 'static {
         self.needs_scene_lighting_for_target(view.target)
     }
 
-    fn collect_pso_recipes(
-        &self,
-        _view: &crate::EffectPsoView3d,
-        _out: &mut Vec<crate::EffectPsoRecipeKey3d>,
-    ) {
-    }
-    fn prewarm_pso(
-        &mut self,
-        _ctx: &crate::EffectPsoContext3d<'_>,
-        _recipe: &crate::EffectPsoRecipeKey3d,
-    ) -> crate::PsoPrewarmOutcome {
-        crate::PsoPrewarmOutcome::Unsupported
-    }
-    fn pso_shader_fingerprint(&self) -> [u8; 32] {
-        [0; 32]
-    }
+    effect_pso_hooks!();
     fn begin_frame(&mut self, frame: u64, targets: &[&RenderFramePacket]);
     fn abort_frame(&mut self);
     fn clear_caches(&mut self);

@@ -557,7 +557,7 @@ impl Pipelines {
         for (key, group) in groups {
             let passes = group.passes.clone();
             let failed = report.failed;
-            self.prewarm_group(key.clone(), group, frame, &mut report);
+            self.prewarm_group(key.clone(), group, frame, &mut report, capacity);
             if report.failed != failed {
                 for pass in passes {
                     let physical = key.clone().physical(pass);
@@ -609,7 +609,7 @@ impl Pipelines {
             self.telemetry.hit(pass, key.digest());
             return Outcome::Resident { cache_hit: true };
         }
-        if key.digest().is_some() && shader.is_none() {
+        if key.digest().is_some() && shader.is_none() || self.admit(pass, &key, shader).is_err() {
             return Outcome::Unsupported;
         }
         let mut passes = HashSet::from([pass]);
@@ -635,7 +635,29 @@ impl Pipelines {
         mut group: WarmGroup<'_>,
         frame: u64,
         report: &mut PsoPrewarmReport,
+        capacity: &mut WarmCapacity,
     ) {
+        group.passes.retain(|&pass| {
+            let supported = self.admit(pass, &key, group.shader).is_ok();
+            if !supported {
+                capacity.reject(key.clone().physical(pass));
+                let invalid_color = pass
+                    .targets()
+                    .1
+                    .into_iter()
+                    .flatten()
+                    .any(|t| t.format.is_depth_stencil_format());
+                report.record(
+                    if invalid_color {
+                        Outcome::Failed
+                    } else {
+                        Outcome::Unsupported
+                    },
+                    1,
+                );
+            }
+            supported
+        });
         let count = group.passes.len();
         group.passes.retain(|&pass| {
             let hit = self
@@ -784,16 +806,7 @@ fn expand(
                     add(DrawPass::Oit, false, false, false);
                 }
                 if outline {
-                    add(
-                        DrawPass::MToonOutline(
-                            crate::gpu::oit::ACCUM_FORMAT,
-                            MsaaSamples::Off,
-                            DrawLayer::Oit,
-                        ),
-                        false,
-                        false,
-                        false,
-                    );
+                    add(DrawPass::OIT_OUTLINE, false, false, false);
                 }
             }
             for &samples in &target.sample_counts {

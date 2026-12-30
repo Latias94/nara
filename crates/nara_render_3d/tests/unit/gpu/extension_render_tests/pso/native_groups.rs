@@ -518,7 +518,7 @@ fn prewarm_missing_replay_blocks_custom_promotion_until_validation_and_live_mrt_
             false,
         ));
     }
-    assert!(!active.covers(&shader, &passes, true));
+    assert!(!active.covers(&shader, &passes, true, &pipelines));
     assert!(
         pipelines
             .material_group(GroupShader::Live(&shader), &passes, Some(&active), 2)
@@ -532,7 +532,7 @@ fn prewarm_missing_replay_blocks_custom_promotion_until_validation_and_live_mrt_
     else {
         panic!()
     };
-    assert!(next.covers(&shader, &passes, true));
+    assert!(next.covers(&shader, &passes, true, &pipelines));
     assert_eq!(next.passes.len(), 6);
     assert_eq!(pipelines.creations.get(), 6);
 }

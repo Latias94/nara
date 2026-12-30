@@ -1,4 +1,5 @@
 use super::*;
+use crate::gpu::GpuResult;
 use crate::gpu::{
     ViewBatches, motion,
     pipeline::{DEPTH_FORMAT, OUTLINE_FORMAT},
@@ -99,7 +100,7 @@ pub(super) fn plan_motion(
     scene_color: Option<GraphTextureHandle>,
     preserves_outside: bool,
     mut reads: Vec<GraphTextureHandle>,
-) -> Result<(), WgpuRenderError> {
+) -> GpuResult {
     let descriptor = PooledTextureDescriptor::target(graph.extent(), motion::FORMAT);
     let (velocity, prior) = plan_attachment(
         graph,
@@ -161,7 +162,7 @@ pub(super) fn plan_depth(
     shared: bool,
     load: bool,
     (mut reads, mut writes): (Vec<GraphTextureHandle>, Vec<GraphTextureHandle>),
-) -> Result<GraphTextureHandle, WgpuRenderError> {
+) -> GpuResult<GraphTextureHandle> {
     let (depth, prior) = plan_attachment(
         graph,
         Render3dShared::DEPTH_LABEL,
@@ -195,7 +196,7 @@ pub(super) fn plan_depth_resolve(
     sampled: bool,
     shared: bool,
     load: bool,
-) -> Result<GraphTextureHandle, WgpuRenderError> {
+) -> GpuResult<GraphTextureHandle> {
     renderer.plan_step(Auxiliary::DepthResolve);
     let (resolved, prior) = plan_attachment(
         graph,
@@ -233,7 +234,7 @@ pub(super) fn plan_normals(
     graph: &mut ViewGraph<'_>,
     depth: GraphTextureHandle,
     load: bool,
-) -> Result<GraphTextureHandle, WgpuRenderError> {
+) -> GpuResult<GraphTextureHandle> {
     renderer.plan_step(Auxiliary::Normal);
     let (normals, prior) = plan_attachment(
         graph,
@@ -288,17 +289,9 @@ pub(super) fn plan_reflectance(
     samples: MsaaSamples,
     center_depth: Option<GraphTextureHandle>,
     reads: impl Iterator<Item = GraphTextureHandle>,
-) -> Result<(), WgpuRenderError> {
-    let labels = [
-        Render3dShared::SSR_SURFACE_LABEL,
-        Render3dShared::SSR_F0_LABEL,
-        Render3dShared::SSR_ENVIRONMENT_LABEL,
-    ];
-    let keys = [
-        texture::SSR_SURFACE,
-        texture::SSR_F0,
-        texture::SSR_ENVIRONMENT,
-    ];
+) -> GpuResult {
+    let labels = Render3dShared::SSR_COLORS;
+    let keys = labels.map(|name| GraphResourceKey::new("nara.3d", name));
     let reads: Vec<_> = reads.collect();
     let extent = graph.extent();
     let mut targets = labels
@@ -344,7 +337,7 @@ pub(super) fn plan_attachment(
     descriptor: PooledTextureDescriptor,
     shared: bool,
     load: bool,
-) -> Result<(GraphTextureHandle, Option<GraphTextureHandle>), WgpuRenderError> {
+) -> GpuResult<(GraphTextureHandle, Option<GraphTextureHandle>)> {
     if !shared {
         return Ok((graph.transient(key, descriptor), None));
     }
@@ -379,7 +372,7 @@ pub(super) fn plan_outline(
     scene_color: Option<GraphTextureHandle>,
     multisampled: bool,
     replace: bool,
-) -> Result<(), WgpuRenderError> {
+) -> GpuResult {
     let extent = graph.extent();
     let (mut prior, first) = graph.shared_transient(
         Outline3d::MASK_LABEL,

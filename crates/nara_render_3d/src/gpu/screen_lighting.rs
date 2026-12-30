@@ -1,6 +1,7 @@
+use crate::gpu::GpuResult;
 use nara_render_core::{
     Extent2d,
-    gpu::{PooledTextureDescriptor, ViewPassResources, WgpuRenderError},
+    gpu::{PooledTextureDescriptor, ViewPassResources},
 };
 
 use super::schedule::texture;
@@ -58,20 +59,12 @@ pub struct ScreenLightingFallbacks {
 impl ScreenLightingFallbacks {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let make = |label, format, usage, bytes: &[u8]| {
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d {
-                    width: 1,
-                    height: 1,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
+            let texture = device.create_texture(&crate::gpu::bindings::texture(
+                label,
+                wgpu::Extent3d::default(),
                 format,
-                usage: usage | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
+                usage | wgpu::TextureUsages::COPY_DST,
+            ));
             queue.write_texture(
                 texture.as_image_copy(),
                 bytes,
@@ -111,7 +104,7 @@ pub(super) fn indirect_key(
 pub(super) fn feature_inputs<'a>(
     view: &mut RenderFeature3dView<'a>,
     graph: ViewPassResources<'a>,
-) -> Result<(), WgpuRenderError> {
+) -> GpuResult {
     if let Some(key) = indirect_key(graph) {
         let indirect = graph.read(key)?;
         view.screen_indirect_ao = Some(indirect.target.view);

@@ -1,4 +1,5 @@
 use super::schedule::texture;
+use crate::gpu::GpuResult;
 use nara_render_core::gpu::{
     DirtyRangePolicy, FrameUploadBuilder, GpuAllocationId, ResidentBuffer, mesh_asset::MeshKey,
 };
@@ -119,7 +120,7 @@ impl SkinUniforms {
         self.offsets.clear();
     }
 
-    fn capture(&mut self, joints: &[Matrix], draw: &mut DrawData) -> Result<(), WgpuRenderError> {
+    fn capture(&mut self, joints: &[Matrix], draw: &mut DrawData) -> GpuResult {
         if draw.skin_count == 0 {
             draw.skin_offset = 0;
             return Ok(());
@@ -156,7 +157,7 @@ fn pose_key(draw: &super::instances::Draw) -> PoseKey {
     )
 }
 
-fn history_size(joints: u64, appearances: u64, limit: u64) -> Result<u64, WgpuRenderError> {
+fn history_size(joints: u64, appearances: u64, limit: u64) -> GpuResult<u64> {
     joints
         .checked_add(appearances)
         .and_then(|bytes| bytes.checked_next_multiple_of(size_of::<Matrix>() as u64))
@@ -172,7 +173,7 @@ impl Snapshot {
         context: &mut RenderPassContext<'_>,
         source: &wgpu::Buffer,
         bytes: u64,
-    ) -> Result<usize, WgpuRenderError> {
+    ) -> GpuResult<usize> {
         let joints = bytemuck::cast_slice(&self.skin.matrices);
         let limits = context.device.limits();
         let limit = limits
@@ -180,12 +181,12 @@ impl Snapshot {
             .min(limits.max_buffer_size);
         let needed = history_size(joints.len() as u64, bytes, limit)?;
         if self.displacement.as_ref().is_none_or(|b| b.size() < needed) {
-            self.displacement = Some(context.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("nara_3d_displacement_history"),
-                size: needed.next_power_of_two().min(limit),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }));
+            self.displacement = Some(crate::gpu::bindings::buffer(
+                context,
+                "nara_3d_displacement_history",
+                needed.next_power_of_two().min(limit),
+                crate::gpu::bindings::STORAGE_UPLOAD,
+            ));
         }
         let buffer = self.displacement.as_ref().unwrap();
         if !joints.is_empty() {
@@ -417,7 +418,7 @@ impl MotionFrame {
         views: &HashMap<RenderViewId, ViewSettings>,
         table: &mut InstanceTable,
         draws: &ViewDraws,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         self.previous_morphs.clear();
         table.morph.reset_previous();
         let current_words = table.morph.words.len();
@@ -487,7 +488,7 @@ impl MotionFrame {
         draws: Option<(&InstanceTable, &[u32], u32)>,
         appearances: Option<&wgpu::Buffer>,
         pipelines: &Pipelines,
-    ) -> Result<MotionUpload, WgpuRenderError> {
+    ) -> GpuResult<MotionUpload> {
         let mut next = self.history.take_recycled(view.id).unwrap_or_default();
         next.frame = self.history.recording;
         next.meshes.clear();
@@ -808,7 +809,7 @@ impl PoseBuffer {
         frame: u64,
         data: &[DrawData],
         revisions: &[u64],
-    ) -> Result<&wgpu::Buffer, WgpuRenderError> {
+    ) -> GpuResult<&wgpu::Buffer> {
         self.used = frame;
         let bytes = std::mem::size_of_val(data) as u64;
         let limits = context.device.limits();
@@ -847,7 +848,7 @@ impl PoseMirror {
         data: &[DrawData],
         revisions: &[u64],
         mut write: impl FnMut(u64, &[u8]),
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         self.resident
             .try_reserve(data.len().saturating_sub(self.resident.len()))
             .map_err(|_| HISTORY_CAPACITY)?;
@@ -916,12 +917,11 @@ impl MotionPipelines {
     ) {
         self.fullscreen[mode as usize].get_or_insert_with(|| {
             let shader = self.shader.get_or_insert_with(|| {
-                device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("nara_3d_motion_fullscreen"),
-                    source: wgpu::ShaderSource::Wgsl(
-                        crate::shader::builtin::MOTION_FULLSCREEN().into(),
-                    ),
-                })
+                crate::gpu::bindings::shader(
+                    device,
+                    "nara_3d_motion_fullscreen",
+                    crate::shader::builtin::MOTION_FULLSCREEN(),
+                )
             });
             let pipeline = fullscreen_pipeline(device, cache, shader, mode);
             let layout = pipeline.get_bind_group_layout(0);
@@ -958,7 +958,7 @@ impl MotionPipelines {
         context: &mut RenderPassContext<'_>,
         view: &ExtractedView,
         graph: ViewPassResources<'_>,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         let velocity = graph.read(texture::VELOCITY_SAMPLES)?;
         let depth = graph.read(texture::DEPTH)?;
         let (pipeline, group) = self.fullscreen(
@@ -970,17 +970,14 @@ impl MotionPipelines {
             ],
             [velocity.allocation_id, depth.allocation_id],
         );
-        let mut pass = begin_motion(
+        record_fullscreen(
             context,
-            graph.write(texture::VELOCITY)?.target.view,
-            None,
-            graph.read(texture::PREVIOUS_VELOCITY).is_ok(),
-        );
-        set_viewport(&mut pass, view.viewport);
-        draw_fullscreen(&mut pass, &pipeline, &group);
-        drop(pass);
-        context.record_draw_calls(1);
-        Ok(())
+            view,
+            graph,
+            texture::PREVIOUS_VELOCITY,
+            pipeline,
+            group,
+        )
     }
 }
 
@@ -992,7 +989,7 @@ impl DeviceData {
         graph: ViewPassResources<'_>,
         inputs: MotionInputs,
         motion: &mut MotionFrame,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         let upload = motion.upload(context, view, inputs, None, None, &self.pipelines)?;
         let (pipeline, group) = self.motion.fullscreen(
             context,
@@ -1000,17 +997,7 @@ impl DeviceData {
             &[upload.uniform.entry(VIEW_BINDING, &upload.buffer)],
             [Some(upload.residency), None],
         );
-        let mut pass = begin_motion(
-            context,
-            graph.write(texture::VELOCITY)?.target.view,
-            None,
-            graph.read(texture::VELOCITY).is_ok(),
-        );
-        set_viewport(&mut pass, view.viewport);
-        draw_fullscreen(&mut pass, &pipeline, &group);
-        drop(pass);
-        context.record_draw_calls(1);
-        Ok(())
+        record_fullscreen(context, view, graph, texture::VELOCITY, pipeline, group)
     }
 
     fn prepare_motion(
@@ -1019,7 +1006,7 @@ impl DeviceData {
         record: ViewRecord<'_>,
         inputs: MotionInputs,
         motion: &mut MotionFrame,
-    ) -> Result<MotionGeometry, WgpuRenderError> {
+    ) -> GpuResult<MotionGeometry> {
         // FrameData has uploaded the shared weights for all views of this target.
         motion.pose_upload_bytes += std::mem::take(&mut motion.pending_morph_bytes);
         let batches = record.batches.all_opaque();
@@ -1079,7 +1066,7 @@ impl DeviceData {
         inputs: MotionInputs,
         motion: &mut MotionFrame,
         seed_mrt: bool,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         let geometry = self.prepare_motion(context, record, inputs, motion)?;
         let upload = &geometry.upload;
         // MRT only needs the fullscreen sky/depth seed. Geometry consumes the same upload
@@ -1162,6 +1149,27 @@ impl DeviceData {
 
 fn instance_range(batches: &[DrawBatch]) -> Option<Range<u32>> {
     Some(batches.first()?.instances.start..batches.last()?.instances.end)
+}
+
+fn record_fullscreen(
+    context: &mut RenderPassContext<'_>,
+    view: &ExtractedView,
+    graph: ViewPassResources<'_>,
+    prior: nara_render_core::gpu::GraphResourceKey,
+    pipeline: wgpu::RenderPipeline,
+    group: wgpu::BindGroup,
+) -> GpuResult {
+    let mut pass = begin_motion(
+        context,
+        graph.write(texture::VELOCITY)?.target.view,
+        None,
+        graph.has_read(prior),
+    );
+    set_viewport(&mut pass, view.viewport);
+    draw_fullscreen(&mut pass, &pipeline, &group);
+    drop(pass);
+    context.record_draw_calls(1);
+    Ok(())
 }
 
 fn begin_motion<'a>(

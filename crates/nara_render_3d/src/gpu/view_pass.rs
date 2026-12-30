@@ -1,3 +1,4 @@
+use crate::gpu::{GpuResult, Required};
 use nara_render_core::gpu::ViewStepId;
 use std::{
     collections::{HashMap, HashSet},
@@ -122,13 +123,10 @@ impl FrameTargets {
         self.targets.get(&self.active?).map(Box::as_ref)
     }
 
-    pub(super) fn for_recording(
-        &self,
-        target: RenderFrameTarget,
-    ) -> Result<&CapturedTarget, WgpuRenderError> {
+    pub(super) fn for_recording(&self, target: RenderFrameTarget) -> GpuResult<&CapturedTarget> {
         self.current()
             .filter(|capture| capture.matches(target))
-            .ok_or(WgpuRenderError::InvalidTarget("missing 3D target capture"))
+            .required("missing 3D target capture")
     }
 
     pub(super) fn active(&self) -> &CapturedTarget {
@@ -337,6 +335,15 @@ impl Gpu3dPass {
             let inspected = capture.draws.inspected_image_reads.take();
             self.scene
                 .capture(&mut capture.scene, world, frame, outlines, &self.lod_views);
+            let mut skip = |name, reason| {
+                self.view_skips.get_mut().insert(name, reason);
+            };
+            if capture.scene.transparency != crate::TransparencyMode::Sorted
+                && let Some(reason) = self.view_support.oit_error
+            {
+                skip("oit", reason);
+                capture.scene.transparency = crate::TransparencyMode::Sorted;
+            }
             capture.scene.disable_ibl = !self.view_support.storage_compute;
             use nara_render_core::gpu::post_process::{MOTION_VECTORS_DEMAND, TEMPORAL_AA_DEMAND};
             // Visibility, raster uploads and temporal metadata must agree before batching.
@@ -351,7 +358,11 @@ impl Gpu3dPass {
                 settings.taa = settings.motion_vectors && has_consumer(view.id, TEMPORAL_AA_DEMAND);
                 settings.ssr = settings.shading == crate::CameraShading3d::Lit
                     && has_consumer(view.id, Render3dShared::SSR_SURFACE_LABEL);
-                settings.resolve_device_settings(self.view_support, outlines);
+                if settings.ssr && capture.scene.quality == crate::RenderQualityTier::Low {
+                    skip("reflectance", super::pipeline::PipelineSkip3d::Quality);
+                    settings.ssr = false;
+                }
+                settings.resolve_device_settings(self.view_support, outlines, &mut skip);
             }
             if self.scene.instances.draws.is_empty()
                 && let Some(gpu) = &mut self.gpu
@@ -432,11 +443,11 @@ impl Gpu3dPass {
         }
     }
 
-    pub(super) fn validate_shadow_image_reads(&self) -> Result<(), WgpuRenderError> {
+    pub(super) fn validate_shadow_image_reads(&self) -> GpuResult {
         let capture = self
             .target_captures
             .current()
-            .ok_or(WgpuRenderError::InvalidTarget("missing 3D target capture"))?;
+            .required("missing 3D target capture")?;
         if capture.draws.shadow_image_reads_changed {
             return Err(WgpuRenderError::InvalidTarget(
                 "3D feature changed shadow image reads after demand inspection",
@@ -451,7 +462,7 @@ impl Gpu3dPass {
         frame: &RenderFramePacket,
         has_consumer: &dyn Fn(RenderViewId, &'static str) -> bool,
         read: &mut dyn FnMut(Handle<RenderImage2d>),
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         self.capture_draws(world, frame, has_consumer);
         let mut reads = HashSet::new();
         let capture = self.target_captures.active_mut();
@@ -665,6 +676,7 @@ impl RenderViewPass for Gpu3dPass {
         frames: &[&RenderFramePacket],
         complete: bool,
     ) {
+        self.view_skips.get_mut().clear();
         self.gi.pending.clear();
         self.reset_update_metrics();
         self.gi.prune_dead(world);
@@ -762,6 +774,7 @@ impl RenderViewPass for Gpu3dPass {
         self.frame = self.frame.saturating_add(1);
         let inspected = std::mem::take(&mut self.extraction_started);
         if !inspected {
+            self.view_skips.get_mut().clear();
             self.reset_update_metrics();
             self.target_captures.clear();
             self.lod_views.capture(world, frames, false);
@@ -846,6 +859,7 @@ impl RenderViewPass for Gpu3dPass {
     }
 
     fn on_removed(&mut self) {
+        self.view_skips.get_mut().clear();
         self.gi = Default::default();
         *self.view_jitters.lock() = Default::default();
         self.motion.history = Default::default();
@@ -936,7 +950,7 @@ impl RenderViewPass for Gpu3dPass {
         _device: &wgpu::Device,
         has_consumer: &dyn Fn(RenderViewId, &'static str) -> bool,
         read: &mut dyn FnMut(Handle<RenderImage2d>),
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         self.inspect_image_reads(world, frame, has_consumer, read)
     }
 
@@ -953,7 +967,7 @@ impl RenderViewPass for Gpu3dPass {
             })
     }
 
-    fn plan_submission(&self, graph: &mut SubmissionGraph<'_>) -> Result<(), WgpuRenderError> {
+    fn plan_submission(&self, graph: &mut SubmissionGraph<'_>) -> GpuResult {
         schedule::plan_pre_visibility(graph, &self.pre_visibility)
     }
 
@@ -961,11 +975,11 @@ impl RenderViewPass for Gpu3dPass {
         &mut self,
         context: &mut SubmissionPassContext<'_>,
         step: usize,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         self.record_pre_visibility(context, step)
     }
 
-    fn plan(&self, graph: &mut ViewGraph<'_>, view: &ExtractedView) -> Result<(), WgpuRenderError> {
+    fn plan(&self, graph: &mut ViewGraph<'_>, view: &ExtractedView) -> GpuResult {
         self.validate_shadow_image_reads()?;
         schedule::plan(self, graph, view)?;
         // Missing shared writers remove the candidate before its record hook runs.
@@ -1001,7 +1015,7 @@ impl RenderViewPass for Gpu3dPass {
         self.startup_prewarm.is_some()
     }
 
-    fn prepare_draw_pipelines(&mut self, gpu: &GpuContext) -> Result<(), WgpuRenderError> {
+    fn prepare_draw_pipelines(&mut self, gpu: &GpuContext) -> GpuResult {
         self.prewarm_incremental(gpu)?;
         let starting = self.starting_pso();
         if starting
@@ -1021,7 +1035,7 @@ impl RenderViewPass for Gpu3dPass {
         &mut self,
         gpu: &GpuContext,
         budget: Option<usize>,
-    ) -> Result<Option<nara_render_core::gpu::PsoPrewarmReport>, WgpuRenderError> {
+    ) -> GpuResult<Option<nara_render_core::gpu::PsoPrewarmReport>> {
         Ok(self
             .step_startup_prewarm(gpu, budget)?
             .filter(|report| report.blocking > 0))
@@ -1033,7 +1047,7 @@ impl RenderViewPass for Gpu3dPass {
         view: &ExtractedView,
         step: ViewStepId,
         pass: ViewPassResources<'_>,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         self.record_step(context, view, step, pass)
     }
 
@@ -1042,6 +1056,7 @@ impl RenderViewPass for Gpu3dPass {
     }
 
     fn clear_caches(&mut self) {
+        self.view_skips.get_mut().clear();
         self.gi = Default::default();
         *self.view_jitters.lock() = Default::default();
         self.motion = motion::MotionFrame::default();
@@ -1084,11 +1099,7 @@ impl RenderPresentationHook for Gpu3dPass {
         }
     }
 
-    fn on_presented(
-        &mut self,
-        _world: &mut World,
-        _frame: &RenderFramePacket,
-    ) -> Result<(), WgpuRenderError> {
+    fn on_presented(&mut self, _world: &mut World, _frame: &RenderFramePacket) -> GpuResult {
         Ok(())
     }
 

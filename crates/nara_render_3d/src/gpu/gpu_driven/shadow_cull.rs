@@ -1,8 +1,11 @@
-use std::{borrow::Cow, mem::size_of, sync::OnceLock};
+use super::cull::CullInput;
+use crate::gpu::GpuResult;
+use crate::gpu::bindings;
+use std::mem::size_of;
 
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Aabb3d, Mat4, Vec3};
-use nara_render_core::gpu::{RenderPassContext, WgpuRenderError, compute_pipeline};
+use nara_render_core::gpu::{RenderPassContext, WgpuRenderError};
 
 use crate::shader::builtin::culling::{
     PBR_SHADOW_CULL, PBR_SHADOW_CULL_CLEAR_SHADOW_ARGS_REFLECTION,
@@ -11,8 +14,7 @@ use crate::shader::builtin::culling::{
 };
 
 use super::{
-    ARG_STRIDE, CommandLayout, INDIRECT_INSTANCE_STRIDE, RunBuffer, RunPipeline, UploadCache,
-    missing_cull_data,
+    ARG_STRIDE, CommandLayout, INDIRECT_INSTANCE_STRIDE, RunBuffer, UploadCache, missing_cull_data,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -158,25 +160,17 @@ impl ShadowCapacities {
         self,
         storage: u64,
         layout: CommandLayout,
-        (layers, instances, groups, templates, flat_commands, total_slots): (
-            u32,
-            u32,
-            u32,
-            u32,
-            u32,
-            u32,
-        ),
-    ) -> Result<Self, WgpuRenderError> {
-        let cap = |required: u32, stride: u64, current: u64, floor: u64| {
-            let required = u64::from(required);
-            let max = storage / stride;
-            if required > max || max == 0 {
-                return Err(WgpuRenderError::Capacity("3D shadow culling buffers"));
-            }
-            Ok(u64::max(
-                current,
-                required.max(floor).next_power_of_two().min(max),
-            ))
+        [
+            layers,
+            instances,
+            groups,
+            templates,
+            flat_commands,
+            total_slots,
+        ]: [u32; 6],
+    ) -> GpuResult<Self> {
+        let cap = |required, stride, current, floor| {
+            super::cull::grow(storage, required, stride, current, floor)
         };
         Ok(Self {
             layers: cap(
@@ -207,19 +201,22 @@ impl ShadowCapacities {
 pub(super) struct ShadowCullBuffers {
     pub(super) runs: Option<RunBuffer>,
     capacities: ShadowCapacities,
-    pub(super) params: wgpu::Buffer,
-    layers: wgpu::Buffer,
-    bounds: wgpu::Buffer,
-    groups: wgpu::Buffer,
-    templates: wgpu::Buffer,
+    pub(super) params: CullInput,
+    layers: CullInput,
+    bounds: CullInput,
+    groups: CullInput,
+    templates: CullInput,
     pub(super) arguments: wgpu::Buffer,
     pub(super) slots: wgpu::Buffer,
-    params_upload: UploadCache,
-    layers_upload: UploadCache,
-    bounds_upload: UploadCache,
-    groups_upload: UploadCache,
-    templates_upload: UploadCache,
     bind_group: Option<wgpu::BindGroup>,
+}
+
+impl CullInput {
+    fn write_rows<T: Pod>(&mut self, context: &mut RenderPassContext<'_>, rows: &[T]) {
+        self.upload.write_rows(rows, |offset, bytes| {
+            context.write_buffer(&self.buffer, offset, bytes)
+        });
+    }
 }
 
 impl UploadCache {
@@ -283,15 +280,13 @@ impl ShadowCullBuffers {
         context: &mut RenderPassContext<'_>,
         scratch: &ShadowCullScratch,
         layout: CommandLayout,
-    ) -> Result<&'a mut Self, WgpuRenderError> {
-        let layers = u32::try_from(scratch.layers.len())
-            .map_err(|_| WgpuRenderError::Capacity("3D shadow cull layers"))?;
-        let instances = u32::try_from(scratch.bounds.len())
-            .map_err(|_| WgpuRenderError::Capacity("3D shadow cull instances"))?;
-        let groups = u32::try_from(scratch.groups.len())
-            .map_err(|_| WgpuRenderError::Capacity("3D shadow cull groups"))?;
-        let templates = u32::try_from(scratch.templates.len())
-            .map_err(|_| WgpuRenderError::Capacity("3D shadow cull templates"))?;
+    ) -> GpuResult<&'a mut Self> {
+        let count =
+            |n: usize, label| u32::try_from(n).map_err(|_| WgpuRenderError::Capacity(label));
+        let layers = count(scratch.layers.len(), "3D shadow cull layers")?;
+        let instances = count(scratch.bounds.len(), "3D shadow cull instances")?;
+        let groups = count(scratch.groups.len(), "3D shadow cull groups")?;
+        let templates = count(scratch.templates.len(), "3D shadow cull templates")?;
         let flat_commands = layers
             .checked_mul(templates)
             .ok_or(WgpuRenderError::Capacity("3D shadow cull commands"))?;
@@ -302,142 +297,33 @@ impl ShadowCullBuffers {
         let old = slot
             .as_ref()
             .map_or(ShadowCapacities::default(), |b| b.capacities);
-        if u64::from(layers) <= old.layers
-            && u64::from(instances) <= old.instances
-            && u64::from(groups) <= old.groups
-            && u64::from(templates) <= old.templates
-            && u64::from(flat_commands) <= old.flat_commands
-            && u64::from(total_slots) <= old.total_slots
-        {
+        let counts = [
+            layers,
+            instances,
+            groups,
+            templates,
+            flat_commands,
+            total_slots,
+        ];
+        let cap = old.grow(super::cull::storage_limit(context.device), layout, counts)?;
+        if cap == old {
             return slot.as_mut().ok_or(missing_cull_data());
         }
-
-        let limits = context.device.limits();
-        let storage = limits
-            .max_buffer_size
-            .min(limits.max_storage_buffer_binding_size);
-        let cap = old.grow(
-            storage,
-            layout,
-            (
-                layers,
-                instances,
-                groups,
-                templates,
-                flat_commands,
-                total_slots,
+        use wgpu::BufferUsages as U;
+        Ok(
+            resize_cull!(slot, context, cap, flat_commands, "nara_3d_shadow_cull_", ShadowCullParams,
+                inputs {
+                    layers: ShadowLayerCamera => cap.layers,
+                    bounds: ShadowInstanceBounds => cap.instances,
+                    groups: ShadowHostGroup => cap.groups,
+                    templates: ShadowDrawTemplate => cap.templates,
+                }
+                outputs {
+                    slots: U::VERTEX => cap.total_slots * INDIRECT_INSTANCE_STRIDE,
+                    arguments: U::INDIRECT => cap.flat_commands * layout.stride(),
+                }
             ),
-        )?;
-
-        let mut make = |label, size, usage| {
-            context.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size,
-                usage,
-                mapped_at_creation: false,
-            })
-        };
-        let upload = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
-        let output = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
-
-        if let Some(buffers) = slot {
-            if cap.layers != old.layers {
-                buffers.layers = make(
-                    "nara_3d_shadow_cull_layers",
-                    cap.layers * size_of::<ShadowLayerCamera>() as u64,
-                    upload,
-                );
-                buffers.layers_upload.bytes.clear();
-            }
-            if cap.instances != old.instances {
-                buffers.bounds = make(
-                    "nara_3d_shadow_cull_bounds",
-                    cap.instances * size_of::<ShadowInstanceBounds>() as u64,
-                    upload,
-                );
-                buffers.bounds_upload.bytes.clear();
-            }
-            if cap.groups != old.groups {
-                buffers.groups = make(
-                    "nara_3d_shadow_cull_groups",
-                    cap.groups * size_of::<ShadowHostGroup>() as u64,
-                    upload,
-                );
-                buffers.groups_upload.bytes.clear();
-            }
-            if cap.templates != old.templates {
-                buffers.templates = make(
-                    "nara_3d_shadow_cull_templates",
-                    cap.templates * size_of::<ShadowDrawTemplate>() as u64,
-                    upload,
-                );
-                buffers.templates_upload.bytes.clear();
-            }
-            if cap.flat_commands != old.flat_commands {
-                buffers.runs = None;
-                buffers.arguments = make(
-                    "nara_3d_shadow_cull_arguments",
-                    cap.flat_commands * layout.stride(),
-                    output | wgpu::BufferUsages::INDIRECT,
-                );
-            }
-            if cap.total_slots != old.total_slots {
-                buffers.slots = make(
-                    "nara_3d_shadow_cull_slots",
-                    cap.total_slots * INDIRECT_INSTANCE_STRIDE,
-                    output | wgpu::BufferUsages::VERTEX,
-                );
-            }
-            buffers.capacities = cap;
-            buffers.bind_group = None;
-        } else {
-            *slot = Some(Self {
-                runs: None,
-                capacities: cap,
-                params: make(
-                    "nara_3d_shadow_cull_params",
-                    size_of::<ShadowCullParams>() as u64,
-                    wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                ),
-                layers: make(
-                    "nara_3d_shadow_cull_layers",
-                    cap.layers * size_of::<ShadowLayerCamera>() as u64,
-                    upload,
-                ),
-                bounds: make(
-                    "nara_3d_shadow_cull_bounds",
-                    cap.instances * size_of::<ShadowInstanceBounds>() as u64,
-                    upload,
-                ),
-                groups: make(
-                    "nara_3d_shadow_cull_groups",
-                    cap.groups * size_of::<ShadowHostGroup>() as u64,
-                    upload,
-                ),
-                templates: make(
-                    "nara_3d_shadow_cull_templates",
-                    cap.templates * size_of::<ShadowDrawTemplate>() as u64,
-                    upload,
-                ),
-                arguments: make(
-                    "nara_3d_shadow_cull_arguments",
-                    cap.flat_commands * layout.stride(),
-                    output | wgpu::BufferUsages::INDIRECT,
-                ),
-                slots: make(
-                    "nara_3d_shadow_cull_slots",
-                    cap.total_slots * INDIRECT_INSTANCE_STRIDE,
-                    output | wgpu::BufferUsages::VERTEX,
-                ),
-                params_upload: UploadCache::default(),
-                layers_upload: UploadCache::default(),
-                bounds_upload: UploadCache::default(),
-                groups_upload: UploadCache::default(),
-                templates_upload: UploadCache::default(),
-                bind_group: None,
-            });
-        }
-        slot.as_mut().ok_or(missing_cull_data())
+        )
     }
 
     pub(super) fn upload(
@@ -446,24 +332,11 @@ impl ShadowCullBuffers {
         scratch: &ShadowCullScratch,
         params: ShadowCullParams,
     ) {
-        self.params_upload
-            .write(context, &self.params, bytemuck::bytes_of(&params));
-        self.layers_upload
-            .write_rows(&scratch.layers, |offset, bytes| {
-                context.write_buffer(&self.layers, offset, bytes);
-            });
-        self.bounds_upload
-            .write_rows(&scratch.bounds, |offset, bytes| {
-                context.write_buffer(&self.bounds, offset, bytes);
-            });
-        self.groups_upload
-            .write_rows(&scratch.groups, |offset, bytes| {
-                context.write_buffer(&self.groups, offset, bytes);
-            });
-        self.templates_upload
-            .write_rows(&scratch.templates, |offset, bytes| {
-                context.write_buffer(&self.templates, offset, bytes);
-            });
+        self.params.write(context, &[params]);
+        self.layers.write_rows(context, &scratch.layers);
+        self.bounds.write_rows(context, &scratch.bounds);
+        self.groups.write_rows(context, &scratch.groups);
+        self.templates.write_rows(context, &scratch.templates);
     }
 
     pub(super) fn bind(&mut self, device: &wgpu::Device, pipeline: &ShadowCullPipeline) {
@@ -476,11 +349,11 @@ impl ShadowCullBuffers {
             "nara_3d_shadow_culling",
             &pipeline.layout,
             &[
-                binding(0, self.params.as_entire_binding()),
-                binding(1, self.layers.as_entire_binding()),
-                binding(2, self.bounds.as_entire_binding()),
-                binding(3, self.groups.as_entire_binding()),
-                binding(4, self.templates.as_entire_binding()),
+                binding(0, self.params.buffer.as_entire_binding()),
+                binding(1, self.layers.buffer.as_entire_binding()),
+                binding(2, self.bounds.buffer.as_entire_binding()),
+                binding(3, self.groups.buffer.as_entire_binding()),
+                binding(4, self.templates.buffer.as_entire_binding()),
                 binding(5, self.arguments.as_entire_binding()),
                 binding(6, self.slots.as_entire_binding()),
             ],
@@ -488,20 +361,17 @@ impl ShadowCullBuffers {
     }
 }
 
-pub(super) struct ShadowCullPipeline {
-    layout: wgpu::BindGroupLayout,
-    shader: wgpu::ShaderModule,
-    cache: Option<wgpu::PipelineCache>,
-    runs: std::sync::OnceLock<RunPipeline>,
-    variants: [OnceLock<wgpu::ComputePipeline>; ShadowCullStage::ALL.len()],
-}
+pub(super) type ShadowCullPipeline = super::CullProgram<3, true>;
 
 impl ShadowCullPipeline {
     pub(super) fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         use super::{BufferBindingType::Uniform, READ, WRITE, cull_buffer};
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("nara_3d_shadow_culling"),
-            entries: &[
+        Self::create(
+            device,
+            cache,
+            "nara_3d_shadow_culling",
+            PBR_SHADOW_CULL(),
+            &[
                 cull_buffer(0, Uniform, size_of::<ShadowCullParams>() as u64),
                 cull_buffer(1, READ, size_of::<ShadowLayerCamera>() as u64),
                 cull_buffer(2, READ, size_of::<ShadowInstanceBounds>() as u64),
@@ -510,41 +380,14 @@ impl ShadowCullPipeline {
                 cull_buffer(5, WRITE, ARG_STRIDE),
                 cull_buffer(6, WRITE, INDIRECT_INSTANCE_STRIDE),
             ],
-        });
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("nara_3d_shadow_culling"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(PBR_SHADOW_CULL())),
-        });
-        Self {
-            layout,
-            shader,
-            cache: cache.cloned(),
-            runs: Default::default(),
-            variants: Default::default(),
-        }
-    }
-
-    pub(super) fn run_pipeline(&self, device: &wgpu::Device) -> &RunPipeline {
-        self.runs
-            .get_or_init(|| RunPipeline::new(device, &self.shader, self.cache.as_ref(), true))
+        )
     }
     pub(super) fn pipeline(
         &self,
         device: &wgpu::Device,
         stage: ShadowCullStage,
     ) -> (&wgpu::ComputePipeline, bool) {
-        let slot = &self.variants[stage as usize];
-        let hit = slot.get().is_some();
-        let pipeline = slot.get_or_init(|| {
-            compute_pipeline(
-                device,
-                &self.shader,
-                &self.layout,
-                stage.reflection().entry_point,
-                self.cache.as_ref(),
-            )
-        });
-        (pipeline, hit)
+        self.stage(device, stage as usize, stage.reflection().entry_point)
     }
 
     pub(super) fn dispatch(
@@ -552,17 +395,9 @@ impl ShadowCullPipeline {
         context: &mut RenderPassContext<'_>,
         buffers: &ShadowCullBuffers,
         params: ShadowCullParams,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         let group = buffers.bind_group.as_ref().ok_or(missing_cull_data())?;
-        let max_groups = context.device.limits().max_compute_workgroups_per_dimension;
-        let mut pass = context
-            .encoder
-            .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("nara_3d_shadow_cull"),
-                timestamp_writes: None,
-            });
-        pass.set_bind_group(0, group, &[]);
-        for stage in ShadowCullStage::ALL {
+        let stages = ShadowCullStage::ALL.map(|stage| {
             let count = match stage {
                 ShadowCullStage::Clear | ShadowCullStage::Finalize => {
                     params.layer_count * params.command_count
@@ -571,19 +406,16 @@ impl ShadowCullPipeline {
             };
             let workgroups =
                 dispatch::dispatch_workgroups_1d(count, stage.reflection().workgroup_size)[0];
-            let x = workgroups.min(max_groups).max(1);
-            pass.set_pipeline(self.pipeline(context.device, stage).0);
-            pass.dispatch_workgroups(x, workgroups.div_ceil(x), 1);
-        }
-        if let Some(runs) = &buffers.runs {
-            runs.dispatch(
-                &mut pass,
-                self.run_pipeline(context.device),
-                false,
-                params.layer_count,
-                max_groups,
-            );
-        }
+            (self.pipeline(context.device, stage).0, workgroups)
+        });
+        self.dispatch_stages(
+            context,
+            "nara_3d_shadow_cull",
+            group,
+            &stages,
+            buffers.runs.as_ref(),
+            (false, params.layer_count),
+        );
         Ok(())
     }
 }

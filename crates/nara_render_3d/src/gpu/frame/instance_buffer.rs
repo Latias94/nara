@@ -1,3 +1,5 @@
+use crate::gpu::bindings;
+use crate::gpu::{GpuResult, Required};
 use nara_ecs::bevy_ecs::world::WorldId;
 use nara_render_core::gpu::{RenderPassContext, WgpuRenderError};
 
@@ -31,12 +33,10 @@ impl InstanceBuffer {
         &mut self,
         context: &mut RenderPassContext<'_>,
         table: &mut InstanceTable,
-    ) -> Result<&InstanceStreams, WgpuRenderError> {
+    ) -> GpuResult<&InstanceStreams> {
         const LABEL: &str = "3D draw buffer";
         const STRIDE: u64 = size_of::<DrawData>() as u64;
-        let world = table
-            .world()
-            .ok_or(WgpuRenderError::InvalidTarget("missing 3D instance table"))?;
+        let world = table.world().required("missing 3D instance table")?;
         let limits = context.device.limits();
         let max_slots = limits
             .max_buffer_size
@@ -48,12 +48,12 @@ impl InstanceBuffer {
         }
         let mut create = |slots| {
             let mut storage = |label, stride, usage| {
-                context.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some(label),
-                    size: slots * stride,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | usage,
-                    mapped_at_creation: false,
-                })
+                bindings::buffer(
+                    context,
+                    label,
+                    slots * stride,
+                    bindings::STORAGE_UPLOAD | usage,
+                )
             };
             InstanceStreams {
                 draws: storage(LABEL, STRIDE, wgpu::BufferUsages::empty()),

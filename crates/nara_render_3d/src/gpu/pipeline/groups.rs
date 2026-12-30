@@ -1,3 +1,4 @@
+use crate::gpu::{GpuResult, Required};
 use std::{
     collections::{
         HashMap, HashSet,
@@ -120,6 +121,7 @@ impl PipelineGroup {
         shader: &CompiledMaterial3d,
         passes: &HashSet<PassPipeline>,
         live: bool,
+        pipelines: &Pipelines,
     ) -> bool {
         self.material == MaterialPipelineKey::custom(shader)
             && passes.iter().all(|pass| {
@@ -128,8 +130,13 @@ impl PipelineGroup {
                 }
                 let pass = pass.for_tier(self.material.tier);
                 if live {
-                    pass.mrt_variants()
-                        .all(|variant| self.passes.contains_key(&variant))
+                    pass.mrt_variants().all(|variant| {
+                        self.passes.contains_key(&variant)
+                            || variant != pass
+                                && pipelines
+                                    .check(variant, &self.material, Some(shader))
+                                    .is_err()
+                    })
                 } else {
                     self.passes.contains_key(&pass)
                 }
@@ -197,8 +204,7 @@ pub(in crate::gpu) struct DrawPipeline {
     pub previous_parameters: Option<u32>,
 }
 
-type ResourceResults =
-    HashMap<Arc<PreparedResourceKey>, Result<Arc<PreparedResources>, WgpuRenderError>>;
+type ResourceResults = HashMap<Arc<PreparedResourceKey>, GpuResult<Arc<PreparedResources>>>;
 
 #[derive(Clone, Copy)]
 pub(super) enum GroupShader<'a> {
@@ -350,6 +356,7 @@ impl Pipelines {
                         active.material.shader(),
                         recorded,
                         active.material.shader_asset().is_some(),
+                        self,
                     )
             })
     }
@@ -471,9 +478,9 @@ impl Pipelines {
         &mut self,
         request: &MaterialRequest,
         state: &mut MaterialState,
-        prepare: &mut impl FnMut(&ShaderMaterial3d) -> Result<Arc<PreparedResources>, WgpuRenderError>,
+        prepare: &mut impl FnMut(&ShaderMaterial3d) -> GpuResult<Arc<PreparedResources>>,
         frame: u64,
-    ) -> Poll<Result<ValidatedMaterial, WgpuRenderError>> {
+    ) -> Poll<GpuResult<ValidatedMaterial>> {
         let requested = &request.material;
         let active = state.promotion.active.as_ref();
         let last_good = active.filter(|_| request.reload_failed);
@@ -484,16 +491,17 @@ impl Pipelines {
             return Poll::Ready(Err(error.clone()));
         }
         state.resource_error = None;
+        let mut remember = |error: WgpuRenderError| {
+            state.resource_error = Some((generation, error.clone()));
+            error
+        };
+        let mut invalid = |message| remember(WgpuRenderError::Validation(message));
         let rebound;
         let material = if let Some(last_good) = last_good {
-            rebound = match last_good.material.with_resources_from(requested) {
-                Ok(material) => material,
-                Err(error) => {
-                    let error = WgpuRenderError::Validation(error.to_string());
-                    state.resource_error = Some((generation, error.clone()));
-                    return Poll::Ready(Err(error));
-                }
-            };
+            rebound = last_good
+                .material
+                .with_resources_from(requested)
+                .map_err(|e| invalid(e.to_string()))?;
             if last_good
                 .resources
                 .matches(rebound.resource_layout(), &rebound)
@@ -505,11 +513,9 @@ impl Pipelines {
         } else {
             requested
         };
-        if let Err(error) = material.validate_live_parameters() {
-            let error = WgpuRenderError::Validation(error.to_string());
-            state.resource_error = Some((generation, error.clone()));
-            return Poll::Ready(Err(error));
-        }
+        material
+            .validate_live_parameters()
+            .map_err(|e| invalid(e.to_string()))?;
         let shader = GroupShader::for_material(material);
         #[cfg(not(target_family = "wasm"))]
         let shader = if last_good.is_none()
@@ -526,16 +532,12 @@ impl Pipelines {
         } else {
             &request.candidate
         };
-        let pipelines = match self.material_group(
+        let pipelines = std::task::ready!(self.material_group(
             shader,
             passes,
             active.map(|active| &active.pipelines),
-            frame,
-        ) {
-            Poll::Ready(Ok(pipelines)) => pipelines,
-            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-            Poll::Pending => return Poll::Pending,
-        };
+            frame
+        ))?;
         let resources = match active.filter(|active| {
             active
                 .resources
@@ -544,10 +546,7 @@ impl Pipelines {
             Some(active) => Arc::clone(&active.resources),
             None => match resource_readiness(prepare(material)) {
                 Poll::Ready(Ok(resources)) => resources,
-                Poll::Ready(Err(error)) => {
-                    state.resource_error = Some((generation, error.clone()));
-                    return Poll::Ready(Err(error));
-                }
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(remember(error))),
                 Poll::Pending => {
                     state.waiting_resources = true;
                     self.wake_redraw();
@@ -634,7 +633,7 @@ impl Pipelines {
         entity: MaterialId,
         (requested_tier, custom, bindless): (MaterialLayoutTier, bool, bool),
         frame: u64,
-    ) -> Result<DrawPipeline, WgpuRenderError> {
+    ) -> GpuResult<DrawPipeline> {
         let mut tier = requested_tier;
         let uses_tier2 = if custom {
             self.promotions
@@ -647,11 +646,11 @@ impl Pipelines {
         if custom && let Some(active) = self.selected_material(entity) {
             tier = active.material.options().tier;
             if kind.uses_hooks(active.material.shader()) {
-                let (pipeline, layout) = active.pipelines.passes.get(&kind.for_tier(tier)).ok_or(
-                    WgpuRenderError::InvalidTarget(
-                        "a 3D draw pass was missing from its validated material group",
-                    ),
-                )?;
+                let (pipeline, layout) = active
+                    .pipelines
+                    .passes
+                    .get(&kind.for_tier(tier))
+                    .required("a 3D draw pass was missing from its validated material group")?;
                 return Ok(DrawPipeline {
                     pipeline: pipeline.clone(),
                     layout: layout.clone(),
@@ -676,32 +675,35 @@ impl Pipelines {
         }
         let mut stock = MaterialPipelineKey::stock(tier, custom, uses_tier2);
         stock.bindless = bindless;
-        let tier = stock.tier;
-        let (pipeline, layout) = self.stock_pipeline(kind, stock, frame)?;
-        Ok(DrawPipeline {
-            pipeline,
-            layout,
-            tier,
-            view: kind.view_key(tier, Default::default(), false),
-            previous_parameters: None,
-        })
+        self.stock_draw(kind, stock, frame)
     }
 
     pub(in crate::gpu) fn transmission(
         &mut self,
         kind: PassPipeline,
         frame: u64,
-    ) -> Result<DrawPipeline, WgpuRenderError> {
+    ) -> GpuResult<DrawPipeline> {
         let tier = MaterialLayoutTier::FullPbr;
         let kind = kind.specialized(self.view_specialization.for_mesh(true));
         let mut stock = MaterialPipelineKey::stock(tier, false, true);
         stock.transmission = true;
+        self.stock_draw(kind, stock, frame)
+    }
+
+    fn stock_draw(
+        &mut self,
+        kind: PassPipeline,
+        stock: MaterialPipelineKey,
+        frame: u64,
+    ) -> GpuResult<DrawPipeline> {
+        let tier = stock.tier;
+        let view = kind.view_key(tier, Default::default(), stock.transmission);
         let (pipeline, layout) = self.stock_pipeline(kind, stock, frame)?;
         Ok(DrawPipeline {
             pipeline,
             layout,
             tier,
-            view: kind.view_key(tier, Default::default(), true),
+            view,
             previous_parameters: None,
         })
     }
@@ -712,10 +714,10 @@ impl Pipelines {
         passes: &HashSet<PassPipeline>,
         active: Option<&Arc<PipelineGroup>>,
         frame: u64,
-    ) -> Poll<Result<Arc<PipelineGroup>, WgpuRenderError>> {
+    ) -> Poll<GpuResult<Arc<PipelineGroup>>> {
         let shader = source.compiled().expect("material group requires a shader");
         let live = !matches!(source, GroupShader::Custom(_));
-        if let Some(active) = active.filter(|active| active.covers(shader, passes, live)) {
+        if let Some(active) = active.filter(|active| active.covers(shader, passes, live, self)) {
             return Poll::Ready(Ok(Arc::clone(active)));
         }
         let passes = passes
@@ -725,7 +727,17 @@ impl Pipelines {
             .map(|pass| pass.for_tier(shader.options().tier));
         // A live group must stay drawable across output changes while a replacement validates.
         let passes = if live {
-            passes.flat_map(PassPipeline::mrt_variants).collect()
+            let pipelines = &*self;
+            passes
+                .flat_map(|pass| {
+                    pass.mrt_variants().filter(move |&variant| {
+                        variant == pass
+                            || pipelines
+                                .check(variant, &MaterialPipelineKey::custom(shader), Some(shader))
+                                .is_ok()
+                    })
+                })
+                .collect()
         } else {
             passes.collect()
         };
@@ -793,7 +805,7 @@ impl Pipelines {
         passes: HashSet<PassPipeline>,
         active: Option<&Arc<PipelineGroup>>,
         (frame, prewarm): (u64, bool),
-    ) -> Poll<Result<Arc<PipelineGroup>, WgpuRenderError>> {
+    ) -> Poll<GpuResult<Arc<PipelineGroup>>> {
         let key = GroupKey {
             material,
             passes: PassSet(passes),
@@ -829,6 +841,7 @@ impl Pipelines {
             if let Some(pipeline) = resident {
                 group.passes.insert(pass, pipeline);
             } else {
+                self.admit(pass, &key.material, shader.compiled())?;
                 missing.push(pass);
             }
         }
@@ -1009,14 +1022,14 @@ impl Pipelines {
         missing: Vec<PassPipeline>,
         frame: u64,
         batch: &super::telemetry::Batch,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         if let Some(shader) = shader {
             let layout = self.custom_layout(shader.resource_layout(), frame)?;
             let views = self.custom_views(&missing, shader);
 
             #[cfg(test)]
             self.creations.set(self.creations.get() + missing.len());
-            self.pipeline_compiler(&group.material, batch)
+            self.pipeline_compiler(&group.material, batch, &missing)
                 .compile_custom(
                     group,
                     shader,
@@ -1058,7 +1071,7 @@ impl Pipelines {
         batch: &super::telemetry::Batch,
     ) -> Option<ValidationState<Arc<PipelineGroup>>> {
         let views = self.custom_views(&missing, &shader);
-        let compiler = self.pipeline_compiler(&group.material, batch);
+        let compiler = self.pipeline_compiler(&group.material, batch, &missing);
         let cached_layout = self.cached_custom_layout(shader.resource_layout(), frame);
         ValidationState::queue(frame, self.redraw_waker.as_ref(), move || {
             validate_custom_pipeline(&compiler.device, || {
@@ -1111,7 +1124,7 @@ pub(super) struct CustomShaderEntry {
 
 type CustomView = (PassPipeline, PbrViewLayoutKey, wgpu::BindGroupLayout);
 
-fn previous_parameters(pass: PassPipeline, shader: &CompiledMaterial3d) -> Option<u32> {
+pub(super) fn previous_parameters(pass: PassPipeline, shader: &CompiledMaterial3d) -> Option<u32> {
     if pass.uses_motion() {
         shader.previous_parameters_binding()
     } else {
@@ -1128,7 +1141,7 @@ impl PipelineCompiler {
         layout: Option<wgpu::BindGroupLayout>,
         variants: &mut HashMap<([u8; 32], bool), CustomShaderEntry>,
         frame: u64,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         #[cfg(feature = "shader-reflect")]
         let mut motion_layout = None;
         for (pass, key, view) in views {
@@ -1141,12 +1154,11 @@ impl PipelineCompiler {
                 .entry((shader.digest(), key.cloud_shadow))
                 .or_insert_with(|| {
                     let source = shader.gpu_source(key.cloud_shadow);
-                    let module = self
-                        .device
-                        .create_shader_module(wgpu::ShaderModuleDescriptor {
-                            label: Some("nara_custom_material_3d"),
-                            source: wgpu::ShaderSource::Wgsl(source.as_str().into()),
-                        });
+                    let module = crate::gpu::bindings::shader(
+                        &self.device,
+                        "nara_custom_material_3d",
+                        source.as_str(),
+                    );
                     CustomShaderEntry {
                         source,
                         module,
@@ -1186,7 +1198,7 @@ impl PipelineCompiler {
         &self,
         shader: &CompiledMaterial3d,
         binding: u32,
-    ) -> Result<wgpu::BindGroupLayout, WgpuRenderError> {
+    ) -> GpuResult<wgpu::BindGroupLayout> {
         let resources = shader.resource_layout();
         if binding >= self.device.limits().max_bindings_per_bind_group {
             return Err(WgpuRenderError::Capacity(
@@ -1196,21 +1208,16 @@ impl PipelineCompiler {
         let min_size = resources
             .uniform_size()
             .expect("motion parameters have a uniform");
-        let mut entries: Vec<_> = resources
-            .bindings()
-            .iter()
-            .map(|entry| custom_entry(entry.binding, entry.kind))
-            .collect();
+        let mut entries = super::custom_entries(resources);
         entries.push(wgpu::BindGroupLayoutEntry {
             visibility: wgpu::ShaderStages::VERTEX,
             ..custom_entry(binding, Material3dBindingKind::Uniform { min_size })
         });
-        Ok(self
-            .device
-            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("nara_3d_material_motion"),
-                entries: &entries,
-            }))
+        Ok(crate::gpu::bindings::layout(
+            &self.device,
+            "nara_3d_material_motion",
+            &entries,
+        ))
     }
 }
 

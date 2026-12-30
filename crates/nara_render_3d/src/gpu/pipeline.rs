@@ -1,3 +1,4 @@
+use crate::gpu::GpuResult;
 #[cfg(test)]
 #[derive(Default)]
 pub(super) struct CreationCount(std::sync::atomic::AtomicUsize);
@@ -11,7 +12,7 @@ impl CreationCount {
         self.0.store(count, std::sync::atomic::Ordering::Relaxed);
     }
 }
-use std::{borrow::Cow, collections::HashMap, sync::OnceLock, task::Waker};
+use std::{collections::HashMap, sync::OnceLock, task::Waker};
 
 use super::instances::MaterialId;
 pub(super) use crate::gpu::bindings::{buffer_entry, depth_texture_entry};
@@ -100,6 +101,15 @@ impl MeshPipeline {
         }
     }
 
+    fn mtoon_outline_primitive(self) -> wgpu::PrimitiveState {
+        // Inverted hulls keep the reflected winding but cull the front faces.
+        wgpu::PrimitiveState {
+            cull_mode: (self.topology == wgpu::PrimitiveTopology::TriangleList)
+                .then_some(wgpu::Face::Front),
+            ..self.primitive()
+        }
+    }
+
     fn primitive(self) -> wgpu::PrimitiveState {
         wgpu::PrimitiveState {
             topology: self.topology,
@@ -111,23 +121,6 @@ impl MeshPipeline {
             cull_mode: (!self.double_sided
                 && self.topology == wgpu::PrimitiveTopology::TriangleList)
                 .then_some(wgpu::Face::Back),
-            ..Default::default()
-        }
-    }
-
-    /// Inverted-hull culling for native MToon outlines: keeps geometrically back-facing
-    /// triangles for both standard (`Ccw` + `Face::Front`) and reflected (`Cw` + `Face::Front`)
-    /// draws so culling and `@builtin(front_facing)` stay identical across negative-scale mirrors.
-    fn mtoon_outline_primitive(self) -> wgpu::PrimitiveState {
-        wgpu::PrimitiveState {
-            topology: self.topology,
-            front_face: if self.reflected {
-                wgpu::FrontFace::Cw
-            } else {
-                wgpu::FrontFace::Ccw
-            },
-            cull_mode: (self.topology == wgpu::PrimitiveTopology::TriangleList)
-                .then_some(wgpu::Face::Front),
             ..Default::default()
         }
     }
@@ -255,16 +248,8 @@ impl PbrSpecialization {
 
     // WebGPU keys explicitly numbered overrides by decimal ID, including after Naga replay.
     fn constants(self) -> [(&'static str, f64); 8] {
-        [
-            ("0", f64::from(self.contains(Self::TIER2))),
-            ("1", f64::from(self.contains(Self::AREA_LIGHTS))),
-            ("2", f64::from(self.contains(Self::LOCAL_SHADOWS))),
-            ("3", f64::from(self.contains(Self::COOKIES))),
-            ("4", f64::from(self.contains(Self::DIRECTIONAL_SHADOW))),
-            ("5", f64::from(self.contains(Self::GI))),
-            ("6", f64::from(self.contains(Self::PROBES))),
-            ("7", f64::from(self.contains(Self::FOG))),
-        ]
+        let ids = ["0", "1", "2", "3", "4", "5", "6", "7"];
+        std::array::from_fn(|i| (ids[i], f64::from(self.contains(Self(1 << i)))))
     }
 }
 
@@ -532,6 +517,9 @@ impl PassPipeline {
 type PreparedPipeline = (wgpu::RenderPipeline, Option<wgpu::BindGroupLayout>);
 type PipelineCache = RenderPipelineCache<PipelineKey, Option<wgpu::BindGroupLayout>>;
 
+mod admission;
+pub use admission::PipelineSkip3d;
+pub(super) use admission::{bindless_requirements, motion_requirements};
 mod compiler;
 mod demand;
 pub(super) use demand::MeshPsoDemand;
@@ -557,6 +545,8 @@ struct StockShaderEntry {
 }
 
 pub(super) struct Pipelines {
+    gpu: nara_render_core::gpu::GpuContext,
+    limits: nara_render_core::gpu::DeviceCapabilityLimits,
     device: wgpu::Device,
     pipeline_cache: Option<wgpu::PipelineCache>,
     stock_shaders: HashMap<(MaterialPipelineKey, bool, bool), StockShaderEntry>,
@@ -569,17 +559,13 @@ pub(super) struct Pipelines {
     pub(super) scene_color_mips: nara_render_core::gpu::SceneColorMips,
     view_layouts: [OnceLock<wgpu::BindGroupLayout>; PbrViewLayoutKey::COUNT],
     pub(super) view_groups: super::view_pass::PlanState<PassBindings>,
-    pub(super) sky_view_layout: wgpu::BindGroupLayout,
-    pub(super) atmospheric_sky_layout: wgpu::BindGroupLayout,
-    pub(super) geometry_layout: wgpu::BindGroupLayout,
-    material_full_layout: wgpu::BindGroupLayout,
-    material_lean_layout: wgpu::BindGroupLayout,
+    sky_layouts: [OnceLock<wgpu::BindGroupLayout>; 2],
+    geometry_layout: OnceLock<wgpu::BindGroupLayout>,
+    materials: [OnceLock<wgpu::BindGroupLayout>; 4],
     pub(super) material_lean_bindless_layout: Option<wgpu::BindGroupLayout>,
-    material_unlit_layout: wgpu::BindGroupLayout,
-    material_mtoon_layout: wgpu::BindGroupLayout,
     custom_layouts: HashMap<Material3dResourceLayout, (wgpu::BindGroupLayout, u64)>,
     pub(super) shadow_sampler: wgpu::Sampler,
-    stats: FramePsoStats,
+    pub(super) stats: FramePsoStats,
     telemetry: telemetry::Telemetry,
     reserved: prewarm::Reservations,
     starting: bool,
@@ -616,24 +602,7 @@ impl Pipelines {
         let device = gpu.device();
         let (main_capacity, depth_capacity) =
             default_pso_cache_capacities(PlatformTier::for_target());
-        let layout = |label, entries: &[_]| {
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some(label),
-                entries,
-            })
-        };
-        let sky_view_layout = layout("nara_3d_sky_view", &sky_entries());
-        let atmospheric_sky_layout = layout("nara_3d_atmospheric_sky_view", &atmosphere_entries());
-        let geometry_layout = layout("nara_3d_geometry", &geometry_entries());
-        let material_layout = |label, tier| layout(label, &stock_material_entries(tier));
-        let material_full_layout =
-            material_layout("nara_3d_material_full", MaterialLayoutTier::FullPbr);
-        let material_lean_layout =
-            material_layout("nara_3d_material_lean", MaterialLayoutTier::LeanPbr);
-        let material_unlit_layout =
-            material_layout("nara_3d_material_unlit", MaterialLayoutTier::UnlitCustom);
-        let material_mtoon_layout =
-            material_layout("nara_3d_material_mtoon", MaterialLayoutTier::MToon);
+        let layout = |label, entries: &[_]| crate::gpu::bindings::layout(device, label, entries);
         let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("nara_3d_shadow_compare"),
             compare: Some(wgpu::CompareFunction::GreaterEqual),
@@ -642,6 +611,8 @@ impl Pipelines {
             ..Default::default()
         });
         Self {
+            gpu: gpu.clone(),
+            limits: super::binding_budget::limits(gpu),
             device: device.clone(),
             pipeline_cache,
             stock_shaders: Default::default(),
@@ -654,11 +625,9 @@ impl Pipelines {
             scene_color_mips: Default::default(),
             view_layouts: std::array::from_fn(|_| OnceLock::new()),
             view_groups: super::view_pass::PlanState::from(PassBindings::new(128, 4)),
-            sky_view_layout,
-            atmospheric_sky_layout,
-            geometry_layout,
-            material_full_layout,
-            material_lean_layout,
+            sky_layouts: Default::default(),
+            geometry_layout: Default::default(),
+            materials: Default::default(),
             material_lean_bindless_layout: super::material::bindless_limits(gpu).map(
                 |(textures, samplers)| {
                     use nara_render_core::gpu::{
@@ -674,8 +643,6 @@ impl Pipelines {
                     )
                 },
             ),
-            material_unlit_layout,
-            material_mtoon_layout,
             custom_layouts: HashMap::new(),
             shadow_sampler,
             stats: Default::default(),
@@ -736,19 +703,50 @@ impl Pipelines {
     }
 
     pub(super) fn material_layout(&self, tier: MaterialLayoutTier) -> &wgpu::BindGroupLayout {
-        match tier {
-            MaterialLayoutTier::FullPbr => &self.material_full_layout,
-            MaterialLayoutTier::LeanPbr => &self.material_lean_layout,
-            MaterialLayoutTier::UnlitCustom => &self.material_unlit_layout,
-            MaterialLayoutTier::MToon => &self.material_mtoon_layout,
+        let (index, label) = match tier {
+            MaterialLayoutTier::FullPbr => (0, "nara_3d_material_full"),
+            MaterialLayoutTier::LeanPbr => (1, "nara_3d_material_lean"),
+            MaterialLayoutTier::UnlitCustom => (2, "nara_3d_material_unlit"),
+            MaterialLayoutTier::MToon => (3, "nara_3d_material_mtoon"),
+        };
+        self.materials[index].get_or_init(|| {
+            super::bindings::layout(&self.device, label, &stock_material_entries(tier))
+        })
+    }
+    pub(super) fn sky_layout(&self, atmosphere: bool) -> &wgpu::BindGroupLayout {
+        self.sky_layouts[usize::from(atmosphere)].get_or_init(|| {
+            use super::bindings::layout;
+            if atmosphere {
+                layout(
+                    &self.device,
+                    "nara_3d_atmospheric_sky_view",
+                    &atmosphere_entries(),
+                )
+            } else {
+                layout(&self.device, "nara_3d_sky_view", &sky_entries())
+            }
+        })
+    }
+
+    pub(super) fn geometry(&self) -> GpuResult<&wgpu::BindGroupLayout> {
+        if let Some(layout) = self.geometry_layout.get() {
+            return Ok(layout);
         }
+        let entries = geometry_entries();
+        let mut req = Default::default();
+        super::binding_budget::add_group(&mut req, &entries);
+        req.check(&self.limits)
+            .map_err(|cause| WgpuRenderError::Device(format!("3D geometry: {cause:?}")))?;
+        Ok(self
+            .geometry_layout
+            .get_or_init(|| super::bindings::layout(&self.device, "nara_3d_geometry", &entries)))
     }
 
     fn custom_layout(
         &mut self,
         layout: &Material3dResourceLayout,
         frame: u64,
-    ) -> Result<Option<wgpu::BindGroupLayout>, WgpuRenderError> {
+    ) -> GpuResult<Option<wgpu::BindGroupLayout>> {
         match self.cached_custom_layout(layout, frame) {
             Some(cached) => Ok(Some(cached)),
             None => create_custom_layout(&self.device, layout),
@@ -765,12 +763,12 @@ impl Pipelines {
         Some(cached.clone())
     }
 
-    fn mrt_clear_entry(
+    pub(super) fn mrt_clear_entry(
         &mut self,
         format: wgpu::TextureFormat,
         mrt: OpaqueMrt,
         frame: u64,
-    ) -> Result<(wgpu::RenderPipeline, wgpu::BindGroupLayout, bool), WgpuRenderError> {
+    ) -> GpuResult<(wgpu::RenderPipeline, wgpu::BindGroupLayout, bool)> {
         let shader = tier_shader(
             &self.device,
             &mut self.atmospheric_shader,
@@ -804,16 +802,6 @@ impl Pipelines {
         Ok((pipeline, layout, hit))
     }
 
-    pub(super) fn mrt_clear_pipeline(
-        &mut self,
-        format: wgpu::TextureFormat,
-        mrt: OpaqueMrt,
-        frame: u64,
-    ) -> Result<(wgpu::RenderPipeline, bool), WgpuRenderError> {
-        let (pipeline, _, hit) = self.mrt_clear_entry(format, mrt, frame)?;
-        Ok((pipeline, hit))
-    }
-
     pub(super) fn mrt_clear(
         &mut self,
         context: &mut nara_render_core::gpu::RenderPassContext<'_>,
@@ -821,16 +809,12 @@ impl Pipelines {
         mrt: OpaqueMrt,
         color: nara_render_core::Color,
         frame: u64,
-    ) -> Result<(wgpu::RenderPipeline, wgpu::BindGroup), WgpuRenderError> {
+    ) -> GpuResult<(wgpu::RenderPipeline, wgpu::BindGroup)> {
         use nara_render_core::gpu::{BindGroupKind, binding, premultiplied_clear_color};
         let (pipeline, layout, _) = self.mrt_clear_entry(format, mrt, frame)?;
         let c = premultiplied_clear_color(color);
         let rgba = [c.r, c.g, c.b, c.a].map(|x| x as f32);
-        let (uniform, id) = context.upload_buffer_with_allocation(
-            "nara_mrt_clear",
-            wgpu::BufferUsages::UNIFORM,
-            bytemuck::bytes_of(&rgba),
-        )?;
+        let (uniform, id) = crate::gpu::bindings::uniform(context, "nara_mrt_clear", &rgba)?;
         let group = self.view_groups.borrow_mut().group(
             context.device,
             &layout,
@@ -851,7 +835,7 @@ impl Pipelines {
         atmosphere: bool,
         mrt: OpaqueMrt,
         frame: u64,
-    ) -> Result<wgpu::RenderPipeline, WgpuRenderError> {
+    ) -> GpuResult<wgpu::RenderPipeline> {
         Ok(self
             .stock_pipeline(
                 PassPipeline::Sky(format, samples, atmosphere, mrt),
@@ -874,13 +858,14 @@ impl Pipelines {
         kind: PassPipeline,
         material: MaterialPipelineKey,
         frame: u64,
-    ) -> Result<PreparedPipeline, WgpuRenderError> {
+    ) -> GpuResult<PreparedPipeline> {
         let key = material.physical(kind);
         let kind = key.0;
         if let Some(pipeline) = self.cache(kind).resident(&key, frame) {
             self.telemetry.hit(kind, None);
             return Ok(pipeline);
         }
+        self.admit(kind, &key.1, None)?;
         if let Some(error) = self.failed_singleton(&key) {
             return Err(error);
         }
@@ -935,8 +920,12 @@ impl Pipelines {
                 mtoon_outline,
             )
         };
-        let compiler = self.pipeline_compiler(material, batch);
-        let view_layout = self.view_layout(view).clone();
+        let compiler = self.pipeline_compiler(material, batch, &[kind]);
+        let view_layout = match kind {
+            PassPipeline::Sky(_, _, atmosphere, _) => self.sky_layout(atmosphere),
+            _ => self.view_layout(view),
+        }
+        .clone();
         let StockShaderEntry { module, replays } = self
             .stock_shaders
             .entry((material.clone(), cloud, mtoon_outline))
@@ -946,11 +935,11 @@ impl Pipelines {
             let layout = self
                 .transmission_layout
                 .get_or_insert_with(|| {
-                    self.device
-                        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                            label: Some("nara_3d_stock_scene_color"),
-                            entries: &TRANSMISSION_ENTRIES,
-                        })
+                    crate::gpu::bindings::layout(
+                        &self.device,
+                        "nara_3d_stock_scene_color",
+                        &TRANSMISSION_ENTRIES,
+                    )
                 })
                 .clone();
             let replay = (kind.mrt() != OpaqueMrt::COLOR)
@@ -1012,36 +1001,6 @@ fn atmosphere_entries() -> [wgpu::BindGroupLayoutEntry; 2] {
     ]
 }
 
-// The lit motion layout has five geometry + two motion buffers in the vertex
-// stage and two geometry + five lighting buffers in the fragment stage.
-// wgpu 30 exposes a shared per-stage limit and separate downlevel stage flags.
-const RASTER_BUFFERS: u32 = 7;
-const RASTER_TEXTURES: u32 = 2; // Froxel LUT and contact shadow mask.
-
-pub(super) fn check_raster_storage(
-    limits: &wgpu::Limits,
-    flags: wgpu::DownlevelFlags,
-) -> Result<(), WgpuRenderError> {
-    let missing =
-        (wgpu::DownlevelFlags::VERTEX_STORAGE | wgpu::DownlevelFlags::FRAGMENT_STORAGE) - flags;
-    if !missing.is_empty() {
-        return Err(WgpuRenderError::Device(format!(
-            "3D raster requires storage support: missing {missing:?}"
-        )));
-    }
-    if limits.max_storage_buffers_per_shader_stage < RASTER_BUFFERS {
-        return Err(WgpuRenderError::Capacity(
-            "3D raster requires 7 storage buffers per shader stage",
-        ));
-    }
-    if limits.max_storage_textures_per_shader_stage < RASTER_TEXTURES {
-        return Err(WgpuRenderError::Capacity(
-            "3D raster requires 2 storage textures per shader stage",
-        ));
-    }
-    Ok(())
-}
-
 fn geometry_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
     let vertex = wgpu::ShaderStages::VERTEX;
     [
@@ -1054,34 +1013,25 @@ fn geometry_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
     ]
 }
 
-fn create_custom_layout(
-    device: &wgpu::Device,
-    layout: &Material3dResourceLayout,
-) -> Result<Option<wgpu::BindGroupLayout>, WgpuRenderError> {
-    if layout.bindings().is_empty() {
-        return Ok(None);
-    }
-    let limits = device.limits();
-    if limits.max_bind_groups < 4
-        || layout
-            .bindings()
-            .iter()
-            .any(|entry| entry.binding >= limits.max_bindings_per_bind_group)
-    {
-        return Err(WgpuRenderError::Capacity(
-            "3D custom material bind group layout",
-        ));
-    }
-    let entries = layout
+fn custom_entries(layout: &Material3dResourceLayout) -> Vec<wgpu::BindGroupLayoutEntry> {
+    layout
         .bindings()
         .iter()
         .map(|entry| custom_entry(entry.binding, entry.kind))
-        .collect::<Vec<_>>();
-    Ok(Some(device.create_bind_group_layout(
-        &wgpu::BindGroupLayoutDescriptor {
-            label: Some("nara_3d_material_custom"),
-            entries: &entries,
-        },
+        .collect()
+}
+fn create_custom_layout(
+    device: &wgpu::Device,
+    layout: &Material3dResourceLayout,
+) -> GpuResult<Option<wgpu::BindGroupLayout>> {
+    if layout.bindings().is_empty() {
+        return Ok(None);
+    }
+    let entries = custom_entries(layout);
+    Ok(Some(crate::gpu::bindings::layout(
+        device,
+        "nara_3d_material_custom",
+        &entries,
     )))
 }
 
@@ -1115,10 +1065,7 @@ fn tier_shader<'a>(
     source: &'static str,
 ) -> &'a wgpu::ShaderModule {
     cache.get_or_insert_with(|| {
-        device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("nara_3d_material_fallback"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(source)),
-        })
+        crate::gpu::bindings::shader(device, "nara_3d_material_fallback", source)
     })
 }
 
@@ -1142,24 +1089,14 @@ fn custom_entry(binding: u32, kind: Material3dBindingKind) -> wgpu::BindGroupLay
         Kind::Sampler | Kind::SceneColorSampler => {
             wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)
         }
-        Kind::Texture2d | Kind::Texture2dArray | Kind::SceneColorImage => {
-            wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                view_dimension: if kind == Kind::Texture2dArray {
-                    wgpu::TextureViewDimension::D2Array
-                } else {
-                    wgpu::TextureViewDimension::D2
-                },
-                multisampled: false,
-            }
-        }
+        Kind::Texture2dArray => nara_render_core::gpu::LayoutEntries::sampled(
+            wgpu::TextureSampleType::Float { filterable: true },
+            wgpu::TextureViewDimension::D2Array,
+            false,
+        ),
+        Kind::Texture2d | Kind::SceneColorImage => texture_layout_entry(binding).ty,
     };
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility,
-        ty,
-        count: None,
-    }
+    nara_render_core::gpu::LayoutEntries(visibility).at(binding, ty)
 }
 
 fn storage_entry<T>(binding: u32, visibility: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
