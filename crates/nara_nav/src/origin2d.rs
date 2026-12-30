@@ -11,14 +11,12 @@ use nara_scene::{
 
 use crate::{NavAgent2d, NavMesh2dQuery, NavObstacle2d, NavSteeringState2d};
 
-pub(crate) fn sync_navigation(world: &mut World) {
-    let offset = world
-        .get_resource::<WorldOriginOffset3d>()
-        .copied()
-        .unwrap_or_default();
-    world
-        .resource_mut::<NavMesh2dQuery>()
-        .sync_origin(translation(offset.accumulated_offset));
+pub(crate) fn sync_navigation(
+    offset: Option<nara_ecs::Res<WorldOriginOffset3d>>,
+    mut query: nara_ecs::ResMut<NavMesh2dQuery>,
+) {
+    let offset = offset.as_deref().copied().unwrap_or_default();
+    query.sync_origin(translation(offset.accumulated_offset));
 }
 
 pub(crate) fn rebase_navigation(world: &mut World) {

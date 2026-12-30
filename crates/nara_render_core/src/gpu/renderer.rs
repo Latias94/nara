@@ -182,6 +182,13 @@ impl RenderInput {
 
     /// Captures post-process settings by camera entity in the packet's view order.
     pub fn capture(world: &World, mut packet: RenderFramePacket) -> Self {
+        if let RenderFrameTarget::Image(image) = packet.target()
+            && packet.image_registration().is_none()
+        {
+            *packet.image_registration_mut() = world
+                .get_resource::<crate::RenderImageTargets>()
+                .and_then(|r| r.registration(image));
+        }
         let origin = packet.resolve_world_origin(world);
         packet.set_world_origin_offset(origin);
         if packet.virtual_time().is_none() {
@@ -290,10 +297,19 @@ impl ScopeContext for SubmissionRecording<'_> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Publication {
+    Recorded,
+    AwaitingPresentation,
+    Published,
+    Rejected,
+}
+
 struct TargetReport {
     #[cfg(feature = "gpu-resource-stats")]
     frame_key: Option<nara_telemetry::FrameKey>,
     packet: RenderFramePacket,
+    publication: Publication,
     image_output: Option<usize>,
     views: usize,
     world_instances: usize,
@@ -306,6 +322,11 @@ struct TargetReport {
 
 /// Facts returned after successfully submitting the frame.
 pub struct RenderReport {
+    owner: Arc<()>,
+    world: nara_ecs::bevy_ecs::world::WorldId,
+    revision: u64,
+    submitted: crate::gpu::SubmissionTicket,
+    bindings: Option<Vec<(RenderImagePacket, WgpuImageOutput)>>,
     #[cfg(feature = "gpu-resource-stats")]
     telemetry_owner: u64,
     #[cfg(feature = "gpu-resource-stats")]
@@ -339,14 +360,35 @@ impl RenderReport {
         &self.submission_passes
     }
 
-    /// Whether this destination was recorded and can be presented.
+    /// Whether recording succeeded, including subsequently rejected destinations.
     pub fn includes_target(&self, target: RenderFrameTarget) -> bool {
         self.target(target).is_some()
     }
 
-    /// Returns the packet stamped with the submission that rendered this destination.
-    pub fn presented_packet(&self, target: RenderFrameTarget) -> Option<&RenderFramePacket> {
+    /// True only after image publication or a successful host presentation transaction.
+    pub fn published(&self, target: RenderFrameTarget) -> bool {
+        self.target(target)
+            .is_some_and(|t| t.publication == Publication::Published)
+    }
+
+    /// A window submission still awaiting native confirmation and presentation hooks.
+    pub fn awaiting_presentation(&self, target: RenderFrameTarget) -> bool {
+        self.target(target)
+            .is_some_and(|t| t.publication == Publication::AwaitingPresentation)
+    }
+
+    pub fn recorded_packet(&self, target: RenderFrameTarget) -> Option<&RenderFramePacket> {
         Some(&self.target(target)?.packet)
+    }
+
+    /// A packet approved for presentation or already published.
+    pub fn presented_packet(&self, target: RenderFrameTarget) -> Option<&RenderFramePacket> {
+        let recorded = self.target(target)?;
+        matches!(
+            recorded.publication,
+            Publication::AwaitingPresentation | Publication::Published
+        )
+        .then_some(&recorded.packet)
     }
 
     /// Returns the exact presentation stamp for a successfully submitted destination.
@@ -505,8 +547,39 @@ use nara_render_settings::{RenderThreadingFallback, RenderThreadingMode, RenderT
 type MaterialStatsProvider =
     fn(&dyn std::any::Any, RenderTarget, crate::RenderViewId) -> Option<MaterialSubmissionStats>;
 
+/// CPU-side registrations and policy surviving a device replacement.
+pub struct RendererRecovery {
+    passes: RenderPassRegistry,
+    pressure_override: MemoryPressureLevel,
+    pressure: PressureState,
+    idle_budget_override: Option<u64>,
+    #[cfg(feature = "gpu-resource-stats")]
+    material_provider: Option<MaterialStatsProvider>,
+}
+impl RendererRecovery {
+    pub fn passes(&self) -> &RenderPassRegistry {
+        &self.passes
+    }
+    pub fn install(self, context: GpuContext) -> Renderer {
+        let mut renderer = Renderer::new(context);
+        renderer.pressure_override = self.pressure_override;
+        renderer.pressure = self.pressure;
+        renderer.idle_budget_override = self.idle_budget_override;
+        renderer.passes = self.passes;
+        #[cfg(feature = "gpu-resource-stats")]
+        {
+            renderer.material_provider = self.material_provider;
+        }
+        renderer
+    }
+}
+
 /// Executes ordered scene views, compositing, and overlays into window or image targets.
 pub struct Renderer<P = RenderPassRegistry> {
+    identity: Arc<()>,
+    pass_revision: u64,
+    extraction: Option<NonZeroU64>,
+    unpublished: Option<(crate::gpu::SubmissionTicket, Vec<RenderFramePacket>)>,
     #[cfg(feature = "gpu-resource-stats")]
     material_provider: Option<MaterialStatsProvider>,
     #[cfg(feature = "gpu-resource-stats")]
@@ -536,7 +609,7 @@ pub struct Renderer<P = RenderPassRegistry> {
     surface_pixels: HashMap<WindowId, u64>,
     canvas: CanvasPipelines,
     post_process: SceneComposite,
-    plans: validate::FramePlanCache<FramePlan>,
+    plans: validate::FramePlanCache<FrameDeclaration, FramePlan>,
     passes: P,
 }
 
@@ -544,6 +617,10 @@ pub struct Renderer<P = RenderPassRegistry> {
 impl<P> Renderer<P> {
     fn map_passes<Q>(self, convert: impl FnOnce(P) -> Q) -> Renderer<Q> {
         Renderer {
+            identity: self.identity,
+            pass_revision: self.pass_revision,
+            extraction: self.extraction,
+            unpublished: self.unpublished,
             #[cfg(feature = "gpu-resource-stats")]
             material_provider: self.material_provider,
             #[cfg(feature = "gpu-resource-stats")]
@@ -602,7 +679,6 @@ impl Renderer {
 
     /// Moves warmed caches and passes to the worker. The vacant host slot retains
     /// the device identity without allocating a second set of GPU timing resources.
-    #[cfg(not(target_family = "wasm"))]
     pub fn take_for_handoff(&mut self) -> Self {
         let vacant = Self::initialize(self.context.clone(), false);
         std::mem::replace(self, vacant)
@@ -617,6 +693,10 @@ impl Renderer {
         #[cfg(feature = "gpu-resource-stats")]
         static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
         Self {
+            identity: Arc::new(()),
+            pass_revision: 0,
+            extraction: None,
+            unpublished: None,
             #[cfg(all(feature = "timestamp-support", feature = "gpu-resource-stats"))]
             timing_error: timing.as_ref().err().copied(),
             #[cfg(feature = "timestamp-support")]
@@ -691,12 +771,15 @@ impl Renderer {
         self.pressure.effective
     }
 
+    pub fn effective_memory_budget(&self, world: &World) -> RenderMemoryBudget {
+        self.idle_texture_cap().resolve(world, self.memory_budget)
+    }
+    pub fn idle_texture_cap(&self) -> nara_render_settings::IdleTextureCap {
+        nara_render_settings::IdleTextureCap(self.idle_budget_override)
+    }
     fn update_memory_pressure(&mut self, world: &World) {
         let peak = self.pressure.observe(world, self.pressure_override);
-        let budget = world
-            .get_resource::<RenderMemoryBudget>()
-            .copied()
-            .unwrap_or(self.memory_budget);
+        let budget = self.effective_memory_budget(world);
         if peak > self.pressure.effective {
             self.apply_pressure(peak, budget);
         }
@@ -712,11 +795,21 @@ impl Renderer {
 
     /// Retain host and game policy across a device epoch, never the old GPU caches.
     pub fn replace_lost_device(&mut self, context: GpuContext) {
-        let mut old = std::mem::replace(self, Self::new(context));
-        self.pressure_override = old.pressure_override;
-        self.idle_budget_override = old.idle_budget_override;
-        self.pressure = std::mem::take(&mut old.pressure);
-        self.passes = old.retire_lost();
+        let vacant = Self::initialize(self.context.clone(), false);
+        *self = std::mem::replace(self, vacant)
+            .into_recovery()
+            .install(context);
+    }
+    pub fn into_recovery(mut self) -> RendererRecovery {
+        self.cancel_extraction();
+        RendererRecovery {
+            pressure_override: self.pressure_override,
+            pressure: std::mem::take(&mut self.pressure),
+            idle_budget_override: self.idle_budget_override,
+            #[cfg(feature = "gpu-resource-stats")]
+            material_provider: self.material_provider,
+            passes: self.retire_lost(),
+        }
     }
 
     /// Returns sampled-image mip residency counters on this renderer.
@@ -817,7 +910,10 @@ impl Renderer {
         &self.passes
     }
 
+    // A mutable borrow permits wholesale replacement as well as individual edits.
     pub fn passes_mut(&mut self) -> &mut RenderPassRegistry {
+        self.cancel_extraction();
+        self.pass_revision = self.pass_revision.wrapping_add(1);
         &mut self.passes
     }
 
@@ -829,7 +925,7 @@ impl Renderer {
     /// Installs pending plugin registrations in order. Conflicts leave both registries intact.
     pub fn adopt_passes(&mut self, world: &mut World) -> Result<(), WgpuRenderError> {
         if let Some(mut pending) = world.get_non_send_mut::<RenderPassRegistry>() {
-            self.passes.append(&mut pending)?;
+            self.passes_mut().append(&mut pending)?;
             world.remove_non_send::<RenderPassRegistry>();
         }
         Ok(())
@@ -1307,6 +1403,38 @@ impl Renderer {
         passes
     }
 
+    /// Commit a confirmed host window exactly once, including image-backed windows.
+    pub fn present_window(
+        &mut self,
+        world: &mut World,
+        report: &mut RenderReport,
+        target: RenderFrameTarget,
+    ) -> Result<(), WgpuRenderError> {
+        if !Arc::ptr_eq(&report.owner, &self.identity)
+            || report.world != world.id()
+            || report.submitted != report.ticket.ticket()
+            || !report.awaiting_presentation(target)
+            || report.ticket.ticket().epoch != self.context.epoch()
+        {
+            return Err(WgpuRenderError::StaleSubmission);
+        }
+        let index = report.target_indices[&target.logical_id()];
+        let entry = &mut report.targets[index];
+        let packet = &entry.packet;
+        if let Err(error) = self.passes.publish_window(world, packet) {
+            entry.publication = Publication::Rejected;
+            self.resources
+                .retire_history(|t| t == packet.temporal_target());
+            if let Some(window) = packet.presentation_window() {
+                self.surface_pixels.remove(&window.id);
+                self.refresh_memory_budget(world.get_resource());
+            }
+            return Err(error);
+        }
+        entry.publication = Publication::Published;
+        Ok(())
+    }
+
     /// Withdraws the window's presentation and temporal histories on surface reconfiguration.
     pub fn on_surface_invalidated(&mut self, world: &mut World, window: WindowId) {
         self.resources
@@ -1418,11 +1546,13 @@ impl Renderer {
             prewarm_budget,
             |owner, needed| acquire(&owner, needed),
         )?;
-        let output = prepared
+        let mut output = prepared
             .output
             .map(|job| job.and_then(|job| self.run_prepared(job, world)));
-        if let Some(Ok(output)) = &output {
-            self.finish_submission(world, output);
+        if let Some(Ok(frame)) = &mut output
+            && let Err(error) = self.finish_submission(world, frame, false)
+        {
+            output = Some(Err(error));
         }
         Ok(DesktopSubmission {
             output,

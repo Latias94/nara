@@ -142,11 +142,30 @@ impl UiDocument {
         let r = Arc::make_mut(&mut self.inner.resources);
         match source {
             Image(image) => {
-                r.frames.remove(&name);
+                #[cfg(feature = "wgpu")]
+                {
+                    r.texture_version = Arc::new(());
+                }
+                if r.frames.remove(&name).is_some() {
+                    #[cfg(feature = "wgpu")]
+                    {
+                        r.frame_version = Arc::new(());
+                    }
+                }
                 r.images.insert(name, image);
             }
             FrameImage(handle) => {
-                r.images.remove(&name);
+                if r.images.contains_key(&name) {
+                    r.images.remove(&name);
+                    #[cfg(feature = "wgpu")]
+                    {
+                        r.texture_version = Arc::new(());
+                    }
+                }
+                #[cfg(feature = "wgpu")]
+                {
+                    r.frame_version = Arc::new(());
+                }
                 r.frames.insert(name, handle);
             }
         }
@@ -302,9 +321,9 @@ impl UiDocument {
             metrics_changed || self.inner.tree.has_dirty_surface_visuals(input.root),
         );
         #[cfg(feature = "wgpu")]
-        let mut atlas = ViewportAtlasRestore {
+        let atlas = ViewportAtlasRestore {
             tree: &mut self.inner.tree,
-            originals: Vec::new(),
+            scratch: &mut self.inner.atlas_scratch,
         };
         #[cfg(feature = "wgpu")]
         let tree = &mut *atlas.tree;
@@ -341,7 +360,7 @@ impl UiDocument {
 
         let mut geometry_dirty = has_dirty_geometry(runtime.frame.tree);
         #[cfg(feature = "wgpu")]
-        let original_atlas_nodes = &mut atlas.originals;
+        let original_atlas_nodes = &mut *atlas.scratch;
         #[cfg(feature = "wgpu")]
         let sprite_resources = &mut self.inner.sprite_resources;
         let result = runtime.finish_with_layout_feedback(
@@ -372,7 +391,7 @@ impl UiDocument {
         )?;
         #[cfg(feature = "wgpu")]
         {
-            let mapped = !atlas.originals.is_empty();
+            let mapped = !atlas.scratch.originals.is_empty();
             drop(atlas);
             if mapped {
                 self.inner.tree.clear_surface_visuals(input.root);

@@ -358,7 +358,7 @@ pub trait PostProcessPass: Any {
     fn clear_caches(&mut self) {}
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Hash, Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PostProcessStep {
     Bloom(BloomStep),
     MergeBloom(BloomMode),
@@ -375,7 +375,7 @@ pub(super) enum PostProcessStep {
     Output,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Hash, Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum BloomStep {
     Extract { mode: BloomMode, velocity: bool },
     Horizontal,

@@ -2,7 +2,7 @@ use super::*;
 use std::fmt::Write;
 
 /// The operation recorded by a compiled pass. Arbitrary RenderViewPass steps are opaque.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Hash, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RenderGraphPassKind {
     Clear,
     View,
@@ -128,6 +128,13 @@ pub(in crate::gpu) struct FrameGraph {
     names: HashMap<ResourceId, (ResourceId, &'static str)>,
 }
 
+// The ordered graph is the structural key. Equality additionally checks the unordered
+// attachment annotations, so a hash collision cannot reuse an incompatible plan.
+impl std::hash::Hash for FrameGraph {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.graph.hash(state);
+    }
+}
 impl std::ops::Deref for FrameGraph {
     type Target = RenderGraph<PooledTextureDescriptor, FrameNode>;
     fn deref(&self) -> &Self::Target {

@@ -56,6 +56,8 @@ impl fmt::Display for OffscreenDurationSummary {
 /// Direct WGPU work recorded through Nara's frame, cache, and descriptor helpers.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct WgpuNativeWorkStats {
+    /// Descriptor bytes allocated through the metered pass APIs, including growth.
+    pub pass_allocation_bytes: u64,
     pub created_buffer_calls: u64,
     pub created_texture_calls: u64,
     pub created_geometry_bind_group_calls: u64,

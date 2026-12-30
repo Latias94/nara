@@ -30,7 +30,7 @@ pub struct TextureCacheStats {
 }
 
 /// The complete creation descriptor for a reusable transient texture and its default view.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Hash, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PooledTextureDescriptor {
     pub size: wgpu::Extent3d,
     pub format: wgpu::TextureFormat,
@@ -278,7 +278,7 @@ impl PooledTextureDescriptor {
     }
 }
 
-fn estimated_allocation_bytes(
+pub(super) fn estimated_allocation_bytes(
     descriptor: &wgpu::TextureDescriptor<'_>,
     memoryless_attachments: bool,
 ) -> u64 {

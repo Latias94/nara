@@ -43,10 +43,8 @@ pub struct NavTileBounds {
 impl NavTileBounds {
     #[must_use]
     pub fn expanded(self, margin: f32) -> Self {
-        Self {
-            min: self.min - Vec2::splat(margin),
-            max: self.max + Vec2::splat(margin),
-        }
+        let border = DVec2::splat(f64::from(margin));
+        outward_bounds(self.min.as_dvec2() - border, self.max.as_dvec2() + border)
     }
 
     /// Clips a world-space triangle to this rectangle and keeps its winding and provenance.
@@ -60,6 +58,25 @@ impl NavTileBounds {
 pub(super) struct SourceBounds {
     pub(super) min: DVec2,
     pub(super) max: DVec2,
+}
+
+pub(super) fn lower(value: f64) -> f32 {
+    let rounded = value as f32;
+    if f64::from(rounded) > value {
+        rounded.next_down()
+    } else {
+        rounded
+    }
+}
+pub(super) fn upper(value: f64) -> f32 {
+    -lower(-value)
+}
+
+pub(super) fn outward_bounds(min: DVec2, max: DVec2) -> NavTileBounds {
+    NavTileBounds {
+        min: Vec2::from_array(min.to_array().map(lower)),
+        max: Vec2::from_array(max.to_array().map(upper)),
+    }
 }
 
 impl SourceBounds {
@@ -138,6 +155,52 @@ pub enum NavTileError {
 }
 
 impl NavTileConfig {
+    /// Closed source rectangle in the raster grid before world-space f32 rounding.
+    #[must_use]
+    pub fn bake_bounds(self, coord: NavTileCoord) -> (DVec2, DVec2) {
+        let base = DVec2::new(f64::from(coord.x), f64::from(coord.z));
+        let size = f64::from(self.tile_size);
+        let origin = self.origin.as_dvec2();
+        let border = DVec2::splat(f64::from(self.tile_border));
+        (
+            origin + base * size - border,
+            origin + (base + DVec2::ONE) * size + border,
+        )
+    }
+    pub(super) fn bake_overlap(self, bounds: SourceBounds) -> Option<TileRange> {
+        // Search the same closed planes as dispatch. Inverting rounded bounds
+        // can lose a touching tile at a seam.
+        let axis = |i: usize| {
+            let origin = f64::from(self.origin[i]);
+            let size = f64::from(self.tile_size);
+            let border = f64::from(self.tile_border);
+            let first_true = |predicate: &dyn Fn(f64) -> bool| {
+                let (mut lo, mut hi) = (i64::from(i32::MIN), i64::from(i32::MAX) + 1);
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if predicate(mid as f64) {
+                        hi = mid;
+                    } else {
+                        lo = mid + 1;
+                    }
+                }
+                lo
+            };
+            let first = first_true(&|c| origin + (c + 1.) * size + border >= bounds.min[i]);
+            let last = first_true(&|c| origin + c * size - border > bounds.max[i]) - 1;
+            (first <= last).then_some((first as i32, last as i32))
+        };
+        let (x0, x1) = axis(0)?;
+        let (z0, z1) = axis(1)?;
+        Some(TileRange {
+            min: NavTileCoord::new(x0, z0),
+            max: NavTileCoord::new(x1, z1),
+        })
+    }
+    pub(super) fn context(self, coord: NavTileCoord) -> SourceBounds {
+        let (min, max) = self.bake_bounds(coord);
+        SourceBounds { min, max }
+    }
     pub(super) fn translated(self, translation: DVec2) -> Self {
         Self {
             origin: (self.origin.as_dvec2() + translation).as_vec2(),

@@ -96,7 +96,7 @@ pub enum ToneMapping {
 }
 
 /// Selects the scratch attachments and blur filter for an enabled [`BloomSettings`] effect.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, SchemaValue)]
+#[derive(Hash, Clone, Copy, Debug, Default, PartialEq, Eq, SchemaValue)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum BloomMode {
     /// The stock 2D separable blur at half resolution.
@@ -520,6 +520,19 @@ impl ColorGradingSettings {
             0.0
         } else {
             self.lut_blend.clamp(0.0, 1.0)
+        }
+    }
+
+    /// Identity, primary and secondary mass after resolving the available LUTs.
+    #[must_use]
+    pub fn lut_weights(&self, primary: bool, secondary: bool) -> [f64; 3] {
+        let blend = f64::from(self.lut_blend_weight());
+        let single = if self.lut_identity_mix { blend } else { 1.0 };
+        match (primary, secondary) {
+            (true, true) => [0.0, 1.0 - blend, blend],
+            (true, false) => [1.0 - single, single, 0.0],
+            (false, true) => [1.0 - single, 0.0, single],
+            (false, false) => [1.0, 0.0, 0.0],
         }
     }
 

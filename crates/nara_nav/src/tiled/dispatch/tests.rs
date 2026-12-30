@@ -837,3 +837,88 @@ fn empty_rebake_keeps_region_zero_until_explicit_retirement() {
     assert_eq!(grid.view().tile_owner(WEST.into()), Some(owner));
     assert!(grid.retire_owned(WEST, owner));
 }
+
+#[test]
+fn positive_clearance_carves_both_sides_of_a_zero_border_seam() {
+    struct Agent(f32);
+    impl NavTileBaker for Agent {
+        fn minimum_border(&self, _: f32) -> f32 {
+            self.0
+        }
+        fn bake(&self, coord: NavTileCoord, request: NavTileBakeRequest) -> BakeResult {
+            ShapeBake(0.).bake(coord, request)
+        }
+    }
+    let mut grid = TiledNavMesh3d::new(super::super::NavTileConfig {
+        tile_border: 0.,
+        ..Default::default()
+    })
+    .unwrap()
+    .with_baker(Agent(0.5));
+    for coord in [WEST, EAST] {
+        grid.insert_tile(coord, tile(coord, 0.)).unwrap();
+    }
+    let entity = Entity::PLACEHOLDER;
+    track(&mut grid, 0., [door(entity, 15.25)]);
+    let mut driver = Driver::default();
+    driver.frame(&mut grid, 2);
+    assert_eq!(driver.jobs.len(), 2);
+    let jobs: Vec<_> = driver
+        .jobs
+        .iter()
+        .map(|(&id, (req, _))| {
+            assert_eq!(req.obstacles.len(), 1);
+            assert_eq!(req.border_margin, 0.5);
+            id
+        })
+        .collect();
+    driver.complete(jobs[0], None);
+    driver.frame(&mut grid, 2);
+    assert!(!grid.obstacle_is_baked(entity));
+    driver.complete(jobs[1], None);
+    driver.frame(&mut grid, 2);
+    assert!(grid.obstacle_is_baked(entity));
+    grid.set_baker(Agent(0.));
+    driver.frame(&mut grid, 2);
+    assert_eq!(driver.jobs.len(), 2);
+    for (req, _) in driver.jobs.values() {
+        assert_eq!(req.border_margin, 0.);
+        assert_eq!(req.obstacles.is_empty(), req.coord == EAST);
+    }
+}
+
+#[test]
+fn fractional_halo_at_large_origin_keeps_touching_obstacle_until_baked() {
+    let origin = 16_777_216.;
+    let config = super::super::NavTileConfig {
+        origin: Vec2::new(origin, 0.),
+        tile_border: 0.75,
+        ..Default::default()
+    };
+    let mut grid = TiledNavMesh3d::new(config)
+        .unwrap()
+        .with_baker(ShapeBake(0.));
+    for coord in [WEST, EAST] {
+        grid.insert_tile(coord, tile_in(config.tile_bounds(coord).unwrap(), 0.))
+            .unwrap();
+    }
+    let entity = Entity::PLACEHOLDER;
+    let mut obstacle = door(entity, origin + 18.);
+    obstacle.shape = NavObstacleShape3d::Box {
+        half_extents: Vec3::splat(1.25),
+    };
+    track(&mut grid, 0., [obstacle]);
+    let mut driver = Driver::default();
+    driver.frame(&mut grid, 2);
+    assert_eq!(driver.jobs.len(), 2);
+    for (request, _) in driver.jobs.values() {
+        assert_eq!(request.obstacles.len(), 1);
+        assert_eq!(request.obstacles[0].entity, entity);
+    }
+    assert!(!grid.obstacle_is_baked(entity));
+    for id in driver.jobs.keys().copied().collect::<Vec<_>>() {
+        driver.complete(id, None);
+    }
+    driver.frame(&mut grid, 2);
+    assert!(grid.obstacle_is_baked(entity));
+}

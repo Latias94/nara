@@ -162,6 +162,7 @@ impl<T: Send + 'static> PipelinedRenderWorker<T> {
         + Send
         + 'static,
     ) -> Result<Option<CompletedPipelinedFrame<T>>, WgpuRenderError> {
+        // Execute validation inside the ownership transfer so every failure returns the renderer.
         let renderer = Box::new(renderer.into_thread_renderer());
         self.slot
             .submit(Box::new(move || {
@@ -178,11 +179,22 @@ impl<T: Send + 'static> PipelinedRenderWorker<T> {
     }
 }
 impl PipelinedRenderWorker {
+    /// Invalid jobs are returned immediately as a failed completion. A foreign
+    /// extraction can be rolled back explicitly on its owner with cancel_extraction.
     pub fn submit_extracted(
         &mut self,
-        renderer: Renderer,
+        mut renderer: Renderer,
         job: PipelinedRenderJob,
     ) -> Result<Option<CompletedPipelinedFrame>, WgpuRenderError> {
+        // Rejected jobs never enter the worker. The caller may have installed a
+        // thread-affine pass since extraction. Preserve any older in-flight reply.
+        if let Err(error) = renderer.validate_extracted_frame(&job) {
+            return Ok(Some(CompletedPipelinedFrame {
+                renderer,
+                output: Err(error),
+                presentation: (),
+            }));
+        }
         self.submit_with_present(renderer, job, |_, _| ())
     }
 }
@@ -190,6 +202,79 @@ impl PipelinedRenderWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn invalid_job_returns_renderer_and_preserves_thread_affine_pass() {
+        use nara_render_core::{
+            gpu::{GpuContext, RenderPass, RenderPassContext},
+            graph::PassId,
+            *,
+        };
+        struct Local;
+        impl RenderPass for Local {
+            fn execute(&mut self, _: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+                Ok(())
+            }
+        }
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgpu::Backends::NOOP;
+        desc.backend_options.noop = wgpu::NoopBackendOptions::enabled();
+        desc.backend_options.noop.features = Some(wgpu::Features::empty());
+        let gpu = GpuContext::request(wgpu::Instance::new(desc), None).unwrap();
+        let mut worker = PipelinedRenderWorker::new().unwrap();
+        let mut world = nara_ecs::World::new();
+        world.insert_resource(nara_render_settings::RenderThreadingConfig {
+            mode: nara_render_settings::RenderThreadingMode::Pipelined,
+        });
+        let views = ExtractedViews::default();
+        let mut builder = RenderFrameBuilder::new(
+            RenderFrameSourceGeneration::try_acquire().unwrap(),
+            1,
+            &views,
+        );
+        builder.add_image(
+            RenderImagePacket::new(
+                RenderImage2d::allocate_handle().unwrap(),
+                Extent2d::new(8, 8).unwrap(),
+            )
+            .unwrap(),
+        );
+        let frame = builder.build().unwrap();
+        for foreign in [true, false] {
+            let mut owner = Renderer::new(gpu.clone());
+            let job = owner.extract_pipelined_frame(&world, &frame, &[]).unwrap();
+            let mut destination = if foreign {
+                owner.cancel_extraction();
+                Renderer::new(gpu.clone())
+            } else {
+                owner
+            };
+            destination
+                .passes_mut()
+                .register_overlay(PassId("local"), Local)
+                .unwrap();
+            let reply = worker.submit_extracted(destination, job).unwrap().unwrap();
+            assert!(matches!(
+                reply.output,
+                Err(WgpuRenderError::StaleExtraction)
+            ));
+            assert_eq!(worker.in_flight_depth(), 0);
+            let mut restored = reply.renderer;
+            assert!(
+                restored
+                    .passes()
+                    .overlay_ids()
+                    .any(|id| id == PassId("local"))
+            );
+            assert_eq!(
+                restored
+                    .render_frame(&world, &frame, &[])
+                    .unwrap()
+                    .images
+                    .len(),
+                1
+            );
+        }
+    }
     #[test]
     fn capacity_one_overlaps_simulation_and_drains_in_order() {
         let mut worker = SingleFlight::new().unwrap();

@@ -119,10 +119,10 @@ impl<'a> Draft<'a> {
         id: &EffectId,
         depth: usize,
     ) -> Result<Option<EffectInstanceId>, GameplayError> {
-        sim::limit(
+        bound(
             "reaction depth",
-            GameplayLimits::MAX.max_reaction_depth,
             depth,
+            GameplayLimits::MAX.max_reaction_depth,
         )?;
         self.charge(1)?;
         let spec = self.effect_spec(id)?;

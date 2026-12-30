@@ -115,7 +115,7 @@ impl NavigationRoute {
     pub(crate) fn new(window: WindowId, seat: InputSeatId) -> Self {
         let mut route = Self::default();
         route.translation.reset(seat, true);
-        route.translation.begin_batch((window, 0));
+        route.translation.begin_batch((window, None));
         route
     }
 

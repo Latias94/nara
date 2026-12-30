@@ -1,8 +1,5 @@
-use super::{
-    BakeAreas, NavBake3dGeometry, NavBake3dSettings, NavBakeError, RerecastTileBaker, bake_error,
-};
-use hodox_bake::{IndexedSurface3d, TiledBaker3d};
-use hodox_cook::TileGridSpec;
+use super::{BakeAreas, NavBake3dGeometry, NavBake3dSettings, NavBakeError, RerecastTileBaker};
+use hodox_cook::hodox::spatial::{Aabb, Bvh};
 use nara_core::{Aabb3d, Affine3A, Vec2, Vec3};
 use nara_gridmap_3d::{GridMap3d, GridMap3dError, NavBakeSourceGeometry, bake_chunk};
 use nara_nav::{
@@ -16,16 +13,11 @@ struct SourceChunk {
     origin: Vec3,
     source: NavBakeSourceGeometry,
 }
-impl SourceChunk {
-    fn intersects(&self, bounds: NavTileBounds) -> bool {
-        self.bounds.min.cmple(bounds.max).all() && bounds.min.cmple(self.bounds.max).all()
-    }
-}
-
 /// Structural input in the original world frame. Each chunk retains walls and undersides.
 #[derive(Debug)]
 pub struct GridMapNavSnapshot {
     chunks: Vec<SourceChunk>,
+    index: Bvh<2>,
     digest: [u8; 32],
 }
 impl GridMapNavSnapshot {
@@ -59,7 +51,16 @@ impl GridMapNavSnapshot {
                 source,
             });
         }
+        let boxes = chunks
+            .iter()
+            .map(|chunk| Aabb {
+                min: chunk.bounds.min.as_dvec2().to_array(),
+                max: chunk.bounds.max.as_dvec2().to_array(),
+            })
+            .collect::<Vec<_>>();
+        let index = Bvh::try_build(&boxes).map_err(|_| GridMap3dError::CoordinateOverflow)?;
         Ok(Self {
+            index,
             chunks,
             digest: nara_asset::source::content_digest(&bytes),
         })
@@ -95,38 +96,12 @@ impl GridMapNavTileBaker {
             fingerprint: nara_asset::source::content_digest(&bytes),
         })
     }
-    // Raster spacing is fitted to the tile size. Ask the backend for its exact guard band
-    // using one face of the candidate chunk before collecting the neighboring columns.
-    fn border(
-        &self,
-        chunk: &SourceChunk,
-        coord: NavTileCoord,
-        bounds: NavTileBounds,
-    ) -> Result<f32, NavBakeError> {
-        let min = bounds.min.as_dvec2();
-        let size = f64::from(bounds.max.x) - min.x;
-        let grid = TileGridSpec::new(
-            [
-                min.x - f64::from(coord.x) * size,
-                min.y - f64::from(coord.z) * size,
-            ],
-            size,
-        );
-        let mut settings = self.settings.bake_settings(&BakeAreas::default())?;
-        settings.cell_size = settings.cell_size.min((size / 4.) as f32);
-        let face = chunk.source.indices[0];
-        let source = IndexedSurface3d {
-            vertices: face
-                .map(|i| chunk.source.vertices[i as usize].as_dvec3().to_array())
-                .to_vec(),
-            triangles: vec![[0, 1, 2]],
-            areas: None,
-        };
-        let baker = TiledBaker3d::new(source, settings, grid).map_err(bake_error)?;
-        Ok(baker.required_border() as f32)
-    }
 }
 impl NavTileBaker for GridMapNavTileBaker {
+    fn minimum_border(&self, size: f32) -> f32 {
+        // The installed BakeSource caches this for the entire grid.
+        self.settings.tile_border(size)
+    }
     fn bake(
         &self,
         coord: NavTileCoord,
@@ -140,18 +115,35 @@ impl NavTileBaker for GridMapNavTileBaker {
         {
             return Err(NavBakeError::InvalidSettings.into());
         }
-        let Some(first) = self
-            .snapshot
-            .chunks
-            .iter()
-            .find(|c| c.intersects(request.bounds))
-        else {
+        request.border_margin = request
+            .border_margin
+            .max(self.minimum_border(request.grid.tile_size));
+        request.grid.tile_border = request.border_margin;
+        self.bake_prepared(coord, request)
+    }
+    fn bake_prepared(
+        &self,
+        coord: NavTileCoord,
+        request: NavTileBakeRequest,
+    ) -> Result<Option<NavMeshTile3d>, NavTileBakeError> {
+        if request.coord != coord
+            || request.grid.tile_bounds(coord) != Some(request.bounds)
+            || request.grid.tile_border != request.border_margin
+        {
+            return Err(NavBakeError::InvalidSettings.into());
+        }
+        let (min, max) = request.grid.bake_bounds(coord);
+        let mut indices = Vec::new();
+        self.snapshot
+            .index
+            .visit(min.to_array(), max.to_array(), |i| indices.push(i));
+        if indices.is_empty() {
             return Ok(None);
-        };
-        request.border_margin += self.border(first, coord, request.bounds)?;
-        let bounds = request.expanded_bounds();
+        }
+        indices.sort_unstable();
         let mut geometry = NavBake3dGeometry::default();
-        for chunk in self.snapshot.chunks.iter().filter(|c| c.intersects(bounds)) {
+        for i in indices {
+            let chunk = &self.snapshot.chunks[i as usize];
             geometry.extend_triangles(
                 &chunk.source.vertices,
                 &chunk.source.indices,

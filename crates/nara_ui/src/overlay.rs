@@ -75,6 +75,7 @@ pub(crate) struct FretOverlay {
 }
 
 struct RecordedSurface {
+    binding_generation: u64,
     layout_revision: u64,
     id: UiId,
     target: RenderTarget,
@@ -723,6 +724,7 @@ impl RenderPass for FretOverlay {
             gpu.prepared_targets += 1;
             if view.is_some() || window.is_some() || cfg!(feature = "ui-inspect") {
                 self.recorded.push(RecordedSurface {
+                    binding_generation: surface.binding_generation,
                     layout_revision: surface.document.settled_layout_revision(),
                     id,
                     target: window.map_or_else(
@@ -1150,11 +1152,19 @@ fn ime_state(
         stamp
             .and_then(|stamp| surface.world_focus_presentation(window, stamp))
             .and_then(|presented| project_ime_rect(&presented.view, presented.mode, area, scale))
-    } else {
+    } else if surface.screen_owner == Some(window)
+        && surface.screen_receipt.is_some_and(|r| {
+            Some(r.stamp) == stamp
+                && r.binding == surface.binding_generation
+                && r.layout == surface.document.settled_layout_revision()
+        })
+    {
         [area.x, area.y, area.width, area.height]
             .into_iter()
             .all(f32::is_finite)
             .then(|| WindowImeRect::new([area.x, area.y], [area.width, area.height]))
+    } else {
+        None
     };
     Some((
         WindowImeState {

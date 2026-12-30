@@ -157,7 +157,8 @@ pub use producer::{
 pub use readback::{FrameReadback, TextureReadback, poll_gpu, readback_rgba8};
 pub use renderer::{
     DesktopSubmission, GpuTimingState, PrewarmBudget, RenderFrameOutput, RenderInput,
-    RenderMemoryBudget, RenderMemoryPressure, RenderReport, Renderer, SurfaceFrameTarget,
+    RenderMemoryBudget, RenderMemoryPressure, RenderReport, Renderer, RendererRecovery,
+    SurfaceFrameTarget,
 };
 pub use scene_color_mips::SceneColorMips;
 pub use submission::{SubmissionGraph, SubmissionPassContext, SubmissionPassPlan};
@@ -172,7 +173,10 @@ pub use timing::{
     GpuFrameTiming, GpuPassTiming, GpuPassTimings, GpuProfilerConfig, GpuScopeTimings,
     GpuTimestampProfiler, GpuTimingScope, MAX_PROFILED_SCOPES,
 };
-pub use upload::{DirtyRangePolicy, FrameUploadBuilder, FrameUploadSlice, ResidentBuffer};
+pub use upload::{
+    BufferGrowth, DirtyRangePolicy, FrameUploadBuilder, FrameUploadSlice, MeteredAllocation,
+    PassUploads, ResidentBuffer,
+};
 pub use work::BindGroupKind;
 #[cfg(target_family = "wasm")]
 pub use work::ValidationRedraw;

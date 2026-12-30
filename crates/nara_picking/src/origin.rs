@@ -104,17 +104,25 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
             )?
             .add_systems(
                 nara_app::CoreStage::FixedUpdate,
-                remember_origin.before(nara_scene::spatial::WorldOriginRebaseSet),
+                remember_origin
+                    .in_set(nara_app::FixedUpdateSet::Finalize)
+                    .after(nara_scene::spatial::SpatialFixedSet::CameraSolve)
+                    .before(nara_scene::spatial::WorldOriginRebaseSet),
             )?
             .add_systems(
                 nara_app::CoreStage::PostUpdate,
-                remember_origin.before(nara_scene::spatial::WorldOriginRebaseSet),
+                remember_origin
+                    .after(nara_scene::spatial::SpatialSet::CameraBrain)
+                    .before(nara_scene::spatial::WorldOriginRebaseSet),
             )?
             .add_systems(
                 nara_app::CoreStage::Extract,
                 mark_pending
+                    .in_set(CameraCanvasSet::Freeze)
                     .after(CameraCanvasSet::Merge)
-                    .after(CameraCanvasSet::Freeze),
+                    .after(nara_scene::spatial::SpatialExtractSet::PublishViews)
+                    .after(nara_render_data::AtmosphereFreezeSet::Reset)
+                    .after(nara_render_data::AtmosphereFreezeSet::Capture),
             )?
             .add_systems(
                 WorldOriginRebase,
@@ -264,7 +272,7 @@ struct CaptureSource<'w> {
 // advances the committed table, independently of the presence of a sprite pass.
 fn mark_pending(
     mut history: ResMut<OriginHistory>,
-    views: Option<ResMut<ExtractedViews>>,
+    views: Option<Res<ExtractedViews>>,
     merged: Option<Res<MergedCameraViews>>,
     snapshot: Option<ResMut<OverrideSnapshot>>,
     source: CaptureSource,
@@ -272,7 +280,7 @@ fn mark_pending(
     #[cfg(feature = "2d")] prepared: Option<Res<nara_render_2d::PreparedFlatViews>>,
 ) {
     history.reconcile(&receipts);
-    let (Some(mut views), Some(merged), Some(mut snapshot)) = (views, merged, snapshot) else {
+    let (Some(views), Some(merged), Some(mut snapshot)) = (views, merged, snapshot) else {
         return;
     };
     if !merged.is_changed() || views.captured_time().is_none() {
@@ -342,7 +350,6 @@ fn mark_pending(
     }
     snapshot.capture(&pins);
     snapshot.capture(&captures);
-    views.set_overrides(snapshot.clone());
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1122,6 +1129,39 @@ fn mesh_only_rtt_keeps_the_last_successful_origin_after_a_failed_submit() {
         })
         .unwrap();
     assert_eq!(hit, Ok(None));
+}
+
+#[cfg(all(test, feature = "2d"))]
+#[test]
+fn picking_schedules_have_no_ambiguities_with_spatial_and_atmosphere() {
+    use nara_app::CoreStage;
+    use nara_ecs::bevy_ecs::schedule::{LogLevel, ScheduleBuildSettings};
+
+    let mut app = App::new();
+    app.add_plugins((
+        nara_scene::spatial::SpatialPlugin,
+        nara_input::InputPlugin,
+        nara_render_frame::RenderPlugin::default(),
+        nara_render_2d::FlatViewPlugin,
+        crate::PickingPlugin,
+    ))
+    .unwrap();
+    nara_render_data::install_atmosphere(&mut app).unwrap();
+    for stage in [
+        CoreStage::FixedUpdate,
+        CoreStage::PostUpdate,
+        CoreStage::Extract,
+    ] {
+        app.set_schedule_build_settings(
+            stage,
+            ScheduleBuildSettings {
+                ambiguity_detection: LogLevel::Error,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    app.update_display_boundary(false).unwrap();
 }
 
 pub(crate) fn subtract(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {

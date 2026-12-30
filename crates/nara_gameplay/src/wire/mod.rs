@@ -41,10 +41,7 @@ pub fn decode_cooked(bytes: &[u8]) -> Result<GameplayCatalogAsset, GameplayError
     let spec = GameplayCatalogSpec::read(&mut input)?;
     input.reader.finish()?;
     validation::validate(&spec)?;
-    Ok(GameplayCatalogAsset {
-        spec,
-        digest: catalog_digest(bytes),
-    })
+    Ok(GameplayCatalogAsset::new(spec, catalog_digest(bytes)))
 }
 
 pub fn validate_cooked(bytes: &[u8]) -> Result<(), GameplayError> {

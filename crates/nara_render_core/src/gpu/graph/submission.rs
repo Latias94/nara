@@ -245,6 +245,14 @@ pub struct SubmissionPassContext<'a> {
 }
 
 impl<'a> SubmissionPassContext<'a> {
+    pub fn uploads(&mut self) -> crate::gpu::PassUploads<'_> {
+        crate::gpu::PassUploads {
+            gpu: self.gpu,
+            resources: self.resources,
+            work: self.work,
+        }
+    }
+
     pub fn gpu_context(&self) -> &'a GpuContext {
         self.gpu
     }

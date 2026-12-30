@@ -41,19 +41,19 @@ impl OffscreenRunner {
             || state.recovery.phase == Phase::WaitingForRetirement
         {
             let device = machine.gpu().phase == Phase::WaitingForRetirement;
-            if device {
-                self.renderer.context().retire()?;
-            }
+
             let outcome = self.runtime.with_driver_scope(|scope| {
                 scope.with_world_mut(|world| {
                     self.renderer.on_surface_invalidated(world, window);
                     if device {
-                        self.renderer.passes_mut().revoke_image_presentations(world);
+                        self.transition.retire(world, &mut self.renderer)?;
                     }
                     clear_presented_window_frame(world, window);
                     world.remove_resource::<OffscreenWindowPresentation>();
+                    Ok::<(), WgpuRenderError>(())
                 })
             })?;
+            outcome.output?;
             if let Some(fault) = outcome.post_operation_fault {
                 return Err(nara_app::RuntimeScopeError::Faulted { fault }.into());
             }
@@ -74,7 +74,11 @@ impl OffscreenRunner {
                 .world()
                 .get_resource::<super::GpuDeviceRequirements>()
                 .cloned();
-            let result = Self::request_gpu_for_passes(None, requirements, self.renderer.passes());
+            let result = Self::request_gpu_for_passes(
+                None,
+                requirements,
+                self.transition.passes().unwrap_or(self.renderer.passes()),
+            );
             let gpu = match result {
                 Ok(gpu) if !gpu.is_lost() => gpu,
                 _ => {
@@ -99,12 +103,12 @@ impl OffscreenRunner {
                 })?;
                 return Err(OffscreenRunnerError::WindowSuspended);
             }
-            self.pipeline_cache_flush = super::PipelineCacheFlushGuard::new(gpu.clone());
+
             self.readback = Default::default();
-            self.renderer.replace_lost_device(gpu);
+
             let outcome = self.runtime.with_driver_scope(|scope| {
                 scope.with_world_mut(|world| {
-                    crate::install_render_config(world, self.renderer.context());
+                    self.renderer = self.transition.install(world, gpu);
                 })
             })?;
             if let Some(fault) = outcome.post_operation_fault {
@@ -162,7 +166,7 @@ impl WindowBacking {
         if let Some(id) = self.observe(runtime)? {
             runtime.with_driver_scope(|scope| {
                 scope.with_world_mut(|world| {
-                    renderer.passes_mut().on_surface_invalidated(world, id);
+                    renderer.on_surface_invalidated(world, id);
                     clear_presented_window_frame(world, id);
                     world.remove_resource::<OffscreenWindowPresentation>();
                 })
@@ -345,7 +349,7 @@ impl WindowBacking {
         runtime: &mut RuntimeInstance,
         renderer: &mut Renderer,
         frame: &super::OffscreenFrame,
-        output: &RenderFrameOutput,
+        output: &mut RenderFrameOutput,
         valid: bool,
     ) -> Result<bool, OffscreenRunnerError> {
         self.refresh(runtime, renderer)?;
@@ -405,7 +409,17 @@ impl WindowBacking {
         }
         let outcome = runtime.with_driver_scope(|scope| {
             scope.with_world_mut(|world| {
-                renderer.passes_mut().on_presented(world, presented)?;
+                renderer
+                    .present_window(world, &mut output.report, packet.target())
+                    .inspect_err(|_| {
+                        world.resource::<Lifecycle>().withdraw_presentation(stamp);
+                        clear_presented_window_frame(world, window.id);
+                        world.remove_resource::<OffscreenWindowPresentation>();
+                    })?;
+                let presented = output
+                    .report
+                    .presented_packet(packet.target())
+                    .expect("committed window");
                 publish_presented_world_frame(
                     world,
                     presented,

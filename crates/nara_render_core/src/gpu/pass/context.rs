@@ -110,6 +110,15 @@ impl<'a> RenderPassContext<'a> {
         }
     }
 
+    /// Metered allocations and queue writes for this pass.
+    pub fn uploads(&mut self) -> crate::gpu::PassUploads<'_> {
+        crate::gpu::PassUploads {
+            gpu: self.gpu,
+            resources: self.resources,
+            work: self.work,
+        }
+    }
+
     /// The device context shared by passes in this submission.
     pub fn gpu_context(&self) -> &'a GpuContext {
         self.gpu
@@ -526,6 +535,7 @@ impl<'a> RenderPassContext<'a> {
         self.resources.prepare_temporal(
             view.id,
             TemporalSample {
+                window_generation: self.frame.window_generation(),
                 source: self.frame.source_generation(),
                 target: self.frame.temporal_target(),
                 submission_sequence: self.resources.next_submission_sequence(),
@@ -701,12 +711,7 @@ impl<'a> RenderPassContext<'a> {
     }
 
     pub fn write_buffer(&mut self, buffer: &wgpu::Buffer, offset: u64, bytes: &[u8]) {
-        self.resources.images.has_pending_queue_writes = true;
-        self.queue.write_buffer(buffer, offset, bytes);
-        if cfg!(feature = "gpu-resource-stats") {
-            self.work.issued_buffer_write_calls += 1;
-            self.work.record_upload(bytes.len());
-        }
+        self.uploads().write_buffer(buffer, offset, bytes);
     }
 
     pub fn record_static_morph_upload(&mut self, bytes: usize) {
@@ -759,12 +764,7 @@ impl<'a> RenderPassContext<'a> {
         layout: wgpu::TexelCopyBufferLayout,
         extent: wgpu::Extent3d,
     ) {
-        self.resources.images.has_pending_queue_writes = true;
-        self.queue.write_texture(target, pixels, layout, extent);
-        if cfg!(feature = "gpu-resource-stats") {
-            self.work.issued_texture_write_calls += 1;
-            self.work.record_upload(pixels.len());
-        }
+        self.uploads().write_texture(target, pixels, layout, extent);
     }
 }
 

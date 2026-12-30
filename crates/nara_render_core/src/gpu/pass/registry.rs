@@ -911,12 +911,40 @@ impl RenderPassRegistry {
         else {
             return Ok(());
         };
-        let mut result = Ok(());
-        for hook in self.hooks() {
-            result = result.and(hook.on_presented(world, frame));
+        self.commit_window(world, frame, window.id, presentation)
+    }
+
+    pub(in crate::gpu) fn publish_window(
+        &mut self,
+        world: &mut World,
+        frame: &RenderFramePacket,
+    ) -> Result<(), WgpuRenderError> {
+        let window = frame
+            .presentation_window()
+            .ok_or(WgpuRenderError::StaleSubmission)?
+            .id;
+        let presentation = self
+            .take_window_submission(window, frame.presentation_stamp())
+            .ok_or(WgpuRenderError::StaleSubmission)?;
+        self.commit_window(world, frame, window, presentation)
+    }
+
+    fn commit_window(
+        &mut self,
+        world: &mut World,
+        frame: &RenderFramePacket,
+        window: WindowId,
+        presentation: WindowPresentation,
+    ) -> Result<(), WgpuRenderError> {
+        let prepared = self
+            .hooks()
+            .try_for_each(|hook| hook.on_presented(world, frame));
+        if let Err(error) = prepared {
+            self.on_surface_invalidated(world, window);
+            return Err(error);
         }
         presentation.snapshots.publish(world, frame);
-        result
+        Ok(())
     }
 
     /// Releases a submitted window frame that the host will never display.
@@ -946,6 +974,14 @@ impl RenderPassRegistry {
         for hook in self.hooks() {
             hook.on_window_discarded(window, stamp);
         }
+    }
+
+    /// Remove replaced entries once, preserving submission order for the remaining leases.
+    pub(in crate::gpu) fn begin_publication(
+        &mut self,
+        replacing: &std::collections::HashSet<Handle<RenderImage2d>>,
+    ) {
+        self.image_outputs.retain(|p| !replacing.contains(&p.image));
     }
 
     pub(in crate::gpu) fn on_submitted(
@@ -979,8 +1015,6 @@ impl RenderPassRegistry {
                     return;
                 }
                 let image = image.image();
-                self.image_outputs
-                    .retain(|presented| presented.image != image);
                 let lifetime = if let Some(registration) = registration {
                     ImagePresentationLifetime::Registered(registration.clone())
                 } else if let Some(output) = output {
@@ -1023,34 +1057,27 @@ impl RenderPassRegistry {
                 entry.clear();
             }
         }
-        let mut index = 0;
-        while let Some(presented) = self.image_outputs.get(index) {
-            if matches!(&presented.lifetime,
-                ImagePresentationLifetime::Registered(registration) if !registration.is_live())
-            {
-                let retired = self
-                    .image_outputs
-                    .remove(index)
-                    .expect("registered image exists");
-                self.notify_image_invalidated(world, retired.image, Some(retired.stamp));
-                retire_history(retired.image);
+        let mut retired = Vec::new();
+        self.image_outputs.retain(|p| {
+            if matches!(&p.lifetime,ImagePresentationLifetime::Registered(reg) if !reg.is_live()) {
+                retired.push((p.image, p.stamp));
+                false
             } else {
-                index += 1;
+                true
             }
-        }
-        // A lease still held by a producer, sampler, or host can still be displayed.
-        while self.image_outputs.len() > Self::MAX_RETAINED_IMAGE_OUTPUTS
-            && let Some(index) = self.image_outputs.iter().position(|presented| {
-                matches!(&presented.lifetime,
-                    ImagePresentationLifetime::Leased(lease) if lease.strong_count() == 0)
-            })
-        {
-            let abandoned = self
-                .image_outputs
-                .remove(index)
-                .expect("the lease index exists");
-            self.notify_image_invalidated(world, abandoned.image, Some(abandoned.stamp));
-            retire_history(abandoned.image);
+        });
+        let mut excess = self
+            .image_outputs
+            .len()
+            .saturating_sub(Self::MAX_RETAINED_IMAGE_OUTPUTS);
+        self.image_outputs.retain(|p|{
+            if excess>0 && matches!(&p.lifetime,ImagePresentationLifetime::Leased(lease) if lease.strong_count()==0) {
+                excess-=1;retired.push((p.image,p.stamp));false
+            } else {true}
+        });
+        for (image, stamp) in retired {
+            self.notify_image_invalidated(world, image, Some(stamp));
+            retire_history(image);
         }
     }
 

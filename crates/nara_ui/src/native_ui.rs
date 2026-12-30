@@ -571,17 +571,41 @@ fn route_ui(
         }
         let Some((window, _)) = owner else { continue };
         routes.order.push(id);
-        if let Some(frame) = presentation.filter(|frame| {
-            handles.is_none_or(|handles| {
-                handles
-                    .current_presentation(frame.window)
-                    .is_some_and(|stamp| stamp.frame_index == frame.frame_index)
+        if let Some((_, receipt)) = presentation
+            .zip(surface.screen_receipt)
+            .filter(|(frame, r)| {
+                r.stamp.frame_index == frame.frame_index
+                    && r.binding == binding_generation
+                    && r.layout == surface.document.settled_layout_revision()
+                    && handles.is_none_or(|handles| {
+                        handles
+                            .current_presentation(frame.window)
+                            .is_some_and(|stamp| {
+                                stamp.frame_index == frame.frame_index && r.native == Some(stamp)
+                            })
+                    })
             })
-        }) {
-            surface
+        {
+            surface.routing.begin_batch((window, Some(receipt)));
+            if surface
                 .routing
-                .begin_batch((frame.window, frame.frame_index));
+                .restore_endpoint(windows.iter().any(|w| w.id == window && w.focused))
+            {
+                output.dispatch(
+                    id,
+                    &mut surface.document,
+                    binding_generation,
+                    InputEvent::WindowFocus(true),
+                    None,
+                );
+            }
         } else {
+            surface
+                .document
+                .inner
+                .observation
+                .presentation
+                .geometry_valid = false;
             surface.routing.invalidate_geometry(window, |event| {
                 output.dispatch(id, &mut surface.document, binding_generation, event, None);
             });

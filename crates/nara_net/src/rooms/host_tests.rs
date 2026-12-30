@@ -288,7 +288,10 @@ fn mode_b_manifest_barrier_and_grid() {
                 CompletedTick(i),
                 now,
                 |_| SpatialPos { x: 0, y: 0, z: 0 },
-                |_, hits, _, _| {
+                |_, hits, rows, _| {
+                    // Many children can emit the same support parent. The raw
+                    // header alone would exceed the negotiated path limit.
+                    rows.extend(std::iter::repeat_n((e, wire::ViewMask::ALL), limit));
                     assert!(sent);
                     assert_eq!(hits, &[(e, 25)]);
                     visible = true;
