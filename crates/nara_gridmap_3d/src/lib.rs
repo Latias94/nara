@@ -8,6 +8,7 @@ mod collision;
 mod coord;
 mod digest;
 mod geometry;
+mod hex;
 mod map;
 mod occlusion;
 mod orientation;
@@ -26,6 +27,7 @@ pub mod prelude {
         collision::*,
         coord::*,
         geometry::*,
+        hex::*,
         map::*,
         occlusion::*,
         orientation::*,
