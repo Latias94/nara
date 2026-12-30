@@ -4,7 +4,10 @@ use nara_app::{
 };
 use nara_asset::AssetProductRef;
 use nara_core::Vec3;
-use nara_reflect::Bytes;
+use nara_reflect::{
+    __macro_support::postcard_serde::{Deserialize, Deserializer, Serializer, de},
+    Bytes, ComponentValueShape, PostcardElementBudget, PostcardField,
+};
 use nara_reflect::{
     ComponentCodecError, ComponentValue, ComponentValueRef, PostcardLimits, PostcardReference,
     Schema, SchemaValue, TypeSchema,
@@ -57,10 +60,52 @@ fn invalid() -> ComponentCodecError {
 fn codec(e: GridMap3dError) -> ComponentCodecError {
     ComponentCodecError::Message(e.to_string())
 }
+/// Keep the v2 Bytes wire shape and validate the borrowed payload before copying.
+#[derive(Clone)]
+struct ChunkBytes(Vec<u8>);
+impl ChunkBytes {
+    fn from_slice(bytes: &[u8]) -> Result<Self, ComponentCodecError> {
+        if bytes.len() != CHUNK_VOLUME * 4 {
+            return Err(invalid());
+        }
+        Ok(Self(bytes.to_vec()))
+    }
+}
+impl SchemaValue for ChunkBytes {
+    fn value_shape() -> Result<ComponentValueShape, ComponentCodecError> {
+        Bytes::value_shape()
+    }
+    fn decode(value: ComponentValueRef<'_>, _: &str) -> Result<Self, ComponentCodecError> {
+        let ComponentValue::Bytes(bytes) = value.as_value() else {
+            return Err(invalid());
+        };
+        Self::from_slice(bytes)
+    }
+    fn encode(&self) -> Result<ComponentValue, ComponentCodecError> {
+        Ok(ComponentValue::Bytes(self.0.clone()))
+    }
+}
+impl PostcardField for ChunkBytes {
+    fn write<S: Serializer>(
+        &self,
+        serializer: S,
+        _: usize,
+        _: &mut PostcardElementBudget,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(&self.0)
+    }
+    fn read<'de, D: Deserializer<'de>>(
+        deserializer: D,
+        _: usize,
+        _: &mut PostcardElementBudget,
+    ) -> Result<Self, D::Error> {
+        Self::from_slice(<&[u8]>::deserialize(deserializer)?).map_err(de::Error::custom)
+    }
+}
 #[derive(Clone, SchemaValue)]
 struct ChunkRow {
     coord: GridChunkCoord,
-    data: Bytes,
+    data: ChunkBytes,
 }
 #[derive(Clone, SchemaValue)]
 struct BindingRow {
@@ -334,7 +379,7 @@ impl GridRecord {
                 .iter()
                 .map(|(&coord, ch)| ChunkRow {
                     coord,
-                    data: Bytes(
+                    data: ChunkBytes(
                         ch.cells()
                             .iter()
                             .flat_map(|v| v.raw().to_le_bytes())
@@ -394,10 +439,7 @@ impl GridRecord {
             m.set_rules(rules).map_err(codec)?;
         }
         for row in self.chunks {
-            if row.coord.origin().is_none()
-                || row.data.0.len() != CHUNK_VOLUME * 4
-                || m.chunks.contains_key(&row.coord)
-            {
+            if row.coord.origin().is_none() || m.chunks.contains_key(&row.coord) {
                 return Err(invalid());
             }
             let mut chunk = Chunk16::default();
@@ -491,7 +533,6 @@ impl Schema for GridMap3d {
         &self,
         visit: &mut dyn FnMut(PostcardReference),
     ) -> Result<(), ComponentCodecError> {
-        use nara_reflect::PostcardField;
         for b in self.palette.bindings() {
             b.material.visit_references(visit)?;
         }

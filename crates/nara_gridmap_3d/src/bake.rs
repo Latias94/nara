@@ -3,7 +3,7 @@ use crate::*;
 use nara_asset::AssetProductRef;
 use nara_asset::model::{Indices, MeshAsset, MeshAttributes, MeshTopology, SubMeshRange};
 use nara_core::{Aabb3d, Affine3A, Mat3, Vec2, Vec3, Vec4};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TerrainMeshingMode {
@@ -189,25 +189,92 @@ pub fn bake_all_chunks(map: &GridMap3d) -> Result<Vec<GridChunkBakeOutput>, Grid
         .map(|c| bake_chunk(&map.snapshot(c)?))
         .collect()
 }
-fn check_budget(s: &ResolvedChunkSnapshot) -> Result<(), GridMap3dError> {
-    const LIMIT: usize = 256 * 1024 * 1024;
-    // Includes both grouped and flattened indices. Bound the weld index separately.
-    const DRAW: usize = 4 * size_of::<(Vec3, Vec3, Vec4, Vec2, Vec4)>() + 12 * size_of::<u32>();
-    let mut faces = 0usize;
-    for (_, cell) in s.interior() {
-        if let Some(a) = cell.anchor()
-            && let Some((shape, _, _)) = s.palette().get(a.value.palette_id).unwrap().visual.block()
-        {
-            let count = match shape {
-                GridBlockShape::Stairs { steps } => 2 + 4 * usize::from(steps),
-                GridBlockShape::CornerInner | GridBlockShape::CornerOuter => 7,
-                _ => 6,
-            };
-            faces = faces
-                .checked_add(count)
-                .filter(|&n| n <= LIMIT / DRAW)
-                .ok_or(GridMap3dError::BakeBudgetExceeded(s.token.chunk))?;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BakeOptions {
+    /// Include collision, navigation source and welded walkable surfaces.
+    pub simulation: bool,
+    pub vertex_ao: bool,
+    /// When vertex AO is enabled, only these slots receive non-unity alpha.
+    /// None enables all slots, preserving the default bake behavior.
+    pub slot_vertex_ao: Option<BTreeSet<GridMaterialSlotId>>,
+}
+impl Default for BakeOptions {
+    fn default() -> Self {
+        Self {
+            simulation: true,
+            vertex_ao: true,
+            slot_vertex_ao: None,
         }
+    }
+}
+impl BakeOptions {
+    pub(crate) fn ao_for(&self, id: GridMaterialSlotId) -> bool {
+        self.vertex_ao
+            && self
+                .slot_vertex_ao
+                .as_ref()
+                .is_none_or(|slots| slots.contains(&id))
+    }
+}
+
+fn check_budget(s: &ResolvedChunkSnapshot, options: &BakeOptions) -> Result<(), GridMap3dError> {
+    // Bound uncullable envelopes. Allow for Vec growth, both grouped and flattened
+    // indices, and a distinct B-tree entry (key, index and node slack) per weld.
+    const WELD: usize = 4 * size_of::<([u32; 3], u32)>();
+    let hex = s.topology.is_hex();
+    let corners = if hex { 6 } else { 4 };
+    let indices = (corners - 2) * size_of::<[u32; 3]>();
+    let attributes =
+        size_of::<(Vec3, Vec3, Vec4, Vec2)>() + usize::from(options.vertex_ao) * size_of::<Vec4>();
+    let draw = 2 * (corners * attributes + 2 * indices);
+    let surface = 2 * (corners * size_of::<Vec3>() + indices);
+    let welded = surface + corners * WELD;
+    let mut remaining = 256 * 1024 * 1024usize;
+    let exceeded = || GridMap3dError::BakeBudgetExceeded(s.token.chunk);
+    for (p, cell) in s.interior() {
+        let ResolvedCell::Occupied { anchor, local } = cell else {
+            continue;
+        };
+        let e = s.palette().get(anchor.value.palette_id).unwrap();
+        let block = e.visual.block();
+        if block.is_none() && anchor.coord == p {
+            remaining = remaining
+                .checked_sub(2 * size_of::<GridKitInstance>())
+                .ok_or_else(exceeded)?;
+        }
+        if e.occlusion.is_open(local) || (block.is_none() && !hex) {
+            continue;
+        }
+        let shape = block.map_or(GridBlockShape::Solid, |b| b.0);
+        // Each stair strip has a tread, a riser and two sides. A hex ring
+        // adds at most four wall segments at its corners and flat ends.
+        let (faces, tops) = match shape {
+            GridBlockShape::Stairs { steps } => {
+                let steps = usize::from(steps);
+                (4 * steps + if hex { 4 } else { 2 }, steps)
+            }
+            GridBlockShape::CornerInner | GridBlockShape::CornerOuter => (7, 2),
+            _ if hex => (8, 1),
+            _ => (6, 1),
+        };
+        let mut bytes = if block.is_some() { draw } else { 0 };
+        if options.simulation {
+            let source = if hex { welded } else { surface };
+            if e.solid_collider {
+                bytes += source;
+            }
+            if e.solid_collider || e.walkable_nav {
+                bytes += source;
+            }
+            if e.walkable_nav {
+                remaining = remaining
+                    .checked_sub(welded.checked_mul(tops).ok_or_else(exceeded)?)
+                    .ok_or_else(exceeded)?;
+            }
+        }
+        remaining = remaining
+            .checked_sub(bytes.checked_mul(faces).ok_or_else(exceeded)?)
+            .ok_or_else(exceeded)?;
     }
     Ok(())
 }
@@ -247,21 +314,16 @@ struct WalkBuilder {
 }
 impl WalkBuilder {
     fn push(&mut self, poly: &[Vec3]) {
-        let mut ids = [0; 4];
-        for (i, &v) in poly.iter().enumerate() {
-            let key = v.to_array().map(|x| if x == 0. { 0 } else { x.to_bits() });
-            ids[i] = *self.weld.entry(key).or_insert_with(|| {
-                self.product.vertices.push(v);
-                (self.product.vertices.len() - 1) as u32
-            });
-        }
-        for i in 2..poly.len() {
-            self.product.indices.push([ids[0], ids[i - 1], ids[i]]);
-        }
+        push_welded(
+            poly,
+            &mut self.weld,
+            &mut self.product.vertices,
+            &mut self.product.indices,
+        );
     }
 }
 pub fn bake_chunk(s: &ResolvedChunkSnapshot) -> Result<GridChunkBakeOutput, GridMap3dError> {
-    bake(s, true, true)
+    bake_chunk_with_options(s, BakeOptions::default())
 }
 
 /// Skip collision, navigation and surface welding for presentation-only builds.
@@ -271,19 +333,23 @@ pub fn bake_render_chunk(
     vertex_ao: bool,
 ) -> Result<GridChunkBakeOutput, GridMap3dError> {
     match mode {
-        TerrainMeshingMode::CulledOnly => bake(s, false, vertex_ao),
+        TerrainMeshingMode::CulledOnly => bake_chunk_with_options(
+            s,
+            BakeOptions {
+                simulation: false,
+                vertex_ao,
+                ..Default::default()
+            },
+        ),
     }
 }
 
-fn bake(
+/// Bake a Cube or Hex chunk with the requested streams and material AO policy.
+pub fn bake_chunk_with_options(
     s: &ResolvedChunkSnapshot,
-    simulation: bool,
-    vertex_ao: bool,
+    options: impl std::borrow::Borrow<BakeOptions>,
 ) -> Result<GridChunkBakeOutput, GridMap3dError> {
-    if s.topology != GridTopology::Cube {
-        return Err(GridMap3dError::UnsupportedTopology);
-    }
-    check_budget(s)?;
+    let options = options.borrow();
     let base = s
         .token
         .chunk
@@ -297,6 +363,11 @@ fn bake(
     if !origin.is_finite() {
         return Err(GridMap3dError::InvalidGeometry(base));
     }
+    check_budget(s, options)?;
+    if s.topology.is_hex() {
+        return crate::hex::bake_prepared(s, options, base, absolute, origin);
+    }
+    let simulation = options.simulation;
     let mut render = RenderStreams::default();
     let mut kit_instances = Vec::new();
     let mut collision = NavBakeSourceGeometry::default();
@@ -353,11 +424,13 @@ fn bake(
             if hidden && (!simulation || blocked) {
                 continue;
             }
+            let slot_id = slots.for_face(f);
+            let sample_ao = !hidden && options.ao_for(slot_id);
             let mut levels = [3; 4];
             let mut points = [Vec3::ZERO; 4];
             let poly = &mut points[..polygon.vertices.len()];
             for (i, (v, &unit)) in poly.iter_mut().zip(&polygon.vertices).enumerate() {
-                if vertex_ao && !hidden {
+                if sample_ao {
                     // Choose the nearest lattice corner before orientation so
                     // exact half-step ties rotate with slabs and stairs.
                     levels[i] = ao::level(s, outside, world, r.transform_unit_point(unit.round()));
@@ -391,7 +464,7 @@ fn bake(
             if hidden {
                 continue;
             }
-            let mut slot = s.palette().binding(slots.for_face(f));
+            let mut slot = s.palette().binding(slot_id);
             slot.cast_shadow &= e.cast_shadow;
             let u = edge.normalize().as_vec3();
             let v = n.cross(u);
@@ -411,7 +484,7 @@ fn bake(
                 indices.extend(triangles(base, poly.len()).flatten());
             }
             for (&point, level) in poly.iter().zip(levels) {
-                if vertex_ao {
+                if options.vertex_ao {
                     render
                         .colors
                         .push(Vec3::ONE.extend(ao::FACTORS[level as usize]));

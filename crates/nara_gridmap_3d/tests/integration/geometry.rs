@@ -297,3 +297,161 @@ fn paired_masks_cull_only_aligned_contact_faces() {
         .unwrap();
     assert_eq!(triangles(&m), 24);
 }
+
+#[test]
+fn long_rays_skip_empty_space_and_still_find_distant_chunks() {
+    let mut m = grid();
+    put(&mut m, &[P::default()], 1);
+    let ray = Ray3d::new(Vec3::new(0., 1.5, 0.5), Vec3::X).unwrap();
+    assert!(raycast_grid(&m, ray, 1e12, None).unwrap().is_none());
+    let away = Ray3d::new(Vec3::new(0., 0.5, 0.5), Vec3::NEG_X).unwrap();
+    assert!(raycast_grid(&m, away, 1e12, None).unwrap().is_none());
+    let far = P::new(1_000_000_000, 1, 0);
+    put(&mut m, &[far], 1);
+    assert_eq!(
+        raycast_grid(&m, ray, 1e12, None).unwrap().unwrap().coord,
+        far
+    );
+}
+
+#[test]
+fn invalid_snapshot_metadata_is_rejected_before_iteration() {
+    let mut s = grid().snapshot(C::default()).unwrap();
+    for t in [GridTopology::Cube, GridTopology::HexPointyPrism] {
+        s.topology = t;
+        s.token.chunk = C::new(i32::MAX, 0, 0);
+        s.cell_size = Vec3::ONE;
+        assert_eq!(s.interior().count(), 0);
+        assert!(matches!(bake_chunk(&s), Err(E::CoordinateOverflow)));
+        s.token.chunk = C::default();
+        s.cell_size = Vec3::NAN;
+        assert!(matches!(bake_chunk(&s), Err(E::InvalidCellSize)));
+    }
+}
+
+#[test]
+fn checkerboard_stairs_exceed_combined_stream_budget() {
+    for t in [
+        GridTopology::Cube,
+        GridTopology::HexPointyPrism,
+        GridTopology::HexFlatPrism,
+    ] {
+        let mut m = GridMap3d::new(Vec3::splat(2.), t, GridCellPalette::new()).unwrap();
+        m.insert_palette_entry(GridPaletteEntry::new(
+            pid(1),
+            "heavy",
+            Stairs { steps: 255 },
+        ))
+        .unwrap();
+        let cells: Vec<_> = (0..CHUNK_VOLUME)
+            .map(|i| C::default().cell(i).unwrap())
+            .filter(|p| (p.x + p.y + p.z) % 2 == 0)
+            .take(700)
+            .collect();
+        put(&mut m, &cells, 1);
+        let s = m.snapshot(C::default()).unwrap();
+        assert!(matches!(bake_chunk(&s), Err(E::BakeBudgetExceeded(_))));
+        if t.is_hex() {
+            assert!(matches!(bake_hex_chunk(&s), Err(E::BakeBudgetExceeded(_))));
+        }
+    }
+}
+
+#[test]
+fn unified_bake_honors_simulation_and_slot_ao_for_each_lattice() {
+    for t in [
+        GridTopology::Cube,
+        GridTopology::HexPointyPrism,
+        GridTopology::HexFlatPrism,
+    ] {
+        let mut m = GridMap3d::new(Vec3::ONE, t, GridCellPalette::new()).unwrap();
+        for id in 1..=2 {
+            m.insert_palette_entry(GridPaletteEntry::new(pid(id), "stone", Solid))
+                .unwrap();
+        }
+        put(&mut m, &[P::new(1, 1, 1), P::new(2, 2, 1)], 1);
+        put(&mut m, &[P::new(6, 1, 1), P::new(7, 2, 1)], 2);
+        let s = m.snapshot(C::default()).unwrap();
+        let all = bake_all_chunks(&m).unwrap();
+        assert_eq!(all.len(), 1);
+        let baked = &all[0];
+        assert!(baked.collision.is_some());
+        assert!(!baked.nav_source.indices.is_empty());
+        assert!(!baked.walkable_surface.indices.is_empty());
+        if t.is_hex() {
+            assert_eq!(*baked, bake_hex_chunk(&s).unwrap());
+        }
+        let options = BakeOptions {
+            simulation: false,
+            slot_vertex_ao: Some([GridMaterialSlotId(1)].into()),
+            ..Default::default()
+        };
+        let filtered = bake_chunk_with_options(&s, &options).unwrap();
+        assert!(filtered.collision.is_none());
+        assert_eq!(filtered.nav_source, NavBakeSourceGeometry::default());
+        assert_eq!(filtered.walkable_surface, WalkableSurfaceProduct::default());
+        for (product, gated) in [(baked, false), (&filtered, true)] {
+            let draw = product.mesh.as_ref().unwrap();
+            let colors = draw.mesh.attributes().colors.as_ref().unwrap();
+            assert_eq!(draw.slots.len(), 2);
+            for (slot, range) in draw.slots.iter().zip(draw.mesh.submeshes()) {
+                let darkened = draw
+                    .mesh
+                    .indices()
+                    .iter()
+                    .skip(range.first_index as usize)
+                    .take(range.index_count as usize)
+                    .any(|i| colors[i as usize].w < 1.);
+                assert_eq!(darkened, !gated || slot.slot == GridMaterialSlotId(1));
+            }
+        }
+        let plain = bake_render_chunk(&s, TerrainMeshingMode::CulledOnly, false).unwrap();
+        assert!(plain.mesh.unwrap().mesh.attributes().colors.is_none());
+    }
+}
+
+#[test]
+fn hollow_anchor_owns_one_instance_and_one_cooked_proxy() {
+    for t in [
+        GridTopology::Cube,
+        GridTopology::HexPointyPrism,
+        GridTopology::HexFlatPrism,
+    ] {
+        let mut m = GridMap3d::new(Vec3::ONE, t, GridCellPalette::new()).unwrap();
+        let mut e = GridPaletteEntry::new(pid(1), "arch", Solid);
+        e.footprint = [2, 1, 1];
+        e.visual = VisualRepr::KitMesh {
+            mesh: nara_asset::AssetProductRef::primary(
+                "0193f100-9999-7000-8000-000000000088".parse().unwrap(),
+            ),
+            pivot_offset: Vec3::ZERO,
+            visual_bounds_overshoot: Vec3::ZERO,
+            double_sided: false,
+        };
+        e.occlusion.0.insert([0; 3], [FaceOcclusionMask::EMPTY; 8]);
+        m.insert_palette_entry(e).unwrap();
+        GridMap3dPatch::new()
+            .place_piece(&m, P::default(), value(1), Reject)
+            .unwrap()
+            .apply(&mut m)
+            .unwrap();
+        let s = m.snapshot(C::default()).unwrap();
+        let kits = bake_chunk(&s).unwrap().kit_instances;
+        assert_eq!(kits.len(), 1);
+        assert_eq!(kits[0].anchor, P::default());
+        let proxy = GridTriMeshPart {
+            vertices: vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+            indices: vec![[0, 1, 2]],
+        };
+        let proxies = GridKitCollisionProxies([(pid(1), proxy.clone())].into());
+        let out = synthesize_chunk_collision_with_proxies(&s, &proxies).unwrap();
+        assert_eq!(out.trimesh, proxy);
+        assert!(out.cuboids.is_empty());
+        let fallback = synthesize_chunk_collision(&s).unwrap();
+        if t.is_hex() {
+            assert_eq!(fallback.trimesh.indices.len(), 20);
+        } else {
+            assert_eq!(fallback.cuboids[0].min_cell, [1, 0, 0]);
+        }
+    }
+}

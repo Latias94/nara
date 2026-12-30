@@ -258,21 +258,40 @@ impl Solids {
 }
 
 impl GridTriMeshPart {
-    fn kit(&mut self, p: Cell, r: GridOrientation, size: Vec3, proxy: &Self) -> Result<(), Error> {
+    fn check_budget(&self, p: Cell, vertices: usize, triangles: usize) -> Result<(), Error> {
+        const MAX: usize = 1_048_576;
+        if self.vertices.len().saturating_add(vertices) > MAX
+            || self.indices.len().saturating_add(triangles) > MAX
+        {
+            return Err(Error::BakeBudgetExceeded(p.chunk_coord()));
+        }
+        Ok(())
+    }
+    fn kit(
+        &mut self,
+        s: &ResolvedChunkSnapshot,
+        anchor: ResolvedAnchor,
+        proxy: &Self,
+    ) -> Result<(), Error> {
+        let p = anchor.coord;
+        let r = anchor.value.orientation;
         let bad = Error::InvalidGeometry(p);
-        let budget = || Error::BakeBudgetExceeded(p.chunk_coord());
         if proxy.indices.is_empty() {
             return Err(bad);
         }
-        if self.vertices.len().saturating_add(proxy.vertices.len()) > 1_048_576
-            || self.indices.len().saturating_add(proxy.indices.len()) > 1_048_576
-        {
-            return Err(budget());
-        }
+        self.check_budget(p, proxy.vertices.len(), proxy.indices.len())?;
+        let hex = if s.topology.is_hex() {
+            Some(crate::hex::kit_transform(s, anchor, Vec3::ZERO)?)
+        } else {
+            None
+        };
         let start = self.vertices.len() as u32;
         let base = Vec3::from_array(p.local().map(|v| v as f32));
         for v in &proxy.vertices {
-            let point = (base + r.transform_unit_point(*v)) * size;
+            let point = match hex {
+                Some(transform) => transform.transform_point3(*v),
+                None => (base + r.transform_unit_point(*v)) * s.cell_size,
+            };
             if !point.is_finite() {
                 return Err(bad);
             }
@@ -295,84 +314,26 @@ impl GridTriMeshPart {
         Ok(())
     }
 
-    fn prism(
+    fn face(
         &mut self,
-        s: &ResolvedChunkSnapshot,
         p: Cell,
-        shared: &mut BTreeMap<[i32; 3], u32>,
+        points: &[Vec3],
+        shared: &mut BTreeMap<[u32; 3], u32>,
     ) -> Result<(), Error> {
-        let [q, y, r] = p.local();
-        let k = 3.0_f32.sqrt();
-        // Integer keys weld neighbors even for nonuniform scale.
-        let (x, z, scale, ring) = if s.topology == GridTopology::HexPointyPrism {
-            (
-                2 * q + r,
-                3 * r,
-                Vec3::new(k * 0.5, 1., 0.5),
-                [(1, 1), (1, -1), (0, -2), (-1, -1), (-1, 1), (0, 2)],
-            )
-        } else {
-            (
-                3 * q,
-                2 * r + q,
-                Vec3::new(0.5, 1., k * 0.5),
-                [(1, 1), (2, 0), (1, -1), (-1, -1), (-2, 0), (-1, 1)],
-            )
-        };
-        let mut vertex = |key: [i32; 3]| {
-            *shared.entry(key).or_insert_with(|| {
-                let i = self.vertices.len() as u32;
-                self.vertices
-                    .push(Vec3::from_array(key.map(|v| v as f32)) * scale * s.cell_size);
-                i
+        self.check_budget(p, points.len(), points.len() - 2)?;
+        if points.iter().any(|v| !v.is_finite())
+            || points[1..].windows(2).any(|pair| {
+                (pair[0].as_dvec3() - points[0].as_dvec3())
+                    .cross(pair[1].as_dvec3() - points[0].as_dvec3())
+                    .try_normalize()
+                    .is_none()
             })
-        };
-        let bottom = ring.map(|(a, b)| vertex([x + a, y, z + b]));
-        let top = ring.map(|(a, b)| vertex([x + a, y + 1, z + b]));
-        if s.cell_size.min_element() < MIN_SOLID_THICKNESS_3D
-            || top.iter().any(|&i| !self.vertices[i as usize].is_finite())
         {
             return Err(Error::InvalidGeometry(p));
         }
-        for face in HexFace::ALL {
-            let [a, b, c] = face.offset();
-            if s.cell([q + a, y + b, r + c])
-                .is_some_and(|v| solid(s, v).is_some())
-            {
-                continue;
-            }
-            match face {
-                HexFace::PosY => {
-                    for i in 1..5 {
-                        self.indices.push([top[0], top[i], top[i + 1]]);
-                    }
-                }
-                HexFace::NegY => {
-                    for i in 1..5 {
-                        self.indices.push([bottom[0], bottom[i + 1], bottom[i]]);
-                    }
-                }
-                _ => {
-                    let i = face as usize;
-                    let j = (i + 1) % 6;
-                    self.indices
-                        .extend([[bottom[i], bottom[j], top[j]], [bottom[i], top[j], top[i]]]);
-                }
-            }
-        }
+        push_welded(points, shared, &mut self.vertices, &mut self.indices);
         Ok(())
     }
-}
-
-fn solid(
-    s: &ResolvedChunkSnapshot,
-    cell: ResolvedCell,
-) -> Option<(ResolvedAnchor, &GridPaletteEntry)> {
-    let ResolvedCell::Occupied { anchor, local } = cell else {
-        return None;
-    };
-    let entry = s.palette().get(anchor.value.palette_id)?;
-    (entry.solid_collider && !entry.occlusion.is_open(local)).then_some((anchor, entry))
 }
 
 /// Choosing a hex lattice and solid cells requests exposed prism surfaces.
@@ -399,28 +360,32 @@ pub fn synthesize_chunk_collision_with_proxies(
         for z in 0..16 {
             for x in 0..16 {
                 let offset = [x, y, z];
-                let Some((anchor, entry)) = solid(s, s.cell(offset).unwrap()) else {
+                let Some(ResolvedCell::Occupied { anchor, local }) = s.cell(offset) else {
                     continue;
                 };
+                let entry = s
+                    .palette()
+                    .get(anchor.value.palette_id)
+                    .ok_or(Error::UnknownEntry(anchor.value.palette_id.get()))?;
+                if !entry.solid_collider {
+                    continue;
+                }
                 let p = origin
                     .checked_add(offset)
                     .ok_or(Error::CoordinateOverflow)?;
                 let r = anchor.value.orientation;
-                if s.topology != GridTopology::Cube {
-                    if entry
-                        .visual
-                        .block()
-                        .is_some_and(|(shape, _, _)| shape != GridBlockShape::Solid)
-                    {
-                        return Err(Error::UnsupportedTopology);
-                    }
-                    out.trimesh.prism(s, p, &mut shared)?;
-                } else if matches!(entry.visual, VisualRepr::KitMesh { .. })
+                if matches!(entry.visual, VisualRepr::KitMesh { .. })
                     && let Some(proxy) = proxies.0.get(&entry.id)
                 {
                     if anchor.coord == p {
-                        out.trimesh.kit(p, r, s.cell_size, proxy)?;
+                        out.trimesh.kit(s, anchor, proxy)?;
                     }
+                } else if entry.occlusion.is_open(local) {
+                    continue;
+                } else if s.topology.is_hex() {
+                    crate::hex::collision_faces(s, p, proxies, |points| {
+                        out.trimesh.face(p, points, &mut shared)
+                    })?;
                 } else if let Some((shape, _, _)) = entry.visual.block()
                     && shape != GridBlockShape::Solid
                 {

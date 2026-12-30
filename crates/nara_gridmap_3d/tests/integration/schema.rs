@@ -140,3 +140,19 @@ fn all_references_and_bad_followers() {
         assert!(GridMap3d::decode_postcard(&bad).is_err(), "{i} {raw}");
     }
 }
+
+#[test]
+fn oversized_v2_chunk_rejected_even_with_complete_payload() {
+    use nara_reflect::{Bytes, SchemaValue};
+    let mut m = grid();
+    put(&mut m, &[P::default()], 1);
+    let mut encoded = m.encode_postcard().unwrap();
+    let length = CHUNK_VOLUME * 4;
+    let mut payload = Bytes(encoded[encoded.len() - length..].to_vec());
+    let original = payload.encode_value_postcard().unwrap();
+    assert!(encoded.ends_with(&original));
+    encoded.truncate(encoded.len() - original.len());
+    payload.0.push(0);
+    encoded.extend(payload.encode_value_postcard().unwrap());
+    assert!(GridMap3d::decode_postcard(&encoded).is_err());
+}

@@ -7,6 +7,7 @@ mod ray;
 
 pub use dual::*;
 pub use mesh::bake_hex_chunk;
+pub(crate) use mesh::{bake_prepared, collision_faces, kit_transform};
 pub use ray::{HexRayHit, raycast_hex_grid};
 
 use crate::{GridCellCoord as Cell, GridMap3dError as Error, *};

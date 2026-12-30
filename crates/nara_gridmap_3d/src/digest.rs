@@ -44,9 +44,7 @@ impl GridPaletteEntry {
             h.update(&(self.name.len() as u64).to_le_bytes());
             h.update(self.name.as_bytes());
         }
-        if matches!(d, Domain::Collision | Domain::Nav | Domain::Authored) {
-            h.update(&[self.solid_collider as u8]);
-        }
+        h.update(&[self.solid_collider as u8]);
         if matches!(d, Domain::Nav | Domain::Tactical | Domain::Authored) {
             h.update(&[self.walkable_nav as u8]);
         }

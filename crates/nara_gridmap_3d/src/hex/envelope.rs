@@ -10,6 +10,43 @@ pub(super) struct Facet {
     pub points: Vec<Point>,
 }
 
+pub(super) fn check_thickness(
+    shape: GridBlockShape,
+    s: &ResolvedChunkSnapshot,
+    orientation: GridOrientation,
+    p: Cell,
+) -> Result<(), Error> {
+    let size = s.cell_size;
+    let height = match shape {
+        Solid => 1.,
+        Slab { height } => height,
+        BridgeDeck { thickness } => thickness,
+        Stairs { steps } => {
+            // Parallel cuts are normal to authored +Z. After rotation and
+            // nonuniform scale their spacing uses the inverse-transpose normal.
+            let depth = if s.topology == GridTopology::HexPointyPrism {
+                2.
+            } else {
+                3f32.sqrt()
+            };
+            let inverse_scale = if (orientation.raw() & 31).is_multiple_of(3) {
+                size.z.recip()
+            } else {
+                (0.5 / size.z).hypot(3f32.sqrt() * 0.5 / size.x)
+            };
+            if depth / f32::from(steps) / inverse_scale < MIN_SOLID_THICKNESS_3D {
+                return Err(Error::InvalidGeometry(p));
+            }
+            1. / f32::from(steps)
+        }
+        Slope | CornerInner | CornerOuter => return Err(Error::UnsupportedTopology),
+    };
+    if size.min_element().min(height * size.y) < MIN_SOLID_THICKNESS_3D {
+        return Err(Error::InvalidGeometry(p));
+    }
+    Ok(())
+}
+
 /// Horizontal cuts are performed in the authored frame. Permuting the six
 /// lattice corners before interpolation avoids sin/cos drift at shared edges.
 pub(super) fn facets(

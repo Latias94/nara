@@ -181,11 +181,11 @@ impl TacticalColumnSpans {
             }
         }
     }
-    fn clear(&self, base: i64, height: u32) -> bool {
+    fn clear_between(&self, base: i64, top: i64) -> bool {
         !self
             .volumes
             .iter()
-            .any(|v| v.solid && v.top > base && v.bottom < base + i64::from(height))
+            .any(|v| v.solid && v.top > base && v.bottom < top)
     }
     fn cover(&self, floor: i64) -> GridCoverClass {
         use GridCoverClass::*;
@@ -342,8 +342,9 @@ impl TacticalGridGraph {
                                 continue;
                             }
                             let high = source.floor_substeps.max(target.floor_substeps);
-                            if !self.columns[&key].clear(high, self.rules.clearance_substeps)
-                                || !col.clear(high, self.rules.clearance_substeps)
+                            let top = high + i64::from(self.rules.clearance_substeps);
+                            if !self.columns[&key].clear_between(source.floor_substeps, top)
+                                || !col.clear_between(target.floor_substeps, top)
                             {
                                 continue;
                             }
@@ -371,7 +372,10 @@ impl TacticalGridGraph {
                             });
                         }
                         if edges.len() != before
-                            || !col.clear(source.floor_substeps, self.rules.clearance_substeps)
+                            || !col.clear_between(
+                                source.floor_substeps,
+                                source.floor_substeps + i64::from(self.rules.clearance_substeps),
+                            )
                         {
                             break;
                         }

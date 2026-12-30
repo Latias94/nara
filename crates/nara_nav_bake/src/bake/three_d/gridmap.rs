@@ -3,8 +3,8 @@ use super::{
 };
 use hodox_bake::{IndexedSurface3d, TiledBaker3d};
 use hodox_cook::TileGridSpec;
-use nara_core::{Affine3A, Vec2, Vec3};
-use nara_gridmap_3d::{CHUNK_SIZE, GridMap3d, GridMap3dError, NavBakeSourceGeometry, bake_chunk};
+use nara_core::{Aabb3d, Affine3A, Vec2, Vec3};
+use nara_gridmap_3d::{GridMap3d, GridMap3dError, NavBakeSourceGeometry, bake_chunk};
 use nara_nav::{
     NavMeshTile3d, NavTileBakeError, NavTileBakeRequest, NavTileBaker, NavTileBounds, NavTileCoord,
 };
@@ -38,7 +38,6 @@ impl GridMapNavSnapshot {
         for value in translation.to_array() {
             bytes.extend(value.to_le_bytes());
         }
-        let size = map.cell_size() * CHUNK_SIZE as f32;
         for coord in map.occupied_chunks() {
             let product = bake_chunk(&map.snapshot(coord)?)?;
             let source = product.nav_source;
@@ -46,13 +45,12 @@ impl GridMapNavSnapshot {
                 continue;
             }
             let origin = product.origin + translation;
-            if !(origin + size).is_finite() {
-                return Err(GridMap3dError::CoordinateOverflow);
-            }
-            let min = Vec2::new(origin.x, origin.z);
+            // Axial Hex chunks project to skewed footprints with overhanging caps.
+            let world = Aabb3d::from_points(source.vertices.iter().map(|&v| v + origin))
+                .ok_or(GridMap3dError::CoordinateOverflow)?;
             let bounds = NavTileBounds {
-                min,
-                max: min + Vec2::new(size.x, size.z),
+                min: Vec2::new(world.min().x, world.min().z),
+                max: Vec2::new(world.max().x, world.max().z),
             };
             bytes.extend(map.chunk_nav_digest(coord));
             chunks.push(SourceChunk {

@@ -358,3 +358,112 @@ fn sparse_selections_detect_insertions_and_unloads() {
     assert!(matches!(edit.apply(&mut m), Err(E::ChunkUnloaded(_))));
     assert_eq!(m.cell(P::default()), Some(value(1)));
 }
+
+#[test]
+fn rule_tile_invalidates_the_chunk_beyond_the_resolved_neighbor() {
+    for (solid, logical, edit, face) in [
+        (15, 16, 17, PosX),
+        (-17, -16, -15, PosX),
+        (16, 15, 14, NegX),
+        (16, 15, 14, NegY),
+        (-17, -16, -15, PosZ),
+    ] {
+        let mut m = grid();
+        let mut e = GridPaletteEntry::new(pid(10), "logical", Solid);
+        e.visual = VisualRepr::AutoTileLogical {
+            ruleset_id: 1,
+            fallback_shape: Solid,
+            faces: FaceMaterialSlots::all(GridMaterialSlotId(1)),
+            uv_scale: 1.,
+        };
+        m.insert_palette_entry(e).unwrap();
+        m.set_rules(RuleTileResolver {
+            rules: vec![RuleTile {
+                ruleset_id: 1,
+                required: 1 << face as u8,
+                forbidden: 0,
+                target: pid(2),
+                yaw: Yaw4::Rot0,
+            }],
+        })
+        .unwrap();
+        let cell = |v| match face {
+            PosX | NegX => P::new(v, 5, 5),
+            PosY | NegY => P::new(5, v, 5),
+            PosZ | NegZ => P::new(5, 5, v),
+        };
+        let chunk = cell(solid).chunk_coord();
+        put(&mut m, &[cell(solid)], 1);
+        put(&mut m, &[cell(logical)], 10);
+        let triangles = |m: &GridMap3d| {
+            bake_chunk(&m.snapshot(chunk).unwrap())
+                .unwrap()
+                .mesh
+                .unwrap()
+                .mesh
+                .draw_triangles()
+                .count()
+        };
+        assert_eq!(triangles(&m), 10);
+        let receipt = GridMap3dPatch::new()
+            .set_cell(&m, cell(edit), value(1))
+            .unwrap()
+            .apply(&mut m)
+            .unwrap();
+        assert!(receipt.dirty_chunks[&chunk].contains(ChunkDirtyDomains::RENDER_TERRAIN));
+        assert_eq!(triangles(&m), 12);
+        assert!(
+            receipt
+                .inverse
+                .apply(&mut m)
+                .unwrap()
+                .dirty_chunks
+                .contains_key(&chunk)
+        );
+        assert_eq!(triangles(&m), 10);
+    }
+}
+
+#[test]
+fn collider_participation_affects_ao_and_tactical_digests() {
+    let mut e = GridPaletteEntry::new(pid(1), "piece", Solid);
+    let original = e.clone();
+    e.solid_collider = false;
+    assert_ne!(e.hash_render(), original.hash_render());
+    assert_ne!(e.hash_tactical(), original.hash_tactical());
+}
+
+#[test]
+fn intermediate_floor_blocks_both_directions_of_a_step() {
+    let mut m = grid();
+    let low = P::default();
+    let high = P::new(1, 2, 0);
+    put(&mut m, &[low, high], 1);
+    let rules = TacticalRules {
+        max_step_up: 16,
+        max_drop_down: 16,
+        ..Default::default()
+    };
+    let a = TacticalSpanId {
+        column: low.into(),
+        floor_substeps: 8,
+    };
+    let b = TacticalSpanId {
+        column: high.into(),
+        floor_substeps: 24,
+    };
+    let graph = TacticalGridGraph::build_from_map(&m, &rules);
+    assert_eq!(
+        graph.neighbors(a)[0].move_kind,
+        TacticalMoveKind::StepUp(16)
+    );
+    assert_eq!(
+        graph.neighbors(b)[0].move_kind,
+        TacticalMoveKind::DropDown(16)
+    );
+    put(&mut m, &[P::new(0, 2, 0)], 1);
+    let graph = TacticalGridGraph::build_from_map(&m, &rules);
+    assert!(graph.has_clearance(a, 8) && graph.has_clearance(b, 8));
+    assert!(!graph.neighbors(a).iter().any(|edge| edge.target == b));
+    assert!(!graph.neighbors(b).iter().any(|edge| edge.target == a));
+}

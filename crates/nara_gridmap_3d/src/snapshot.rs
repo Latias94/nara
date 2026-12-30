@@ -38,9 +38,9 @@ impl ResolvedChunkSnapshot {
         }
     }
     pub fn interior(&self) -> impl Iterator<Item = (P, ResolvedCell)> + '_ {
-        (0..CHUNK_VOLUME).map(|i| {
-            let p = self.token.chunk.cell(i).unwrap();
-            (p, self.cell(p.local()).unwrap())
+        (0..CHUNK_VOLUME).map_while(|i| {
+            let p = self.token.chunk.cell(i)?;
+            Some((p, self.cell(p.local())?))
         })
     }
 }
