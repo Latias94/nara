@@ -208,30 +208,19 @@ impl RootMotionContext {
         after: Duration,
         mirror: bool,
     ) -> Option<RootMotionSample> {
-        let planar = self.mode == RootMotionMode::PlanarXZAndYaw;
-        let interval = clip_interval(duration, playback, before, after);
-        // Keep the original mirror-after-delta arithmetic for full clip-local motion.
-        let mirror_delta = mirror && !planar && self.frame == ParentFrame::IDENTITY;
-        let delta = sample_displacement(
-            tracks,
-            duration,
-            interval,
-            self.frame,
-            planar,
-            mirror && !mirror_delta,
-        )?;
         let mut sampled = RootMotionSample {
-            delta: if mirror_delta {
-                mirror_pose(delta)
-            } else {
-                delta
-            },
+            delta: RootMotionDelta::IDENTITY,
             residual_translation: None,
             residual_rotation: None,
         };
-        if planar {
-            let phase = sample_mirrored_pose(tracks, interval.1, mirror)?;
-            let reference = sample_mirrored_pose(tracks, Duration::ZERO, mirror)?;
+        if tracks.0.is_none() && tracks.1.is_none() {
+            return Some(sampled);
+        }
+        let interval = clip_interval(duration, playback, before, after);
+        let (delta, residual) =
+            self.sample_root(duration, interval, mirror, |time| sample_pose(tracks, time))?;
+        sampled.delta = delta;
+        if let Some((phase, reference)) = residual {
             if tracks.0.is_some() {
                 let translation = self
                     .frame
@@ -277,11 +266,7 @@ impl RootMotionContext {
         if !clip.has_root_motion() || duration.is_zero() {
             return Some((RootMotionDelta::IDENTITY, None));
         }
-        let planar = self.mode == RootMotionMode::PlanarXZAndYaw;
         let interval = clip_interval(duration, playback, before, after);
-        let mirror_delta = mirror && !planar && self.frame == ParentFrame::IDENTITY;
-        let mirror_samples = mirror && !mirror_delta;
-
         let is_looping_file = clip.is_looping();
         let sample_raw = |time: Duration| -> Option<RootMotionDelta> {
             let (translation, rotation) = if is_looping_file && time >= duration {
@@ -312,33 +297,8 @@ impl RootMotionContext {
             })
         };
 
-        let delta = sample_displacement_with(duration, interval, self.frame, planar, |time| {
-            let pose = sample_raw(time)?;
-            Some(if mirror_samples {
-                mirror_pose(pose)
-            } else {
-                pose
-            })
-        })?;
-        let delta = if mirror_delta {
-            mirror_pose(delta)
-        } else {
-            delta
-        };
-
-        let residual = if planar {
-            let phase_raw = sample_raw(interval.1)?;
-            let ref_raw = sample_raw(Duration::ZERO)?;
-            let phase = if mirror {
-                mirror_pose(phase_raw)
-            } else {
-                phase_raw
-            };
-            let reference = if mirror {
-                mirror_pose(ref_raw)
-            } else {
-                ref_raw
-            };
+        let (delta, residual) = self.sample_root(duration, interval, mirror, sample_raw)?;
+        let residual = if let Some((phase, reference)) = residual {
             let vertical_res = self
                 .frame
                 .vertical_residual(phase.translation, reference.translation)?;
@@ -516,20 +476,40 @@ pub(super) fn yaw_free_tilt(rotation: Quat) -> Quat {
     tilt.normalize().as_quat()
 }
 
-fn sample_displacement(
-    tracks: RootTracks<'_>,
-    duration: Duration,
-    interval: (Duration, Duration, i128),
-    frame: ParentFrame,
-    planar: bool,
-    mirror: bool,
-) -> Option<RootMotionDelta> {
-    if tracks.0.is_none() && tracks.1.is_none() {
-        return Some(RootMotionDelta::IDENTITY);
+impl RootMotionContext {
+    fn sample_root(
+        &self,
+        duration: Duration,
+        interval: (Duration, Duration, i128),
+        mirror: bool,
+        raw: impl Fn(Duration) -> Option<RootMotionDelta>,
+    ) -> Option<(RootMotionDelta, Option<(RootMotionDelta, RootMotionDelta)>)> {
+        let planar = self.mode == RootMotionMode::PlanarXZAndYaw;
+        // Preserve mirror-after-delta arithmetic for full clip-local motion.
+        let mirror_delta = mirror && !planar && self.frame == ParentFrame::IDENTITY;
+        let sample = |time| {
+            let pose = raw(time)?;
+            Some(if mirror && !mirror_delta {
+                mirror_pose(pose)
+            } else {
+                pose
+            })
+        };
+        let delta = sample_displacement_with(duration, interval, self.frame, planar, sample)?;
+        let residual = if planar {
+            Some((sample(interval.1)?, sample(Duration::ZERO)?))
+        } else {
+            None
+        };
+        Some((
+            if mirror_delta {
+                mirror_pose(delta)
+            } else {
+                delta
+            },
+            residual,
+        ))
     }
-    sample_displacement_with(duration, interval, frame, planar, |time| {
-        sample_mirrored_pose(tracks, time, mirror)
-    })
 }
 
 fn sample_displacement_with(
@@ -647,11 +627,7 @@ fn clip_interval(
     }
 }
 
-fn sample_mirrored_pose(
-    (translation, rotation): RootTracks<'_>,
-    time: Duration,
-    mirror: bool,
-) -> Option<RootMotionDelta> {
+fn sample_pose((translation, rotation): RootTracks<'_>, time: Duration) -> Option<RootMotionDelta> {
     let translation = match translation.map(|track| track.sample(time)).as_deref() {
         Some(KeyframeValue::Vec3(value)) if value.is_finite() => *value,
         None => Vec3::ZERO,
@@ -664,11 +640,10 @@ fn sample_mirrored_pose(
         None => Quat::IDENTITY,
         _ => return None,
     };
-    let pose = RootMotionDelta {
+    Some(RootMotionDelta {
         translation,
         rotation,
-    };
-    Some(if mirror { mirror_pose(pose) } else { pose })
+    })
 }
 
 #[cfg(test)]

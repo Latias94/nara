@@ -4,6 +4,7 @@
 //! Frame systems read the event type `E` directly, including events from fixed ticks.
 
 #![cfg_attr(not(test), forbid(unsafe_code))]
+#![cfg_attr(test, deny(unsafe_code))]
 
 #[cfg(all(test, feature = "runtime"))]
 extern crate self as nara_animation;
@@ -225,14 +226,14 @@ enum ClockDeltas {
 
 #[cfg(feature = "runtime")]
 impl ClockDeltas {
-    fn fixed(world: &nara_ecs::World) -> Self {
-        Self::Fixed(world.resource::<nara_app::FixedTime>().delta())
-    }
-
-    fn frame(world: &nara_ecs::World) -> Self {
-        Self::Frame {
-            real: world.resource::<nara_app::RealTime>().delta,
-            virtual_time: world.resource::<nara_app::VirtualTime>().delta,
+    fn read<const FIXED: bool>(world: &nara_ecs::World) -> Self {
+        if FIXED {
+            Self::Fixed(world.resource::<nara_app::FixedTime>().delta())
+        } else {
+            Self::Frame {
+                real: world.resource::<nara_app::RealTime>().delta,
+                virtual_time: world.resource::<nara_app::VirtualTime>().delta,
+            }
         }
     }
 

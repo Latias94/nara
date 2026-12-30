@@ -1,10 +1,10 @@
 use nara_core::{
-    AssetId, Color, EntityUuid, Quat, Vec2, Vec3, Vec4,
-    wire::{BoundedByteWriter, ByteReader},
+    AssetId, EntityUuid,
+    wire::{BoundedByteWriter, ByteReader, WireError},
 };
 use uuid::Uuid;
 
-use crate::{KeyframeValue, PropertyTangents};
+use crate::{KeyframeValue, PropertyTangents, clip::ValueKind};
 
 use super::{
     ActivationInterval, AudioCueMarker, CameraCutMarker, MAX_TIMELINE_COOKED_BYTES,
@@ -141,24 +141,19 @@ impl<'a> Reader<'a> {
     }
 
     fn value(&mut self) -> Result<KeyframeValue> {
-        use KeyframeValue as Value;
-        Ok(match self.byte()? {
-            0 => Value::F32(self.float()?),
-            1 => Value::Vec2(Vec2::from_array(self.floats()?)),
-            2 => {
-                let [r, g, b, a] = self.floats()?;
-                Value::Color(Color::rgba(r, g, b, a))
-            }
-            3 => Value::Bool(self.flag()?),
-            4 => Value::I64(i64::from_le_bytes(self.array()?)),
-            5 => Value::String(self.text()?),
-            6 => Value::Vec3(Vec3::from_array(self.floats()?)),
-            7 => Value::Vec4(Vec4::from_array(self.floats()?)),
-            8 => Value::Quat(Quat::from_array(self.floats()?)),
-            _ => return Err(TimelineError::InvalidCooked("unknown keyframe value")),
+        let kind = ValueKind::TAGS
+            .get(self.byte()? as usize)
+            .ok_or(TimelineError::InvalidCooked("unknown keyframe value"))?;
+        kind.read_payload(&mut self.0, |r| {
+            r.str_u32(MAX_TEXT_BYTES).map(str::to_owned)
+        })
+        .map_err(|e| match e {
+            WireError::LimitExceeded { .. } => TimelineError::Limit("text bytes", MAX_TEXT_BYTES),
+            WireError::InvalidUtf8(_) => TimelineError::InvalidCooked("invalid UTF-8"),
+            WireError::Truncated => TimelineError::InvalidCooked("truncated payload"),
+            _ => TimelineError::InvalidCooked("invalid flag"),
         })
     }
-
     fn interpolation(&mut self) -> Result<TimelineInterpolation> {
         Ok(match self.byte()? {
             0 => TimelineInterpolation::Step,
@@ -299,44 +294,11 @@ impl Writer {
     }
 
     fn value(&mut self, value: &KeyframeValue) -> Result<()> {
-        use KeyframeValue as Value;
-        match value {
-            Value::F32(value) => {
-                self.put(&[0])?;
-                self.float(*value)
-            }
-            Value::Vec2(value) => {
-                self.put(&[1])?;
-                self.floats(value.to_array())
-            }
-            Value::Color(value) => {
-                self.put(&[2])?;
-                self.floats([value.r, value.g, value.b, value.a])
-            }
-            Value::Bool(value) => self.put(&[3, u8::from(*value)]),
-            Value::I64(value) => {
-                self.put(&[4])?;
-                self.put(&value.to_le_bytes())
-            }
-            Value::String(value) => {
-                self.put(&[5])?;
-                self.text(value)
-            }
-            Value::Vec3(value) => {
-                self.put(&[6])?;
-                self.floats(value.to_array())
-            }
-            Value::Vec4(value) => {
-                self.put(&[7])?;
-                self.floats(value.to_array())
-            }
-            Value::Quat(value) => {
-                self.put(&[8])?;
-                self.floats(value.to_array())
-            }
-        }
+        self.put(&[ValueKind::of(value) as u8])?;
+        value
+            .write_payload(&mut self.0, |w, t| w.put_str_u32(t, MAX_TEXT_BYTES))
+            .map_err(|_| TimelineError::Limit("cooked bytes", MAX_TIMELINE_COOKED_BYTES))
     }
-
     fn interpolation(&mut self, value: &TimelineInterpolation) -> Result<()> {
         match value {
             TimelineInterpolation::Step => self.put(&[0]),

@@ -5,6 +5,10 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
     fn same_fixed_state(&self, saved: &Self) -> bool {
         // Candidate links and request serials are local caches. Compare the active
         // asset revision, requests and sampled pose that drive subsequent ticks.
+        #[cfg(feature = "skeletal-3d")]
+        if self.skeletal_scalars != saved.skeletal_scalars {
+            return false;
+        }
         self.clock == saved.clock
             && self.graph == saved.graph
             && self.playing == saved.playing
@@ -14,22 +18,6 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
             && self.marker_overlays == saved.marker_overlays
             && self.notify_config_rev == saved.notify_config_rev
             && self.notify_windows == saved.notify_windows
-            && {
-                #[cfg(feature = "skeletal-3d")]
-                {
-                    self.skeletal_notify_windows == saved.skeletal_notify_windows
-                        && self.skeletal_scalars.len() == saved.skeletal_scalars.len()
-                        && self
-                            .skeletal_scalars
-                            .iter()
-                            .zip(&saved.skeletal_scalars)
-                            .all(|(a, b)| (a + 0.0).to_bits() == (b + 0.0).to_bits())
-                }
-                #[cfg(not(feature = "skeletal-3d"))]
-                {
-                    true
-                }
-            }
             && self.active_notify_windows == saved.active_notify_windows
             && self.sync_group_bindings == saved.sync_group_bindings
             && self.sync_groups == saved.sync_groups
@@ -185,8 +173,6 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
                         camera.orthographic_height = height;
                     }
                 }
-            }
-            if phase == nara_app::FixedRestorePhase::Write {
                 world.resource_mut::<AnimationIds>().graph[SimClock::Fixed as usize] = id;
             }
             Ok(())
@@ -204,15 +190,8 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
         out.option(w.get::<RootMotion3d>(e), |out, r| {
             out.tag(r.mode() as u8);
             out.option(r.root(), |out, id| out.bytes(id.as_uuid().as_bytes()));
-            for x in r
-                .delta()
-                .translation
-                .to_array()
-                .into_iter()
-                .chain(r.delta().rotation.to_array())
-            {
-                out.f32(x);
-            }
+            out.floats(r.delta().translation.to_array());
+            out.floats(r.delta().rotation.to_array());
         });
         crate::checkpoint::asset(w, self.graph, out);
         out.option(
@@ -285,35 +264,16 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
                 out.f32(scalar);
             }
         }
-        let mut notify_prop: Vec<_> = self
-            .notify_windows
-            .iter()
-            .map(|(h, (rev, windows))| {
-                out.entry_bytes(|entry| {
-                    crate::checkpoint::clip(w, *h, entry);
-                    entry.u64(*rev);
-                    entry.len_prefix(windows.len());
-                    for win in windows {
-                        entry.text(&win.name);
-                        entry.duration(win.start);
-                        entry.duration(win.end);
-                    }
-                })
-            })
-            .collect();
-        notify_prop.sort_unstable();
-        out.len_prefix(notify_prop.len());
-        for entry in notify_prop {
-            out.bytes(&entry);
-        }
-        #[cfg(feature = "skeletal-3d")]
-        {
-            let mut notify_skel: Vec<_> = self
-                .skeletal_notify_windows
+        // Preserve the v1 property-then-skeletal sections and canonical byte order.
+        let sections = if cfg!(feature = "skeletal-3d") { 2 } else { 1 };
+        for section in 0..sections {
+            let mut entries: Vec<_> = self
+                .notify_windows
                 .iter()
-                .map(|(h, (rev, windows))| {
+                .filter(|(clip, _)| clip.section() == section)
+                .map(|(clip, (rev, windows))| {
                     out.entry_bytes(|entry| {
-                        crate::checkpoint::skeletal_clip(w, *h, entry);
+                        clip.encode(w, entry);
                         entry.u64(*rev);
                         entry.len_prefix(windows.len());
                         for win in windows {
@@ -324,9 +284,9 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
                     })
                 })
                 .collect();
-            notify_skel.sort_unstable();
-            out.len_prefix(notify_skel.len());
-            for entry in notify_skel {
+            entries.sort_unstable();
+            out.len_prefix(entries.len());
+            for entry in entries {
                 out.bytes(&entry);
             }
         }
@@ -376,21 +336,8 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
                         elapsed,
                         ..
                     } => {
-                        out.tag(1);
-                        crate::checkpoint::clip(w, *handle, out);
-                        out.tag(play_id.0 as u8);
-                        out.u64(play_id.1);
-                        out.duration(*elapsed);
-                    }
-                    #[cfg(feature = "skeletal-3d")]
-                    NodeState::SkeletalClip {
-                        handle,
-                        play_id,
-                        elapsed,
-                        ..
-                    } => {
-                        out.tag(5);
-                        crate::checkpoint::skeletal_clip(w, *handle, out);
+                        out.tag(if handle.section() == 0 { 1 } else { 5 });
+                        handle.encode(w, out);
                         out.tag(play_id.0 as u8);
                         out.u64(play_id.1);
                         out.duration(*elapsed);
@@ -429,7 +376,7 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
 }
 
 impl AnimationGraphPlayer {
-    fn reset_presentation(&mut self) {
+    pub(super) fn reset_presentation(&mut self) {
         self.presentation = GraphPresentation {
             transition_halflife: self.presentation.transition_halflife,
             update_cadence: self.presentation.update_cadence,
@@ -451,8 +398,6 @@ impl AnimationGraphPlayer {
             notify_config_rev: self.notify_config_rev,
             notify_windows: self.notify_windows.clone(),
             active_notify_windows: self.active_notify_windows.clone(),
-            #[cfg(feature = "skeletal-3d")]
-            skeletal_notify_windows: self.skeletal_notify_windows.clone(),
             sync_group_bindings: self.sync_group_bindings.clone(),
             sync_groups: self.sync_groups.clone(),
             single_cut_transitions: self.single_cut_transitions,
@@ -464,6 +409,23 @@ impl AnimationGraphPlayer {
             bindings: self.bindings.clone(),
             held_fields: self.held_fields.clone(),
             error: self.error.clone(),
+        }
+    }
+}
+
+impl GraphClipHandle {
+    fn section(self) -> u8 {
+        match self {
+            Self::Property(_) => 0,
+            #[cfg(feature = "skeletal-3d")]
+            Self::Skeletal(_) => 1,
+        }
+    }
+    fn encode(self, w: &World, out: &mut nara_app::FixedBytes<'_>) {
+        match self {
+            Self::Property(h) => crate::checkpoint::clip(w, h, out),
+            #[cfg(feature = "skeletal-3d")]
+            Self::Skeletal(h) => crate::checkpoint::skeletal_clip(w, h, out),
         }
     }
 }

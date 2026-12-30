@@ -10,7 +10,7 @@ use crate::skeletal_clip::{SkeletalClipAsset, prepose_to_nara_transform};
 use crate::{KeyframeValue, PropertyAnimationClip, PropertyPlaybackMode};
 use nara_asset::model::SkeletonAsset;
 use nara_core::{EntityUuid, Quat};
-use nara_reflect::{ComponentFieldPath, ComponentFieldPathSegment, Schema};
+use nara_reflect::{ComponentFieldPath, Schema};
 use nara_scene::spatial::Transform;
 
 use super::AnimationRetargetError;
@@ -320,24 +320,10 @@ enum JointField {
 
 impl JointField {
     fn parse(path: &ComponentFieldPath) -> Option<Self> {
-        use ComponentFieldPathSegment::Field;
-        let [Field(field), rest @ ..] = path.segments() else {
-            return None;
-        };
-        let axis = match rest {
-            [] => None,
-            [Field(axis)] => Some(match axis.as_str() {
-                "x" => 0,
-                "y" => 1,
-                "z" => 2,
-                "w" if field == "rotation" => 3,
-                _ => return None,
-            }),
-            _ => return None,
-        };
-        match field.as_str() {
-            "translation" => Some(Self::Translation(axis)),
-            "rotation" => Some(Self::Rotation(axis)),
+        use crate::player::TransformField3d as Field;
+        match Field::parse(path)? {
+            Field::Translation(axis) => Some(Self::Translation(axis)),
+            Field::Rotation(axis) => Some(Self::Rotation(axis)),
             _ => None,
         }
     }

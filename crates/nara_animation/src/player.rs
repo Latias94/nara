@@ -373,8 +373,8 @@ impl Plugin for AnimationPlugin {
             .add_systems(
                 CoreStage::FixedUpdate,
                 (
-                    advance_fixed.in_set(SpatialFixedSet::AnimationPlayer),
-                    graph::advance_fixed.in_set(SpatialFixedSet::AnimationGraph),
+                    advance_players::<true>.in_set(SpatialFixedSet::AnimationPlayer),
+                    graph::advance::<true>.in_set(SpatialFixedSet::AnimationGraph),
                 )
                     .chain()
                     .in_set(AnimationSet::Fixed),
@@ -385,7 +385,7 @@ impl Plugin for AnimationPlugin {
             )?
             .add_systems(
                 CoreStage::Update,
-                (advance_frame, graph::advance_frame)
+                (advance_players::<false>, graph::advance::<false>)
                     .chain()
                     .in_set(AnimationSet::Frame),
             )?;
@@ -509,30 +509,12 @@ impl nara_ecs::FromWorld for PlayerScratch {
     }
 }
 
-pub(super) fn advance_fixed(
-    world: &mut World,
-    query: &mut ActivePlayers,
-    scratch: Local<PlayerScratch>,
-) {
-    let deltas = ClockDeltas::fixed(world);
-    advance_players(world, query, scratch, deltas);
-}
-
-pub(super) fn advance_frame(
-    world: &mut World,
-    query: &mut ActivePlayers,
-    scratch: Local<PlayerScratch>,
-) {
-    let deltas = ClockDeltas::frame(world);
-    advance_players(world, query, scratch, deltas);
-}
-
-fn advance_players(
+pub(super) fn advance_players<const FIXED: bool>(
     world: &mut World,
     query: &mut ActivePlayers,
     mut scratch: Local<PlayerScratch>,
-    deltas: ClockDeltas,
 ) {
+    let deltas = ClockDeltas::read::<FIXED>(world);
     // A graph or a disabling component can suspend sampling after stop was requested.
     let PlayerScratch { pending, entities } = &mut *scratch;
     entities.clear();
