@@ -5,8 +5,7 @@ use nara_editor_core::spatial_ai::{
     LocalSceneSpatialQuery,
 };
 use nara_editor_core::viewport3d::{GizmoDrag3d, GizmoSpace};
-use nara_editor_gizmo::{CharacterClearanceOverlay3d, ClearanceBlockKind3d, OverlayFrame3d};
-use nara_editor_viewport_wgpu::{OverlaySettings3d, ViewportSnapshotRequest};
+use nara_editor_gizmo::{CharacterClearanceOverlay3d, ClearanceBlockKind3d};
 
 /// Converts a pure-CPU [`CapsuleClearanceReport3d`] into a renderable 3D debug overlay probe.
 #[must_use]
@@ -40,28 +39,6 @@ pub fn read_layout(tree: &UiTree, node: NodeId, scale: f32) -> Option<ViewportLa
 }
 
 impl EditorViewport {
-    pub(super) fn snapshot(
-        &self,
-        session: &EditorSession,
-        layout: ViewportLayout,
-    ) -> Option<ViewportSnapshot> {
-        let active_handle = match self.drag.as_ref().map(|d| &d.action) {
-            Some(DragAction::Spatial(drag)) => Some(drag.drag.handle()),
-            _ => None,
-        };
-        Some(self.scene.snapshot(ViewportSnapshotRequest {
-            document: session.preview_scene(),
-            selection: session.selection(),
-            stamp: self.last_revision?,
-            camera: self.camera_3d,
-            layout,
-            mode: self.mode,
-            tool: self.tool,
-            space: self.space(),
-            active_handle,
-        }))
-    }
-
     /// Publish the interaction snapshot for a CPU-only host using its explicit camera.
     /// GPU hosts must wait for a successful texture submission and call presented().
     pub fn present_headless(
@@ -224,7 +201,7 @@ impl EditorViewport {
         }
     }
 
-    fn space(&self) -> GizmoSpace {
+    pub(super) fn space(&self) -> GizmoSpace {
         self.manual_space
             .unwrap_or(if self.tool == ToolMode::Scale {
                 GizmoSpace::Local
@@ -241,13 +218,8 @@ impl EditorViewport {
             self.request_frames(1);
             return Start::Rejected;
         };
-        if frame.mode != self.mode
-            || frame.view_mode_3d != self.view_mode_3d()
+        if frame.view_mode_3d != self.view_mode_3d()
             || !frame.is_interactive_3d()
-            || frame.stamp != ws.preview_revision()
-            || Some(frame.stamp) != self.last_revision
-            || frame.tool != self.tool
-            || frame.selection != ws.session().selection().entities()
             || frame
                 .gizmo
                 .as_ref()
@@ -272,8 +244,7 @@ impl EditorViewport {
             Ok(Some(selection)) => {
                 self.camera_3d = frame.camera;
                 Start::Started(DragAction::Spatial(Box::new(SpatialDrag {
-                    drag,
-                    selection,
+                    tool: drag.bind(id, selection),
                     layout: frame.layout,
                 })))
             }
@@ -287,41 +258,6 @@ impl EditorViewport {
 
     pub fn has_drop_preview(&self) -> bool {
         self.drop_preview.is_some()
-    }
-
-    /// Recompute drag feedback from the last presented frame and current host layout.
-    pub fn update_drop_preview(&mut self, tree: &UiTree, node: NodeId, layout: ViewportLayout) {
-        let next = if self.mode != ViewportMode::ThreeD || self.view_mode_3d().is_game_camera() {
-            None
-        } else {
-            tree.active_transfer_drags().find_map(|drag| {
-                if drag.over?.0 != node
-                    || i64::from(drag.session.payload().kind.0)
-                        != crate::panels::assets::ASSET_DRAG_KIND
-                {
-                    return None;
-                }
-                let frame = self.presented_snapshot.as_ref().filter(|s| {
-                    s.mode == self.mode
-                        && s.is_interactive_3d()
-                        && s.layout == layout
-                        && Some(s.stamp) == self.last_revision
-                })?;
-                let point = tree.pointer_position_in_for_device(
-                    drag.surface,
-                    drag.key.device,
-                    drag.key.pointer,
-                )?;
-                frame.placement(
-                    layout.local(point),
-                    self.gizmo_snap(tree.input_modifiers().shift).grid,
-                )
-            })
-        };
-        if self.drop_preview != next {
-            self.drop_preview = next;
-            self.dirty = true;
-        }
     }
 
     pub fn place_asset(
@@ -473,48 +409,9 @@ impl EditorViewport {
             self.space(),
         )
     }
-
-    pub(super) fn overlay_3d(&mut self, snapshot: &ViewportSnapshot) -> OverlayFrame3d {
-        let (frame, visible_count) = self.scene.overlay_3d(
-            snapshot,
-            OverlaySettings3d {
-                show_grid: self.show_grid,
-                show_colliders: self.show_colliders,
-                drop_preview: self.drop_preview,
-                debug: &self.debug_overlays_3d,
-            },
-        );
-        self.visible_spatial_count = visible_count;
-        frame
-    }
 }
 
 pub(super) struct SpatialDrag {
     pub(super) layout: ViewportLayout,
-    pub(super) drag: GizmoDrag3d,
-    pub(super) selection: GizmoSelection3d,
-}
-
-impl SpatialDrag {
-    pub(super) fn sample(
-        &mut self,
-        workspace: &mut Workspace,
-        point: PanelPoint,
-        snap: GizmoSnap,
-    ) -> bool {
-        let Some(delta) = self.drag.update(point, snap) else {
-            return false;
-        };
-        let document = workspace.active_tab().id;
-        match self
-            .selection
-            .apply_in_workspace(&mut workspace.documents, document, delta)
-        {
-            Ok(changed) => changed,
-            Err(error) => {
-                workspace.warn(error.to_string());
-                false
-            }
-        }
-    }
+    pub(super) tool: TransformTool<GizmoDrag3d, GizmoSelection3d>,
 }

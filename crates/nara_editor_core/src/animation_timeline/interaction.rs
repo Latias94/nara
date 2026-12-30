@@ -1,5 +1,6 @@
 use super::*;
 use dopesheet::{FrameRate, TickReal, interaction::SelectionIntent};
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FrameGrid {
@@ -107,13 +108,6 @@ pub enum KeySelectionEdit {
     Delete,
 }
 
-pub(super) struct SelectionPlan {
-    pub(super) label: &'static str,
-    pub(super) end: Duration,
-    pub(super) focus: Option<Duration>,
-    pub(super) copies: Vec<(usize, Tick)>,
-}
-
 impl AnimationTimelineSession {
     // A property diamond represents every synchronized channel. Only its first
     // channel needs a selection handle, even for a four-component property.
@@ -149,13 +143,17 @@ impl AnimationTimelineSession {
         self.workspace.session_mut().selection.clear();
     }
 
+    pub(super) fn key_at_tick(&self, index: usize, tick_id: u64) -> Result<usize> {
+        self.track(index)?
+            .keyframes()
+            .binary_search_by_key(&tick_id, |k| tick(k.time).as_i64() as u64)
+            .map_err(|_| Error::InvalidBinding)
+    }
+
     /// Resolve a UI tick before changing the active track or the selection.
     pub fn select_key(&mut self, index: usize, tick_id: u64, toggle: bool) -> Result<()> {
-        let keys = self.track(index)?.keyframes();
-        let i = keys
-            .binary_search_by_key(&tick_id, |key| tick(key.time).as_i64() as u64)
-            .map_err(|_| Error::InvalidBinding)?;
-        let time = keys[i].time;
+        let i = self.key_at_tick(index, tick_id)?;
+        let time = self.current.tracks()[index].keyframes()[i].time;
         let (track, ids) = self.handles(index)?;
         let id = ids[i];
         if self.selected_track_index() != Some(index) {
@@ -183,11 +181,12 @@ impl AnimationTimelineSession {
             };
             if let Ok(i) = curve.times().binary_search(&at) {
                 let id = curve.dense_to_key()[i];
-                self.workspace.session_mut().selection.select_key(
-                    track,
-                    id,
-                    SelectionIntent::Extend,
-                );
+                // Copies are unique by construction and the previous selection was cleared.
+                self.workspace
+                    .session_mut()
+                    .selection
+                    .keys
+                    .push((track, id));
             }
         }
     }
@@ -195,9 +194,8 @@ impl AnimationTimelineSession {
     pub(super) fn plan_selection(
         &self,
         edit: KeySelectionEdit,
-        tracks: &mut [PropertyTrack],
-        ops: &mut Vec<EditOp>,
-    ) -> Result<SelectionPlan> {
+        plan: &mut edit::KeyEdits,
+    ) -> Result<&'static str> {
         let selection = &self.workspace.session().selection;
         if selection.is_empty() {
             return Err(Error::EmptySelection);
@@ -210,21 +208,19 @@ impl AnimationTimelineSession {
             KeySelectionEdit::Duplicate(grid) => ("Duplicate keys", grid.step()),
             KeySelectionEdit::Delete => ("Delete keys", 0),
         };
-        let mut plan = SelectionPlan {
-            label,
-            end: Duration::ZERO,
-            focus: None,
-            copies: Vec::new(),
-        };
-        for (index, track) in tracks.iter_mut().enumerate() {
+        let mut selected: HashMap<_, HashSet<_>> = HashMap::new();
+        for &(lane, id) in &selection.keys {
+            selected.entry(lane).or_default().insert(id);
+        }
+        for (index, track) in self.current.tracks().iter().enumerate() {
             let (lane, ids) = self.handles(index)?;
-            if !selection.keys.iter().any(|&(track, _)| track == lane) {
+            let Some(selected) = selected.get(&lane) else {
                 continue;
-            }
+            };
             let mut keys = Vec::with_capacity(ids.len());
             let mut moved = Vec::new();
             for (&id, key) in ids.iter().zip(track.keyframes()) {
-                if !selection.keys.contains(&(lane, id)) {
+                if !selected.contains(&id) {
                     keys.push(key.clone());
                     continue;
                 }
@@ -258,12 +254,8 @@ impl AnimationTimelineSession {
                 }
                 keys.push(next);
             }
-            keys.sort_by_key(|key| key.time);
-            if keys.windows(2).any(|w| tick(w[0].time) == tick(w[1].time)) {
-                return Err(Error::TickCollision);
-            }
-            *track = self.plan_key_changes(index, keys, ops, &moved)?;
+            plan.replace(index, track, keys, moved)?;
         }
-        Ok(plan)
+        Ok(label)
     }
 }

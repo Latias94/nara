@@ -106,6 +106,39 @@ fn box_entity(
 }
 
 #[test]
+fn raycast_skips_cycles_and_preserves_scene_order_for_equal_hits() {
+    use nara_scene::{authoring::SceneDocument, spatial::Transform};
+
+    let mut scene = SceneDocument::new("3a66a71f-f13a-4d5b-8c0c-b561f7839001".parse().unwrap());
+    let [child, a, b, first, last] = [1, 2, 3, 4, 5].map(spatial_entity_id);
+    for (id, parent) in [
+        (child, Some(a)),
+        (a, Some(b)),
+        (b, Some(a)),
+        (first, None),
+        (last, None),
+    ] {
+        let center = if parent.is_some() {
+            Vec3::ZERO
+        } else {
+            Vec3::X * 4.0
+        };
+        let mut row = box_entity(id, "Box", Transform::from_translation(center), Vec3::ONE);
+        row.parent = parent;
+        scene.entities.push(row);
+    }
+    let query = LocalSceneSpatialQuery::default();
+    let ray = Ray3d::new(Vec3::NEG_X * 3.0, Vec3::X).unwrap();
+    let hit = |ignore| {
+        query
+            .raycast(&scene, ray, 10.0, ignore)
+            .map(|hit| hit.entity)
+    };
+    assert_eq!(hit(None), Some(last));
+    assert_eq!(hit(Some(last)), Some(first));
+}
+
+#[test]
 fn local_scene_spatial_query_pinpoints_narrow_and_low_doorway_capsule_clearance_failures() {
     use nara_scene::{authoring::SceneDocument, spatial::Transform};
 
