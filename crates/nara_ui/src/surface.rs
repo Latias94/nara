@@ -114,6 +114,13 @@ impl UiSurfaceMode {
     }
 
     pub(crate) fn world_surface(self) -> Option<(UiSurface, bool)> {
+        self.world_surface_with_raster_scale(1.0)
+    }
+
+    pub(crate) fn world_surface_with_raster_scale(
+        self,
+        raster_scale: f32,
+    ) -> Option<(UiSurface, bool)> {
         let Self::WorldSpace3d {
             transform,
             size_meters,
@@ -134,8 +141,7 @@ impl UiSurfaceMode {
             width,
             height,
             pixels_per_unit: 1.0,
-            // A document can be painted by several cameras in one frame. Keep one layout.
-            raster_scale: 1.0,
+            raster_scale,
             model_matrix: (transform * Mat4::from_scale(scale)).to_cols_array_2d(),
         };
         WorldUiQuad::from_surface(surface)?;
@@ -164,6 +170,14 @@ pub struct UiFrameWork {
     pub atlas_upload_bytes: u64,
     pub draw_calls: u32,
     pub glyphs: usize,
+    pub atlas_rasterizations: u32,
+    pub atlas_pages: usize,
+    pub atlas_bytes: u64,
+    pub glyph_evictions: u32,
+    pub reclaimed_tiles: u32,
+    pub deferred_glyph_rasters: u32,
+    pub has_deferred_glyphs: bool,
+    pub glyph_atlas_pressure: crate::UiGlyphAtlasPressure,
 }
 
 /// The window and frame that presented this surface's current input geometry.
@@ -248,6 +262,8 @@ pub struct Ui {
     pub(crate) world_mounts: BTreeMap<Entity, MountedWorldSurface>,
     pub(crate) overlay_mounts: BTreeMap<Entity, UiId>,
     fallback_fonts: Vec<FontFace>,
+    #[cfg(feature = "wgpu")]
+    pub(crate) default_text_settings: crate::UiTextRenderSettings,
     #[cfg(feature = "wgpu")]
     pub(crate) detached_routes: std::cell::RefCell<std::collections::BTreeSet<WindowId>>,
     mount_order: u64,
@@ -344,6 +360,12 @@ impl Ui {
                 #[cfg(feature = "wgpu")]
                 world_input_revision: 0,
                 work: UiFrameWork::default(),
+                #[cfg(feature = "wgpu")]
+                text_settings: self.default_text_settings,
+                #[cfg(feature = "wgpu")]
+                reclaim_glyph_atlas: false,
+                #[cfg(feature = "wgpu")]
+                prewarm_batch: None,
                 asset: None,
                 reload_error: None,
                 #[cfg(feature = "wgpu")]
@@ -516,6 +538,7 @@ impl Ui {
             .map_or(0, |surface| surface.binding_generation)
     }
 
+    /// Latest frame totals across prepared views. Atlas residency and glyph counts are peaks.
     pub fn work(&self, id: UiId) -> Option<UiFrameWork> {
         Some(self.surfaces.borrow().get(&id)?.work)
     }
@@ -633,6 +656,12 @@ pub(crate) struct Surface {
     #[cfg(feature = "wgpu")]
     pub(crate) world_input_revision: u64,
     pub(crate) work: UiFrameWork,
+    #[cfg(feature = "wgpu")]
+    pub(crate) text_settings: crate::UiTextRenderSettings,
+    #[cfg(feature = "wgpu")]
+    pub(crate) reclaim_glyph_atlas: bool,
+    #[cfg(feature = "wgpu")]
+    pub(crate) prewarm_batch: Option<std::num::NonZeroU32>,
     pub(crate) asset: Option<crate::mounted_asset::MountedAsset>,
     pub(crate) reload_error: Option<String>,
     #[cfg(feature = "wgpu")]

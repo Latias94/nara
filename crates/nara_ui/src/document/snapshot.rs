@@ -144,14 +144,12 @@ impl UiDocument {
             candidate.inner.consumed_extraction = self.inner.consumed_extraction;
             candidate.inner.atlas_regions = self.inner.atlas_regions.clone();
         }
-        candidate.inner.language.clone_from(&self.inner.language);
-        if !self.inner.registered_fonts.is_empty() || self.inner.language.is_some() {
-            candidate
-                .inner
-                .registered_fonts
-                .clone_from(&self.inner.registered_fonts);
-            candidate.install_fonts(resources);
+        // Mounting already installed the resource fonts. Replay only explicit additions.
+        for (id, blob) in &self.inner.registered_fonts {
+            candidate.register_face(*id, || blob.clone());
         }
+        candidate.inner.language.clone_from(&self.inner.language);
+        candidate.apply_language_fonts();
         Ok(candidate)
     }
 

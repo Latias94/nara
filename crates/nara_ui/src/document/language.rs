@@ -1,4 +1,9 @@
-use fret_core::{layout::Direction, text::GenericFamily};
+use std::collections::HashMap;
+
+use fret_core::{
+    layout::Direction,
+    text::{CjkLocale, TextLayoutCache},
+};
 
 use super::UiDocument;
 
@@ -21,6 +26,8 @@ pub struct UiLanguageProfile {
     pub fallback_locale: Option<String>,
     pub font_family: Option<String>,
     pub fallback_fonts: Vec<String>,
+    /// Family preferences before Fret's built-in choices for each region.
+    pub cjk_fallback_fonts: HashMap<CjkLocale, Vec<String>>,
     pub direction: UiTextDirection,
 }
 
@@ -31,6 +38,7 @@ impl UiLanguageProfile {
             fallback_locale: None,
             font_family: None,
             fallback_fonts: Vec::new(),
+            cjk_fallback_fonts: HashMap::new(),
             direction: UiTextDirection::Auto,
         }
     }
@@ -50,6 +58,17 @@ impl UiLanguageProfile {
     #[must_use]
     pub fn fallback_font(mut self, family: impl Into<String>) -> Self {
         self.fallback_fonts.push(family.into());
+        self
+    }
+
+    #[must_use]
+    pub fn cjk_fallback_fonts(
+        mut self,
+        locale: CjkLocale,
+        families: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.cjk_fallback_fonts
+            .insert(locale, families.into_iter().map(Into::into).collect());
         self
     }
 
@@ -203,7 +222,7 @@ impl UiDocument {
                 .set_root_language(direction, Some(profile.locale.as_str().into()));
         }
         self.inner.language = Some(profile);
-        self.install_fonts(&self.inner.resources.clone());
+        self.apply_language_fonts();
         self.inner.tree.invalidate_text_measurements();
         Ok(())
     }
@@ -212,28 +231,40 @@ impl UiDocument {
         self.inner.language.as_ref()
     }
 
-    pub(super) fn prioritize_language_fonts(&mut self) {
+    pub(super) fn apply_language_fonts(&mut self) {
         let Some(profile) = &self.inner.language else {
             return;
         };
-        let fonts = self.inner.text.font_collection_mut();
-        let mut ordered = Vec::new();
-        for name in profile.font_family.iter().chain(&profile.fallback_fonts) {
-            if let Some(id) = fonts.family_id(name)
-                && !ordered.contains(&id)
-            {
-                ordered.push(id);
-            }
-        }
-        if ordered.is_empty() {
-            return;
-        }
-        for id in fonts.generic_families(GenericFamily::SansSerif) {
-            if !ordered.contains(&id) {
-                ordered.push(id);
-            }
-        }
-        fonts.set_generic_families(GenericFamily::SansSerif, ordered.into_iter());
+        apply_language_profile_to_cache(&mut self.inner.text, profile);
+    }
+}
+
+pub(super) fn apply_language_profile_to_cache(
+    text: &mut TextLayoutCache,
+    profile: &UiLanguageProfile,
+) {
+    let general: Vec<_> = profile
+        .font_family
+        .iter()
+        .chain(&profile.fallback_fonts)
+        .map(String::as_str)
+        .collect();
+    text.set_default_fallback_families(&general);
+    // An empty preference restores Fret's own defaults, including late registrations.
+    for locale in [
+        CjkLocale::ZhHans,
+        CjkLocale::ZhHant,
+        CjkLocale::Ja,
+        CjkLocale::Ko,
+    ] {
+        let families: Vec<_> = profile
+            .cjk_fallback_fonts
+            .get(&locale)
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        text.set_fallback_families(locale, &families);
     }
 }
 
@@ -371,17 +402,19 @@ mod tests {
         doc.set_language_profile(profile.clone()).unwrap();
         ui.register_fallback_font(mono.clone());
         let id = ui.mount_overlay(doc);
-        let doc = ui.unmount(id).unwrap();
-        for document in [&doc, &doc.detached().unwrap()] {
+        let mut doc = ui.unmount(id).unwrap();
+        for document in [&mut doc.detached().unwrap(), &mut doc] {
             assert_eq!(document.language_profile(), Some(&profile));
             assert_eq!(document.tree().root_locale(), Some("ar"));
             assert!(document.tree().root_direction().is_rtl());
-            let mut fonts = document.inner.text.font_collection().clone();
-            let first = fonts
-                .generic_families(GenericFamily::SansSerif)
-                .next()
-                .unwrap();
-            assert_eq!(Some(first), fonts.family_id(mono.family_name()));
+            assert_eq!(
+                document
+                    .inner
+                    .text
+                    .default_fallback_families()
+                    .collect::<Vec<_>>(),
+                [mono.family_name()]
+            );
         }
     }
 }

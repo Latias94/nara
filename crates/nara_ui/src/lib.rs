@@ -60,6 +60,10 @@ pub use navigation::*;
 mod overlay;
 #[cfg(feature = "runtime")]
 mod surface;
+#[cfg(feature = "runtime")]
+mod text_settings;
+#[cfg(feature = "runtime")]
+pub use text_settings::*;
 #[cfg(feature = "ui-inspect")]
 pub mod ui_inspect;
 #[cfg(feature = "ui-inspect")]
@@ -147,7 +151,7 @@ pub use {
     },
     document::UiDocument,
     font::FontFaceLoader,
-    fret_core::{self as core, UiAction as FretAction},
+    fret_core::{self as core, UiAction as FretAction, text::CjkLocale},
     fret_plugin::{UI_PLUGIN_ID, UiPlugin},
     fret_render as render,
     mount::{UiBinding, UiMount},

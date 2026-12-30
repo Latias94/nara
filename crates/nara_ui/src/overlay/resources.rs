@@ -21,7 +21,7 @@ use nara_render_core::RenderPresentationStamp;
 use nara_render_core::gpu::validate_custom_pipeline;
 use nara_render_core::gpu::{RenderPassContext, WgpuRenderError, wgpu};
 
-use super::{BackdropFallback, SurfaceGpu, validation};
+use super::{BackdropFallback, SurfaceGpu, apply_text_render_settings, validation};
 use crate::{
     UiDocument,
     document::{AtlasRegions, material_path},
@@ -35,6 +35,7 @@ mod browser;
 #[derive(Clone, Copy)]
 pub(super) struct RenderAdmission {
     pub(super) key: PassTargetKey,
+    pub(super) settings: crate::UiTextRenderSettings,
     pub(super) attachment_size: [u32; 2],
     pub(super) viewport: [f32; 6],
     pub(super) surface: UiSurface,
@@ -52,19 +53,52 @@ impl RenderAdmission {
     }
 
     pub(super) fn configure_state(self, state: &mut UiPassState) {
-        state.set_target_encoding(match self.key.color_format() {
-            wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm => {
-                ColorTransfer::Srgb
-            }
-            _ => ColorTransfer::Linear,
-        });
-        state.set_glyph_display_transfer(ColorTransfer::Srgb);
+        let (encoding, display, white) = output_transfers(
+            self.surface,
+            self.key.color_format(),
+            self.settings.coverage,
+        );
+        state.set_target_encoding(encoding);
+        state.set_glyph_display_transfer(display);
+        state.set_hdr_white_scale(white);
+    }
+}
+
+fn output_transfers(
+    surface: UiSurface,
+    format: wgpu::TextureFormat,
+    coverage: crate::UiGlyphCoveragePolicy,
+) -> (ColorTransfer, ColorTransfer, f32) {
+    let white = coverage.hdr_white_scale;
+    let white = if white.is_finite() && white > 0.0 {
+        white
+    } else {
+        1.0
+    };
+    match surface {
+        // The consumer applies display compensation and HDR white on composition.
+        UiSurface::Offscreen { .. } => (ColorTransfer::Linear, ColorTransfer::Linear, 1.0),
+        UiSurface::WorldSpace3D { .. } => (
+            ColorTransfer::Linear,
+            coverage.world_display_transfer,
+            white,
+        ),
+        UiSurface::ScreenOverlay { .. } => {
+            let encoding = match format {
+                wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm => {
+                    ColorTransfer::Srgb
+                }
+                _ => ColorTransfer::Linear,
+            };
+            (encoding, coverage.screen_display_transfer, white)
+        }
     }
 }
 
 #[derive(Default)]
 pub(super) struct RenderResources {
     frames: Vec<FrameView>,
+    retry_glyph_validation: bool,
     snapshot: Option<Arc<UiResources>>,
     targets: HashSet<PassTargetKey>,
     texture_count: u32,
@@ -296,13 +330,11 @@ impl SurfaceGpu {
         if prepare_layout && let Some(patch) = &surface.pending_patch {
             match self
                 .resources
-                .stage(&self.renderer, context, key, &patch.resources)
+                .stage(&self.renderer, context, admission, &patch.resources)
             {
                 Ok(mut staged) => {
-                    let patch = surface
-                        .pending_patch
-                        .take()
-                        .expect("staged the pending patch");
+                    // Keep the original patch pending until validation is conclusive.
+                    let patch = patch.clone();
                     let previous = surface.document.contract_revision();
                     let result = patch
                         .validate(&surface.document, validation, |candidate| {
@@ -313,8 +345,11 @@ impl SurfaceGpu {
                         });
                     // The render pass cannot borrow the ECS world. Wake the projection and
                     // diagnostic systems at this same frame's cleanup after a committed reload.
-                    surface.notify_gpu_contract(previous);
-                    surface.reload_error = result.err().map(|error| error.to_string());
+                    if !matches!(result, Err(WgpuRenderError::TargetsBusy)) {
+                        surface.pending_patch = None;
+                        surface.notify_gpu_contract(previous);
+                        surface.reload_error = result.err().map(|error| error.to_string());
+                    }
                 }
                 Err(WgpuRenderError::TargetsBusy) => {}
                 Err(error) => {
@@ -340,7 +375,7 @@ impl SurfaceGpu {
             .is_some_and(|old| !Arc::ptr_eq(old, current));
         let result = self
             .resources
-            .stage(&self.renderer, context, key, current)
+            .stage(&self.renderer, context, admission, current)
             .and_then(|mut staged| {
                 if replacing {
                     let mut candidate = document.detached().map_err(validation)?;
@@ -365,9 +400,12 @@ impl SurfaceGpu {
                     document.replace_resources(Arc::clone(previous));
                 }
                 surface.reload_error = Some(error.to_string());
-                let staged =
-                    self.resources
-                        .stage(&self.renderer, context, key, document.resources())?;
+                let staged = self.resources.stage(
+                    &self.renderer,
+                    context,
+                    admission,
+                    document.resources(),
+                )?;
                 self.publish_resources(document, staged, None)
             }
             Err(error) => Err(error),
@@ -401,38 +439,55 @@ impl SurfaceGpu {
         {
             let mut renderer =
                 WgpuUiRenderer::new(context.device, context.adapter).map_err(validation)?;
+            apply_text_render_settings(&mut renderer, admission.settings);
             let pipelines = validate_custom_pipeline(context.device, || {
                 staged.create_pipelines(context.device, renderer.material_layout())
             })?;
             for (name, id) in register_pipelines(&mut renderer, &pipelines) {
                 publish_material(candidate.data_mut(), name, id)?;
             }
-            let mut transaction = renderer.texture_transaction();
-            if let Some(textures) = &staged.textures {
-                textures.stage(&mut transaction, 0)?;
-            }
-            return validate_prepared(&mut transaction, context.queue, admission, candidate);
+            return validate_prepared(
+                &mut renderer,
+                context.queue,
+                admission,
+                candidate,
+                staged.textures.as_ref(),
+                0,
+            );
         }
         #[cfg(target_family = "wasm")]
         if let Some(staged) = staged
             && let Some(renderer) = &mut staged.renderer
         {
+            apply_text_render_settings(renderer, admission.settings);
             for (name, id) in register_pipelines(renderer, &staged.pipelines) {
                 publish_material(candidate.data_mut(), name, id)?;
             }
-            return validate_prepared(
-                &mut renderer.texture_transaction(),
-                context.queue,
-                admission,
-                candidate,
-            );
+            return validate_prepared(renderer, context.queue, admission, candidate, None, 0);
         }
-        let mut transaction = self.renderer.texture_transaction();
         #[cfg(not(target_family = "wasm"))]
-        if let Some(textures) = staged.and_then(|staged| staged.textures.as_ref()) {
-            textures.stage(&mut transaction, self.resources.texture_count)?;
+        let textures = staged.and_then(|staged| staged.textures.as_ref());
+        #[cfg(target_family = "wasm")]
+        let textures = None;
+        // A failed probe leaves the live pass drawable. On retry, retire its prepared
+        // pins before checking capacity again. The encoder still owns any in-flight leases.
+        if std::mem::take(&mut self.resources.retry_glyph_validation) {
+            self.renderer.purge_vram(&mut self.states, false);
+            self.wakes.reset_stalls();
         }
-        validate_prepared(&mut transaction, context.queue, admission, candidate)
+        let result = validate_prepared(
+            &mut self.renderer,
+            context.queue,
+            admission,
+            candidate,
+            textures,
+            self.resources.texture_count,
+        );
+        if matches!(result, Err(WgpuRenderError::TargetsBusy)) {
+            self.resources.retry_glyph_validation = true;
+            self.wakes.after_submit(context);
+        }
+        result
     }
 
     fn publish_resources(
@@ -453,10 +508,15 @@ impl SurfaceGpu {
         #[cfg(target_family = "wasm")]
         let mut staged = staged;
         #[cfg(target_family = "wasm")]
-        if let Some(renderer) = staged.renderer.take() {
+        if let Some(mut renderer) = staged.renderer.take() {
+            // Settings may have changed while browser validation was pending.
+            apply_text_render_settings(&mut renderer, self.applied_settings);
+
             patch_document(document)?;
             self.resources.frames.clear();
             self.renderer = renderer;
+            self.prewarm = None;
+            self.wakes = Default::default();
             self.states.clear();
             self.prepared_targets = 0;
             self.target_slots.clear();
@@ -500,9 +560,10 @@ impl RenderResources {
         &mut self,
         renderer: &WgpuUiRenderer,
         context: &mut RenderPassContext<'_>,
-        target: PassTargetKey,
+        admission: RenderAdmission,
         current: &Arc<UiResources>,
     ) -> Result<Option<StagedResources>, WgpuRenderError> {
+        let target = admission.key;
         let changed = self
             .snapshot
             .as_ref()
@@ -557,7 +618,8 @@ impl RenderResources {
         }
         #[cfg(target_family = "wasm")]
         {
-            let pending = browser::PendingResources::new(staged, renderer, context)?;
+            let pending =
+                browser::PendingResources::new(staged, renderer, context, admission.settings)?;
             self.poll_validation(context, pending)
         }
     }
@@ -617,12 +679,37 @@ impl StagedMaterial {
     }
 }
 
+struct ValidationQuota<'a> {
+    renderer: &'a mut WgpuUiRenderer,
+    restore: std::num::NonZeroU32,
+}
+
+impl Drop for ValidationQuota<'_> {
+    fn drop(&mut self) {
+        self.renderer.set_max_new_glyphs_per_frame(self.restore);
+    }
+}
+
 fn validate_prepared(
-    transaction: &mut TextureTransaction<'_>,
+    renderer: &mut WgpuUiRenderer,
     queue: &wgpu::Queue,
     admission: RenderAdmission,
     candidate: &mut UiDocument,
+    textures: Option<&StagedTextures>,
+    previous: u32,
 ) -> Result<(), WgpuRenderError> {
+    use fret_wgpu::GlyphAtlasPressure;
+    let guard = ValidationQuota {
+        renderer,
+        restore: admission.settings.max_new_glyphs_per_prepare,
+    };
+    guard
+        .renderer
+        .set_max_new_glyphs_per_frame(std::num::NonZeroU32::MAX);
+    let mut transaction = guard.renderer.texture_transaction();
+    if let Some(textures) = textures {
+        textures.stage(&mut transaction, previous)?;
+    }
     candidate
         .prepare_render_frame(
             admission.metrics,
@@ -636,7 +723,7 @@ fn validate_prepared(
     admission.configure_state(&mut state);
     let list = fallback.draw_list(
         candidate.draw_list(),
-        admission.allows_backdrop(transaction),
+        admission.allows_backdrop(&transaction),
     );
     transaction
         .prepare_with_resolver(
@@ -648,7 +735,15 @@ fn validate_prepared(
             &font_resolver(|id| candidate.font(id)),
         )
         .map_err(validation)?;
-    Ok(())
+    match state.glyph_atlas_pressure() {
+        GlyphAtlasPressure::None => Ok(()),
+        GlyphAtlasPressure::WorkQuota => {
+            Err(validation("Fret reload exceeded glyph validation capacity"))
+        }
+        GlyphAtlasPressure::AwaitingSubmit | GlyphAtlasPressure::PinnedByPeer => {
+            Err(WgpuRenderError::TargetsBusy)
+        }
+    }
 }
 
 impl StagedResources {

@@ -287,6 +287,7 @@ pub(crate) struct MountedAsset {
     observed: AssetSlotRevision,
 }
 
+#[derive(Clone)]
 pub(crate) struct UiBundlePatch {
     pub(crate) program: BundleProgram,
     pub(crate) resources: Arc<UiResources>,

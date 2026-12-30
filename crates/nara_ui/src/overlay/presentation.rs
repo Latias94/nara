@@ -80,11 +80,18 @@ impl FretOverlay {
                                 .map_or(stamp.frame_index, |id| id.get()),
                             ..Default::default()
                         };
-                    surface.presented = Some(UiPresentation {
-                        window,
-                        frame_index: stamp.frame_index,
-                        work: record.work,
-                    });
+                    // publish cleared this window's previous receipt before matching records.
+                    if let Some(receipt) = &mut surface.presented
+                        && receipt.window == window
+                    {
+                        receipt.work.accumulate(record.work);
+                    } else {
+                        surface.presented = Some(UiPresentation {
+                            window,
+                            frame_index: stamp.frame_index,
+                            work: record.work,
+                        });
+                    }
                     if !world_overlay {
                         surface.screen_owner = Some(window);
                     }

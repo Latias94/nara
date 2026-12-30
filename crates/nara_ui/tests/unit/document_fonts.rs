@@ -156,3 +156,262 @@ export component Hud() {
     document.replace_resources(resources);
     assert_eq!(measure(&mut document, INTER), live);
 }
+
+const INTER_FACE: &[u8] = include_bytes!("../../assets/fret-ui-app/fonts/InterVariable.ttf");
+const MONO_FACE: &[u8] = include_bytes!("../../assets/fret-ui-app/fonts/JetBrainsMonoVariable.ttf");
+
+// Rebase the two SFNT directories to offsets from the start of the collection.
+fn test_collection() -> Arc<Vec<u8>> {
+    let mut bytes = b"ttcf\0\x01\0\0\0\0\0\x02".to_vec();
+    bytes.resize(20, 0);
+    for (slot, face) in [(12, INTER_FACE), (16, MONO_FACE)] {
+        let base = bytes.len();
+        bytes[slot..slot + 4].copy_from_slice(&(base as u32).to_be_bytes());
+        bytes.extend_from_slice(face);
+        let count = u16::from_be_bytes([face[4], face[5]]) as usize;
+        for record in bytes[base + 12..]
+            .as_chunks_mut::<16>()
+            .0
+            .iter_mut()
+            .take(count)
+        {
+            let offset = u32::from_be_bytes(record[8..12].try_into().unwrap());
+            record[8..12].copy_from_slice(&(offset + base as u32).to_be_bytes());
+        }
+        bytes.resize(bytes.len().next_multiple_of(4), 0);
+    }
+    Arc::new(bytes)
+}
+
+#[test]
+fn one_registration_per_container_populates_all_generic_stacks() {
+    use fret_core::text::GenericFamily::*;
+    let mut doc =
+        UiDocument::from_fretb(include_bytes!("../fixtures/panel.fretb"), "Panel").unwrap();
+    let bytes = test_collection();
+    let first = FontFace::from_shared_bytes(bytes.clone(), 0).unwrap();
+    let second = FontFace::from_shared_bytes(bytes, 1).unwrap();
+    doc.register_font_face(&second);
+    let scope = doc.inner.text.font_scope();
+    doc.register_font_face(&first);
+    assert_eq!(scope, doc.inner.text.font_scope());
+    doc.replace_resources(Arc::new(UiResources {
+        fonts: [("pair.ttc".into(), first.clone())].into(),
+        ..Default::default()
+    }));
+    for document in [&doc, &doc.detached().unwrap()] {
+        let mut fonts = document.inner.text.font_collection().clone();
+        let mono = fonts.family_id(second.family_name()).unwrap();
+        for generic in [Monospace, UiMonospace] {
+            assert_eq!(fonts.generic_families(generic).next(), Some(mono));
+        }
+        for face in [&first, &second] {
+            let id = fonts.family_id(face.family_name()).unwrap();
+            assert_eq!(fonts.family(id).unwrap().fonts().len(), 1);
+            for generic in [SansSerif, SystemUi, UiSansSerif, Monospace, UiMonospace] {
+                assert_eq!(
+                    fonts.generic_families(generic).filter(|f| *f == id).count(),
+                    1
+                );
+            }
+            assert!(!fonts.generic_families(Emoji).any(|f| f == id));
+        }
+    }
+}
+
+#[test]
+fn color_table_routes_an_explicit_face_to_emoji() {
+    use fret_core::text::GenericFamily;
+    // Replace two optional layout tables with COLR v0 (one layer) and CPAL v0 (one color).
+    let mut bytes = INTER_FACE.to_vec();
+    let count = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
+    let directory_len = 12 + count * 16;
+    let (directory, payload) = bytes.split_at_mut(directory_len);
+    let records = directory[12..].as_chunks_mut::<16>().0;
+    for (old, new, data) in [
+        (
+            b"GPOS",
+            b"COLR",
+            &[0u16, 1, 0, 14, 0, 20, 1, 1, 0, 1, 2, 0][..],
+        ),
+        (b"GSUB", b"CPAL", &[0u16, 1, 1, 1, 0, 14, 0, 0, 0xffff][..]),
+    ] {
+        let record = records.iter_mut().find(|r| &r[..4] == old).unwrap();
+        let start = u32::from_be_bytes(record[8..12].try_into().unwrap()) as usize - directory_len;
+        for (slot, word) in payload[start..].as_chunks_mut::<2>().0.iter_mut().zip(data) {
+            slot.copy_from_slice(&word.to_be_bytes());
+        }
+        record[..4].copy_from_slice(new);
+        record[12..].copy_from_slice(&((data.len() * 2) as u32).to_be_bytes());
+    }
+    records.sort_by_key(|r| [r[0], r[1], r[2], r[3]]);
+    let face = FontFace::from_bytes(bytes, 0).unwrap();
+    let mut doc =
+        UiDocument::from_fretb(include_bytes!("../fixtures/panel.fretb"), "Panel").unwrap();
+    doc.register_font_face(&face);
+    let mut fonts = doc.inner.text.font_collection().clone();
+    let id = fonts.family_id(face.family_name()).unwrap();
+    assert_eq!(
+        fonts
+            .generic_families(GenericFamily::Emoji)
+            .collect::<Vec<_>>(),
+        [id]
+    );
+}
+
+#[test]
+fn language_reorders_in_place_and_restores_all_regional_defaults() {
+    use crate::{CjkLocale::*, UiLanguageProfile};
+    use fret_core::text::GenericFamily;
+    let mut doc =
+        UiDocument::from_fretb(include_bytes!("../fixtures/overlay_text.fretb"), "Hud").unwrap();
+    let mono = FontFace::from_bytes(MONO_FACE.to_vec(), 0).unwrap();
+    let inter = FontFace::from_bytes(INTER_FACE.to_vec(), 0).unwrap();
+    doc.register_font_face(&mono);
+    doc.prepare_for_inspection(320., 160., 1.).unwrap();
+    let original = doc.draw_list().cache_key();
+    let profile = UiLanguageProfile::new("ja")
+        .font_family(inter.family_name())
+        .fallback_font(mono.family_name())
+        .cjk_fallback_fonts(Ja, [mono.family_name()])
+        .cjk_fallback_fonts(ZhHans, [inter.family_name(), mono.family_name()]);
+    doc.set_language_profile(profile).unwrap();
+    doc.prepare_for_inspection(320., 160., 1.).unwrap();
+    assert_ne!(original, doc.draw_list().cache_key());
+    assert_eq!(
+        doc.draw_list().font_scope().namespace,
+        original.font_scope.namespace
+    );
+    let glyph = doc.draw_list().glyphs()[0];
+    assert!(doc.font(glyph.key.font_id).unwrap().data == MONO_FACE);
+    doc.replace_resources(Arc::new(UiResources {
+        fonts: [("inter.ttf".into(), inter.clone())].into(),
+        ..Default::default()
+    }));
+    for document in [&mut doc.detached().unwrap(), &mut doc] {
+        let text = &mut document.inner.text;
+        let mut fonts = text.font_collection().clone();
+        let baseline = fonts
+            .generic_families(GenericFamily::UiSansSerif)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            text.default_fallback_families().collect::<Vec<_>>(),
+            [inter.family_name(), mono.family_name()]
+        );
+        assert_eq!(
+            fonts
+                .generic_families(GenericFamily::SansSerif)
+                .collect::<Vec<_>>(),
+            baseline
+        );
+        assert_eq!(
+            text.fallback_families(Ja).collect::<Vec<_>>(),
+            [mono.family_name()]
+        );
+        assert_eq!(
+            text.fallback_families(ZhHans).collect::<Vec<_>>(),
+            [inter.family_name(), mono.family_name()]
+        );
+        let namespace = text.font_namespace();
+        document
+            .set_language_profile(
+                UiLanguageProfile::new("ko")
+                    .cjk_fallback_fonts(Ko, [mono.family_name()])
+                    .cjk_fallback_fonts(ZhHant, [inter.family_name()]),
+            )
+            .unwrap();
+        let text = &mut document.inner.text;
+        assert_eq!(text.font_namespace(), namespace);
+        assert_eq!(text.fallback_families(Ja).len(), 0);
+        assert_eq!(text.fallback_families(ZhHans).len(), 0);
+        assert_eq!(text.fallback_families(Ko).next(), Some(mono.family_name()));
+        assert_eq!(
+            text.fallback_families(ZhHant).next(),
+            Some(inter.family_name())
+        );
+        assert_eq!(
+            text.font_collection()
+                .clone()
+                .generic_families(GenericFamily::SansSerif)
+                .collect::<Vec<_>>(),
+            baseline
+        );
+        document
+            .set_language_profile(UiLanguageProfile::new("en"))
+            .unwrap();
+        for locale in [Ja, Ko, ZhHans, ZhHant] {
+            assert_eq!(document.inner.text.fallback_families(locale).len(), 0);
+        }
+        let scope = document.inner.text.font_scope();
+        document
+            .set_language_profile(UiLanguageProfile::new("fr"))
+            .unwrap();
+        assert_eq!(document.inner.text.font_scope(), scope);
+    }
+}
+
+#[cfg(feature = "fret-source")]
+#[test]
+fn preferred_families_shape_all_ui_generics_and_fixed_pitch_leads_monospace() {
+    use crate::{CjkLocale, UiLanguageProfile};
+    let mono = FontFace::from_bytes(MONO_FACE.to_vec(), 0).unwrap();
+    let inter = FontFace::from_bytes(INTER_FACE.to_vec(), 0).unwrap();
+    for stack in [
+        "sans-serif",
+        "system-ui",
+        "ui-sans-serif",
+        "monospace",
+        "ui-monospace",
+    ] {
+        let blueprint = crate::parse_blueprint(
+            r#"@fret(1)
+export component Hud() { text("ABC", key: "probe", font_size: 20px) }"#,
+        )
+        .unwrap();
+        let mut doc = UiDocument::new(blueprint, "Hud").unwrap();
+        let node = doc.tree().find_by_key(doc.root(), "probe").unwrap();
+        let mut style = doc.tree().text_style(node).cloned().unwrap_or_default();
+        style.font_family = stack.into();
+        doc.inner
+            .tree
+            .node_mut(node)
+            .unwrap()
+            .set_text_style(Some(style))
+            .unwrap();
+        doc.set_language_profile(
+            UiLanguageProfile::new("en")
+                .font_family(inter.family_name())
+                .cjk_fallback_fonts(CjkLocale::Ja, [mono.family_name()]),
+        )
+        .unwrap();
+        doc.register_font_face(&inter);
+        doc.register_font_face(&mono);
+        doc.prepare_for_inspection(320., 160., 1.).unwrap();
+        let expected = if stack.contains("monospace") {
+            MONO_FACE
+        } else {
+            INTER_FACE
+        };
+        let id = doc.draw_list().glyphs()[0].key.font_id;
+        assert!(doc.font(id).unwrap().data == expected, "{stack}");
+        #[cfg(feature = "ui-inspect")]
+        {
+            let mut cache = doc.inspection_text_cache();
+            assert_eq!(
+                cache.default_fallback_families().collect::<Vec<_>>(),
+                [inter.family_name()]
+            );
+            assert_eq!(
+                cache.fallback_families(CjkLocale::Ja).collect::<Vec<_>>(),
+                [mono.family_name()]
+            );
+        }
+    }
+}
+
+#[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
+impl UiDocument {
+    pub(crate) fn test_draw_list_mut(&mut self) -> &mut fret_render::DrawList {
+        &mut self.inner.draw_list
+    }
+}
