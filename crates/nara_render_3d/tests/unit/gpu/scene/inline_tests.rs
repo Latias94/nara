@@ -165,12 +165,18 @@ fn jitter_respects_taa_demand_before_visibility_and_upload() {
 #[test]
 fn view_fallbacks_only_require_active_attachments() {
     let full = ViewSupport {
+        limits: nara_render_core::gpu::device_capability_limits(
+            &wgpu::Limits::default(),
+            wgpu::DownlevelFlags::all(),
+            wgpu::Features::empty(),
+        ),
         bindless: None,
         msaa_scene: true,
         msaa_velocity: true,
         msaa_outline: true,
         transient_saves_memory: false,
         storage_compute: true,
+        ..Default::default()
     };
     for (support, motion, outline, expected) in [
         (full, true, true, MsaaSamples::X4),
@@ -208,7 +214,7 @@ fn view_fallbacks_only_require_active_attachments() {
         settings.motion_vectors = motion;
         settings.auto_exposure = Some(Default::default());
         settings.ssr = true;
-        settings.resolve_device_settings(support, outline);
+        settings.resolve_device_settings(support, outline, |_, _| {});
         assert_eq!(settings.samples, expected);
         assert_eq!(settings.auto_exposure.is_some(), support.storage_compute);
         assert_eq!(settings.ssr, support.storage_compute);

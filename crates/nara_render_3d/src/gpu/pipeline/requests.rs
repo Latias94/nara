@@ -85,21 +85,19 @@ impl MaterialRequests {
         pass: DrawPass,
         cloud: bool,
     ) {
-        let wireframe = view.shading == CameraShading3d::Wireframe;
+        let flags = (
+            view.shading == CameraShading3d::Wireframe,
+            cloud,
+            view.view_reflected,
+        );
         if self.concrete.is_some() {
             for batch in view.all_opaque() {
-                self.add_stock(scene, batch, pass, (wireframe, cloud, view.view_reflected));
+                self.add_stock(scene, batch, pass, flags);
             }
         }
         for sample in &view.materials {
             if sample.layer < DrawLayer::TransparentWithZWrite {
-                self.add(
-                    scene,
-                    sample.index,
-                    pass,
-                    (wireframe, cloud, view.view_reflected),
-                    sample.mesh.indirect,
-                );
+                self.add(scene, sample.index, pass, flags, sample.mesh.indirect);
             }
         }
     }
@@ -173,92 +171,65 @@ impl MaterialRequests {
                 DrawPass::Scene(format, samples, mrt)
             }
         };
+        let flags = (wireframe, cloud, view.view_reflected);
+        let plain = (wireframe, false, view.view_reflected);
+        let depth = DrawPass::Depth(samples, wireframe);
+        let outline = DrawPass::Outline(samples);
         if self.concrete.is_some() {
-            let draws_mtoon = crate::gpu::batch::draws_mtoon_outlines(view.shading);
+            let toon = crate::gpu::batch::draws_mtoon_outlines(view.shading);
+            let mut stock = |batch, pass, flags| self.add_stock(scene, batch, pass, flags);
             for batch in view.all() {
-                let flags = (wireframe, cloud, view.view_reflected);
                 if batch.layer == DrawLayer::Opaque {
-                    self.add_stock(scene, batch, DrawPass::Depth(samples, wireframe), flags);
+                    stock(batch, depth, flags);
                 }
-                let pass = color_pass(batch.layer);
-                self.add_stock(scene, batch, pass, flags);
-                if draws_mtoon
+                stock(batch, color_pass(batch.layer), flags);
+                if toon
                     && batch.layer >= DrawLayer::TransparentWithZWrite
                     && crate::gpu::draw::has_mtoon_outline_draw(scene, view.shading, batch)
                 {
-                    let outline_pass = if batch.layer == DrawLayer::Oit {
-                        DrawPass::MToonOutline(
-                            crate::gpu::oit::ACCUM_FORMAT,
-                            crate::MsaaSamples::Off,
-                            DrawLayer::Oit,
-                        )
-                    } else {
-                        DrawPass::MToonOutline(format, samples, batch.layer)
-                    };
-                    self.add_stock(
-                        scene,
+                    stock(
                         batch,
-                        outline_pass,
-                        (false, cloud, view.view_reflected),
+                        DrawPass::outline(format, samples, batch.layer),
+                        flags,
                     );
                 }
             }
-            if draws_mtoon {
+            if toon {
+                let pass = DrawPass::outline(format, samples, DrawLayer::Opaque);
                 for batch in &view.mtoon_outlines {
-                    self.add_stock(
-                        scene,
-                        batch,
-                        DrawPass::MToonOutline(format, samples, DrawLayer::Opaque),
-                        (false, cloud, view.view_reflected),
-                    );
+                    stock(batch, pass, flags);
                 }
             }
             if outlines {
                 for batch in &view.outlines {
-                    self.add_stock(
-                        scene,
-                        batch,
-                        DrawPass::Outline(samples),
-                        (wireframe, false, view.view_reflected),
-                    );
+                    stock(batch, outline, plain);
                 }
             }
         }
         for sample in &view.materials {
-            let index = sample.index;
+            let indirect = sample.mesh.indirect;
+            self.add(scene, sample.index, depth, plain, indirect);
             self.add(
                 scene,
-                index,
-                DrawPass::Depth(samples, wireframe),
-                (wireframe, false, view.view_reflected),
-                sample.mesh.indirect,
-            );
-            self.add(
-                scene,
-                index,
+                sample.index,
                 color_pass(sample.layer),
-                (wireframe, cloud, view.view_reflected),
-                sample.mesh.indirect,
+                flags,
+                indirect,
             );
         }
         if outlines {
             for &index in view.outline_materials.values() {
-                self.add(
-                    scene,
-                    index,
-                    DrawPass::Outline(samples),
-                    (wireframe, false, view.view_reflected),
-                    false,
-                );
+                self.add(scene, index, outline, plain, false);
             }
         }
         if view.shadows.cascades.is_some() || view.shadows.local.is_some() {
+            let shadow = (wireframe, false, false);
             for &index in &view.shadow_materials {
                 self.add(
                     scene,
                     index,
                     DrawPass::Shadow,
-                    (wireframe, false, false),
+                    shadow,
                     self.indirect_shadows,
                 );
             }
@@ -270,7 +241,7 @@ impl MaterialRequests {
         scene: &Scene,
         index: usize,
         pass: DrawPass,
-        (wireframe, cloud, view_reflected): (bool, bool, bool),
+        flags: (bool, bool, bool),
         indirect: bool,
     ) {
         let draw = &scene.instances.draws[index];
@@ -284,13 +255,7 @@ impl MaterialRequests {
             deformable: draw.multi.is_none()
                 && (draw.mesh.0.attributes().skin.is_some()
                     || !draw.mesh.0.morph_targets().is_empty()),
-            demand: MeshPsoDemand::for_draw(
-                scene,
-                index,
-                pass,
-                (wireframe, cloud, view_reflected),
-                indirect,
-            ),
+            demand: MeshPsoDemand::for_draw(scene, index, pass, flags, indirect),
             spec,
             uses_tier2: material.uses_tier2,
         };

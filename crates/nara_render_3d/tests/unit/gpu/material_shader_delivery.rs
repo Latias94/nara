@@ -158,3 +158,93 @@ fn epoch_invalidation_clears_both_reports_and_replays_declared_demands() {
     assert_reset(&pass);
     warm(&mut pass, &next);
 }
+
+#[test]
+fn constrained_prewarm_keeps_depth_and_skips_unsupported_variants() {
+    use crate::PipelineSkip3d;
+    use nara_render_core::gpu::GpuDeviceRequirements;
+    let manifest = PsoManifest::new([PsoManifestEntry {
+        tier: MaterialLayoutTier::LeanPbr,
+        alpha: PsoAlphaMode::Opaque,
+        topology: MeshTopology::TriangleList,
+        double_sided: false,
+        uses_scene_color: false,
+        custom_shader: None,
+        shader_digest: None,
+        passes: PsoPassMask::MESH | PsoPassMask::DEPTH | PsoPassMask::SHADOW,
+    }])
+    .unwrap();
+    for (colors, storage, format, samples) in [
+        (1, 2, wgpu::TextureFormat::Rgba16Float, MsaaSamples::Off),
+        (2, 2, wgpu::TextureFormat::Rgba16Float, MsaaSamples::Off),
+        (3, 0, wgpu::TextureFormat::Rgba16Float, MsaaSamples::Off),
+        (3, 2, wgpu::TextureFormat::Rgba32Float, MsaaSamples::X4),
+    ] {
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+        descriptor.backends = wgpu::Backends::NOOP;
+        descriptor.backend_options.noop.enable = true;
+        let limits = wgpu::Limits {
+            max_color_attachments: colors,
+            max_storage_buffers_per_shader_stage: if storage == 0 { 6 } else { 7 },
+            max_storage_textures_per_shader_stage: storage,
+            ..Default::default()
+        };
+        descriptor.backend_options.noop.limits = Some(limits.clone());
+        let gpu = GpuContext::request_with_requirements(
+            wgpu::Instance::new(descriptor),
+            None,
+            GpuDeviceRequirements {
+                contract: nara_render_settings::GpuShaderContract::Restricted,
+                required_limits: limits,
+                max_feature_tier: (colors == 1)
+                    .then_some(nara_render_core::gpu::GpuFeatureTier::DownlevelNoCompute),
+                optional_features: wgpu::Features::empty(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        gpu.device()
+            .on_uncaptured_error(std::sync::Arc::new(|error| panic!("{error}")));
+        let mut pass = Gpu3dPass::default();
+        let mut demand = PsoPrewarmDemand::default();
+        demand.mrt.normal = true;
+        demand.mrt.velocity = true;
+        let target = PsoPrewarmTarget {
+            color_formats: vec![format],
+            sample_counts: vec![samples],
+        };
+        let report = pass
+            .prewarm_pso_view(&gpu, &manifest, &target, Some(demand), |_| None)
+            .unwrap();
+        let stats = pass.frame_pso_stats();
+        if colors == 1 {
+            let pipelines = &mut pass.gpu.as_mut().unwrap().pipelines;
+            assert!(pipelines.admit_auxiliary(Auxiliary::Scalar).is_none());
+            assert!(pipelines.admit_auxiliary(Auxiliary::Exposure(0)).is_none());
+            assert!(pipelines.admit_auxiliary(Auxiliary::Driven(0)).is_none());
+            assert_eq!(
+                pipelines.stats.skipped["scalar_packer"],
+                PipelineSkip3d::Layout(
+                    nara_render_core::gpu::PipelineRequirementViolation::Compute
+                )
+            );
+        }
+        assert!(
+            stats.prewarm_creations_by_pass.contains_key("depth"),
+            "{stats:?}"
+        );
+        assert_eq!(report.failed, 0, "{report:?}");
+        assert!(
+            report.resident > 0 && report.unsupported > 0,
+            "{report:?} {stats:?}"
+        );
+        assert!(
+            stats.skipped.values().any(|reason| match reason {
+                PipelineSkip3d::Msaa(f) => samples == MsaaSamples::X4 && *f == format,
+                PipelineSkip3d::Layout(_) => samples == MsaaSamples::Off,
+                _ => false,
+            }),
+            "{stats:?}"
+        );
+    }
+}

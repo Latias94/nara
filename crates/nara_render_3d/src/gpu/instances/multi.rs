@@ -254,22 +254,10 @@ impl MultiExtractor {
                 nara_render_core::gpu::mesh_asset::index_ranges(&key.0).count() as u32
             });
             let has_lods = levels[0].is_some();
-            let padding = multi.displacement_margin;
-            let padding = if padding.is_finite() {
-                padding.max(0.0)
-            } else {
-                0.0
-            };
-            let lod_hysteresis = if multi.lod_hysteresis.is_finite() {
-                multi.lod_hysteresis.max(0.0)
-            } else {
-                0.0
-            };
-            let lod_transition_width = if multi.lod_transition_width.is_finite() {
-                multi.lod_transition_width.max(0.0)
-            } else {
-                0.0
-            };
+            use crate::gpu::lod::nonnegative;
+            let padding = nonnegative(multi.displacement_margin);
+            let lod_hysteresis = nonnegative(multi.lod_hysteresis);
+            let lod_transition_width = nonnegative(multi.lod_transition_width);
             let material = multi
                 .material
                 .as_ref()
@@ -278,12 +266,7 @@ impl MultiExtractor {
                 .get::<RenderLayers>()
                 .copied()
                 .unwrap_or(RenderLayers(multi.layers));
-            let world_from_host = world
-                .get_resource::<super::CameraPresentationPoses>()
-                .map_or_else(
-                    || transform.affine(),
-                    |poses| poses.resolve(entity.id(), transform),
-                );
+            let world_from_host = crate::gpu::presentation_pose(world, entity.id(), transform);
             // Companion SkinnedMultiMesh3d supplies per-instance skinning palettes; otherwise
             // each record places the same completed host-local pose.
             let total_instances = multi.instances.as_slice().len();

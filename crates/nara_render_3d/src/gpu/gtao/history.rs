@@ -1,4 +1,5 @@
 use super::*;
+use crate::gpu::GpuResult;
 
 pub(in crate::gpu) struct OpaqueHistoryInputs<'a> {
     pub(in crate::gpu) depth: GraphTexture<'a>,
@@ -63,7 +64,7 @@ impl OpaqueHistory {
         view: &ExtractedView,
         temporal: ViewTemporalContext,
         neutral: &wgpu::TextureView,
-    ) -> Result<Option<PreviousLighting>, WgpuRenderError> {
+    ) -> GpuResult<Option<PreviousLighting>> {
         // The core rebases prev_origin and only supplies history from consecutive submissions.
         let reset = temporal.reset_lighting;
         let requests =
@@ -91,7 +92,7 @@ impl OpaqueHistory {
         inputs: OpaqueHistoryInputs<'_>,
         exposure: f32,
         neutral: &wgpu::TextureView,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         let requests =
             history_descriptors(context.target.extent).map(|(slot, desc)| (slot, desc, false));
         let outputs = match context.prepare_history_group(view.id, requests) {
@@ -100,11 +101,8 @@ impl OpaqueHistory {
             Err(error) => return Err(error),
         };
         let normalization = [exposure.recip(), 0.0, 0.0, 0.0];
-        let (normalization, norm_alloc) = context.upload_buffer_with_allocation(
-            LABEL,
-            wgpu::BufferUsages::UNIFORM,
-            bytemuck::bytes_of(&normalization),
-        )?;
+        let (normalization, norm_alloc) =
+            crate::gpu::bindings::uniform(context, LABEL, &normalization)?;
         let depth_res = inputs.depth;
         let opaque_res = inputs.opaque_color;
         let (indirect, indirect_alloc) = if let Some(res) = inputs.indirect {
@@ -138,30 +136,16 @@ impl OpaqueHistory {
             NEUTRAL_INDIRECT,
         ];
         let attachments = std::array::from_fn::<_, 3, _>(|i| {
-            Some(wgpu::RenderPassColorAttachment {
-                view: &outputs[i],
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(targets[i]),
-                    store: wgpu::StoreOp::Store,
-                },
-            })
+            color_attachment(&outputs[i], wgpu::LoadOp::Clear(targets[i]), None)
         });
-        {
-            let mut raster = context
-                .encoder
-                .begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some(LABEL),
-                    color_attachments: &attachments,
-                    ..Default::default()
-                });
-            set_viewport(&mut raster, view.viewport);
-            raster.set_pipeline(&self.capture);
-            raster.set_bind_group(0, &group, &[]);
-            raster.draw(0..3, 0..1);
-        }
-        context.record_draw_calls(1);
+        fullscreen(
+            context,
+            LABEL,
+            view.viewport,
+            &self.capture,
+            &group,
+            &attachments,
+        );
         for (slot, _, _) in requests {
             context.mark_history_written(view.id, slot);
         }

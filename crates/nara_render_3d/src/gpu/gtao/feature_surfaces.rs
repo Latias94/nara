@@ -1,5 +1,6 @@
 use super::*;
-use nara_render_core::gpu::{begin_raster_pass, color_attachment};
+use crate::gpu::bindings;
+use crate::gpu::{GpuResult, Required};
 
 pub(in crate::gpu) struct FeatureSurfaceInputs<'a> {
     pub(in crate::gpu) depth: GraphTexture<'a>,
@@ -26,7 +27,7 @@ impl NormalPipelines {
         cache: Option<&wgpu::PipelineCache>,
         normal: bool,
         velocity: bool,
-    ) -> Result<(usize, bool), WgpuRenderError> {
+    ) -> GpuResult<(usize, bool)> {
         let (index, fragment) = match (normal, velocity) {
             (true, true) => (0, "fs_both"),
             (true, false) => (1, "fs_normal"),
@@ -40,10 +41,8 @@ impl NormalPipelines {
         let label = "nara_3d_feature_depth_surfaces";
         let hit = self.feature[index].is_some();
         self.feature[index].get_or_insert_with(|| {
-            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::FEATURE_SURFACES().into()),
-            });
+            let shader =
+                bindings::shader(device, label, crate::shader::builtin::FEATURE_SURFACES());
             let targets = [
                 Some(NORMAL_FORMAT.into()),
                 Some(wgpu::TextureFormat::Rg16Float.into()),
@@ -67,7 +66,7 @@ impl NormalPipelines {
         context: &mut RenderPassContext<'_>,
         (view, jitter): (&ExtractedView, ViewJitter3d),
         inputs: FeatureSurfaceInputs<'_>,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         let normal = inputs.normal.is_some();
         let velocity = inputs.velocity.is_some();
         let label = "nara_3d_feature_depth_surfaces";
@@ -84,23 +83,15 @@ impl NormalPipelines {
         let mut targets = Vec::new();
         let uniform;
         if let Some(normal) = inputs.normal {
-            let settings = GtaoView::for_reconstruction(view, 0.0, 0.0, jitter).ok_or(
-                WgpuRenderError::InvalidTarget("invalid feature normal camera"),
-            )?;
-            let (buffer, id) = context.upload_buffer_with_allocation(
-                NORMAL,
-                wgpu::BufferUsages::UNIFORM,
-                bytemuck::bytes_of(&settings),
-            )?;
+            let (buffer, id) = normal_uniform(context, view, jitter)?;
             uniform = buffer;
             ids[2] = Some(id);
             entries.push(buffer_binding(0, &uniform, 0, VIEW_SIZE));
             targets.push(color_attachment(normal.view, wgpu::LoadOp::Load, None));
         }
         if let Some(velocity) = inputs.velocity {
-            let (view_binding, residency) = inputs.motion.ok_or(WgpuRenderError::InvalidTarget(
-                "missing feature motion view",
-            ))?;
+            let (view_binding, residency) =
+                inputs.motion.required("missing feature motion view")?;
             ids[3] = Some(residency);
             entries.push(view_binding);
             targets.push(color_attachment(velocity.view, wgpu::LoadOp::Load, None));
@@ -111,13 +102,7 @@ impl NormalPipelines {
             (BindGroupKind::PostProcess, label, &entries),
             ids,
         );
-        let mut raster = begin_raster_pass(context.encoder, label, &targets, None);
-        set_viewport(&mut raster, view.viewport);
-        raster.set_pipeline(pipeline);
-        raster.set_bind_group(0, &group, &[]);
-        raster.draw(0..3, 0..1);
-        drop(raster);
-        context.record_draw_calls(1);
+        fullscreen(context, label, view.viewport, pipeline, &group, &targets);
         Ok(())
     }
 }

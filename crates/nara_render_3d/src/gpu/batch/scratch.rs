@@ -155,88 +155,8 @@ const CULL_CHUNK_SIZE: usize = 256;
 struct PrecomputedCull {
     too_small: bool,
     in_frustum: bool,
+    #[cfg(test)]
     has_bounds: bool,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn eval_cull_chunk(
-    draws: &[Draw],
-    indices: &[usize],
-    clip: nara_core::Mat4,
-    camera_forward: nara_core::Vec3,
-    viewport: [f32; 2],
-    minimum: f32,
-    frustum: &Frustum,
-    out: &mut [PrecomputedCull],
-) {
-    for (&draw_index, slot) in indices.iter().zip(out.iter_mut()) {
-        let draw = &draws[draw_index];
-        let bounds = draw.effective_bounds(clip, camera_forward);
-        let too_small = minimum > 0.0
-            && bounds.is_some_and(|bounds| too_small_projected(bounds, clip, viewport, minimum));
-        let in_frustum = bounds.is_none_or(|bounds| frustum.intersects_aabb(bounds));
-        *slot = PrecomputedCull {
-            too_small,
-            in_frustum,
-            has_bounds: bounds.is_some(),
-        };
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn precompute_cull_candidates(
-    draws: &[Draw],
-    indices: &[usize],
-    clip: nara_core::Mat4,
-    camera_forward: nara_core::Vec3,
-    viewport: [f32; 2],
-    minimum: f32,
-    frustum: &Frustum,
-    out: &mut Vec<PrecomputedCull>,
-    allow_parallel: bool,
-) {
-    out.clear();
-    out.resize(indices.len(), PrecomputedCull::default());
-    #[cfg(not(target_arch = "wasm32"))]
-    if allow_parallel && indices.len() >= CULL_PAR_THRESHOLD {
-        nara_app::tasks::compute_pool().scope(|scope| {
-            for (idx_chunk, out_chunk) in indices
-                .chunks(CULL_CHUNK_SIZE)
-                .zip(out.chunks_mut(CULL_CHUNK_SIZE))
-            {
-                scope.spawn(async move {
-                    eval_cull_chunk(
-                        draws,
-                        idx_chunk,
-                        clip,
-                        camera_forward,
-                        viewport,
-                        minimum,
-                        frustum,
-                        out_chunk,
-                    );
-                });
-            }
-        });
-        return;
-    }
-    #[cfg(target_arch = "wasm32")]
-    let _ = allow_parallel;
-    for (idx_chunk, out_chunk) in indices
-        .chunks(CULL_CHUNK_SIZE)
-        .zip(out.chunks_mut(CULL_CHUNK_SIZE))
-    {
-        eval_cull_chunk(
-            draws,
-            idx_chunk,
-            clip,
-            camera_forward,
-            viewport,
-            minimum,
-            frustum,
-            out_chunk,
-        );
-    }
 }
 
 #[derive(Default)]
@@ -257,52 +177,6 @@ pub(in crate::gpu) struct BatchScratch {
 }
 
 impl BatchScratch {
-    #[allow(clippy::too_many_arguments)]
-    fn check_too_small(
-        &mut self,
-        draw: &Draw,
-        precomputed: Option<PrecomputedCull>,
-        clip: nara_core::Mat4,
-        camera_forward: nara_core::Vec3,
-        viewport: [f32; 2],
-        minimum: f32,
-    ) -> bool {
-        if minimum <= 0.0 {
-            return false;
-        }
-        if let Some(cull) = precomputed {
-            if cull.has_bounds {
-                #[cfg(test)]
-                {
-                    self.projected_checks += 1;
-                }
-                return cull.too_small;
-            }
-            return false;
-        }
-        self.too_small(draw, clip, camera_forward, viewport, minimum)
-    }
-
-    fn too_small(
-        &mut self,
-        draw: &Draw,
-        clip: nara_core::Mat4,
-        camera_forward: nara_core::Vec3,
-        viewport: [f32; 2],
-        minimum: f32,
-    ) -> bool {
-        minimum > 0.0
-            && draw
-                .effective_bounds(clip, camera_forward)
-                .is_some_and(|bounds| {
-                    #[cfg(test)]
-                    {
-                        self.projected_checks += 1;
-                    }
-                    too_small_projected(bounds, clip, viewport, minimum)
-                })
-    }
-
     pub(in crate::gpu) fn append_probe(
         &mut self,
         scene: &Scene,
@@ -385,6 +259,26 @@ impl BatchScratch {
         #[cfg(not(test))]
         let allow_parallel = true;
 
+        let cpu_size = |draw: &Draw| {
+            draw.multi.is_none()
+                || !scene.cpu_visibility.is_empty()
+                || scene.has_outlines
+                || draw.no_decal_receiver
+                || draw.has_lightmap_request()
+        };
+        let forward = camera.forward;
+        let evaluate = |draw: &Draw| {
+            let bounds = draw.effective_bounds(clip, forward);
+            PrecomputedCull {
+                too_small: min_screen_pixels > 0.0
+                    && bounds.is_some_and(|b| {
+                        too_small_projected(b, clip, viewport_size, min_screen_pixels)
+                    }),
+                in_frustum: bounds.is_none_or(|b| frustum.intersects_aabb(b)),
+                #[cfg(test)]
+                has_bounds: bounds.is_some(),
+            }
+        };
         self.cull_candidates.clear();
         self.cull_host_offsets.clear();
         self.cull_results.clear();
@@ -395,11 +289,7 @@ impl BatchScratch {
                 if visibility.sees(draw.entity, draw.layers) {
                     let material = scene.instances.materials.get(draw.material);
                     let layer = DrawLayer::for_view(material, draw, shading, scene.transparency);
-                    let cpu_size = draw.multi.is_none()
-                        || !scene.cpu_visibility.is_empty()
-                        || scene.has_outlines
-                        || draw.no_decal_receiver
-                        || draw.has_lightmap_request();
+                    let cpu_size = cpu_size(draw);
                     let slot_cost = 1 + draw.multi.map_or(0, |m| m.lod_count as usize);
                     let dense_indirect_candidate = culling.is_some()
                         && draw.multi.is_some()
@@ -423,16 +313,13 @@ impl BatchScratch {
                 self.cull_host_offsets.push(self.cull_candidates.len());
             }
             if self.cull_candidates.len() >= CULL_PAR_THRESHOLD {
-                precompute_cull_candidates(
-                    &scene.instances.draws,
+                let draws = &scene.instances.draws;
+                crate::gpu::map_chunks(
                     &self.cull_candidates,
-                    clip,
-                    camera.forward,
-                    viewport_size,
-                    min_screen_pixels,
-                    &frustum,
                     &mut self.cull_results,
+                    CULL_CHUNK_SIZE,
                     allow_parallel,
+                    |&index| evaluate(&draws[index]),
                 );
             }
         }
@@ -452,11 +339,7 @@ impl BatchScratch {
             let material = scene.instances.materials.get(draw.material);
             let layer = DrawLayer::for_view(material, draw, shading, scene.transparency);
             let mesh = &draw.mesh.0;
-            let cpu_size = draw.multi.is_none()
-                || !scene.cpu_visibility.is_empty()
-                || scene.has_outlines
-                || draw.no_decal_receiver
-                || draw.has_lightmap_request();
+            let cpu_size = cpu_size(draw);
             let visible_slots = scene.instances.view_slots(view.id, slots, false);
             let shadow_slots = scene.instances.view_slots(view.id, slots, true);
             let precomputed_start = if has_precomputed {
@@ -469,7 +352,7 @@ impl BatchScratch {
             for (slot_i, (&index, &shadow_index)) in
                 visible_slots.iter().zip(shadow_slots).enumerate()
             {
-                let precomputed = precomputed_start.map(|base| self.cull_results[base + slot_i]);
+                let mut cull = precomputed_start.map(|base| self.cull_results[base + slot_i]);
                 let draw = &scene.instances.draws[index];
                 let variant = 1u8 << draw.winding_variant();
                 if shadow_sampled & variant == 0 {
@@ -493,16 +376,18 @@ impl BatchScratch {
                     continue;
                 }
                 // Reject CPU consumers before reserving any mesh pool capacity.
-                if cpu_size
-                    && self.check_too_small(
-                        draw,
-                        precomputed,
-                        clip,
-                        camera.forward,
-                        viewport_size,
-                        min_screen_pixels,
-                    )
-                {
+                let mut too_small = || {
+                    if min_screen_pixels <= 0.0 {
+                        return false;
+                    }
+                    let cull = cull.get_or_insert_with(|| evaluate(draw));
+                    #[cfg(test)]
+                    if cull.has_bounds {
+                        self.projected_checks += 1;
+                    }
+                    cull.too_small
+                };
+                if cpu_size && too_small() {
                     continue;
                 }
                 let already_admitted = admitted & variant != 0;
@@ -555,31 +440,13 @@ impl BatchScratch {
                 } else {
                     false
                 };
-                if !cpu_size
-                    && !indirect
-                    && self.check_too_small(
-                        draw,
-                        precomputed,
-                        clip,
-                        camera.forward,
-                        viewport_size,
-                        min_screen_pixels,
-                    )
-                {
+                if !cpu_size && !indirect && too_small() {
                     continue;
                 }
                 let needs_cpu_frustum =
                     !indirect || draw.no_decal_receiver || (!has_visible_pbr && draw.route.pbr);
-                let in_frustum = if needs_cpu_frustum {
-                    if let Some(cull) = precomputed {
-                        cull.in_frustum
-                    } else {
-                        draw.effective_bounds(clip, camera.forward)
-                            .is_none_or(|bounds| frustum.intersects_aabb(bounds))
-                    }
-                } else {
-                    false
-                };
+                let in_frustum =
+                    needs_cpu_frustum && cull.unwrap_or_else(|| evaluate(draw)).in_frustum;
                 // A complete, uniform host needs one admission and one batch key. Keep
                 // per-slot work whenever rejection or resource limits could split the run.
                 let count = if indirect

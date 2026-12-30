@@ -1,6 +1,7 @@
+use crate::gpu::GpuResult;
 use nara_asset::Handle;
 use nara_pbr_shader::PsoAlphaMode;
-use nara_render_core::{RenderImage2d, gpu::WgpuRenderError};
+use nara_render_core::RenderImage2d;
 
 use crate::CameraShading3d;
 
@@ -18,7 +19,7 @@ pub(super) fn declare(
     scene: &Scene,
     draws: &ViewDraws,
     read: &mut dyn FnMut(Handle<RenderImage2d>),
-) -> Result<(), WgpuRenderError> {
+) -> GpuResult {
     // Avoid scanning every instance for each shadowed view in scenes without RTT materials.
     let has_targets = scene
         .instances

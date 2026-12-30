@@ -1,3 +1,4 @@
+use crate::gpu::{GpuResult, Required};
 use nara_render_core::gpu::GpuAllocationId;
 use std::{collections::HashMap, mem::size_of, num::NonZeroU64, ops::Range};
 
@@ -71,7 +72,7 @@ impl InstanceBuffer {
         &mut self,
         context: &mut RenderPassContext<'_>,
         table: &mut super::instances::InstanceTable,
-    ) -> Result<InstanceStreams, WgpuRenderError> {
+    ) -> GpuResult<InstanceStreams> {
         let mut streams = self.upload_camera(context, table)?.clone();
         self.probe_rest.clear();
         if self.baked.is_empty() {
@@ -113,7 +114,7 @@ impl InstanceBuffer {
         &mut self,
         context: &mut RenderPassContext<'_>,
         table: &mut super::instances::InstanceTable,
-    ) -> Result<&InstanceStreams, WgpuRenderError> {
+    ) -> GpuResult<&InstanceStreams> {
         for &slot in &self.baked {
             self.saved.push(table.data[slot]);
             table.data[slot].bake_deformation();
@@ -146,7 +147,7 @@ pub(super) struct FrameData {
     views: HashMap<RenderViewId, ViewBindings>,
     shadow_views: Vec<ShadowCamera>,
     pub(super) irradiance_grids: Vec<(usize, ClusterGrid)>,
-    pub(super) geometry: wgpu::BindGroup,
+    pub(super) geometry: Option<wgpu::BindGroup>,
     pub(super) wind: WindBindings,
 }
 
@@ -198,8 +199,8 @@ impl PbrViewGroups {
     pub(super) fn prepare(
         &mut self,
         keys: impl IntoIterator<Item = PbrViewLayoutKey>,
-        mut create: impl FnMut(PbrViewLayoutKey) -> Result<wgpu::BindGroup, WgpuRenderError>,
-    ) -> Result<(), WgpuRenderError> {
+        mut create: impl FnMut(PbrViewLayoutKey) -> GpuResult<wgpu::BindGroup>,
+    ) -> GpuResult {
         for key in keys {
             let slot = &mut self.0[key.index()];
             if slot.is_none() {
@@ -209,10 +210,10 @@ impl PbrViewGroups {
         Ok(())
     }
 
-    pub(super) fn get(&self, key: PbrViewLayoutKey) -> Result<&wgpu::BindGroup, WgpuRenderError> {
+    pub(super) fn get(&self, key: PbrViewLayoutKey) -> GpuResult<&wgpu::BindGroup> {
         self.0[key.index()]
             .as_ref()
-            .ok_or(WgpuRenderError::InvalidTarget("missing 3D view bind group"))
+            .required("missing 3D view bind group")
     }
 }
 
@@ -289,10 +290,9 @@ impl ShadowCamera {
         light_source: Vec4,
         alignment: usize,
         invalid_frustum: &'static str,
-    ) -> Result<Self, WgpuRenderError> {
+    ) -> GpuResult<Self> {
         let relative = projection.relative_to(origin);
-        let frustum = Frustum::from_clip_matrix(relative)
-            .ok_or(WgpuRenderError::InvalidTarget(invalid_frustum))?;
+        let frustum = Frustum::from_clip_matrix(relative).required(invalid_frustum)?;
         let [x, y, z, w] = relative.to_cols_array_2d();
         let uniform = [
             x,
@@ -348,7 +348,7 @@ impl FrameData {
             crate::WindField3d,
             impl Fn(&nara_render_core::ExtractedView) -> Option<&'a crate::ViewMetadata>,
         ),
-    ) -> Result<Self, WgpuRenderError> {
+    ) -> GpuResult<Self> {
         bytes.clear();
         if scene.instances.morph.capacity_exceeded {
             return Err(WgpuRenderError::Capacity("3D morph streams"));
@@ -373,23 +373,15 @@ impl FrameData {
             .world_canvas()
             .map_or(context.frame.target().extent(), |canvas| canvas.extent());
         let mut views = HashMap::new();
-        views
-            .try_reserve(
-                context
-                    .frame
-                    .views()
-                    .iter()
-                    .filter(|view| view.mapping_3d().is_some())
-                    .count(),
-            )
-            .map_err(|_| WgpuRenderError::Capacity("3D view bindings"))?;
-        for (view_index, view) in context
+        let active = context
             .frame
             .views()
             .iter()
-            .filter(|view| view.mapping_3d().is_some())
-            .enumerate()
-        {
+            .filter(|view| view.mapping_3d().is_some());
+        views
+            .try_reserve(active.clone().count())
+            .map_err(|_| WgpuRenderError::Capacity("3D view bindings"))?;
+        for (view_index, view) in active.clone().enumerate() {
             let batches = view_draws.view(view.id)?;
             let camera = batches.camera;
             let lights = scene.lighting(batches.visibility.layers);
@@ -596,14 +588,7 @@ impl FrameData {
         {
             return Err(WgpuRenderError::Capacity("3D skin palette"));
         }
-        let mut storage = |data: &[u8]| append_storage(bytes, data, &limits);
-        let joints = storage(nonempty(&scene.instances.joints, &[[0.0f32; 4]; 4]))?;
-        let instances = storage(nonempty(&view_draws.instances, &0))?;
-        let surfaces = storage(nonempty(
-            &scene.instances.materials.surfaces,
-            &SurfaceData::zeroed(),
-        ))?;
-        let morph = storage(nonempty(&scene.instances.morph.words, &0))?;
+        let ranges = append_geometry(bytes, &limits, scene, &view_draws.instances)?;
 
         // Reserve every view's light/probe prefix and all other frame streams first.
         let mut budget = decals::target_budget(
@@ -615,12 +600,7 @@ impl FrameData {
                 (!scratch.selected.is_empty()).then_some(scratch.prefix.len())
             }),
         )?;
-        for view in context
-            .frame
-            .views()
-            .iter()
-            .filter(|v| v.mapping_3d().is_some())
-        {
+        for view in active {
             let id = view.id;
             let mut scratch = view_draws.view(id)?.decals.borrow_mut();
             if scratch.selected.is_empty() {
@@ -666,18 +646,22 @@ impl FrameData {
             bindings.lighting.gpu_clusters =
                 Some(cluster_lists.dispatch(context, slot, input, suffix)?);
         }
-        let geometry = geometry.get(
-            context,
-            &pipelines.geometry_layout,
-            draws,
-            (&buffer, residency),
-            [joints, instances, surfaces, morph],
-            &scene.instances.morph,
-        )?;
+        let geometry = (!scene.instances.draws.is_empty())
+            .then(|| {
+                geometry.get(
+                    context,
+                    pipelines.geometry()?,
+                    draws,
+                    (&buffer, residency),
+                    ranges,
+                    &scene.instances.morph,
+                )
+            })
+            .transpose()?;
         Ok(Self {
             buffer,
             irradiance_grids,
-            surface_upload_bytes: surfaces.size.get(),
+            surface_upload_bytes: ranges[2].size.get(),
             buffer_residency: residency,
             views,
             shadow_views,
@@ -690,7 +674,7 @@ impl FrameData {
         &'a self,
         id: RenderViewId,
         (atlas, atlas_residency): (&'a wgpu::TextureView, GpuAllocationId),
-    ) -> Result<crate::RenderFeature3dLightCookies<'a>, WgpuRenderError> {
+    ) -> GpuResult<crate::RenderFeature3dLightCookies<'a>> {
         let view = self.view_bindings(id)?;
         Ok(crate::RenderFeature3dLightCookies {
             atlas,
@@ -712,14 +696,13 @@ impl FrameData {
             Option<&PbrLightingBindings>,
             Option<&super::motion::MotionGeometry>,
         ),
-    ) -> Result<wgpu::BindGroup, WgpuRenderError> {
+    ) -> GpuResult<wgpu::BindGroup> {
         let view = self.view_bindings(id)?;
         let mut entries = ViewEntries::new(view.main.entry(0, &self.buffer));
         let mut residency = [None; 11];
         let mut cloud_fallback = None;
         if key.lit() {
-            let light =
-                lighting.ok_or(WgpuRenderError::InvalidTarget("missing 3D view lighting"))?;
+            let light = lighting.required("missing 3D view lighting")?;
             residency[10] = view
                 .lighting
                 .gpu_clusters
@@ -754,9 +737,7 @@ impl FrameData {
             }
         }
         if key.mrt_velocity() {
-            let geometry = motion.ok_or(WgpuRenderError::InvalidTarget(
-                "missing opaque motion history",
-            ))?;
+            let geometry = motion.required("missing opaque motion history")?;
             entries.extend(geometry.entries());
             residency[9] = Some(geometry.residency());
         }
@@ -776,7 +757,7 @@ impl FrameData {
         pipelines: &Pipelines,
         id: RenderViewId,
         key: PbrViewLayoutKey,
-    ) -> Result<wgpu::BindGroup, WgpuRenderError> {
+    ) -> GpuResult<wgpu::BindGroup> {
         let mut entries = ViewEntries::new(self.view_uniform_entry(id)?);
         if key.pass == PbrViewPass::Shadow {
             entries.push(buffer_binding(
@@ -822,7 +803,7 @@ impl FrameData {
         images: &mut ImageBindings,
         (id, sky): (RenderViewId, Option<&nara_asset::image::ImageAsset>),
         (ibl, probes): (&IblBindings, &ProbeBinding),
-    ) -> Result<wgpu::BindGroup, WgpuRenderError> {
+    ) -> GpuResult<wgpu::BindGroup> {
         let main = self.view_bindings(id)?.main;
         let (sky, sky_id) = images.sky_view(context, sky)?;
         let sampler = context.image_sampler(SamplerDescriptor {
@@ -832,7 +813,7 @@ impl FrameData {
         let [_, specular, _, ibl_sampler] = ibl.entries();
         Ok(cache.group(
             context.device,
-            &pipeline.sky_view_layout,
+            pipeline.sky_layout(false),
             (
                 nara_render_core::gpu::BindGroupKind::Other,
                 "nara_3d_sky_view",
@@ -855,11 +836,9 @@ impl FrameData {
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
         id: RenderViewId,
-    ) -> Result<wgpu::BindGroup, WgpuRenderError> {
+    ) -> GpuResult<wgpu::BindGroup> {
         let view = self.view_bindings(id)?;
-        let sky = view
-            .atmosphere
-            .ok_or(WgpuRenderError::InvalidTarget("missing camera atmosphere"))?;
+        let sky = view.atmosphere.required("missing camera atmosphere")?;
         Ok(cache.group(
             device,
             layout,
@@ -875,14 +854,14 @@ impl FrameData {
     pub(super) fn view_uniform_entry(
         &self,
         id: RenderViewId,
-    ) -> Result<wgpu::BindGroupEntry<'_>, WgpuRenderError> {
+    ) -> GpuResult<wgpu::BindGroupEntry<'_>> {
         Ok(self.view_bindings(id)?.main.entry(0, &self.buffer))
     }
 
-    fn view_bindings(&self, id: RenderViewId) -> Result<&ViewBindings, WgpuRenderError> {
-        self.views.get(&id).ok_or(WgpuRenderError::InvalidTarget(
-            "3D view is missing from the frame packet",
-        ))
+    fn view_bindings(&self, id: RenderViewId) -> GpuResult<&ViewBindings> {
+        self.views
+            .get(&id)
+            .required("3D view is missing from the frame packet")
     }
 
     pub(super) fn cascades(&self, id: RenderViewId) -> &[ShadowCamera] {
@@ -900,6 +879,22 @@ impl FrameData {
     }
 }
 
+fn append_geometry(
+    bytes: &mut Vec<u8>,
+    limits: &wgpu::Limits,
+    scene: &Scene,
+    indices: &[u32],
+) -> Result<[Binding; 4], WgpuRenderError> {
+    let table = scene.instances;
+    let mut storage = |data: &[u8]| append_storage(bytes, data, limits);
+    Ok([
+        storage(nonempty(&table.joints, &[[0.0f32; 4]; 4]))?,
+        storage(nonempty(indices, &0))?,
+        storage(nonempty(&table.materials.surfaces, &SurfaceData::zeroed()))?,
+        storage(nonempty(&table.morph.words, &0))?,
+    ])
+}
+
 fn append_lighting(
     bytes: &mut Vec<u8>,
     limits: &wgpu::Limits,
@@ -907,7 +902,7 @@ fn append_lighting(
     plan: Option<&LocalShadows>,
     empty_tiles: Binding,
     shadow_views: &mut Vec<ShadowCamera>,
-) -> Result<LightBindings, WgpuRenderError> {
+) -> GpuResult<LightBindings> {
     let mut data = Vec::new();
     data.try_reserve_exact(lights.data().len())
         .map_err(|_| WgpuRenderError::Capacity("3D light data"))?;
@@ -958,7 +953,7 @@ pub(super) fn append_storage(
     bytes: &mut Vec<u8>,
     data: &[u8],
     limits: &wgpu::Limits,
-) -> Result<Binding, WgpuRenderError> {
+) -> GpuResult<Binding> {
     if data.len() as u64 > limits.max_storage_buffer_binding_size {
         return Err(WgpuRenderError::Capacity("3D storage buffer binding"));
     }
@@ -1006,11 +1001,7 @@ pub(super) fn nonempty<'a, T: Pod>(values: &'a [T], fallback: &'a T) -> &'a [u8]
     }
 }
 
-pub(super) fn append(
-    bytes: &mut Vec<u8>,
-    data: &[u8],
-    alignment: usize,
-) -> Result<Binding, WgpuRenderError> {
+pub(super) fn append(bytes: &mut Vec<u8>, data: &[u8], alignment: usize) -> GpuResult<Binding> {
     const LABEL: &str = "3D frame upload";
     let offset = bytes
         .len()

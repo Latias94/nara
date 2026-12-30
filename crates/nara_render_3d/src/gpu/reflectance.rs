@@ -1,3 +1,5 @@
+use crate::gpu::bindings;
+use crate::gpu::{GpuResult, Required};
 use nara_render_core::gpu::{
     BindGroupKind, RenderPassContext, ViewPassResources, WgpuRenderError, begin_raster_pass,
     color_attachment, depth_attachment, texture_binding,
@@ -13,6 +15,26 @@ pub(super) const FEATURE_NORMALS: super::schedule::SurfaceOutput = (
     crate::Render3dShared::NORMAL_LABEL,
     FORMAT,
 );
+/// Trace and compose use separate layouts. The replay writes all three HDR
+/// attachments atomically, even when depth can alias the main raster depth.
+pub(super) fn check(
+    limits: &nara_render_core::gpu::DeviceCapabilityLimits,
+) -> Result<(), nara_render_core::gpu::PipelineRequirementViolation> {
+    use super::binding_budget::{colors, storage_image};
+    colors(&[FORMAT; 3]).check(limits)?;
+    let mut trace = storage_image(8, 6);
+    trace.compute.samplers = 1;
+    trace.dynamic_uniform_buffers = 1;
+    trace.check(limits)?;
+    let mut compose = colors(&[FORMAT]);
+    compose.fragment = trace.compute;
+    compose.fragment.writable_storage_textures = 0;
+    compose.bind_groups = 1;
+    compose.dynamic_uniform_buffers = 1;
+    compose.max_binding_index = Some(7);
+    compose.check(limits)
+}
+
 const LABEL: &str = "nara_3d_reflectance";
 
 pub(super) fn reflectance_replay(tier: nara_pbr_shader::MaterialLayoutTier) -> &'static str {
@@ -61,10 +83,7 @@ impl SurfaceReplay {
         let slot = &mut pipelines[usize::from(self == Self::Normals)];
         let hit = slot.is_some();
         let pipeline = slot.get_or_insert_with(|| {
-            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(LABEL),
-                source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::SSR_RESOLVE().into()),
-            });
+            let shader = bindings::shader(device, LABEL, crate::shader::builtin::SSR_RESOLVE());
             let targets = [
                 Some(FORMAT.into()),
                 Some(FORMAT.into()),
@@ -132,12 +151,11 @@ impl super::pipeline::Pipelines {
     ) -> (&[ResolvePipeline; 2], bool) {
         let hit = self.ssr_delta.is_some();
         let pair = self.ssr_delta.get_or_insert_with(|| {
-            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("nara_ssr_delta"),
-                source: wgpu::ShaderSource::Wgsl(
-                    nara_render_core::shader::builtin::MSAA_DEPTH.into(),
-                ),
-            });
+            let shader = bindings::shader(
+                device,
+                "nara_ssr_delta",
+                nara_render_core::shader::builtin::MSAA_DEPTH,
+            );
             delta_targets().map(|target| {
                 let pipeline = RasterPipeline {
                     samples: 4,
@@ -169,7 +187,7 @@ impl DeviceData {
         context: &mut RenderPassContext<'_>,
         view: &nara_render_core::ExtractedView,
         graph: ViewPassResources<'_>,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         let (pair, _) = self
             .pipelines
             .ssr_delta_pipelines(context.device, context.pipeline_cache());
@@ -214,7 +232,7 @@ impl DeviceData {
         record: ViewRecord<'_>,
         graph: ViewPassResources<'_>,
         output: SurfaceReplay,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         let mut batches = record.batches.all_opaque();
         if output == SurfaceReplay::Center {
             // Glass has not been drawn yet and must not populate the SSR depth.
@@ -230,17 +248,24 @@ impl DeviceData {
             (scene_color, None),
         )?;
         let mut color = record.recording.color.borrow_mut();
-        let bindings = color.as_mut().ok_or(WgpuRenderError::InvalidTarget(
-            "3D surface replay requires its view bindings",
-        ))?;
+        let bindings = color
+            .as_mut()
+            .required("3D surface replay requires its view bindings")?;
         bindings.prepare(
             context,
             &self.pipelines,
             record,
             self.commands.iter().map(|command| command.view),
         )?;
-        let attachments =
-            attachments(graph, output, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT))?;
+        let attachments = attachments(
+            graph,
+            output,
+            if output == SurfaceReplay::Normals && record.samples == crate::MsaaSamples::Off {
+                wgpu::LoadOp::Load
+            } else {
+                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+            },
+        )?;
         let mut raster = begin_raster_pass(
             context.encoder,
             LABEL,
@@ -275,7 +300,7 @@ impl DeviceData {
         view: &nara_render_core::ExtractedView,
         graph: ViewPassResources<'_>,
         output: SurfaceReplay,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         let device = context.device;
         let count = output.target_count();
         let (pipeline, _) = output.resolve_pipeline(
@@ -312,13 +337,14 @@ impl DeviceData {
             }
         };
         let attachments = attachments(graph, output, load)?;
-        let mut pass = begin_raster_pass(context.encoder, LABEL, &attachments[..count], None);
-        set_viewport(&mut pass, view.viewport);
-        pass.set_pipeline(&pipeline.pipeline);
-        pass.set_bind_group(0, &group, &[]);
-        pass.draw(0..3, 0..1);
-        drop(pass);
-        context.record_draw_calls(1);
+        bindings::fullscreen(
+            context,
+            LABEL,
+            view.viewport,
+            &pipeline.pipeline,
+            &group,
+            &attachments[..count],
+        );
         Ok(())
     }
 }

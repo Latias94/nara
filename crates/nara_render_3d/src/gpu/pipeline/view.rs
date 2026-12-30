@@ -1,3 +1,4 @@
+use crate::gpu::bindings;
 use nara_pbr_shader::{
     CLOUD_SHADOW_BINDING, Material3dViewResources, WIND_NOISE_BINDING, WIND_SAMPLER_BINDING,
 };
@@ -85,7 +86,9 @@ impl PbrViewLayoutKey {
         )
     }
 
-    fn entries(self) -> Vec<wgpu::BindGroupLayoutEntry> {
+    pub(super) fn entries(self) -> Vec<wgpu::BindGroupLayoutEntry> {
+        use nara_render_core::gpu::LayoutEntries as L;
+        use wgpu::TextureViewDimension::{D2, D2Array};
         const BOTH: wgpu::ShaderStages = wgpu::ShaderStages::VERTEX_FRAGMENT;
         const VERTEX: wgpu::ShaderStages = wgpu::ShaderStages::VERTEX;
         const FRAGMENT: wgpu::ShaderStages = wgpu::ShaderStages::FRAGMENT;
@@ -94,25 +97,25 @@ impl PbrViewLayoutKey {
         if self.lit() {
             entries.extend([
                 storage_entry::<LightData>(1, FRAGMENT),
-                depth_texture_entry(4, wgpu::TextureViewDimension::D2Array),
+                depth_texture_entry(4, D2Array),
                 wgpu::BindGroupLayoutEntry {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                     ..sampler_layout_entry(5)
                 },
-                depth_texture_entry(7, wgpu::TextureViewDimension::D2),
+                depth_texture_entry(7, D2),
                 storage_entry::<TileData>(8, FRAGMENT),
             ]);
             entries.extend(VIEW_LAYOUT_ENTRIES);
             entries.extend([
                 storage_entry::<u32>(13, FRAGMENT),
-                wgpu::BindGroupLayoutEntry {
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2Array,
-                        multisampled: false,
-                    },
-                    ..texture_layout_entry(15)
-                },
+                L(FRAGMENT).at(
+                    15,
+                    L::sampled(
+                        wgpu::TextureSampleType::Float { filterable: true },
+                        D2Array,
+                        false,
+                    ),
+                ),
                 storage_entry::<ProbeBufferLayout>(16, FRAGMENT),
                 crate::contact_shadow_layout(25),
             ]);
@@ -126,42 +129,22 @@ impl PbrViewLayoutKey {
                 buffer_entry::<SurfaceView>(SURFACE_VIEW_BINDING, FRAGMENT, UNIFORM),
             ]);
         }
-        match self.pass {
-            PbrViewPass::Motion
-            | PbrViewPass::LitMotion
-            | PbrViewPass::UnlitMotion
-            | PbrViewPass::TransmissionMotion => entries.extend([
+        if self.mrt_velocity() || self.pass == PbrViewPass::Motion {
+            entries.extend([
                 buffer_entry::<MotionUniform>(motion::VIEW_BINDING, BOTH, UNIFORM),
                 storage_entry::<DrawData>(motion::POSE_BINDING, VERTEX),
                 storage_entry::<[[f32; 4]; 4]>(motion::JOINT_BINDING, VERTEX),
-            ]),
-            PbrViewPass::Shadow => entries.push(wgpu::BindGroupLayoutEntry {
-                binding: 6,
-                visibility: BOTH,
-                ty: wgpu::BindingType::Buffer {
-                    ty: UNIFORM,
-                    has_dynamic_offset: true,
-                    min_binding_size: wgpu::BufferSize::new(SHADOW_UNIFORM_SIZE),
-                },
-                count: None,
-            }),
-            _ => {}
+            ]);
+        } else if self.pass == PbrViewPass::Shadow {
+            entries.push(L(BOTH).at(6, L::uniform::<[u8; SHADOW_UNIFORM_SIZE as usize]>(true)));
         }
         if self.cloud_shadow {
             // Cloud coverage and IBL share the filtering clamp sampler at binding 12.
             entries.push(texture_layout_entry(CLOUD_SHADOW_BINDING));
         }
         if self.wind_field {
-            entries.extend([
-                wgpu::BindGroupLayoutEntry {
-                    visibility: VERTEX,
-                    ..texture_layout_entry(WIND_NOISE_BINDING)
-                },
-                wgpu::BindGroupLayoutEntry {
-                    visibility: VERTEX,
-                    ..sampler_layout_entry(WIND_SAMPLER_BINDING)
-                },
-            ]);
+            entries.push(L(VERTEX).at(WIND_NOISE_BINDING, texture_layout_entry(0).ty));
+            entries.push(L(VERTEX).at(WIND_SAMPLER_BINDING, sampler_layout_entry(0).ty));
         }
         entries
     }
@@ -173,14 +156,16 @@ pub fn scene_lighting_layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
 }
 
 impl Pipelines {
+    pub(in crate::gpu) fn scene_layout(&self) -> Option<&wgpu::BindGroupLayout> {
+        let mut req = Default::default();
+        crate::gpu::binding_budget::add_group(&mut req, &scene_lighting_layout_entries());
+        req.check(&self.limits)
+            .ok()
+            .map(|_| self.view_layout(PbrViewLayoutKey::LIT))
+    }
     pub(in crate::gpu) fn view_layout(&self, key: PbrViewLayoutKey) -> &wgpu::BindGroupLayout {
-        self.view_layouts[key.index()].get_or_init(|| {
-            self.device
-                .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some("nara_3d_pbr_view"),
-                    entries: &key.entries(),
-                })
-        })
+        self.view_layouts[key.index()]
+            .get_or_init(|| bindings::layout(&self.device, "nara_3d_pbr_view", &key.entries()))
     }
 }
 
@@ -192,22 +177,18 @@ impl PassPipeline {
         transmission: bool,
     ) -> PbrViewLayoutKey {
         let shape = match self {
-            Self::Mesh(..) if transmission && self.mrt().velocity => {
-                PbrViewPass::TransmissionMotion
+            Self::Mesh(..) | Self::SurfaceReplay(..) | Self::MToonOutline(..) => {
+                let transmission = transmission && matches!(self, Self::Mesh(..));
+                let unlit = tier == MaterialLayoutTier::UnlitCustom;
+                match (transmission, unlit, self.mrt().velocity) {
+                    (true, _, true) => PbrViewPass::TransmissionMotion,
+                    (true, _, false) => PbrViewPass::Transmission,
+                    (_, true, true) => PbrViewPass::UnlitMotion,
+                    (_, true, false) => PbrViewPass::Unlit,
+                    (_, false, true) => PbrViewPass::LitMotion,
+                    (_, false, false) => PbrViewPass::Lit,
+                }
             }
-            Self::Mesh(..) if self.mrt().velocity => match tier {
-                MaterialLayoutTier::UnlitCustom => PbrViewPass::UnlitMotion,
-                MaterialLayoutTier::FullPbr
-                | MaterialLayoutTier::LeanPbr
-                | MaterialLayoutTier::MToon => PbrViewPass::LitMotion,
-            },
-            Self::Mesh(..) if transmission => PbrViewPass::Transmission,
-            Self::Mesh(..) | Self::SurfaceReplay(..) | Self::MToonOutline(..) => match tier {
-                MaterialLayoutTier::FullPbr
-                | MaterialLayoutTier::LeanPbr
-                | MaterialLayoutTier::MToon => PbrViewPass::Lit,
-                MaterialLayoutTier::UnlitCustom => PbrViewPass::Unlit,
-            },
             Self::Motion(..) => PbrViewPass::Motion,
             Self::Shadow(..) => PbrViewPass::Shadow,
             _ => PbrViewPass::Depth,
