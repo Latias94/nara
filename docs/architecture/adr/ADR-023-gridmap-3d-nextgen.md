@@ -1,4 +1,4 @@
-# ADR-021 — GridMap3d chunk products and fixed-step publication
+# ADR-023 — GridMap3d chunk products and fixed-step publication
 
 - Accepted on 2026-12-30 for the next-generation contract.
 - Wave 0 delivers the bridge declarations and three experiments. Schema v2 and product
