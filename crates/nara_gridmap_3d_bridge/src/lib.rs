@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 //! Feature-selected GridMap3d adapters. The host selects the physics backend.
 
+#[cfg(feature = "nav")]
+pub mod nav;
+
 #[cfg(any(feature = "render", feature = "physics", feature = "nav"))]
 use nara_app::{
     App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId, RollbackCompatibility,
@@ -8,7 +11,7 @@ use nara_app::{
 
 #[cfg(any(feature = "render", feature = "physics", feature = "nav"))]
 macro_rules! bridge {
-    ($plugin:ident, $id:literal, $dependency:expr) => {
+    ($plugin:ident, $id:literal, $dependency:expr $(, $install:path)?) => {
         #[derive(Clone, Copy, Debug, Default)]
         pub struct $plugin;
 
@@ -24,7 +27,8 @@ macro_rules! bridge {
                 &DECLARATION
             }
 
-            fn build(&self, _: &mut App) -> Result<(), PluginError> {
+            fn build(&self, _app: &mut App) -> Result<(), PluginError> {
+                $($install(_app)?;)?
                 Ok(())
             }
         }
@@ -47,7 +51,8 @@ bridge!(
 bridge!(
     GridMap3dNavBridgePlugin,
     "nara.gridmap3d.nav",
-    nara_nav::TiledNavMesh3dPlugin::ID
+    nara_nav::TiledNavMesh3dPlugin::ID,
+    nav::install
 );
 
 /// Registers GridMap3d and the adapters selected by the host's feature graph.

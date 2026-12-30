@@ -465,3 +465,79 @@ fn zero_radius_keeps_physical_walls_and_zero_climb_stays_zero_in_voxels() {
     };
     assert!(width(&mesh) > width(&eroded));
 }
+
+#[test]
+fn gridmap_snapshot_swap_rebuilds_elevated_deck_and_demolishes_street() {
+    use nara_gridmap_3d::{
+        GridBlockShape, GridCellCoord as P, GridCellValue, GridMap3d, GridMap3dPatch,
+        GridPaletteEntry, PaletteId,
+    };
+    use nara_nav::{
+        NavTileBaker, NavTileCoord, TiledNavMesh3d, TiledNavMesh3dPlugin, TiledNavMeshStats,
+    };
+    let mut app = nara_app::App::new();
+    app.add_plugin(TiledNavMesh3dPlugin::default().with_deterministic_bakes(true))
+        .unwrap();
+    let mut map = GridMap3d::default();
+    let id = PaletteId::new(1).unwrap();
+    map.insert_palette_entry(GridPaletteEntry::new(id, "floor", GridBlockShape::Solid))
+        .unwrap();
+    let bridge = PaletteId::new(2).unwrap();
+    map.insert_palette_entry(GridPaletteEntry::new(
+        bridge,
+        "bridge",
+        GridBlockShape::BridgeDeck { thickness: 0.5 },
+    ))
+    .unwrap();
+    // This distant cluster must not enlarge the requested tile's vertical raster range.
+    let mut remote = GridMap3dPatch::new();
+    remote
+        .set_cell(&map, P::new(1000, 10000, 1000), GridCellValue::new(id))
+        .unwrap();
+    remote.apply(&mut map).unwrap();
+    let mut previous = None;
+    for (y, add, street, deck) in [
+        (0, true, true, false),
+        (4, true, true, true),
+        (0, false, false, true),
+        (4, false, false, false),
+    ] {
+        let mut patch = GridMap3dPatch::new();
+        let (a, b) = (P::new(2, y, 2), P::new(11, y, 11));
+        if add {
+            let material = if y == 0 { id } else { bridge };
+            patch
+                .fill_box(&map, a, b, GridCellValue::new(material))
+                .unwrap();
+        } else {
+            patch.clear_box(&map, a, b).unwrap();
+        }
+        patch.apply(&mut map).unwrap();
+        let snapshot = Arc::new(GridMapNavSnapshot::from_map(&map).unwrap());
+        let baker = GridMapNavTileBaker::new(snapshot, NavBake3dSettings::default()).unwrap();
+        let copy = GridMapNavSnapshot::from_map(&map.clone()).unwrap();
+        let same = GridMapNavTileBaker::new(Arc::new(copy), NavBake3dSettings::default()).unwrap();
+        assert_eq!(same.fingerprint(), baker.fingerprint());
+        assert_ne!(previous, baker.fingerprint());
+        previous = baker.fingerprint();
+        {
+            let mut grid = app.world_mut().unwrap().resource_mut::<TiledNavMesh3d>();
+            grid.set_baker(baker);
+            grid.mark_dirty(NavTileCoord::new(0, 0)).unwrap();
+        }
+        app.step_fixed(std::time::Duration::from_millis(16))
+            .unwrap();
+        let stats = app.world().resource::<TiledNavMeshStats>();
+        assert_eq!(stats.failed_bakes, 0, "{stats:?}");
+        let grid = app.world().resource::<TiledNavMesh3d>();
+        for (height, present) in [(1., street), (5., deck)] {
+            assert_eq!(
+                grid.find_path(Vec3::new(4., height, 4.), Vec3::new(9., height, 9.), 0.2)
+                    .is_some(),
+                present,
+                "{height} {stats:?}"
+            );
+        }
+        assert_eq!(grid.tile_count(), usize::from(street || deck));
+    }
+}

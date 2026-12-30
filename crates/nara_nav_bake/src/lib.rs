@@ -13,12 +13,13 @@ pub use bake::*;
 
 /// Common inputs and entry points for the selected navigation bakers.
 pub mod prelude {
+    #[cfg(feature = "3d")]
+    pub use crate::{
+        GridMapNavSnapshot, GridMapNavTileBaker, NavBake3dGeometry, NavBake3dSettings,
+        NavBakeError, NavBakeRegion, RerecastTileBaker,
+    };
     #[cfg(feature = "2d")]
     pub use crate::{
         NavAreaPolygon2d, NavBake2dError, NavBake2dInput, NavBake2dSettings, bake_nav_mesh_2d,
-    };
-    #[cfg(feature = "3d")]
-    pub use crate::{
-        NavBake3dGeometry, NavBake3dSettings, NavBakeError, NavBakeRegion, RerecastTileBaker,
     };
 }

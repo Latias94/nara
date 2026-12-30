@@ -16,6 +16,7 @@ mod raycast;
 mod resolve;
 mod schema;
 mod snapshot;
+mod tactical;
 pub mod prelude {
     pub use crate::{
         bake::*,
@@ -32,6 +33,7 @@ pub mod prelude {
         resolve::*,
         schema::{GRIDMAP_3D_PLUGIN_ID, GridMap3dPlugin},
         snapshot::*,
+        tactical::*,
     };
 }
 pub use prelude::*;

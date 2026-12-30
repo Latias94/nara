@@ -13,6 +13,7 @@ hodox-bake = { workspace = true, optional = true }
 hodox-cook = { workspace = true, optional = true }
 nara_asset = { workspace = true, optional = true }
 nara_core = { workspace = true, optional = true }
+nara_gridmap_3d = { workspace = true, default-features = false, features = ["runtime"], optional = true }
 nara_nav = { workspace = true, optional = true }
 nara_physics3d = { workspace = true, optional = true }
 nara_reflect = { workspace = true, optional = true }
@@ -49,6 +50,7 @@ default = []
     "nara_scene/authoring",
 ]
 3d = [
+    "dep:nara_gridmap_3d",
     "dep:glam",
     "dep:nara_asset",
     "dep:nara_core",
