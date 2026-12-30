@@ -166,35 +166,28 @@ impl DocumentWorkspace {
         let Some(asset) = self.source_asset(document) else {
             return self.session_mut(document)?.apply_gesture(gesture, command);
         };
-        let local = self.session_mut(document)?;
-        if !local.owns_gesture(gesture) {
-            return Err(EditorError::StaleGesture);
-        }
-        // A gesture edit can only modify these fields of a session. Keep the full history and
-        // library in place while validating the new source against the current consumer scenes.
-        let previous = (
-            local.document.scene.clone(),
-            local.projection.clone(),
-            local.gesture.clone(),
-            local.selection.clone(),
-            local.revision,
-            local.changes.clone(),
-        );
-        if !local.apply_gesture(gesture, command)? {
+        let local = self.session(document)?;
+        local.check_gesture(gesture, &command)?;
+        let Some(edit) = local.prepare_edit(command, false)? else {
             return Ok(false);
-        }
-        let updated = &self.sessions[&document].document.scene;
+        };
+        // Project all consumers before publishing a single row, selection or revision.
+        let updated = edit.candidate(&local.document.scene);
         let projections = self
             .sessions
             .iter()
             .map(|(&id, session)| {
                 prefabs::expand_resolving_for_asset(
-                    &session.document.scene,
+                    if id == document {
+                        &updated
+                    } else {
+                        &session.document.scene
+                    },
                     session.asset_id,
                     &session.registry,
                     |requested| {
                         if requested == asset {
-                            Some(updated)
+                            Some(&updated)
                         } else {
                             session.prefabs.get(&requested)
                         }
@@ -206,23 +199,9 @@ impl DocumentWorkspace {
                     source: Box::new(source),
                 })
             })
-            .collect::<Result<Vec<_>, _>>();
-        let projections = match projections {
-            Ok(projections) => projections,
-            Err(error) => {
-                let local = self.session_mut(document)?;
-                (
-                    local.document.scene,
-                    local.projection,
-                    local.gesture,
-                    local.selection,
-                    local.revision,
-                    local.changes,
-                ) = previous;
-                return Err(error);
-            }
-        };
-        let updated = updated.clone();
+            .collect::<Result<Vec<_>, _>>()?;
+        self.session_mut(document)?
+            .commit_mutation(DocumentMutation::Edit(edit));
         for (id, projection) in projections {
             let session = self.session_mut(id)?;
             session.prefabs.insert(asset, updated.clone());
@@ -309,7 +288,7 @@ impl DocumentWorkspace {
         Ok(true)
     }
 
-    fn source_asset(&self, document: DocumentId) -> Option<AssetId> {
+    pub(super) fn source_asset(&self, document: DocumentId) -> Option<AssetId> {
         self.sources
             .iter()
             .find_map(|(&asset, &source)| (source == document).then_some(asset))

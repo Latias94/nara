@@ -238,32 +238,13 @@ impl PartitionChunkLedger {
             .unwrap_or_default();
         for (&placement, inbound) in &mut record.inbound_entities {
             if let Some(active) = self.active_placements.get(&placement)
-                && active.owner == OwnershipTarget::Region(region)
-                && active.instance == Some(instance)
-                && active.generation == generation
-                && let Some((transform, exempt)) = extract_local_origin_pose(world, active.entity)
+                && active.belongs_to(region, instance, generation)
             {
-                let world_pos = if exempt {
-                    transform.translation.as_dvec3().to_array()
-                } else {
-                    origin.local_to_world_f64(transform.translation)
-                };
-                if world_pos.into_iter().all(f64::is_finite)
-                    && transform.rotation.is_finite()
-                    && transform.rotation.length_squared() > 0.0
-                    && transform.scale.is_finite()
-                {
-                    inbound.absolute_translation = WorldPoint3d::from_array(world_pos);
-                    inbound.rotation = transform.rotation.normalize();
-                    inbound.scale = transform.scale;
-                }
+                inbound.refresh_pose(world, active.entity, origin);
             }
         }
-        self.active_placements.retain(|_, active| {
-            !(active.owner == OwnershipTarget::Region(region)
-                && active.instance == Some(instance)
-                && active.generation == generation)
-        });
+        self.active_placements
+            .retain(|_, active| !active.belongs_to(region, instance, generation));
         record.active_instance = None;
         record.live_entities.clear();
         self.bump_revision();
@@ -276,22 +257,8 @@ impl PartitionChunkLedger {
             .get_resource::<WorldOriginOffset3d>()
             .copied()
             .unwrap_or_default();
+        let mut changed = false;
         for (&placement, active) in &self.active_placements {
-            let Some((transform, exempt)) = extract_local_origin_pose(world, active.entity) else {
-                continue;
-            };
-            let world_pos = if exempt {
-                transform.translation.as_dvec3().to_array()
-            } else {
-                origin.local_to_world_f64(transform.translation)
-            };
-            if !(world_pos.into_iter().all(f64::is_finite)
-                && transform.rotation.is_finite()
-                && transform.rotation.length_squared() > 0.0
-                && transform.scale.is_finite())
-            {
-                continue;
-            }
             let target = match active.owner {
                 OwnershipTarget::Region(region) => self
                     .regions
@@ -300,11 +267,46 @@ impl PartitionChunkLedger {
                 OwnershipTarget::PersistentWorld => self.persistent_world.get_mut(&placement),
             };
             if let Some(inbound) = target {
-                self.revision = self.revision.saturating_add(1);
-                inbound.absolute_translation = WorldPoint3d::from_array(world_pos);
-                inbound.rotation = transform.rotation.normalize();
-                inbound.scale = transform.scale;
+                changed |= inbound.refresh_pose(world, active.entity, origin);
             }
         }
+        if changed {
+            self.bump_revision();
+        }
+    }
+}
+
+impl MigratedInboundRecord {
+    fn refresh_pose(&mut self, world: &World, entity: Entity, origin: WorldOriginOffset3d) -> bool {
+        let Some((transform, exempt)) = extract_local_origin_pose(world, entity) else {
+            return false;
+        };
+        let position = if exempt {
+            transform.translation.as_dvec3().to_array()
+        } else {
+            origin.local_to_world_f64(transform.translation)
+        };
+        let length = transform.rotation.length_squared();
+        if !position.into_iter().all(f64::is_finite)
+            || !transform.scale.is_finite()
+            || !length.is_finite()
+            || length <= 0.0
+        {
+            return false;
+        }
+        let rotation = transform.rotation.normalize();
+        if !rotation.is_normalized() {
+            return false;
+        }
+        let translation = WorldPoint3d::from_array(position);
+        if (self.absolute_translation, self.rotation, self.scale)
+            == (translation, rotation, transform.scale)
+        {
+            return false;
+        }
+        self.absolute_translation = translation;
+        self.rotation = rotation;
+        self.scale = transform.scale;
+        true
     }
 }

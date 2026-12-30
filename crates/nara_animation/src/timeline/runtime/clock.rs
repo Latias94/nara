@@ -77,10 +77,11 @@ impl EventIndex {
             }
         }
         // Preserve track and record order for coincident events, including reverse playback.
-        points.sort_by(|a, b| {
+        points.sort_unstable_by(|a, b| {
             a.time
                 .partial_cmp(&b.time)
                 .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| (a.track, a.marker_index).cmp(&(b.track, b.marker_index)))
         });
         Self(points)
     }
@@ -160,7 +161,7 @@ impl ClockStep {
         fire_events: bool,
     ) -> Result<(), TimelinePlaybackError> {
         if fire_events {
-            self.cross(index, self.cursor.time, time)?;
+            self.cross_by(index, self.cursor.time, time, |t| t)?;
         }
         self.cursor.seek(time);
         Ok(())
@@ -206,13 +207,13 @@ impl ClockStep {
             let adjusted = signed_distance - self.cursor.correction;
             let next = from + adjusted;
             if (forward && next < boundary) || (!forward && next > boundary) {
-                self.cross(index, from, next)?;
+                self.cross_by(index, from, next, |t| t)?;
                 self.cursor.correction = (next - from) - adjusted;
                 self.cursor.time = next;
                 return Ok(());
             }
 
-            self.cross(index, from, boundary)?;
+            self.cross_by(index, from, boundary, |t| t)?;
             self.cursor.seek(boundary);
             if mode == TimelineLoopMode::Once {
                 self.finished = true;
@@ -228,7 +229,7 @@ impl ClockStep {
             match mode {
                 TimelineLoopMode::Loop => {
                     self.cursor.time = if forward { 0.0 } else { duration };
-                    self.wrap(index, forward, duration)?;
+                    self.wrap_by(index, forward, duration, |t| t)?;
                 }
                 TimelineLoopMode::PingPong => {
                     self.cursor.ping_forward = !self.cursor.ping_forward;
@@ -253,15 +254,6 @@ impl ClockStep {
             self.crossings.push(point);
         }
         Ok(())
-    }
-
-    fn cross(
-        &mut self,
-        index: &EventIndex,
-        from: f64,
-        to: f64,
-    ) -> Result<(), TimelinePlaybackError> {
-        self.cross_by(index, from, to, |t| t)
     }
 
     pub(super) fn cross_by<T: PartialOrd>(
@@ -295,15 +287,6 @@ impl ClockStep {
             }
         }
         Ok(())
-    }
-
-    fn wrap(
-        &mut self,
-        index: &EventIndex,
-        forward: bool,
-        duration: f64,
-    ) -> Result<(), TimelinePlaybackError> {
-        self.wrap_by(index, forward, duration, |t| t)
     }
 
     pub(super) fn wrap_by<T: PartialOrd>(

@@ -237,7 +237,7 @@ impl ReloadActivation {
         }
         let instance = world
             .resource_mut::<SceneManager>()
-            .reserve_instance(scene_id);
+            .reserve_instance(scene_id)?;
         commit_scene(
             world,
             Activation {
@@ -366,7 +366,7 @@ fn activate_sync(
     let skipped_dependencies = dependencies.skipped();
     let instance = world
         .resource_mut::<SceneManager>()
-        .reserve_instance(scene_id);
+        .reserve_instance(scene_id)?;
     commit_scene(
         world,
         Activation {

@@ -31,8 +31,27 @@ fn mesh(world: &mut World) -> Handle<MeshAsset> {
     handle
 }
 
+fn publish_asset<T: nara_asset::Asset>(world: &mut World, handle: Handle<T>, value: T) {
+    if world.contains_resource::<nara_asset::AssetStates>() {
+        let mut events = nara_asset::AssetEvents::new();
+        world.resource_scope(
+            |world, mut states: nara_ecs::Mut<nara_asset::AssetStates>| {
+                world
+                    .get_resource_or_init::<Assets<T>>()
+                    .commit_loaded(handle, value, &mut states, &mut events)
+                    .unwrap();
+            },
+        );
+    } else {
+        world
+            .get_resource_or_init::<Assets<T>>()
+            .insert(handle, value);
+    }
+}
+
 fn install_mesh(world: &mut World, handle: Handle<MeshAsset>) {
-    world.get_resource_or_init::<Assets<MeshAsset>>().insert(
+    publish_asset(
+        world,
         handle,
         MeshAsset::new(
             vec![Vec3::ZERO, Vec3::X, Vec3::Y],
@@ -416,9 +435,7 @@ fn automatic_bands_select_resident_products_for_independent_views_and_shadows() 
         .resource_mut::<AssetServer>()
         .reserve_product::<ModelAsset>(reference)
         .unwrap();
-    world
-        .resource_mut::<Assets<ModelAsset>>()
-        .insert(handle, model);
+    publish_asset(world, handle, model);
     let [high, low] = [base, far].map(|product| {
         world
             .resource_mut::<AssetServer>()
@@ -426,9 +443,7 @@ fn automatic_bands_select_resident_products_for_independent_views_and_shadows() 
             .unwrap()
     });
     let quad = quad(nara_core::Vec2::ONE).unwrap();
-    world
-        .resource_mut::<Assets<MeshAsset>>()
-        .insert(high, (*quad).clone());
+    publish_asset(world, high, (*quad).clone());
     let roots: Vec<_> = (0..1000)
         .map(|_| {
             world

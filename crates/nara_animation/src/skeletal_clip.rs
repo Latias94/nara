@@ -1,5 +1,5 @@
 //! Compressed skeletal animation (`PCLIP`) and streaming pose database (`PDB0`/`PBCK`) runtime
-//! backed by `prepose 0.3.0`, with zero-staging handoff into `afterpose 0.3.0`.
+//! backed by `prepose`, with zero-staging handoff into `afterpose`.
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
@@ -9,7 +9,7 @@ use prepose::{
     BulkChunkView, BulkTier, ChunkProvider, ClipBindingRef, ClipError, ClipHeader, ClipView,
     CompiledLodMask, DatabaseError, DatabaseLimits, DatabaseView, FkError, JointVelocity,
     LocalPose, LocalPoseRef, PoseWriter, RootMotionDelta, RootTime, SampleError, SampleTier,
-    SampleTime, ScaleInheritance, SkeletonView, ValidationLimits, VelocityWriter, local_to_model,
+    SampleTime, ScaleInheritance, SkeletonView, ValidationLimits, VelocityWriter,
     root_time_from_seconds_f64, sample_time_from_seconds_f64,
 };
 
@@ -98,22 +98,30 @@ impl PoseWriter for AfterposePoseWriter<'_> {
 
     #[inline]
     fn write_rotation(&mut self, joint: usize, rotation: Quat) {
-        self.0[joint].rotation = rotation;
+        if let Some(slot) = self.0.get_mut(joint) {
+            slot.rotation = rotation;
+        }
     }
 
     #[inline]
     fn write_translation(&mut self, joint: usize, translation: Vec3) {
-        self.0[joint].translation = translation;
+        if let Some(slot) = self.0.get_mut(joint) {
+            slot.translation = translation;
+        }
     }
 
     #[inline]
     fn write_scale(&mut self, joint: usize, scale: Vec3) {
-        self.0[joint].scale = scale;
+        if let Some(slot) = self.0.get_mut(joint) {
+            slot.scale = scale;
+        }
     }
 
     #[inline]
     fn write_transform(&mut self, joint: usize, transform: prepose::Transform) {
-        self.0[joint] = prepose_to_afterpose_transform(transform);
+        if let Some(slot) = self.0.get_mut(joint) {
+            *slot = prepose_to_afterpose_transform(transform);
+        }
     }
 }
 
@@ -129,14 +137,17 @@ impl VelocityWriter for AfterposeVelocityWriter<'_> {
 
     #[inline]
     fn write_velocity(&mut self, joint: usize, velocity: JointVelocity) {
-        self.0[joint] = afterpose::JointVelocity {
+        let Some(slot) = self.0.get_mut(joint) else {
+            return;
+        };
+        *slot = afterpose::JointVelocity {
             linear: velocity.linear,
             angular: velocity.angular,
         };
     }
 }
 
-/// Validated `PCLIP` v0.1 compressed skeletal clip asset backed by `prepose 0.3.0`.
+/// Validated `PCLIP` v0.1 compressed skeletal clip asset backed by `prepose`.
 #[derive(Clone, Debug)]
 pub struct SkeletalClipAsset {
     bytes: Arc<[u8]>,
@@ -218,63 +229,54 @@ impl SkeletalClipAsset {
     }
 
     /// Underlying immutable `PCLIP` bytes.
-    #[inline]
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }
 
     /// Parsed `pclip` v0.1 header.
-    #[inline]
     #[must_use]
     pub const fn header(&self) -> &ClipHeader {
         &self.header
     }
 
     /// Number of skeletal joints stored in this clip.
-    #[inline]
     #[must_use]
     pub const fn joint_count(&self) -> usize {
         self.header.joint_count as usize
     }
 
     /// Number of scalar / morph / IK curves stored in Section `[6]`.
-    #[inline]
     #[must_use]
     pub const fn scalar_count(&self) -> usize {
         self.header.scalar_track_count as usize
     }
 
     /// Number of logical uniform-grid frames.
-    #[inline]
     #[must_use]
     pub const fn logical_frames(&self) -> u32 {
         self.header.logical_frames
     }
 
     /// Whether the clip loops across its seam (`N - 1 -> 0`).
-    #[inline]
     #[must_use]
     pub const fn is_looping(&self) -> bool {
         self.header.is_loop_wrap()
     }
 
     /// Whether a Section `[5]` root motion track is present.
-    #[inline]
     #[must_use]
     pub const fn has_root_motion(&self) -> bool {
         self.header.has_root_motion()
     }
 
     /// Authored joint names, if provided.
-    #[inline]
     #[must_use]
     pub fn joint_names(&self) -> &[String] {
         &self.joint_names
     }
 
     /// Authored scalar / morph curve names, if provided.
-    #[inline]
     #[must_use]
     pub fn scalar_names(&self) -> &[String] {
         &self.scalar_names
@@ -306,6 +308,16 @@ impl SkeletalClipAsset {
     #[must_use]
     pub fn duration(&self) -> Duration {
         Duration::try_from_secs_f64(self.duration_secs_f64()).unwrap_or(Duration::ZERO)
+    }
+
+    // The nanosecond playback clock can round the authored endpoint down by a
+    // fraction of a frame. Preserve the exact last frame for every graph channel.
+    #[cfg(feature = "runtime")]
+    pub(crate) fn phase_time(&self, phase: Duration) -> Result<SampleTime, SampleError> {
+        if !self.is_looping() && self.logical_frames() > 0 && phase >= self.duration() {
+            return Ok(SampleTime::new(self.logical_frames() - 1, 0));
+        }
+        self.sample_time(phase.as_secs_f64())
     }
 
     /// Converts seconds to a deterministic `prepose::SampleTime`.
@@ -442,6 +454,10 @@ pub enum SkeletalLodError {
     Sample(#[from] SampleError),
     #[error(transparent)]
     Fk(#[from] FkError),
+    #[error("nonfinite skinning matrix")]
+    NonFiniteMatrix,
+    #[error(transparent)]
+    Pose(#[from] prepose::BlendError),
     #[error("LOD skinning output length {actual} does not match palette length {expected}")]
     OutputLength { expected: usize, actual: usize },
 }
@@ -451,7 +467,6 @@ pub enum SkeletalLodError {
 #[derive(Clone, Debug)]
 pub struct SkeletalLodFastLane {
     plan: Arc<LodPlan>,
-    local_transforms: Box<[prepose::Transform]>,
     local_scratch: LocalPose,
     model_scratch: Vec<Affine3A>,
 }
@@ -459,7 +474,6 @@ pub struct SkeletalLodFastLane {
 #[derive(Debug)]
 struct LodPlan {
     parents: Box<[u16]>,
-    rest_transforms: Box<[prepose::Transform]>,
     rest_pose: LocalPose,
     skeleton_hash: u64,
     lod_mask: CompiledLodMask,
@@ -515,7 +529,6 @@ impl SkeletalLodFastLane {
             plan: Arc::new(LodPlan {
                 fk_mask,
                 parents: parents.into(),
-                rest_transforms: rest_transforms.into(),
                 rest_pose,
                 skeleton_hash,
                 lod_mask,
@@ -523,7 +536,6 @@ impl SkeletalLodFastLane {
                 palette_bones: palette_bones.into(),
                 inverse_bind: inverse_bind.into(),
             }),
-            local_transforms: rest_transforms.into(),
             // Always pre-allocate scale storage so clips with constant OR animated non-unit
             // scale tracks never fail with `MissingScaleStorage` or reallocate mid-frame.
             local_scratch: LocalPose::identity(n, true),
@@ -541,7 +553,7 @@ impl SkeletalLodFastLane {
         inverse_bind: &[Affine3A],
         skeleton_hash: u64,
     ) -> Result<Self, FkError> {
-        let count = max_bones.min(parents.len());
+        let count = max_bones.min(parents.len()).min(u16::MAX as usize);
         let leaves: Vec<u16> = (0..count as u16).collect();
         Self::compile(
             parents,
@@ -578,7 +590,6 @@ impl SkeletalLodFastLane {
     }
 
     /// Active ancestor-closed joint indices evaluated on every LOD tick.
-    #[inline]
     #[must_use]
     pub fn active_joints(&self) -> &[u16] {
         self.plan.lod_mask.active_joints()
@@ -629,74 +640,38 @@ impl SkeletalLodFastLane {
             });
         }
 
-        self.local_transforms
-            .copy_from_slice(&self.plan.rest_transforms);
-
-        struct ActiveOnlyWriter<'a> {
-            dst: &'a mut [prepose::Transform],
-            active: &'a [bool],
-            full: bool,
-        }
-        impl PoseWriter for ActiveOnlyWriter<'_> {
-            #[inline]
-            fn expected_len(&self) -> Option<usize> {
-                Some(self.dst.len())
-            }
-            #[inline]
-            fn write_rotation(&mut self, joint: usize, rotation: Quat) {
-                if self.full || self.active[joint] {
-                    self.dst[joint].rotation = rotation;
-                }
-            }
-            #[inline]
-            fn write_translation(&mut self, joint: usize, translation: Vec3) {
-                if self.full || self.active[joint] {
-                    self.dst[joint].translation = translation;
-                }
-            }
-            #[inline]
-            fn write_scale(&mut self, joint: usize, scale: Vec3) {
-                if self.full || self.active[joint] {
-                    self.dst[joint].scale = scale;
-                }
-            }
-            #[inline]
-            fn write_transform(&mut self, joint: usize, transform: prepose::Transform) {
-                if self.full || self.active[joint] {
-                    self.dst[joint] = transform;
-                }
-            }
-        }
-
+        let rest = self.plan.rest_pose.as_ref();
+        let mut locals = self.local_scratch.as_mut();
+        locals.copy_from(rest)?;
         if full || !self.plan.lod_mask.active_joints().is_empty() {
-            let mut writer = ActiveOnlyWriter {
-                dst: &mut self.local_transforms,
-                active: &self.plan.active_flags,
-                full,
-            };
-            view.sample_pose_writer(
-                time,
-                binding,
-                Some(self.plan.rest_pose.as_ref()),
-                &mut writer,
-            )?;
+            view.sample_pose_writer(time, binding, Some(rest), &mut locals)?;
+            // Only ancestors read by mapped FK need their inactive locals restored.
+            if !full {
+                for &bone in self.plan.fk_mask.active_joints() {
+                    let joint = usize::from(bone);
+                    if !self.plan.active_flags[joint] {
+                        locals.try_write_transform(joint, rest.transform(joint))?;
+                    }
+                }
+            }
         }
-        self.local_scratch
-            .as_mut()
-            .copy_from_transforms(&self.local_transforms)
-            .expect("local_scratch is pre-allocated with matching length and scale storage");
         let skeleton = SkeletonView {
             parents: &self.plan.parents,
             rest_pose: self.plan.rest_pose.as_ref(),
             skeleton_hash: self.plan.skeleton_hash,
         };
         if full {
-            local_to_model(
+            // Same mapped FK kernel as MeshSkin3d. Crowd always uses identity mesh space.
+            prepose::local_to_skinning_matrices_mapped(
                 &skeleton,
                 self.local_scratch.as_ref(),
                 character_root,
+                space_from_world,
                 scale_inheritance,
+                &self.plan.palette_bones,
+                &self.plan.inverse_bind,
                 &mut self.model_scratch,
+                out,
             )?;
         } else {
             prepose::local_to_model_lod(
@@ -707,487 +682,24 @@ impl SkeletalLodFastLane {
                 scale_inheritance,
                 &mut self.model_scratch,
             )?;
+            for ((dst, &bone), &inverse) in out
+                .iter_mut()
+                .zip(&self.plan.palette_bones)
+                .zip(&self.plan.inverse_bind)
+            {
+                *dst =
+                    Mat4::from(space_from_world * self.model_scratch[usize::from(bone)] * inverse);
+            }
         }
-        for (slot, dst) in out.iter_mut().enumerate() {
-            let bone = self.plan.palette_bones[slot] as usize;
-            *dst = Mat4::from(
-                space_from_world * self.model_scratch[bone] * self.plan.inverse_bind[slot],
-            );
-        }
-        Ok(())
-    }
-}
-
-/// Validated `PBCK` bulk transform page mounted into a [`PoseDatabaseAsset`] stream.
-#[derive(Clone, Debug)]
-pub struct BulkChunkAsset {
-    bytes: Arc<[u8]>,
-    limits: DatabaseLimits,
-    chunk_id: u32,
-    tier: BulkTier,
-    database_hash: u32,
-    content_hash: u32,
-}
-
-impl PartialEq for BulkChunkAsset {
-    fn eq(&self, other: &Self) -> bool {
-        self.bytes == other.bytes
-            && self.chunk_id == other.chunk_id
-            && self.tier == other.tier
-            && self.database_hash == other.database_hash
-            && self.content_hash == other.content_hash
-    }
-}
-
-impl Eq for BulkChunkAsset {}
-
-impl BulkChunkAsset {
-    /// Parses and validates an owned `PBCK` chunk page using default limits.
-    pub fn from_bytes(bytes: impl Into<Arc<[u8]>>) -> Result<Self, DatabaseError> {
-        Self::from_bytes_with_limits(bytes, DatabaseLimits::default())
-    }
-
-    /// Parses and validates an owned `PBCK` chunk page under explicit limits.
-    pub fn from_bytes_with_limits(
-        bytes: impl Into<Arc<[u8]>>,
-        limits: DatabaseLimits,
-    ) -> Result<Self, DatabaseError> {
-        let bytes = bytes.into();
-        let view = BulkChunkView::parse_with_limits(&bytes, limits)?;
-        Ok(Self {
-            chunk_id: view.chunk_id(),
-            tier: view.tier(),
-            database_hash: view.database_hash(),
-            content_hash: view.content_hash(),
-            limits: DatabaseLimits {
-                verify_checksum: false,
-                ..limits
-            },
-            bytes,
-        })
-    }
-
-    /// Borrows a zero-copy validated [`prepose::BulkChunkView`].
-    #[inline]
-    #[must_use]
-    pub fn view(&self) -> BulkChunkView<'_> {
-        BulkChunkView::parse_with_limits(&self.bytes, self.limits)
-            .expect("BulkChunkAsset bytes were validated on construction")
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn chunk_id(&self) -> u32 {
-        self.chunk_id
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn tier(&self) -> BulkTier {
-        self.tier
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn database_hash(&self) -> u32 {
-        self.database_hash
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn content_hash(&self) -> u32 {
-        self.content_hash
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-}
-
-/// Deterministic resident-page table implementing [`prepose::ChunkProvider`].
-#[derive(Clone, Debug, Default)]
-pub struct MountedChunkProvider {
-    chunks: BTreeMap<u32, BulkChunkAsset>,
-}
-
-impl MountedChunkProvider {
-    /// Creates an empty resident-chunk cache.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            chunks: BTreeMap::new(),
-        }
-    }
-
-    /// Mounts a validated bulk chunk under its `chunk_id()`.
-    pub fn mount(&mut self, chunk: BulkChunkAsset) -> Option<BulkChunkAsset> {
-        self.chunks.insert(chunk.chunk_id(), chunk)
-    }
-
-    /// Evicts a mounted chunk page (hot anchors remain available for seamless fallback).
-    pub fn evict(&mut self, chunk_id: u32) -> Option<BulkChunkAsset> {
-        self.chunks.remove(&chunk_id)
-    }
-
-    /// Number of currently resident bulk pages.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.chunks.len()
-    }
-
-    /// Whether no bulk pages are currently mounted.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.chunks.is_empty()
-    }
-}
-
-impl ChunkProvider for MountedChunkProvider {
-    fn get_chunk(&self, chunk_id: u32) -> Option<BulkChunkView<'_>> {
-        self.chunks.get(&chunk_id).map(BulkChunkAsset::view)
-    }
-}
-
-/// Four-byte magic for Nara's cooked pose-database envelope (`NPDB` v1) carrying ordered hot
-/// fallback `PCLIP` product references alongside the validated `PDB0` directory payload.
-pub const POSE_DATABASE_COOKED_MAGIC: &[u8; 4] = b"NPDB";
-/// Current cooked pose-database envelope format version.
-pub const POSE_DATABASE_COOKED_VERSION: u16 = 1;
-
-/// Validated `PDB0` streaming pose database directory backed by `prepose 0.3.0`, optionally paired
-/// with its ordered cooked hot fallback `PCLIP` product references (`NPDB` v1).
-#[derive(Clone, Debug)]
-pub struct PoseDatabaseAsset {
-    bytes: Arc<[u8]>,
-    hot_clips: Arc<[nara_asset::AssetProductRef]>,
-    limits: DatabaseLimits,
-    clip_count: u32,
-    chunk_count: u32,
-    content_hash: u32,
-}
-
-impl PartialEq for PoseDatabaseAsset {
-    fn eq(&self, other: &Self) -> bool {
-        self.bytes == other.bytes
-            && self.hot_clips == other.hot_clips
-            && self.clip_count == other.clip_count
-            && self.chunk_count == other.chunk_count
-            && self.content_hash == other.content_hash
-    }
-}
-
-impl Eq for PoseDatabaseAsset {}
-
-impl PoseDatabaseAsset {
-    /// Zero-copy validation of either a cooked `NPDB` v1 envelope or a raw `PDB0` directory using
-    /// default limits.
-    pub fn validate_bytes(bytes: &[u8]) -> Result<(), DatabaseError> {
-        Self::validate_bytes_with_limits(bytes, DatabaseLimits::default())
-    }
-
-    /// Zero-copy validation of either a cooked `NPDB` v1 envelope or a raw `PDB0` directory under
-    /// explicit resource limits.
-    pub fn validate_bytes_with_limits(
-        bytes: &[u8],
-        limits: DatabaseLimits,
-    ) -> Result<(), DatabaseError> {
-        if bytes.starts_with(POSE_DATABASE_COOKED_MAGIC) {
-            Self::decode_cooked_parts(bytes, limits).map(|_| ())
-        } else {
-            DatabaseView::parse_with_limits(bytes, limits).map(|_| ())
-        }
-    }
-
-    /// Parses and validates an owned raw `PDB0` directory using default limits.
-    pub fn from_bytes(bytes: impl Into<Arc<[u8]>>) -> Result<Self, DatabaseError> {
-        Self::from_bytes_with_limits(bytes, DatabaseLimits::default())
-    }
-
-    /// Parses and validates an owned raw `PDB0` directory under explicit limits.
-    pub fn from_bytes_with_limits(
-        bytes: impl Into<Arc<[u8]>>,
-        limits: DatabaseLimits,
-    ) -> Result<Self, DatabaseError> {
-        let bytes = bytes.into();
-        let view = DatabaseView::parse_with_limits(&bytes, limits)?;
-        Ok(Self {
-            clip_count: view.clip_count(),
-            chunk_count: view.chunk_count(),
-            content_hash: view.content_hash(),
-            hot_clips: Arc::from([]),
-            limits: DatabaseLimits {
-                verify_checksum: false,
-                ..limits
-            },
-            bytes,
-        })
-    }
-
-    /// Parses a cooked `NPDB` v1 envelope (carrying ordered hot fallback `PCLIP` product
-    /// references) using default limits.
-    pub fn from_cooked(bytes: &[u8]) -> Result<Self, DatabaseError> {
-        Self::from_cooked_with_limits(bytes, DatabaseLimits::default())
-    }
-
-    /// Parses a cooked `NPDB` v1 envelope under explicit resource limits.
-    ///
-    /// Raw `PDB0` payloads must use [`Self::from_bytes`] or [`Self::from_bytes_with_limits`].
-    pub fn from_cooked_with_limits(
-        bytes: &[u8],
-        limits: DatabaseLimits,
-    ) -> Result<Self, DatabaseError> {
-        let (hot_clips, pdb0_slice) = Self::decode_cooked_parts(bytes, limits)?;
-        let db = Self::from_bytes_with_limits(pdb0_slice.to_vec(), limits)?;
-        db.with_hot_clips(hot_clips)
-    }
-
-    fn decode_cooked_parts(
-        bytes: &[u8],
-        limits: DatabaseLimits,
-    ) -> Result<(Vec<nara_asset::AssetProductRef>, &[u8]), DatabaseError> {
-        if bytes.len() > limits.max_bytes {
-            return Err(DatabaseError::LimitExceeded);
-        }
-        // Header: magic (4) + version (2) + hot_clip_count (4) + pdb0_len (4) = 14 bytes minimum.
-        if bytes.len() < 14 {
-            return Err(DatabaseError::InvalidLength);
-        }
-        if &bytes[..4] != POSE_DATABASE_COOKED_MAGIC {
-            return Err(DatabaseError::InvalidMagic);
-        }
-        let version = u16::from_le_bytes([bytes[4], bytes[5]]);
-        if version != POSE_DATABASE_COOKED_VERSION {
-            return Err(DatabaseError::UnsupportedVersion);
-        }
-        let hot_count = u32::from_le_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]);
-        if hot_count > limits.max_clips {
-            return Err(DatabaseError::LimitExceeded);
-        }
-        let hot_bytes_len = (hot_count as usize)
-            .checked_mul(32)
-            .ok_or(DatabaseError::InvalidLength)?;
-        let pdb0_len_offset = 10_usize
-            .checked_add(hot_bytes_len)
-            .ok_or(DatabaseError::InvalidLength)?;
-        let pdb0_offset = pdb0_len_offset
-            .checked_add(4)
-            .ok_or(DatabaseError::InvalidLength)?;
-        if pdb0_offset > bytes.len() {
-            return Err(DatabaseError::InvalidLength);
-        }
-        let mut hot_clips = Vec::with_capacity(hot_count as usize);
-        for i in 0..(hot_count as usize) {
-            let start = 10 + i * 32;
-            let raw: [u8; 32] = bytes[start..start + 32]
-                .try_into()
-                .map_err(|_| DatabaseError::InvalidLength)?;
-            let product = nara_asset::AssetProductRef::from_bytes(raw)
-                .map_err(|_| DatabaseError::InvalidLayout)?;
-            hot_clips.push(product);
-        }
-        let pdb0_len = u32::from_le_bytes([
-            bytes[pdb0_len_offset],
-            bytes[pdb0_len_offset + 1],
-            bytes[pdb0_len_offset + 2],
-            bytes[pdb0_len_offset + 3],
-        ]) as usize;
-        let expected_total = pdb0_offset
-            .checked_add(pdb0_len)
-            .ok_or(DatabaseError::InvalidLength)?;
-        if expected_total != bytes.len() {
-            return Err(DatabaseError::InvalidLength);
-        }
-        let pdb0_slice = &bytes[pdb0_offset..expected_total];
-        let view = DatabaseView::parse_with_limits(pdb0_slice, limits)?;
-        if view.clip_count() != hot_count {
-            return Err(DatabaseError::InvalidLayout);
-        }
-        Ok((hot_clips, pdb0_slice))
-    }
-
-    /// Attaches the ordered hot fallback `PCLIP` product references (`0..clip_count()`) to this
-    /// pose database. Returns [`DatabaseError::InvalidLayout`] if the count does not match
-    /// [`Self::clip_count`].
-    pub fn with_hot_clips(
-        mut self,
-        hot_clips: impl Into<Arc<[nara_asset::AssetProductRef]>>,
-    ) -> Result<Self, DatabaseError> {
-        let hot_clips = hot_clips.into();
-        if hot_clips.len() != self.clip_count as usize {
-            return Err(DatabaseError::InvalidLayout);
-        }
-        self.hot_clips = hot_clips;
-        Ok(self)
-    }
-
-    /// Encodes this pose database and its ordered hot fallback `PCLIP` product references as an
-    /// `NPDB` v1 cooked payload. Requires `self.hot_clips().len() == self.clip_count() as usize`.
-    pub fn encode_cooked(&self) -> Result<Vec<u8>, DatabaseError> {
-        if self.hot_clips.len() != self.clip_count as usize {
-            return Err(DatabaseError::InvalidLayout);
-        }
-        let pdb0_len = u32::try_from(self.bytes.len()).map_err(|_| DatabaseError::LimitExceeded)?;
-        let total = 14_usize
-            .checked_add(self.hot_clips.len().saturating_mul(32))
-            .and_then(|n| n.checked_add(self.bytes.len()))
-            .ok_or(DatabaseError::LimitExceeded)?;
-        if total > self.limits.max_bytes {
-            return Err(DatabaseError::LimitExceeded);
-        }
-        let mut out = Vec::with_capacity(total);
-        out.extend_from_slice(POSE_DATABASE_COOKED_MAGIC);
-        out.extend_from_slice(&POSE_DATABASE_COOKED_VERSION.to_le_bytes());
-        out.extend_from_slice(&self.clip_count.to_le_bytes());
-        for product in self.hot_clips.iter() {
-            out.extend_from_slice(&product.to_bytes());
-        }
-        out.extend_from_slice(&pdb0_len.to_le_bytes());
-        out.extend_from_slice(&self.bytes);
-        Ok(out)
-    }
-
-    /// Ordered hot fallback `PCLIP` product references indexed by `clip_id` (`0..clip_count()`).
-    /// Empty for bare raw `PDB0` assets decoded without an `NPDB` envelope.
-    #[inline]
-    #[must_use]
-    pub fn hot_clips(&self) -> &[nara_asset::AssetProductRef] {
-        &self.hot_clips
-    }
-
-    /// Expected `PCLIP` header `content_hash` stored in the `PDB0` clip table for `clip_id`.
-    #[inline]
-    #[must_use]
-    pub fn clip_content_hash(&self, clip_id: u32) -> Option<u32> {
-        if clip_id >= self.clip_count {
-            return None;
-        }
-        let word_offset = (16 + clip_id as usize * 4) * 4;
-        Some(u32::from_le_bytes(
-            self.bytes
-                .get(word_offset..word_offset + 4)?
-                .try_into()
-                .ok()?,
-        ))
-    }
-
-    /// Expected `PCLIP` `segment_count` stored in the `PDB0` clip table for `clip_id`.
-    #[inline]
-    #[must_use]
-    pub fn clip_segment_count(&self, clip_id: u32) -> Option<u32> {
-        if clip_id >= self.clip_count {
-            return None;
-        }
-        let word_offset = (16 + clip_id as usize * 4 + 2) * 4;
-        Some(u32::from_le_bytes(
-            self.bytes
-                .get(word_offset..word_offset + 4)?
-                .try_into()
-                .ok()?,
-        ))
-    }
-
-    /// Verifies that `hot_clip` matches the `PDB0` directory entry (`content_hash` and
-    /// `segment_count`) for `clip_id`, matching `prepose::DatabaseView`'s runtime binding contract.
-    pub fn validate_hot_clip(
-        &self,
-        clip_id: u32,
-        hot_clip: &SkeletalClipAsset,
-    ) -> Result<(), SampleError> {
-        let Some(expected_hash) = self.clip_content_hash(clip_id) else {
-            return Err(SampleError::IncompatibleBinding);
-        };
-        let Some(expected_segments) = self.clip_segment_count(clip_id) else {
-            return Err(SampleError::IncompatibleBinding);
-        };
-        let header = hot_clip.header();
-        if header.content_hash != expected_hash || header.segment_count != expected_segments {
-            return Err(SampleError::IncompatibleBinding);
+        if out.iter().any(|m| !m.is_finite()) {
+            return Err(SkeletalLodError::NonFiniteMatrix);
         }
         Ok(())
     }
-
-    /// Borrows a zero-copy validated [`prepose::DatabaseView`].
-    #[inline]
-    #[must_use]
-    pub fn view(&self) -> DatabaseView<'_> {
-        DatabaseView::parse_with_limits(&self.bytes, self.limits)
-            .expect("PoseDatabaseAsset bytes were validated on construction")
-    }
-
-    /// Underlying immutable `PDB0` directory bytes.
-    #[inline]
-    #[must_use]
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-
-    /// Number of hot clips indexed in this database.
-    #[inline]
-    #[must_use]
-    pub const fn clip_count(&self) -> u32 {
-        self.clip_count
-    }
-
-    /// Number of independently streamable `PBCK` bulk pages.
-    #[inline]
-    #[must_use]
-    pub const fn chunk_count(&self) -> u32 {
-        self.chunk_count
-    }
-
-    /// Database directory CRC32C checksum referenced by every `PBCK` page.
-    #[inline]
-    #[must_use]
-    pub const fn content_hash(&self) -> u32 {
-        self.content_hash
-    }
-
-    /// Returns the streaming priority tier for `chunk_id`.
-    #[must_use]
-    pub fn chunk_tier(&self, chunk_id: u32) -> Option<BulkTier> {
-        self.view().chunk_tier(chunk_id)
-    }
-
-    /// Returns the padded byte length of `chunk_id` for I/O scheduling.
-    #[must_use]
-    pub fn chunk_byte_len(&self, chunk_id: u32) -> Option<usize> {
-        self.view().chunk_byte_len(chunk_id)
-    }
-
-    /// Returns the chunk ID owning `(clip_id, segment)`.
-    #[must_use]
-    pub fn segment_chunk_id(&self, clip_id: u32, segment: u32) -> Option<u32> {
-        self.view().segment_chunk_id(clip_id, segment)
-    }
-
-    /// Samples a database clip directly into a contiguous 48-byte `afterpose::Transform` buffer,
-    /// seamlessly using resident `PBCK` chunks or falling back to `hot_clip` anchors.
-    #[allow(clippy::too_many_arguments)]
-    pub fn sample_into_afterpose(
-        &self,
-        clip_id: u32,
-        hot_clip: &SkeletalClipAsset,
-        seconds: f64,
-        binding: ClipBindingRef<'_>,
-        rest: Option<LocalPoseRef<'_>>,
-        chunks: &(impl ChunkProvider + ?Sized),
-        out: &mut [afterpose::Transform],
-    ) -> Result<SampleTier, SampleError> {
-        let time = hot_clip.sample_time(seconds)?;
-        let mut writer = AfterposePoseWriter(out);
-        self.view().sample_pose_writer(
-            clip_id,
-            hot_clip.view(),
-            time,
-            binding,
-            rest,
-            chunks,
-            &mut writer,
-        )
-    }
 }
+
+mod database;
+pub use database::*;
 
 /// Runtime cooked loader for `PCLIP` [`SkeletalClipAsset`] entries (`NpakEntryKind::SkeletalClip`).
 #[cfg(feature = "runtime")]
@@ -1195,48 +707,60 @@ impl PoseDatabaseAsset {
 pub struct SkeletalClipLoader;
 
 #[cfg(feature = "runtime")]
-impl SkeletalClipLoader {
-    /// Installs the loader when another runtime plugin has not registered one for skeletal clips.
-    pub fn register(app: &mut nara_app::App) -> Result<&mut nara_app::App, nara_app::PluginError> {
-        use nara_asset::{AssetAppExt, AssetServer, Assets};
-        if app
-            .world()
-            .get_resource::<AssetServer>()
-            .is_some_and(|server| server.loader_registry().contains::<SkeletalClipAsset>())
-        {
-            app.init_resource::<Assets<SkeletalClipAsset>>()?;
-            return Ok(app);
+macro_rules! cooked_loader {
+    ($loader:ident, $asset:ty, $error:ident, $kind:ident, |$bytes:ident,$context:ident| $decode:block) => {
+        impl $loader {
+            /// Registers this loader unless the application already supplies one.
+            pub fn register(
+                app: &mut nara_app::App,
+            ) -> Result<&mut nara_app::App, nara_app::PluginError> {
+                use nara_asset::{AssetAppExt, AssetServer, Assets};
+                if app
+                    .world()
+                    .get_resource::<AssetServer>()
+                    .is_some_and(|s| s.loader_registry().contains::<$asset>())
+                {
+                    app.init_resource::<Assets<$asset>>()?;
+                    return Ok(app);
+                }
+                app.register_asset_loader(Self)
+            }
         }
-        app.register_asset_loader(Self)
-    }
+
+        impl nara_asset::AssetLoader for $loader {
+            type Asset = $asset;
+            type Error = $error;
+
+            fn cooked_kind(&self) -> Option<nara_asset::NpakEntryKind> {
+                Some(nara_asset::NpakEntryKind::$kind)
+            }
+
+            fn load(
+                &self,
+                $bytes: &[u8],
+                $context: &mut nara_asset::AssetLoadContext<'_>,
+            ) -> Result<Self::Asset, Self::Error> {
+                match $context.mode() {
+                    nara_asset::RuntimeAssetMode::Cooked => $decode,
+                    nara_asset::RuntimeAssetMode::Source => Err($error::SourceUnsupported),
+                }
+            }
+
+            fn equivalent_on_reload(&self, previous: &$asset, candidate: &$asset) -> bool {
+                previous == candidate
+            }
+        }
+    };
 }
 
 #[cfg(feature = "runtime")]
-impl nara_asset::AssetLoader for SkeletalClipLoader {
-    type Asset = SkeletalClipAsset;
-    type Error = SkeletalClipLoaderError;
-
-    fn cooked_kind(&self) -> Option<nara_asset::NpakEntryKind> {
-        Some(nara_asset::NpakEntryKind::SkeletalClip)
-    }
-
-    fn load(
-        &self,
-        bytes: &[u8],
-        context: &mut nara_asset::AssetLoadContext<'_>,
-    ) -> Result<Self::Asset, Self::Error> {
-        match context.mode() {
-            nara_asset::RuntimeAssetMode::Cooked => {
-                Ok(SkeletalClipAsset::from_bytes(bytes.to_vec())?)
-            }
-            nara_asset::RuntimeAssetMode::Source => Err(SkeletalClipLoaderError::SourceUnsupported),
-        }
-    }
-
-    fn equivalent_on_reload(&self, previous: &Self::Asset, candidate: &Self::Asset) -> bool {
-        previous == candidate
-    }
-}
+cooked_loader!(
+    SkeletalClipLoader,
+    SkeletalClipAsset,
+    SkeletalClipLoaderError,
+    SkeletalClip,
+    |bytes, context| { Ok(SkeletalClipAsset::from_bytes(bytes)?) }
+);
 
 #[cfg(feature = "runtime")]
 #[derive(Debug, thiserror::Error)]
@@ -1254,52 +778,19 @@ pub enum SkeletalClipLoaderError {
 pub struct PoseDatabaseLoader;
 
 #[cfg(feature = "runtime")]
-impl PoseDatabaseLoader {
-    /// Installs the loader when another runtime plugin has not registered one for pose databases.
-    pub fn register(app: &mut nara_app::App) -> Result<&mut nara_app::App, nara_app::PluginError> {
-        use nara_asset::{AssetAppExt, AssetServer, Assets};
-        if app
-            .world()
-            .get_resource::<AssetServer>()
-            .is_some_and(|server| server.loader_registry().contains::<PoseDatabaseAsset>())
-        {
-            app.init_resource::<Assets<PoseDatabaseAsset>>()?;
-            return Ok(app);
+cooked_loader!(
+    PoseDatabaseLoader,
+    PoseDatabaseAsset,
+    PoseDatabaseLoaderError,
+    PoseDatabase,
+    |bytes, context| {
+        let db = PoseDatabaseAsset::from_cooked(bytes)?;
+        for &hot_clip in db.hot_clips() {
+            context.depend_on_product(hot_clip, nara_asset::NpakEntryKind::SkeletalClip)?;
         }
-        app.register_asset_loader(Self)
+        Ok(db)
     }
-}
-
-#[cfg(feature = "runtime")]
-impl nara_asset::AssetLoader for PoseDatabaseLoader {
-    type Asset = PoseDatabaseAsset;
-    type Error = PoseDatabaseLoaderError;
-
-    fn cooked_kind(&self) -> Option<nara_asset::NpakEntryKind> {
-        Some(nara_asset::NpakEntryKind::PoseDatabase)
-    }
-
-    fn load(
-        &self,
-        bytes: &[u8],
-        context: &mut nara_asset::AssetLoadContext<'_>,
-    ) -> Result<Self::Asset, Self::Error> {
-        match context.mode() {
-            nara_asset::RuntimeAssetMode::Cooked => {
-                let db = PoseDatabaseAsset::from_cooked(bytes)?;
-                for &hot_clip in db.hot_clips() {
-                    context.depend_on_product(hot_clip, nara_asset::NpakEntryKind::SkeletalClip)?;
-                }
-                Ok(db)
-            }
-            nara_asset::RuntimeAssetMode::Source => Err(PoseDatabaseLoaderError::SourceUnsupported),
-        }
-    }
-
-    fn equivalent_on_reload(&self, previous: &Self::Asset, candidate: &Self::Asset) -> bool {
-        previous == candidate
-    }
-}
+);
 
 #[cfg(feature = "runtime")]
 #[derive(Debug, thiserror::Error)]

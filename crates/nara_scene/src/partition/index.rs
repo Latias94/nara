@@ -83,6 +83,10 @@ impl PartitionIndex {
         index
     }
 
+    pub(super) fn geometry(&self) -> (f32, &[WorldPartitionCell]) {
+        (self.cell_size, &self.cells)
+    }
+
     pub(super) fn coord_of(&self, scene: AssetId) -> Option<[i32; 3]> {
         self.scene_coords.get(&scene).copied()
     }
@@ -94,6 +98,9 @@ impl PartitionIndex {
     }
 
     pub(super) fn region_at(&self, pos: [f64; 3]) -> Option<RegionId> {
+        if !pos.into_iter().all(f64::is_finite) {
+            return None;
+        }
         let size = f64::from(self.cell_size);
         let mut best = None;
         let mut consider = |row: usize, _: f64| {
@@ -106,12 +113,14 @@ impl PartitionIndex {
             best = best.max(Some(rank));
         };
         if size.is_finite() && size > 0.0 {
-            let [x, y, z] = pos.map(|v| (v / size).floor() as i32);
-            if let Some(rows) = self
-                .regular
-                .get(&x)
-                .and_then(|ys| ys.get(&y))
-                .and_then(|zs| zs.get(&z))
+            let coords = pos.map(|v| (v / size).floor());
+            let [x, y, z] = coords.map(|v| v as i32);
+            if coords == [x, y, z].map(f64::from)
+                && let Some(rows) = self
+                    .regular
+                    .get(&x)
+                    .and_then(|ys| ys.get(&y))
+                    .and_then(|zs| zs.get(&z))
             {
                 for &row in rows {
                     consider(row, 0.0);
@@ -178,24 +187,26 @@ impl PartitionIndex {
     }
 }
 
-fn regular_bounds(coord: [i32; 3], size: f64) -> ([f64; 3], [f64; 3]) {
+pub(super) fn regular_bounds(coord: [i32; 3], size: f64) -> ([f64; 3], [f64; 3]) {
     let min = coord.map(|coord| f64::from(coord) * size);
     (min, min.map(|origin| origin + size))
 }
 
-struct BoundsNode {
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct BoundsNode {
     min: [f64; 3],
     max: [f64; 3],
     contents: BoundsContents,
 }
 
+#[derive(Clone, Debug, PartialEq)]
 enum BoundsContents {
     Leaf(Range<usize>),
     Branch(Box<[BoundsNode; 2]>),
 }
 
 impl BoundsNode {
-    fn build(cells: &mut [BoundedCell], start: usize) -> Self {
+    pub(super) fn build(cells: &mut [BoundedCell], start: usize) -> Self {
         const LEAF_SIZE: usize = 8;
         let mut min = [f64::INFINITY; 3];
         let mut max = [f64::NEG_INFINITY; 3];
@@ -212,7 +223,7 @@ impl BoundsNode {
         } else {
             let axis = (0..3)
                 .max_by(|&a, &b| (max[a] - min[a]).total_cmp(&(max[b] - min[b])))
-                .expect("three axes");
+                .unwrap_or_default();
             let middle = cells.len() / 2;
             let center =
                 |bounds: WorldPartitionBounds3d| bounds.min()[axis].midpoint(bounds.max()[axis]);
@@ -225,6 +236,24 @@ impl BoundsNode {
             ]))
         };
         Self { min, max, contents }
+    }
+
+    /// Short-circuit at the first accepted leaf. Callers check individual cell bounds.
+    pub(super) fn any_overlapping_leaf(
+        &self,
+        min: [f64; 3],
+        max: [f64; 3],
+        visit: &mut impl FnMut(Range<usize>) -> bool,
+    ) -> bool {
+        if (0..3).any(|i| min[i] >= self.max[i] || self.min[i] >= max[i]) {
+            return false;
+        }
+        match &self.contents {
+            BoundsContents::Leaf(rows) => visit(rows.clone()),
+            BoundsContents::Branch(children) => children
+                .iter()
+                .any(|child| child.any_overlapping_leaf(min, max, visit)),
+        }
     }
 
     fn visit(

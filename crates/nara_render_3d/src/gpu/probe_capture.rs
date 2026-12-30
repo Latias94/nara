@@ -1,3 +1,4 @@
+use crate::gpu::GpuResult;
 use nara_render_core::gpu::ViewStepId;
 use std::{collections::HashMap, f32::consts::FRAC_PI_2};
 
@@ -22,7 +23,6 @@ use super::super::{
     ibl::{self, CaptureRequest, CaptureWork},
     lighting::{LightData, ViewLights},
     local_shadows::TileData,
-    material::SurfaceData,
     scene::{ViewData, ViewGeometry},
 };
 use super::{
@@ -97,7 +97,7 @@ impl Gpu3dPass {
         step: ViewStepId,
         first_declaration: bool,
         captures: impl Iterator<Item = (CaptureRequest, Vec3, std::ops::Range<u32>)>,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         let capture = self.target_captures.active();
         let scene = self.scene.view(&capture.scene);
         let mut materials = capture.material_requests.borrow_mut();
@@ -157,7 +157,7 @@ impl Gpu3dPass {
         context: &mut RenderPassContext<'_>,
         graph: ViewPassResources<'_>,
         time_seconds: f64,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         let gpu = self.gpu.as_mut().expect("3D device data initialized");
         let capture = self.target_captures.active();
         let environments = capture.scene.environments(context.device, Some(&gpu.ibl));
@@ -271,7 +271,7 @@ impl DeviceData {
         ),
         work: &CaptureWork,
         origin: Vec3,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         let request = work.request;
         let limits = context.device.limits();
         let lights = scene.capture_lighting(request.settings().capture_layers);
@@ -331,18 +331,7 @@ impl DeviceData {
                 batches,
             });
         }
-        let joints = append_storage(
-            bytes,
-            nonempty(&scene.instances.joints, &[[0.0f32; 4]; 4]),
-            &limits,
-        )?;
-        let instances = append_storage(bytes, nonempty(&indices, &0), &limits)?;
-        let surfaces = append_storage(
-            bytes,
-            nonempty(&scene.instances.materials.surfaces, &SurfaceData::zeroed()),
-            &limits,
-        )?;
-        let morph = append_storage(bytes, nonempty(&scene.instances.morph.words, &0), &limits)?;
+        let ranges = super::append_geometry(bytes, &limits, scene, &indices)?;
         let (buffer, residency) = context.upload_buffer_with_allocation(
             "nara_3d_probe_frame",
             wgpu::BufferUsages::COPY_SRC
@@ -352,23 +341,24 @@ impl DeviceData {
         )?;
         let geometry = self.geometry.get(
             context,
-            &self.pipelines.geometry_layout,
+            self.pipelines.geometry()?,
             draws,
             (&buffer, residency),
-            [joints, instances, surfaces, morph],
+            ranges,
             &scene.instances.morph,
         )?;
         let mut data = FrameData {
-            surface_upload_bytes: surfaces.size.get(),
+            surface_upload_bytes: ranges[2].size.get(),
             buffer,
             buffer_residency: residency,
             views: HashMap::new(),
             shadow_views: Vec::new(),
-            geometry,
+            geometry: Some(geometry),
             wind: WindBindings::new(context, wind),
             irradiance_grids: Vec::new(),
         };
         let (ibl, probes) = self.ibl.capture_bindings(context)?;
+        crate::gpu::screen_lighting::check(context.gpu_context())?;
         let fallback = self.screen_fallbacks.get_or_insert_with(|| {
             crate::ScreenLightingFallbacks::new(context.device, context.queue)
         });
@@ -407,7 +397,7 @@ impl DeviceData {
                     &self.pipelines,
                     view,
                     key,
-                    (&self.empty_froxel_lut, None),
+                    (self.empty_froxel_lut.as_ref(), None),
                     (Some(&lighting), None),
                 )
             })?;
@@ -426,7 +416,7 @@ impl DeviceData {
                     wgpu::StoreOp::Discard,
                 )),
             );
-            pass.set_bind_group(1, &data.geometry, &[]);
+            pass.set_bind_group(1, data.geometry.as_ref(), &[]);
             let mut calls = 0;
             let mut state = crate::gpu::draw::DrawState::default();
             let mut bound_view = None;
@@ -448,7 +438,7 @@ impl DeviceData {
 const CAPTURE_CAMERA: WgpuRenderError =
     WgpuRenderError::InvalidTarget("invalid reflection capture camera");
 
-fn face_viewport(request: CaptureRequest) -> Result<(Extent2d, ViewportRect), WgpuRenderError> {
+fn face_viewport(request: CaptureRequest) -> GpuResult<(Extent2d, ViewportRect)> {
     let side = request.settings().resolution;
     let extent = Extent2d::new(side, side).ok_or(CAPTURE_CAMERA)?;
     let viewport = ViewportRect::from_extent(extent).ok_or(CAPTURE_CAMERA)?;
@@ -459,7 +449,7 @@ fn face_camera(
     request: CaptureRequest,
     origin: Vec3,
     index: u32,
-) -> Result<(ViewGeometry, Frustum), WgpuRenderError> {
+) -> GpuResult<(ViewGeometry, Frustum)> {
     let (_, viewport) = face_viewport(request)?;
     let (direction, up) = FACE_AXES[index as usize];
     let transform =
@@ -485,7 +475,7 @@ fn capture_face(
     (lights, lighting, wind): (&ViewLights, &super::LightBindings, &WindField3d),
     request: CaptureRequest,
     (camera, direction, origin): (ViewGeometry, Vec3, Vec3),
-) -> Result<ViewBindings, WgpuRenderError> {
+) -> GpuResult<ViewBindings> {
     let (extent, viewport) = face_viewport(request)?;
     let side = request.settings().resolution;
     let clip = camera.relative_clip(origin);

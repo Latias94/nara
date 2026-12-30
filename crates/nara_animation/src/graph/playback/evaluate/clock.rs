@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use super::{EvalError, Evaluation, Node, NodeState};
-use crate::{PropertyAnimationClip, PropertyPlaybackMode, graph::BlendTimeSync};
+use crate::{PropertyPlaybackMode, graph::BlendTimeSync};
 
 impl Evaluation<'_, '_> {
     pub(super) fn clock_node(&self, mut slot: usize) -> usize {
@@ -29,20 +29,8 @@ impl Evaluation<'_, '_> {
     pub(super) fn cycle_duration(&mut self, slot: usize) -> Result<Option<Duration>, EvalError> {
         match &self.data.nodes[slot].kind {
             Node::Clip(node) => {
-                #[cfg(feature = "skeletal-3d")]
-                if let crate::graph::loader::ClipLink::Skeletal(handle) = node.clip {
-                    let clip = self.skeletal_clip(handle)?;
-                    let default_mode = if clip.is_looping() {
-                        PropertyPlaybackMode::Loop
-                    } else {
-                        PropertyPlaybackMode::Once
-                    };
-                    let mode = node.mode.unwrap_or(default_mode);
-                    let length = duration_cycle_length(clip.duration(), mode);
-                    return Ok(finite_period(length, node.speed));
-                }
-                let (_, clip) = self.clip(node.clip)?;
-                let length = cycle_length(clip, node.mode.unwrap_or(clip.mode()));
+                let clip = self.clip(node.clip)?;
+                let length = duration_cycle_length(clip.duration, node.mode.unwrap_or(clip.mode));
                 Ok(finite_period(length, node.speed))
             }
             Node::Blend1D { time_sync, .. } | Node::Blend2D { time_sync, .. } => {
@@ -80,14 +68,13 @@ impl Evaluation<'_, '_> {
                 total += weight;
             }
         }
+        if total == 0.0 {
+            return Ok(None);
+        }
         Ok(Duration::try_from_secs_f64(time / total)
             .ok()
             .filter(|duration| !duration.is_zero()))
     }
-}
-
-pub(super) fn cycle_length(clip: &PropertyAnimationClip, mode: PropertyPlaybackMode) -> f64 {
-    duration_cycle_length(clip.duration(), mode)
 }
 
 pub(super) fn duration_cycle_length(duration: Duration, mode: PropertyPlaybackMode) -> f64 {
@@ -100,5 +87,8 @@ pub(super) fn duration_cycle_length(duration: Duration, mode: PropertyPlaybackMo
 }
 
 pub(super) fn finite_period(length: f64, speed: f32) -> Option<Duration> {
+    if speed <= 0.0 || !speed.is_finite() {
+        return None;
+    }
     Duration::try_from_secs_f64(length / f64::from(speed)).ok()
 }

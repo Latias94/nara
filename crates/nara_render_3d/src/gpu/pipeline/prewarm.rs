@@ -71,6 +71,13 @@ macro_rules! lighting_option {
 }
 
 impl PsoPrewarmDemand {
+    pub(in crate::gpu) fn needs_outline(self, entries: &[PsoManifestEntry]) -> bool {
+        self.outline != OutlineDemand::None
+            && entries
+                .iter()
+                .any(|r| r.passes.contains(PsoPassMask::OUTLINE))
+    }
+
     // Non-mesh passes can still depend on the tier of a stock fallback.
     pub(in crate::gpu) fn for_row(mut self, row: &PsoManifestEntry) -> Self {
         use super::MaterialLayoutTier::*;
@@ -146,6 +153,7 @@ struct WarmGroup<'a> {
 
 #[derive(Default)]
 pub(in crate::gpu) struct WarmPlan<'a> {
+    pub(in crate::gpu) limits: Option<nara_render_core::gpu::DeviceCapabilityLimits>,
     policy: super::PbrSpecializationPolicy,
     groups: HashMap<MaterialPipelineKey, WarmGroup<'a>>,
     shaders: HashMap<ShaderId, Result<&'a CompiledMaterial3d, Outcome>>,
@@ -268,7 +276,6 @@ pub(in crate::gpu) struct WarmCapacity {
     fallbacks: HashMap<PipelineKey, HashSet<PipelineKey>>,
     failed: HashSet<PipelineKey>,
     pub(in crate::gpu) resident: HashMap<PipelineKey, bool>,
-    depth: usize,
 }
 
 impl WarmCapacity {
@@ -297,7 +304,6 @@ impl WarmCapacity {
             if let Some(stock) = self.fallbacks.get(failed) {
                 for key in stock {
                     if self.keys.insert(key.clone()) {
-                        self.depth += usize::from(is_depth(key));
                         queue.push_back((key.1.clone(), key.0));
                     }
                 }
@@ -306,13 +312,7 @@ impl WarmCapacity {
     }
 
     pub(in crate::gpu) fn insert(&mut self, key: PipelineKey) -> bool {
-        let is_depth = is_depth(&key);
-        if self.keys.insert(key) {
-            self.depth += usize::from(is_depth);
-            true
-        } else {
-            false
-        }
+        self.keys.insert(key)
     }
 }
 
@@ -345,7 +345,52 @@ impl<'a> WarmPlan<'a> {
                 custom,
             );
             let transmission = entry.uses_scene_color && (!custom || full);
-            let passes = expand(entry, target, indirect, transmission, demand, self.policy);
+            let mut passes = expand(entry, target, indirect, transmission, demand, self.policy);
+            if let (Some(view), Some(limits)) = (demand, self.limits) {
+                let mut fallback = Vec::new();
+                for &pass in &passes {
+                    if let PassPipeline::Mesh(
+                        mesh,
+                        format,
+                        samples,
+                        DrawLayer::Opaque,
+                        spec,
+                        outputs,
+                        cloud,
+                    ) = pass
+                    {
+                        let mrt = if samples == MsaaSamples::Off {
+                            view.mrt.admitted(format, &limits, |_| {})
+                        } else {
+                            super::OpaqueMrt::COLOR
+                        };
+                        // Retain a rejected original for the per-key diagnostic.
+                        if mrt != outputs {
+                            fallback.push(PassPipeline::Mesh(
+                                mesh,
+                                format,
+                                samples,
+                                DrawLayer::Opaque,
+                                spec,
+                                mrt,
+                                cloud,
+                            ));
+                        }
+                        if view.mrt.normal && !mrt.normal {
+                            fallback.push(PassPipeline::SurfaceReplay(
+                                mesh,
+                                samples,
+                                crate::gpu::reflectance::SurfaceReplay::Normals,
+                                cloud,
+                            ));
+                        }
+                        if view.mrt.velocity && !mrt.velocity {
+                            fallback.push(PassPipeline::Motion(mesh, samples, false));
+                        }
+                    }
+                }
+                passes.extend(fallback);
+            }
             // Cook records the authored tier. Only a concrete view identifies the base layers.
             let layered = demand
                 .unwrap_or_default()
@@ -508,28 +553,14 @@ pub(super) struct Reservations {
 }
 
 impl Pipelines {
-    pub(in crate::gpu) fn ensure_prewarm_capacity(&mut self, capacity: &WarmCapacity) {
-        self.reserve_keys(
-            capacity
-                .keys
-                .iter()
-                .chain(capacity.fallbacks.values().flatten()),
-        );
-    }
-
-    pub(in crate::gpu) fn reserve_keys<'a>(
-        &mut self,
-        keys: impl IntoIterator<Item = &'a PipelineKey>,
-    ) {
-        for key in keys {
-            if !self.reserved.keys.contains(key) {
-                self.reserved.keys.insert(key.clone());
-                self.reserved.depth += usize::from(is_depth(key));
-            }
+    fn reserve(&mut self, key: PipelineKey) {
+        let depth = is_depth(&key);
+        if self.reserved.keys.insert(key) {
+            self.reserved.depth += usize::from(depth);
+            self.depth_entries.ensure_capacity(self.reserved.depth);
+            self.entries
+                .ensure_capacity(self.reserved.keys.len() - self.reserved.depth);
         }
-        self.depth_entries.ensure_capacity(self.reserved.depth);
-        self.entries
-            .ensure_capacity(self.reserved.keys.len() - self.reserved.depth);
     }
 
     pub(in crate::gpu) fn is_resident(&mut self, key: &PipelineKey, frame: u64) -> bool {
@@ -547,17 +578,11 @@ impl Pipelines {
             .finish(capacity);
         let mut report = PsoPrewarmReport::default();
         capacity.add_unavailable(&mut report);
-        for (key, group) in &groups {
-            for &pass in &group.passes {
-                capacity.insert(PipelineKey(pass, key.clone()));
-            }
-        }
-        self.ensure_prewarm_capacity(capacity);
         let mut recovery = VecDeque::new();
         for (key, group) in groups {
             let passes = group.passes.clone();
             let failed = report.failed;
-            self.prewarm_group(key.clone(), group, frame, &mut report);
+            self.prewarm_group(key.clone(), group, frame, &mut report, capacity);
             if report.failed != failed {
                 for pass in passes {
                     let physical = key.clone().physical(pass);
@@ -580,11 +605,8 @@ impl Pipelines {
         capacity: &mut WarmCapacity,
         queue: &mut VecDeque<(MaterialPipelineKey, PassPipeline)>,
     ) -> usize {
-        let added = plan
-            .with_bindless_stock(self.material_lean_bindless_layout.is_some())
-            .enqueue_into(capacity, queue);
-        self.ensure_prewarm_capacity(capacity);
-        added
+        plan.with_bindless_stock(self.material_lean_bindless_layout.is_some())
+            .enqueue_into(capacity, queue)
     }
 
     /// Poll only. A failed multi-pass validation cannot leave a singleton waiting forever.
@@ -607,11 +629,13 @@ impl Pipelines {
             .is_some()
         {
             self.telemetry.hit(pass, key.digest());
+            self.reserve(PipelineKey(pass, key));
             return Outcome::Resident { cache_hit: true };
         }
-        if key.digest().is_some() && shader.is_none() {
+        if key.digest().is_some() && shader.is_none() || self.admit(pass, &key, shader).is_err() {
             return Outcome::Unsupported;
         }
+        self.reserve(PipelineKey(pass, key.clone()));
         let mut passes = HashSet::from([pass]);
         let (failed, pending) = self.tracked_prewarm_passes(&key, &mut passes, frame);
         if failed > 0 {
@@ -635,7 +659,33 @@ impl Pipelines {
         mut group: WarmGroup<'_>,
         frame: u64,
         report: &mut PsoPrewarmReport,
+        capacity: &mut WarmCapacity,
     ) {
+        group.passes.retain(|&pass| {
+            let supported = self.admit(pass, &key, group.shader).is_ok();
+            if supported {
+                let physical = PipelineKey(pass, key.clone());
+                capacity.insert(physical.clone());
+                self.reserve(physical);
+            } else {
+                capacity.reject(key.clone().physical(pass));
+                let invalid_color = pass
+                    .targets()
+                    .1
+                    .into_iter()
+                    .flatten()
+                    .any(|t| t.format.is_depth_stencil_format());
+                report.record(
+                    if invalid_color {
+                        Outcome::Failed
+                    } else {
+                        Outcome::Unsupported
+                    },
+                    1,
+                );
+            }
+            supported
+        });
         let count = group.passes.len();
         group.passes.retain(|&pass| {
             let hit = self
@@ -784,16 +834,7 @@ fn expand(
                     add(DrawPass::Oit, false, false, false);
                 }
                 if outline {
-                    add(
-                        DrawPass::MToonOutline(
-                            crate::gpu::oit::ACCUM_FORMAT,
-                            MsaaSamples::Off,
-                            DrawLayer::Oit,
-                        ),
-                        false,
-                        false,
-                        false,
-                    );
+                    add(DrawPass::OIT_OUTLINE, false, false, false);
                 }
             }
             for &samples in &target.sample_counts {

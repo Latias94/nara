@@ -29,6 +29,9 @@ use crate::{
 mod accounting;
 mod index;
 mod ledger;
+mod residency;
+
+pub use residency::{PartitionCellResidency, PartitionResidencyError, PartitionResidencySnapshot};
 
 use index::PartitionIndex;
 pub use ledger::{
@@ -449,12 +452,11 @@ fn stream_chunks(
                 .as_ref()
                 .is_none_or(|(last, revision, _)| *last != entity || *revision != tick);
             if changed {
-                *last_authored = Some((entity, tick, WorldPartitionGrid::from(&*source)));
+                *last_authored = None;
             }
-            (
-                &last_authored.as_ref().expect("authored grid cached").2,
-                changed,
-            )
+            let (_, _, cached) = last_authored
+                .get_or_insert_with(|| (entity, tick, WorldPartitionGrid::from(&*source)));
+            (&*cached, changed)
         } else {
             let authored_removed = last_authored.take().is_some();
             let tick = grid.last_changed();
@@ -648,7 +650,9 @@ fn auto_migrate_tracked_entities(
             &GlobalTransform,
             Option<&SceneMember>,
         )>();
-        let mut roots = roots.get(world).expect("spatial hierarchy query");
+        let Ok(mut roots) = roots.get(world) else {
+            return;
+        };
         query
             .iter(world)
             .filter_map(|(entity, tracked, pose, member)| {

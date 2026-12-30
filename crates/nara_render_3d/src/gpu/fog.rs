@@ -7,16 +7,15 @@ use crate::{Fog3d, FogMode3d};
 pub fn froxel_lut_layout(binding: u32) -> wgpu::BindGroupLayoutEntry {
     // The full PBR tier can use all sampled texture slots. Use a read-only storage
     // texture with explicit filtering so existing custom material layouts still fit.
-    wgpu::BindGroupLayoutEntry {
+    use nara_render_core::gpu::LayoutEntries;
+    LayoutEntries(wgpu::ShaderStages::FRAGMENT).at(
         binding,
-        visibility: wgpu::ShaderStages::FRAGMENT,
-        ty: wgpu::BindingType::StorageTexture {
-            access: wgpu::StorageTextureAccess::ReadOnly,
-            format: wgpu::TextureFormat::Rgba16Float,
-            view_dimension: wgpu::TextureViewDimension::D3,
-        },
-        count: None,
-    }
+        LayoutEntries::storage_texture(
+            wgpu::StorageTextureAccess::ReadOnly,
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::TextureViewDimension::D3,
+        ),
+    )
 }
 
 /// Creates the zero-scattering fallback for a view without a volume.
@@ -24,11 +23,7 @@ pub fn empty_froxel_lut(device: &wgpu::Device) -> wgpu::TextureView {
     device
         .create_texture(&wgpu::TextureDescriptor {
             label: Some("nara_3d_empty_froxel_lut"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
+            size: wgpu::Extent3d::default(),
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D3,
@@ -41,10 +36,7 @@ pub fn empty_froxel_lut(device: &wgpu::Device) -> wgpu::TextureView {
 
 /// Binds a scattering volume to the layout from [`froxel_lut_layout`].
 pub fn froxel_lut_entry(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
-    wgpu::BindGroupEntry {
-        binding,
-        resource: wgpu::BindingResource::TextureView(view),
-    }
+    nara_render_core::gpu::texture_binding(binding, view)
 }
 
 /// Camera ray and analytic fog in the stock WESL uniform layout.

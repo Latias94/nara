@@ -1,4 +1,6 @@
 //! A reverse-Z selection image for post-processing and offscreen inspection.
+use crate::gpu::GpuResult;
+use crate::gpu::bindings;
 use crate::{Camera, ViewVisibility};
 use nara_animation::MeshSkin3d;
 use nara_asset::model::Material3dAsset;
@@ -13,8 +15,8 @@ use nara_render_core::{
     ViewDimension, ViewMapping3d, ViewportRect,
     gpu::{
         GpuEpoch, PooledTextureDescriptor, RasterPipeline, RenderPass, RenderPassContext,
-        WgpuRenderError, begin_raster_pass, bind_group, binding, color_attachment,
-        depth_attachment, mesh_asset, post_process::BindingCache, sampler_binding, texture_binding,
+        begin_raster_pass, bind_group, binding, color_attachment, depth_attachment, mesh_asset,
+        post_process::BindingCache, sampler_binding, texture_binding,
     },
     view::AdditionalViews,
 };
@@ -62,10 +64,7 @@ fn selection_camera(
             return None;
         }
         let global = world.get::<GlobalTransform>(entity)?;
-        let pose = world
-            .get_resource::<nara_render_data::CameraPresentationPoses>()
-            .map_or_else(|| global.affine(), |poses| poses.resolve(entity, global))
-            .into();
+        let pose = crate::gpu::presentation_pose(world, entity, global).into();
         return Some((
             camera?.mapping_3d(pose, target)?,
             target,
@@ -173,7 +172,7 @@ impl Cutout {
         })
     }
 
-    fn view(&self, ctx: &mut RenderPassContext<'_>) -> Result<wgpu::TextureView, WgpuRenderError> {
+    fn view(&self, ctx: &mut RenderPassContext<'_>) -> GpuResult<wgpu::TextureView> {
         if let Some(image) = &self.image {
             ctx.sampled_image(image)
         } else if let Some(view) = self.target.and_then(|target| ctx.frame_image(target)) {
@@ -247,12 +246,7 @@ struct Pipeline {
 
 impl Pipeline {
     fn new(ctx: &RenderPassContext<'_>, vertex: &str, fragment: &str) -> Self {
-        let shader = ctx
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(LABEL),
-                source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::SELECTION().into()),
-            });
+        let shader = bindings::shader(ctx.device, LABEL, crate::shader::builtin::SELECTION());
         let targets = [Some(ctx.target.format.into())];
         let raw = RasterPipeline {
             vertex: (&shader, vertex),
@@ -308,7 +302,7 @@ impl CutoutBindings {
         ctx: &mut RenderPassContext<'_>,
         cutouts: &[Cutout],
         frame: u64,
-    ) -> Result<Vec<wgpu::BindGroup>, WgpuRenderError> {
+    ) -> GpuResult<Vec<wgpu::BindGroup>> {
         if cutouts.is_empty() {
             return Ok(Vec::new());
         }
@@ -457,11 +451,8 @@ impl SelectionMask3dPass {
             .joints
             .push(nara_core::Mat4::IDENTITY.to_cols_array_2d());
         for (entity, mesh, pose, visible) in query.iter(world) {
-            let pose = GlobalTransform::from_affine(
-                world
-                    .get_resource::<nara_render_data::CameraPresentationPoses>()
-                    .map_or_else(|| pose.affine(), |poses| poses.resolve(entity, pose)),
-            );
+            let pose =
+                GlobalTransform::from_affine(crate::gpu::presentation_pose(world, entity, pose));
             if !visible.get()
                 || !visibility.sees(
                     entity,
@@ -599,7 +590,7 @@ impl RenderPass for SelectionMask3dPass {
         self.prepare_frozen(frozen);
     }
 
-    fn execute(&mut self, ctx: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+    fn execute(&mut self, ctx: &mut RenderPassContext<'_>) -> GpuResult {
         if ctx.frame.logical_target() != RenderTarget::Image(self.image) {
             return Ok(());
         }

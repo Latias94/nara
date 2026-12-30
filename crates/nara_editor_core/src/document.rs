@@ -44,6 +44,8 @@ mod gesture;
 mod gizmo_lease;
 pub use gizmo_lease::{GizmoLease, GizmoLeaseInfo};
 mod history;
+mod mutation;
+use mutation::{DocumentMutation, PreparedEdit};
 mod paired;
 mod prefab_stage;
 mod prefabs;
@@ -73,7 +75,7 @@ pub use prefab_stage::{
     PrefabVariantSummary,
 };
 pub use prefabs::{PrefabFieldOverride, PrefabLayerTarget, check_editable_field};
-pub(crate) use prefabs::{prefab_references, variant_relative_path};
+pub(crate) use prefabs::{authored_mount, prefab_references, variant_relative_path};
 
 static NEXT_DOCUMENT_REVISION: AtomicU64 = AtomicU64::new(1);
 
@@ -787,16 +789,25 @@ impl EditorSession {
         command: EditorCommand,
     ) -> Result<bool, EditorError> {
         self.poll_gizmo_lease();
+        self.check_gesture(owner, &command)?;
+        self.apply_edit(command, false)
+    }
+
+    fn check_gesture(
+        &self,
+        owner: &EditorGesture,
+        command: &EditorCommand,
+    ) -> Result<(), EditorError> {
         if !self.owns_gesture(owner) {
             return Err(EditorError::StaleGesture);
         }
         if self
             .gizmo_lease()
-            .is_some_and(|lease| !lease.allows(&command))
+            .is_some_and(|lease| !lease.allows(command))
         {
             return Err(EditorError::GizmoLeaseScope);
         }
-        self.apply_edit(command, false)
+        Ok(())
     }
 
     fn apply_edit(
@@ -804,14 +815,25 @@ impl EditorSession {
         command: EditorCommand,
         allow_unresolved_prefabs: bool,
     ) -> Result<bool, EditorError> {
-        let scene = &mut self.document.scene;
-        let changes;
+        let Some(edit) = self.prepare_edit(command, allow_unresolved_prefabs)? else {
+            return Ok(false);
+        };
+        self.commit_mutation(DocumentMutation::Edit(edit));
+        Ok(true)
+    }
+
+    fn prepare_edit(
+        &self,
+        command: EditorCommand,
+        allow_unresolved_prefabs: bool,
+    ) -> Result<Option<PreparedEdit>, EditorError> {
+        let scene = &self.document.scene;
         if let Some(slots) =
             edits::local_slots(scene, &self.projection, &command, allow_unresolved_prefabs)
         {
             let rows = edits::prepare_rows(scene, &self.registry, slots, command)?;
             if rows.is_empty() {
-                return Ok(false);
+                return Ok(None);
             }
             let catalog = self.registry.catalog();
             if rows.iter().any(|(slot, row)| {
@@ -823,42 +845,17 @@ impl EditorSession {
                 }
                 validate_domains(&candidate, catalog)?;
             }
-            if let Some(gesture) = &mut self.gesture {
-                gesture.record_rows(scene, &rows);
-            } else {
-                self.history
-                    .push(ScenePatch::from_rows(rows.iter().map(|(slot, row)| {
-                        (scene.entities[slot.authored].clone(), row.clone())
-                    })));
-            }
-            changes = SceneChangeSet::updates(rows.iter().map(|(_, row)| row.id));
-            self.projection.replace_rows(scene, rows);
+            Ok(Some(PreparedEdit::Rows(rows)))
         } else {
-            let Some((after, projection)) = edits::prepare_document(
+            Ok(edits::prepare_document(
                 scene,
                 &self.registry,
                 &self.prefabs,
                 self.projection.expanded(),
                 command,
             )?
-            else {
-                return Ok(false);
-            };
-            let before = std::mem::replace(scene, after);
-            let previous_projection = std::mem::replace(&mut self.projection, projection);
-            changes = SceneChangeSet::between(
-                previous_projection.scene(&before),
-                self.projection.scene(scene),
-            );
-            if let Some(gesture) = &mut self.gesture {
-                gesture.record_document(before, previous_projection);
-            } else {
-                self.history.push(ScenePatch::between(&before, scene));
-            }
+            .map(|(scene, projection)| PreparedEdit::Document(Box::new(scene), projection)))
         }
-        self.publish_changes(changes);
-        self.prune_selection();
-        Ok(true)
     }
 
     pub fn begin_gesture(&mut self) -> Result<EditorGesture, EditorError> {
@@ -976,26 +973,23 @@ impl EditorSession {
         }
         let mut scene = self.document.scene.clone();
         entry.patch().apply(&mut scene, forward);
-        if !matches!(self.projection, SceneProjection::AwaitingPrefabs)
-            || !entry.patch().local_rows_only()
+        let projection = if matches!(self.projection, SceneProjection::AwaitingPrefabs)
+            && entry.patch().local_rows_only()
         {
-            let next = SceneProjection::admitted(prefabs::expand_with_asset(
+            SceneProjection::AwaitingPrefabs
+        } else {
+            SceneProjection::admitted(prefabs::expand_with_asset(
                 &scene,
                 self.asset_id,
                 &self.prefabs,
                 &self.registry,
-            )?);
-            self.publish_changes(SceneChangeSet::between(
-                self.preview_scene(),
-                next.scene(&scene),
-            ));
-            self.projection = next;
-        } else {
-            self.publish_changes(SceneChangeSet::between(self.preview_scene(), &scene));
-        }
-        self.document.scene = scene;
-        self.history.cursor = index + usize::from(forward);
-        self.prune_selection();
+            )?)
+        };
+        self.commit_mutation(DocumentMutation::Replay(
+            Box::new(scene),
+            projection,
+            index + usize::from(forward),
+        ));
         Ok(true)
     }
 

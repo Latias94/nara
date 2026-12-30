@@ -61,9 +61,14 @@ pub(super) fn current(world: &World, entity: Entity) -> Option<Affine2> {
     a.is_finite().then_some(a)
 }
 
+pub(super) const MAX_JOINTS: usize = 64;
+
 impl Chain {
     pub fn resolve(world: &World, owner: Entity, refs: &[PoseEntity2d], tail: f32) -> Option<Self> {
-        if !(1..=64).contains(&refs.len()) || !tail.is_finite() || (tail <= 0. && refs.len() < 2) {
+        if !(1..=MAX_JOINTS).contains(&refs.len())
+            || !tail.is_finite()
+            || (tail <= 0. && refs.len() < 2)
+        {
             return None;
         }
         let joints = refs

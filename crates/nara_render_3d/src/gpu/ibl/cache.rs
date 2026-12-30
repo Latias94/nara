@@ -1,3 +1,5 @@
+use crate::gpu::bindings;
+use crate::gpu::{GpuResult, Required};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     f32::consts::PI,
@@ -10,10 +12,7 @@ use nara_core::Vec3;
 use nara_ecs::{Entity, bevy_ecs::world::WorldId};
 use nara_render_core::{
     RenderFramePacket, RenderPresentationStamp, RenderTarget,
-    gpu::{
-        PooledTextureDescriptor, RenderPassContext, WgpuRenderError, sampler_layout_entry,
-        texture_layout_entry,
-    },
+    gpu::{PooledTextureDescriptor, RenderPassContext, WgpuRenderError},
 };
 use nara_render_data_3d::{
     CloudIblSummary3d,
@@ -57,40 +56,27 @@ pub(in crate::gpu) const fn radiance_descriptor() -> PooledTextureDescriptor {
     }
 }
 
+use nara_render_core::gpu::LayoutEntries;
+const FRAGMENT: LayoutEntries = LayoutEntries(wgpu::ShaderStages::FRAGMENT);
 pub(in crate::gpu) const VIEW_LAYOUT_ENTRIES: [wgpu::BindGroupLayoutEntry; 4] = [
-    buffer_layout_entry(9, IRRADIANCE_BYTES, wgpu::BufferBindingType::Uniform),
-    wgpu::BindGroupLayoutEntry {
-        ty: wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-            view_dimension: wgpu::TextureViewDimension::CubeArray,
-            multisampled: false,
-        },
-        ..texture_layout_entry(10)
-    },
-    buffer_layout_entry(
-        11,
-        LUT_BYTES,
-        wgpu::BufferBindingType::Storage { read_only: true },
+    FRAGMENT.at(
+        9,
+        LayoutEntries::uniform::<[u8; IRRADIANCE_BYTES as usize]>(false),
     ),
-    sampler_layout_entry(12),
+    FRAGMENT.at(
+        10,
+        LayoutEntries::sampled(
+            wgpu::TextureSampleType::Float { filterable: true },
+            wgpu::TextureViewDimension::CubeArray,
+            false,
+        ),
+    ),
+    FRAGMENT.at(
+        11,
+        LayoutEntries::storage::<[u8; LUT_BYTES as usize]>(true, false),
+    ),
+    FRAGMENT.at(12, LayoutEntries::FILTERING),
 ];
-
-const fn buffer_layout_entry(
-    binding: u32,
-    bytes: u64,
-    ty: wgpu::BufferBindingType,
-) -> wgpu::BindGroupLayoutEntry {
-    wgpu::BindGroupLayoutEntry {
-        binding,
-        visibility: wgpu::ShaderStages::FRAGMENT,
-        ty: wgpu::BindingType::Buffer {
-            ty,
-            has_dynamic_offset: false,
-            min_binding_size: wgpu::BufferSize::new(bytes),
-        },
-        count: None,
-    }
-}
 
 /// Extracted atmospheric sky state ready for throttled IBL projection.
 pub(in crate::gpu) struct AtmosphericEnvironment {
@@ -357,6 +343,7 @@ pub(in crate::gpu) struct IblCache {
     pub(crate) recorded: Arc<IblResidency>,
     staged: VecDeque<StagedTarget>,
     pub(crate) fallback: Option<Fallback>,
+    zero_lut: Option<wgpu::Buffer>,
     pub(crate) baker: Option<Baker>,
     pub(crate) captured: Vec<(TargetStamp, CaptureKey)>,
 }
@@ -541,7 +528,7 @@ impl IblCache {
         source: IblSource<'_>,
         radiance: &wgpu::Texture,
         target_environments: &HashSet<CacheKey>,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         self.restore(context, source, target_environments)?;
         if !Self::needs_bake_at(&self.recorded, source) {
             return Ok(());
@@ -580,9 +567,7 @@ impl IblCache {
             .recorded
             .atlas
             .as_ref()
-            .ok_or(WgpuRenderError::InvalidTarget(
-                "missing 3D environment cube array",
-            ))?
+            .required("missing 3D environment cube array")?
             .texture;
         let sampler = context.image_sampler(SamplerDescriptor::LINEAR_CLAMP);
         let baker = self
@@ -623,7 +608,7 @@ impl IblCache {
         context: &mut RenderPassContext<'_>,
         source: IblSource<'_>,
         target_environments: &HashSet<CacheKey>,
-    ) -> Result<bool, WgpuRenderError> {
+    ) -> GpuResult<bool> {
         let key = source.key();
         self.restore_key(context, &key, target_environments)
     }
@@ -633,7 +618,7 @@ impl IblCache {
         context: &mut RenderPassContext<'_>,
         key: &CacheKey,
         target_environments: &HashSet<CacheKey>,
-    ) -> Result<bool, WgpuRenderError> {
+    ) -> GpuResult<bool> {
         if self.recorded.entries.iter().any(|entry| &entry.key == key) {
             return Ok(true);
         }
@@ -651,16 +636,12 @@ impl IblCache {
             .published
             .atlas
             .as_ref()
-            .ok_or(WgpuRenderError::InvalidTarget(
-                "missing published 3D environment cube array",
-            ))?;
+            .required("missing published 3D environment cube array")?;
         let current = self
             .recorded
             .atlas
             .as_ref()
-            .ok_or(WgpuRenderError::InvalidTarget(
-                "missing replacement 3D environment cube array",
-            ))?;
+            .required("missing replacement 3D environment cube array")?;
         current.copy_from(context, previous, entry.maps.slot, slot);
         entry.maps.slot = slot;
         self.stage(context.frame).entries.push_back(entry);
@@ -671,7 +652,7 @@ impl IblCache {
         &mut self,
         context: &mut RenderPassContext<'_>,
         target_environments: &HashSet<CacheKey>,
-    ) -> Result<u32, WgpuRenderError> {
+    ) -> GpuResult<u32> {
         const CAPACITY: WgpuRenderError = WgpuRenderError::Capacity("3D environment cube array");
         let maximum = SpecularAtlas::max_slots(context.device);
         let required = u32::try_from(target_environments.len()).map_err(|_| CAPACITY)?;
@@ -730,12 +711,16 @@ impl IblCache {
         &mut self,
         context: &mut RenderPassContext<'_>,
         source: Option<IblSource<'_>>,
-    ) -> Result<IblBindings, WgpuRenderError> {
+    ) -> GpuResult<IblBindings> {
         let sampler = context.image_sampler(SamplerDescriptor::LINEAR_CLAMP);
-        let brdf_lut = if let Some(lut) = &self.recorded.lut {
+        let brdf_lut = if source.is_none() && self.recorded.atlas.is_none() {
+            self.zero_lut
+                .get_or_insert_with(|| bake_lut(context, false))
+                .clone()
+        } else if let Some(lut) = &self.recorded.lut {
             lut.clone()
         } else {
-            let lut = bake_lut(context);
+            let lut = bake_lut(context, true);
             self.stage(context.frame).lut = Some(lut.clone());
             lut
         };
@@ -757,17 +742,13 @@ impl IblCache {
         };
         let maps = self
             .touch(context.frame, source)
-            .ok_or(WgpuRenderError::InvalidTarget(
-                "3D environment must be baked before shading",
-            ))?
+            .required("3D environment must be baked before shading")?
             .clone();
         let specular = self
             .recorded
             .atlas
             .as_ref()
-            .ok_or(WgpuRenderError::InvalidTarget(
-                "3D environment is missing its cube array",
-            ))?;
+            .required("3D environment is missing its cube array")?;
         Ok(IblBindings {
             maps,
             specular: specular.view.clone(),
@@ -779,16 +760,12 @@ impl IblCache {
 
 pub(crate) fn fallback(context: &mut RenderPassContext<'_>) -> Fallback {
     // WebGPU initializes the fallback cube and coefficients to zero.
-    let texture = context.create_texture(&wgpu::TextureDescriptor {
-        label: Some("nara_ibl_black"),
-        size: square(1, CUBE_LAYERS),
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: FORMAT,
-        usage: SAMPLED,
-        view_formats: &[],
-    });
+    let texture = context.create_texture(&crate::gpu::bindings::texture(
+        "nara_ibl_black",
+        square(1, CUBE_LAYERS),
+        FORMAT,
+        SAMPLED,
+    ));
     Fallback {
         irradiance: irradiance_buffer(context, wgpu::BufferUsages::empty()),
         specular: cube_array_view(&texture),
@@ -799,12 +776,12 @@ fn irradiance_buffer(
     context: &mut RenderPassContext<'_>,
     additional_usage: wgpu::BufferUsages,
 ) -> wgpu::Buffer {
-    context.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("nara_ibl_irradiance"),
-        size: IRRADIANCE_BYTES,
-        usage: wgpu::BufferUsages::UNIFORM | additional_usage,
-        mapped_at_creation: false,
-    })
+    bindings::buffer(
+        context,
+        "nara_ibl_irradiance",
+        IRRADIANCE_BYTES,
+        wgpu::BufferUsages::UNIFORM | additional_usage,
+    )
 }
 
 pub(crate) fn buffer_entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
@@ -850,19 +827,9 @@ pub(crate) fn storage_view(
     })
 }
 
-pub(crate) fn texture_entry(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
-    wgpu::BindGroupEntry {
-        binding,
-        resource: wgpu::BindingResource::TextureView(view),
-    }
-}
-
-pub(crate) fn sampler_entry(binding: u32, sampler: &wgpu::Sampler) -> wgpu::BindGroupEntry<'_> {
-    wgpu::BindGroupEntry {
-        binding,
-        resource: wgpu::BindingResource::Sampler(sampler),
-    }
-}
+pub(crate) use nara_render_core::gpu::{
+    sampler_binding as sampler_entry, texture_binding as texture_entry,
+};
 
 #[cfg(test)]
 #[path = "../../../tests/unit/gpu/ibl/ibl_tests.rs"]

@@ -50,6 +50,7 @@ pub enum GridColliderError3d {
     Collider(Chunk, CollisionError),
     Physics(PhysicsError3d),
     MissingEntity(Entity),
+    MissingResidencyBridge(Entity),
     UnexpectedMap(Entity),
     WrongWorld,
     MissingPhysics,

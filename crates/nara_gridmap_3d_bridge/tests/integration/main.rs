@@ -7,3 +7,4 @@ mod nav_bridge;
 mod physics_bridge;
 #[cfg(feature = "render")]
 mod render_bridge;
+mod streaming;

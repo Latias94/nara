@@ -6,9 +6,7 @@ use nara_app::{
     SimClock,
 };
 use nara_core::Vec3;
-use nara_ecs::{
-    Component, Entity, IntoScheduleConfigs, Local, Or, Query, QueryState, Res, With, World,
-};
+use nara_ecs::{Component, Entity, IntoScheduleConfigs, Or, Query, QueryState, Res, With, World};
 use nara_reflect::{ComponentFieldPath, ComponentTypeId, Schema};
 
 use nara_scene::{SpatialRoots, WorldOriginRebase, WorldOriginRebaseEvent, spatial::Transform};
@@ -28,9 +26,7 @@ use lifecycle::{
     discard_single,
 };
 pub use lifecycle::{TweenEvent, TweenId};
-use systems::{
-    ConcurrentScratch, advance_concurrent_tweens, advance_single, advance_tween_sequences,
-};
+use systems::{advance_concurrent_tweens, advance_single, advance_tween_sequences};
 
 const ID: PluginId = PluginId::new("nara.tween-2d");
 const DECLARATION: PluginDeclaration = PluginDeclaration::new(ID, PluginCategory::Runtime)
@@ -463,41 +459,36 @@ impl Plugin for TweenPlugin {
             .add_systems(
                 CoreStage::FixedUpdate,
                 (
-                    fixed_single::<Tween2d>,
-                    fixed_single::<Tween3d>,
-                    fixed_concurrent_tweens,
-                    fixed_tween_sequences,
-                    fixed_discarded_tweens,
+                    advance_single::<Tween2d, true>,
+                    advance_single::<Tween3d, true>,
+                    advance_concurrent_tweens::<true>,
+                    advance_tween_sequences::<true>,
+                    publish_discarded::<true>,
                 )
                     .chain()
                     .in_set(AnimationSet::Fixed)
                     .in_set(SpatialFixedSet::Tweens)
-                    .after(super::graph::advance_fixed),
+                    .after(super::graph::advance::<true>),
             )?
             .add_systems(
                 CoreStage::Update,
                 (
-                    frame_single::<Tween2d>,
-                    frame_single::<Tween3d>,
-                    frame_concurrent_tweens,
-                    frame_tween_sequences,
-                    frame_discarded_tweens,
+                    advance_single::<Tween2d, false>,
+                    advance_single::<Tween3d, false>,
+                    advance_concurrent_tweens::<false>,
+                    advance_tween_sequences::<false>,
+                    publish_discarded::<false>,
                 )
                     .chain()
                     .in_set(AnimationSet::Frame)
-                    .after(super::graph::advance_frame),
+                    .after(super::graph::advance::<false>),
             )?;
         Ok(())
     }
 }
 
-fn fixed_discarded_tweens(world: &mut World) {
-    let deltas = ClockDeltas::fixed(world);
-    lifecycle::publish_discarded(world, deltas);
-}
-
-fn frame_discarded_tweens(world: &mut World) {
-    let deltas = ClockDeltas::frame(world);
+fn publish_discarded<const FIXED: bool>(world: &mut World) {
+    let deltas = ClockDeltas::read::<FIXED>(world);
     lifecycle::publish_discarded(world, deltas);
 }
 
@@ -549,60 +540,6 @@ fn rebase_tweens(
 
 type ActiveConcurrentTweens = QueryState<Entity, With<Tweens>>;
 type ActiveTweenSequences = QueryState<Entity, With<TweenSequence>>;
-
-fn fixed_single<T: SingleTween>(
-    world: &mut World,
-    query: &mut QueryState<Entity, With<T>>,
-    scratch: Local<Vec<Entity>>,
-) {
-    let deltas = ClockDeltas::fixed(world);
-    advance_single(world, query, scratch, deltas);
-}
-
-fn frame_single<T: SingleTween>(
-    world: &mut World,
-    query: &mut QueryState<Entity, With<T>>,
-    scratch: Local<Vec<Entity>>,
-) {
-    let deltas = ClockDeltas::frame(world);
-    advance_single(world, query, scratch, deltas);
-}
-
-fn fixed_concurrent_tweens(
-    world: &mut World,
-    query: &mut ActiveConcurrentTweens,
-    scratch: Local<ConcurrentScratch>,
-) {
-    let deltas = ClockDeltas::fixed(world);
-    advance_concurrent_tweens(world, query, scratch, deltas);
-}
-
-fn frame_concurrent_tweens(
-    world: &mut World,
-    query: &mut ActiveConcurrentTweens,
-    scratch: Local<ConcurrentScratch>,
-) {
-    let deltas = ClockDeltas::frame(world);
-    advance_concurrent_tweens(world, query, scratch, deltas);
-}
-
-fn fixed_tween_sequences(
-    world: &mut World,
-    query: &mut ActiveTweenSequences,
-    scratch: Local<Vec<Entity>>,
-) {
-    let deltas = ClockDeltas::fixed(world);
-    advance_tween_sequences(world, query, scratch, deltas);
-}
-
-fn frame_tween_sequences(
-    world: &mut World,
-    query: &mut ActiveTweenSequences,
-    scratch: Local<Vec<Entity>>,
-) {
-    let deltas = ClockDeltas::frame(world);
-    advance_tween_sequences(world, query, scratch, deltas);
-}
 
 mod checkpoint;
 #[cfg(test)]

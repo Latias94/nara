@@ -2,7 +2,7 @@ mod apply;
 mod evaluate;
 use apply::apply_reconcile_to_sparse_layer;
 use evaluate::reconcile_sparse_layer;
-use std::{collections::BTreeMap, fmt};
+use std::{borrow::Cow, collections::BTreeMap, fmt};
 
 use super::expansion::edit_layer::{LayerContext, SparseEditLayerMut, SparseEditLayerRef};
 use nara_core::{DocumentId, EntityUuid};
@@ -77,11 +77,11 @@ impl PrefabOverride {
         }
     }
 
-    fn read(
+    fn read<'a>(
         &self,
-        row: Option<&SceneEntity>,
+        row: Option<&'a SceneEntity>,
         schemas: Option<&ComponentSchemaCatalog>,
-    ) -> Result<ComponentValue, PrefabConflictReason> {
+    ) -> Result<Cow<'a, ComponentValue>, PrefabConflictReason> {
         use PrefabConflictReason::*;
         let value = row
             .ok_or(EntityRemovedInBase)?
@@ -91,14 +91,26 @@ impl PrefabOverride {
             .value()
             .ok_or(IncompatibleValueShape)?;
         let Some(path) = &self.path else {
-            return Ok(value.clone());
+            return Ok(Cow::Borrowed(value));
         };
-        let result = if let Some(schema) =
-            schemas.and_then(|catalog| find_schema(catalog, &self.component))
-        {
-            value.read_path_with_schema(path, schema)
+        let schema = schemas.and_then(|catalog| find_schema(catalog, &self.component));
+        // Packed elements need an owned scalar. Other paths can borrow until a conflict
+        // actually needs to retain the value in the report.
+        let result = if matches!(
+            path.segments().last(),
+            Some(ComponentFieldPathSegment::Index(_))
+        ) {
+            match schema {
+                Some(schema) => value.read_path_with_schema(path, schema),
+                None => value.read_path(path),
+            }
+            .map(Cow::Owned)
         } else {
-            value.read_path(path)
+            match schema {
+                Some(schema) => value.get_path_with_schema(path, schema),
+                None => value.get_path(path),
+            }
+            .map(Cow::Borrowed)
         };
         result.map_err(|error| match error {
             ComponentFieldPathError::MissingField { .. }
@@ -350,8 +362,8 @@ fn reconcile_prefab_overrides_inner(
                 entity,
                 component,
                 path,
-                old_base: previous.ok(),
-                new_base: current.ok(),
+                old_base: previous.ok().map(Cow::into_owned),
+                new_base: current.ok().map(Cow::into_owned),
                 override_value: Some(edit.value.clone()),
                 reason,
             })
@@ -487,22 +499,23 @@ impl<'a> ReconcileView<'a> {
 
     // Only a display hint for removed rows. Decisions use the original mount path.
     fn display_entity(&self, ids: &[EntityUuid]) -> EntityUuid {
-        let root = match self {
-            Self::Document(doc, _) => doc
-                .entities
-                .iter()
-                .find(|row| row.parent.is_none())
-                .map(|row| row.id)
-                .unwrap_or_else(|| EntityUuid::try_from_uuid(uuid::Uuid::from_u128(1)).unwrap()),
-            Self::Expanded { instance, .. } => *instance,
-            Self::ExpandedVariantBase { scene, .. } => scene
-                .document
-                .entities
-                .iter()
-                .find(|row| row.parent.is_none())
-                .map(|row| row.id)
-                .unwrap_or_else(|| EntityUuid::try_from_uuid(uuid::Uuid::from_u128(1)).unwrap()),
+        let document = match self {
+            Self::Expanded { instance, .. } => {
+                return super::derive_path(*instance, ids).unwrap_or(*instance);
+            }
+            Self::Document(doc, _) => *doc,
+            Self::ExpandedVariantBase { scene, .. } => &scene.document,
         };
+        // Preserve the stable display hint for a missing root, checked at compile time.
+        const MISSING: EntityUuid = match EntityUuid::try_from_uuid(uuid::Uuid::from_u128(1)) {
+            Ok(id) => id,
+            Err(_) => panic!("non-nil fallback UUID"),
+        };
+        let root = document
+            .entities
+            .iter()
+            .find(|row| row.parent.is_none())
+            .map_or(MISSING, |row| row.id);
         super::derive_path(root, ids).unwrap_or(root)
     }
 }

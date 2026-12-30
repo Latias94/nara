@@ -1,4 +1,5 @@
-use std::borrow::Cow;
+use crate::gpu::GpuResult;
+use crate::gpu::bindings;
 
 use nara_asset::image::{AddressMode, SamplerDescriptor};
 use nara_render_core::gpu::{RenderPassContext, WgpuRenderError};
@@ -58,7 +59,7 @@ impl Baker {
         sampler: &wgpu::Sampler,
         radiance: &wgpu::Texture,
         (specular, maps): (&wgpu::Texture, &EnvironmentViews),
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         let base = storage_view(radiance, wgpu::TextureViewDimension::D2Array, 0);
         context.insert_debug_marker("3d.ibl.project");
         match source {
@@ -103,10 +104,11 @@ impl Baker {
                 )?;
                 let project = self.project_atmospheric.get_or_insert_with(|| {
                     let device = context.device;
-                    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some("nara_ibl_atmospheric_project"),
-                        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(IBL_ATMOSPHERIC_PROJECT())),
-                    });
+                    let shader = bindings::shader(
+                        device,
+                        "nara_ibl_atmospheric_project",
+                        IBL_ATMOSPHERIC_PROJECT(),
+                    );
                     BakePass::new(
                         device,
                         context.pipeline_cache(),
@@ -182,22 +184,87 @@ impl Baker {
 }
 
 pub(crate) fn bake_shader(device: &wgpu::Device) -> wgpu::ShaderModule {
-    device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("nara_ibl_bake"),
-        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(IBL_BAKE())),
-    })
+    bindings::shader(device, "nara_ibl_bake", IBL_BAKE())
 }
 
-pub(crate) fn bake_lut(context: &mut RenderPassContext<'_>) -> wgpu::Buffer {
-    let buffer = context.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("nara_ibl_brdf_lut"),
-        size: LUT_BYTES,
-        usage: wgpu::BufferUsages::STORAGE,
-        mapped_at_creation: false,
-    });
+fn lut_requirements() -> nara_render_core::gpu::PipelineRequirements {
+    use nara_render_core::gpu::LayoutEntries as L;
+    let output = L(wgpu::ShaderStages::COMPUTE).at(5, L::storage::<[u32; 2]>(false, false));
+    crate::gpu::binding_budget::compute(&[output], IBL_BAKE_INTEGRATE_BRDF_WORKGROUP_SIZE, 0)
+}
+
+pub(in crate::gpu) fn supported(gpu: &nara_render_core::gpu::GpuContext) -> bool {
+    use nara_render_core::gpu::{LayoutEntries as L, PipelineTarget};
+    use wgpu::TextureViewDimension::*;
+    let l = L(wgpu::ShaderStages::COMPUTE);
+    let cube = l.at(
+        0,
+        L::storage_texture(
+            wgpu::StorageTextureAccess::WriteOnly,
+            super::cache::FORMAT,
+            D2Array,
+        ),
+    );
+    let sample = |i, d| {
+        l.at(
+            i,
+            L::sampled(
+                wgpu::TextureSampleType::Float { filterable: true },
+                d,
+                false,
+            ),
+        )
+    };
+    let sampler = l.at(4, L::FILTERING);
+    let radiance = sample(3, Cube);
+    let admit = |entries: &[_], size| {
+        PipelineTarget::admit_compute(gpu, "ibl_bake", &[entries], size, 0).is_ok()
+    };
+    lut_requirements()
+        .check(&crate::gpu::binding_budget::limits(gpu))
+        .is_ok()
+        && admit(
+            &[cube, sample(1, D2Array)],
+            IBL_BAKE_PROJECT_HDR_WORKGROUP_SIZE,
+        )
+        && admit(
+            &[cube, sample(2, D2), sampler],
+            IBL_BAKE_PROJECT_LDR_WORKGROUP_SIZE,
+        )
+        && admit(
+            &[cube, l.at(7, L::uniform::<()>(false))],
+            IBL_ATMOSPHERIC_PROJECT_PROJECT_ATMOSPHERIC_SKY_WORKGROUP_SIZE,
+        )
+        && admit(
+            &[cube, sampler, sample(8, D2Array)],
+            crate::shader::builtin::IBL_BAKE_PROJECT_CAPTURE_WORKGROUP_SIZE,
+        )
+        && admit(
+            &[radiance, sampler, l.at(6, L::storage::<()>(false, false))],
+            IBL_BAKE_PROJECT_DIFFUSE_WORKGROUP_SIZE,
+        )
+        && [
+            IBL_BAKE_DOWNSAMPLE_RADIANCE_WORKGROUP_SIZE,
+            IBL_BAKE_PREFILTER_SPECULAR_WORKGROUP_SIZE,
+        ]
+        .into_iter()
+        .all(|size| admit(&[cube, radiance, sampler], size))
+}
+
+pub(crate) fn bake_lut(context: &mut RenderPassContext<'_>, bake: bool) -> wgpu::Buffer {
+    let buffer = bindings::buffer(
+        context,
+        "nara_ibl_brdf_lut",
+        LUT_BYTES,
+        wgpu::BufferUsages::STORAGE,
+    );
     // Without compute the renderer binds the black environment. Its zero-initialized
     // lookup table keeps the same storage layout without dispatching the integrator.
-    if !context.gpu_context().capabilities().supports_compute() {
+    if !bake
+        || lut_requirements()
+            .check(&crate::gpu::binding_budget::limits(context.gpu_context()))
+            .is_err()
+    {
         return buffer;
     }
     let shader = bake_shader(context.device);
@@ -301,7 +368,7 @@ impl BakePass {
 fn upload_hdr(
     context: &mut RenderPassContext<'_>,
     map: &RadianceMap,
-) -> Result<wgpu::TextureView, WgpuRenderError> {
+) -> GpuResult<wgpu::TextureView> {
     let extent = map.extent();
     let layers = map.layers();
     let limits = context.device.limits();
@@ -310,20 +377,16 @@ fn upload_hdr(
     {
         return Err(WgpuRenderError::Capacity("HDR environment extent"));
     }
-    let texture = context.create_texture(&wgpu::TextureDescriptor {
-        label: Some("nara_ibl_hdr_source"),
-        size: wgpu::Extent3d {
+    let texture = context.create_texture(&crate::gpu::bindings::texture(
+        "nara_ibl_hdr_source",
+        wgpu::Extent3d {
             width: extent.width,
             height: extent.height,
             depth_or_array_layers: layers.len() as u32,
         },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba32Float,
-        usage: SAMPLED | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
+        wgpu::TextureFormat::Rgba32Float,
+        SAMPLED | wgpu::TextureUsages::COPY_DST,
+    ));
     // Pack whole rows in bounded chunks so a large panorama needs no full-size RGBA CPU copy.
     let width = extent.width as usize;
     let rows_per_upload = (65_536 / width).min(extent.height as usize).max(1);
@@ -334,27 +397,12 @@ fn upload_hdr(
             rgba.clear();
             rgba.extend(pixels.iter().map(|&[r, g, b]| [r, g, b, 1.0]));
             let rows = (pixels.len() / width) as u32;
-            context.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &texture,
-                    origin: wgpu::Origin3d {
-                        x: 0,
-                        y: (chunk * rows_per_upload) as u32,
-                        z: layer as u32,
-                    },
-                    ..texture.as_image_copy()
-                },
+            bindings::write_layer(
+                context,
+                &texture,
+                layer as u32,
+                [0, (chunk * rows_per_upload) as u32, extent.width, rows],
                 bytemuck::cast_slice(&rgba),
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(extent.width * 16),
-                    rows_per_image: Some(rows),
-                },
-                wgpu::Extent3d {
-                    width: extent.width,
-                    height: rows,
-                    depth_or_array_layers: 1,
-                },
             );
         }
     }
@@ -363,4 +411,29 @@ fn upload_hdr(
         usage: Some(SAMPLED),
         ..Default::default()
     }))
+}
+
+#[test]
+fn lut_integrator_rejects_small_workgroups() {
+    use nara_render_core::gpu::{
+        PipelineRequirementViolation::WorkgroupInvocations, PipelineRequirementsExt,
+    };
+    let limits = wgpu::Limits {
+        max_compute_invocations_per_workgroup: 32,
+        ..Default::default()
+    };
+    let req = lut_requirements();
+    assert_eq!(req.compute.writable_storage_buffers, 1);
+    assert_eq!(req.max_binding_index, Some(5));
+    assert_eq!(
+        req.check_against_device(
+            &limits,
+            wgpu::DownlevelFlags::all(),
+            wgpu::Features::empty()
+        ),
+        Err(WorkgroupInvocations {
+            required: 64,
+            available: 32
+        })
+    );
 }

@@ -1,4 +1,5 @@
 pub use super::skinning;
+use crate::gpu::GpuResult;
 mod gpu;
 pub(super) use gpu::ClusterInput;
 pub use gpu::{GpuClusterBackendStatus, GpuClusterConfig, GpuClusterCuller, GpuClusterLists};
@@ -52,7 +53,7 @@ impl ClusterLists {
         &mut self,
         entries: impl Iterator<Item = (u32, ClusterSpan)>,
         limit: u64,
-    ) -> Result<&[u32], WgpuRenderError> {
+    ) -> GpuResult<&[u32]> {
         self.cpu
             .pack_with(entries, limit, pack_slices)
             .map_err(|_| WgpuRenderError::Capacity("3D cluster lists"))
@@ -62,7 +63,7 @@ impl ClusterLists {
         entries: impl Iterator<Item = (u32, ClusterSpan)>,
         records: &[u32],
         limit: u64,
-    ) -> Result<&[u32], WgpuRenderError> {
+    ) -> GpuResult<&[u32]> {
         self.cpu
             .pack_view_full_with(
                 None::<std::iter::Empty<_>>,
@@ -80,7 +81,7 @@ impl ClusterLists {
         lights: Option<impl Iterator<Item = (u32, ClusterSpan)>>,
         probes: Option<impl Iterator<Item = (u32, ClusterSpan)>>,
         limit: u64,
-    ) -> Result<(&[u32], u32), WgpuRenderError> {
+    ) -> GpuResult<(&[u32], u32)> {
         self.cpu
             .pack_view_with(lights, probes, limit, pack_slices)
             .map_err(|_| WgpuRenderError::Capacity("3D cluster lists"))
