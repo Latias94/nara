@@ -46,8 +46,8 @@ pub use nara_asset_core::{
     AssetRecord, AssetReferenceResolver, ProjectAssetDatabase, authoring_refs,
 };
 pub use nara_asset_formats::{
-    AlphaMode, AssetResolution, AssetResolutionState, AssetSlot, BlendMode, RenderImage2d,
-    TextureRef,
+    AlphaMode, AssetResolution, AssetResolutionState, AssetSlot, BlendMode, CookedSpine2d,
+    CookedSpineError, CookedSpinePage, RenderImage2d, TextureRef,
 };
 #[cfg(feature = "cooked-portable")]
 pub use nara_asset_npak::cooked;

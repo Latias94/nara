@@ -1,4 +1,4 @@
-use nara_asset::{AssetSlot, TextureRef, image::ImageAsset};
+use nara_asset::{AssetError, AssetProductRef, AssetSlot, Handle, TextureRef, image::ImageAsset};
 use nara_render_data::AlphaEncoding2d;
 use spine2d::{Atlas, AtlasId, AtlasPage, AttachmentData, SkeletonData};
 use std::sync::Arc;
@@ -207,6 +207,8 @@ pub enum SpineAssetError {
     MissingPage { index: usize, path: String },
     #[error("missing nonzero dimensions for atlas page {page}")]
     MissingPageSize { page: usize },
+    #[error("NSPN page table does not match the atlas")]
+    PageMismatch,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -225,6 +227,8 @@ pub enum SpineError {
     InvalidDelay(f32),
     #[error("missing DynamicMesh2d for Spine pose publication")]
     MissingMesh,
+    #[error(transparent)]
+    Image(#[from] AssetError),
 }
 
 #[derive(Debug, Clone)]
@@ -251,13 +255,13 @@ impl SpinePageTextures {
         self
     }
 }
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SpinePage {
     pub textures: SpinePageTextures,
     pub encoding: AlphaEncoding2d,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct AssetData {
     data: Arc<SkeletonData>,
     atlas: Arc<Atlas>,
@@ -297,6 +301,52 @@ impl SpineAsset {
             limits.parser(limits.max_binary_bytes),
         )?;
         Self::bind(data, Arc::new(atlas), limits, resolve)
+    }
+
+    /// Decode a binary export and verify page metadata before resolving images.
+    #[cfg(feature = "binary")]
+    pub fn from_cooked(
+        cooked: &nara_asset::CookedSpine2d,
+        limits: LoadLimits,
+        mut resolve_page: impl FnMut(&nara_asset::CookedSpinePage) -> Option<SpinePageTextures>,
+    ) -> Result<Self, SpineAssetError> {
+        let atlas =
+            Atlas::parse_with_limits(&cooked.atlas_text, &limits.parser(limits.max_atlas_bytes))?;
+        if atlas.pages().len() != cooked.pages.len()
+            || atlas
+                .pages()
+                .iter()
+                .zip(&cooked.pages)
+                .any(|(page, binding)| {
+                    page.pma != binding.pma
+                        || binding.width == 0
+                        || binding.height == 0
+                        || (page.width != 0 && page.width != binding.width)
+                        || (page.height != 0 && page.height != binding.height)
+                })
+        {
+            return Err(SpineAssetError::PageMismatch);
+        }
+        let data = Self::parse_skel(&cooked.skel_bytes, limits)?;
+        Self::bind(data, Arc::new(atlas), limits, |page| {
+            let binding = cooked.pages.get(page.index)?;
+            Some(resolve_page(binding)?.with_size(binding.width, binding.height))
+        })
+    }
+
+    /// Validate a binary authoring source under the same limits as runtime loading.
+    #[cfg(feature = "binary")]
+    pub fn parse_skel(
+        bytes: &[u8],
+        limits: LoadLimits,
+    ) -> Result<Arc<SkeletonData>, SpineAssetError> {
+        let data = SkeletonData::from_skel_bytes_with_limits(
+            bytes,
+            1.,
+            limits.parser(limits.max_binary_bytes),
+        )?;
+        limits.admit_skeleton(&data)?;
+        Ok(data)
     }
 
     /// Cooks a Spine 4.3 JSON export into compact or metadata-preserving `.skel`
@@ -364,6 +414,35 @@ impl SpineAsset {
         }
         Ok(Self(Arc::new(AssetData { data, atlas, pages })))
     }
+    pub(crate) fn same_export(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub(crate) fn bind_images(
+        &self,
+        mut resolve: impl FnMut(AssetProductRef) -> Result<Handle<ImageAsset>, AssetError>,
+    ) -> Result<Self, SpineError> {
+        // Keep the shared loader result independent of any world's slot identities.
+        // Clone the page table only if a product needs a world-local handle.
+        let mut bound = self.clone();
+        for (index, page) in self.0.pages.iter().enumerate() {
+            if let Some(product) = page.textures.texture.product_ref() {
+                Arc::make_mut(&mut bound.0).pages[index].textures.texture =
+                    TextureRef::handle(resolve(product)?);
+            }
+            if let Some(product) = page
+                .textures
+                .normal
+                .as_ref()
+                .and_then(AssetSlot::product_ref)
+            {
+                Arc::make_mut(&mut bound.0).pages[index].textures.normal =
+                    Some(AssetSlot::handle(resolve(product)?));
+            }
+        }
+        Ok(bound)
+    }
+
     pub fn data(&self) -> &Arc<SkeletonData> {
         &self.0.data
     }

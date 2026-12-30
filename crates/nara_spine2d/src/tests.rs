@@ -223,3 +223,97 @@ mod json;
 
 #[cfg(any(feature = "json", feature = "binary"))]
 mod admission;
+
+#[cfg(feature = "binary")]
+#[test]
+fn cooked_page_bindings_must_match_atlas_before_resolution() {
+    use nara_asset::{CookedSpine2d, CookedSpinePage};
+    let mut cooked = CookedSpine2d {
+        skel_bytes: binary_export(),
+        atlas_text: "ink.png\nink\nbounds: 0,0,4,4\n".into(),
+        pages: vec![CookedSpinePage {
+            texture: "0193a100-1111-7000-8000-000000000001".parse().unwrap(),
+            normal_map: None,
+            width: 4,
+            height: 4,
+            pma: false,
+        }],
+    };
+    let asset =
+        SpineAsset::from_cooked(&cooked, LoadLimits::default(), |_| Some(texture())).unwrap();
+    assert_eq!(asset.atlas().pages()[0].width, 4);
+    let reject = |cooked: &CookedSpine2d| {
+        assert!(matches!(
+            SpineAsset::from_cooked(cooked, LoadLimits::default(), |_| panic!(
+                "resolved before validation"
+            )),
+            Err(SpineAssetError::PageMismatch)
+        ));
+    };
+    cooked.pages[0].pma = true;
+    reject(&cooked);
+    cooked.pages.clear();
+    reject(&cooked);
+}
+
+#[cfg(feature = "json")]
+#[test]
+fn live_slots_restore_named_tracks_and_skin_without_replacing_mesh_ownership() {
+    use nara_asset::{Assets, allocate_anonymous_handle};
+    let export = r#"{"skeleton":{"spine":"4.3.00"},"bones":[{"name":"root"}],"skins":[{"name":"coat"}],"animations":{"idle":{},"slide":{"bones":{"root":{"translate":[{}, {"time":1,"x":8}]}}}}}"#;
+    let load = |json: &str| {
+        SpineAsset::from_json(json, ATLAS, LoadLimits::default(), |_| Some(texture())).unwrap()
+    };
+    let handle = allocate_anonymous_handle().unwrap();
+    let mut app = App::new();
+    app.add_plugins(Spine2dPlugin).unwrap();
+    let swap = |app: &mut App, asset| {
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<Assets<SpineAsset>>()
+            .insert(handle, asset);
+    };
+    let first = load(export);
+    swap(&mut app, first.clone());
+    let mut player = SpinePlayer::new(first, SimClock::Virtual).with_source_handle(handle);
+    player.skeleton_mut().set_skin("coat").unwrap();
+    player.set_time_scale(0.5).unwrap();
+    player.set_animation(0, "slide", true);
+    player.set_animation(3, "idle", false);
+    let host = DynamicMesh2d::default();
+    let original = host.snapshot();
+    let id = app.world_mut().unwrap().spawn((player, host)).id();
+    app.update_with_delta(Duration::from_millis(100)).unwrap();
+    let second = load(&export.replace("\"x\":8", "\"x\":16"));
+    swap(&mut app, second.clone());
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let player = app.world().get::<SpinePlayer>(id).unwrap();
+    assert!(Arc::ptr_eq(player.asset().data(), second.data()));
+    assert_eq!(player.skeleton().skin().unwrap().name(), "coat");
+    near(player.time_scale(), 0.5);
+    for (index, name, looped) in [(0, "slide", true), (3, "idle", false)] {
+        let state = player.state();
+        let track = state.track(index).unwrap().entry(state).unwrap();
+        assert_eq!(track.animation().name(), name);
+        assert_eq!(track.looped(), looped);
+        near(track.track_time(), 0.05);
+    }
+    near(player.skeleton().bones()[0].world_x(), 0.8);
+    swap(
+        &mut app,
+        load(&export.replace("slide", "gone").replace("coat", "gone")),
+    );
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let player = app.world().get::<SpinePlayer>(id).unwrap();
+    assert!(player.state().track(0).is_none());
+    assert!(player.state().track(3).is_some());
+    assert!(player.skeleton().skin().is_none());
+    app.world_mut()
+        .unwrap()
+        .entity_mut(id)
+        .remove::<SpinePlayer>();
+    assert!(Arc::ptr_eq(
+        &app.world().get::<DynamicMesh2d>(id).unwrap().snapshot(),
+        &original
+    ));
+}

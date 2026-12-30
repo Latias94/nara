@@ -74,7 +74,8 @@ pub(crate) enum Decoded<'a> {
 pub(super) fn ensure_importer_available(id: &str) -> Result<(), &'static str> {
     if matches!(
         id,
-        nara_asset::GAMEPLAY_IMPORTER
+        nara_asset::SPINE_IMPORTER
+            | nara_asset::GAMEPLAY_IMPORTER
             | nara_asset::AI_IMPORTER
             | nara_asset::SHADER_GRAPH_IMPORTER
             | nara_asset::VFX_GRAPH_IMPORTER
@@ -108,6 +109,9 @@ pub(crate) fn ensure_available(kind: NpakEntryKind) -> Result<(), &'static str> 
         }
         NpakEntryKind::PoseDatabase if !cfg!(feature = "3d") => {
             Err("pose database products require the 3d Cook feature")
+        }
+        NpakEntryKind::Spine2d if !cfg!(feature = "spine2d") => {
+            Err("Spine products require the spine2d Cook feature")
         }
         NpakEntryKind::Gameplay if !cfg!(feature = "gameplay") => {
             Err("Gameplay catalogs require the gameplay Cook feature")
@@ -201,6 +205,17 @@ pub(crate) fn decode<'a>(
             );
         }
         NpakEntryKind::Raw => {}
+        NpakEntryKind::Spine2d => {
+            let cooked = nara_asset::CookedSpine2d::decode_cooked(bytes)
+                .map_err(|error| error.to_string())?;
+            refs.required_typed.extend(
+                cooked
+                    .pages
+                    .iter()
+                    .flat_map(|page| page.images())
+                    .map(|id| (AssetProductRef::primary(id), NpakEntryKind::Image)),
+            );
+        }
         NpakEntryKind::Video => {
             let v = nara_asset::video::CookedVideoLayout::inspect_prefix(bytes, bytes.len() as u64)
                 .map_err(|e| e.to_string())?;

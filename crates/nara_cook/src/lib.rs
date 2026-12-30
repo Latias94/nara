@@ -25,6 +25,8 @@ pub mod external_importer;
 pub mod graphs;
 mod heightfield;
 pub mod import_2d;
+#[cfg(feature = "spine2d")]
+mod import_spine2d;
 #[cfg(feature = "delivery")]
 pub mod preview;
 pub mod process;

@@ -6,6 +6,11 @@
 //! atlas page. The renderer samples linear RGB, so PMA images must contain
 //! RGB premultiplied in linear space. Exported vertex tints are decoded here.
 //!
+//! For cooked NSPN exports enable the `binary` feature, install the asset and
+//! image plugins before the Spine plugin and load a [`SpineAsset`]. Pass the loaded
+//! clone to [`SpinePlayer::new`] and call [`SpinePlayer::with_source_handle`] to
+//! follow replacements of that slot. The player requests linked page images.
+//!
 //! Install [`Spine2dPlugin`] and spawn one [`SpinePlayer`] per instance. Players
 //! get a dynamic mesh automatically. Removing it leaves animation and sockets
 //! active. Queue commands before [`SpineUpdateSet`]
@@ -17,6 +22,10 @@
 pub use spine2d;
 
 mod asset;
+#[cfg(feature = "binary")]
+mod loader;
+#[cfg(feature = "binary")]
+pub use loader::*;
 mod mesh;
 mod player;
 mod socket;

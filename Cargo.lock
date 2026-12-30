@@ -4127,6 +4127,7 @@ dependencies = [
  "nara_render_data_3d",
  "nara_render_frame",
  "nara_scene",
+ "nara_spine2d",
  "nara_sprite_anim",
  "nara_ui",
  "nara_video",
