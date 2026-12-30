@@ -3,6 +3,8 @@
 //! Fixed systems read animation, tween and timeline events as `nara_app::FixedMessage<E>`.
 //! Frame systems read the event type `E` directly, including events from fixed ticks.
 
+#![cfg_attr(not(test), forbid(unsafe_code))]
+
 #[cfg(all(test, feature = "runtime"))]
 extern crate self as nara_animation;
 
@@ -21,6 +23,21 @@ mod player;
 pub mod pose;
 #[cfg(feature = "skeletal-3d")]
 mod pose3d;
+#[cfg(any(feature = "authoring", feature = "cooked", feature = "skeletal-3d"))]
+mod pose_entity;
+#[cfg(feature = "skeletal-3d")]
+pub use pose_entity::PoseEntity as PoseEntity3d;
+#[cfg(any(feature = "authoring", feature = "cooked"))]
+pub use pose_entity::PoseEntity as PoseEntity2d;
+#[cfg(any(feature = "authoring", feature = "cooked"))]
+pub mod pose2d;
+#[cfg(any(feature = "authoring", feature = "cooked"))]
+pub use pose2d::{
+    AngleLimit2d, BendDirection2d, FabrikIk2d, IkTarget2d, SpringBone2d, SpringCollider2d,
+    TwoBoneIk2d,
+};
+#[cfg(feature = "runtime")]
+pub use pose2d::{POSE_2D_PLUGIN_ID, Pose2dPlugin, Pose2dSet, SpringBone2dState};
 #[cfg(all(feature = "runtime", feature = "skeletal-3d"))]
 pub mod retarget;
 #[cfg(feature = "skeletal-3d")]
@@ -48,8 +65,8 @@ pub use pose::{
 #[cfg(feature = "skeletal-3d")]
 pub use pose3d::{
     BoneSocket, BoneSocketTarget, FabrikIk3d, HitImpulse3d, HitReaction3d, IkPole3d, LookAtIk3d,
-    MotionWarp3d, NodeConstraint3d, NodeConstraintKind3d, PoseEntity3d, SpringBone3d,
-    SpringCollider3d, TwoBoneIk3d,
+    MotionWarp3d, NodeConstraint3d, NodeConstraintKind3d, SpringBone3d, SpringCollider3d,
+    TwoBoneIk3d,
 };
 #[cfg(feature = "skeletal-3d")]
 pub use prepose::SampleTier as SkeletalSampleTier;
@@ -128,11 +145,24 @@ pub mod prelude {
         ActivationInterval, AudioCueMarker, CameraCutMarker, SignalMarker, TimelineAsset,
         TimelineInterpolation, TimelineKeyframe, TimelineTarget, TimelineTrack,
     };
+    #[cfg(any(feature = "authoring", feature = "cooked"))]
+    pub use crate::{
+        AngleLimit2d, AnimationTargetBindings, BendDirection2d, FabrikIk2d, IkTarget2d,
+        PoseEntity2d, SpringBone2d, SpringCollider2d, TwoBoneIk2d,
+        graph::{
+            AddLayerNode, AnimComparison, AnimCondition, AnimParam, AnimParameter,
+            AnimationGraphError, AnimationNode, AnimationState, Blend1DNode, Blend2DNode,
+            BlendTimeSync, BoneMask, ClipNode, LayerMode, LayerWeight, StateAlias,
+            StateMachineBuilder, StateMachineNode, StateTransition, SyncGroupBinding,
+            SyncGroupRole, TransitionSource,
+        },
+    };
     #[cfg(feature = "runtime")]
     pub use crate::{
         AnimationHydrationSet, AnimationPlayer, AnimationPlugin, AnimationSet,
-        AnimationTargetEntities, AnimationTargetScope, PropertyAnimationEvent, SimClock, Tween2d,
-        Tween3d, TweenEvent, TweenId, TweenPlugin, TweenRepeat, TweenSequence, Tweens,
+        AnimationTargetEntities, AnimationTargetScope, Pose2dPlugin, Pose2dSet,
+        PropertyAnimationEvent, SimClock, SpringBone2dState, Tween2d, Tween3d, TweenEvent, TweenId,
+        TweenPlugin, TweenRepeat, TweenSequence, Tweens,
         graph::{
             AnimNotifyStateEvent, AnimNotifyStatePhase, AnimNotifyStateWindow, AnimationEvent,
             AnimationGraph, AnimationGraphPlayer, AnimationPlayId, AnimationRootMotionSet,
@@ -162,17 +192,6 @@ pub mod prelude {
         PoseEntity3d, RetargetRootMotion, RetargetTwist, SharedPaletteCacheKey, SkeletalClipAsset,
         SkeletalLodFastLane, SkeletalSampleTier, SkinPoseBuffer3d, SkinnedCrowdEvaluator,
         SpringBone3d, SpringCollider3d, TwoBoneIk3d,
-    };
-    #[cfg(any(feature = "authoring", feature = "cooked"))]
-    pub use crate::{
-        AnimationTargetBindings,
-        graph::{
-            AddLayerNode, AnimComparison, AnimCondition, AnimParam, AnimParameter,
-            AnimationGraphError, AnimationNode, AnimationState, Blend1DNode, Blend2DNode,
-            BlendTimeSync, BoneMask, ClipNode, LayerMode, LayerWeight, StateAlias,
-            StateMachineBuilder, StateMachineNode, StateTransition, SyncGroupBinding,
-            SyncGroupRole, TransitionSource,
-        },
     };
     pub use crate::{
         Easing, KeyframeValue, PropertyAnimationClip, PropertyAnimationClipError, PropertyKeyframe,

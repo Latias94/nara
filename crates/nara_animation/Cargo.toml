@@ -32,7 +32,7 @@ tempfile.workspace = true
 
 [features]
 skeletal-3d = ["dep:afterpose", "dep:nara_ecs", "dep:prepose", "nara_reflect/postcard", "nara_scene_data/schema"]
-authoring = ["dep:ron", "dep:serde", "nara_asset/serde", "nara_core/serde", "nara_reflect/serde", "nara_scene_data/authoring"]
-cooked = ["dep:uuid", "nara_scene_data/cooked"]
+authoring = ["dep:nara_ecs", "dep:ron", "dep:serde", "nara_asset/serde", "nara_core/serde", "nara_reflect/serde", "nara_scene_data/authoring"]
+cooked = ["dep:nara_ecs", "dep:uuid", "nara_scene_data/cooked"]
 cook = ["authoring", "cooked", "dep:spade", "nara_asset/authoring", "nara_scene?/cook"]
 runtime = ["dep:afterpose", "dep:verim", "nara_reflect/runtime", "cooked", "dep:nara_ecs", "dep:nara_app", "nara_app/tasks", "nara_scene/runtime", "nara_scene_data/runtime", "nara_asset/runtime", "nara_asset/cooked"]

@@ -17,6 +17,8 @@ mod authored_pose;
 #[cfg(all(feature = "runtime", feature = "skeletal-3d"))]
 mod chain_pose;
 mod material_animation;
+#[cfg(feature = "runtime")]
+mod pose2d;
 #[cfg(all(feature = "runtime", feature = "skeletal-3d"))]
 mod pose_history;
 #[cfg(all(feature = "runtime", feature = "skeletal-3d"))]
