@@ -28,13 +28,27 @@ pub struct RuntimeRenderProfile {
     pub budget: RenderBudgetPreset,
 }
 
-/// Mutable host policy. The aggregate glyph ceiling lives in memory.max_total_ui_atlas_bytes.
+/// Effective snapshot at host installation. The live ECS budget and quality resources own
+/// subsequent policy changes. Use effective() to refresh a snapshot after editing either.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, nara_ecs::Resource)]
 pub struct ResolvedRenderConfig {
-    /// Planning target across categories, including driver headroom.
+    /// Planning estimate including driver headroom. Only the category limits in memory are enforced.
     pub total_target_bytes: u64,
     pub memory: RenderMemoryBudget,
     pub quality: RenderQualityTier,
+}
+
+impl ResolvedRenderConfig {
+    #[must_use]
+    pub fn effective(mut self, world: &nara_ecs::World) -> Self {
+        if let Some(&memory) = world.get_resource() {
+            self.memory = memory;
+        }
+        if let Some(&quality) = world.get_resource() {
+            self.quality = quality;
+        }
+        self
+    }
 }
 
 const MIB: u64 = 1 << 20;

@@ -190,6 +190,11 @@ fn navigation_before_four_contacts_routes_through_presented_documents() {
             let id = ui.mount(doc, mode);
             let mut surfaces = ui.surfaces.borrow_mut();
             let s = surfaces.get_mut(&id).unwrap();
+            s.screen_receipt = Some(crate::surface::ScreenReceipt::fixture(
+                1,
+                s.binding_generation,
+                s.document.settled_layout_revision(),
+            ));
             s.presented = Some(UiPresentation {
                 window: window.id,
                 frame_index: 1,

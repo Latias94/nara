@@ -90,10 +90,132 @@ impl DirtyRangePolicy {
     }
 }
 
-struct ResidentAllocation {
-    buffer: wgpu::Buffer,
+/// A pass-owned allocation. Its ID stops being live when the owner retires, even if
+/// a cached bind group still holds a native reference.
+pub struct MeteredAllocation<T> {
+    resource: T,
     owner: GpuAllocation,
     epoch: GpuEpoch,
+    bytes: u64,
+    reservation: Option<super::GpuByteReservation>,
+}
+impl<T> MeteredAllocation<T> {
+    pub fn epoch(&self) -> GpuEpoch {
+        self.epoch
+    }
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+    pub fn id(&self) -> GpuAllocationId {
+        self.owner.id()
+    }
+    pub fn get(&self, epoch: GpuEpoch) -> Result<&T, WgpuRenderError> {
+        if self.epoch != epoch {
+            return Err(WgpuRenderError::StaleSubmission);
+        }
+        Ok(&self.resource)
+    }
+}
+
+/// Shared device accounting for view, overlay and submission passes. Writes are queued
+/// before all encoded consumers. Encoder-ordered copies use upload_buffer instead.
+pub struct PassUploads<'a> {
+    pub(super) gpu: &'a super::GpuContext,
+    pub(super) resources: &'a mut super::GpuFrameResources,
+    pub(super) work: &'a mut super::WgpuNativeWorkStats,
+}
+impl PassUploads<'_> {
+    fn allocate<T>(
+        &mut self,
+        bytes: u64,
+        budget: Option<&super::GpuByteBudget>,
+        create: impl FnOnce(&wgpu::Device) -> T,
+    ) -> Result<MeteredAllocation<T>, WgpuRenderError> {
+        let reservation = budget
+            .map(|b| {
+                b.reserve(bytes).ok_or(WgpuRenderError::ByteBudget {
+                    resource: "pass allocation",
+                    requested: bytes,
+                    used: b.used(),
+                    limit: b.limit(),
+                })
+            })
+            .transpose()?;
+        let resource = create(self.gpu.device());
+        if cfg!(feature = "gpu-resource-stats") {
+            self.work.pass_allocation_bytes = self.work.pass_allocation_bytes.saturating_add(bytes);
+        }
+        Ok(MeteredAllocation {
+            resource,
+            owner: GpuAllocation::default(),
+            epoch: self.gpu.epoch(),
+            bytes,
+            reservation,
+        })
+    }
+    pub fn create_buffer(
+        &mut self,
+        desc: &wgpu::BufferDescriptor<'_>,
+        budget: Option<&super::GpuByteBudget>,
+    ) -> Result<MeteredAllocation<wgpu::Buffer>, WgpuRenderError> {
+        let buffer = self.allocate(desc.size, budget, |device| device.create_buffer(desc))?;
+        if cfg!(feature = "gpu-resource-stats") {
+            self.work.created_buffer_calls += 1;
+        }
+        Ok(buffer)
+    }
+    pub fn create_texture(
+        &mut self,
+        desc: &wgpu::TextureDescriptor<'_>,
+        budget: Option<&super::GpuByteBudget>,
+    ) -> Result<MeteredAllocation<wgpu::Texture>, WgpuRenderError> {
+        let bytes = super::texture_cache::estimated_allocation_bytes(
+            desc,
+            self.gpu.memoryless_attachments(),
+        );
+        let texture = self.allocate(bytes, budget, |device| device.create_texture(desc))?;
+        if cfg!(feature = "gpu-resource-stats") {
+            self.work.created_texture_calls += 1;
+        }
+        Ok(texture)
+    }
+    pub fn write_buffer(&mut self, buffer: &wgpu::Buffer, offset: u64, bytes: &[u8]) {
+        self.resources.images.has_pending_queue_writes = true;
+        self.gpu.queue().write_buffer(buffer, offset, bytes);
+        if cfg!(feature = "gpu-resource-stats") {
+            self.work.issued_buffer_write_calls += 1;
+            self.work.record_upload(bytes.len());
+        }
+    }
+    pub fn write_texture(
+        &mut self,
+        target: wgpu::TexelCopyTextureInfo<'_>,
+        pixels: &[u8],
+        layout: wgpu::TexelCopyBufferLayout,
+        extent: wgpu::Extent3d,
+    ) {
+        self.resources.images.has_pending_queue_writes = true;
+        self.gpu
+            .queue()
+            .write_texture(target, pixels, layout, extent);
+        if cfg!(feature = "gpu-resource-stats") {
+            self.work.issued_texture_write_calls += 1;
+            self.work.record_upload(pixels.len());
+        }
+    }
+    /// Keep the byte charge through queue completion even if the pass releases the owner.
+    pub fn retain_charge<T>(&mut self, allocation: &MeteredAllocation<T>) {
+        if let Some(charge) = &allocation.reservation {
+            self.resources.retained.push(Box::new(charge.clone()));
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BufferGrowth {
+    Exact,
+    #[default]
+    PowerOfTwo,
 }
 
 /// Persistent queue-written data. Update once before its consumers in a submission.
@@ -101,7 +223,9 @@ struct ResidentAllocation {
 pub struct ResidentBuffer {
     label: &'static str,
     usage: Usage,
-    resident: Option<ResidentAllocation>,
+    resident: Option<MeteredAllocation<wgpu::Buffer>>,
+    growth: BufferGrowth,
+    generation: u64,
     len: usize,
 }
 
@@ -134,8 +258,21 @@ impl ResidentBuffer {
             label,
             usage: usage | Usage::COPY_DST,
             resident: None,
+            growth: Default::default(),
+            generation: 0,
             len: 0,
         })
+    }
+    #[must_use]
+    pub fn with_growth(mut self, growth: BufferGrowth) -> Self {
+        self.growth = growth;
+        self
+    }
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    pub fn epoch(&self) -> Option<GpuEpoch> {
+        self.resident.as_ref().map(|a| a.epoch)
     }
     pub fn capacity_bytes(&self) -> u64 {
         self.buffer().map_or(0, wgpu::Buffer::size)
@@ -144,7 +281,7 @@ impl ResidentBuffer {
         self.len
     }
     pub fn buffer(&self) -> Option<&wgpu::Buffer> {
-        self.resident.as_ref().map(|r| &r.buffer)
+        self.resident.as_ref().map(|r| &r.resource)
     }
     pub fn allocation_id(&self) -> Option<GpuAllocationId> {
         self.resident.as_ref().map(|r| r.owner.id())
@@ -159,28 +296,54 @@ impl ResidentBuffer {
         values: &[T],
         dirty: &mut DirtyRangePolicy,
     ) -> Result<(), WgpuRenderError> {
+        self.upload_metered(&mut context.uploads(), values, dirty, None, |_| {})
+    }
+
+    /// Reserve the replacement alongside the live allocation, then invalidate bindings
+    /// by old ID. Failed admission leaves the current allocation and dirty ranges intact.
+    pub fn upload_metered<T: NoUninit>(
+        &mut self,
+        context: &mut PassUploads<'_>,
+        values: &[T],
+        dirty: &mut DirtyRangePolicy,
+        budget: Option<&super::GpuByteBudget>,
+        mut invalidate: impl FnMut(GpuAllocationId),
+    ) -> Result<(), WgpuRenderError> {
         let bytes = bytemuck::cast_slice(values);
-        let epoch = context.gpu_context().epoch();
-        if self.resident.as_ref().is_some_and(|r| r.epoch != epoch) {
-            self.resident = None;
+        let epoch = context.gpu.epoch();
+        if self.epoch().is_some_and(|old| old != epoch)
+            && let Some(old) = self.resident.take()
+        {
+            invalidate(old.id());
             self.len = 0;
         }
-        let capacity = self.capacity_bytes();
-        if bytes.len() as u64 > capacity {
-            let limit = context.device.limits().max_buffer_size;
-            if let Some(size) = growth(capacity, bytes.len() as u64, limit)? {
-                self.resident = Some(ResidentAllocation {
-                    buffer: context.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some(self.label),
-                        size,
-                        usage: self.usage,
-                        mapped_at_creation: false,
-                    }),
-                    owner: GpuAllocation::default(),
-                    epoch,
-                });
-                self.len = 0;
+        let len = bytes.len() as u64;
+        if let Some(capacity) = growth(
+            self.capacity_bytes(),
+            len,
+            context.gpu.device().limits().max_buffer_size,
+        )? {
+            let size = match self.growth {
+                BufferGrowth::PowerOfTwo => capacity,
+                BufferGrowth::Exact => len.next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT),
+            };
+            let allocation = context.create_buffer(
+                &wgpu::BufferDescriptor {
+                    label: Some(self.label),
+                    size,
+                    usage: self.usage,
+                    mapped_at_creation: false,
+                },
+                budget,
+            )?;
+            if let Some(old) = self.resident.replace(allocation) {
+                invalidate(old.id());
             }
+            self.generation = self.generation.wrapping_add(1);
+            self.len = 0;
+        }
+        if let Some(allocation) = &self.resident {
+            context.retain_charge(allocation);
         }
         dirty.prepare(self.len, bytes.len());
         if let Some(buffer) = self.buffer() {

@@ -6,14 +6,16 @@ use std::{collections::HashMap, hash::Hash};
 pub struct ViewResourceMap<K, T> {
     live: HashMap<K, T>,
     staged: HashMap<K, (RenderPresentationStamp, T)>,
-    retired: Vec<K>,
+    retired: std::collections::HashSet<K>,
+    epoch: Option<crate::gpu::GpuEpoch>,
 }
 impl<K, T> Default for ViewResourceMap<K, T> {
     fn default() -> Self {
         Self {
             live: HashMap::new(),
             staged: HashMap::new(),
-            retired: Vec::new(),
+            retired: Default::default(),
+            epoch: None,
         }
     }
 }
@@ -24,6 +26,16 @@ impl<K, T> std::ops::Deref for ViewResourceMap<K, T> {
     }
 }
 impl<K: Copy + Eq + Hash, T> ViewResourceMap<K, T> {
+    /// Cut device-local resources before reuse. The caller can clear dependent bindings
+    /// when this returns true, including after abandoning a staged replacement.
+    pub fn bind_epoch(&mut self, epoch: crate::gpu::GpuEpoch) -> bool {
+        let changed = self.epoch != Some(epoch);
+        if changed {
+            self.clear();
+            self.epoch = Some(epoch);
+        }
+        changed
+    }
     pub fn prepare(
         &mut self,
         key: K,
@@ -49,11 +61,25 @@ impl<K: Copy + Eq + Hash, T> ViewResourceMap<K, T> {
     }
     /// Commit only the matching recording. A late callback cannot take a newer entry.
     pub fn finish(&mut self, key: K, stamp: RenderPresentationStamp, submitted: bool) {
+        self.finish_with_retirement(key, stamp, submitted, drop);
+    }
+    /// Only a committed replacement retires the old resource. The callback may retain it
+    /// until the corresponding queue ticket completes or invalidate cached bindings.
+    pub fn finish_with_retirement(
+        &mut self,
+        key: K,
+        stamp: RenderPresentationStamp,
+        submitted: bool,
+        retire: impl FnOnce(T),
+    ) {
         if self.staged.get(&key).is_some_and(|entry| entry.0 == stamp)
             && let Some((_, value)) = self.staged.remove(&key)
             && submitted
         {
-            self.live.insert(key, value);
+            self.retired.remove(&key);
+            if let Some(old) = self.live.insert(key, value) {
+                retire(old);
+            }
         }
     }
     pub fn recording(&self, key: &K) -> Option<&T> {
@@ -84,7 +110,7 @@ impl<K: Copy + Eq + Hash, T> ViewResourceMap<K, T> {
     }
     pub fn finish_retirements(&mut self, submitted: bool) {
         if submitted {
-            for k in self.retired.drain(..) {
+            for k in self.retired.drain() {
                 self.live.remove(&k);
             }
         } else {

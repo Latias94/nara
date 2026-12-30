@@ -13,6 +13,8 @@ pub enum WgpuRenderError {
     GpuBoundaryBusy,
     #[error("the submission does not belong to the live GPU epoch")]
     StaleSubmission,
+    #[error("extracted frame belongs to a different renderer, epoch or pass revision")]
+    StaleExtraction,
     #[error("WGPU device error: {0}")]
     Device(String),
     #[error("invalid render target: {0}")]

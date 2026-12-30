@@ -18,7 +18,66 @@ use super::{
     AppRunError, MouseButton, WindowId, WinitApp, WinitWindowEvent, button_phase, window_input,
 };
 
+/// A logical key remains down until the final physical keyboard releases it.
+struct HeldKeys<D> {
+    owners: BTreeMap<D, BTreeSet<KeyCode>>,
+    counts: BTreeMap<KeyCode, usize>,
+}
+impl<D: Ord> Default for HeldKeys<D> {
+    fn default() -> Self {
+        Self {
+            owners: BTreeMap::new(),
+            counts: BTreeMap::new(),
+        }
+    }
+}
+impl<D: Ord + Copy> HeldKeys<D> {
+    fn transition(&mut self, device: D, key: KeyCode, state: ElementState) -> bool {
+        if state == ElementState::Pressed {
+            if !self.owners.entry(device).or_default().insert(key) {
+                return false;
+            }
+            let count = self.counts.entry(key).or_default();
+            *count += 1;
+            return *count == 1;
+        }
+        let Some(keys) = self.owners.get_mut(&device) else {
+            return false;
+        };
+        if !keys.remove(&key) {
+            return false;
+        }
+        if keys.is_empty() {
+            self.owners.remove(&device);
+        }
+        let count = self.counts.get_mut(&key).expect("held key owner");
+        *count -= 1;
+        if *count == 0 {
+            self.counts.remove(&key);
+            true
+        } else {
+            false
+        }
+    }
+    fn disconnect(&mut self, device: D) -> Vec<KeyCode> {
+        let keys = self.owners.get(&device).cloned().unwrap_or_default();
+        keys.into_iter()
+            .filter(|&key| self.transition(device, key, ElementState::Released))
+            .collect()
+    }
+}
+#[test]
+fn disconnect_releases_backspace_only_for_the_last_keyboard() {
+    let mut keys = HeldKeys::default();
+    assert!(keys.transition(1, KeyCode::Backspace, ElementState::Pressed));
+    assert!(!keys.transition(2, KeyCode::Backspace, ElementState::Pressed));
+    assert!(keys.disconnect(1).is_empty());
+    assert_eq!(keys.disconnect(2), [KeyCode::Backspace]);
+    assert!(keys.disconnect(2).is_empty());
+}
+
 pub(super) struct WindowInput {
+    keyboards: HeldKeys<DeviceId>,
     pub(super) lifecycle: WindowInputLifecycle,
     mouse: Option<CapturedMouse>,
     touches: BTreeMap<(DeviceId, u64), CapturedTouch>,
@@ -55,6 +114,14 @@ impl CapturedTouch {
 }
 
 impl WindowInput {
+    pub(super) fn key_transition(
+        &mut self,
+        device: DeviceId,
+        key: KeyCode,
+        state: ElementState,
+    ) -> bool {
+        self.keyboards.transition(device, key, state)
+    }
     pub(super) fn note_cursor_entered(&mut self) {
         if let Some(mouse) = self.mouse.as_mut() {
             mouse.left_window = false;
@@ -95,6 +162,7 @@ impl WinitApp {
             lifecycle.set_focused(true);
             WindowInput {
                 lifecycle,
+                keyboards: Default::default(),
                 mouse: None,
                 touches: BTreeMap::new(),
                 native_ime: None,
@@ -179,6 +247,7 @@ impl WinitApp {
     pub(super) fn disconnect_device(&mut self, device: DeviceId) -> Result<(), AppRunError> {
         for id in self.input_windows.keys().copied().collect::<Vec<_>>() {
             let input = self.window_input_state(id);
+            let released = input.keyboards.disconnect(device);
             let mouse = input.mouse.as_ref().is_some_and(|m| m.device == device);
             let contacts = input
                 .touches
@@ -187,6 +256,15 @@ impl WinitApp {
                 .collect::<Vec<_>>();
             if mouse {
                 self.revoke_input(id, InputRevocation::new(Reason::CaptureLost, true))?;
+            }
+            for key in released {
+                self.submit_input(
+                    id,
+                    InputEdgeKind::Key {
+                        key,
+                        phase: button_phase(ElementState::Released),
+                    },
+                )?;
             }
             for touch in contacts {
                 self.submit_input(id, touch.edge(TouchPhase::Cancelled))?;
@@ -313,6 +391,9 @@ impl WinitApp {
         if plan.cancel_composition {
             input.native_ime = None;
             input.direct_commit_armed = false;
+        }
+        if plan.clear_held_controls && plan.reason != Reason::CaptureLost {
+            input.keyboards = Default::default();
         }
         let mouse = input.lifecycle.revoke_tokens(plan).is_some();
         if plan.release_pointer {

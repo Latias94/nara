@@ -707,15 +707,15 @@ fn frame_plan_cache_keeps_nine_plus_targets_hot_and_evicts_lru() {
     let mut cache = FramePlanCache::<u32>::default();
     let targets = 12_u32;
     for target in 0..targets {
-        assert!(cache.get(|&id| id == target).is_none());
-        cache.insert(Arc::new(target));
+        assert!(cache.get(&target).is_none());
+        cache.insert(Arc::new(target), Arc::new(target));
     }
     assert_eq!(cache.len(), targets as usize);
 
     // Repeatedly alternating 12 (> 8) targets hits 100% without thrashing.
     for _ in 0..5 {
         for target in 0..targets {
-            let hit = cache.get(|&id| id == target);
+            let hit = cache.get(&target);
             assert_eq!(hit.as_deref(), Some(&target));
         }
     }
@@ -723,25 +723,25 @@ fn frame_plan_cache_keeps_nine_plus_targets_hot_and_evicts_lru() {
     // Fill to the minimum default capacity (32), touch target 0 (making it MRU),
     // and insert one more plan; target 1 (the true LRU) must be evicted while target 0 stays hot.
     for target in targets..(PLAN_CACHE_MIN_CAPACITY as u32) {
-        cache.insert(Arc::new(target));
+        cache.insert(Arc::new(target), Arc::new(target));
     }
     assert_eq!(cache.len(), PLAN_CACHE_MIN_CAPACITY);
-    assert_eq!(cache.get(|&id| id == 0).as_deref(), Some(&0));
-    cache.insert(Arc::new(999));
+    assert_eq!(cache.get(&0).as_deref(), Some(&0));
+    cache.insert(Arc::new(999), Arc::new(999));
     assert_eq!(cache.len(), PLAN_CACHE_MIN_CAPACITY);
-    assert_eq!(cache.get(|&id| id == 0).as_deref(), Some(&0));
-    assert!(cache.get(|&id| id == 1).is_none());
+    assert_eq!(cache.get(&0).as_deref(), Some(&0));
+    assert!(cache.get(&1).is_none());
 
     // Larger active submissions grow capacity so all active targets remain cached.
     let mut wide = FramePlanCache::<u32>::default();
     let active = 40_u32;
     wide.ensure_capacity(active as usize);
     for target in 0..active {
-        wide.insert(Arc::new(target));
+        wide.insert(Arc::new(target), Arc::new(target));
     }
     for _ in 0..3 {
         for target in 0..active {
-            assert_eq!(wide.get(|&id| id == target).as_deref(), Some(&target));
+            assert_eq!(wide.get(&target).as_deref(), Some(&target));
         }
     }
 }

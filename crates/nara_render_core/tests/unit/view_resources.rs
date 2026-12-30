@@ -162,3 +162,28 @@ fn begin_retaining_preserves_skipped_target_until_retention_ends() {
     map.finish_retirements(true);
     assert!(map.is_empty());
 }
+
+#[test]
+fn view_replacement_retires_after_commit_and_never_crosses_epochs() {
+    let stamp = crate::RenderPresentationStamp {
+        source_generation: RenderFrameSourceGeneration::try_acquire().unwrap(),
+        frame_index: 1,
+        submission_id: None,
+    };
+    let mut map = ViewResourceMap::default();
+    let epoch = crate::gpu::GpuEpoch::next().unwrap();
+    assert!(map.bind_epoch(epoch));
+    map.prepare(1, stamp, |_| false, || 7);
+    map.finish(1, stamp, true);
+    assert!(!map.bind_epoch(epoch));
+    for success in [false, true] {
+        map.prepare(1, stamp, |_| false, || 9);
+        assert_eq!(map[&1], 7);
+        let mut retired = None;
+        map.finish_with_retirement(1, stamp, success, |old| retired = Some(old));
+        assert_eq!(retired, success.then_some(7));
+    }
+    assert_eq!(map[&1], 9);
+    assert!(map.bind_epoch(crate::gpu::GpuEpoch::next().unwrap()));
+    assert!(map.is_empty());
+}

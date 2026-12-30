@@ -156,12 +156,13 @@ impl<T: Send + 'static> PipelinedRenderWorker<T> {
     }
     pub(crate) fn submit_with_present(
         &mut self,
-        renderer: Renderer,
+        mut renderer: Renderer,
         job: PipelinedRenderJob,
         present: impl FnOnce(&Renderer, &Result<RenderFrameOutput, WgpuRenderError>) -> T
         + Send
         + 'static,
     ) -> Result<Option<CompletedPipelinedFrame<T>>, WgpuRenderError> {
+        renderer.validate_extracted_frame(&job)?;
         let renderer = Box::new(renderer.into_thread_renderer());
         self.slot
             .submit(Box::new(move || {

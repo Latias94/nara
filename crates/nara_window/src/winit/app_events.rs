@@ -375,6 +375,7 @@ impl WinitApp {
                 })?;
             }
             WinitWindowEvent::KeyboardInput {
+                device_id,
                 event,
                 is_synthetic,
                 ..
@@ -385,6 +386,18 @@ impl WinitApp {
                     && !is_synthetic
                 {
                     self.cancel_pointer_capture(window_id)?;
+                }
+                if !is_synthetic
+                    && !event.repeat
+                    && self.accepts_focused_input(window_id)
+                    && let Some(key) = convert_physical_key(event.physical_key)
+                    && !self.window_input_state(window_id).key_transition(
+                        device_id,
+                        key,
+                        event.state,
+                    )
+                {
+                    return Ok(());
                 }
                 let paired_key = self.apply_keyboard_event_with_origin(
                     window_id,

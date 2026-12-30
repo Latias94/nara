@@ -1,7 +1,10 @@
 pub use nara_render_frame::frame::*;
 
 #[cfg(feature = "wgpu")]
-type RecordedImages = Vec<(crate::RenderImagePacket, crate::gpu::WgpuImageOutput)>;
+pub(crate) type RecordedImages = std::collections::HashMap<
+    nara_asset::Handle<crate::RenderImage2d>,
+    crate::gpu::WgpuImageOutput,
+>;
 
 /// GPU-side recorded frame-image accessors on [`RenderFramePacket`].
 #[cfg(feature = "wgpu")]
@@ -20,22 +23,16 @@ impl RenderFramePacketExt for RenderFramePacket {
         image: nara_asset::Handle<crate::RenderImage2d>,
     ) -> Option<&crate::gpu::WgpuImageOutput> {
         let recorded = self.recorded_images()?.downcast_ref::<RecordedImages>()?;
-        recorded
-            .iter()
-            .find(|(packet, _)| packet.image() == image)
-            .map(|(_, output)| output)
+        recorded.get(&image)
     }
 }
 
 #[cfg(feature = "wgpu")]
-pub(crate) fn bind_recorded_images(
-    packet: &mut RenderFramePacket,
-    images: &[(crate::RenderImagePacket, crate::gpu::WgpuImageOutput)],
-) {
-    let filtered: RecordedImages = images
+pub(crate) fn bind_recorded_images(packet: &mut RenderFramePacket, images: &RecordedImages) {
+    let filtered: RecordedImages = packet
+        .image_inputs()
         .iter()
-        .filter(|(entry, _)| packet.image_inputs().contains(&entry.image()))
-        .cloned()
+        .filter_map(|id| images.get(id).map(|output| (*id, output.clone())))
         .collect();
     packet.set_recorded_images(std::sync::Arc::new(filtered));
 }

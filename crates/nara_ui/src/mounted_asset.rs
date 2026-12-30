@@ -36,6 +36,12 @@ impl From<Handle<nara_asset::RenderImage2d>> for UiTextureSource {
 #[derive(Debug, Default, Clone)]
 pub(crate) struct UiResources {
     #[cfg(feature = "wgpu")]
+    pub(crate) texture_version: Arc<()>,
+    #[cfg(feature = "wgpu")]
+    pub(crate) material_version: Arc<()>,
+    #[cfg(feature = "wgpu")]
+    pub(crate) frame_version: Arc<()>,
+    #[cfg(feature = "wgpu")]
     pub(crate) frame_registrations: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) frames: BTreeMap<String, Handle<nara_asset::RenderImage2d>>,
     pub(crate) images: BTreeMap<String, Arc<ImageAsset>>,
@@ -50,6 +56,10 @@ pub(crate) struct UiResources {
 
 #[cfg(feature = "wgpu")]
 impl UiResources {
+    pub(crate) fn same_static_resources(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.texture_version, &other.texture_version)
+            && Arc::ptr_eq(&self.material_version, &other.material_version)
+    }
     fn has_gpu_resources(&self) -> bool {
         !self.frames.is_empty()
             || !self.images.is_empty()

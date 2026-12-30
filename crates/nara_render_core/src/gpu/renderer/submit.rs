@@ -5,26 +5,24 @@ use super::*;
 #[derive(Default)]
 struct SubmissionLeases {
     backing_bytes: u64,
-    reusable: Vec<PooledTextureDescriptor>,
+    reusable: HashMap<PooledTextureDescriptor, usize>,
+    required: HashMap<PooledTextureDescriptor, usize>,
     count: usize,
 }
 
 impl SubmissionLeases {
     fn include_target(&mut self, slots: &[PooledTextureDescriptor], memoryless: bool) {
-        let mut remaining = self.reusable.len();
+        self.required.clear();
         for slot in slots {
             let descriptor = slot.normalized();
             if descriptor.can_alias() {
-                // Each existing lease covers at most one slot in this target.
-                if let Some(index) = self.reusable[..remaining]
-                    .iter()
-                    .position(|entry| *entry == descriptor)
-                {
-                    remaining -= 1;
-                    self.reusable.swap(index, remaining);
+                let needed = self.required.entry(descriptor).or_default();
+                *needed += 1;
+                let peak = self.reusable.entry(descriptor).or_default();
+                if *needed <= *peak {
                     continue;
                 }
-                self.reusable.push(descriptor);
+                *peak = *needed;
             }
             self.count += 1;
             self.backing_bytes = self
@@ -38,6 +36,10 @@ type OwnedAttachment = (wgpu::TextureView, wgpu::TextureFormat, Extent2d);
 
 /// All data and attachment views needed to encode one validated submission.
 pub struct ExtractedPipelinedFrame {
+    renderer: Arc<()>,
+    epoch: crate::gpu::GpuEpoch,
+    pass_revision: u64,
+    extraction: NonZeroU64,
     jobs: Vec<(RenderInput, Option<OwnedAttachment>)>,
     active_plans: Vec<TargetPlan>,
     submission_plan: SubmissionPlan,
@@ -91,9 +93,9 @@ impl Renderer {
             prewarm_slice,
             |owner, needed| acquire(&owner, needed),
         )?;
-        let output =
+        let mut output =
             prepared.map(|prepared| prepared.and_then(|job| self.run_prepared(job, world)));
-        if let Some(Ok(output)) = &output {
+        if let Some(Ok(output)) = &mut output {
             self.finish_submission(world, output);
         }
         Ok((output, acquired))
@@ -143,6 +145,7 @@ impl Renderer {
         if !self.passes.supports_pipelined_execution()
             || job.requested != RenderThreadingMode::Pipelined
         {
+            self.extraction = None;
             self.passes.finish_frame_extraction(false);
             return Err(self.abort_pre_record_error(WgpuRenderError::InvalidTarget(
                 "frame requires main thread",
@@ -193,13 +196,60 @@ impl Renderer {
         self.run_prepared(job, ())
     }
 
-    pub fn finish_pipelined_output(&mut self, world: &mut World, output: &RenderFrameOutput) {
+    pub fn finish_pipelined_output(&mut self, world: &mut World, output: &mut RenderFrameOutput) {
         self.finish_submission(world, output);
         self.publish_telemetry(world);
     }
 
-    pub(super) fn finish_submission(&mut self, world: &World, output: &RenderFrameOutput) {
-        for target in &output.report.targets {
+    pub(super) fn finish_submission(&mut self, world: &World, output: &mut RenderFrameOutput) {
+        if output
+            .report
+            .targets
+            .first()
+            .is_some_and(|t| t.publication != Publication::Recorded)
+        {
+            return;
+        }
+        let mut published = HashSet::new();
+        for target in &mut output.report.targets {
+            let packet = &target.packet;
+            if !registration_matches(world, packet)
+                || !packet
+                    .image_inputs()
+                    .iter()
+                    .all(|id| published.contains(id))
+            {
+                output
+                    .report
+                    .needs_fresh_extraction
+                    .insert(packet.target().logical_id());
+                target.publication = Publication::Rejected;
+                self.passes.finish_unpresented_target(packet, true);
+                continue;
+            }
+            if let RenderFrameTarget::Image(image) = packet.target()
+                && packet.presentation_window().is_none()
+            {
+                published.insert(image.image());
+            }
+            target.publication = if packet.presentation_window().is_some() {
+                Publication::AwaitingPresentation
+            } else {
+                Publication::Published
+            };
+        }
+        let rejected = &output.report.needs_fresh_extraction;
+        if !rejected.is_empty() {
+            self.resources
+                .retire_history(|target| rejected.contains(&target));
+        }
+        self.passes.begin_publication(&published);
+        for target in output
+            .report
+            .targets
+            .iter()
+            .filter(|target| target.publication != Publication::Rejected)
+        {
             let image = target.image_output.map(|index| &output.images[index].1);
             self.passes.on_submitted(world, &target.packet, image);
         }
@@ -257,6 +307,7 @@ impl Renderer {
     where
         A: AcquiredSurfaceFrames,
     {
+        self.cancel_extraction();
         if let Err(error) = self.check_errors() {
             return Ok((Some(Err(error)), A::default()));
         }
@@ -379,6 +430,33 @@ impl Renderer {
         });
         let jobs = reordered_jobs.as_deref().unwrap_or(jobs);
         let mut needs_fresh_extraction = HashSet::new();
+        if selected_images.is_none() {
+            let mut ready = HashSet::with_capacity(jobs.len());
+            for (input, _) in jobs {
+                if let Some(&missing) = input
+                    .packet
+                    .image_inputs()
+                    .iter()
+                    .find(|id| !ready.contains(*id))
+                {
+                    return Ok((
+                        Some(Err(WgpuRenderError::IncompleteImage(missing))),
+                        A::default(),
+                    ));
+                }
+                if let RenderFrameTarget::Image(image) = input.packet.target() {
+                    ready.insert(image.image());
+                }
+                if let RenderFrameTarget::Image(image) = input.packet.target()
+                    && !registration_matches(world, input.packet())
+                {
+                    return Ok((
+                        Some(Err(WgpuRenderError::IncompleteImage(image.image()))),
+                        A::default(),
+                    ));
+                }
+            }
+        }
         let filtered_jobs = selected_images
             .map(|images| retry_jobs(world, jobs, images, &mut needs_fresh_extraction));
         let jobs = filtered_jobs.as_deref().unwrap_or(jobs);
@@ -399,7 +477,19 @@ impl Renderer {
                     crate::frame::PresentationEpoch::new(Arc::downgrade(
                         context.unavailable_signal(),
                     ))
-                    .with_gpu_epoch(context.epoch().nonzero()),
+                    .with_gpu_epoch(context.epoch().nonzero())
+                    .with_window_generation(
+                        frame.packet.presentation_window().and_then(|window| {
+                            let state = world
+                                .get_resource::<nara_window::LifecycleStateMachine>()?
+                                .window(window.id)?;
+                            Some((
+                                state.generation.get(),
+                                state.surface_generation,
+                                state.geometry_revision,
+                            ))
+                        }),
+                    ),
                 );
                 (frame, target)
             })
@@ -466,9 +556,7 @@ impl Renderer {
                 }
                 plans.push(plan);
             }
-            let budget = world
-                .get_resource::<RenderMemoryBudget>()
-                .unwrap_or(&self.memory_budget);
+            let budget = self.effective_memory_budget(world);
             self.resources
                 .admit_submission_bytes(leases.backing_bytes, budget.max_active_texture_bytes)?;
             self.resources.textures.check_available(leases.count)?;
@@ -582,13 +670,6 @@ impl Renderer {
         self.resources.scope_history(world.id());
 
         for (frame, _) in &mut active_jobs {
-            if frame.packet.image_registration().is_none()
-                && let RenderFrameTarget::Image(image) = frame.packet.target()
-            {
-                *frame.packet.image_registration_mut() = world
-                    .get_resource::<crate::RenderImageTargets>()
-                    .and_then(|targets| targets.registration(image));
-            }
             if let Some(registration) = frame.packet.image_registration_mut() {
                 registration.bind_presentation_to_epoch(context.unavailable_signal());
             }
@@ -622,8 +703,13 @@ impl Renderer {
             })
             .collect();
         drop(views);
+        self.extraction = Some(submission_id);
         Ok((
             Some(Ok(ExtractedPipelinedFrame {
+                renderer: self.identity.clone(),
+                epoch: context.epoch(),
+                pass_revision: self.pass_revision,
+                extraction: submission_id,
                 jobs,
                 active_plans,
                 submission_plan,
@@ -644,11 +730,37 @@ impl Renderer {
         ))
     }
 
+    // Misrouted or dropped jobs leave frozen passes on the original renderer.
+    // Roll back there before the next extraction or mutable registry access.
+    pub(super) fn cancel_extraction(&mut self) {
+        if self.extraction.take().is_some() {
+            self.passes.finish_frame_extraction(false);
+            self.passes.abort_frame();
+        }
+    }
+
+    /// Reject invalid ownership before moving the registry to a worker or recording commands.
+    pub fn validate_extracted_frame(
+        &mut self,
+        job: &ExtractedPipelinedFrame,
+    ) -> Result<(), WgpuRenderError> {
+        if !Arc::ptr_eq(&self.identity, &job.renderer) || self.extraction != Some(job.extraction) {
+            return Err(WgpuRenderError::StaleExtraction);
+        }
+        if self.context.epoch() != job.epoch || self.pass_revision != job.pass_revision {
+            self.cancel_extraction();
+            return Err(WgpuRenderError::StaleExtraction);
+        }
+        Ok(())
+    }
+
     pub(super) fn run_prepared<I: record::RecordingInputs>(
         &mut self,
         job: ExtractedPipelinedFrame,
         inputs: I,
     ) -> Result<RenderFrameOutput, WgpuRenderError> {
+        self.validate_extracted_frame(&job)?;
+        self.extraction = None;
         let commit_empty = job.commit_empty;
         let context = self.context.clone();
         #[cfg(feature = "gpu-resource-stats")]
@@ -691,6 +803,7 @@ impl Renderer {
             #[cfg(feature = "debug-draw")]
             debug_shadows,
             mut work,
+            ..
         } = job;
         let active_jobs: Vec<_> = jobs
             .iter()
@@ -784,7 +897,11 @@ impl Renderer {
             }
         };
         let mut targets = Vec::with_capacity(active_jobs.len());
-        let mut images: Vec<(RenderImagePacket, WgpuImageOutput)> = Vec::with_capacity(outputs);
+        let mut recorded_outputs = record::RecordedOutputs {
+            images: Vec::with_capacity(outputs),
+            bindings: HashMap::with_capacity(outputs),
+            allocations: HashSet::with_capacity(outputs),
+        };
         // A frame can commit a subset of destinations. Direct renders propagate retries.
         let isolate_targets = prepare_overlays;
         let mut commands = Vec::with_capacity(if isolate_targets {
@@ -839,7 +956,7 @@ impl Renderer {
                         .packet
                         .image_inputs()
                         .iter()
-                        .any(|input| !images.iter().any(|(packet, _)| packet.image() == *input))
+                        .any(|input| !recorded_outputs.bindings.contains_key(input))
                 {
                     // A producer in this submission is still waiting for its own image upload.
                     continue;
@@ -885,7 +1002,7 @@ impl Renderer {
                         &frame,
                         target,
                         (plan, &fields),
-                        &mut images,
+                        &mut recorded_outputs,
                         recording,
                     )
                 });
@@ -933,13 +1050,22 @@ impl Renderer {
                 {
                     frame.packet = packet.clone();
                 }
+                if target.is_none()
+                    && let Some((image, output)) = recorded_outputs.images.last()
+                {
+                    recorded_outputs
+                        .bindings
+                        .insert(image.image(), output.clone());
+                    recorded_outputs.allocations.insert(output.allocation_id());
+                }
                 self.resources.stage_target(frame.packet.temporal_target());
                 targets.push(TargetReport {
                     #[cfg(feature = "gpu-resource-stats")]
                     frame_key: frame.frame_key,
                     views: frame.packet.views().len(),
                     packet: frame.packet,
-                    image_output: target.is_none().then(|| images.len() - 1),
+                    publication: Publication::Recorded,
+                    image_output: target.is_none().then(|| recorded_outputs.images.len() - 1),
                     world_instances,
                     ui_draws,
                     draw_calls,
@@ -963,6 +1089,7 @@ impl Renderer {
         if let Some((recording, _)) = &mut timing {
             recording.end_frame(&mut encoder);
         }
+        let images = recorded_outputs.images;
         let encoded = encoded.map(|()| {
             #[cfg(feature = "timestamp-support")]
             if let (Some((recording, _)), Some(profiler)) = (timing.as_ref(), &self.timing)
@@ -1172,13 +1299,24 @@ pub(super) fn finish_pre_record_error<S>(
     error
 }
 
+fn registration_matches(world: &World, packet: &RenderFramePacket) -> bool {
+    let RenderFrameTarget::Image(image) = packet.target() else {
+        return true;
+    };
+    let registry = world.get_resource::<crate::RenderImageTargets>();
+    let captured = packet.image_registration();
+    registry.map_or_else(
+        || captured.is_none_or(crate::RenderImageRegistration::is_live),
+        |registry| registry.accepts(image, captured),
+    )
+}
+
 pub(super) fn retry_jobs<'a, 'view>(
     world: &World,
     jobs: &[(&'a RenderInput, Option<JobTarget<'view>>)],
     selected_images: &HashSet<Handle<RenderImage2d>>,
     needs_fresh_extraction: &mut HashSet<RenderTarget>,
 ) -> Vec<(&'a RenderInput, Option<JobTarget<'view>>)> {
-    let registry = world.get_resource::<crate::RenderImageTargets>();
     let mut live = HashSet::new();
     let mut ready = Vec::with_capacity(jobs.len());
     // The inputs are producer-first. Exclude an entire dependency chain as soon as a
@@ -1194,11 +1332,7 @@ pub(super) fn retry_jobs<'a, 'view>(
             continue;
         }
         if let RenderFrameTarget::Image(image) = packet.target() {
-            let captured = packet.image_registration();
-            if captured.is_some_and(|registration| !registration.is_live())
-                || registry
-                    .is_some_and(|registry| registry.registration(image).as_ref() != captured)
-            {
+            if !registration_matches(world, packet) {
                 needs_fresh_extraction.insert(packet.target().logical_id());
                 continue;
             }
@@ -1462,6 +1596,62 @@ mod admission_tests {
         assert_eq!(first.effective_memory_pressure(), Elevated);
         warm(&first);
         assert_eq!(first.estimated_idle_texture_bytes(), 0);
+    }
+
+    #[test]
+    fn replaced_registration_rejects_capture_and_async_dependents() {
+        let mut renderer = renderer();
+        let mut world = World::new();
+        let mut targets = crate::RenderImageTargets::default();
+        let make = || {
+            RenderImagePacket::new(
+                RenderImage2d::allocate_handle().unwrap(),
+                Extent2d::new(8, 8).unwrap(),
+            )
+            .unwrap()
+        };
+        let (a, b) = (make(), make());
+        targets.insert(a);
+        targets.insert(b);
+        targets.add_dependency(RenderTargetDependency {
+            producer: a.image(),
+            consumer: RenderTarget::Image(b.image()),
+        });
+        let views = ExtractedViews::default();
+        let mut builder = RenderFrameBuilder::new(
+            RenderFrameSourceGeneration::try_acquire().unwrap(),
+            1,
+            &views,
+        );
+        builder.add_image_targets(&targets);
+        let frame = builder.build().unwrap();
+        world.insert_resource(targets);
+        world.insert_resource(nara_render_settings::RenderThreadingConfig {
+            mode: RenderThreadingMode::Pipelined,
+        });
+        let job = renderer
+            .extract_pipelined_frame(&world, &frame, &[])
+            .unwrap();
+        let mut output = renderer.execute_extracted_frame(job).unwrap();
+        world
+            .resource_mut::<crate::RenderImageTargets>()
+            .remove(a.image());
+        world.resource_mut::<crate::RenderImageTargets>().insert(a);
+        renderer.finish_pipelined_output(&mut world, &mut output);
+        for image in [a, b] {
+            let target = RenderFrameTarget::Image(image);
+            assert!(output.report.includes_target(target));
+            assert!(!output.report.published(target));
+            assert!(
+                output
+                    .report
+                    .needs_fresh_extraction
+                    .contains(&target.logical_id())
+            );
+        }
+        assert!(
+            matches!(renderer.render_frame(&world,&frame,&[]),Err(WgpuRenderError::IncompleteImage(id)) if id==a.image())
+        );
     }
 
     struct Ring;

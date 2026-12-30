@@ -47,9 +47,10 @@ impl<'a, 'w> KeyboardBatch<'a, 'w> {
         let screen_eligible = |id: UiId| {
             eligible(id)
                 && surfaces.get(&id).is_some_and(|surface| {
-                    surface
-                        .route_owner
-                        .is_some_and(|(owner, _)| owner == self.window)
+                    surface.routing.endpoint_available()
+                        && surface
+                            .route_owner
+                            .is_some_and(|(owner, _)| owner == self.window)
                 })
         };
         if let Some(modal_screen) = self.screens.iter().copied().find(|&id| {

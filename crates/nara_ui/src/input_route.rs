@@ -13,7 +13,9 @@ use nara_input::{
 };
 use nara_window::{WindowCursorHint, WindowId};
 
-use crate::UiDocument;
+use crate::{UiDocument, surface::ScreenReceipt};
+
+type RoutePresentation = (WindowId, Option<ScreenReceipt>);
 
 mod convert;
 mod navigation;
@@ -33,10 +35,11 @@ pub struct UiNavigationRepeatSettings {
 /// Translates ordered native edges for the seat of a presented Fret surface.
 #[derive(Default, Resource)]
 pub(crate) struct RouteState {
-    presentation: Option<(WindowId, u64)>,
+    presentation: Option<RoutePresentation>,
     seat: InputSeatId,
     focused: bool,
-    stale_presentation: Option<(WindowId, u64)>,
+    retired: bool,
+    stale_presentation: Option<RoutePresentation>,
     geometry_valid: bool,
     mouse: Option<Vec2>,
     touches: BTreeMap<u64, Vec2>,
@@ -60,7 +63,19 @@ impl RouteState {
         };
     }
 
-    pub(crate) fn begin_batch(&mut self, presented: (WindowId, u64)) {
+    pub(crate) fn restore_endpoint(&mut self, native: bool) -> bool {
+        if !self.retired || self.stale_presentation.is_some() {
+            return false;
+        }
+        self.retired = false;
+        self.focused = native;
+        native
+    }
+    pub(crate) fn endpoint_available(&self) -> bool {
+        !self.retired
+    }
+
+    pub(crate) fn begin_batch(&mut self, presented: RoutePresentation) {
         self.geometry_valid = true;
         self.presentation = Some(presented);
         self.stale_presentation = self.stale_presentation.filter(|stale| *stale == presented);
@@ -73,7 +88,7 @@ impl RouteState {
         window: WindowId,
         mut dispatch: impl FnMut(InputEvent),
     ) {
-        self.presentation.get_or_insert((window, 0));
+        self.presentation.get_or_insert((window, None));
         if std::mem::take(&mut self.geometry_valid) {
             self.clear_mouse();
             dispatch(InputEvent::PointerCancel {
@@ -111,7 +126,9 @@ impl RouteState {
             match event {
                 InputWindowEvent::Focused(true) => {
                     self.focused = true;
-                    dispatch(InputEvent::WindowFocus(true), None);
+                    if !self.retired {
+                        dispatch(InputEvent::WindowFocus(true), None);
+                    }
                 }
                 InputWindowEvent::ApplicationSuspended
                 | InputWindowEvent::Focused(false)
@@ -120,7 +137,15 @@ impl RouteState {
                     if !matches!(event, InputWindowEvent::Focused(false)) {
                         self.stale_presentation = Some(presented);
                     }
-                    self.focused = false;
+                    if matches!(
+                        event,
+                        InputWindowEvent::SurfaceRetired | InputWindowEvent::ApplicationSuspended
+                    ) {
+                        self.retired = true;
+                        self.geometry_valid = false;
+                    } else {
+                        self.focused = false;
+                    }
                     self.clear_mouse();
                     self.touches.clear();
                     self.modifiers.clear_held();
@@ -149,7 +174,7 @@ impl RouteState {
             }
             return false;
         }
-        if !self.focused || edge.seat != self.seat {
+        if self.retired || !self.focused || edge.seat != self.seat {
             return false;
         }
 
@@ -245,6 +270,7 @@ impl RouteState {
 
     pub(crate) fn observe_key(&mut self, edge: &InputEdge, consumed: bool) {
         if self.focused
+            && !self.retired
             && self.seat == edge.seat
             && self
                 .presentation

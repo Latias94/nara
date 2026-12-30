@@ -15,6 +15,7 @@ use std::time::Instant;
 #[cfg_attr(feature = "runtime", derive(nara_ecs::Resource))]
 pub struct LifecycleStateMachine {
     state: Arc<Mutex<Reducer>>,
+    pending: Effects,
     #[cfg(any(
         feature = "winit",
         all(feature = "runtime", not(target_family = "wasm"))
@@ -27,6 +28,7 @@ impl Clone for LifecycleStateMachine {
     fn clone(&self) -> Self {
         Self {
             state: Arc::new(Mutex::new(self.read().clone())),
+            pending: self.pending.clone(),
             #[cfg(any(
                 feature = "winit",
                 all(feature = "runtime", not(target_family = "wasm"))
@@ -62,6 +64,15 @@ impl LifecycleInputPort {
 
 // Production owners pull work from the committed ticket, deadline and window
 // state. No commands are executed while the reducer is borrowed.
+#[derive(Clone, Default)]
+struct Effects(std::collections::VecDeque<LifecycleEffect>);
+impl LifecycleEffectSink for Effects {
+    fn emit(&mut self, effect: LifecycleEffect) -> Result<(), LifecycleError> {
+        self.0.push_back(effect);
+        Ok(())
+    }
+}
+
 struct Pull;
 impl LifecycleEffectSink for Pull {
     fn emit(&mut self, _: LifecycleEffect) -> Result<(), LifecycleError> {
@@ -165,6 +176,14 @@ impl LifecycleStateMachine {
     pub fn discard(&self, p: PresentationPermit) -> bool {
         self.read().discard(p)
     }
+    pub fn withdraw_presentation(&self, stamp: WindowPresentationStamp) {
+        let mut state = self.read();
+        if let Some(window) = state.windows.get_mut(&stamp.surface.window)
+            && window.last_presented == Some(stamp)
+        {
+            window.last_presented = None;
+        }
+    }
     pub fn present(
         &mut self,
         p: PresentationPermit,
@@ -180,7 +199,27 @@ impl LifecycleStateMachine {
         envelope: LifecycleEnvelope,
         sink: &mut impl LifecycleEffectSink,
     ) -> Result<TransitionOutcome, LifecycleError> {
-        self.read().apply(envelope, sink)
+        self.flush_effects(sink)?;
+        let mut effects = Effects::default();
+        let outcome = self.read().apply(envelope, &mut effects)?;
+        self.pending = effects;
+        self.flush_effects(sink)?;
+        Ok(outcome)
+    }
+    /// Retry delivery after a sink failure. The transition is already committed and visible
+    /// to input ports. Only effects acknowledged by the sink leave the queue.
+    pub fn flush_effects(
+        &mut self,
+        sink: &mut impl LifecycleEffectSink,
+    ) -> Result<(), LifecycleError> {
+        if !self.pending.0.is_empty() {
+            sink.reserve(self.pending.0.len())?;
+        }
+        while let Some(&effect) = self.pending.0.front() {
+            sink.emit(effect)?;
+            self.pending.0.pop_front();
+        }
+        Ok(())
     }
     pub fn sequence(&self) -> u64 {
         self.read().last_sequence.unwrap_or_default()
@@ -352,4 +391,43 @@ fn input_port_rejects_geometry_from_a_closed_generation() {
         TransitionOutcome::Rejected
     );
     assert!(m.viewport(window).is_none());
+}
+
+#[test]
+fn bounded_delivery_can_retry_and_query_the_committed_transition() {
+    struct Sink(LifecycleInputPort, usize);
+    impl LifecycleEffectSink for Sink {
+        fn reserve(&mut self, count: usize) -> Result<(), LifecycleError> {
+            assert_eq!(self.0.application(), ApplicationPhase::Active);
+            if self.1 < count {
+                Err(LifecycleError::Capacity)
+            } else {
+                Ok(())
+            }
+        }
+        fn emit(&mut self, _: LifecycleEffect) -> Result<(), LifecycleError> {
+            assert_eq!(self.0.application(), ApplicationPhase::Active);
+            self.1 -= 1;
+            Ok(())
+        }
+    }
+    let mut machine = LifecycleStateMachine::default();
+    let mut sink = Sink(machine.input_port(), 0);
+    assert_eq!(
+        machine.apply(
+            LifecycleEnvelope {
+                sequence: 1,
+                observed_ms: 0,
+                window_generation: None,
+                event: LifecycleEvent::ApplicationResumed
+            },
+            &mut sink
+        ),
+        Err(LifecycleError::Capacity)
+    );
+    assert_eq!(machine.sequence(), 1);
+    sink.1 = 1;
+    machine.flush_effects(&mut sink).unwrap();
+    assert_eq!(sink.1, 0);
+    machine.flush_effects(&mut sink).unwrap();
 }

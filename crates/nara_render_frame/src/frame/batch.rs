@@ -8,7 +8,7 @@ use crate::graph::topological_order;
 use super::*;
 
 /// A consumer reads a texture produced by an earlier target in the same submission.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Hash, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RenderTargetDependency {
     pub producer: Handle<RenderImage2d>,
     pub consumer: RenderTarget,
@@ -117,6 +117,7 @@ pub struct RenderImageTargets {
     images: Vec<RegisteredImage>,
     dependencies: Vec<RenderTargetDependency>,
     indices: HashMap<Handle<RenderImage2d>, usize>,
+    edges: HashSet<RenderTargetDependency>,
 }
 
 impl RenderImageTargets {
@@ -150,6 +151,20 @@ impl RenderImageTargets {
     pub fn registration(&self, packet: RenderImagePacket) -> Option<RenderImageRegistration> {
         let entry = &self.images[*self.indices.get(&packet.image())?];
         (entry.packet == packet).then(|| entry.registration.clone())
+    }
+
+    #[must_use]
+    pub fn accepts(
+        &self,
+        packet: RenderImagePacket,
+        captured: Option<&RenderImageRegistration>,
+    ) -> bool {
+        match captured {
+            Some(registration) => {
+                registration.is_live() && self.registration(packet).as_ref() == Some(registration)
+            }
+            None => self.get(packet.image()).is_none(),
+        }
     }
 
     #[must_use]
@@ -218,7 +233,12 @@ impl RenderImageTargets {
             }
         }
         self.dependencies.retain(|dependency| {
-            dependency.producer != image && dependency.consumer != RenderTarget::Image(image)
+            let keep =
+                dependency.producer != image && dependency.consumer != RenderTarget::Image(image);
+            if !keep {
+                self.edges.remove(dependency);
+            }
+            keep
         });
     }
 
@@ -230,13 +250,15 @@ impl RenderImageTargets {
     }
 
     pub fn add_dependency(&mut self, dependency: RenderTargetDependency) {
-        if !self.dependencies.contains(&dependency) {
+        if self.edges.insert(dependency) {
             self.dependencies.push(dependency);
         }
     }
 
     pub fn remove_dependency(&mut self, dependency: RenderTargetDependency) {
-        self.dependencies.retain(|existing| *existing != dependency);
+        if self.edges.remove(&dependency) {
+            self.dependencies.retain(|existing| *existing != dependency);
+        }
     }
 }
 

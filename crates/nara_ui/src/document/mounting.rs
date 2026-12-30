@@ -341,6 +341,8 @@ impl UiDocument {
                 #[cfg(feature = "wgpu")]
                 atlas_regions: Default::default(),
                 #[cfg(feature = "wgpu")]
+                atlas_scratch: Default::default(),
+                #[cfg(feature = "wgpu")]
                 sprite_resources: Default::default(),
             }),
         };

@@ -105,13 +105,18 @@ impl OffscreenFrame {
     }
 
     fn validate(&self, output: &RenderFrameOutput) -> Result<(), WgpuRenderError> {
+        let outputs: std::collections::HashSet<_> =
+            output.images.iter().map(|(id, _)| id.image()).collect();
         for packet in self.0.packets() {
             let RenderFrameTarget::Image(image) = packet.target() else {
                 return Err(WgpuRenderError::InvalidTarget("expected image target"));
             };
-            if output.report.presented_packet(packet.target()).is_none()
-                || !output.images.iter().any(|(id, _)| *id == image)
-            {
+            let accepted = if packet.presentation_window().is_some() {
+                output.report.awaiting_presentation(packet.target())
+            } else {
+                output.report.published(packet.target())
+            };
+            if !accepted || !outputs.contains(&image.image()) {
                 return Err(WgpuRenderError::IncompleteImage(image.image()));
             }
         }
@@ -392,7 +397,7 @@ pub enum OffscreenRunnerError {
     #[error("steady frame {frame_index} allocated GPU resources: {work:?}")]
     SteadyAllocations {
         frame_index: u64,
-        work: WgpuNativeWorkStats,
+        work: Box<WgpuNativeWorkStats>,
     },
     #[error("steady frame {frame_index} exceeded its {metric} budget ({actual} > {max})")]
     SteadyBudgetExceeded {
@@ -439,35 +444,6 @@ impl OffscreenRunnerBuilder {
     }
 }
 
-struct PipelineCacheFlushGuard {
-    context: GpuContext,
-    flushed: bool,
-}
-
-impl PipelineCacheFlushGuard {
-    fn new(context: GpuContext) -> Self {
-        Self {
-            context,
-            flushed: false,
-        }
-    }
-
-    fn flush_once(&mut self) {
-        if !self.flushed {
-            self.flushed = true;
-            if !self.context.is_lost() {
-                self.context.flush_pipeline_cache_best_effort("offscreen");
-            }
-        }
-    }
-}
-
-impl Drop for PipelineCacheFlushGuard {
-    fn drop(&mut self) {
-        self.flush_once();
-    }
-}
-
 /// Drives a native runtime and submits its image targets using one renderer and GPU context.
 pub struct OffscreenRunner {
     worker: RefCell<Option<PipelinedRenderWorker>>,
@@ -477,7 +453,7 @@ pub struct OffscreenRunner {
     status: RenderThreadingStatus,
     runtime: RuntimeInstance,
     renderer: Renderer,
-    pipeline_cache_flush: PipelineCacheFlushGuard,
+    transition: crate::device::DeviceTransition,
     readback: RefCell<FrameReadback>,
     primary: Option<Handle<RenderImage2d>>,
     config: OffscreenRunnerConfig,
@@ -649,7 +625,8 @@ impl OffscreenRunner {
         config: OffscreenRunnerConfig,
         configure: impl FnOnce(&mut Renderer, &mut World) -> Result<(), E>,
     ) -> Result<Self, E> {
-        let pipeline_cache_flush = PipelineCacheFlushGuard::new(renderer.context().clone());
+        let mut transition = crate::device::DeviceTransition::default();
+        transition.track(renderer.context());
         let mut runner = Self {
             worker: Default::default(),
             returned: Default::default(),
@@ -658,7 +635,7 @@ impl OffscreenRunner {
             status: Default::default(),
             runtime: RuntimeInstance::start(app).map_err(OffscreenRunnerError::from)?,
             renderer,
-            pipeline_cache_flush,
+            transition,
             readback: RefCell::new(FrameReadback::default()),
             primary,
             config,
@@ -816,12 +793,12 @@ impl OffscreenRunner {
         let (frame, start) = self.pending.take().expect("in-flight frame");
         self.renderer = reply.renderer;
         self.sync_pressure();
-        let output = match reply.output {
+        let mut output = match reply.output {
             Ok(output) => output,
             Err(error) => return self.reject(&frame, error),
         };
         let outcome = self.runtime.with_driver_scope(|scope| {
-            scope.with_world_mut(|world| self.renderer.finish_pipelined_output(world, &output))
+            scope.with_world_mut(|world| self.renderer.finish_pipelined_output(world, &mut output))
         })?;
         if let Some(fault) = outcome.post_operation_fault {
             return Err(nara_app::RuntimeScopeError::Faulted { fault }.into());
@@ -1125,7 +1102,7 @@ impl OffscreenRunner {
     fn complete(
         &mut self,
         frame: OffscreenFrame,
-        output: RenderFrameOutput,
+        mut output: RenderFrameOutput,
         elapsed: Duration,
         completion: Result<(), WgpuRenderError>,
     ) -> Result<RenderFrameOutput, OffscreenRunnerError> {
@@ -1152,7 +1129,7 @@ impl OffscreenRunner {
                 &mut self.runtime,
                 &mut self.renderer,
                 &frame,
-                &output,
+                &mut output,
                 validated.is_ok(),
             );
             match current {
@@ -1195,7 +1172,7 @@ impl OffscreenRunner {
         {
             return Err(OffscreenRunnerError::SteadyAllocations {
                 frame_index: index,
-                work,
+                work: Box::new(work),
             });
         }
         if steady {
@@ -1398,7 +1375,7 @@ impl OffscreenRunner {
             machine.record(nara_window::LifecycleEvent::Close)?;
         }
         let finished = self.runtime.finish();
-        self.pipeline_cache_flush.flush_once();
+        self.transition.flush();
         finished.map_err(Box::new)?;
         gpu?;
         Ok(self.renderer)

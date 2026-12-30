@@ -107,3 +107,78 @@ fn invalid_binding_sizes_leave_pending_payload_intact() {
     assert!(builder.push_uniform(&[0u32; 5]).is_err());
     assert_eq!(builder.bytes(), &42u32.to_ne_bytes());
 }
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn metered_growth_tracks_epoch_bytes_bindings_and_in_flight_charges() {
+    use crate::gpu::{GpuByteBudget, GpuContext, GpuFrameResources, WgpuNativeWorkStats};
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::NOOP;
+    desc.backend_options.noop = wgpu::NoopBackendOptions::enabled();
+    desc.backend_options.noop.features = Some(wgpu::Features::empty());
+    let gpu = GpuContext::request(wgpu::Instance::new(desc), None).unwrap();
+    let mut resources = GpuFrameResources::new(&gpu);
+    let mut work = WgpuNativeWorkStats::default();
+    let mut uploads = PassUploads {
+        gpu: &gpu,
+        resources: &mut resources,
+        work: &mut work,
+    };
+    let mut buffer = ResidentBuffer::new("test", Usage::STORAGE)
+        .unwrap()
+        .with_growth(BufferGrowth::Exact);
+    let mut budget = GpuByteBudget::new(12);
+    let mut dirty = DirtyRangePolicy::default();
+    buffer
+        .upload_metered(
+            &mut uploads,
+            &[1u32],
+            &mut dirty,
+            Some(&budget),
+            |_| unreachable!(),
+        )
+        .unwrap();
+    let first = buffer.allocation_id().unwrap();
+    assert_eq!(buffer.epoch(), Some(gpu.epoch()));
+    assert!(
+        buffer
+            .upload_metered(
+                &mut uploads,
+                &[1u32; 3],
+                &mut dirty,
+                Some(&budget),
+                |_| unreachable!()
+            )
+            .is_err()
+    );
+    assert_eq!(buffer.allocation_id(), Some(first));
+    budget.set_limit(16);
+    let mut retired = None;
+    buffer
+        .upload_metered(&mut uploads, &[1u32; 3], &mut dirty, Some(&budget), |id| {
+            retired = Some(id)
+        })
+        .unwrap();
+    assert_eq!(retired, Some(first));
+    assert!(!first.is_live());
+    assert_eq!(
+        (buffer.generation(), buffer.capacity_bytes(), budget.used()),
+        (2, 12, 16)
+    );
+    assert!(uploads.resources.images.has_pending_queue_writes);
+    if cfg!(feature = "gpu-resource-stats") {
+        assert_eq!(
+            (
+                uploads.work.pass_allocation_bytes,
+                uploads.work.created_buffer_calls,
+                uploads.work.issued_buffer_write_calls,
+                uploads.work.total_uploaded_bytes
+            ),
+            (16, 2, 2, 16)
+        );
+    }
+    uploads.resources.retained.clear();
+    assert_eq!(budget.used(), 12);
+    drop(buffer);
+    assert_eq!(budget.used(), 0);
+}

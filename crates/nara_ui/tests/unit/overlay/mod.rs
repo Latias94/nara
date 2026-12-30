@@ -894,6 +894,7 @@ fn presented_hooks_preserve_world_cursor_and_publish_only_current_depth_views() 
         (always_id, always, overlay_view),
     ] {
         world_overlay.recorded.push(RecordedSurface {
+            binding_generation: 0,
             layout_revision: ui.document(id).unwrap().layout_revision(),
             id,
             target: RenderTarget::Window(window.id),
@@ -987,6 +988,7 @@ fn adapted_image_publication_uses_the_physical_target_and_exact_source_generatio
     let mut overlay = FretOverlay::new(&ui, OverlayKind::World);
     for view in [first_view, last_view] {
         overlay.recorded.push(RecordedSurface {
+            binding_generation: 0,
             layout_revision: ui.document(id).unwrap().layout_revision(),
             id,
             target,
@@ -1328,6 +1330,7 @@ fn world_ime_resize_preserves_only_the_live_client_and_refreshes_candidate() {
         overlay.pending.insert(
             (window.id, stamp),
             vec![RecordedSurface {
+                binding_generation: 0,
                 id,
                 target,
                 stamp,
@@ -1546,6 +1549,7 @@ fn screen_confirmation_uses_the_recorded_layout_even_after_mutation() {
     overlay.pending.insert(
         (window.id, stamp),
         vec![RecordedSurface {
+            binding_generation: 0,
             layout_revision: recorded,
             id,
             target: RenderTarget::Window(window.id),
@@ -1566,6 +1570,8 @@ fn screen_confirmation_uses_the_recorded_layout_even_after_mutation() {
     assert_ne!(ui.document(id).unwrap().layout_revision(), recorded);
     overlay.on_presented(&mut World::new(), &packet).unwrap();
     let snapshot = ui.causal_snapshot();
+    assert!(ui.presentation(id).is_none());
+    assert!(ui.surfaces.borrow()[&id].screen_receipt.is_none());
     assert_eq!(snapshot.presentation.layout_revision, recorded);
     assert!(!snapshot.presentation.geometry_valid);
 }
@@ -1772,4 +1778,22 @@ fn screen_overlay_default_budget_and_explicit_unlimited_are_distinct() {
         ui.effective_glyph_atlas_budget(id).unwrap(),
         settings.atlas_budget
     );
+}
+
+#[test]
+fn rotating_frame_bindings_preserves_static_validation() {
+    let mut doc = document();
+    let initial = doc.resources().clone();
+    for _ in 0..128 {
+        let previous = doc.resources().clone();
+        let handle = RenderImage2d::allocate_handle().unwrap();
+        doc.set_frame_image("color.png", handle);
+        let next = doc.resources();
+        assert!(initial.same_static_resources(next));
+        assert!(!std::sync::Arc::ptr_eq(
+            &previous.frame_version,
+            &next.frame_version
+        ));
+        assert_eq!(doc.frame_image("color.png"), Some(handle));
+    }
 }

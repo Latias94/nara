@@ -347,6 +347,8 @@ impl Ui {
                 world_entity: None,
                 world: WorldSurfaceSettings::default(),
                 presented: None,
+                #[cfg(feature = "wgpu")]
+                screen_receipt: None,
                 #[cfg(all(feature = "wgpu", feature = "ui-inspect"))]
                 inspected_frame: None,
                 #[cfg(all(feature = "wgpu", feature = "ui-inspect"))]
@@ -627,6 +629,35 @@ impl Ui {
     }
 }
 
+#[cfg(feature = "wgpu")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScreenReceipt {
+    pub stamp: RenderPresentationStamp,
+    pub binding: u64,
+    pub layout: u64,
+    pub native: Option<nara_window::backend::WindowPresentationStamp>,
+}
+
+#[cfg(all(test, feature = "wgpu"))]
+impl ScreenReceipt {
+    pub(crate) fn fixture(frame_index: u64, binding: u64, layout: u64) -> Self {
+        static GENERATION: std::sync::OnceLock<nara_render_core::RenderFrameSourceGeneration> =
+            std::sync::OnceLock::new();
+        Self {
+            stamp: RenderPresentationStamp {
+                source_generation: *GENERATION.get_or_init(|| {
+                    nara_render_core::RenderFrameSourceGeneration::try_acquire().unwrap()
+                }),
+                frame_index,
+                submission_id: None,
+            },
+            binding,
+            layout,
+            native: None,
+        }
+    }
+}
+
 pub(crate) struct Surface {
     pub(crate) document: UiDocument,
     pub(crate) mode: UiSurfaceMode,
@@ -647,6 +678,8 @@ pub(crate) struct Surface {
     world_entity: Option<Entity>,
     pub(crate) world: WorldSurfaceSettings,
     pub(crate) presented: Option<UiPresentation>,
+    #[cfg(feature = "wgpu")]
+    pub(crate) screen_receipt: Option<ScreenReceipt>,
     #[cfg(all(feature = "wgpu", feature = "ui-inspect"))]
     pub(crate) inspected_frame: Option<InspectedFrame>,
     #[cfg(feature = "wgpu")]

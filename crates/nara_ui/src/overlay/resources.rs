@@ -372,7 +372,7 @@ impl SurfaceGpu {
             .resources
             .snapshot
             .as_ref()
-            .is_some_and(|old| !Arc::ptr_eq(old, current));
+            .is_some_and(|old| !old.same_static_resources(current));
         let result = self
             .resources
             .stage(&self.renderer, context, admission, current)
@@ -564,18 +564,27 @@ impl RenderResources {
         current: &Arc<UiResources>,
     ) -> Result<Option<StagedResources>, WgpuRenderError> {
         let target = admission.key;
-        let changed = self
-            .snapshot
-            .as_ref()
-            .is_none_or(|snapshot| !Arc::ptr_eq(snapshot, current));
-        if !changed && self.targets.contains(&target) {
-            return Ok(None);
+        let previous = self.snapshot.as_ref();
+        let textures_changed =
+            previous.is_none_or(|old| !Arc::ptr_eq(&old.texture_version, &current.texture_version));
+        // Browser texture validation installs a new renderer with its own material layout.
+        let materials_changed = (cfg!(target_family = "wasm") && textures_changed)
+            || previous
+                .is_none_or(|old| !Arc::ptr_eq(&old.material_version, &current.material_version));
+        if !textures_changed && !materials_changed {
+            if previous.is_some_and(|old| !Arc::ptr_eq(&old.frame_version, &current.frame_version))
+            {
+                self.snapshot = Some(current.clone());
+            }
+            if self.targets.contains(&target) {
+                return Ok(None);
+            }
         }
         // Layer passes and backdrop replay may draw the same material with different attachments.
         let prefix = PassTargetKey::new(target.color_format()).with_cull_mode(target.cull_mode());
         let mut targets = HashSet::from([target, prefix]);
         targets.extend(renderer.isolated_layer_target());
-        if changed {
+        if materials_changed {
             // A revision is shared by all views, including the targets already using these shaders.
             targets.extend(self.targets.iter().copied());
         } else {
@@ -589,13 +598,17 @@ impl RenderResources {
                 .position(|pending| pending.matches_snapshot(current) && pending.targets == targets)
             {
                 let pending = self.validating.swap_remove(index);
-                return self.poll_validation(context, pending);
+                let mut staged = self.poll_validation(context, pending)?;
+                if let Some(stage) = &mut staged {
+                    stage.snapshot = current.clone();
+                }
+                return Ok(staged);
             }
             self.validating.retain(|pending| {
                 !pending.matches_snapshot(current) || !pending.targets.is_subset(&targets)
             });
         }
-        let textures = changed
+        let textures = textures_changed
             .then(|| StagedTextures::new(context, current))
             .transpose()?;
         let staged = StagedResources {
@@ -638,7 +651,12 @@ impl RenderResources {
             #[cfg(target_family = "wasm")]
                 renderer: _,
         } = staged;
-        if let Some(textures) = textures {
+        if self
+            .snapshot
+            .as_ref()
+            .is_none_or(|old| !Arc::ptr_eq(&old.material_version, &snapshot.material_version))
+            || (cfg!(target_family = "wasm") && textures.is_some())
+        {
             for (name, (id, generation)) in std::mem::take(&mut self.material_ids) {
                 let data = document.data_mut();
                 let _ = data.material_registry_mut().retire(id, generation);
@@ -649,10 +667,12 @@ impl RenderResources {
                     let _ = data.set(path, UiValue::I64(0));
                 }
             }
+            self.targets.clear();
+        }
+        if let Some(textures) = textures {
             self.project_textures(document, &textures);
             self.texture_count = textures.views.len() as u32;
             self.texture_bindings = textures.bindings;
-            self.targets.clear();
             #[cfg(target_family = "wasm")]
             self.validating.clear();
         }

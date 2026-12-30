@@ -25,7 +25,7 @@ const HISTORY_IDLE_FRAMES: u64 = 4;
 const SAFETY_MAX_HISTORY_PAIRS: usize = 1024;
 pub(super) const ACTIVE_ASSET_CEILING: usize = 16_384;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Hash, Clone, Debug, PartialEq, Eq)]
 pub(in crate::gpu) struct HistoryGroup {
     pub requests: Vec<(PersistentTextureKey, PooledTextureDescriptor)>,
     pub optional: bool,
@@ -122,6 +122,7 @@ pub use nara_render_settings::{ViewTemporalCamera, ViewTemporalCuts};
 
 #[derive(Clone, Copy)]
 pub(super) struct TemporalSample {
+    pub(super) window_generation: Option<(u64, Option<u64>, u64)>,
     pub(super) source: RenderFrameSourceGeneration,
     pub(super) target: RenderTarget,
     pub(super) submission_sequence: u64,
@@ -146,7 +147,10 @@ struct TemporalState {
 impl TemporalSample {
     fn context(&self, previous: Option<&Self>, frame_index: u32) -> ViewTemporalContext {
         let previous_camera = previous
-            .filter(|prev| prev.camera_origin_exempt == self.camera_origin_exempt)
+            .filter(|prev| {
+                prev.window_generation == self.window_generation
+                    && prev.camera_origin_exempt == self.camera_origin_exempt
+            })
             .and_then(|prev| {
                 let delta = if self.camera_origin_exempt {
                     DVec3::ZERO
@@ -819,6 +823,7 @@ impl GpuFrameResources {
             .or_insert_with(|| {
                 let previous = self.temporal.get(&view).filter(|state| {
                     state.sample.source == sample.source
+                        && state.sample.window_generation == sample.window_generation
                         && state.sample.target == sample.target
                         && state.sample.camera_entity == sample.camera_entity
                         && state.sample.layers == sample.layers

@@ -174,13 +174,16 @@ impl PartialEq for RecordedFrameImages {
 /// A presentation lease that expires when its submitting GPU epoch is retired.
 #[derive(Clone, Debug)]
 pub struct PresentationEpoch {
+    window_generation: Option<(u64, Option<u64>, u64)>,
     unavailable: Weak<AtomicBool>,
     gpu_epoch: Option<NonZeroU64>,
 }
 
 impl PartialEq for PresentationEpoch {
     fn eq(&self, other: &Self) -> bool {
-        self.unavailable.ptr_eq(&other.unavailable) && self.gpu_epoch == other.gpu_epoch
+        self.window_generation == other.window_generation
+            && self.unavailable.ptr_eq(&other.unavailable)
+            && self.gpu_epoch == other.gpu_epoch
     }
 }
 
@@ -189,10 +192,16 @@ impl PresentationEpoch {
     pub const fn new(unavailable: Weak<AtomicBool>) -> Self {
         Self {
             unavailable,
+            window_generation: None,
             gpu_epoch: None,
         }
     }
 
+    #[must_use]
+    pub fn with_window_generation(mut self, generation: Option<(u64, Option<u64>, u64)>) -> Self {
+        self.window_generation = generation;
+        self
+    }
     #[must_use]
     pub const fn with_gpu_epoch(mut self, epoch: NonZeroU64) -> Self {
         self.gpu_epoch = Some(epoch);
@@ -224,6 +233,9 @@ impl RenderFramePacket {
     }
 
     /// Device generation for submitted packets. Manual CPU preparation precedes device binding.
+    pub fn window_generation(&self) -> Option<(u64, Option<u64>, u64)> {
+        self.presentation_epoch.as_ref()?.window_generation
+    }
     pub fn gpu_epoch(&self) -> Option<NonZeroU64> {
         self.presentation_epoch.as_ref()?.gpu_epoch
     }

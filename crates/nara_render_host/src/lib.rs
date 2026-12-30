@@ -51,7 +51,7 @@ fn apply_render_config(world: &mut nara_ecs::World, facts: &AdapterFacts) {
     defaults.memory = install(world, config.memory, defaults.memory);
     defaults.quality = install(world, config.quality, defaults.quality);
     world.insert_resource(defaults);
-    world.insert_resource(config);
+    world.insert_resource(config.effective(world));
     // A game may write the same value immediately, before the next schedule runs.
     world.increment_change_tick();
 }
@@ -75,6 +75,107 @@ fn sync_host_pressure(
     renderer.sync_memory_pressure(world, suspended);
 }
 
+#[cfg(any(
+    feature = "winit",
+    all(feature = "offscreen-runtime", not(target_family = "wasm"))
+))]
+mod device {
+    //! Shared device transition. Surface ownership and lifecycle tickets stay with each host.
+    use nara_ecs::World;
+    use nara_render_core::gpu::{
+        GpuContext, GpuTelemetry, RenderPassRegistry, RenderShaderErrors, Renderer,
+        RendererRecovery, WgpuRenderError,
+    };
+
+    #[derive(Default)]
+    pub(crate) struct DeviceTransition {
+        recovery: Option<RendererRecovery>,
+        #[cfg(not(target_family = "wasm"))]
+        tracked: Option<GpuContext>,
+    }
+    impl DeviceTransition {
+        pub fn passes(&self) -> Option<&RenderPassRegistry> {
+            self.recovery.as_ref().map(RendererRecovery::passes)
+        }
+        pub fn track(&mut self, _context: &GpuContext) {
+            #[cfg(not(target_family = "wasm"))]
+            {
+                self.tracked = Some(_context.clone());
+            }
+        }
+        pub fn flush(&mut self) {
+            #[cfg(not(target_family = "wasm"))]
+            if let Some(context) = self.tracked.take()
+                && !context.is_lost()
+            {
+                context.flush_pipeline_cache_best_effort("render host");
+            }
+        }
+        pub fn retire(
+            &mut self,
+            world: &mut World,
+            renderer: &mut Renderer,
+        ) -> Result<(), WgpuRenderError> {
+            self.flush();
+            renderer.context().retire()?;
+            #[cfg(feature = "gpu-resource-stats")]
+            renderer.retire_telemetry(world);
+            renderer.passes_mut().revoke_image_presentations(world);
+            world.insert_resource(GpuTelemetry::default());
+            world.insert_resource(RenderShaderErrors::default());
+            self.recovery = Some(renderer.take_for_handoff().into_recovery());
+            Ok(())
+        }
+        pub fn install(&mut self, world: &mut World, context: GpuContext) -> Renderer {
+            self.track(&context);
+            crate::install_render_config(world, &context);
+            match self.recovery.take() {
+                Some(state) => state.install(context),
+                None => Renderer::new(context),
+            }
+        }
+    }
+    impl Drop for DeviceTransition {
+        fn drop(&mut self) {
+            self.flush();
+        }
+    }
+
+    #[cfg(all(test, feature = "gpu-resource-stats", not(target_family = "wasm")))]
+    #[test]
+    fn offscreen_recovery_withdraws_old_owner_and_shader_failures() {
+        fn gpu() -> GpuContext {
+            let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+            desc.backends = wgpu::Backends::NOOP;
+            desc.backend_options.noop = wgpu::NoopBackendOptions::enabled();
+            desc.backend_options.noop.features = Some(wgpu::Features::empty());
+            GpuContext::request(wgpu::Instance::new(desc), None).unwrap()
+        }
+        let mut world = World::new();
+        let mut device = DeviceTransition::default();
+        let mut renderer = device.install(&mut world, gpu());
+        let owner = renderer.telemetry_owner();
+        world.init_resource::<RenderShaderErrors>();
+        world
+            .resource_mut::<RenderShaderErrors>()
+            .material_pipeline_errors
+            .insert(nara_ecs::Entity::PLACEHOLDER, WgpuRenderError::DeviceLost);
+        device.retire(&mut world, &mut renderer).unwrap();
+        assert!(world.resource::<GpuTelemetry>().native_work.is_none());
+        assert!(
+            world
+                .resource::<RenderShaderErrors>()
+                .material_pipeline_errors
+                .is_empty()
+        );
+        let renderer = device.install(&mut world, gpu());
+        assert_ne!(owner, renderer.telemetry_owner());
+        assert_eq!(
+            renderer.effective_memory_budget(&world),
+            world.resource::<crate::ResolvedRenderConfig>().memory
+        );
+    }
+}
 mod startup;
 pub use startup::{StartupPhase, StartupProgress};
 

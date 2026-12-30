@@ -14,7 +14,7 @@ pub(super) struct PendingResources {
 
 impl PendingResources {
     pub(super) fn matches_snapshot(&self, snapshot: &Arc<UiResources>) -> bool {
-        Arc::ptr_eq(&self.snapshot, snapshot)
+        self.snapshot.same_static_resources(snapshot)
     }
 
     pub(super) fn new(

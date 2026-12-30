@@ -3,47 +3,84 @@ use super::*;
 pub(super) const PLAN_CACHE_MIN_CAPACITY: usize = 32;
 
 /// LRU cache of compiled frame plans sized for active multi-target working sets.
-pub(super) struct FramePlanCache<T> {
-    entries: Vec<Arc<T>>,
+pub(super) struct FramePlanCache<K, V = K> {
+    slots: HashMap<Arc<K>, usize>,
+    entries: Vec<Entry<K, V>>,
+    oldest: Option<usize>,
+    newest: Option<usize>,
     capacity: usize,
 }
-
-impl<T> Default for FramePlanCache<T> {
+struct Entry<K, V> {
+    key: Arc<K>,
+    plan: Arc<V>,
+    older: Option<usize>,
+    newer: Option<usize>,
+}
+impl<K, V> Default for FramePlanCache<K, V> {
     fn default() -> Self {
-        Self::with_capacity(PLAN_CACHE_MIN_CAPACITY)
+        Self {
+            slots: HashMap::new(),
+            entries: Vec::new(),
+            oldest: None,
+            newest: None,
+            capacity: PLAN_CACHE_MIN_CAPACITY,
+        }
     }
 }
-
-impl<T> FramePlanCache<T> {
-    pub(super) fn with_capacity(capacity: usize) -> Self {
-        Self {
-            entries: Vec::new(),
-            capacity: capacity.max(1),
-        }
-    }
-
+impl<K: Eq + std::hash::Hash, V> FramePlanCache<K, V> {
     pub(super) fn ensure_capacity(&mut self, active_targets: usize) {
-        self.capacity = self
-            .capacity
-            .max(active_targets.max(PLAN_CACHE_MIN_CAPACITY));
+        self.capacity = self.capacity.max(active_targets);
     }
-
-    pub(super) fn get(&mut self, mut matches: impl FnMut(&T) -> bool) -> Option<Arc<T>> {
-        let index = self.entries.iter().position(|entry| matches(entry))?;
-        // Promote the hit to MRU (back) so eviction drops the least-recently-used plan.
-        if index + 1 < self.entries.len() {
-            self.entries[index..].rotate_left(1);
+    fn promote(&mut self, slot: usize) {
+        if self.newest == Some(slot) {
+            return;
         }
-        self.entries.last().map(Arc::clone)
-    }
-
-    pub(super) fn insert(&mut self, plan: Arc<T>) {
-        while self.entries.len() >= self.capacity {
-            self.entries.remove(0);
+        let Entry { older, newer, .. } = self.entries[slot];
+        if let Some(i) = older {
+            self.entries[i].newer = newer;
         }
-        self.entries.push(plan);
+        if let Some(i) = newer {
+            self.entries[i].older = older;
+        }
+        if self.oldest == Some(slot) {
+            self.oldest = newer;
+        }
+        if let Some(i) = self.newest {
+            self.entries[i].newer = Some(slot);
+        }
+        self.entries[slot].older = self.newest;
+        self.entries[slot].newer = None;
+        self.oldest.get_or_insert(slot);
+        self.newest = Some(slot);
     }
-
+    pub(super) fn get(&mut self, key: &K) -> Option<Arc<V>> {
+        let slot = *self.slots.get(key)?;
+        self.promote(slot);
+        Some(self.entries[slot].plan.clone())
+    }
+    pub(super) fn insert(&mut self, key: Arc<K>, plan: Arc<V>) {
+        let slot = if let Some(&slot) = self.slots.get(&key) {
+            self.entries[slot].plan = plan;
+            slot
+        } else if self.entries.len() == self.capacity {
+            let slot = self.oldest.expect("full cache");
+            let entry = &mut self.entries[slot];
+            self.slots.remove(&entry.key);
+            entry.key = key.clone();
+            entry.plan = plan;
+            slot
+        } else {
+            self.entries.push(Entry {
+                key: key.clone(),
+                plan,
+                older: None,
+                newer: None,
+            });
+            self.entries.len() - 1
+        };
+        self.slots.insert(key, slot);
+        self.promote(slot);
+    }
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.entries.len()
@@ -57,6 +94,7 @@ impl Renderer {
         world: &World,
         frame: &RenderFrame,
     ) -> Result<Option<Vec<RenderFramePacket>>, WgpuRenderError> {
+        self.cancel_extraction();
         let context = self.context.clone();
         let _owner = context.owner()?;
         let frames: Vec<_> = frame.packets().iter().collect();
@@ -154,7 +192,7 @@ impl Renderer {
             submission,
             requirements,
         )?;
-        if let Some(plan) = self.plans.get(|plan| plan.declaration == declaration) {
+        if let Some(plan) = self.plans.get(&declaration) {
             return Ok(TargetPlan::Graph(plan));
         }
         let plan = declaration.compile()?;
@@ -162,7 +200,8 @@ impl Renderer {
             slot.validate_on(&self.context)?;
         }
         let plan = Arc::new(plan);
-        self.plans.insert(Arc::clone(&plan));
+        self.plans
+            .insert(plan.declaration.clone(), Arc::clone(&plan));
         Ok(TargetPlan::Graph(plan))
     }
 
@@ -188,6 +227,7 @@ impl Renderer {
         requirements: &HashMap<RenderTarget, FrameRequirements>,
     ) -> Result<Option<FrameImageOrder>, WgpuRenderError> {
         let mut reads = Vec::new();
+        let mut seen = HashSet::new();
         for frame in packets.clone() {
             if let RenderFrameTarget::Image(image) = frame.target()
                 && let Some(entry) = self.passes.producers.get_mut(&image.image())
@@ -217,7 +257,7 @@ impl Renderer {
                 &requirements[&consumer].shared_consumers,
                 |producer| {
                     let dependency = RenderTargetDependency { producer, consumer };
-                    if !reads.contains(&dependency) {
+                    if seen.insert(dependency) {
                         reads.push(dependency);
                     }
                 },

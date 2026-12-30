@@ -569,7 +569,7 @@ pub struct DesktopPresentationDriver {
     #[cfg(all(feature = "timestamp-support", not(target_family = "wasm")))]
     stats: Option<PresentationStats>,
     device: DeviceLifecycle,
-    recovery_passes: Option<RenderPassRegistry>,
+    transition: crate::device::DeviceTransition,
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     surface_retirement: Option<std::sync::mpsc::Receiver<bool>>,
     wake: Option<WinitMaintenanceWake>,
@@ -579,41 +579,9 @@ pub struct DesktopPresentationDriver {
     pending_registration_error: Option<(String, DesktopErrorKind)>,
     #[cfg(not(target_family = "wasm"))]
     pipeline_cache: Option<PipelineCacheConfig>,
-    #[cfg(not(target_family = "wasm"))]
-    cache_flush: DesktopPipelineCacheFlushGuard,
+
     #[cfg(target_arch = "wasm32")]
     web: web::WebPresentation,
-}
-
-#[cfg(not(target_family = "wasm"))]
-#[derive(Default)]
-struct DesktopPipelineCacheFlushGuard(Option<GpuContext>);
-
-#[cfg(not(target_family = "wasm"))]
-impl DesktopPipelineCacheFlushGuard {
-    fn track(&mut self, context: GpuContext) {
-        self.0 = Some(context);
-    }
-
-    fn flush_and_clear(&mut self, fallback: Option<&GpuContext>) {
-        let tracked = self.0.take();
-        if let Some(context) = tracked.as_ref().or(fallback)
-            && !context.is_lost()
-        {
-            context.flush_pipeline_cache_best_effort("desktop");
-        }
-    }
-
-    fn clear(&mut self) {
-        self.0 = None;
-    }
-}
-
-#[cfg(not(target_family = "wasm"))]
-impl Drop for DesktopPipelineCacheFlushGuard {
-    fn drop(&mut self) {
-        self.flush_and_clear(None);
-    }
 }
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -762,7 +730,7 @@ impl DesktopPresentationDriver {
         let Some(worker) = &mut self.worker else {
             return Ok(());
         };
-        let Some(reply) = worker.flush_and_sync().map_err(desktop_error)? else {
+        let Some(mut reply) = worker.flush_and_sync().map_err(desktop_error)? else {
             return Ok(());
         };
         let state = self.pending.take().expect("outstanding presentation");
@@ -775,7 +743,7 @@ impl DesktopPresentationDriver {
             outcomes.push((id, extent, (mode, permit, done.result)));
         }
         self.renderer = Some(reply.renderer);
-        if let Ok(output) = &reply.output {
+        if let Ok(output) = &mut reply.output {
             self.renderer
                 .as_mut()
                 .unwrap()
@@ -1025,7 +993,7 @@ impl DesktopPresentationDriver {
             .renderer
             .as_ref()
             .map(Renderer::passes)
-            .or(self.recovery_passes.as_ref())
+            .or(self.transition.passes())
             .or_else(|| world.get_non_send::<RenderPassRegistry>());
         let Some(frame) =
             capture_desktop_frame(world, generation, index, windows.iter(world), passes)
@@ -1597,17 +1565,15 @@ impl DesktopPresentationDriver {
                 _ => None,
             })
             .collect();
-        let mut reconfigure = Vec::new();
         let mut image_retry_kind = RetryKind::Surface;
         let now = Instant::now();
         let renderer = self.renderer.as_mut().expect("reclaimed renderer");
-        let context = renderer.context().clone();
         #[cfg(not(feature = "gpu-resource-stats"))]
         let _ = present_wait_ns;
         let mut retry_first_frame = false;
         let mut presented = Vec::new();
         match (rendered, acquired) {
-            (Some(Ok(output)), acquired) => {
+            (Some(Ok(mut output)), acquired) => {
                 let deferred = &output.report.needs_fresh_extraction;
                 images.retain(|image| !deferred.contains(&RenderTarget::Image(*image)));
                 for (packet, _) in &output.images {
@@ -1617,11 +1583,9 @@ impl DesktopPresentationDriver {
                 for (id, extent, acquired) in acquired {
                     let Some(stamp) = output.report.presentation_stamp(packets[&id].1.target())
                     else {
-                        // Dropping an acquired Vulkan swapchain image without presenting leaks a
-                        // swapchain slot until the surface is reconfigured (wgpu#5723). Keep the
-                        // last completed presentation intact while forcing a clean reconfigure.
-                        reconfigure.push(id);
-                        if !deferred.contains(&RenderTarget::Window(id)) {
+                        if deferred.contains(&RenderTarget::Window(id)) {
+                            invalidated.push(id);
+                        } else {
                             busy.push(id);
                             image_retry_kind = RetryKind::GpuBusy;
                         }
@@ -1644,11 +1608,6 @@ impl DesktopPresentationDriver {
                         }
                         outcome => {
                             renderer.passes_mut().discard_window_submission(id, stamp);
-                            // Only Vulkan needs the discard workaround for an
-                            // acquired texture rejected by the presentation fence.
-                            if context.adapter().get_info().backend == wgpu::Backend::Vulkan {
-                                reconfigure.push(id);
-                            }
                             match outcome {
                                 Ok(_) => invalidated.push(id),
                                 Err(WgpuRenderError::GpuBoundaryBusy) => busy.push(id),
@@ -1700,10 +1659,18 @@ impl DesktopPresentationDriver {
                         invalidated.push(id);
                         continue;
                     }
-                    renderer
-                        .passes_mut()
-                        .on_presented(world, packet)
-                        .map_err(desktop_error)?;
+                    if let Err(error) =
+                        renderer.present_window(world, &mut output.report, input.target())
+                    {
+                        input.finish_submission(world, false);
+                        world.resource::<Lifecycle>().withdraw_presentation(stamp);
+                        self.clear_display(world, handles, id);
+                        return Err(desktop_error(error));
+                    }
+                    let packet = output
+                        .report
+                        .presented_packet(input.target())
+                        .expect("committed window");
                     publish_ime(world, handles, stamp);
                     publish_managed_world_frame(
                         world,
@@ -1762,7 +1729,6 @@ impl DesktopPresentationDriver {
                 if acquire_called {
                     for (id, _, _) in acquired {
                         busy.push(id);
-                        reconfigure.push(id);
                     }
                 } else {
                     busy.extend(configured.iter().map(|&(id, _, _)| id));
@@ -1771,17 +1737,14 @@ impl DesktopPresentationDriver {
             (Some(Err(error @ (WgpuRenderError::Device(_) | WgpuRenderError::DeviceLost))), _) => {
                 return Err(desktop_error(error));
             }
-            (Some(Err(error)), acquired) => {
-                reconfigure.extend(acquired.into_iter().map(|(id, _, _)| id));
+            (Some(Err(error)), _) => {
                 images.clear();
                 if let Some(packet) = frame.packets().first() {
                     packet.finish_submission(world, false);
                 }
                 record_wgpu_error(world, &error);
             }
-            (None, acquired) => {
-                reconfigure.extend(acquired.into_iter().map(|(id, _, _)| id));
-            }
+            (None, _) => {}
         }
         #[cfg(not(target_arch = "wasm32"))]
         let image_retry_interval = match image_retry_kind {
@@ -1815,15 +1778,6 @@ impl DesktopPresentationDriver {
         for id in invalidated {
             self.clear_display(world, handles, id);
         }
-        for id in reconfigure {
-            if let Some(surface) = self
-                .surfaces
-                .get_mut(&id)
-                .and_then(|slot| slot.surface.as_mut())
-            {
-                surface.mark_reconfigure();
-            }
-        }
         for id in detached {
             surface_lost(world.resource::<Lifecycle>(), id)?;
             self.clear_display(world, handles, id);
@@ -1852,8 +1806,8 @@ impl DesktopPresentationDriver {
             );
         }
         if let Some(passes) = self
-            .recovery_passes
-            .as_ref()
+            .transition
+            .passes()
             .or_else(|| world.get_non_send::<RenderPassRegistry>())
             && let Some(config) = &mut requirements.pipeline_cache
         {
@@ -2004,8 +1958,7 @@ impl DesktopPresentationDriver {
         if !self.device.install(context.epoch()) {
             return Ok(false);
         }
-        #[cfg(not(target_family = "wasm"))]
-        self.cache_flush.track(context.clone());
+
         #[cfg(all(feature = "timestamp-support", not(target_family = "wasm")))]
         if render_stats_enabled() {
             let info = context.adapter().get_info();
@@ -2022,11 +1975,7 @@ impl DesktopPresentationDriver {
             });
         }
         self.startup.enter(StartupPhase::ResourceUpload);
-        crate::install_render_config(world, &context);
-        let mut renderer = Renderer::new(context);
-        if let Some(passes) = self.recovery_passes.take() {
-            *renderer.passes_mut() = passes;
-        }
+        let mut renderer = self.transition.install(world, context);
         // The driver receives the world only after RuntimeInstance::start runs Startup.
         renderer.adopt_passes(world).map_err(desktop_error)?;
         self.renderer = Some(renderer);
@@ -2222,22 +2171,20 @@ impl DesktopPresentationDriver {
             })
             .map_err(desktop_error)?;
         self.device.lose(epoch);
-        #[cfg(not(target_family = "wasm"))]
-        self.cache_flush.clear();
-        context.retire().map_err(desktop_error)?;
-        self.device.retire(epoch);
+
         record_wgpu_error(world, &WgpuRenderError::DeviceLost);
         let windows: Vec<_> = self.surfaces.keys().copied().collect();
         for window in windows {
             self.clear_display(world, handles, window);
         }
         self.image_retries.clear();
-        self.recovery_passes = self.renderer.take().map(|mut renderer| {
-            #[cfg(feature = "gpu-resource-stats")]
-            renderer.retire_telemetry(world);
-            renderer.passes_mut().revoke_image_presentations(world);
-            renderer.retire_lost()
-        });
+        if let Some(renderer) = &mut self.renderer {
+            self.transition
+                .retire(world, renderer)
+                .map_err(desktop_error)?;
+        }
+        self.device.retire(epoch);
+        self.renderer = None;
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         {
             let surfaces: Vec<_> = self
@@ -2269,8 +2216,6 @@ impl DesktopPresentationDriver {
             }
             drop(context);
         }
-        world.insert_resource(GpuTelemetry::default());
-        world.insert_resource(RenderShaderErrors::default());
         self.device.restart(epoch);
         #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         world
@@ -2472,7 +2417,7 @@ impl WinitPresentationDriver for DesktopPresentationDriver {
                 Err(error) => completion = completion.and(Err(desktop_error(error))),
             }
             #[cfg(not(target_family = "wasm"))]
-            self.cache_flush.flush_and_clear(Some(renderer.context()));
+            self.transition.flush();
             renderer.context().retire().map_err(desktop_error)?;
         }
         if runtime.state() != RuntimeState::Stopped {
@@ -2493,7 +2438,7 @@ impl WinitPresentationDriver for DesktopPresentationDriver {
             }
         }
         self.renderer = None;
-        self.recovery_passes = None;
+        self.transition = Default::default();
         self.device.close();
         completion.map(|()| true)
     }

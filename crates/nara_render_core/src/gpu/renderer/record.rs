@@ -67,6 +67,12 @@ impl RecordingInputs for &World {
     }
 }
 
+#[derive(Default)]
+pub(super) struct RecordedOutputs {
+    pub images: Vec<(RenderImagePacket, WgpuImageOutput)>,
+    pub bindings: crate::frame::RecordedImages,
+    pub allocations: HashSet<crate::gpu::GpuAllocationId>,
+}
 impl Renderer {
     pub(super) fn record_target(
         &mut self,
@@ -74,10 +80,12 @@ impl Renderer {
         frame: &RenderInput,
         target: Option<RenderTargetView<'_>>,
         (plan, submission): (&TargetPlan, &SubmissionBindings),
-        images: &mut Vec<(RenderImagePacket, WgpuImageOutput)>,
+        outputs: &mut RecordedOutputs,
         recording: &mut SubmissionRecording<'_>,
     ) -> Result<(usize, usize, usize), WgpuRenderError> {
         nara_app::profile_scope!("nara.render.record");
+        let images = &mut outputs.images;
+        let recorded = &outputs.bindings;
         let plan = match plan {
             TargetPlan::Graph(graph) => graph,
             TargetPlan::Producer(plan) => {
@@ -121,9 +129,7 @@ impl Renderer {
                             || context
                                 .committed
                                 .is_some_and(|old| Arc::ptr_eq(&old.0, &output.0))
-                            || images
-                                .iter()
-                                .any(|(_, other)| Arc::ptr_eq(&other.0, &output.0))
+                            || outputs.allocations.contains(&output.allocation_id())
                         {
                             return Err(WgpuRenderError::InvalidTarget(
                                 "producer returned an invalid fresh output",
@@ -191,13 +197,13 @@ impl Renderer {
         let scene_target = bindings.scene_target()?;
         let mut packet = frame.packet.clone();
         if !packet.image_inputs().is_empty() {
-            crate::frame::bind_recorded_images(&mut packet, images);
+            crate::frame::bind_recorded_images(&mut packet, recorded);
         }
         let views = packet.views();
         let mut pipeline_frames = frame.scoped.clone();
         for scoped in pipeline_frames.values_mut() {
             if !scoped.image_inputs().is_empty() {
-                crate::frame::bind_recorded_images(scoped, images);
+                crate::frame::bind_recorded_images(scoped, recorded);
             }
         }
         #[cfg(not(target_family = "wasm"))]
@@ -676,8 +682,16 @@ fn parallel_threshold_and_mode_are_sampled_per_submission() {
         let job = renderer
             .extract_pipelined_frame(&world, &frame, &[])
             .unwrap();
+        let mut foreign = Renderer::new(renderer.context().clone());
+        assert!(matches!(
+            foreign.execute_extracted_frame(job),
+            Err(WgpuRenderError::StaleExtraction)
+        ));
+        let job = renderer
+            .extract_pipelined_frame(&world, &frame, &[])
+            .unwrap();
         let transfer = renderer.into_thread_renderer();
-        let (transfer, output) = std::thread::spawn(move || {
+        let (transfer, mut output) = std::thread::spawn(move || {
             let mut renderer = transfer.unpack();
             let output = renderer.execute_extracted_frame(job).unwrap();
             (renderer.into_thread_renderer(), output)
@@ -685,7 +699,7 @@ fn parallel_threshold_and_mode_are_sampled_per_submission() {
         .join()
         .unwrap();
         let mut renderer = transfer.unpack();
-        renderer.finish_pipelined_output(&mut world, &output);
+        renderer.finish_pipelined_output(&mut world, &mut output);
         assert_eq!(
             output.report.threading_status.effective,
             RenderThreadingMode::Pipelined
@@ -694,6 +708,35 @@ fn parallel_threshold_and_mode_are_sampled_per_submission() {
         assert_eq!(output.images.len(), 1);
         renderer.poll_gpu().unwrap();
         renderer.check_errors().unwrap();
+        use crate::gpu::post_process::{
+            PostProcessPass, PostProcessPassTransfer, PostProcessStage, transfer_post_process,
+        };
+        struct Effect;
+        impl PostProcessPass for Effect {
+            fn pipelined_transfer(&self) -> Option<PostProcessPassTransfer> {
+                Some(transfer_post_process::<Self>)
+            }
+            fn record(
+                &mut self,
+                _: &mut RenderPassContext<'_>,
+                _: crate::gpu::GraphPass<'_>,
+            ) -> Result<(), WgpuRenderError> {
+                panic!("stale effect recorded")
+            }
+        }
+        let id = crate::graph::PassId("test.effect");
+        renderer
+            .passes_mut()
+            .register_post_process(id, PostProcessStage::AfterToneMapping, Effect)
+            .unwrap();
+        let job = renderer
+            .extract_pipelined_frame(&world, &frame, &[])
+            .unwrap();
+        renderer.passes_mut().remove_post_process(id).unwrap();
+        assert!(matches!(
+            renderer.execute_extracted_frame(job),
+            Err(WgpuRenderError::StaleExtraction)
+        ));
         renderer
             .passes_mut()
             .remove_view_pass(ViewPipelineId::RENDER_2D)

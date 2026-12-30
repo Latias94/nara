@@ -33,6 +33,7 @@ pub(crate) struct WorldUiRoutes {
     seats: (InputSeatId, UiInputSeats),
     active: BTreeMap<(WindowId, InputSeatId, Pointer), Route>,
     stale: BTreeMap<WindowId, RenderPresentationStamp>,
+    retired: BTreeSet<WindowId>,
     dirty_cursors: BTreeSet<WindowId>,
     navigation: BTreeMap<(WindowId, InputSeatId), NavigationRoute>,
     ime_windows: BTreeSet<WindowId>,
@@ -83,15 +84,17 @@ impl WorldUiRoutes {
         self.navigation.remove(&(window, seat));
     }
     pub(crate) fn window_focused(&self, window: WindowId, native_focused: bool) -> bool {
-        self.window_focus
-            .get(&window)
-            .map_or(native_focused, |&(effective, last_native)| {
-                if last_native != native_focused {
-                    native_focused
-                } else {
-                    effective
-                }
-            })
+        !self.retired.contains(&window)
+            && self
+                .window_focus
+                .get(&window)
+                .map_or(native_focused, |&(effective, last_native)| {
+                    if last_native != native_focused {
+                        native_focused
+                    } else {
+                        effective
+                    }
+                })
     }
 
     #[cfg(test)]
@@ -222,6 +225,7 @@ pub(super) fn route_world_ui(
         seats: old_seats,
         active,
         stale,
+        retired,
         dirty_cursors,
         navigation,
         ime_windows,
@@ -278,6 +282,18 @@ pub(super) fn route_world_ui(
     for (window, ..) in &windows {
         seen_windows.insert(window.id);
         let native = window.focused;
+        if retired.contains(&window.id)
+            && !stale.contains_key(&window.id)
+            && (projection.pointer.presentation_stamp(window.id).is_some()
+                || surfaces.values().any(|s| {
+                    s.screen_owner == Some(window.id)
+                        && s.routing.endpoint_available()
+                        && s.presented.is_some()
+                }))
+        {
+            retired.remove(&window.id);
+            window_focus.insert(window.id, (native, native));
+        }
         window_focus
             .entry(window.id)
             .and_modify(|(effective, last_native)| {
@@ -288,6 +304,7 @@ pub(super) fn route_world_ui(
             })
             .or_insert((native, native));
     }
+    retired.retain(|id| seen_windows.contains(id));
     window_focus.retain(|id, _| seen_windows.contains(id));
     for index in 0..input.edges().len() {
         use nara_input::{TouchKey, TouchOwner, UiRouteToken};
@@ -331,6 +348,7 @@ pub(super) fn route_world_ui(
         if let InputEdgeKind::Window(event) = edge.kind {
             if event == InputWindowEvent::ApplicationSuspended {
                 for (&id, (effective, _)) in window_focus.iter_mut() {
+                    retired.insert(id);
                     *effective = false;
                     if let Some(stamp) = projection.pointer.presentation_stamp(id) {
                         stale.insert(id, stamp);
@@ -374,6 +392,9 @@ pub(super) fn route_world_ui(
                     | InputWindowEvent::SurfaceRetired
             );
             if lost {
+                if event == InputWindowEvent::SurfaceRetired {
+                    retired.insert(window);
+                }
                 let native = windows
                     .iter()
                     .any(|(candidate, ..)| candidate.id == window && candidate.focused);
@@ -408,15 +429,16 @@ pub(super) fn route_world_ui(
             controls.after_world(&mut input, index, None);
             continue;
         }
-        let focused = window_focus
-            .entry(window)
-            .or_insert_with(|| {
-                let native = windows
-                    .iter()
-                    .any(|(candidate, ..)| candidate.id == window && candidate.focused);
-                (native, native)
-            })
-            .0;
+        let focused = !retired.contains(&window)
+            && window_focus
+                .entry(window)
+                .or_insert_with(|| {
+                    let native = windows
+                        .iter()
+                        .any(|(candidate, ..)| candidate.id == window && candidate.focused);
+                    (native, native)
+                })
+                .0;
         let world_stamp = projection
             .pointer
             .presentation_stamp(window)
@@ -671,9 +693,10 @@ pub(super) fn route_world_ui(
     let mut detached = ui.detached_routes.borrow_mut();
     for (window, mut hint, mut ime, mut client) in &mut windows {
         let window_id = window.id;
-        let focused = window_focus
-            .get(&window_id)
-            .map_or(window.focused, |&(effective, _)| effective);
+        let focused = !retired.contains(&window_id)
+            && window_focus
+                .get(&window_id)
+                .map_or(window.focused, |&(effective, _)| effective);
         let world_stamp = projection
             .pointer
             .presentation_stamp(window_id)
