@@ -2598,9 +2598,9 @@ GAMEPLAY_BANS = re.compile(
     rf"{SHIPPING_ASSET_BANS.pattern}|{UI_PACKAGE_PATTERN}|{STOCK_NET_BANS.pattern}|"
     r"^(?:wgpu(?:-.*)?|winit|web-sys|nara_(?:window|render_.*|physics.*|world_.*|nav|ai|audio|ui|input|save|narrative))$"
 )
-# SHA-256 of sorted unique JSON tuples audited in Wave 123 (spine2d 0.7.0; zero added external crates over Wave 120).
+# SHA-256 of sorted unique JSON tuples audited in Wave 123 (spine2d 0.7.0, zbus 5.19.2/6.11.0, zvariant 5.15.2; zero added external crates).
 GAMEPLAY_LOCKS = {
-    "Cargo.lock": (796, "612c213b87c29aec186f70cca9096924cd3f89bf5a76c6b5777c83cd805ef9bf"),
+    "Cargo.lock": (796, "94013c4570313fd59efc8f3262746c5aae894d1ad09af6269cd1364d308d3e6d"),
     # 2D Cook reuses the workspace base64 0.23.1 identity for Tiled data.
     "reference-game/Cargo.lock": (528, "cb0c4f1b1574052e131cf48962cc1808202de5735fcd02fdee8615971f0e5050"),
     "reference-game-3d/Cargo.lock": (549, "30bf5d646e0551c3d29355cd7b390891715d2a1dec6879ac0233725ea6b63100"),

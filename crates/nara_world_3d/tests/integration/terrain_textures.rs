@@ -695,13 +695,20 @@ fn terrain_streamable_d2_array_mip_stepping_and_gl_guard() {
         .unwrap();
     // Frame 3 (far): prepares automatic desired_mip = 2 for Frame 4.
     let _ = probe.render(&world);
-    // Frame 4 (far): pre-consumer migration commits demotion to tail mip 2 (0 extra CPU decodes)
-    // and keeps automatic demand at mip 2 so Frame 5 renders the demoted tail with 0 allocations.
+    // Frames 4..=6 (far): D2Array honors MipStreamingConfig::minimal_test().demote_grace_frames (4),
+    // holding the promoted mip across the first 3 coarse-demand frames to prevent thrashing.
+    for _ in 0..3 {
+        let _ = probe.render(&world);
+        assert_eq!(probe.renderer.mip_residency_stats().demotions, 0);
+    }
+    // Frame 7 (far): 4th consecutive coarse-demand frame commits demotion to tail mip 2
+    // (0 extra CPU decodes) and keeps automatic demand at mip 2 so Frame 8 renders the demoted tail
+    // with 0 allocations.
     let _ = probe.render(&world);
     assert_eq!(mip0_decodes.load(Ordering::Relaxed), 1);
     assert_eq!(probe.renderer.mip_residency_stats().demotions, 1);
     let _ = layer_hash;
-    // Frame 5 (close): renders the already-committed demoted Blue tail with 0 texture creations!
+    // Frame 8 (close): renders the already-committed demoted Blue tail with 0 texture creations!
     probe.mapping = close_mapping;
     let (demoted_px, work_demoted) = probe.render(&world);
     let demoted_sample = probe.pixel(&demoted_px, 1.0, 1.0);
