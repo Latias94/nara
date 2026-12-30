@@ -3,6 +3,21 @@ use nara_app::FixedTime;
 use nara_ecs::{Allow, bevy_ecs::world::WorldId};
 use nara_physics3d::PhysicsCheckpoint3d;
 
+/// Solver snapshot paired with the fixed boundary that produced it.
+pub struct GridPhysicsCheckpoint3d {
+    world: WorldId,
+    tick: u64,
+    solver: PhysicsCheckpoint3d,
+}
+impl GridPhysicsCheckpoint3d {
+    pub fn tick(&self) -> u64 {
+        self.tick
+    }
+    pub fn solver(&self) -> &PhysicsCheckpoint3d {
+        &self.solver
+    }
+}
+
 struct SavedMap {
     map: GridMap3d,
     transform: Transform,
@@ -18,6 +33,8 @@ pub struct GridMapColliderCheckpoint3d {
     world: WorldId,
     tick: u64,
     maps: BTreeMap<Entity, SavedMap>,
+    #[cfg(feature = "nav")]
+    nav: crate::nav::checkpoint::NavCheckpoint,
 }
 
 fn owners(world: &World) -> BTreeSet<Entity> {
@@ -64,19 +81,27 @@ impl GridMapColliderCheckpoint3d {
         Self {
             world: world.id(),
             tick: world.resource::<FixedTime>().tick(),
+            #[cfg(feature = "nav")]
+            nav: crate::nav::checkpoint::NavCheckpoint::capture(world, maps.keys().copied()),
             maps,
         }
     }
 
-    pub fn capture_pair(world: &World) -> Result<(Self, PhysicsCheckpoint3d), GridColliderError3d> {
+    pub fn capture_pair(
+        world: &World,
+    ) -> Result<(Self, GridPhysicsCheckpoint3d), GridColliderError3d> {
         let solver = world
             .get_resource::<PhysicsWorld3d>()
             .ok_or(GridColliderError3d::MissingPhysics)?;
         Ok((
             Self::capture(world),
-            solver
-                .try_capture_checkpoint()
-                .map_err(GridColliderError3d::Physics)?,
+            GridPhysicsCheckpoint3d {
+                world: world.id(),
+                tick: world.resource::<FixedTime>().tick(),
+                solver: solver
+                    .try_capture_checkpoint()
+                    .map_err(GridColliderError3d::Physics)?,
+            },
         ))
     }
 
@@ -84,14 +109,23 @@ impl GridMapColliderCheckpoint3d {
         self.restore_inner(world, None)
     }
 
-    /// Preflight every owner, retained slot and epoch before attempting the
-    /// fallible solver restore. Only infallible ECS writes follow its success.
+    /// Preflight every owner, slot and epoch, verify a disposable solver and
+    /// decide the owned tile replacement before installing the restored state.
     pub fn restore_pair(
         &self,
         world: &mut World,
-        physics: &PhysicsCheckpoint3d,
+        physics: &GridPhysicsCheckpoint3d,
     ) -> Result<(), GridColliderError3d> {
-        self.restore_inner(world, Some(physics))
+        if self.tick != physics.tick {
+            return Err(GridColliderError3d::CheckpointTickMismatch {
+                grid: self.tick,
+                physics: physics.tick,
+            });
+        }
+        if physics.world != self.world {
+            return Err(GridColliderError3d::WrongWorld);
+        }
+        self.restore_inner(world, Some(&physics.solver))
     }
 
     fn restore_inner(
@@ -139,12 +173,29 @@ impl GridMapColliderCheckpoint3d {
             }
             staged.push((owner, saved, map, state));
         }
-        if let Some(cp) = physics {
-            world
-                .get_resource_mut::<PhysicsWorld3d>()
+        // Validate into a disposable solver. A conflict or a busy tile transaction
+        // must leave the live solver, ECS and committed tile set untouched.
+        let solver = if let Some(cp) = physics {
+            let backend = world
+                .get_resource::<PhysicsWorld3d>()
                 .ok_or(GridColliderError3d::MissingPhysics)?
+                .backend();
+            let mut solver =
+                PhysicsWorld3d::try_with_backend(backend).map_err(GridColliderError3d::Physics)?;
+            solver
                 .try_restore_checkpoint(cp)
                 .map_err(GridColliderError3d::Physics)?;
+            Some(solver)
+        } else {
+            None
+        };
+        #[cfg(feature = "nav")]
+        let installed = self
+            .nav
+            .restore_tiles(world)
+            .map_err(GridColliderError3d::Navigation)?;
+        if let Some(solver) = solver {
+            *world.resource_mut::<PhysicsWorld3d>() = solver;
         }
         for (owner, saved, map, mut state) in staged {
             for slot in state.slots.values() {
@@ -165,6 +216,15 @@ impl GridMapColliderCheckpoint3d {
                 .get_ref::<GridKitCollisionProxies>()
                 .map(|p| p.last_changed());
             entity.insert((map, state, saved.transform));
+            #[cfg(feature = "nav")]
+            self.nav.restore_state(world, owner, &installed);
+        }
+        #[cfg(feature = "nav")]
+        if let Some(mut owners) = world.get_resource_mut::<crate::nav::GridMapNavOwners3d>() {
+            *owners = installed;
+        }
+        if let Some(mut gate) = world.get_resource_mut::<GridMapSimCommitGate3d>() {
+            gate.rejected.clear();
         }
         if let Some(mut diagnostics) = world.get_resource_mut::<GridColliderDiagnostics3d>() {
             diagnostics.rejected = None;

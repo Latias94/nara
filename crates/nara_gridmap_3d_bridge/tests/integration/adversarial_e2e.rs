@@ -269,3 +269,315 @@ fn floating_origin_preserves_tiles_meshes_and_local_dda() {
     assert_eq!(hit.coord, P::new(16, 2, 2));
     assert!((hit.distance - 50.25).abs() < 1e-4);
 }
+
+fn destroy(app: &mut App, owner: Entity) {
+    let mut map = app
+        .world_mut()
+        .unwrap()
+        .get_mut::<GridMap3d>(owner)
+        .unwrap();
+    GridMap3dPatch::new()
+        .clear_cell(&map, P::new(16, 1, 2))
+        .unwrap()
+        .apply(&mut map)
+        .unwrap();
+}
+
+fn assert_gate_queries(app: &App, owner: Entity, present: bool) {
+    let world = app.world();
+    let point = Vec3::new(16.5, 4., 2.5);
+    assert_eq!(
+        world
+            .resource::<TiledNavMesh3d>()
+            .find_nearest_point(point, 0.05)
+            .is_some(),
+        present
+    );
+    let state = world.get::<GridMapTacticalState>(owner).unwrap();
+    assert_eq!(
+        state
+            .graph
+            .span(TacticalSpanId {
+                column: ColumnCoord { a: 16, b: 2 },
+                floor_substeps: 32
+            })
+            .is_some(),
+        present
+    );
+    assert_eq!(
+        world
+            .resource::<PhysicsWorld3d>()
+            .cast_ray(point + Vec3::Y, Vec3::NEG_Y, 6., Default::default())
+            .unwrap()
+            .is_some(),
+        present
+    );
+}
+
+#[test]
+fn mismatched_pair_is_inert_and_repeated_restore_is_immediately_queryable() {
+    let (mut app, owner) = gate(Physics3dPlugin::default_backend());
+    let (checkpoint, solver) = GridMapColliderCheckpoint3d::capture_pair(app.world()).unwrap();
+    for _ in 0..3 {
+        destroy(&mut app, owner);
+        settle(&mut app);
+        assert_gate_queries(&app, owner, false);
+        let (_, wrong) = GridMapColliderCheckpoint3d::capture_pair(app.world()).unwrap();
+        let epoch = app
+            .world()
+            .get::<GridMap3d>(owner)
+            .unwrap()
+            .publication_epoch();
+        assert!(
+            matches!(checkpoint.restore_pair(app.world_mut().unwrap(),&wrong), Err(GridColliderError3d::CheckpointTickMismatch{grid,physics}) if grid == checkpoint.tick() && physics == wrong.tick())
+        );
+        assert_gate_queries(&app, owner, false);
+        assert_eq!(
+            epoch,
+            app.world()
+                .get::<GridMap3d>(owner)
+                .unwrap()
+                .publication_epoch()
+        );
+        checkpoint
+            .restore_pair(app.world_mut().unwrap(), &solver)
+            .unwrap();
+        assert_gate_queries(&app, owner, true);
+        let state = app.world().get::<GridMapTacticalState>(owner).unwrap();
+        assert_eq!(state.generation, 1);
+        assert!(state.last_error.is_none());
+        assert_eq!(
+            state.token(C::default()),
+            Some(
+                &app.world()
+                    .get::<GridMap3d>(owner)
+                    .unwrap()
+                    .publication_token(C::default())
+                    .unwrap()
+            )
+        );
+    }
+}
+
+#[test]
+fn invalid_slab_blocks_bridge_withdrawal_in_both_domains() {
+    let (mut app, owner) = gate(Physics3dPlugin::default_backend());
+    destroy(&mut app, owner);
+    let mut map = app
+        .world_mut()
+        .unwrap()
+        .get_mut::<GridMap3d>(owner)
+        .unwrap();
+    let id = PaletteId::new(2).unwrap();
+    map.insert_palette_entry(GridPaletteEntry::new(
+        id,
+        "thin",
+        GridBlockShape::Slab { height: 0.004 },
+    ))
+    .unwrap();
+    GridMap3dPatch::new()
+        .set_cell(&map, P::new(40, 0, 2), GridCellValue::new(id))
+        .unwrap()
+        .apply(&mut map)
+        .unwrap();
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    assert!(matches!(
+        app.world().resource::<GridColliderDiagnostics3d>().rejected,
+        Some((
+            _,
+            GridColliderError3d::Geometry(GridMap3dError::InvalidGeometry(_))
+        ))
+    ));
+    assert_gate_queries(&app, owner, true);
+    assert_eq!(
+        app.world()
+            .get::<GridMapTacticalState>(owner)
+            .unwrap()
+            .generation,
+        1
+    );
+}
+
+#[test]
+fn foreign_nav_tile_blocks_collider_withdrawal_until_released() {
+    use nara_nav::{NavMesh3dAsset, NavMeshTile3d, NavTileCoord};
+    let (mut app, owner) = gate(Physics3dPlugin::default_backend());
+    let world = app.world_mut().unwrap();
+    let mut grid = world.resource_mut::<TiledNavMesh3d>();
+    let product = grid.tiles().next().unwrap().1.mesh().profile_product();
+    let coord = NavTileCoord::new(2, 0);
+    let mesh = NavMesh3dAsset::new_with_profile(
+        vec![
+            Vec3::new(33., 0., 3.),
+            Vec3::new(33., 0., 4.),
+            Vec3::new(34., 0., 3.),
+        ],
+        vec![[0, 1, 2]],
+        product,
+    )
+    .unwrap();
+    grid.insert_tile(coord, NavMeshTile3d::new(mesh)).unwrap();
+    destroy(&mut app, owner);
+    let mut map = app
+        .world_mut()
+        .unwrap()
+        .get_mut::<GridMap3d>(owner)
+        .unwrap();
+    GridMap3dPatch::new()
+        .place_piece(
+            &map,
+            P::new(34, 0, 2),
+            GridCellValue::new(PaletteId::new(1).unwrap()),
+            OverlapPolicy::Reject,
+        )
+        .unwrap()
+        .apply(&mut map)
+        .unwrap();
+    settle(&mut app);
+    assert!(
+        matches!(app.world().get::<GridMapTacticalState>(owner).unwrap().last_error,Some(GridMapNavError::TileConflict(c)) if c == coord)
+    );
+    assert_gate_queries(&app, owner, true);
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<TiledNavMesh3d>()
+        .remove_tile(coord)
+        .unwrap();
+    settle(&mut app);
+    assert_gate_queries(&app, owner, false);
+    assert!(
+        app.world()
+            .get::<GridMapTacticalState>(owner)
+            .unwrap()
+            .last_error
+            .is_none()
+    );
+}
+
+#[test]
+fn independent_worlds_have_identical_nav_ownership_and_products() {
+    let snapshot = || {
+        let (app, _) = gate(Physics3dPlugin::default_backend());
+        let nav = app.world().resource::<TiledNavMesh3d>();
+        let view = nav.view();
+        nav.tiles()
+            .map(|(c, t)| {
+                (
+                    c,
+                    (
+                        view.tile_owner(c.into()).unwrap(),
+                        t.mesh().digest(),
+                        t.generation(),
+                    ),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let first = snapshot();
+    for _ in 0..9 {
+        drop(GridMap3d::default());
+    }
+    assert_eq!(first, snapshot());
+}
+
+#[test]
+fn transform_repair_retries_pending_edits_without_another_map_change() {
+    let (mut app, owner) = gate(Physics3dPlugin::default_backend());
+    let world = app.world_mut().unwrap();
+    world.get_mut::<Transform>(owner).unwrap().scale.x = 2.;
+    destroy(&mut app, owner);
+    app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    assert!(matches!(
+        app.world().resource::<GridColliderDiagnostics3d>().rejected,
+        Some((_, GridColliderError3d::UnsupportedMapTransform))
+    ));
+    assert_eq!(app.world().resource::<TiledNavMesh3d>().tile_count(), 2);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Transform>(owner)
+        .unwrap()
+        .scale
+        .x = 1.;
+    settle(&mut app);
+    assert_gate_queries(&app, owner, false);
+}
+
+#[test]
+fn rollback_conflict_keeps_the_live_solver_and_foreign_tiles() {
+    let (mut app, owner) = gate(Physics3dPlugin::default_backend());
+    let (checkpoint, solver) = GridMapColliderCheckpoint3d::capture_pair(app.world()).unwrap();
+    let (coord, tile) = app
+        .world()
+        .resource::<TiledNavMesh3d>()
+        .tiles()
+        .next()
+        .map(|(c, t)| (c, t.clone()))
+        .unwrap();
+    destroy(&mut app, owner);
+    settle(&mut app);
+    let world = app.world_mut().unwrap();
+    let mut grid = world.resource_mut::<TiledNavMesh3d>();
+    grid.insert_tile(coord, tile).unwrap();
+    let foreign = grid.view().tile_owner(coord.into()).unwrap();
+    let epoch = world.get::<GridMap3d>(owner).unwrap().publication_epoch();
+    assert!(
+        matches!(checkpoint.restore_pair(world,&solver),Err(GridColliderError3d::Navigation(GridMapNavError::TileConflict(c))) if c == coord)
+    );
+    assert_eq!(
+        world.get::<GridMap3d>(owner).unwrap().publication_epoch(),
+        epoch
+    );
+    assert!(
+        world
+            .resource::<PhysicsWorld3d>()
+            .committed_bodies()
+            .is_empty()
+    );
+    assert_eq!(
+        world
+            .resource::<TiledNavMesh3d>()
+            .view()
+            .tile_owner(coord.into()),
+        Some(foreign)
+    );
+    assert_eq!(
+        world.get::<GridMapTacticalState>(owner).unwrap().generation,
+        2
+    );
+}
+
+#[test]
+fn one_rewind_restores_distinct_map_owners_and_generations() {
+    let (mut app, first) = gate(Physics3dPlugin::default_backend());
+    let world = app.world_mut().unwrap();
+    let map = world.get::<GridMap3d>(first).unwrap().clone();
+    let config = GridMapNavBridgeConfig {
+        owner_id: 42,
+        ..*world.get::<GridMapNavBridgeConfig>(first).unwrap()
+    };
+    let second = world
+        .spawn((map, config, Transform::from_xyz(64., 0., 0.)))
+        .id();
+    settle(&mut app);
+    let owners = |world: &World| {
+        let grid = world.resource::<TiledNavMesh3d>();
+        let view = grid.view();
+        grid.tiles()
+            .map(|(c, _)| (c, view.tile_owner(c.into()).unwrap()))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let before = owners(app.world());
+    assert_eq!(before.len(), 4);
+    assert_eq!(before.values().filter(|v| v.region == 42).count(), 2);
+    let (checkpoint, solver) = GridMapColliderCheckpoint3d::capture_pair(app.world()).unwrap();
+    for _ in 0..2 {
+        destroy(&mut app, first);
+        destroy(&mut app, second);
+        settle(&mut app);
+        assert!(owners(app.world()).is_empty());
+        checkpoint
+            .restore_pair(app.world_mut().unwrap(), &solver)
+            .unwrap();
+        assert_eq!(owners(app.world()), before);
+    }
+}

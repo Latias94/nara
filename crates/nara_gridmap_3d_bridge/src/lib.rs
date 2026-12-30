@@ -78,3 +78,16 @@ impl nara_app::PluginGroup for GridMap3dPlugins {
         group
     }
 }
+
+/// Owners rejected by either adapter at the current simulation boundary.
+#[cfg(any(feature = "nav", feature = "physics"))]
+#[derive(nara_ecs::Resource, Default)]
+pub struct GridMapSimCommitGate3d {
+    rejected: std::collections::BTreeSet<nara_ecs::Entity>,
+}
+#[cfg(any(feature = "nav", feature = "physics"))]
+impl GridMapSimCommitGate3d {
+    pub fn rejected(&self, owner: nara_ecs::Entity) -> bool {
+        self.rejected.contains(&owner)
+    }
+}

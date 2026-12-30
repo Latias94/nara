@@ -1,6 +1,7 @@
 //! Synchronous publication between the committed character sweep and body step.
+use crate::GridMapSimCommitGate3d;
 use nara_app::{App, CoreStage, FixedSimSet, PluginError};
-use nara_core::Vec3;
+use nara_core::{Affine3A, Vec3};
 use nara_ecs::{
     ChildOf, Component, DetectChanges, Disabled, Entity, Has, IntoScheduleConfigs, Or, Ref,
     Resource, With, World,
@@ -15,13 +16,22 @@ use nara_scene::spatial::Transform;
 use std::collections::{BTreeMap, BTreeSet};
 
 mod checkpoint;
-pub use checkpoint::GridMapColliderCheckpoint3d;
+pub use checkpoint::{GridMapColliderCheckpoint3d, GridPhysicsCheckpoint3d};
+mod initial;
 
 pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
-    app.init_resource::<GridColliderDiagnostics3d>()?
+    app.init_resource::<GridMapSimCommitGate3d>()?
+        .init_resource::<GridColliderDiagnostics3d>()?
         .add_systems(
             CoreStage::FixedUpdate,
             (
+                initial::populate
+                    .in_set(Physics3dSet::Step)
+                    .before(FixedSimSet::NavPlan)
+                    .before(Physics3dSet::DriveCharacters),
+                initial::resume
+                    .in_set(FixedSimSet::CharacterMotor)
+                    .after(Physics3dSet::DriveCharacters),
                 sync_gridmap_colliders
                     .in_set(Physics3dSet::Step)
                     .after(FixedSimSet::CharacterMotor)
@@ -43,6 +53,13 @@ pub enum GridColliderError3d {
     UnexpectedMap(Entity),
     WrongWorld,
     MissingPhysics,
+    UnsupportedMapTransform,
+    CheckpointTickMismatch {
+        grid: u64,
+        physics: u64,
+    },
+    #[cfg(feature = "nav")]
+    Navigation(crate::nav::GridMapNavError),
 }
 
 #[derive(Resource, Default, Debug)]
@@ -89,6 +106,32 @@ impl GridMapColliders3d {
     }
     pub fn pending(&self) -> &BTreeSet<Chunk> {
         &self.pending
+    }
+
+    /// Release disabled slots after all checkpoints referencing them have expired.
+    /// Live slots keep their entity IDs. Returns the number of children despawned.
+    pub fn prune_retired_slots(world: &mut World, owner: Entity) -> usize {
+        let Some(state) = world.get::<Self>(owner) else {
+            return 0;
+        };
+        let retired: Vec<_> = state
+            .slots
+            .iter()
+            .filter_map(|(&key, slot)| {
+                let id = slot.entity;
+                (slot.active.is_none()
+                    && world.get::<Disabled>(id).is_some()
+                    && world.get::<RetiredGridCollider3d>(id).is_some()
+                    && world.get::<GridCollider3d>(id) == Some(&GridCollider3d(key))
+                    && world.get::<ChildOf>(id).map(ChildOf::parent) == Some(owner))
+                .then_some((key, id))
+            })
+            .collect();
+        for &(key, id) in &retired {
+            world.get_mut::<Self>(owner).unwrap().slots.remove(&key);
+            world.despawn(id);
+        }
+        retired.len()
     }
 
     fn dirty(&self, map: Option<&GridMap3d>, proxies_changed: bool) -> BTreeSet<Chunk> {
@@ -312,6 +355,32 @@ fn write_slot(world: &mut World, slot: &Slot) {
     }
 }
 
+// The spatial propagation pass runs later. Compose current ancestors so a first-frame
+// reflection, scale change or shear cannot slip through a stale global transform.
+fn rigid_frame(world: &World, mut entity: Entity) -> Option<Transform> {
+    let mut frame = Affine3A::IDENTITY;
+    let mut seen = BTreeSet::new();
+    loop {
+        let local = world.get::<Transform>(entity).copied().unwrap_or_default();
+        if !local.scale.abs_diff_eq(Vec3::ONE, 1e-4) || !local.affine().is_finite() {
+            return None;
+        }
+        frame = local.affine() * frame;
+        let Some(parent) = world.get::<ChildOf>(entity) else {
+            break;
+        };
+        if !seen.insert(entity) {
+            return None;
+        }
+        entity = parent.parent();
+    }
+    let transform = Transform::try_from_affine(frame)?;
+    transform
+        .scale
+        .abs_diff_eq(Vec3::ONE, 1e-4)
+        .then_some(transform)
+}
+
 /// Exclusive access keeps all tokens current through validation and publication.
 pub fn sync_gridmap_colliders(world: &mut World) {
     let Some(physics) = world.get_resource::<PhysicsWorld3d>() else {
@@ -319,6 +388,8 @@ pub fn sync_gridmap_colliders(world: &mut World) {
     };
     let backend = physics.backend();
     let mut batches = BTreeMap::new();
+    let mut gate = GridMapSimCommitGate3d::default();
+    let mut rejected = None;
     let mut maps = world.query_filtered::<(
         Entity,
         Option<Ref<GridMap3d>>,
@@ -331,8 +402,14 @@ pub fn sync_gridmap_colliders(world: &mut World) {
         let state = state.unwrap_or(&empty);
         let proxies_changed = state.proxy_tick != proxies.map(|p| p.last_changed());
         let active = map.filter(|_| !disabled);
+        if active.is_some() && rigid_frame(world, owner).is_none() {
+            gate.rejected.insert(owner);
+            rejected.get_or_insert((owner, GridColliderError3d::UnsupportedMapTransform));
+            continue;
+        }
         if !proxies_changed
             && state.pending.is_empty()
+            && !world.resource::<GridMapSimCommitGate3d>().rejected(owner)
             && active.as_ref().is_some_and(|m| !m.is_changed())
             && !state.committed.is_empty()
         {
@@ -340,36 +417,35 @@ pub fn sync_gridmap_colliders(world: &mut World) {
         }
         let pending = state.dirty(active.as_deref(), proxies_changed);
         if !pending.is_empty() {
-            batches.insert(
-                owner,
-                Batch {
-                    pending,
-                    tokens: BTreeMap::new(),
-                    recipes: BTreeMap::new(),
-                },
-            );
+            let mut batch = Batch {
+                pending,
+                tokens: BTreeMap::new(),
+                recipes: BTreeMap::new(),
+            };
+            if let Err(error) = batch.prepare(world, owner, backend) {
+                gate.rejected.insert(owner);
+                rejected.get_or_insert((owner, error));
+            }
+            batches.insert(owner, batch);
         }
     }
-    let rejected = batches.iter_mut().find_map(|(&owner, batch)| {
-        batch
-            .prepare(world, owner, backend)
-            .err()
-            .map(|e| (owner, e))
-    });
-    if rejected.is_some() {
-        for (owner, batch) in batches {
+    // Nav's provisional decision is the last fallible operation for each owner.
+    // No system can observe the interval between it and the ECS writes below.
+    #[cfg(feature = "nav")]
+    crate::nav::coordinate(world, &mut gate);
+    for (owner, batch) in batches {
+        if gate.rejected(owner) {
             world
                 .entity_mut(owner)
                 .entry::<GridMapColliders3d>()
                 .or_default()
                 .into_mut()
                 .pending = batch.pending;
-        }
-    } else {
-        for (owner, batch) in batches {
+        } else {
             batch.apply(world, owner);
         }
     }
+    *world.resource_mut::<GridMapSimCommitGate3d>() = gate;
     world.resource_mut::<GridColliderDiagnostics3d>().rejected = rejected;
 }
 

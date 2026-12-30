@@ -2,12 +2,14 @@ use super::{BodyEntry, Entity, EntityHashMap, PhysicsHooks, Vec3};
 use rapier3d::{
     math::{Pose, Vector},
     pipeline::ContactModificationContext,
-    prelude::Collider,
+    prelude::{Collider, RigidBodyHandle},
 };
 
 pub(super) struct CompoundSeams<'a> {
     pub contacts: &'a nara_physics::ContactLifecycle<Vec3>,
     pub bodies: &'a EntityHashMap<BodyEntry>,
+    pub contacts_disabled: std::collections::HashSet<(RigidBodyHandle, RigidBodyHandle)>,
+    pub articulated: std::collections::HashSet<RigidBodyHandle>,
 }
 
 // Use the manifold's actual part. Compound bounds can span empty space or a wall.
@@ -31,8 +33,10 @@ impl PhysicsHooks for CompoundSeams<'_> {
         } else {
             return;
         };
-        if !floor.parent().is_some_and(|id| ctx.bodies[id].is_fixed())
-            || !ball.parent().is_some_and(|id| ctx.bodies[id].is_dynamic())
+        let Some(ball_id) = ball.parent() else { return };
+        if self.articulated.contains(&ball_id)
+            || !floor.parent().is_some_and(|id| ctx.bodies[id].is_fixed())
+            || !ctx.bodies[ball_id].is_dynamic()
         {
             return;
         }
@@ -61,8 +65,14 @@ impl PhysicsHooks for CompoundSeams<'_> {
             let Some(entry) = &body.collider else {
                 return false;
             };
-            let support = &ctx.colliders[entry.handle];
-            if !ctx.bodies[body.handle].is_fixed()
+            let Some(support) = ctx.colliders.get(entry.handle) else {
+                return false;
+            };
+            if support.parent() != Some(body.handle)
+                || self.articulated.contains(&body.handle)
+                || self.contacts_disabled.contains(&(ball_id, body.handle))
+                || self.contacts_disabled.contains(&(body.handle, ball_id))
+                || !ctx.bodies[body.handle].is_fixed()
                 || support.is_sensor()
                 || support.collision_groups() != floor.collision_groups()
             {

@@ -212,13 +212,20 @@ fn clip_lod(input: Varyings) {
     if t != 0.0 && ((coverage_threshold(input.position.xy) < abs(t)) == (t > 0.0)) {
         discard;
     }
-    let pixel = vec2u(input.position.xy);
-    var h = pixel.x * 0x9e3779b9u + pixel.y * 0x85ebca6bu;
-    h = (h ^ (h >> 16u)) * 0x7feb352du;
-    h = (h ^ (h >> 15u)) * 0x846ca68bu;
+    // Interleave three bit pairs for an 8x8 Bayer mask independent of LOD.
     let loss = draw.flags >> 16u;
-    if ((h ^ (h >> 16u)) % 65535u) < loss {
-        discard;
+    if loss > 0u {
+        let pixel = vec2u(input.position.xy);
+        let q = pixel.x ^ pixel.y;
+        let bayer = ((q & 1u) << 5u)
+            | ((pixel.y & 1u) << 4u)
+            | ((q & 2u) << 2u)
+            | ((pixel.y & 2u) << 1u)
+            | ((q & 4u) >> 1u)
+            | ((pixel.y & 4u) >> 2u);
+        if ((bayer * 2u + 1u) * 65535u) / 128u < loss {
+            discard;
+        }
     }
 }
 
