@@ -10,12 +10,9 @@ pub(super) struct CompoundSeams<'a> {
     pub bodies: &'a EntityHashMap<BodyEntry>,
 }
 
-// A single axis-aligned slab has an exact solid footprint. A compound's enclosing
-// AABB in general does not, so never infer continuity from bounds alone.
-fn slab(collider: &Collider) -> Option<(Vector, Vector)> {
-    let [(local, shape)] = collider.shape().as_compound()?.shapes() else {
-        return None;
-    };
+// Use the manifold's actual part. Compound bounds can span empty space or a wall.
+fn slab(collider: &Collider, index: usize) -> Option<(Vector, Vector)> {
+    let (local, shape) = collider.shape().as_compound()?.shapes().get(index)?;
     let pose = *collider.position() * *local;
     let half = shape.as_cuboid()?.half_extents;
     (pose.rotation == Pose::IDENTITY.rotation)
@@ -26,17 +23,22 @@ impl PhysicsHooks for CompoundSeams<'_> {
     fn modify_solver_contacts(&self, ctx: &mut ContactModificationContext<'_>) {
         let a = &ctx.colliders[ctx.collider1];
         let b = &ctx.colliders[ctx.collider2];
-        let (ball, floor) = if a.shape().as_ball().is_some() {
-            (a, b)
+        let Some(contact) = ctx.rigid() else { return };
+        let (ball, floor, part) = if a.shape().as_ball().is_some() {
+            (a, b, contact.manifold.subshape2)
         } else if b.shape().as_ball().is_some() {
-            (b, a)
+            (b, a, contact.manifold.subshape1)
         } else {
             return;
         };
-        if !ball.parent().is_some_and(|id| ctx.bodies[id].is_dynamic()) {
+        if !floor.parent().is_some_and(|id| ctx.bodies[id].is_fixed())
+            || !ball.parent().is_some_and(|id| ctx.bodies[id].is_dynamic())
+        {
             return;
         }
-        let Some((lo, hi)) = slab(floor) else { return };
+        let Some((lo, hi)) = slab(floor, part as usize) else {
+            return;
+        };
         let p = ball.translation();
         if p.y <= hi.y || (p.x >= lo.x && p.x <= hi.x && p.z >= lo.z && p.z <= hi.z) {
             return;
@@ -66,19 +68,53 @@ impl PhysicsHooks for CompoundSeams<'_> {
             {
                 return false;
             }
-            let Some((min, max)) = slab(support) else {
+            let Some(compound) = support.shape().as_compound() else {
                 return false;
             };
-            hi.y == max.y
-                && p.x >= min.x
-                && p.x <= max.x
-                && p.z >= min.z
-                && p.z <= max.z
-                && ((p.z >= lo.z && p.z <= hi.z && (max.x == lo.x || min.x == hi.x))
-                    || (p.x >= lo.x && p.x <= hi.x && (max.z == lo.z || min.z == hi.z)))
+            (0..compound.shapes().len())
+                .filter_map(|i| slab(support, i))
+                .any(|(min, max)| {
+                    hi.y == max.y
+                        && p.x >= min.x
+                        && p.x <= max.x
+                        && p.z >= min.z
+                        && p.z <= max.z
+                        && ((p.z >= lo.z && p.z <= hi.z && (max.x == lo.x || min.x == hi.x))
+                            || (p.x >= lo.x && p.x <= hi.x && (max.z == lo.z || min.z == hi.z)))
+                })
         });
         if covered && let Some(contact) = ctx.rigid_mut() {
             contact.solver_contacts.clear();
+        }
+    }
+}
+
+impl crate::PhysicsWorld3d {
+    /// Opt a committed static compound into sphere seam filtering. Call after
+    /// each collider replacement. Other backends need no contact override.
+    pub fn enable_compound_seams(&mut self, entity: Entity) {
+        use crate::backend::WorldInner3d;
+        use rapier3d::prelude::ActiveHooks;
+        let world = match &mut self.inner {
+            WorldInner3d::Rapier(world) => world,
+            #[cfg(feature = "baryx")]
+            WorldInner3d::Baryx(_) => return,
+        };
+        let Some(body) = world.bodies.get(&entity) else {
+            return;
+        };
+        let Some(entry) = &body.collider else { return };
+        let collider = &mut world.native.colliders[entry.handle];
+        if world.native.bodies[body.handle].is_fixed()
+            && collider.shape().as_compound().is_some_and(|compound| {
+                compound
+                    .shapes()
+                    .iter()
+                    .any(|(_, shape)| shape.as_cuboid().is_some())
+            })
+        {
+            collider
+                .set_active_hooks(collider.active_hooks() | ActiveHooks::MODIFY_SOLVER_CONTACTS);
         }
     }
 }
