@@ -2021,6 +2021,7 @@ impl DesktopPresentationDriver {
             });
         }
         self.startup.enter(StartupPhase::ResourceUpload);
+        crate::install_render_config(world, &context);
         let mut renderer = Renderer::new(context);
         if let Some(passes) = self.recovery_passes.take() {
             *renderer.passes_mut() = passes;

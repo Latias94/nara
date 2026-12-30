@@ -58,8 +58,8 @@ fn failed_proof_keeps_live_lease_for_reuse_and_not_ready() {
     use std::{cell::Cell, rc::Rc};
     struct Source(Rc<Cell<u32>>, Rc<Cell<u32>>);
     impl PersistentImageProducer for Source {
-        fn plan(&self, _: &ImagePlanContext<'_>) -> Result<ImageProducerPlan, WgpuRenderError> {
-            Ok(ImageProducerPlan { new_leases: 1 })
+        fn plan(&self, ctx: &ImagePlanContext<'_>) -> Result<ImageProducerPlan, WgpuRenderError> {
+            Ok(ImageProducerPlan::outputs(ctx.image, 1))
         }
         fn record(
             &mut self,

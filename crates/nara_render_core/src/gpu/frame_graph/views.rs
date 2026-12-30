@@ -32,7 +32,7 @@ pub(super) fn declare_views(
     world: &World,
     frame: &RenderInput,
     gpu: &GpuContext,
-    target_format: wgpu::TextureFormat,
+    (target_format, encode_srgb): (wgpu::TextureFormat, bool),
     linear: bool,
     passes: &RenderPassRegistry,
     effects: &[EffectCandidate],
@@ -57,7 +57,14 @@ pub(super) fn declare_views(
     let mut view_keys = Vec::new();
     let mut submission_textures = Vec::new();
     let mut history = Vec::new();
-    let output = graph.import("target.color");
+    let output = if encode_srgb {
+        graph.transient(
+            "presentation.color",
+            PooledTextureDescriptor::target(packet.target().extent(), target_format),
+        )
+    } else {
+        graph.import("target.color")
+    };
     let scene = if linear || canvas.is_some() {
         graph.transient(
             "scene.color",

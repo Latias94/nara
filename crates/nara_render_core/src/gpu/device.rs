@@ -6,9 +6,14 @@ use std::{
     },
 };
 
+mod contract;
+mod profile;
 mod submission;
-use nara_render_settings::PlatformTier;
+pub use contract::*;
+use contract::{effective_contract, lacks_compute_storage, validate_core};
+use nara_render_settings::{GpuShaderContract, PlatformTier, RuntimeRenderProfile};
 use nara_window::backend::{WindowPresentationStamp, WindowSurfaceLease};
+pub use profile::*;
 pub use submission::*;
 
 use super::{
@@ -65,7 +70,73 @@ pub struct GpuCapabilitiesSummary {
     pub material_submission: MaterialSubmissionCaps,
 }
 
+fn device_supports_msaa_4x(
+    adapter: &wgpu::Adapter,
+    features: wgpu::Features,
+    format: wgpu::TextureFormat,
+) -> bool {
+    let caps = super::texture_cache::device_format_features(adapter, features, format);
+    supports_attachment_msaa_4x(features, format, caps)
+}
+
+fn supports_attachment_msaa_4x(
+    features: wgpu::Features,
+    format: wgpu::TextureFormat,
+    caps: wgpu::TextureFormatFeatures,
+) -> bool {
+    features.contains(format.required_features())
+        && caps
+            .allowed_usages
+            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+        && supports_format_msaa_4x(format, caps.flags)
+}
+
+fn supports_format_msaa_4x(
+    format: wgpu::TextureFormat,
+    flags: wgpu::TextureFormatFeatureFlags,
+) -> bool {
+    flags.sample_count_supported(4)
+        && (format.is_depth_stencil_format()
+            || flags.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE))
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn validate_native_request(
+    info: &wgpu::AdapterInfo,
+    required: wgpu::Features,
+    supported: wgpu::Features,
+    limits: &wgpu::Limits,
+) -> Result<(), WgpuRenderError> {
+    let missing = required - supported;
+    if !missing.is_empty() {
+        return Err(WgpuRenderError::Device(format!(
+            "required features unavailable: {missing:?}"
+        )));
+    }
+    if required.contains(wgpu::Features::MULTI_DRAW_INDIRECT_COUNT)
+        && !supports_safe_multi_draw_indirect_count(info)
+    {
+        return Err(WgpuRenderError::Device(
+            "MULTI_DRAW_INDIRECT_COUNT unsafe on Lavapipe".into(),
+        ));
+    }
+    if info.backend == wgpu::Backend::Dx12
+        && limits.max_non_sampler_bindings > PlatformLimitProfile::DX12_MAX_NON_SAMPLER_BINDINGS
+    {
+        return Err(WgpuRenderError::Device(
+            "DX12 max_non_sampler_bindings exceeds 65536".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl GpuCapabilitiesSummary {
+    /// Shader ABI derived from the opened device, including externally owned devices.
+    #[must_use]
+    pub const fn contract(&self) -> GpuShaderContract {
+        self.material_submission.contract
+    }
+
     /// Returns whether compute shaders and storage buffers are usable on this context.
     #[must_use]
     pub const fn supports_compute(&self) -> bool {
@@ -94,10 +165,7 @@ impl GpuCapabilitiesSummary {
             &device.limits(),
             device.features(),
             adapter.get_info().transient_saves_memory == Some(true),
-            adapter
-                .get_texture_format_features(wgpu::TextureFormat::Rgba16Float)
-                .flags
-                .sample_count_supported(4),
+            device_supports_msaa_4x(adapter, device.features(), wgpu::TextureFormat::Rgba16Float),
             cap,
         )
     }
@@ -111,9 +179,7 @@ impl GpuCapabilitiesSummary {
         cap: Option<GpuFeatureTier>,
     ) -> Self {
         let storage_buffers = limits.max_storage_buffers_per_shader_stage > 0;
-        let compute_shaders = flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
-            && limits.max_compute_invocations_per_workgroup > 0
-            && storage_buffers
+        let compute_shaders = !lacks_compute_storage(flags, limits)
             && cap != Some(GpuFeatureTier::DownlevelNoCompute);
         Self {
             tier: if compute_shaders {
@@ -126,11 +192,10 @@ impl GpuCapabilitiesSummary {
             storage_textures: limits.max_storage_textures_per_shader_stage > 0,
             max_storage_textures_per_shader_stage: limits.max_storage_textures_per_shader_stage,
             msaa_4x,
-            material_submission: MaterialSubmissionCaps::capture(
-                features,
-                limits,
-                transient_saves_memory,
-            ),
+            material_submission: MaterialSubmissionCaps {
+                contract: effective_contract(limits, flags),
+                ..MaterialSubmissionCaps::capture(features, limits, transient_saves_memory)
+            },
             timestamp_queries: features.contains(wgpu::Features::TIMESTAMP_QUERY),
         }
     }
@@ -153,7 +218,20 @@ fn try_store_managed_pipeline_cache(
     slot.set(ManagedPipelineCache { cache, path }).is_ok()
 }
 
+fn stable_optional_features(
+    supported: wgpu::Features,
+    requested: wgpu::Features,
+) -> wgpu::Features {
+    (supported & requested) - wgpu::Features::all_experimental_mask()
+}
+
+fn guarantees_memoryless(info: &wgpu::AdapterInfo) -> bool {
+    // Vulkan may fall back to ordinary memory for a particular image.
+    info.backend == wgpu::Backend::Metal && info.transient_saves_memory == Some(true)
+}
+
 struct DeviceBinding {
+    memoryless_attachments: bool,
     capabilities: GpuCapabilitiesSummary,
     queue: wgpu::Queue,
     device: wgpu::Device,
@@ -244,101 +322,6 @@ pub const fn default_memory_hints_for_tier(tier: PlatformTier) -> wgpu::MemoryHi
     }
 }
 
-/// Resolves device limits for `adapter` under `tier`.
-///
-/// - Downlevel / no-compute adapters degrade cleanly to `downlevel_webgl2_defaults()`.
-/// - `PlatformTier::WasmStandard | PlatformTier::WasmConstrained` stay strictly at WebGPU Core.
-/// - `PlatformTier::Desktop` promotes texture/array/buffer limits from `adapter.limits()` up to
-///   [`PlatformLimitProfile::DESKTOP`] while preserving WebGPU Core floors and clamping
-///   `max_non_sampler_bindings <= 65_536`.
-#[must_use]
-pub fn resolve_device_limits(adapter: &wgpu::Adapter, tier: PlatformTier) -> wgpu::Limits {
-    resolve_device_limits_from_parts(
-        &adapter.limits(),
-        adapter.get_downlevel_capabilities().flags,
-        adapter.get_info().backend,
-        tier,
-    )
-}
-
-fn is_downlevel(flags: wgpu::DownlevelFlags, limits: &wgpu::Limits) -> bool {
-    !flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
-        || limits.max_compute_invocations_per_workgroup == 0
-        || limits.max_storage_buffers_per_shader_stage == 0
-}
-
-/// Pure testable core of [`resolve_device_limits`].
-#[must_use]
-pub fn resolve_device_limits_from_parts(
-    adapter_limits: &wgpu::Limits,
-    downlevel_flags: wgpu::DownlevelFlags,
-    backend: wgpu::Backend,
-    tier: PlatformTier,
-) -> wgpu::Limits {
-    if is_downlevel(downlevel_flags, adapter_limits) {
-        let mut limits = wgpu::Limits::downlevel_webgl2_defaults()
-            .using_resolution(adapter_limits.clone())
-            .using_alignment(adapter_limits.clone());
-        if backend == wgpu::Backend::Dx12 {
-            limits.max_non_sampler_bindings = limits
-                .max_non_sampler_bindings
-                .min(PlatformLimitProfile::DX12_MAX_NON_SAMPLER_BINDINGS);
-        }
-        return limits;
-    }
-
-    if matches!(
-        tier,
-        PlatformTier::WasmStandard | PlatformTier::WasmConstrained
-    ) {
-        return wgpu::Limits::default();
-    }
-
-    let core = wgpu::Limits::default();
-    let profile = PlatformLimitProfile::for_tier(tier);
-    let promote_u32 = |floor: u32, avail: u32, cap: u32| avail.min(cap).max(floor.min(avail));
-    let promote_u64 = |floor: u64, avail: u64, cap: u64| avail.min(cap).max(floor.min(avail));
-
-    let mut limits = core.clone();
-    limits.max_texture_dimension_1d = promote_u32(
-        core.max_texture_dimension_1d,
-        adapter_limits.max_texture_dimension_1d,
-        profile.max_texture_dimension_2d,
-    );
-    limits.max_texture_dimension_2d = promote_u32(
-        core.max_texture_dimension_2d,
-        adapter_limits.max_texture_dimension_2d,
-        profile.max_texture_dimension_2d,
-    );
-    limits.max_texture_array_layers = promote_u32(
-        core.max_texture_array_layers,
-        adapter_limits.max_texture_array_layers,
-        profile.max_texture_array_layers,
-    );
-    limits.max_buffer_size = promote_u64(
-        core.max_buffer_size,
-        adapter_limits.max_buffer_size,
-        profile.max_buffer_size,
-    );
-    limits.max_storage_buffer_binding_size = promote_u64(
-        core.max_storage_buffer_binding_size,
-        adapter_limits.max_storage_buffer_binding_size,
-        profile.max_storage_buffer_binding_size,
-    );
-    let non_sampler_cap = if backend == wgpu::Backend::Dx12 {
-        profile
-            .max_non_sampler_bindings
-            .min(PlatformLimitProfile::DX12_MAX_NON_SAMPLER_BINDINGS)
-    } else {
-        profile.max_non_sampler_bindings
-    };
-    limits.max_non_sampler_bindings = limits
-        .max_non_sampler_bindings
-        .min(non_sampler_cap)
-        .min(adapter_limits.max_non_sampler_bindings);
-    limits
-}
-
 /// Device capabilities requested by a renderer when opening its own device.
 #[derive(Clone, Debug, nara_ecs::Resource)]
 pub struct GpuDeviceRequirements {
@@ -346,7 +329,14 @@ pub struct GpuDeviceRequirements {
     pub max_feature_tier: Option<GpuFeatureTier>,
     /// Request experimental inline queries when supported. Always disabled on Wasm.
     pub experimental_ray_query: bool,
+    /// Preferred shader ceiling for automatic device negotiation.
+    pub contract: GpuShaderContract,
+    /// Require the Core floor for portable and native contracts.
+    pub strict_contract: bool,
+    /// Mandatory bits survive optional submission policy or fail device creation.
     pub required_features: wgpu::Features,
+    /// Candidates filtered by adapter support and native submission policy.
+    pub optional_features: wgpu::Features,
     pub required_limits: wgpu::Limits,
     /// Enable immediate data at this byte limit when the selected adapter supports it.
     pub optional_immediate_size: u32,
@@ -372,7 +362,14 @@ impl Default for GpuDeviceRequirements {
         Self {
             max_feature_tier: None,
             experimental_ray_query: false,
+            contract: RuntimeRenderProfile::for_tier(PlatformTier::for_target()).contract,
+            strict_contract: false,
             required_features: wgpu::Features::default(),
+            optional_features: wgpu::Features::TEXTURE_COMPRESSION_BC
+                | wgpu::Features::TEXTURE_COMPRESSION_ETC2
+                | wgpu::Features::TEXTURE_COMPRESSION_ASTC
+                | wgpu::Features::PIPELINE_CACHE
+                | submission::material_features(),
             required_limits: wgpu::Limits::default(),
             optional_immediate_size: 0,
             memory_hints: default_memory_hints_for_tier(PlatformTier::for_target()),
@@ -460,6 +457,7 @@ impl GpuContext {
         let cap = None;
         Self {
             binding: Arc::new(DeviceBinding {
+                memoryless_attachments: guarantees_memoryless(&adapter.get_info()),
                 capabilities: GpuCapabilitiesSummary::capture(&adapter, &device, cap),
                 instance,
                 adapter,
@@ -586,9 +584,7 @@ impl GpuContext {
             ),
         });
         let supported_features = adapter.features();
-        let optional_features = wgpu::Features::TEXTURE_COMPRESSION_BC
-            | wgpu::Features::TEXTURE_COMPRESSION_ETC2
-            | wgpu::Features::TEXTURE_COMPRESSION_ASTC;
+        let optional_features = requirements.optional_features;
         #[cfg(feature = "timestamp-support")]
         let optional_features = if timestamp_policy_enabled() {
             optional_features
@@ -597,32 +593,46 @@ impl GpuContext {
         } else {
             optional_features
         };
+        let optional_features = stable_optional_features(supported_features, optional_features);
         let supported_limits = adapter.limits();
         #[cfg(not(target_family = "wasm"))]
         if env.force_no_compute {
             requirements.max_feature_tier = Some(GpuFeatureTier::DownlevelNoCompute);
         }
-        // Default WebGPU limits would reject a downlevel adapter or artificially clamp a native
-        // Desktop GPU to WebGPU Core ceilings. Keep custom caller requirements intact so stricter
-        // callers still get an error when unsupported.
+        let flags = adapter.get_downlevel_capabilities().flags;
         if requirements.required_limits == wgpu::Limits::default() {
-            requirements.required_limits =
-                resolve_device_limits(&adapter, PlatformTier::for_target());
+            requirements.required_limits = resolve_device_limits_for_contract(
+                &supported_limits,
+                flags,
+                info.backend,
+                requirements.contract,
+                requirements.strict_contract,
+            )?;
+        } else if requirements.strict_contract
+            && requirements.contract != GpuShaderContract::Restricted
+        {
+            validate_core(&supported_limits, flags)?;
+            validate_core(&requirements.required_limits, flags)?;
         }
         #[cfg(not(target_family = "wasm"))]
         {
-            requirements.required_features |=
-                supported_features & (optional_features | wgpu::Features::PIPELINE_CACHE);
-            submission::negotiate_native_material_submission(
+            validate_native_request(
                 &info,
+                requirements.required_features,
                 supported_features,
+                &requirements.required_limits,
+            )?;
+            requirements.required_features = submission::negotiate_native_material_submission(
+                &info,
+                optional_features,
                 &supported_limits,
-                adapter.get_downlevel_capabilities().flags,
+                flags,
                 env.force_tier1
                     || requirements.max_feature_tier == Some(GpuFeatureTier::DownlevelNoCompute),
-                &mut requirements.required_features,
+                requirements.required_features,
                 &mut requirements.required_limits,
             );
+
             let optional_immediate_size = requirements.optional_immediate_size;
             if optional_immediate_size > requirements.required_limits.max_immediate_size
                 && supported_features.contains(wgpu::Features::IMMEDIATES)
@@ -665,6 +675,7 @@ impl GpuContext {
             .map_err(|error| WgpuRenderError::Device(error.to_string()))?;
 
         let binding = Arc::new(DeviceBinding {
+            memoryless_attachments: guarantees_memoryless(&adapter.get_info()),
             capabilities: GpuCapabilitiesSummary::capture(
                 &adapter,
                 &device,
@@ -711,19 +722,21 @@ impl GpuContext {
             .transient_saves_memory
     }
 
+    pub(super) fn memoryless_attachments(&self) -> bool {
+        self.binding.memoryless_attachments
+    }
+
     pub fn capabilities(&self) -> GpuCapabilitiesSummary {
         self.binding.capabilities
     }
 
-    /// Returns whether every format in `formats` supports 4x multisampled attachments on this adapter.
+    /// Checks attachment and color resolve support on the opened device.
     #[must_use]
     pub fn supports_msaa_4x(&self, formats: &[wgpu::TextureFormat]) -> bool {
-        formats.iter().all(|&format| {
-            self.adapter()
-                .get_texture_format_features(format)
-                .flags
-                .sample_count_supported(4)
-        })
+        let features = self.device().features();
+        formats
+            .iter()
+            .all(|&format| device_supports_msaa_4x(self.adapter(), features, format))
     }
 
     pub fn feature_tier(&self) -> GpuFeatureTier {
@@ -1416,13 +1429,19 @@ pub fn request_native_device_raw(
         Err(error) => return Err(WgpuRenderError::Device(error.to_string())),
     };
     let (mut required_features, mut required_limits) = configure(&adapter);
-    submission::negotiate_native_material_submission(
+    validate_native_request(
         &adapter.get_info(),
+        required_features,
         adapter.features(),
+        &required_limits,
+    )?;
+    required_features = submission::negotiate_native_material_submission(
+        &adapter.get_info(),
+        adapter.features() & submission::material_features(),
         &adapter.limits(),
         adapter.get_downlevel_capabilities().flags,
         env.force_tier1 || env.force_no_compute,
-        &mut required_features,
+        required_features,
         &mut required_limits,
     );
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {

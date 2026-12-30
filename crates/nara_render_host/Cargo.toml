@@ -16,7 +16,7 @@ nara_ecs = { workspace = true, optional = true }
 nara_render_core = { workspace = true, optional = true, features = ["wgpu"] }
 nara_render_settings = { workspace = true, optional = true }
 nara_window = { workspace = true, optional = true, features = ["runtime"] }
-thiserror.workspace = true
+thiserror = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
@@ -51,7 +51,7 @@ pollster.workspace = true
 
 [features]
 default = []
-png = ["dep:crc32fast", "dep:flate2", "dep:nara_core"]
+png = ["dep:thiserror", "dep:crc32fast", "dep:flate2", "dep:nara_core"]
 wgpu = [
     "dep:nara_app",
     "dep:nara_asset",
@@ -70,6 +70,7 @@ gpu-timestamps = ["timestamp-support", "gpu-resource-stats", "nara_render_core/g
 render-diagnostics = ["gpu-timestamps", "nara_render_core/render-diagnostics"]
 winit = [
     "wgpu",
+    "dep:thiserror",
     "nara_render_core/wasm-retire",
     "nara_window/winit",
     "dep:bevy_platform",

@@ -28,8 +28,10 @@ mod prepare;
 #[path = "../tests/unit/prepare.rs"]
 mod prepare_tests;
 mod presentation;
+mod requirements;
 #[cfg(feature = "camera-data")]
 pub use camera_data::*;
+pub use requirements::*;
 #[cfg(feature = "camera-data")]
 mod pixel_art;
 #[cfg(feature = "camera-data")]

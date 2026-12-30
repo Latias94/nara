@@ -120,6 +120,7 @@ pub(super) enum FrameNode {
         view: Option<usize>,
     },
     BlitScene,
+    PresentSrgb,
     Overlay(usize),
 }
 
@@ -128,6 +129,7 @@ pub(super) struct FrameDeclaration {
     graph: FrameGraph,
     scene: ResourceId,
     output: ResourceId,
+    composite_target: ResourceId,
     shared_transients: Vec<SharedTransient>,
     view_keys: Vec<GraphResourceKey>,
     submission_textures: Vec<(GraphResourceKey, ResourceId)>,
@@ -187,6 +189,19 @@ impl FrameRequirements {
         }
     }
 }
+// Only window UNORM needs a transfer pass. Image targets retain their authored encoding.
+fn presentation_intermediate(
+    window: bool,
+    format: wgpu::TextureFormat,
+) -> Option<wgpu::TextureFormat> {
+    use wgpu::TextureFormat::*;
+    match (window, format) {
+        (true, Rgba8Unorm | Bgra8Unorm) => Some(Rgba8UnormSrgb),
+        (true, Rgb10a2Unorm | Rgba16Unorm) => Some(Rgba16Float),
+        _ => None,
+    }
+}
+
 impl FrameDeclaration {
     pub fn new(
         world: &World,
@@ -199,6 +214,11 @@ impl FrameDeclaration {
     ) -> Result<Self, WgpuRenderError> {
         let packet = frame.packet();
         let target_extent = packet.target().extent();
+        let intermediate = presentation_intermediate(
+            matches!(packet.target(), crate::RenderFrameTarget::Window(_)),
+            target_format,
+        );
+        let target_format = intermediate.unwrap_or(target_format);
         let canvas = packet.world_canvas();
 
         let FrameRequirements {
@@ -220,7 +240,7 @@ impl FrameDeclaration {
                 world,
                 frame,
                 gpu,
-                target_format,
+                (target_format, intermediate.is_some()),
                 linear,
                 passes,
                 candidates,
@@ -305,10 +325,26 @@ impl FrameDeclaration {
             ));
             color = next;
         }
+        // Include direct 2D, canvas clears and all screen overlays in the transfer.
+        let composite_target = output;
+        let output = if intermediate.is_some() {
+            let surface = graph.import("target.color");
+            graph.add_pass(
+                PassId("nara.present_srgb"),
+                FrameNode::PresentSrgb,
+                &[color],
+                &[surface],
+                last.as_slice(),
+            );
+            surface
+        } else {
+            output
+        };
         Ok(Self {
             graph,
             scene,
             output,
+            composite_target,
             shared_transients,
             view_keys,
             submission_textures,

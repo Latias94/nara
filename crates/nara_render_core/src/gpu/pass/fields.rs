@@ -141,7 +141,7 @@ impl SubmissionFields {
         active: impl Fn(GraphResourceKey) -> bool,
         updates: impl Iterator<Item = (GraphResourceKey, PooledTextureDescriptor)>,
         committed_only: impl Iterator<Item = GraphResourceKey>,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> Result<u64, WgpuRenderError> {
         self.settle();
         let switching = self.scope != Some((world, epoch));
         for key in committed_only {
@@ -160,7 +160,7 @@ impl SubmissionFields {
     pub(in crate::gpu) fn reserve_updates(
         &self,
         updates: impl Iterator<Item = (GraphResourceKey, PooledTextureDescriptor)>,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> Result<u64, WgpuRenderError> {
         self.check_space(updates, |_, _| false)
     }
 
@@ -168,7 +168,7 @@ impl SubmissionFields {
         &self,
         updates: impl Iterator<Item = (GraphResourceKey, PooledTextureDescriptor)>,
         prune: impl Fn(GraphResourceKey, &Field) -> bool,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> Result<u64, WgpuRenderError> {
         let mut resident = 0;
         let mut prunable = 0;
         for (&key, field) in &self.fields {
@@ -185,6 +185,7 @@ impl SubmissionFields {
                 resident += usize::from(field.resident.is_some());
             }
         }
+        let mut bytes = 0u64;
         let replacements = updates
             .filter(|&(key, desc)| {
                 self.fields
@@ -193,12 +194,16 @@ impl SubmissionFields {
                     .and_then(Field::committed)
                     .is_none_or(|slot| slot.lease.descriptor() != desc.normalized())
             })
+            .inspect(|(_, desc)| {
+                bytes = bytes.saturating_add(desc.backing_bytes(false).saturating_mul(2));
+            })
             .count();
         if resident + replacements > SAFETY_MAX_FIELD_PAIRS {
             return Err(WgpuRenderError::Capacity("world field texture pairs"));
         }
         self.textures
-            .check_available((2 * replacements).saturating_sub(prunable))
+            .check_available((2 * replacements).saturating_sub(prunable))?;
+        Ok(bytes)
     }
 
     pub(in crate::gpu) fn prepare(

@@ -28,6 +28,36 @@ pub fn buffer_layout(
 
 pub(in crate::gpu) use crate::gpu::{bind_group, binding};
 
+pub(super) fn unfiltered_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("nara_post_unfiltered_texture_layout"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        }],
+    })
+}
+
+pub(super) fn bind_unfiltered_texture(
+    layout: &wgpu::BindGroupLayout,
+    device: &wgpu::Device,
+    view: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    crate::gpu::bind_group_with_kind(
+        device,
+        crate::gpu::BindGroupKind::PostProcess,
+        "nara_post_unfiltered_texture",
+        layout,
+        &[binding(0, wgpu::BindingResource::TextureView(view))],
+    )
+}
+
 pub(super) struct Layouts {
     textures: wgpu::BindGroupLayout,
     unfiltered_textures: wgpu::BindGroupLayout,
@@ -45,20 +75,7 @@ impl Layouts {
             label: Some("nara_post_texture_layout"),
             entries: &[texture_layout_entry(0), sampler_layout_entry(1)],
         });
-        let unfiltered_textures =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("nara_post_unfiltered_texture_layout"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                }],
-            });
+        let unfiltered_textures = unfiltered_layout(device);
         let uniforms = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nara_post_settings_layout"),
             entries: &[buffer_layout(
@@ -108,20 +125,6 @@ impl Layouts {
             composite_bloom,
             composite_exposure,
         }
-    }
-
-    fn bind_unfiltered_texture(
-        &self,
-        device: &wgpu::Device,
-        view: &wgpu::TextureView,
-    ) -> wgpu::BindGroup {
-        crate::gpu::bind_group_with_kind(
-            device,
-            crate::gpu::BindGroupKind::PostProcess,
-            "nara_post_unfiltered_texture",
-            &self.unfiltered_textures,
-            &[binding(0, wgpu::BindingResource::TextureView(view))],
-        )
     }
 
     fn bind_texture(&self, device: &wgpu::Device, view: &wgpu::TextureView) -> wgpu::BindGroup {
@@ -203,7 +206,7 @@ impl PostProcessBindings {
     ) -> wgpu::BindGroup {
         self.unfiltered_textures
             .get_or_create(view, self.frame, || {
-                self.layouts.bind_unfiltered_texture(context.device, view)
+                bind_unfiltered_texture(&self.layouts.unfiltered_textures, context.device, view)
             })
             .clone()
     }

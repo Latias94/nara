@@ -21,6 +21,22 @@ pub struct ImagePlanContext<'a> {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ImageProducerPlan {
     pub new_leases: usize,
+    /// Total backing bytes for new leases, including any producer-specific scratch.
+    pub new_lease_bytes: u64,
+}
+
+impl ImageProducerPlan {
+    /// Reserve new slots matching the registered output, excluding resident slots.
+    #[must_use]
+    pub fn outputs(image: RenderImagePacket, new_leases: usize) -> Self {
+        let output = PooledTextureDescriptor::image_output(image);
+        Self {
+            new_leases,
+            new_lease_bytes: output
+                .backing_bytes(false)
+                .saturating_mul(new_leases as u64),
+        }
+    }
 }
 
 pub struct ImageProducerContext<'a, W = &'a World> {
@@ -32,7 +48,7 @@ pub struct ImageProducerContext<'a, W = &'a World> {
     pub work: &'a mut WgpuNativeWorkStats,
     pub committed: Option<&'a WgpuImageOutput>,
     pub(super) resources: &'a mut GpuFrameResources,
-    pub(super) remaining: usize,
+    pub(super) remaining: ImageProducerPlan,
 }
 
 impl<W> ImageProducerContext<'_, W> {
@@ -56,8 +72,15 @@ impl<W> ImageProducerContext<'_, W> {
         &mut self,
         descriptor: PooledTextureDescriptor,
     ) -> Result<Arc<TextureLease>, WgpuRenderError> {
-        self.remaining = self
+        let bytes = descriptor.backing_bytes(self.gpu.memoryless_attachments());
+        self.remaining.new_lease_bytes = self
             .remaining
+            .new_lease_bytes
+            .checked_sub(bytes)
+            .ok_or(WgpuRenderError::Capacity("producer lease byte plan"))?;
+        self.remaining.new_leases = self
+            .remaining
+            .new_leases
             .checked_sub(1)
             .ok_or(WgpuRenderError::Capacity("producer lease plan"))?;
         self.resources
@@ -66,10 +89,7 @@ impl<W> ImageProducerContext<'_, W> {
     }
 
     pub fn acquire_output(&mut self, copy_dst: bool) -> Result<Arc<TextureLease>, WgpuRenderError> {
-        let mut descriptor = PooledTextureDescriptor::target(
-            self.image.extent(),
-            WgpuImageOutput::format_for(self.image),
-        );
+        let mut descriptor = PooledTextureDescriptor::image_output(self.image);
         if copy_dst {
             descriptor.usage |= wgpu::TextureUsages::COPY_DST;
         }

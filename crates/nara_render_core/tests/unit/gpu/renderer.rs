@@ -23,14 +23,24 @@ impl Renderer {
 }
 
 #[test]
-fn surface_texture_budget_covers_4k_and_honors_larger_configurations() {
+fn surface_texture_budget_honors_explicit_idle_ceiling() {
     let mut budget = RenderMemoryBudget::default();
     let hd = 1920 * 1080;
     let uhd = 3840 * 2160;
     assert_eq!(budget.for_surfaces(hd), budget.idle_texture_budget_bytes);
-    assert_eq!(budget.for_surfaces(uhd), uhd * 128);
-    budget.idle_texture_budget_bytes = 2 * 1024 * 1024 * 1024;
     assert_eq!(budget.for_surfaces(uhd), budget.idle_texture_budget_bytes);
+    let desktop = RenderMemoryBudget::desktop();
+    assert_eq!(
+        desktop.for_surfaces(hd),
+        RenderMemoryBudget::DEFAULT_IDLE_BUDGET_BYTES
+    );
+    assert_eq!(desktop.for_surfaces(uhd), uhd * 128);
+    assert_eq!(
+        desktop.for_surfaces(u64::MAX),
+        desktop.idle_texture_budget_bytes
+    );
+    budget.idle_texture_budget_bytes = 512 << 20;
+    assert_eq!(budget.for_surfaces(uhd), 512 << 20);
     budget.idle_texture_budget_bytes = 0;
     assert_eq!(budget.for_surfaces(0), 0);
 }

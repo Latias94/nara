@@ -43,7 +43,46 @@ pub struct PooledTextureDescriptor {
     pub mip_level_count: u32,
 }
 
+/// Match WGPU's selection between backend and WebGPU format tables.
+pub(super) fn device_format_features(
+    adapter: &wgpu::Adapter,
+    features: wgpu::Features,
+    format: wgpu::TextureFormat,
+) -> wgpu::TextureFormatFeatures {
+    if features.contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
+        || !adapter
+            .get_downlevel_capabilities()
+            .flags
+            .contains(wgpu::DownlevelFlags::WEBGPU_TEXTURE_FORMAT_SUPPORT)
+    {
+        adapter.get_texture_format_features(format)
+    } else {
+        format.guaranteed_format_features(features)
+    }
+}
+
 impl PooledTextureDescriptor {
+    pub(super) fn image_output(image: crate::RenderImagePacket) -> Self {
+        Self::target(image.extent(), super::WgpuImageOutput::format_for(image))
+    }
+
+    fn allocation(self) -> wgpu::TextureDescriptor<'static> {
+        wgpu::TextureDescriptor {
+            label: Some("nara_render_target"),
+            size: self.size,
+            mip_level_count: self.mip_level_count,
+            sample_count: self.sample_count,
+            dimension: self.dimension,
+            format: self.format,
+            usage: self.usage,
+            view_formats: &[],
+        }
+    }
+
+    pub(super) fn backing_bytes(self, memoryless_attachments: bool) -> u64 {
+        estimated_allocation_bytes(&self.allocation(), memoryless_attachments)
+    }
+
     #[must_use]
     pub const fn target(extent: Extent2d, format: wgpu::TextureFormat) -> Self {
         Self {
@@ -92,20 +131,8 @@ impl PooledTextureDescriptor {
     pub(super) fn validate_on(self, context: &GpuContext) -> Result<(), WgpuRenderError> {
         let device = context.device();
         let features = device.features();
-        let adapter = context.adapter();
-        // Match WGPU's selection between the backend and WebGPU format tables.
-        let adapter_formats = features
-            .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES)
-            || !adapter
-                .get_downlevel_capabilities()
-                .flags
-                .contains(wgpu::DownlevelFlags::WEBGPU_TEXTURE_FORMAT_SUPPORT);
         self.validate(device.limits(), features, |format| {
-            if adapter_formats {
-                adapter.get_texture_format_features(format)
-            } else {
-                format.guaranteed_format_features(features)
-            }
+            device_format_features(context.adapter(), features, format)
         })
     }
 
@@ -253,9 +280,9 @@ impl PooledTextureDescriptor {
 
 fn estimated_allocation_bytes(
     descriptor: &wgpu::TextureDescriptor<'_>,
-    transient_saves_memory: bool,
+    memoryless_attachments: bool,
 ) -> u64 {
-    if transient_saves_memory
+    if memoryless_attachments
         && descriptor
             .usage
             .contains(wgpu::TextureUsages::TRANSIENT_ATTACHMENT)
@@ -519,16 +546,7 @@ impl TextureCache {
                 let frame = idle.frame;
                 (ActiveReservation::new(&self.0, &mut idle), frame)
             };
-            let allocation = wgpu::TextureDescriptor {
-                label: Some("nara_render_target"),
-                size: descriptor.size,
-                mip_level_count: descriptor.mip_level_count,
-                sample_count: descriptor.sample_count,
-                dimension: descriptor.dimension,
-                format: descriptor.format,
-                usage: descriptor.usage,
-                view_formats: &[],
-            };
+            let allocation = descriptor.allocation();
             let texture = device.create_texture(&allocation);
             #[cfg(feature = "gpu-resource-stats")]
             {
@@ -545,7 +563,7 @@ impl TextureCache {
                 descriptor,
                 estimated_bytes: estimated_allocation_bytes(
                     &allocation,
-                    context.transient_saves_memory(),
+                    context.memoryless_attachments(),
                 ),
                 last_used_frame: frame,
             };
