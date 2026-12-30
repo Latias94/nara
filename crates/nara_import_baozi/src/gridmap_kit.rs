@@ -314,6 +314,8 @@ pub fn bake_occlusion_masks(
     out
 }
 fn bake_face(cell: [u8; 3], face: CubeFace, triangles: &[KitTriangle]) -> (u8, u8) {
+    const COVERAGE_EPSILON: f32 = 1e-4;
+    const OCCLUSION_EPSILON: f32 = 1e-6;
     let axis = match face {
         CubeFace::PosX | CubeFace::NegX => 0,
         CubeFace::PosY | CubeFace::NegY => 1,
@@ -335,7 +337,7 @@ fn bake_face(cell: [u8; 3], face: CubeFace, triangles: &[KitTriangle]) -> (u8, u
         t.opaque
             && t.vertices
                 .iter()
-                .all(|p| (p[axis] - boundary).abs() <= 1e-4)
+                .all(|p| (p[axis] - boundary).abs() <= COVERAGE_EPSILON)
     }) {
         let points = triangle
             .vertices
@@ -343,7 +345,8 @@ fn bake_face(cell: [u8; 3], face: CubeFace, triangles: &[KitTriangle]) -> (u8, u
         if (0..2).any(|i| points.iter().all(|p| p[i] < 0.) || points.iter().all(|p| p[i] > 1.)) {
             continue;
         }
-        projected.push(points);
+        let depths = triangle.vertices.map(|p| p[axis] - boundary);
+        projected.push((points, depths));
     }
     if projected.is_empty() {
         return (0, 0);
@@ -353,14 +356,14 @@ fn bake_face(cell: [u8; 3], face: CubeFace, triangles: &[KitTriangle]) -> (u8, u
     let mut scale = 1_i128 << 30;
     let extent = projected
         .iter()
-        .flatten()
+        .flat_map(|(points, _)| points)
         .flatten()
         .fold(1.0_f64, |m, v| m.max(v.abs()));
     while scale > 2 && extent * scale as f64 > (1_i128 << 30) as f64 {
         scale /= 2;
     }
     let mut blockers = Vec::new();
-    for tri in projected {
+    for (tri, depths) in projected {
         let scaled = tri.map(|p| p.map(|v| v * scale as f64));
         if scaled
             .iter()
@@ -378,18 +381,34 @@ fn bake_face(cell: [u8; 3], face: CubeFace, triangles: &[KitTriangle]) -> (u8, u
         if winding < 0 {
             points.swap(1, 2)
         }
-        blockers.push(points);
+        blockers.push((points, depths));
     }
     let mut occlusion = 0;
     for (bit, octant) in octants().into_iter().enumerate() {
         let target =
             octant.map(|[x, y]| [(x * scale as f32) as i128, (y * scale as f32) as i128, 1]);
         let mut gaps = vec![polygon(target)];
-        for &blocker in &blockers {
+        let (mut near, mut far) = (0.0_f32, 0.0_f32);
+        for &(blocker, depths) in &blockers {
             if separated(target, blocker) || separated(blocker, target) {
                 continue;
             }
             coverage |= 1 << bit;
+            if depths.iter().any(|d| d.abs() > OCCLUSION_EPSILON) {
+                continue;
+            }
+            // Include the boundary and every touching blocker in a single depth
+            // interval, even after projection has filled the octant.
+            for depth in depths {
+                near = near.min(depth);
+                far = far.max(depth);
+            }
+            if far - near > OCCLUSION_EPSILON {
+                break;
+            }
+            if gaps.is_empty() {
+                continue;
+            }
             let mut next = vec![];
             for mut gap in gaps {
                 // Subtract a convex triangle. Each rejected half-plane leaves one
@@ -406,13 +425,12 @@ fn bake_face(cell: [u8; 3], face: CubeFace, triangles: &[KitTriangle]) -> (u8, u
                 }
             }
             gaps = next;
-            if gaps.is_empty() {
-                occlusion |= 1 << bit;
-                break;
-            }
             if gaps.len() > 4096 {
                 break;
             }
+        }
+        if gaps.is_empty() && far - near <= OCCLUSION_EPSILON {
+            occlusion |= 1 << bit;
         }
     }
     (coverage, occlusion)
@@ -572,7 +590,39 @@ mod tests {
         }
         let masks = bake_occlusion_masks([2, 1, 1], &wide);
         assert_eq!(masks.len(), 2);
-        assert!(masks.iter().all(|m| m.occlusion_in == 255));
+        assert!(
+            masks
+                .iter()
+                .all(|m| (m.coverage_out, m.occlusion_in) == (255, 0))
+        );
+    }
+    fn half_walls(left: f32, right: f32) -> Vec<KitTriangle> {
+        let mut triangles = [rectangle(0., 0.5, 0., 1.), rectangle(0.5, 1., 0., 1.)];
+        for (half, depth) in triangles.iter_mut().zip([left, right]) {
+            for triangle in half {
+                for point in &mut triangle.vertices {
+                    point[2] = depth;
+                }
+            }
+        }
+        triangles.concat()
+    }
+    #[test]
+    fn stepped_half_walls_only_occlude_the_boundary_half() {
+        let wall = |triangles: &[KitTriangle]| bake_face([0; 3], CubeFace::NegZ, triangles);
+        let mut stepped = half_walls(0., 0.00009);
+        assert_eq!(wall(&stepped), (0xff, 0b1110_0001));
+        stepped.reverse();
+        assert_eq!(wall(&stepped), (0xff, 0b1110_0001));
+        // Each half meets the boundary tolerance alone, but the pair spans more.
+        assert_ne!(wall(&half_walls(-8e-7, 8e-7)).1, 0xff);
+    }
+    #[test]
+    fn coplanar_half_walls_preserve_full_occlusion_at_float_precision() {
+        assert_eq!(
+            bake_face([0; 3], CubeFace::NegZ, &half_walls(1e-7, 1e-7)),
+            (0xff, 0xff)
+        );
     }
     fn glb(node: &str, extras: &str) -> Vec<u8> {
         let json=r#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"name":"NODE","mesh":0,"extras":EXTRAS}],"meshes":[{"name":"wall-colonly","primitives":[{"attributes":{"POSITION":0}}]}],"buffers":[{"byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[-0.5,0,-0.5],"max":[0.5,1,-0.5]}]}"#.replace("NODE",node).replace("EXTRAS",extras);

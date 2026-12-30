@@ -1,12 +1,12 @@
 //! 3D authoring imports and transactional hot reload reconciliation.
 #![forbid(unsafe_code)]
 use nara_gridmap_3d::{
-    GridBlockShape, GridCellCoord, GridCellValue, GridMap3d, GridMap3dError, GridMap3dPatch,
-    GridOrientation, GridPaletteEntry, PackedCell, PaletteId,
+    GridBlockShape, GridCellCoord, GridCellValue, GridChunkCoord, GridMap3d, GridMap3dError,
+    GridMap3dPatch, GridOrientation, GridPaletteEntry, PackedCell, PaletteId, VisualRepr,
 };
 use nara_gridmap_3d::{GridCellCoord as P, GridTopology, OverlapPolicy};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, thiserror::Error)]
 pub enum GridMap3dCookError {
@@ -102,6 +102,7 @@ pub fn stamp_vox<'a, E: std::fmt::Display>(
     if map.topology() != GridTopology::Cube {
         return Err(GridMap3dError::UnsupportedTopology.into());
     }
+    let mut chunks = CookChunks::new(map)?;
     let mut cells = BTreeMap::new();
     let mut bindings = BTreeMap::new();
     let mut rotations = BTreeMap::new();
@@ -118,9 +119,9 @@ pub fn stamp_vox<'a, E: std::fmt::Display>(
             .entry(r)
             .or_insert_with(|| GridOrientation::from_vox_rotation(r))
             .ok_or(GridMap3dError::InvalidOrientation)?;
-        let mut value = GridCellValue::new(palette_id);
-        value.orientation = orientation;
-        cells.insert(P::new(x, y, z), value);
+        let p = P::new(x, y, z);
+        chunks.insert(p.chunk_coord())?;
+        cells.insert(p, (index, orientation));
         if cells.len() > MAX_EDITS {
             return Err(GridMap3dError::EditBudgetExceeded.into());
         }
@@ -128,20 +129,40 @@ pub fn stamp_vox<'a, E: std::fmt::Display>(
     if bindings.is_empty() {
         return Err(GridMap3dCookError::EmptyVox);
     }
-    let additions: Vec<_> = bindings
-        .values()
-        .filter(|v| map.palette().get(v.palette_id).is_none())
-        .map(|v| {
-            GridPaletteEntry::new(
-                v.palette_id,
-                format!("vox-{}", v.palette_id.get()),
-                GridBlockShape::Solid,
-            )
-        })
-        .collect();
+    // Reserve natural slots first so remaps cannot steal another color's ID.
+    let reserved: BTreeSet<_> = bindings.values().map(|v| v.palette_id).collect();
+    let mut free = (1..=PaletteId::MAX_RAW)
+        .filter_map(PaletteId::new)
+        .filter(|id| !reserved.contains(id) && map.palette().get(*id).is_none());
+    let mut additions = Vec::new();
+    for (&index, binding) in &mut bindings {
+        let name = format!("vox-{index}");
+        if let Some(entry) = map.palette().get(binding.palette_id) {
+            if entry.name == name
+                && entry.footprint == [1; 3]
+                && matches!(
+                    entry.visual,
+                    VisualRepr::ProceduralBlock {
+                        shape: GridBlockShape::Solid,
+                        ..
+                    }
+                )
+            {
+                continue;
+            }
+            binding.palette_id = free.next().ok_or(GridMap3dCookError::IncompatibleGrid)?;
+        }
+        additions.push(GridPaletteEntry::new(
+            binding.palette_id,
+            name,
+            GridBlockShape::Solid,
+        ));
+    }
     let stage = |target: &GridMap3d| -> Result<_, GridMap3dError> {
         let mut patch = GridMap3dPatch::new();
-        for (&p, &value) in &cells {
+        for (&p, &(index, orientation)) in &cells {
+            let mut value = GridCellValue::new(bindings[&index].palette_id);
+            value.orientation = orientation;
             patch.set_cell(target, p, value)?;
         }
         Ok(patch)
@@ -163,6 +184,48 @@ pub fn stamp_vox<'a, E: std::fmt::Display>(
 }
 
 const MAX_EDITS: usize = 1 << 22;
+// Schema v2 bounds the whole map. Count existing and targeted chunks once,
+// without relying on later cutouts or replacements to free capacity.
+const MAX_COOK_CHUNKS: usize = 4_096;
+struct CookChunks(BTreeSet<GridChunkCoord>);
+impl CookChunks {
+    fn new(map: &GridMap3d) -> CookResult<Self> {
+        let mut chunks = Self(BTreeSet::new());
+        for chunk in map.occupied_chunks() {
+            chunks.insert(chunk)?;
+        }
+        Ok(chunks)
+    }
+    fn insert(&mut self, chunk: GridChunkCoord) -> CookResult<()> {
+        if self.0.insert(chunk) && self.0.len() > MAX_COOK_CHUNKS {
+            return Err(GridMap3dError::EditBudgetExceeded.into());
+        }
+        Ok(())
+    }
+    fn cover(&mut self, start: P, top: P) -> CookResult<()> {
+        let min = start.chunk_coord();
+        let max = top.chunk_coord();
+        // Reject oversized columns in constant time before counting overlaps.
+        let count = min
+            .array()
+            .into_iter()
+            .zip(max.array())
+            .fold(1usize, |n, (lo, hi)| {
+                n.saturating_mul((hi - lo + 1) as usize)
+            });
+        if count > MAX_COOK_CHUNKS {
+            return Err(GridMap3dError::EditBudgetExceeded.into());
+        }
+        for z in min.z..=max.z {
+            for x in min.x..=max.x {
+                for y in min.y..=max.y {
+                    self.insert(GridChunkCoord::new(x, y, z))?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
 type CookResult<T> = Result<T, GridMap3dCookError>;
 use GridMap3dCookError::InvalidRecipe as invalid;
 fn array<'a>(value: &'a Value, key: &'static str) -> CookResult<&'a [Value]> {
@@ -333,6 +396,11 @@ fn placement(
         ],
     }))
 }
+enum ExtrusionEdit {
+    Fill(PaletteId),
+    Clear,
+    Place(PaletteId),
+}
 impl Extrusion25dRecipe {
     /// Maps map rows to +Z. Heights are in cells and ceiling_y is an exclusive cap.
     pub fn from_json(source: &str) -> CookResult<Self> {
@@ -405,7 +473,30 @@ impl Extrusion25dRecipe {
         if map.topology() != GridTopology::Cube {
             return Err(GridMap3dError::UnsupportedTopology.into());
         }
+        let mut chunks = CookChunks::new(map)?;
+        self.visit_edits(map, |a, b, _| chunks.cover(a, b))?;
         let mut patch = GridMap3dPatch::new();
+        self.visit_edits(map, |a, b, edit| {
+            match edit {
+                ExtrusionEdit::Fill(id) => patch.fill_box(map, a, b, GridCellValue::new(id))?,
+                ExtrusionEdit::Clear => patch.clear_box(map, a, b)?,
+                ExtrusionEdit::Place(id) => patch.place_piece(
+                    map,
+                    a,
+                    GridCellValue::new(id),
+                    OverlapPolicy::ReplaceWholePieces,
+                )?,
+            };
+            Ok(())
+        })?;
+        Ok(patch)
+    }
+    // Replay the same boxes after preflight without storing a per-cell edit plan.
+    fn visit_edits(
+        &self,
+        map: &GridMap3d,
+        mut visit: impl FnMut(P, P, ExtrusionEdit) -> CookResult<()>,
+    ) -> CookResult<()> {
         let mut budget = MAX_EDITS;
         let mut charge = |dims: [u32; 3]| -> CookResult<()> {
             let cost = dims
@@ -440,39 +531,36 @@ impl Extrusion25dRecipe {
                 charge([1, (end - i64::from(start)) as u32, 1])?;
                 let x = add(layer.origin[0], (i as u32 % layer.width) as i32)?;
                 let z = add(layer.origin[1], (i as u32 / layer.width) as i32)?;
-                patch.fill_box(
-                    map,
+                visit(
                     P::new(x, start, z),
                     P::new(x, top, z),
-                    GridCellValue::new(layer.palette_id),
+                    ExtrusionEdit::Fill(layer.palette_id),
                 )?;
             }
         }
         for clear in [true, false] {
             for p in self.placements.iter().filter(|p| p.clear == clear) {
                 let a = P::new(p.x, p.y, p.z);
-                if clear {
-                    charge(p.size)?;
-                    let b = a
-                        .checked_add(p.size.map(|n| n as i32 - 1))
-                        .ok_or(GridMap3dError::CoordinateOverflow)?;
-                    patch.clear_box(map, a, b)?;
+                let (size, edit) = if clear {
+                    (p.size, ExtrusionEdit::Clear)
                 } else {
                     let entry = map
                         .palette()
                         .get(p.palette_id)
                         .ok_or(GridMap3dError::UnknownEntry(p.palette_id.get()))?;
-                    charge(entry.footprint.map(u32::from))?;
-                    patch.place_piece(
-                        map,
-                        a,
-                        GridCellValue::new(p.palette_id),
-                        OverlapPolicy::ReplaceWholePieces,
-                    )?;
-                }
+                    (
+                        entry.footprint.map(u32::from),
+                        ExtrusionEdit::Place(p.palette_id),
+                    )
+                };
+                charge(size)?;
+                let b = a
+                    .checked_add(size.map(|n| n as i32 - 1))
+                    .ok_or(GridMap3dError::CoordinateOverflow)?;
+                visit(a, b, edit)?;
             }
         }
-        Ok(patch)
+        Ok(())
     }
 }
 /// Prepare an optimistic transaction bound to the live map. Only patch.apply commits.
@@ -491,7 +579,7 @@ pub fn merge_gridmap_hot_reload_with_policy(
     incoming: &GridMap3d,
     policy: HotReloadConflictPolicy,
 ) -> CookResult<HotReloadOutcome> {
-    for old in base.palette().iter() {
+    for old in base.palette().iter().chain(local.palette().iter()) {
         if let Some(new) = incoming.palette().get(old.id)
             && old.footprint != new.footprint
         {
@@ -538,17 +626,30 @@ pub fn merge_gridmap_hot_reload_with_policy(
             continue;
         }
         if !equal(base, local) {
+            let before = conflicts.len();
+            let conflict = |cell| HotReloadConflict {
+                cell,
+                base: base.packed(cell),
+                local: local.packed(cell),
+                incoming: incoming.packed(cell),
+            };
             for &cell in &group {
                 if local.anchor_at(cell) != base.anchor_at(cell)
                     && local.anchor_at(cell) != incoming.anchor_at(cell)
                 {
-                    conflicts.push(HotReloadConflict {
-                        cell,
-                        base: base.packed(cell),
-                        local: local.packed(cell),
-                        incoming: incoming.packed(cell),
-                    });
+                    conflicts.push(conflict(cell));
                 }
+            }
+            // A mix of base and incoming cells can diverge as a whole even
+            // when every resolved anchor matches one side of the merge.
+            if conflicts.len() == before {
+                conflicts.extend(
+                    group
+                        .iter()
+                        .copied()
+                        .filter(|&p| local.packed(p) != incoming.packed(p))
+                        .map(conflict),
+                );
             }
             if policy != HotReloadConflictPolicy::PreferIncoming {
                 continue;
@@ -632,6 +733,92 @@ mod tests {
         assert_eq!(map.cells().count(), 0);
     }
     #[test]
+    fn stamp_remaps_slope_without_changing_existing_piece() {
+        let mut m = GridMap3d::default();
+        let slope = GridPaletteEntry::new(value(1).palette_id, "vox-1", GridBlockShape::Slope);
+        m.insert_palette_entry(slope.clone()).unwrap();
+        edit(&mut m, 0, 1);
+        let sample = ([1, 0, 0], 4, 1, [255; 4], None);
+        let stamp = stamp_vox(&mut m, [Ok::<_, &str>(sample)]).unwrap();
+        let id = stamp.bindings[&1].palette_id;
+        assert_eq!(id, value(2).palette_id);
+        assert_eq!(m.palette().get(slope.id), Some(&slope));
+        assert_eq!(
+            m.palette().get(id),
+            Some(&GridPaletteEntry::new(id, "vox-1", GridBlockShape::Solid))
+        );
+        stamp.patch.apply(&mut m).unwrap();
+        assert_eq!(m.cell(P::default()), Some(value(1)));
+        assert_eq!(m.cell(P::new(1, 0, 0)).unwrap().palette_id, id);
+    }
+    #[test]
+    fn stamp_reserves_natural_ids_and_reuses_only_matching_unit_solids() {
+        for colors in [[1, 2, 3, 4], [4, 3, 2, 1]] {
+            let mut m = GridMap3d::default();
+            for (n, name, width) in [(1, "stone", 1), (3, "vox-3", 2), (4, "vox-4", 1)] {
+                let mut entry =
+                    GridPaletteEntry::new(value(n).palette_id, name, GridBlockShape::Solid);
+                entry.footprint[0] = width;
+                m.insert_palette_entry(entry).unwrap();
+            }
+            let stamp = stamp_vox(
+                &mut m,
+                colors.map(|i| Ok::<_, &str>(([i32::from(i), 0, 0], 4, i, [i; 4], None))),
+            )
+            .unwrap();
+            stamp.patch.apply(&mut m).unwrap();
+            for (index, id) in [(1, 5), (2, 2), (3, 6), (4, 4)] {
+                let id = value(id).palette_id;
+                assert_eq!(stamp.bindings[&index].palette_id, id);
+                assert_eq!(
+                    m.cell(P::new(i32::from(index), 0, 0)).unwrap().palette_id,
+                    id
+                );
+                assert_eq!(m.palette().get(id).unwrap().name, format!("vox-{index}"));
+            }
+        }
+    }
+    #[test]
+    fn stamp_rejects_sparse_chunks_before_palette_installation() {
+        let mut m = GridMap3d::default();
+        let samples = (0..=MAX_COOK_CHUNKS)
+            .map(|i| Ok::<_, &str>(([-16 * i as i32, 0, 0], 4, 1, [255; 4], None)));
+        assert!(matches!(
+            stamp_vox(&mut m, samples),
+            Err(GridMap3dCookError::Grid(GridMap3dError::EditBudgetExceeded))
+        ));
+        assert_eq!(m.palette_revision(), 0);
+        assert_eq!(m.occupied_chunks().count(), 0);
+    }
+    #[test]
+    fn extrusion_rejects_sparse_columns_and_cutouts_before_expansion() {
+        let m = map([1; 3]);
+        for source in [
+            r#"{"layers":[{"width":1,"height":1,"data":[1],"extrude_height":4194304}]}"#,
+            r#"{"layers":[{"width":1,"height":1,"data":[1],"elevation_y":-1,"extrude_height":65536}]}"#,
+            r#"{"layers":[{"type":"objectgroup","objects":[{"x":0,"y":0,"clear":true,"extrude_height":4194304}]}]}"#,
+        ] {
+            let recipe = Extrusion25dRecipe::from_json(source).unwrap();
+            assert!(matches!(
+                recipe.patch(&m),
+                Err(GridMap3dCookError::Grid(GridMap3dError::EditBudgetExceeded))
+            ));
+        }
+    }
+    #[test]
+    fn chunk_budget_counts_existing_and_overlapping_ranges_once() {
+        let mut m = map([1; 3]);
+        edit(&mut m, -1, 1);
+        let mut chunks = CookChunks::new(&m).unwrap();
+        let end = P::new(0, 65519, 0);
+        chunks.cover(P::default(), end).unwrap();
+        chunks.cover(P::new(1, 0, 0), P::new(1, end.y, 0)).unwrap();
+        assert!(matches!(
+            chunks.cover(end, P::new(0, end.y + 1, 0)),
+            Err(GridMap3dCookError::Grid(GridMap3dError::EditBudgetExceeded))
+        ));
+    }
+    #[test]
     fn ldtk_and_tmj_apply_cutouts_after_solids() {
         let ldtk = r#"{"levels":[{"worldX":16,"layerInstances":[{"__type":"Entities","__gridSize":16,"entityInstances":[{"__identifier":"Doorway","px":[0,0],"fieldInstances":[{"__identifier":"extrude_height","__value":2}]},{"__grid":[1,0],"palette_id":3}]},{"__type":"IntGrid","__cWid":3,"__cHei":1,"__gridSize":16,"intGridCsv":[1,1,1],"extrude_height":3}]}]}"#;
         let tmj = r#"{"tilewidth":16,"tileheight":16,"layers":[{"type":"objectgroup","objects":[{"x":32,"y":0,"palette_id":3},{"x":16,"y":0,"class":"Doorway","extrude_height":2}]},{"type":"tilelayer","x":1,"width":3,"height":1,"data":[7,7,7],"properties":[{"name":"elevation_y","value":0},{"name":"extrude_height","value":5},{"name":"ceiling_y","value":3}]}]}"#;
@@ -652,6 +839,67 @@ mod tests {
             assert_eq!(m.cells().count(), 0);
         }
         assert_eq!(results[0], results[1]);
+    }
+    #[test]
+    fn local_footprint_mismatch_requires_migration_before_merge() {
+        let base = map([2, 1, 1]);
+        let mut local = map([1; 3]);
+        let mut incoming = base.clone();
+        edit(&mut local, 15, 3);
+        edit(&mut incoming, 15, 3);
+        assert!(matches!(
+            merge_gridmap_hot_reload_with_policy(
+                &base, &local, &incoming, HotReloadConflictPolicy::RejectOnConflict,
+            ).unwrap(),
+            HotReloadOutcome::RequiresStructuralMigration {
+                palette_id,
+                old_footprint: [1, 1, 1],
+                new_footprint: [2, 1, 1],
+            } if palette_id == value(3).palette_id
+        ));
+    }
+    #[test]
+    fn reject_partial_match_across_two_cell_piece() {
+        let piece = |layer, blocks_los| {
+            let mut m = GridMap3d::default();
+            let mut v = value(3);
+            v.layer = layer;
+            let mut entry = GridPaletteEntry::new(v.palette_id, "wall", GridBlockShape::Solid);
+            entry.footprint = [2, 1, 1];
+            entry.blocks_los = blocks_los;
+            m.insert_palette_entry(entry).unwrap();
+            let mut patch = GridMap3dPatch::new();
+            patch
+                .place_piece(&m, P::new(15, 0, 0), v, OverlapPolicy::Reject)
+                .unwrap();
+            patch.apply(&mut m).unwrap();
+            m
+        };
+        let base = piece(0, true);
+        let local = piece(1, true);
+        let incoming = piece(1, false);
+        // The anchor matches incoming, the packed follower's LOS hint matches base.
+        let follower = P::new(16, 0, 0);
+        assert_eq!(local.packed(follower), base.packed(follower));
+        assert_eq!(local.anchor_at(follower), incoming.anchor_at(follower));
+        let HotReloadOutcome::Rejected { conflicts } = merge_gridmap_hot_reload_with_policy(
+            &base,
+            &local,
+            &incoming,
+            HotReloadConflictPolicy::RejectOnConflict,
+        )
+        .unwrap() else {
+            panic!("expected a divergent footprint")
+        };
+        assert_eq!(
+            conflicts,
+            [HotReloadConflict {
+                cell: follower,
+                base: base.packed(follower),
+                local: local.packed(follower),
+                incoming: incoming.packed(follower),
+            }]
+        );
     }
     #[test]
     fn three_way_protects_local_and_merges_uncontested_edits() {
