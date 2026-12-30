@@ -12,12 +12,12 @@ import {
   BASELINE_FRAME, EXPOSURE_END_FRAME, GRADED_FRAME, adapterEvidence, frameComplete, isExternalRequest,
   isTransientProfileRemovalError, launchOverrides, measureExposure, redactDiagnostics, sanitizeReport,
   verifyCameraHistory, verifyCloudHistory, verifyDefaultSandbox, verifySteadyEffects, verifyWave11, verifyWave11Allocations,
-  verifyWave11Pixels, wave11FrameComplete,
+  verifyWave11Pixels, wave11FrameComplete, FONT_FRAME_LIMIT, verifyFontPhase0, verifyFontPixels,
   WAVE11_BEFORE_FRAME, WAVE11_REBASE_FRAME, WAVE11_NEUTRAL_FRAME, WAVE11_FINAL_FRAME, WAVE11_REPORT_VERSION,
 } from "./checks.mjs";
 import { liveScenarios, startHost, endpoints, installLive, workerEvents, qualifyLive } from "./dw5.mjs";
 import { installTelemetry } from "./telemetry.mjs";
-import { compare, countPixels, decodePng, firstGamePixels, measureStripeDisplacement, richness } from "./pixels.mjs";
+import { compare, countPixels, decodePng, firstGamePixels, fontPixels, measureStripeDisplacement, richness } from "./pixels.mjs";
 
 const MIME = {
   ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
@@ -370,6 +370,12 @@ async function json(url) {
 
 function handleEvent(report, origin, { method, params, sessionId }, allowed) {
   const { errors, networkRequestUrls, externalRequests } = report;
+  if (report.scenario === "font_phase0" && method === "Network.responseReceived") {
+    const headers = Object.keys(params.response.headers).filter((name) =>
+      /^cross-origin-(opener|embedder)-policy$/i.test(name));
+    report.isolationHeaders.push(...headers);
+    if (headers.length) errors.push({ source: "network", message: "Unexpected COOP/COEP headers" });
+  }
   if (method === "Network.requestWillBeSent" || method === "Network.webSocketCreated" || method === "Network.webTransportCreated") {
     const url = params.request?.url ?? params.url;
     networkRequestUrls.push(url);
@@ -461,6 +467,30 @@ async function qualifyWave11({ evaluate, sample, wait, screenshot }, filename, r
   verifyWave11Pixels(pixelChecks);
 }
 
+async function qualifyFont({ evaluate, sample, wait, screenshot }, args, report) {
+  const capture = async (filename, switched) => {
+    const state = await wait(({ gpu, font_phase0: font }) =>
+      (font.settled && font.locale_switched === switched || gpu.lastPresented === FONT_FRAME_LIMIT) &&
+      gpu.engineCompleted === gpu.lastPresented + 1, "settled font presentation");
+    const frame = state.gpu.lastPresented;
+    assert.ok(state.font_phase0.settled, "Font convergence exceeded the frame limit");
+    const image = await screenshot(filename);
+    assert.equal((await sample()).gpu.lastPresented, frame, "Font frame advanced during screenshot");
+    const pixels = fontPixels(image);
+    report.pixels[switched ? "after" : "before"] = pixels;
+    verifyFontPixels(pixels);
+    return frame;
+  };
+  report.pixels = {};
+  const before = await capture(args.screenshot.replace(/\.png$/i, "_before.png"), false);
+  await evaluate(`Object.assign(globalThis.__nara_e2e, {switchLocale: true, lastFrame: ${FONT_FRAME_LIMIT}}); void 0`);
+  await capture(args.screenshot, true);
+  report.font_phase0 = verifyFontPhase0(await sample(), before);
+  assert.deepEqual(report.isolationHeaders, []);
+  assert.ok(report.requests.some(({ path, status, bytes }) =>
+    path.endsWith(".npak") && [200, 206].includes(status) && bytes > 0), "Expected a nonempty boot pack");
+}
+
 async function qualify(page, args, report, browser) {
   const call = page.call;
   const wave = args.scenario === "waves_10b_10e";
@@ -489,7 +519,8 @@ async function qualify(page, args, report, browser) {
     return image;
   };
   const beforeFile = args.screenshot.replace(/\.png$/i, "_before.png");
-  const initial = await wait((state) => state.ready && (wave || wave11 ? state.gpu.engineCompleted >= 10 : state.gpu.completed >= 6),
+  const initial = await wait((state) => state.ready && (args.scenario === "font_phase0" ? state.gpu.engineCompleted >= 1 :
+    wave || wave11 ? state.gpu.engineCompleted >= 10 : state.gpu.completed >= 6),
     "Nara ready and verified canvas frames");
   assert.deepEqual(initial.gpu.surface, [WIDTH, HEIGHT], "Unexpected WebGPU surface extent");
   assert.equal(await evaluate("crossOriginIsolated"), false);
@@ -502,6 +533,8 @@ async function qualify(page, args, report, browser) {
 
   if (liveScenarios.includes(args.scenario)) {
     await qualifyLive({ call, evaluate, sample, wait, screenshot, browser, until }, args, report);
+  } else if (args.scenario === "font_phase0") {
+    await qualifyFont({ evaluate, sample, wait, screenshot }, args, report);
   } else if (args.scenario === "first_game") {
     const before = await screenshot(beforeFile);
     const initialPixels = firstGamePixels(before);
@@ -617,6 +650,7 @@ async function run(args) {
   const report = { scenario: args.scenario, launchOverrides: launchOverrides(process.env),
     errors: [], requests: [], networkRequestUrls: [], externalRequests: [] };
   if (wave11) report.wave11 = { schemaVersion: WAVE11_REPORT_VERSION };
+  if (args.scenario === "font_phase0") report.isolationHeaders = [];
   const reportFile = path.resolve(args.report ?? args.screenshot.replace(/\.png$/i, ".json"));
   let scratch, profile, server, child, browser, page, pageTargetId, failure, host, config, allowed;
   const cleanupErrors = [];
@@ -672,8 +706,9 @@ async function run(args) {
     await page.call("Emulation.setDeviceMetricsOverride", {
       width: WIDTH, height: HEIGHT, deviceScaleFactor: 1, mobile: false,
     });
+    const lastFrame = args.scenario === "font_phase0" ? FONT_FRAME_LIMIT : wave11 ? WAVE11_BEFORE_FRAME : BASELINE_FRAME;
     await page.call("Page.addScriptToEvaluateOnNewDocument", {
-      source: `(${installTelemetry.toString()})(${JSON.stringify(args.scenario)}, ${wave11 ? WAVE11_BEFORE_FRAME : BASELINE_FRAME});`,
+      source: `(${installTelemetry.toString()})(${JSON.stringify(args.scenario)}, ${lastFrame});`,
     });
     const navigation = await page.call("Page.navigate", { url: `${origin}/index.html` });
     if (navigation.errorText) throw new Error(navigation.errorText);
@@ -730,14 +765,15 @@ async function run(args) {
     adapterModelVerified: report.adapterModelVerified, compositorRenderer: report.compositorRenderer,
     raf: state.raf, submitted: state.gpu.submitted, completed: state.gpu.completed, engineCompleted: state.gpu.engineCompleted,
     peakInFlight: state.gpu.peakInFlight, networkRequests: report.networkRequests,
-    pixels, split, bootTrace, history, cloudHistory, particles, exposure, wave11: report.wave11, errors: 0 }));
+    pixels, split, bootTrace, history, cloudHistory, particles, exposure, wave11: report.wave11,
+    font_phase0: report.font_phase0, errors: 0 }));
 }
 
 try {
   const { values } = parseArgs({ options: Object.fromEntries(
     ["dir", "scenario", "screenshot", "report", "scratch-dir", "browser", "host"].map((name) => [name, { type: "string" }])) });
   if (!values.dir || !values.screenshot?.toLowerCase().endsWith(".png") ||
-      !["first_game", "multi_wasm", "waves_10b_10e", "wave11", ...liveScenarios].includes(values.scenario) ||
+      !["first_game", "multi_wasm", "waves_10b_10e", "wave11", "font_phase0", ...liveScenarios].includes(values.scenario) ||
       (liveScenarios.includes(values.scenario) && !values.host)) {
     throw new Error("Usage: node browser_cdp.mjs --dir EXPORT --scenario SCENARIO --screenshot IMAGE.png [--report REPORT.json] [--browser BROWSER] [--scratch-dir DIR]");
   }

@@ -9,6 +9,7 @@ export const WAVE11_REBASE_FRAME = 48;
 export const WAVE11_NEUTRAL_FRAME = 72;
 export const WAVE11_FINAL_FRAME = 96;
 export const WAVE11_REPORT_VERSION = 1;
+export const FONT_FRAME_LIMIT = 96;
 const WAVE11_STEADY_START = 32;
 const CUT_FRAME = 30;
 
@@ -69,6 +70,49 @@ export function frameComplete(record) {
 function verifiedPresentation(record) {
   return record?.proofVerified === true && record.engine?.status === "complete" &&
     record.engine.serial === record.presentation?.serial;
+}
+
+export function verifyFontPhase0({ gpu, font_phase0: font }, before) {
+  assert.deepEqual(font.budget, { transfer: 1048576, decode: 100663296, resident: 134217728, staging: 16777216 });
+  assert.equal(font.opfs_calls, 0);
+  assert.equal(font.saw_deferred, true);
+  assert.equal(font.settled, true);
+  assert.equal(font.pressure, "None");
+  assert.equal(font.locale_switched, true);
+  const frames = gpu.frames, first = frames[0].screen, last = frames.at(-1);
+  assert.ok(before > 0 && before < last.frame && last.frame <= FONT_FRAME_LIMIT, "Invalid locale transition");
+  assert.equal(first.has_deferred_glyphs, true);
+  assert.equal(first.pressure, "WorkQuota");
+  assert.ok(first.pending > 0 && first.rasters === 1, "Expected one initial raster and a backlog");
+  assert.ok(frames.every(verifiedPresentation), "Missing font frame GPU receipt");
+  for (const { frame, screen, world } of frames) {
+    assert.ok(screen.rasters <= 1, "Exceeded HUD prepare quota");
+    for (const [name, panel] of Object.entries({ screen, world })) {
+      assert.equal(panel.locale, frame <= before ? "ja-JP" : "zh-Hans");
+      assert.equal(panel.namespace, frames[0][name].namespace, name + " font namespace changed");
+      assert.equal(panel.revision, frames[frame <= before ? 0 : before + 1][name].revision,
+        name + " draw list changed during static convergence");
+      if (frame === before || frame === last.frame) {
+        assert.ok(panel.glyphs > 0 && panel.draws > 0, name + " had no text draws");
+        assert.equal(panel.has_deferred_glyphs, false);
+        assert.equal(panel.pending, 0);
+        assert.equal(panel.pressure, "None");
+      }
+    }
+  }
+  assert.equal(font.screen_glyphs, last.screen.glyphs);
+  assert.equal(font.world_glyphs, last.world.glyphs);
+  return { ...font, initial_pressure: first.pressure, initial_pending: first.pending,
+    settled_frame: before, switched_frame: last.frame };
+}
+
+export function verifyFontPixels(pixels) {
+  for (const name of ["screen", "world"]) {
+    const { foreground, background, edges, mono, latin, cjk } = pixels[name];
+    assert.ok(foreground >= 1000 && background >= 15000 && edges >= 500 && mono > 150 && latin > 500 && cjk > 500,
+      name + " lacks contrasting text strokes: " + JSON.stringify(pixels[name]));
+  }
+  assert.ok(pixels.keycap.fill > 300 && pixels.keycap.ink > 30, "Missing inline Enter keycap");
 }
 
 export function wave11FrameComplete(record) {
