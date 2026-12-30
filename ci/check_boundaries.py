@@ -611,6 +611,9 @@ def check_navigation_boundaries():
     ):
         options = ("--no-default-features", "--features", profile, "--target", "all")
         graph = resolved_features("-p", package, *options)
+        expected_grid = set() if dimension == "2d" else None
+        if graph.get("hodox-grid") != expected_grid:
+            raise SystemExit(f"{package} {profile} resolves hodox-grid {graph.get('hodox-grid')}, expected {expected_grid}")
         for dependency in ("nara_nav", "hodox", "hodox-cook"):
             actual = graph.get(dependency, set())
             if actual != {dimension}:
@@ -1120,6 +1123,8 @@ def check_play_graph(graph, arguments, *, development=False):
         for name, features in graph.items()
         for feature in features
     }
+    if "hodox-grid/std" in found:
+        raise SystemExit(f"Unexpected hodox-grid/std for {' '.join(arguments)}")
     authoring = found & {
         "nara_asset/authoring", "nara_asset/cook", "nara_asset/image-import",
         "nara_scene/authoring", "nara_scene/cook",
@@ -2598,12 +2603,12 @@ GAMEPLAY_BANS = re.compile(
     rf"{SHIPPING_ASSET_BANS.pattern}|{UI_PACKAGE_PATTERN}|{STOCK_NET_BANS.pattern}|"
     r"^(?:wgpu(?:-.*)?|winit|web-sys|nara_(?:window|render_.*|physics.*|world_.*|nav|ai|audio|ui|input|save|narrative))$"
 )
-# SHA-256 of sorted unique JSON tuples audited in Wave 123 (spine2d 0.7.0, zbus 5.19.2/6.11.0, zvariant 5.15.2; zero added external crates).
+# Audited external identities include Hodox 0.3, hodox-grid for 2D and allocation-counter for host tests.
 GAMEPLAY_LOCKS = {
-    "Cargo.lock": (796, "94013c4570313fd59efc8f3262746c5aae894d1ad09af6269cd1364d308d3e6d"),
+    "Cargo.lock": (798, "f4dd4cd3d5a1fb7513cde76612a4748653b99a95f49bb11413bfdce4643777b9"),
     # 2D Cook reuses the workspace base64 0.23.1 identity for Tiled data.
-    "reference-game/Cargo.lock": (528, "cb0c4f1b1574052e131cf48962cc1808202de5735fcd02fdee8615971f0e5050"),
-    "reference-game-3d/Cargo.lock": (549, "30bf5d646e0551c3d29355cd7b390891715d2a1dec6879ac0233725ea6b63100"),
+    "reference-game/Cargo.lock": (529, "98e6ecea54f2d3f24e71be69327a360360c909c6e228f7e4fff5fc95eeec3370"),
+    "reference-game-3d/Cargo.lock": (549, "3c7aae59b252f1bee277a5cecd135cf9c22859ac79f5b7aa8d36894495ac22ac"),
 }
 
 

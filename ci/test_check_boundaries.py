@@ -1309,9 +1309,9 @@ class WorkspaceDagTests(unittest.TestCase):
 
 class CoreDependencyTests(unittest.TestCase):
     nav_profiles = {
-        ("nara_nav", "2d"): {"nara_nav": {"2d"}},
+        ("nara_nav", "2d"): {"nara_nav": {"2d"}, "hodox-grid": set()},
         ("nara_nav", "3d"): {"nara_nav": {"3d"}},
-        ("nara_nav_bake", "2d"): {"nara_nav": {"2d"}, "nara_nav_bake": {"2d"}, "spade": set()},
+        ("nara_nav_bake", "2d"): {"nara_nav": {"2d"}, "nara_nav_bake": {"2d"}, "spade": set(), "hodox-grid": set()},
         ("nara_nav_bake", "3d"): {"nara_nav": {"3d"}, "nara_nav_bake": {"3d"}, "rerecast": set()},
         ("nara_nav_bake", "physics-3d"): {
             "nara_nav": {"3d"}, "nara_nav_bake": {"3d", "physics-3d"},
@@ -1697,6 +1697,26 @@ class CoreDependencyTests(unittest.TestCase):
                             patch.object(check_boundaries, "resolved_features", side_effect=graph):
                         with self.assertRaisesRegex(SystemExit, rf"includes forbidden packages: {dependency}$"):
                             check_boundaries.check_navigation_boundaries()
+
+    def test_grid_is_featureless_and_exclusive_to_2d(self):
+        for profile, features in (("2d", None), ("2d", {"std"}), ("3d", set())):
+            def graph(*args):
+                selected = (args[1], args[4])
+                packages = self.nav_profiles[selected].copy()
+                if selected == ("nara_nav", profile):
+                    if features is None:
+                        packages.pop("hodox-grid")
+                    else:
+                        packages["hodox-grid"] = features
+                return packages
+
+            with self.subTest(profile=profile, features=features), \
+                    patch.object(check_boundaries, "packages", return_value={"nara_nav"}), \
+                    patch.object(check_boundaries, "resolved_features", side_effect=graph):
+                with self.assertRaisesRegex(SystemExit, "hodox-grid"):
+                    check_boundaries.check_navigation_boundaries()
+        with self.assertRaisesRegex(SystemExit, "hodox-grid/std"):
+            check_boundaries.check_play_graph({"hodox-grid": {"std"}}, ("--target", "wasm32-unknown-unknown"))
 
     def test_navigation_does_not_activate_the_opposite_runtime_feature(self):
         for dependency in ("nara_nav", "hodox", "hodox-cook"):

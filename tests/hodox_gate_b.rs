@@ -15,8 +15,12 @@ use nara_nav_bake::*;
 use nara_scene::spatial::{SpatialPlugin, Transform};
 use std::{sync::Arc, time::Duration};
 const DT: Duration = Duration::from_millis(100);
+#[path = "hodox_gate_b/grid.rs"]
+mod grid;
 #[path = "hodox_gate_b/rollback.rs"]
 mod rollback_gate;
+#[path = "hodox_gate_b/tilemap.rs"]
+mod tilemap;
 
 #[test]
 fn gate_b_anchor_1_2d_map_with_holes() {

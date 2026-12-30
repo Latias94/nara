@@ -45,6 +45,11 @@ mod repath;
 #[cfg(feature = "rollback")]
 pub mod rollback;
 pub use hodox;
+pub use hodox_avoid;
+#[cfg(feature = "2d")]
+pub use hodox_cook;
+#[cfg(feature = "2d")]
+pub use hodox_grid;
 mod runtime;
 pub use hodox::{SurfaceMotionMode, SurfaceMotionOutcome};
 pub use runtime::{
@@ -82,8 +87,9 @@ pub use filter::{
 pub use gate::{OffMeshLinkController3d, OffMeshLinkGateTransition};
 #[cfg(feature = "2d")]
 pub use grid2d::{
-    FlowField2d, GlobalGridCell, GridCell, GridNav2d, GridNavError, GridPath2d, GridPathOptions,
-    NavChunkCoord2d, PartitionedGridNav2d, PartitionedGridNavError, PartitionedGridPath2d,
+    FlowField2d, GlobalGridCell, GridCell, GridFlowField, GridNav2d, GridNavError, GridPath2d,
+    GridPathOptions, GridScratch, GridSnapshot2d, NavChunkCoord2d, PartitionedGridNav2d,
+    PartitionedGridNavError, PartitionedGridPath2d, PartitionedGridSnapshot2d,
 };
 #[cfg(feature = "3d")]
 pub use query::{
@@ -126,9 +132,9 @@ pub use partition_bridge::{
 pub mod prelude {
     #[cfg(feature = "2d")]
     pub use crate::grid2d::{
-        FlowField2d, GlobalGridCell, GridCell, GridNav2d, GridNavError, GridPath2d,
-        GridPathOptions, NavChunkCoord2d, PartitionedGridNav2d, PartitionedGridNavError,
-        PartitionedGridPath2d,
+        FlowField2d, GlobalGridCell, GridCell, GridFlowField, GridNav2d, GridNavError, GridPath2d,
+        GridPathOptions, GridScratch, GridSnapshot2d, NavChunkCoord2d, PartitionedGridNav2d,
+        PartitionedGridNavError, PartitionedGridPath2d, PartitionedGridSnapshot2d,
     };
     #[cfg(all(feature = "2d", feature = "scene-runtime"))]
     pub use crate::partition_bridge::{
