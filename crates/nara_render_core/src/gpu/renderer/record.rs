@@ -699,7 +699,9 @@ fn parallel_threshold_and_mode_are_sampled_per_submission() {
         .join()
         .unwrap();
         let mut renderer = transfer.unpack();
-        renderer.finish_pipelined_output(&mut world, &mut output);
+        renderer
+            .finish_pipelined_output(&mut world, &mut output)
+            .unwrap();
         assert_eq!(
             output.report.threading_status.effective,
             RenderThreadingMode::Pipelined

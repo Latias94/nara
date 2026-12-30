@@ -322,6 +322,11 @@ struct TargetReport {
 
 /// Facts returned after successfully submitting the frame.
 pub struct RenderReport {
+    owner: Arc<()>,
+    world: nara_ecs::bevy_ecs::world::WorldId,
+    revision: u64,
+    submitted: crate::gpu::SubmissionTicket,
+    bindings: Option<Vec<(RenderImagePacket, WgpuImageOutput)>>,
     #[cfg(feature = "gpu-resource-stats")]
     telemetry_owner: u64,
     #[cfg(feature = "gpu-resource-stats")]
@@ -355,7 +360,7 @@ impl RenderReport {
         &self.submission_passes
     }
 
-    /// Whether this destination was recorded and can be presented.
+    /// Whether recording succeeded, including subsequently rejected destinations.
     pub fn includes_target(&self, target: RenderFrameTarget) -> bool {
         self.target(target).is_some()
     }
@@ -372,10 +377,18 @@ impl RenderReport {
             .is_some_and(|t| t.publication == Publication::AwaitingPresentation)
     }
 
-    /// Returns the packet stamped with the submission that rendered this destination.
+    pub fn recorded_packet(&self, target: RenderFrameTarget) -> Option<&RenderFramePacket> {
+        Some(&self.target(target)?.packet)
+    }
+
+    /// A packet approved for presentation or already published.
     pub fn presented_packet(&self, target: RenderFrameTarget) -> Option<&RenderFramePacket> {
         let recorded = self.target(target)?;
-        (!self.needs_fresh_extraction.contains(&target.logical_id())).then_some(&recorded.packet)
+        matches!(
+            recorded.publication,
+            Publication::AwaitingPresentation | Publication::Published
+        )
+        .then_some(&recorded.packet)
     }
 
     /// Returns the exact presentation stamp for a successfully submitted destination.
@@ -566,6 +579,7 @@ pub struct Renderer<P = RenderPassRegistry> {
     identity: Arc<()>,
     pass_revision: u64,
     extraction: Option<NonZeroU64>,
+    unpublished: Option<(crate::gpu::SubmissionTicket, Vec<RenderFramePacket>)>,
     #[cfg(feature = "gpu-resource-stats")]
     material_provider: Option<MaterialStatsProvider>,
     #[cfg(feature = "gpu-resource-stats")]
@@ -606,6 +620,7 @@ impl<P> Renderer<P> {
             identity: self.identity,
             pass_revision: self.pass_revision,
             extraction: self.extraction,
+            unpublished: self.unpublished,
             #[cfg(feature = "gpu-resource-stats")]
             material_provider: self.material_provider,
             #[cfg(feature = "gpu-resource-stats")]
@@ -681,6 +696,7 @@ impl Renderer {
             identity: Arc::new(()),
             pass_revision: 0,
             extraction: None,
+            unpublished: None,
             #[cfg(all(feature = "timestamp-support", feature = "gpu-resource-stats"))]
             timing_error: timing.as_ref().err().copied(),
             #[cfg(feature = "timestamp-support")]
@@ -756,14 +772,10 @@ impl Renderer {
     }
 
     pub fn effective_memory_budget(&self, world: &World) -> RenderMemoryBudget {
-        let mut budget = world
-            .get_resource::<RenderMemoryBudget>()
-            .copied()
-            .unwrap_or(self.memory_budget);
-        if let Some(cap) = self.idle_budget_override {
-            budget.idle_texture_budget_bytes = budget.idle_texture_budget_bytes.min(cap);
-        }
-        budget
+        self.idle_texture_cap().resolve(world, self.memory_budget)
+    }
+    pub fn idle_texture_cap(&self) -> nara_render_settings::IdleTextureCap {
+        nara_render_settings::IdleTextureCap(self.idle_budget_override)
     }
     fn update_memory_pressure(&mut self, world: &World) {
         let peak = self.pressure.observe(world, self.pressure_override);
@@ -1398,7 +1410,10 @@ impl Renderer {
         report: &mut RenderReport,
         target: RenderFrameTarget,
     ) -> Result<(), WgpuRenderError> {
-        if !report.awaiting_presentation(target)
+        if !Arc::ptr_eq(&report.owner, &self.identity)
+            || report.world != world.id()
+            || report.submitted != report.ticket.ticket()
+            || !report.awaiting_presentation(target)
             || report.ticket.ticket().epoch != self.context.epoch()
         {
             return Err(WgpuRenderError::StaleSubmission);
@@ -1409,7 +1424,11 @@ impl Renderer {
         if let Err(error) = self.passes.publish_window(world, packet) {
             entry.publication = Publication::Rejected;
             self.resources
-                .retire_history(|t| t == packet.presentation_target());
+                .retire_history(|t| t == packet.temporal_target());
+            if let Some(window) = packet.presentation_window() {
+                self.surface_pixels.remove(&window.id);
+                self.refresh_memory_budget(world.get_resource());
+            }
             return Err(error);
         }
         entry.publication = Publication::Published;
@@ -1530,8 +1549,10 @@ impl Renderer {
         let mut output = prepared
             .output
             .map(|job| job.and_then(|job| self.run_prepared(job, world)));
-        if let Some(Ok(output)) = &mut output {
-            self.finish_submission(world, output);
+        if let Some(Ok(frame)) = &mut output
+            && let Err(error) = self.finish_submission(world, frame, false)
+        {
+            output = Some(Err(error));
         }
         Ok(DesktopSubmission {
             output,

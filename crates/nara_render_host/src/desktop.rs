@@ -546,12 +546,20 @@ struct DrawState {
     acquire_called: bool,
 }
 #[cfg(not(target_family = "wasm"))]
-type SurfaceReplies = Vec<(
-    Extent2d,
-    wgpu::PresentMode,
-    nara_window::PresentationPermit,
-    drawable::Presented,
-)>;
+type SurfaceReplies = Vec<(RenderFrameTarget, Extent2d, drawable::Drawable)>;
+
+#[cfg(not(target_family = "wasm"))]
+fn finish_drawable<T>(
+    output: &Result<nara_render_core::gpu::RenderFrameOutput, WgpuRenderError>,
+    target: RenderFrameTarget,
+    finish: impl FnOnce(bool) -> T,
+) -> T {
+    finish(
+        output
+            .as_ref()
+            .is_ok_and(|out| out.report.awaiting_presentation(target)),
+    )
+}
 
 /// Owns the GPU epoch and per-window surface leases for a Winit session.
 #[derive(Default)]
@@ -736,18 +744,24 @@ impl DesktopPresentationDriver {
         let state = self.pending.take().expect("outstanding presentation");
         let mut wait = 0;
         let mut outcomes = Vec::new();
-        for (extent, mode, permit, done) in reply.presentation {
+        self.renderer = Some(reply.renderer);
+        if let Ok(output) = &mut reply.output
+            && let Err(error) = self
+                .renderer
+                .as_mut()
+                .unwrap()
+                .finish_pipelined_output(world, output)
+        {
+            reply.output = Err(error);
+        }
+        for (target, extent, drawable) in reply.presentation {
+            let mode = drawable.mode;
+            let permit = drawable.permit;
+            let done = finish_drawable(&reply.output, target, |present| drawable.finish(present));
             let id = done.surface.window;
             self.surfaces.entry(id).or_default().surface = Some(done.surface);
             wait += done.wait;
             outcomes.push((id, extent, (mode, permit, done.result)));
-        }
-        self.renderer = Some(reply.renderer);
-        if let Ok(output) = &mut reply.output {
-            self.renderer
-                .as_mut()
-                .unwrap()
-                .finish_pipelined_output(world, output);
         }
         if !self.finish_draw(world, handles, state, Some(reply.output), outcomes, wait)? {
             self.last_frame = None;
@@ -1378,21 +1392,11 @@ impl DesktopPresentationDriver {
                 .worker
                 .as_mut()
                 .unwrap()
-                .submit_with_present(renderer, job, move |_, output| {
+                .submit_with_present(renderer, job, move |_, _| {
                     submission
                         .acquired
                         .into_iter()
-                        .map(|(id, extent, drawable)| {
-                            let present = output.as_ref().is_ok_and(|output| {
-                                output.report.includes_target(render_targets[&id])
-                            });
-                            (
-                                extent,
-                                drawable.mode,
-                                drawable.permit,
-                                drawable.finish(present),
-                            )
-                        })
+                        .map(|(id, extent, drawable)| (render_targets[&id], extent, drawable))
                         .collect()
                 })
                 .map_err(desktop_error)?;
@@ -1501,7 +1505,7 @@ impl DesktopPresentationDriver {
                 let permit = acquired.permit();
                 let result = if rendered.as_ref().is_some_and(|out| {
                     out.as_ref()
-                        .is_ok_and(|o| o.report.includes_target(packets[&id].1.target()))
+                        .is_ok_and(|o| o.report.awaiting_presentation(packets[&id].1.target()))
                 }) {
                     acquired.present_timed(
                         &context,
@@ -1571,6 +1575,8 @@ impl DesktopPresentationDriver {
         #[cfg(not(feature = "gpu-resource-stats"))]
         let _ = present_wait_ns;
         let mut retry_first_frame = false;
+        let mut first_error = None;
+        let mut failed_hooks = Vec::new();
         let mut presented = Vec::new();
         match (rendered, acquired) {
             (Some(Ok(mut output)), acquired) => {
@@ -1611,12 +1617,21 @@ impl DesktopPresentationDriver {
                             match outcome {
                                 Ok(_) => invalidated.push(id),
                                 Err(WgpuRenderError::GpuBoundaryBusy) => busy.push(id),
-                                Err(error) => return Err(desktop_error(error)),
+                                Err(error) => {
+                                    invalidated.push(id);
+                                    first_error.get_or_insert_with(|| desktop_error(error));
+                                }
                             }
                         }
                     }
                 }
-                renderer.check_errors().map_err(desktop_error)?;
+                let healthy = match renderer.check_errors() {
+                    Ok(()) => true,
+                    Err(error) => {
+                        first_error.get_or_insert_with(|| desktop_error(error));
+                        false
+                    }
+                };
                 #[cfg(all(feature = "timestamp-support", not(target_family = "wasm")))]
                 if let Some(stats) = &mut self.stats {
                     stats.record(renderer, presented.len());
@@ -1649,9 +1664,13 @@ impl DesktopPresentationDriver {
                     let Some(packet) = output.report.presented_packet(input.target()) else {
                         continue;
                     };
-                    if !handles
-                        .confirm_lifecycle(world.resource::<Lifecycle>(), permit, stamp)
-                        .map_err(desktop_error)?
+                    if !healthy
+                        || !handles
+                            .confirm_lifecycle(world.resource::<Lifecycle>(), permit, stamp)
+                            .unwrap_or_else(|error| {
+                                first_error.get_or_insert_with(|| desktop_error(error));
+                                false
+                            })
                     {
                         renderer
                             .passes_mut()
@@ -1662,10 +1681,11 @@ impl DesktopPresentationDriver {
                     if let Err(error) =
                         renderer.present_window(world, &mut output.report, input.target())
                     {
-                        input.finish_submission(world, false);
                         world.resource::<Lifecycle>().withdraw_presentation(stamp);
-                        self.clear_display(world, handles, id);
-                        return Err(desktop_error(error));
+                        self.publication.submitted.remove(&RenderTarget::Window(id));
+                        failed_hooks.push(id);
+                        first_error.get_or_insert_with(|| desktop_error(error));
+                        continue;
                     }
                     let packet = output
                         .report
@@ -1707,6 +1727,12 @@ impl DesktopPresentationDriver {
                         .presented_packet(RenderFrameTarget::Image(*image))
                         .map(|_| RenderTarget::Image(image.image()))
                 }));
+                for &id in invalidated.iter().chain(&detached) {
+                    self.publication.submitted.remove(&RenderTarget::Window(id));
+                }
+                self.publication
+                    .submitted
+                    .retain(|target| !output.report.needs_fresh_extraction.contains(target));
                 self.publication.observe(
                     world,
                     output.report.ticket.ticket().epoch,
@@ -1775,6 +1801,9 @@ impl DesktopPresentationDriver {
                 slot.retry = SurfaceRetry::after_gpu_busy(eligible[&id], now);
             }
         }
+        for id in failed_hooks {
+            self.clear_receipt(world, handles, id);
+        }
         for id in invalidated {
             self.clear_display(world, handles, id);
         }
@@ -1789,7 +1818,7 @@ impl DesktopPresentationDriver {
             }
             surface_retired(world.resource::<Lifecycle>(), id)?;
         }
-        Ok(!retry_first_frame)
+        first_error.map_or(Ok(!retry_first_frame), Err)
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -2001,6 +2030,17 @@ impl DesktopPresentationDriver {
         handles: &BackendWindowHandles,
         window: WindowId,
     ) {
+        self.clear_receipt(world, handles, window);
+        if let Some(renderer) = &mut self.renderer {
+            renderer.on_surface_invalidated(world, window);
+        }
+    }
+    fn clear_receipt(
+        &mut self,
+        world: &mut World,
+        handles: &BackendWindowHandles,
+        window: WindowId,
+    ) {
         self.publication
             .submitted
             .remove(&RenderTarget::Window(window));
@@ -2015,6 +2055,13 @@ impl DesktopPresentationDriver {
         }
         handles.clear_presentation(window);
         clear_presented_window_frame(world, window);
+        let entity = world
+            .query::<(nara_ecs::Entity, &Window, &PresentedWindowIme)>()
+            .iter(world)
+            .find_map(|(entity, w, _)| (w.id == window).then_some(entity));
+        if let Some(entity) = entity {
+            world.entity_mut(entity).remove::<PresentedWindowIme>();
+        }
         let mut observation = world.get_resource_or_init::<DesktopPresentation>();
         observation.windows.remove(&window);
         if observation
@@ -2030,9 +2077,6 @@ impl DesktopPresentationDriver {
         #[cfg(feature = "render-diagnostics")]
         if let Some(mut diagnostics) = world.get_resource_mut::<RenderDiagnostics>() {
             diagnostics.revoke_target(RenderTarget::Window(window));
-        }
-        if let Some(renderer) = &mut self.renderer {
-            renderer.on_surface_invalidated(world, window);
         }
     }
 

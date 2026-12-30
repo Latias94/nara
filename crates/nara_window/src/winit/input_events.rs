@@ -22,12 +22,15 @@ use super::{
 struct HeldKeys<D> {
     owners: BTreeMap<D, BTreeSet<KeyCode>>,
     counts: BTreeMap<KeyCode, usize>,
+    // Win32 window events carry an aggregate device. Only these events own text/IME.
+    logical: BTreeSet<KeyCode>,
 }
 impl<D: Ord> Default for HeldKeys<D> {
     fn default() -> Self {
         Self {
             owners: BTreeMap::new(),
             counts: BTreeMap::new(),
+            logical: BTreeSet::new(),
         }
     }
 }
@@ -59,6 +62,34 @@ impl<D: Ord + Copy> HeldKeys<D> {
             false
         }
     }
+    fn window_transition(
+        &mut self,
+        aggregate: bool,
+        device: D,
+        key: KeyCode,
+        state: ElementState,
+    ) -> bool {
+        if !aggregate {
+            return self.transition(device, key, state);
+        }
+        match state {
+            ElementState::Pressed => self.logical.insert(key),
+            ElementState::Released => !self.counts.contains_key(&key) && self.logical.remove(&key),
+        }
+    }
+    #[cfg(any(test, target_os = "windows"))]
+    fn raw_transition(&mut self, device: D, key: KeyCode, state: ElementState) -> bool {
+        self.transition(device, key, state)
+            && state == ElementState::Released
+            && self.logical.remove(&key)
+    }
+    fn disconnect_keyboard(&mut self, device: D, aggregate: bool) -> Vec<KeyCode> {
+        let mut released = self.disconnect(device);
+        if aggregate {
+            released.retain(|key| self.logical.remove(key));
+        }
+        released
+    }
     fn disconnect(&mut self, device: D) -> Vec<KeyCode> {
         let keys = self.owners.get(&device).cloned().unwrap_or_default();
         keys.into_iter()
@@ -74,6 +105,25 @@ fn disconnect_releases_backspace_only_for_the_last_keyboard() {
     assert!(keys.disconnect(1).is_empty());
     assert_eq!(keys.disconnect(2), [KeyCode::Backspace]);
     assert!(keys.disconnect(2).is_empty());
+}
+
+#[test]
+fn windows_aggregate_key_uses_raw_owners_in_either_order() {
+    use ElementState::*;
+    let mut held = HeldKeys::default();
+    for key in [KeyCode::Backspace, KeyCode::ArrowLeft, KeyCode::ShiftLeft] {
+        assert!(held.window_transition(true, 0, key, Pressed));
+        assert!(!held.raw_transition(41, key, Pressed));
+        assert!(!held.raw_transition(42, key, Pressed));
+        assert!(!held.window_transition(true, 0, key, Released));
+        assert!(held.disconnect_keyboard(41, true).is_empty());
+        assert_eq!(held.disconnect_keyboard(42, true), [key]);
+        assert!(!held.logical.contains(&key));
+        assert!(!held.raw_transition(41, key, Pressed));
+        assert!(held.window_transition(true, 0, key, Pressed));
+        assert!(held.raw_transition(41, key, Released));
+        assert!(!held.window_transition(true, 0, key, Released));
+    }
 }
 
 pub(super) struct WindowInput {
@@ -120,7 +170,8 @@ impl WindowInput {
         key: KeyCode,
         state: ElementState,
     ) -> bool {
-        self.keyboards.transition(device, key, state)
+        self.keyboards
+            .window_transition(cfg!(target_os = "windows"), device, key, state)
     }
     pub(super) fn note_cursor_entered(&mut self) {
         if let Some(mouse) = self.mouse.as_mut() {
@@ -210,18 +261,20 @@ impl WinitApp {
                             || old.resolution.safe_area_insets != m.resolution.safe_area_insets
                     })
                 });
+                let retired = detached.then(|| input.surface.unwrap().0.binding);
                 input.surface = current;
                 input.viewport = viewport;
-                invalidated.push((id, reason, changed));
+                invalidated.push((id, reason, changed, retired));
             }
         }
-        for (id, reason, changed) in invalidated {
+        for (id, reason, changed, retired) in invalidated {
             super::with_runtime_driver_scope(&mut self.runtime, |scope| {
                 scope.with_world_mut(|w| crate::sync_window_lifecycle(w, id))
             })?;
-            self.revoke_input(
+            self.revoke_endpoint(
                 id,
                 InputRevocation::new(reason, self.backend_windows.is_surface_target_active(id)),
+                retired,
             )?;
             if let Some(m) = changed {
                 let usable = m
@@ -244,10 +297,40 @@ impl WinitApp {
         Ok(())
     }
 
+    #[cfg(target_os = "windows")]
+    pub(super) fn raw_keyboard(
+        &mut self,
+        device: DeviceId,
+        key: KeyCode,
+        state: ElementState,
+    ) -> Result<(), AppRunError> {
+        let focused = self
+            .platform_windows
+            .iter()
+            .find_map(|(&id, w)| (w.has_focus() && self.accepts_focused_input(id)).then_some(id));
+        if let Some(id) = focused
+            && self
+                .window_input_state(id)
+                .keyboards
+                .raw_transition(device, key, state)
+        {
+            self.submit_input(
+                id,
+                InputEdgeKind::Key {
+                    key,
+                    phase: button_phase(state),
+                },
+            )?;
+        }
+        Ok(())
+    }
+
     pub(super) fn disconnect_device(&mut self, device: DeviceId) -> Result<(), AppRunError> {
         for id in self.input_windows.keys().copied().collect::<Vec<_>>() {
             let input = self.window_input_state(id);
-            let released = input.keyboards.disconnect(device);
+            let released = input
+                .keyboards
+                .disconnect_keyboard(device, cfg!(target_os = "windows"));
             let mouse = input.mouse.as_ref().is_some_and(|m| m.device == device);
             let contacts = input
                 .touches
@@ -385,6 +468,14 @@ impl WinitApp {
         id: WindowId,
         plan: InputRevocation,
     ) -> Result<bool, AppRunError> {
+        self.revoke_endpoint(id, plan, None)
+    }
+    fn revoke_endpoint(
+        &mut self,
+        id: WindowId,
+        plan: InputRevocation,
+        retired: Option<crate::SurfaceBindingGen>,
+    ) -> Result<bool, AppRunError> {
         let input = self.window_input_state(id);
         let ime = plan.cancel_composition
             && (input.native_ime.is_some() || input.lifecycle.composition().is_some());
@@ -419,10 +510,16 @@ impl WinitApp {
         if plan.clear_held_controls
             && matches!(plan.reason, Reason::ZeroExtent | Reason::SurfaceDetached)
         {
-            self.submit_input(
+            let mut edge = window_input(
                 id,
                 InputEdgeKind::Window(nara_input::InputWindowEvent::SurfaceRetired),
-            )?;
+            );
+            // Correlate this revocation with the retired native binding only. Unstamped
+            // shutdown and zero-extent edges still revoke the entire endpoint.
+            if let Some(binding) = retired {
+                edge = edge.with_correlation(nara_input::InputCorrelationId(binding.get()));
+            }
+            self.submit_input_edge(edge)?;
         }
         self.window_input_state(id)
             .lifecycle

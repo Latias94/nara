@@ -1528,3 +1528,402 @@ fn disabled_profiler_ignores_render_stats_environment() {
     assert!(!device.features().contains(wgpu::Features::TIMESTAMP_QUERY));
     assert_eq!(device.get_internal_counters().hal.query_sets.read(), 0);
 }
+
+fn test_renderer() -> Renderer {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::NOOP;
+    desc.backend_options.noop = wgpu::NoopBackendOptions::enabled();
+    desc.backend_options.noop.features = Some(wgpu::Features::empty());
+    Renderer::new(GpuContext::request(wgpu::Instance::new(desc), None).unwrap())
+}
+fn test_attachment(renderer: &Renderer) -> wgpu::TextureView {
+    renderer
+        .context()
+        .device()
+        .create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 16,
+                height: 16,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        })
+        .create_view(&Default::default())
+}
+fn attachment(view: &wgpu::TextureView) -> nara_render_core::gpu::RenderTargetView<'_> {
+    nara_render_core::gpu::RenderTargetView {
+        view,
+        extent: Extent2d::new(16, 16).unwrap(),
+        format: wgpu::TextureFormat::Rgba8Unorm,
+    }
+}
+
+#[test]
+fn expired_dependency_between_worker_recording_and_return_never_presents() {
+    use nara_window::backend::WindowHandleProvider;
+    let mut renderer = test_renderer();
+    let mut world = World::new();
+    world.insert_resource(nara_render_settings::RenderThreadingConfig {
+        mode: nara_render_settings::RenderThreadingMode::Pipelined,
+    });
+    let window = Window::new("consumer", WindowResolution::new(16, 16));
+    let handles = BackendWindowHandles::default();
+    handles
+        .insert_with_resolution(
+            window.id,
+            WindowHandleProvider::new(Arc::new(FakeNative)),
+            window.resolution,
+        )
+        .unwrap();
+    let (_owner, lease) = handles.acquire_surface(window.id).unwrap().into_parts();
+    let stamp = WindowPresentationStamp {
+        surface: lease.ready().unwrap().stamp,
+        gpu_epoch: renderer.context().epoch().nonzero(),
+        frame_index: 1,
+        presentation_sequence: 1,
+        external_texture_revision: None,
+    };
+    let image = RenderImagePacket::new(
+        RenderImage2d::allocate_handle().unwrap(),
+        Extent2d::new(16, 16).unwrap(),
+    )
+    .unwrap();
+    let mut targets = RenderImageTargets::default();
+    targets.insert(image);
+    targets.add_dependency(RenderTargetDependency {
+        producer: image.image(),
+        consumer: RenderTarget::Window(window.id),
+    });
+    world.insert_resource(targets);
+    let views = ExtractedViews::default();
+    let mut builder = RenderFrameBuilder::new(
+        nara_render_core::RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        &views,
+    );
+    builder.add_image_targets(world.resource());
+    builder.add_window(&window, true);
+    let frame = builder.build().unwrap();
+    let target = frame
+        .packet(RenderTarget::Window(window.id))
+        .unwrap()
+        .target();
+    let view = test_attachment(&renderer);
+    let job = renderer
+        .extract_pipelined_frame(&world, &frame, &[(window.id, attachment(&view))])
+        .unwrap();
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let gate = barrier.clone();
+    let mut worker = crate::pipelined::PipelinedRenderWorker::new().unwrap();
+    assert!(
+        worker
+            .submit_with_present(renderer, job, move |_, _| {
+                gate.wait();
+                gate.wait();
+            })
+            .unwrap()
+            .is_none()
+    );
+    barrier.wait();
+    world
+        .resource_mut::<RenderImageTargets>()
+        .remove(image.image());
+    barrier.wait();
+    let mut reply = worker.flush_and_sync().unwrap().unwrap();
+    reply
+        .renderer
+        .finish_pipelined_output(&mut world, reply.output.as_mut().unwrap())
+        .unwrap();
+    let mut count = 0;
+    let signal = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    finish_drawable(&reply.output, target, |present| {
+        if present {
+            count += 1;
+            assert!(publish_mock(&lease, stamp, &signal));
+        }
+    });
+    assert_eq!(count, 0);
+    assert!(handles.current_presentation(window.id).is_none());
+    let report = reply.output.unwrap().report;
+    assert!(report.recorded_packet(target).is_some());
+    assert!(report.presentation_stamp(target).is_none());
+    let mut publication = TargetPublication::default();
+    publication.observe(
+        &mut world,
+        report.ticket.ticket().epoch,
+        frame.packets(),
+        frame
+            .packets()
+            .iter()
+            .filter(|p| report.published(p.target()))
+            .map(|p| p.target().logical_id()),
+    );
+    assert!(publication.submitted.is_empty());
+}
+
+#[test]
+fn first_hook_error_still_settles_sibling_receipt_picking_and_ime() {
+    use nara_render_core::{
+        ViewPipelineId, WorldPointer,
+        gpu::{
+            RenderPass, RenderPassContext, RenderPresentationHook, RenderViewPass, ViewGraph,
+            ViewPassResources, ViewStepId,
+        },
+        graph::PassId,
+    };
+    use nara_window::{WindowImeClient, WindowImeState, backend::WindowHandleProvider};
+    use std::sync::Mutex;
+    struct View;
+    impl RenderViewPass for View {
+        fn plan(
+            &self,
+            graph: &mut ViewGraph<'_>,
+            _: &ExtractedView,
+        ) -> Result<(), WgpuRenderError> {
+            let color = graph.next_version(graph.scene_color());
+            graph.add_pass(
+                PassId("test.camera"),
+                ViewStepId::new("camera"),
+                &[],
+                &[color],
+            );
+            graph.set_scene_color(color);
+            Ok(())
+        }
+        fn record(
+            &mut self,
+            _: &mut RenderPassContext<'_>,
+            _: &ExtractedView,
+            _: ViewStepId,
+            _: ViewPassResources<'_>,
+        ) -> Result<(), WgpuRenderError> {
+            Ok(())
+        }
+    }
+    #[derive(Default)]
+    struct Trace {
+        pending: HashSet<WindowId>,
+        invalidated: Vec<WindowId>,
+        presented: Vec<WindowId>,
+    }
+    struct Hook(bool, Arc<Mutex<Trace>>);
+    impl RenderPass for Hook {
+        fn execute(&mut self, _: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+            Ok(())
+        }
+        fn presentation_hook(&mut self) -> Option<&mut dyn RenderPresentationHook> {
+            Some(self)
+        }
+    }
+    impl RenderPresentationHook for Hook {
+        fn on_window_submitted(&mut self, _: &World, frame: &RenderFramePacket) {
+            self.1
+                .lock()
+                .unwrap()
+                .pending
+                .insert(frame.presentation_window().unwrap().id);
+        }
+        fn on_presented(
+            &mut self,
+            _: &mut World,
+            frame: &RenderFramePacket,
+        ) -> Result<(), WgpuRenderError> {
+            let id = frame.presentation_window().unwrap().id;
+            if self.0 && id == WindowId::PRIMARY {
+                return Err(WgpuRenderError::InvalidTarget("first hook"));
+            }
+            let mut trace = self.1.lock().unwrap();
+            assert!(trace.pending.remove(&id));
+            trace.presented.push(id);
+            Ok(())
+        }
+        fn on_surface_invalidated(&mut self, _: &mut World, id: WindowId) {
+            let mut trace = self.1.lock().unwrap();
+            trace.pending.remove(&id);
+            trace.invalidated.push(id);
+        }
+    }
+    let mut renderer = test_renderer();
+    let epoch = renderer.context().epoch().nonzero();
+    let logs = [
+        Arc::new(Mutex::new(Trace::default())),
+        Arc::new(Mutex::new(Trace::default())),
+    ];
+    renderer
+        .passes_mut()
+        .register_view_pass(ViewPipelineId::RENDER_2D, View)
+        .unwrap();
+    for (i, label) in ["first", "second"].into_iter().enumerate() {
+        renderer
+            .passes_mut()
+            .register_overlay(PassId(label), Hook(i == 0, logs[i].clone()))
+            .unwrap();
+    }
+    let mut world = World::new();
+    let handles = BackendWindowHandles::default();
+    let machine = Lifecycle::default();
+    machine.record(Event::ApplicationResumed).unwrap();
+    machine.record(Event::DeviceAvailable { epoch }).unwrap();
+    let mut views = ExtractedViews::default();
+    let mut windows = Vec::new();
+    let mut outcomes = Vec::new();
+    let mut leases = Vec::new();
+    let signal = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let a = WindowId::PRIMARY;
+    let b = WindowId::new(42);
+    let extent = Extent2d::new(16, 16).unwrap();
+    for id in [a, b] {
+        let mut window = Window::new("test", WindowResolution::new(16, 16));
+        window.id = id;
+        handles
+            .insert_with_resolution(
+                id,
+                WindowHandleProvider::new(Arc::new(FakeNative)),
+                window.resolution,
+            )
+            .unwrap();
+        let (owner, lease) = handles.acquire_surface(id).unwrap().into_parts();
+        let surface = lease.ready().unwrap().stamp;
+        let generation = handles.window_generation(id).unwrap();
+        for event in [
+            Event::WindowCreated {
+                window: id,
+                generation,
+            },
+            Event::ViewportChanged {
+                window: id,
+                generation,
+                metrics: nara_window::WindowViewportMetrics::from_resolution(
+                    window.resolution,
+                    surface.geometry.get(),
+                )
+                .unwrap(),
+            },
+            Event::SurfaceBound { stamp: surface },
+        ] {
+            machine.record(event).unwrap();
+        }
+        let stamp = WindowPresentationStamp {
+            surface,
+            gpu_epoch: epoch,
+            frame_index: 7,
+            presentation_sequence: 1,
+            external_texture_revision: None,
+        };
+        let permit = lease.acquire_permit(surface, epoch).unwrap();
+        let receipt = lease.consume_permit(permit, epoch, stamp).unwrap();
+        assert!(lease.confirm_presented(receipt, &signal));
+        leases.push((owner, lease));
+        outcomes.push((
+            id,
+            extent,
+            (wgpu::PresentMode::Fifo, permit, Ok(Some(stamp))),
+        ));
+        let viewport = ViewportRect::from_extent(extent).unwrap();
+        views.push(ExtractedView {
+            view_layers: Default::default(),
+            id: RenderViewId::try_acquire().unwrap(),
+            camera_entity: Entity::PLACEHOLDER,
+            target: RenderTarget::Window(id),
+            viewport,
+            mapping: ViewMapping2d::orthographic(Mat3::IDENTITY, 2., viewport)
+                .unwrap()
+                .into(),
+            order: 0,
+            load: ViewLoadOp::Clear(nara_render_core::Color::BLACK),
+        });
+        world.spawn((
+            window.clone(),
+            WindowImeState::default(),
+            WindowImeClient::default(),
+        ));
+        windows.push(window);
+    }
+    world.insert_resource(machine);
+    let mut builder = RenderFrameBuilder::new(
+        nara_render_core::RenderFrameSourceGeneration::try_acquire().unwrap(),
+        7,
+        &views,
+    );
+    for window in &windows {
+        builder.add_window(window, true);
+    }
+    let frame = builder.build().unwrap();
+    let first = test_attachment(&renderer);
+    let second = test_attachment(&renderer);
+    let output = renderer
+        .render_frame(
+            &world,
+            &frame,
+            &[(a, attachment(&first)), (b, attachment(&second))],
+        )
+        .unwrap();
+    let mut driver = DesktopPresentationDriver {
+        renderer: Some(renderer),
+        ..Default::default()
+    };
+    let state = DrawState {
+        frame,
+        index: 7,
+        eligible: Default::default(),
+        images: Default::default(),
+        image_packets: Default::default(),
+        configured: vec![],
+        invalidated: vec![],
+        detached: vec![],
+        busy: vec![],
+        acquire_called: true,
+    };
+    let err = driver
+        .finish_draw(&mut world, &handles, state, Some(Ok(output)), outcomes, 0)
+        .unwrap_err();
+    assert!(err.to_string().contains("first hook"));
+    for log in logs {
+        let trace = log.lock().unwrap();
+        assert!(trace.pending.is_empty());
+        assert_eq!(trace.invalidated, [a]);
+        assert_eq!(trace.presented, [b]);
+    }
+    assert_eq!(
+        driver.publication.submitted,
+        HashSet::from([RenderTarget::Window(b)])
+    );
+    for id in [a, b] {
+        let expected = (id == b).then_some(7);
+        assert_eq!(
+            handles.current_presentation(id).map(|s| s.frame_index),
+            expected
+        );
+        assert_eq!(
+            world
+                .resource::<Lifecycle>()
+                .window(id)
+                .unwrap()
+                .last_presented
+                .map(|s| s.frame_index),
+            expected
+        );
+        assert_eq!(
+            world
+                .resource::<DesktopPresentation>()
+                .presented_in(id)
+                .map(|s| s.frame_index),
+            expected
+        );
+        assert_eq!(
+            world
+                .query::<(&Window, &PresentedWindowIme)>()
+                .iter(&world)
+                .any(|(w, _)| w.id == id),
+            id == b
+        );
+        let mut pointer = nara_ecs::bevy_ecs::system::SystemState::<WorldPointer>::new(&mut world);
+        assert_eq!(pointer.get(&world).unwrap().frame_index(id), expected);
+    }
+}

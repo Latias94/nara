@@ -1152,11 +1152,19 @@ fn ime_state(
         stamp
             .and_then(|stamp| surface.world_focus_presentation(window, stamp))
             .and_then(|presented| project_ime_rect(&presented.view, presented.mode, area, scale))
-    } else {
+    } else if surface.screen_owner == Some(window)
+        && surface.screen_receipt.is_some_and(|r| {
+            Some(r.stamp) == stamp
+                && r.binding == surface.binding_generation
+                && r.layout == surface.document.settled_layout_revision()
+        })
+    {
         [area.x, area.y, area.width, area.height]
             .into_iter()
             .all(f32::is_finite)
             .then(|| WindowImeRect::new([area.x, area.y], [area.width, area.height]))
+    } else {
+        None
     };
     Some((
         WindowImeState {

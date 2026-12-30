@@ -38,12 +38,33 @@ pub struct ResolvedRenderConfig {
     pub quality: RenderQualityTier,
 }
 
+/// Renderer policy restored before resolving the host snapshot.
+#[derive(Clone, Copy, Default, nara_ecs::Resource)]
+pub struct IdleTextureCap(pub Option<u64>);
+impl IdleTextureCap {
+    pub fn resolve(
+        self,
+        world: &nara_ecs::World,
+        fallback: RenderMemoryBudget,
+    ) -> RenderMemoryBudget {
+        let mut budget = world
+            .get_resource::<RenderMemoryBudget>()
+            .copied()
+            .unwrap_or(fallback);
+        if let Some(cap) = self.0 {
+            budget.idle_texture_budget_bytes = budget.idle_texture_budget_bytes.min(cap);
+        }
+        budget
+    }
+}
 impl ResolvedRenderConfig {
     #[must_use]
     pub fn effective(mut self, world: &nara_ecs::World) -> Self {
-        if let Some(&memory) = world.get_resource() {
-            self.memory = memory;
-        }
+        self.memory = world
+            .get_resource::<IdleTextureCap>()
+            .copied()
+            .unwrap_or_default()
+            .resolve(world, self.memory);
         if let Some(&quality) = world.get_resource() {
             self.quality = quality;
         }

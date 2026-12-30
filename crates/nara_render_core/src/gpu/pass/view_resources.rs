@@ -4,6 +4,7 @@ use std::{collections::HashMap, hash::Hash};
 /// Per-target resources. Recording may reuse committed scratch, but replacements stay private
 /// until their exact submission succeeds. Keep temporal writes double buffered in `T`.
 pub struct ViewResourceMap<K, T> {
+    temporal: HashMap<RenderViewId, Vec<K>>,
     live: HashMap<K, T>,
     staged: HashMap<K, (RenderPresentationStamp, T)>,
     retired: std::collections::HashSet<K>,
@@ -12,6 +13,7 @@ pub struct ViewResourceMap<K, T> {
 impl<K, T> Default for ViewResourceMap<K, T> {
     fn default() -> Self {
         Self {
+            temporal: HashMap::new(),
             live: HashMap::new(),
             staged: HashMap::new(),
             retired: Default::default(),
@@ -43,21 +45,30 @@ impl<K: Copy + Eq + Hash, T> ViewResourceMap<K, T> {
         reusable: impl FnOnce(&T) -> bool,
         create: impl FnOnce() -> T,
     ) -> &mut T {
+        self.try_prepare(key, stamp, reusable, || {
+            Ok::<_, std::convert::Infallible>(create())
+        })
+        .unwrap()
+    }
+    pub fn try_prepare<E>(
+        &mut self,
+        key: K,
+        stamp: RenderPresentationStamp,
+        reusable: impl FnOnce(&T) -> bool,
+        create: impl FnOnce() -> Result<T, E>,
+    ) -> Result<&mut T, E> {
         if let Some(value) = self.live.get_mut(&key)
             && reusable(value)
             && !self.retired.contains(&key)
             && !self.staged.contains_key(&key)
         {
-            return value;
+            return Ok(value);
         }
-        if self.staged.get(&key).is_some_and(|entry| entry.0 != stamp) {
-            self.staged.remove(&key);
+        if self.staged.get(&key).is_none_or(|entry| entry.0 != stamp) {
+            let value = create()?;
+            self.staged.insert(key, (stamp, value));
         }
-        &mut self
-            .staged
-            .entry(key)
-            .or_insert_with(|| (stamp, create()))
-            .1
+        Ok(&mut self.staged.get_mut(&key).unwrap().1)
     }
     /// Commit only the matching recording. A late callback cannot take a newer entry.
     pub fn finish(&mut self, key: K, stamp: RenderPresentationStamp, submitted: bool) {
@@ -105,6 +116,7 @@ impl<K: Copy + Eq + Hash, T> ViewResourceMap<K, T> {
         self.live.clear();
     }
     pub fn abort(&mut self) {
+        self.temporal.clear();
         self.staged.clear();
         self.retired.clear();
     }
@@ -160,6 +172,11 @@ impl<T> ViewResourceMap<(RenderTarget, RenderViewId), T> {
         mut retained_target: impl FnMut(RenderTarget) -> bool,
     ) {
         self.abort();
+        if matches!(scope, ViewTarget::Temporal) {
+            for &key in self.live.keys() {
+                self.temporal.entry(key.1).or_default().push(key);
+            }
+        }
         let mut active = std::collections::HashSet::new();
         if complete && !self.live.is_empty() {
             active.extend(frames.iter().map(|f| scope.of(f)));
@@ -185,12 +202,20 @@ impl<T> ViewResourceMap<(RenderTarget, RenderViewId), T> {
             && frame
                 .image_registration()
                 .is_none_or(|image| image.is_live());
-        if publish && matches!(scope, ViewTarget::Temporal) {
-            self.live
-                .retain(|&(t, id), _| t == target || !frame.views().iter().any(|v| v.id == id));
-        }
         for view in frame.views() {
-            self.finish((target, view.id), stamp, publish);
+            let key = (target, view.id);
+            self.finish(key, stamp, publish);
+            if publish && matches!(scope, ViewTarget::Temporal) {
+                let owners = self.temporal.entry(view.id).or_default();
+                for old in owners.drain(..) {
+                    if old != key {
+                        self.live.remove(&old);
+                    }
+                }
+                if self.live.contains_key(&key) {
+                    owners.push(key);
+                }
+            }
         }
         publish
     }

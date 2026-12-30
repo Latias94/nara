@@ -223,10 +223,14 @@ pub struct GpuFrameResources {
     persistent_textures: TextureCache,
     pub(in crate::gpu) submission_fields: SubmissionFields,
     transients: Vec<Arc<TextureLease>>,
+    // Queue writes survive encoder rollback, including the empty error flush.
+    pub(in crate::gpu) queue_charges: Vec<Box<dyn Send + Sync>>,
     pub(in crate::gpu) retained: Vec<Box<dyn Send + Sync>>,
     history_world: Option<WorldId>,
     committed_frames: u64,
     // (last global commit, number of commits on this destination).
+    #[cfg(test)]
+    pub(in crate::gpu) history_visits: std::cell::Cell<usize>,
     target_commits: HashMap<RenderTarget, (u64, u64)>,
     staged_targets: HashSet<RenderTarget>,
     persistent: HashMap<PersistentTextureKey, PersistentTextures>,
@@ -263,9 +267,12 @@ impl GpuFrameResources {
             persistent_textures: TextureCache::default(),
             submission_fields: SubmissionFields::default(),
             transients: Vec::new(),
+            queue_charges: Vec::new(),
             retained: Vec::new(),
             history_world: None,
             committed_frames: 0,
+            #[cfg(test)]
+            history_visits: Default::default(),
             target_commits: HashMap::new(),
             staged_targets: HashSet::new(),
             persistent: HashMap::new(),
@@ -368,8 +375,17 @@ impl GpuFrameResources {
             .set_idle_budget_bytes(history_bytes);
     }
 
+    #[cfg(test)]
+    pub(in crate::gpu) fn has_target_commit(&self, target: RenderTarget) -> bool {
+        self.target_commits.contains_key(&target)
+    }
+
     pub(in crate::gpu) fn retire_history(&mut self, target: impl Fn(RenderTarget) -> bool) {
-        self.target_commits.retain(|key, _| !target(*key));
+        self.target_commits.retain(|key, _| {
+            #[cfg(test)]
+            self.history_visits.set(self.history_visits.get() + 1);
+            !target(*key)
+        });
         self.persistent.retain(|key, _| !target(key.target));
         self.temporal
             .retain(|_, state| !target(state.sample.target));

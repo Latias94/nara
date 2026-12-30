@@ -20,11 +20,16 @@ static NEXT_IMAGE_REGISTRATION: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug, Clone)]
 pub struct RenderImageRegistration {
     generation: u64,
+    managed: bool,
     live: Weak<AtomicBool>,
     epoch_unavailable: Option<Weak<AtomicBool>>,
 }
 
 impl RenderImageRegistration {
+    #[must_use]
+    pub const fn requires_registry(&self) -> bool {
+        self.managed
+    }
     #[must_use]
     pub const fn generation(&self) -> u64 {
         self.generation
@@ -74,6 +79,7 @@ impl RegisteredImage {
         let live = Arc::new(AtomicBool::new(true));
         let registration = RenderImageRegistration {
             generation,
+            managed: false,
             live: Arc::downgrade(&live),
             epoch_unavailable: None,
         };
@@ -113,11 +119,40 @@ pub enum ImageTargetState {
 /// Register a destination before extraction to let cameras use its physical extent.
 /// Copies retain the captured descriptors and share the lifetime of each registration.
 #[derive(Debug, Default, Clone, PartialEq, Eq, nara_ecs::Resource)]
+#[component(on_insert = attach_registry, on_discard = retire_registry, on_remove = retire_registry)]
 pub struct RenderImageTargets {
+    managed: bool,
     images: Vec<RegisteredImage>,
     dependencies: Vec<RenderTargetDependency>,
     indices: HashMap<Handle<RenderImage2d>, usize>,
     edges: HashSet<RenderTargetDependency>,
+}
+
+use nara_ecs::bevy_ecs::{lifecycle::HookContext, world::DeferredWorld};
+
+fn attach_registry(mut world: DeferredWorld<'_>, context: HookContext) {
+    let mut targets = world.get_mut::<RenderImageTargets>(context.entity).unwrap();
+    let transferred = targets.managed;
+    targets.managed = true;
+    for entry in &mut targets.images {
+        if (transferred || !entry.registration.is_live())
+            && entry.state != ImageTargetState::Dormant
+        {
+            let state = entry.state;
+            *entry = RegisteredImage::new(entry.packet);
+            entry.state = state;
+        }
+    }
+}
+
+fn retire_registry(world: DeferredWorld<'_>, context: HookContext) {
+    for entry in &world
+        .get::<RenderImageTargets>(context.entity)
+        .unwrap()
+        .images
+    {
+        entry.retire();
+    }
 }
 
 impl RenderImageTargets {
@@ -150,7 +185,10 @@ impl RenderImageTargets {
     #[must_use]
     pub fn registration(&self, packet: RenderImagePacket) -> Option<RenderImageRegistration> {
         let entry = &self.images[*self.indices.get(&packet.image())?];
-        (entry.packet == packet).then(|| entry.registration.clone())
+        (entry.packet == packet).then(|| RenderImageRegistration {
+            managed: self.managed,
+            ..entry.registration.clone()
+        })
     }
 
     #[must_use]
@@ -384,7 +422,7 @@ impl<'a> RenderFrameBuilder<'a> {
             let draw_without_views = entry.state == ImageTargetState::Active;
             self.add_image_with_registration(
                 entry.packet,
-                Some(entry.registration.clone()),
+                targets.registration(entry.packet),
                 draw_without_views,
             );
         }

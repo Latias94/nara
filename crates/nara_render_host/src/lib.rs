@@ -128,11 +128,13 @@ mod device {
         }
         pub fn install(&mut self, world: &mut World, context: GpuContext) -> Renderer {
             self.track(&context);
-            crate::install_render_config(world, &context);
-            match self.recovery.take() {
+            let renderer = match self.recovery.take() {
                 Some(state) => state.install(context),
                 None => Renderer::new(context),
-            }
+            };
+            world.insert_resource(renderer.idle_texture_cap());
+            crate::install_render_config(world, renderer.context());
+            renderer
         }
     }
     impl Drop for DeviceTransition {
@@ -152,8 +154,28 @@ mod device {
             GpuContext::request(wgpu::Instance::new(desc), None).unwrap()
         }
         let mut world = World::new();
+        #[cfg(feature = "offscreen-runtime")]
+        {
+            let mut preconfigured = Renderer::new(gpu());
+            preconfigured.set_idle_texture_budget_bytes(37);
+            let runner = crate::OffscreenRunner::start_with_renderer(
+                preconfigured,
+                nara_app::App::new(),
+                None,
+                Default::default(),
+            )
+            .unwrap();
+            let installed = runner.runtime().world();
+            let snapshot = installed.resource::<crate::ResolvedRenderConfig>();
+            assert_eq!(snapshot.memory.idle_texture_budget_bytes, 37);
+            assert_eq!(
+                snapshot.effective(installed).memory,
+                runner.renderer().effective_memory_budget(installed)
+            );
+        }
         let mut device = DeviceTransition::default();
         let mut renderer = device.install(&mut world, gpu());
+        renderer.set_idle_texture_budget_bytes(0);
         let owner = renderer.telemetry_owner();
         world.init_resource::<RenderShaderErrors>();
         world
@@ -170,6 +192,14 @@ mod device {
         );
         let renderer = device.install(&mut world, gpu());
         assert_ne!(owner, renderer.telemetry_owner());
+        assert_eq!(
+            world
+                .resource::<crate::ResolvedRenderConfig>()
+                .effective(&world)
+                .memory
+                .idle_texture_budget_bytes,
+            0
+        );
         assert_eq!(
             renderer.effective_memory_budget(&world),
             world.resource::<crate::ResolvedRenderConfig>().memory

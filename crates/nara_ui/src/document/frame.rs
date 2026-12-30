@@ -155,7 +155,8 @@ impl UiDocument {
                 r.images.insert(name, image);
             }
             FrameImage(handle) => {
-                if r.images.remove(&name).is_some() {
+                if r.images.contains_key(&name) {
+                    r.images.remove(&name);
                     #[cfg(feature = "wgpu")]
                     {
                         r.texture_version = Arc::new(());

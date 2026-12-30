@@ -206,7 +206,7 @@ impl PassUploads<'_> {
     /// Keep the byte charge through queue completion even if the pass releases the owner.
     pub fn retain_charge<T>(&mut self, allocation: &MeteredAllocation<T>) {
         if let Some(charge) = &allocation.reservation {
-            self.resources.retained.push(Box::new(charge.clone()));
+            self.resources.queue_charges.push(Box::new(charge.clone()));
         }
     }
 }
@@ -224,6 +224,11 @@ pub struct ResidentBuffer {
     label: &'static str,
     usage: Usage,
     resident: Option<MeteredAllocation<wgpu::Buffer>>,
+    staged: Option<(
+        crate::RenderPresentationStamp,
+        MeteredAllocation<wgpu::Buffer>,
+        usize,
+    )>,
     growth: BufferGrowth,
     generation: u64,
     len: usize,
@@ -248,7 +253,8 @@ fn growth(capacity: u64, len: u64, limit: u64) -> Result<Option<u64>, WgpuRender
 impl ResidentBuffer {
     pub fn new(label: &'static str, usage: Usage) -> Result<Self, WgpuRenderError> {
         let kinds = Usage::STORAGE | Usage::VERTEX | Usage::INDEX | Usage::UNIFORM;
-        if !usage.intersects(kinds) || !(kinds | Usage::COPY_SRC | Usage::COPY_DST).contains(usage)
+        if !usage.intersects(kinds)
+            || !(kinds | Usage::INDIRECT | Usage::COPY_SRC | Usage::COPY_DST).contains(usage)
         {
             return Err(WgpuRenderError::InvalidTarget(
                 "invalid resident buffer usage",
@@ -257,6 +263,7 @@ impl ResidentBuffer {
         Ok(Self {
             label,
             usage: usage | Usage::COPY_DST,
+            staged: None,
             resident: None,
             growth: Default::default(),
             generation: 0,
@@ -287,6 +294,126 @@ impl ResidentBuffer {
         self.resident.as_ref().map(|r| r.owner.id())
     }
 
+    fn allocate_growth(
+        &self,
+        context: &mut PassUploads<'_>,
+        len: u64,
+        budget: Option<&super::GpuByteBudget>,
+        replace: bool,
+    ) -> Result<Option<MeteredAllocation<wgpu::Buffer>>, WgpuRenderError> {
+        let current = if !replace && self.epoch() == Some(context.gpu.epoch()) {
+            self.capacity_bytes()
+        } else {
+            0
+        };
+        let Some(capacity) = growth(current, len, context.gpu.device().limits().max_buffer_size)?
+        else {
+            return Ok(None);
+        };
+        let size = match self.growth {
+            BufferGrowth::PowerOfTwo => capacity,
+            BufferGrowth::Exact => len.next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT),
+        };
+        context
+            .create_buffer(
+                &wgpu::BufferDescriptor {
+                    label: Some(self.label),
+                    size,
+                    usage: self.usage,
+                    mapped_at_creation: false,
+                },
+                budget,
+            )
+            .map(Some)
+    }
+
+    fn install(
+        &mut self,
+        allocation: MeteredAllocation<wgpu::Buffer>,
+        len: usize,
+        invalidate: impl FnOnce(GpuAllocationId),
+    ) {
+        if let Some(old) = self.resident.replace(allocation) {
+            invalidate(old.id());
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.len = len;
+    }
+
+    /// Stage uninitialized GPU scratch only when capacity or device changes.
+    /// Returns whether a replacement needs settlement. Use recording() for bindings.
+    pub fn stage_capacity(
+        &mut self,
+        context: &mut PassUploads<'_>,
+        stamp: crate::RenderPresentationStamp,
+        bytes: u64,
+        budget: Option<&super::GpuByteBudget>,
+    ) -> Result<bool, WgpuRenderError> {
+        if self.staged.is_some() {
+            return Err(WgpuRenderError::TargetsBusy);
+        }
+        let Some(buffer) = self.allocate_growth(context, bytes, budget, false)? else {
+            return Ok(false);
+        };
+        self.staged = Some((stamp, buffer, 0));
+        Ok(true)
+    }
+
+    /// Upload a complete replacement, leaving the old contents and caller's dirty
+    /// ranges untouched until finish_staged commits the matching recording.
+    pub fn stage_upload<T: NoUninit>(
+        &mut self,
+        context: &mut PassUploads<'_>,
+        stamp: crate::RenderPresentationStamp,
+        values: &[T],
+        budget: Option<&super::GpuByteBudget>,
+    ) -> Result<(), WgpuRenderError> {
+        if self.staged.is_some() {
+            return Err(WgpuRenderError::TargetsBusy);
+        }
+        let bytes = bytemuck::cast_slice(values);
+        let buffer = self
+            .allocate_growth(context, bytes.len() as u64, budget, true)?
+            .ok_or(WgpuRenderError::InvalidTarget("empty replacement"))?;
+        context.retain_charge(&buffer);
+        write_range(
+            bytes,
+            0..bytes.len().next_multiple_of(ALIGN),
+            |offset, data| context.write_buffer(&buffer.resource, offset, data),
+        );
+        self.staged = Some((stamp, buffer, bytes.len()));
+        Ok(())
+    }
+
+    pub fn recording(&self) -> Option<&MeteredAllocation<wgpu::Buffer>> {
+        self.staged
+            .as_ref()
+            .map(|(_, a, _)| a)
+            .or(self.resident.as_ref())
+    }
+
+    /// Pass false on abort. A stale callback cannot settle a newer replacement.
+    pub fn finish_staged(
+        &mut self,
+        stamp: crate::RenderPresentationStamp,
+        submitted: bool,
+        dirty: Option<&mut DirtyRangePolicy>,
+        invalidate: impl FnOnce(GpuAllocationId),
+    ) -> bool {
+        let Some((_, allocation, len)) = self.staged.take_if(|entry| entry.0 == stamp) else {
+            return false;
+        };
+        if submitted {
+            self.install(allocation, len, invalidate);
+            if len != 0
+                && let Some(dirty) = dirty
+            {
+                dirty.clear();
+            }
+        }
+        true
+    }
+
     /// Supplies the complete CPU snapshot and dirty bytes since the last update. Growth,
     /// epoch changes and newly exposed tails are initialized even when no ranges were marked.
     /// Dirty state is consumed on success. Empty snapshots retain same-device capacity.
@@ -310,36 +437,17 @@ impl ResidentBuffer {
         mut invalidate: impl FnMut(GpuAllocationId),
     ) -> Result<(), WgpuRenderError> {
         let bytes = bytemuck::cast_slice(values);
-        let epoch = context.gpu.epoch();
-        if self.epoch().is_some_and(|old| old != epoch)
+        if self.staged.is_some() {
+            return Err(WgpuRenderError::TargetsBusy);
+        }
+        if let Some(allocation) =
+            self.allocate_growth(context, bytes.len() as u64, budget, false)?
+        {
+            self.install(allocation, 0, &mut invalidate);
+        } else if self.epoch().is_some_and(|old| old != context.gpu.epoch())
             && let Some(old) = self.resident.take()
         {
             invalidate(old.id());
-            self.len = 0;
-        }
-        let len = bytes.len() as u64;
-        if let Some(capacity) = growth(
-            self.capacity_bytes(),
-            len,
-            context.gpu.device().limits().max_buffer_size,
-        )? {
-            let size = match self.growth {
-                BufferGrowth::PowerOfTwo => capacity,
-                BufferGrowth::Exact => len.next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT),
-            };
-            let allocation = context.create_buffer(
-                &wgpu::BufferDescriptor {
-                    label: Some(self.label),
-                    size,
-                    usage: self.usage,
-                    mapped_at_creation: false,
-                },
-                budget,
-            )?;
-            if let Some(old) = self.resident.replace(allocation) {
-                invalidate(old.id());
-            }
-            self.generation = self.generation.wrapping_add(1);
             self.len = 0;
         }
         if let Some(allocation) = &self.resident {

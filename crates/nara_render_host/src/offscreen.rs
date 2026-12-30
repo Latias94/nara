@@ -661,8 +661,15 @@ impl OffscreenRunner {
             .runtime
             .with_driver_scope(|scope| {
                 scope.with_world_mut(|world| {
+                    world.insert_resource(runner.renderer.idle_texture_cap());
                     crate::install_render_config(world, runner.renderer.context());
-                    configure(&mut runner.renderer, world)
+                    let result = configure(&mut runner.renderer, world);
+                    world.insert_resource(runner.renderer.idle_texture_cap());
+                    let resolved = world
+                        .resource::<crate::ResolvedRenderConfig>()
+                        .effective(world);
+                    world.insert_resource(resolved);
+                    result
                 })
             })
             .map_err(OffscreenRunnerError::from)?;
@@ -803,6 +810,9 @@ impl OffscreenRunner {
         if let Some(fault) = outcome.post_operation_fault {
             return Err(nara_app::RuntimeScopeError::Faulted { fault }.into());
         }
+        if let Err(error) = outcome.output {
+            return self.reject(&frame, error);
+        }
         self.finish_output(frame, output, start).map(Some)
     }
 
@@ -872,7 +882,16 @@ impl OffscreenRunner {
             .as_mut()
             .unwrap()
             .submit_extracted(renderer, job)?;
-        debug_assert!(previous.is_none());
+        if let Some(reply) = previous {
+            self.renderer = reply.renderer;
+            return self.reject(
+                &frame,
+                reply
+                    .output
+                    .err()
+                    .unwrap_or(WgpuRenderError::StaleSubmission),
+            );
+        }
         self.frame_index = index;
         self.pending = Some((frame, start));
         self.status = crate::pipelined::active_status();

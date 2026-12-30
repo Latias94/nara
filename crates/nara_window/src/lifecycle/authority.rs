@@ -9,6 +9,18 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 ))]
 use std::time::Instant;
 
+/// Only Uncommitted permits replaying the envelope. Retry delivery with flush_effects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum LifecycleDelivery {
+    Uncommitted(LifecycleError),
+    Pending {
+        outcome: TransitionOutcome,
+        error: LifecycleError,
+    },
+    Delivered(TransitionOutcome),
+}
+
 /// One owner per world. A weak input port lets adapters which cannot borrow the
 /// world during dispatch submit to this same reducer without extending its life.
 #[derive(Default)]
@@ -199,12 +211,31 @@ impl LifecycleStateMachine {
         envelope: LifecycleEnvelope,
         sink: &mut impl LifecycleEffectSink,
     ) -> Result<TransitionOutcome, LifecycleError> {
-        self.flush_effects(sink)?;
+        match self.apply_staged(envelope, sink) {
+            LifecycleDelivery::Uncommitted(error) | LifecycleDelivery::Pending { error, .. } => {
+                Err(error)
+            }
+            LifecycleDelivery::Delivered(outcome) => Ok(outcome),
+        }
+    }
+    pub fn apply_staged(
+        &mut self,
+        envelope: LifecycleEnvelope,
+        sink: &mut impl LifecycleEffectSink,
+    ) -> LifecycleDelivery {
+        if let Err(error) = self.flush_effects(sink) {
+            return LifecycleDelivery::Uncommitted(error);
+        }
         let mut effects = Effects::default();
-        let outcome = self.read().apply(envelope, &mut effects)?;
+        let outcome = match self.read().apply(envelope, &mut effects) {
+            Ok(outcome) => outcome,
+            Err(error) => return LifecycleDelivery::Uncommitted(error),
+        };
         self.pending = effects;
-        self.flush_effects(sink)?;
-        Ok(outcome)
+        match self.flush_effects(sink) {
+            Ok(()) => LifecycleDelivery::Delivered(outcome),
+            Err(error) => LifecycleDelivery::Pending { outcome, error },
+        }
     }
     /// Retry delivery after a sink failure. The transition is already committed and visible
     /// to input ports. Only effects acknowledged by the sink leave the queue.
@@ -430,4 +461,55 @@ fn bounded_delivery_can_retry_and_query_the_committed_transition() {
     machine.flush_effects(&mut sink).unwrap();
     assert_eq!(sink.1, 0);
     machine.flush_effects(&mut sink).unwrap();
+}
+
+#[test]
+fn partial_delivery_blocks_only_uncommitted_envelopes() {
+    struct Limited(Vec<LifecycleEffect>, usize);
+    impl LifecycleEffectSink for Limited {
+        fn emit(&mut self, e: LifecycleEffect) -> Result<(), LifecycleError> {
+            if self.0.len() == self.1 {
+                return Err(LifecycleError::Capacity);
+            }
+            self.0.push(e);
+            Ok(())
+        }
+    }
+    let mut machine = LifecycleStateMachine::default();
+    machine.record(LifecycleEvent::ApplicationResumed).unwrap();
+    let mut sink = Limited(Vec::new(), 1);
+    let envelope = |sequence, event| LifecycleEnvelope {
+        sequence,
+        event,
+        window_generation: None,
+        observed_ms: 0,
+    };
+    assert_eq!(
+        machine.apply_staged(envelope(2, LifecycleEvent::ApplicationSuspended), &mut sink),
+        LifecycleDelivery::Pending {
+            outcome: TransitionOutcome::Applied,
+            error: LifecycleError::Capacity
+        }
+    );
+    let next = envelope(3, LifecycleEvent::ApplicationResumed);
+    assert_eq!(
+        machine.apply_staged(next, &mut sink),
+        LifecycleDelivery::Uncommitted(LifecycleError::Capacity)
+    );
+    assert_eq!(machine.sequence(), 2);
+    sink.1 = 3;
+    machine.flush_effects(&mut sink).unwrap();
+    assert_eq!(
+        machine.apply_staged(next, &mut sink),
+        LifecycleDelivery::Delivered(TransitionOutcome::Applied)
+    );
+    machine.flush_effects(&mut sink).unwrap();
+    assert!(matches!(
+        sink.0.as_slice(),
+        [
+            LifecycleEffect::RevokeInput(..),
+            LifecycleEffect::SuspendSimulation,
+            LifecycleEffect::ResumeSimulation
+        ]
+    ));
 }

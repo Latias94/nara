@@ -49,6 +49,18 @@ pub(crate) struct RouteState {
     last_cursor: WindowCursorHint,
 }
 
+pub(crate) fn retired_before_receipt(
+    edge: &InputEdge,
+    current: Option<nara_window::WindowPresentationStamp>,
+) -> bool {
+    matches!(
+        edge.kind,
+        InputEdgeKind::Window(InputWindowEvent::SurfaceRetired)
+    ) && edge.correlation.zip(current).is_some_and(|(old, receipt)| {
+        old.0 < receipt.surface.binding.get() && edge.window.get() == receipt.surface.window.get()
+    })
+}
+
 impl RouteState {
     pub(crate) fn forget_touch(&mut self, id: u64) {
         self.touches.remove(&id);
@@ -123,6 +135,18 @@ impl RouteState {
         }
         if let InputEdgeKind::Window(event) = edge.kind {
             self.last_key_accepts_text = None;
+            if self.geometry_valid
+                && retired_before_receipt(edge, presented.1.and_then(|r| r.native))
+            {
+                self.clear_mouse();
+                self.touches.clear();
+                self.modifiers.clear_held();
+                dispatch(InputEvent::WindowFocus(false), None);
+                if self.focused {
+                    dispatch(InputEvent::WindowFocus(true), None);
+                }
+                return false;
+            }
             match event {
                 InputWindowEvent::Focused(true) => {
                     self.focused = true;

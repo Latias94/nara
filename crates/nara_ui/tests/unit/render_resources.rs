@@ -80,10 +80,13 @@ fn texture_transaction_keeps_the_warm_pass_and_metadata_on_failure() {
         }
         let mut staged = StagedResources {
             snapshot: Arc::new(UiResources {
-                shaders: BTreeMap::from([(
-                    shader.into(),
-                    FretShaderAsset::from_cooked(wgsl.as_bytes()).unwrap(),
-                )]),
+                static_resources: Arc::new(crate::mounted_asset::StaticUiResources {
+                    shaders: BTreeMap::from([(
+                        shader.into(),
+                        FretShaderAsset::from_cooked(wgsl.as_bytes()).unwrap(),
+                    )]),
+                    ..Default::default()
+                }),
                 ..Default::default()
             }),
             targets: HashSet::from([target]),

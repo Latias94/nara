@@ -17,6 +17,20 @@ impl PendingResources {
         self.snapshot.same_static_resources(snapshot)
     }
 
+    fn poll(
+        &mut self,
+        current: &Arc<UiResources>,
+        waker: &Waker,
+    ) -> Poll<Result<StagedResources, WgpuRenderError>> {
+        let mut cx = Context::from_waker(waker);
+        self.future.as_mut().poll(&mut cx).map(|result| {
+            result.map(|mut staged| {
+                staged.snapshot = current.clone();
+                staged
+            })
+        })
+    }
+    #[cfg(target_family = "wasm")]
     pub(super) fn new(
         mut staged: StagedResources,
         renderer: &WgpuUiRenderer,
@@ -49,15 +63,16 @@ impl PendingResources {
     }
 }
 
+#[cfg(target_family = "wasm")]
 impl RenderResources {
     pub(super) fn poll_validation(
         &mut self,
         context: &RenderPassContext<'_>,
         mut pending: PendingResources,
+        current: &Arc<UiResources>,
     ) -> Result<Option<StagedResources>, WgpuRenderError> {
         let waker = context.gpu_context().callbacks().redraw_waker();
-        let mut cx = Context::from_waker(waker.as_ref().unwrap_or(Waker::noop()));
-        match pending.future.as_mut().poll(&mut cx) {
+        match pending.poll(current, waker.as_ref().unwrap_or(Waker::noop())) {
             Poll::Ready(result) => result.map(Some),
             Poll::Pending => {
                 self.validating.push(pending);
@@ -67,6 +82,7 @@ impl RenderResources {
     }
 }
 
+#[cfg(target_family = "wasm")]
 async fn validate(
     mut staged: StagedResources,
     device: wgpu::Device,
@@ -95,4 +111,61 @@ async fn validate(
         }
     }
     Ok(staged)
+}
+
+#[test]
+fn pending_validation_completes_under_continuous_frame_rotation() {
+    let target = PassTargetKey::new(wgpu::TextureFormat::Rgba8Unorm);
+    let snapshot = Arc::new(UiResources::default());
+    let mut staged = Some(StagedResources {
+        snapshot: snapshot.clone(),
+        targets: HashSet::from([target]),
+        pipelines: Vec::new(),
+        textures: None,
+        #[cfg(target_family = "wasm")]
+        renderer: None,
+    });
+    let mut polls = 0;
+    let mut pending = PendingResources {
+        snapshot: snapshot.clone(),
+        targets: HashSet::from([target]),
+        future: Box::pin(std::future::poll_fn(move |_| {
+            polls += 1;
+            if polls < 8 {
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(staged.take().unwrap()))
+            }
+        })),
+    };
+    let mut resources = RenderResources {
+        snapshot: Some(snapshot.clone()),
+        targets: pending.targets.clone(),
+        ..Default::default()
+    };
+    let mut current = snapshot.clone();
+    for i in 1..=8 {
+        let dynamic = Arc::make_mut(&mut current);
+        dynamic.frames.insert(
+            "camera".into(),
+            nara_render_core::RenderImage2d::allocate_handle().unwrap(),
+        );
+        dynamic.frame_version = Arc::new(());
+        assert!(pending.matches_snapshot(&current));
+        assert!(resources.refresh_frames(&current, target));
+        assert!(Arc::ptr_eq(resources.snapshot.as_ref().unwrap(), &current));
+        assert!(Arc::ptr_eq(
+            &snapshot.static_resources,
+            &current.static_resources
+        ));
+        match pending.poll(&current, Waker::noop()) {
+            Poll::Pending => assert!(i < 8),
+            Poll::Ready(result) => {
+                assert_eq!(i, 8);
+                let stage = result.unwrap();
+                assert!(stage.pipelines.is_empty() && stage.textures.is_none());
+                assert!(Arc::ptr_eq(&stage.snapshot, &current));
+            }
+        }
+    }
 }

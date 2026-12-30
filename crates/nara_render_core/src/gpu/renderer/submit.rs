@@ -95,8 +95,10 @@ impl Renderer {
         )?;
         let mut output =
             prepared.map(|prepared| prepared.and_then(|job| self.run_prepared(job, world)));
-        if let Some(Ok(output)) = &mut output {
-            self.finish_submission(world, output);
+        if let Some(Ok(frame)) = &mut output
+            && let Err(error) = self.finish_submission(world, frame, false)
+        {
+            output = Some(Err(error));
         }
         Ok((output, acquired))
     }
@@ -193,23 +195,80 @@ impl Renderer {
         &mut self,
         job: ExtractedPipelinedFrame,
     ) -> Result<RenderFrameOutput, WgpuRenderError> {
-        self.run_prepared(job, ())
+        let output = self.run_prepared(job, ())?;
+        self.unpublished = Some((
+            output.report.submitted,
+            output
+                .report
+                .targets
+                .iter()
+                .map(|t| t.packet.clone())
+                .collect(),
+        ));
+        Ok(output)
     }
 
-    pub fn finish_pipelined_output(&mut self, world: &mut World, output: &mut RenderFrameOutput) {
-        self.finish_submission(world, output);
+    pub fn finish_pipelined_output(
+        &mut self,
+        world: &mut World,
+        output: &mut RenderFrameOutput,
+    ) -> Result<(), WgpuRenderError> {
+        self.finish_submission(world, output, true)?;
         self.publish_telemetry(world);
+        Ok(())
     }
 
-    pub(super) fn finish_submission(&mut self, world: &World, output: &mut RenderFrameOutput) {
-        if output
-            .report
-            .targets
-            .first()
-            .is_some_and(|t| t.publication != Publication::Recorded)
+    pub(super) fn finish_submission(
+        &mut self,
+        world: &World,
+        output: &mut RenderFrameOutput,
+        pipelined: bool,
+    ) -> Result<(), WgpuRenderError> {
+        let report = &output.report;
+        let owns = Arc::ptr_eq(&report.owner, &self.identity);
+        let pending = owns
+            && self
+                .unpublished
+                .as_ref()
+                .is_some_and(|(ticket, _)| *ticket == report.submitted);
+        if !owns
+            || pipelined != pending
+            || report.world != world.id()
+            || report.revision != self.pass_revision
+            || self.context.is_lost()
+            || report.submitted.epoch != self.context.epoch()
+            || report.submitted != report.ticket.ticket()
+            || matches!(
+                report.ticket.status(),
+                crate::gpu::GpuWorkStatus::Failed | crate::gpu::GpuWorkStatus::Cancelled
+            )
+            || report.bindings.as_ref().is_none_or(|bindings| {
+                bindings.len() != output.images.len()
+                    || bindings
+                        .iter()
+                        .zip(&output.images)
+                        .any(|((a, x), (b, y))| a != b || !Arc::ptr_eq(&x.0, &y.0))
+            })
         {
-            return;
+            if pending {
+                self.cancel_extraction();
+            }
+            if output.report.bindings.take().is_some() {
+                for target in &mut output.report.targets {
+                    target.publication = Publication::Rejected;
+                }
+            }
+            return Err(WgpuRenderError::StaleSubmission);
         }
+        if pending {
+            self.unpublished = None;
+        }
+        let bindings = output
+            .report
+            .bindings
+            .take()
+            .ok_or(WgpuRenderError::StaleSubmission)?;
+        let mut rejected = HashSet::new();
         let mut published = HashSet::new();
         for target in &mut output.report.targets {
             let packet = &target.packet;
@@ -223,6 +282,7 @@ impl Renderer {
                     .report
                     .needs_fresh_extraction
                     .insert(packet.target().logical_id());
+                rejected.insert(packet.temporal_target());
                 target.publication = Publication::Rejected;
                 self.passes.finish_unpresented_target(packet, true);
                 continue;
@@ -238,7 +298,7 @@ impl Renderer {
                 Publication::Published
             };
         }
-        let rejected = &output.report.needs_fresh_extraction;
+
         if !rejected.is_empty() {
             self.resources
                 .retire_history(|target| rejected.contains(&target));
@@ -250,7 +310,7 @@ impl Renderer {
             .iter()
             .filter(|target| target.publication != Publication::Rejected)
         {
-            let image = target.image_output.map(|index| &output.images[index].1);
+            let image = target.image_output.map(|index| &bindings[index].1);
             self.passes.on_submitted(world, &target.packet, image);
         }
         self.prune_image_presentations(world);
@@ -280,6 +340,7 @@ impl Renderer {
             }
             self.native_work = Some((output.report.ticket.ticket(), output.report.work));
         }
+        Ok(())
     }
     pub fn mark_sync_barrier(&mut self, output: &mut RenderFrameOutput) {
         if !cfg!(target_family = "wasm")
@@ -384,10 +445,14 @@ impl Renderer {
         Ok((result, acquired))
     }
     fn prune_image_presentations(&mut self, world: &World) {
+        let mut retired = HashSet::new();
         self.passes.prune_image_presentations(world, |image| {
-            self.resources
-                .retire_history(|target| target == RenderTarget::Image(image));
+            retired.insert(RenderTarget::Image(image));
         });
+        if !retired.is_empty() {
+            self.resources
+                .retire_history(|target| retired.contains(&target));
+        }
     }
 
     fn plan_submission<A, E>(
@@ -730,9 +795,19 @@ impl Renderer {
         ))
     }
 
-    // Misrouted or dropped jobs leave frozen passes on the original renderer.
-    // Roll back there before the next extraction or mutable registry access.
-    pub(super) fn cancel_extraction(&mut self) {
+    /// Cancel the current frozen or recorded transaction on its owning renderer.
+    /// Called automatically before extracting again or mutating the pass registry.
+    pub fn cancel_extraction(&mut self) {
+        if let Some((_, packets)) = self.unpublished.take() {
+            let mut rejected = HashSet::new();
+            for packet in packets {
+                rejected.insert(packet.temporal_target());
+                self.passes.finish_unpresented_target(&packet, true);
+            }
+            self.resources
+                .retire_history(|target| rejected.contains(&target));
+            self.passes.abort_frame();
+        }
         if self.extraction.take().is_some() {
             self.passes.finish_frame_extraction(false);
             self.passes.abort_frame();
@@ -877,7 +952,7 @@ impl Renderer {
                 // next frame after an aborted migration pass.
                 let retired_submission = if has_pending_queue_writes {
                     context
-                        .submit_owned(owner, [], Vec::new())
+                        .submit_owned(owner, [], std::mem::take(&mut self.resources.queue_charges))
                         .ok()
                         .map(|(ticket, _)| ticket)
                 } else {
@@ -1116,10 +1191,11 @@ impl Renderer {
                 self.resources.images.rollback_pending_migrations();
                 // Retire queued staging writes after dropping the failed commands.
                 if self.resources.images.has_pending_queue_writes
+                    || !self.resources.queue_charges.is_empty()
                     || self.resources.uploads.recording_staging().next().is_some()
                 {
                     retired_submission = context
-                        .submit_owned(owner, [], Vec::new())
+                        .submit_owned(owner, [], std::mem::take(&mut self.resources.queue_charges))
                         .ok()
                         .map(|(ticket, _)| ticket);
                 }
@@ -1128,6 +1204,7 @@ impl Renderer {
             // Demand history advances on committed frames even without a GPU copy.
             let should_commit_migrations = commit_empty || !targets.is_empty();
             let mut retained = std::mem::take(&mut self.resources.retained);
+            retained.append(&mut self.resources.queue_charges);
             if should_commit_migrations {
                 if let Some(cmd) = mip_upload_cmd {
                     commands.insert(0, cmd);
@@ -1199,6 +1276,11 @@ impl Renderer {
                     .saturating_add(context.take_compute_buffer_creations());
             }
             Ok(RenderReport {
+                owner: self.identity.clone(),
+                world: world_id,
+                revision: self.pass_revision,
+                submitted: ticket.ticket(),
+                bindings: Some(images.clone()),
                 threading_status: if I::FROZEN {
                     RenderThreadingStatus {
                         requested,
@@ -1306,7 +1388,7 @@ fn registration_matches(world: &World, packet: &RenderFramePacket) -> bool {
     let registry = world.get_resource::<crate::RenderImageTargets>();
     let captured = packet.image_registration();
     registry.map_or_else(
-        || captured.is_none_or(crate::RenderImageRegistration::is_live),
+        || captured.is_none_or(|r| !r.requires_registry() && r.is_live()),
         |registry| registry.accepts(image, captured),
     )
 }
@@ -1637,7 +1719,9 @@ mod admission_tests {
             .resource_mut::<crate::RenderImageTargets>()
             .remove(a.image());
         world.resource_mut::<crate::RenderImageTargets>().insert(a);
-        renderer.finish_pipelined_output(&mut world, &mut output);
+        renderer
+            .finish_pipelined_output(&mut world, &mut output)
+            .unwrap();
         for image in [a, b] {
             let target = RenderFrameTarget::Image(image);
             assert!(output.report.includes_target(target));
@@ -1654,6 +1738,322 @@ mod admission_tests {
         );
     }
 
+    fn image() -> RenderImagePacket {
+        RenderImagePacket::new(
+            RenderImage2d::allocate_handle().unwrap(),
+            Extent2d::new(8, 8).unwrap(),
+        )
+        .unwrap()
+    }
+    fn pipeline_world() -> World {
+        let mut world = World::new();
+        world.insert_resource(nara_render_settings::RenderThreadingConfig {
+            mode: RenderThreadingMode::Pipelined,
+        });
+        world
+    }
+    #[test]
+    fn completion_is_bound_to_owner_world_epoch_passes_and_outputs() {
+        let mut world = pipeline_world();
+        let views = ExtractedViews::default();
+        let mut builder = RenderFrameBuilder::new(
+            RenderFrameSourceGeneration::try_acquire().unwrap(),
+            1,
+            &views,
+        );
+        builder.add_image(image());
+        builder.add_image(image());
+        let frame = builder.build().unwrap();
+        for case in 0..6 {
+            let mut owner = renderer();
+            let job = owner.extract_pipelined_frame(&world, &frame, &[]).unwrap();
+            let mut out = owner.execute_extracted_frame(job).unwrap();
+            match case {
+                0 => {
+                    let mut foreign = Renderer::new(owner.context().clone());
+                    assert!(matches!(
+                        foreign.finish_pipelined_output(&mut world, &mut out),
+                        Err(WgpuRenderError::StaleSubmission)
+                    ));
+                }
+                1 => assert!(matches!(
+                    owner.finish_pipelined_output(&mut World::new(), &mut out),
+                    Err(WgpuRenderError::StaleSubmission)
+                )),
+                2 => owner.replace_lost_device(renderer().context().clone()),
+                3 => {
+                    owner.passes_mut();
+                }
+                4 => out.images.clear(),
+                _ => out.images.reverse(),
+            }
+            assert!(matches!(
+                owner.finish_pipelined_output(&mut world, &mut out),
+                Err(WgpuRenderError::StaleSubmission)
+            ));
+            assert!(owner.unpublished.is_none());
+            for packet in frame.packets() {
+                assert!(out.report.recorded_packet(packet.target()).is_some());
+                assert!(out.report.presented_packet(packet.target()).is_none());
+                assert!(out.report.presentation_stamp(packet.target()).is_none());
+            }
+        }
+    }
+    #[test]
+    fn removing_registry_rejects_sync_and_worker_captures_even_with_live_clones() {
+        let mut world = pipeline_world();
+        let mut owner = renderer();
+        let a = image();
+        let backing = image();
+        let window = nara_window::Window::new("backed", nara_window::WindowResolution::new(8, 8));
+        let mut registry = crate::RenderImageTargets::default();
+        registry.insert(a);
+        registry.add_dependency(RenderTargetDependency {
+            producer: a.image(),
+            consumer: RenderTarget::Window(window.id),
+        });
+        world.insert_resource(registry);
+        let snapshot = world.resource::<crate::RenderImageTargets>().clone();
+        let views = ExtractedViews::default();
+        let mut builder = RenderFrameBuilder::new(
+            RenderFrameSourceGeneration::try_acquire().unwrap(),
+            1,
+            &views,
+        );
+        builder.add_image_targets(&snapshot);
+        builder.add_window(&window, true);
+        let frame = builder
+            .build()
+            .unwrap()
+            .with_window_backing(window.id, backing)
+            .unwrap();
+        let job = owner.extract_pipelined_frame(&world, &frame, &[]).unwrap();
+        let mut output = owner.execute_extracted_frame(job).unwrap();
+        assert!(
+            owner
+                .resources
+                .has_target_commit(RenderTarget::Window(window.id))
+        );
+        let old = world
+            .remove_resource::<crate::RenderImageTargets>()
+            .unwrap();
+        owner
+            .finish_pipelined_output(&mut world, &mut output)
+            .unwrap();
+        for packet in frame.packets() {
+            assert!(
+                output
+                    .report
+                    .needs_fresh_extraction
+                    .contains(&packet.target().logical_id())
+            );
+            assert!(!output.report.awaiting_presentation(packet.target()));
+            assert!(output.report.presentation_stamp(packet.target()).is_none());
+        }
+        assert!(matches!(
+            owner.render_frame(&world, &frame, &[]),
+            Err(WgpuRenderError::IncompleteImage(_))
+        ));
+        assert!(
+            !owner
+                .resources
+                .has_target_commit(RenderTarget::Window(window.id))
+        );
+        assert_eq!(snapshot.get(a.image()), old.get(a.image()));
+        assert!(!snapshot.registration(a).unwrap().is_live());
+        world.insert_resource(old);
+        assert!(
+            world
+                .resource::<crate::RenderImageTargets>()
+                .registration(a)
+                .unwrap()
+                .is_live()
+        );
+        assert!(matches!(
+            owner.render_frame(&world, &frame, &[]),
+            Err(WgpuRenderError::IncompleteImage(_))
+        ));
+    }
+    #[test]
+    fn expired_image_batch_retires_each_target_in_one_sweep() {
+        let mut world = World::new();
+        let mut owner = renderer();
+        let mut registry = crate::RenderImageTargets::default();
+        for _ in 0..32 {
+            registry.insert(image());
+        }
+        world.insert_resource(registry);
+        let views = ExtractedViews::default();
+        let mut builder = RenderFrameBuilder::new(
+            RenderFrameSourceGeneration::try_acquire().unwrap(),
+            1,
+            &views,
+        );
+        builder.add_image_targets(world.resource());
+        let frame = builder.build().unwrap();
+        let output = owner.render_frame(&world, &frame, &[]).unwrap();
+        assert_eq!(output.images.len(), 32);
+        world.remove_resource::<crate::RenderImageTargets>();
+        let before = owner.resources.history_visits.get();
+        owner.prune_image_presentations(&world);
+        assert_eq!(owner.resources.history_visits.get() - before, 32);
+        for packet in frame.packets() {
+            assert!(!owner.resources.has_target_commit(packet.temporal_target()));
+        }
+    }
+    #[test]
+    fn producer_cannot_reuse_manual_or_replaced_registration() {
+        struct Source;
+        impl PersistentImageProducer for Source {
+            fn plan(
+                &self,
+                ctx: &ImagePlanContext<'_>,
+            ) -> Result<ImageProducerPlan, WgpuRenderError> {
+                Ok(ImageProducerPlan::outputs(ctx.image, 1))
+            }
+            fn record(
+                &mut self,
+                ctx: &mut ImageProducerContext<'_>,
+            ) -> Result<ImageProduction, WgpuRenderError> {
+                if let Some(old) = ctx.committed {
+                    return Ok(ImageProduction::ReuseCommitted(old.clone()));
+                }
+                Ok(ImageProduction::Updated(WgpuImageOutput::new(
+                    ctx.acquire_output(false)?,
+                )?))
+            }
+            fn abort(&mut self) {}
+            fn commit(&mut self, _: &GpuSubmission) {}
+            fn clear_caches(&mut self) {}
+        }
+        let mut world = World::new();
+        let mut owner = renderer();
+        let a = image();
+        owner
+            .passes_mut()
+            .register_image_producer(a.image(), Source)
+            .unwrap();
+        let views = ExtractedViews::default();
+        let mut builder = RenderFrameBuilder::new(
+            RenderFrameSourceGeneration::try_acquire().unwrap(),
+            1,
+            &views,
+        );
+        builder.add_image(a);
+        let frame = builder.build().unwrap();
+        let mut previous = owner.render_frame(&world, &frame, &[]).unwrap();
+        for _ in 0..2 {
+            let mut registry = crate::RenderImageTargets::default();
+            registry.insert(a);
+            world.insert_resource(registry);
+            let current = owner.render_frame(&world, &frame, &[]).unwrap();
+            assert_ne!(
+                current.images[0].1.allocation_id(),
+                previous.images[0].1.allocation_id()
+            );
+            assert!(current.report.published(RenderFrameTarget::Image(a)));
+            previous = current;
+        }
+    }
+    #[test]
+    fn queue_writes_survive_target_rollback_sibling_success_and_error_flush() {
+        use crate::gpu::{
+            DirtyRangePolicy, GpuByteBudget, RenderPass, RenderPassContext, ResidentBuffer,
+        };
+        struct WriteThenFail(Arc<GpuByteBudget>, bool, usize);
+        impl RenderPass for WriteThenFail {
+            fn execute(&mut self, ctx: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+                self.2 += 1;
+                if self.2 > 1 {
+                    assert_eq!(self.0.used(), 16);
+                    return Ok(());
+                }
+                let epoch = ctx.epoch;
+                let mut uploads = ctx.uploads();
+                let mut buffer = ResidentBuffer::new(
+                    "particle dispatch",
+                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
+                )?
+                .with_growth(crate::gpu::BufferGrowth::Exact);
+                buffer.upload_metered(
+                    &mut uploads,
+                    &[0u32; 3],
+                    &mut DirtyRangePolicy::default(),
+                    Some(&self.0),
+                    |_| unreachable!(),
+                )?;
+                let size = wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                };
+                let texture = uploads.create_texture(
+                    &wgpu::TextureDescriptor {
+                        label: None,
+                        size,
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        usage: wgpu::TextureUsages::COPY_DST,
+                        view_formats: &[],
+                    },
+                    Some(&self.0),
+                )?;
+                uploads.retain_charge(&texture);
+                uploads.write_texture(
+                    texture.get(epoch)?.as_image_copy(),
+                    &[0; 4],
+                    Default::default(),
+                    size,
+                );
+                if self.1 {
+                    Err(WgpuRenderError::InvalidTarget("record failure"))
+                } else {
+                    Err(WgpuRenderError::TargetsBusy)
+                }
+            }
+        }
+        for (hard, sibling) in [(false, false), (false, true), (true, false)] {
+            let mut owner = renderer();
+            let budget = Arc::new(GpuByteBudget::new(16));
+            owner
+                .passes_mut()
+                .register_overlay(
+                    crate::graph::PassId("budget"),
+                    WriteThenFail(budget.clone(), hard, 0),
+                )
+                .unwrap();
+            let views = ExtractedViews::default();
+            let mut builder = RenderFrameBuilder::new(
+                RenderFrameSourceGeneration::try_acquire().unwrap(),
+                1,
+                &views,
+            );
+            builder.add_image(image());
+            if sibling {
+                builder.add_image(image());
+            }
+            let frame = builder.build().unwrap();
+            let result = owner.render_frame(&World::new(), &frame, &[]);
+            if hard {
+                assert!(matches!(
+                    result,
+                    Err(WgpuRenderError::InvalidTarget("record failure"))
+                ));
+            } else {
+                assert_eq!(result.unwrap().report.targets.len(), usize::from(sibling));
+            }
+            assert_eq!(budget.used(), 16);
+            owner
+                .context()
+                .device()
+                .poll(wgpu::PollType::wait_indefinitely())
+                .unwrap();
+            owner.poll_gpu().unwrap();
+            assert_eq!(budget.used(), 0);
+        }
+    }
     struct Ring;
     impl PersistentImageProducer for Ring {
         fn plan(&self, ctx: &ImagePlanContext<'_>) -> Result<ImageProducerPlan, WgpuRenderError> {

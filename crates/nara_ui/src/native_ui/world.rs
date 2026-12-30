@@ -119,6 +119,7 @@ pub(super) struct RoutingSettings<'w> {
 
 #[derive(SystemParam)]
 pub(super) struct Projection<'w, 's> {
+    handles: Option<Res<'w, nara_window::backend::BackendWindowHandles>>,
     pointer: WorldPointer<'w, 's>,
     queries: Option<Res<'w, WorldPointerHits3d>>,
     screen: Res<'w, ScreenRoutes>,
@@ -346,6 +347,19 @@ pub(super) fn route_world_ui(
         let edge = &input.edges()[index];
         let window = WindowId::new(edge.window.get());
         if let InputEdgeKind::Window(event) = edge.kind {
+            if crate::input_route::retired_before_receipt(
+                edge,
+                projection
+                    .handles
+                    .as_ref()
+                    .and_then(|h| h.current_presentation(window)),
+            ) {
+                active.retain(|&(owner, _, _), _| owner != window);
+                navigation.retain(|&(owner, _), _| owner != window);
+                dirty_cursors.insert(window);
+                blur_presented(&mut surfaces, &mut output, Some(window));
+                continue;
+            }
             if event == InputWindowEvent::ApplicationSuspended {
                 for (&id, (effective, _)) in window_focus.iter_mut() {
                     retired.insert(id);

@@ -32,6 +32,28 @@ fn failed_one_shots_and_replacements_never_publish() {
         .unwrap()
         .unwrap()
     };
+    // One view moving across a batch retires every previous owner exactly once.
+    let mut indexed = ViewResourceMap::default();
+    let frames: Vec<_> = (0..128).map(packet).collect();
+    for frame in &frames {
+        let key = (frame.temporal_target(), id);
+        indexed.prepare(key, frame.presentation_stamp(), |_| false, || 1);
+        indexed.finish(key, frame.presentation_stamp(), true);
+    }
+    let mut visits = 0;
+    indexed.begin(ViewTarget::Temporal, &[], false, |_| {
+        visits += 1;
+        true
+    });
+    assert_eq!(visits, frames.len());
+    for frame in &frames {
+        let key = (frame.temporal_target(), id);
+        indexed.prepare(key, frame.presentation_stamp(), |_| false, || 2);
+        assert!(indexed.finish_target(ViewTarget::Temporal, frame, true));
+        assert_eq!(indexed.len(), 1);
+        assert_eq!(indexed.temporal[&id], [key]);
+        assert_eq!(indexed[&key], 2);
+    }
     for scope in [
         ViewTarget::Logical,
         ViewTarget::Output,
@@ -43,6 +65,19 @@ fn failed_one_shots_and_replacements_never_publish() {
         map.prepare(key, first.presentation_stamp(), |_| false, || 42);
         assert!(map.is_empty());
         map.finish_target(scope, &first, true);
+        map.prepare(key, first.presentation_stamp(), |_| false, || 57);
+        assert_eq!(
+            map.try_prepare(
+                key,
+                packet(1).presentation_stamp(),
+                |_| false,
+                || Err("budget")
+            ),
+            Err("budget")
+        );
+        assert_eq!(map.recording(&key), Some(&57));
+        assert_eq!(map.get(&key), Some(&42));
+        map.abort();
         for i in 1..=256 {
             let frame = packet(i);
             map.begin(scope, &[&frame], false, |_| true);

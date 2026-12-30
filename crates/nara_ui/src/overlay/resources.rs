@@ -29,7 +29,7 @@ use crate::{
     surface::Surface,
 };
 
-#[cfg(target_family = "wasm")]
+#[cfg(any(test, target_family = "wasm"))]
 mod browser;
 
 #[derive(Clone, Copy)]
@@ -556,6 +556,20 @@ impl RenderResources {
             publish_texture(document.data_mut(), name, TextureResolution::Ready(id));
         }
     }
+    // A frame rotation needs bind_frames only. Do this before preparing any
+    // texture descriptors, atlases or material pipelines.
+    fn refresh_frames(&mut self, current: &Arc<UiResources>, target: PassTargetKey) -> bool {
+        let Some(previous) = &self.snapshot else {
+            return false;
+        };
+        if !previous.same_static_resources(current) {
+            return false;
+        }
+        if !Arc::ptr_eq(&previous.frame_version, &current.frame_version) {
+            self.snapshot = Some(current.clone());
+        }
+        self.targets.contains(&target)
+    }
     fn stage(
         &mut self,
         renderer: &WgpuUiRenderer,
@@ -564,6 +578,9 @@ impl RenderResources {
         current: &Arc<UiResources>,
     ) -> Result<Option<StagedResources>, WgpuRenderError> {
         let target = admission.key;
+        if self.refresh_frames(current, target) {
+            return Ok(None);
+        }
         let previous = self.snapshot.as_ref();
         let textures_changed =
             previous.is_none_or(|old| !Arc::ptr_eq(&old.texture_version, &current.texture_version));
@@ -571,15 +588,6 @@ impl RenderResources {
         let materials_changed = (cfg!(target_family = "wasm") && textures_changed)
             || previous
                 .is_none_or(|old| !Arc::ptr_eq(&old.material_version, &current.material_version));
-        if !textures_changed && !materials_changed {
-            if previous.is_some_and(|old| !Arc::ptr_eq(&old.frame_version, &current.frame_version))
-            {
-                self.snapshot = Some(current.clone());
-            }
-            if self.targets.contains(&target) {
-                return Ok(None);
-            }
-        }
         // Layer passes and backdrop replay may draw the same material with different attachments.
         let prefix = PassTargetKey::new(target.color_format()).with_cull_mode(target.cull_mode());
         let mut targets = HashSet::from([target, prefix]);
@@ -598,11 +606,7 @@ impl RenderResources {
                 .position(|pending| pending.matches_snapshot(current) && pending.targets == targets)
             {
                 let pending = self.validating.swap_remove(index);
-                let mut staged = self.poll_validation(context, pending)?;
-                if let Some(stage) = &mut staged {
-                    stage.snapshot = current.clone();
-                }
-                return Ok(staged);
+                return self.poll_validation(context, pending, current);
             }
             self.validating.retain(|pending| {
                 !pending.matches_snapshot(current) || !pending.targets.is_subset(&targets)
@@ -633,7 +637,7 @@ impl RenderResources {
         {
             let pending =
                 browser::PendingResources::new(staged, renderer, context, admission.settings)?;
-            self.poll_validation(context, pending)
+            self.poll_validation(context, pending, current)
         }
     }
 

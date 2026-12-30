@@ -178,7 +178,45 @@ fn metered_growth_tracks_epoch_bytes_bindings_and_in_flight_charges() {
         );
     }
     uploads.resources.retained.clear();
+    assert_eq!(budget.used(), 16);
+    uploads.resources.queue_charges.clear();
     assert_eq!(budget.used(), 12);
     drop(buffer);
     assert_eq!(budget.used(), 0);
+    let stamp = crate::RenderPresentationStamp {
+        source_generation: crate::RenderFrameSourceGeneration::try_acquire().unwrap(),
+        frame_index: 1,
+        submission_id: None,
+    };
+    let mut indirect =
+        ResidentBuffer::new("foliage draw args", Usage::STORAGE | Usage::INDIRECT).unwrap();
+    assert!(
+        indirect
+            .stage_capacity(&mut uploads, stamp, 16, Some(&budget))
+            .unwrap()
+    );
+    assert!(indirect.finish_staged(stamp, true, None, |_| unreachable!()));
+    let id = indirect.allocation_id().unwrap();
+    dirty.mark(0..4);
+    assert!(
+        indirect
+            .stage_upload(&mut uploads, stamp, &[1u32; 8], Some(&budget))
+            .is_err()
+    );
+    budget.set_limit(80);
+    for success in [false, true] {
+        indirect
+            .stage_upload(&mut uploads, stamp, &[1u32; 8], Some(&budget))
+            .unwrap();
+        assert_eq!(indirect.allocation_id(), Some(id));
+        assert_ne!(indirect.recording().unwrap().id(), id);
+        assert!(id.is_live());
+        assert!(!dirty.ranges().is_empty());
+        assert!(
+            indirect.finish_staged(stamp, success, Some(&mut dirty), |old| assert_eq!(old, id))
+        );
+        assert_eq!(id.is_live(), !success);
+        assert_eq!(dirty.ranges().is_empty(), success);
+    }
+    assert_eq!(indirect.generation(), 2);
 }

@@ -511,3 +511,23 @@ fn zero_extent_and_unbind_restore_input_on_fresh_presentation() {
         assert!(!route_events(&mut route, &edge(key(KeyCode::Backspace, Pressed))).is_empty());
     }
 }
+
+#[test]
+fn rebind_first_receipt_precedes_delayed_retirement_in_one_poll() {
+    let mut route = route_state();
+    let mut receipt = ScreenReceipt::fixture(2, 1, 1);
+    receipt.native = Some(nara_window::WindowPresentationStamp {
+        surface: nara_window::WindowSurfaceStamp::offscreen(WINDOW, 2, 1),
+        gpu_epoch: std::num::NonZeroU64::MIN,
+        frame_index: 2,
+        presentation_sequence: 2,
+        external_texture_revision: None,
+    });
+    route.begin_batch((WINDOW, Some(receipt)));
+    let retired = edge(InputEdgeKind::Window(InputWindowEvent::SurfaceRetired))
+        .with_correlation(nara_input::InputCorrelationId(1));
+    route_events(&mut route, &retired);
+    assert!(route.endpoint_available());
+    assert!(!route_events(&mut route, &edge(motion())).is_empty());
+    assert!(!route_events(&mut route, &edge(key(KeyCode::Backspace, Pressed))).is_empty());
+}

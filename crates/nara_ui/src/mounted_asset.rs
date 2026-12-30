@@ -35,15 +35,30 @@ impl From<Handle<nara_asset::RenderImage2d>> for UiTextureSource {
 }
 #[derive(Debug, Default, Clone)]
 pub(crate) struct UiResources {
-    #[cfg(feature = "wgpu")]
-    pub(crate) texture_version: Arc<()>,
-    #[cfg(feature = "wgpu")]
-    pub(crate) material_version: Arc<()>,
+    pub(crate) static_resources: Arc<StaticUiResources>,
     #[cfg(feature = "wgpu")]
     pub(crate) frame_version: Arc<()>,
     #[cfg(feature = "wgpu")]
     pub(crate) frame_registrations: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) frames: BTreeMap<String, Handle<nara_asset::RenderImage2d>>,
+}
+impl std::ops::Deref for UiResources {
+    type Target = StaticUiResources;
+    fn deref(&self) -> &Self::Target {
+        &self.static_resources
+    }
+}
+impl std::ops::DerefMut for UiResources {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.static_resources)
+    }
+}
+#[derive(Debug, Default, Clone)]
+pub(crate) struct StaticUiResources {
+    #[cfg(feature = "wgpu")]
+    pub(crate) texture_version: Arc<()>,
+    #[cfg(feature = "wgpu")]
+    pub(crate) material_version: Arc<()>,
     pub(crate) images: BTreeMap<String, Arc<ImageAsset>>,
     pub(crate) atlases: BTreeMap<String, FretAtlasAsset>,
     pub(crate) pages: BTreeMap<AssetProductRef, Arc<ImageAsset>>,

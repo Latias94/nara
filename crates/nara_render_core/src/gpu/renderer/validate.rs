@@ -237,14 +237,15 @@ impl Renderer {
                         "persistent image must be a source without scene views",
                     ));
                 }
-                if entry
-                    .state
-                    .committed
-                    .as_ref()
-                    .is_some_and(|(output, packet)| {
-                        !output.matches_target(&self.context, image)
-                            || packet.image_registration().is_some_and(|r| !r.is_live())
-                    })
+                if entry.state.registration.as_ref() != frame.image_registration()
+                    || entry
+                        .state
+                        .committed
+                        .as_ref()
+                        .is_some_and(|(output, packet)| {
+                            !output.matches_target(&self.context, image)
+                                || packet.image_registration().is_some_and(|r| !r.is_live())
+                        })
                 {
                     entry.clear();
                 }

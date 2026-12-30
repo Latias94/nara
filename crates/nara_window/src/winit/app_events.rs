@@ -779,6 +779,14 @@ impl ApplicationHandler<WinitUserEvent> for WinitApp {
         device_id: WinitDeviceId,
         event: WinitDeviceEvent,
     ) {
+        #[cfg(target_os = "windows")]
+        if let WinitDeviceEvent::Key(raw) = &event
+            && let Some(key) = convert_physical_key(raw.physical_key)
+            && let Err(error) = self.raw_keyboard(device_id, key, raw.state)
+        {
+            self.fail(event_loop, error);
+            return;
+        }
         if matches!(event, WinitDeviceEvent::Removed)
             && let Err(error) = self.disconnect_device(device_id)
         {
