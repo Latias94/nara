@@ -54,33 +54,39 @@ pub fn read_toml<T: serde::de::DeserializeOwned>(
 }
 
 impl BudgetLimits {
-    /// Applies values supplied by a more specific configuration.
-    ///
-    /// # Panics
-    /// Both layers must be validated. Use try_override_with for unchecked programmatic input.
-    pub fn override_with(&self, overrides: &Self) -> Self {
-        self.try_override_with(overrides)
-            .expect("invalid budget layer")
+    pub fn validate(&self) -> Result<(), ManifestError> {
+        for (name, limit) in [
+            ("max_vram_mb", self.max_vram_mb),
+            ("max_frame_p95_ms", self.max_frame_p95_ms),
+            ("max_frame_ms", self.max_frame_ms),
+        ] {
+            if limit.is_some_and(|v| !v.is_finite() || v < 0.) {
+                return Err(ManifestError::InvalidBudgetLimit(name));
+            }
+        }
+        self.min_gpu_coverage_bps
+            .map(GpuCoverageBps::try_from)
+            .transpose()?;
+        Ok(())
     }
 
+    /// Reject invalid input even when a later layer would mask it.
     pub fn try_override_with(&self, overrides: &Self) -> Result<Self, ManifestError> {
-        let coverage = |layer: &Self| {
-            layer
-                .min_gpu_coverage_bps
-                .map(GpuCoverageBps::try_from)
-                .transpose()
-        };
-        let min_gpu_coverage_bps = coverage(overrides)?
-            .or(coverage(self)?)
-            .map(GpuCoverageBps::get);
-        Ok(Self {
+        self.validate()?;
+        overrides.validate()?;
+        Ok(self.override_with(overrides))
+    }
+
+    /// Merge without validation so workflow callers can diagnose the effective limits.
+    pub fn override_with(&self, overrides: &Self) -> Self {
+        Self {
             max_vram_mb: overrides.max_vram_mb.or(self.max_vram_mb),
             max_steady_gpu_allocs: overrides
                 .max_steady_gpu_allocs
                 .or(self.max_steady_gpu_allocs),
             max_hitches: overrides.max_hitches.or(self.max_hitches),
             hitch_limits_ns: overrides.hitch_limits_ns.or(self.hitch_limits_ns),
-            min_gpu_coverage_bps,
+            min_gpu_coverage_bps: overrides.min_gpu_coverage_bps.or(self.min_gpu_coverage_bps),
             max_frame_p95_ms: overrides.max_frame_p95_ms.or(self.max_frame_p95_ms),
             max_entities: overrides.max_entities.or(self.max_entities),
             max_resident_assets: overrides.max_resident_assets.or(self.max_resident_assets),
@@ -91,7 +97,7 @@ impl BudgetLimits {
             max_draw_calls: overrides.max_draw_calls.or(self.max_draw_calls),
             max_frame_ms: overrides.max_frame_ms.or(self.max_frame_ms),
             baseline_draw_calls: overrides.baseline_draw_calls.or(self.baseline_draw_calls),
-        })
+        }
     }
 }
 
@@ -327,17 +333,17 @@ pub struct ProjectVerify {
 #[serde(default, deny_unknown_fields)]
 pub struct BudgetLimits {
     /// Total measured VRAM, in units of 1,048,576 bytes.
-    #[serde(deserialize_with = "optional_budget_float")]
+    #[serde(deserialize_with = "parse_max_vram_mb")]
     pub max_vram_mb: Option<f64>,
     /// Maximum buffers plus textures created in any one measured steady-state frame.
     pub max_steady_gpu_allocs: Option<u64>,
     /// Nearest-rank 95th percentile of measured CPU frame durations, in milliseconds.
-    #[serde(deserialize_with = "optional_budget_float")]
+    #[serde(deserialize_with = "parse_max_frame_p95_ms")]
     pub max_frame_p95_ms: Option<f64>,
     pub max_hitches: Option<u32>,
     /// CPU excluding fixed simulation, fixed simulation, GPU, and present wait.
     pub hitch_limits_ns: Option<[u64; 4]>,
-    #[serde(deserialize_with = "gpu_coverage")]
+    #[serde(deserialize_with = "parse_min_gpu_coverage_bps")]
     pub min_gpu_coverage_bps: Option<u16>,
     /// Entity count limit for both expanded authored scenes and runtime snapshots.
     pub max_entities: Option<u64>,
@@ -349,21 +355,53 @@ pub struct BudgetLimits {
     pub max_cooked_products: Option<u64>,
     pub max_draw_calls: Option<u64>,
     /// Maximum duration of a captured render frame, in milliseconds.
-    #[serde(deserialize_with = "optional_budget_float")]
+    #[serde(deserialize_with = "parse_max_frame_ms")]
     pub max_frame_ms: Option<f64>,
     /// Reference draw-call count for the perf badge (not a limit).
     pub baseline_draw_calls: Option<u32>,
 }
 
-fn optional_budget_float<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<f64>, D::Error> {
-    let value = Option::<f64>::deserialize(deserializer)?;
-    if value.is_some_and(|value| !value.is_finite() || value < 0.0) {
-        return Err(D::Error::custom(
-            "expected a finite nonnegative budget limit",
-        ));
+fn parse_max_vram_mb<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    let value = Option::deserialize(d)?;
+    BudgetLimits {
+        max_vram_mb: value,
+        ..Default::default()
     }
+    .validate()
+    .map_err(D::Error::custom)?;
+    Ok(value)
+}
+
+fn parse_max_frame_p95_ms<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    let value = Option::deserialize(d)?;
+    BudgetLimits {
+        max_frame_p95_ms: value,
+        ..Default::default()
+    }
+    .validate()
+    .map_err(D::Error::custom)?;
+    Ok(value)
+}
+
+fn parse_max_frame_ms<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    let value = Option::deserialize(d)?;
+    BudgetLimits {
+        max_frame_ms: value,
+        ..Default::default()
+    }
+    .validate()
+    .map_err(D::Error::custom)?;
+    Ok(value)
+}
+
+fn parse_min_gpu_coverage_bps<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u16>, D::Error> {
+    let value = Option::deserialize(d)?;
+    BudgetLimits {
+        min_gpu_coverage_bps: value,
+        ..Default::default()
+    }
+    .validate()
+    .map_err(D::Error::custom)?;
     Ok(value)
 }
 
@@ -429,10 +467,6 @@ pub struct ExportPreset {
     /// Web pack cap in MiB for both uncompressed products and the encoded file.
     #[serde(default, deserialize_with = "segment_limit")]
     pub max_segment_mib: Option<u32>,
-}
-
-fn gpu_coverage<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u16>, D::Error> {
-    Ok(Option::<GpuCoverageBps>::deserialize(d)?.map(GpuCoverageBps::get))
 }
 
 fn feature_tags<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {

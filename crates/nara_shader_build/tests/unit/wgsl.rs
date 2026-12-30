@@ -70,3 +70,30 @@ fn diagnostic_truncation_preserves_utf8_boundaries() {
     assert!(truncated.len() <= MAX_DIAGNOSTIC_BYTES);
     assert!(truncated.ends_with("[diagnostic truncated]"));
 }
+
+#[test]
+fn workgroup_bool_layout_and_entry_selection() {
+    for (ty, bytes) in [
+        ("array<bool,4096>", 16384),
+        ("array<bool,4097>", 16400),
+        ("array<Outer,2>", 96),
+    ] {
+        let source = format!(
+            "struct Inner {{ a: bool, b: vec3<bool> }} struct Outer {{ i: Inner, c: bool }} var<workgroup> flags: {ty}; @compute @workgroup_size(1) fn run() {{ _ = flags[0]; }} @fragment fn fs() {{}} "
+        );
+        let module = parse_wgsl(&source).unwrap();
+        let info = validate_wgsl(&module, &source).unwrap();
+        let actual = core_workgroup_bytes(&module, &info, 0);
+        if bytes > 16384 {
+            assert!(actual.unwrap_err().contains("16400"));
+        } else {
+            assert_eq!(actual.unwrap(), bytes);
+        }
+        assert!(
+            core_workgroup_bytes(&module, &info, 1)
+                .unwrap_err()
+                .contains("expected a compute")
+        );
+        assert!(core_workgroup_bytes(&module, &info, module.entry_points.len()).is_err());
+    }
+}

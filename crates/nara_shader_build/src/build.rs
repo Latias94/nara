@@ -487,6 +487,65 @@ fn collect_workgroup_sizes(
     Ok(has_compute)
 }
 
+fn handle_abi(types: &str, abi: compute::ResourceAbi) -> Result<Option<String>, &'static str> {
+    use compute::ResourceAbi;
+    use naga::{ImageClass, ImageDimension as D, ScalarKind, StorageAccess};
+    let k = format!("{types}::shader::ComputeShaderBindingKind");
+    let value = match abi {
+        ResourceAbi::Buffer => return Ok(None),
+        ResourceAbi::Sampler { comparison } => format!("Sampler {{ comparison: {comparison} }}"),
+        ResourceAbi::Texture {
+            dim,
+            arrayed,
+            class,
+            filterable,
+        } => {
+            let view = match (dim, arrayed) {
+                (D::D1, false) => "D1",
+                (D::D2, false) => "D2",
+                (D::D2, true) => "D2_ARRAY",
+                (D::D3, false) => "D3",
+                (D::Cube, false) => "CUBE",
+                (D::Cube, true) => "CUBE_ARRAY",
+                _ => return Err("unsupported texture view"),
+            };
+            let sampled = |sample: &str, multi: bool| {
+                format!(
+                    "SampledTexture {{ view: {k}::{view}, sample: {k}::{sample}, multisampled: {multi} }}"
+                )
+            };
+            match class {
+                ImageClass::Depth { multi } => sampled("DEPTH", multi),
+                ImageClass::Sampled { kind, multi } => sampled(
+                    match kind {
+                        ScalarKind::Float if filterable => "FILTERABLE_FLOAT",
+                        ScalarKind::Float => "FLOAT",
+                        ScalarKind::Uint => "UINT",
+                        ScalarKind::Sint => "SINT",
+                        _ => return Err("unsupported sample type"),
+                    },
+                    multi,
+                ),
+                ImageClass::Storage { format, access } => {
+                    let format = format!("{format:?}").to_ascii_uppercase();
+                    let access = if access == StorageAccess::LOAD {
+                        "ReadOnly"
+                    } else if access == StorageAccess::STORE {
+                        "WriteOnly"
+                    } else {
+                        "ReadWrite"
+                    };
+                    format!(
+                        "StorageTexture {{ view: {k}::{view}, format: {k}::{format}, access: {types}::shader::ComputeShaderStorageAccess::{access} }}"
+                    )
+                }
+                _ => return Err("unsupported texture class"),
+            }
+        }
+    };
+    Ok(Some(format!("{k}::{value}")))
+}
+
 fn collect_compute_reflections(
     symbols: &mut GeneratedSymbols,
     shader: &str,
@@ -515,21 +574,21 @@ fn collect_compute_reflections(
         let reflected =
             compute::reflect(module, info, &entry.name).map_err(|e| format!("{origin}: {e}"))?;
         let prefix = format!("{shader}_{}", entry.name.to_uppercase());
-        let handles = reflected
-            .bindings
-            .iter()
-            .filter_map(|b| Some((b.group, b.binding, b.abi.handle_type()?)))
-            .collect::<Vec<_>>();
-        let abi_name = format!("{prefix}_HANDLE_TYPES");
-        symbols.insert(
-            abi_name.clone(),
-            origin.clone(),
-            format!("pub const {abi_name}: &[(u32,u32,&str)] = &{handles:?};"),
-        )?;
+        let mut resources = String::new();
+        for b in &reflected.bindings {
+            if let Some(abi) = handle_abi(types, b.abi)? {
+                writeln!(
+                    resources,
+                    "        {types}::shader::ComputeShaderBinding {{ group: {}, binding: {}, kind: {abi} }},",
+                    b.group, b.binding
+                )?;
+            }
+        }
         let name = format!("{prefix}_REFLECTION");
         let mut declaration = format!(
             "#[allow(dead_code)]
-pub const {name}: {types}::ComputeEntryReflection = {types}::ComputeEntryReflection {{
+pub const {name}: {types}::gpu::compute::TypedComputeEntry = {types}::gpu::compute::TypedComputeEntry::new(
+    {types}::ComputeEntryReflection {{
     entry_point: {:?},
     workgroup_size: {prefix}_WORKGROUP_SIZE,
     workgroup_storage_bytes: {},
@@ -563,11 +622,7 @@ pub const {name}: {types}::ComputeEntryReflection = {types}::ComputeEntryReflect
                 binding.group, binding.binding
             )?;
         }
-        declaration.push_str("    ],\n};");
-        writeln!(
-            declaration,
-            "const _: () = assert!({abi_name}.len() <= {name}.bindings.len());"
-        )?;
+        writeln!(declaration, "    ],\n    }}, &[\n{resources}    ]\n);")?;
         symbols.insert(name, origin, declaration)?;
     }
     Ok(())

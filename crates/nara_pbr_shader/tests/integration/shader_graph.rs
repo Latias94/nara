@@ -349,8 +349,8 @@ fn webgpu_core_dynamic_domains_and_opposite_normal_fallback() {
     let text = dynamic_math().emit_wesl().unwrap();
     assert!(text.contains("select(n1, vec3<f32>(1.0), n1 == vec3<f32>(0.0))"));
     assert!(text.contains("pow(base, y)") && text.contains("trunc(y) == y"));
-    assert!(text.contains("len2 > bitcast<f32>(0x2b8cbcccu) && bitcast<u32>(len2) < 0x7f800000u"));
-    assert!(text.contains("return v / sqrt(len2);") && text.contains("return fallback;"));
+    assert!(text.contains("len2 > bitcast<f32>(0x2b8cbcccu) && (!large || len2 < 1.0)"));
+    assert!(text.contains("let unit = v / sqrt(len2);") && text.contains("return fallback;"));
     assert!(text.contains("graph_normalize3(mix(input.geometric_normal, input.world_normal, n6), input.geometric_normal)"));
     assert!(text.contains("view.eye.w != 0.0), -view.forward.xyz)"));
     #[cfg(feature = "shader-reflect")]
@@ -542,7 +542,8 @@ fn normalize_fallback_controls_constant_divisors() {
         ]);
         if x == 2e-6 {
             let source = g.emit_wesl().unwrap();
-            assert!(source.contains("0x7f800000u"));
+            assert!(source.contains("vec3f(1.0f, 0.0f, 0.0f)"));
+            assert!(!source.contains("graph_normalize"));
             #[cfg(feature = "shader-reflect")]
             compile(&source);
         } else {
@@ -552,4 +553,30 @@ fn normalize_fallback_controls_constant_divisors() {
             );
         }
     }
+}
+
+#[test]
+fn normalize_emits_the_exact_constant_used_for_domain_checks() {
+    for (value, literal) in [
+        (Vec3::new(1e-6, 2e-10, 2e-10), "vec3f(0.0f, 0.0f, 0.0f)"),
+        (Vec3::splat(f32::MAX), "vec3f(0.0f, 0.0f, 0.0f)"),
+        (Vec3::X * f32::MAX, "vec3f(0.0f, 0.0f, 0.0f)"),
+        (Vec3::new(1e-40, 1e-5, 0.), "vec3f(0.0f, 1.0f, 0.0f)"),
+    ] {
+        let source = graph([
+            ConstVec3(value),
+            Normalize(p(0)),
+            VertexDisplaceOutput { world_offset: p(1) },
+        ])
+        .emit_wesl()
+        .unwrap();
+        assert!(!source.contains("graph_normalize"));
+        assert!(source.contains(literal), "{source}");
+        #[cfg(feature = "shader-reflect")]
+        compile(&source);
+    }
+    let dynamic = dynamic_math().emit_wesl().unwrap();
+    assert!(dynamic.find("0x7f800000u").unwrap() < dynamic.find("dot(v, v)").unwrap());
+    assert!(dynamic.find("0x5f800000u").unwrap() < dynamic.find("dot(v, v)").unwrap());
+    assert!(dynamic.contains("0x1f800000u") && dynamic.contains("0x00800000u"));
 }

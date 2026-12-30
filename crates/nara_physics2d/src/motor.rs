@@ -394,6 +394,19 @@ fn adjust_posture(
         *error = exact - f64::from(center[axis]);
     }
     let new_base = PhysicsPose2d::new(center, base.rotation).validate()?;
+    if next_half > half {
+        // End the sweep at the rounded candidate, including any world-space residual.
+        let travel = up * (next_half - half);
+        let mut start = new_base;
+        start.translation -= travel;
+        let blocked = !physics.has_body(entity)
+            || physics
+                .posture_blocked_collider(&resized, start, travel, config, filter, input.pass)?;
+        if blocked {
+            posture.commit_adjustment(step, true);
+            return Ok(());
+        }
+    }
     if let Some(collider) = input.collider.as_deref_mut() {
         resized.validate()?;
         *collider = resized;

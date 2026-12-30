@@ -834,15 +834,13 @@ impl Case {
     }
 }
 
-fn postcard_impl(
+fn postcard_names(
     name: &Ident,
-    cases: &[Case],
-    tagged: bool,
     types: &[&Type],
     support: &TokenStream2,
-) -> TokenStream2 {
+) -> impl Fn(&str) -> Ident + use<> {
     let mut reserved = BTreeSet::from([name.unraw().to_string()]);
-    let mut pending = vec![quote!(#(#types)*)];
+    let mut pending = vec![support.clone(), quote!(#(#types)*)];
     while let Some(tokens) = pending.pop() {
         for token in tokens {
             match token {
@@ -854,13 +852,23 @@ fn postcard_impl(
             }
         }
     }
-    let fresh = |base: &str| {
+    move |base: &str| {
         let mut candidate = base.to_owned();
         while reserved.contains(&candidate) {
             candidate.push('_');
         }
         Ident::new(&candidate, Span::mixed_site())
-    };
+    }
+}
+
+fn postcard_impl(
+    name: &Ident,
+    cases: &[Case],
+    tagged: bool,
+    types: &[&Type],
+    support: &TokenStream2,
+) -> TokenStream2 {
+    let fresh = postcard_names(name, types, support);
     let visitor = fresh("__NaraReadValue");
     let seq = fresh("__NaraSeqAccess");
     let serializer_ty = fresh("__NaraSerializer");
@@ -997,6 +1005,9 @@ fn bitmask_impl(
     bitmask: Bitmask,
     support: &TokenStream2,
 ) -> TokenStream2 {
+    let fresh = postcard_names(name, &[inner], support);
+    let serializer_ty = fresh("__NaraSerializer");
+    let deserializer_ty = fresh("__NaraDeserializer");
     let bits = bitmask.bits;
     let shape = bitmask.registry.map_or(
         quote!(#support::ComponentValueShape::bitmask(#bits)),
@@ -1036,13 +1047,13 @@ fn bitmask_impl(
 
         #support::__schema_postcard_methods! {
             impl #support::PostcardField for #name {
-                fn write<S: #support::postcard_serde::Serializer>(&self, serializer: S, depth: usize, budget: &mut #support::PostcardElementBudget) -> ::core::result::Result<S::Ok, S::Error> {
+                fn write<#serializer_ty: #support::postcard_serde::Serializer>(&self, serializer: #serializer_ty, depth: usize, budget: &mut #support::PostcardElementBudget) -> ::core::result::Result<#serializer_ty::Ok, #serializer_ty::Error> {
                     #raw
                     #support::validate_bitmask(#bits, raw).map_err(#support::postcard_serde::ser::Error::custom)?;
                     <u64 as #support::PostcardField>::write(&raw, serializer, depth, budget)
                 }
 
-                fn read<'de, D: #support::postcard_serde::Deserializer<'de>>(deserializer: D, depth: usize, budget: &mut #support::PostcardElementBudget) -> ::core::result::Result<Self, D::Error> {
+                fn read<'de, #deserializer_ty: #support::postcard_serde::Deserializer<'de>>(deserializer: #deserializer_ty, depth: usize, budget: &mut #support::PostcardElementBudget) -> ::core::result::Result<Self, #deserializer_ty::Error> {
                     let raw = <u64 as #support::PostcardField>::read(deserializer, depth, budget)?;
                     let value = #support::ComponentValue::U64(raw);
                     <Self as #support::SchemaValue>::decode((&value).into(), "<bitmask>")

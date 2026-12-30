@@ -24,7 +24,7 @@ fn opt_in_emits_typed_constants_and_checks_only_compute_overrides() {
     };
     assert!(!reflect(source).unwrap().contains("REFLECTION"));
     let generated = generate(source).unwrap();
-    assert!(generated.contains("TEST_RUN_REFLECTION: ::gpu::ComputeEntryReflection"));
+    assert!(generated.contains("TEST_RUN_REFLECTION: ::gpu::gpu::compute::TypedComputeEntry"));
     assert!(generated.contains("workgroup_size: TEST_RUN_WORKGROUP_SIZE"));
     assert!(
         generated
@@ -38,9 +38,8 @@ fn opt_in_emits_typed_constants_and_checks_only_compute_overrides() {
     ",
     )
     .unwrap();
-    assert!(handles.contains("TEST_RUN_HANDLE_TYPES"));
-    assert!(handles.contains(r#"(1, 0, "texture_depth_2d_array")"#));
-    assert!(handles.contains(r#"(1, 1, "sampler_comparison")"#));
+    assert!(handles.contains("group: 1, binding: 0, kind: ::gpu::shader::ComputeShaderBindingKind::SampledTexture { view: ::gpu::shader::ComputeShaderBindingKind::D2_ARRAY, sample: ::gpu::shader::ComputeShaderBindingKind::DEPTH, multisampled: false }"));
+    assert!(handles.contains("group: 1, binding: 1, kind: ::gpu::shader::ComputeShaderBindingKind::Sampler { comparison: true }"));
     assert!(!generated.contains("TEST_FS_REFLECTION"));
     assert!(
         generate(&source.replace("dst = 2.0", "dst = gain"))

@@ -191,7 +191,7 @@ fn uniform_implementation(
     let convert_error = |error: encase_syn::Error| Error::new(error.span(), error);
     let types = fields.iter().map(|(_, ty, _)| ty);
     let mut reserved = BTreeSet::from([name.unraw().to_string()]);
-    let mut pending = vec![quote!(#(#types)*)];
+    let mut pending = vec![quote!(#support), quote!(#(#types)*)];
     while let Some(tokens) = pending.pop() {
         for token in tokens {
             match token {

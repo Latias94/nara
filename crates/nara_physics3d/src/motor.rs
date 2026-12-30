@@ -314,14 +314,15 @@ fn adjust_posture(
         .adjustment(half, radius, seconds)
         .ok_or(PhysicsError3d::InvalidCharacterPosture)?;
     let next_half = step.next_half;
+    let filter = PhysicsQueryFilter3d {
+        include_sensors: false,
+        groups: input.motor.filter.groups.or(input.groups.copied()),
+        ..input.motor.filter
+    };
     if step.clearance > 0.0 {
         let travel = up * step.clearance;
-        let filter = PhysicsQueryFilter3d {
-            include_sensors: false,
-            groups: input.motor.filter.groups.or(input.groups.copied()),
-            ..input.motor.filter
-        };
-        let blocked = physics.posture_blocked(entity, collider, origin, travel, filter, include)?;
+        let blocked =
+            physics.posture_blocked(entity, collider, origin, travel, filter, &include)?;
 
         if blocked {
             posture.commit_adjustment(step, true);
@@ -348,6 +349,21 @@ fn adjust_posture(
     }
     let new_base = PhysicsPose3d::new(center, base.rotation);
     new_base.validated()?;
+    if next_half > half {
+        // End the sweep at the rounded candidate, including any world-space residual.
+        let travel = up * (next_half - half);
+        let mut start = match input.offset {
+            Some(offset) => new_base.compose(offset.0)?,
+            None => new_base,
+        };
+        start.translation -= travel;
+        let blocked = physics.posture_blocked(entity, &resized, start, travel, filter, include)?;
+
+        if blocked {
+            posture.commit_adjustment(step, true);
+            return Ok(());
+        }
+    }
     crate::PreparedShape3d::new(&resized)?;
     if let Some(controller) = input.controller.as_deref_mut() {
         *controller = CharacterController3d::new(&resized, controller.definition().1)?;

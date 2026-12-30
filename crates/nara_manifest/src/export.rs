@@ -97,6 +97,8 @@ pub enum ManifestError {
     InvalidSegmentLimit(u32),
     #[error("min_gpu_coverage_bps must be at most 10000, got {0}")]
     InvalidGpuCoverage(u16),
+    #[error("{0}: expected a finite nonnegative budget limit")]
+    InvalidBudgetLimit(&'static str),
     #[error("feature_tags must be nonempty and unique")]
     InvalidTags,
 }

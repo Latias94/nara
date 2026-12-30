@@ -218,3 +218,20 @@ fn handle_layouts_at_the_same_slot_are_distinct() {
         seen.push(binding);
     }
 }
+
+#[test]
+fn entry_sampling_pairs_determine_filterability() {
+    let source =
+        "@group(0) @binding(0) var t: texture_2d<f32>; @group(0) @binding(1) var s: sampler;
+    @compute @workgroup_size(1) fn load(){ _ = textureLoad(t, vec2i(0), 0); _ = s; }
+    @compute @workgroup_size(1) fn sample_it(){ _ = textureSampleLevel(t,s,vec2f(0.),0.); }";
+    let module = parse_wgsl(source).unwrap();
+    let info = validate_wgsl(&module, source).unwrap();
+    let entries = reflect_all(&module, &info).unwrap();
+    assert_eq!(entries[0].bindings[1], entries[1].bindings[1]);
+    for (entry, expected) in entries.iter().zip([false, true]) {
+        assert!(
+            matches!(entry.bindings[0].abi, ResourceAbi::Texture {filterable,..} if filterable == expected)
+        );
+    }
+}

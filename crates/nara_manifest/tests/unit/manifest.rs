@@ -466,3 +466,63 @@ fn validation_is_shared_by_toml_and_programmatic_layers() {
         );
     }
 }
+
+#[test]
+fn programmatic_budget_layers_preserve_invalid_inputs_for_workflow_diagnostics() {
+    let defaults = BudgetLimits::default();
+    let valid = BudgetLimits {
+        max_vram_mb: Some(0.),
+        max_frame_ms: Some(1.),
+        max_frame_p95_ms: Some(2.),
+        min_gpu_coverage_bps: Some(10000),
+        ..Default::default()
+    };
+    for invalid in [
+        BudgetLimits {
+            min_gpu_coverage_bps: Some(10001),
+            ..Default::default()
+        },
+        BudgetLimits {
+            max_vram_mb: Some(f64::NAN),
+            ..Default::default()
+        },
+        BudgetLimits {
+            max_frame_p95_ms: Some(-1.),
+            ..Default::default()
+        },
+        BudgetLimits {
+            max_frame_ms: Some(f64::INFINITY),
+            ..Default::default()
+        },
+    ] {
+        let expected = invalid.validate().unwrap_err();
+        assert_eq!(
+            defaults
+                .override_with(&valid)
+                .override_with(&invalid)
+                .validate(),
+            Err(expected.clone())
+        );
+        assert_eq!(valid.try_override_with(&invalid), Err(expected.clone()));
+        assert_eq!(invalid.try_override_with(&valid), Err(expected));
+    }
+}
+
+#[test]
+fn bitmask_serializer_does_not_shadow_storage_alias() {
+    use nara_reflect::Schema;
+    type S = u8;
+    #[derive(nara_reflect::SchemaValue, Debug, PartialEq)]
+    #[schema(bitmask(bits = 8))]
+    struct Flags(S);
+    #[derive(Schema)]
+    #[schema(id = "nara.test.Flags", version = 1, alias = "Flags")]
+    struct Record {
+        flags: Flags,
+    }
+    let bytes = Record { flags: Flags(0xa5) }.encode_postcard().unwrap();
+    assert_eq!(Record::decode_postcard(&bytes).unwrap().flags, Flags(0xa5));
+    let mut trailing = bytes;
+    trailing.push(0);
+    assert!(Record::decode_postcard(&trailing).is_err());
+}

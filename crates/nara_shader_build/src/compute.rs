@@ -25,6 +25,7 @@ pub enum ResourceAbi {
         dim: naga::ImageDimension,
         arrayed: bool,
         class: ImageClass,
+        filterable: bool,
     },
     Sampler {
         comparison: bool,
@@ -41,6 +42,7 @@ impl ResourceAbi {
                 dim,
                 arrayed,
                 class,
+                ..
             } => TypeInner::Image {
                 dim,
                 arrayed,
@@ -145,6 +147,13 @@ pub fn reflect<'a>(
                     dim,
                     arrayed,
                     class,
+                    filterable: matches!(
+                        class,
+                        ImageClass::Sampled {
+                            kind: naga::ScalarKind::Float,
+                            ..
+                        }
+                    ) && usage.sampling_set.iter().any(|pair| pair.image == handle),
                 },
                 TypeInner::Sampler { comparison } => ResourceAbi::Sampler { comparison },
                 _ => ResourceAbi::Buffer,

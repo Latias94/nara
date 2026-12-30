@@ -68,6 +68,7 @@ macro_rules! tests {
                         $rigid::Dynamic,
                         $shape,
                         $velocity::default(),
+                        nara_physics::CharacterPosture::new(3., 1.),
                     ))
                     .id();
                 // Deliberately omit authored UUIDs. The participant must supply stable order.
@@ -235,6 +236,47 @@ macro_rules! tests {
                     assert!(log.at(4).is_empty());
                 }
             }
+        }
+
+        #[test]
+        fn portable_posture_preserves_sub_ulp_progress_across_instances() {
+            fn advance(sim: &mut Simulation, id: Entity, half: f32) -> (f32, u64) {
+                let world = sim.runner_mut().app_mut().world_mut().unwrap();
+                let mut posture = world.get_mut::<nara_physics::CharacterPosture>(id).unwrap();
+                posture.speed = Some(1e-7);
+                let step = posture.adjustment(half, 0., 0.1).unwrap();
+                posture.commit_adjustment(step, false);
+                (step.next_half, posture.snapshot().unwrap().5)
+            }
+            let (mut source, [a, _]) = fixture(false);
+            let (mut target, [b, _]) = fixture(true);
+            assert_ne!(a, b);
+            source.enable_portable(setup()).unwrap();
+            target.enable_portable(setup()).unwrap();
+            source.step(BeforeFrame(0), &[]).unwrap();
+            let mut left = advance(&mut source, a, 1.);
+            assert_eq!(left.0, 1.);
+            assert_ne!(left.1, 0);
+            let mut bytes = Vec::new();
+            source.encode_checkpoint(&mut bytes).unwrap();
+            assert_eq!(target.decode_checkpoint(&bytes).unwrap(), BeforeFrame(1));
+            assert_eq!(
+                source.runner().canonical_digest().unwrap(),
+                target.runner().canonical_digest().unwrap()
+            );
+            let mut right = left;
+            for tick in 1..32 {
+                left = advance(&mut source, a, left.0);
+                right = advance(&mut target, b, right.0);
+                assert_eq!(left, right);
+                source.step(BeforeFrame(tick), &[]).unwrap();
+                target.step(BeforeFrame(tick), &[]).unwrap();
+                assert_eq!(
+                    source.runner().canonical_digest().unwrap(),
+                    target.runner().canonical_digest().unwrap()
+                );
+            }
+            assert!(left.0 > 1.);
         }
 
         fn setup() -> PortableSetup {

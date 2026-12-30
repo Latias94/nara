@@ -4,14 +4,103 @@ use naga::valid::{Capabilities, ModuleInfo, ValidationFlags, Validator};
 
 use super::uniformity;
 
+// Naga stores bool as one byte internally. Recompute all enclosing strides and
+// member offsets, retaining explicit padding recorded in the validated module.
+#[derive(Clone, Copy)]
+struct Layout {
+    size: u32,
+    align: u32,
+}
+
+fn workgroup_layout(
+    module: &naga::Module,
+    ty: naga::Handle<naga::Type>,
+    cache: &mut [Option<Layout>],
+) -> Option<Layout> {
+    use naga::TypeInner::*;
+    if let Some(layout) = cache[ty.index()] {
+        return Some(layout);
+    }
+    let vector = |n: u32, scalar: naga::Scalar| {
+        let width = if scalar.kind == naga::ScalarKind::Bool {
+            4
+        } else {
+            u32::from(scalar.width)
+        };
+        Layout {
+            size: n * width,
+            align: n.next_power_of_two() * width,
+        }
+    };
+    let layout = match &module.types[ty].inner {
+        Scalar(s) | Atomic(s) => vector(1, *s),
+        Vector { size, scalar } => vector(*size as u32, *scalar),
+        Matrix {
+            columns,
+            rows,
+            scalar,
+        } => {
+            let col = vector(*rows as u32, *scalar);
+            Layout {
+                size: col
+                    .size
+                    .checked_next_multiple_of(col.align)?
+                    .checked_mul(*columns as u32)?,
+                align: col.align,
+            }
+        }
+        Array {
+            base,
+            size: naga::ArraySize::Constant(n),
+            stride,
+        } => {
+            let item = workgroup_layout(module, *base, cache)?;
+            let stride = item
+                .size
+                .max(*stride)
+                .checked_next_multiple_of(item.align)?;
+            Layout {
+                size: stride.checked_mul(n.get())?,
+                align: item.align,
+            }
+        }
+        Struct { members, span } => {
+            let mut align = 1;
+            let mut end = 0u32;
+            for member in members {
+                let field = workgroup_layout(module, member.ty, cache)?;
+                align = align.max(field.align);
+                end = end
+                    .max(member.offset)
+                    .checked_next_multiple_of(field.align)?
+                    .checked_add(field.size)?;
+            }
+            Layout {
+                size: end.max(*span).checked_next_multiple_of(align)?,
+                align,
+            }
+        }
+        _ => return None,
+    };
+    cache[ty.index()] = Some(layout);
+    Some(layout)
+}
+
 /// WebGPU Core storage charge for a validated compute entry, rounded per reachable variable.
+/// The validation info must be from this exact module.
 pub fn core_workgroup_bytes(
     module: &naga::Module,
     info: &ModuleInfo,
     index: usize,
 ) -> Result<u32, String> {
-    use naga::TypeInner;
-    let entry = &module.entry_points[index];
+    let entry = module
+        .entry_points
+        .get(index)
+        .ok_or("invalid compute entry index")?;
+    if entry.stage != naga::ShaderStage::Compute {
+        return Err("expected a compute entry".into());
+    }
+    let mut cache = Vec::new();
     let name = &entry.name;
     if entry.workgroup_size_overrides.is_some() {
         return Err(format!(
@@ -38,19 +127,11 @@ pub fn core_workgroup_bytes(
         if var.space != naga::AddressSpace::WorkGroup || usage[handle].is_empty() {
             continue;
         }
-        let ty = &module.types[var.ty].inner;
-        if matches!(
-            ty,
-            TypeInner::Array {
-                size: naga::ArraySize::Pending(_),
-                ..
-            }
-        ) {
-            return Err("compute workgroup storage size must be fixed".into());
-        }
-        // WebGPU rounds each statically used workgroup variable independently.
-        workgroup_storage_bytes = ty
-            .size(module.to_ctx())
+        cache.resize(module.types.len(), None);
+        let layout = workgroup_layout(module, var.ty, &mut cache)
+            .ok_or("compute workgroup storage size must be fixed and representable")?;
+        workgroup_storage_bytes = layout
+            .size
             .checked_next_multiple_of(16)
             .and_then(|bytes| workgroup_storage_bytes.checked_add(bytes))
             .ok_or("compute workgroup storage size overflow")?;

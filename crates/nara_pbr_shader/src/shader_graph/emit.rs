@@ -41,14 +41,23 @@ impl Helpers {
         self.0.entry(name.clone()).or_insert_with(|| {
             format!(
                 r#"
-fn {name}(v: {t}, fallback: {t}) -> {t} {{
+fn {name}(input_value: {t}, fallback: {t}) -> {t} {{
+    let bits = bitcast<{u}>(input_value) & {u}(0x7fffffffu);
+    if (any(bits >= {u}(0x7f800000u))) {{ return fallback; }}
+    if (any(bits >= {u}(0x5f800000u))) {{ return fallback; }}
+    let large = any(bits >= {u}(0x5e800000u));
+    let scale = select(1.0, bitcast<f32>(0x1f800000u), large);
+    let scaled = select(input_value, {t}(0.0), bits < {u}(0x00800000u)) * scale;
+    let v = select(scaled, {t}(0.0), (bitcast<{u}>(scaled) & {u}(0x7fffffffu)) < {u}(0x00800000u));
     let len2 = dot(v, v);
-    if (len2 > {threshold} && bitcast<u32>(len2) < 0x7f800000u) {{
-        return v / sqrt(len2);
+    if (len2 > {threshold} && (!large || len2 < 1.0)) {{
+        let unit = v / sqrt(len2);
+        return select(unit, {t}(0.0), (bitcast<{u}>(unit) & {u}(0x7fffffffu)) < {u}(0x00800000u));
     }}
     return fallback;
 }}
 "#,
+                u = format!("vec{}<u32>", ty.width()),
                 threshold = float(super::constants::NORMALIZE_MIN_LEN_SQ)
             )
         });
@@ -114,6 +123,19 @@ impl ShaderGraphIr {
                     _ => {}
                 }
                 let expr = match op {
+                    Normalize(_) if plan.normalized.contains_key(&id) => {
+                        let lanes = &plan.normalized[&id];
+                        format!(
+                            "vec{}f({})",
+                            lanes.len(),
+                            lanes
+                                .iter()
+                                .copied()
+                                .map(float)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    }
                     UniformParam(i) if generated => format!("material_parameters.p{i}"),
                     _ => op.expression(&names, vertex, &plan, &mut helpers),
                 };

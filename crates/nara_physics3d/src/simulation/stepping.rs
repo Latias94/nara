@@ -47,7 +47,7 @@ pub(crate) fn step_physics(
     ancestors: SpatialAncestors,
     joints: JointInputs,
     mut messages: PhysicsMessages3d<'_>,
-    mut commands: Commands,
+    (teleports, mut commands): (Query<nara_ecs::Entity, With<crate::Teleport3d>>, Commands),
     mut locals: Local<StepLocals>,
 ) -> Result<(), nara_ecs::BevyError> {
     let locals = &mut *locals;
@@ -83,6 +83,16 @@ pub(crate) fn step_physics(
             &mut locals.visited,
             &mut locals.vehicles,
         ),
+    }
+    // Backends consume the marker only on success. Run after their deferred removals.
+    for entity in &teleports {
+        commands.queue(move |world: &mut nara_ecs::World| {
+            if world.get::<crate::Teleport3d>(entity).is_none() {
+                world
+                    .resource_mut::<PhysicsWorld3d>()
+                    .remove_posture_residual(entity);
+            }
+        });
     }
     #[cfg(feature = "reelback")]
     if physics.is_networked_baryx() {

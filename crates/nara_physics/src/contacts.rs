@@ -79,6 +79,7 @@ pub fn normalize_forces<V: Send + Sync + Copy + std::ops::Neg<Output = V> + 'sta
     order: impl Fn(Entity) -> K,
     normal: impl Fn(&mut I) -> &mut V,
 ) {
+    let start = out.len();
     out.extend(
         callbacks
             .enumerate()
@@ -90,7 +91,7 @@ pub fn normalize_forces<V: Send + Sync + Copy + std::ops::Neg<Output = V> + 'sta
                     let n = normal(&mut impact);
                     *n = -*n;
                 }
-                (index, force, impact)
+                (start + index, force, impact)
             }),
     );
     out.sort_unstable_by_key(|(index, force, _)| (order(force.a), order(force.b), *index));
@@ -258,4 +259,39 @@ fn pair_order_is_symmetric_and_stays_do_not_reorder_substeps() {
         [(pair, true), (pair, false), (pair, true), (other, true)]
     );
     assert!(changes.is_empty());
+}
+
+#[test]
+fn force_order_survives_appended_reversed_callbacks() {
+    let mut world = nara_ecs::World::new();
+    let a = world.spawn_empty().id();
+    let b = world.spawn_empty().id();
+    let mut out = Vec::new();
+    for batch in [vec![1., 2.], vec![3., 4.]] {
+        normalize_forces(
+            &mut out,
+            batch.into_iter().map(|v| {
+                (
+                    ContactForceEvent {
+                        a: b,
+                        b: a,
+                        total_force: v,
+                        total_force_magnitude: v,
+                        max_force_direction: 1.,
+                        max_force_magnitude: v,
+                    },
+                    v,
+                )
+            }),
+            |id| id == b,
+            |v| v,
+        );
+    }
+    assert_eq!(out.len(), 4);
+    for (i, (sequence, force, normal)) in out.into_iter().enumerate() {
+        assert_eq!(sequence, i);
+        assert_eq!((force.a, force.b), (a, b));
+        assert_eq!(force.total_force, -(i as f32 + 1.));
+        assert_eq!(normal, force.total_force);
+    }
 }

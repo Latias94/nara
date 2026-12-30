@@ -52,8 +52,8 @@ fn state_generics(generics: &syn::Generics, input: &TokenStream) -> syn::Result<
         }
         param.colon_token = None;
     }
-    for mut predicate in predicates {
-        match &mut predicate {
+    for predicate in predicates {
+        match predicate {
             syn::WherePredicate::Lifetime(p) => {
                 if p.lifetime.ident != "static"
                     && p.bounds.iter().any(|bound| bound.ident != p.lifetime.ident)
@@ -63,69 +63,182 @@ fn state_generics(generics: &syn::Generics, input: &TokenStream) -> syn::Result<
                         "SystemParam fetch lifetimes are independent",
                     ));
                 }
-                continue;
             }
             syn::WherePredicate::Type(p) => {
-                for bound in &mut p.bounds {
-                    if let syn::TypeParamBound::Lifetime(lt) = bound
-                        && (lt.ident == "s" || lt.ident == "w")
+                // A trait bound may already quantify its own arguments. Split siblings
+                // before hoisting that binder so it cannot capture another bound.
+                for bound in &p.bounds {
+                    let mut single = p.clone();
+                    let mut bound = bound.clone();
+                    if let syn::TypeParamBound::Trait(trait_bound) = &mut bound
+                        && let Some(inner) = trait_bound.lifetimes.take()
                     {
-                        *lt = parse_quote!('static);
+                        single
+                            .lifetimes
+                            .get_or_insert_default()
+                            .lifetimes
+                            .extend(inner.lifetimes);
                     }
-                }
-                // Bind trait arguments independently of the builder and read-only
-                // impl lifetimes, which are themselves named 'w and 's.
-                let mut used = std::collections::BTreeSet::new();
-                let tokens = rebind_fetch(p.to_token_stream(), &fetch, &mut used);
-                if !used.is_empty() {
-                    predicate = syn::parse2(tokens)?;
-                    if let syn::WherePredicate::Type(rebound) = &mut predicate {
-                        let binder = rebound.lifetimes.get_or_insert_default();
-                        binder.lifetimes.extend(used.into_iter().map(|id| {
-                            let lt = syn::Lifetime::new(&format!("'{id}"), id.span());
-                            GenericParam::Lifetime(syn::LifetimeParam::new(lt))
-                        }));
+                    single.bounds = std::iter::once(bound).collect();
+                    let mut visitor = FetchLifetimes {
+                        names: &fetch,
+                        used: Default::default(),
+                        shadowed: Vec::new(),
+                    };
+                    visitor.enter_binder(single.lifetimes.as_ref());
+                    visitor.ty(&mut single.bounded_ty);
+                    for bound in &mut single.bounds {
+                        visitor.bound(bound);
                     }
+                    for id in visitor.used {
+                        let lt = syn::Lifetime::new(&format!("'{id}"), id.span());
+                        single
+                            .lifetimes
+                            .get_or_insert_default()
+                            .lifetimes
+                            .push(GenericParam::Lifetime(syn::LifetimeParam::new(lt)));
+                    }
+                    state
+                        .make_where_clause()
+                        .predicates
+                        .push(syn::WherePredicate::Type(single));
                 }
             }
-            _ => {}
+            other => state.make_where_clause().predicates.push(other),
         }
-        state.make_where_clause().predicates.push(predicate);
     }
     Ok(state)
 }
 
-/// Replace only lifetime tokens, including those in parenthesized trait arguments.
-fn rebind_fetch(
-    tokens: proc_macro2::TokenStream,
-    names: &[(&Ident, Ident)],
-    used: &mut std::collections::BTreeSet<Ident>,
-) -> proc_macro2::TokenStream {
-    use proc_macro2::{Group, TokenTree};
-    let mut apostrophe = false;
-    tokens
-        .into_iter()
-        .map(|token| {
-            let lifetime = apostrophe;
-            apostrophe = matches!(&token, TokenTree::Punct(p) if p.as_char() == '\'');
-            match token {
-                TokenTree::Ident(id) if lifetime => {
-                    let Some((_, fresh)) = names.iter().find(|(old, _)| **old == id) else {
-                        return TokenTree::Ident(id);
-                    };
-                    used.insert(fresh.clone());
-                    TokenTree::Ident(fresh.clone())
+struct FetchLifetimes<'a> {
+    names: &'a [(&'a Ident, Ident)],
+    shadowed: Vec<Ident>,
+    used: std::collections::BTreeSet<Ident>,
+}
+
+// This crate enables syn's read-only visitor. Walk only mutable type nodes here,
+// keeping expressions, labels, attributes and macro arguments opaque.
+impl FetchLifetimes<'_> {
+    fn enter_binder(&mut self, binder: Option<&syn::BoundLifetimes>) {
+        if let Some(binder) = binder {
+            for param in &binder.lifetimes {
+                if let GenericParam::Lifetime(p) = param {
+                    self.shadowed.push(p.lifetime.ident.clone());
                 }
-                TokenTree::Group(group) => {
-                    let mut rewritten =
-                        Group::new(group.delimiter(), rebind_fetch(group.stream(), names, used));
-                    rewritten.set_span(group.span());
-                    TokenTree::Group(rewritten)
-                }
-                other => other,
             }
-        })
-        .collect()
+        }
+    }
+    fn lifetime(&mut self, lt: &mut syn::Lifetime) {
+        if self.shadowed.contains(&lt.ident) {
+            return;
+        }
+        if let Some((_, fresh)) = self.names.iter().find(|(old, _)| **old == lt.ident) {
+            self.used.insert(fresh.clone());
+            lt.ident = fresh.clone();
+        }
+    }
+    fn bound(&mut self, bound: &mut syn::TypeParamBound) {
+        match bound {
+            syn::TypeParamBound::Lifetime(lt) => self.lifetime(lt),
+            syn::TypeParamBound::Trait(b) => {
+                let scope = self.shadowed.len();
+                self.enter_binder(b.lifetimes.as_ref());
+                self.path(&mut b.path);
+                self.shadowed.truncate(scope);
+            }
+            _ => {}
+        }
+    }
+    fn output(&mut self, output: &mut syn::ReturnType) {
+        if let syn::ReturnType::Type(_, ty) = output {
+            self.ty(ty);
+        }
+    }
+    fn arguments(&mut self, arguments: &mut syn::AngleBracketedGenericArguments) {
+        use syn::GenericArgument as Arg;
+        for argument in &mut arguments.args {
+            match argument {
+                Arg::Lifetime(lt) => self.lifetime(lt),
+                Arg::Type(ty) => self.ty(ty),
+                Arg::AssocType(a) => {
+                    if let Some(g) = &mut a.generics {
+                        self.arguments(g);
+                    }
+                    self.ty(&mut a.ty);
+                }
+                Arg::Constraint(c) => {
+                    if let Some(g) = &mut c.generics {
+                        self.arguments(g);
+                    }
+                    for bound in &mut c.bounds {
+                        self.bound(bound);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    fn path(&mut self, path: &mut syn::Path) {
+        for segment in &mut path.segments {
+            match &mut segment.arguments {
+                syn::PathArguments::AngleBracketed(a) => self.arguments(a),
+                syn::PathArguments::Parenthesized(p) => {
+                    for input in &mut p.inputs {
+                        self.ty(input);
+                    }
+                    self.output(&mut p.output);
+                }
+                syn::PathArguments::None => {}
+            }
+        }
+    }
+    fn ty(&mut self, ty: &mut syn::Type) {
+        use syn::Type::*;
+        match ty {
+            Reference(r) => {
+                if let Some(lt) = &mut r.lifetime {
+                    self.lifetime(lt);
+                }
+                self.ty(&mut r.elem);
+            }
+            Path(p) => {
+                if let Some(q) = &mut p.qself {
+                    self.ty(&mut q.ty);
+                }
+                self.path(&mut p.path);
+            }
+            Group(g) => self.ty(&mut g.elem),
+            Paren(p) => self.ty(&mut p.elem),
+            Ptr(p) => self.ty(&mut p.elem),
+            Array(a) => self.ty(&mut a.elem),
+            Slice(s) => self.ty(&mut s.elem),
+            Tuple(t) => {
+                for ty in &mut t.elems {
+                    self.ty(ty);
+                }
+            }
+            BareFn(f) => {
+                let scope = self.shadowed.len();
+                self.enter_binder(f.lifetimes.as_ref());
+                for input in &mut f.inputs {
+                    self.ty(&mut input.ty);
+                }
+                self.output(&mut f.output);
+                self.shadowed.truncate(scope);
+            }
+            TraitObject(t) => {
+                for bound in &mut t.bounds {
+                    self.bound(bound);
+                }
+            }
+            ImplTrait(t) => {
+                for bound in &mut t.bounds {
+                    self.bound(bound);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 pub(crate) fn derive_system_param(
@@ -268,13 +381,15 @@ pub(crate) fn derive_system_param(
         }
         let (builder_params, _, where_clause) = builder_generics.split_for_impl();
         let generic_struct = quote!(#struct_name #ty_generics);
+        let builder_alias = ensure_no_collision(format_ident!("__NaraParamBuilder"), token_stream.clone());
         let builder_impl = quote! {
+            type #builder_alias<#(#builder_type_parameters,)*> = #builder_name<#(#builder_type_parameters,)*>;
             // SAFETY: This delegates to the `SystemParamBuilder` for tuples.
-            unsafe impl #builder_params #path::system::SystemParamBuilder<#generic_struct> for #builder_name<#(#builder_type_parameters,)*>
+            unsafe impl #builder_params #path::system::SystemParamBuilder<#generic_struct> for #builder_alias<#(#builder_type_parameters,)*>
                 #where_clause
             {
                 fn build(self, world: &mut #path::world::World) -> <#generic_struct as #path::system::SystemParam>::State {
-                    let #builder_name { #(#field_members: #field_locals,)* } = self;
+                    let Self { #(#field_members: #field_locals,)* } = self;
                     #state_struct_name {
                         state: #path::system::SystemParamBuilder::build(#tuple_patterns, world)
                     }

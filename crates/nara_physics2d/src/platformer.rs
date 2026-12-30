@@ -750,7 +750,6 @@ mod rapier_platformer {
         ) -> SweepMovement {
             let config = self.config;
             let up = native_vector(config.up);
-            let shape = self.shape.as_ref();
             let mut translation = Vector::ZERO;
             let mut remaining = desired;
             let mut previous = Vector::ZERO;
@@ -769,11 +768,13 @@ mod rapier_platformer {
                 }
                 let dir = remaining / dist;
                 let current_pose = Pose::from_translation(translation) * pose;
-                let Some((handle, hit)) = self.solids.cast_shape(
+                let Some((handle, hit)) = self.world.stable_cast(
+                    &self.solids,
+                    self.shape,
                     &current_pose,
                     dir,
-                    shape,
                     cast_options(config.margin, dist),
+                    up,
                 ) else {
                     translation += remaining;
                     break;
@@ -1008,8 +1009,16 @@ mod rapier_platformer {
             distance: f32,
         ) -> Option<GroundHit> {
             let options = cast_options(self.config.margin, distance);
-            let solid = solids
-                .cast_shape(pose, direction, self.shape.as_ref(), options)
+            let solid = self
+                .world
+                .stable_cast(
+                    solids,
+                    self.shape,
+                    pose,
+                    direction,
+                    options,
+                    native_vector(self.config.up),
+                )
                 .and_then(|(collider, hit)| {
                     let hit_pose = Pose::from_translation(direction * hit.time_of_impact) * *pose;
                     let normal = self.refine_hit_normal(collider, &hit, &hit_pose, direction);
@@ -1020,7 +1029,7 @@ mod rapier_platformer {
                             order: self
                                 .world
                                 .body_order_key(self.world.collider_entity(collider)?),
-                            part: 0,
+                            part: hit.subshape1,
                         },
                         collider,
                         time_of_impact: hit.time_of_impact,

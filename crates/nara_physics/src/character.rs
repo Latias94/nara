@@ -50,6 +50,9 @@ pub struct CharacterPosture {
     half_remainder: f64,
 }
 
+/// The last word preserves the exact half-height residual.
+pub type PostureSnapshot = (f32, f32, Option<f32>, bool, bool, u64);
+
 impl CharacterPosture {
     #[must_use]
     pub const fn new(standing_height: f32, crouched_height: f32) -> Self {
@@ -63,10 +66,35 @@ impl CharacterPosture {
         }
     }
 
-    /// Returns the next full height, or None for an invalid configuration.
-    pub fn next_height(self, current: f32, minimum: f32, seconds: f32) -> Option<f32> {
-        self.adjustment((current - minimum) * 0.5, minimum * 0.5, seconds)
-            .map(|step| step.next_half * 2.0 + minimum)
+    pub fn snapshot(self) -> Option<PostureSnapshot> {
+        let state = (
+            self.standing_height,
+            self.crouched_height,
+            self.speed,
+            self.crouching,
+            self.stand_blocked,
+            self.half_remainder.to_bits(),
+        );
+        Self::from_snapshot(state).map(|_| state)
+    }
+
+    pub fn from_snapshot(state: PostureSnapshot) -> Option<Self> {
+        let (standing_height, crouched_height, speed, crouching, stand_blocked, bits) = state;
+        let half_remainder = f64::from_bits(bits);
+        (standing_height.is_finite()
+            && standing_height > crouched_height
+            && crouched_height > 0.
+            && speed.is_none_or(|s| s.is_finite() && s > 0.)
+            && half_remainder.abs() <= f64::from(f32::MAX) * f64::from(f32::EPSILON)
+            && (!stand_blocked || half_remainder == 0.))
+            .then_some(Self {
+                standing_height,
+                crouched_height,
+                speed,
+                crouching,
+                stand_blocked,
+                half_remainder,
+            })
     }
 
     /// Check the requested pose in full before committing any part of a rise.
@@ -206,6 +234,28 @@ impl CharacterPush {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn posture_snapshot_is_bit_exact_and_rejects_invalid_settings() {
+        let mut state = CharacterPosture::new(2., 1.).snapshot().unwrap();
+        for bits in [(-0.0_f64).to_bits(), 1, (-1e-9_f64).to_bits()] {
+            state.5 = bits;
+            assert_eq!(
+                CharacterPosture::from_snapshot(state).unwrap().snapshot(),
+                Some(state)
+            );
+        }
+        for bits in [
+            f64::NAN.to_bits(),
+            f64::INFINITY.to_bits(),
+            f64::MAX.to_bits(),
+        ] {
+            state.5 = bits;
+            assert!(CharacterPosture::from_snapshot(state).is_none());
+        }
+        state.5 = 0;
+        state.2 = Some(-1.);
+        assert!(CharacterPosture::from_snapshot(state).is_none());
+    }
     #[test]
     fn pending_writers_preempt_lower_priority_sources() {
         use PoseSource::*;

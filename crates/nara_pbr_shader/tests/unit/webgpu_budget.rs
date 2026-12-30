@@ -511,3 +511,22 @@ fn only_native_lean_variants_require_binding_arrays() {
     }
     assert_eq!(count, 2);
 }
+
+#[test]
+fn core_charges_four_bytes_per_workgroup_boolean() {
+    let source = "var<workgroup> flags: array<bool,4096>; @compute @workgroup_size(1) fn run(){ flags[0]=true; }";
+    assert_eq!(
+        assert_webgpu_core("flags", source, false),
+        [("flags/run".into(), [0; 5])]
+    );
+}
+
+#[test]
+#[should_panic(expected = "16400 workgroup bytes")]
+fn core_rejects_the_first_boolean_beyond_the_workgroup_limit() {
+    assert_webgpu_core(
+        "flags",
+        "var<workgroup> flags: array<bool,4097>; @compute @workgroup_size(1) fn run(){ flags[0]=true; }",
+        false,
+    );
+}

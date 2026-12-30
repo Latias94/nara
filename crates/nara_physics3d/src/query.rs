@@ -594,46 +594,83 @@ mod rapier_query {
             displacement: Vector,
         ) -> Option<ShapeHit3d> {
             let options = ShapeCastOptions::with_max_time_of_impact(1.0_f32.next_up());
-            let (handle, hit) = query
-                .cast_shape(pose, displacement, shape.as_ref(), options)
-                .filter(|(_, hit)| hit.time_of_impact <= 1.0)?;
-            let make_hit = |handle, hit: rapier3d::parry::query::ShapeCastHit| {
-                Some(ShapeHit3d {
-                    entity: self.collider_entity(handle)?,
-                    fraction: hit.time_of_impact,
-                    point: scene_vector(hit.witness1),
-                    normal: scene_vector(hit.normal1),
-                })
+            let (handle, hit) =
+                self.stable_cast(&query, shape, pose, displacement, options, Vector::Y)?;
+            (hit.time_of_impact <= 1.).then_some(ShapeHit3d {
+                entity: self.collider_entity(handle)?,
+                fraction: hit.time_of_impact,
+                point: scene_vector(hit.witness1),
+                normal: scene_vector(hit.normal1),
+            })
+        }
+
+        /// Use the BVH minimum only as a bound. Rank in world space before discarding
+        /// collider handles or compound part indices.
+        pub(crate) fn stable_cast(
+            &self,
+            query: &QueryPipeline<'_>,
+            shape: &SharedShape,
+            pose: &Pose,
+            displacement: Vector,
+            options: ShapeCastOptions,
+            up: Vector,
+        ) -> Option<(ColliderHandle, rapier3d::parry::query::ShapeCastHit)> {
+            use rapier3d::parry::{query::ShapeCastHit, shape::Shape};
+            let (handle, first) = query.cast_shape(pose, displacement, shape.as_ref(), options)?;
+            let rank = |entity, hit: &ShapeCastHit| nara_physics::HitRank {
+                distance: hit.time_of_impact,
+                quality: hit.normal1.dot(up),
+                order: self.entity_order(entity),
+                part: hit.subshape1,
             };
-            let nearest = make_hit(handle, hit)?;
+            let mut best = (handle, first);
+            let mut best_rank = rank(self.collider_entity(handle)?, &first);
             let bounds = shape.compute_aabb(pose);
-            let offset = displacement * nearest.fraction.next_up().min(1.0);
+            let offset = displacement * first.time_of_impact.next_up();
             let swept = Aabb::new(
                 bounds.mins + offset.min(Vector::ZERO),
                 bounds.maxs + offset.max(Vector::ZERO),
-            );
-            let candidates = query
-                .intersect_aabb_conservative(swept)
-                .filter(|(candidate, _)| *candidate != handle)
-                .filter_map(|(candidate, collider)| {
-                    let target = collider.position();
-                    let hit = query
-                        .dispatcher
-                        .cast_shapes(
-                            &target.inv_mul(pose),
-                            target.rotation.inverse() * displacement,
-                            collider.shape(),
-                            shape.as_ref(),
-                            options,
-                        )
-                        .ok()
-                        .flatten()?;
-                    (hit.time_of_impact <= nearest.fraction)
-                        .then(|| make_hit(candidate, hit.transform1_by(target)))?
-                });
-            Some(nara_physics::nearest_hit(nearest, candidates, |h| {
-                nara_physics::HitRank::query(h.fraction, self.entity_order(h.entity))
-            }))
+            )
+            .loosened(options.target_distance + f32::EPSILON);
+            let options = ShapeCastOptions {
+                max_time_of_impact: first.time_of_impact.next_up(),
+                ..options
+            };
+            for (candidate, collider) in query.intersect_aabb_conservative(swept) {
+                let Some(entity) = self.collider_entity(candidate) else {
+                    continue;
+                };
+                let mut consider = |part: Option<u32>, target: &Pose, obstacle: &dyn Shape| {
+                    let Ok(Some(hit)) = query.dispatcher.cast_shapes(
+                        &target.inv_mul(pose),
+                        target.rotation.inverse() * displacement,
+                        obstacle,
+                        shape.as_ref(),
+                        options,
+                    ) else {
+                        return;
+                    };
+                    let mut hit = hit.transform1_by(target);
+                    if let Some(part) = part {
+                        hit.subshape1 = part;
+                    }
+                    let key = rank(entity, &hit);
+                    if key.compare(&best_rank).is_lt() {
+                        best = (candidate, hit);
+                        best_rank = key;
+                    }
+                };
+                if let Some(compound) = collider.shape().as_compound() {
+                    let local = swept.transform_by(&collider.position().inverse());
+                    for index in compound.bvh().leaves(|node| node.aabb().intersects(&local)) {
+                        let (pose, part) = &compound.shapes()[index as usize];
+                        consider(Some(index), &(*collider.position() * *pose), part.as_ref());
+                    }
+                } else if candidate != handle {
+                    consider(None, collider.position(), collider.shape());
+                }
+            }
+            Some(best)
         }
 
         pub(crate) fn overlap_aabb_into(

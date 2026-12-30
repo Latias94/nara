@@ -428,7 +428,32 @@ mod rapier_impl {
             let mut sweep_segment = |query: &QueryPipeline, pose: &Pose, desired| {
                 let mut incident = IncidentMotion::new(desired, seconds);
                 self.native
-                    .move_shape(0.0, query, self.shape.as_ref(), pose, desired, |hit| {
+                    .move_shape(0.0, query, self.shape.as_ref(), pose, desired, |mut hit| {
+                        // Resolve reported obstacles and push recipients across equal-TOI contacts.
+                        let direction = hit.translation_remaining.try_normalize().or_else(|| {
+                            (hit.translation_applied - incident.previous).try_normalize()
+                        });
+                        if let Some(direction) = direction {
+                            let start = Pose::from_translation(incident.previous) * *pose;
+                            let options = rapier3d::parry::query::ShapeCastOptions {
+                                target_distance: self.margin,
+                                stop_at_penetration: false,
+                                max_time_of_impact: hit.hit.time_of_impact.next_up(),
+                                compute_impact_geometry_on_penetration: true,
+                            };
+                            if let Some((handle, candidate)) = world.stable_cast(
+                                query,
+                                &self.shape,
+                                &start,
+                                direction,
+                                options,
+                                up,
+                            ) && candidate.time_of_impact == hit.hit.time_of_impact
+                            {
+                                hit.handle = handle;
+                                hit.hit = candidate;
+                            }
+                        }
                         movement.collision_count += 1;
                         let collider = query.colliders.get(hit.handle);
                         let normal = collider.map_or(hit.hit.normal1, |collider| {
