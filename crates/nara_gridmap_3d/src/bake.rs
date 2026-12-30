@@ -1,7 +1,52 @@
+mod ao;
 use crate::*;
+use nara_asset::AssetProductRef;
 use nara_asset::model::{Indices, MeshAsset, MeshAttributes, MeshTopology, SubMeshRange};
-use nara_core::{Aabb3d, Vec2, Vec3, Vec4};
+use nara_core::{Aabb3d, Affine3A, Mat3, Vec2, Vec3, Vec4};
 use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TerrainMeshingMode {
+    #[default]
+    CulledOnly,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GridKitInstance {
+    pub anchor: GridCellCoord,
+    pub palette_id: PaletteId,
+    pub mesh: AssetProductRef,
+    /// Apply the pivot offset in piece space, orient around the anchor
+    /// cell center and scale from cell units into chunk space.
+    pub local_transform: Affine3A,
+    pub reflected: bool,
+    pub visual_bounds_overshoot: Vec3,
+    pub ambient_ao: f32,
+    pub cast_shadow: bool,
+    pub double_sided: bool,
+}
+
+fn kit_transform(
+    s: &ResolvedChunkSnapshot,
+    anchor: ResolvedAnchor,
+    pivot: Vec3,
+) -> Result<Affine3A, GridMap3dError> {
+    let p = anchor.coord;
+    let r = anchor.value.orientation;
+    let zero = r.transform_unit_point(Vec3::ZERO);
+    let axis = |a| (r.transform_unit_point(a) - zero) * s.cell_size;
+    let pos = Vec3::from_array(p.local().map(|v| v as f32));
+    let transform = Affine3A::from_mat3_translation(
+        Mat3::from_cols(axis(Vec3::X), axis(Vec3::Y), axis(Vec3::Z)),
+        (pos + r.transform_unit_point(pivot)) * s.cell_size,
+    );
+    let det = transform.matrix3.determinant();
+    if !transform.is_finite() || !det.is_finite() || det == 0. || !transform.inverse().is_finite() {
+        return Err(GridMap3dError::InvalidGeometry(p));
+    }
+    Ok(transform)
+}
+
 impl GridMaterialBinding {
     pub fn assembly_slot_name(self) -> String {
         format!(
@@ -73,6 +118,7 @@ struct RenderStreams {
     normals: Vec<Vec3>,
     tangents: Vec<Vec4>,
     uvs: Vec<Vec2>,
+    colors: Vec<Vec4>,
     groups: BTreeMap<GridMaterialBinding, Vec<u32>>,
 }
 impl RenderStreams {
@@ -92,6 +138,7 @@ impl RenderStreams {
             indices.extend(group);
         }
         let attrs = MeshAttributes {
+            colors: (!self.colors.is_empty()).then_some(self.colors),
             normals: Some(self.normals),
             tangents: Some(self.tangents),
             tex_coords_0: Some(self.uvs),
@@ -124,6 +171,7 @@ pub struct GridChunkBakeOutput {
     pub origin: Vec3,
     pub token: PublicationToken,
     pub mesh: Option<GridChunkMesh3d>,
+    pub kit_instances: Vec<GridKitInstance>,
     pub collision: Option<GridChunkCollision3d>,
     pub nav_source: NavBakeSourceGeometry,
     pub walkable_surface: WalkableSurfaceProduct,
@@ -144,7 +192,7 @@ pub fn bake_all_chunks(map: &GridMap3d) -> Result<Vec<GridChunkBakeOutput>, Grid
 fn check_budget(s: &ResolvedChunkSnapshot) -> Result<(), GridMap3dError> {
     const LIMIT: usize = 256 * 1024 * 1024;
     // Includes both grouped and flattened indices. Bound the weld index separately.
-    const DRAW: usize = 4 * size_of::<(Vec3, Vec3, Vec4, Vec2)>() + 12 * size_of::<u32>();
+    const DRAW: usize = 4 * size_of::<(Vec3, Vec3, Vec4, Vec2, Vec4)>() + 12 * size_of::<u32>();
     let mut faces = 0usize;
     for (_, cell) in s.interior() {
         if let Some(a) = cell.anchor()
@@ -163,22 +211,24 @@ fn check_budget(s: &ResolvedChunkSnapshot) -> Result<(), GridMap3dError> {
     }
     Ok(())
 }
-fn neighbor(
+fn facing_mask(
     s: &ResolvedChunkSnapshot,
-    p: GridCellCoord,
+    q: [i32; 3],
     world: CubeFace,
 ) -> (FaceOcclusionMask, bool) {
-    let offset = world.offset();
-    let q = std::array::from_fn(|i| p.local()[i] + offset[i]);
     let Some(ResolvedCell::Occupied { anchor, local }) = s.cell(q) else {
         return (FaceOcclusionMask::EMPTY, false);
     };
     let entry = s.palette().get(anchor.value.palette_id).unwrap();
     let r = anchor.value.orientation;
-    let f = CubeFace::ALL
-        .into_iter()
-        .find(|&f| r.rotate_cube_face(f) == world.opposite())
-        .unwrap();
+    let f = if r == GridOrientation::IDENTITY {
+        world.opposite()
+    } else {
+        CubeFace::ALL
+            .into_iter()
+            .find(|&f| r.rotate_cube_face(f) == world.opposite())
+            .unwrap()
+    };
     let mask = if let Some((shape, _, _)) = entry.visual.block() {
         entry.occlusion.cube_face(local, shape, f)
     } else {
@@ -211,6 +261,25 @@ impl WalkBuilder {
     }
 }
 pub fn bake_chunk(s: &ResolvedChunkSnapshot) -> Result<GridChunkBakeOutput, GridMap3dError> {
+    bake(s, true, true)
+}
+
+/// Skip collision, navigation and surface welding for presentation-only builds.
+pub fn bake_render_chunk(
+    s: &ResolvedChunkSnapshot,
+    mode: TerrainMeshingMode,
+    vertex_ao: bool,
+) -> Result<GridChunkBakeOutput, GridMap3dError> {
+    match mode {
+        TerrainMeshingMode::CulledOnly => bake(s, false, vertex_ao),
+    }
+}
+
+fn bake(
+    s: &ResolvedChunkSnapshot,
+    simulation: bool,
+    vertex_ao: bool,
+) -> Result<GridChunkBakeOutput, GridMap3dError> {
     if s.topology != GridTopology::Cube {
         return Err(GridMap3dError::UnsupportedTopology);
     }
@@ -229,6 +298,7 @@ pub fn bake_chunk(s: &ResolvedChunkSnapshot) -> Result<GridChunkBakeOutput, Grid
         return Err(GridMap3dError::InvalidGeometry(base));
     }
     let mut render = RenderStreams::default();
+    let mut kit_instances = Vec::new();
     let mut collision = NavBakeSourceGeometry::default();
     let mut nav_source = NavBakeSourceGeometry::default();
     let mut walk = WalkBuilder::default();
@@ -238,6 +308,26 @@ pub fn bake_chunk(s: &ResolvedChunkSnapshot) -> Result<GridChunkBakeOutput, Grid
         };
         let e = s.palette().get(anchor.value.palette_id).unwrap();
         let Some((shape, slots, scale)) = e.visual.block() else {
+            if p == anchor.coord
+                && let VisualRepr::KitMesh {
+                    mesh,
+                    pivot_offset,
+                    visual_bounds_overshoot,
+                    double_sided,
+                } = e.visual
+            {
+                kit_instances.push(GridKitInstance {
+                    anchor: p,
+                    palette_id: e.id,
+                    mesh,
+                    local_transform: kit_transform(s, anchor, pivot_offset)?,
+                    reflected: anchor.value.orientation.is_reflected(),
+                    visual_bounds_overshoot,
+                    ambient_ao: ao::ambient(s, p),
+                    cast_shadow: e.cast_shadow,
+                    double_sided,
+                });
+            }
             continue;
         };
         if e.occlusion.is_open(local) {
@@ -247,8 +337,10 @@ pub fn bake_chunk(s: &ResolvedChunkSnapshot) -> Result<GridChunkBakeOutput, Grid
         let pos = Vec3::from_array(p.local().map(|v| v as f32));
         for polygon in unit_geometry(shape)? {
             let f = polygon.face;
+            let world = r.rotate_cube_face(f);
+            let outside = std::array::from_fn(|i| p.local()[i] + world.offset()[i]);
             let (hidden, blocked) = if polygon.boundary {
-                let (other, solid) = neighbor(s, p, r.rotate_cube_face(f));
+                let (other, solid) = facing_mask(s, outside, world);
                 let hidden = e
                     .occlusion
                     .cube_face(local, shape, f)
@@ -258,15 +350,25 @@ pub fn bake_chunk(s: &ResolvedChunkSnapshot) -> Result<GridChunkBakeOutput, Grid
             } else {
                 (false, false)
             };
+            if hidden && (!simulation || blocked) {
+                continue;
+            }
+            let mut levels = [3; 4];
             let mut points = [Vec3::ZERO; 4];
             let poly = &mut points[..polygon.vertices.len()];
-            for (v, &unit) in poly.iter_mut().zip(&polygon.vertices) {
+            for (i, (v, &unit)) in poly.iter_mut().zip(&polygon.vertices).enumerate() {
+                if vertex_ao && !hidden {
+                    // Choose the nearest lattice corner before orientation so
+                    // exact half-step ties rotate with slabs and stairs.
+                    levels[i] = ao::level(s, outside, world, r.transform_unit_point(unit.round()));
+                }
                 *v = (pos + r.transform_unit_point(unit)) * s.cell_size;
                 if !v.is_finite() {
                     return Err(GridMap3dError::InvalidGeometry(p));
                 }
             }
             if r.is_reflected() {
+                levels[1..poly.len()].reverse();
                 poly[1..].reverse()
             }
             let edge = poly[1].as_dvec3() - poly[0].as_dvec3();
@@ -275,7 +377,7 @@ pub fn bake_chunk(s: &ResolvedChunkSnapshot) -> Result<GridChunkBakeOutput, Grid
                 .try_normalize()
                 .ok_or(GridMap3dError::InvalidGeometry(p))?
                 .as_vec3();
-            if !blocked {
+            if simulation && !blocked {
                 if e.solid_collider {
                     collision.push(poly)
                 }
@@ -294,12 +396,26 @@ pub fn bake_chunk(s: &ResolvedChunkSnapshot) -> Result<GridChunkBakeOutput, Grid
             let u = edge.normalize().as_vec3();
             let v = n.cross(u);
             let phase = Vec2::new(uv_phase(absolute, u, scale), uv_phase(absolute, v, scale));
-            render
-                .groups
-                .entry(slot)
-                .or_default()
-                .extend(triangles(render.vertices.len() as u32, poly.len()).flatten());
-            for &point in poly.iter() {
+            let base = render.vertices.len() as u32;
+            let indices = render.groups.entry(slot).or_default();
+            // All four-vertex envelopes are planar. Corner tops arrive as
+            // two separate triangles and retain their volume-defining edge.
+            let corner_top = f == CubeFace::PosY
+                && matches!(
+                    shape,
+                    GridBlockShape::CornerInner | GridBlockShape::CornerOuter
+                );
+            if poly.len() == 4 && !corner_top && levels[0] + levels[2] < levels[1] + levels[3] {
+                indices.extend([0, 1, 3, 1, 2, 3].map(|i| base + i));
+            } else {
+                indices.extend(triangles(base, poly.len()).flatten());
+            }
+            for (&point, level) in poly.iter().zip(levels) {
+                if vertex_ao {
+                    render
+                        .colors
+                        .push(Vec3::ONE.extend(ao::FACTORS[level as usize]));
+                }
                 let uv = Vec2::new(point.dot(u), point.dot(v)) * scale + phase;
                 if !uv.is_finite() {
                     return Err(GridMap3dError::InvalidGeometry(p));
@@ -320,6 +436,7 @@ pub fn bake_chunk(s: &ResolvedChunkSnapshot) -> Result<GridChunkBakeOutput, Grid
         origin,
         token: s.token,
         mesh: render.finish()?,
+        kit_instances,
         collision,
         nav_source,
         walkable_surface: walk.product,

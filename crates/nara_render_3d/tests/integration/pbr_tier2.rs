@@ -1659,3 +1659,120 @@ fn stock_ao_attenuates_only_indirect_radiance_and_preserves_mask_coverage() {
         fixture.world.despawn(light);
     }
 }
+
+#[test]
+#[ignore = "requires a headless Metal or Vulkan adapter"]
+fn grid_e8_kit_mirror_preserves_bitangent_and_double_reflection_restores_winding() {
+    use nara_core::Affine3A;
+    use nara_render_3d::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
+    let mut f = Fixture::new(false, 16);
+    // Grazing light from +Y. A reversed bitangent points the normal away from it.
+    f.world.spawn((
+        DirectionalLight {
+            color: Color::WHITE,
+            intensity: 2.,
+            shadows_enabled: false,
+        },
+        GlobalTransform::from_transform(Transform {
+            rotation: Quat::from_rotation_x(-PI / 3.),
+            ..Default::default()
+        }),
+    ));
+    let normal = f.map(211, &[[128, 230, 204, 255]]);
+    let mut sample = |parent: f32, instance: f32, handedness: f32| {
+        let mesh = MeshAsset::new(
+            vec![
+                Vec3::new(-0.9, -0.8, 0.),
+                Vec3::new(-0.1, -0.8, 0.),
+                Vec3::new(-0.5, 0.8, 0.),
+            ],
+            vec![0, 1, 2],
+            MeshAttributes {
+                normals: Some(vec![Vec3::Z; 3]),
+                tangents: Some(vec![Vec3::X.extend(handedness); 3]),
+                tex_coords_0: Some(vec![Vec2::ZERO, Vec2::X, Vec2::new(0.5, 1.)]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let record = MultiMesh3dInstance {
+            transform: Affine3A::from_scale(Vec3::new(instance, 1., 1.)),
+            custom: Vec4::X,
+            ..Default::default()
+        };
+        let mut multi =
+            MultiMesh3d::from_mesh(mesh, MultiMesh3dInstances::new(vec![record]).unwrap());
+        multi.material = Some(
+            StandardMaterial::default()
+                .normal_map(normal.clone())
+                .instance_custom_x_as_ao(true)
+                .0,
+        );
+        let e = f
+            .world
+            .spawn((
+                multi,
+                GlobalTransform::from_transform(Transform {
+                    scale: Vec3::new(parent, 1., 1.),
+                    ..Transform::from_xyz(0., 0., -3.)
+                }),
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+        let name = format!("grid-e8-kit-{parent}-{instance}-{handedness}");
+        let pixels = f.render(MsaaSamples::Off, &name, false);
+        f.world.despawn(e);
+        [16, 48].map(|x| f.pixel(&pixels, x, 32)[0])
+    };
+    let [lit, empty] = sample(1., 1., 1.);
+    let [wrong, _] = sample(1., 1., -1.);
+    let [left, mirrored] = sample(1., -1., 1.);
+    let [restored, right] = sample(-1., -1., 1.);
+    assert!(lit > 100 && wrong < lit / 3, "lit={lit} wrong={wrong}");
+    assert!(empty < 3 && left < 3 && right < 3);
+    assert!(
+        lit.abs_diff(mirrored) <= 3 && lit.abs_diff(restored) <= 3,
+        "lit={lit} mirrored={mirrored} restored={restored}"
+    );
+}
+
+#[test]
+#[ignore = "requires a headless Metal or Vulkan adapter"]
+fn grid_e8_terrain_vertex_ao_multiplies_packed_orm_occlusion() {
+    use nara_render_3d::AmbientLight;
+    let mut f = Fixture::new(false, 16);
+    f.world.spawn(AmbientLight {
+        color: Color::WHITE,
+        intensity: 0.6,
+    });
+    // Fixture vertices carry 0.25 alpha. Leave RGB tint disabled as on terrain.
+    let panel = f.mesh(Vec2::splat(0.8), Vec3::NEG_Z * 3., 0., Default::default());
+    let mut sample = |red: u8, vertex: bool| {
+        let orm = f.map(red, &[[red, 255, 0, 255]]);
+        f.update(
+            panel,
+            Material3dDescriptor {
+                vertex_alpha_as_ao: vertex,
+                metallic_roughness_texture: Some(orm.clone()),
+                occlusion_texture: Some(orm),
+                ..Default::default()
+            },
+        );
+        let pixels = f.render(
+            MsaaSamples::Off,
+            &format!("grid-e8-orm-{red}-{vertex}"),
+            false,
+        );
+        let [r, g, b, a] = f.pixel(&pixels, 32, 32);
+        Color::from_srgb_u8(r, g, b, a).r
+    };
+    let reference = sample(255, false);
+    assert!((0.1..0.95).contains(&reference));
+    for (red, vertex, expected) in [(128, false, 0.5), (255, true, 0.25), (128, true, 0.125)] {
+        let ratio = sample(red, vertex) / reference;
+        assert!(
+            (ratio - expected).abs() < 0.02,
+            "orm={red} vertex={vertex} ratio={ratio} expected={expected}"
+        );
+    }
+}

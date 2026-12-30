@@ -8,7 +8,7 @@ use nara_app::{
 
 #[cfg(any(feature = "render", feature = "physics", feature = "nav"))]
 macro_rules! bridge {
-    ($plugin:ident, $id:literal, $dependency:expr) => {
+    ($plugin:ident, $id:literal, $dependency:expr $(, $register:path)?) => {
         #[derive(Clone, Copy, Debug, Default)]
         pub struct $plugin;
 
@@ -24,7 +24,8 @@ macro_rules! bridge {
                 &DECLARATION
             }
 
-            fn build(&self, _: &mut App) -> Result<(), PluginError> {
+            fn build(&self, _app: &mut App) -> Result<(), PluginError> {
+                $($register(_app)?;)?
                 Ok(())
             }
         }
@@ -32,10 +33,13 @@ macro_rules! bridge {
 }
 
 #[cfg(feature = "render")]
+pub mod render;
+#[cfg(feature = "render")]
 bridge!(
     GridMap3dRenderBridgePlugin,
     "nara.gridmap3d.render",
-    nara_render_data_3d::RENDER_DATA_3D_PLUGIN_ID
+    nara_render_data_3d::RENDER_DATA_3D_PLUGIN_ID,
+    render::register
 );
 #[cfg(feature = "physics")]
 bridge!(
