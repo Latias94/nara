@@ -9,6 +9,7 @@ description = "CPU payloads and codecs for Nara images, models, terrain, tile se
 
 [dependencies]
 blake3.workspace = true
+skrifa = { workspace = true, optional = true }
 nara_core.workspace = true
 thiserror.workspace = true
 uuid = { workspace = true, features = ["v5"] }
@@ -29,6 +30,7 @@ serde_json.workspace = true
 
 [features]
 default = []
+font = ["dep:skrifa"]
 runtime = ["dep:nara_ecs", "nara_asset_core/runtime", "nara_reflect?/runtime"]
 reflect = ["dep:nara_reflect"]
 serde = ["dep:serde", "nara_asset_core/serde"]
