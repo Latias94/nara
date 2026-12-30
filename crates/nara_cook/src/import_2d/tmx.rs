@@ -331,11 +331,16 @@ impl<'a, 'b> Xml<'a, 'b> {
                 "wangsets" => set.wangsets.extend(self.wangsets()?),
                 "tile" => {
                     let mut tile = TileMetadata {
+                        properties: BTreeMap::new(),
                         probability: tag.opt("probability")?,
                         id: tag.value("id")?,
                         animation: None,
                     };
                     while let Some(child) = self.child()? {
+                        if child.name == "properties" {
+                            self.properties(&mut tile.properties)?;
+                            continue;
+                        }
                         if child.name != "animation" {
                             self.skip()?;
                             continue;

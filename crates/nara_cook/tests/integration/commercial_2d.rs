@@ -1,8 +1,7 @@
 use super::*;
+use crate::aseprite as fixture;
 use nara_asset::{ResolveProduct, ResolveProductError};
 use nara_scene::components::{Spline2d, TilemapTerrainIntent};
-#[path = "../fixtures/aseprite.rs"]
-mod fixture;
 
 use nara_asset::{
     AssetAppExt, AssetPlugin, Assets, RuntimeAssetSource, image::ImageAssetLoader,

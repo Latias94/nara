@@ -66,10 +66,19 @@ pub use prefab_asset::{PrefabAsset, PrefabAssetLoader};
 /// component values.
 #[derive(Clone, Debug)]
 pub struct SceneAsset {
+    // A map bundle's primary product is its tileset. Keep the loader's exact
+    // scene product for leases and reloads, including after a snapshot clone.
+    product: Option<AssetProductRef>,
     pub(crate) layout: Arc<crate::cooked::SceneLayout>,
 }
 
 impl SceneAsset {
+    fn root(&self, id: AssetId) -> AssetProductRef {
+        self.product
+            .filter(|reference| reference.source_id() == id)
+            .unwrap_or_else(|| AssetProductRef::primary(id))
+    }
+
     pub fn from_cooked(bytes: impl Into<Arc<[u8]>>) -> Result<Self, CookedSceneError> {
         Self::read_cooked(bytes.into(), |_| Ok(()))
     }
@@ -81,6 +90,7 @@ impl SceneAsset {
         let cooked = CookedScene::parse(&bytes)?;
         inspect(&cooked)?;
         Ok(Self {
+            product: None,
             layout: Arc::new(crate::cooked::SceneLayout::new(Arc::clone(&bytes), cooked)?),
         })
     }
@@ -143,7 +153,7 @@ impl AssetLoader for SceneAssetLoader {
             #[cfg(not(feature = "cook"))]
             RuntimeAssetMode::Source => return Err(SceneAssetError::SourceDisabled),
         };
-        SceneAsset::read_cooked(bytes, |scene| {
+        let mut asset = SceneAsset::read_cooked(bytes, |scene| {
             let registry = self.native_registry()?;
             // Loaders need only declared dependency visitors. Other payloads are
             // decoded by the budgeted cursor after row selection.
@@ -158,7 +168,9 @@ impl AssetLoader for SceneAssetLoader {
                 scene.asset_dependencies(),
                 scene.deferred_asset_dependencies(),
             )
-        })
+        })?;
+        asset.product = Some(context.reference());
+        Ok(asset)
     }
 }
 

@@ -3,6 +3,9 @@
     any(target_os = "linux", target_os = "macos", windows)
 ))]
 
+#[cfg(feature = "2d")]
+#[path = "../fixtures/aseprite.rs"]
+mod aseprite;
 mod asset_identity;
 #[cfg(all(feature = "2d", feature = "3d"))]
 mod authored_hot_reload;
@@ -16,6 +19,8 @@ mod delivery_material_uv;
 mod geometry_cook;
 #[cfg(all(feature = "2d", feature = "3d"))]
 mod heightfield_delivery;
+#[cfg(feature = "2d")]
+mod hot_reload_2d;
 #[cfg(all(feature = "2d", any(target_os = "linux", target_os = "macos", windows)))]
 mod import_2d_pipeline;
 #[cfg(feature = "baozi-importer")]

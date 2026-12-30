@@ -47,6 +47,8 @@ impl TilemapOccluder2d {
         };
         let log = map.mutation_log();
         let mut state = log.snapshot();
+        // Dirty chunks are relative to the last lighting commit. Another capture
+        // may already have consumed them, in which case this cache needs a full scan.
         let reset = cache.log.as_ref() != Some(log)
             || cache.epoch != state.epoch()
             || cache.revision != state.revisions().lighting_rev;
@@ -54,7 +56,6 @@ impl TilemapOccluder2d {
         if reset || !dirty.is_empty() {
             cache.log = Some(log.clone());
             cache.epoch = state.epoch();
-            cache.revision = state.revisions().logical_revision;
             if reset {
                 cache.chunks.clear();
             } else {
@@ -97,6 +98,7 @@ impl TilemapOccluder2d {
                 }
             }
             state.commit(TilemapConsumer::Lighting, scanned);
+            cache.revision = state.revisions().lighting_rev;
         }
         let tile_size = state.tile_size();
         drop(state);
@@ -161,6 +163,54 @@ pub(crate) use hydration::hydrate_tilemap_occluders;
 mod tests {
     use super::*;
     use crate::tilemap::{TileCell, TileCoord, TileDefinition, TileIndex};
+
+    #[test]
+    fn consecutive_captures_consume_only_changed_chunks_and_follow_definitions() {
+        let mut map = Tilemap::new(Vec2::ONE);
+        let solid = TileDefinition {
+            solid: true,
+            ..Default::default()
+        };
+        map.set_tile_definitions(&[solid, solid]);
+        for (x, id) in [(0, 0), (1, 0), (64, 1)] {
+            map.set_cell(TileCoord::new(x, 0), TileCell::new(TileIndex::new(id)));
+        }
+        let cache = TilemapOccluder2d::default();
+        let capture = |map: &Tilemap| {
+            cache
+                .capture(map, &GlobalTransform::IDENTITY)
+                .into_iter()
+                .map(|rect| rect.min.x as i32)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(capture(&map), [0, 1, 64]);
+        map.remove_cell(TileCoord::new(1, 0));
+        for _ in 0..2 {
+            assert_eq!(capture(&map), [0, 64]);
+            assert_eq!(map.sync_revisions().lighting.last_scanned_cells, 1);
+        }
+        let old = map.sync_revisions().logical_revision;
+        map.set_tile_definitions(&[
+            TileDefinition {
+                one_way: true,
+                ..solid
+            },
+            solid,
+        ]);
+        for _ in 0..2 {
+            assert_eq!(capture(&map), [64]);
+            let revisions = map.sync_revisions();
+            assert!(revisions.logical_revision > old);
+            assert_eq!(revisions.lighting_rev, revisions.logical_revision);
+            assert_eq!(revisions.lighting.last_scanned_cells, 1);
+        }
+        map.set_tile_definitions(&[]);
+        assert!(capture(&map).is_empty());
+        map.set_tile_definitions(&[solid, solid]);
+        let other = TilemapOccluder2d::default();
+        assert_eq!(other.capture(&map, &GlobalTransform::IDENTITY).len(), 2);
+        assert_eq!(capture(&map), [0, 64]);
+    }
 
     #[test]
     #[cfg(panic = "unwind")]

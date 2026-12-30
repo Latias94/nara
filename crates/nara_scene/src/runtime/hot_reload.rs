@@ -162,7 +162,9 @@ impl SceneHotReloadCoordinator {
             .filter(|&(instance, scene)| {
                 scene == scene_id
                     && consumers.is_none_or(|ids| ids.contains(&instance))
-                    && manager.reload_scene(instance).is_some()
+                    && manager
+                        .reload_scene(instance)
+                        .is_some_and(|live| live.asset.root(scene_id) == asset.root(scene_id))
             })
             .filter_map(|(instance, _)| {
                 let policy = self.policy(manager, instance)?;
@@ -270,8 +272,8 @@ pub enum SceneHotReloadEvent {
 #[derive(Default, Resource)]
 struct ReloadState {
     scene_revision: u64,
-    pending: BTreeMap<AssetId, PendingReload>,
-    committed: BTreeMap<AssetId, AssetReloaded>,
+    pending: BTreeMap<AssetProductRef, PendingReload>,
+    committed: BTreeMap<AssetProductRef, AssetReloaded>,
     load_failure: Option<(SceneInstanceId, String)>,
 }
 
@@ -336,7 +338,9 @@ fn prune_registrations(
     if !coordinator.plans.is_empty() {
         let live: BTreeSet<_> = manager.ready_instances().map(|(_, scene)| scene).collect();
         coordinator.plans.retain(|scene, _| live.contains(scene));
-        state.committed.retain(|scene, _| live.contains(scene));
+        state
+            .committed
+            .retain(|root, _| live.contains(&root.source_id()));
     }
 }
 
@@ -347,12 +351,13 @@ fn reload_consumers(world: &World) -> Vec<ProjectReloadConsumer> {
     manager
         .ready_instances()
         .filter_map(|(instance, scene)| {
+            let root = manager.reload_scene(instance)?.asset.root(scene);
             let watches_root = coordinator.policy(manager, instance).is_some();
             let sources = manager
                 .asset_lease(instance)?
                 .products()
                 .iter()
-                .filter(|reference| watches_root || **reference != AssetProductRef::primary(scene))
+                .filter(|reference| watches_root || **reference != root)
                 .map(|reference| reference.source_id())
                 .collect();
             Some(ProjectReloadConsumer {
@@ -373,7 +378,7 @@ fn reads_product(world: &World, id: u64, product: AssetProductRef) -> bool {
     manager
         .asset_lease(instance)
         .is_some_and(|lease| lease.products().contains(&product))
-        && (product != AssetProductRef::primary(reload.scene_id)
+        && (product != reload.asset.root(reload.scene_id)
             || world
                 .resource::<SceneHotReloadCoordinator>()
                 .policy(manager, instance)
@@ -393,7 +398,7 @@ fn validate_reload(
         let Some(reload) = manager.reload_scene(instance) else {
             continue;
         };
-        let root = AssetProductRef::primary(scene);
+        let root = reload.asset.root(scene);
         let watches_root = coordinator.policy(manager, instance).is_some();
         // Capture dependency decisions before a root replacement retires its original lease.
         let before = changed_dependencies.len();
@@ -408,7 +413,7 @@ fn validate_reload(
             );
         }
         if watches_root && let Some(event) = batch.event(root) {
-            roots.entry(scene).or_insert((instance, event));
+            roots.entry(root).or_insert((instance, event));
             continue;
         }
         if changed_dependencies.len() != before || (watches_root && batch.contains(root)) {
@@ -434,7 +439,8 @@ fn validate_reload(
             .map_err(|error| reload_rejection(world, batch, scene, instance, error))?;
     }
     let mut impacts = Vec::new();
-    for (scene, (instance, event)) in roots {
+    for (root, (instance, event)) in roots {
+        let scene = root.source_id();
         let impact = prepare_impact(world, batch, event, None)
             .map_err(|error| reload_rejection(world, batch, scene, instance, error))?;
         impacts.push((instance, impact));
@@ -482,7 +488,8 @@ fn prepare_impact(
         let (plan, prepared) = world
             .resource::<SceneHotReloadCoordinator>()
             .plan_candidate(world, scene_id, event.version.raw(), &source, consumers);
-        let asset = prepared?;
+        let mut asset = prepared?;
+        asset.product = Some(event.reference);
         let include_root = std::ptr::eq(source.bytes(), asset.bytes());
         Ok::<_, SceneError>((plan, asset, include_root))
     })?;
@@ -645,7 +652,7 @@ impl PreparedImpact {
         world
             .resource_mut::<ReloadState>()
             .committed
-            .insert(scene, self.event);
+            .insert(self.event.reference, self.event);
         Ok(())
     }
 }
@@ -661,7 +668,7 @@ fn reload_rejection(
         return error;
     }
     let message = error.to_string();
-    if !batch.contains(AssetProductRef::primary(scene)) {
+    if !batch.contains(scene_root(world, instance, scene)) {
         report_failure(world, scene, instance, message.clone());
     }
     match error {
@@ -727,11 +734,10 @@ fn queue_reload(
     mut state: ResMut<ReloadState>,
 ) {
     let scene = event.reference.source_id();
-    if event.reference != AssetProductRef::primary(scene)
-        || state.committed.get(&scene).copied() == Some(*event)
+    if state.committed.get(&event.reference).copied() == Some(*event)
         || state
             .pending
-            .get(&scene)
+            .get(&event.reference)
             .is_some_and(|pending| pending.event == *event)
         || server
             .get_product_handle::<SceneAsset>(event.reference)
@@ -744,14 +750,16 @@ fn queue_reload(
         .ready_instances()
         .filter(|&(instance, asset)| {
             asset == scene
-                && manager.reload_scene(instance).is_some()
+                && manager
+                    .reload_scene(instance)
+                    .is_some_and(|live| live.asset.root(scene) == event.reference)
                 && coordinator.policy(&manager, instance).is_some()
         })
         .map(|(instance, _)| instance)
         .collect();
     if !consumers.is_empty() {
         state.pending.insert(
-            scene,
+            event.reference,
             PendingReload {
                 consumers,
                 event: *event,
@@ -766,14 +774,15 @@ fn apply_reload(world: &mut World) {
         return;
     }
     let pending = std::mem::take(&mut world.resource_mut::<ReloadState>().pending);
-    for (scene, mut reload) in pending {
+    for (root, mut reload) in pending {
+        let scene = root.source_id();
         let event = reload.event;
         let manager = world.resource::<SceneManager>();
         let coordinator = world.resource::<SceneHotReloadCoordinator>();
         reload.consumers.retain(|&id| {
             manager
                 .reload_scene(id)
-                .is_some_and(|live| live.scene_id == scene)
+                .is_some_and(|live| live.asset.root(live.scene_id) == root)
                 && coordinator.policy(manager, id).is_some()
         });
         if reload.consumers.is_empty()
@@ -789,7 +798,7 @@ fn apply_reload(world: &mut World) {
             world
                 .resource_mut::<ReloadState>()
                 .pending
-                .insert(scene, reload);
+                .insert(root, reload);
             continue;
         }
         let mut batch = ProjectReloadBatch::default();
@@ -843,6 +852,16 @@ fn report_applied(
         });
 }
 
+fn scene_root(world: &World, instance: SceneInstanceId, scene: AssetId) -> AssetProductRef {
+    world
+        .resource::<SceneManager>()
+        .reload_scene(instance)
+        .map_or_else(
+            || AssetProductRef::primary(scene),
+            |live| live.asset.root(scene),
+        )
+}
+
 fn report_load_failure(world: &mut World) {
     let failure = world
         .resource::<SceneManager>()
@@ -850,7 +869,7 @@ fn report_load_failure(world: &mut World) {
         .and_then(|(instance, scene)| {
             let handle = world
                 .resource::<AssetServer>()
-                .get_product_handle::<SceneAsset>(AssetProductRef::primary(scene))?;
+                .get_product_handle::<SceneAsset>(scene_root(world, instance, scene))?;
             let state = world.resource::<AssetStates>().state(handle.id())?;
             match state.load_state() {
                 LoadState::Failed { message } => Some((scene, instance, message)),
@@ -880,7 +899,7 @@ fn report_failure(world: &mut World, scene: AssetId, instance: SceneInstanceId, 
     report_outcome(
         world,
         instance,
-        AssetProductRef::primary(scene),
+        scene_root(world, instance, scene),
         Some(ReloadSyncReason::ConsumerRejected),
         Some(message.clone()),
     );

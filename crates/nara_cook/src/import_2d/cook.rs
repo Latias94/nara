@@ -48,13 +48,13 @@ const FORMATS: &[Format] = &[
     Format {
         id: TILED_IMPORTER,
         extensions: TILED_EXTENSIONS,
-        version: Cow::Borrowed("nara.tiled.ntls-nscn.v1"),
+        version: Cow::Borrowed("nara.tiled.ntls-nscn.v2"),
     },
     #[cfg(feature = "2d")]
     Format {
         id: LDTK_IMPORTER,
         extensions: LDTK_EXTENSIONS,
-        version: Cow::Borrowed("nara.ldtk.ntls-nscn.v1"),
+        version: Cow::Borrowed("nara.ldtk.ntls-nscn.v2"),
     },
 ];
 

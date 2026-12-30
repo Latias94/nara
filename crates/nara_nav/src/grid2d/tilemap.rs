@@ -5,6 +5,34 @@ use nara_asset::tilemap::{
 
 use super::{GridNav2d, GridNavError};
 
+#[derive(Debug)]
+pub(super) struct Cursor {
+    log: TilemapMutationLog,
+    epoch: u64,
+    revision: u64,
+    agent_radius: f32,
+}
+
+pub(crate) fn sync_tilemap_grids(
+    mut maps: nara_ecs::Query<(&TilemapMutationLog, &mut GridNav2d)>,
+) -> nara_ecs::bevy_ecs::error::Result {
+    use nara_ecs::DetectChangesMut;
+    for (log, mut grid) in &mut maps {
+        let radius = grid
+            .tilemap
+            .as_ref()
+            .map_or(0., |cursor| cursor.agent_radius);
+        if grid
+            .bypass_change_detection()
+            .update_tilemap_region(log, radius)?
+            > 0
+        {
+            grid.set_changed();
+        }
+    }
+    Ok(())
+}
+
 impl GridNav2d {
     /// Apply one map's pending edits to its dedicated local navigation grid.
     /// The grid origin must lie on a tile boundary. Keep the same radius for
@@ -55,10 +83,7 @@ fn patch_tilemap(
                 .ok_or(GridNavError::InvalidTilemapGrid)?,
         ),
     };
-    let radius = f64::from(agent_radius) / f64::from(size);
-    // Distance from a candidate cell center to the nearest edge of a solid square.
-    let margin = (radius - 0.5).ceil().max(0.0) as i32;
-    patch_with_retry(grid, log, bounds, margin, rebuild, radius, || {})
+    patch_with_retry(grid, log, bounds, rebuild, agent_radius, || {})
 }
 
 const MAX_OPTIMISTIC_RETRIES: usize = 8;
@@ -67,34 +92,64 @@ fn patch_with_retry(
     grid: &mut GridNav2d,
     log: &TilemapMutationLog,
     bounds: TileRect,
-    margin: i32,
     rebuild: bool,
-    radius: f64,
+    agent_radius: f32,
     mut before_publish: impl FnMut(),
 ) -> Result<usize, GridNavError> {
     let size = grid.cell_size();
-    for _ in 0..MAX_OPTIMISTIC_RETRIES {
-        let Some(mut patch) =
-            TilePatch::capture(&mut log.snapshot(), bounds, size, margin, rebuild)?
-        else {
+    let radius = f64::from(agent_radius) / f64::from(size);
+    // Distance from a candidate cell center to the nearest edge of a solid square.
+    let margin = (radius - 0.5).ceil().max(0.0) as i32;
+    let capture = |grid: &GridNav2d, state: &mut TilemapSnapshot| {
+        // Dirty rectangles belong to the last committed consumer. A new scene can
+        // have the same revision but no dirty cells at the previous wall position.
+        let reset = grid
+            .tilemap
+            .as_ref()
+            .map_or(state.revisions().nav_rev != 0, |cursor| {
+                cursor.log != *log
+                    || cursor.epoch != state.epoch()
+                    || cursor.revision != state.revisions().nav_rev
+                    || cursor.agent_radius != agent_radius
+            });
+        TilePatch::capture(state, bounds, size, margin, rebuild || reset)
+    };
+    let remember = |grid: &mut GridNav2d, state: &TilemapSnapshot| {
+        grid.tilemap = Some(Cursor {
+            log: log.clone(),
+            epoch: state.epoch(),
+            revision: state.revisions().nav_rev,
+            agent_radius,
+        });
+    };
+    for attempt in 0..=MAX_OPTIMISTIC_RETRIES {
+        let mut state = log.snapshot();
+        let Some(mut patch) = capture(grid, &mut state)? else {
+            if grid
+                .tilemap
+                .as_ref()
+                .is_none_or(|cursor| cursor.revision != state.revisions().nav_rev)
+            {
+                remember(grid, &state);
+            }
             return Ok(0);
         };
-        patch.inflate(radius)?;
-        before_publish();
+        // Hold the lock through dilation only on the last retry under contention.
+        if attempt == MAX_OPTIMISTIC_RETRIES {
+            patch.inflate(radius)?;
+        } else {
+            drop(state);
+            patch.inflate(radius)?;
+            before_publish();
+            state = log.snapshot();
+        }
         grid.apply_blocks();
-        if let Some(scanned) = patch.publish(grid, &mut log.snapshot(), bounds) {
+        if let Some(scanned) = patch.publish(grid, &mut state, bounds) {
+            remember(grid, &state);
             return Ok(scanned);
         }
     }
-    // Keep the same revision through dilation and publication under contention.
-    let mut state = log.snapshot();
-    let Some(mut patch) = TilePatch::capture(&mut state, bounds, size, margin, rebuild)? else {
-        return Ok(0);
-    };
-    patch.inflate(radius)?;
-    patch
-        .publish(grid, &mut state, bounds)
-        .ok_or(GridNavError::InvalidTilemapGrid)
+    Err(GridNavError::InvalidTilemapGrid)
 }
 
 fn intersect(a: TileRect, b: TileRect) -> Option<TileRect> {
@@ -288,6 +343,32 @@ mod tests {
     use nara_asset::tilemap::TileDefinition;
 
     #[test]
+    fn replacing_a_log_or_sharing_it_cannot_leave_old_walls() {
+        let mut a = GridNav2d::new(4, 1, 1., Vec2::ZERO).unwrap();
+        let mut b = GridNav2d::new(4, 1, 1., Vec2::ZERO).unwrap();
+        for x in [0, 3] {
+            let log = TilemapMutationLog::new(Vec2::ONE);
+            log.record(
+                (x, 0),
+                TileDefinition {
+                    solid: true,
+                    ..Default::default()
+                },
+            );
+            for grid in [&mut a, &mut b] {
+                grid.update_tilemap_region(&log, 0.).unwrap();
+                for i in 0..4 {
+                    assert_eq!(grid.is_walkable(GridCell::new(i, 0), 1), i as i32 != x);
+                }
+                assert_eq!(grid.update_tilemap_region(&log, 0.).unwrap(), 0);
+            }
+        }
+        let empty = TilemapMutationLog::new(Vec2::ONE);
+        assert_eq!(a.update_tilemap_region(&empty, 0.).unwrap(), 4);
+        assert!(a.is_walkable(GridCell::new(3, 0), 1));
+    }
+
+    #[test]
     fn continuous_edits_fall_back_to_locked_rebuild() {
         let log = TilemapMutationLog::new(Vec2::ONE);
         let mut grid = GridNav2d::new(64, 32, 1., Vec2::ZERO).unwrap();
@@ -306,7 +387,6 @@ mod tests {
                 min: (0, 0),
                 max: (63, 31),
             },
-            0,
             true,
             0.,
             || {

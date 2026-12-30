@@ -1,5 +1,5 @@
 use super::{Import2dError, Invalid, TilesetCompanionMapPaths, TilesetGrid, cells, dimensions};
-use nara_asset::tilemap::{TileSetAsset, TileSetMaps};
+use nara_asset::tilemap::{TileDefinition, TileSetAsset, TileSetMaps};
 use nara_core::AssetId;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,6 +25,8 @@ pub struct LdtkTilesetDef {
     pub uid: u32,
     pub rel_path: Option<String>,
     pub grid: TilesetGrid,
+    /// Collision flags indexed by local tile ID.
+    pub collisions: BTreeMap<u32, TileDefinition>,
     pub tags: Vec<String>,
 }
 
@@ -62,7 +64,14 @@ impl LdtkTilesetDef {
         image_id: AssetId,
         maps: TileSetMaps,
     ) -> Result<TileSetAsset, Import2dError> {
-        self.grid.asset_with_maps(image_id, maps)
+        let mut asset = self.grid.asset_with_maps(image_id, maps)?;
+        for (&id, &tile) in &self.collisions {
+            *asset
+                .tiles
+                .get_mut(id as usize)
+                .ok_or(Invalid("invalid collision tile ID"))? = tile;
+        }
+        Ok(asset)
     }
 }
 
@@ -252,6 +261,15 @@ struct Tileset {
     spacing: u32,
     #[serde(default)]
     tags: Vec<String>,
+    #[serde(default)]
+    enum_tags: Vec<EnumTag>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EnumTag {
+    enum_value_id: String,
+    tile_ids: Vec<u32>,
 }
 
 impl Tileset {
@@ -303,7 +321,23 @@ pub(super) fn finish_project(
         if grids.insert(t.uid, grid).is_some() {
             return Err(Invalid("duplicate LDtk tileset UID"));
         }
+        let mut collisions = BTreeMap::<u32, TileDefinition>::new();
+        for tag in t.enum_tags {
+            let solid = tag.enum_value_id.eq_ignore_ascii_case("solid");
+            if !solid && !tag.enum_value_id.eq_ignore_ascii_case("one_way") {
+                continue;
+            }
+            for id in tag.tile_ids {
+                if id >= grid.tile_count {
+                    return Err(Invalid("invalid LDtk collision tile ID"));
+                }
+                let tile = collisions.entry(id).or_default();
+                tile.solid |= solid;
+                tile.one_way |= !solid;
+            }
+        }
         tilesets.push(LdtkTilesetDef {
+            collisions,
             uid: t.uid,
             identifier: t.identifier,
             rel_path: t.rel_path,
