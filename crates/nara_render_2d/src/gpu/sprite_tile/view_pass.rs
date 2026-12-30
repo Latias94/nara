@@ -796,17 +796,18 @@ impl RenderViewPass for SpriteTilePass {
             if !canvas.copies.is_empty() {
                 let snapshot = pass.write(texture::BACK_BUFFER)?;
                 for draw in view_draws.canvas_commands.color_draws() {
-                    if let DrawSource::Sprite(start) = draw.source
-                        && capture.canvas.run(start).samples_snapshot()
-                    {
-                        let batch = &capture.sprites.as_slice()[start.0];
-                        draw.texture = Some(native.textures.bind_view(
-                            ctx,
-                            snapshot,
-                            batch.material.sampler,
-                            self.frame,
-                        ));
-                    }
+                    let Some(sampler) = capture.canvas.snapshot_sampler(
+                        draw.source,
+                        &capture.sprites,
+                        capture.auxiliary.for_view(index),
+                    ) else {
+                        continue;
+                    };
+                    draw.texture = Some(
+                        native
+                            .textures
+                            .bind_view(ctx, snapshot, sampler, self.frame),
+                    );
                 }
             }
             native

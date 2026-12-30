@@ -88,7 +88,32 @@ impl MeshBuffers2d {
         ctx: &mut RenderPassContext<'_>,
         mesh: &ExtractedMesh2d,
         frame: u64,
+        streamed: bool,
     ) -> Result<MeshBuffers, WgpuRenderError> {
+        // Waves publish new geometry every frame. Keep transient buffers in the
+        // frame ring instead of populating the persistent revision cache.
+        if streamed && mesh.geometry.skin_weights().is_none() {
+            let vertices: Vec<Vertex> = mesh
+                .geometry
+                .vertices()
+                .iter()
+                .copied()
+                .map(Vertex::from)
+                .collect();
+            let [vertices, indices] = ctx.upload_pooled_batch([
+                (
+                    "nara_water2d_vertices",
+                    wgpu::BufferUsages::VERTEX,
+                    bytemuck::cast_slice(&vertices),
+                ),
+                (
+                    "nara_water2d_indices",
+                    wgpu::BufferUsages::INDEX,
+                    bytemuck::cast_slice(mesh.geometry.indices()),
+                ),
+            ])?;
+            return Ok(MeshBuffers { vertices, indices });
+        }
         let revisions = self.0.entry(mesh.instance.mesh).or_default();
         if let Some(cached) = revisions
             .iter_mut()
@@ -320,11 +345,14 @@ impl NativeScene {
             Option<u64>,
         ),
         instance_index: u32,
-        (mesh_index, lighting_offset): (usize, Option<u32>),
+        (mesh_index, draw): (usize, &super::QueuedGeometry),
         lighting: &ViewLighting,
     ) -> Result<Draw, WgpuRenderError> {
-        let key = mesh.pipeline_key(ctx.target.format, lighting, self.skinning)?;
-        let buffers = self.meshes.prepare(ctx, mesh, self.frame)?;
+        let mut key = mesh.pipeline_key(ctx.target.format, lighting, self.skinning)?;
+        let snapshot = draw.samples_snapshot();
+        key.premultiplied_texture |= snapshot;
+        let streamed = matches!(draw.geometry, super::Geometry::Mesh { streamed: true, .. });
+        let buffers = self.meshes.prepare(ctx, mesh, self.frame, streamed)?;
         let (pipelines, material) = match self.mesh_material(ctx, mesh, key, uniform)? {
             Some((pipelines, group)) => (pipelines, Some(group)),
             None => (
@@ -339,12 +367,16 @@ impl NativeScene {
             ),
         };
         let DrawPipelines { color, coverage } = pipelines;
-        let texture = self.textures.bind_texture(
-            ctx,
-            mesh.image.as_ref(),
-            SamplerDescriptor::LINEAR_CLAMP,
-            self.frame,
-        )?;
+        let texture = (!snapshot)
+            .then(|| {
+                self.textures.bind_texture(
+                    ctx,
+                    mesh.image.as_ref(),
+                    SamplerDescriptor::LINEAR_CLAMP,
+                    self.frame,
+                )
+            })
+            .transpose()?;
         let view_binding = mesh
             .palette
             .as_deref()
@@ -370,7 +402,7 @@ impl NativeScene {
             })
             .transpose()?;
         let draw_lighting =
-            self.prepare_surface(ctx, key, &mesh.normal, &mesh.surface, lighting_offset)?;
+            self.prepare_surface(ctx, key, &mesh.normal, &mesh.surface, draw.lighting_offset)?;
         Ok(Draw {
             cutoff_offset: self.push_cutoff(key),
             source: DrawSource::Aux(mesh_index),
@@ -387,7 +419,7 @@ impl NativeScene {
                     transforms: transforms.clone(),
                 },
             },
-            texture: Some(texture),
+            texture,
             material,
             lighting: draw_lighting,
             view_binding,

@@ -30,10 +30,9 @@ use nara_render_core::runtime_integration::RenderExtractSet;
 
 use crate::material::register_sprite_material_loader;
 use crate::sprite_render::extract::extract_sprites;
+pub(crate) use crate::sprite_render::extract::request_textures;
 #[cfg(feature = "wgpu")]
-pub(crate) use crate::sprite_render::extract::{
-    capture_material, request_textures, retains_tile_geometry,
-};
+pub(crate) use crate::sprite_render::extract::{capture_material, retains_tile_geometry};
 #[cfg(test)]
 use crate::sprite_render::queue::{
     build_sprite_batches, compare_queued_sprite_items, world_to_clip_instance,

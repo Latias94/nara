@@ -90,6 +90,10 @@ impl MaterialShaderArtifact {
     ///
     /// `source` supplies ordinary WGSL functions, including
     /// `fn material_fragment(vec4<f32>, vec4<f32>, vec2<f32>) -> vec4<f32>`.
+    /// The third argument is the original texture UV. During the fragment hook,
+    /// `nara_screen_uv` holds the pixel center relative to the viewport, normalized
+    /// from top left to bottom right. With `BackBufferSprite2d` on a sprite or
+    /// indexed mesh, group 0 samples the latest preceding premultiplied view copy.
     /// The stock entry points are retained verbatim. The declaration generates
     /// `MaterialParameters`, `material_parameters` at group 1 binding 0, and the
     /// declared float-sampled, non-arrayed, non-multisampled 2D textures at group

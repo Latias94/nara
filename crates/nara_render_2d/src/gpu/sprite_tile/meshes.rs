@@ -48,6 +48,8 @@ enum Geometry {
     Mesh {
         source: usize,
         transform: MeshInstance,
+        snapshot: bool,
+        streamed: bool,
     },
     MultiMesh {
         source: usize,
@@ -91,6 +93,10 @@ pub(super) struct GeometryQueue {
 }
 
 impl QueuedGeometry {
+    pub(super) fn samples_snapshot(&self) -> bool {
+        matches!(self.geometry, Geometry::Mesh { snapshot: true, .. })
+    }
+
     pub(super) fn destination_dependent(&self) -> bool {
         matches!(
             self.geometry,
@@ -216,7 +222,9 @@ impl GeometryQueue {
                             visit(image, sampler, viewport_px);
                         }
                     }
-                    Geometry::Mesh { source, transform } => {
+                    Geometry::Mesh {
+                        source, transform, ..
+                    } => {
                         let mesh = &self.mesh_sources[source];
                         let size = mesh.geometry.bounds_max() - mesh.geometry.bounds_min();
                         let sx =
@@ -375,13 +383,28 @@ impl GeometryQueue {
                     canvas.draw(mesh.entity);
                 }
                 let source = self.mesh_sources.len();
-                self.mesh_sources.push(ExtractedMesh2d {
+                let mut presented = ExtractedMesh2d {
                     affine,
                     ..mesh.clone()
-                });
+                };
+                let water = world.get::<crate::WaterSurface2d>(mesh.entity);
+                if let Some(surface) = water
+                    && let Some(material) = &mut presented.material
+                    && material.is_water()
+                {
+                    surface
+                        .project(material, mapping, affine)
+                        .map_err(|e| WgpuRenderError::Validation(e.to_string()))?;
+                }
+                self.mesh_sources.push(presented);
                 let capture_index = u32::try_from(queued.draws.len()).unwrap_or(u32::MAX);
                 queued.draws.push(QueuedGeometry {
-                    geometry: Geometry::Mesh { source, transform },
+                    geometry: Geometry::Mesh {
+                        source,
+                        transform,
+                        snapshot: false,
+                        streamed: water.is_some(),
+                    },
                     entity: mesh.entity,
                     order,
                     capture_index,
@@ -559,6 +582,24 @@ impl GeometryQueue {
                     lighting_offset: None,
                 });
             }
+            // Only now are the outermost group anchors final, including offscreen children.
+            // Drop the replaced image before dependency discovery and mip admission.
+            queued.draws.retain_mut(|draw| {
+                let Geometry::Mesh {
+                    source, snapshot, ..
+                } = &mut draw.geometry
+                else {
+                    return true;
+                };
+                let mesh = &mut self.mesh_sources[*source];
+                *snapshot = canvas
+                    .as_ref()
+                    .is_some_and(|c| c.samples_snapshot(draw.entity, draw.order));
+                if *snapshot {
+                    mesh.image = None;
+                }
+                *snapshot || mesh.instance.texture.is_none() || mesh.image.is_some()
+            });
             queued.draws.sort_unstable_by(|left, right| {
                 left.order
                     .compare(&right.order)
@@ -729,7 +770,7 @@ impl GeometryQueue {
                     &self.mesh_sources[source],
                     (transforms, uniforms.zip(draw.uniform_offset), view_offset),
                     *mesh_instance,
-                    (index, draw.lighting_offset),
+                    (index, draw),
                     lighting,
                 )?;
                 *mesh_instance += 1;

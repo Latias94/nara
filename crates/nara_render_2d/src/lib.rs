@@ -35,6 +35,10 @@ pub use sprite_render::ExtractSpritesWithoutViews;
 pub mod tilemap;
 #[cfg(feature = "sprite-render")]
 pub mod trail;
+#[cfg(feature = "sprites")]
+pub mod water2d;
+#[cfg(feature = "sprites")]
+pub use water2d::{Water2dPlugin, Water2dSet, WaterSplash2d, WaterSurface2d, WaterSurface2dState};
 
 #[cfg(feature = "runtime")]
 pub use camera::{Camera, FLAT_VIEW_PLUGIN_ID, FlatViewPlugin, FlatViewSet, PreparedFlatViews};
@@ -115,6 +119,7 @@ pub mod prelude {
     };
     #[cfg(feature = "sprites")]
     pub use crate::{
+        Water2dPlugin, Water2dSet, WaterSplash2d, WaterSurface2d, WaterSurface2dState,
         mesh2d::{
             CacheStats, CachedPath2d, Mesh2d, Mesh2dAsset, Mesh2dError, Mesh2dMaterialError,
             Mesh2dMaterialExtension, Mesh2dPlugin, Mesh2dSource, Mesh2dVertex, PathStyle2d,
