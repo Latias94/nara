@@ -44,6 +44,23 @@ pub struct PooledTextureDescriptor {
 }
 
 impl PooledTextureDescriptor {
+    fn allocation(self) -> wgpu::TextureDescriptor<'static> {
+        wgpu::TextureDescriptor {
+            label: Some("nara_render_target"),
+            size: self.size,
+            mip_level_count: self.mip_level_count,
+            sample_count: self.sample_count,
+            dimension: self.dimension,
+            format: self.format,
+            usage: self.usage,
+            view_formats: &[],
+        }
+    }
+
+    pub(super) fn backing_bytes(self, transient_saves_memory: bool) -> u64 {
+        estimated_allocation_bytes(&self.allocation(), transient_saves_memory)
+    }
+
     #[must_use]
     pub const fn target(extent: Extent2d, format: wgpu::TextureFormat) -> Self {
         Self {
@@ -519,16 +536,7 @@ impl TextureCache {
                 let frame = idle.frame;
                 (ActiveReservation::new(&self.0, &mut idle), frame)
             };
-            let allocation = wgpu::TextureDescriptor {
-                label: Some("nara_render_target"),
-                size: descriptor.size,
-                mip_level_count: descriptor.mip_level_count,
-                sample_count: descriptor.sample_count,
-                dimension: descriptor.dimension,
-                format: descriptor.format,
-                usage: descriptor.usage,
-                view_formats: &[],
-            };
+            let allocation = descriptor.allocation();
             let texture = device.create_texture(&allocation);
             #[cfg(feature = "gpu-resource-stats")]
             {

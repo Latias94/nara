@@ -324,7 +324,12 @@ impl Renderer {
                         self.passes.record_overlay(overlay, true, context)?;
                     }
                     FrameNode::PostProcess { step, view } => {
-                        context.set_node(target, view.map(|index| views[index]), None, None);
+                        context.set_node(
+                            bindings.composite_target()?,
+                            view.map(|index| views[index]),
+                            None,
+                            None,
+                        );
                         self.post_process.record(
                             context,
                             step,
@@ -351,6 +356,11 @@ impl Renderer {
                             },
                         );
                         effect.record_invocation(context, pass, invocation)?;
+                    }
+                    FrameNode::PresentSrgb => {
+                        context.set_node(target, None, None, None);
+                        self.post_process
+                            .present_srgb(context, pass.read(0)?.target, target);
                     }
                     FrameNode::BlitScene => {
                         context.set_node(pass.write(0)?.target, None, None, None);
@@ -476,7 +486,10 @@ fn scope_view(node: FrameNode) -> Option<usize> {
         FrameNode::Clear(view) | FrameNode::Effect { view, .. } => view,
         FrameNode::View { view, .. } | FrameNode::ViewOverlay { view, .. } => Some(view),
         FrameNode::PostProcess { view, .. } => view,
-        FrameNode::ClearTransparent | FrameNode::BlitScene | FrameNode::Overlay(_) => None,
+        FrameNode::ClearTransparent
+        | FrameNode::PresentSrgb
+        | FrameNode::BlitScene
+        | FrameNode::Overlay(_) => None,
     }
 }
 

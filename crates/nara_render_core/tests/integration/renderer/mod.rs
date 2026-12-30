@@ -1362,3 +1362,54 @@ fn persistent_pipeline_cache_round_trips_and_hits_on_vulkan() {
     assert_eq!(warm_stats.hits, 1);
     let _warm_pipeline = build_pipeline(&warm);
 }
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn immutable_unorm_window_encodes_linear_gray_after_graph_admission() {
+    use nara_render_core::gpu::RenderMemoryBudget;
+    let mut renderer = gpu();
+    let gpu = renderer.context().clone();
+    let extent = Extent2d::new(8, 8).unwrap();
+    let mut world = World::new();
+    let packet = window_packet(extent, None, Color::rgb(0.5, 0.18, 0.0));
+    let input = RenderInput::capture(&world, packet);
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let texture = gpu.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("nara_test_immutable_unorm"),
+        size: size(extent),
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&Default::default());
+    let target = RenderTargetView {
+        view: &view,
+        format,
+        extent,
+    };
+    world.insert_resource(RenderMemoryBudget {
+        max_active_texture_bytes: Some(255),
+        ..Default::default()
+    });
+    let before = renderer.texture_cache_stats();
+    assert!(matches!(
+        renderer.render_to_view(&world, &input, target),
+        Err(WgpuRenderError::ByteBudget {
+            requested: 256,
+            limit: 255,
+            ..
+        })
+    ));
+    assert_eq!(renderer.texture_cache_stats(), before);
+    world
+        .resource_mut::<RenderMemoryBudget>()
+        .max_active_texture_bytes = Some(256);
+    renderer.render_to_view(&world, &input, target).unwrap();
+    for [r, g, b, a] in read(gpu.device(), gpu.queue(), &texture, extent) {
+        assert!(r.abs_diff(188) <= 1 && g.abs_diff(118) <= 1, "{r}, {g}");
+        assert_eq!([b, a], [0, 255]);
+    }
+}

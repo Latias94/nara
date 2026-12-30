@@ -681,7 +681,10 @@ impl OffscreenRunner {
         let outcome = runner
             .runtime
             .with_driver_scope(|scope| {
-                scope.with_world_mut(|world| configure(&mut runner.renderer, world))
+                scope.with_world_mut(|world| {
+                    crate::install_render_config(world, runner.renderer.context());
+                    configure(&mut runner.renderer, world)
+                })
             })
             .map_err(OffscreenRunnerError::from)?;
         if let Some(fault) = outcome.post_operation_fault {

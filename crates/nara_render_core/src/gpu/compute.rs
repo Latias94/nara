@@ -470,22 +470,31 @@ impl ComputePipelineSpec<'_> {
             };
             counts[counter] += 1;
         }
-        for (count, maximum) in counts.into_iter().zip([
-            limits.max_storage_buffers_per_shader_stage,
-            limits.max_uniform_buffers_per_shader_stage,
-            limits.max_sampled_textures_per_shader_stage,
-            limits.max_storage_textures_per_shader_stage,
-            limits.max_samplers_per_shader_stage,
-        ]) {
-            if count > maximum {
-                return Err(WgpuRenderError::Capacity("compute stage bindings"));
-            }
-        }
-        let max_buffers = limits.max_buffers_and_acceleration_structures_per_shader_stage;
-        // Browser contexts zero native-only limits after negotiating their device descriptor.
-        if max_buffers != 0 && counts[0] + counts[1] > max_buffers {
-            return Err(WgpuRenderError::Capacity("compute buffers"));
-        }
+        let [
+            storage_buffers,
+            uniform_buffers,
+            sampled_textures,
+            storage_textures,
+            samplers,
+        ] = counts;
+        let stage = super::StageRequirements {
+            storage_buffers,
+            uniform_buffers,
+            sampled_textures,
+            storage_textures,
+            samplers,
+        };
+        stage
+            .check(&super::device_capability_limits(
+                &limits,
+                wgpu::DownlevelFlags::COMPUTE_SHADERS,
+            ))
+            .map_err(|error| {
+                WgpuRenderError::Capacity(match error.limit {
+                    super::StageLimit::CombinedBuffers => "compute buffers",
+                    _ => "compute stage bindings",
+                })
+            })?;
         Ok(ReflectedComputeEntry {
             workgroup_size: size,
             #[cfg(feature = "shader-reflect")]

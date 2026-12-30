@@ -16,6 +16,10 @@ impl<'a> GraphBindings<'a> {
         }
     }
 
+    pub fn composite_target(self) -> Result<RenderTargetView<'a>, WgpuRenderError> {
+        Ok(self.bind(self.plan.declaration.composite_target)?.target)
+    }
+
     pub fn scene_target(self) -> Result<RenderTargetView<'a>, WgpuRenderError> {
         Ok(self.bind(self.plan.declaration.scene)?.target)
     }

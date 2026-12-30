@@ -423,6 +423,38 @@ impl SceneComposite {
         }
     }
 
+    pub(super) fn present_srgb(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        source: RenderTargetView<'_>,
+        target: RenderTargetView<'_>,
+    ) {
+        let native = self
+            .native
+            .get_or_insert_with(|| NativePostProcess::new(context.device));
+        let pipeline = native.presentation.entry(target.format).or_insert_with(|| {
+            let shader = context
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("nara_present_srgb"),
+                    source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::PRESENT_SRGB.into()),
+                });
+            FullscreenPipeline::new(
+                context.device,
+                &shader,
+                &native.bindings.layouts.sample,
+                target.format,
+                "nara_present_srgb",
+                ["vs_main", "fs_present"],
+                None,
+                context.pipeline_cache(),
+            )
+        });
+        let source = native.bindings.texture(context, source.view);
+        pipeline.draw_to(context.encoder, target.view, &[&source]);
+        context.record_draw_calls(1);
+    }
+
     pub(super) fn record(
         &mut self,
         context: &mut RenderPassContext<'_>,
@@ -561,6 +593,7 @@ struct NativePostProcess {
     device: wgpu::Device,
     shader: wgpu::ShaderModule,
     bloom: BloomPipelines,
+    presentation: HashMap<wgpu::TextureFormat, FullscreenPipeline>,
     copies: HashMap<(wgpu::TextureFormat, bool), FullscreenPipeline>,
     composites: HashMap<(wgpu::TextureFormat, CompositeKind, bool), FullscreenPipeline>,
     bindings: PostProcessBindings,
@@ -576,6 +609,7 @@ impl NativePostProcess {
                 source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::POST_PROCESS.into()),
             }),
             bloom: BloomPipelines::default(),
+            presentation: HashMap::new(),
             copies: HashMap::new(),
             composites: HashMap::new(),
             bindings: PostProcessBindings::new(device),

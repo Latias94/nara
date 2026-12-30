@@ -14,6 +14,7 @@ pub(super) fn array_features() -> Features {
 /// Independent material submission capabilities of the opened device.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct MaterialSubmissionCaps {
+    pub contract: super::GpuShaderContract,
     pub texture_binding_array: bool,
     pub max_texture_binding_array_elements: u32,
     pub max_sampler_binding_array_elements: u32,
@@ -39,6 +40,7 @@ impl MaterialSubmissionCaps {
         let samplers = limits.max_binding_array_sampler_elements_per_shader_stage;
         let arrays = features.contains(array_features()) && textures > 0 && samplers > 0;
         Self {
+            contract: Default::default(),
             texture_binding_array: arrays,
             max_texture_binding_array_elements: if arrays { textures } else { 0 },
             max_sampler_binding_array_elements: if arrays { samplers } else { 0 },
@@ -62,6 +64,10 @@ impl MaterialSubmissionCaps {
     }
 }
 
+pub(super) fn material_features() -> Features {
+    array_features() | Features::INDIRECT_FIRST_INSTANCE | Features::MULTI_DRAW_INDIRECT_COUNT
+}
+
 #[cfg(not(target_family = "wasm"))]
 pub(super) fn negotiate_native_material_submission(
     info: &wgpu::AdapterInfo,
@@ -69,17 +75,16 @@ pub(super) fn negotiate_native_material_submission(
     available: &Limits,
     flags: wgpu::DownlevelFlags,
     disabled: bool,
-    features: &mut Features,
+    required: Features,
     limits: &mut Limits,
-) {
+) -> Features {
     let arrays = array_features();
-    let indirect = Features::INDIRECT_FIRST_INSTANCE | Features::MULTI_DRAW_INDIRECT_COUNT;
-    features.remove(arrays | indirect);
-    let native = !disabled && !super::is_downlevel(flags, available);
+    let mut features = required | (supported - material_features());
+    let native = !disabled && !super::lacks_compute_storage(flags, available);
     if native {
-        *features |= supported & Features::INDIRECT_FIRST_INSTANCE;
+        features |= supported & Features::INDIRECT_FIRST_INSTANCE;
         if super::supports_safe_multi_draw_indirect_count(info) {
-            *features |= supported & Features::MULTI_DRAW_INDIRECT_COUNT;
+            features |= supported & Features::MULTI_DRAW_INDIRECT_COUNT;
         }
     }
     // Bound descriptor allocation and Metal's per-resource residency work.
@@ -90,15 +95,13 @@ pub(super) fn negotiate_native_material_submission(
         && textures >= MIN_TEXTURE_BINDING_ARRAY_ELEMENTS
         && samplers >= MIN_SAMPLER_BINDING_ARRAY_ELEMENTS
     {
-        *features |= arrays;
+        features |= arrays;
         limits.max_binding_array_elements_per_shader_stage = limits
             .max_binding_array_elements_per_shader_stage
             .max(textures.min(MAX_TEXTURE_BINDING_ARRAY_ELEMENTS));
         limits.max_binding_array_sampler_elements_per_shader_stage = limits
             .max_binding_array_sampler_elements_per_shader_stage
             .max(samplers.min(MAX_SAMPLER_BINDING_ARRAY_ELEMENTS));
-    } else {
-        limits.max_binding_array_elements_per_shader_stage = 0;
-        limits.max_binding_array_sampler_elements_per_shader_stage = 0;
     }
+    features
 }

@@ -453,14 +453,13 @@ fn material_submission_is_orthogonal_and_bounded() {
             PlatformTier::Desktop,
         );
         limits.max_binding_array_elements_per_shader_stage = custom;
-        let mut features = F::TIMESTAMP_QUERY;
-        submission::negotiate_native_material_submission(
+        let features = submission::negotiate_native_material_submission(
             info,
             supported,
             &available,
             flags,
             disabled,
-            &mut features,
+            F::TIMESTAMP_QUERY,
             &mut limits,
         );
         assert!(features.contains(F::TIMESTAMP_QUERY));
@@ -525,7 +524,7 @@ fn material_submission_is_orthogonal_and_bounded() {
         }
         for (flags, disabled) in [(DownlevelFlags::empty(), false), (compute, true)] {
             assert_eq!(
-                negotiate(&gpu, all, 16, flags, disabled, 32),
+                negotiate(&gpu, all, 16, flags, disabled, 0),
                 MaterialSubmissionCaps::default()
             );
         }
@@ -552,4 +551,249 @@ fn force_tier_only_accepts_auto_or_one() {
             matches!(parse_force_tier(Ok(value)), Err(WgpuRenderError::Device(message)) if message == "NARA_WGPU_FORCE_TIER must be 1 or unset")
         );
     }
+}
+
+#[test]
+fn synthetic_adapter_matrix_admits_exact_stage_layouts() {
+    use crate::gpu::{
+        PipelineRequirementViolation, PipelineRequirements, PipelineStage, StageLimit,
+        StageRequirements,
+    };
+    use GpuShaderContract::*;
+    use wgpu::{Backend, DownlevelFlags as Flags, Limits};
+    for (name, buffers, storage, sampled, mrt, expected) in [
+        ("Restricted-1", 1, 1, 8, 1, Restricted),
+        ("Restricted-2", 2, 1, 16, 2, Restricted),
+        ("Mali-like-3", 3, 2, 16, 3, Restricted),
+        ("Mobile-4", 4, 2, 16, 4, Restricted),
+        ("Native-6", 6, 2, 16, 4, Restricted),
+        ("Native-7", 7, 2, 16, 4, Restricted),
+        ("Portable-Core", 8, 4, 16, 8, PortableWebGpu),
+        ("Native-High", 16, 8, 32, 8, Native),
+    ] {
+        let available = Limits {
+            max_storage_buffers_per_shader_stage: buffers,
+            max_storage_textures_per_shader_stage: storage,
+            max_sampled_textures_per_shader_stage: sampled,
+            max_color_attachments: mrt,
+            ..Default::default()
+        };
+        let flags = Flags::all();
+        let limits = resolve_device_limits_from_parts(
+            &available,
+            flags,
+            Backend::Vulkan,
+            PlatformTier::Desktop,
+        );
+        assert!(limits.check_limits(&available), "{name}");
+        assert_eq!(
+            limits.max_storage_buffers_per_shader_stage, buffers,
+            "{name}"
+        );
+        assert_eq!(
+            limits.max_storage_textures_per_shader_stage, storage,
+            "{name}"
+        );
+        assert_eq!(
+            limits.max_sampled_textures_per_shader_stage, sampled,
+            "{name}"
+        );
+        assert_eq!(limits.max_color_attachments, mrt, "{name}");
+        let caps = GpuCapabilitiesSummary::derive(
+            flags,
+            &limits,
+            wgpu::Features::empty(),
+            false,
+            true,
+            None,
+        );
+        assert_eq!(caps.contract(), expected, "{name}");
+        let strict = resolve_device_limits_for_contract(
+            &available,
+            flags,
+            Backend::Vulkan,
+            PortableWebGpu,
+            true,
+        );
+        if expected == Restricted {
+            assert!(
+                matches!(strict, Err(WgpuRenderError::Device(message)) if message.contains("max_storage_buffers_per_shader_stage") && message.contains("max_color_attachments") && message.contains("max_storage_textures_per_shader_stage")),
+                "{name}"
+            );
+        } else {
+            assert_eq!(strict.unwrap(), Limits::default());
+        }
+        for required in [0, 3, 4, 7, 8] {
+            let layout = PipelineRequirements {
+                fragment: StageRequirements {
+                    storage_buffers: required,
+                    sampled_textures: if required >= 7 { 14 } else { 4 },
+                    samplers: 2,
+                    uniform_buffers: 1,
+                    ..Default::default()
+                },
+                bind_groups: 4,
+                color_attachments: 1,
+                color_bytes_per_sample: 8,
+                ..Default::default()
+            };
+            let result = layout.check_against_device(&limits, flags);
+            if required <= buffers {
+                result.unwrap();
+            } else {
+                let Err(PipelineRequirementViolation::Stage(PipelineStage::Fragment, error)) =
+                    result
+                else {
+                    panic!("{name}: {result:?}")
+                };
+                assert_eq!(
+                    (error.limit, error.required, error.available),
+                    (StageLimit::StorageBuffers, required, buffers)
+                );
+            }
+        }
+        let excess = PipelineRequirements {
+            color_attachments: mrt + 1,
+            ..Default::default()
+        };
+        assert!(matches!(
+            excess.check_against_device(&limits, flags),
+            Err(PipelineRequirementViolation::ColorAttachments { .. })
+        ));
+    }
+}
+
+#[test]
+fn stage_flags_and_non_binding_limits_are_independent() {
+    use crate::gpu::{PipelineRequirementViolation as Error, PipelineRequirements};
+    use wgpu::{Backend, DownlevelFlags as Flags, Limits};
+    for (flag, error) in [
+        (Flags::VERTEX_STORAGE, Error::VertexStorage),
+        (Flags::FRAGMENT_STORAGE, Error::FragmentStorage),
+        (Flags::COMPUTE_SHADERS, Error::Compute),
+    ] {
+        let flags = Flags::all() - flag;
+        let layout = PipelineRequirements {
+            requires_vertex_storage: true,
+            requires_fragment_storage: true,
+            requires_compute: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            layout.check_against_device(&Limits::default(), flags),
+            Err(error)
+        );
+        assert!(
+            resolve_device_limits_for_contract(
+                &Limits::default(),
+                flags,
+                Backend::Vulkan,
+                GpuShaderContract::PortableWebGpu,
+                true
+            )
+            .is_err()
+        );
+    }
+    for dimension in [2048, 4096, 8192, 16384] {
+        let available = Limits {
+            max_texture_dimension_2d: dimension,
+            max_samplers_per_shader_stage: 7,
+            max_uniform_buffers_per_shader_stage: 6,
+            max_compute_workgroup_size_x: 64,
+            max_compute_workgroups_per_dimension: 1024,
+            max_dynamic_storage_buffers_per_pipeline_layout: 1,
+            max_buffer_size: 64 << 20,
+            max_storage_buffer_binding_size: 32 << 20,
+            min_uniform_buffer_offset_alignment: 512,
+            max_color_attachment_bytes_per_sample: 16,
+            ..Default::default()
+        };
+        for tier in [PlatformTier::Desktop, PlatformTier::WasmStandard] {
+            let limits =
+                resolve_device_limits_from_parts(&available, Flags::all(), Backend::Vulkan, tier);
+            assert!(limits.check_limits(&available));
+            assert_eq!(
+                limits.max_texture_dimension_2d,
+                dimension.min(PlatformLimitProfile::for_tier(tier).max_texture_dimension_2d)
+            );
+        }
+    }
+}
+
+#[test]
+fn msaa_color_requires_resolve_while_depth_only_needs_samples() {
+    use wgpu::{TextureFormat as F, TextureFormatFeatureFlags as Flags};
+    let samples = Flags::MULTISAMPLE_X4;
+    assert!(!supports_format_msaa_4x(F::Rgba16Float, samples));
+    assert!(supports_format_msaa_4x(F::Depth32Float, samples));
+    assert!(supports_format_msaa_4x(
+        F::Rgba16Float,
+        samples | Flags::MULTISAMPLE_RESOLVE
+    ));
+    assert!(!supports_format_msaa_4x(
+        F::Rgba16Float,
+        Flags::MULTISAMPLE_RESOLVE
+    ));
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[test]
+fn budget_recommendation_and_customization_use_opened_device_facts() {
+    use crate::gpu::RenderBudgetPreset::*;
+    use wgpu::{Backend, DeviceType};
+    let mut facts = AdapterFacts {
+        info: adapter(Backend::BrowserWebGpu, DeviceType::DiscreteGpu, "", ""),
+        limits: Default::default(),
+        features: Default::default(),
+        downlevel: Default::default(),
+        transient_saves_memory: true,
+        contract: GpuShaderContract::PortableWebGpu,
+    };
+    assert_eq!(recommended_budget_preset(&facts), BalancedUma);
+    facts.info.backend = Backend::Vulkan;
+    assert_eq!(recommended_budget_preset(&facts), Desktop);
+    facts.info.device_type = DeviceType::IntegratedGpu;
+    assert_eq!(recommended_budget_preset(&facts), BalancedUma);
+    facts.info.device_type = DeviceType::Other;
+    assert_eq!(recommended_budget_preset(&facts), CompactTbdr);
+    let hook = RenderConfigCustomizer(Arc::new(|facts, config| {
+        assert_eq!(facts.contract, GpuShaderContract::PortableWebGpu);
+        config.memory.max_total_ui_atlas_bytes = Some(42);
+        config.quality = nara_render_settings::RenderQualityTier::Ultra;
+    }));
+    let config = facts.resolve_config(Some(&hook));
+    assert_eq!(config.memory.max_total_ui_atlas_bytes, Some(42));
+    assert_eq!(
+        config.quality,
+        nara_render_settings::RenderQualityTier::Ultra
+    );
+}
+
+#[test]
+fn mandatory_features_survive_disabled_native_submission_or_fail_explicitly() {
+    use wgpu::{Backend, DeviceType, Features as F, Limits};
+    let info = adapter(Backend::Vulkan, DeviceType::DiscreteGpu, "", "");
+    let requirements = GpuDeviceRequirements {
+        required_features: F::INDIRECT_FIRST_INSTANCE | F::TEXTURE_BINDING_ARRAY,
+        ..Default::default()
+    };
+    let required = requirements.required_features;
+    let available = Limits::default();
+    let mut limits = available.clone();
+    assert!(validate_native_request(&info, required, F::empty(), &limits).is_err());
+    validate_native_request(&info, required, required, &limits).unwrap();
+    let negotiated = submission::negotiate_native_material_submission(
+        &info,
+        requirements.optional_features & required,
+        &available,
+        wgpu::DownlevelFlags::all(),
+        true,
+        required,
+        &mut limits,
+    );
+    assert_eq!(negotiated, required);
+    let cpu = adapter(Backend::Vulkan, DeviceType::Cpu, "lavapipe", "");
+    assert!(
+        validate_native_request(&cpu, F::MULTI_DRAW_INDIRECT_COUNT, F::all(), &limits).is_err()
+    );
 }

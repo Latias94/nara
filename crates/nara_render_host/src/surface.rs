@@ -290,6 +290,7 @@ impl DesktopSurface {
             requested,
             maximum,
             cfg!(target_family = "wasm"),
+            context.adapter().get_downlevel_capabilities().flags,
         )
         .ok_or(SurfaceError::Unsupported)?;
         context.check_device_health(&owner)?;
@@ -299,7 +300,7 @@ impl DesktopSurface {
             epoch: context.epoch(),
             extent,
             requested,
-            format: config.format.add_srgb_suffix(),
+            format: surface_view_format(&config),
             present_mode: config.present_mode,
         });
         Ok(true)
@@ -471,17 +472,31 @@ pub(crate) fn acquisition_boundary<'hub>(
     Ok(lease.ready().map(|current| (current, owner)))
 }
 
+fn surface_view_format(config: &wgpu::SurfaceConfiguration) -> wgpu::TextureFormat {
+    config
+        .view_formats
+        .first()
+        .copied()
+        .unwrap_or(config.format)
+}
+
 fn configuration(
     caps: &wgpu::SurfaceCapabilities,
     extent: Extent2d,
     requested: PresentMode,
     maximum: u32,
     browser: bool,
+    flags: wgpu::DownlevelFlags,
 ) -> Option<wgpu::SurfaceConfiguration> {
     if extent.is_empty() || extent.width > maximum || extent.height > maximum {
         return None;
     }
-    let format = *caps.formats.first()?;
+    let format = caps
+        .formats
+        .iter()
+        .copied()
+        .find(wgpu::TextureFormat::is_srgb)
+        .or_else(|| caps.formats.first().copied())?;
     let first_mode = *caps.present_modes.first()?;
     let requested = match requested {
         PresentMode::AutoVsync => wgpu::PresentMode::AutoVsync,
@@ -512,7 +527,9 @@ fn configuration(
         desired_maximum_frame_latency: 2,
         present_mode,
         alpha_mode: wgpu::CompositeAlphaMode::Auto,
-        view_formats: if format != format.add_srgb_suffix() {
+        view_formats: if flags.contains(wgpu::DownlevelFlags::SURFACE_VIEW_FORMATS)
+            && format != format.add_srgb_suffix()
+        {
             vec![format.add_srgb_suffix()]
         } else {
             vec![]

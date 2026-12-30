@@ -7,6 +7,34 @@ pub use capture::{ExternalCaptureController, ExternalCaptureGuard};
 
 #[cfg(all(feature = "wgpu", not(target_family = "wasm")))]
 pub mod pipelined;
+#[cfg(feature = "wgpu")]
+pub use nara_render_core::gpu::{AdapterFacts, RenderConfigCustomizer, ResolvedRenderConfig};
+
+/// Install adapter defaults and retain explicit game settings across device recovery.
+#[cfg(feature = "wgpu")]
+pub fn install_render_config(world: &mut nara_ecs::World, gpu: &nara_render_core::gpu::GpuContext) {
+    apply_render_config(world, &gpu.adapter_facts());
+}
+
+#[cfg(feature = "wgpu")]
+fn apply_render_config(world: &mut nara_ecs::World, facts: &AdapterFacts) {
+    let config = facts.resolve_config(world.get_resource());
+    let previous = world.get_resource::<ResolvedRenderConfig>().copied();
+    if world
+        .get_resource()
+        .is_none_or(|m| Some(*m) == previous.map(|old| old.memory))
+    {
+        world.insert_resource(config.memory);
+    }
+    if world
+        .get_resource()
+        .is_none_or(|q| Some(*q) == previous.map(|old| old.quality))
+    {
+        world.insert_resource(config.quality);
+    }
+    world.insert_resource(config);
+}
+
 mod startup;
 pub use startup::{StartupPhase, StartupProgress};
 

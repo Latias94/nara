@@ -635,10 +635,14 @@ impl PhysicalImageRevision {
 }
 
 /// Per-renderer GPU residency and upload budgets, sampled each submission.
-/// An active window surface can raise the idle budget to cover its attachment footprint.
+/// Idle texture retention is capped independently of surface size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Resource)]
 pub struct RenderMemoryBudget {
     pub idle_texture_budget_bytes: u64,
+    /// Physical backing for graph slots in one submission. None disables byte admission.
+    pub max_active_texture_bytes: Option<u64>,
+    /// Aggregate glyph atlas ceiling across UI surfaces, reserved for the UI allocator.
+    pub max_total_ui_atlas_bytes: Option<u64>,
     /// Optional cap on simultaneously active transient render textures. `None` (default,
     /// matching Bevy/Godot) scales naturally with viewports and in-flight frames up to the
     /// engine safety limit.
@@ -666,7 +670,7 @@ pub struct RenderMemoryBudget {
 
 impl Default for RenderMemoryBudget {
     fn default() -> Self {
-        Self::desktop()
+        Self::for_tier(PlatformTier::Desktop)
     }
 }
 
@@ -678,11 +682,14 @@ impl RenderMemoryBudget {
     pub const DEFAULT_DESKTOP_FRAME_RING_SLOTS: usize = 128;
     pub const DEFAULT_DESKTOP_SCALAR_ATLAS_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 
-    /// Desktop defaults: generous residency limits preserving existing desktop behavior.
+    /// Explicit high-retention desktop policy for reusing a full 4K MSAA working set.
+    /// The standard Desktop preset instead caps idle retention at 256 MiB.
     #[must_use]
     pub const fn desktop() -> Self {
         Self {
-            idle_texture_budget_bytes: Self::DEFAULT_IDLE_BUDGET_BYTES,
+            idle_texture_budget_bytes: 1024 << 20,
+            max_active_texture_bytes: Some(768 << 20),
+            max_total_ui_atlas_bytes: Some(64 << 20),
             max_active_textures: None,
             staging_bytes_per_frame: None,
             max_history_pairs: None,
@@ -702,6 +709,8 @@ impl RenderMemoryBudget {
         const MIB: u64 = 1024 * 1024;
         Self {
             idle_texture_budget_bytes: 128 * MIB,
+            max_active_texture_bytes: Some(288 << 20),
+            max_total_ui_atlas_bytes: Some(24 << 20),
             max_active_textures: None,
             staging_bytes_per_frame: Some(8 * 1024 * 1024),
             max_history_pairs: Some(128),
@@ -721,6 +730,8 @@ impl RenderMemoryBudget {
         const MIB: u64 = 1024 * 1024;
         Self {
             idle_texture_budget_bytes: 64 * MIB,
+            max_active_texture_bytes: Some(96 << 20),
+            max_total_ui_atlas_bytes: Some(8 << 20),
             max_active_textures: None,
             staging_bytes_per_frame: Some(4 * 1024 * 1024),
             max_history_pairs: Some(64),
@@ -740,6 +751,8 @@ impl RenderMemoryBudget {
         const MIB: u64 = 1024 * 1024;
         Self {
             idle_texture_budget_bytes: 32 * MIB,
+            max_active_texture_bytes: Some(32 << 20),
+            max_total_ui_atlas_bytes: Some(4 << 20),
             max_active_textures: None,
             staging_bytes_per_frame: Some(4 * 1024 * 1024),
             max_history_pairs: Some(16),
@@ -756,10 +769,8 @@ impl RenderMemoryBudget {
     #[must_use]
     pub const fn for_tier(tier: PlatformTier) -> Self {
         match tier {
-            PlatformTier::Desktop => Self::desktop(),
-            PlatformTier::WasmStandard => Self::wasm_standard(),
-            PlatformTier::WasmConstrained => Self::wasm_constrained(),
             PlatformTier::MinimalTest => Self::minimal_test(),
+            _ => Self::for_preset(crate::RuntimeRenderProfile::for_tier(tier).budget),
         }
     }
 
@@ -808,9 +819,13 @@ impl RenderMemoryBudget {
         }
     }
 
+    /// Scale larger pools for the biggest window, always within the configured ceiling.
+    #[must_use]
     pub fn for_surfaces(self, max_pixels: u64) -> u64 {
-        self.idle_texture_budget_bytes
-            .max(max_pixels.saturating_mul(128))
+        let target = max_pixels
+            .saturating_mul(128)
+            .max(Self::DEFAULT_IDLE_BUDGET_BYTES);
+        target.min(self.idle_texture_budget_bytes)
     }
 }
 

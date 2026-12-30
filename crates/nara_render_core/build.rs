@@ -5,6 +5,7 @@ use nara_shader_build::build::{
 };
 
 const SHADERS: &[BuiltinShader] = &[
+    BuiltinShader::stock("PRESENT_SRGB", "present"),
     BuiltinShader::stock("CANVAS", "post::canvas"),
     BuiltinShader::stock("POST_PROCESS", "post::composite"),
     BuiltinShader::stock("DEBUG_LINES", "core::debug_lines"),
@@ -15,7 +16,7 @@ const SHADERS: &[BuiltinShader] = &[
 
 fn main() -> Result<(), Box<dyn Error>> {
     let shaders = dependency_shaders_dir("DEP_NARA_RENDER_SHADERS_SHADERS_DIR")?;
-    let resolver = MultiRootResolver::new([shaders.clone()]);
+    let resolver = MultiRootResolver::new(["shaders".into(), shaders.clone()]);
     let out = write_builtins(&resolver, SHADERS)?;
     if cfg!(feature = "shader-wesl") {
         // Keep build-time isolation validation for the helpers embedded by nara_render_shaders.

@@ -542,3 +542,20 @@ fn isolated_camera_seed_survives_only_a_declared_load() {
         assert_eq!(compiled.slot(layer), compiled.slot(next));
     }
 }
+
+#[test]
+fn srgb_transfer_is_only_applied_to_unorm_windows() {
+    use wgpu::TextureFormat::*;
+    for format in [Bgra8Unorm, Rgba8Unorm] {
+        assert_eq!(
+            presentation_intermediate(true, format),
+            Some(Rgba8UnormSrgb)
+        );
+        assert_eq!(
+            presentation_intermediate(true, format.add_srgb_suffix()),
+            None
+        );
+        assert_eq!(presentation_intermediate(false, format), None);
+    }
+    assert_eq!(presentation_intermediate(true, Rgba16Float), None);
+}

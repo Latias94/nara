@@ -2,13 +2,29 @@ use super::*;
 
 /// One texture for each image output or exclusive slot, plus the largest working set of
 /// each reusable descriptor across the sequential target graphs.
+#[derive(Default)]
 struct SubmissionLeases {
+    backing_bytes: u64,
     reusable: Vec<PooledTextureDescriptor>,
     count: usize,
 }
 
 impl SubmissionLeases {
-    fn include_target(&mut self, slots: &[PooledTextureDescriptor]) {
+    fn check_backing(&self, budget: Option<u64>) -> Result<(), WgpuRenderError> {
+        if let Some(limit) = budget
+            && self.backing_bytes > limit
+        {
+            return Err(WgpuRenderError::ByteBudget {
+                resource: "active render graph attachments",
+                requested: self.backing_bytes,
+                used: 0,
+                limit,
+            });
+        }
+        Ok(())
+    }
+
+    fn include_target(&mut self, slots: &[PooledTextureDescriptor], memoryless: bool) {
         let mut remaining = self.reusable.len();
         for slot in slots {
             let descriptor = slot.normalized();
@@ -25,6 +41,9 @@ impl SubmissionLeases {
                 self.reusable.push(descriptor);
             }
             self.count += 1;
+            self.backing_bytes = self
+                .backing_bytes
+                .saturating_add(descriptor.backing_bytes(memoryless));
         }
     }
 }
@@ -401,10 +420,7 @@ impl Renderer {
             .collect();
         let frames: Vec<_> = jobs.iter().map(|(frame, _)| frame.packet()).collect();
         self.passes.begin_view_frame(world, &frames);
-        let mut leases = SubmissionLeases {
-            reusable: Vec::new(),
-            count: 0,
-        };
+        let mut leases = SubmissionLeases::default();
         // Validate every graph, submission field update, and the combined lease budget before
         // acquiring any swapchain surface texture, preparing overlays, or recording commands.
         self.plans.ensure_capacity(jobs.len());
@@ -435,7 +451,10 @@ impl Renderer {
                 match &plan {
                     TargetPlan::Graph(graph) => {
                         leases.count += usize::from(target.is_none());
-                        leases.include_target(graph.graph.slot_descriptors());
+                        leases.include_target(
+                            graph.graph.slot_descriptors(),
+                            context.transient_saves_memory(),
+                        );
                     }
                     TargetPlan::Producer(plan) => {
                         leases.count = leases
@@ -447,6 +466,10 @@ impl Renderer {
                 }
                 plans.push(plan);
             }
+            let budget = world
+                .get_resource::<RenderMemoryBudget>()
+                .unwrap_or(&self.memory_budget);
+            leases.check_backing(budget.max_active_texture_bytes)?;
             self.resources.textures.check_available(leases.count)?;
             self.resources.plan_history(
                 context,
@@ -1254,4 +1277,39 @@ fn threading_reports_actual_encoder_work_and_platform_fallbacks() {
     assert_eq!(status.parallel_encoders, 3);
     assert_eq!(status.pipelined_depth, 0);
     assert_eq!(status.fallback_reason, None);
+}
+
+#[test]
+fn graph_backing_admission_precedes_checkout_and_counts_physical_slots_once() {
+    use wgpu::{TextureFormat, TextureUsages};
+    let mut color =
+        PooledTextureDescriptor::target(Extent2d::new(64, 32).unwrap(), TextureFormat::Rgba16Float);
+    color.mip_level_count = 2;
+    let transient = PooledTextureDescriptor {
+        mip_level_count: 1,
+        sample_count: 4,
+        usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TRANSIENT_ATTACHMENT,
+        ..color
+    };
+    let mut leases = SubmissionLeases::default();
+    leases.include_target(&[color, transient], true);
+    leases.include_target(&[color, color], true);
+    assert_eq!(leases.count, 3);
+    assert_eq!(transient.backing_bytes(true), 0);
+    assert_eq!(transient.backing_bytes(false), 65536);
+    assert!(matches!(
+        leases.check_backing(Some(40959)),
+        Err(WgpuRenderError::ByteBudget {
+            requested: 40960,
+            used: 0,
+            limit: 40959,
+            ..
+        })
+    ));
+    leases.check_backing(Some(40960)).unwrap();
+    leases.check_backing(None).unwrap();
+    color.usage |= TextureUsages::COPY_DST;
+    leases.include_target(&[color], true);
+    leases.include_target(&[color], true);
+    assert_eq!(leases.backing_bytes, 81920);
 }
