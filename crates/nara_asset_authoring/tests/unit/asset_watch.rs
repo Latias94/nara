@@ -308,7 +308,7 @@ fn watch_suffix_tracks_real_directory_identity_with_missing_children() {
         .is_same_directory(&nara_core::fs::SafeDir::open_root(&other).unwrap())
         .unwrap();
     let result = directory_suffix(&other.join("missing/assets"), &root);
-    assert_eq!(result.is_ok(), same);
+    assert_eq!(result.ok(), same.then(|| PathBuf::from("missing/assets")));
     assert_eq!(
         directory_suffix(&root.join("missing/assets"), &root).unwrap(),
         Path::new("missing/assets")

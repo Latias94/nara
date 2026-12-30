@@ -265,6 +265,21 @@ impl ProjectImports {
 }
 
 impl ProjectMount {
+    /// Call after the final import. Returns false while the last cache sweep
+    /// is in progress. Dropping the mount also schedules the drain.
+    #[cfg(feature = "cook")]
+    pub fn poll_cache_shutdown(&self) -> bool {
+        let Some(cache) = self
+            .imports
+            .as_ref()
+            .and_then(|imports| imports.disk.as_ref())
+        else {
+            return true;
+        };
+        cache.gc.drain();
+        cache.gc.poll_close()
+    }
+
     /// The declared primary kind is available without opening the source or starting an import.
     pub fn declared_primary_kind(&self, id: AssetId) -> Option<nara_asset_core::NpakEntryKind> {
         let database = self.database();

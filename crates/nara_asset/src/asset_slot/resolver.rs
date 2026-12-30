@@ -43,11 +43,14 @@ impl<T: Asset> AssetResolver<T> {
             handle.is_none_or(|handle| {
                 states
                     .and_then(|states| states.state(handle.id()))
-                    .is_none_or(|state| {
-                        state
-                            .published_value(Some(assets.slot_revision(handle)))
-                            .is_some()
-                    })
+                    .map_or_else(
+                        || handle.id().is_anonymous() && matches!(slot, Some(AssetSlot::Handle(_))),
+                        |state| {
+                            state
+                                .published_value(Some(assets.slot_revision(handle)))
+                                .is_some()
+                        },
+                    )
             })
         });
         nara_asset_formats::resolve_slot(

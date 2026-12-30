@@ -35,7 +35,8 @@ pub use residency::*;
 pub use server::{AssetError, AssetIdentityAccess, AssetServer};
 
 pub use dependency::{
-    AssetDependencyEdge, AssetDependencyGraph, AssetDependencyKind, AssetLease, AssetLeaseRegistry,
+    AssetDependencyEdge, AssetDependencyGraph, AssetDependencyKind, AssetLease,
+    AssetLeaseReadGuard, AssetLeaseRegistry,
 };
 pub use nara_core::source::{
     AssetId, AssetPath, AssetPathError, AssetPathScope, AssetProductIdentityError, AssetProductRef,

@@ -51,7 +51,7 @@ pub struct ImportCacheGcReport {
 
 // Maintain eviction order while visiting, so shutdown never waits for a
 // whole-directory sort under the coordination lock. Staging files come first.
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct EvictionKey {
     bundle: bool,
     modified: SystemTime,
@@ -86,6 +86,16 @@ impl Candidates {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct IdleCursor(Option<EvictionKey>);
+
+#[cfg(feature = "runtime")]
+pub(crate) enum IdleProgress {
+    Contended,
+    MoreWorkPending,
+    Complete,
+}
+
 impl ImportCache {
     /// Reclaims abandoned staging files and evicts expired, then oldest bundles. Returns an
     /// empty report when another cache operation holds the coordination lock.
@@ -100,17 +110,25 @@ impl ImportCache {
         let Some(directory) = missing_as_none(self.directory(false))? else {
             return Ok(Some(ImportCacheGcReport::default()));
         };
-        try_prune_directory(directory, policy, None)
+        try_prune_directory(directory, policy, None, &mut IdleCursor::default())
     }
 
+    #[cfg(feature = "runtime")]
     pub(crate) fn try_prune_idle(
         &self,
+        cursor: &mut IdleCursor,
         stop: &mut dyn FnMut() -> bool,
-    ) -> io::Result<Option<ImportCacheGcReport>> {
+    ) -> io::Result<IdleProgress> {
         let Some(directory) = missing_as_none(self.directory(false))? else {
-            return Ok(Some(ImportCacheGcReport::default()));
+            return Ok(IdleProgress::Complete);
         };
-        try_prune_directory(directory, self.gc_policy(), Some(stop))
+        Ok(
+            match try_prune_directory(directory, self.gc_policy(), Some(stop), cursor)? {
+                None => IdleProgress::Contended,
+                Some(_) if cursor.0.is_some() => IdleProgress::MoreWorkPending,
+                Some(_) => IdleProgress::Complete,
+            },
+        )
     }
 }
 
@@ -124,13 +142,17 @@ pub fn prune_shared_ddc(
     let Some(directory) = open_shared_ddc_dir(dir, false)? else {
         return Ok(ImportCacheGcReport::default());
     };
-    Ok(try_prune_directory(directory, policy, None)?.unwrap_or_default())
+    Ok(
+        try_prune_directory(directory, policy, None, &mut IdleCursor::default())?
+            .unwrap_or_default(),
+    )
 }
 
 fn try_prune_directory(
     mut directory: SourceDirectory,
     policy: ImportCacheGcPolicy,
     mut cancel: Option<&mut dyn FnMut() -> bool>,
+    cursor: &mut IdleCursor,
 ) -> io::Result<Option<ImportCacheGcReport>> {
     let mut report = ImportCacheGcReport::default();
     let lock = coordination_file(&directory)?;
@@ -167,6 +189,8 @@ fn try_prune_directory(
         false
     };
     let mut candidates = Candidates::default();
+    let now = SystemTime::now();
+    let mut next = None;
     if stop() {
         return Err(io::ErrorKind::Interrupted.into());
     }
@@ -190,6 +214,16 @@ fn try_prune_directory(
             if (staging || is_bundle_filename(&name))
                 && let Ok(entry) = directory.file_entry(&name)
             {
+                let young = staging
+                    && now.duration_since(entry.modified).unwrap_or_default() < STAGING_GRACE;
+                let visited = cursor.0.as_ref().is_some_and(|last| {
+                    (!staging, entry.modified, &name) <= (last.bundle, last.modified, &last.name)
+                });
+                if young || visited {
+                    candidates.retained += u128::from(entry.bytes);
+                    report.skipped_entries += 1;
+                    return Ok(());
+                }
                 candidates.insert(name, entry, staging);
                 if idle {
                     truncated |= candidates.trim_idle_window();
@@ -200,10 +234,16 @@ fn try_prune_directory(
             Ok(())
         })
         .and_then(|()| {
+            if truncated {
+                next = candidates
+                    .sizes
+                    .last_key_value()
+                    .map(|(key, _)| key.clone());
+            }
             sweep(
                 candidates,
                 policy,
-                SystemTime::now(),
+                now,
                 &mut report,
                 stop,
                 |name, entry, staging| directory.remove_file_entry(name, entry, staging),
@@ -213,9 +253,17 @@ fn try_prune_directory(
         return Ok(None);
     }
     result?;
-    if truncated && report.removed_entries != 0 {
-        return Ok(None);
-    }
+    // If the last bundle is already young and within budget, every
+    // subsequent bundle is too. Skipped/locked files still advance the cursor.
+    cursor.0 = next.filter(|key| {
+        !key.bundle
+            || report.retained_bytes > policy.max_bytes
+            || now
+                .duration_since(key.modified)
+                .ok()
+                .zip(policy.max_age)
+                .is_some_and(|(age, max)| age > max)
+    });
     Ok(Some(report))
 }
 

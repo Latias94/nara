@@ -679,3 +679,128 @@ fn cooperative_decode_yields_between_products_and_drop_cancels_without_publicati
     assert_eq!(archive.budget_used(SegmentMemory::InputDecode), 0);
     assert!(!archive.is_resident(LATER));
 }
+
+thread_local! {
+    static EVICTION_GATE: std::cell::Cell<Option<Arc<std::sync::Barrier>>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn pause_before_removal() {
+    if let Some(gate) = EVICTION_GATE.take() {
+        gate.wait();
+        gate.wait();
+    }
+}
+
+#[test]
+fn acquire_cannot_complete_between_pin_check_and_slot_removal() {
+    let manual = Manual::default();
+    let later = pack(key(2), LATER_BYTES);
+    let archive = SegmentedArchive::new(
+        manifest(&pack(key(1), BOOT_BYTES), &later),
+        manual.clone(),
+        Default::default(),
+    );
+    let registry = Arc::new(AssetLeaseRegistry::new());
+    archive.attach_lease_registry(&registry);
+    let cancel = SegmentCancellation::default();
+    let mut request = Box::pin(archive.request_segment(LATER, &cancel));
+    assert!(poll(request.as_mut()).is_pending());
+    feed(&manual, &later, SegmentHttpResponse::Full);
+    assert_eq!(poll(request.as_mut()), Poll::Ready(Ok(())));
+    let gate = Arc::new(std::sync::Barrier::new(2));
+    let (send, recv) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            EVICTION_GATE.set(Some(gate.clone()));
+            assert!(archive.evict_segment(LATER));
+        });
+        gate.wait();
+        scope.spawn(|| {
+            send.send(registry.acquire(key(2))).unwrap();
+        });
+        let early = recv.recv_timeout(std::time::Duration::from_millis(100));
+        gate.wait();
+        assert!(early.is_err());
+        let _lease = recv
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert!(!archive.is_resident(LATER));
+    });
+}
+
+#[test]
+fn verified_scratch_and_unrelated_pinned_residents_prevent_impossible_gets() {
+    let boot = pack(key(1), BOOT_BYTES);
+    let later = pack(key(2), LATER_BYTES);
+    let third = pack(key(3), b"third");
+    let build = AssetBuildManifest::new(
+        descriptor(&boot),
+        vec![descriptor(&later), descriptor(&third)],
+        [
+            (key(1), product(SegmentId::BOOT)),
+            (key(2), product(LATER)),
+            (key(3), product(SegmentId(2))),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let manual = Manual::default();
+    let archive = SegmentedArchive::new(
+        build,
+        manual.clone(),
+        SegmentBudgetConfig {
+            resident_output_bytes: output_bytes(LATER_BYTES),
+            ..Default::default()
+        },
+    );
+    let cancel = SegmentCancellation::default();
+    let mut first = Box::pin(archive.request_closure_pinned(LATER, &cancel));
+    assert!(poll(first.as_mut()).is_pending());
+    feed(&manual, &later, SegmentHttpResponse::Full);
+    let Poll::Ready(Ok(_lease)) = poll(first.as_mut()) else {
+        panic!("missing pin")
+    };
+    assert!(archive.pin_prefetch(LATER).is_ok());
+    let mut second = Box::pin(archive.request_closure_pinned(SegmentId(2), &cancel));
+    assert!(matches!(
+        poll(second.as_mut()),
+        Poll::Ready(Err(SegmentError::Budget {
+            memory: SegmentMemory::ResidentOutput,
+            ..
+        }))
+    ));
+    assert_eq!(manual.gets.lock().unwrap().len(), 1);
+
+    let decoded = vec![42; 64 * 1024];
+    let compressed = encode_npak(&[NpakInput::for_product(
+        key(2),
+        NpakEntryKind::Raw,
+        &decoded,
+        NpakCompression::Zstd,
+    )])
+    .unwrap();
+    let archive = SegmentedArchive::new(
+        manifest(&boot, &compressed),
+        manual.clone(),
+        SegmentBudgetConfig {
+            input_decode_bytes: SegmentBudgetConfig::staged_input_bytes(compressed.len() as u64, 1)
+                as usize,
+            ..Default::default()
+        },
+    );
+    for attempt in 0..2 {
+        let mut request = Box::pin(archive.request_closure_pinned(LATER, &cancel));
+        if attempt == 0 {
+            assert!(poll(request.as_mut()).is_pending());
+            feed(&manual, &compressed, SegmentHttpResponse::Full);
+        }
+        assert!(matches!(
+            poll(request.as_mut()),
+            Poll::Ready(Err(SegmentError::Budget {
+                memory: SegmentMemory::InputDecode,
+                ..
+            }))
+        ));
+    }
+    assert_eq!(manual.gets.lock().unwrap().len(), 2);
+}

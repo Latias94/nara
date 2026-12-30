@@ -125,6 +125,8 @@ const MAX_JOURNAL: usize = 16 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 struct Journal {
+    #[serde(default)]
+    version: u8,
     phase: TxPhase,
     entries: Vec<Entry>,
     #[serde(default)]
@@ -262,6 +264,7 @@ impl AuthoringTransaction {
         }
         self.verify_inputs()?;
         Ok(Journal {
+            version: 1,
             phase: TxPhase::Prepared,
             entries,
             created_dirs: vec![],
@@ -768,7 +771,7 @@ impl Journal {
         file.publish(&format!("{id}.journal"), self.phase != TxPhase::Prepared)?;
         Ok(())
     }
-    fn read(tx: &SafeDir, id: &str) -> Result<Self, TxError> {
+    fn read(root: &SafeDir, tx: &SafeDir, id: &str) -> Result<Self, TxError> {
         let bytes = read_bounded(&mut tx.open_file(&format!("{id}.journal"))?, MAX_JOURNAL)?;
         let (sum, body) = bytes
             .split_at_checked(32)
@@ -776,10 +779,28 @@ impl Journal {
         if sum != blake3::hash(body).as_bytes() {
             return Err(invalid("journal checksum mismatch"));
         }
-        let journal: Self = ron::de::from_bytes(body).map_err(|e| invalid(&e.to_string()))?;
+        let mut journal: Self = ron::de::from_bytes(body).map_err(|e| invalid(&e.to_string()))?;
+        if journal.version > 1 {
+            return Err(invalid("unsupported transaction journal version"));
+        }
         let mut paths = BTreeSet::new();
-        for e in &journal.entries {
+        for e in &mut journal.entries {
             validate(&e.path)?;
+            if journal.version == 0 {
+                // Pre-versioned Unix writers stored st_mode and omitted the
+                // publish mode. Bind that unknown mode to the digest-matching
+                // live file for this recovery attempt, including rechecks.
+                e.mode = e.mode.map(|mode| mode & 0o7777);
+                if e.after.is_some()
+                    && e.publish_mode.is_none()
+                    && journal.phase != TxPhase::Prepared
+                {
+                    let (digest, mode) = e.observed(root)?;
+                    if digest == e.after {
+                        e.publish_mode = mode;
+                    }
+                }
+            }
             reserve(&mut paths, &e.path)?;
             if e.before.is_none() && e.after.is_none() {
                 return Err(invalid("empty mutation"));
@@ -959,7 +980,7 @@ pub fn recover_pending_transactions_with_hook(
     let mut paths = vec![];
     for id in ids {
         let journal = if optional_not_found(tx.open_file(&format!("{id}.journal")))?.is_some() {
-            let journal = Journal::read(&tx, &id)?;
+            let journal = Journal::read(root, &tx, &id)?;
             let rollback = match journal.phase {
                 TxPhase::Committed => {
                     journal.verify(root, true)?;

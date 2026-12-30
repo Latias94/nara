@@ -1093,8 +1093,12 @@ fn impossible_closure_fails_before_transport_and_cancellation_releases_pins() {
     feed(&manual, &packs[1], SegmentHttpResponse::Full);
     assert!(poll(request.as_mut()).is_pending());
     assert!(!backend.evict_segment(LATER));
-    drop(request);
+    cancel.cancel();
     assert!(backend.evict_segment(LATER));
+    assert!(matches!(
+        poll(request.as_mut()),
+        Poll::Ready(Err(AssetLoadError::Segment(SegmentError::Cancelled)))
+    ));
     assert_eq!(backend.budget_used(SegmentMemory::Transfer), 0);
 }
 
@@ -1193,4 +1197,25 @@ fn standalone_prefetch_lease_spans_decode_and_releases_together() {
     for id in 1..=3 {
         assert!(backend.evict_segment(SegmentId(id)));
     }
+}
+
+#[test]
+fn cancel_after_last_transfer_wins_before_pin_handoff() {
+    let (build, packs) = linked_build();
+    let manual = Manual::default();
+    let cancel = SegmentCancellation::default();
+    let backend = SegmentedAssetBackend::new(build, manual.clone(), Default::default());
+    let mut request = Box::pin(backend.request_product_pinned(key(4), &cancel));
+    for pack in &packs[1..] {
+        assert!(poll(request.as_mut()).is_pending());
+        feed(&manual, pack, SegmentHttpResponse::Full);
+    }
+    cancel.cancel();
+    for id in 1..=3 {
+        assert!(backend.evict_segment(SegmentId(id)));
+    }
+    assert!(matches!(
+        poll(request.as_mut()),
+        Poll::Ready(Err(AssetLoadError::Segment(SegmentError::Cancelled)))
+    ));
 }

@@ -9,6 +9,9 @@ use super::{FileIdentity, SafeDir, StagedFile};
 mod ownership;
 use ownership::Ownership;
 
+// Distinguish new records from digest-only recovery records. Losing the
+// owner must never downgrade a new transaction to digest-only checks.
+const OWNED: &[u8; 4] = b"OWN1";
 const ABSENT_DIGEST: blake3::Hash = blake3::Hash::from_bytes([0; 32]);
 
 /// Static descriptor for a multi-file journaled directory commit.
@@ -76,6 +79,7 @@ pub struct PendingJournal<'dir, 'spec> {
     spec: JournalSpec<'spec>,
     previous: Vec<Option<blake3::Hash>>,
     journal: StagedFile<'dir>,
+    owner: Ownership,
     _lock: File,
 }
 
@@ -122,10 +126,10 @@ impl<'dir, 'spec> JournaledDirCommit<'dir, 'spec> {
                 .remove_backups_with(&mut map_io)
                 .map(|()| JournalOutcome::Complete);
         };
-        let (next, previous) = read_journal(journal.file(), &self.spec)
-            .map_err(|error| map_io(JournalOp::ReadJournal, None, error))?;
-        Ownership::read(self.directory, &self.spec)
+        let owner = Ownership::read(self.directory, &self.spec)
             .map_err(|e| map_io(JournalOp::ReadJournal, None, e))?;
+        let (next, previous) = read_journal(journal.file(), &self.spec, owner.as_ref())
+            .map_err(|error| map_io(JournalOp::ReadJournal, None, error))?;
         let already_committed = match next {
             Some(ref expected) => self
                 .publication_matches(expected)
@@ -134,9 +138,21 @@ impl<'dir, 'spec> JournaledDirCommit<'dir, 'spec> {
         };
         if !already_committed {
             if self.spec.record_next_digests {
-                rollback_planned(self.directory, &self.spec, &previous, &mut map_io)?;
+                rollback_planned(
+                    self.directory,
+                    &self.spec,
+                    &previous,
+                    owner.as_ref(),
+                    &mut map_io,
+                )?;
             } else {
-                rollback_reverse(self.directory, &self.spec, &previous, &mut map_io)?;
+                rollback_reverse(
+                    self.directory,
+                    &self.spec,
+                    &previous,
+                    owner.as_ref(),
+                    &mut map_io,
+                )?;
             }
         }
         finish_commit_with(self.directory, &self.spec, journal, &previous, &mut map_io)
@@ -194,32 +210,33 @@ impl<'dir, 'spec> JournaledDirCommit<'dir, 'spec> {
             }
         }
         self.remove_backups_with(&mut map_io)?;
-        let mut backups = Vec::with_capacity(self.spec.entries.len());
+        let mut log = Ownership::create(self.directory, &self.spec)
+            .map_err(|e| map_io(JournalOp::WriteJournal, None, e))?;
         let mut previous = Vec::with_capacity(self.spec.entries.len());
         for (index, &(name, backup)) in self.spec.entries.iter().enumerate() {
             let prior = optional_not_found(self.directory.open_file(name))
                 .map_err(|error| map_io(JournalOp::OpenTarget, Some(index), error))?;
             check_prior(index, prior.is_some())?;
-            let staged = prior
-                .map(|file| backup_file(self.directory, file, self.spec.public_backups))
+            let digest = prior
+                .map(|mut file| -> io::Result<_> {
+                    let mut stage = Ownership::stage(
+                        self.directory,
+                        &mut log,
+                        index,
+                        self.spec.public_backups,
+                    )?;
+                    io::copy(&mut file, stage.file())?;
+                    stage.file().sync_all()?;
+                    stage.file().rewind()?;
+                    let digest = hash_file(stage.file())?;
+                    stage.publish(backup, false)?;
+                    Ok(digest)
+                })
                 .transpose()
                 .map_err(|e| map_io(JournalOp::BackupTarget, Some(index), e))?;
-            previous.push(staged.as_ref().map(|(_, digest)| *digest));
-            backups.push((backup, staged.map(|(file, _)| file)));
+            previous.push(digest);
         }
-        // Record identities before the first backup rename, including the crash
-        // window before marker publication.
-        Ownership::record(self.directory, &self.spec, &mut backups)
-            .map_err(|e| map_io(JournalOp::WriteJournal, None, e))?;
-        for (index, (name, staged)) in backups.into_iter().enumerate() {
-            if let Some(mut file) = staged {
-                file.publish(name, false)
-                    .map_err(|e| map_io(JournalOp::BackupTarget, Some(index), e))?;
-            }
-        }
-        let mut journal = self
-            .directory
-            .stage_file(false)
+        let mut journal = Ownership::stage(self.directory, &mut log, previous.len(), false)
             .map_err(|error| map_io(JournalOp::StageJournal, None, error))?;
         write_journal(journal.file(), &self.spec, next, &previous)
             .and_then(|()| journal.file().sync_all())
@@ -230,6 +247,7 @@ impl<'dir, 'spec> JournaledDirCommit<'dir, 'spec> {
             .map_err(|error| map_io(JournalOp::SyncDirectory, None, error))?;
         journal
             .publish(self.spec.pending_name, false)
+            .and_then(|()| self.spec.validate_files(self.directory))
             .map_err(|error| map_io(JournalOp::PublishJournal, None, error))?;
         self.directory
             .sync_entries()
@@ -239,6 +257,9 @@ impl<'dir, 'spec> JournaledDirCommit<'dir, 'spec> {
             spec: self.spec,
             previous,
             journal,
+            owner: Ownership::read(self.directory, &self.spec)
+                .and_then(|o| o.ok_or_else(|| io::ErrorKind::InvalidData.into()))
+                .map_err(|e| map_io(JournalOp::ReadJournal, None, e))?,
             _lock: lock,
         })
     }
@@ -298,11 +319,13 @@ impl<'dir, 'spec> JournaledDirCommit<'dir, 'spec> {
         let result = staged
             .into_iter()
             .zip(self.spec.entries)
-            .try_for_each(|(file, &(name, _))| match file {
-                Some(mut file) => file.publish(name, true),
+            .zip(pending.previous())
+            .try_for_each(|((file, &(name, _)), prior)| match file {
+                Some(mut file) => file.publish(name, prior.is_some()),
                 None => remove_if_present(self.directory, name),
             })
             .and_then(|()| {
+                self.spec.validate_files(self.directory)?;
                 if self.publication_matches(&next)? {
                     Ok(())
                 } else {
@@ -360,7 +383,13 @@ impl PendingJournal<'_, '_> {
 
     /// Validates all backups and restores every slot to its pre-commit state.
     pub fn rollback_planned(&self) -> io::Result<()> {
-        rollback_planned(self.directory, &self.spec, &self.previous, &mut |_, _, e| e)
+        rollback_planned(
+            self.directory,
+            &self.spec,
+            &self.previous,
+            Some(&self.owner),
+            &mut |_, _, e| e,
+        )
     }
 
     /// Restores slots `0..count` in reverse order, attempting every slot and returning the first error.
@@ -374,6 +403,7 @@ impl PendingJournal<'_, '_> {
             self.directory,
             &self.spec,
             &self.previous[..limit],
+            Some(&self.owner),
             &mut map_io,
         )
     }
@@ -557,19 +587,6 @@ pub fn remove_empty_directory(
     parent.sync_entries()
 }
 
-fn backup_file(
-    directory: &SafeDir,
-    mut original: File,
-    public: bool,
-) -> io::Result<(StagedFile<'_>, blake3::Hash)> {
-    let mut staged = directory.stage_file(public)?;
-    io::copy(&mut original, staged.file())?;
-    staged.file().sync_all()?;
-    staged.file().rewind()?;
-    let digest = hash_file(staged.file())?;
-    Ok((staged, digest))
-}
-
 fn write_journal(
     file: &mut File,
     spec: &JournalSpec<'_>,
@@ -588,7 +605,7 @@ fn write_journal(
         file.write_all(&[u8::from(old.is_some())])?;
         file.write_all(old.unwrap_or(ABSENT_DIGEST).as_bytes())?;
     }
-    Ok(())
+    file.write_all(OWNED)
 }
 
 type DigestList = Vec<Option<blake3::Hash>>;
@@ -596,6 +613,7 @@ type DigestList = Vec<Option<blake3::Hash>>;
 fn read_journal(
     file: &mut File,
     spec: &JournalSpec<'_>,
+    owner: Option<&Ownership>,
 ) -> io::Result<(Option<DigestList>, DigestList)> {
     let invalid = || {
         io::Error::new(
@@ -603,7 +621,9 @@ fn read_journal(
             "invalid pending recovery record",
         )
     };
-    if file.metadata()?.len() != spec.record_bytes() {
+    let len = file.metadata()?.len();
+    let owned = len == spec.record_bytes() + OWNED.len() as u64;
+    if !owned && len != spec.record_bytes() {
         return Err(invalid());
     }
     let mut magic = [0; 4];
@@ -632,6 +652,13 @@ fn read_journal(
             _ => return Err(invalid()),
         }
     }
+    if owned {
+        let mut trailer = [0; 4];
+        file.read_exact(&mut trailer)?;
+        if &trailer != OWNED || !owner.ok_or_else(invalid)?.owns(spec.entries.len(), file)? {
+            return Err(invalid());
+        }
+    }
     Ok((next, previous))
 }
 
@@ -641,65 +668,77 @@ fn read_digest(file: &mut File) -> io::Result<blake3::Hash> {
     Ok(blake3::Hash::from_bytes(bytes))
 }
 
-enum RestoreAction<'a> {
-    Remove(&'a str),
-    KeepCurrent,
-    PublishBackup {
-        name: &'a str,
-        backup: StagedFile<'a>,
-    },
-}
-
-fn plan_restore<'a>(
-    directory: &'a SafeDir,
-    name: &'a str,
-    backup_name: &str,
+// Preflight and execution open one file at a time. Repeat both identity and
+// digest checks on the handle actually consumed by the rename.
+fn restore_slot(
+    directory: &SafeDir,
+    spec: &JournalSpec<'_>,
+    index: usize,
     previous: Option<blake3::Hash>,
-) -> io::Result<RestoreAction<'a>> {
+    owner: Option<&Ownership>,
+    apply: bool,
+) -> io::Result<()> {
+    let (name, backup_name) = spec.entries[index];
     let Some(previous) = previous else {
-        return Ok(RestoreAction::Remove(name));
+        return if apply {
+            remove_if_present(directory, name)
+        } else {
+            Ok(())
+        };
     };
     if let Some(mut current) = optional_not_found(directory.open_file(name))?
         && hash_file(&mut current)? == previous
     {
-        return Ok(RestoreAction::KeepCurrent);
+        return Ok(());
     }
-    if let Some(mut backup) = optional_not_found(directory.open_publish_file(backup_name))? {
-        if hash_file(backup.file())? != previous {
+    let Some(mut backup) = optional_not_found(directory.open_publish_file(backup_name))? else {
+        if let Some(owner) = owner
+            && owner.reserve_repair(directory, spec, index)?
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("rollback file for {name} has an invalid digest"),
+                format!(
+                    "missing rollback file for {name}. Restore its original bytes in place at {backup_name} before retrying"
+                ),
             ));
         }
-        return Ok(RestoreAction::PublishBackup { name, backup });
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("missing rollback file for {name}"),
+        ));
+    };
+    if let Some(owner) = owner
+        && !owner.owns(index, backup.file())?
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unowned rollback file for {name}"),
+        ));
     }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidData,
-        format!("missing rollback file for {name}"),
-    ))
+    if hash_file(backup.file())? != previous {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("rollback file for {name} has an invalid digest"),
+        ));
+    }
+    if apply {
+        backup.publish(name, true)?;
+    }
+    Ok(())
 }
 
 fn rollback_planned<E>(
     directory: &SafeDir,
     spec: &JournalSpec<'_>,
     previous: &[Option<blake3::Hash>],
+    owner: Option<&Ownership>,
     map_io: &mut impl FnMut(JournalOp, Option<usize>, io::Error) -> E,
 ) -> Result<(), E> {
-    let mut plan = Vec::with_capacity(previous.len());
-    for (index, (&(name, backup), &digest)) in spec.entries.iter().zip(previous).enumerate() {
-        plan.push((
-            index,
-            plan_restore(directory, name, backup, digest)
-                .map_err(|error| map_io(JournalOp::RestoreTarget, Some(index), error))?,
-        ));
-    }
-    for (index, action) in plan {
-        let outcome = match action {
-            RestoreAction::Remove(name) => remove_if_present(directory, name),
-            RestoreAction::KeepCurrent => Ok(()),
-            RestoreAction::PublishBackup { name, mut backup } => backup.publish(name, true),
-        };
-        outcome.map_err(|error| map_io(JournalOp::RestoreTarget, Some(index), error))?;
+    for apply in [false, true] {
+        for (index, &digest) in previous.iter().enumerate() {
+            restore_slot(directory, spec, index, digest, owner, apply)
+                .map_err(|error| map_io(JournalOp::RestoreTarget, Some(index), error))?;
+        }
     }
     Ok(())
 }
@@ -708,18 +747,12 @@ fn rollback_reverse<E>(
     directory: &SafeDir,
     spec: &JournalSpec<'_>,
     previous: &[Option<blake3::Hash>],
+    owner: Option<&Ownership>,
     map_io: &mut impl FnMut(JournalOp, Option<usize>, io::Error) -> E,
 ) -> Result<(), E> {
     let mut failure = None;
     for (index, &expected) in previous.iter().enumerate().rev() {
-        let (name, backup) = spec.entries[index];
-        let outcome =
-            plan_restore(directory, name, backup, expected).and_then(|action| match action {
-                RestoreAction::Remove(name) => remove_if_present(directory, name),
-                RestoreAction::KeepCurrent => Ok(()),
-                RestoreAction::PublishBackup { name, mut backup } => backup.publish(name, true),
-            });
-        if let Err(error) = outcome {
+        if let Err(error) = restore_slot(directory, spec, index, expected, owner, true) {
             failure.get_or_insert_with(|| map_io(JournalOp::RestoreTarget, Some(index), error));
         }
     }
@@ -1099,5 +1132,174 @@ mod tests {
         assert_eq!(fs::read(tmp.path().join(".a.bak")).unwrap(), b"before");
         journal.recover().unwrap();
         assert!(!journal.has_pending().unwrap());
+    }
+
+    #[test]
+    fn rollback_never_consumes_an_identical_replacement_backup() {
+        for planned in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = SafeDir::open_root(tmp.path()).unwrap();
+            let journal = JournaledDirCommit::new(
+                &dir,
+                JournalSpec {
+                    record_next_digests: planned,
+                    ..SPEC
+                },
+            );
+            dir.write_atomic("a.bin", b"old", false).unwrap();
+            drop(journal.begin(planned.then_some(&[None, None])).unwrap());
+            dir.write_atomic("a.bin", b"partial", false).unwrap();
+            dir.write_atomic(".a.bak", b"old", false).unwrap();
+            assert_eq!(
+                journal.recover().unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(fs::read(tmp.path().join("a.bin")).unwrap(), b"partial");
+            assert_eq!(fs::read(tmp.path().join(".a.bak")).unwrap(), b"old");
+            assert!(journal.has_pending().unwrap());
+        }
+    }
+
+    #[test]
+    fn interrupted_copy_reserves_only_its_slots_and_cleans_only_owned_stages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = SafeDir::open_root(tmp.path()).unwrap();
+        let journal = JournaledDirCommit::new(&dir, SPEC);
+        let mut log = Ownership::create(&dir, &SPEC).unwrap();
+        let mut stage = Ownership::stage(&dir, &mut log, 0, false).unwrap();
+        let name = stage.staging_name().to_owned();
+        stage.file().write_all(b"partial").unwrap();
+        // Retain the name across close as a process exit would.
+        stage.publish("intermediate", false).unwrap();
+        stage.publish(&name, false).unwrap();
+        drop((stage, log));
+        dir.write_atomic(".stage-unrelated", b"keep", false)
+            .unwrap();
+        let other = JournaledDirCommit::new(
+            &dir,
+            JournalSpec {
+                pending_name: "peer",
+                entries: &[("c", "d")],
+                ..SPEC
+            },
+        );
+        other.begin(Some(&[None])).unwrap().finish().unwrap();
+        let conflict = JournaledDirCommit::new(
+            &dir,
+            JournalSpec {
+                pending_name: "peer",
+                entries: &[("A.bin", "d")],
+                ..SPEC
+            },
+        );
+        assert!(conflict.recover().is_err());
+        assert!(tmp.path().join(&name).exists());
+        journal.recover().unwrap();
+        assert!(!tmp.path().join(name).exists());
+        assert_eq!(
+            fs::read(tmp.path().join(".stage-unrelated")).unwrap(),
+            b"keep"
+        );
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn rejects_canonical_and_case_aliases_before_publication() {
+        for alias in ["e\u{301}", "É"] {
+            let entries = [(alias, "backup")];
+            let spec = JournalSpec {
+                pending_name: "é",
+                entries: &entries,
+                ..SPEC
+            };
+            assert_eq!(
+                spec.validate_names().unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn swapped_io_cursors_cannot_move_or_delete_foreign_or_published_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = SafeDir::open_root(tmp.path()).unwrap();
+        let other = dir.ensure_dir("other").unwrap();
+        for published in [false, true] {
+            let mut a = stage_bytes(&dir, b"a");
+            let mut b = stage_bytes(&other, b"b");
+            if published {
+                b.publish("keep", false).unwrap();
+            }
+            std::mem::swap(a.file(), b.file());
+            assert!(a.publish("bad", true).is_err());
+            assert!(b.remove().is_err());
+            let journal = JournaledDirCommit::new(&dir, SPEC);
+            assert!(
+                journal
+                    .commit_staged(vec![Some(a), None], &[None, None])
+                    .is_err()
+            );
+            assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+            assert_eq!(
+                fs::read_dir(tmp.path().join("other")).unwrap().count(),
+                usize::from(published)
+            );
+        }
+        assert_eq!(fs::read(tmp.path().join("other/keep")).unwrap(), b"b");
+    }
+
+    #[test]
+    fn missing_backup_can_be_refilled_but_not_replaced_after_repair_reservation() {
+        for replace in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = SafeDir::open_root(tmp.path()).unwrap();
+            let journal = JournaledDirCommit::new(&dir, SPEC);
+            dir.write_atomic("a.bin", b"old", false).unwrap();
+            drop(journal.begin(Some(&[None, None])).unwrap());
+            dir.write_atomic("a.bin", b"partial", false).unwrap();
+            let backup = tmp.path().join(".a.bak");
+            fs::remove_file(&backup).unwrap();
+            assert_eq!(
+                journal.recover().unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(fs::metadata(&backup).unwrap().len(), 0);
+            if replace {
+                dir.write_atomic(".a.bak", b"old", false).unwrap();
+                assert!(journal.recover().is_err());
+                assert_eq!(fs::read(&backup).unwrap(), b"old");
+            } else {
+                fs::write(backup, b"old").unwrap();
+                journal.recover().unwrap();
+                assert_eq!(fs::read(tmp.path().join("a.bin")).unwrap(), b"old");
+            }
+        }
+    }
+
+    #[test]
+    fn missing_owner_cannot_downgrade_pending_to_digest_only_rollback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = SafeDir::open_root(tmp.path()).unwrap();
+        let journal = JournaledDirCommit::new(&dir, SPEC);
+        dir.write_atomic("a.bin", b"old", false).unwrap();
+        drop(journal.begin(Some(&[None, None])).unwrap());
+        dir.write_atomic("a.bin", b"partial", false).unwrap();
+        let owner = fs::read_dir(tmp.path())
+            .unwrap()
+            .map(Result::unwrap)
+            .find(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".nara-journal.owner-")
+            })
+            .unwrap();
+        fs::remove_file(owner.path()).unwrap();
+        assert_eq!(
+            journal.recover().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(fs::read(tmp.path().join("a.bin")).unwrap(), b"partial");
+        assert_eq!(fs::read(tmp.path().join(".a.bak")).unwrap(), b"old");
     }
 }

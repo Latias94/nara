@@ -1,6 +1,6 @@
 use std::{fs::File, io, time::SystemTime};
 
-use super::{SafeDir, check_name, native};
+use super::{FileIdentity, SafeDir, check_name, native};
 
 /// Access mode for confined directory-relative file opens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,12 +86,17 @@ impl SafeDir {
             };
             match self.open_file_with(&name, access) {
                 Ok(file) => {
-                    return Ok(StagedFile {
+                    let staged = StagedFile {
                         directory: self,
+                        identity: FileIdentity::of(&file)?,
+                        #[cfg(windows)]
+                        owner: file.try_clone()?,
                         file,
                         name,
                         published: false,
-                    });
+                    };
+                    staged.verify()?;
+                    return Ok(staged);
                 }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error),
@@ -111,6 +116,9 @@ impl SafeDir {
         let file = native::open_publish_file(&self.handle, name)?;
         Ok(StagedFile {
             directory: self,
+            identity: FileIdentity::of(&file)?,
+            #[cfg(windows)]
+            owner: file.try_clone()?,
             file,
             name: name.to_owned(),
             published: true,
@@ -177,6 +185,10 @@ impl SafeDir {
 #[derive(Debug)]
 pub struct StagedFile<'a> {
     directory: &'a SafeDir,
+    identity: FileIdentity,
+    // Windows renames by handle. Keep the capability separate from the I/O cursor.
+    #[cfg(windows)]
+    owner: File,
     file: File,
     name: String,
     published: bool,
@@ -191,7 +203,35 @@ impl StagedFile<'_> {
                 "expected an unpublished file staged in the journal directory",
             ));
         }
-        Ok(())
+        self.verify()
+    }
+
+    fn owner(&self) -> &File {
+        #[cfg(windows)]
+        {
+            &self.owner
+        }
+        #[cfg(unix)]
+        {
+            &self.file
+        }
+    }
+
+    fn verify(&self) -> io::Result<()> {
+        if FileIdentity::of(&self.file)? != self.identity
+            || FileIdentity::of(self.owner())? != self.identity
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "staging handle changed",
+            ));
+        }
+        native::verify_staging(&self.directory.handle, self.owner(), &self.name)
+    }
+
+    #[cfg(feature = "journal-fs")]
+    pub(super) fn staging_name(&self) -> &str {
+        &self.name
     }
 
     pub fn file(&mut self) -> &mut File {
@@ -205,23 +245,25 @@ impl StagedFile<'_> {
 
     /// Publishes the already-opened staging file with an atomic rename or creation.
     pub fn publish(&mut self, name: &str, replace: bool) -> io::Result<()> {
+        self.verify()?;
         self.directory
-            .publish_staging(&self.file, &self.name, name, replace)?;
+            .publish_staging(self.owner(), &self.name, name, replace)?;
         self.name = name.to_owned();
         self.published = true;
-        Ok(())
+        self.verify()
     }
 
     /// Removes the opened file by identity.
     pub fn remove(self) -> io::Result<()> {
-        self.directory.remove_staging(&self.file, &self.name)
+        self.verify()?;
+        self.directory.remove_staging(self.owner(), &self.name)
     }
 }
 
 impl Drop for StagedFile<'_> {
     fn drop(&mut self) {
-        if !self.published {
-            let _ = self.directory.remove_staging(&self.file, &self.name);
+        if !self.published && FileIdentity::of(self.owner()).ok() == Some(self.identity) {
+            let _ = self.directory.remove_staging(self.owner(), &self.name);
         }
     }
 }

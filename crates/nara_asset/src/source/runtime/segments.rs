@@ -146,11 +146,7 @@ impl SegmentedAssetBackend {
         let id = self
             .segment_id(reference)
             .ok_or(AssetLoadError::NotFound { reference })?;
-        let (seen, pin) = self.0.pin_prefetch(id)?;
-        for id in seen {
-            self.request_segment(id, cancel).await?;
-        }
-        Ok(pin)
+        Ok(self.0.request_closure_pinned(id, cancel).await?)
     }
 }
 impl RuntimeAssetBackend for SegmentedAssetBackend {

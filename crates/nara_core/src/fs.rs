@@ -344,7 +344,9 @@ mod tests {
     fn relative_paths_match_drive_and_unc_prefixes_in_either_spelling() {
         for (ordinary, verbatim) in [
             (r"z:\Assets", r"\\?\Z:\ASSETS"),
-            (r"\\server\Share\Assets", r"\\?\UNC\SERVER\share\ASSETS"),
+            // No network lookup is required for this representation change.
+            // An offline share cannot establish the case policy of its children.
+            (r"\\server\Share\Assets", r"\\?\UNC\server\Share\Assets"),
         ] {
             for (root, target) in [(ordinary, verbatim), (verbatim, ordinary)] {
                 let root = CanonicalPath(root.into());

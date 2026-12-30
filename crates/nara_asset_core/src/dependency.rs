@@ -205,26 +205,39 @@ pub(crate) type LeaseCounts = RwLock<BTreeMap<AssetProductRef, usize>>;
 #[derive(Debug, Default, Clone)]
 pub struct AssetLeaseRegistry(pub(crate) Arc<LeaseCounts>);
 
+/// Holds the participating registries read-locked until resident removal is complete.
+/// Release this guard before dropping retired values or acquiring any leases.
+pub struct AssetLeaseReadGuard<'a>(
+    Vec<std::sync::RwLockReadGuard<'a, BTreeMap<AssetProductRef, usize>>>,
+);
+
+impl AssetLeaseReadGuard<'_> {
+    pub fn products(&self) -> impl Iterator<Item = AssetProductRef> + '_ {
+        self.0.iter().flat_map(|pins| pins.keys().copied())
+    }
+}
+
 impl AssetLeaseRegistry {
-    /// One atomic eviction decision across all mounted registries. The caller
-    /// must own the resident store exclusively through the removal step.
+    /// Acquire after the storage mutex, in allocation order across all mounts.
+    pub fn read_for_eviction(mounts: &[Arc<Self>]) -> AssetLeaseReadGuard<'_> {
+        let mut counts: Vec<_> = mounts.iter().map(|mount| &mount.0).collect();
+        counts.sort_unstable_by_key(|pins| Arc::as_ptr(pins));
+        counts.dedup_by(|a, b| Arc::ptr_eq(a, b));
+        AssetLeaseReadGuard(
+            counts
+                .into_iter()
+                .map(|pins| {
+                    pins.read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                })
+                .collect(),
+        )
+    }
+
+    /// A point-in-time snapshot for reporting only.
     #[must_use]
-    pub fn pinned_products(mut mounts: Vec<Arc<Self>>) -> BTreeSet<AssetProductRef> {
-        mounts.sort_unstable_by_key(|mount| Arc::as_ptr(&mount.0));
-        mounts.dedup_by(|a, b| Arc::ptr_eq(&a.0, &b.0));
-        let counts: Vec<_> = mounts
-            .iter()
-            .map(|registry| {
-                registry
-                    .0
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-            })
-            .collect();
-        counts
-            .iter()
-            .flat_map(|pins| pins.keys().copied())
-            .collect()
+    pub fn pinned_products(mounts: Vec<Arc<Self>>) -> BTreeSet<AssetProductRef> {
+        Self::read_for_eviction(&mounts).products().collect()
     }
 
     #[must_use]

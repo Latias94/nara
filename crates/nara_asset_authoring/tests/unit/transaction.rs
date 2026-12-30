@@ -625,3 +625,59 @@ fn restore_failure_wraps_the_original_operation_and_retains_recovery_data() {
     );
     assert_eq!(snapshot(tmp.path()), original);
 }
+
+#[test]
+fn legacy_ron_with_unmasked_modes_recovers_commit_and_interrupted_overwrite() {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    for phase in ["Committed", "Committing"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let tx = ProjectWorkspaceLayout::new(tmp.path()).tx_dir();
+        let id = "01929924-1bca-733f-9380-000000000001";
+        let dir = tx.join(format!("{id}.backups"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("old-0"), b"old").unwrap();
+        let file = tmp.path().join("a");
+        fs::write(&file, b"new").unwrap();
+        let old = ron::to_string(blake3::hash(b"old").as_bytes()).unwrap();
+        let new = ron::to_string(blake3::hash(b"new").as_bytes()).unwrap();
+        let second = if phase == "Committing" {
+            format!(r#",(path:"b",before:None,after:Some({new}),mode:None)"#)
+        } else {
+            String::new()
+        };
+        let body = format!(
+            r#"(phase:{phase},entries:[(path:"a",before:Some({old}),after:Some({new}),mode:Some(33184)){second}],created_dirs:[])"#
+        );
+        let mut bytes = blake3::hash(body.as_bytes()).as_bytes().to_vec();
+        bytes.extend(body.as_bytes());
+        fs::write(tx.join(format!("{id}.journal")), bytes).unwrap();
+        let root = SafeDir::open_root(tmp.path()).unwrap();
+        let journal = Journal::read(&root, &SafeDir::open_root(&tx).unwrap(), id).unwrap();
+        assert_eq!(journal.entries[0].mode, Some(0o640));
+        assert_eq!(
+            journal.entries[0].publish_mode,
+            file_mode(&File::open(&file).unwrap()).unwrap()
+        );
+        // A Windows writer had no permission bits in its before snapshot.
+        #[cfg(not(unix))]
+        {
+            let body = body.replace("mode:Some(33184)", "mode:None");
+            let mut bytes = blake3::hash(body.as_bytes()).as_bytes().to_vec();
+            bytes.extend(body.as_bytes());
+            fs::write(tx.join(format!("{id}.journal")), bytes).unwrap();
+        }
+        recover_pending_transactions(tmp.path()).unwrap();
+        if phase == "Committing" {
+            assert_eq!(fs::read(&file).unwrap(), b"old");
+            #[cfg(unix)]
+            assert_eq!(
+                fs::metadata(&file).unwrap().permissions().mode() & 0o7777,
+                0o640
+            );
+        } else {
+            assert_eq!(fs::read(&file).unwrap(), b"new");
+        }
+        assert!(tx_entries(tmp.path()).is_empty());
+    }
+}

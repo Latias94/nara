@@ -133,7 +133,7 @@ pub(in crate::fs) fn publish_staging(
     Ok(())
 }
 
-fn verify_staging(parent: &File, file: &File, name: &str) -> io::Result<()> {
+pub(in crate::fs) fn verify_staging(parent: &File, file: &File, name: &str) -> io::Result<()> {
     let opened = fstat(file)?;
     let named = regular_entry(parent, name)?;
     if (named.st_dev, named.st_ino) != (opened.st_dev, opened.st_ino) {

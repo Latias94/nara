@@ -8,7 +8,10 @@ use std::{
     time::Duration,
 };
 
-use crate::cook::ImportCache;
+use crate::cook::{
+    ImportCache,
+    cache::gc::{IdleCursor, IdleProgress},
+};
 
 const IDLE_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -57,6 +60,19 @@ impl IdleCacheGc {
         }
     }
 
+    /// Wake the worker for a final bounded sweep, then close. Poll with
+    /// [Self::poll_close]. A busy cache is left for the next mount.
+    pub fn drain(&self) {
+        if let Some(worker) = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            worker.sender.take();
+        }
+    }
+
     /// Request cancellation without waiting for filesystem I/O. New requests are
     /// ignored until poll_close observes completion.
     pub fn stop(&self) {
@@ -84,12 +100,8 @@ impl IdleCacheGc {
     }
 }
 
-impl Drop for IdleCacheGc {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
+// Dropping the sender wakes the worker. Dropping JoinHandle detaches it.
+// No lock acquisition, join or filesystem access on the dropping thread.
 fn sweep_when_idle(
     latest: &Mutex<ImportCache>,
     requests: Receiver<()>,
@@ -97,23 +109,34 @@ fn sweep_when_idle(
     mut stop: impl FnMut() -> bool,
 ) {
     while requests.recv().is_ok() {
-        loop {
+        let mut closing = false;
+        'debounce: loop {
             match requests.recv_timeout(idle) {
-                Ok(()) => {}
-                Err(RecvTimeoutError::Disconnected) => return,
-                Err(RecvTimeoutError::Timeout) => {
-                    let cache = latest
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .clone();
-                    if stop() {
-                        return;
-                    }
-                    if !matches!(cache.try_prune_idle(&mut stop), Ok(None)) {
+                Ok(()) => continue,
+                Err(RecvTimeoutError::Disconnected) => closing = true,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            let cache = latest
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            let mut cursor = IdleCursor::default();
+            loop {
+                if stop() {
+                    return;
+                }
+                match cache.try_prune_idle(&mut cursor, &mut stop) {
+                    Ok(IdleProgress::MoreWorkPending) => continue,
+                    Ok(IdleProgress::Contended) if !closing => continue 'debounce,
+                    _ => {
+                        if closing {
+                            return;
+                        }
                         break;
                     }
                 }
             }
+            break;
         }
     }
 }
@@ -181,7 +204,7 @@ mod tests {
     }
 
     #[test]
-    fn drop_returns_immediately_without_launching_disk_prune() {
+    fn drop_returns_immediately_and_worker_drains() {
         let dir = tempfile::tempdir().unwrap();
         let cache = ImportCache::new(dir.path())
             .unwrap()
@@ -200,14 +223,10 @@ mod tests {
             started.elapsed() < Duration::from_millis(500),
             "IdleCacheGc::drop must exit promptly without running a disk sweep"
         );
-        assert!(
-            artifact.exists(),
-            "Drop must not kick off a new prune sweep on shutdown"
-        );
-        // Confirm the fixture actually triggers pruning when explicitly swept.
-        let report = cache.try_prune(cache.gc_policy()).unwrap().unwrap();
-        assert_eq!(report.removed_entries, 1);
-        assert!(!artifact.exists());
+        while artifact.exists() {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            thread::yield_now();
+        }
     }
 
     #[test]
@@ -262,8 +281,30 @@ mod tests {
         let start = Instant::now();
         drop(gc);
         assert!(start.elapsed() < Duration::from_secs(1));
-        assert!(cancel.load(Ordering::Acquire));
+        assert!(!cancel.load(Ordering::Acquire));
         release.send(()).unwrap();
         finished.recv_timeout(Duration::from_secs(1)).unwrap();
+    }
+    #[test]
+    fn drain_visits_bundles_beyond_young_stages_and_the_first_window() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = ImportCache::new(tmp.path())
+            .unwrap()
+            .with_max_cache_bytes(0);
+        let dir = nara_core::ProjectWorkspaceLayout::new(tmp.path()).import_cache_dir();
+        for i in 0..513 {
+            std::fs::write(dir.join(format!("bundle-{i:064x}.bin")), b"x").unwrap();
+            std::fs::write(dir.join(format!(".nara-cache-{i:032x}")), b"x").unwrap();
+        }
+        let gc = IdleCacheGc::default();
+        gc.request(&cache);
+        gc.drain();
+        let start = std::time::Instant::now();
+        while !gc.poll_close() {
+            assert!(start.elapsed() < Duration::from_secs(15));
+            thread::yield_now();
+        }
+        assert_eq!(cache.prune_configured().unwrap().removed_entries, 0);
+        assert_eq!(cache.prune_configured().unwrap().retained_bytes, 513);
     }
 }

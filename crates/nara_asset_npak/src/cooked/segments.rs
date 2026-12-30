@@ -281,15 +281,23 @@ pub struct SegmentCancellation(Arc<Mutex<CancellationState>>);
 struct CancellationState {
     cancelled: bool,
     waiters: Vec<Weak<Waiter>>,
+    pins: Vec<Weak<Mutex<Option<AssetLease>>>>,
 }
 
 impl SegmentCancellation {
     pub fn cancel(&self) {
-        let waiters = {
+        let (waiters, pins) = {
             let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
             state.cancelled = true;
-            std::mem::take(&mut state.waiters)
+            (
+                std::mem::take(&mut state.waiters),
+                std::mem::take(&mut state.pins),
+            )
         };
+        for pin in pins.into_iter().filter_map(|p| p.upgrade()) {
+            let released = pin.lock().unwrap_or_else(PoisonError::into_inner).take();
+            drop(released);
+        }
         for waiter in waiters.into_iter().filter_map(|waiter| waiter.upgrade()) {
             waiter.cancel();
         }
@@ -679,7 +687,7 @@ struct Storage {
     resident: BTreeMap<SegmentId, ResidentSegment>,
     // The mount is immutable. An authenticated TOC remains authoritative after
     // eviction and after a rejected output reservation.
-    verified_output: BTreeMap<SegmentId, usize>,
+    verified_cost: BTreeMap<SegmentId, (usize, usize)>,
     residency: AssetResidencyTracker<SegmentId>,
     frame: u64,
     residency_generation: u64,
@@ -768,7 +776,6 @@ impl Inner {
             let cost = usize::try_from(cost).map_err(|_| SegmentError::Allocation)?;
             total.checked_add(cost).ok_or(SegmentError::Allocation)
         })?;
-        self.storage().verified_output.insert(id, output_bytes);
         let mut scratch = 0;
         for (index, chunk) in entries.chunks(BATCH_PRODUCTS).enumerate() {
             if index != 0 {
@@ -784,6 +791,9 @@ impl Inner {
                 .map_err(archive_error)?,
             );
         }
+        self.storage()
+            .verified_cost
+            .insert(id, (output_bytes, scratch));
         let _scratch = self.budgets.reserve(SegmentMemory::InputDecode, scratch)?;
         let mut output = self
             .budgets
@@ -898,9 +908,13 @@ impl SegmentedArchive {
         }
         let removed = {
             let mut storage = self.0.storage();
-            if self.protected_segments(&mut storage).contains(&id) {
+            let mounts = self.mounts(&mut storage);
+            let pins = AssetLeaseRegistry::read_for_eviction(&mounts);
+            if self.protected_segments(&pins).contains(&id) {
                 return false;
             }
+            #[cfg(all(test, feature = "write", not(target_family = "wasm")))]
+            accounting_tests::pause_before_removal();
             let removed = storage.resident.remove(&id);
             if removed.is_some() {
                 storage.residency.remove(id);
@@ -917,7 +931,9 @@ impl SegmentedArchive {
     pub fn maintain_residency(&self, policy: AssetResidencyPolicy) -> AssetResidencyStats {
         let mut retired = Vec::new();
         let mut storage = self.0.storage();
-        let pinned = self.protected_segments(&mut storage);
+        let mounts = self.mounts(&mut storage);
+        let pins = AssetLeaseRegistry::read_for_eviction(&mounts);
+        let pinned = self.protected_segments(&pins);
         let Storage {
             resident,
             residency,
@@ -942,16 +958,19 @@ impl SegmentedArchive {
         residency.stats()
     }
 
-    // Take one pin snapshot under the storage mutex. An acquisition after this
-    // decision observes the new residency on its first read. A product pin also
-    // protects every pack needed for decoding, including before publication has
-    // populated the runtime dependency graph.
-    fn protected_segments(&self, storage: &mut Storage) -> BTreeSet<SegmentId> {
+    fn mounts(&self, storage: &mut Storage) -> Vec<Arc<AssetLeaseRegistry>> {
         storage.leases.retain(|mount| mount.strong_count() != 0);
         let mut mounts: Vec<_> = storage.leases.iter().filter_map(Weak::upgrade).collect();
         mounts.push(self.0.prefetch.clone());
-        let mut pending: Vec<_> = AssetLeaseRegistry::pinned_products(mounts)
-            .into_iter()
+        mounts
+    }
+
+    fn protected_segments(
+        &self,
+        pins: &nara_asset_core::AssetLeaseReadGuard<'_>,
+    ) -> BTreeSet<SegmentId> {
+        let mut pending: Vec<_> = pins
+            .products()
             .filter_map(|key| self.manifest().index().get(&key).map(|item| item.segment))
             .collect();
         let mut protected = BTreeSet::from([SegmentId::BOOT]);
@@ -978,14 +997,15 @@ impl SegmentedArchive {
                 .map(|pack| pack.dependencies.as_slice())
         })
         .map_err(SegmentError::UnknownSegment)?;
-        let storage = self.0.storage();
+        let mut storage = self.0.storage();
         let config = self.0.budgets.config;
-        let mut total = 0usize;
-        if !closure.contains(&SegmentId::BOOT)
-            && let Some(boot) = storage.resident.get(&SegmentId::BOOT)
-        {
-            total = boot.total_bytes;
-        }
+        let mounts = self.mounts(&mut storage);
+        let pins = AssetLeaseRegistry::read_for_eviction(&mounts);
+        let protected = self.protected_segments(&pins);
+        let mut total = protected
+            .difference(&closure)
+            .filter_map(|id| storage.resident.get(id))
+            .fold(0usize, |sum, pack| sum.saturating_add(pack.total_bytes));
         for &id in &closure {
             if let Some(segment) = storage.resident.get(&id) {
                 total = total.saturating_add(segment.total_bytes);
@@ -995,7 +1015,9 @@ impl SegmentedArchive {
                 .manifest()
                 .descriptor(id)
                 .ok_or(SegmentError::UnknownSegment(id))?;
-            let input = SegmentBudgetConfig::staged_input_bytes(pack.byte_len, pack.product_count);
+            let verified = storage.verified_cost.get(&id);
+            let input = SegmentBudgetConfig::staged_input_bytes(pack.byte_len, pack.product_count)
+                .saturating_add(verified.map_or(0, |&(_, scratch)| scratch as u64));
             if input > config.input_decode_bytes as u64 {
                 return Err(SegmentError::Budget {
                     memory: SegmentMemory::InputDecode,
@@ -1005,10 +1027,8 @@ impl SegmentedArchive {
             }
             let cost = SegmentBudgetConfig::resident_product_bytes(0)
                 .saturating_mul(u64::from(pack.product_count));
-            let bytes = storage
-                .verified_output
-                .get(&id)
-                .copied()
+            let bytes = verified
+                .map(|&(output, _)| output)
                 .unwrap_or_else(|| usize::try_from(cost).unwrap_or(usize::MAX));
             total = total.saturating_add(bytes);
         }
@@ -1019,6 +1039,7 @@ impl SegmentedArchive {
                 limit: config.resident_output_bytes,
             });
         }
+        drop(pins);
         // One representative product pins each whole pack. BOOT may be empty.
         let pin = self.0.prefetch.acquire_products(
             closure
@@ -1026,6 +1047,36 @@ impl SegmentedArchive {
                 .filter_map(|id| self.0.members.get(id)?.first().copied()),
         );
         Ok((closure, pin))
+    }
+
+    /// Cancellation and handoff serialize on the token. A dropped future
+    /// releases its strong reference even if the token outlives the request.
+    pub async fn request_closure_pinned(
+        &self,
+        id: SegmentId,
+        cancel: &SegmentCancellation,
+    ) -> Result<AssetLease, SegmentError> {
+        let (closure, lease) = self.pin_prefetch(id)?;
+        let pin = Arc::new(Mutex::new(Some(lease)));
+        {
+            let mut state = cancel.0.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.cancelled {
+                return Err(SegmentError::Cancelled);
+            }
+            state.pins.retain(|weak| weak.strong_count() != 0);
+            state.pins.push(Arc::downgrade(&pin));
+        }
+        for segment in closure {
+            self.request_segment(segment, cancel).await?;
+        }
+        let state = cancel.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.cancelled {
+            return Err(SegmentError::Cancelled);
+        }
+        pin.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .ok_or(SegmentError::Cancelled)
     }
 
     pub async fn request_segment(

@@ -419,7 +419,7 @@ pub(super) fn already_settled(
         }
         (_, LoadState::NotResident { .. })
         | (RequestMode::RetryFailed, LoadState::Failed { .. }) => Ok(false),
-        (_, LoadState::Failed { message }) if !resident() => {
+        (_, LoadState::Failed { message }) if state.usable_version().is_none() => {
             Err(AssetLoadError::PreviouslyFailed {
                 reference: request.reference,
                 message: message.clone(),
