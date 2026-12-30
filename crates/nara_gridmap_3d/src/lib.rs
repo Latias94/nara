@@ -7,6 +7,7 @@ mod chunk;
 mod collision;
 mod coord;
 mod digest;
+mod dual_grid;
 mod geometry;
 mod map;
 mod occlusion;
@@ -25,6 +26,7 @@ pub mod prelude {
         chunk::*,
         collision::*,
         coord::*,
+        dual_grid::*,
         geometry::*,
         map::*,
         occlusion::*,
