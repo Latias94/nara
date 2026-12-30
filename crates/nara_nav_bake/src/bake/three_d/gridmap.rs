@@ -100,7 +100,7 @@ impl GridMapNavTileBaker {
 impl NavTileBaker for GridMapNavTileBaker {
     fn minimum_border(&self, size: f32) -> f32 {
         // The installed BakeSource caches this for the entire grid.
-        self.settings.tile_border(size, 3.)
+        self.settings.tile_border(size)
     }
     fn bake(
         &self,
@@ -117,7 +117,8 @@ impl NavTileBaker for GridMapNavTileBaker {
         }
         request.border_margin = request
             .border_margin
-            .max(self.minimum_border(request.bounds.max.x - request.bounds.min.x));
+            .max(self.minimum_border(request.grid.tile_size));
+        request.grid.tile_border = request.border_margin;
         self.bake_prepared(coord, request)
     }
     fn bake_prepared(
@@ -125,13 +126,17 @@ impl NavTileBaker for GridMapNavTileBaker {
         coord: NavTileCoord,
         request: NavTileBakeRequest,
     ) -> Result<Option<NavMeshTile3d>, NavTileBakeError> {
-        let bounds = request.expanded_bounds();
+        if request.coord != coord
+            || request.grid.tile_bounds(coord) != Some(request.bounds)
+            || request.grid.tile_border != request.border_margin
+        {
+            return Err(NavBakeError::InvalidSettings.into());
+        }
+        let (min, max) = request.grid.bake_bounds(coord);
         let mut indices = Vec::new();
-        self.snapshot.index.visit(
-            bounds.min.as_dvec2().to_array(),
-            bounds.max.as_dvec2().to_array(),
-            |i| indices.push(i),
-        );
+        self.snapshot
+            .index
+            .visit(min.to_array(), max.to_array(), |i| indices.push(i));
         if indices.is_empty() {
             return Ok(None);
         }

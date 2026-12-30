@@ -5,7 +5,10 @@ use krisix::{prelude::*, snapshot::CanonicalHasher};
 use krisix_crowd::prelude::*;
 #[cfg(feature = "spatial")]
 use krisix_spatial::prelude::*;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
 
 mod deferred;
 pub(crate) use deferred::Deferred;
@@ -206,11 +209,24 @@ pub(crate) struct Slot {
     pub(crate) crowd: Option<CrowdSnapshot<'static>>,
 }
 type Returns = Arc<Mutex<Vec<Slot>>>;
+// A permit owns one fungible pool slot and one publication generation. Returned
+// CoW storage can only be recycled when the fixed system gets exclusive access.
+pub(crate) struct SlotPermit(Arc<AtomicUsize>);
+impl Drop for SlotPermit {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Release);
+    }
+}
+pub(crate) struct StepReservation {
+    permit: SlotPermit,
+    pub deferred: usize,
+    reporter: nara_app::RuntimeFaultReporter,
+}
 pub(crate) struct Pool {
+    step: Mutex<Option<StepReservation>>,
     #[cfg(test)]
     pub(crate) fail_capture: bool,
-    capacity: usize,
-    allocated: usize,
+    available: Arc<AtomicUsize>,
     next: u64,
     returns: Returns,
     free: Vec<Slot>,
@@ -220,8 +236,8 @@ impl Pool {
         Self {
             #[cfg(test)]
             fail_capture: false,
-            capacity,
-            allocated: 0,
+            step: Mutex::default(),
+            available: Arc::new(AtomicUsize::new(capacity)),
             next: 0,
             returns: Default::default(),
             free: Vec::new(),
@@ -230,6 +246,8 @@ impl Pool {
 }
 /// Immutable, process-local anchor. Generations are independent of simulated time.
 pub struct AiSnapshotLease {
+    // Dropped after the CoW storage has reached the return queue.
+    _permit: SlotPermit,
     pub(crate) generation: u64,
     pub(crate) digest: [u8; 32],
     simulation: [u8; 32],
@@ -321,25 +339,51 @@ impl AiRuntime {
         }
         self.published.clone().ok_or(AiError::Unpublished)
     }
-    pub(crate) fn check_snapshot(&self) -> Result<(), AiError> {
-        if self.pool.next == u64::MAX
-            || (self.pool.free.is_empty()
-                && self.pool.allocated >= self.pool.capacity
-                && self
-                    .pool
-                    .returns
-                    .lock()
-                    .map_err(|_| AiError::InvalidSnapshot)?
-                    .is_empty())
-        {
-            return Err(AiError::SnapshotPoolExhausted);
+    fn reservation(&self) -> std::sync::MutexGuard<'_, Option<StepReservation>> {
+        let mut slot = self.pool.step.lock().unwrap_or_else(|e| e.into_inner());
+        // Faulted schedules bypass both commit and frame cleanup.
+        if slot.as_ref().is_some_and(|r| r.reporter.fault().is_some()) {
+            slot.take();
+        }
+        slot
+    }
+    pub(crate) fn reserved_deferred(&self) -> usize {
+        self.reservation().as_ref().map_or(0, |r| r.deferred)
+    }
+    pub(crate) fn admit_fixed(
+        &self,
+        reporter: &nara_app::RuntimeFaultReporter,
+        deferred: usize,
+    ) -> Result<(), AiError> {
+        let mut pending = self.reservation();
+        if pending.is_none() {
+            let permit = self.acquire_slot(false)?;
+            *pending = Some(StepReservation {
+                permit,
+                deferred,
+                reporter: reporter.clone(),
+            });
         }
         Ok(())
     }
+    pub(crate) fn take_fixed(&self) -> Option<StepReservation> {
+        self.reservation().take()
+    }
+    pub(crate) fn check_step(&self, agents: usize) -> Result<SlotPermit, AiError> {
+        self.check_delivery(agents)?;
+        self.acquire_slot(self.reservation().is_some())
+    }
+    fn acquire_slot(&self, held: bool) -> Result<SlotPermit, AiError> {
+        if self.pool.next >= u64::MAX - u64::from(held) {
+            return Err(AiError::SnapshotPoolExhausted);
+        }
+        self.pool
+            .available
+            .try_update(Ordering::Acquire, Ordering::Relaxed, |n| n.checked_sub(1))
+            .map_err(|_| AiError::SnapshotPoolExhausted)?;
+        Ok(SlotPermit(self.pool.available.clone()))
+    }
     fn reserve_snapshot(&mut self) -> Result<(), AiError> {
-        // A returned lease can arrive concurrently. Check before draining so a
-        // published return can never be mistaken for permission to allocate.
-        self.check_snapshot()?;
         self.drain_retired()?;
         if self.pool.free.is_empty() {
             self.pool.free.push(Slot {
@@ -352,7 +396,6 @@ impl AiRuntime {
                 #[cfg(feature = "crowd")]
                 crowd: None,
             });
-            self.pool.allocated += 1;
         }
         Ok(())
     }
@@ -412,6 +455,19 @@ impl AiRuntime {
         Ok(Self::finish_lease(lease, &simulation))
     }
     pub(crate) fn take_lease(&mut self) -> Result<AiSnapshotLease, AiError> {
+        let permit = self.acquire_slot(self.reservation().is_some())?;
+        self.materialize_slot(permit)
+    }
+    pub(crate) fn redeem_step(
+        &mut self,
+        step: StepReservation,
+    ) -> Result<AiSnapshotLease, AiError> {
+        self.materialize_slot(step.permit)
+    }
+    pub(crate) fn materialize_slot(
+        &mut self,
+        permit: SlotPermit,
+    ) -> Result<AiSnapshotLease, AiError> {
         self.reserve_snapshot()?;
         #[cfg(any(feature = "spatial", feature = "crowd"))]
         let slot = self
@@ -437,6 +493,7 @@ impl AiRuntime {
             slot.crowd = Some(c.world.alloc_snapshot());
         }
         Ok(AiSnapshotLease {
+            _permit: permit,
             generation: self.pool.next + 1,
             digest: [0; 32],
             simulation: [0; 32],

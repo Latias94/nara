@@ -148,7 +148,7 @@ fn empty_cut(tick: CompletedTick, scope: ScopeId, epoch: u32) -> AuthorityCutV1 
 /// fresh IDs instead can settle a structural epoch across all connections.
 pub const IDENTITY_SLOTS: usize = 65_536;
 
-/// Bind a publication to the latest *settled* structural epoch. A bare tick is
+/// Bind a publication to the latest settled room identity epoch. A bare tick is
 /// always epoch zero and is rejected once an epoch has been retired.
 #[derive(Clone, Copy, Debug)]
 pub struct ProjectionTick {
@@ -167,8 +167,8 @@ struct IdentitySlots<T> {
 }
 impl<T> IdentitySlots<T> {
     fn check(&self, epoch: u32, members: impl Iterator<Item = EntityKey>) -> Result<(), NetError> {
-        if epoch < self.floor {
-            return Err(NetError::Malformed("retired structural epoch"));
+        if epoch != self.floor {
+            return Err(NetError::Malformed("unsettled identity epoch"));
         }
         let actual = self.generations.len()
             + members
@@ -202,15 +202,67 @@ impl<T> IdentitySlots<T> {
 /// publisher per room. Reusing a retired ID requires a new incarnation.
 #[derive(Default)]
 pub struct ProjectionSource {
-    last: Option<(WorldId, CompletedTick)>,
+    last: Option<(WorldId, ProjectionTick)>,
     live: BTreeSet<EntityKey>,
     slots: IdentitySlots<u32>,
 }
+/// A scope's acknowledgement of a room-wide retirement proposal. The host
+/// collects one from every participating connection at the same published tick.
+#[derive(Clone, Copy, Debug)]
+pub struct RetirementAck {
+    through: Option<CompletedTick>,
+    previous: u32,
+    confirmed: u32,
+    oldest_exit: Option<CompletedTick>,
+}
+
+/// Commit this barrier on each replica before delivering the next publication.
+#[derive(Clone, Copy, Debug)]
+pub struct RetirementBarrier {
+    through: Option<CompletedTick>,
+    previous: u32,
+    epoch: u32,
+}
+impl RetirementBarrier {
+    fn check(self, ack: RetirementAck) -> Result<(), NetError> {
+        if ack.previous != self.previous
+            || ack.through != self.through
+            || ack.confirmed < self.epoch
+        {
+            return Err(NetError::Malformed("unconfirmed identity barrier"));
+        }
+        // A delayed AOI exit can be newer than the global despawn. Wait until
+        // every replica has actually reclaimed through this publication.
+        if ack.oldest_exit.is_some() {
+            return Err(NetError::Malformed("rollback retains replica exits"));
+        }
+        Ok(())
+    }
+}
 impl ProjectionSource {
-    /// Call only after every connection has acknowledged the new structural
-    /// epoch. Reject older input even if it carries a higher simulation tick.
-    pub fn settle_epoch(&mut self, epoch: u32) -> Result<(), NetError> {
-        self.slots.settle(epoch, self.live.iter().copied())
+    /// The host supplies the complete set of scope acknowledgements. A retained
+    /// exit blocks settlement atomically, allowing retry after reclaim at the
+    /// same structural watermark. Confirmation alone never releases identities.
+    pub fn settle_epoch(
+        &mut self,
+        epoch: u32,
+        acknowledgements: &[RetirementAck],
+    ) -> Result<RetirementBarrier, NetError> {
+        if acknowledgements.is_empty() {
+            return Err(NetError::InvalidConfig(
+                "missing retirement acknowledgements",
+            ));
+        }
+        let barrier = RetirementBarrier {
+            previous: self.slots.floor,
+            epoch,
+            through: self.last.map(|(_, frame)| frame.tick),
+        };
+        for &ack in acknowledgements {
+            barrier.check(ack)?;
+        }
+        self.slots.settle(epoch, self.live.iter().copied())?;
+        Ok(barrier)
     }
 
     /// Validate the global shadow atomically. Limit individual component payloads
@@ -231,7 +283,7 @@ impl ProjectionSource {
         }
         if self
             .last
-            .is_some_and(|(id, t)| world.id() != id || tick <= t)
+            .is_some_and(|(id, t)| world.id() != id || tick <= t.tick)
             || projections.table().fingerprint() != room.schemas().fingerprint()
             || projections.ops.is_empty()
         {
@@ -301,11 +353,13 @@ impl ProjectionSource {
                 .generations
                 .insert(key.network_id, key.spawn_incarnation);
         }
-        self.last = Some((world.id(), tick));
+        self.last = Some((world.id(), ProjectionTick { tick, epoch }));
         Ok(())
     }
 
     /// Use the peer's current connection-local spawn generations for recovery.
+    /// ECS cuts carry the publication epoch as their minimum required structural
+    /// epoch. A scope may confirm further ahead without changing room identity.
     pub fn cut(
         &self,
         room: &ServerRoom,
@@ -338,13 +392,14 @@ impl ProjectionSource {
         visible: impl IntoIterator<Item = (EntityKey, u64)>,
         layout: impl FnOnce(usize) -> Result<RecoveryPlan, NetError>,
     ) -> Result<Vec<AuthorityCutV1>, NetError> {
-        let (_, tick) = self
+        let (_, published) = self
             .last
             .ok_or(NetError::InvalidConfig("no published projection"))?;
-        if epoch < self.slots.floor {
-            return Err(NetError::Malformed("retired structural epoch"));
+        if epoch != published.epoch || epoch != self.slots.floor {
+            return Err(NetError::Malformed("unsettled identity epoch"));
         }
-        let mut cut = empty_cut(tick, scope, epoch);
+        let tick = published.tick;
+        let mut cut = empty_cut(tick, scope, published.epoch);
         let mut sorted = BTreeMap::new();
         for (key, spawn_gen) in visible {
             if spawn_gen == 0

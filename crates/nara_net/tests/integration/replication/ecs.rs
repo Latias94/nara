@@ -126,6 +126,34 @@ impl Pair {
         self.publish(t, rows, 256 * 1024).unwrap();
         self.visible(rows.iter().map(|&(k, _)| (k, 1)))
     }
+    fn published_cut(
+        &mut self,
+        tick: u64,
+        epoch: u32,
+        rows: &[(EntityKey, Entity)],
+    ) -> AuthorityCutV1 {
+        self.source
+            .publish(
+                &self.world,
+                &self.registry,
+                &mut self.room,
+                nara_net::schema::ProjectionTick {
+                    tick: CompletedTick(tick),
+                    epoch,
+                },
+                rows.iter().copied(),
+                4096,
+            )
+            .unwrap();
+        self.source
+            .cut(
+                &self.room,
+                ScopeId::DEFAULT,
+                epoch,
+                rows.iter().map(|&(key, _)| (key, 1)),
+            )
+            .unwrap()
+    }
     fn visible(&self, rows: impl IntoIterator<Item = (EntityKey, u64)>) -> AuthorityCutV1 {
         let c = self
             .source
@@ -631,8 +659,13 @@ fn split_cuts_wait_for_structure_and_reject_revision_conflicts_atomically() {
         .world
         .spawn((Health { value: 10 }, Position { x: 1., y: 2. }))
         .id();
-    let mut first = net.cut(1, &[(k, e)]);
-    first.required_structural_epoch = 4;
+    let mut confirmed = ScopeEpochTracker::new();
+    confirmed.advance_to(ScopeId::DEFAULT, 4);
+    let barrier = net
+        .source
+        .settle_epoch(4, &[net.client.retirement_ack(&confirmed)])
+        .unwrap();
+    let mut first = net.published_cut(1, 4, &[(k, e)]);
     first.expected_parts = 2;
     let mut last = first.clone();
     last.entries = first.entries.split_off(1);
@@ -644,10 +677,11 @@ fn split_cuts_wait_for_structure_and_reject_revision_conflicts_atomically() {
     assert!(net.client.apply(&mut world, &parts[1..], &epochs).is_err());
     assert_eq!(net.client.tick(), None);
     assert_eq!(world.iter_entities().count(), initial_entities);
+    assert!(net.client.apply(&mut world, &parts, &epochs).is_err());
+    net.client.settle_epoch(barrier, &epochs).unwrap();
     net.client.apply(&mut world, &parts, &epochs).unwrap();
     let local = net.client.entity(k).unwrap();
-    let mut conflict = net.cut(2, &[(k, e)]);
-    conflict.required_structural_epoch = 4;
+    let mut conflict = net.published_cut(2, 4, &[(k, e)]);
     conflict
         .entries
         .iter_mut()
@@ -751,8 +785,26 @@ fn settled_vacancies_cannot_replay_pre_epoch_inputs() {
     apply(&mut net.client, &mut world, &empty).unwrap();
     let mut epochs = ScopeEpochTracker::new();
     let epoch = epochs.bump(ScopeId::DEFAULT);
-    net.source.settle_epoch(epoch).unwrap();
-    net.client.settle_epoch(&epochs).unwrap();
+    let scope = ScopeId::DEFAULT;
+    assert!(net.source.cut(&net.room, scope, epoch, []).is_err());
+    assert!(
+        net.source
+            .recovery(&net.room, scope, epoch, [], Default::default())
+            .is_err()
+    );
+    let barrier = net
+        .source
+        .settle_epoch(epoch, &[net.client.retirement_ack(&epochs)])
+        .unwrap();
+    for stamp in [0, epoch] {
+        assert!(net.source.cut(&net.room, scope, stamp, []).is_err());
+        assert!(
+            net.source
+                .recovery(&net.room, scope, stamp, [], Default::default())
+                .is_err()
+        );
+    }
+    net.client.settle_epoch(barrier, &epochs).unwrap();
     stale.tick = CompletedTick(3);
     assert!(net.publish(3, &[(k, e)], 4096).is_err());
     assert!(net.client.apply(&mut world, &[stale], &epochs).is_err());
@@ -796,17 +848,74 @@ fn settlement_cannot_forget_vacancies_created_in_the_same_epoch() {
     let e = net.world.spawn(Health { value: 3 }).id();
     let mut epochs = ScopeEpochTracker::new();
     let epoch = epochs.bump(ScopeId::DEFAULT);
-    let mut part = net.cut(1, &[(k, e)]);
-    part.required_structural_epoch = epoch;
+    let barrier = net
+        .source
+        .settle_epoch(epoch, &[net.client.retirement_ack(&epochs)])
+        .unwrap();
+    net.client.settle_epoch(barrier, &epochs).unwrap();
+    let mut part = net.published_cut(1, epoch, &[(k, e)]);
     net.client
         .apply(&mut world, std::slice::from_ref(&part), &epochs)
         .unwrap();
-    let mut empty = net.cut(2, &[]);
-    empty.required_structural_epoch = epoch;
+    let empty = net.published_cut(2, epoch, &[]);
     net.client.apply(&mut world, &[empty], &epochs).unwrap();
-    assert!(net.client.settle_epoch(&epochs).is_err());
+    assert!(net.client.settle_epoch(barrier, &epochs).is_err());
     part.tick = CompletedTick(3);
     assert!(net.client.apply(&mut world, &[part], &epochs).is_err());
     assert_eq!(net.client.tick(), Some(CompletedTick(2)));
     assert!(net.client.entity(k).is_none());
+}
+
+#[test]
+fn shared_retirement_waits_for_delayed_replica_and_rollback_reclaim() {
+    let mut net = Pair::new(health_registry(), false);
+    let mut retained = ReplicaScope::new(net.registry.clone(), ScopeId::DEFAULT, true);
+    let (mut fast, mut slow) = (World::new(), World::new());
+    let k = key(9, 1);
+    let e = net.world.spawn(Health { value: 7 }).id();
+    let first = net.cut(1, &[(k, e)]);
+    apply(&mut net.client, &mut fast, &first).unwrap();
+    apply(&mut retained, &mut slow, &first).unwrap();
+    let handle = retained.entity(k).unwrap();
+    let exit = net.cut(2, &[]);
+    apply(&mut net.client, &mut fast, &exit).unwrap();
+    let mut epochs = ScopeEpochTracker::new();
+    epochs.advance_to(ScopeId::DEFAULT, 9);
+    let ack = net.client.retirement_ack(&epochs);
+    assert!(
+        net.source
+            .settle_epoch(1, &[ack, retained.retirement_ack(&epochs)])
+            .is_err()
+    );
+    apply(&mut retained, &mut slow, &exit).unwrap();
+    assert!(
+        retained
+            .reclaim(&mut slow, CompletedTick(2))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(slow.get::<QuarantinedReplica>(handle).is_some());
+    assert!(
+        net.source
+            .settle_epoch(1, &[ack, retained.retirement_ack(&epochs)])
+            .is_err()
+    );
+    assert!(net.publish(3, &[(k, e)], 4096).is_err());
+    assert_eq!(retained.reclaim(&mut slow, CompletedTick(3)).unwrap(), [k]);
+    let barrier = net
+        .source
+        .settle_epoch(1, &[ack, retained.retirement_ack(&epochs)])
+        .unwrap();
+    let next = net.published_cut(3, 1, &[(k, e)]);
+    for (replica, world) in [(&mut net.client, &mut fast), (&mut retained, &mut slow)] {
+        let verified =
+            nara_net::rooms::VerifiedCut::verify(std::slice::from_ref(&next), &epochs).unwrap();
+        assert!(replica.apply_verified(world, verified).is_err());
+        assert_eq!(replica.tick(), Some(CompletedTick(2)));
+        replica.settle_epoch(barrier, &epochs).unwrap();
+        assert_eq!(
+            replica.apply_verified(world, verified).unwrap().spawned,
+            [k]
+        );
+    }
 }

@@ -65,6 +65,11 @@ pub(super) enum Search {
     Jps,
 }
 
+const RETAINED_NODES: usize = 4096;
+thread_local! {
+    static WORK: std::cell::RefCell<(usize, GridScratch)> = std::cell::RefCell::new((256, GridScratch::with_capacity(256)));
+}
+
 impl Search {
     pub(super) fn path(
         self,
@@ -88,16 +93,23 @@ impl Search {
         };
         // Size for short local paths first. A distant resident region must not
         // force the allocation of its entire search space on every query.
-        thread_local! {
-            static WORK: std::cell::RefCell<(usize, GridScratch)> = std::cell::RefCell::new((256, GridScratch::with_capacity(256)));
-        }
         let rule = AreaMaskRule(filter(options.area_mask));
         let path = WORK.with_borrow_mut(|(capacity, scratch)| {
+            let mut temporary;
+            let mut active = &mut *scratch;
+            let mut size = *capacity;
             loop {
-                match find(grid, start, goal, &rule, options.options(), scratch) {
+                match find(grid, start, goal, &rule, options.options(), active) {
                     Err(GridError::ScratchTooSmall) => {
-                        *capacity = capacity.checked_mul(2)?;
-                        *scratch = GridScratch::with_capacity(*capacity);
+                        size = size.checked_mul(2)?;
+                        if size <= RETAINED_NODES {
+                            *capacity = size;
+                            *scratch = GridScratch::with_capacity(size);
+                            active = scratch;
+                        } else {
+                            temporary = GridScratch::with_capacity(size);
+                            active = &mut temporary;
+                        }
                     }
                     result => break result.ok().flatten(),
                 }
@@ -278,4 +290,22 @@ fn short_search_on_large_grid_obeys_expansion_budget() {
         );
         assert_eq!(path.is_some(), max_expansions == 1);
     }
+}
+
+#[test]
+fn large_search_releases_peak_scratch_and_keeps_caller_storage() {
+    let grid = GridNav2d::new(8192, 1, 1., glam::Vec2::ZERO).unwrap();
+    let start = GridCell::new(0, 0);
+    let goal = GridCell::new(8191, 0);
+    let options = GridPathOptions::default();
+    let path = grid.find_path_astar(start, goal, options).unwrap();
+    assert!(path.expansions > RETAINED_NODES);
+    WORK.with_borrow(|(capacity, _)| assert!(*capacity <= RETAINED_NODES));
+    let mut scratch = GridScratch::with_capacity(16384);
+    let mut cells = Vec::with_capacity(16384);
+    grid.find_path_astar_into(start, goal, options, &mut scratch, &mut cells)
+        .unwrap()
+        .unwrap();
+    assert_eq!(cells, path.cells);
+    assert_eq!(scratch.capacity(), 16384);
 }

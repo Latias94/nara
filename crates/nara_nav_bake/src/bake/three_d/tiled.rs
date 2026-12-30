@@ -11,7 +11,8 @@ use std::sync::Arc;
 impl NavBake3dSettings {
     // Hodox fits integral cells to the tile and erodes by whole voxels, with
     // three additional contour cells. Round outward at both conversions.
-    pub(super) fn tile_border(self, size: f32, guard_cells: f64) -> f32 {
+    pub(super) fn tile_border(self, size: f32) -> f32 {
+        let guard_cells = 3.;
         let cell = (self.sampling_radius() / 3.).min(size / 4.);
         let size = f64::from(size);
         let spacing = size / (size / f64::from(cell)).round();
@@ -23,12 +24,16 @@ impl NavBake3dSettings {
             guard_cells
         };
         let exact = (cells + guard) * spacing;
-        let rounded = exact as f32;
-        if f64::from(rounded) < exact {
-            rounded.next_up()
-        } else {
-            rounded
-        }
+        outward(exact)
+    }
+}
+
+fn outward(exact: f64) -> f32 {
+    let rounded = exact as f32;
+    if f64::from(rounded) < exact {
+        rounded.next_up()
+    } else {
+        rounded
     }
 }
 
@@ -67,7 +72,7 @@ impl RerecastTileBaker {
             fingerprint,
         })
     }
-    fn prepare(&self, grid: TileGridSpec, border: f32) -> Result<Arc<TiledBaker3d>, NavBakeError> {
+    fn prepare(&self, grid: TileGridSpec) -> Result<Arc<TiledBaker3d>, NavBakeError> {
         let baker = if let Some(baker) = &self.prepared
             && baker.grid() == grid
         {
@@ -89,20 +94,18 @@ impl RerecastTileBaker {
             };
             Arc::new(TiledBaker3d::new(source, settings, grid).map_err(bake_error)?)
         };
-        // The outermost raster cell is a guard supplied by the immutable source.
-        let minimum = self.minimum_border(grid.tile_size as f32);
-        if !border.is_finite() || border < minimum {
-            return Err(NavBakeError::TileBorder { minimum });
-        }
         Ok(baker)
     }
     /// Bake the sparse grid and retain its exact voxel frame for subsequent requests.
     pub fn bake_initial(&self, config: NavTileConfig) -> Result<TiledNavMesh3d, NavTileBakeError> {
         let mut grid = TiledNavMesh3d::new_with_profile(config, self.settings.profile()?)?;
-        let baker = self.prepare(
-            TileGridSpec::new(config.origin.as_dvec2().to_array(), config.tile_size.into()),
-            config.tile_border,
-        )?;
+        if let Some(error) = self.border_error(config.tile_border) {
+            return Err(error);
+        }
+        let baker = self.prepare(TileGridSpec::new(
+            config.origin.as_dvec2().to_array(),
+            config.tile_size.into(),
+        ))?;
         let build = baker.bake_all().map_err(bake_error)?;
         if let Some(bundle) = build.compile().map_err(bake_error)? {
             for (key, tile) in bundle.tiles {
@@ -127,12 +130,32 @@ fn tile_asset(bundle: CookedBundle3d) -> Result<NavMeshTile3d, NavBakeError> {
     Ok(NavMeshTile3d::new(NavMesh3dAsset::from_bundle(bundle)?))
 }
 impl NavTileBaker for RerecastTileBaker {
-    fn minimum_border(&self, size: f32) -> f32 {
-        // The immutable indexed surface supplies the outer guard cell.
-        self.settings.tile_border(size, 2.)
+    fn for_grid(&self, config: NavTileConfig) -> Option<Arc<dyn NavTileBaker>> {
+        let grid = TileGridSpec::new(config.origin.as_dvec2().to_array(), config.tile_size.into());
+        // A failed preparation is retried by bake so dispatch can publish the typed error.
+        let prepared = self.prepare(grid).ok()?;
+        Some(Arc::new(Self {
+            prepared: Some(prepared),
+            ..self.clone()
+        }))
     }
-    fn border_error(&self, minimum: f32) -> Option<NavTileBakeError> {
-        Some(NavBakeError::TileBorder { minimum }.into())
+    fn minimum_border(&self, size: f32) -> f32 {
+        if let Some(baker) = &self.prepared
+            && baker.grid().tile_size == f64::from(size)
+        {
+            return outward(baker.required_border());
+        }
+        self.settings.tile_border(size)
+    }
+    fn border_error(&self, authored: f32) -> Option<NavTileBakeError> {
+        // A zero source envelope cannot supply clearance. Widen a positive
+        // authored margin to the backend's fitted voxel boundary.
+        (!authored.is_finite() || authored < self.settings.agent_radius).then(|| {
+            NavBakeError::TileBorder {
+                minimum: self.settings.agent_radius,
+            }
+            .into()
+        })
     }
 
     fn bake(
@@ -140,21 +163,21 @@ impl NavTileBaker for RerecastTileBaker {
         coord: NavTileCoord,
         request: NavTileBakeRequest,
     ) -> Result<Option<NavMeshTile3d>, NavTileBakeError> {
-        let spec = self.prepared.as_ref().map_or_else(
-            || {
-                let min = request.bounds.min.as_dvec2();
-                let size = f64::from(request.bounds.max.x) - min.x;
-                TileGridSpec::new(
-                    [
-                        min.x - f64::from(coord.x) * size,
-                        min.y - f64::from(coord.z) * size,
-                    ],
-                    size,
-                )
-            },
-            |b| b.grid(),
+        let frame = request.grid;
+        if request.coord != coord
+            || frame.tile_bounds(coord) != Some(request.bounds)
+            || frame.tile_border != request.border_margin
+        {
+            return Err(NavBakeError::InvalidSettings.into());
+        }
+        let spec = TileGridSpec::new(
+            frame.origin.as_dvec2().to_array(),
+            f64::from(frame.tile_size),
         );
-        let baker = self.prepare(spec, request.border_margin)?;
+        if let Some(error) = self.border_error(frame.tile_border) {
+            return Err(error);
+        }
+        let baker = self.prepare(spec)?;
         let obstacles: Vec<_> = request
             .obstacles
             .into_iter()

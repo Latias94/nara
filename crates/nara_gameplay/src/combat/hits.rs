@@ -146,8 +146,8 @@ pub fn sample_with_frozen(
     ] {
         bound("frame records", count, GameplayLimits::MAX.max_records)?;
     }
-    let mut frame = Projections::new(frame);
-    frame.collect_defenses(catalog, state)?;
+    check_binding(&state.binding, catalog)?;
+    let frame = Projections::new(frame);
     sample(
         catalog,
         state,
@@ -173,23 +173,20 @@ pub(crate) struct Projections<'a> {
     contacts: &'a [HitContactProjection],
 }
 impl<'a> Projections<'a> {
-    fn collect_defenses(
-        &mut self,
+    fn defense(
+        &self,
         catalog: &GameplayCatalogAsset,
-        state: &GameplayState,
-    ) -> Result<(), GameplayError> {
-        for (&key, actor) in &state.actors {
-            if actor.combat.active_attack.is_some() {
-                self.defenses.insert(key, defenses(catalog, &actor.combat)?);
-            }
+        target: &GameplayActor,
+        cache: &mut BTreeMap<ActorKey, (bool, bool)>,
+    ) -> Result<(bool, bool), GameplayError> {
+        if let Some(&flags) = self.defenses.get(&target.key) {
+            return Ok(flags);
         }
-        Ok(())
-    }
-    fn defense(&self, target: &GameplayActor) -> (bool, bool) {
-        self.defenses
-            .get(&target.key)
-            .copied()
-            .unwrap_or((target.combat.invuln, target.combat.super_armor))
+        use std::collections::btree_map::Entry;
+        Ok(*match cache.entry(target.key) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => entry.insert(defenses(catalog, &target.combat)?),
+        })
     }
 
     pub(crate) fn new(frame: &'a CombatFrame) -> Self {
@@ -293,7 +290,7 @@ fn sample<'a>(
     remaining: usize,
 ) -> Result<HitBatch, GameplayError> {
     use std::sync::Arc;
-    check_binding(&state.binding, catalog)?;
+    let mut cache = BTreeMap::new();
     let mut hits = BTreeMap::new();
     let mut work = 0usize;
     let mut contact = |key: HitKey, damage: &'a DamageSpec| -> Result<(), GameplayError> {
@@ -308,7 +305,7 @@ fn sample<'a>(
         if !owns_attack(&source.combat, key.attack) {
             return Err(GameplayError::StaleRevision);
         }
-        let (invuln, armor) = frame.defense(target);
+        let (invuln, armor) = frame.defense(catalog, target, &mut cache)?;
         if invuln {
             return Ok(());
         }
@@ -365,8 +362,7 @@ pub fn resolve_hits(
 ) -> Result<(), GameplayError> {
     let mut draft = sim::Draft::new(catalog, state)?;
     let empty = CombatFrame::default();
-    let mut frame = Projections::new(&empty);
-    frame.collect_defenses(catalog, state)?;
+    let frame = Projections::new(&empty);
     draft.resolve_combat(batch, &frame)?;
     if !draft.output.hits.hits.is_empty() {
         sim::bump(&mut draft.state.revision)?;
@@ -401,10 +397,11 @@ impl sim::Draft<'_> {
         {
             return Err(GameplayError::InvalidState);
         }
+        let mut cache = BTreeMap::new();
         for hit in ordered {
             let key = hit.key;
             let target = actor(&self.state, key.target)?;
-            let (invuln, armor) = frame.defense(target);
+            let (invuln, armor) = frame.defense(self.catalog, target, &mut cache)?;
             if invuln || key.attack.actor == key.target {
                 continue;
             }

@@ -77,7 +77,7 @@ fn manual(
     let mut held_ticks = TickSpan(0);
     let mut trigger = false;
     if spec.mode == InteractionMode::Press {
-        if let Some(press) = index.press(state, actor, action) {
+        if let Some(press) = index.press(actor, action) {
             plan.presses.insert((actor, target), press);
             trigger = true;
         }
@@ -123,20 +123,7 @@ fn manual(
     }
 }
 
-pub fn plan_interactions(
-    catalog: &GameplayCatalogAsset,
-    state: &GameplayState,
-    frame: &InteractionFrame,
-) -> Result<InteractionPlan, GameplayError> {
-    check_binding(&state.binding, catalog)?;
-    plan_indexed(catalog, state, frame, &input_buffer::InputIndex::new(state))
-}
-pub(crate) fn plan_indexed(
-    catalog: &GameplayCatalogAsset,
-    state: &GameplayState,
-    frame: &InteractionFrame,
-    index: &input_buffer::InputIndex,
-) -> Result<InteractionPlan, GameplayError> {
+pub(crate) fn check_frame(frame: &InteractionFrame) -> Result<(), GameplayError> {
     bound(
         "interaction candidates",
         frame.candidates.len(),
@@ -147,6 +134,24 @@ pub(crate) fn plan_indexed(
         frame.actors.len(),
         GameplayLimits::MAX.max_records,
     )?;
+    Ok(())
+}
+
+pub fn plan_interactions(
+    catalog: &GameplayCatalogAsset,
+    state: &GameplayState,
+    frame: &InteractionFrame,
+) -> Result<InteractionPlan, GameplayError> {
+    check_binding(&state.binding, catalog)?;
+    check_frame(frame)?;
+    plan_indexed(catalog, state, frame, &input_buffer::InputIndex::new(state))
+}
+pub(crate) fn plan_indexed(
+    catalog: &GameplayCatalogAsset,
+    state: &GameplayState,
+    frame: &InteractionFrame,
+    index: &input_buffer::InputIndex,
+) -> Result<InteractionPlan, GameplayError> {
     let mut actors = BTreeMap::new();
     for projection in &frame.actors {
         if !state.actors.contains_key(&projection.actor) {

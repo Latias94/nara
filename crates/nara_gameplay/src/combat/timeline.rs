@@ -19,14 +19,28 @@ pub(crate) struct Timeline {
 }
 impl Timeline {
     pub fn compile(spec: &AbilitySpec) -> Self {
+        Self::index(spec, None)
+    }
+    fn index(spec: &AbilitySpec, range: Option<std::ops::Range<u32>>) -> Self {
         let mut result = Self::default();
         let mut ranks = BTreeMap::new();
-        let mut windows: Vec<_> = spec.windows.iter().enumerate().collect();
+        let mut windows: Vec<_> = spec
+            .windows
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| {
+                range
+                    .as_ref()
+                    .is_none_or(|r| w.start.0 < r.end && w.end.0 >= r.start)
+            })
+            .collect();
         windows.sort_unstable_by_key(|(_, w)| (w.ordinal, &w.id));
         for (rank, (i, w)) in windows.into_iter().enumerate() {
             ranks.insert(w.id.clone(), rank);
             result.indices.push(i);
-            if let WindowKind::Cancel { abilities } = &w.kind {
+            if range.is_none()
+                && let WindowKind::Cancel { abilities } = &w.kind
+            {
                 for target in abilities {
                     result
                         .cancels
@@ -55,6 +69,9 @@ impl Timeline {
         }
         result.ranks = Arc::new(ranks);
         for (i, p) in spec.events.iter().enumerate() {
+            if range.as_ref().is_some_and(|r| !r.contains(&p.tick.0)) {
+                continue;
+            }
             result.ticks.entry(p.tick.0).or_default().points.push(i);
         }
         for b in result.ticks.values_mut() {
@@ -154,14 +171,34 @@ pub fn advance(
     if ticks.0 == 0 {
         return Ok(Vec::new());
     }
-    validate(ability)?;
     if attack.ability_id != ability.id || attack.cursor > ability.duration {
         return Err(GameplayError::InvalidState);
     }
-    if attack.cursor == ability.duration {
+    let from = attack.cursor.0;
+    let end = from.saturating_add(ticks.0).min(ability.duration.0);
+    let interval = from..end;
+    // Admit output before allocating rank, validation or event storage.
+    let mut count = ability
+        .events
+        .iter()
+        .filter(|p| interval.contains(&p.tick.0))
+        .count();
+    for w in &ability.windows {
+        let samples = end.min(w.end.0).saturating_sub(from.max(w.start.0));
+        count = count
+            .saturating_add(samples as usize)
+            .saturating_add(usize::from(interval.contains(&w.start.0)))
+            .saturating_add(usize::from(
+                interval.contains(&w.end.0)
+                    || (from < end && end == ability.duration.0 && w.end.0 == end),
+            ));
+    }
+    bound("timeline events", count, MAX_TIMELINE_EVENTS)?;
+    validate(ability)?;
+    if from == end {
         return Ok(Vec::new());
     }
-    let timeline = Timeline::compile(ability);
+    let timeline = Timeline::index(ability, Some(interval));
     let mut branch = attack.clone();
     // A standalone caller may seek to a cursor without supplying derived membership.
     branch.active_windows = ActiveWindows::default();
@@ -179,6 +216,7 @@ pub fn advance(
         |event, _| event,
         |_| Ok(()),
     )?;
+    debug_assert_eq!(events.len(), count);
     *attack = branch;
     Ok(events)
 }
@@ -266,6 +304,7 @@ fn advance_validated<'a, T>(
             events.push(emit(GameplayEvent::WindowExited(id, w.id.clone()), None));
         }
     }
+    debug_assert_eq!(events.len(), count);
     attack.cursor = ActionTick(end);
     Ok(events)
 }
@@ -442,6 +481,45 @@ mod tests {
             cursor: ActionTick(0),
             active_windows: Default::default(),
         }
+    }
+
+    #[test]
+    fn standalone_sampling_checks_binding_before_resolving_any_defense() {
+        let mut catalog = sample_catalog_asset();
+        let mut state = sample_gameplay_state();
+        let attack = new_attack(&catalog.abilities[0]);
+        let actor = attack.id.actor;
+        state.actors.get_mut(&actor).unwrap().combat.active_attack = Some(attack);
+        catalog.spec.abilities.clear();
+        catalog.digest.0[0] ^= 1;
+        assert_eq!(
+            super::super::hits::sample_hits(&catalog, &state, &CombatFrame::default()),
+            Err(GameplayError::CatalogMismatch {
+                expected: catalog.digest(),
+                actual: state.binding.catalog_digest
+            })
+        );
+    }
+
+    #[test]
+    fn standalone_interval_does_not_index_cancel_targets_or_distant_boundaries() {
+        let mut spec = sample_catalog_spec().abilities.remove(0);
+        spec.windows[0].kind = WindowKind::Cancel {
+            abilities: vec!["next".into(); 4096],
+        };
+        spec.events.clear();
+        let idle = Timeline::index(&spec, Some(0..1));
+        assert!(idle.ticks.is_empty());
+        assert!(idle.cancels.is_empty());
+        let mut attack = new_attack(&spec);
+        assert!(advance(&spec, &mut attack, TickSpan(1)).unwrap().is_empty());
+        spec.windows[0].end = spec.duration;
+        let events = advance(&spec, &mut attack, TickSpan(u32::MAX)).unwrap();
+        assert!(matches!(
+            events.last(),
+            Some(GameplayEvent::WindowExited(_, _))
+        ));
+        assert_eq!(events.len(), spec.duration.0 as usize + 1);
     }
 
     #[test]

@@ -113,7 +113,7 @@ pub(crate) fn validate(
                 .attributes
                 .aggregator
                 .as_deref()
-                .is_some_and(|cached| cached != &index)
+                .is_some_and(|cached| attributes::index_matches(actor, catalog) && cached != &index)
             || index.derive(catalog, &actor.attributes.base)? != actor.attributes.current
         {
             return Err(GameplayError::InvalidState);

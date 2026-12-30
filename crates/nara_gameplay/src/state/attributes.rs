@@ -34,7 +34,7 @@ impl AttributeSet {
             .collect();
         Self {
             current: base.clone(),
-            aggregator: Some(Default::default()),
+            aggregator: None,
             base,
         }
     }

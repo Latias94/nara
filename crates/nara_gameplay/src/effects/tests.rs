@@ -678,3 +678,84 @@ fn periodic_writes_and_refresh_reuse_the_modifier_index() {
         assert_eq!(restored, state);
     }
 }
+
+#[test]
+fn saturated_modifiers_survive_equal_replacement_and_external_stack_edits() {
+    let (mut catalog, mut state, a, b) = setup();
+    let value = |n| GameplayValue::from_int_checked(n).unwrap();
+    let spec = &mut catalog.spec.effects[0];
+    spec.stacking = Some(StackingPolicy::Stack {
+        max: NonZeroU32::new(2).unwrap(),
+        refresh_duration: false,
+    });
+    spec.modifiers.push(AttributeModifier {
+        attribute_id: "health".into(),
+        op: ModifierOp::Add,
+        value: value(5),
+        priority: 0,
+    });
+    apply_effect(&catalog, &mut state, a, b, &"heal".into()).unwrap();
+    let original = state.clone();
+    state.actors.get_mut(&b).unwrap().attributes = AttributeSet::from_catalog(&catalog);
+    assert_eq!(original, state);
+    #[cfg(feature = "rollback")]
+    {
+        let mut app = nara_app::App::new();
+        app.insert_resource(GameplayRuntime::new(catalog.clone()))
+            .unwrap();
+        app.insert_resource(original.clone()).unwrap();
+        app.add_plugin(GameplayPlugin).unwrap();
+        let saved = app.capture_fixed_timeline().unwrap();
+        *app.world_mut().unwrap().resource_mut::<GameplayState>() = state.clone();
+        app.restore_fixed_timeline(&saved).unwrap();
+        let restored = app.world().resource::<GameplayState>();
+        assert!(attributes::index_matches(&restored.actors[&b], &catalog));
+        assert_eq!(restored, &original);
+    }
+    for stacks in [1, 2] {
+        if stacks == 2 {
+            state = original.clone();
+            state
+                .actors
+                .get_mut(&b)
+                .unwrap()
+                .effects
+                .values_mut()
+                .next()
+                .unwrap()
+                .stacks = NonZeroU32::new(stacks).unwrap();
+        }
+        let lower = |state: &GameplayState| {
+            let mut draft = sim::Draft::new(&catalog, state).unwrap();
+            draft
+                .modify(
+                    b,
+                    &AttributeDelta {
+                        attribute_id: "health".into(),
+                        amount: value(-20),
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                draft.state.actors[&b].attributes.current[&"health".into()],
+                value(if stacks == 1 { 85 } else { 90 })
+            );
+            (draft.state, draft.output.events)
+        };
+        let result = lower(&state);
+        #[cfg(feature = "rollback")]
+        {
+            let saved = capture_checkpoint(&state, &catalog).unwrap();
+            assert_eq!(lower(&saved.state), result);
+            assert_eq!(
+                lower(
+                    &import_portable(&export_portable(&state, &catalog).unwrap(), &catalog)
+                        .unwrap()
+                ),
+                result
+            );
+            capture_checkpoint(&result.0, &catalog).unwrap();
+        }
+        assert_eq!(result.1.len(), 1);
+    }
+}

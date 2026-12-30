@@ -219,6 +219,7 @@ impl CoyoteState {
 /// after commands. A transition can spend at most one token per actor.
 #[derive(Default)]
 pub(crate) struct InputIndex {
+    spent: std::collections::BTreeSet<(InputSeatId, InputToken)>,
     tokens: std::collections::BTreeMap<(ActorKey, InputToken), (InputSeatId, ActionId)>,
     presses: std::collections::BTreeMap<(ActorKey, ActionId), Vec<(InputToken, InputSeatId)>>,
     held: std::collections::BTreeMap<(ActorKey, ActionId), Vec<InputSeatId>>,
@@ -266,24 +267,15 @@ impl InputIndex {
     pub fn token(&self, actor: ActorKey, token: InputToken) -> Option<&(InputSeatId, ActionId)> {
         self.tokens.get(&(actor, token))
     }
-    pub fn press(
-        &self,
-        state: &GameplayState,
-        actor: ActorKey,
-        action: &ActionId,
-    ) -> Option<(InputSeatId, InputToken)> {
+    pub fn spend(&mut self, press: (InputSeatId, InputToken)) {
+        self.spent.insert(press);
+    }
+    pub fn press(&self, actor: ActorKey, action: &ActionId) -> Option<(InputSeatId, InputToken)> {
         self.presses
             .get(&(actor, action.clone()))?
             .iter()
-            .find_map(|&(token, seat)| {
-                state
-                    .input
-                    .seats
-                    .get(&seat)?
-                    .iter()
-                    .any(|i| i.token == token)
-                    .then_some((seat, token))
-            })
+            .map(|&(token, seat)| (seat, token))
+            .find(|press| !self.spent.contains(press))
     }
     pub fn held(
         &self,

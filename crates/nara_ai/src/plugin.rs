@@ -61,16 +61,10 @@ impl Plugin for AiPlugin {
                     .before(FixedSimSet::GameplayIntent),
             )?
             .add_systems(CoreStage::FixedUpdate, fixed.in_set(AiSet))?;
-        // Earlier fixed systems can spawn agents, so reserve for the configured roster.
-        app.add_fixed_tick_gate(|world| {
-            world.get_resource::<AiRuntime>().is_none_or(|rt| {
-                rt.fault().is_some()
-                    || !matches!(
-                        rt.check_step(rt.kernel.config().max_agents),
-                        Err(AiError::SnapshotPoolExhausted | AiError::DeferredCapacity)
-                    )
-            })
-        });
+        app.on_fixed_commit(|world| release_pending(world.get_resource::<AiRuntime>()));
+        app.add_systems(nara_app::FrameCleanup, |rt: Option<Res<AiRuntime>>| {
+            release_pending(rt.as_deref())
+        })?;
         #[cfg(feature = "cooked")]
         if app.world().contains_resource::<nara_asset::AssetServer>() {
             nara_asset::AssetAppExt::register_asset_loader(app, AiBundleLoader::default())?;
@@ -81,14 +75,28 @@ impl Plugin for AiPlugin {
         app.register_plugin_resource_checkpoint::<AiRuntime>(AI_PLUGIN_ID)?;
         Ok(())
     }
-    #[cfg(feature = "debug-draw")]
     fn finish(&self, app: &mut App) -> Result<(), PluginError> {
+        // Run after build-time gates. Repeated probes for the same tick share one permit.
+        app.add_fixed_tick_gate(|world| {
+            world.get_resource::<AiRuntime>().is_none_or(|rt| {
+                rt.fault().is_some()
+                    || rt
+                        .admit_step(world.resource::<nara_app::RuntimeFaultReporter>())
+                        .is_ok()
+            })
+        });
+        #[cfg(feature = "debug-draw")]
         // The single-plugin entry point also works in a headless App. Nara
         // forbids nesting add_plugin inside a build hook.
         if !app.has_plugin(AI_OVERLAY_PLUGIN_ID) {
             AiOverlayPlugin.build(app)?;
         }
         Ok(())
+    }
+}
+fn release_pending(rt: Option<&AiRuntime>) {
+    if let Some(rt) = rt {
+        rt.take_fixed();
     }
 }
 fn fixed(
@@ -114,8 +122,14 @@ fn fixed(
     );
     let _fp = verim::fp_guard::DeterministicFpGuard::enter();
     let result = (|| {
-        let agents_max = rt.kernel.config().max_agents;
-        let reserved = rt.reserve_step(agents_max)?;
+        let reserved = if let Some(permit) = rt.take_fixed() {
+            rt.clear_ready_effects();
+            rt.redeem_step(permit)?
+        } else {
+            // A runtime may have been installed by a pre-step system.
+            let agents_max = rt.kernel.config().max_agents;
+            rt.reserve_step(agents_max)?
+        };
         let generation = gen_id.map_or(0, |g| g.get());
         if generation != rt.generation {
             rt.generation = generation;

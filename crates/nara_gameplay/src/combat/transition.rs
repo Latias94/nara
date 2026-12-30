@@ -59,7 +59,6 @@ impl TransitionPlan {
 struct Candidate {
     press: Option<(InputSeatId, InputToken)>,
     rank: Option<(Reverse<i32>, usize)>,
-    writes: BTreeMap<AttributeId, GameplayValue>,
 }
 /// Cancel windows permit a whiff. A combo route requires a confirmed hit from
 /// exactly the activation being chained. A token must match the route's action.
@@ -135,6 +134,15 @@ fn eligible(
         return Ok(None);
     }
 
+    Ok(check_costs(catalog, actor, spec, |_, _| {})?.then_some(Candidate { rank, press }))
+}
+
+fn check_costs(
+    catalog: &GameplayCatalogAsset,
+    actor: &GameplayActor,
+    spec: &AbilitySpec,
+    mut write: impl FnMut(&AttributeId, GameplayValue),
+) -> Result<bool, GameplayError> {
     let mut costs = BTreeMap::new();
     for cost in &spec.costs {
         if cost.amount < GameplayValue::ZERO {
@@ -142,7 +150,7 @@ fn eligible(
         }
         *costs.entry(&cost.attribute_id).or_insert(0i128) += i128::from(cost.amount.raw());
     }
-    let mut writes = BTreeMap::new();
+
     for (id, cost) in costs {
         let attr = catalog.attribute(id).ok_or(GameplayError::InvalidState)?;
         let bounds = i128::from(attr.min.raw())..=i128::from(attr.max.raw());
@@ -154,15 +162,11 @@ fn eligible(
         };
         let base = after(&actor.attributes.base)?;
         if !bounds.contains(&base) || !bounds.contains(&after(&actor.attributes.current)?) {
-            return Ok(None);
+            return Ok(false);
         }
-        writes.insert(id.clone(), GameplayValue::from_raw(base as i64));
+        write(id, GameplayValue::from_raw(base as i64));
     }
-    Ok(Some(Candidate {
-        rank,
-        writes,
-        press,
-    }))
+    Ok(true)
 }
 
 pub fn plan_transition(
@@ -213,12 +217,23 @@ impl sim::Draft<'_> {
             .catalog
             .ability(&request.ability_id)
             .ok_or(GameplayError::InvalidState)?;
+        let mut writes = BTreeMap::new();
+        if !check_costs(
+            self.catalog,
+            &self.state.actors[&actor],
+            spec,
+            |id, value| {
+                writes.insert(id.clone(), value);
+            },
+        )? {
+            return Err(GameplayError::InvalidState);
+        }
         let old = self.end_attack(actor)?;
         if let Some(press) = candidate.press {
             input_buffer::consume_at(&mut self.state.input, actor, press)?;
         }
-        if !candidate.writes.is_empty() {
-            self.write_attributes(actor, candidate.writes)?;
+        if !writes.is_empty() {
+            self.write_attributes(actor, writes)?;
         }
         let next = self.actor_mut(actor)?;
         let combat = &mut next.combat;
@@ -253,7 +268,7 @@ impl sim::Draft<'_> {
     pub(crate) fn transitions(
         &mut self,
         requests: Vec<&TransitionRequest>,
-        index: &input_buffer::InputIndex,
+        index: &mut input_buffer::InputIndex,
     ) -> Result<(), GameplayError> {
         // Keep the host's order between independent inputs. Choose one route per token
         // against the common pre-transition state, without spending any losing costs.
@@ -280,7 +295,12 @@ impl sim::Draft<'_> {
                 && let Some((_, winner, candidate)) = winners.remove(&(actor, request.input_token))
             {
                 started.insert(actor);
-                self.start_attack(winner, candidate)?
+                let press = candidate.press;
+                let outcome = self.start_attack(winner, candidate)?;
+                if let Some(press) = press {
+                    index.spend(press);
+                }
+                outcome
             } else {
                 TransitionOutcome::Rejected
             };

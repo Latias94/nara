@@ -878,4 +878,47 @@ fn positive_clearance_carves_both_sides_of_a_zero_border_seam() {
     driver.complete(jobs[1], None);
     driver.frame(&mut grid, 2);
     assert!(grid.obstacle_is_baked(entity));
+    grid.set_baker(Agent(0.));
+    driver.frame(&mut grid, 2);
+    assert_eq!(driver.jobs.len(), 2);
+    for (req, _) in driver.jobs.values() {
+        assert_eq!(req.border_margin, 0.);
+        assert_eq!(req.obstacles.is_empty(), req.coord == EAST);
+    }
+}
+
+#[test]
+fn fractional_halo_at_large_origin_keeps_touching_obstacle_until_baked() {
+    let origin = 16_777_216.;
+    let config = super::super::NavTileConfig {
+        origin: Vec2::new(origin, 0.),
+        tile_border: 0.75,
+        ..Default::default()
+    };
+    let mut grid = TiledNavMesh3d::new(config)
+        .unwrap()
+        .with_baker(ShapeBake(0.));
+    for coord in [WEST, EAST] {
+        grid.insert_tile(coord, tile_in(config.tile_bounds(coord).unwrap(), 0.))
+            .unwrap();
+    }
+    let entity = Entity::PLACEHOLDER;
+    let mut obstacle = door(entity, origin + 18.);
+    obstacle.shape = NavObstacleShape3d::Box {
+        half_extents: Vec3::splat(1.25),
+    };
+    track(&mut grid, 0., [obstacle]);
+    let mut driver = Driver::default();
+    driver.frame(&mut grid, 2);
+    assert_eq!(driver.jobs.len(), 2);
+    for (request, _) in driver.jobs.values() {
+        assert_eq!(request.obstacles.len(), 1);
+        assert_eq!(request.obstacles[0].entity, entity);
+    }
+    assert!(!grid.obstacle_is_baked(entity));
+    for id in driver.jobs.keys().copied().collect::<Vec<_>>() {
+        driver.complete(id, None);
+    }
+    driver.frame(&mut grid, 2);
+    assert!(grid.obstacle_is_baked(entity));
 }

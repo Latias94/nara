@@ -650,26 +650,40 @@ impl AiRuntime {
         }
     }
     pub(crate) fn check_deferred(&self, count: usize) -> Result<(), AiError> {
-        if count > self.deferred_limit.min(checkpoint::Deferred::LIMIT) {
+        if count.saturating_add(self.reserved_deferred())
+            > self.deferred_limit.min(checkpoint::Deferred::LIMIT)
+        {
             return Err(AiError::DeferredCapacity);
         }
         Ok(())
     }
-    fn check_delivery(&self, agents: usize) -> Result<(), AiError> {
+    pub(crate) fn check_delivery(&self, agents: usize) -> Result<(), AiError> {
         self.check_deferred(
             self.pending_deferred_effects()
                 .saturating_add(agents.saturating_mul(self.deferred_channels)),
         )
     }
-    pub(crate) fn check_step(&self, agents: usize) -> Result<(), AiError> {
-        self.check_delivery(agents)?;
-        self.check_snapshot()
+    pub(crate) fn admit_step(
+        &self,
+        reporter: &nara_app::RuntimeFaultReporter,
+    ) -> Result<(), AiError> {
+        let deferred = self
+            .kernel
+            .config()
+            .max_agents
+            .saturating_mul(self.deferred_channels);
+        if self.pending_deferred_effects().saturating_add(deferred) > self.deferred_limit {
+            return Err(AiError::DeferredCapacity);
+        }
+        self.admit_fixed(reporter, deferred)
     }
     pub(crate) fn reserve_step(&mut self, agents: usize) -> Result<AiSnapshotLease, AiError> {
         if let Some(e) = &self.fault {
             return Err(e.clone());
         }
-        let reserved = self.check_delivery(agents).and_then(|()| self.take_lease());
+        let reserved = self
+            .check_step(agents)
+            .and_then(|permit| self.materialize_slot(permit));
         // Presentation output belongs only to the last attempted delivery.
         self.clear_ready_effects();
         reserved

@@ -77,8 +77,42 @@ impl ModifierGroup {
     }
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct AttributeAggregator(BTreeMap<AttributeId, ModifierGroup>);
+// Public maps allow edits without revision bumps. Compare the exact structural
+// version in map order, ignoring timer-only refreshes.
+#[derive(Debug, PartialEq, Eq)]
+struct ModifierSource {
+    key: EffectInstanceId,
+    instance: EffectInstanceId,
+    effect: EffectId,
+    source: ActorKey,
+    stacks: std::num::NonZeroU32,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct AttributeAggregator {
+    binding: ContentBinding,
+    sources: Vec<ModifierSource>,
+    groups: BTreeMap<AttributeId, ModifierGroup>,
+}
+
+pub(crate) fn index_matches(actor: &GameplayActor, catalog: &GameplayCatalogAsset) -> bool {
+    actor.attributes.aggregator.as_ref().is_some_and(|cache| {
+        cache.binding.catalog_digest == catalog.digest()
+            && cache.binding.catalog_id == catalog.catalog_id
+            && cache.binding.rules_version == catalog.rules_version
+            && cache.sources.len() == actor.effects.len()
+            && cache
+                .sources
+                .iter()
+                .zip(&actor.effects)
+                .all(|(source, (&key, effect))| {
+                    source.key == key
+                        && source.instance == effect.instance_id
+                        && source.effect == effect.effect_id
+                        && source.source == effect.source
+                        && source.stacks == effect.stacks
+                })
+    })
+}
 
 pub fn recompute(
     catalog: &GameplayCatalogAsset,
@@ -98,8 +132,8 @@ pub(crate) fn restore_indices(
     catalog: &GameplayCatalogAsset,
 ) -> Result<(), GameplayError> {
     for actor in state.actors.values_mut() {
-        if actor.attributes.aggregator.is_none() {
-            actor.attributes.aggregator = Some(AttributeAggregator::build(catalog, actor)?.into());
+        if !index_matches(actor, catalog) {
+            recompute(catalog, actor)?;
         }
     }
     Ok(())
@@ -137,7 +171,22 @@ impl AttributeAggregator {
         for (id, mut modifiers) in groups {
             index.insert(id.clone(), ModifierGroup::compile(&mut modifiers)?);
         }
-        Ok(Self(index))
+        let sources = actor
+            .effects
+            .iter()
+            .map(|(&key, e)| ModifierSource {
+                key,
+                instance: e.instance_id,
+                effect: e.effect_id.clone(),
+                source: e.source,
+                stacks: e.stacks,
+            })
+            .collect();
+        Ok(Self {
+            binding: catalog.binding(),
+            sources,
+            groups: index,
+        })
     }
     pub(crate) fn derive(
         &self,
@@ -148,7 +197,11 @@ impl AttributeAggregator {
         let mut current = BTreeMap::new();
         for (id, base) in bases {
             let spec = catalog.attribute(id).ok_or(GameplayError::InvalidState)?;
-            let modified = self.0.get(id).unwrap_or(&empty).evaluate(spec, *base)?;
+            let modified = self
+                .groups
+                .get(id)
+                .unwrap_or(&empty)
+                .evaluate(spec, *base)?;
             current.insert(spec.id.clone(), modified);
         }
         Ok(current)

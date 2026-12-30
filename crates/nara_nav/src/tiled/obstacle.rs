@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use glam::{DVec2, DVec3, Vec3Swizzles};
+use glam::{DVec3, Vec3Swizzles};
 use nara_core::{Affine3A, Vec3};
 use nara_ecs::Entity;
 use rstar::{
@@ -143,8 +143,16 @@ impl SourceObstacle {
 
     pub(super) fn snapshot(self) -> Option<NavTileObstacle> {
         let (min, max) = (
-            (self.center - self.extent).as_vec3(),
-            (self.center + self.extent).as_vec3(),
+            Vec3::from_array(
+                (self.center - self.extent)
+                    .to_array()
+                    .map(super::grid::lower),
+            ),
+            Vec3::from_array(
+                (self.center + self.extent)
+                    .to_array()
+                    .map(super::grid::upper),
+            ),
         );
         let world_transform = Affine3A {
             translation: self.center.as_vec3().into(),
@@ -289,7 +297,7 @@ impl TiledNavMesh3d {
         let Some((obstacle, revision, _)) = self.obstacles.active.get(&entity) else {
             return false;
         };
-        let Some(range) = overlap(self.source_config, obstacle.bounds()) else {
+        let Some(range) = overlap(self.bake_config(), obstacle.bounds()) else {
             return false;
         };
         self.baker.is_some()
@@ -302,7 +310,7 @@ impl TiledNavMesh3d {
                 })
     }
     // A wider halo can expose already settled obstacles to additional tiles.
-    pub(super) fn expand_obstacle_coverage(&mut self) {
+    pub(super) fn expand_obstacle_coverage(&mut self, union: NavTileConfig) {
         if self.obstacles.active.is_empty() {
             return;
         }
@@ -316,7 +324,7 @@ impl TiledNavMesh3d {
                 obstacle.bounds()
             })
             .collect();
-        self.queue_obstacle_changes(changes);
+        self.queue_obstacle_changes(changes, union);
     }
     pub(super) fn track_obstacles(
         &mut self,
@@ -325,13 +333,13 @@ impl TiledNavMesh3d {
     ) {
         let changes = self
             .obstacles
-            .update(self.source_config, epsilon, obstacles);
-        self.queue_obstacle_changes(changes);
+            .update(self.bake_config(), epsilon, obstacles);
+        self.queue_obstacle_changes(changes, self.bake_config());
     }
-    fn queue_obstacle_changes(&mut self, changes: Vec<SourceBounds>) {
+    fn queue_obstacle_changes(&mut self, changes: Vec<SourceBounds>, frame: NavTileConfig) {
         let mut touched = BTreeMap::new();
         for rect in changes {
-            let Some(range) = overlap(self.source_config, rect) else {
+            let Some(range) = overlap(frame, rect) else {
                 continue;
             };
             for &[x, z] in self.coverage.locate_in_envelope(range.envelope()) {
@@ -394,8 +402,7 @@ fn indexed(obstacle: SourceObstacle) -> GeomWithData<Rectangle<[f64; 2]>, Entity
 }
 
 fn overlap(config: NavTileConfig, bounds: SourceBounds) -> Option<super::grid::TileRange> {
-    let border = DVec2::splat(f64::from(config.tile_border));
-    config.overlapping(bounds.min - border, bounds.max + border)
+    config.bake_overlap(bounds)
 }
 #[cfg(feature = "rollback")]
 mod portable {

@@ -588,6 +588,23 @@ impl AuthorityServerHost {
                 .map_err(|_| invalid("AOI query failed"))?;
             let mut pair = (vec![], vec![]);
             project(p, &hits, &mut pair.0, &mut pair.1)?;
+            // Reelback intersects masks for duplicate rows. Budget and send the
+            // same canonical closure, excluding removed shadow entities.
+            let schemas = self.room.schemas().schemas();
+            pair.0.retain(|(key, _)| {
+                schemas.is_empty()
+                    || schemas
+                        .iter()
+                        .any(|schema| self.room.shadow().slot_of(*key, schema.id()).is_some())
+            });
+            pair.0.sort_unstable_by_key(|row| row.0);
+            pair.0.dedup_by(|next, prev| {
+                if next.0 != prev.0 {
+                    return false;
+                }
+                prev.1.0 &= next.1.0;
+                true
+            });
             let limits = self
                 .room
                 .peer_limits(s)

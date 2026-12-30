@@ -137,10 +137,10 @@ impl TiledNavMesh3d {
             }
         }
         digest.push_bool(self.baker.is_some());
-        digest.push_u64(self.baker_generation);
+        digest.push_f32(self.bake_config().tile_border)?;
         if let Some(baker) = &self.baker {
-            digest.push_f32(baker.0.obstacle_clearance_height())?;
-            let fingerprint = baker.0.fingerprint();
+            digest.push_f32(baker.baker.obstacle_clearance_height())?;
+            let fingerprint = baker.baker.fingerprint();
             digest.push_bool(fingerprint.is_some());
             if let Some(fingerprint) = fingerprint {
                 digest.push_bytes(&fingerprint);
@@ -297,7 +297,7 @@ impl TiledNavMesh3d {
     pub(crate) fn baker_signature(&self) -> Option<(Option<[u8; 32]>, f32)> {
         self.baker
             .as_ref()
-            .map(|b| (b.0.fingerprint(), b.0.obstacle_clearance_height()))
+            .map(|b| (b.baker.fingerprint(), b.baker.obstacle_clearance_height()))
     }
     fn grid_spec(&self) -> hodox_cook::TileGridSpec {
         hodox_cook::TileGridSpec::new(
@@ -355,7 +355,8 @@ impl Wire for TiledNavMesh3d {
         w.put(&self.profile_bound)?;
         w.put(&self.next_border)?;
         w.put(&self.carve_budget)?;
-        w.put(&self.baker_generation)?;
+        // In-flight job stamps are process-local. Preserve the wire slot.
+        w.put(&0u64)?;
         self.runtime.write_root(w, None, Some(self.grid_spec()))?;
         w.put(
             &self

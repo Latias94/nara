@@ -264,13 +264,14 @@ fn simulate_tick(
     ] {
         bound("frame records", count, limits.max_records)?;
     }
+    interaction::check_frame(&input.interaction)?;
     draft.clock()?;
     input_buffer::ingest_into(&mut draft.state, &input.input, DEFAULT_INPUT_TTL)?;
     draft.expire()?;
     draft.periodic_effects()?;
     let requests = draft.commands(&input.commands)?;
-    let index = input_buffer::InputIndex::new(&draft.state);
-    draft.transitions(requests, &index)?;
+    let mut index = input_buffer::InputIndex::new(&draft.state);
+    draft.transitions(requests, &mut index)?;
     let mut frame = combat::hits::Projections::new(&input.combat);
     draft.timeline(&mut frame)?;
     let hits = draft.sample_combat(&frame)?;

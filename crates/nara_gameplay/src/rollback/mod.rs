@@ -82,13 +82,20 @@ impl FixedResourceCheckpoint for GameplayState {
                 validation::validate(&check.state, catalog).map_err(|_| mismatch)
             })),
             restore: Box::new(move |world, phase| {
-                if phase == FixedRestorePhase::Write
-                    && world.get_resource::<GameplayState>() != Some(&saved.state)
-                {
+                if phase == FixedRestorePhase::Write {
                     let catalog = world
                         .get_resource::<GameplayRuntime>()
                         .and_then(GameplayRuntime::catalog)
                         .ok_or(mismatch)?;
+                    if world.get_resource::<GameplayState>().is_some_and(|live| {
+                        live == &saved.state
+                            && live
+                                .actors
+                                .values()
+                                .all(|actor| crate::attributes::index_matches(actor, catalog))
+                    }) {
+                        return Ok(());
+                    }
                     let mut candidate = saved.state.clone();
                     crate::attributes::restore_indices(&mut candidate, catalog)
                         .map_err(|_| mismatch)?;

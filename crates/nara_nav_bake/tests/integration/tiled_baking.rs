@@ -89,6 +89,8 @@ fn a_two_centimeter_wall_between_voxel_centers_blocks_a_clearance_column() {
             .bake(
                 CENTER,
                 NavTileBakeRequest {
+                    grid: config,
+                    coord: CENTER,
                     bounds,
                     border_margin: config.tile_border,
                     generation: 1,
@@ -532,6 +534,13 @@ fn gridmap_hex_tiles_bake_beyond_cartesian_chunk_bounds() {
             Vec2::new(17., 26.)
         };
         let request = NavTileBakeRequest {
+            grid: NavTileConfig {
+                origin: min,
+                tile_size: 4.,
+                tile_border: 0.,
+                ..Default::default()
+            },
+            coord: CENTER,
             bounds: NavTileBounds {
                 min,
                 max: min + Vec2::splat(4.),
@@ -546,6 +555,15 @@ fn gridmap_hex_tiles_bake_beyond_cartesian_chunk_bounds() {
 
 #[test]
 fn gridmap_zero_border_carves_across_the_seam_for_positive_radius() {
+    gridmap_seam(0.);
+}
+
+#[test]
+fn large_origin_gridmap_carves_and_restores_across_the_seam() {
+    gridmap_seam(262_144.);
+}
+
+fn gridmap_seam(origin: f32) {
     use nara_gridmap_3d::{GridCellCoord as P, prelude::*};
     use nara_nav_bake::{GridMapNavSnapshot, GridMapNavTileBaker};
     let mut map = GridMap3d::default();
@@ -566,10 +584,15 @@ fn gridmap_zero_border_carves_across_the_seam_for_positive_radius() {
         agent_radius: 0.375,
         ..Default::default()
     };
-    let baker =
-        GridMapNavTileBaker::new(GridMapNavSnapshot::from_map(&map).unwrap().into(), settings)
-            .unwrap();
+    let baker = GridMapNavTileBaker::new(
+        GridMapNavSnapshot::translated(&map, Vec3::X * origin)
+            .unwrap()
+            .into(),
+        settings,
+    )
+    .unwrap();
     let mut grid = TiledNavMesh3d::new(NavTileConfig {
+        origin: Vec2::new(origin, 0.),
         tile_size: 8.,
         tile_border: 0.,
         ..Default::default()
@@ -586,14 +609,14 @@ fn gridmap_zero_border_carves_across_the_seam_for_positive_radius() {
     app.step_fixed_simulation(step).unwrap();
     let grid = app.world().resource::<TiledNavMesh3d>();
     let generation = grid.tile_generation(east).unwrap();
-    let probe = Vec3::new(8.06, 1., 4.);
+    let probe = Vec3::new(origin + 8.06, 1., 4.);
     assert!(grid.find_nearest_point(probe, 0.1).is_some());
     // The box ends at x=7.95. Only its clearance overlaps the east tile.
     let obstacle = app
         .world_mut()
         .unwrap()
         .spawn((
-            Transform::from_translation(Vec3::new(7.85, 1.5, 4.)),
+            Transform::from_translation(Vec3::new(origin + 7.85, 1.5, 4.)),
             NavObstacle3d {
                 shape: NavObstacleShape3d::Box {
                     half_extents: Vec3::new(0.1, 1., 1.),
@@ -613,4 +636,75 @@ fn gridmap_zero_border_carves_across_the_seam_for_positive_radius() {
     let grid = app.world().resource::<TiledNavMesh3d>();
     assert!(grid.find_nearest_point(probe, 0.1).is_some());
     assert_eq!(app.world().resource::<TiledNavMeshStats>().failed_bakes, 0);
+}
+
+#[test]
+fn fractional_grid_rebuild_uses_installed_spacing() {
+    let config = NavTileConfig {
+        origin: Vec2::splat(512.),
+        tile_size: 8.133333,
+        tile_border: 0.75,
+        ..Default::default()
+    };
+    let settings = NavBake3dSettings {
+        agent_radius: 0.4,
+        ..Default::default()
+    };
+    let baker = RerecastTileBaker::new(floor(510., 524.), settings).unwrap();
+    let mut grid = TiledNavMesh3d::new(config).unwrap().with_baker(baker);
+    let pending = grid.mark_dirty(CENTER).unwrap();
+    let mut app = deterministic_app();
+    app.insert_resource(grid).unwrap();
+    app.step_fixed_simulation(Duration::from_millis(16))
+        .unwrap();
+    let stats = app.world().resource::<TiledNavMeshStats>();
+    assert_eq!(stats.failed_bakes, 0, "{:?}", stats.last_failure);
+    assert_eq!(
+        app.world()
+            .resource::<TiledNavMesh3d>()
+            .tile_generation(CENTER),
+        Some(pending.generation())
+    );
+}
+
+#[test]
+fn gridmap_baker_swap_preserves_authored_portable_binding() {
+    use nara_gridmap_3d::GridMap3d;
+    use nara_nav::portable::{export_3d, import_3d};
+    use nara_nav_bake::{GridMapNavSnapshot, GridMapNavTileBaker};
+    let create = |swap| {
+        let config = NavTileConfig {
+            tile_border: 0.,
+            tile_size: 8.,
+            ..Default::default()
+        };
+        let mut grid = TiledNavMesh3d::new(config).unwrap();
+        let snapshot =
+            std::sync::Arc::new(GridMapNavSnapshot::from_map(&GridMap3d::default()).unwrap());
+        let baker = |agent_radius| {
+            GridMapNavTileBaker::new(
+                snapshot.clone(),
+                NavBake3dSettings {
+                    agent_radius,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        if swap {
+            grid.set_baker(baker(0.75));
+            assert!(grid.config().tile_border > 0.75);
+        }
+        grid.set_baker(baker(0.375));
+        assert_eq!(grid.config().tile_border, 0.75);
+        let mut world = World::new();
+        world.insert_resource(grid);
+        world
+    };
+    let source = create(true);
+    let mut target = create(false);
+    let bytes = export_3d(&source, &[]).unwrap();
+    assert_eq!(export_3d(&target, &[]).unwrap(), bytes);
+    import_3d(&mut target, &[], &bytes, Default::default()).unwrap();
+    assert_eq!(export_3d(&target, &[]).unwrap(), bytes);
 }
