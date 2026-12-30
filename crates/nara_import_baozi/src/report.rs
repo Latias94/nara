@@ -45,6 +45,14 @@ pub struct ModelImportAnimation {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ModelImportError {
+    #[error(
+        "image {identity} variant {profile} exceeds cumulative artifact budget of {limit} bytes"
+    )]
+    ImageVariantBudgetExceeded {
+        identity: String,
+        profile: String,
+        limit: u64,
+    },
     #[error("LOD0 triangle budget exceeded: actual {actual}, limit {limit}")]
     Lod0TriangleBudgetExceeded { actual: u64, limit: u32 },
 }

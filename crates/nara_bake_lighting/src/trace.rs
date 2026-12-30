@@ -192,6 +192,7 @@ impl Bounds {
     }
 }
 
+pub(super) const BVH_BYTES_PER_FACE: usize = 2 * size_of::<Node>() + size_of::<usize>();
 struct Node {
     bounds: Bounds,
     content: NodeContent,
@@ -202,11 +203,25 @@ enum NodeContent {
 }
 
 impl Node {
-    fn build(triangles: &[Triangle], order: &mut [usize], start: usize) -> Option<Self> {
-        let bounds = order
-            .iter()
-            .map(|&index| triangles[index].bounds())
-            .reduce(Bounds::union)?;
+    fn build(
+        bounds_for: &impl Fn(usize) -> Bounds,
+        order: &mut [usize],
+        start: usize,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Option<Self>, BakeError> {
+        if stop() {
+            return Err(BakeError::Interrupted);
+        }
+        let Some(&first) = order.first() else {
+            return Ok(None);
+        };
+        let mut bounds = bounds_for(first);
+        for (i, &index) in order.iter().enumerate() {
+            if i % 1024 == 0 && stop() {
+                return Err(BakeError::Interrupted);
+            }
+            bounds = bounds.union(bounds_for(index));
+        }
         let content = if order.len() <= 6 {
             NodeContent::Leaf(start..start + order.len())
         } else {
@@ -218,9 +233,9 @@ impl Node {
             } else {
                 2
             };
-            let center = |index: usize| {
-                let [a, b, c] = triangles[index].positions;
-                a[axis] / 3.0 + b[axis] / 3.0 + c[axis] / 3.0
+            let center = |i| {
+                let b = bounds_for(i);
+                b.min[axis] * 0.5 + b.max[axis] * 0.5
             };
             let median = order.len() / 2;
             order.select_nth_unstable_by(median, |&a, &b| {
@@ -228,11 +243,24 @@ impl Node {
             });
             let (left, right) = order.split_at_mut(median);
             NodeContent::Branch(Box::new([
-                Self::build(triangles, left, start)?,
-                Self::build(triangles, right, start + median)?,
+                Self::build(bounds_for, left, start, stop)?.unwrap(),
+                Self::build(bounds_for, right, start + median, stop)?.unwrap(),
             ]))
         };
-        Some(Self { bounds, content })
+        Ok(Some(Self { bounds, content }))
+    }
+    fn candidates(&self, point: Vec3, order: &[usize], out: &mut Vec<usize>) {
+        if point.cmplt(self.bounds.min).any() || point.cmpgt(self.bounds.max).any() {
+            return;
+        }
+        match &self.content {
+            NodeContent::Leaf(range) => out.extend_from_slice(&order[range.clone()]),
+            NodeContent::Branch(children) => {
+                for child in children.iter() {
+                    child.candidates(point, order, out);
+                }
+            }
+        }
     }
 
     fn hit(
@@ -276,8 +304,15 @@ impl Node {
     }
 }
 
+pub(super) struct PageLighting {
+    directional: bool,
+    shadowmask: Vec<usize>,
+}
 pub(super) struct Tracer {
     pub(super) triangles: Vec<Triangle>,
+    global: Vec<usize>,
+    local: Vec<usize>,
+    local_tree: Option<Node>,
     lights: Vec<Light>,
     ambient: Vec<(RenderLayers, Vec3)>,
     samples: u32,
@@ -293,14 +328,28 @@ impl Tracer {
         triangles: Vec<Triangle>,
         lights: Vec<Light>,
         ambient: Vec<(RenderLayers, Vec3)>,
-        samples: u32,
-        bounces: u32,
-        include_direct: bool,
+        sampling: (u32, u32, bool),
         threads: usize,
-    ) -> Self {
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Self, BakeError> {
+        let (samples, bounces, include_direct) = sampling;
         let mut order: Vec<_> = (0..triangles.len()).collect();
-        let bvh = Node::build(&triangles, &mut order, 0);
-        Self {
+        let bvh = Node::build(&|i| triangles[i].bounds(), &mut order, 0, stop)?;
+        let (global, mut local): (Vec<_>, Vec<_>) =
+            (0..lights.len()).partition(|&i| lights[i].extent().is_none());
+        let local_tree = Node::build(
+            &|i| {
+                let (min, max) = lights[i].extent().unwrap();
+                Bounds { min, max }
+            },
+            &mut local,
+            0,
+            stop,
+        )?;
+        Ok(Self {
+            global,
+            local,
+            local_tree,
             triangles,
             lights,
             ambient,
@@ -310,14 +359,36 @@ impl Tracer {
             order,
             bvh,
             threads,
-        }
+        })
     }
 
+    pub(super) fn resolve(&self, layout: &LightmapPageLayout) -> PageLighting {
+        PageLighting {
+            directional: layout.directional,
+            shadowmask: layout
+                .shadowmask_lights
+                .iter()
+                .map(|uuid| {
+                    self.lights
+                        .iter()
+                        .position(|l| l.uuid == Some(*uuid))
+                        .expect("planned shadowmask light")
+                })
+                .collect(),
+        }
+    }
     fn checked_lights<'a>(
         &'a self,
+        point: Vec3,
         stop: &'a dyn Fn() -> bool,
     ) -> impl Iterator<Item = Result<&'a Light, BakeError>> {
-        self.lights.iter().enumerate().map(move |(i, light)| {
+        let mut candidates = self.global.clone();
+        if let Some(tree) = &self.local_tree {
+            tree.candidates(point, &self.local, &mut candidates);
+            candidates.sort_unstable();
+        }
+        candidates.into_iter().enumerate().map(move |(i, index)| {
+            let light = &self.lights[index];
             if i.is_multiple_of(32) && stop() {
                 Err(BakeError::Interrupted)
             } else {
@@ -336,7 +407,7 @@ impl Tracer {
         mut visit: impl FnMut(LightSample),
     ) -> Result<(), BakeError> {
         let start = offset(origin, geometric);
-        for light in self.checked_lights(stop) {
+        for light in self.checked_lights(origin, stop) {
             let light = light?;
             if !layers.intersects(light.layers) {
                 continue;
@@ -453,6 +524,7 @@ impl Tracer {
             if weight.max_element() == 0.0 {
                 break;
             }
+            rng.bounce(depth + 1);
             if depth >= 3 {
                 let survival = weight.max_element().clamp(0.05, 0.95);
                 if rng.next() >= survival {
@@ -479,7 +551,7 @@ impl Tracer {
         bary: Vec2,
         seed: u64,
         environment: &Environment,
-        layout: &LightmapPageLayout,
+        layout: &PageLighting,
         stop: &dyn Fn() -> bool,
     ) -> Result<TexelLighting, BakeError> {
         let triangle = &self.triangles[index];
@@ -543,23 +615,20 @@ impl Tracer {
         }
         let mut shadowmask = [1.0; 4];
         if triangle.receives_shadows {
-            for (value, &uuid) in shadowmask.iter_mut().zip(&layout.shadowmask_lights) {
-                for light in self.checked_lights(stop) {
-                    let light = light?;
-                    if light.uuid != Some(uuid) || !light.layers.intersects(triangle.layers) {
-                        continue;
-                    }
-                    *value = u8::from(light.samples_at(point).all(|sample| {
-                        self.visible(
-                            start,
-                            sample.direction,
-                            sample.distance,
-                            triangle.layers,
-                            true,
-                        )
-                    })) as f32;
-                    break;
+            for (value, &index) in shadowmask.iter_mut().zip(&layout.shadowmask) {
+                let light = &self.lights[index];
+                if !light.layers.intersects(triangle.layers) {
+                    continue;
                 }
+                *value = u8::from(light.samples_at(point).all(|sample| {
+                    self.visible(
+                        start,
+                        sample.direction,
+                        sample.distance,
+                        triangle.layers,
+                        true,
+                    )
+                })) as f32;
             }
         }
         coefficients[0] = limit(coefficients[0]);
@@ -660,7 +729,7 @@ impl Tracer {
         stop: &dyn Fn() -> bool,
         mut visit: impl FnMut(LightSample),
     ) -> Result<(), BakeError> {
-        for light in self.checked_lights(stop) {
+        for light in self.checked_lights(point, stop) {
             let light = light?;
             if !layers.intersects(light.layers)
                 || light.layers.bits() & !stripped_layers.bits() != 0
@@ -810,17 +879,27 @@ fn hemisphere(normal: Vec3, sample: Vec2) -> Vec3 {
 }
 
 struct Sampler {
-    state: u64,
+    key: u64,
+    bounce: u32,
+    dimension: u32,
     scramble: u32,
 }
-
 impl Sampler {
-    fn new(seed: u64, sample: u32) -> Self {
-        let scramble = mix(seed) as u32;
-        let state = seed.wrapping_add((u64::from(sample) + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
-        Self { state, scramble }
+    fn new(texel: u64, sample: u32) -> Self {
+        const SEED: u64 = 0x243f_6a88_85a3_08d3;
+        let stream = mix(SEED ^ texel);
+        let key = mix(stream ^ u64::from(sample));
+        Self {
+            key,
+            bounce: 0,
+            dimension: 0,
+            scramble: stream as u32,
+        }
     }
-
+    fn bounce(&mut self, bounce: u32) {
+        self.bounce = bounce;
+        self.dimension = 0;
+    }
     fn stratified(&mut self, sample: u32, count: u32) -> Vec2 {
         Vec2::new(
             (sample as f32 + self.next()) / count as f32,
@@ -830,10 +909,10 @@ impl Sampler {
     }
 
     fn next(&mut self) -> f32 {
-        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        unit(mix(self.state) as u32)
+        let counter = (u64::from(self.bounce) << 32) | u64::from(self.dimension);
+        self.dimension += 1;
+        unit(mix(self.key ^ counter) as u32)
     }
-
     fn pair(&mut self) -> Vec2 {
         Vec2::new(self.next(), self.next())
     }
@@ -852,3 +931,17 @@ fn mix(mut x: u64) -> u64 {
 #[cfg(test)]
 #[path = "../tests/unit/bake_lighting/trace.rs"]
 mod tests;
+
+#[test]
+fn adjacent_samples_do_not_shift_dimensions() {
+    let mut values = std::collections::HashSet::new();
+    for sample in 0..8 {
+        let mut sampler = Sampler::new(41, sample);
+        for bounce in 0..4 {
+            sampler.bounce(bounce);
+            for _ in 0..4 {
+                assert!(values.insert(sampler.next().to_bits()));
+            }
+        }
+    }
+}

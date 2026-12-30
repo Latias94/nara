@@ -45,11 +45,11 @@ impl Phase {
     }
 }
 const PASS: PassId = PassId("nara.dev.capture");
-const STRIDE: u64 = 64;
+pub(crate) const STRIDE: u64 = 64;
 
 pub(crate) struct Raster {
-    pub ids: wgpu::Texture,
-    pub normals: wgpu::Texture,
+    pub ids: Option<wgpu::Texture>,
+    pub normals: Option<wgpu::Texture>,
     pub depth: wgpu::Texture,
     bytes: Vec<u8>,
     batches: Vec<(std::ops::Range<u32>, Surface)>,
@@ -59,6 +59,7 @@ impl Raster {
         device: &wgpu::Device,
         snapshot: &FrozenCaptureSnapshot,
         lens: Lens,
+        aovs: &std::collections::BTreeSet<crate::CaptureAovKind>,
         size: wgpu::Extent3d,
     ) -> Result<(Self, SomCoverageStats), CaptureError> {
         let limits = device.limits();
@@ -119,8 +120,12 @@ impl Raster {
             })
         };
         let mut pass = Self {
-            ids: attachment("capture IDs", Format::R32Uint),
-            normals: attachment("capture normals", Format::Rgba8Unorm),
+            ids: aovs
+                .contains(&crate::CaptureAovKind::EntityId)
+                .then(|| attachment("capture IDs", Format::R32Uint)),
+            normals: aovs
+                .contains(&crate::CaptureAovKind::Normal)
+                .then(|| attachment("capture normals", Format::Rgba8Unorm)),
             depth: attachment("capture depth", Format::Depth32Float),
             bytes,
             batches: Vec::new(),
@@ -213,16 +218,22 @@ impl RenderViewPass for Raster {
                 ..Default::default()
             })
         };
-        let normals = view(&self.normals);
-        let ids = view(&self.ids);
+        let normals = self.normals.as_ref().map(view);
+        let ids = self.ids.as_ref().map(view);
         let depth = view(&self.depth);
         let mut groups = HashMap::new();
         let mut draws = Vec::new();
         for (range, s) in &self.batches {
             let phase = Phase::of(s);
-            let pipeline = pipelines
-                .entry(phase)
-                .or_insert_with(|| pipeline(device, color.format, phase));
+            let pipeline = pipelines.entry(phase).or_insert_with(|| {
+                pipeline(
+                    device,
+                    color.format,
+                    phase,
+                    normals.is_some(),
+                    ids.is_some(),
+                )
+            });
             let key = (phase, s.image.as_ref().map(|i| i.content_hash()), s.sampler);
             let binding = groups
                 .entry(key)
@@ -234,7 +245,8 @@ impl RenderViewPass for Raster {
         } else {
             Some(ctx.upload_buffer("capture triangles", wgpu::BufferUsages::VERTEX, &self.bytes)?)
         };
-        let attachments = [color.view, &normals, &ids].map(|view| {
+        let attachments = [Some(color.view), normals.as_ref(), ids.as_ref()].map(|view| {
+            let view = view?;
             Some(wgpu::RenderPassColorAttachment {
                 view,
                 depth_slice: None,
@@ -344,7 +356,13 @@ fn bind(
         ],
     })
 }
-fn pipeline(device: &wgpu::Device, format: Format, phase: Phase) -> wgpu::RenderPipeline {
+fn pipeline(
+    device: &wgpu::Device,
+    format: Format,
+    phase: Phase,
+    normals: bool,
+    ids: bool,
+) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("capture MRT shader"),
         source: wgpu::ShaderSource::Wgsl(builtin::ENTITY_ID.into()),
@@ -372,8 +390,8 @@ fn pipeline(device: &wgpu::Device, format: Format, phase: Phase) -> wgpu::Render
     };
     let targets = [
         target(format, blend),
-        target(Format::Rgba8Unorm, None),
-        target(Format::R32Uint, None),
+        target(Format::Rgba8Unorm, None).filter(|_| normals),
+        target(Format::R32Uint, None).filter(|_| ids),
     ];
     let attributes = wgpu::vertex_attr_array![
         0 => Float32x4, 1 => Float32x2, 2 => Float32x3, 3 => Float32x4,

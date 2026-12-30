@@ -266,8 +266,18 @@ pub(super) struct HostFrame {
     max_steps: u32,
 }
 impl DevRuntimeProviders {
-    pub(crate) fn register_frame_observer(app: &mut nara_app::App) {
-        app.on_fixed_commit(HostFrame::commit);
+    pub(crate) fn register_frame_observer(
+        app: &mut nara_app::App,
+    ) -> Result<(), nara_app::PluginError> {
+        let installed = {
+            let world = app.world_mut()?;
+            let mut providers = world.resource_mut::<Self>();
+            std::mem::replace(&mut providers.frame_observer_installed, true)
+        };
+        if !installed {
+            app.on_fixed_commit(HostFrame::commit);
+        }
+        Ok(())
     }
 }
 impl HostFrame {
@@ -327,13 +337,17 @@ impl HostFrame {
             }
         });
     }
-    pub fn finish(w: &mut World) -> Option<Self> {
-        let frame = w.remove_resource::<Self>()?;
+    pub fn finish(w: &mut World) -> Result<Self, String> {
+        let frame = w.remove_resource::<Self>().ok_or("missing host frame")?;
         w.remove_resource::<FixedInputOverride>();
         w.insert_resource(frame.settings);
-        let _ = w
+        if let Err(e) = w
             .resource_mut::<FixedTime>()
-            .set_max_steps_per_frame(frame.max_steps);
-        Some(frame)
+            .set_max_steps_per_frame(frame.max_steps)
+        {
+            w.insert_resource(frame);
+            return Err(e.to_string());
+        }
+        Ok(frame)
     }
 }

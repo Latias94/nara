@@ -50,7 +50,10 @@ mod trace;
 
 pub use environment::UnbakedEnvironment;
 pub use nara_cook::baked_scene::BakeLightingMode;
-pub use preflight::{LightmapUvPreflightReport, LightmapUvRebakeReason, preflight_lightmap_uvs};
+pub use preflight::{
+    LightmapUvPreflightReport, LightmapUvRebakeReason, preflight_lightmap_uvs,
+    preflight_with_cancel,
+};
 
 #[derive(Clone, Debug, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -155,7 +158,7 @@ pub struct BakedLightingScene {
 }
 
 #[derive(Debug, thiserror::Error)]
-enum BakeError {
+pub enum BakeError {
     #[error("could not start lighting worker: {0}")]
     WorkerSpawn(#[source] io::Error),
     #[error("lighting worker panicked")]
@@ -615,21 +618,16 @@ fn bake_scene(
         views,
         ambient,
         light_rows,
-    } = input::LightingInput::gather(&document, &frames, products, stop)?;
-    let page_layouts: Vec<_> = pages
+    } = input::LightingInput::gather(&document, &frames, report, products, stop)?;
+    let page_layouts: Vec<_> = bindings
         .values()
-        .map(|faces| {
-            let layers = faces.iter().fold(RenderLayers::NONE, |layers, face| {
-                layers.union(triangles[face.triangle].layers)
-            });
-            nara_render_data_3d::LightmapPageLayout {
-                directional: report.directional_lightmaps,
-                shadowmask_lights: if report.mode == BakeLightingMode::MixedShadowmask {
-                    light::shadowmask_lights(&lights, layers)
-                } else {
-                    Vec::new()
-                },
-            }
+        .map(|entries| {
+            let layers = entries
+                .iter()
+                .fold(RenderLayers::NONE, |layers, &(row, _)| {
+                    layers.union(frames[&document.entities[row].id].layers)
+                });
+            input::page_layout(report, &lights, layers)
         })
         .collect();
     let atlas_pages = page_layouts
@@ -671,17 +669,18 @@ fn bake_scene(
     if stop() {
         return Err(BakeError::Interrupted);
     }
-    let tracer = (!report.dry_run).then(|| {
-        trace::Tracer::new(
-            triangles,
-            lights,
-            ambient,
-            report.samples,
-            report.bounces,
-            report.include_direct,
-            threads,
-        )
-    });
+    let tracer = (!report.dry_run)
+        .then(|| {
+            trace::Tracer::new(
+                triangles,
+                lights,
+                ambient,
+                (report.samples, report.bounces, report.include_direct),
+                threads,
+                stop,
+            )
+        })
+        .transpose()?;
     let mut bound = BTreeSet::new();
     let mut retained_lights = BTreeSet::new();
     let mut baked_layers = RenderLayers::NONE;

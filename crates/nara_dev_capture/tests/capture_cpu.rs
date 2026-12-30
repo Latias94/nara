@@ -180,10 +180,11 @@ mod scene {
         world.entity_mut(live).insert(pos(Vec3::Z));
         let mut camera = camera();
         let ids = vec![1; 4096];
-        let reports = diagnose_why_invisible(
+        let reports = diagnose_with_depth(
             &snapshot,
             &camera,
             Some(&ids),
+            Some(&[0.; 4096]),
             Some(&[0, 0, 0, 255].repeat(4096)),
             &(1..=11).map(uuid).collect::<Vec<_>>(),
         );
@@ -419,7 +420,19 @@ mod scene {
         let snapshot = FrozenCaptureSnapshot::extract(&world, 1);
         let mut ids = vec![0; 64 * 64];
         ids[33 * 64 + 32] = 99;
-        let reports = diagnose_why_invisible(&snapshot, &camera(), Some(&ids), None, &[uuid(1)]);
+        let unverified = diagnose_why_invisible(&snapshot, &camera(), Some(&ids), None, &[uuid(1)]);
+        assert_eq!(
+            unverified[0].reasons,
+            [WhyInvisibleReason::InsufficientEvidence]
+        );
+        let reports = diagnose_with_depth(
+            &snapshot,
+            &camera(),
+            Some(&ids),
+            Some(&[0.; 4096]),
+            None,
+            &[uuid(1)],
+        );
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].reasons, [WhyInvisibleReason::OccludedByDepth]);
     }
@@ -508,10 +521,11 @@ mod scene {
         // Depth-occlusion check: the clipped front-facing triangles (1 and 3) covered by
         // a foreign ID must report OccludedByDepth rather than falling through to NotSubmitted.
         let foreign_ids = vec![99; 4096];
-        let occluded = diagnose_why_invisible(
+        let occluded = diagnose_with_depth(
             &snapshot,
             &cam,
             Some(&foreign_ids),
+            Some(&[0.; 4096]),
             None,
             &[uuid(1), uuid(3)],
         );

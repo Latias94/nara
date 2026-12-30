@@ -99,8 +99,9 @@ pub struct PerfPublisher {
     next: Option<Instant>,
     paused: bool,
     dropped: u64,
+    dropped_bytes: u64,
     pending: Option<DevChannelFrame>,
-    detail: Option<DevChannelFrame>,
+    detail: std::collections::VecDeque<DevChannelFrame>,
 }
 impl PerfPublisher {
     pub fn publish(
@@ -124,7 +125,10 @@ impl PerfPublisher {
     ) -> io::Result<()> {
         // A new step supersedes an undelivered step. Ordinary paused polls must
         // retry the exact original frame even when no new capture is available.
-        if step && self.pending.take().is_some() {
+        if step && let Some(frame) = self.pending.take() {
+            self.dropped_bytes = self
+                .dropped_bytes
+                .saturating_add(frame.payload.len() as u64);
             self.dropped += 1;
         }
         if let Some(frame) = self.pending.take() {
@@ -155,29 +159,40 @@ impl PerfPublisher {
         retry: bool,
         now: Instant,
     ) -> io::Result<()> {
-        let pending = retry.then(|| frame.clone());
-        match sender.send_frame(frame) {
+        match sender.try_send_owned(frame)? {
             Ok(_) => {
                 self.next = Some(now + Duration::from_millis(200));
                 self.paused = paused;
                 Ok(())
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                self.pending = pending;
-                if !retry {
+            Err(frame) => {
+                if retry {
+                    self.pending = Some(frame);
+                } else {
+                    self.dropped_bytes = self
+                        .dropped_bytes
+                        .saturating_add(frame.payload.len() as u64);
                     self.dropped += 1;
                 }
                 Ok(())
             }
-            Err(e) => Err(e),
         }
+    }
+    pub fn dropped_telemetry(&self) -> (u64, u64) {
+        (self.dropped, self.dropped_bytes)
+    }
+    pub fn has_details(&self) -> bool {
+        !self.detail.is_empty()
+    }
+    pub fn detail_available(&self) -> bool {
+        self.detail.len() < lanes::RPC_CAPACITY
     }
     pub fn request(
         &mut self,
         frame: &DevChannelFrame,
         capture: impl FnOnce() -> Option<PerfCapture>,
     ) {
-        if self.detail.is_some()
+        if self.detail.len() >= lanes::RPC_CAPACITY
             || frame.topic != DETAIL_TOPIC
             || frame.kind != DevFrameKind::Request
         {
@@ -188,26 +203,31 @@ impl PerfPublisher {
         c.frames.drain(..skip);
         while let Ok(payload) = serde_json::to_vec(&c) {
             if payload.len() <= 16384 {
-                self.detail = Some(DevChannelFrame::ack(
+                self.detail.push_back(DevChannelFrame::ack(
                     frame.sequence,
                     DETAIL_TOPIC,
                     DevFrameEncoding::Binary,
                     payload,
                 ));
-                break;
+                return;
             }
             if c.frames.is_empty() {
                 break;
             }
             c.frames.remove(0);
         }
+        self.detail.push_back(DevChannelFrame::ack(
+            frame.sequence,
+            DETAIL_TOPIC,
+            DevFrameEncoding::Binary,
+            serde_json::to_vec(&PerfCapture::default()).unwrap_or_default(),
+        ));
     }
     pub fn flush(&mut self, sender: &DevChannelSender) -> io::Result<()> {
-        if let Some(f) = &self.detail {
-            match sender.send_frame(f.clone()) {
-                Ok(_) => self.detail = None,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                Err(e) => return Err(e),
+        while let Some(frame) = self.detail.pop_front() {
+            if let Err(frame) = sender.try_send_owned(frame)? {
+                self.detail.push_front(frame);
+                break;
             }
         }
         Ok(())
@@ -244,8 +264,10 @@ fn bounded_summary_detail_and_resume_ack() {
     req.sequence = 1;
     publisher.request(&req, || Some(c));
     req.sequence = 2;
-    publisher.request(&req, || panic!("second outstanding request"));
-    let detail = publisher.detail.unwrap();
+    publisher.request(&req, || None);
+    assert_eq!(publisher.detail.len(), 2);
+    assert_eq!(publisher.detail[1].sequence, 2);
+    let detail = publisher.detail.pop_front().unwrap();
     assert_eq!(detail.sequence, 1);
     assert!(detail.payload.len() <= 16384);
     let ack = DevControlEvent::ResumedPolicyPaused.into_frame(7);
@@ -267,6 +289,7 @@ fn paused_and_step_retry_after_the_telemetry_lane_drains() {
     let (order, ordered) = mpsc::sync_channel(ORDER_CAPACITY);
     let sender = DevChannelSender {
         outgoing: Arc::new(Mutex::new(SendQueue {
+            credits: Credits::default(),
             sequence: 0,
             queue,
             order,

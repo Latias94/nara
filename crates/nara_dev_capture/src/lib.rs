@@ -30,7 +30,7 @@ pub use {
     contact_sheet::*,
     snapshot::FrozenCaptureSnapshot,
     som::multi_mesh_instance_address,
-    why::{classify_black_screen, diagnose_why_invisible},
+    why::{classify_black_screen, diagnose_why_invisible, diagnose_with_depth},
 };
 
 #[derive(Debug, thiserror::Error)]

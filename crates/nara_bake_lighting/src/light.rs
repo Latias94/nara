@@ -218,6 +218,28 @@ impl Light {
         self
     }
 
+    pub(super) fn extent(&self) -> Option<(Vec3, Vec3)> {
+        let (center, radius) = match self.kind {
+            LightKind::Directional(_) => return None,
+            LightKind::Local {
+                position, range, ..
+            } => (position, Vec3::splat(range)),
+            LightKind::Area {
+                center,
+                offsets,
+                range,
+                ..
+            } => (
+                center,
+                Vec3::splat(range)
+                    + offsets
+                        .map(Vec3::abs)
+                        .into_iter()
+                        .fold(Vec3::ZERO, Vec3::max),
+            ),
+        };
+        Some((center - radius, center + radius))
+    }
     pub(super) fn samples_at(&self, origin: Vec3) -> impl Iterator<Item = LightSample> + '_ {
         let count = if matches!(self.kind, LightKind::Area { .. }) {
             4

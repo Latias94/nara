@@ -18,6 +18,8 @@ struct DeformedMesh<'a> {
 
 pub(super) struct ModelBounds<'a> {
     pub rest: Option<Aabb3d>,
+    rest_world: Vec<Affine3A>,
+    remaining: usize,
     order: Vec<usize>,
     rigid: Vec<(usize, Aabb3d)>,
     deformed: Vec<DeformedMesh<'a>>,
@@ -48,6 +50,11 @@ fn transformed(bounds: Aabb3d, world: Affine3A) -> Result<Aabb3d, ImportError> {
 }
 
 impl DeformedMesh<'_> {
+    fn work(&self) -> usize {
+        self.mesh.primitives.iter().fold(self.joints.len(), |n, p| {
+            n.saturating_add(p.positions.len().saturating_mul(1 + p.morph_deltas.len()))
+        })
+    }
     fn bounds(&self, world: &[Affine3A], weights: &[f32]) -> Result<Aabb3d, ImportError> {
         let palette: Vec<_> = self
             .joints
@@ -133,6 +140,7 @@ impl<'a> ModelBounds<'a> {
         }
         let mut world: Vec<_> = nodes.iter().map(|n| n.local_transform).collect();
         world_transforms(nodes, &order, &mut world);
+        let mut remaining = 128 * 1024 * 1024usize;
         let mut rest: Option<Aabb3d> = None;
         let mut rigid = Vec::new();
         let mut deformed = Vec::new();
@@ -170,6 +178,9 @@ impl<'a> ModelBounds<'a> {
                 .morph_weights
                 .as_deref()
                 .unwrap_or(&mesh.default_morph_weights);
+            remaining = remaining
+                .checked_sub(placement.work())
+                .ok_or_else(|| ImportError::adapter("rest pose work budget exceeded"))?;
             let b = placement.bounds(&world, weights)?;
             rest = Some(rest.map_or(b, |old| old.union(b)));
             deformed.push(placement);
@@ -178,6 +189,8 @@ impl<'a> ModelBounds<'a> {
         if scene.animations.is_empty() {
             return Ok(Self {
                 rest,
+                rest_world: world,
+                remaining,
                 order,
                 rigid,
                 deformed,
@@ -231,6 +244,8 @@ impl<'a> ModelBounds<'a> {
         }
         Ok(Self {
             rest,
+            rest_world: world,
+            remaining,
             order,
             rigid,
             deformed,
@@ -240,7 +255,7 @@ impl<'a> ModelBounds<'a> {
     }
 
     pub fn sample(
-        &self,
+        &mut self,
         nodes: &[ModelNode],
         animation: &PropertyAnimationClip,
         name: Option<String>,
@@ -254,20 +269,6 @@ impl<'a> ModelBounds<'a> {
         let mut times = BTreeSet::new();
         let mut tracks = Vec::new();
         let mut motion = None;
-        let mut weights: HashMap<_, _> = self
-            .deformed
-            .iter()
-            .map(|p| {
-                (
-                    p.index,
-                    nodes[p.index]
-                        .morph_weights
-                        .as_deref()
-                        .unwrap_or(&p.mesh.default_morph_weights)
-                        .to_vec(),
-                )
-            })
-            .collect();
         for track in animation.tracks() {
             let weight_slot = match track.path.segments() {
                 [Segment::Field(field), Segment::Index(slot)] if field == "weights" => {
@@ -286,7 +287,18 @@ impl<'a> ModelBounds<'a> {
                 continue;
             };
             tracks.push((index, track, weight_slot));
-            times.extend(track.keyframes().iter().map(|k| k.time));
+            self.remaining = self
+                .remaining
+                .checked_sub(track.keyframes().len())
+                .ok_or_else(|| ImportError::adapter("animation key budget exceeded"))?;
+            for key in track.keyframes() {
+                times.insert(key.time);
+                if times.len() > 1_048_576 {
+                    return Err(ImportError::adapter(
+                        "animation sample time budget exceeded",
+                    ));
+                }
+            }
             if self.roots.contains(&index)
                 && track.path == translation
                 && motion.is_none()
@@ -311,7 +323,61 @@ impl<'a> ModelBounds<'a> {
                     .unwrap_or_else(|| nodes[index].local_transform.to_scale_rotation_translation())
             });
         }
-        let mut world = vec![Affine3A::IDENTITY; nodes.len()];
+        let morph: HashSet<_> = tracks
+            .iter()
+            .filter_map(|&(i, _, slot)| slot.map(|_| i))
+            .collect();
+        let mut moved = vec![false; nodes.len()];
+        let mut order = Vec::new();
+        for &i in &self.order {
+            moved[i] = local.contains_key(&i) || nodes[i].parent.is_some_and(|p| moved[p as usize]);
+            if moved[i] {
+                order.push(i);
+            }
+        }
+        let rigid: Vec<_> = self
+            .rigid
+            .iter()
+            .copied()
+            .filter(|&(i, _)| moved[i])
+            .collect();
+        let deformed: Vec<_> = self
+            .deformed
+            .iter()
+            .filter(|mesh| {
+                morph.contains(&mesh.index)
+                    || (mesh.joints.is_empty() && moved[mesh.index])
+                    || mesh.joints.iter().any(|&(j, _)| moved[j])
+            })
+            .collect();
+        let per_sample = deformed
+            .iter()
+            .fold(order.len() + tracks.len() + 8 * rigid.len(), |n, mesh| {
+                n.saturating_add(mesh.work())
+            });
+        self.remaining = self
+            .remaining
+            .checked_sub(
+                times
+                    .len()
+                    .saturating_mul(per_sample)
+                    .saturating_add(nodes.len()),
+            )
+            .ok_or_else(|| ImportError::adapter("animation bounds work budget exceeded"))?;
+        let mut weights: HashMap<_, _> = deformed
+            .iter()
+            .map(|p| {
+                (
+                    p.index,
+                    nodes[p.index]
+                        .morph_weights
+                        .as_deref()
+                        .unwrap_or(&p.mesh.default_morph_weights)
+                        .to_vec(),
+                )
+            })
+            .collect();
+        let mut world = self.rest_world.clone();
         for t in times {
             // Every animated component gets replaced at every sample.
             for &(i, track, slot) in &tracks {
@@ -335,17 +401,18 @@ impl<'a> ModelBounds<'a> {
                     _ => continue,
                 }
             }
-            for (i, n) in nodes.iter().enumerate() {
+            for &i in &order {
+                let n = &nodes[i];
                 world[i] = local.get(&i).map_or(n.local_transform, |&(s, r, p)| {
                     Affine3A::from_scale_rotation_translation(s, r, p)
                 });
             }
-            world_transforms(nodes, &self.order, &mut world);
-            for &(index, bounds) in &self.rigid {
+            world_transforms(nodes, &order, &mut world);
+            for &(index, bounds) in &rigid {
                 let b = transformed(bounds, world[index])?;
                 sampled_bounds = Some(sampled_bounds.map_or(b, |old| old.union(b)));
             }
-            for placement in &self.deformed {
+            for placement in &deformed {
                 let b = placement.bounds(&world, &weights[&placement.index])?;
                 sampled_bounds = Some(sampled_bounds.map_or(b, |old| old.union(b)));
             }

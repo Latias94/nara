@@ -63,9 +63,16 @@ impl SimulationRunner {
                 return Ok(AppExit::Requested);
             }
             let now = Instant::now();
-            let frame = self
+            let frame = match self
                 .runtime
-                .drive_elapsed(now.saturating_duration_since(last_frame))?;
+                .drive_elapsed(now.saturating_duration_since(last_frame))
+            {
+                Ok(frame) => frame,
+                Err(error) => {
+                    self.host.interrupt_run(&mut self.runtime);
+                    return Err(error.into());
+                }
+            };
             last_frame = now;
             if let Some(exit) = frame.frame().and_then(|frame| frame.exit) {
                 return Ok(exit);

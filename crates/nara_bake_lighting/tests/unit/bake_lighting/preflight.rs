@@ -68,3 +68,17 @@ fn cramped_charts_report_the_deficit_and_subpixel_faces_are_uncovered() {
     assert_eq!(tiny.uncovered_triangles, [0, 1]);
     assert!(!tiny.ready);
 }
+
+#[test]
+fn stacked_charts_count_unique_pairs_with_bounded_examples() {
+    let mesh = charts(&[3.; 10000]);
+    let report = preflight_lightmap_uvs(&mesh, Default::default(), 16, 0);
+    assert_eq!(report.overlap_count, 49_995_000);
+    assert_eq!(report.overlapping_triangles.len(), 1024);
+    assert!(report.pairs_truncated);
+    assert_eq!(report.overlap_heatmap_cells.len(), 3);
+    assert!(matches!(
+        preflight_with_cancel(&mesh, Default::default(), 16, 0, &|| true),
+        Err(crate::BakeError::Interrupted)
+    ));
+}

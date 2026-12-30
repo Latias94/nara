@@ -47,6 +47,15 @@ pub(crate) struct Lens {
     eye: Vec3,
     forward: Vec3,
 }
+struct Occupancy<'a> {
+    ids: &'a [u32],
+    depth: Option<&'a [f32]>,
+    tiles: Vec<bool>,
+    columns: usize,
+    blended: BTreeSet<u32>,
+    empty: bool,
+}
+const TILE: usize = 16;
 impl Lens {
     pub fn new(camera: &Camera) -> Option<Self> {
         let size = Vec2::new(camera.width as f32, camera.height as f32);
@@ -176,7 +185,12 @@ impl Lens {
     pub fn submitted(&self, d: &Draw) -> bool {
         d.visible && d.layers & self.mask != 0 && self.project(d).is_ok()
     }
-    fn reason(&self, d: &Draw, rect: Result<[f32; 4], Reason>, ids: Option<&[u32]>) -> Reason {
+    fn reason(
+        &self,
+        d: &Draw,
+        rect: Result<[f32; 4], Reason>,
+        ids: Option<&Occupancy<'_>>,
+    ) -> Reason {
         if !d.visible {
             return Reason::HiddenVisibility;
         }
@@ -227,12 +241,16 @@ impl Lens {
         // A foreign pixel in a bounding box is insufficient evidence. Require
         // a covered sample inside a front-facing triangle. For textured masks
         // the ID buffer alone cannot prove the target survived its alpha test.
-        if (threshold < 0. || d.surface.image.is_none()) && self.overlaps(d, ids) {
-            Reason::OccludedByDepth
-        } else {
-            Reason::NotSubmitted
+        if ids.empty {
+            return Reason::NotSubmitted;
         }
+        if threshold >= 0. && d.surface.image.is_some() {
+            return Reason::InsufficientEvidence;
+        }
+        self.overlap_reason(d, ids)
+            .unwrap_or(Reason::InsufficientEvidence)
     }
+
     fn is_front_facing(poly: &[Vec4]) -> bool {
         let mut ndc = [[0.0_f64; 2]; 5];
         for (slot, p) in ndc.iter_mut().zip(poly) {
@@ -247,56 +265,85 @@ impl Lens {
         }
         twice_area > 0.0
     }
-    fn overlaps(&self, d: &Draw, ids: &[u32]) -> bool {
-        d.geometry.triangles().any(|tri| {
+    fn overlap_reason(&self, d: &Draw, grid: &Occupancy<'_>) -> Option<Reason> {
+        let mut evidence = Reason::NotSubmitted;
+        let mut work = 4_194_304usize;
+        for tri in d.geometry.triangles() {
             let clip = tri.map(|v| self.clip * v.point.extend(1.));
             let (poly, len) = clip_triangle_depth(clip);
             if len < 3 {
-                return false;
+                continue;
             }
             let mut ndc = [Vec3::ZERO; 5];
             for (slot, p) in ndc.iter_mut().zip(&poly[..len]) {
                 *slot = p.truncate() / p.w;
             }
-            (1..len - 1).any(|i| {
+            for i in 1..len - 1 {
                 let tri_ndc = [ndc[0], ndc[i], ndc[i + 1]];
                 let [a, b, c] = tri_ndc
                     .map(|p| (p.truncate() * Vec2::new(0.5, -0.5) + Vec2::splat(0.5)) * self.size);
                 let area = (b - a).perp_dot(c - a);
                 if area == 0. || (d.surface.cull && area > 0.) {
-                    return false;
+                    continue;
                 }
                 let lo = a.min(b).min(c).max(Vec2::ZERO);
                 let hi = a.max(b).max(c).min(self.size).ceil();
-                for y in lo.y as usize..hi.y as usize {
-                    for x in lo.x as usize..hi.x as usize {
-                        let id = ids[y * self.size.x as usize + x];
-                        if id == 0 || id == d.id {
+                for ty in lo.y as usize / TILE..(hi.y as usize).div_ceil(TILE) {
+                    for tx in lo.x as usize / TILE..(hi.x as usize).div_ceil(TILE) {
+                        work = work.checked_sub(1)?;
+                        if !grid.tiles[ty * grid.columns + tx] {
                             continue;
                         }
-                        let p = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
-                        let u = (b - p).perp_dot(c - p) / area;
-                        let v = (c - p).perp_dot(a - p) / area;
-                        // The earlier fan triangle owns its shared diagonal (c, a).
-                        // Evaluate each edge directly to keep exact zeroes on that line.
-                        let w = (a - p).perp_dot(b - p) / area;
-                        if u > 0.
-                            && w > 0.
-                            && (v > 0. || (v == 0. && i + 2 < len))
-                            && (0.0..=1.0)
-                                .contains(&(u * tri_ndc[0].z + v * tri_ndc[1].z + w * tri_ndc[2].z))
+                        for y in
+                            (lo.y as usize).max(ty * TILE)..(hi.y as usize).min((ty + 1) * TILE)
                         {
-                            return true;
+                            for x in
+                                (lo.x as usize).max(tx * TILE)..(hi.x as usize).min((tx + 1) * TILE)
+                            {
+                                work = work.checked_sub(1)?;
+                                let index = y * self.size.x as usize + x;
+                                let id = grid.ids[index];
+                                if id == 0 || id == d.id {
+                                    continue;
+                                }
+                                let p = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
+                                let u = (b - p).perp_dot(c - p) / area;
+                                let v = (c - p).perp_dot(a - p) / area;
+                                // The earlier fan triangle owns its shared diagonal (c, a).
+                                // Evaluate each edge directly to keep exact zeroes on that line.
+                                let w = (a - p).perp_dot(b - p) / area;
+                                if u > 0.
+                                    && w > 0.
+                                    && (v > 0. || (v == 0. && i + 2 < len))
+                                    && (0.0..=1.0).contains(
+                                        &(u * tri_ndc[0].z + v * tri_ndc[1].z + w * tri_ndc[2].z),
+                                    )
+                                {
+                                    evidence = Reason::InsufficientEvidence;
+                                    if grid.blended.contains(&id) {
+                                        return Some(Reason::TransparentOverlay);
+                                    }
+                                    if self.flat {
+                                        return Some(Reason::DrawOrderOverlay);
+                                    }
+                                    let z = u * tri_ndc[0].z + v * tri_ndc[1].z + w * tri_ndc[2].z;
+                                    if grid
+                                        .depth
+                                        .is_some_and(|depth| depth[index] >= 0. && depth[index] < z)
+                                    {
+                                        return Some(Reason::OccludedByDepth);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-                false
-            })
-        })
+            }
+        }
+        Some(evidence)
     }
 }
 
-/// Clipping a convex triangle against two depth planes adds at most two vertices.
 fn clip_triangle_depth(tri: [Vec4; 3]) -> ([Vec4; 5], usize) {
     let mut poly = [Vec4::ZERO; 5];
     poly[..3].copy_from_slice(&tri);
@@ -395,18 +442,55 @@ pub fn diagnose_why_invisible(
     color_rgba: Option<&[u8]>,
     target_uuids: &[String],
 ) -> Vec<WhyInvisibleReport> {
+    diagnose_with_depth(snapshot, camera, som_ids, None, color_rgba, target_uuids)
+}
+
+pub fn diagnose_with_depth(
+    snapshot: &FrozenCaptureSnapshot,
+    camera: &Camera,
+    som_ids: Option<&[u32]>,
+    depth: Option<&[f32]>,
+    color_rgba: Option<&[u8]>,
+    target_uuids: &[String],
+) -> Vec<WhyInvisibleReport> {
     let lens = Lens::new(camera);
     let area = (camera.width as usize)
         .checked_mul(camera.height as usize)
         .filter(|&n| n != 0);
-    let invalid_ids = som_ids.is_some_and(|ids| Some(ids.len()) != area);
+    let invalid_ids = depth.is_some_and(|d| Some(d.len()) != area)
+        || som_ids.is_some_and(|ids| Some(ids.len()) != area);
     let som_ids = som_ids.filter(|_| !invalid_ids);
     let mut counts = BTreeMap::<u32, u64>::new();
-    for &id in som_ids.unwrap_or_default() {
-        if id != 0 {
-            *counts.entry(id).or_default() += 1
+    let grid = som_ids.map(|ids| {
+        let width = camera.width as usize;
+        let columns = width.div_ceil(TILE);
+        let mut tiles = vec![false; columns * (camera.height as usize).div_ceil(TILE)];
+        for (i, &id) in ids.iter().enumerate() {
+            if id != 0 {
+                *counts.entry(id).or_default() += 1;
+                tiles[i / width / TILE * columns + i % width / TILE] = true;
+            }
         }
-    }
+        Occupancy {
+            ids,
+            depth,
+            tiles,
+            columns,
+            empty: counts.is_empty(),
+            blended: snapshot
+                .draws
+                .iter()
+                .filter(|d| {
+                    counts.contains_key(&d.id)
+                        && d.surface.alpha.is_blended()
+                        && (!d.flat()
+                            || d.surface.image.is_some()
+                            || d.geometry.triangles().flatten().any(|v| v.tint.w < 1.))
+                })
+                .map(|d| d.id)
+                .collect(),
+        }
+    });
     let black_screen = color_rgba.map(|color| {
         if area.and_then(|n| n.checked_mul(4)) != Some(color.len()) {
             return Black::InvalidBuffer;
@@ -456,7 +540,7 @@ pub fn diagnose_why_invisible(
                     visible_pixels += counts.get(&d.id).copied().unwrap_or_default()
                 }
                 if visible_pixels == 0 {
-                    reasons.insert(l.reason(d, rect, som_ids));
+                    reasons.insert(l.reason(d, rect, grid.as_ref()));
                 }
             }
             let reasons = if lens.is_none() {

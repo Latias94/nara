@@ -170,6 +170,7 @@ pub struct DevRuntimeProviders {
     pub(crate) sync_begin: Option<SyncBeginHandler>,
     pub(crate) sync_poll: Option<SyncPollHandler>,
     pub(crate) sync_idle: Option<SyncIdleHandler>,
+    pub(crate) frame_observer_installed: bool,
     pub(crate) replay_observer: Option<ReplayObserver>,
     pub(crate) input_handler: Option<InputHandler>,
     pub(crate) action_handler: Option<ActionHandler>,
@@ -269,7 +270,7 @@ impl DevRuntimeProviders {
 
     pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
         app.init_resource::<Self>()?;
-        Self::register_frame_observer(app);
+        Self::register_frame_observer(app)?;
         app.add_systems(CoreStage::TaskUpdate, pump_maintenance)?;
         Ok(())
     }
@@ -299,6 +300,7 @@ impl Plugin for DevRuntimeBindingsPlugin {
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
         app.init_resource::<DevRuntimeProviders>()?;
+        DevRuntimeProviders::register_frame_observer(app)?;
         crate::bindings::install(&mut app.world_mut()?.resource_mut::<DevRuntimeProviders>());
         Ok(())
     }

@@ -65,6 +65,16 @@ fn translucent_order_color_depth_and_id_are_independent_of_uuid() {
             ))
             .id();
         let first = capture(&world, &mut renderer);
+        let snapshot = FrozenCaptureSnapshot::extract(&world, 1);
+        let reports = diagnose_with_depth(
+            &snapshot,
+            &first.camera,
+            Some(&first.entity_ids),
+            Some(&first.depth),
+            None,
+            &[uuid(2)],
+        );
+        assert_eq!(reports[0].reasons, [WhyInvisibleReason::TransparentOverlay]);
         world.entity_mut(back).insert(identity(1));
         world.entity_mut(front).insert(identity(3));
         let second = capture(&world, &mut renderer);

@@ -42,6 +42,17 @@ use super::{
     trace::{TextureSample, Triangle},
 };
 
+pub(super) fn geometry(points: [Vec3; 3]) -> Option<(f64, Vec3)> {
+    let [a, b, c] = points.map(Vec3::as_dvec3);
+    let cross = (b - a).cross(c - a);
+    let area = cross.length();
+    (area.is_finite() && area > 0.).then(|| (area, (cross / area).as_vec3()))
+}
+pub(super) fn uv_area(uv: [Vec2; 3]) -> Option<f64> {
+    let [a, b, c] = uv.map(|v| v.as_dvec2());
+    let area = (b - a).perp_dot(c - a);
+    (area != 0. && area.is_finite()).then_some(area)
+}
 pub(super) struct Products<'a> {
     pub(super) index: &'a Inspection,
     project: PathBuf,
@@ -50,6 +61,7 @@ pub(super) struct Products<'a> {
     archive: Option<BakeArchive>,
     #[cfg(feature = "baozi-importer")]
     bundles: BTreeMap<AssetId, (ImportedBundle, BakeDependencies)>,
+    cached_bytes: usize,
     used_sources: BTreeSet<AssetId>,
     meshes: BTreeMap<AssetProductRef, Arc<MeshAsset>>,
     materials: BTreeMap<AssetProductRef, Arc<Material3dAsset>>,
@@ -68,6 +80,7 @@ impl<'a> Products<'a> {
             archive: None,
             #[cfg(feature = "baozi-importer")]
             bundles: BTreeMap::new(),
+            cached_bytes: 0,
             used_sources: BTreeSet::new(),
             meshes: BTreeMap::new(),
             materials: BTreeMap::new(),
@@ -79,6 +92,18 @@ impl<'a> Products<'a> {
 
     pub(super) fn begin_scene(&mut self) {
         self.used_sources.clear();
+        // Evict whole generations at scene boundaries so bundle dependencies and
+        // their decoded children always have identical lifetimes.
+        if self.cached_bytes > 128 * 1024 * 1024 {
+            self.meshes.clear();
+            self.images.clear();
+            self.materials.clear();
+            self.environment_images.clear();
+            self.cookie_images.clear();
+            #[cfg(feature = "baozi-importer")]
+            self.bundles.clear();
+            self.cached_bytes = 0;
+        }
     }
 
     pub(super) fn record_dependencies(
@@ -120,10 +145,15 @@ impl<'a> Products<'a> {
             {
                 let (bundle, _) = match self.bundles.entry(id) {
                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                    std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
-                        nara_cook::delivery::import_bake_model(self.index, asset)
-                            .map_err(BakeError::Archive)?,
-                    ),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let imported = nara_cook::delivery::import_bake_model(self.index, asset)
+                            .map_err(BakeError::Archive)?;
+                        for product in imported.0.products() {
+                            self.cached_bytes =
+                                self.cached_bytes.saturating_add(product.bytes.len());
+                        }
+                        entry.insert(imported)
+                    }
                 };
                 let product = bundle
                     .get(reference)
@@ -135,6 +165,7 @@ impl<'a> Products<'a> {
                         ))
                     })?;
                 self.used_sources.insert(id);
+                self.cached_bytes = self.cached_bytes.saturating_add(product.bytes.len());
                 return decode(&product.bytes);
             }
         }
@@ -158,6 +189,7 @@ impl<'a> Products<'a> {
             .read_product_kind(reference, kind)
             .map_err(invalid)?;
         self.used_sources.insert(reference.source_id());
+        self.cached_bytes = self.cached_bytes.saturating_add(bytes.len());
         decode(&bytes)
     }
 
@@ -202,6 +234,7 @@ impl<'a> Products<'a> {
                 .map(Arc::new)
                 .map_err(invalid)
         })?;
+        self.charge_image(&image);
         self.images.insert(reference, Arc::clone(&image));
         Ok(image)
     }
@@ -227,11 +260,20 @@ impl<'a> Products<'a> {
                     .map_err(invalid)
             }
         })?;
+        self.charge_image(&image);
         self.environment_images
             .insert(reference, Arc::clone(&image));
         Ok(image)
     }
 
+    fn charge_image(&mut self, image: &ImageAsset) {
+        let e = image.extent();
+        self.cached_bytes = self.cached_bytes.saturating_add(
+            (e.width as usize)
+                .saturating_mul(e.height as usize)
+                .saturating_mul(8),
+        );
+    }
     fn cookie(
         &mut self,
         component: &LightCookie3d,
@@ -256,6 +298,9 @@ impl<'a> Products<'a> {
                     && image.try_resident_base_pixels().is_some())
                 .then(|| Arc::new(image)))
             })?;
+            if let Some(image) = &image {
+                self.charge_image(image);
+            }
             self.cookie_images.insert(reference, image.clone());
             image
         };
@@ -300,14 +345,119 @@ struct MeshPlacement {
     color: Vec4,
 }
 
+const WORKING_LIMIT: usize = 1024 * 1024 * 1024;
+#[derive(Default)]
+struct BakePlan {
+    counts: HashMap<*const MeshAsset, usize>,
+    placements: Vec<(Arc<MeshAsset>, Arc<Material3dDescriptor>, MeshPlacement)>,
+    layers: BTreeMap<Page, RenderLayers>,
+    bytes: usize,
+}
+impl BakePlan {
+    fn charge(&mut self, count: usize, stride: usize) -> Result<(), BakeError> {
+        self.bytes = count
+            .checked_mul(stride)
+            .and_then(|n| self.bytes.checked_add(n))
+            .filter(|n| *n <= WORKING_LIMIT)
+            .ok_or_else(|| invalid("bake working memory budget exceeded"))?;
+        Ok(())
+    }
+    fn stage(
+        &mut self,
+        mesh: &Arc<MeshAsset>,
+        material: &Arc<Material3dDescriptor>,
+        placement: MeshPlacement,
+        dry: bool,
+    ) -> Result<(), BakeError> {
+        if !static_triangles(mesh)
+            || material.alpha_mode.is_blended()
+            || placement.binding.is_none() && (dry || !placement.casts_shadows)
+        {
+            return Ok(());
+        }
+        let count = match self.counts.entry(Arc::as_ptr(mesh)) {
+            std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+            std::collections::hash_map::Entry::Vacant(entry) => *entry.insert(
+                mesh.draw_index_ranges()
+                    .try_fold(0usize, |n, r| n.checked_add(r.len() / 3))
+                    .ok_or_else(|| invalid("triangle count overflow"))?,
+            ),
+        };
+        self.charge(1, size_of::<MeshPlacement>() * 2)?;
+        if !dry {
+            self.charge(
+                count,
+                2 * size_of::<Triangle>() + super::trace::BVH_BYTES_PER_FACE,
+            )?;
+        }
+        if let Some(binding) = placement.binding {
+            self.charge(count, 2 * size_of::<UvTriangle>() + 256)?;
+            let layers = self
+                .layers
+                .entry((binding.atlas.unwrap_or(placement.id), binding.layer))
+                .or_insert(RenderLayers::NONE);
+            *layers = layers.union(placement.frame.layers);
+        }
+        self.placements
+            .push((mesh.clone(), material.clone(), placement));
+        Ok(())
+    }
+    fn admit_atlas(
+        &mut self,
+        report: &super::BakeLightingReport,
+        lights: &[Light],
+    ) -> Result<(), BakeError> {
+        let mut pages = 0usize;
+        let mut peak = 0;
+        for &layers in self.layers.values() {
+            let count = page_layout(report, lights, layers).pages_per_set() as usize;
+            pages = pages
+                .checked_add(count)
+                .ok_or_else(|| invalid("page count overflow"))?;
+            peak = peak.max(count);
+        }
+        let size = report.effective_atlas_size;
+        super::atlas::check_budget(size, pages)?;
+        if pages != 0 {
+            let cells = (size as usize)
+                .checked_pow(2)
+                .ok_or_else(|| invalid("atlas size overflow"))?;
+            self.charge(cells, 32)?;
+            if !report.dry_run {
+                let stride = pages
+                    .checked_mul(8)
+                    .and_then(|archive| peak.checked_add(4)?.checked_mul(16)?.checked_add(archive))
+                    .ok_or_else(|| invalid("atlas working memory overflow"))?;
+                self.charge(cells, stride)?;
+            }
+        }
+        Ok(())
+    }
+}
+pub(super) fn page_layout(
+    report: &super::BakeLightingReport,
+    lights: &[Light],
+    layers: RenderLayers,
+) -> nara_render_data_3d::LightmapPageLayout {
+    nara_render_data_3d::LightmapPageLayout {
+        directional: report.directional_lightmaps,
+        shadowmask_lights: if report.mode == super::BakeLightingMode::MixedShadowmask {
+            super::light::shadowmask_lights(lights, layers)
+        } else {
+            Vec::new()
+        },
+    }
+}
 impl LightingInput {
     pub(super) fn gather(
         document: &SceneDocument,
         frames: &Frames,
+        report: &super::BakeLightingReport,
         products: &mut Products<'_>,
         stop: &impl Fn() -> bool,
     ) -> Result<Self, BakeError> {
         let mut input = Self::default();
+        let mut plan = BakePlan::default();
         let material_default = Material3dDescriptor::default();
         for frame in frames.values() {
             if stop() {
@@ -363,19 +513,22 @@ impl LightingInput {
                 let material = material_source
                     .map(|source| products.material(source))
                     .transpose()?;
-                let material = material
-                    .as_deref()
-                    .map_or(&material_default, Material3dAsset::descriptor);
-                let binding = if accepts_lightmap_receiver(material)
+                let material = Arc::new(
+                    material
+                        .as_deref()
+                        .map_or(&material_default, Material3dAsset::descriptor)
+                        .clone(),
+                );
+                let binding = if accepts_lightmap_receiver(&material)
                     && row.typed::<LodGroup3d>()?.is_none()
                 {
                     row.typed::<Lightmap3dSource>()?
                 } else {
                     None
                 };
-                input.mesh(
+                plan.stage(
                     &mesh,
-                    material,
+                    &material,
                     MeshPlacement {
                         frame: *frame,
                         id: row.id,
@@ -384,7 +537,7 @@ impl LightingInput {
                         receives_shadows,
                         color: Vec4::ONE,
                     },
-                    products,
+                    report.dry_run,
                 )?;
             }
             if let Some((source, multi)) = multi {
@@ -402,9 +555,12 @@ impl LightingInput {
                     .or(material_source)
                     .map(|source| products.material(source))
                     .transpose()?;
-                let material = material
-                    .as_deref()
-                    .map_or(&material_default, Material3dAsset::descriptor);
+                let material = Arc::new(
+                    material
+                        .as_deref()
+                        .map_or(&material_default, Material3dAsset::descriptor)
+                        .clone(),
+                );
                 if !static_triangles(&mesh) || material.alpha_mode.is_blended() {
                     continue;
                 }
@@ -416,9 +572,9 @@ impl LightingInput {
                     if !world.is_finite() || !world.inverse().is_finite() {
                         continue;
                     }
-                    input.mesh(
+                    plan.stage(
                         &mesh,
-                        material,
+                        &material,
                         MeshPlacement {
                             frame: Frame {
                                 world,
@@ -432,10 +588,17 @@ impl LightingInput {
                             receives_shadows: receives_shadows && multi.receive_shadows,
                             color: instance.color,
                         },
-                        products,
+                        report.dry_run,
                     )?;
                 }
             }
+        }
+        plan.admit_atlas(report, &input.lights)?;
+        for (mesh, material, placement) in plan.placements {
+            if stop() {
+                return Err(BakeError::Interrupted);
+            }
+            input.mesh(&mesh, &material, placement, products, report.dry_run)?;
         }
         Ok(input)
     }
@@ -526,6 +689,7 @@ impl LightingInput {
         material: &Material3dDescriptor,
         placement: MeshPlacement,
         products: &mut Products<'_>,
+        dry: bool,
     ) -> Result<(), BakeError> {
         let attrs = mesh.attributes();
         if !static_triangles(mesh) || material.alpha_mode.is_blended() {
@@ -567,64 +731,67 @@ impl LightingInput {
             .as_ref()
             .map(|texture| load_texture(products, texture))
             .transpose()?;
-        for [a, b, c] in mesh.draw_triangles() {
+        for (face, [a, b, c]) in mesh.draw_triangles().enumerate() {
+            if face % 256 == 0 && (products.stop)() {
+                return Err(BakeError::Interrupted);
+            }
             let vertices = if mirror { [a, c, b] } else { [a, b, c] };
             let positions =
                 vertices.map(|i| frame.world.transform_point3(mesh.positions()[i as usize]));
             if !positions.iter().all(|point| point.is_finite()) {
                 return Err(invalid(format!("invalid world position on {id}")));
             }
-            let normal = (positions[1] - positions[0])
-                .cross(positions[2] - positions[0])
-                .normalize_or_zero();
-            if normal == Vec3::ZERO {
+            let Some((_, normal)) = geometry(positions) else {
                 continue;
-            }
-            let normals = vertices.map(|i| {
-                attrs.normals.as_ref().map_or(normal, |values| {
-                    (normal_matrix * values[i as usize])
-                        .try_normalize()
-                        .filter(|n| n.dot(normal) > 0.0)
-                        .unwrap_or(normal)
-                })
-            });
-            let colors = vertices.map(|i| {
-                attrs
-                    .colors
-                    .as_ref()
-                    .map_or(Vec4::ONE, |colors| colors[i as usize])
-            });
+            };
             let triangle = self.triangles.len();
-            self.triangles.push(Triangle {
-                positions,
-                normals,
-                normal,
-                albedo: diffuse,
-                emissive: material.emissive.to_vec3(),
-                alpha_mode: material.alpha_mode,
-                double_sided: material.double_sided,
-                layers: frame.layers,
-                casts_shadows,
-                receives_shadows,
-                use_vertex_colors: material.use_vertex_colors,
-                colors: colors.map(|color| color.truncate()),
-                color_alpha: if material.vertex_alpha_as_ao {
-                    [1.0; 3]
-                } else {
-                    colors.map(|color| color.w)
-                },
-                base_alpha: material.base_color.a * color.w,
-                uv0: attrs
-                    .tex_coords_0
-                    .as_ref()
-                    .map(|uvs| vertices.map(|i| uvs[i as usize])),
-                uv1: attrs
-                    .tex_coords_1
-                    .as_ref()
-                    .map(|uvs| vertices.map(|i| uvs[i as usize])),
-                base_texture: base_texture.clone(),
-                emissive_texture: emissive_texture.clone(),
-            });
+            if !dry {
+                let normals = vertices.map(|i| {
+                    attrs.normals.as_ref().map_or(normal, |values| {
+                        (normal_matrix * values[i as usize])
+                            .try_normalize()
+                            .filter(|n| n.dot(normal) > 0.0)
+                            .unwrap_or(normal)
+                    })
+                });
+                let colors = vertices.map(|i| {
+                    attrs
+                        .colors
+                        .as_ref()
+                        .map_or(Vec4::ONE, |colors| colors[i as usize])
+                });
+
+                self.triangles.push(Triangle {
+                    positions,
+                    normals,
+                    normal,
+                    albedo: diffuse,
+                    emissive: material.emissive.to_vec3(),
+                    alpha_mode: material.alpha_mode,
+                    double_sided: material.double_sided,
+                    layers: frame.layers,
+                    casts_shadows,
+                    receives_shadows,
+                    use_vertex_colors: material.use_vertex_colors,
+                    colors: colors.map(|color| color.truncate()),
+                    color_alpha: if material.vertex_alpha_as_ao {
+                        [1.0; 3]
+                    } else {
+                        colors.map(|color| color.w)
+                    },
+                    base_alpha: material.base_color.a * color.w,
+                    uv0: attrs
+                        .tex_coords_0
+                        .as_ref()
+                        .map(|uvs| vertices.map(|i| uvs[i as usize])),
+                    uv1: attrs
+                        .tex_coords_1
+                        .as_ref()
+                        .map(|uvs| vertices.map(|i| uvs[i as usize])),
+                    base_texture: base_texture.clone(),
+                    emissive_texture: emissive_texture.clone(),
+                });
+            }
             if let Some((uvs, binding)) = uvs.zip(binding) {
                 let uv = vertices.map(|i| uvs[i as usize]);
                 if !uv
@@ -635,10 +802,16 @@ impl LightingInput {
                         "lightmap receiver {id} has UVs outside [0, 1]"
                     )));
                 }
+                let uv = uv.map(|uv| uv * binding.uv_rect.scale + binding.uv_rect.offset);
+                if uv_area(uv).is_none() {
+                    return Err(invalid(format!(
+                        "lightmap receiver {id} has degenerate UVs"
+                    )));
+                }
                 connect_chart(&mut charts, &mut edges, vertices);
                 projected.push(UvTriangle {
                     triangle,
-                    uv: uv.map(|uv| uv * binding.uv_rect.scale + binding.uv_rect.offset),
+                    uv,
                     chart: 0,
                 });
             }
@@ -844,4 +1017,45 @@ mod tests {
         };
         assert!(!accepts_lightmap_receiver(&unlit));
     }
+}
+
+#[test]
+fn repeated_placements_rejected_before_expansion() {
+    let mesh = Arc::new(
+        MeshAsset::new(
+            vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+            [0, 1, 2].repeat(4096),
+            Default::default(),
+        )
+        .unwrap(),
+    );
+    let material = Arc::new(Material3dDescriptor::default());
+    let placement = || MeshPlacement {
+        frame: Frame {
+            row: 0,
+            world: Affine3A::IDENTITY,
+            moving: false,
+            visible: true,
+            layers: RenderLayers::DEFAULT,
+        },
+        id: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
+        binding: None,
+        casts_shadows: true,
+        receives_shadows: true,
+        color: Vec4::ONE,
+    };
+    let mut plan = BakePlan::default();
+    plan.stage(&mesh, &material, placement(), true).unwrap();
+    assert!(plan.placements.is_empty());
+    let result = (0..4096).try_for_each(|_| plan.stage(&mesh, &material, placement(), false));
+    assert!(result.is_err());
+    assert!(plan.placements.len() > 1);
+    assert!(plan.bytes <= WORKING_LIMIT);
+    assert!(plan.charge(usize::MAX, 2).is_err());
+}
+#[test]
+fn finite_large_triangle_retains_unit_normal() {
+    let (_, normal) = geometry([Vec3::ZERO, Vec3::X * 1e30, Vec3::Y * 1e30]).unwrap();
+    assert_eq!(normal, Vec3::Z);
+    assert!(uv_area([Vec2::ZERO, Vec2::splat(0.5), Vec2::ONE]).is_none());
 }

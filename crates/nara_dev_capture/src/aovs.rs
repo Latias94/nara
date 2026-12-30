@@ -87,6 +87,7 @@ pub fn capture_with_progress(
     }
     // The frame machinery also reads resources such as clear color and time. Do
     // not consult mutable game resources after extraction, even between calls.
+    plan.preflight(snapshot, &renderer.context().device().limits())?;
     let isolated = World::new();
     let mut views = Vec::new();
     for camera in &plan.cameras {
@@ -151,6 +152,7 @@ pub fn capture_with_progress(
                     gpu.device(),
                     snapshot,
                     lens,
+                    &plan.aovs,
                     wgpu::Extent3d {
                         width: camera.width,
                         height: camera.height,
@@ -207,7 +209,13 @@ pub fn capture_with_progress(
                             }
                             pixels
                         }
-                        Aov::Normal => read.read_texture_rgba8(gpu, &pass.normals, timeout)?,
+                        Aov::Normal => read.read_texture_rgba8(
+                            gpu,
+                            pass.normals
+                                .as_ref()
+                                .ok_or(CaptureError::Invalid("missing requested attachment"))?,
+                            timeout,
+                        )?,
                         Aov::Depth => {
                             let bytes = read.read_texture(gpu, &pass.depth, timeout)?;
                             result.depth = bytes
@@ -233,7 +241,13 @@ pub fn capture_with_progress(
                                 .collect()
                         }
                         Aov::EntityId => {
-                            let bytes = read.read_texture(gpu, &pass.ids, timeout)?;
+                            let bytes = read.read_texture(
+                                gpu,
+                                pass.ids
+                                    .as_ref()
+                                    .ok_or(CaptureError::Invalid("missing requested attachment"))?,
+                                timeout,
+                            )?;
                             result.entity_ids = bytes
                                 .as_chunks::<4>()
                                 .0
@@ -299,4 +313,137 @@ impl Drop for DiagnosticFrame<'_> {
             .on_image_invalidated(self.world, self.target.image());
         self.renderer.passes_mut().remove_view_pass(self.pipeline);
     }
+}
+
+impl CapturePlan {
+    fn preflight(
+        &self,
+        snapshot: &FrozenCaptureSnapshot,
+        limits: &wgpu::Limits,
+    ) -> Result<(), CaptureError> {
+        use crate::contact_sheet::{BORDER, HEADER};
+        const CPU: u64 = 1024 * 1024 * 1024;
+        const GPU: u64 = 512 * 1024 * 1024;
+        const OVER: CaptureError = CaptureError::Invalid("diagnostic memory budget exceeded");
+        let has = |a| u64::from(self.aovs.contains(&a));
+        let layers = self.aovs.len() as u64;
+        let mut resident = 0u64;
+        let mut scratch = 0;
+        let mut cell = [0u64; 2];
+        for camera in &self.cameras {
+            let lens =
+                Lens::new(camera).ok_or(CaptureError::Invalid("invalid diagnostic camera"))?;
+            if camera.width.max(camera.height) > limits.max_texture_dimension_2d {
+                return Err(CaptureError::Invalid("target exceeds device limits"));
+            }
+            let (w, h) = (u64::from(camera.width), u64::from(camera.height));
+            let plane = w
+                .checked_mul(h)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or(OVER)?;
+            let read = (4 * w).next_multiple_of(256).checked_mul(h).ok_or(OVER)?;
+            if read > limits.max_buffer_size || read > GPU {
+                return Err(OVER);
+            }
+            let mut geometry = 0u64;
+            let mut textures = 0u64;
+            let mut images = std::collections::HashSet::new();
+            for d in snapshot.draws.iter().filter(|d| lens.submitted(d)) {
+                geometry = geometry
+                    .checked_add(
+                        (d.geometry.vertex_count() as u64)
+                            .checked_mul(som::STRIDE)
+                            .ok_or(OVER)?,
+                    )
+                    .ok_or(OVER)?;
+                if let Some(img) = &d.surface.image
+                    && images.insert((
+                        img.content_hash(),
+                        d.surface.sampler,
+                        d.surface.alpha.is_blended(),
+                    ))
+                {
+                    let e = img.extent();
+                    if e.width.max(e.height) > limits.max_texture_dimension_2d {
+                        return Err(OVER);
+                    }
+                    textures = textures
+                        .checked_add(
+                            (e.width as u64 * e.height as u64)
+                                .checked_mul(8)
+                                .ok_or(OVER)?,
+                        )
+                        .ok_or(OVER)?;
+                }
+            }
+            // Scene color and depth testing are required by the renderer for every pass.
+            let attachments = plane * (4 + has(Aov::Normal) + has(Aov::EntityId));
+            if geometry > limits.max_buffer_size
+                || geometry
+                    .checked_add(textures)
+                    .and_then(|n| n.checked_add(attachments + read))
+                    .is_none_or(|n| n > GPU)
+            {
+                return Err(OVER);
+            }
+            resident = resident
+                .checked_add(plane * (layers + has(Aov::Depth) + has(Aov::EntityId)))
+                .ok_or(OVER)?;
+            scratch = scratch.max(geometry + read + plane);
+            if resident + scratch > CPU {
+                return Err(OVER);
+            }
+            cell[0] = cell[0]
+                .max(w)
+                .max((camera.name.chars().count() as u64 + 12) * 6);
+            cell[1] = cell[1].max(h);
+        }
+        if let Some(cols) = self.contact_sheet_columns {
+            let n = (self.cameras.len() as u64)
+                .checked_mul(layers)
+                .ok_or(OVER)?;
+            let cols = n.min(cols.into());
+            if cols == 0 {
+                return Err(OVER);
+            }
+            let dim = |size: u64, count: u64| {
+                (size + u64::from(BORDER))
+                    .checked_mul(count)
+                    .and_then(|n| n.checked_add(BORDER.into()))
+                    .ok_or(OVER)
+            };
+            let width = dim(cell[0], cols)?;
+            let height = dim(cell[1] + u64::from(HEADER), n.div_ceil(cols))?;
+            // RGBA sheet, encoder scratch and encoded PNG.
+            if width
+                .checked_mul(height)
+                .and_then(|n| n.checked_mul(12))
+                .is_none_or(|n| n > CPU - resident)
+            {
+                return Err(OVER);
+            }
+        }
+        Ok(())
+    }
+}
+#[test]
+fn oversized_views_rejected_without_device() {
+    let camera = DiagnosticCameraSpec {
+        name: "large".into(),
+        width: 4096,
+        height: 4096,
+        projection: DiagnosticProjection::Flat2d {
+            center: [0.; 2],
+            half_extents: [1.; 2],
+        },
+        position: [0.; 3],
+        target: [0.; 3],
+        up: [0., 1., 0.],
+        layer_mask: None,
+    };
+    let snapshot = FrozenCaptureSnapshot::extract(&World::new(), 1);
+    assert!(matches!(
+        CapturePlan::all(vec![camera; 16]).preflight(&snapshot, &wgpu::Limits::default()),
+        Err(CaptureError::Invalid("diagnostic memory budget exceeded"))
+    ));
 }

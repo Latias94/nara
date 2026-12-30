@@ -86,7 +86,7 @@ impl AssetImporter for BaoziImporter {
     }
 
     fn import(&self, bytes: &[u8], ctx: &ImportContext<'_>) -> Result<ImportedBundle, ImportError> {
-        Ok(import_with_report(bytes, ctx)?.bundle)
+        Ok(import_model(bytes, ctx, false)?.bundle)
     }
 }
 
@@ -106,8 +106,15 @@ pub fn import_with_report(
     bytes: &[u8],
     ctx: &ImportContext<'_>,
 ) -> Result<ModelImportReport, ImportError> {
+    import_model(bytes, ctx, true)
+}
+fn import_model(
+    bytes: &[u8],
+    ctx: &ImportContext<'_>,
+    detail: bool,
+) -> Result<ModelImportReport, ImportError> {
     let settings = BaoziImportSettings::read(ctx)?;
-    let (outcome, mut preflight) = preflight::inspect(bytes, ctx, &settings)?;
+    let (outcome, mut preflight) = preflight::inspect_mode(bytes, ctx, &settings, detail)?;
     preflight.check(&settings.compatibility)?;
     let report = outcome.report;
     let format = report.format.id;
@@ -181,22 +188,28 @@ pub fn import_with_report(
         Some((metadata, rig_ref)) => (Some(metadata), Some(rig_ref)),
         None => (None, None),
     };
-    let bounds = bounds::ModelBounds::new(
-        &prepared.scene,
-        &nodes,
-        &node_to_model,
-        &instance_nodes,
-        &mesh_bounds,
-        &prepared.authored_joints,
-    )?;
-    let rest_bounds = bounds.rest;
+    let bounds = detail
+        .then(|| {
+            bounds::ModelBounds::new(
+                &prepared.scene,
+                &nodes,
+                &node_to_model,
+                &instance_nodes,
+                &mesh_bounds,
+                &prepared.authored_joints,
+            )
+        })
+        .transpose()?;
+    let rest_bounds = bounds.as_ref().and_then(|b| b.rest);
     let (animations, typed_clips) = animation::encode(
         &prepared.scene,
         ctx,
-        &nodes,
-        &node_to_model,
-        &instance_nodes,
-        &bounds,
+        animation::Targets {
+            nodes: &nodes,
+            node_to_model: &node_to_model,
+            instance_nodes: &instance_nodes,
+        },
+        bounds,
         vrm_lenient,
         &mut products,
         &mut warnings,

@@ -106,3 +106,44 @@ fn runtime_event_overflow_is_counted_once_across_stamps() {
         8
     );
 }
+
+#[test]
+fn consecutive_perf_details_arrive_before_content_readiness() {
+    use nara_dev_protocol::dev_channel::{DETAIL_TOPIC, DevFrameEncoding};
+    let mut session = Session::start(App::new());
+    let request = || DevChannelFrame::request(DETAIL_TOPIC, DevFrameEncoding::Binary, vec![]);
+    let first = session.peer.send_frame(request()).unwrap();
+    let second = session.peer.send_frame(request()).unwrap();
+    for seq in [first, second] {
+        let reply = session.receive(seq);
+        assert_eq!(reply.topic, DETAIL_TOPIC);
+        assert!(!reply.payload.is_empty());
+        assert!(!session.host.readiness().is_ready());
+    }
+}
+#[test]
+fn oversized_event_data_is_metered_before_projection() {
+    use nara_dev_protocol::events::{EventChannel, EventLevel};
+    let mut session = Session::start(App::new());
+    session.mutate(|w| {
+        w.resource_mut::<DevRuntimeProviders>()
+            .add_event_drain(std::sync::Arc::new(|_| {
+                vec![DevEventEnvelope {
+                    channel: EventChannel::Runtime,
+                    level: EventLevel::Info,
+                    session_epoch: None,
+                    fixed_tick: None,
+                    frame_index: None,
+                    scene_revision: None,
+                    code: None,
+                    message: String::new(),
+                    data_json: Some(" ".repeat(MAX_EVENT_DATA_BYTES + 1)),
+                }]
+            }))
+    });
+    session.poll();
+    assert_eq!(
+        session.host.dropped_event_bytes(),
+        (MAX_EVENT_DATA_BYTES + 1) as u64
+    );
+}

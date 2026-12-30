@@ -973,3 +973,187 @@ fn replay_rejects_a_bad_second_delta_before_advancing() {
             .contains_resource::<nara_input::FixedInputOverride>()
     );
 }
+
+fn pending_host_frame() -> (Session, u64) {
+    let mut app = App::new();
+    app.add_plugin(nara_input::InputPlugin).unwrap();
+    let mut s = Session::start(app);
+    s.mutate(|w| {
+        w.resource_mut::<FixedTime>()
+            .set_max_steps_per_frame(1)
+            .unwrap();
+        w.resource_mut::<DevRuntimeProviders>()
+            .set_replay_observer(|_| Ok(([0; 32], vec![])))
+    });
+    let delta = s.rt.world().resource::<FixedTime>().timestep();
+    let actions = (0..2)
+        .map(|tick_offset| {
+            let args=json!({
+                "tick":tick_offset+1,"delta":delta,"held":[],"continuous":[],"host_frame":true,
+                "clear_buffer":false,"edges":[],"progress":[],"discard":[],"continuation":false,"strict":false
+            });
+            TickActionCall {tick_offset,action_id:"nara.replay.fixed.v1".into(),args:from_value(args).unwrap()}
+        })
+        .collect();
+    let op = RunOp::StepFixed {
+        ticks: 2,
+        inputs: vec![],
+        actions,
+    };
+    let seq = s.send(
+        wire::encode_request(&Request::Run(RunRequest {
+            lease_id: s.lease,
+            op,
+        }))
+        .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while s.rt.pending_control().is_none() {
+        s.host.poll_commands(&mut s.rt).unwrap();
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        s.rt.world().resource::<FixedTime>().max_steps_per_frame(),
+        2
+    );
+    (s, seq)
+}
+#[test]
+fn polling_before_resume_preserves_host_frame() {
+    let (mut s, seq) = pending_host_frame();
+    s.host.poll_commands(&mut s.rt).unwrap();
+    assert!(
+        s.rt.world()
+            .contains_resource::<nara_input::FixedInputOverride>()
+    );
+    assert_eq!(s.rt.world().resource::<FixedTime>().tick(), 0);
+    assert!(s.host.stepping_fixed());
+    s.rt.drive_elapsed(Duration::from_millis(16)).unwrap();
+    s.host.poll_commands(&mut s.rt).unwrap();
+    assert_eq!(s.rt.world().resource::<FixedTime>().tick(), 0);
+    assert!(s.host.stepping_fixed());
+    s.rt.drive_elapsed(Duration::from_millis(16)).unwrap();
+    s.host.poll_commands(&mut s.rt).unwrap();
+    if s.host.stepping_fixed() {
+        s.rt.drive(Duration::ZERO).unwrap();
+    }
+    let response = wire::decode_response(&s.receive(seq)).unwrap();
+    let Response::Run(run) = response else {
+        panic!("host frame was rejected: {response:?}")
+    };
+    assert_eq!(run.ticks_executed, 2);
+    assert_eq!(run.action_receipts.len(), 2);
+    assert_eq!(run.stamp.fixed_tick, 2);
+    assert!(run.stamp.paused);
+    assert_eq!(
+        s.rt.world().resource::<FixedTime>().max_steps_per_frame(),
+        1
+    );
+}
+#[test]
+fn disconnect_restores_host_frame_clock_and_input() {
+    let (mut s, _) = pending_host_frame();
+    drop(s.peer);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while s.host.mutation_lease().is_some() {
+        s.host.poll_commands(&mut s.rt).unwrap();
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert!(
+        !s.rt
+            .world()
+            .contains_resource::<nara_input::FixedInputOverride>()
+    );
+    assert_eq!(
+        s.rt.world().resource::<FixedTime>().max_steps_per_frame(),
+        1
+    );
+    assert_eq!(
+        s.rt.world().resource::<RuntimeTimeSettings>().time_scale(),
+        1.
+    );
+}
+
+#[test]
+fn checkpoint_rewinds_action_order_and_retains_label() {
+    let mut app = App::new();
+    app.register_fixed_checkpoint::<Score>().unwrap();
+    let mut s = Session::start(app);
+    s.mutate(|w| {
+        w.resource_mut::<DevRuntimeProviders>()
+            .set_action_handler(Arc::new(|_, index, tick, id, _| ActionReceipt {
+                index,
+                tick,
+                action_id: id.into(),
+                ok: true,
+                value: None,
+                error: None,
+            }))
+    });
+    let jump = || RunOp::Action {
+        action_id: "test.jump".into(),
+        args: Default::default(),
+    };
+    assert_eq!(s.run(jump()).replay_records[0].order, 0);
+    assert_eq!(
+        s.checkpoint(CheckpointOp::Capture {
+            label: Some(" ".into())
+        })
+        .status,
+        CheckpointOutcomeStatus::Rejected
+    );
+    let checkpoint_id = s
+        .checkpoint(CheckpointOp::Capture {
+            label: Some("before jump".into()),
+        })
+        .checkpoint_id
+        .unwrap();
+    assert_eq!(s.host.checkpoint_label(checkpoint_id), Some("before jump"));
+    let expected = s.run(jump()).replay_records;
+    assert_eq!(expected[0].order, 1);
+    assert_eq!(
+        s.checkpoint(CheckpointOp::Rollback { checkpoint_id })
+            .status,
+        CheckpointOutcomeStatus::Restored
+    );
+    assert_eq!(s.run(jump()).replay_records, expected);
+}
+#[test]
+fn large_action_values_cannot_displace_committed_receipts() {
+    let mut s = host();
+    s.mutate(|w| {
+        w.resource_mut::<DevRuntimeProviders>()
+            .set_action_handler(Arc::new(|_, _, _, _, _| ActionReceipt {
+                index: usize::MAX,
+                tick: u64::MAX,
+                action_id: "untrusted".into(),
+                ok: true,
+                value: Some(json!({"voice":vec![123456789;16384]})),
+                error: None,
+            }))
+    });
+    let r = s.run(RunOp::StepFixed {
+        ticks: 1,
+        inputs: vec![],
+        actions: (0..8)
+            .map(|_| TickActionCall {
+                action_id: "test.jump".into(),
+                tick_offset: 0,
+                args: Default::default(),
+            })
+            .collect(),
+    });
+    assert!(r.action_receipts[0].value.is_some());
+    assert!(r.action_receipts.last().unwrap().value.is_none());
+    assert_eq!(r.action_receipts.len(), 8);
+    assert_eq!(r.replay_records.len(), 8);
+    for (i, receipt) in r.action_receipts.iter().enumerate() {
+        assert!(receipt.ok);
+        assert_eq!(receipt.index, i);
+        assert_eq!(receipt.tick, 0);
+        assert_eq!(receipt.action_id, "test.jump");
+        assert_eq!(r.replay_records[i].order, i as u32);
+    }
+}

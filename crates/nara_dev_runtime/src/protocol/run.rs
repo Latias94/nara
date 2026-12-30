@@ -14,6 +14,13 @@ use nara_input::{
     InputDispositionReason,
 };
 
+#[derive(Clone, Copy, PartialEq)]
+enum FramePhase {
+    AwaitingResume,
+    AwaitingFixedTicks,
+    AwaitingRepause,
+    Finalizing,
+}
 pub(super) struct ActiveRun {
     prepared: BTreeMap<usize, Prepared>,
     faults: BTreeMap<usize, Fault>,
@@ -29,7 +36,9 @@ pub(super) struct ActiveRun {
     result: RunResponse,
     receipt_bytes: usize,
     paused_boundary: bool,
-    host_frame: bool,
+    frame: Option<FramePhase>,
+    budget: RunBudget,
+    cleanup_failure: Option<Box<Response>>,
 }
 impl ActiveRun {
     pub(super) fn fixed(&self) -> bool {
@@ -125,7 +134,10 @@ impl ActiveRun {
             correlations: vec![],
             receipt_bytes: 0,
             paused_boundary,
-            host_frame,
+            frame: host_frame.then_some(FramePhase::AwaitingResume),
+            cleanup_failure: None,
+            budget: RunBudget::reserve(inputs.len(), &actions)
+                .ok_or("action receipts exceed response budget")?,
             replay,
             sequence,
             control,
@@ -392,6 +404,8 @@ impl ActiveRun {
                     error: Some("action provider unavailable".into()),
                 }
             };
+            receipt.index = index;
+            receipt.tick = tick;
             receipt.action_id = a.action_id.clone();
             if !self.faults.contains_key(&index) {
                 receipt.error = (!receipt.ok).then(|| "action_failed".into());
@@ -415,97 +429,205 @@ impl ActiveRun {
                 });
                 order.1 += 1;
             }
+            self.budget.fit(&mut receipt);
             self.result.action_receipts.push(receipt);
         }
     }
 }
-impl DevRuntimeHost {
-    pub(super) fn interrupt_run(&mut self, rt: &mut impl DevRuntimeDriver) {
-        if let Some(r) = self.run.take() {
-            if r.host_frame {
-                let _ = scoped(rt, replay::HostFrame::finish);
-            } else if !r.replay.is_empty() {
-                let _ = scoped(rt, |w| {
-                    w.remove_resource::<nara_input::FixedInputOverride>()
-                });
-            }
-            self.respond(
-                r.sequence,
-                error("interrupted", "run interrupted by control"),
-            )
+impl ActiveRun {
+    pub(super) fn teardown(
+        &self,
+        rt: &mut impl DevRuntimeDriver,
+    ) -> Result<Option<replay::HostFrame>, Box<Response>> {
+        if self.frame.is_some() && rt.world().contains_resource::<replay::HostFrame>() {
+            return scoped(rt, replay::HostFrame::finish)?
+                .map(Some)
+                .map_err(|e| Box::new(error("replay_cleanup", e)));
         }
+        if !self.replay.is_empty()
+            && rt
+                .world()
+                .contains_resource::<nara_input::FixedInputOverride>()
+        {
+            scoped(rt, |w| {
+                w.remove_resource::<nara_input::FixedInputOverride>();
+            })?;
+        }
+        Ok(None)
+    }
+    fn poll_frame(
+        &mut self,
+        rt: &mut impl DevRuntimeDriver,
+        stamp: SessionSampleStamp,
+    ) -> Result<bool, Box<Response>> {
+        let fail = |msg: &str| Box::new(error("replay_failed", msg));
+        loop {
+            match self.frame.unwrap() {
+                FramePhase::AwaitingResume => {
+                    let Some(ticket) = self.ticket else {
+                        scoped(rt, |w| {
+                            replay::HostFrame::begin(w, std::mem::take(&mut self.replay))
+                        })?
+                        .map_err(|e| fail(&e))?;
+                        return match rt.request_control(RuntimeControl::Resume) {
+                            RuntimeControlRequestResult::Accepted(ticket) => {
+                                self.ticket = Some(ticket);
+                                Ok(false)
+                            }
+                            RuntimeControlRequestResult::Rejected(e) => {
+                                Err(Box::new(error("step_rejected", format!("{e:?}"))))
+                            }
+                        };
+                    };
+                    match rt.control_status(ticket) {
+                        Some(RuntimeControlStatus::Pending) => return Ok(false),
+                        Some(RuntimeControlStatus::Applied) => {
+                            self.frame = Some(FramePhase::AwaitingFixedTicks)
+                        }
+                        _ => return Err(fail("resume failed or expired")),
+                    }
+                }
+                FramePhase::AwaitingFixedTicks => {
+                    let frame = rt
+                        .world()
+                        .get_resource::<replay::HostFrame>()
+                        .ok_or_else(|| fail("missing host frame"))?;
+                    if let Some(e) = &frame.failure {
+                        return Err(fail(e));
+                    }
+                    if stamp.frame_index <= self.result.stamp.frame_index {
+                        return Ok(false);
+                    }
+                    // Native drive_elapsed settles the interval that preceded Resume
+                    // as paused. It advances the host frame without spending a tick.
+                    let status = rt.world().resource::<RuntimeFrameStatus>();
+                    if stamp.fixed_tick == self.result.stamp.fixed_tick
+                        && frame.receipts.is_empty()
+                        && !stamp.paused
+                        && (status.simulation_paused || status.real_delta.is_zero())
+                    {
+                        return Ok(false);
+                    }
+                    let expected = self
+                        .result
+                        .stamp
+                        .fixed_tick
+                        .checked_add(self.limit.into())
+                        .ok_or_else(|| fail("tick overflow"))?;
+                    if stamp.fixed_tick != expected || frame.receipts.len() != self.limit as usize {
+                        return Err(fail("host frame tick or receipt count mismatch"));
+                    }
+                    self.frame = Some(FramePhase::AwaitingRepause);
+                }
+                FramePhase::AwaitingRepause => {
+                    if !stamp.paused
+                        || !rt
+                            .world()
+                            .resource::<RuntimeFrameStatus>()
+                            .simulation_paused
+                    {
+                        return Ok(false);
+                    }
+                    if stamp.fixed_tick.checked_sub(self.result.stamp.fixed_tick)
+                        != Some(self.limit.into())
+                    {
+                        return Err(fail("extra fixed ticks before repause"));
+                    }
+                    self.frame = Some(FramePhase::Finalizing);
+                }
+                FramePhase::Finalizing => {
+                    self.result.stamp = stamp;
+                    return Ok(true);
+                }
+            }
+        }
+    }
+}
+impl DevRuntimeHost {
+    pub(crate) fn interrupt_run(&mut self, rt: &mut impl DevRuntimeDriver) {
+        if let Some(run) = self.run.take() {
+            self.end_run(
+                rt,
+                run,
+                Err(Box::new(error("interrupted", "run interrupted by control"))),
+            );
+        }
+    }
+    fn end_run(
+        &mut self,
+        rt: &mut impl DevRuntimeDriver,
+        mut run: ActiveRun,
+        status: Result<(), Box<Response>>,
+    ) {
+        let frame = match run.teardown(rt) {
+            Ok(frame) => frame,
+            Err(e) => {
+                run.cleanup_failure = Some(e);
+                self.run = Some(run);
+                return;
+            }
+        };
+        let response = match status.map(|()| frame) {
+            Err(e) => *e,
+            Ok(Some(frame))
+                if run.frame == Some(FramePhase::Finalizing)
+                    && frame.failure.is_none()
+                    && frame.receipts.len() == run.limit as usize =>
+            {
+                run.result.action_receipts = frame.receipts;
+                run.result.ticks_executed = run.limit;
+                Response::Run(run.result)
+            }
+            Ok(None) if run.frame.is_none() => Response::Run(run.result),
+            _ => error("replay_failed", "incomplete host frame"),
+        };
+        self.respond(run.sequence, response);
     }
     pub(super) fn advance_run(&mut self, rt: &mut impl DevRuntimeDriver) {
         let Some(mut run) = self.run.take() else {
             return;
         };
-        let seq = run.sequence;
+        if let Some(error) = run.cleanup_failure.take() {
+            self.end_run(rt, run, Err(error));
+            return;
+        }
+        match self.poll_run(rt, &mut run) {
+            Ok(false) => self.run = Some(run),
+            result => self.end_run(rt, run, result.map(|_| ())),
+        }
+    }
+    fn poll_run(
+        &mut self,
+        rt: &mut impl DevRuntimeDriver,
+        run: &mut ActiveRun,
+    ) -> Result<bool, Box<Response>> {
         let stamp = self.stamp(rt.world());
         if run.paused_boundary {
-            // A paused runner already executes the paused display schedules only.
             if stamp.frame_index == run.result.stamp.frame_index {
-                self.run = Some(run);
-                return;
+                return Ok(false);
             }
             run.result.stamp = stamp;
-            return self.respond(seq, Response::Run(run.result));
+            return Ok(true);
         }
-        if run.host_frame {
-            if run.ticket.is_none() {
-                match scoped(rt, |w| {
-                    replay::HostFrame::begin(w, std::mem::take(&mut run.replay))
-                }) {
-                    Ok(Ok(())) => (),
-                    Ok(Err(e)) => return self.respond(seq, error("replay_failed", e)),
-                    Err(e) => return self.respond(seq, *e),
-                }
-                match rt.request_control(RuntimeControl::Resume) {
-                    RuntimeControlRequestResult::Accepted(ticket) => {
-                        run.ticket = Some(ticket);
-                        self.control_gen += 1;
-                        self.run = Some(run);
-                    }
-                    RuntimeControlRequestResult::Rejected(e) => {
-                        let _ = scoped(rt, replay::HostFrame::finish);
-                        self.respond(seq, error("step_rejected", format!("{e:?}")));
-                    }
-                }
-                return;
+        if run.frame.is_some() {
+            let start = run.ticket.is_none();
+            let result = run.poll_frame(rt, stamp);
+            if start && run.ticket.is_some() {
+                self.control_gen += 1;
             }
-            // drive_elapsed settles the previous paused interval on Resume. Wait
-            // for the active frame and then one paused poll to settle the control.
-            if !stamp.paused
-                || !rt
-                    .world()
-                    .resource::<RuntimeFrameStatus>()
-                    .simulation_paused
-            {
-                self.run = Some(run);
-                return;
-            }
-            let frame = match scoped(rt, replay::HostFrame::finish) {
-                Ok(Some(frame)) => frame,
-                _ => return self.respond(seq, error("replay_failed", "missing host frame")),
-            };
-            if let Some(e) = frame.failure {
-                return self.respond(seq, error("replay_failed", e));
-            }
-            run.result.action_receipts = frame.receipts;
-            run.result.ticks_executed = run.result.action_receipts.len() as u32;
-            run.result.stamp = stamp;
-            return self.respond(seq, Response::Run(run.result));
+            return result;
         }
+        let fail = |e| Err(Box::new(e));
         if let Some(ticket) = run.ticket {
             match rt.control_status(ticket) {
                 Some(RuntimeControlStatus::Pending) => {
-                    self.run = Some(run);
-                    return;
+                    return Ok(false);
                 }
                 Some(RuntimeControlStatus::Applied) => {
                     if !run.correlations.is_empty()
                         && let Err(e) = scoped(rt, |w| run.finalize(w))
                     {
-                        return self.respond(seq, *e);
+                        return fail(*e);
                     }
                     let index = run.result.ticks_executed as usize;
                     run.result.ticks_executed += 1;
@@ -523,18 +645,13 @@ impl DevRuntimeHost {
                                     run.limit = run.result.ticks_executed;
                                 }
                             }
-                            Ok(Err(e)) => return self.respond(seq, error("replay_failed", e)),
-                            Err(e) => return self.respond(seq, *e),
+                            Ok(Err(e)) => return fail(error("replay_failed", e)),
+                            Err(e) => return fail(*e),
                         }
                     }
                 }
                 other => {
-                    if !run.replay.is_empty() {
-                        let _ = scoped(rt, |w| {
-                            w.remove_resource::<nara_input::FixedInputOverride>()
-                        });
-                    }
-                    return self.respond(seq, error("step_failed", format!("{other:?}")));
+                    return fail(error("step_failed", format!("{other:?}")));
                 }
             }
         }
@@ -542,7 +659,7 @@ impl DevRuntimeHost {
             match run.condition_met(rt.world(), stamp, c) {
                 Ok(met) => run.result.condition_met = Some(met),
                 Err(_) => {
-                    return self.respond(seq, error("condition_failed", "condition unavailable"));
+                    return fail(error("condition_failed", "condition unavailable"));
                 }
             }
         }
@@ -552,26 +669,21 @@ impl DevRuntimeHost {
                     stamp.fixed_tick.saturating_sub(run.result.stamp.fixed_tick) as u32;
             }
             run.result.stamp = stamp;
-            return self.respond(seq, Response::Run(run.result));
+            return Ok(true);
         }
         let replay = run.replay.get(run.result.ticks_executed as usize);
         if let Some(step) = replay {
             match scoped(rt, |w| step.install(w)) {
                 Ok(Ok(())) => (),
-                Ok(Err(e)) => return self.respond(seq, error("replay_failed", e)),
-                Err(e) => return self.respond(seq, *e),
+                Ok(Err(e)) => return fail(error("replay_failed", e)),
+                Err(e) => return fail(*e),
             }
         }
         if let Some(control) = run.control {
             match rt.request_control(control) {
                 RuntimeControlRequestResult::Accepted(ticket) => run.ticket = Some(ticket),
                 RuntimeControlRequestResult::Rejected(e) => {
-                    if replay.is_some() {
-                        let _ = scoped(rt, |w| {
-                            w.remove_resource::<nara_input::FixedInputOverride>()
-                        });
-                    }
-                    return self.respond(seq, error("step_rejected", format!("{e:?}")));
+                    return fail(error("step_rejected", format!("{e:?}")));
                 }
             }
         }
@@ -580,23 +692,20 @@ impl DevRuntimeHost {
                 && let Some(resume) = fault.simulation()
             {
                 let Some(sim) = rt.test_simulation() else {
-                    return self.respond(
-                        seq,
-                        error("fault_injection_unavailable", "missing test simulation"),
-                    );
+                    return fail(error(
+                        "fault_injection_unavailable",
+                        "missing test simulation",
+                    ));
                 };
                 let transition = match resume {
                     None => sim.suspend_simulation(),
                     Some(elapsed) => sim.resume_simulation(elapsed),
                 };
                 if transition.is_err() {
-                    return self.respond(
-                        seq,
-                        error(
-                            "fault_injection_unavailable",
-                            "simulation transition rejected",
-                        ),
-                    );
+                    return fail(error(
+                        "fault_injection_unavailable",
+                        "simulation transition rejected",
+                    ));
                 }
             }
         }
@@ -611,13 +720,13 @@ impl DevRuntimeHost {
                 )
             })
         {
-            return self.respond(seq, *e);
+            return fail(*e);
         }
         if run.control.is_some() {
-            self.run = Some(run)
+            Ok(false)
         } else {
             run.result.stamp = self.stamp(rt.world());
-            self.respond(seq, Response::Run(run.result))
+            Ok(true)
         }
     }
 }

@@ -104,25 +104,7 @@ pub(super) fn encode_with_ordinals(
     for (id, material) in scene.materials_iter() {
         let source_index = material_source_index(scene, id);
         let index = source_index.map_or(id.index(), |source| source as usize);
-        let key = match (format, source_index) {
-            ("gltf", Some(index)) => {
-                gltf_material_key(index, material.name.as_deref(), &name_counts)
-            }
-            ("gltf", None) => "material:gltf:default".into(),
-            ("stl", _) => "material:stl:default".into(),
-            ("ply", _) => "material:ply:default".into(),
-            ("obj", _) => material.name.as_ref().map_or_else(
-                || "material:obj-default:default".into(),
-                |name| format!("material:obj:{name}"),
-            ),
-            _ => {
-                return Err(material_error(
-                    material,
-                    index,
-                    "unsupported material source format",
-                ));
-            }
-        };
+        let key = material_key(format, source_index, material.name.as_deref(), &name_counts);
         let embedded = ctx.named_subproduct(&key)?;
         let slot = material_slot_key(&key, source_index);
         let primitives = used_primitives.get(&id).map_or(&[][..], Vec::as_slice);
@@ -161,25 +143,17 @@ pub(super) fn encode_with_ordinals(
                 |reason| material_error(material, index, format!("{role:?} texture: {reason}"));
             let (color_space, uv_set, uv_transform) =
                 texture_options(binding).map_err(texture_error)?;
-            let default_profile =
-                ImageProfile::for_binding(role, color_space, format, &descriptor, 1.0);
+            let plan = VariantPlan::new(material, format, role, color_space);
             let mut mask_profiles = BTreeMap::<_, Vec<_>>::new();
-            if matches!(default_profile, ImageProfile::AlphaCoverage { cutoff: 1.. }) {
-                for &(mesh, index) in primitives {
-                    let profile = constant_vertex_alpha(&scene[mesh].primitives[index], format)
-                        .filter(|&alpha| alpha < 1.0)
-                        .map_or(default_profile, |alpha| {
-                            ImageProfile::for_binding(role, color_space, format, &descriptor, alpha)
-                        });
+            for &(mesh, index) in primitives {
+                if let Some(profile) = plan.variant(&scene[mesh].primitives[index]) {
                     mask_profiles
                         .entry(profile)
                         .or_default()
                         .push((mesh, index));
                 }
             }
-            // The canonical material always uses the unmodulated profile. Profile and color
-            // variants retain their identities when another primitive disappears.
-            let profile = default_profile;
+            let profile = plan.base;
             let slot = match role {
                 BaseColor | Diffuse => &mut descriptor.base_color_texture,
                 MetallicRoughness => &mut descriptor.metallic_roughness_texture,
@@ -298,7 +272,7 @@ pub(super) fn encode_with_ordinals(
                 uv_set,
                 uv_transform,
             });
-            mask_profiles.remove(&profile);
+
             if !mask_profiles.is_empty() {
                 for (profile, primitives) in mask_profiles {
                     let profile_image = images.request(
@@ -419,6 +393,63 @@ pub(super) fn encode_with_ordinals(
     })
 }
 
+pub(crate) fn material_key(
+    format: &str,
+    source: Option<u32>,
+    name: Option<&str>,
+    names: &HashMap<&str, usize>,
+) -> String {
+    match (format, source) {
+        ("gltf", Some(index)) => gltf_material_key(index, name, names),
+        ("obj", _) => name.map_or_else(
+            || "material:obj-default:default".into(),
+            |name| format!("material:obj:{name}"),
+        ),
+        _ => format!("material:{format}:default"),
+    }
+}
+
+/// All uses retain the base material, even if every primitive needs a variant.
+pub(crate) struct VariantPlan<'a> {
+    format: &'a str,
+    role: TextureRole,
+    space: ImageColorSpace,
+    descriptor: Material3dDescriptor,
+    pub base: ImageProfile,
+}
+impl<'a> VariantPlan<'a> {
+    pub(crate) fn new(
+        material: &Material,
+        format: &'a str,
+        role: TextureRole,
+        space: ImageColorSpace,
+    ) -> Self {
+        let mut descriptor = Material3dDescriptor::default();
+        if let AlphaMode::Mask { cutoff } = material.alpha_mode {
+            descriptor.alpha_mode = NaraAlphaMode::Mask { cutoff };
+            if let Some(pbr) = material.pbr_metallic_roughness {
+                descriptor.base_color.a = pbr.base_color[3];
+            }
+        }
+        let base = ImageProfile::for_binding(role, space, format, &descriptor, 1.);
+        Self {
+            format,
+            role,
+            space,
+            descriptor,
+            base,
+        }
+    }
+    pub(crate) fn variant(&self, primitive: &Primitive) -> Option<ImageProfile> {
+        if !matches!(self.base, ImageProfile::AlphaCoverage { cutoff: 1.. }) {
+            return None;
+        }
+        let alpha = constant_vertex_alpha(primitive, self.format).filter(|&a| a < 1.)?;
+        let profile =
+            ImageProfile::for_binding(self.role, self.space, self.format, &self.descriptor, alpha);
+        (profile != self.base).then_some(profile)
+    }
+}
 pub(super) fn gltf_material_key(
     ordinal: u32,
     name: Option<&str>,
