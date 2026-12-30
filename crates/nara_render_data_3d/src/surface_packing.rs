@@ -264,6 +264,8 @@ impl ScalarLayout {
 }
 const MATERIAL_UNLIT: u32 = 1 << 0;
 const BASE_COLOR_PREMULTIPLIED: u32 = 1 << 1;
+const VERTEX_ALPHA_AS_AO: u32 = 1 << 8;
+const INSTANCE_CUSTOM_X_AS_AO: u32 = 1 << 9;
 const USE_VERTEX_COLORS: u32 = 1 << 2;
 const STRAIGHT_BLEND_OUTPUT: u32 = 1 << 3;
 
@@ -608,6 +610,12 @@ impl MaterialImages {
         }
         if self.slots[0].target.is_some() {
             flags[3] |= BASE_COLOR_PREMULTIPLIED;
+        }
+        if material.vertex_alpha_as_ao {
+            flags[3] |= VERTEX_ALPHA_AS_AO;
+        }
+        if material.instance_custom_x_as_ao {
+            flags[3] |= INSTANCE_CUSTOM_X_AS_AO;
         }
         if material.use_vertex_colors {
             flags[3] |= USE_VERTEX_COLORS;
@@ -958,6 +966,25 @@ mod tests {
                 bytemuck::bytes_of(&plain),
                 bytemuck::bytes_of(&images.surface_data(&desc))
             );
+        }
+    }
+
+    #[test]
+    fn indirect_ao_flags_pack_independently_of_vertex_tint() {
+        let images = MaterialImages::default();
+        for (vertex, instance, bits) in [
+            (false, false, 0),
+            (true, false, 256),
+            (false, true, 512),
+            (true, true, 768),
+        ] {
+            let desc = Material3dDescriptor {
+                vertex_alpha_as_ao: vertex,
+                instance_custom_x_as_ao: instance,
+                ..Default::default()
+            };
+            assert_eq!(images.surface_data(&desc).flags[3], bits);
+            assert!(!uses_tier2_layers(&desc));
         }
     }
 

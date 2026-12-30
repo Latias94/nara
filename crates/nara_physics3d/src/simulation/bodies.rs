@@ -326,6 +326,16 @@ impl RapierWorld3d {
         if let Some(collider) = &mut entry.collider {
             settings.update(&mut self.native.colliders, collider.handle);
             let native = &mut self.native.colliders[collider.handle];
+            if shape_changed || type_changed {
+                let mut hooks = native.active_hooks();
+                hooks.set(
+                    rapier3d::prelude::ActiveHooks::MODIFY_SOLVER_CONTACTS,
+                    body_type.is_fixed()
+                        && matches!(&collider.spec, ColliderSpec::Compound(parts)
+                            if matches!(parts.parts(), [(_, Collider3d::Cuboid { .. })])),
+                );
+                native.set_active_hooks(hooks);
+            }
             let offset_changed = native.position_wrt_parent() != Some(&local_pose);
             if offset_changed {
                 native.set_position_wrt_parent(local_pose);

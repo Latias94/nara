@@ -1024,6 +1024,32 @@ mod tests {
     }
 
     #[test]
+    fn stock_ao_multimesh_is_automatically_static() {
+        for (vertex, instance) in [(true, false), (false, true), (true, true)] {
+            let mut world = World::new();
+            let mut multi = MultiMesh3d::from_mesh(
+                geometry::cuboid(Vec3::ONE).unwrap(),
+                MultiMesh3dInstances::new(vec![MultiMesh3dInstance::default()]).unwrap(),
+            );
+            let material = StandardMaterial::from_color(Color::WHITE)
+                .vertex_alpha_as_ao(vertex)
+                .instance_custom_x_as_ao(instance);
+            multi.material = Some(material.0.clone());
+            let entity = world.spawn(multi).id();
+            let mut table = InstanceTable::default();
+            assert!(table.sync(&world, &LodViews::default()));
+            let fp = &table.multi.hosts[&entity].fingerprint;
+            assert!(!fp.host.has_custom_shader);
+            assert!(table.is_static_multi_host(
+                &fp.host,
+                &fp.mesh,
+                material.0.inline_asset(),
+                false
+            ));
+        }
+    }
+
+    #[test]
     fn static_multimesh_palette_edits_invalidate_cascades() {
         let mut world = World::new();
         let instances = MultiMesh3dInstances::new(vec![MultiMesh3dInstance::default()]).unwrap();

@@ -361,6 +361,10 @@ pub struct Material3dDescriptor {
     pub anisotropy_rotation: f32,
     pub height_scale: f32,
     pub use_vertex_colors: bool,
+    /// Multiply indirect lighting by vertex alpha and exclude it from coverage.
+    pub vertex_alpha_as_ao: bool,
+    /// Multiply indirect lighting by the instance's custom X channel.
+    pub instance_custom_x_as_ao: bool,
     /// Uses sharp pixel-art bilinear filtering (`fwidth`-clamped texel transitions) on color maps.
     pub sharp_bilinear: bool,
     pub base_color_texture: Option<TextureBinding3d>,
@@ -426,6 +430,8 @@ impl Default for Material3dDescriptor {
             anisotropy_rotation: 0.0,
             height_scale: 0.0,
             use_vertex_colors: false,
+            vertex_alpha_as_ao: false,
+            instance_custom_x_as_ao: false,
             sharp_bilinear: false,
             base_color_texture: None,
             metallic_roughness_texture: None,

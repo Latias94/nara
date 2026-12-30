@@ -144,6 +144,8 @@ const SHARP_BILINEAR: u32 = 128u;
 const AUTHORED_DETAIL: u32 = 64u;
 const MATERIAL_UNLIT: u32 = 1u;
 const BASE_COLOR_PREMULTIPLIED: u32 = 2u;
+const VERTEX_ALPHA_AS_AO: u32 = 1u << 8u;
+const INSTANCE_CUSTOM_X_AS_AO: u32 = 1u << 9u;
 const USE_VERTEX_COLORS: u32 = 4u;
 const STRAIGHT_BLEND_OUTPUT: u32 = 8u;
 

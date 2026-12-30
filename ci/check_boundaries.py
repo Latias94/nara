@@ -499,6 +499,29 @@ def check_gridmap_3d_boundaries():
     )
 
 
+def check_gridmap_3d_bridge_boundaries():
+    bridge = "nara_gridmap_3d_bridge"
+    common = r"wgpu|winit|nara_render_3d|nara_nav_bake|rerecast|spade|hodox-grid"
+    for features, banned, required in (
+        ("render", "nara_physics3d|nara_nav", ("nara_render_data", "nara_render_data_3d")),
+        ("physics,nara_physics3d/baryx", "rapier3d|nara_nav", ("nara_physics3d", "baryx-3d")),
+        ("nav", "nara_physics3d", ("nara_nav",)),
+    ):
+        check_dependencies(
+            bridge, re.compile(rf"^(?:{common}|{banned})$"),
+            "--no-default-features", "--features", features, "--target", "all",
+            required=("nara_gridmap_3d", *required),
+        )
+    check_dependencies(
+        "nara", re.compile(r"^(?:nara_physics3d|nara_nav)$"),
+        "--no-default-features", "--features", "gridmap-3d", "--target", "all",
+        required=(bridge,),
+    )
+    for package, profile in (("nara", "2d"), ("nara", "full-2d"), ("nara", "headless"), ("nara_cook", "2d")):
+        check_dependencies(package, re.compile(rf"^{bridge}$"), "--no-default-features",
+                           "--features", profile, "--target", "all")
+
+
 def check_tooling_boundaries():
     all_configurations = ("--all-features", "--target", "all")
     headless = re.compile(rf"{EDITOR_PACKAGE_PATTERN}|^(?:wgpu|winit)$")
@@ -545,7 +568,7 @@ def shipping_profile_bans(target):
     fret = r"fret(?:[-_]|$)"
     wasm = ("--target", "wasm32-unknown-unknown")
     profile_bans = {
-        "headless": rf"{SHIPPING_ASSET_BANS.pattern}|{fret}|^(?:nara_render_.*|nara_post_process|nara_post_process_3d|nara_world_3d|nara_gridmap_3d|nara_sprite_3d|nara_vfx_3d|nara_gi_3d|nara_nav|nara_window|nara_input|nara_audio|nara_ui|rapier2d|rapier3d|{BARYX_ANY}|wgpu|winit|{NATIVE_DEVICES})$",
+        "headless": rf"{SHIPPING_ASSET_BANS.pattern}|{fret}|^(?:nara_render_.*|nara_post_process|nara_post_process_3d|nara_world_3d|nara_gridmap_3d|nara_gridmap_3d_bridge|nara_sprite_3d|nara_vfx_3d|nara_gi_3d|nara_nav|nara_window|nara_input|nara_audio|nara_ui|rapier2d|rapier3d|{BARYX_ANY}|wgpu|winit|{NATIVE_DEVICES})$",
         "nav-2d": SHIPPING_BANS.pattern,
         "nav-3d": SHIPPING_BANS.pattern,
     }
@@ -841,7 +864,7 @@ def check_graph_edges(graph, profile, cook=None):
     else:
         forbidden.update({"wgpu", "winit", "nara_render_3d", "nara_vfx_3d", "nara_world_3d"})
         if cook == "2d":
-            forbidden.update({"nara_pbr_shader", "nara_gi_3d", "nara_sprite_3d", "nara_gridmap_3d"})
+            forbidden.update({"nara_pbr_shader", "nara_gi_3d", "nara_sprite_3d", "nara_gridmap_3d", "nara_gridmap_3d_bridge"})
         elif "graph-authoring" not in graph.get("nara_pbr_shader", set()):
             raise SystemExit(f"{profile} requires nara_pbr_shader/graph-authoring")
     if leaked_packages := sorted(forbidden.intersection(graph)):
@@ -1280,7 +1303,7 @@ CRATES_3D = {
     "nara_render_3d", "nara_render_data_3d", "nara_physics3d", "nara_world_3d", *RENDER_3D_EXTENSIONS,
 }
 FLAT_PROFILE_BANS = "|".join(sorted(CRATES_3D | {
-    "nara_pbr_shader", "rerecast", "nara_sprite_3d", "nara_gridmap_3d",
+    "nara_pbr_shader", "rerecast", "nara_sprite_3d", "nara_gridmap_3d", "nara_gridmap_3d_bridge",
 }))
 WARN_REQUIRED_DEPTH = 7
 MAX_REQUIRED_DEPTH = 7
@@ -2771,7 +2794,8 @@ def check_gameplay_sources(root=Path(".")):
         if path.is_file():
             digest.update(path.relative_to(root).as_posix().encode() + b"\0")
             digest.update(path.read_bytes().replace(b"\r\n", b"\n") + b"\0")
-    if digest.hexdigest() != "7241f4a90e37f7d5800ed98e0c52350739625cebc668d950c762d438130a992b":
+    # Wave 0 admits nara_gridmap_3d_bridge facade wiring and freezes root src again.
+    if digest.hexdigest() != "52949cc7fc6a686892a575374aa06b6db71ae8571bc4c4e138f391bcd3542581":
         raise SystemExit("G6 frozen root src changed")
 
 
@@ -2882,6 +2906,7 @@ def main(argv=None):
     check_vfx_3d_runtime()
     check_sprite_3d_boundaries()
     check_gridmap_3d_boundaries()
+    check_gridmap_3d_bridge_boundaries()
     check_pbr_ownership()
     check_wgsl_storage_texture_params()
     check_graph_authoring_boundaries()

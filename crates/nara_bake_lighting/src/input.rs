@@ -608,7 +608,11 @@ impl LightingInput {
                 receives_shadows,
                 use_vertex_colors: material.use_vertex_colors,
                 colors: colors.map(|color| color.truncate()),
-                color_alpha: colors.map(|color| color.w),
+                color_alpha: if material.vertex_alpha_as_ao {
+                    [1.0; 3]
+                } else {
+                    colors.map(|color| color.w)
+                },
                 base_alpha: material.base_color.a * color.w,
                 uv0: attrs
                     .tex_coords_0

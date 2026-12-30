@@ -2574,6 +2574,7 @@ dependencies = [
  "nara_ecs",
  "nara_gi_3d",
  "nara_gridmap_3d",
+ "nara_gridmap_3d_bridge",
  "nara_input",
  "nara_narrative",
  "nara_nav",
@@ -2945,8 +2946,31 @@ dependencies = [
 name = "nara_gridmap_3d"
 version = "0.1.0"
 dependencies = [
+ "blake3",
+ "nara_app",
+ "nara_asset",
  "nara_core",
+ "nara_ecs",
+ "nara_geometry_gen",
+ "nara_reflect",
+ "nara_scene",
  "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "nara_gridmap_3d_bridge"
+version = "0.1.0"
+dependencies = [
+ "nara_app",
+ "nara_core",
+ "nara_ecs",
+ "nara_gridmap_3d",
+ "nara_nav",
+ "nara_physics3d",
+ "nara_render_data",
+ "nara_render_data_3d",
+ "nara_scene",
 ]
 
 [[package]]

@@ -164,9 +164,10 @@ impl Cutout {
                 v: [-sin * uv.scale.x, cos * uv.scale.y, uv.offset.y, sharpness],
                 alpha_cutoff: [desc.base_color.a, cutoff],
                 uv1: u32::from(uv1),
-                // Match USE_VERTEX_COLORS and SHARP_BILINEAR in pbr::bindings.
+                // Match vertex tint, sharp sampling and vertex AO flags in pbr::bindings.
                 flags: (u32::from(desc.use_vertex_colors) << 2)
-                    | (u32::from(desc.sharp_bilinear) << 7),
+                    | (u32::from(desc.sharp_bilinear) << 7)
+                    | (u32::from(desc.vertex_alpha_as_ao) << 8),
                 model: model.to_cols_array_2d(),
             },
         })

@@ -296,11 +296,16 @@ impl TiledNavMesh3d {
     /// Binds a baker to this scene. In-flight work is requeued for the new baker.
     #[must_use]
     pub fn with_baker(mut self, baker: impl NavTileBaker) -> Self {
+        self.set_baker(baker);
+        self
+    }
+
+    /// Replaces the scene baker, requeuing running jobs and dropping old completions.
+    pub fn set_baker(&mut self, baker: impl NavTileBaker) {
         self.baker = Some(dispatch::BakeSource(Arc::new(baker)));
         self.baker_generation = self.baker_generation.wrapping_add(1);
         self.completed.clear();
         self.dirty.requeue_running(self.source_config);
-        self
     }
 
     #[must_use]
@@ -629,13 +634,17 @@ impl TiledNavMesh3d {
         tiles: impl IntoIterator<Item = (NavTileCoord, NavMeshTile3d)>,
         owner: hodox::TileOwner,
     ) -> Result<(), NavTileError> {
-        self.prepare_replacement(tiles, owner, std::iter::empty())
+        self.prepare_tile_replacement(tiles, owner, [])
     }
-    pub(crate) fn prepare_replacement(
+
+    /// Stages new tiles and withdrawals in one portal transaction. Incoming tiles win
+    /// overlaps. Withdrawals apply only to slots still owned by the supplied old owner.
+    /// Queries retain the previous mesh until [`Self::decide_batch`] accepts the batch.
+    pub fn prepare_tile_replacement(
         &mut self,
         tiles: impl IntoIterator<Item = (NavTileCoord, NavMeshTile3d)>,
         owner: hodox::TileOwner,
-        outgoing: impl Iterator<Item = (NavTileCoord, hodox::TileOwner)>,
+        outgoing: impl IntoIterator<Item = (NavTileCoord, hodox::TileOwner)>,
     ) -> Result<(), NavTileError> {
         let mut items = BTreeMap::new();
         let mut revision = self.tile_revision;

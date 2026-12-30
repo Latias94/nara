@@ -128,7 +128,7 @@ Maintain one active roadmap. Target cold CI under 15 minutes and warm CI under 3
   machine-local paths in release docs, missing MIT or Apache licenses, starter WGPU patches, and
   Linux audio graphs that lose ALSA or the full profiles' PipeWire support. Enforced limits are
   2,000 Rust lines in root `src/`, 100 in `examples/first_game.rs`, and non-proc-macro DAG depth
-  (required <= 7, full <= 17).
+  (required <= 7, full <= 16).
 - **Measured** thresholds warn above 150 lines per ADR, 1,500 lines in root `src/`, 45,000
   production Rust lines per crate, and DAG depth > 7 required / > 16 full.
 

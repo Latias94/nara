@@ -13,7 +13,7 @@ use nara_scene::{
 #[cfg(feature = "rapier")]
 use rapier3d::{
     math::{Pose, Vector},
-    parry::utils::Array2,
+    parry::{shape::TriMeshFlags, utils::Array2},
     prelude::{Group, InteractionGroups, InteractionTestMode, SharedShape},
 };
 
@@ -431,7 +431,8 @@ fn trimesh(vertices: &[Vec3], indices: &[[u32; 3]]) -> Result<SharedShape, Physi
         }
     }
     let vertices = vertices.iter().copied().map(native_vector).collect();
-    SharedShape::trimesh(vertices, indices.to_vec()).map_err(|_| PhysicsError3d::InvalidCollider)
+    SharedShape::trimesh_with_flags(vertices, indices.to_vec(), TriMeshFlags::FIX_INTERNAL_EDGES)
+        .map_err(|_| PhysicsError3d::InvalidCollider)
 }
 
 #[cfg(feature = "rapier")]

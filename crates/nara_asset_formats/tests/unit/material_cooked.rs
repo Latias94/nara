@@ -69,6 +69,8 @@ fn nmat_v1_preserves_factors_and_all_fifteen_texture_slots() {
         anisotropy_rotation: -0.75,
         height_scale: 0.125,
         use_vertex_colors: true,
+        vertex_alpha_as_ao: false,
+        instance_custom_x_as_ao: false,
         sharp_bilinear: true,
         base_color_texture: Some(texture(1)),
         metallic_roughness_texture: Some(texture(2)),
@@ -274,12 +276,14 @@ fn nmat_rejects_malformed_extension_data() {
             Err(InvalidCooked(found)) if found == reason
         ));
     }
-    let mut invalid_flags = bytes.clone();
-    invalid_flags[VERTEX_COLOR_FLAG] = 8;
-    assert!(matches!(
-        Material3dAsset::from_cooked(&invalid_flags),
-        Err(InvalidCooked("unknown material flags"))
-    ));
+    for bit in [0x20, 0x40, 0x80] {
+        let mut invalid_flags = bytes.clone();
+        invalid_flags[VERTEX_COLOR_FLAG] |= bit;
+        assert!(matches!(
+            Material3dAsset::from_cooked(&invalid_flags),
+            Err(InvalidCooked("unknown material flags"))
+        ));
+    }
 
     for (index, value, factor) in [
         (0, -0.125, "clearcoat factor"),
@@ -789,4 +793,43 @@ fn custom_section_is_strictly_opt_in_and_typed() {
         .parameters
         .insert("scale".into(), CustomShaderParamValue3d::F32(f32::INFINITY));
     assert!(invalid(binding));
+}
+
+#[test]
+fn nmat_v1_ao_only_changes_the_two_reserved_bits() {
+    // Frozen pre-AO v1 layout with vertex tint and sharp filtering enabled.
+    let mut expected = b"NMAT\x01\x00".to_vec();
+    let base = [1., 1., 1., 1., 0., 1., 0., 0., 0., 1., 1.];
+    let clearcoat_and_sheen = [0., 0., 1., 0., 0., 0., 0.];
+    let volume = [0., 1.5, 0., f32::INFINITY, 1., 1., 1.];
+    let subsurface_and_height = [0., 1., 1., 1., 0., 0., 0., 0.];
+    expected.extend(
+        base.into_iter()
+            .chain(clearcoat_and_sheen)
+            .chain(volume)
+            .chain(subsurface_and_height)
+            .flat_map(f32::to_le_bytes),
+    );
+    assert_eq!(expected.len(), VERTEX_COLOR_FLAG);
+    expected.resize(OPAQUE_TEXTURES + 15, 0);
+    let defaults = Material3dDescriptor::default();
+    assert!(!defaults.vertex_alpha_as_ao && !defaults.instance_custom_x_as_ao);
+    for (vertex, instance, flags) in [
+        (false, false, 3),
+        (true, false, 11),
+        (false, true, 19),
+        (true, true, 27),
+    ] {
+        let asset = Material3dAsset::new(Material3dDescriptor {
+            use_vertex_colors: true,
+            sharp_bilinear: true,
+            vertex_alpha_as_ao: vertex,
+            instance_custom_x_as_ao: instance,
+            ..Default::default()
+        })
+        .unwrap();
+        expected[VERTEX_COLOR_FLAG] = flags;
+        assert_eq!(asset.encode_cooked().unwrap(), expected);
+        assert_eq!(Material3dAsset::from_cooked(&expected).unwrap(), asset);
+    }
 }

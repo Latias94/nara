@@ -158,7 +158,7 @@ fn replacing_the_baker_requeues_running_tiles_and_discards_their_old_results() {
     driver.frame(&mut grid, 2);
     let latest = grid.mark_dirty(WEST).unwrap().generation();
 
-    grid = grid.with_baker(ShapeBake(5.0));
+    grid.set_baker(ShapeBake(5.0));
     let new_east = Arc::new(Mutex::new(None));
     driver.state.run_frame(
         &mut grid,

@@ -3,6 +3,7 @@
 #[cfg(feature = "baryx")]
 mod baryx_parity;
 mod character;
+mod chunk_seams;
 mod contacts;
 #[cfg(feature = "debug-draw")]
 mod debug_draw;

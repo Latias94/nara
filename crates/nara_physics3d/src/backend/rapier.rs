@@ -1,3 +1,5 @@
+mod seams;
+
 use std::collections::HashMap;
 
 use nara_app::{FixedBytes, FixedTime, SpatialDiscontinuity};
@@ -645,7 +647,13 @@ impl RapierWorld3d {
             refresh_vehicle_queries(&mut self.native, changed);
             vehicles.apply(self, vehicle_inputs, dt);
         }
-        self.native.step_with_events(&(), events.handler());
+        self.native.step_with_events(
+            &seams::CompoundSeams {
+                contacts: &self.active_contacts,
+                bodies: &self.bodies,
+            },
+            events.handler(),
+        );
         vehicles.restore(self);
         vehicles.publish(vehicle_inputs);
         self.areas.restore_authored(&mut self.native);

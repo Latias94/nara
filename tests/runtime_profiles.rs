@@ -14,6 +14,22 @@ mod native {
         assert_eq!(app.world().resource::<FixedTime>().tick(), 1);
     }
 
+    #[cfg(feature = "gridmap-3d")]
+    #[test]
+    fn gridmap_adapters_follow_active_subsystems() {
+        use nara_app::PluginId;
+        let mut app = App::new();
+        app.add_plugins(DefaultPlugins::headless()).unwrap();
+        assert!(app.has_plugin(nara_gridmap_3d::GRIDMAP_3D_PLUGIN_ID));
+        for (name, active) in [
+            ("nara.gridmap3d.render", true),
+            ("nara.gridmap3d.physics", cfg!(feature = "physics-3d")),
+            ("nara.gridmap3d.nav", cfg!(feature = "nav-3d")),
+        ] {
+            assert_eq!(app.has_plugin(PluginId::new(name)), active, "{name}");
+        }
+    }
+
     #[cfg(all(feature = "headless", feature = "physics-2d"))]
     #[test]
     fn headless_2d_physics_steps_a_dynamic_body() {
