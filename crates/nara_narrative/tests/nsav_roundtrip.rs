@@ -955,3 +955,68 @@ fn resume_if_node_exists_reevaluates_choice_conditions_against_blackboard() {
         .unwrap();
     assert_eq!(resumed_empty.wait_state(), &DialogueWaitState::Ready);
 }
+
+#[test]
+fn standalone_tracker_restores_active_and_terminal_states_without_product_records() {
+    let catalog = quests_v1();
+    let mut tracker = QuestTracker::new();
+    let mut board = NarrativeBlackboard::new();
+    tracker
+        .start_quest(&catalog, "restore_power", &mut board)
+        .unwrap();
+    tracker
+        .record_progress(&catalog, "restore_power", "battery", 2)
+        .unwrap();
+    let mut saved = NarrativeSnapshot::capture(&board, None, &tracker, vec![]).unwrap();
+    for state in [
+        tracker.state("restore_power").clone(),
+        QuestState::Completed,
+        QuestState::Failed,
+    ] {
+        saved.quests.insert("restore_power".into(), state);
+        for policy in [
+            ContentMismatchPolicy::Error,
+            ContentMismatchPolicy::ResumeIfNodeExists,
+            ContentMismatchPolicy::ResetToEntry,
+        ] {
+            let (tracker, _) = saved.restore_quest_tracker(&[&catalog], policy).unwrap();
+            assert_eq!(tracker.states(), &saved.quests);
+        }
+    }
+}
+
+#[test]
+fn standalone_objectives_cannot_mix_stage_definitions() {
+    for count in [2, 32] {
+        let mut quest = quests_v1().quests()[0].clone();
+        let template = quest.stages[0].objectives[0].clone();
+        quest.stages[0].objectives = (0..count)
+            .map(|i| QuestObjectiveDef {
+                objective_id: format!("o{i}"),
+                ..template.clone()
+            })
+            .collect();
+        let original = QuestCatalogAsset::new("catalog", vec![quest.clone()]).unwrap();
+        quest.stages[0].objectives[0].objective_id = "new".into();
+        quest.stages[0].objectives[0].progress_key = Some("counter".into());
+        let changed = QuestCatalogAsset::new("catalog", vec![quest]).unwrap();
+        let mut board = NarrativeBlackboard::new();
+        board.set("counter", 1_i64).unwrap();
+        let mut tracker = QuestTracker::new();
+        tracker
+            .start_quest(&original, "restore_power", &mut board)
+            .unwrap();
+        let before = tracker.clone();
+        assert!(matches!(
+            tracker.record_progress(&changed, "restore_power", "new", 1),
+            Err(nara_narrative::QuestError::CatalogMismatch { .. })
+        ));
+        assert_eq!(tracker, before);
+        assert!(matches!(
+            tracker.evaluate(&changed, &mut board),
+            Err(nara_narrative::QuestError::CatalogMismatch { .. })
+        ));
+        assert_eq!(tracker, before);
+        NarrativeSnapshot::capture(&board, None, &tracker, vec![]).unwrap();
+    }
+}

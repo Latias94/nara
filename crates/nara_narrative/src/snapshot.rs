@@ -313,19 +313,9 @@ impl NarrativeSnapshot {
     /// Counts all nested collection elements to enforce the unified `<= 65_536` postcard budget.
     #[must_use]
     pub fn total_collection_elements(&self) -> usize {
-        let mut total: usize = 0;
-        if let Some(dialogue) = &self.active_dialogue {
-            if let DialogueWaitState::WaitingChoice {
-                available_choice_ids,
-            } = &dialogue.wait_state
-            {
-                total = total.saturating_add(available_choice_ids.len());
-            }
-            total = total.saturating_add(dialogue.pending_commands.len());
-            for pending in &dialogue.pending_commands {
-                total = total.saturating_add(pending.command.args.len());
-            }
-        }
+        let total = self.active_dialogue.as_ref().map_or(0, |dialogue| {
+            SnapshotElements::dialogue(&dialogue.wait_state, &dialogue.pending_commands)
+        });
         SnapshotElements::count(self.quests.values()).total(
             self.blackboard.len(),
             self.quest_catalogs.len(),
@@ -388,11 +378,8 @@ impl NarrativeSnapshot {
             }
         }
 
-        let total = self.total_collection_elements();
-        if total > MAX_SNAPSHOT_COLLECTION_ELEMENTS {
-            return Err(NarrativeSnapshotError::CollectionBudgetExceeded { actual: total });
-        }
-        Ok(())
+        SnapshotElements::check(self.total_collection_elements())
+            .map_err(|actual| NarrativeSnapshotError::CollectionBudgetExceeded { actual })
     }
 
     /// Restores the active dialogue session (if any) against `graph` using `policy`.
@@ -415,7 +402,7 @@ impl NarrativeSnapshot {
         catalogs: &[&QuestCatalogAsset],
         policy: ContentMismatchPolicy,
     ) -> Result<(QuestTracker, Vec<CatalogReconcileOutcome>), NarrativeRestoreError> {
-        let restored = self.reconcile_quests(catalogs, policy)?;
+        let restored = self.reconcile_quests(catalogs, policy, self.quest_catalogs.is_empty())?;
         Ok((restored.tracker, restored.outcomes))
     }
 
@@ -423,6 +410,7 @@ impl NarrativeSnapshot {
         &self,
         catalogs: &[&QuestCatalogAsset],
         policy: ContentMismatchPolicy,
+        standalone: bool,
     ) -> Result<ReconciledQuests, NarrativeRestoreError> {
         self.validate()?;
         let mut loaded = BTreeMap::new();
@@ -441,8 +429,13 @@ impl NarrativeSnapshot {
                 }
             }
         }
-        // Only catalogs with a saved product binding participate in global identity.
-        let mut covered = BTreeSet::new();
+        // A standalone tracker can be captured without any product records.
+        // Runtime state always requires an explicit binding for each retained quest.
+        let mut covered = if standalone {
+            quest_ids
+        } else {
+            BTreeSet::new()
+        };
         let mut saved_digests = BTreeMap::new();
         #[cfg(feature = "runtime")]
         let mut digests = BTreeMap::new();
@@ -467,7 +460,7 @@ impl NarrativeSnapshot {
         for &catalog in catalogs {
             let Some(&saved_digest) = saved_digests.get(catalog.catalog_id()) else {
                 // A loose tracker without product records still needs stage validation.
-                if self.quest_catalogs.is_empty() {
+                if standalone {
                     validate_active_quests_against_catalog(catalog, &states)?;
                 }
                 outcomes.push(CatalogReconcileOutcome::NewCatalog {

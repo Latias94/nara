@@ -61,7 +61,7 @@ pub const MAX_CATALOG_RECORDS: usize = 256;
 
 /// Unified collection element cap across an entire [`crate::NarrativeSnapshot`], strictly
 /// matching `nara_reflect::DEFAULT_MAX_POSTCARD_ELEMENTS` (`65_536`).
-pub const MAX_SNAPSHOT_COLLECTION_ELEMENTS: usize = 65_536;
+pub const MAX_SNAPSHOT_COLLECTION_ELEMENTS: usize = nara_reflect::DEFAULT_MAX_POSTCARD_ELEMENTS;
 
 /// Default deterministic per-`step()` operation budget for [`crate::DialogueSession`].
 pub const DEFAULT_MAX_STEP_OPS: u32 = 256;
@@ -140,10 +140,7 @@ pub fn validate_text(value: &str, kind: &'static str) -> Result<(), NarrativeVal
     Ok(())
 }
 
-/// One entry per tracked quest plus each active objective. Independently mutable
-/// collections reserve their legal maxima so a later board write, catalog bind,
-/// or dialogue step can never invalidate a previously accepted quest transition.
-/// A session waits for either choices or a single command with its arguments.
+/// Cached quest contribution. All other live counts come from the current transaction.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SnapshotElements(usize);
 
@@ -166,20 +163,35 @@ impl SnapshotElements {
             .saturating_add(dialogue)
     }
 
-    pub(crate) fn replace(self, old: usize, new: usize) -> Result<Self, usize> {
-        Self(self.0 - old + new).admit()
+    pub(crate) fn dialogue(
+        wait: &crate::DialogueWaitState,
+        pending: &[crate::PendingNarrativeCommand],
+    ) -> usize {
+        let choices = match wait {
+            crate::DialogueWaitState::WaitingChoice {
+                available_choice_ids,
+            } => available_choice_ids.len(),
+            _ => 0,
+        };
+        pending.iter().fold(choices, |count, item| {
+            count.saturating_add(1 + item.command.args.len())
+        })
     }
 
-    pub(crate) fn admit(self) -> Result<Self, usize> {
-        let total = self.total(
-            MAX_BLACKBOARD_ENTRIES,
-            MAX_CATALOG_RECORDS,
-            MAX_NODE_CHOICES.max(1 + MAX_COMMAND_ARGS),
-        );
+    pub(crate) fn replace(self, old: usize, new: usize) -> Self {
+        Self(self.0 - old + new)
+    }
+
+    pub(crate) fn admit(self, other: usize) -> Result<Self, usize> {
+        Self::check(self.0.saturating_add(other))?;
+        Ok(self)
+    }
+
+    pub(crate) fn check(total: usize) -> Result<(), usize> {
         if total > MAX_SNAPSHOT_COLLECTION_ELEMENTS {
             Err(total)
         } else {
-            Ok(self)
+            Ok(())
         }
     }
 }

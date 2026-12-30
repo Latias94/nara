@@ -3,6 +3,23 @@ use super::*;
 
 type Commit = Result<SaveCommitReceipt, SaveError>;
 
+/// Last observation or replay failure. This never implies the original write failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SaveRecoveryCause {
+    AwaitingReceipt,
+    #[cfg(any(unix, windows))]
+    Io(std::io::ErrorKind),
+    Backend,
+    Aborted,
+    QuotaExceeded,
+    PermissionDenied,
+    Conflict {
+        current_revision: Option<SaveRevision>,
+    },
+    Other,
+}
+
 pub(crate) enum Recovery {
     Committed(SaveCommitReceipt),
     DefinitivelyRejected(SaveError),
@@ -65,15 +82,35 @@ impl Recovery {
         }
     }
 
-    pub(crate) fn uncertainty(&self) -> Option<(SaveOperationId, String)> {
+    pub(crate) fn cause(&self) -> SaveRecoveryCause {
+        let Self::Indeterminate { last_error, .. } = self else {
+            return SaveRecoveryCause::AwaitingReceipt;
+        };
+        match last_error {
+            #[cfg(any(unix, windows))]
+            SaveError::Io { source, .. } => SaveRecoveryCause::Io(source.kind()),
+            SaveError::Backend { .. } => SaveRecoveryCause::Backend,
+            SaveError::Aborted => SaveRecoveryCause::Aborted,
+            SaveError::QuotaExceeded => SaveRecoveryCause::QuotaExceeded,
+            SaveError::PermissionDenied => SaveRecoveryCause::PermissionDenied,
+            SaveError::Conflict { current_revision } => SaveRecoveryCause::Conflict {
+                current_revision: *current_revision,
+            },
+            SaveError::Indeterminate { .. } => SaveRecoveryCause::AwaitingReceipt,
+            _ => SaveRecoveryCause::Other,
+        }
+    }
+
+    pub(crate) fn uncertainty(&self) -> Option<(SaveOperationId, SaveRecoveryCause, String)> {
         match self {
             Self::Indeterminate {
                 operation_id,
                 last_error,
                 ..
-            } => Some((*operation_id, last_error.to_string())),
+            } => Some((*operation_id, self.cause(), last_error.to_string())),
             Self::AwaitingReceipt { operation_id } => Some((
                 *operation_id,
+                self.cause(),
                 SaveError::Indeterminate {
                     operation_id: *operation_id,
                 }

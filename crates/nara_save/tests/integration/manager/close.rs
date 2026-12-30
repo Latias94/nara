@@ -343,6 +343,8 @@ fn immediate_close_recovers_import_receipt_without_resubmission() {
 struct QuotaGate {
     backend: MemorySaveBackend,
     blocked: Arc<AtomicBool>,
+    panic_after_publish: Arc<AtomicBool>,
+    inspect_error: Arc<Mutex<Option<SaveError>>>,
 }
 impl SaveBackend for QuotaGate {
     fn capabilities(&self) -> SaveCapabilities {
@@ -359,6 +361,9 @@ impl SaveBackend for QuotaGate {
         key: &'a SaveSlotKey,
         id: SaveOperationId,
     ) -> SaveFuture<'a, Result<Option<SaveCommitReceipt>, SaveError>> {
+        if let Some(error) = self.inspect_error.lock().unwrap().take() {
+            return Box::pin(async move { Err(error) });
+        }
         self.backend.inspect_operation(key, id)
     }
     fn commit(
@@ -367,6 +372,9 @@ impl SaveBackend for QuotaGate {
     ) -> SaveFuture<'_, Result<SaveCommitReceipt, SaveError>> {
         Box::pin(async move {
             let result = self.backend.commit(request).await;
+            if result.is_ok() && self.panic_after_publish.load(Ordering::Relaxed) {
+                panic!("lost response after publication");
+            }
             if self.blocked.load(Ordering::Relaxed) {
                 self.backend
                     .fail_next_commit(MemorySaveFault::QuotaExceeded)
@@ -396,6 +404,14 @@ fn unresolved_checkpoint_survives_quota_failure_during_close() {
         matches!(slot.request_state(), SaveRequestState::Indeterminate {operation_id:id,..} if *id == operation_id)
     );
     assert!(slot.has_pending_write());
+    assert!(matches!(slot.status(), SaveSlotStatus::ReadOnly(_)));
+    assert!(matches!(
+        slot.request_state(),
+        SaveRequestState::Indeterminate {
+            cause: SaveRecoveryCause::QuotaExceeded,
+            ..
+        }
+    ));
     let mut app = App::new();
     app.add_plugin(SavePlugin::default().with_backend_slots::<Progress, QuotaGate>())
         .unwrap();
@@ -444,6 +460,10 @@ fn recovery_capacity_is_reserved_before_submission_and_released_on_confirmation(
         else {
             panic!("expected a retained write")
         };
+        assert_eq!(
+            store.pending_operation(&format!("slot{i}")).unwrap(),
+            Some((operation_id, SaveRecoveryCause::QuotaExceeded))
+        );
         first.get_or_insert(operation_id);
     }
     assert!(matches!(
@@ -477,4 +497,246 @@ fn recovery_capacity_is_reserved_before_submission_and_released_on_confirmation(
             .revision,
         1
     );
+}
+
+fn lost_checkpoint() -> (DesktopSaveSlot<Progress, InspectFault>, SaveOperationId) {
+    let backend = MemorySaveBackend::default();
+    let blocked = Arc::new(AtomicBool::new(true));
+    let mut slot = DesktopSaveSlot::with_store_blocking(
+        config(),
+        SaveStore::with_backend(InspectFault {
+            backend: backend.clone(),
+            blocked: blocked.clone(),
+            inspections: Default::default(),
+            abort_load: Default::default(),
+        }),
+    );
+    backend
+        .fail_next_commit(MemorySaveFault::LoseReceiptAfterCommit)
+        .unwrap();
+    assert!(matches!(
+        slot.checkpoint_blocking(Progress::new(4, 2)),
+        Err(SaveError::Aborted)
+    ));
+    let SaveRequestState::Indeterminate {
+        operation_id,
+        cause: SaveRecoveryCause::Aborted,
+        ..
+    } = *slot.request_state()
+    else {
+        panic!("missing pending identity")
+    };
+    blocked.store(false, Ordering::Relaxed);
+    (slot, operation_id)
+}
+
+fn assert_delete_rejected(slot: &DesktopSaveSlot<Progress, InspectFault>, id: SaveOperationId) {
+    assert_eq!(slot.last_receipt().unwrap().operation_id, id);
+    assert_eq!(slot.snapshot(), Some(&Progress::new(4, 2)));
+    assert!(matches!(
+        slot.request_state(),
+        SaveRequestState::Rejected(_)
+    ));
+    assert!(!slot.has_pending_write());
+}
+
+#[test]
+fn blocking_delete_conflict_survives_checkpoint_confirmation() {
+    let (mut slot, id) = lost_checkpoint();
+    assert!(matches!(
+        slot.delete_blocking(),
+        Err(SaveError::Conflict { .. })
+    ));
+    assert_delete_rejected(&slot, id);
+}
+
+#[test]
+fn background_delete_conflict_reaches_flush_after_checkpoint_confirmation() {
+    let (mut slot, id) = lost_checkpoint();
+    slot.delete().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while slot.has_pending_write() {
+        slot.poll(Duration::ZERO);
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert_delete_rejected(&slot, id);
+    assert!(matches!(
+        block_on(slot.flush()),
+        Err(SaveError::Conflict { .. })
+    ));
+}
+
+#[test]
+fn close_rejects_delete_despite_recovered_checkpoint() {
+    let (mut slot, id) = lost_checkpoint();
+    slot.delete().unwrap();
+    let mut app = App::new();
+    app.add_plugin(SavePlugin::default().with_backend_slots::<Progress, InspectFault>())
+        .unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<SaveManager<Progress, InspectFault>>()
+        .try_insert(slot)
+        .unwrap();
+    let closing = RuntimeInstance::start(app).unwrap().finish().unwrap_err();
+    let slot = closing
+        .world()
+        .resource::<SaveManager<Progress, InspectFault>>()
+        .get("progress")
+        .unwrap();
+    assert_delete_rejected(slot, id);
+    assert_eq!(
+        slot.close_outcome(closing.close_evidence()),
+        Some(SaveCloseOutcome::Rejected)
+    );
+    assert!(closing.close_evidence().has_terminal_failure());
+}
+
+#[test]
+fn full_baseline_table_can_probe_and_recover_existing_operations() {
+    let backend = MemorySaveBackend::default();
+    let blocked = Arc::new(AtomicBool::new(true));
+    let store = SaveStore::with_backend(InspectFault {
+        backend: backend.clone(),
+        blocked: blocked.clone(),
+        inspections: Default::default(),
+        abort_load: Default::default(),
+    });
+    for i in 0..4096 {
+        assert!(matches!(
+            store.load::<Progress>(&format!("slot{i}")),
+            Err(SaveError::NotFound(_))
+        ));
+    }
+    backend
+        .fail_next_commit(MemorySaveFault::LoseReceiptAfterCommit)
+        .unwrap();
+    assert!(matches!(
+        store.save("slot0", &Progress::new(1, 0)),
+        Err(SaveError::Aborted)
+    ));
+    let (id, cause) = store.pending_operation("slot0").unwrap().unwrap();
+    assert_eq!(cause, SaveRecoveryCause::Aborted);
+    assert_eq!(store.recover_pending("unknown").unwrap(), None);
+    assert_eq!(store.recover_pending("slot1").unwrap(), None);
+    blocked.store(false, Ordering::Relaxed);
+    assert_eq!(
+        store
+            .recover_pending("slot0")
+            .unwrap()
+            .unwrap()
+            .operation_id,
+        id
+    );
+    assert_eq!(store.pending_operation("slot0").unwrap(), None);
+}
+
+#[test]
+fn panic_after_publication_retains_turn_and_reservation_until_confirmed() {
+    let backend = QuotaGate::default();
+    let store = SaveStore::with_backend(backend.clone());
+    backend.panic_after_publish.store(true, Ordering::Relaxed);
+    for i in 0..8 {
+        let slot = format!("slot{i}");
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || store.save(&slot, &Progress::new(i, 0))
+            ))
+            .is_err()
+        );
+        assert!(matches!(
+            store.release_baseline(&slot),
+            Err(SaveError::SlotBusy)
+        ));
+    }
+    backend.panic_after_publish.store(false, Ordering::Relaxed);
+    assert!(matches!(
+        store.delete("overflow"),
+        Err(SaveError::RecoveryLimit)
+    ));
+    let (id, _) = store.pending_operation("slot0").unwrap().unwrap();
+    let recovered = store.recover_pending("slot0").unwrap().unwrap();
+    assert_eq!(recovered.operation_id, id);
+    assert_eq!(recovered.revision.revision, 1);
+    store.release_baseline("slot0").unwrap();
+    store.save("overflow", &Progress::new(9, 0)).unwrap();
+}
+
+#[test]
+fn pending_identity_survives_typed_observation_failures() {
+    use std::io::ErrorKind;
+    let backend = QuotaGate::default();
+    let store = SaveStore::with_backend(backend.clone());
+    backend
+        .backend
+        .fail_next_commit(MemorySaveFault::LoseReceiptAfterCommit)
+        .unwrap();
+    *backend.inspect_error.lock().unwrap() = Some(SaveError::Aborted);
+    assert!(matches!(
+        store.save("slot", &Progress::new(2, 1)),
+        Err(SaveError::Aborted)
+    ));
+    let (id, cause) = store.pending_operation("slot").unwrap().unwrap();
+    assert_eq!(cause, SaveRecoveryCause::Aborted);
+    for (error, cause) in [
+        (
+            SaveError::Io {
+                path: "slot".into(),
+                source: ErrorKind::Interrupted.into(),
+            },
+            SaveRecoveryCause::Io(ErrorKind::Interrupted),
+        ),
+        (
+            SaveError::Backend {
+                location: SaveLocation::Slot("slot".into()),
+                message: "offline".into(),
+            },
+            SaveRecoveryCause::Backend,
+        ),
+        (
+            SaveError::PermissionDenied,
+            SaveRecoveryCause::PermissionDenied,
+        ),
+        (SaveError::QuotaExceeded, SaveRecoveryCause::QuotaExceeded),
+        (
+            SaveError::Conflict {
+                current_revision: None,
+            },
+            SaveRecoveryCause::Conflict {
+                current_revision: None,
+            },
+        ),
+    ] {
+        *backend.inspect_error.lock().unwrap() = Some(error);
+        let result = store.recover_pending("slot");
+        match cause {
+            SaveRecoveryCause::Io(_) => assert!(matches!(result, Err(SaveError::Io { .. }))),
+            SaveRecoveryCause::Backend => assert!(matches!(result, Err(SaveError::Backend { .. }))),
+            _ => assert!(
+                matches!(result,Err(SaveError::Indeterminate { operation_id }) if operation_id == id)
+            ),
+        }
+        assert_eq!(store.pending_operation("slot").unwrap(), Some((id, cause)));
+    }
+    assert_eq!(
+        store.recover_pending("slot").unwrap().unwrap().operation_id,
+        id
+    );
+    let mut slot = DesktopSaveSlot::with_store_blocking(config(), store);
+    backend
+        .backend
+        .fail_next_commit(MemorySaveFault::LoseReceiptAfterCommit)
+        .unwrap();
+    *backend.inspect_error.lock().unwrap() = Some(SaveError::PermissionDenied);
+    let Err(SaveError::Indeterminate { operation_id }) =
+        slot.checkpoint_blocking(Progress::new(3, 0))
+    else {
+        panic!("write must remain pending")
+    };
+    assert!(matches!(slot.status(), SaveSlotStatus::ReadOnly(_)));
+    assert!(
+        matches!(slot.request_state(),SaveRequestState::Indeterminate { operation_id:id,cause: SaveRecoveryCause::PermissionDenied, .. } if *id == operation_id)
+    );
+    slot.flush_blocking().unwrap();
 }

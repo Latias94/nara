@@ -123,9 +123,6 @@ pub enum KeyedListPatchError {
         key: ComponentPropertyKey,
         member: String,
     },
-    EmptyFieldGroup {
-        key: ComponentPropertyKey,
-    },
     EmptyPatchFieldPath {
         key: ComponentPropertyKey,
     },
@@ -176,7 +173,6 @@ impl Display for KeyedListPatchError {
                 formatter,
                 "keyed list patch cannot mutate declared key member '{member}' on item {key}"
             ),
-            Self::EmptyFieldGroup { key } => write!(formatter, "empty field group for key {key}"),
             Self::EmptyPatchFieldPath { key } => write!(
                 formatter,
                 "keyed list patch field path for key {key} must not be empty"
@@ -396,11 +392,6 @@ impl KeyedListPatch {
         }
 
         for (target_key, field_patches) in &self.patch {
-            if field_patches.is_empty() {
-                return Err(KeyedListPatchError::EmptyFieldGroup {
-                    key: target_key.clone(),
-                });
-            }
             if self.remove.contains(target_key) {
                 return Err(KeyedListPatchError::ConflictingKeyOperation {
                     key: target_key.clone(),
@@ -452,11 +443,13 @@ impl KeyedListPatch {
             working.reorder(reorder)?;
         }
         for (target_key, field_patches) in &self.patch {
+            // A key-only composition can leave an empty group. It still asserts existence.
             let index = working.index(target_key)?;
+            let mut indexes = crate::value::NestedIndexes::default();
             let target_val = &mut working.nodes[index].value;
             for (field_path, replacement) in field_patches {
-                let resolved = target_val
-                    .resolve_set_path_with_shape(field_path, item)
+                let resolved = indexes
+                    .resolve_write(target_val, field_path, item)
                     .map_err(|source| match source {
                         ComponentFieldPathError::CannotMutateKeyMember { member, .. } => {
                             KeyedListPatchError::CannotMutateKeyMember {
@@ -788,7 +781,7 @@ mod keyed_list_tests {
     }
 
     #[test]
-    fn empty_groups_are_charged_and_rejected() {
+    fn empty_groups_are_charged_and_require_an_existing_target() {
         let mut patch = KeyedListPatch::default();
         let empty = ComponentValue::List(Vec::new());
         patch
@@ -797,7 +790,9 @@ mod keyed_list_tests {
         assert_eq!(patch.op_count(), 1);
         assert!(matches!(
             patch.validate_and_apply(&empty, &socket_shape()),
-            Err(KeyedListPatchError::EmptyFieldGroup { .. })
+            Err(KeyedListPatchError::MissingKey {
+                key: ComponentPropertyKey::U64(0)
+            })
         ));
         for i in 1..=MAX_KEYED_LIST_PATCH_OPS {
             patch
@@ -808,6 +803,140 @@ mod keyed_list_tests {
             patch.validate_and_apply(&empty, &socket_shape()),
             Err(KeyedListPatchError::OperationLimitExceeded { .. })
         ));
+    }
+
+    #[test]
+    fn key_only_delete_and_reinsert_composes_as_move_and_empty_group() {
+        let key = |s: &str| ComponentPropertyKey::String(s.into());
+        let item = |s: &str| {
+            ComponentValue::Map(BTreeMap::from([(
+                "id".into(),
+                ComponentValue::String(s.into()),
+            )]))
+        };
+        let shape = ComponentValueShape::keyed_list(
+            ComponentValueShape::Record {
+                members: vec![
+                    ComponentShapeMember::new(
+                        "id",
+                        ComponentValueShape::scalar(ComponentValueKind::String),
+                    )
+                    .with_id(ComponentFieldId::new("id")),
+                ],
+            },
+            ComponentFieldId::new("id"),
+        );
+        let base = ComponentValue::List(vec![item("A"), item("B")]);
+        let remove = KeyedListPatch {
+            remove: BTreeSet::from([key("A")]),
+            ..Default::default()
+        };
+        let insert = KeyedListPatch {
+            insert: vec![KeyedListInsert {
+                value: item("A"),
+                anchor: InsertAnchor::End,
+            }],
+            ..Default::default()
+        };
+        let intermediate = remove.validate_and_apply(&base, &shape).unwrap();
+        let expected = insert.validate_and_apply(&intermediate, &shape).unwrap();
+        assert_eq!(expected, ComponentValue::List(vec![item("B"), item("A")]));
+        let composed = KeyedListPatch {
+            reorder: vec![KeyedListReorder {
+                key: key("A"),
+                anchor: InsertAnchor::End,
+            }],
+            patch: BTreeMap::from([(key("A"), BTreeMap::new())]),
+            ..Default::default()
+        };
+        assert_eq!(composed.op_count(), 2);
+        assert_eq!(
+            composed.validate_and_apply(&base, &shape).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn nested_batch_resolves_children_once_and_invalidates_replaced_lists() {
+        let count = MAX_KEYED_LIST_PATCH_OPS;
+        let key = ComponentPropertyKey::String("parent".into());
+        let item = ComponentValueShape::Record {
+            members: vec![
+                ComponentShapeMember::new(
+                    "id",
+                    ComponentValueShape::scalar(ComponentValueKind::String),
+                )
+                .with_id(ComponentFieldId::new("id")),
+                ComponentShapeMember::new("children", socket_shape())
+                    .with_id(ComponentFieldId::new("children")),
+            ],
+        };
+        let shape = ComponentValueShape::keyed_list(item.clone(), ComponentFieldId::new("id"));
+        let children = |changed: bool| {
+            ComponentValue::List(
+                (0..count)
+                    .map(|i| {
+                        socket_item(
+                            &format!("s{i}"),
+                            if changed { i as i64 } else { 0 },
+                            "child",
+                        )
+                    })
+                    .collect(),
+            )
+        };
+        let parent = |changed| {
+            ComponentValue::Map(BTreeMap::from([
+                ("id".into(), ComponentValue::String("parent".into())),
+                ("children".into(), children(changed)),
+            ]))
+        };
+        let path = |i: usize| {
+            format!(r#"children[key="s{i}"].damage"#)
+                .parse::<ComponentFieldPath>()
+                .unwrap()
+        };
+        let mut target = parent(false);
+        let mut indexes = crate::value::NestedIndexes::default();
+        for i in 0..count {
+            indexes.resolve_write(&target, &path(i), &item).unwrap();
+        }
+        assert_eq!(indexes.builds(), 1);
+        let replacement = indexes
+            .resolve_write(
+                &target,
+                &ComponentFieldPath::from_fields(["children"]),
+                &item,
+            )
+            .unwrap();
+        target
+            .set_path(
+                &replacement,
+                ComponentValue::List(vec![socket_item("s2", 0, "child")]),
+            )
+            .unwrap();
+        assert_eq!(
+            indexes
+                .resolve_write(&target, &path(2), &item)
+                .unwrap()
+                .to_string(),
+            "children[0].damage"
+        );
+        assert!(indexes.resolve_write(&target, &path(1), &item).is_err());
+        let patch = KeyedListPatch {
+            patch: BTreeMap::from([(
+                key,
+                (0..count)
+                    .map(|i| (path(i), ComponentValue::I64(i as i64)))
+                    .collect(),
+            )]),
+            ..Default::default()
+        };
+        let base = ComponentValue::List(vec![parent(false)]);
+        assert_eq!(
+            patch.validate_and_apply(&base, &shape).unwrap(),
+            ComponentValue::List(vec![parent(true)])
+        );
     }
 
     #[test]

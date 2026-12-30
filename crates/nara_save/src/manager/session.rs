@@ -319,9 +319,15 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
                 (attempt, decision, None)
             }
         };
-        if let Some((operation_id, reason)) = decision.uncertainty() {
+        if let Some((operation_id, cause, reason)) = decision.uncertainty() {
+            if let Recovery::Indeterminate { last_error, .. } = &decision {
+                self.view.status = SaveSlotStatus::from_error(last_error);
+            } else {
+                self.view.status = SaveSlotStatus::Error(reason.clone());
+            }
             self.view.request_state = SaveRequestState::Indeterminate {
                 operation_id,
+                cause,
                 reason,
             };
             self.submission = Some(match action {
@@ -403,6 +409,12 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
             self.view.revision = revision;
         }
         self.view.capabilities = Some(self.store.backend().capabilities());
+        // Public results may collapse a replay error to Indeterminate. Keep its actual status.
+        if self.pending_operation().is_some() {
+            self.unsupported_database_version =
+                matches!(result, Err(SaveError::UnsupportedDatabaseVersion));
+            return result;
+        }
         // Keep the original decode error visible while the quarantined revision is unchanged.
         self.view.status = match (&result, &self.baseline) {
             (
@@ -445,8 +457,10 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
                     matches!(error, SaveError::UnsupportedDatabaseVersion);
                 let terminal =
                     !self.store.backend().capabilities().writable || is_terminal_write_error(error);
-                if self.pending_operation().is_some()
-                    || (self.view.receipt != previous_receipt && self.queued.is_none())
+                // Only a refresh after confirmation may keep that confirmation visible.
+                if self.view.receipt != previous_receipt
+                    && self.queued.is_none()
+                    && matches!(self.view.request_state, SaveRequestState::Committed(_))
                 {
                     return result;
                 }
@@ -551,6 +565,8 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
             let Some(pending) = self.queued.as_ref() else {
                 return Ok(());
             };
+            // A successor owns the request state even if its CAS fails before submission.
+            self.view.request_state = SaveRequestState::Writing;
             let revision = match self.baseline {
                 Baseline::Observed(revision) => revision,
                 Baseline::Quarantined { revision, .. }

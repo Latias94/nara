@@ -50,7 +50,7 @@ pub use snapshot::{
     SnapshotRecord, SnapshotRecords, decode_typed_snapshot, decode_typed_snapshot_with_limits,
     round_trip_typed_snapshot,
 };
-pub use store::{LoadedSave, LoadedSaveSlot, SaveStore, VerifiedExport};
+pub use store::{LoadedSave, LoadedSaveSlot, SaveRecoveryCause, SaveStore, VerifiedExport};
 pub use wire::{
     DEFAULT_MAX_COLLECTION_ELEMENTS, DEFAULT_MAX_PAYLOAD_BYTES, HARD_MAX_COLLECTION_ELEMENTS,
     HARD_MAX_PAYLOAD_BYTES, MAX_SAVE_BYTES, SaveLimits,

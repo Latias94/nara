@@ -758,6 +758,80 @@ mod fixtures {
     }
 
     #[test]
+    fn sparse_records_charge_effective_defaults_including_list_items() {
+        use nara_reflect::{ComponentCodecError, ComponentValueRef, ComponentValueShape};
+        #[derive(SchemaValue)]
+        struct Details {
+            #[schema(default = "x".repeat(4096))]
+            caption: String,
+        }
+        use nara_reflect::{ComponentShapeMember, ComponentValue};
+        struct SparseRow<const LIST: bool, const EXPLICIT: bool>(Details);
+        impl<const LIST: bool, const EXPLICIT: bool> SchemaValue for SparseRow<LIST, EXPLICIT> {
+            fn value_shape() -> Result<ComponentValueShape, ComponentCodecError> {
+                let mut fields = std::collections::BTreeMap::new();
+                if EXPLICIT {
+                    fields.insert("caption".into(), ComponentValue::String("short".into()));
+                }
+                let mut default = ComponentValue::Map(fields);
+                let mut shape = Details::value_shape()?;
+                if LIST {
+                    shape = ComponentValueShape::List {
+                        item: Box::new(shape),
+                    };
+                    default = ComponentValue::List(vec![default]);
+                }
+                let mut details = ComponentShapeMember::new("details", shape);
+                details.default_value = Some(default);
+                Ok(ComponentValueShape::Record {
+                    members: vec![
+                        ComponentShapeMember::new("id", u64::value_shape()?),
+                        details,
+                    ],
+                })
+            }
+            fn decode(
+                value: ComponentValueRef<'_>,
+                field: &str,
+            ) -> Result<Self, ComponentCodecError> {
+                let details = value.field("details")?;
+                let cell = if LIST {
+                    details.as_list().unwrap().iter().next().unwrap()
+                } else {
+                    details
+                };
+                Ok(Self(Details::decode(cell, field)?))
+            }
+            fn encode(&self) -> Result<ComponentValue, ComponentCodecError> {
+                unreachable!("decode-only test")
+            }
+        }
+        let mut schema = 0_u32.to_le_bytes().to_vec();
+        schema.extend(1_u32.to_le_bytes());
+        column(&mut schema, "id", 2, 0);
+        let mut rows = Vec::new();
+        for id in 0..10_000_u64 {
+            rows.push(1);
+            rows.extend(id.to_le_bytes());
+        }
+        let table =
+            DataTableAsset::from_cooked(&ntbl("only_keys", &schema, 10_000, &rows)).unwrap();
+        assert!(matches!(
+            SparseRow::<false, false>::prepare_decoder(&table),
+            Err(DataTableError::Limit("typed table expanded bytes"))
+        ));
+        assert!(matches!(
+            SparseRow::<true, false>::prepare_decoder(&table),
+            Err(DataTableError::Limit("typed table expanded bytes"))
+        ));
+        let decode = SparseRow::<true, true>::prepare_decoder(&table).unwrap();
+        assert_eq!(
+            decode(table.iter().next().unwrap()).unwrap().0.caption,
+            "short"
+        );
+    }
+
+    #[test]
     fn typed_expansion_charges_string_defaults_per_inheriting_row() {
         #[derive(SchemaValue)]
         struct Payload {

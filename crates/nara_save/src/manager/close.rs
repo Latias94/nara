@@ -51,6 +51,11 @@ impl<T: Schema, B: ManagedBackend> ManagedSaveSlot<T, B> {
         if self.has_pending_write() {
             return SaveCloseOutcome::Pending;
         }
+        // A newer receipt must not erase a background rejection still owed to flush.
+        #[cfg(any(unix, windows))]
+        if self.unreported_rejection.is_some() {
+            return SaveCloseOutcome::Rejected;
+        }
         match self.request_state() {
             SaveRequestState::Rejected(_) => SaveCloseOutcome::Rejected,
             SaveRequestState::Indeterminate { .. } => SaveCloseOutcome::Indeterminate,

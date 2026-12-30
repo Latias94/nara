@@ -743,6 +743,7 @@ pub enum SaveRequestState {
     /// The original submission can still commit. Recovery retains its identity.
     Indeterminate {
         operation_id: SaveOperationId,
+        cause: crate::SaveRecoveryCause,
         reason: String,
     },
     Retrying {

@@ -36,7 +36,7 @@ fn restored_sequence_checks_the_whole_reward_batch_before_commit() {
             assert_eq!(effects.pending_count(), 0);
         } else {
             result.unwrap();
-            assert_eq!(state.blackboard.get_bool("alpha_escaped"), Some(true));
+            assert_eq!(state.blackboard().get_bool("alpha_escaped"), Some(true));
             assert_eq!(state.committed_effect_sequence, u64::MAX);
             assert_eq!(effects.pending_count(), 2);
             assert_eq!(
@@ -77,7 +77,7 @@ fn catalog_binding_is_transactional_and_quest_ids_are_global() {
             delta: 1,
         });
     let broken = QuestCatalogAsset::new("broken", vec![broken]).unwrap();
-    state.blackboard.set("broken", true).unwrap();
+    state.set_blackboard("broken", true).unwrap();
     let before = state.clone();
     assert!(matches!(
         state.evaluate_quests(1, first, &broken, &mut effects, None, None),
@@ -284,7 +284,7 @@ fn removed_quests_cannot_leak_into_a_later_binding() {
             ContentMismatchPolicy::ResetToEntry,
         )
         .unwrap();
-    assert!(state.quests.states().is_empty());
+    assert!(state.quests().states().is_empty());
     assert_eq!(
         state
             .start_quest(product_ref(2), &unrelated, &id, None)
@@ -297,7 +297,7 @@ fn removed_quests_cannot_leak_into_a_later_binding() {
         state
             .restore_snapshot(&saved, None, &[&original], ContentMismatchPolicy::Error)
             .unwrap();
-        assert_eq!(state.quests.state(&id), &terminal);
+        assert_eq!(state.quests().state(&id), &terminal);
         state
             .restore_snapshot(
                 &saved,
@@ -306,7 +306,7 @@ fn removed_quests_cannot_leak_into_a_later_binding() {
                 ContentMismatchPolicy::ResumeIfNodeExists,
             )
             .unwrap();
-        assert!(state.quests.states().is_empty());
+        assert!(state.quests().states().is_empty());
         assert_eq!(
             state
                 .start_quest(product_ref(2), &unrelated, &id, None)
@@ -331,6 +331,10 @@ fn quest_growth_stops_before_it_can_break_a_persistent_snapshot() {
         })
         .collect();
     let mut state = NarrativeState::new();
+    // Leave one board entry for the stage hook during the rejected transition.
+    for i in 0..nara_narrative::MAX_BLACKBOARD_ENTRIES - 1 {
+        state.set_blackboard(format!("k{i}"), true).unwrap();
+    }
     let mut rejected = false;
     for batch in 0..2 {
         let quests = (0..1000)
@@ -345,7 +349,7 @@ fn quest_growth_stops_before_it_can_break_a_persistent_snapshot() {
             let result = state.start_quest(product_ref(batch + 1), &catalog, &quest.quest_id, None);
             if let Err(QuestError::CollectionBudgetExceeded { actual }) = result {
                 assert!(actual > nara_narrative::MAX_SNAPSHOT_COLLECTION_ELEMENTS);
-                assert!(!state.quests.states().contains_key(&quest.quest_id));
+                assert!(!state.quests().states().contains_key(&quest.quest_id));
                 let before = state.clone();
                 assert_eq!(
                     state.start_quest(product_ref(batch + 1), &catalog, &quest.quest_id, None),
@@ -388,11 +392,132 @@ fn quest_growth_stops_before_it_can_break_a_persistent_snapshot() {
     assert_eq!(state, before);
     assert_eq!(effects.pending_count(), 0);
     for i in 0..nara_narrative::MAX_BLACKBOARD_ENTRIES {
-        state.blackboard.set(format!("k{i}"), true).unwrap();
+        state.set_blackboard(format!("k{i}"), true).unwrap();
     }
     let root = super::PeerSaveRoot {
         narrative: state.capture_snapshot().unwrap(),
     };
     assert!(root.narrative.total_collection_elements() > 65000);
     assert_eq!(nara_save::round_trip_typed_snapshot(&root).unwrap(), root);
+}
+
+#[test]
+fn live_capacity_is_shared_across_quests_board_catalogs_and_dialogue() {
+    let mut template = reactor_quests().quests()[0].clone();
+    template.start_condition = None;
+    let objective = template.stages[0].objectives[0].clone();
+    template.stages[0].objectives = (0..32)
+        .map(|i| nara_narrative::QuestObjectiveDef {
+            objective_id: format!("o{i}"),
+            ..objective.clone()
+        })
+        .collect();
+    let catalogs = [0, 1].map(|batch| {
+        QuestCatalogAsset::new(
+            format!("batch{batch}"),
+            (0..950)
+                .map(|i| {
+                    let mut quest = template.clone();
+                    quest.quest_id = format!("q{batch}_{i}");
+                    quest
+                })
+                .collect(),
+        )
+        .unwrap()
+    });
+    let mut state = NarrativeState::new();
+    for (i, catalog) in catalogs.iter().enumerate() {
+        for quest in catalog.quests() {
+            state
+                .start_quest(product_ref(i as u16 + 1), catalog, &quest.quest_id, None)
+                .unwrap();
+        }
+    }
+    let saved = state.capture_snapshot().unwrap();
+    assert_eq!(saved.total_collection_elements(), 62_702);
+    let loaded = [&catalogs[0], &catalogs[1]];
+    let mut restored = NarrativeState::new();
+    restored
+        .restore_snapshot(&saved, None, &loaded, ContentMismatchPolicy::Error)
+        .unwrap();
+    assert_eq!(restored, state);
+    let mut unbound = saved.clone();
+    unbound.quest_catalogs.clear();
+    assert!(matches!(
+        restored.restore_snapshot(&unbound, None, &loaded, ContentMismatchPolicy::Error),
+        Err(NarrativeRestoreError::MissingQuest { .. })
+    ));
+    assert_eq!(restored, state);
+    for i in 0..2834 {
+        state.set_blackboard(format!("k{i}"), true).unwrap();
+    }
+    let mut full = state.capture_snapshot().unwrap();
+    assert_eq!(full.total_collection_elements(), 65_536);
+    restored
+        .restore_snapshot(&full, None, &loaded, ContentMismatchPolicy::Error)
+        .unwrap();
+    assert_eq!(restored, state);
+    full.blackboard.set("overflow", true).unwrap();
+    assert_eq!(full.total_collection_elements(), 65_537);
+    assert!(
+        restored
+            .restore_snapshot(&full, None, &loaded, ContentMismatchPolicy::Error)
+            .is_err()
+    );
+    assert_eq!(restored, state);
+    assert_eq!(
+        state.set_blackboard("overflow", true),
+        Err(QuestError::CollectionBudgetExceeded { actual: 65_537 })
+    );
+    assert_eq!(
+        state.register_quest_catalog(product_ref(3), &reactor_quests()),
+        Err(QuestError::CollectionBudgetExceeded { actual: 65_537 })
+    );
+    assert_eq!(restored, state);
+    state.clear_blackboard("k0").unwrap();
+    state.set_blackboard("replacement", true).unwrap();
+    let graph = reactor_dialogue();
+    let mut effects = NarrativeConfirmedEffects::new();
+    state.start_dialogue(product_ref(4), &graph);
+    state.step_dialogue(1, &graph, &mut effects, None).unwrap();
+    state.clear_blackboard("k1").unwrap();
+    let before = state.clone();
+    assert!(matches!(
+        state.step_dialogue(2, &graph, &mut effects, None),
+        Err(nara_narrative::NarrativeStepError::CollectionBudgetExceeded { actual: 65_537 })
+    ));
+    assert_eq!(state, before);
+    state.clear_blackboard("k2").unwrap();
+    state.step_dialogue(2, &graph, &mut effects, None).unwrap();
+    assert_eq!(
+        state
+            .capture_snapshot()
+            .unwrap()
+            .total_collection_elements(),
+        65_536
+    );
+    state
+        .select_dialogue_choice(&graph, "choice_override")
+        .unwrap();
+    let before = state.clone();
+    assert!(matches!(
+        state.step_dialogue(3, &graph, &mut effects, None),
+        Err(nara_narrative::NarrativeStepError::CollectionBudgetExceeded { actual: 65_538 })
+    ));
+    assert_eq!(state, before);
+    assert_eq!(effects.pending_count(), 0);
+    state.clear_blackboard("k3").unwrap();
+    state.clear_blackboard("k4").unwrap();
+    state.step_dialogue(3, &graph, &mut effects, None).unwrap();
+    assert_eq!(
+        state
+            .capture_snapshot()
+            .unwrap()
+            .total_collection_elements(),
+        65_536
+    );
+    state.ack_dialogue_command(1).unwrap();
+    state
+        .register_quest_catalog(product_ref(3), &reactor_quests())
+        .unwrap();
 }

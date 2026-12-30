@@ -27,6 +27,7 @@ pub trait TableRow: Sized {
             table.columns().iter().enumerate().map(|(index, column)| {
                 (
                     column.name.as_str(),
+                    None,
                     Source {
                         column: Some(index),
                         fallback: column.default.as_ref(),
@@ -97,8 +98,12 @@ impl Source<ComponentValue> {
 
 impl Projection {
     fn new<T: SchemaValue>(table: &DataTableAsset) -> Result<Self, DataTableError> {
-        let members = record_members::<T>()?;
-        let sources = members
+        let schema = ComponentRecordSchema::new(record_members::<T>()?);
+        schema
+            .validate()
+            .map_err(|err| DataTableError::TypedSchema(err.to_string()))?;
+        let sources = schema
+            .members()
             .iter()
             .map(|member| {
                 let column = table.0.schema.positions.get(&member.name).copied();
@@ -110,10 +115,7 @@ impl Projection {
                 Ok(Source { column, fallback })
             })
             .collect::<Result<_, DataTableError>>()?;
-        Ok(Self {
-            schema: ComponentRecordSchema::new(members),
-            sources,
-        })
+        Ok(Self { schema, sources })
     }
 
     fn check(&self, table: &DataTableAsset) -> Result<(), DataTableError> {
@@ -126,6 +128,7 @@ impl Projection {
                 .map(|(member, source)| {
                     (
                         member.name.as_str(),
+                        Some(&member.shape),
                         Source {
                             column: source.column,
                             fallback: source.fallback.as_ref(),
@@ -276,14 +279,25 @@ impl ExpandedRowBudget {
     fn charge_value(
         &mut self,
         value: &ComponentValue,
+        shape: Option<&ComponentValueShape>,
         copies: usize,
     ) -> Result<(), DataTableError> {
+        use ComponentValueShape as Shape;
+        if let Some(Shape::Optional { value: inner }) = shape {
+            return self.charge_value(value, Some(inner), copies);
+        }
         match value {
             ComponentValue::String(text) => self.charge_bytes(text.len(), copies)?,
             ComponentValue::List(values) => {
                 self.charge_elements(values.len(), copies)?;
+                let item = match shape {
+                    Some(
+                        Shape::List { item } | Shape::KeyedList { item, .. } | Shape::Set { item },
+                    ) => Some(item.as_ref()),
+                    _ => None,
+                };
                 for value in values {
-                    self.charge_value(value, copies)?;
+                    self.charge_value(value, item, copies)?;
                 }
             }
             ComponentValue::Bytes(values) => self.charge_bytes(values.len(), copies)?,
@@ -292,9 +306,30 @@ impl ExpandedRowBudget {
             ComponentValue::PackedI32(values) => self.charge_elements(values.len(), copies)?,
             ComponentValue::PackedF32(values) => self.charge_elements(values.len(), copies)?,
             ComponentValue::Map(fields) => {
-                for (name, value) in fields {
-                    self.charge_bytes(name.len(), copies)?;
-                    self.charge_value(value, copies)?;
+                if let Some(Shape::Record { members }) = shape {
+                    // Resolve the same borrowed cells as record decoding. Never materialize
+                    // the expanded tree or charge a default hidden by an explicit value.
+                    for member in members {
+                        if let Some(cell) =
+                            member.resolve_cell(fields.get(&member.name).map(Into::into))
+                        {
+                            self.charge_bytes(member.name.len(), copies)?;
+                            self.charge_value(cell.as_value(), Some(&member.shape), copies)?;
+                        }
+                    }
+                } else {
+                    for (name, value) in fields {
+                        let child = match shape {
+                            Some(Shape::Map { value }) => Some(value.as_ref()),
+                            Some(Shape::Enum { variants }) => variants
+                                .iter()
+                                .find(|v| v.name == *name)
+                                .and_then(|v| v.payload.as_ref()),
+                            _ => None,
+                        };
+                        self.charge_bytes(name.len(), copies)?;
+                        self.charge_value(value, child, copies)?;
+                    }
                 }
             }
             _ => {}
@@ -305,7 +340,13 @@ impl ExpandedRowBudget {
 
 fn check_expanded_rows<'a>(
     table: &DataTableAsset,
-    sources: impl Iterator<Item = (&'a str, Source<&'a ComponentValue>)>,
+    sources: impl Iterator<
+        Item = (
+            &'a str,
+            Option<&'a ComponentValueShape>,
+            Source<&'a ComponentValue>,
+        ),
+    >,
 ) -> Result<(), DataTableError> {
     let mut budget = ExpandedRowBudget {
         bytes: MAX_TYPED_TABLE_EXPANDED_BYTES,
@@ -318,20 +359,21 @@ fn check_expanded_rows<'a>(
             }
         }
     }
-    for (name, source) in sources {
+    for (name, shape, source) in sources {
         let mut inherited = table.len();
         if let Some(column) = source.column {
             for row in table.iter() {
                 if let Some(value) = row.explicit_cell(column) {
                     inherited -= 1;
-                    budget.charge_value(value, 1)?;
+                    budget.charge_value(value, shape, 1)?;
                 }
             }
         }
         if inherited > 0
             && let Some(default) = source.fallback
         {
-            budget.charge_value(default, inherited)?;
+            // Visit the shared fallback only once, multiplying each bounded charge.
+            budget.charge_value(default, shape, inherited)?;
             inherited = 0;
         }
         budget.charge_bytes(name.len(), table.len() - inherited)?;

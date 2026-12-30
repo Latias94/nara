@@ -36,7 +36,7 @@ struct DesktopWork<T, B> {
 pub struct DesktopSaveSlot<T, B = FileSaveBackend> {
     pub(super) closing: bool,
     session_lost: bool,
-    unreported_rejection: Option<SaveError>,
+    pub(super) unreported_rejection: Option<SaveError>,
     namespace: Arc<str>,
     role: Arc<str>,
     key: SaveSlotKey,

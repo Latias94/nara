@@ -587,7 +587,7 @@ pub enum QuestError {
     StartConditionNotMet { quest_id: String },
     #[error("quest tracker exceeded capacity of {MAX_QUEST_TRACKER_ENTRIES} quests")]
     TrackerCapacityExceeded,
-    #[error("quest transition requires {actual} snapshot elements including reserved capacity")]
+    #[error("quest transition requires {actual} snapshot elements")]
     CollectionBudgetExceeded { actual: usize },
     #[error("integer overflow updating objective '{objective_id}' on quest '{quest_id}'")]
     ProgressOverflow {
@@ -662,8 +662,13 @@ impl QuestTracker {
     }
 
     pub(crate) fn from_states(states: BTreeMap<String, QuestState>) -> Result<Self, usize> {
-        let elements = SnapshotElements::count(states.values()).admit()?;
+        let elements = SnapshotElements::count(states.values()).admit(0)?;
         Ok(Self { states, elements })
+    }
+
+    #[cfg(feature = "runtime")]
+    pub(crate) fn elements(&self) -> SnapshotElements {
+        self.elements
     }
 
     fn projected_elements(
@@ -674,6 +679,7 @@ impl QuestTracker {
         let old = self.states.get(id).map_or(0, SnapshotElements::quest);
         self.elements
             .replace(old, SnapshotElements::quest(next))
+            .admit(0)
             .map_err(|actual| QuestError::CollectionBudgetExceeded { actual })
     }
 
@@ -689,6 +695,7 @@ impl QuestTracker {
         stage: &QuestStageDef,
         blackboard: &mut NarrativeBlackboard,
         undo: &mut Vec<(String, Option<crate::NarrativeValue>)>,
+        other: usize,
     ) -> Result<(), QuestError> {
         let next = QuestState::Active {
             stage_id: stage.stage_id.clone(),
@@ -696,7 +703,9 @@ impl QuestTracker {
         };
         let elements = self.projected_elements(id, &next)?;
         blackboard.apply_batch_recording_undo(&stage.on_enter, undo)?;
-        self.elements = elements;
+        self.elements = elements
+            .admit(other + blackboard.len())
+            .map_err(|actual| QuestError::CollectionBudgetExceeded { actual })?;
         self.states.insert(id.to_owned(), next);
         Ok(())
     }
@@ -740,6 +749,16 @@ impl QuestTracker {
         quest_id: &str,
         blackboard: &mut NarrativeBlackboard,
     ) -> Result<Vec<QuestEvent>, QuestError> {
+        self.start_quest_within(catalog, quest_id, blackboard, 0)
+    }
+
+    pub(crate) fn start_quest_within(
+        &mut self,
+        catalog: &QuestCatalogAsset,
+        quest_id: &str,
+        blackboard: &mut NarrativeBlackboard,
+        other: usize,
+    ) -> Result<Vec<QuestEvent>, QuestError> {
         let Some(quest) = catalog.quest(quest_id) else {
             return Err(QuestError::UnknownQuest {
                 quest_id: quest_id.to_owned(),
@@ -768,7 +787,7 @@ impl QuestTracker {
         }
         let first = quest.first_stage();
         let mut undo = Vec::new();
-        if let Err(error) = self.enter_stage(quest_id, first, blackboard, &mut undo) {
+        if let Err(error) = self.enter_stage(quest_id, first, blackboard, &mut undo, other) {
             blackboard.rollback_undo(undo);
             return Err(error);
         }
@@ -788,6 +807,17 @@ impl QuestTracker {
         quest_id: &str,
         objective_id: &str,
         delta: i64,
+    ) -> Result<Option<QuestEvent>, QuestError> {
+        self.record_progress_within(catalog, quest_id, objective_id, delta, 0)
+    }
+
+    pub(crate) fn record_progress_within(
+        &mut self,
+        catalog: &QuestCatalogAsset,
+        quest_id: &str,
+        objective_id: &str,
+        delta: i64,
+        other: usize,
     ) -> Result<Option<QuestEvent>, QuestError> {
         let Some(quest) = catalog.quest(quest_id) else {
             return Err(QuestError::UnknownQuest {
@@ -826,9 +856,11 @@ impl QuestTracker {
             return Ok(None);
         }
         if !progress.contains_key(objective_id) {
+            validate_insertion(catalog, stage, progress)?;
             self.elements = self
                 .elements
                 .replace(0, 1)
+                .admit(other)
                 .map_err(|actual| QuestError::CollectionBudgetExceeded { actual })?;
         }
         progress.insert(objective_id.to_owned(), clamped);
@@ -862,6 +894,16 @@ impl QuestTracker {
         catalog: &QuestCatalogAsset,
         blackboard: &mut NarrativeBlackboard,
         max_ops: u32,
+    ) -> Result<Vec<QuestEvent>, QuestError> {
+        self.evaluate_with_limits(catalog, blackboard, max_ops, 0)
+    }
+
+    pub(crate) fn evaluate_with_limits(
+        &mut self,
+        catalog: &QuestCatalogAsset,
+        blackboard: &mut NarrativeBlackboard,
+        max_ops: u32,
+        other: usize,
     ) -> Result<Vec<QuestEvent>, QuestError> {
         let saved = self.clone();
         let mut undo: Vec<(String, Option<crate::blackboard::NarrativeValue>)> = Vec::new();
@@ -905,7 +947,7 @@ impl QuestTracker {
                                 return Err(QuestError::TrackerCapacityExceeded);
                             }
                             let first = quest.first_stage();
-                            self.enter_stage(&quest.quest_id, first, blackboard, &mut undo)?;
+                            self.enter_stage(&quest.quest_id, first, blackboard, &mut undo, other)?;
                             events.push(QuestEvent::Started {
                                 quest_id: quest.quest_id.clone(),
                                 stage_id: first.stage_id.clone(),
@@ -935,6 +977,9 @@ impl QuestTracker {
                                     let current = *progress.get(&obj.objective_id).unwrap_or(&0);
                                     if clamped != current {
                                         consume_op(&mut ops)?;
+                                        if !progress.contains_key(&obj.objective_id) {
+                                            validate_insertion(catalog, stage, &progress)?;
+                                        }
                                         progress.insert(obj.objective_id.clone(), clamped);
                                         events.push(QuestEvent::ObjectiveProgressed {
                                             quest_id: quest.quest_id.clone(),
@@ -1022,6 +1067,7 @@ impl QuestTracker {
                                     next_stage,
                                     blackboard,
                                     &mut undo,
+                                    other,
                                 )?;
                                 events.push(QuestEvent::StageAdvanced {
                                     quest_id: quest.quest_id.clone(),
@@ -1037,6 +1083,9 @@ impl QuestTracker {
                     break;
                 }
             }
+            self.elements
+                .admit(other + blackboard.len())
+                .map_err(|actual| QuestError::CollectionBudgetExceeded { actual })?;
             Ok(())
         })();
 
@@ -1047,6 +1096,25 @@ impl QuestTracker {
         }
         Ok(events)
     }
+}
+
+// The incoming ID was resolved in this stage. Existing sparse progress must also
+// belong to it before either manual or blackboard-driven growth can proceed.
+fn validate_insertion(
+    catalog: &QuestCatalogAsset,
+    stage: &QuestStageDef,
+    progress: &BTreeMap<String, i64>,
+) -> Result<(), QuestError> {
+    if progress.len() >= MAX_STAGE_OBJECTIVES
+        || progress
+            .keys()
+            .any(|id| !stage.objectives.iter().any(|obj| &obj.objective_id == id))
+    {
+        return Err(QuestError::CatalogMismatch {
+            catalog_id: catalog.catalog_id().to_owned(),
+        });
+    }
+    Ok(())
 }
 
 pub(crate) fn initial_stage_progress(stage: &QuestStageDef) -> BTreeMap<String, i64> {

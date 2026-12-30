@@ -342,13 +342,14 @@ pub struct SaveStore<B> {
 }
 
 mod recovery;
+pub use recovery::SaveRecoveryCause;
 pub(crate) use recovery::{CommitIo, Recovery};
 
 #[cfg(any(unix, windows))]
 #[derive(Debug, Default)]
 struct BlockingBaseline {
     revision: Option<SaveRevision>,
-    unresolved: Option<(SaveCommitRequest, Reservation)>,
+    unresolved: Option<(SaveCommitRequest, Reservation, SaveRecoveryCause)>,
 }
 
 #[cfg(any(unix, windows))]
@@ -857,9 +858,41 @@ impl<B: SaveBackend + Sync> SaveStore<B> {
         })
     }
 
+    fn existing_baseline(&self, slot: &str) -> Result<Option<Lease<'_>>, SaveError> {
+        let key = SaveSlotKey::new(slot)?;
+        let slots = self
+            .blocking_baselines
+            .lock()
+            .map_err(|_| SaveError::Aborted)?;
+        Ok(slots.get(&key).map(|slot| Lease {
+            slots: &self.blocking_baselines,
+            key,
+            slot: Some(slot.clone()),
+        }))
+    }
+
+    /// Wait for the current turn and inspect its retained identity and last failure without I/O.
+    pub fn pending_operation(
+        &self,
+        slot: &str,
+    ) -> Result<Option<(SaveOperationId, SaveRecoveryCause)>, SaveError> {
+        let Some(lease) = self.existing_baseline(slot)? else {
+            return Ok(None);
+        };
+        Ok(crate::wait_for_io(async {
+            let turn = lease.acquire().await;
+            turn.value
+                .unresolved
+                .as_ref()
+                .map(|(request, _, cause)| (request.operation_id, *cause))
+        }))
+    }
+
     /// Resolve a retained request without submitting a successor or reserving another slot.
     pub fn recover_pending(&self, slot: &str) -> Result<Option<SaveCommitReceipt>, SaveError> {
-        let lease = self.slot_baseline(&SaveSlotKey::new(slot)?)?;
+        let Some(lease) = self.existing_baseline(slot)? else {
+            return Ok(None);
+        };
         crate::wait_for_io(async {
             let mut turn = lease.acquire().await;
             if turn.value.unresolved.is_none() {
@@ -898,17 +931,23 @@ impl<B: SaveBackend + Sync> SaveStore<B> {
                 .try_update(Relaxed, Relaxed, |n| (n < 8).then_some(n + 1))
                 .map_err(|_| SaveError::RecoveryLimit)?;
             let reservation = Reservation(count.clone());
-            let mut request = request(key, baseline.revision)?;
+            // Turn restores this entry on unwind. Collision retries mutate the retained ID in place.
+            let request = request(key, baseline.revision)?;
+            let (request, _, _) = baseline.unresolved.insert((
+                request,
+                reservation,
+                SaveRecoveryCause::AwaitingReceipt,
+            ));
             let decision = io
-                .fresh(&mut request, |_| SaveOperationId::generate(), false)
+                .fresh(request, |_| SaveOperationId::generate(), false)
                 .await;
             if matches!(
                 decision,
                 Recovery::AwaitingReceipt { .. } | Recovery::Indeterminate { .. }
             ) {
-                baseline.unresolved = Some((request, reservation));
                 return self.recover_baseline(baseline).await;
             }
+            baseline.unresolved = None;
             let receipt = decision.into_result()?;
             baseline.revision = Some(receipt.revision);
             Ok(receipt)
@@ -919,7 +958,7 @@ impl<B: SaveBackend + Sync> SaveStore<B> {
         &self,
         baseline: &mut BlockingBaseline,
     ) -> Result<SaveCommitReceipt, SaveError> {
-        let (request, _) = baseline.unresolved.as_ref().expect("pending save request");
+        let (request, _, cause) = baseline.unresolved.as_mut().expect("pending save request");
         let decision = CommitIo::new(&self.backend, self.backend.supports_direct_blocking())
             .resume(request, true)
             .await;
@@ -940,7 +979,7 @@ impl<B: SaveBackend + Sync> SaveStore<B> {
                 *baseline = BlockingBaseline::confirmed(latest);
             }
             Recovery::DefinitivelyRejected(_) => baseline.unresolved = None,
-            _ => {}
+            _ => *cause = decision.cause(),
         }
         decision.into_result()
     }
