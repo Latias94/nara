@@ -1,0 +1,144 @@
+use super::*;
+use nara_scene::spatial::{SpatialAffineOverride, local_affine};
+
+/// One rotating joint plus any fixed relays before the next joint. Factoring
+/// rotation out preserves arbitrary authored offsets and reflection signs.
+pub(super) struct Link {
+    pub entity: Entity,
+    pub angle: f32,
+    pub axis: Vec2,
+    basis: Affine2,
+}
+
+// atan2 preserves the tiny angular increments of a settling spring.
+pub(super) fn turn(from: Vec2, to: Vec2) -> f32 {
+    from.perp_dot(to).atan2(from.dot(to))
+}
+
+impl Link {
+    pub fn advance(&self, parent: Affine2, angle: f32) -> Affine2 {
+        parent * Affine2::from_angle(angle) * self.basis
+    }
+    pub fn vector(&self, parent: Affine2, angle: f32) -> Vec2 {
+        parent.transform_vector2(Vec2::from_angle(angle).rotate(self.axis))
+    }
+    pub fn aim(&self, parent: Affine2, direction: Vec2) -> f32 {
+        turn(self.axis, parent.inverse().transform_vector2(direction))
+    }
+}
+
+pub(super) struct Chain {
+    pub parent: Affine2,
+    pub links: Vec<Link>,
+    pub path: Vec<Entity>,
+    pub joints: Vec<Entity>,
+}
+
+fn local(world: &World, entity: Entity) -> Affine2 {
+    let Some(a) = local_affine(world, entity) else {
+        return Affine2::IDENTITY;
+    };
+    Affine2::from_cols(
+        a.matrix3.x_axis.truncate(),
+        a.matrix3.y_axis.truncate(),
+        a.translation.truncate(),
+    )
+}
+
+fn compose(world: &World, path: &[Entity]) -> Affine2 {
+    path.iter()
+        .fold(Affine2::IDENTITY, |a, &e| a * local(world, e))
+}
+
+pub(super) fn current(world: &World, entity: Entity) -> Option<Affine2> {
+    let mut path = Vec::new();
+    world.get::<Transform>(entity)?;
+    if !hierarchy_into(world, entity, &mut path) {
+        return None;
+    }
+    path.reverse();
+    let a = compose(world, &path);
+    a.is_finite().then_some(a)
+}
+
+impl Chain {
+    pub fn resolve(world: &World, owner: Entity, refs: &[PoseEntity2d], tail: f32) -> Option<Self> {
+        if !(1..=64).contains(&refs.len()) || !tail.is_finite() || (tail <= 0. && refs.len() < 2) {
+            return None;
+        }
+        let joints = refs
+            .iter()
+            .map(|r| r.resolve(world, owner))
+            .collect::<Option<Vec<_>>>()?;
+        let mut path = Vec::new();
+        if !hierarchy_into(world, *joints.last()?, &mut path) {
+            return None;
+        }
+        path.reverse();
+        let mut indices = Vec::with_capacity(joints.len());
+        let mut start = 0;
+        for &entity in &joints {
+            let index = start + path[start..].iter().position(|&e| e == entity)?;
+            let t = world.get::<Transform>(entity)?;
+            if world.get::<Disabled>(entity).is_some()
+                || !t.rotation.is_finite()
+                || !t.xy().is_finite()
+                || !t.scale.is_finite()
+            {
+                return None;
+            }
+            indices.push(index);
+            start = index + 1;
+        }
+        let mut parent = compose(world, &path[..indices[0]]);
+        parent.translation = parent.transform_point2(world.get::<Transform>(joints[0])?.xy());
+        if !parent.is_finite() || parent.matrix2.determinant() == 0. {
+            return None;
+        }
+        let mut links = Vec::with_capacity(joints.len());
+        for (i, &entity) in joints.iter().enumerate() {
+            let mut basis = Affine2::from_scale(world.get::<Transform>(entity)?.scale.truncate());
+            let offset = if let Some(&next) = indices.get(i + 1) {
+                basis *= compose(world, &path[indices[i] + 1..next]);
+                local(world, joints[i + 1]).translation
+            } else if tail > 0. {
+                Vec2::X * tail
+            } else {
+                break;
+            };
+            let axis = basis.transform_point2(offset);
+            basis.translation = Vec2::ZERO;
+            if world.get::<SpatialAffineOverride>(entity).is_some()
+                || !basis.is_finite()
+                || basis.matrix2.determinant() == 0.
+                || axis.try_normalize().is_none()
+            {
+                return None;
+            }
+            links.push(Link {
+                entity,
+                angle: world.get::<Transform>(entity)?.z_angle(),
+                axis,
+                basis,
+            });
+        }
+        Some(Self {
+            parent,
+            links,
+            path,
+            joints,
+        })
+    }
+
+    pub fn target(&self, world: &World, owner: Entity, target: IkTarget2d) -> Option<Vec2> {
+        let point = match target {
+            IkTarget2d::WorldPosition(p) => p,
+            IkTarget2d::Entity(r) => current(world, r.resolve(world, owner)?)?.translation,
+        };
+        let relative = self
+            .parent
+            .inverse()
+            .transform_vector2(point - self.parent.translation);
+        relative.length().is_finite().then_some(relative)
+    }
+}

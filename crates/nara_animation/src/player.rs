@@ -326,6 +326,7 @@ impl Plugin for AnimationPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        crate::pose2d::install_if_spatial(app)?;
         app.register_fixed_checkpoint::<AnimationPlayer>()?;
         app.register_fixed_checkpoint::<crate::graph::AnimationGraphPlayer>()?;
         PropertyAnimationLoader::register(app)?;
@@ -389,6 +390,10 @@ impl Plugin for AnimationPlugin {
                     .in_set(AnimationSet::Frame),
             )?;
         Ok(())
+    }
+
+    fn finish(&self, app: &mut App) -> Result<(), PluginError> {
+        crate::pose2d::install_if_spatial(app)
     }
 }
 
