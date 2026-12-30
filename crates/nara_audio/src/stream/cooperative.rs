@@ -117,7 +117,10 @@ const CAPACITY: usize = 4096;
 /// Only the host pump can access the decoder. The renderer has the other ends
 /// of two SPSC channels, no decoder, registry lock or error string ownership.
 #[derive(Clone, Default)]
-pub(crate) struct PcmPump(Arc<PumpState>);
+pub(crate) struct PcmPump {
+    state: Arc<PumpState>,
+    pub(super) reservation: Option<Arc<()>>,
+}
 
 #[derive(Default)]
 struct PumpState {
@@ -128,24 +131,27 @@ struct PumpState {
     closing: std::sync::atomic::AtomicBool,
 }
 impl PcmPump {
+    pub(crate) fn same_output(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn worker_lease(&self) -> Arc<()> {
-        self.0.workers.clone()
+        self.state.workers.clone()
     }
     pub(crate) fn begin_close(&self) {
-        self.0
+        self.state
             .closing
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
     pub(crate) fn task_lease(&self) -> Result<Arc<()>, crate::AudioError> {
-        let lease = self.0.workers.clone();
-        if self.0.closing.load(std::sync::atomic::Ordering::SeqCst) {
+        let lease = self.state.workers.clone();
+        if self.state.closing.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(crate::AudioError::OutputChanged);
         }
         Ok(lease)
     }
     pub(crate) fn workers_pending(&self) -> bool {
-        Arc::strong_count(&self.0.workers) > 1
+        Arc::strong_count(&self.state.workers) > 1
     }
     pub(crate) fn reap(&self) {
         self.service(false);
@@ -155,8 +161,8 @@ impl PcmPump {
     }
     fn service(&self, fill: bool) {
         let mut batch = FeederBatch {
-            registry: &self.0.feeders,
-            feeders: match self.0.feeders.lock() {
+            registry: &self.state.feeders,
+            feeders: match self.state.feeders.lock() {
                 Ok(mut registry) => std::mem::take(&mut *registry),
                 Err(_) => return,
             },
@@ -270,7 +276,7 @@ impl SampleWindow for CooperativeWindow {
     ) -> Result<Self, AudioStreamError> {
         let (tx, pcm) = rtrb::RingBuffer::new(CAPACITY);
         let (requests, rx) = kira::command::command_writer_and_reader();
-        let lease = Arc::new(());
+        let lease = pump.reservation.clone().unwrap_or_default();
         let mut feeder = Feeder {
             _lease: lease.clone(),
             decoded: catch_unwind(AssertUnwindSafe(|| DecodedWindow::new(decoder, range)))
@@ -284,7 +290,7 @@ impl SampleWindow for CooperativeWindow {
         catch_unwind(AssertUnwindSafe(|| feeder.fill()))
             .map_err(|_| AudioStreamError::DecoderPanicked)?;
         pump.reap();
-        pump.0
+        pump.state
             .feeders
             .lock()
             .map_err(|_| AudioStreamError::DecoderPanicked)?
@@ -583,7 +589,7 @@ mod tests {
             .with_pump(pump.clone())
             .into_stream()
             .unwrap();
-        let seeks = || pump.0.feeders.lock().unwrap()[0].decoded.packets.seeks;
+        let seeks = || pump.state.feeders.lock().unwrap()[0].decoded.packets.seeks;
         let initial = seeks();
         let info = MockInfoBuilder::new().build();
         let dt = 0.5 / f64::from(stream.info.sample_rate);

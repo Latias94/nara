@@ -15,19 +15,28 @@ pub trait LobbyService {
     ) -> Result<(), PlatformError>;
 }
 
+pub(crate) struct Account {
+    pub provider: String,
+    pub generation: u64,
+    pub clock: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
 /// A provider-scoped invite whose account can be revoked after ECS projection.
 #[derive(Clone)]
 pub struct StagedJoin {
     pub account_generation: u64,
     pub request: JoinRequest,
-    pub(crate) revoked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) account: std::sync::Weak<Account>,
 }
 impl StagedJoin {
     pub fn provider_id(&self) -> &str {
         &self.request.provider
     }
     pub fn is_current(&self) -> bool {
-        !self.revoked.load(std::sync::atomic::Ordering::Acquire)
+        self.account.upgrade().is_some_and(|a| {
+            a.provider == self.request.provider
+                && a.generation == self.account_generation
+                && a.clock.load(std::sync::atomic::Ordering::Acquire) == a.generation
+        })
     }
 }
 impl std::ops::Deref for StagedJoin {

@@ -55,7 +55,7 @@ pub struct RuntimeTelemetry {
     pub frame: Option<FrameKey>,
     pub history: FrameHistory,
     pub steps: Vec<RollbackStepKey>,
-    retired_gpu: Option<(u64, u64)>,
+    gpu_epochs: GpuEpochs,
     current_step: u32,
     attempts_ring: Box<[Option<(u64, u32)>]>,
     attempts_max_tick: Option<u64>,
@@ -92,7 +92,7 @@ impl Default for RuntimeTelemetry {
                 observed: Default::default(),
             },
             steps: Vec::with_capacity(16),
-            retired_gpu: None,
+            gpu_epochs: Default::default(),
             current_step: 0,
             attempts_ring: vec![None; TELEMETRY_ATTEMPT_WINDOW].into_boxed_slice(),
             attempts_max_tick: None,
@@ -142,17 +142,16 @@ impl RuntimeTelemetry {
             self.history[i].gpu_ns = next;
         }
     }
-    /// Retire a monotonic prefix after all query owners have left those devices.
+    /// A device retires only after all its owners exit. MAX closes the session.
     pub fn retire_gpu_through(&mut self, session: u64, epoch: u64) {
-        let end = (session, epoch);
-        if self.retired_gpu.is_some_and(|prior| prior >= end) {
-            return;
-        }
-        self.retired_gpu = Some(end);
-        self.evicted_through.retain(|&k, _| k > end);
+        self.gpu_epochs.retire((session, epoch));
+        self.evicted_through
+            .retain(|&k, _| !self.gpu_epochs.retired(k));
         for i in 0..self.submissions.len() {
             let (key, ticket, status) = self.submissions[i];
-            if status == Measurement::Pending && (key.session_epoch, ticket.epoch) <= end {
+            if status == Measurement::Pending
+                && self.gpu_epochs.retired((key.session_epoch, ticket.epoch))
+            {
                 let state = Measurement::Expired(ReasonCode::EpochReplaced);
                 self.submissions[i].2 = state;
                 self.gpu_owners.remove(&(key.session_epoch, ticket));
@@ -163,9 +162,7 @@ impl RuntimeTelemetry {
     /// Admit a report once. Keep the public ticket history independent of frame totals.
     pub fn register_gpu(&mut self, owner: u64, key: FrameKey, ticket: SubmissionTicket) -> bool {
         let session = key.session_epoch;
-        if self
-            .retired_gpu
-            .is_some_and(|end| (session, ticket.epoch) <= end)
+        if self.gpu_epochs.retired((session, ticket.epoch))
             || !self.history.iter().any(|f| f.key == key)
             || self
                 .evicted_through
@@ -178,13 +175,18 @@ impl RuntimeTelemetry {
         {
             return false;
         }
+        if !self.gpu_epochs.admit((session, ticket.epoch), 1024) {
+            return false;
+        }
         while self.submissions.len() >= 1024 {
-            let (old, id, status) = self.submissions.pop_front().unwrap();
+            let index = self
+                .submissions
+                .iter()
+                .position(|(_, _, s)| *s != Measurement::Pending)
+                .unwrap_or(0);
+            let (old, id, status) = self.submissions.remove(index).unwrap();
             self.gpu_owners.remove(&(old.session_epoch, id));
-            if self
-                .retired_gpu
-                .is_some_and(|end| (old.session_epoch, id.epoch) <= end)
-            {
+            if self.gpu_epochs.retired((old.session_epoch, id.epoch)) {
                 continue;
             }
             let watermark = self
@@ -196,13 +198,6 @@ impl RuntimeTelemetry {
                 let state = Measurement::Overflowed(ReasonCode::SlotExhausted);
                 self.last_gpu_eviction = Some((old, id, state));
                 self.credit_gpu(old, state);
-            }
-        }
-        if self.evicted_through.len() > 1024 {
-            let (s, e) = *self.evicted_through.first_key_value().unwrap().0;
-            self.retire_gpu_through(s, e);
-            if (session, ticket.epoch) <= (s, e) {
-                return false;
             }
         }
         self.gpu_owners.insert((session, ticket), owner);
@@ -590,6 +585,29 @@ mod regression {
         let t = world.resource::<RuntimeTelemetry>();
         assert_eq!(t.expired_steps, 1);
         assert_eq!(t.steps[1].attempt, 1);
+    }
+    #[test]
+    fn live_old_device_survives_short_lived_device_churn() {
+        let mut t = RuntimeTelemetry::default();
+        t.history.push_back(FrameSample::default());
+        let key = FrameKey::default();
+        let ticket = |epoch| SubmissionTicket { epoch, serial: 1 };
+        assert!(t.register_gpu(1, key, ticket(1)));
+        for epoch in 2..2100 {
+            assert!(t.register_gpu(2, key, ticket(epoch)));
+            t.retire_gpu_through(0, epoch);
+        }
+        assert_eq!(t.submissions[0].2, Measurement::Pending);
+        t.resolve_gpu(1, 1, |_, _| Measurement::Measured(8));
+        assert_eq!(t.submissions[0].2, Measurement::Measured(8));
+        assert!(t.register_gpu(
+            1,
+            key,
+            SubmissionTicket {
+                epoch: 1,
+                serial: 2
+            }
+        ));
     }
     #[test]
     fn retired_gpu_prefix_cannot_reopen_from_late_reports() {

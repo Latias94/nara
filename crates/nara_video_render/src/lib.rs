@@ -247,6 +247,7 @@ struct State {
     external: bool,
     count: usize,
     input: Option<Input>,
+    sender: std::rc::Weak<()>,
     pool: Option<Pool>,
     recording: bool,
     recorded: Option<usize>,
@@ -254,13 +255,50 @@ struct State {
     clear_recorded: bool,
     stats: VideoStats,
 }
-/// Clones share the same logical image, pending input and commit state.
+/// Non-owning view for external callbacks. It expires with the texture.
 #[derive(Clone)]
+pub struct VideoTextureObserver(std::rc::Weak<RefCell<State>>);
+impl VideoTextureObserver {
+    pub fn stats(&self) -> Option<VideoStats> {
+        Some(self.0.upgrade()?.try_borrow().ok()?.stats)
+    }
+}
+/// Clones share the logical image. Each external submission is owned by
+/// the handle that submitted it until commit, cancellation or handle drop.
 pub struct VideoTexture {
     image: Handle<RenderImage2d>,
     state: Rc<RefCell<State>>,
+    endpoint: Rc<()>,
+    producer: bool,
+}
+impl Clone for VideoTexture {
+    fn clone(&self) -> Self {
+        Self {
+            image: self.image,
+            state: self.state.clone(),
+            endpoint: Rc::default(),
+            producer: false,
+        }
+    }
+}
+impl Drop for VideoTexture {
+    fn drop(&mut self) {
+        let retired = {
+            let mut s = self.state.borrow_mut();
+            if s.external && (self.producer || s.sender.ptr_eq(&Rc::downgrade(&self.endpoint))) {
+                s.sender = Default::default();
+                s.input.take()
+            } else {
+                None
+            }
+        };
+        drop(retired);
+    }
 }
 impl VideoTexture {
+    pub fn observe(&self) -> VideoTextureObserver {
+        VideoTextureObserver(Rc::downgrade(&self.state))
+    }
     pub fn new(
         config: VideoStreamConfig,
         extent: [u32; 2],
@@ -276,6 +314,8 @@ impl VideoTexture {
             return Err(WgpuRenderError::InvalidTarget("video descriptor"));
         }
         Ok(Self {
+            endpoint: Rc::default(),
+            producer: false,
             image: RenderImage2d::allocate_handle()
                 .map_err(|_| WgpuRenderError::Capacity("video handle"))?,
             state: Rc::new(RefCell::new(State {
@@ -285,6 +325,7 @@ impl VideoTexture {
                 external,
                 count,
                 input: None,
+                sender: Default::default(),
                 pool: None,
                 recording: false,
                 recorded: None,
@@ -364,9 +405,10 @@ impl VideoTexture {
         if s.generation != g {
             return Err(VideoError::StaleGeneration);
         }
-        if !s.external || s.recording || s.input.is_some() {
+        if !s.external || s.recording || s.recorded.is_some() || s.input.is_some() {
             return Err(VideoError::InvalidState);
         }
+        s.sender = Rc::downgrade(&self.endpoint);
         s.input = Some(Input::External(Box::new(frame)));
         Ok(())
     }
@@ -411,7 +453,7 @@ impl Drop for ExternalRecording<'_> {
     fn drop(&mut self) {
         let mut state = self.state.borrow_mut();
         state.recording = false;
-        if state.pool.is_some() {
+        if state.pool.is_some() && state.sender.strong_count() > 0 {
             state.input = self.frame.take().map(Input::External);
         }
     }
@@ -457,6 +499,7 @@ impl PersistentImageProducer for VideoTexture {
         Ok(ImageProducerPlan::outputs(c.image, new_leases))
     }
     fn record(&mut self, c: &mut ImageProducerContext<'_>) -> Result<ImageProduction> {
+        self.producer = true;
         let mut state = self.state.borrow_mut();
         let s = &mut *state;
         if s.recording || s.recorded.is_some() {
@@ -608,4 +651,14 @@ fn external_drop_can_inspect_reset_and_clear() {
         }
         assert_eq!(count.get(), g as usize);
     }
+    let observer = texture.observe();
+    texture
+        .submit_external(
+            StreamGeneration(2),
+            Reentrant(texture.clone(), count.clone()),
+        )
+        .unwrap();
+    drop(texture);
+    assert_eq!(count.get(), 3);
+    assert!(observer.stats().is_none());
 }

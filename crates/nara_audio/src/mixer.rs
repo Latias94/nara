@@ -45,8 +45,8 @@ mod admission;
 mod close;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod concurrency_tests;
-pub(crate) use close::AudioClose;
 use close::ExitGuard;
+pub(crate) use close::{AudioClose, OutputGenerations};
 mod dsp;
 mod graph;
 pub use admission::{VoiceAdmissionLimits, VoiceAdmissionPool, VoicePoolTotals};
@@ -373,6 +373,12 @@ pub struct AudioMixer {
     dsp_error: Option<String>,
     // Last so the backend requests shutdown before retirement starts.
     render: ExitGuard,
+}
+
+impl Drop for AudioMixer {
+    fn drop(&mut self) {
+        self.pump.begin_close();
+    }
 }
 
 impl AudioMixer {
@@ -719,6 +725,9 @@ impl AudioMixer {
         parent: impl Borrow<AudioBusId>,
         effects: &[BusEffectConfig],
     ) -> Result<(), AudioError> {
+        if self.graph_change_pending() {
+            return Err(AudioError::GraphReleaseTimeout);
+        }
         if id.as_str().is_empty() {
             return Err(AudioError::EmptyBusName);
         }
@@ -740,9 +749,7 @@ impl AudioMixer {
                 effects: effects.to_vec(),
                 ..Default::default()
             });
-            self.install_graph(AudioMixGraph::compile(&source)?)?;
-            self.buses.get_mut(&id).unwrap().authored = false;
-            return Ok(());
+            return self.install_topology(AudioMixGraph::compile(&source)?, Some(id));
         }
         self.reap_dsp();
         let budget = self.master.effects.budget();
@@ -1108,6 +1115,10 @@ impl AudioMixer {
     }
 
     pub(super) fn sound_bus(&mut self, id: &AudioBusId) -> Result<&mut AudioBus, AudioError> {
+        if self.pending_graph.as_ref().is_some_and(|p| p.removes(id)) && *id != AudioBusId::MASTER {
+            self.rejected(id, crate::VoiceDecisionReason::InvalidRoute);
+            return Err(AudioError::UnknownBus(id.clone()));
+        }
         if *id == AudioBusId::MASTER || !self.buses.contains_key(id) {
             self.rejected(id, crate::VoiceDecisionReason::InvalidRoute);
         }
@@ -1174,6 +1185,7 @@ impl AudioBus {
                 ..Default::default()
             },
             Arc::default(),
+            None,
             crate::AudioStreamError::rejection,
         )
     }
@@ -1191,9 +1203,10 @@ impl AudioBus {
         clock_mode: AudioClockMode,
         priority: u8,
         gain: f32,
+        lease: Option<Arc<()>>,
     ) -> Result<RoutedVoice<D::Handle>, VoiceError<D::Error>> {
-        self.voices.play(
-            data,
+        self.voices.play_classified(
+            || data,
             VoiceConfig {
                 clock_mode: Some(clock_mode),
                 gain: Some(gain),
@@ -1201,6 +1214,9 @@ impl AudioBus {
                 priority: Some(priority),
                 ..VoiceConfig::default()
             },
+            Arc::default(),
+            lease,
+            |_| crate::VoiceDecisionReason::SoundPreparationFailed,
         )
     }
 }

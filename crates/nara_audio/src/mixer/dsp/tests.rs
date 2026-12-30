@@ -364,3 +364,64 @@ fn first_dag_release(delayed: bool) {
         initial + m.graph.as_ref().unwrap().bytes
     );
 }
+
+#[test]
+fn deferred_dag_edits_preserve_runtime_buses_close_removed_slots_and_recover_rate() {
+    use std::sync::atomic::Ordering;
+    let mut m = AudioMixer::mock_with_send_pool(crate::SendPoolConfig { capacity: 0 }).unwrap();
+    let delay = BusEffectConfig::Delay {
+        delay_seconds: 1.,
+        feedback: 0.,
+        damping_hz: None,
+        mix: 1.,
+    };
+    let mut source = AudioMixSource::default();
+    for i in 0..4 {
+        source.buses.push(crate::AudioBusDef {
+            name: format!("heavy{i}"),
+            effects: vec![delay; 8],
+            ..Default::default()
+        });
+    }
+    let old = AudioBusId::new("old");
+    source.buses.push(crate::AudioBusDef {
+        name: old.to_string(),
+        ..Default::default()
+    });
+    m.apply_mix(&AudioMixAsset::try_from(source.clone()).unwrap())
+        .unwrap();
+    render(&mut m, &mut [0.; 128]);
+    m.sync_dsp().unwrap();
+    m.dry.delay_receipt.store(true, Ordering::Release);
+    for i in 0..3 {
+        let id = AudioBusId::new(format!("runtime{i}"));
+        match i {
+            0 => m.add_bus(id.clone()),
+            1 => m.add_bus_with_effects(id.clone(), &[delay]),
+            _ => m.create_sub_bus_with_effects(id.clone(), AudioBusId::SFX, &[delay]),
+        }
+        .unwrap();
+        assert!(m.graph_change_pending());
+        assert!(!m.buses.contains_key(&id));
+        render(&mut m, &mut [0.; 128]);
+        m.sync_dsp().unwrap();
+        assert!(!m.buses[&id].authored);
+        render(&mut m, &mut [0.; 128]);
+    }
+    let slot = m.buses[&old].index;
+    source.buses.last_mut().unwrap().name = "new".into();
+    m.apply_mix(&AudioMixAsset::try_from(source).unwrap())
+        .unwrap();
+    assert!(m.graph_change_pending());
+    assert!(matches!(m.sound_bus(&old), Err(AudioError::UnknownBus(_))));
+    play(&mut m, 48000, [Frame::from_mono(0.25); 4096]);
+    m.backend.mock_renderer().on_change_sample_rate(32000);
+    render(&mut m, &mut [0.; 128]);
+    m.sync_dsp().unwrap();
+    assert!(!m.graph_change_pending());
+    assert_eq!(m.buses["new"].index, slot);
+    assert!(!m.admission().unwrap().has_voice(slot));
+    let mut pcm = [0.; 512];
+    render(&mut m, &mut pcm);
+    assert!(pcm.iter().any(|x| x.abs() > 0.01));
+}

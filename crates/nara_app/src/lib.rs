@@ -666,9 +666,10 @@ impl Drop for App {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // Only explicit retirement APIs may retry an incomplete shutdown.
             if self.close.is_open() {
-                self.close.begin();
+                self.finish_close();
+            } else {
+                self.drive_close();
             }
-            self.drive_close();
         }));
     }
 }

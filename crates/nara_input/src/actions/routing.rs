@@ -18,17 +18,25 @@ fn index<'a>(
     seat: InputSeatId,
     map: &'a ActionMap,
 ) -> &'a crate::state::RoutingIndex {
-    map.routing.get_or_init(|| {
+    let epoch = maps.context_revision(seat);
+    let cache = map.routing.get_or_init(|| {
         let mut order: Vec<_> = (0..map.bindings().len()).collect();
         order.sort_unstable_by_key(|&i| (maps.order(seat, &map.bindings()[i].context), i));
         let mut rank = vec![0; order.len()];
-        for (n, i) in order.into_iter().enumerate() {
+        for (n, &i) in order.iter().enumerate() {
             rank[i] = n;
         }
-        let mut slots = map.definition().input_slots().to_vec();
-        slots.sort_unstable_by_key(|&(input, i)| (input, rank[i]));
-        Box::new(crate::state::RoutingIndex { slots, rank })
-    })
+        Box::new(crate::state::RoutingIndex {
+            owner: maps.routing_owner,
+            epoch,
+            slots: order,
+            rank,
+        })
+    });
+    // Mutable map access and stack edits invalidate the cell before a new
+    // owner or revision can be observed by a shared reader.
+    debug_assert_eq!((cache.owner, cache.epoch), (maps.routing_owner, epoch));
+    cache
 }
 
 pub(super) fn rank(maps: &ActionMaps, seat: InputSeatId, map: &ActionMap, slot: usize) -> usize {
@@ -49,29 +57,33 @@ pub(super) fn ordered<'a>(
     navigation: bool,
 ) -> impl Iterator<Item = usize> + 'a {
     let cache = (!navigation && maps.layered(seat)).then(|| index(maps, seat, map));
-    let slots = cache.map_or_else(|| map.definition().input_slots(), |c| c.slots.as_slice());
-    let range = move |input| {
-        let start = slots.partition_point(|&(k, _)| k < input);
-        slots[start..]
-            .iter()
-            .take_while(move |&&(k, _)| k == input)
-            .map(|&(_, slot)| slot)
-    };
-    // Only evaluation includes bindings indexed by a secondary axis or modifier.
-    // Occupancy and paired relative routing use primary inputs exactly once.
-    let primary = move |key| {
-        range(key).filter(move |&slot| paired.is_none() || map.bindings()[slot].input == key)
-    };
-    let mut left = primary(input).peekable();
-    let mut right = paired
-        .filter(|_| cache.is_some())
-        .into_iter()
-        .flat_map(primary)
-        .peekable();
-    std::iter::from_fn(move || match (left.peek(), right.peek()) {
-        (Some(&a), Some(&b)) if cache.is_some_and(|c| c.rank[b] < c.rank[a]) => right.next(),
-        (None, _) => right.next(),
-        _ => left.next(),
+    // Use the shared input index for lookup. One bounded bit per binding
+    // merges both axes in routing order without duplicating modifier lists.
+    let mut direct = map
+        .definition()
+        .affected_by_input(input)
+        .filter(move |&slot| paired.is_none() || map.bindings()[slot].input == input);
+    let mut bits = [0u64; crate::definition::MAX_ACTION_BINDINGS.div_ceil(64)];
+    let mut word = bits.len();
+    if let Some(c) = cache {
+        let other = paired
+            .into_iter()
+            .flat_map(|key| map.definition().indices_for_input(key));
+        for slot in direct.by_ref().chain(other) {
+            let rank = c.rank[slot];
+            bits[rank / 64] |= 1 << (rank % 64);
+            word = word.min(rank / 64);
+        }
+    }
+    std::iter::from_fn(move || {
+        let Some(c) = cache else { return direct.next() };
+        while word < bits.len() && bits[word] == 0 {
+            word += 1;
+        }
+        let value = bits.get_mut(word)?;
+        let rank = word * 64 + value.trailing_zeros() as usize;
+        *value &= *value - 1;
+        Some(c.slots[rank])
     })
 }
 

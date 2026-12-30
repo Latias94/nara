@@ -139,12 +139,7 @@ impl PlatformEventSink<'_> {
             .events
             .push_back(PlatformEvent::JoinRequested(StagedJoin {
                 account_generation: generation,
-                revoked: self
-                    .queues
-                    .accounts
-                    .entry(request.provider.clone())
-                    .or_default()
-                    .clone(),
+                account: std::sync::Arc::downgrade(&self.queues.accounts[self.provider]),
                 request,
             }));
         Ok(())

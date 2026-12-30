@@ -163,6 +163,10 @@ impl<D: VideoDecoder> VideoPlayer<D> {
         if self.limits.max_encoded_packets < required || self.limits.encoded_bytes < required {
             return Err(VideoError::InsufficientInputWindow { required });
         }
+        let required = self.decoder.minimum_output_window();
+        if self.capacity < required {
+            return Err(VideoError::InsufficientOutputWindow { required });
+        }
         self.decoder.configure(cfg)?;
         self.decoder.set_output_credit(self.capacity);
         Ok(())
@@ -340,6 +344,7 @@ impl<D: VideoDecoder> VideoPlayer<D> {
         // Count only decoder work, never time spent waiting for the source or presentation.
         let after = self.decoder.pending_packets();
         if !progress
+            && self.decoder.wait_reason() == DecoderWait::NoProgress
             && before == after
             && self.frames.is_empty()
             && !self.drained

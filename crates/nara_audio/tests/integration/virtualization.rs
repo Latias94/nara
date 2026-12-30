@@ -1083,8 +1083,22 @@ fn pending_finish_survives_restore_without_retargeting_a_replacement() {
         .clip = other;
     assert_eq!(pending, digest(&app, &[e]));
     app.step_fixed(STEP).unwrap();
-    assert_eq!(app.world().resource::<Notifications>().0, [clip, clip]);
+    assert_eq!(app.world().resource::<Notifications>().0, [clip]);
     assert_eq!(app.world().get::<AudioPlayer>(e).unwrap().clip, other);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AudioPlayer>(e)
+        .unwrap()
+        .clip = clip;
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AudioPlayback>(e)
+        .unwrap()
+        .play();
+    for _ in 0..3 {
+        app.step_fixed(STEP).unwrap();
+    }
+    assert_eq!(app.world().resource::<Notifications>().0, [clip, clip]);
 }
 
 #[test]
@@ -1116,4 +1130,35 @@ fn pending_finish_honors_original_policy_and_same_clip_restart() {
             .unwrap();
         assert!(world.get_entity(e).is_ok());
     }
+}
+
+#[test]
+fn anonymous_equal_pcm_finishes_have_distinct_frozen_digests() {
+    let peer = |second: bool| {
+        let mut app = App::new();
+        app.add_plugin(AudioPlugin::mock()).unwrap();
+        let world = app.world_mut().unwrap();
+        let a = add_tone(world, 5);
+        let b = add_tone(world, 5);
+        let c = add_tone(world, 100);
+        let e = world
+            .spawn(
+                AudioPlayer::one_shot(if second { b } else { a })
+                    .with_virtualization(VoiceVirtualization::Virtualize),
+            )
+            .id();
+        app.step_fixed(STEP).unwrap();
+        for _ in 0..2 {
+            app.step_fixed_simulation(STEP).unwrap();
+        }
+        assert!(app.world().get::<AudioPlayback>(e).unwrap().is_finished());
+        app.world_mut()
+            .unwrap()
+            .get_mut::<AudioPlayer>(e)
+            .unwrap()
+            .clip = c;
+        digest(&app, &[e])
+    };
+    assert_eq!(peer(false), peer(false));
+    assert_ne!(peer(false), peer(true));
 }

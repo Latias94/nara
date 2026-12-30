@@ -20,6 +20,9 @@ pub fn setup_audio(world: &mut World, mixer: AudioMixer) {
             rebase_doppler.in_set(OriginRebaseHandlerSet::Audio),
         );
     }
+    world
+        .get_resource_or_init::<crate::mixer::OutputGenerations>()
+        .track(&mixer.pump);
     world.insert_resource(mixer);
 }
 
@@ -276,6 +279,10 @@ impl AudioPlayerUpdate<'_, '_> {
                     self.states.as_deref(),
                     &self.mixer,
                     budget::Tick {
+                        product: self
+                            .server
+                            .as_ref()
+                            .and_then(|s| s.product(player.clip.id())),
                         delta,
                         virtualizes,
                         direct: clock.is_none() && !simulation,

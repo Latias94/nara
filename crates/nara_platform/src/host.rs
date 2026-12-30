@@ -33,7 +33,7 @@ pub(crate) struct Queues {
     capacity: usize,
     // Each accepted request owns a future completion slot. Cloud writes additionally own a slot lock.
     flights: BTreeMap<PlatformRequestId, FlightKind>,
-    pub(crate) accounts: BTreeMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub(crate) accounts: BTreeMap<String, std::sync::Arc<crate::lobby::Account>>,
     pub(crate) ingress: PlatformIngress,
     pub(crate) stats: PlatformStats,
 }
@@ -55,9 +55,7 @@ impl Queues {
         }
     }
     fn switch(&mut self, provider: &str) {
-        if let Some(revoked) = self.accounts.remove(provider) {
-            revoked.store(true, std::sync::atomic::Ordering::Release);
-        }
+        self.accounts.remove(provider);
         self.ingress.overlays.reset(provider);
         self.ingress.events.retain(|event| {
             !matches!(event, PlatformEvent::JoinRequested(request) if request.provider == provider)
@@ -136,6 +134,12 @@ impl PlatformHost {
     }
     /// Move completions only into empty ECS capacity. Overlay state is always projected.
     pub fn stage_ingress(&mut self, into: &mut PlatformIngress) {
+        for (provider, adapter) in &self.adapters {
+            if self.snapshot.get(provider).account_generation != adapter.account_generation() {
+                self.queues.switch(provider);
+            }
+        }
+        self.queues.ingress.prune_invites();
         into.prune_invites();
         into.overlays.clone_from(&self.queues.ingress.overlays);
         let count = self
@@ -217,6 +221,13 @@ impl PlatformHost {
             if self.snapshot.get(p).account_generation != generation {
                 self.queues.switch(p)
             }
+            self.queues.accounts.entry(p.clone()).or_insert_with(|| {
+                std::sync::Arc::new(crate::lobby::Account {
+                    provider: p.clone(),
+                    generation,
+                    clock: a.account_clock(),
+                })
+            });
             let mut sink = PlatformEventSink {
                 provider: p,
                 generation,

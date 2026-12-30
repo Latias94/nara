@@ -8,6 +8,18 @@ pub(super) struct PendingGraph {
     format: DspFormat,
     requested: usize,
     ack: Arc<AtomicU32>,
+    runtime_bus: Option<AudioBusId>,
+}
+
+impl PendingGraph {
+    pub(super) fn removes(&self, id: &AudioBusId) -> bool {
+        !self
+            .graph
+            .source
+            .buses
+            .iter()
+            .any(|b| b.name == id.as_str())
+    }
 }
 
 impl AudioMixer {
@@ -116,6 +128,13 @@ impl AudioMixer {
         self.install_graph(graph)
     }
     pub(super) fn install_graph(&mut self, graph: AudioMixGraph) -> Result<(), AudioError> {
+        self.install_topology(graph, None)
+    }
+    pub(super) fn install_topology(
+        &mut self,
+        graph: AudioMixGraph,
+        runtime_bus: Option<AudioBusId>,
+    ) -> Result<(), AudioError> {
         drop(self.render_control()?);
         drop(self.admission()?);
         self.reap_dsp();
@@ -166,7 +185,8 @@ impl AudioMixer {
                 format,
             ));
         }
-        let muted = release == RELEASED;
+        let muted =
+            release == RELEASED && self.graph.as_ref().is_none_or(|old| old.format == format);
         if let Err(error) = budget.check(requested) {
             let (ack, bytes) = if let Some(old) = &self.graph {
                 if same || old.format != format {
@@ -189,7 +209,13 @@ impl AudioMixer {
                 .compare_exchange(RUNNING, RELEASE, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                self.backend.graph_boundary(format.sample_rate());
+                #[cfg(test)]
+                let defer = self.graph.is_some() && self.dry.delay_receipt.load(Ordering::Acquire);
+                #[cfg(not(test))]
+                let defer = false;
+                if !defer {
+                    self.backend.graph_boundary(format.sample_rate());
+                }
             }
             self.pending_graph = Some(PendingGraph {
                 graph,
@@ -197,10 +223,12 @@ impl AudioMixer {
                 format,
                 requested,
                 ack,
+                runtime_bus,
             });
+            self.reap_dsp();
             return self.poll_graph_release();
         }
-        self.publish_graph(graph, plan, format, same, muted)
+        self.publish_graph(graph, plan, format, same, muted, runtime_bus)
     }
 
     /// An accepted mix can span several callback boundaries under memory pressure.
@@ -221,16 +249,17 @@ impl AudioMixer {
             plan,
             format,
             requested,
+            runtime_bus,
             ..
         } = self.pending_graph.take().unwrap();
         let budget = self.master.effects.budget();
         if format != budget.format() {
-            return self.install_graph(graph);
+            return self.install_topology(graph, runtime_bus);
         }
         budget.check(requested)?;
         drop(self.render_control()?);
         drop(self.admission()?);
-        self.publish_graph(graph, plan, format, false, true)
+        self.publish_graph(graph, plan, format, false, true, runtime_bus)
     }
 
     fn publish_graph(
@@ -240,6 +269,7 @@ impl AudioMixer {
         format: DspFormat,
         same: bool,
         muted: bool,
+        runtime_bus: Option<AudioBusId>,
     ) -> Result<(), AudioError> {
         let source = &graph.source;
         let budget = self.master.effects.budget().clone();
@@ -257,6 +287,18 @@ impl AudioMixer {
             if let Some(bus) = self.buses.get(b.name.as_str()) {
                 slots.insert(b.name.clone(), bus.index);
                 used[bus.index] = true;
+            }
+        }
+        {
+            let pool = self.admission()?;
+            if self
+                .buses
+                .values()
+                .any(|bus| !used[bus.index] && pool.has_voice(bus.index))
+            {
+                return Err(
+                    AudioGraphError::InvalidParameter("removed bus has live voices").into(),
+                );
             }
         }
         let mut vacant = used
@@ -366,7 +408,7 @@ impl AudioMixer {
                         AudioBusId::new(name.clone()),
                         AudioBus {
                             binding: node.binding.clone(),
-                            authored: true,
+                            authored: runtime_bus.as_ref().is_none_or(|id| id.as_str() != name),
                             mix,
                             parent,
                             voices,
@@ -512,6 +554,7 @@ impl AudioMixer {
     }
     pub(super) fn sync_graph(&mut self) -> Result<(), AudioError> {
         if self.pending_graph.is_some() {
+            self.reap_dsp();
             return self.poll_graph_release();
         }
         // A claimed dry release cannot be cancelled. If its receipt arrived

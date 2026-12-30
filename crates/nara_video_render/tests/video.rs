@@ -614,3 +614,39 @@ fn external_copy_and_commit_allow_reentrant_stats() {
     assert_eq!(count.get(), 2);
     assert_eq!(texture.stats().commits, 1);
 }
+
+#[test]
+#[ignore = "native GPU"]
+fn abandoned_failed_copy_releases_self_referential_input() {
+    struct Fail(VideoTexture, std::rc::Rc<std::cell::Cell<usize>>);
+    impl ExternalFrameCopy for Fail {
+        fn copy(&self, _: &wgpu::Queue, _: &wgpu::Texture) -> Result<(), WgpuRenderError> {
+            assert_eq!(self.0.observe().stats().unwrap().commits, 0);
+            Err(WgpuRenderError::InvalidTarget("copy failure"))
+        }
+    }
+    impl Drop for Fail {
+        fn drop(&mut self) {
+            self.1.set(self.1.get() + 1);
+        }
+    }
+    let texture = VideoTexture::new(
+        config(PixelFormat::Rgba8, [8, 8]),
+        [8, 8],
+        StreamGeneration(1),
+        2,
+        true,
+    )
+    .unwrap();
+    let (mut runner, texture) = setup_texture(gpu(), [8, 8], false, texture);
+    let count = std::rc::Rc::new(std::cell::Cell::new(0));
+    let observer = texture.observe();
+    texture
+        .submit_external(StreamGeneration(1), Fail(texture.clone(), count.clone()))
+        .unwrap();
+    assert!(runner.step(Duration::ZERO).is_err());
+    drop(runner);
+    drop(texture);
+    assert_eq!(count.get(), 1);
+    assert!(observer.stats().is_none());
+}

@@ -108,12 +108,16 @@ impl FixedCheckpoint for AudioPlayer {
                     out.u64(end.content);
                     out.flag(end.despawn);
                     out.flag(end.clip == self.clip);
-                    out.option(
-                        world
-                            .get_resource::<nara_asset::AssetServer>()
-                            .and_then(|s| s.product(end.clip.id())),
-                        |out, id| out.bytes(&id.to_bytes()),
-                    );
+                    match end.identity {
+                        FinishedClipId::Product(id) => {
+                            out.tag(1);
+                            out.bytes(&id.to_bytes());
+                        }
+                        FinishedClipId::Anonymous(n) => {
+                            out.tag(0);
+                            out.u64(n);
+                        }
+                    }
                 }
             }
             out.flag(p.failed_while_paused);
@@ -445,6 +449,7 @@ impl Inputs {
                             value.voice = live.voice.take();
                             value.residency = live.residency;
                         }
+                        value.delivered_through = live.delivered_through;
                         value.sends = live.sends;
                         *live = value;
                     } else {

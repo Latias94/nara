@@ -328,6 +328,7 @@ impl VoiceSlots {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn play<D: SoundData>(
         &mut self,
         data: D,
@@ -348,7 +349,7 @@ impl VoiceSlots {
         config: VoiceConfig,
         gate: Arc<nara_app::CueStartGate>,
     ) -> Result<RoutedVoice<D::Handle>, VoiceError<D::Error>> {
-        self.play_classified(prepare, config, gate, |_| {
+        self.play_classified(prepare, config, gate, None, |_| {
             crate::VoiceDecisionReason::SoundPreparationFailed
         })
     }
@@ -357,6 +358,7 @@ impl VoiceSlots {
         prepare: impl FnOnce() -> D,
         config: VoiceConfig,
         gate: Arc<nara_app::CueStartGate>,
+        lease: Option<Arc<()>>,
         classify: fn(&D::Error) -> crate::VoiceDecisionReason,
     ) -> Result<RoutedVoice<D::Handle>, VoiceError<D::Error>> {
         use crate::VoiceDecisionReason as Reason;
@@ -365,7 +367,7 @@ impl VoiceSlots {
             let mut control = self.control.control()?;
             let mut pool = self.control.lock(&self.pool)?;
             let mut decision = pool.request(self.bus, config, &control);
-            pool.prepare(self.bus, config, &mut decision)
+            pool.prepare(self.bus, config, &mut decision, lease.as_ref())
                 .map_err(|reason| {
                     pool.reject(decision, reason, config);
                     VoiceError::SoundLimitReached
@@ -468,7 +470,7 @@ impl VoiceSlots {
             }
             // Re-evaluate victims as render completion may have freed slots.
             let reservation = pool
-                .prepare(self.bus, config, &mut decision)
+                .prepare(self.bus, config, &mut decision, lease.as_ref())
                 .map_err(|reason| {
                     pool.reject(decision, reason, config);
                     VoiceError::SoundLimitReached
@@ -478,6 +480,9 @@ impl VoiceSlots {
                 VoiceError::SoundLimitReached
             })?;
             status.generation.store(id.generation, Ordering::Release);
+            if let Some(lease) = &lease {
+                pool.transfer_decoder(lease);
+            }
             pool.commit(decision, config, id, status.clone(), reservation);
         }
         Ok(RoutedVoice {

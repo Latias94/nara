@@ -69,6 +69,8 @@ pub struct AchievementOutboxSnapshot {
 pub enum OutboxError {
     #[error("invalid outbox or account")]
     InvalidSnapshot,
+    #[error("persistence operation already active")]
+    Busy,
     #[error("stale persistence receipt")]
     StaleReceipt,
     #[error("persistent storage required")]
@@ -80,19 +82,31 @@ pub enum OutboxError {
 pub struct AchievementOutbox {
     snapshot: AchievementOutboxSnapshot,
     profile: String,
-    active: std::sync::Weak<PersistenceBatch>,
+    active: Option<Arc<PersistenceBatch>>,
 }
-pub struct OutboxCommit {
-    batch: Arc<PersistenceBatch>,
-    operation_id: u128,
+#[must_use = "commit or cancel the prepared write after storage settles"]
+pub enum OutboxCommit {
+    Ready(PreparedWrite),
+    Busy,
 }
+pub struct PreparedWrite(Arc<PersistenceBatch>);
 struct PersistenceBatch {
+    operation_id: u128,
     snapshot: AchievementOutboxSnapshot,
     dispatch: Option<AchievementKey>,
 }
 impl OutboxCommit {
+    pub fn try_snapshot(&self) -> Result<&AchievementOutboxSnapshot, OutboxError> {
+        match self {
+            Self::Ready(write) => Ok(&write.0.snapshot),
+            Self::Busy => Err(OutboxError::Busy),
+        }
+    }
+    /// For serialized writers. Concurrent callers should use try_snapshot.
+    /// # Panics
+    /// Panics if another write is still active.
     pub fn snapshot(&self) -> &AchievementOutboxSnapshot {
-        &self.batch.snapshot
+        self.try_snapshot().expect("outbox writer busy")
     }
 }
 fn valid(id: &str) -> bool {
@@ -218,13 +232,11 @@ impl AchievementOutbox {
     }
     /// Write ahead even for the first attempt. A crash between dispatch and ACK
     /// must never cause blind resubmission to an unverifiable provider.
+    /// Exactly one writer is admitted. Retain its handle through the write and
+    /// settle it with committed or cancel before requesting the next batch.
     pub fn prepare(&mut self, operation_id: u128, capability: CapabilityStatus) -> OutboxCommit {
-        // Concurrent save handles share the same immutable write-ahead batch.
-        if let Some(batch) = self.active.upgrade() {
-            return OutboxCommit {
-                batch,
-                operation_id,
-            };
+        if self.active.is_some() {
+            return OutboxCommit::Busy;
         }
         let mut snapshot = self.snapshot.clone();
         snapshot
@@ -243,12 +255,31 @@ impl AchievementOutbox {
                 _ => {}
             }
         }
-        let batch = Arc::new(PersistenceBatch { snapshot, dispatch });
-        self.active = Arc::downgrade(&batch);
-        OutboxCommit {
-            batch,
+        let batch = Arc::new(PersistenceBatch {
             operation_id,
+            snapshot,
+            dispatch,
+        });
+        self.active = Some(batch.clone());
+        OutboxCommit::Ready(PreparedWrite(batch))
+    }
+    /// Call only once the storage operation has failed or cancellation has settled.
+    pub fn cancel(&mut self, commit: OutboxCommit) -> Result<(), OutboxError> {
+        self.settle(commit).map(drop)
+    }
+    fn settle(&mut self, commit: OutboxCommit) -> Result<Arc<PersistenceBatch>, OutboxError> {
+        let OutboxCommit::Ready(PreparedWrite(batch)) = commit else {
+            return Err(OutboxError::Busy);
+        };
+        if !self
+            .active
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &batch))
+        {
+            return Err(OutboxError::StaleReceipt);
         }
+        self.active = None;
+        Ok(batch)
     }
     pub fn committed(
         &mut self,
@@ -257,16 +288,18 @@ impl AchievementOutbox {
         durability: StorageDurability,
     ) -> Result<Option<PlatformCommand>, OutboxError> {
         if !durability.persistent() {
+            if matches!(commit, OutboxCommit::Ready(_)) {
+                self.cancel(commit)?;
+            }
             return Err(OutboxError::NotDurable);
         }
-        if !self.active.ptr_eq(&Arc::downgrade(&commit.batch)) || commit.operation_id != receipt_id
-        {
+        let batch = self.settle(commit)?;
+        if batch.operation_id != receipt_id {
             return Err(OutboxError::StaleReceipt);
         }
-        self.active = Default::default();
         // Apply only persistence transitions. Concurrent callbacks, counters and new
         // confirmations are live changes for the following batch.
-        let batch = &commit.batch;
+
         for saved in &batch.snapshot.entries {
             let i = self.snapshot.entries.partition_point(|e| e.key < saved.key);
             let current = &mut self.snapshot.entries[i];

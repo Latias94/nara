@@ -649,3 +649,36 @@ fn dropping_timed_out_retirement_does_not_retry_close() {
     drop(retirement);
     assert_eq!(polls.get(), before);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dropping_open_app_drives_queued_work_to_completion() {
+    struct Pending(Rc<Cell<u32>>);
+    impl RuntimeCloseParticipant for Pending {
+        fn begin_close(
+            &mut self,
+            _: &mut RuntimeCloseContext<'_>,
+        ) -> Result<RuntimeCloseProgress, RuntimeCloseParticipantError> {
+            Ok(RuntimeCloseProgress::Pending)
+        }
+        fn poll_close(
+            &mut self,
+            _: &mut RuntimeCloseContext<'_>,
+        ) -> Result<RuntimeCloseProgress, RuntimeCloseParticipantError> {
+            self.0.set(self.0.get() + 1);
+            if self.0.get() == 3 {
+                return Ok(RuntimeCloseProgress::Complete);
+            }
+            Ok(RuntimeCloseProgress::Pending)
+        }
+    }
+    let polls = Rc::new(Cell::new(0));
+    let mut app = App::new();
+    app.register_close_participant(
+        RuntimeCloseParticipantId::new("test.pending"),
+        Pending(polls.clone()),
+    )
+    .unwrap();
+    drop(app);
+    assert_eq!(polls.get(), 3);
+}

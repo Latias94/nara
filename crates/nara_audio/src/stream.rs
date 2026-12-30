@@ -682,7 +682,12 @@ impl AudioMixer {
         settings: AudioStreamSettings,
         options: AudioStreamOptions,
     ) -> Result<StreamPlayback, AudioError> {
-        let settings = settings.resolve(stream.info)?.with_options(options)?;
+        let settings = settings
+            .resolve(stream.info)
+            .and_then(|s| s.with_options(options))
+            .inspect_err(|_| {
+                self.rejected(bus, crate::VoiceDecisionReason::InvalidStreamSettings)
+            })?;
         if self.backend.waiting() {
             self.rejected(bus, crate::VoiceDecisionReason::PendingGesture);
             return Err(AudioError::PendingGesture);
@@ -707,8 +712,13 @@ impl AudioMixer {
         settings: AudioStreamSettings,
         duration: Duration,
     ) -> Result<(), AudioError> {
+        let mut resolved = settings.clone().resolve(stream.info).inspect_err(|_| {
+            self.rejected(
+                &AudioBusId::BGM,
+                crate::VoiceDecisionReason::InvalidStreamSettings,
+            )
+        })?;
         if self.backend.waiting() {
-            settings.clone().resolve(stream.info)?;
             self.queue_intent(
                 self.audio_epoch(),
                 crate::PendingAudioIntent {
@@ -727,8 +737,8 @@ impl AudioMixer {
             );
             return Ok(());
         }
-        let mut settings = settings.resolve(stream.info)?;
-        settings.fade_in = duration;
+        resolved.fade_in = duration;
+        let settings = resolved;
         let id = &AudioBusId::BGM;
         let output = (self.output(), self.pump.clone());
         let gain = settings.volume * self.voice_route(id).map_or(0., |(_, g)| g);

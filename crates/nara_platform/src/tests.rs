@@ -42,8 +42,8 @@ fn zero_provider_and_invalid_registration() {
         fn provider(&self) -> String {
             "bad".into()
         }
-        fn account_generation(&self) -> u64 {
-            0
+        fn account_clock(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+            Default::default()
         }
         fn capabilities(&self) -> PlatformCapabilities {
             PlatformCapabilities {
@@ -170,12 +170,9 @@ fn pending(delivery: AchievementDelivery) -> AchievementOutbox {
     for _ in 0..10 {
         assert!(out.speculate(key(), 742, delivery).unwrap());
         out.rollback_from(738);
-        assert!(
-            out.prepare(1, CapabilityStatus::Available)
-                .snapshot()
-                .entries
-                .is_empty()
-        );
+        let probe = out.prepare(1, CapabilityStatus::Available);
+        assert!(probe.snapshot().entries.is_empty());
+        out.cancel(probe).unwrap();
     }
     out.speculate(key(), 742, delivery).unwrap();
     out.confirm_through(742);
@@ -517,9 +514,16 @@ fn outbox_rejects_stale_receipts_and_invalid_restored_identity() {
     snapshot.entries.push(snapshot.entries[0].clone());
     assert!(AchievementOutbox::restore("store", "player", snapshot).is_err());
     let other = out.prepare(2, CapabilityStatus::Available);
-    out.committed(other, 2, StorageDurability::Strict).unwrap();
+    assert_eq!(other.try_snapshot(), Err(OutboxError::Busy));
+    let mut foreign = pending(AchievementDelivery::Unverifiable);
+    let foreign_commit = foreign.prepare(1, CapabilityStatus::Available);
     assert_eq!(
-        out.committed(commit, 1, StorageDurability::Strict).err(),
+        out.committed(foreign_commit, 1, StorageDurability::Strict)
+            .err(),
+        Some(OutboxError::StaleReceipt)
+    );
+    assert_eq!(
+        out.committed(commit, 2, StorageDurability::Strict).err(),
         Some(OutboxError::StaleReceipt)
     );
 }
@@ -646,7 +650,8 @@ fn independent_confirmations_wait_for_the_next_outbox_batch() {
         .unwrap();
     out.confirm_through(743);
     let same = out.prepare(2, CapabilityStatus::Available);
-    assert_eq!(same.snapshot(), first.snapshot());
+    assert_eq!(same.try_snapshot(), Err(OutboxError::Busy));
+    assert_eq!(first.snapshot().entries.len(), 1);
     assert!(
         matches!(out.committed(first,1,StorageDurability::Strict),Ok(Some(PlatformCommand::Unlock(k))) if k==key())
     );
@@ -678,4 +683,71 @@ fn empty_cloud_slots_never_enter_the_queue() {
         );
     }
     assert_eq!(q.depth(), 0);
+}
+
+#[test]
+fn concurrent_writer_cannot_overwrite_a_later_retry() {
+    let mut out = pending(AchievementDelivery::Unverifiable);
+    let a = out.prepare(1, CapabilityStatus::Available);
+    let b = out.prepare(2, CapabilityStatus::Available);
+    assert_eq!(b.try_snapshot(), Err(OutboxError::Busy));
+    assert!(
+        out.committed(a, 1, StorageDurability::Strict)
+            .unwrap()
+            .is_some()
+    );
+    out.complete(&key(), Some(false)).unwrap();
+    let c = out.prepare(3, CapabilityStatus::Offline);
+    let bytes = c.snapshot().encode_postcard().unwrap();
+    out.committed(c, 3, StorageDurability::Strict).unwrap();
+    assert_eq!(
+        out.committed(b, 2, StorageDurability::Strict).err(),
+        Some(OutboxError::Busy)
+    );
+    let restored = AchievementOutbox::restore(
+        "store",
+        "player",
+        AchievementOutboxSnapshot::decode_postcard(&bytes).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(restored.entries()[0].state, AchievementState::Pending);
+}
+
+#[test]
+fn account_switch_and_host_drop_revoke_without_another_poll() {
+    for case in 0..3 {
+        let (mut host, sdk, mut commands) = fixture(2);
+        sdk.inject(InviteReceived(JoinRequest {
+            provider: "store".into(),
+            lobby: "l".into(),
+            join_descriptor: vec![1],
+        }));
+        pump(&mut host);
+        let mut ingress = PlatformIngress::default();
+        if case == 0 {
+            commands
+                .try_push("store", 0, PlatformCommand::Refresh)
+                .unwrap();
+            host.dispatch_commands(&mut commands, 1);
+            sdk.switch_account();
+            host.stage_ingress(&mut ingress);
+            assert!(matches!(
+                ingress.drain().collect::<Vec<_>>().as_slice(),
+                [PlatformEvent::Completed(
+                    _,
+                    Err(PlatformError::StaleAccount)
+                )]
+            ));
+        } else {
+            host.stage_ingress(&mut ingress);
+            assert_eq!(ingress.depth(), 1);
+            if case == 1 {
+                sdk.switch_account();
+            } else {
+                drop(host);
+                fixture(2).0.stage_ingress(&mut ingress);
+            }
+            assert!(ingress.drain().next().is_none());
+        }
+    }
 }

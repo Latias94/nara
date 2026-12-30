@@ -361,3 +361,112 @@ fn layered_candidates_reuse_indices_until_routing_or_mapping_changes() {
     m.get_mut(ONE).unwrap().replace_bindings(bindings);
     assert!(index(&m).is_none());
 }
+
+#[test]
+fn swapping_cached_maps_obeys_the_destination_context_stack() {
+    let mut a = fixture();
+    let mut b = fixture();
+    for (app, priority) in [(&mut a, 10), (&mut b, 30)] {
+        push(app, "menu", priority, ConsumeMatched);
+        push(app, "dialog", 20, ConsumeMatched);
+    }
+    let first = |m: &ActionMaps| {
+        m.evaluator()
+            .candidates(
+                ONE,
+                InputBinding::Key(KeyCode::Space),
+                crate::BindingPurpose::Gameplay,
+            )
+            .next()
+            .unwrap()
+            .binding
+            .context
+            .clone()
+    };
+
+    let (mut left, mut right) = (maps(&mut a), maps(&mut b));
+    assert_eq!(first(&left), context("dialog"));
+    assert_eq!(first(&right), context("menu"));
+    std::mem::swap(left.primary_mut().unwrap(), right.primary_mut().unwrap());
+    assert_eq!(first(&left), context("dialog"));
+    assert_eq!(first(&right), context("menu"));
+}
+#[cfg(all(feature = "serde", feature = "replay"))]
+#[test]
+fn legacy_unsorted_progress_round_trips_without_zeroes() {
+    let held = |seat, a| {
+        (
+            seat,
+            ActionId::new(a).unwrap(),
+            context("menu"),
+            ActionValue::Button(true),
+        )
+    };
+    let rows = [held(TWO, "z"), held(ONE, "a"), held(ONE, "b")];
+    let progress = rows
+        .clone()
+        .map(|(s, a, c, _)| (s, a, c, if s == TWO { 0. } else { 0.5 }));
+    let expected = RecordedActions::from_parts(rows.clone(), [], progress.clone()).unwrap();
+    assert_eq!(expected.progress().len(), 2);
+    let old = RecordedActions {
+        held: rows.into(),
+        progress: progress.into(),
+        ..Default::default()
+    };
+    let restored: RecordedActions =
+        serde_json::from_value(serde_json::to_value(old).unwrap()).unwrap();
+    assert_eq!(restored, expected);
+    let mut state = FixedActionState::default();
+    state.restore(&restored);
+    assert_eq!(state.snapshot(), expected);
+}
+
+#[test]
+fn full_routing_permutations_fit_the_original_reservation_on_each_seat() {
+    let mut builder = ActionMapBuilder::gameplay();
+    for i in 0..crate::MAX_ACTION_BINDINGS {
+        builder
+            .bind(
+                ActionBinding::gamepad_button_raw(
+                    ActionId::new(format!("action{i}")).unwrap(),
+                    i as u16,
+                )
+                .with_chord(&[InputBinding::GamepadButton(i as u16 + 2048)]),
+            )
+            .unwrap();
+    }
+    let bindings = builder.compile().unwrap().into_bindings();
+    let limit = nara_core::ByteLimit::new(ActionMap::required_state_bytes()).unwrap();
+    let mut maps = ActionMaps::default();
+    for seat in [ONE, TWO] {
+        maps.insert(seat, ActionMap::new(bindings.clone(), limit).unwrap())
+            .unwrap();
+    }
+    maps.push_context(InputContextLayer::new(
+        ActionContext::gameplay(),
+        10,
+        PassThrough,
+    ))
+    .unwrap();
+    for seat in [ONE, TWO] {
+        assert_eq!(
+            maps.evaluator()
+                .candidates(
+                    seat,
+                    InputBinding::GamepadButton(2048),
+                    crate::BindingPurpose::Gameplay
+                )
+                .count(),
+            1
+        );
+        let cache = maps.get(seat).unwrap().routing.get().unwrap();
+        assert_eq!(cache.rank.len(), crate::MAX_ACTION_BINDINGS);
+        assert_eq!(cache.slots.len(), crate::MAX_ACTION_BINDINGS);
+        assert!(
+            (cache.rank.capacity() + cache.slots.capacity()) * size_of::<usize>()
+                + size_of_val(&**cache)
+                + size_of::<ActionMap>()
+                <= limit.get()
+        );
+    }
+}

@@ -256,6 +256,7 @@ impl SampleWindow for NativeWindow {
         // even when a changed output rejects publication and drops the window.
         let state = Arc::new(DecoderState {
             _output_lease: pump.worker_lease(),
+            lease: pump.reservation.clone().unwrap_or_default(),
             ..Default::default()
         });
         // Prime the initial packet before admission so an invalid start cannot replace current BGM.

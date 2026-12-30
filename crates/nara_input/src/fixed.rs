@@ -155,45 +155,62 @@ pub type RecordedActionProgress = (InputSeatId, ActionId, ActionContext, f32);
 
 /// A resolved fixed-input snapshot. Scripted headless drivers can construct held values directly.
 #[derive(Debug, Default, Clone, PartialEq)]
-#[cfg_attr(
-    all(feature = "serde", feature = "replay"),
-    derive(serde::Serialize, serde::Deserialize)
-)]
+#[cfg_attr(all(feature = "serde", feature = "replay"), derive(serde::Serialize))]
 pub struct RecordedActions {
-    #[cfg_attr(
-        all(feature = "serde", feature = "replay"),
-        serde(deserialize_with = "crate::replay::bounded::vec::<_, _, MAX_FIXED_HELD_ACTIONS>")
-    )]
     pub(crate) held: Vec<RecordedHeldAction>,
-    #[cfg_attr(
-        all(feature = "serde", feature = "replay"),
-        serde(deserialize_with = "crate::replay::bounded::vec::<_, _, MAX_FIXED_EDGES>")
-    )]
     pub(crate) edges: Vec<ActionEdge>,
-    #[cfg_attr(
-        all(feature = "serde", feature = "replay"),
-        serde(
-            default,
-            deserialize_with = "crate::replay::bounded::vec::<_, _, MAX_FIXED_HELD_ACTIONS>"
-        )
-    )]
     pub(crate) progress: Vec<RecordedActionProgress>,
     // When set, these end-of-tick values exclude relative motion and pulses from `held`.
-    #[cfg_attr(
-        all(feature = "serde", feature = "replay"),
-        serde(default, deserialize_with = "deserialize_continuous")
-    )]
     pub(crate) continuous: Option<Vec<RecordedHeldAction>>,
-    #[cfg_attr(
-        all(feature = "serde", feature = "replay"),
-        serde(
-            default,
-            deserialize_with = "crate::replay::bounded::vec::<_, _, MAX_SEAT_ACTION_MAPS>"
-        )
-    )]
     pub(crate) buffer_discards: Vec<InputSeatId>,
 }
 
+#[cfg(all(feature = "serde", feature = "replay"))]
+impl<'de> serde::Deserialize<'de> for RecordedActions {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename = "RecordedActions")]
+        struct WireActions {
+            #[serde(
+                deserialize_with = "crate::replay::bounded::vec::<_, _, MAX_FIXED_HELD_ACTIONS>"
+            )]
+            held: Vec<RecordedHeldAction>,
+            #[serde(deserialize_with = "crate::replay::bounded::vec::<_, _, MAX_FIXED_EDGES>")]
+            edges: Vec<ActionEdge>,
+            #[serde(
+                default,
+                deserialize_with = "crate::replay::bounded::vec::<_, _, MAX_FIXED_HELD_ACTIONS>"
+            )]
+            progress: Vec<RecordedActionProgress>,
+            // When set, these end-of-tick values exclude relative motion and pulses from `held`.
+            #[serde(default, deserialize_with = "deserialize_continuous")]
+            continuous: Option<Vec<RecordedHeldAction>>,
+            #[serde(
+                default,
+                deserialize_with = "crate::replay::bounded::vec::<_, _, MAX_SEAT_ACTION_MAPS>"
+            )]
+            buffer_discards: Vec<InputSeatId>,
+        }
+
+        let WireActions {
+            held,
+            edges,
+            progress,
+            continuous,
+            buffer_discards,
+        } = WireActions::deserialize(d)?;
+        let mut snapshot =
+            Self::from_parts(held, edges, progress).map_err(serde::de::Error::custom)?;
+        if let Some(values) = continuous {
+            snapshot = snapshot
+                .with_continuous(values)
+                .map_err(serde::de::Error::custom)?;
+        }
+        snapshot
+            .with_buffer_discards(buffer_discards)
+            .map_err(serde::de::Error::custom)
+    }
+}
 #[cfg(all(feature = "serde", feature = "replay"))]
 fn deserialize_continuous<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -269,6 +286,8 @@ impl RecordedActions {
         }
         snapshot.validate()?;
         sort_actions(&mut snapshot.held);
+        // Zero is the implicit baseline. Validate duplicate keys before omission.
+        snapshot.progress.retain(|row| row.3 != 0.0);
         sort_actions(&mut snapshot.progress);
         Ok(snapshot)
     }

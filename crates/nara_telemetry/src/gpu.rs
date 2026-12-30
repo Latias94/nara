@@ -77,11 +77,77 @@ pub struct Completion {
     pub duration: Measurement<u64>,
 }
 type Key = (u64, SubmissionTicket);
+type Epoch = (u64, u64);
+/// A stream reserves space for its own retirement on first use. Closed
+/// adjacent epochs coalesce, even with a long-lived device below them.
+#[derive(Default, Debug)]
+pub struct GpuEpochs {
+    live: std::collections::BTreeSet<Epoch>,
+    retired: std::collections::BTreeMap<Epoch, Epoch>,
+    through: Option<Epoch>,
+}
+impl GpuEpochs {
+    pub fn retired(&self, key: Epoch) -> bool {
+        self.through.is_some_and(|end| key <= end)
+            || self
+                .retired
+                .range(..=key)
+                .next_back()
+                .is_some_and(|(_, end)| key <= *end)
+    }
+    pub fn admit(&mut self, key: Epoch, limit: usize) -> bool {
+        if self.live.contains(&key) {
+            return true;
+        }
+        if self.retired(key) || self.live.len() + self.retired.len() >= limit {
+            return false;
+        }
+        self.live.insert(key)
+    }
+    /// Close one device, or all devices of a completed session.
+    pub fn retire(&mut self, key: Epoch) {
+        if key.1 == u64::MAX {
+            // Ignore duplicate or unknown session exits. They own no reservation.
+            let range = (key.0, 0)..=key;
+            if self.live.range(range.clone()).next().is_none()
+                && self.retired.range(range).next().is_none()
+            {
+                return;
+            }
+            self.live.retain(|k| k.0 != key.0);
+            self.retired.retain(|k, _| k.0 != key.0);
+        } else if !self.live.remove(&key) {
+            return;
+        }
+        let mut start = if key.1 == u64::MAX { (key.0, 0) } else { key };
+        let mut end = key;
+        if let Some((&a, &b)) = self.retired.range(..start).next_back()
+            && b.0 == start.0
+            && b.1.checked_add(1) == Some(start.1)
+        {
+            start = a;
+            self.retired.remove(&a);
+        }
+        if let Some(next) = end.1.checked_add(1)
+            && let Some(b) = self.retired.remove(&(end.0, next))
+        {
+            end = b;
+        }
+        self.retired.insert(start, end);
+        while let Some((&first, &last)) = self.retired.first_key_value() {
+            if self.live.first().is_some_and(|k| *k < first) {
+                break;
+            }
+            self.through = Some(self.through.map_or(last, |e| e.max(last)));
+            self.retired.pop_first();
+        }
+    }
+}
 #[derive(Debug)]
 pub struct SubmissionCorrelator {
     capacity: usize,
     // Serials are issued monotonically per session/device. Completions can arrive in any order.
-    retired_through: Option<(u64, u64)>,
+    epochs: GpuEpochs,
     registered: HashMap<(u64, u64), u64>,
     pending: HashMap<Key, (FrameKey, Vec<u64>)>,
     recent: HashMap<Key, Completion>,
@@ -95,7 +161,7 @@ impl SubmissionCorrelator {
         Self {
             capacity,
             registered: HashMap::new(),
-            retired_through: None,
+            epochs: Default::default(),
             pending: HashMap::new(),
             recent: HashMap::new(),
             order: VecDeque::new(),
@@ -112,7 +178,7 @@ impl SubmissionCorrelator {
     ) -> Measurement<u64> {
         let key = (frame.session_epoch, ticket);
         let stream = (frame.session_epoch, ticket.epoch);
-        if self.retired_through.is_some_and(|end| stream <= end)
+        if self.epochs.retired(stream)
             || self
                 .registered
                 .get(&stream)
@@ -123,7 +189,7 @@ impl SubmissionCorrelator {
         }
         if self.pending.len() >= self.capacity
             || targets.len() > 256
-            || (self.registered.len() >= self.capacity && !self.registered.contains_key(&stream))
+            || !self.epochs.admit(stream, self.capacity)
         {
             self.dropped += 1;
             return Measurement::Overflowed(ReasonCode::SlotExhausted);
@@ -169,18 +235,15 @@ impl SubmissionCorrelator {
     pub fn retire_session(&mut self, session: u64) {
         self.expire_epoch(session, u64::MAX);
     }
-    /// Retire through this session/device in issue order. Late registrations are rejected.
+    /// Retire only the specified device. Other live devices remain independent.
     pub fn expire_epoch(&mut self, session: u64, epoch: u64) {
-        let end = (session, epoch);
-        if self.retired_through.is_some_and(|prior| prior >= end) {
-            return;
-        }
-        self.retired_through = Some(end);
-        self.registered.retain(|&stream, _| stream > end);
+        self.epochs.retire((session, epoch));
+        self.registered
+            .retain(|&stream, _| !self.epochs.retired(stream));
         let mut keys: Vec<_> = self
             .pending
             .keys()
-            .filter(|(s, t)| (*s, t.epoch) <= end)
+            .filter(|(s, t)| self.epochs.retired((*s, t.epoch)))
             .copied()
             .collect();
         keys.sort_unstable_by_key(|&(s, t)| (t, s));
@@ -216,4 +279,52 @@ fn epoch_retirement_prunes_and_orders_pending_tickets() {
             Measurement::Unavailable(_)
         ));
     }
+}
+
+#[test]
+fn older_device_survives_independent_epoch_retirement() {
+    let mut c = SubmissionCorrelator::new(4);
+    let key = FrameKey::default();
+    let old = SubmissionTicket {
+        epoch: 1,
+        serial: 1,
+    };
+    assert_eq!(c.register(key, old, &[]), Measurement::Pending);
+    for epoch in 2..2048 {
+        let ticket = SubmissionTicket { epoch, serial: 1 };
+        assert_eq!(c.register(key, ticket, &[]), Measurement::Pending);
+        c.expire_epoch(0, epoch);
+        assert_eq!(c.drain_completed().next().unwrap().ticket, ticket);
+    }
+    assert_eq!(c.complete(0, old, Measurement::Measured(7)), Some(key));
+    assert_eq!(
+        c.register(key, SubmissionTicket { serial: 2, ..old }, &[]),
+        Measurement::Pending
+    );
+    c.expire_epoch(0, 1);
+    assert!(c.epochs.retired.is_empty());
+}
+
+#[test]
+fn sparse_retirements_backpressure_new_devices_without_displacing_live_streams() {
+    let mut c = SubmissionCorrelator::new(3);
+    let key = FrameKey::default();
+    let ticket = |epoch, serial| SubmissionTicket { epoch, serial };
+    for epoch in [1, 3, 5] {
+        assert_eq!(c.register(key, ticket(epoch, 1), &[]), Measurement::Pending);
+        if epoch != 1 {
+            c.expire_epoch(0, epoch);
+        }
+    }
+    assert_eq!(
+        c.register(key, ticket(6, 1), &[]),
+        Measurement::Overflowed(ReasonCode::SlotExhausted)
+    );
+    assert_eq!(c.register(key, ticket(1, 2), &[]), Measurement::Pending);
+    assert_eq!(
+        c.complete(0, ticket(1, 1), Measurement::Measured(1)),
+        Some(key)
+    );
+    c.expire_epoch(0, 1);
+    assert_eq!(c.register(key, ticket(6, 1), &[]), Measurement::Pending);
 }

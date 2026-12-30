@@ -89,6 +89,7 @@ pub struct WebmDemuxer<R> {
     scale: u64,
     local: ClusterState,
     cue: PendingCue,
+    scan_pts: Option<i64>,
     expected: Option<Cue>,
     metadata: usize,
     pub tracks: Vec<Track>,
@@ -119,6 +120,7 @@ impl<R: Read + Seek> WebmDemuxer<R> {
             scale: 1_000_000,
             local: ClusterState::default(),
             cue: PendingCue::default(),
+            scan_pts: None,
             expected: None,
             metadata: 0,
             tracks: vec![],
@@ -180,6 +182,9 @@ impl<R: Read + Seek> WebmDemuxer<R> {
             id: SEG,
             unknown: false,
         }];
+        self.scan_pts = None;
+        self.cue = PendingCue::default();
+        self.metadata = 0;
         self.expected = Some(c);
         Ok(())
     }
@@ -305,19 +310,28 @@ impl<R: Read + Seek> WebmDemuxer<R> {
                     .iter()
                     .find(|t| t.number == c.track)
                     .ok_or(DemuxError::InvalidCue)?;
-                if t.kind == 1
-                    && !self
-                        .cues
+                if t.kind == 1 {
+                    if self.scan_pts.is_some_and(|last| last > c.pts_us) {
+                        return Err(DemuxError::InvalidCue);
+                    }
+                    self.scan_pts = Some(c.pts_us);
+                    let first = self.cues.partition_point(|x| x.pts_us < c.pts_us);
+                    if let Some(indexed) = self.cues[first..]
                         .iter()
-                        .rev()
                         .take_while(|x| x.pts_us == c.pts_us)
-                        .any(|x| x.track == c.track)
-                {
-                    if self.cues.len() >= self.limits.cues {
-                        return Err(DemuxError::Limit(self.at));
+                        .find(|x| x.track == c.track)
+                    {
+                        return if *indexed == c {
+                            Ok(())
+                        } else {
+                            Err(DemuxError::InvalidCue)
+                        };
                     }
                     if self.cues.last().is_some_and(|x| x.pts_us > c.pts_us) {
                         return Err(DemuxError::InvalidCue);
+                    }
+                    if self.cues.len() >= self.limits.cues {
+                        return Err(DemuxError::Limit(self.at));
                     }
                     self.cues.push(c)
                 }
