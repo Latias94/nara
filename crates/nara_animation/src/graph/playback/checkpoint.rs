@@ -206,6 +206,11 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
                 out.tag(0);
                 crate::checkpoint::clip(w, *handle, out);
             }
+            #[cfg(feature = "skeletal-3d")]
+            AnimationGraphError::FailedSkeletalClip(handle) => {
+                out.tag(2);
+                crate::checkpoint::skeletal_clip(w, *handle, out);
+            }
             e => {
                 out.tag(1);
                 out.text(&e.to_string());
@@ -326,6 +331,13 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
             out.len_prefix(i);
         }
         out.option(self.runtime.as_ref(), |out, r| {
+            // Slot revisions are process-local. Only cache validity affects the next tick.
+            out.flag(
+                r.asset.handle == self.graph
+                    && r.asset.revision
+                        == w.resource::<Assets<AnimationGraph>>()
+                            .slot_revision(self.graph),
+            );
             out.len_prefix(r.nodes.len());
             for node in &r.nodes {
                 match node {
@@ -334,10 +346,21 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
                         handle,
                         play_id,
                         elapsed,
-                        ..
+                        revision,
                     } => {
                         out.tag(if handle.section() == 0 { 1 } else { 5 });
                         handle.encode(w, out);
+                        out.flag(match *handle {
+                            GraphClipHandle::Property(h) => {
+                                w.resource::<Assets<PropertyAnimationClip>>()
+                                    .slot_revision(h)
+                                    == *revision
+                            }
+                            #[cfg(feature = "skeletal-3d")]
+                            GraphClipHandle::Skeletal(h) => w
+                                .get_resource::<Assets<crate::SkeletalClipAsset>>()
+                                .is_some_and(|assets| assets.slot_revision(h) == *revision),
+                        });
                         out.tag(play_id.0 as u8);
                         out.u64(play_id.1);
                         out.duration(*elapsed);
