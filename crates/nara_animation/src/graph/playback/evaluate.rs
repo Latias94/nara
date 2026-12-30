@@ -247,14 +247,14 @@ impl ClipTraversal {
                 )
             }
             _ => {
-                let before = previous.unwrap_or_default();
-                let speed = f64::from(rate);
-                (
-                    before,
-                    before.saturating_add(seconds(span.len().as_secs_f64() * speed)),
-                    speed,
-                    previous.is_none(),
-                )
+                let delta = crate::player::scaled_delta(span.len(), rate);
+                let (before, after) = crate::player::playback_interval(
+                    previous.unwrap_or_default(),
+                    delta,
+                    duration,
+                    mode,
+                );
+                (before, after, f64::from(rate), previous.is_none())
             }
         };
         let mut result = Self {

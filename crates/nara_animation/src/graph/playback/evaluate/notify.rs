@@ -34,23 +34,51 @@ impl Evaluation<'_, '_> {
         }
         self.scratch.notify_scans += work as usize;
 
-        self.scratch.end_windows(self.entity, span.start, |key, _| {
-            key.slot == slot
-                && key.play_id_clock == play_id.0 as u8
-                && key.play_id_seq == play_id.1
-                && (key.config_rev != config_rev || key.window_index >= windows.len())
-        });
-        if windows.is_empty() {
-            return Ok(());
-        }
-        let final_phase = sample_time(after, duration, mode);
         let visible = |scratch: &TickScratch, time| {
             let weight: f64 = scratch.influences.iter().map(|i| i.at(time)).product();
             weight > 0.0 && weight >= self.marker_threshold
         };
+        let starts_visible = visible(self.scratch, span.start);
+        let ends_visible = visible(self.scratch, span.end);
+        let start_phase = sample_time(before, duration, mode);
+        // Reconcile the slot before emitting any new Begin, including on a sync-group seek.
+        self.scratch.end_windows(self.entity, span.start, |key, _| {
+            key.slot == slot
+                && (key.play_id_clock != play_id.0 as u8
+                    || key.play_id_seq != play_id.1
+                    || key.config_rev != config_rev
+                    || !starts_visible
+                    || windows.get(key.window_index).is_none_or(|win| {
+                        start_phase < win.start || start_phase >= win.end.min(duration)
+                    }))
+        });
+        if windows.is_empty() || duration.is_zero() {
+            return Ok(());
+        }
+        let mut exposed = traversal;
+        if starts_visible != ends_visible
+            && let Some(cut) = linear_fade_crossing(&self.scratch.influences, self.marker_threshold)
+        {
+            // Split only the notify traversal. Pose, root motion, and marker clocks stay intact.
+            let cut = cut.clamp(span.start, span.end);
+            let offset = seconds((cut - span.start).as_secs_f64() * traversal.speed);
+            let position = before.saturating_add(offset).min(after);
+            if starts_visible {
+                exposed.after = position;
+                exposed.span.end = cut;
+            } else {
+                exposed.before = position;
+                exposed.span.start = cut;
+            }
+        }
+        let final_phase = sample_time(exposed.after, duration, mode);
         for (window_index, win) in windows.iter().enumerate() {
             if self.scratch.notify_event_order > super::super::NOTIFY_EVENTS_PER_TICK {
                 return Err(AnimationGraphError::NotifyBudgetExceeded.into());
+            }
+            let end = win.end.min(duration);
+            if win.start >= end {
+                continue;
             }
             let key = NotifyWindowKey {
                 slot,
@@ -70,57 +98,53 @@ impl Evaluation<'_, '_> {
                         name: win.name.clone(),
                         phase,
                         clip_time,
-                        normalized_time: notify_normalized_time(clip_time, win.start, win.end),
+                        normalized_time: notify_normalized_time(clip_time, win.start, end),
                     },
                 );
             };
             let mut active = self.scratch.active_notify_windows.contains_key(&key);
             let mut crossed = false;
-            for (u0, p0, p1, forward) in traversal.segments(duration, mode) {
+            for (u0, p0, p1, forward) in exposed.segments(duration, mode) {
                 let time_at = |position: Duration| {
-                    traversal.crossing(
-                        u0 + position
-                            .abs_diff(p0)
-                            .as_nanos()
-                            .min(p1.abs_diff(p0).as_nanos()),
-                    )
+                    traversal
+                        .crossing(
+                            u0 + position
+                                .abs_diff(p0)
+                                .as_nanos()
+                                .min(p1.abs_diff(p0).as_nanos()),
+                        )
+                        .clamp(exposed.span.start, exposed.span.end)
                 };
                 // Entry is inclusive at start on the forward pass and strictly below end on return.
-                let entry = if forward && p0 < win.end && p1 >= win.start {
+                let entry = if forward && p0 < end && p1 >= win.start {
                     Some(p0.max(win.start))
-                } else if !forward && p0 > win.start && p1 < win.end {
-                    Some(p0.min(win.end))
+                } else if !forward && p0 > win.start && p1 < end {
+                    Some(p0.min(end))
                 } else {
                     None
                 };
                 if !active
                     && let Some(at) = entry
-                    && visible(self.scratch, time_at(at))
+                    && (exposed.span.start != span.start || visible(self.scratch, time_at(at)))
                 {
                     emit(self.scratch, time_at(at), AnimNotifyStatePhase::Begin, at);
                     active = true;
                     crossed = true;
                 }
-                if active
-                    && (if forward {
-                        p1 >= win.end
-                    } else {
-                        p1 <= win.start
-                    })
-                {
-                    let exit = if forward { win.end } else { win.start };
+                if active && (if forward { p1 >= end } else { p1 <= win.start }) {
+                    let exit = if forward { end } else { win.start };
                     let at = if forward { exit.max(p0) } else { exit.min(p0) };
                     emit(self.scratch, time_at(at), AnimNotifyStatePhase::End, exit);
                     active = false;
                     crossed = true;
                 }
             }
-            if active && !visible(self.scratch, span.end) {
+            if active && !ends_visible {
                 emit(
                     self.scratch,
-                    span.end,
+                    exposed.span.end,
                     AnimNotifyStatePhase::End,
-                    final_phase.min(win.end),
+                    final_phase.min(end),
                 );
                 active = false;
             }
@@ -132,7 +156,7 @@ impl Evaluation<'_, '_> {
                         play_id,
                         name: win.name.clone(),
                         start: win.start,
-                        end: win.end,
+                        end,
                         last_clip_time: final_phase,
                     })
                     .last_clip_time = final_phase;
@@ -150,6 +174,37 @@ impl Evaluation<'_, '_> {
         }
         Ok(())
     }
+}
+
+// One changing fade multiplied by any number of constant layer or blend weights is linear.
+// Solve on the original fade clock so splitting a tick cannot move the threshold.
+fn linear_fade_crossing(influences: &[Influence], threshold: f64) -> Option<Duration> {
+    let mut scale = 1.0;
+    let mut fade = None;
+    for &influence in influences {
+        match influence {
+            Influence::Constant(weight) => scale *= weight,
+            Influence::Crossfade { from, to, .. } if from == to => scale *= from,
+            Influence::Crossfade {
+                span_start,
+                elapsed,
+                duration,
+                from,
+                to,
+            } if fade.is_none() => {
+                fade = Some((span_start, elapsed, duration, from, to));
+            }
+            _ => return None,
+        }
+    }
+    let (span_start, elapsed, duration, from, to) = fade?;
+    let fraction = ((threshold / scale - from) / (to - from)).clamp(0.0, 1.0);
+    let mut crossing = seconds(duration.as_secs_f64() * fraction);
+    if threshold == 0.0 && from == 0.0 {
+        // A zero threshold still requires positive influence.
+        crossing = Duration::from_nanos(1);
+    }
+    Some(span_start.saturating_add(crossing.saturating_sub(elapsed)))
 }
 
 impl ClipTraversal {
@@ -177,7 +232,7 @@ impl ClipTraversal {
                     start,
                     sample_time(self.before, duration, mode),
                     sample_time(self.after, duration, mode),
-                    true,
+                    mode != PropertyPlaybackMode::PingPong || i.is_multiple_of(2),
                 );
             }
             let base = i * d;

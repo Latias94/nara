@@ -310,6 +310,16 @@ impl SkeletalClipAsset {
         Duration::try_from_secs_f64(self.duration_secs_f64()).unwrap_or(Duration::ZERO)
     }
 
+    // The nanosecond playback clock can round the authored endpoint down by a
+    // fraction of a frame. Preserve the exact last frame for every graph channel.
+    #[cfg(feature = "runtime")]
+    pub(crate) fn phase_time(&self, phase: Duration) -> Result<SampleTime, SampleError> {
+        if !self.is_looping() && self.logical_frames() > 0 && phase >= self.duration() {
+            return Ok(SampleTime::new(self.logical_frames() - 1, 0));
+        }
+        self.sample_time(phase.as_secs_f64())
+    }
+
     /// Converts seconds to a deterministic `prepose::SampleTime`.
     pub fn sample_time(&self, seconds: f64) -> Result<SampleTime, SampleError> {
         sample_time_from_seconds_f64(&self.header, seconds)

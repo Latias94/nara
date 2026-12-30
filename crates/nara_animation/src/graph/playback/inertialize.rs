@@ -247,6 +247,7 @@ impl GraphInertializer {
             slots.translation.is_some() || slots.rotation.is_some() || slots.scale.is_some()
         }));
         if ordered.is_empty() {
+            self.property = None;
             return;
         }
         ordered.sort_unstable_by_key(|(_, slots)| slots.first_binding);

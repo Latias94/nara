@@ -151,7 +151,11 @@ impl Evaluation<'_, '_> {
             let additive = clip.header().additive_mode != prepose::AdditiveMode::None;
             let error =
                 |e: prepose::SampleError| AnimationGraphError::SkeletalSample(e.to_string());
-            let time = clip.sample_time(phase.as_secs_f64()).map_err(error)?;
+            let time = if joint_count > 0 || clip.scalar_count() > 0 {
+                clip.phase_time(phase).map_err(error)?
+            } else {
+                prepose::SampleTime::ZERO
+            };
             for (reference, locals, scalars) in [
                 (false, &mut output.locals, &mut output.scalars),
                 (true, &mut output.ref_locals, &mut output.ref_scalars),

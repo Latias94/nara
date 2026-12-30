@@ -284,7 +284,7 @@ impl RootMotionContext {
                     .as_quat();
                 (t_end, q_end)
             } else {
-                let st = clip.sample_time(time.as_secs_f64()).ok()?;
+                let st = clip.phase_time(time).ok()?;
                 view.sample_root(st).ok()?
             };
             if !translation.is_finite() || !rotation.is_finite() || rotation.length_squared() <= 0.0
