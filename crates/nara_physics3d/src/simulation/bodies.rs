@@ -332,7 +332,10 @@ impl RapierWorld3d {
                     rapier3d::prelude::ActiveHooks::MODIFY_SOLVER_CONTACTS,
                     body_type.is_fixed()
                         && matches!(&collider.spec, ColliderSpec::Compound(parts)
-                            if matches!(parts.parts(), [(_, Collider3d::Cuboid { .. })])),
+                            if parts
+                                .parts()
+                                .iter()
+                                .any(|(_, shape)| matches!(shape, Collider3d::Cuboid { .. }))),
                 );
                 native.set_active_hooks(hooks);
             }

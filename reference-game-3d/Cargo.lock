@@ -3079,6 +3079,7 @@ dependencies = [
  "hodox-cook",
  "nara_asset",
  "nara_core",
+ "nara_gridmap_3d",
  "nara_nav",
  "nara_physics3d",
  "nara_reflect",

@@ -4604,6 +4604,7 @@ dependencies = [
  "nara_asset",
  "nara_core",
  "nara_ecs",
+ "nara_gridmap_3d",
  "nara_input",
  "nara_nav",
  "nara_physics3d",

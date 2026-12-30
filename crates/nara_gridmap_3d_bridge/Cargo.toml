@@ -22,4 +22,6 @@ nara_nav = { workspace = true, optional = true }
 default = []
 render = ["dep:nara_render_data", "dep:nara_render_data_3d"]
 physics = ["dep:nara_physics3d"]
+physics-rapier = ["physics", "nara_physics3d/rapier"]
+physics-baryx = ["physics", "nara_physics3d/baryx"]
 nav = ["dep:nara_nav", "nara_nav/3d"]
