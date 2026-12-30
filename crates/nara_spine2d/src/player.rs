@@ -3,8 +3,11 @@ use nara_app::{
     App, CoreStage, FixedTime, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId,
     RealTime, SimClock, VirtualTime,
 };
+use nara_asset::{
+    AssetLoadSet, AssetServer, AssetSlotRevision, AssetStates, Assets, Handle, image::ImageAsset,
+};
 use nara_ecs::{
-    Component, DetectChangesMut, Entity, Local, Message, MessageWriter, Query, Res,
+    Component, DetectChangesMut, Entity, Local, Message, MessageWriter, Query, Res, ResMut,
     bevy_ecs::{lifecycle::HookContext, world::DeferredWorld},
     schedule::{IntoScheduleConfigs, SystemSet},
 };
@@ -123,6 +126,8 @@ pub struct SpinePlayer {
     pub clock: SimClock,
     frame_clock: Option<(u64, SimClock)>,
     publication: Option<MeshPublication>,
+    source: Option<(Handle<SpineAsset>, Option<AssetSlotRevision>)>,
+    images_bound: bool,
     asset: SpineAsset,
     skeleton: Skeleton,
     state: AnimationState,
@@ -138,6 +143,8 @@ impl SpinePlayer {
             clock,
             frame_clock: None,
             publication: None,
+            source: None,
+            images_bound: false,
             asset,
             skeleton,
             state,
@@ -145,6 +152,44 @@ impl SpinePlayer {
             events: Vec::new(),
         }
     }
+    /// Follow a resident slot, retaining the current pose while the slot is unavailable.
+    /// A reload restores named current tracks and the named skin. Queued commands survive,
+    /// but mix chains and queued entries internal to the previous animation state do not.
+    pub fn with_source_handle(mut self, handle: Handle<SpineAsset>) -> Self {
+        self.source = Some((handle, None));
+        self
+    }
+
+    fn replace_export(&mut self, asset: SpineAsset) -> Result<(), SpineError> {
+        let mut skeleton = Skeleton::new(asset.data().clone());
+        if let Some(skin) = self.skeleton.skin()
+            && asset.data().find_skin(skin.name()).is_some()
+        {
+            skeleton.set_skin(skin.name())?;
+        }
+        let mut state = AnimationState::new(AnimationStateData::new(asset.data().clone()));
+        state.set_time_scale(self.time_scale());
+        for track in self.state.tracks().flatten() {
+            let Some(entry) = track.entry(&self.state) else {
+                continue;
+            };
+            let name = entry.animation().name();
+            if entry.is_empty_animation() || asset.data().find_animation(name).is_none() {
+                continue;
+            }
+            let restored = state.set_animation(entry.track_index(), name, entry.looped())?;
+            restored.set_track_time(&mut state, entry.track_time());
+            restored.set_time_scale(&mut state, entry.time_scale());
+        }
+        // Sample silently so the next tick does not replay events before the restored time.
+        state.try_apply(&mut skeleton)?;
+        skeleton.update_world_transform(Physics::Pose);
+        self.skeleton = skeleton;
+        self.state = state;
+        self.asset = asset;
+        Ok(())
+    }
+
     pub fn asset(&self) -> &SpineAsset {
         &self.asset
     }
@@ -282,6 +327,18 @@ impl Plugin for Spine2dPlugin {
         &DECL
     }
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        app.init_resource::<Assets<SpineAsset>>()?;
+        #[cfg(feature = "binary")]
+        if let Some(server) = app.world().get_resource::<AssetServer>()
+            && !server.loader_registry().contains::<SpineAsset>()
+        {
+            use nara_asset::AssetAppExt;
+            app.register_asset_loader(crate::SpineAssetLoader)?;
+        }
+        app.add_systems(
+            CoreStage::TaskUpdate,
+            sync_sources.after(AssetLoadSet::Publish),
+        )?;
         app.add_message::<SpineEvent>()?
             .add_message::<SpineFailure>()?
             .add_systems(CoreStage::First, latch_clocks)?
@@ -296,6 +353,52 @@ impl Plugin for Spine2dPlugin {
         Ok(())
     }
 }
+fn sync_sources(
+    assets: Res<Assets<SpineAsset>>,
+    mut server: Option<ResMut<AssetServer>>,
+    images: Option<Res<Assets<ImageAsset>>>,
+    states: Option<Res<AssetStates>>,
+    mut players: Query<(Entity, &mut SpinePlayer)>,
+    mut failures: MessageWriter<SpineFailure>,
+) {
+    for (entity, mut player) in &mut players {
+        let changed = player.source.and_then(|(handle, previous)| {
+            let revision = assets.slot_revision(handle);
+            if previous == Some(revision) {
+                return None;
+            }
+            Some((handle, revision, assets.get(handle)?))
+        });
+        if changed.is_none() && (player.images_bound || server.is_none()) {
+            continue;
+        }
+        let asset = changed.map_or(&player.asset, |(_, _, asset)| asset);
+        let same = player.asset.same_export(asset);
+        let candidate = match server.as_deref_mut() {
+            Some(server) => asset.bind_images(|product| {
+                server.get_or_load_product(product, images.as_deref(), states.as_deref())
+            }),
+            None => Ok(asset.clone()),
+        };
+        let result = candidate.and_then(|asset| {
+            if same {
+                player.asset = asset;
+                Ok(())
+            } else {
+                player.replace_export(asset)
+            }
+        });
+        if let Err(error) = result {
+            failures.write(SpineFailure { entity, error });
+            continue;
+        }
+        player.images_bound = server.is_some();
+        if let Some((handle, revision, _)) = changed {
+            player.source = Some((handle, Some(revision)));
+        }
+    }
+}
+
 fn latch_clocks(real: Res<RealTime>, mut players: Query<&mut SpinePlayer>) {
     for mut player in &mut players {
         player.bypass_change_detection().clock_for_frame(real.frame);

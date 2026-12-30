@@ -116,6 +116,8 @@ suffix_table! {
         MATERIAL_2D_IMPORTER = "nara.material-2d", MATERIAL_2D_EXTENSIONS = &["mat2d.ron"], Direct(Material2d), RequireCooked;
         MATERIAL_3D_IMPORTER = "nara.material-3d", MATERIAL_3D_EXTENSIONS = &["mat3d.ron"], Imported(NpakEntryKind::Material3d), RequireCooked;
         TILESET_IMPORTER = "nara.tileset", TILESET_EXTENSIONS = &["tileset.ron"], Direct(TileSet), RequireCooked;
+        SPINE_IMPORTER = "nara.spine2d", SPINE_EXTENSIONS = &["spine.json", "skel"], Imported(Spine2d), RequireCooked;
+        SPINE_ATLAS_IMPORTER = "nara.spine2d-atlas", SPINE_ATLAS_EXTENSIONS = &["atlas"], NoProduct, RequireCooked;
         ASEPRITE_IMPORTER = "nara.aseprite", ASEPRITE_EXTENSIONS = &["ase", "aseprite", "aseprite.json"], Imported(SpriteAnimation), RequireCooked;
         TILED_IMPORTER = "nara.tiled", TILED_EXTENSIONS = &["tmx", "tmj", "tiled.json"], Imported(TileSet), RequireCooked;
         TILED_TILESET_IMPORTER = "nara.tiled-tileset", TILED_TILESET_EXTENSIONS = &["tsx"], NoProduct, RequireCooked;

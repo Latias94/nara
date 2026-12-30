@@ -77,6 +77,8 @@ pub enum NpakEntryKind {
     Gameplay,
     /// A validated, cooked compute shader WGSL bundle compiled from `.compute.wesl` or `.compute.wgsl`.
     ComputeShader,
+    /// A binary skeleton, atlas and page bindings encoded as NSPN.
+    Spine2d,
     /// An extension-defined wire tag with [`CUSTOM_TAG_BIT`] set.
     Custom(u64),
 }
@@ -178,6 +180,7 @@ impl NpakEntryKind {
             Self::Gameplay => 38,
             // Tag 39 is intentionally reserved by the G6 wire-tag contract.
             Self::ComputeShader => 40,
+            Self::Spine2d => 41,
             Self::Custom(tag) => tag | CUSTOM_TAG_BIT,
         }
     }
@@ -235,6 +238,7 @@ impl NpakEntryKind {
             38 => Some(Self::Gameplay),
             // Tag 39 is intentionally reserved by the G6 wire-tag contract.
             40 => Some(Self::ComputeShader),
+            41 => Some(Self::Spine2d),
             _ => Self::custom_raw(tag),
         }
     }
@@ -280,6 +284,7 @@ impl NpakEntryKind {
             Self::Video => "video",
             Self::Gameplay => "gameplay",
             Self::ComputeShader => "compute_shader",
+            Self::Spine2d => "spine2d",
             Self::Custom(_) => return None,
         })
     }
@@ -327,6 +332,7 @@ impl NpakEntryKind {
             "video" => Self::Video,
             "gameplay" => Self::Gameplay,
             "compute_shader" => Self::ComputeShader,
+            "spine2d" => Self::Spine2d,
             _ => return None,
         })
     }

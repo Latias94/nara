@@ -2719,6 +2719,10 @@ def check_gameplay_sources(root=Path(".")):
         "40=>Some(Self::ComputeShader),",
         'Self::ComputeShader=>"compute_shader",',
         '"compute_shader"=>Self::ComputeShader,',
+        "Self::Spine2d=>41,",
+        "41=>Some(Self::Spine2d),",
+        'Self::Spine2d=>"spine2d",',
+        '"spine2d"=>Self::Spine2d,',
     ):
         if kind.count(arm) != 1:
             raise SystemExit(f"G6 built-in kind missing or duplicated: {arm}")
@@ -2726,13 +2730,14 @@ def check_gameplay_sources(root=Path(".")):
     arms = decoder.partition("matchtag{")[2].removesuffix(",").split(",")
     tags = [int(match[1]) for arm in arms if (match := re.fullmatch(r"(\d+)=>Some\(Self::\w+\)", arm))]
     custom = "iftag&CUSTOM_TAG_BIT!=0{Some(Self::Custom(tag))}else{None}"
-    expected_tags = [*range(1, 39), 40]
+    expected_tags = [*range(1, 39), 40, 41]
     if (sorted(tags) != expected_tags or "38=>Some(Self::Gameplay)" not in arms or
             "40=>Some(Self::ComputeShader)" not in arms or
+            "41=>Some(Self::Spine2d)" not in arms or
             len(arms) != len(tags) + 1 or arms[-1] != "_=>Self::custom_raw(tag)" or
-            kind.count("=>38,") != 1 or kind.count("=>40,") != 1 or
+            any(kind.count(f"=>{tag},") != 1 for tag in (38, 40, 41)) or
             "constCUSTOM_TAG_BIT:u64=1u64<<63;" not in kind or custom not in kind):
-        raise SystemExit("G6 built-in tags must be 1..38 and 40 with 39 reserved")
+        raise SystemExit("G6 built-in tags must be 1..38, 40 and 41 with 39 reserved")
     rules = compact(ASSET_CLASSIFICATION).partition("suffix_table!{importers{")[2]
     expected = ('GAMEPLAY_IMPORTER="nara.gameplay",GAMEPLAY_EXTENSIONS=&["gameplay.ron"],'
                 'Imported(Gameplay),RequireCooked;')

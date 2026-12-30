@@ -6,7 +6,7 @@ fn default_product_limits_apply_only_to_ai_and_gameplay() {
     for kind in [AiBundle, Gameplay] {
         assert_eq!(kind.default_max_product_bytes(), Some(16 * 1024 * 1024));
     }
-    for kind in (1..=40)
+    for kind in (1..=41)
         .filter_map(NpakEntryKind::from_wire)
         .chain([Custom(CUSTOM_TAG_BIT)])
     {
@@ -59,9 +59,11 @@ fn built_in_wire_tags_remain_stable() {
         Video,
         Gameplay,
     ];
-    let builtin: Vec<(u64, NpakEntryKind)> =
-        (1..=38).zip(builtin).chain([(40, ComputeShader)]).collect();
-    assert_eq!(builtin.len(), 39);
+    let builtin: Vec<(u64, NpakEntryKind)> = (1..=38)
+        .zip(builtin)
+        .chain([(40, ComputeShader), (41, Spine2d)])
+        .collect();
+    assert_eq!(builtin.len(), 40);
     let mut names = std::collections::BTreeSet::new();
     for (tag, kind) in builtin {
         assert_eq!(kind.to_wire(), tag);
@@ -108,6 +110,7 @@ fn built_in_wire_tags_remain_stable() {
         (Video, "video"),
         (Gameplay, "gameplay"),
         (ComputeShader, "compute_shader"),
+        (Spine2d, "spine2d"),
     ] {
         assert_eq!(kind.builtin_name(), Some(name));
         assert_eq!(kind.to_string(), name);
@@ -199,6 +202,8 @@ fn graphs_ai_and_video_require_import_before_delivery() {
             ASEPRITE_IMPORTER,
             NpakEntryKind::SpriteAnimation,
         ),
+        ("spine.json", SPINE_IMPORTER, NpakEntryKind::Spine2d),
+        ("skel", SPINE_IMPORTER, NpakEntryKind::Spine2d),
         ("tmx", TILED_IMPORTER, NpakEntryKind::TileSet),
         ("ai.ron", AI_IMPORTER, NpakEntryKind::AiBundle),
         ("gameplay.ron", GAMEPLAY_IMPORTER, NpakEntryKind::Gameplay),
@@ -256,5 +261,30 @@ fn map_companions_cannot_be_shipped_raw_or_selected_as_primary_products() {
         );
         assert!(requires_cooked_importer(&path));
         assert_eq!(authoring_importer_primary_kind(importer), None);
+    }
+}
+
+#[test]
+fn spine_and_fret_atlases_have_distinct_roles() {
+    use crate::classification::*;
+    for (name, suffix, importer, primary_kind) in [
+        ("hero.atlas", "atlas", "nara.spine2d-atlas", None),
+        (
+            "ui.atlas.json",
+            "atlas.json",
+            "nara.fret-atlas",
+            Some(NpakEntryKind::FretAtlas),
+        ),
+    ] {
+        let path = crate::AssetSourcePath::new(name).unwrap();
+        assert_eq!(
+            classify_authoring_suffix(&path),
+            Some(SuffixClassification::Importer {
+                suffix,
+                importer,
+                primary_kind
+            })
+        );
+        assert!(requires_cooked_importer(&path));
     }
 }

@@ -1,4 +1,4 @@
-//! Targeted sidecar creation for dropped sprites and maps. General discovery belongs
+//! Targeted sidecar creation for dropped sprites, rigs and maps. General discovery belongs
 //! to check --fix. Inspection and capture must remain read-only.
 
 use std::{
@@ -19,7 +19,9 @@ use crate::{
 };
 
 pub(super) fn automatic(id: &str) -> bool {
-    id == nara_asset::SPRITE_ANIMATION_IMPORTER || Format::for_id(id).is_some()
+    id == nara_asset::SPRITE_ANIMATION_IMPORTER
+        || Format::for_id(id).is_some()
+        || (cfg!(feature = "spine2d") && id == nara_asset::SPINE_IMPORTER)
 }
 
 fn merge_companion_role(
@@ -63,11 +65,12 @@ pub(super) fn admit(
         let Some(id) = registry.importer_for_path(path) else {
             continue;
         };
-        if cfg!(feature = "2d")
+        if (cfg!(feature = "2d")
             && matches!(
                 id,
                 nara_asset::TILED_TILESET_IMPORTER | nara_asset::LDTK_LEVEL_IMPORTER
-            )
+            ))
+            || (cfg!(feature = "spine2d") && id == nara_asset::SPINE_ATLAS_IMPORTER)
         {
             // Source-only companions need a stable identity for dependency_io, never a delivery root.
             pending.insert(path.clone(), (id, "()"));
@@ -101,6 +104,15 @@ pub(super) fn admit(
         });
         let scope = AssetPathScope::under(session.asset_root().clone());
         let mut referenced: BTreeMap<AssetSourcePath, CompanionImageRole> = BTreeMap::new();
+        let mut register = |relative: &AssetSourcePath, role| {
+            let image = session.asset_root().joined(relative);
+            if images.contains(&image) {
+                referenced
+                    .entry(image)
+                    .and_modify(|existing| *existing = merge_companion_role(*existing, role))
+                    .or_insert(role);
+            }
+        };
         for (path, format, meta) in existing {
             let Some(entry) = scope.relative_path(path) else {
                 continue;
@@ -131,13 +143,31 @@ pub(super) fn admit(
                 source,
             })?;
             for (relative, role) in relatives {
-                let image = session.asset_root().joined(&relative);
-                if images.contains(&image) {
-                    referenced
-                        .entry(image)
-                        .and_modify(|existing| *existing = merge_companion_role(*existing, role))
-                        .or_insert(role);
-                }
+                register(&relative, role);
+            }
+        }
+        #[cfg(feature = "spine2d")]
+        for record in scan.database.records() {
+            let Some(meta) = record
+                .meta()
+                .filter(|meta| meta.importer() == nara_asset::SPINE_IMPORTER)
+            else {
+                continue;
+            };
+            let ctx = nara_asset::ImportContext::new(meta, "discovery")
+                .with_project_source(&project, scope.clone());
+            let Some(io) = ctx.dependency_io() else {
+                continue;
+            };
+            let export =
+                crate::import_spine2d::export(&ctx, &io).map_err(|error| AssetScanError::Io {
+                    operation: "read Spine atlas for",
+                    path: record.path().as_str().into(),
+                    source: io::Error::other(error),
+                })?;
+            for page in export.pages {
+                register(&page.texture, CompanionImageRole::Albedo);
+                register(&page.normal, CompanionImageRole::NormalMap);
             }
         }
         pending.extend(

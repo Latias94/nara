@@ -16,6 +16,8 @@ pub mod fret;
 pub mod heightfield;
 pub mod image;
 pub mod model;
+pub mod spine2d;
+pub use spine2d::{CookedSpine2d, CookedSpineError, CookedSpinePage};
 mod texture_ref;
 pub mod tilemap;
 pub mod vfx;

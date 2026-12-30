@@ -696,6 +696,12 @@ pub(crate) fn stock_importers() -> Result<&'static ImporterRegistry, ImportError
         return Ok(registry);
     }
     let registry = assets::importers::registry()?;
+    #[cfg(feature = "spine2d")]
+    let registry = {
+        let mut registry = registry;
+        registry.register(crate::import_spine2d::Spine2dImporter)?;
+        registry
+    };
     Ok(STOCK.get_or_init(|| registry))
 }
 
