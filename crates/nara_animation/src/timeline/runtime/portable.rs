@@ -37,8 +37,12 @@ pub enum TimelinePortableError {
 pub struct TimelinePortableSnapshot {
     catalog: BTreeMap<AssetId, [u8; 32]>,
     players: BTreeMap<Key, Player>,
+    // Standalone bindings can outlive a removed TimelinePlayer and resolve targets upon re-attach.
+    bindings: BTreeMap<Key, Bindings>,
     // Cleanup may still own claims from a replaced or removed player.
     runtime: BTreeMap<Key, (AssetId, bool)>,
+    // Tracks replaced/discarded players even after Once completion pruned runtime.players.
+    discarded: BTreeSet<Key>,
     claims: BTreeMap<Key, Claims>,
     tick: u64,
     events: Vec<Event>,
@@ -60,7 +64,6 @@ struct Player {
     cursor: Option<Cursor>,
     seek: Option<Seek>,
     error: Option<TimelinePlaybackError>,
-    bindings: Option<Bindings>,
 }
 struct Bindings {
     entities: BTreeMap<EntityUuid, Key>,
@@ -97,6 +100,14 @@ fn players(world: &World) -> impl Iterator<Item = (Entity, &TimelinePlayer)> {
         .iter()
         .flat_map(|a| a.entities())
         .filter_map(|row| Some((row.id(), world.get::<TimelinePlayer>(row.id())?)))
+}
+
+fn bindings_entities(world: &World) -> impl Iterator<Item = (Entity, &TimelineBindings)> {
+    world
+        .archetypes()
+        .iter()
+        .flat_map(|a| a.entities())
+        .filter_map(|row| Some((row.id(), world.get::<TimelineBindings>(row.id())?)))
 }
 
 fn source(world: &World, e: Entity) -> Result<EntityUuid> {
@@ -163,23 +174,6 @@ impl TimelinePortableSnapshot {
             if p.clock != SimClock::Fixed {
                 return Err(Error::NotStrict);
             }
-            let bindings = world
-                .get::<TimelineBindings>(e)
-                .map(|b| -> Result<_> {
-                    Ok(Bindings {
-                        entities: b
-                            .entities
-                            .iter()
-                            .map(|(&id, &e)| Ok((id, key(e)?)))
-                            .collect::<Result<_>>()?,
-                        named: b
-                            .named
-                            .iter()
-                            .map(|(name, &e)| Ok((name.clone(), key(e)?)))
-                            .collect::<Result<_>>()?,
-                    })
-                })
-                .transpose()?;
             saved.insert(
                 key(e)?,
                 Player {
@@ -198,14 +192,40 @@ impl TimelinePortableSnapshot {
                     cursor: p.cursor,
                     seek: p.seek,
                     error: p.error.clone(),
-                    bindings,
                 },
             );
         }
-        let discarded = &world.resource::<DiscardedPlayers>().0;
+        let mut saved_bindings = BTreeMap::new();
+        for (e, b) in bindings_entities(world) {
+            saved_bindings.insert(
+                key(e)?,
+                Bindings {
+                    entities: b
+                        .entities
+                        .iter()
+                        .map(|(&id, &target)| Ok((id, key(target)?)))
+                        .collect::<Result<_>>()?,
+                    named: b
+                        .named
+                        .iter()
+                        .map(|(name, &target)| Ok((name.clone(), key(target)?)))
+                        .collect::<Result<_>>()?,
+                },
+            );
+        }
+        let discarded_entities = &world.resource::<DiscardedPlayers>().0;
         let mut live = BTreeMap::new();
         for (&e, p) in &runtime.players {
-            live.insert(key(e)?, (asset(p.timeline)?, discarded.contains(&e)));
+            live.insert(
+                key(e)?,
+                (asset(p.timeline)?, discarded_entities.contains(&e)),
+            );
+        }
+        let mut discarded = BTreeSet::new();
+        for &e in discarded_entities {
+            if world.get_entity(e).is_ok() {
+                discarded.insert(key(e)?);
+            }
         }
         let mut claims = BTreeMap::new();
         let fixed = runtime.players.keys().copied().collect();
@@ -233,7 +253,9 @@ impl TimelinePortableSnapshot {
         let snapshot = Self {
             catalog,
             players: saved,
+            bindings: saved_bindings,
             runtime: live,
+            discarded,
             claims,
             tick: outputs.tick(),
             events,
@@ -281,24 +303,6 @@ impl TimelinePortableSnapshot {
             if source(world, e)? != p.source {
                 return Err(Error::Entity);
             }
-            let bindings = p
-                .bindings
-                .as_ref()
-                .map(|b| -> Result<_> {
-                    Ok(TimelineBindings {
-                        entities: b
-                            .entities
-                            .iter()
-                            .map(|(&id, &k)| Ok((id, entity(k)?)))
-                            .collect::<Result<_>>()?,
-                        named: b
-                            .named
-                            .iter()
-                            .map(|(name, &k)| Ok((name.clone(), entity(k)?)))
-                            .collect::<Result<_>>()?,
-                    })
-                })
-                .transpose()?;
             let revision = p.revision.map(|id| {
                 let h = resolved[&id];
                 (h, assets(world).slot_revision(h))
@@ -314,26 +318,42 @@ impl TimelinePortableSnapshot {
             }
             restored.insert(
                 e,
-                (
-                    TimelinePlayer {
-                        timeline: resolved[&p.timeline],
-                        incarnation: p.incarnation,
-                        clock: SimClock::Fixed,
-                        fixed: p.fixed,
-                        rate: p.rate,
-                        ordinals: p.ordinals.clone(),
-                        state: p.state,
-                        time_secs: p.time_secs,
-                        speed: p.speed,
-                        loop_mode: p.loop_mode,
-                        sampling: p.sampling,
-                        revision,
-                        cursor: p.cursor,
-                        seek: p.seek,
-                        error: p.error.clone(),
-                    },
-                    bindings,
-                ),
+                TimelinePlayer {
+                    timeline: resolved[&p.timeline],
+                    incarnation: p.incarnation,
+                    clock: SimClock::Fixed,
+                    fixed: p.fixed,
+                    rate: p.rate,
+                    ordinals: p.ordinals.clone(),
+                    state: p.state,
+                    time_secs: p.time_secs,
+                    speed: p.speed,
+                    loop_mode: p.loop_mode,
+                    sampling: p.sampling,
+                    revision,
+                    cursor: p.cursor,
+                    seek: p.seek,
+                    error: p.error.clone(),
+                },
+            );
+        }
+        let mut restored_bindings = BTreeMap::new();
+        for (&key, b) in &self.bindings {
+            let e = entity(key)?;
+            restored_bindings.insert(
+                e,
+                TimelineBindings {
+                    entities: b
+                        .entities
+                        .iter()
+                        .map(|(&id, &k)| Ok((id, entity(k)?)))
+                        .collect::<Result<_>>()?,
+                    named: b
+                        .named
+                        .iter()
+                        .map(|(name, &k)| Ok((name.clone(), entity(k)?)))
+                        .collect::<Result<_>>()?,
+                },
             );
         }
         let mut runtime = BTreeMap::new();
@@ -353,6 +373,9 @@ impl TimelinePortableSnapshot {
                     activations: BTreeSet::new(),
                 },
             );
+        }
+        for &key in &self.discarded {
+            discarded.insert(entity(key)?);
         }
         let mut claims = ActivationSnapshot(BTreeMap::new());
         for (&key, c) in &self.claims {
@@ -387,24 +410,26 @@ impl TimelinePortableSnapshot {
                 event.restore(world, resolved[&event.timeline], &mut entity, &mut budget)?;
             outputs.events.push((event.id, output));
         }
-        let stale: Vec<_> = players(world)
+        let stale_players: Vec<_> = players(world)
             .map(|(e, _)| e)
             .filter(|e| !restored.contains_key(e))
             .collect();
+        let stale_bindings: Vec<_> = bindings_entities(world)
+            .map(|(e, _)| e)
+            .filter(|e| !restored_bindings.contains_key(e))
+            .collect();
         // Commit. Replacing components runs discard hooks, so restore the queue last.
-        for e in stale {
-            world
-                .entity_mut(e)
-                .remove::<(TimelinePlayer, TimelineBindings)>();
+        for e in stale_players {
+            world.entity_mut(e).remove::<TimelinePlayer>();
         }
-        for (e, (p, b)) in restored {
-            let mut row = world.entity_mut(e);
-            row.insert(p);
-            if let Some(b) = b {
-                row.insert(b);
-            } else {
-                row.remove::<TimelineBindings>();
-            }
+        for e in stale_bindings {
+            world.entity_mut(e).remove::<TimelineBindings>();
+        }
+        for (e, p) in restored {
+            world.entity_mut(e).insert(p);
+        }
+        for (e, b) in restored_bindings {
+            world.entity_mut(e).insert(b);
         }
         world.resource_scope(|world, mut state: Mut<TimelineRuntime>| {
             state.players = runtime;

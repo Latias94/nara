@@ -932,10 +932,24 @@ fn descriptor_identity_includes_kind_even_for_the_same_resource_type() {
 
 #[test]
 fn update_display_frame_advances_presentation_without_mutating_fixed_clock() {
-    use crate::{RealTime, RuntimeTimeSettings, VirtualTime};
+    use crate::{CoreStage, FixedTime, RealTime, RenderTime, RuntimeTimeSettings, VirtualTime};
+    use nara_ecs::{DetectChanges, Res, ResMut};
     use std::time::Duration;
 
+    #[derive(Resource, Default)]
+    struct FixedChangedCount(u32);
+
     let mut app = App::new();
+    app.init_resource::<FixedChangedCount>().unwrap();
+    app.add_systems(
+        CoreStage::Update,
+        |fixed: Res<FixedTime>, mut count: ResMut<FixedChangedCount>| {
+            if fixed.is_changed() {
+                count.0 += 1;
+            }
+        },
+    )
+    .unwrap();
     let step = Duration::from_millis(16);
     app.step_fixed(step).unwrap();
     let fixed_before = app.capture_fixed_clock().unwrap();
@@ -947,6 +961,18 @@ fn update_display_frame_advances_presentation_without_mutating_fixed_clock() {
     assert_eq!(app.capture_fixed_clock().unwrap(), fixed_before);
     assert_eq!(app.world().resource::<RealTime>().delta, step);
     assert_eq!(app.world().resource::<VirtualTime>().delta, step);
+    assert_eq!(
+        app.world()
+            .resource::<RenderTime>()
+            .fixed()
+            .steps_this_frame(),
+        0
+    );
+    assert_eq!(
+        app.world().resource::<RenderTime>().fixed().delta(),
+        Duration::ZERO
+    );
+    let changed_after_first = app.world().resource::<FixedChangedCount>().0;
 
     app.world_mut()
         .unwrap()
@@ -957,11 +983,30 @@ fn update_display_frame_advances_presentation_without_mutating_fixed_clock() {
     assert_eq!(scaled.status.fixed_steps, 0);
     assert_eq!(scaled.status.virtual_delta, Duration::from_millis(8));
     assert_eq!(app.capture_fixed_clock().unwrap(), fixed_before);
+    assert_eq!(
+        app.world().resource::<FixedChangedCount>().0,
+        changed_after_first,
+        "presentation frames must not mark FixedTime as changed"
+    );
 
+    // Sub-nanosecond fractional remainder accumulates across split display frames and pauses.
+    let virtual_before_frac = app.world().resource::<VirtualTime>().elapsed;
+    let half_a = app
+        .update_display_frame(Duration::from_nanos(1), false)
+        .unwrap();
+    assert_eq!(half_a.status.virtual_delta, Duration::ZERO);
     let paused = app.update_display_frame(step, true).unwrap();
     assert_eq!(paused.status.fixed_steps, 0);
     assert_eq!(paused.status.virtual_delta, Duration::ZERO);
     assert!(paused.status.simulation_paused);
+    let half_b = app
+        .update_display_frame(Duration::from_nanos(1), false)
+        .unwrap();
+    assert_eq!(half_b.status.virtual_delta, Duration::from_nanos(1));
+    assert_eq!(
+        app.world().resource::<VirtualTime>().elapsed,
+        virtual_before_frac + Duration::from_nanos(1)
+    );
     assert_eq!(app.capture_fixed_clock().unwrap(), fixed_before);
 
     app.world_mut()
@@ -973,4 +1018,8 @@ fn update_display_frame_advances_presentation_without_mutating_fixed_clock() {
     assert_eq!(policy_paused.status.virtual_delta, Duration::ZERO);
     assert!(policy_paused.status.simulation_paused);
     assert_eq!(app.capture_fixed_clock().unwrap(), fixed_before);
+    assert_eq!(
+        app.world().resource::<FixedChangedCount>().0,
+        changed_after_first
+    );
 }

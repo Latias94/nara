@@ -55,6 +55,7 @@ impl TimelinePortableSnapshot {
         }
         for (&key, &(asset, discarded)) in &self.runtime {
             check(discarded || self.players.contains_key(&key))?;
+            check(!discarded || self.discarded.contains(&key))?;
             referenced.insert(asset);
         }
         for c in self.claims.values() {
@@ -80,9 +81,7 @@ impl TimelinePortableSnapshot {
                 check(later == id.repeat_crossing_ordinal + 1)?;
             } else if let Some(p) = self.players.get(&e.player) {
                 check(p.source == id.source)?;
-                if p.incarnation == id.incarnation
-                    && !self.runtime.get(&e.player).is_some_and(|r| r.1)
-                {
+                if p.incarnation == id.incarnation && !self.discarded.contains(&e.player) {
                     check(
                         p.ordinals
                             .get(&pair)
@@ -108,12 +107,21 @@ impl TimelinePortableSnapshot {
             w.put_bytes(k)?;
             p.write(w)
         })?;
+        put_map(&mut w, &self.bindings, |w, k, b| {
+            w.put_bytes(k)?;
+            b.write(w)
+        })?;
         put_map(&mut w, &self.runtime, |w, k, &(asset, discarded)| {
             w.put_bytes(k)?;
             put_asset(w, asset)?;
             w.put_bool(discarded)?;
             Ok(())
         })?;
+        check(self.discarded.len() <= MAX_ROWS)?;
+        w.put_len_u32(self.discarded.len())?;
+        for k in &self.discarded {
+            w.put_bytes(k)?;
+        }
         put_map(&mut w, &self.claims, |w, k, c| {
             w.put_bytes(k)?;
             w.put_bool(c.original)?;
@@ -144,8 +152,15 @@ impl TimelinePortableSnapshot {
         let mut r = Reader::new(payload);
         r.expect_header(MAGIC, VERSION)?;
         let catalog = map(&mut r, 48, |r| Ok((asset(r)?, r.array()?)))?;
-        let players = map(&mut r, 49, |r| Ok((r.array()?, Player::read(r)?)))?;
+        let players = map(&mut r, 48, |r| Ok((r.array()?, Player::read(r)?)))?;
+        let bindings = map(&mut r, 25, |r| Ok((r.array()?, Bindings::read(r)?)))?;
         let runtime = map(&mut r, 34, |r| Ok((r.array()?, (asset(r)?, r.bool()?))))?;
+        let mut discarded = BTreeSet::new();
+        for _ in 0..r.checked_count(MAX_ROWS, 17)? {
+            let k = r.array()?;
+            check(discarded.last().is_none_or(|last| last < &k))?;
+            discarded.insert(k);
+        }
         let claims = map(&mut r, 24, |r| {
             let k = r.array()?;
             Ok((
@@ -175,7 +190,9 @@ impl TimelinePortableSnapshot {
         let snapshot = Self {
             catalog,
             players,
+            bindings,
             runtime,
+            discarded,
             claims,
             tick,
             events,
@@ -333,19 +350,6 @@ impl Player {
             w.put_bool(s.fire_events)?;
         }
         put_error(w, self.error.as_ref())?;
-        w.put_bool(self.bindings.is_some())?;
-        if let Some(b) = &self.bindings {
-            put_map(w, &b.entities, |w, id, key| {
-                w.put_bytes(id.as_uuid().as_bytes())?;
-                w.put_bytes(key)?;
-                Ok(())
-            })?;
-            put_map(w, &b.named, |w, name, key| {
-                w.put_str_u32(name, MAX_TEXT_BYTES)?;
-                w.put_bytes(key)?;
-                Ok(())
-            })?;
-        }
         Ok(())
     }
     fn read(r: &mut Reader<'_>) -> Result<Self> {
@@ -409,16 +413,30 @@ impl Player {
                 None
             },
             error: read_error(r)?,
-            bindings: if r.bool()? {
-                Some(Bindings {
-                    entities: map(r, 33, |r| Ok((uuid(r)?, r.array()?)))?,
-                    named: map(r, 21, |r| {
-                        Ok((r.str_u32(MAX_TEXT_BYTES)?.to_owned(), r.array()?))
-                    })?,
-                })
-            } else {
-                None
-            },
+        })
+    }
+}
+
+impl Bindings {
+    fn write(&self, w: &mut Writer) -> Result<()> {
+        put_map(w, &self.entities, |w, id, key| {
+            w.put_bytes(id.as_uuid().as_bytes())?;
+            w.put_bytes(key)?;
+            Ok(())
+        })?;
+        put_map(w, &self.named, |w, name, key| {
+            w.put_str_u32(name, MAX_TEXT_BYTES)?;
+            w.put_bytes(key)?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+    fn read(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            entities: map(r, 33, |r| Ok((uuid(r)?, r.array()?)))?,
+            named: map(r, 21, |r| {
+                Ok((r.str_u32(MAX_TEXT_BYTES)?.to_owned(), r.array()?))
+            })?,
         })
     }
 }

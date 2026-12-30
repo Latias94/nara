@@ -173,6 +173,7 @@ fn host(
             reconciler: AudioRollbackReconciler::default(),
             mixer: AudioMixer::mock().unwrap(),
             clips,
+            anchor_floor: 0,
             saw_confirmed_only_deferred: false,
             saw_nonzero_pcm: false,
         })
@@ -207,6 +208,7 @@ struct AudioPresentation {
     reconciler: AudioRollbackReconciler,
     mixer: AudioMixer,
     clips: Assets<AudioClip>,
+    anchor_floor: u64,
     saw_confirmed_only_deferred: bool,
     saw_nonzero_pcm: bool,
 }
@@ -215,6 +217,7 @@ impl AudioPresentation {
     fn reset_at_anchor(&mut self, anchor_frame: u64) {
         self.reconciler = AudioRollbackReconciler::default();
         self.mixer = AudioMixer::mock().unwrap();
+        self.anchor_floor = anchor_frame;
         self.saw_nonzero_pcm = false;
         if anchor_frame > 0 {
             self.reconciler
@@ -227,6 +230,14 @@ impl AudioPresentation {
         &mut self,
         observations: Vec<nara_net::rollback::StepObservation<Vec<AudioCueIntent>>>,
     ) {
+        for observation in &observations {
+            assert!(
+                observation.tick.completed_tick.0 >= self.anchor_floor,
+                "stale pre-anchor audio observation {:?} delivered after anchor {}",
+                observation.tick,
+                self.anchor_floor
+            );
+        }
         let confirmed = self.reconciler.snapshot().confirmed_tick;
         let observations: Vec<_> = observations
             .into_iter()
@@ -257,6 +268,7 @@ impl AudioPresentation {
                 .iter()
                 .any(|cue| cue.key == KEY_CONFIRMED_ONLY)
         });
+        let admissions_before = self.reconciler.snapshot().admissions;
         for observation in observations {
             let tick = observation.tick.completed_tick.0;
             self.reconciler
@@ -268,21 +280,28 @@ impl AudioPresentation {
         self.reconciler
             .finish_replay_batch(&mut self.mixer, &self.clips)
             .unwrap();
-        if saw_confirmed_only_in_batch && confirmed.is_none_or(|c| c < KEY_CONFIRMED_ONLY.sim_tick)
-        {
-            assert_eq!(
-                self.reconciler.physical_starts(KEY_CONFIRMED_ONLY),
-                0,
-                "ConfirmedOnly cue must not start speculatively before settlement"
-            );
-            self.saw_confirmed_only_deferred = true;
-        }
-        if has_speculative_audio {
+        if has_speculative_audio || saw_confirmed_only_in_batch {
             let mut pcm = [0.; 256];
             assert!(self.mixer.render_mock_pcm(&mut pcm));
             if pcm.iter().any(|sample| sample.abs() > 1e-6) {
                 self.saw_nonzero_pcm = true;
             }
+        }
+        if saw_confirmed_only_in_batch && confirmed.is_none_or(|c| c < KEY_CONFIRMED_ONLY.sim_tick)
+        {
+            if !has_speculative_audio {
+                assert_eq!(
+                    self.reconciler.snapshot().admissions,
+                    admissions_before,
+                    "ConfirmedOnly cue must not be admitted before settlement"
+                );
+            }
+            assert_eq!(
+                self.reconciler.physical_starts(KEY_CONFIRMED_ONLY),
+                0,
+                "ConfirmedOnly cue must not start speculatively even after PCM render"
+            );
+            self.saw_confirmed_only_deferred = true;
         }
     }
     fn settle(&mut self, tick: u64) {
@@ -328,10 +347,13 @@ impl AudioPresentation {
             after.cancelled >= 1 && after.grace_fades >= 1,
             "expected delayed vault toggle rollback to cancel speculative alarm via grace fade, stats={after:?}"
         );
-        assert!(
-            self.reconciler
-                .voice(KEY_ALARM)
-                .is_none_or(|shot| shot.state() == nara_audio::PlaybackState::Stopped),
+        let alarm_shot = self
+            .reconciler
+            .voice(KEY_ALARM)
+            .expect("started cancelled alarm voice must remain tracked in ledger");
+        assert_eq!(
+            alarm_shot.state(),
+            nara_audio::PlaybackState::Stopped,
             "cancelled alarm voice must report Stopped after rollback grace fade"
         );
     }
@@ -345,6 +367,10 @@ impl AudioPresentation {
             "duplicate audio starts: {after:?}"
         );
         assert!(self.saw_nonzero_pcm, "expected post-anchor Kira PCM output");
+        assert_eq!(
+            after.admissions, 1,
+            "post-anchor Peer C must admit ONLY KEY_POST_ANCHOR (zero re-emitted pre-anchor cues): {after:?}"
+        );
         for pre_anchor in [KEY_KEPT, KEY_ALARM, KEY_CONFIRMED_ONLY] {
             assert_eq!(
                 self.reconciler.physical_starts(pre_anchor),
@@ -365,6 +391,9 @@ struct Relay {
     drivers: [SimDriver; 3],
     peers: [Host; 3],
     audio: [Option<AudioPresentation>; 3],
+    settled_effects: [Vec<(u64, u32, Vec<u8>)>; 3],
+    pre_anchor_c_effects: Vec<(u64, u32, Vec<u8>)>,
+    pre_anchor_c_digests: Vec<[u8; 32]>,
     ac: SessionId,
     ab: SessionId,
     cb: SessionId,
@@ -374,6 +403,7 @@ struct Relay {
     out_of_order: bool,
     waiting: bool,
     max_replay: u64,
+    replay_in_blend_window: u64,
 }
 
 const IMPAIRED: LinkProfile = LinkProfile {
@@ -438,6 +468,9 @@ impl Relay {
             drivers,
             peers,
             audio,
+            settled_effects: [Vec::new(), Vec::new(), Vec::new()],
+            pre_anchor_c_effects: Vec::new(),
+            pre_anchor_c_digests: Vec::new(),
             ac,
             ab,
             cb,
@@ -447,6 +480,7 @@ impl Relay {
             out_of_order: false,
             waiting: false,
             max_replay: 0,
+            replay_in_blend_window: 0,
         }
     }
 
@@ -493,7 +527,11 @@ impl Relay {
                     Some(AdvanceOutcome::Advanced { .. } | AdvanceOutcome::WaitingForInputs)
                 ));
                 if seat == 1 {
-                    self.max_replay = self.max_replay.max(frame.metrics().replay_steps);
+                    let replays = frame.metrics().replay_steps;
+                    self.max_replay = self.max_replay.max(replays);
+                    if (31..=55).contains(&current) {
+                        self.replay_in_blend_window += replays;
+                    }
                     self.waiting |= peer
                         .session()
                         .all_players_confirmed_through()
@@ -513,13 +551,26 @@ impl Relay {
                         .unwrap();
                 }
             }
-            if seat > 0 {
-                let committed = peer.session().frontier().committed.map_or(0, |tick| tick.0);
-                if let Some(audio) = self.audio[seat].as_mut() {
-                    audio.settle(committed);
-                }
+            if seat > 0
+                && let Some(committed) = peer.session().frontier().committed
+                && let Some(audio) = self.audio[seat].as_mut()
+            {
+                audio.settle(committed.0);
             }
-            peer.settle_confirmed(|_| Ok(())).unwrap();
+            let log = &mut self.settled_effects[seat];
+            peer.settle_confirmed(|effects| {
+                for effect in effects {
+                    if effect.exit_outcome().is_none() {
+                        log.push((
+                            effect.settled_nara_tick,
+                            effect.ordinal,
+                            effect.payload.clone(),
+                        ));
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
         }
         for seat in [0, 2, 1] {
             let peer = &mut self.peers[seat];
@@ -535,7 +586,20 @@ impl Relay {
             {
                 audio.observe(peer.drain_step_observations().unwrap());
             }
-            peer.settle_confirmed(|_| Ok(())).unwrap();
+            let log = &mut self.settled_effects[seat];
+            peer.settle_confirmed(|effects| {
+                for effect in effects {
+                    if effect.exit_outcome().is_none() {
+                        log.push((
+                            effect.settled_nara_tick,
+                            effect.ordinal,
+                            effect.payload.clone(),
+                        ));
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
         }
     }
 
@@ -560,6 +624,18 @@ impl Relay {
     }
 
     fn recover(&mut self) {
+        // Capture and verify Peer C's complete pre-anchor history before ReliableBulk swap.
+        self.pre_anchor_c_digests = (0..ANCHOR)
+            .map(|tick| {
+                self.peers[2]
+                    .session()
+                    .settled_log()
+                    .get(CompletedTick(tick))
+                    .unwrap_or_else(|| panic!("missing pre-anchor settled tick {tick} on Peer C"))
+                    .state_digest
+            })
+            .collect();
+        self.pre_anchor_c_effects = std::mem::take(&mut self.settled_effects[2]);
         let [source, _, receiver] = &mut self.peers;
         assert!(source.session().is_live_world_settled());
         let world = source.simulation().unwrap().runner().app().world();
@@ -701,9 +777,12 @@ fn root(host: &Host) -> [u8; 32] {
 
 pub fn run_three_seat_proof() {
     let mut relay = Relay::new(true, Fault::None);
+    let mut saw_override_detour = false;
+    let mut saw_override_released = false;
     let mut rerouted = false;
     let mut progressed_detour = false;
     let mut saw_peer_b_smooth_blend = false;
+    let mut saw_peer_b_anchor_active = false;
     let mut peer_b_blend_max = 0.0_f32;
     let mut peer_b_hard_cut_snapped = false;
     let mut peer_c_hard_cut_snapped = false;
@@ -746,6 +825,31 @@ pub fn run_three_seat_proof() {
             );
         }
         relay.reach([tick; 3]);
+        if (12..=18).contains(&tick) {
+            let world = relay.peers[0].simulation().unwrap().runner().app().world();
+            let guard = scenario::entities(world).guard;
+            if world
+                .get::<nara_nav::NavAgent2d>(guard)
+                .unwrap()
+                .destination()
+                == Some(DETOUR)
+            {
+                saw_override_detour = true;
+            }
+        }
+        if tick == 24 {
+            let world = relay.peers[0].simulation().unwrap().runner().app().world();
+            let guard = scenario::entities(world).guard;
+            assert_eq!(
+                world
+                    .get::<nara_nav::NavAgent2d>(guard)
+                    .unwrap()
+                    .destination(),
+                Some(scenario::GOAL),
+                "releasing Seat B override while vault is open must restore GOAL"
+            );
+            saw_override_released = true;
+        }
         if tick == TOGGLE_FRAME {
             let world = relay.peers[0].simulation().unwrap().runner().app().world();
             assert!(
@@ -771,20 +875,25 @@ pub fn run_three_seat_proof() {
                 .y
                 > scenario::START.y;
         }
-        if (31..=55).contains(&tick) {
+        if (31..=70).contains(&tick) {
             let world_b = relay.peers[1].simulation().unwrap().runner().app().world();
             let anchor_b = scenario::entities(world_b).anchor;
             let (_, brain_b, _) = camera_brain_and_pose(&relay.peers[1]);
             if brain_b.active() == Some(anchor_b) {
+                saw_peer_b_anchor_active = true;
                 let p = brain_b.blend_progress();
+                assert!(
+                    p + 1e-5 >= peer_b_blend_max,
+                    "smooth camera blend regressed across rollback at tick {tick}: {p} < {peer_b_blend_max}"
+                );
                 if p > 0.0 && p < 1.0 {
-                    assert!(
-                        p + 1e-5 >= peer_b_blend_max,
-                        "smooth camera blend regressed across rollback: {p} < {peer_b_blend_max}"
-                    );
-                    peer_b_blend_max = peer_b_blend_max.max(p);
                     saw_peer_b_smooth_blend = true;
                 }
+                peer_b_blend_max = peer_b_blend_max.max(p);
+            } else if saw_peer_b_anchor_active {
+                panic!(
+                    "Peer B camera unexpectedly lost anchor target during blend window at tick {tick}"
+                );
             }
         }
         if tick == 30 {
@@ -800,7 +909,7 @@ pub fn run_three_seat_proof() {
             );
             rig_angle_120 = angle_c;
         }
-        if tick == 155 {
+        if tick == 150 {
             for (seat, flag) in [
                 (1usize, &mut peer_b_hard_cut_snapped),
                 (2usize, &mut peer_c_hard_cut_snapped),
@@ -821,7 +930,7 @@ pub fn run_three_seat_proof() {
                 assert_eq!(
                     brain.active(),
                     Some(gate),
-                    "seat {seat} expected hard-cut camera target to switch to vault gate"
+                    "seat {seat} expected hard-cut camera target to switch immediately at tick 150"
                 );
                 assert!(
                     brain.transition().is_none(),
@@ -853,8 +962,21 @@ pub fn run_three_seat_proof() {
     }
     relay.reach([TICKS + 1; 3]);
     for _ in 0..PUMP_LIMIT {
-        for peer in &mut relay.peers {
-            peer.settle_confirmed(|_| Ok(())).unwrap();
+        for (seat, peer) in relay.peers.iter_mut().enumerate() {
+            let log = &mut relay.settled_effects[seat];
+            peer.settle_confirmed(|effects| {
+                for effect in effects {
+                    if effect.exit_outcome().is_none() {
+                        log.push((
+                            effect.settled_nara_tick,
+                            effect.ordinal,
+                            effect.payload.clone(),
+                        ));
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
         }
     }
     assert!(
@@ -870,12 +992,67 @@ pub fn run_three_seat_proof() {
             .map(|peer| (peer.session().current_frame(), peer.session().frontier()))
     );
     assert!(
+        saw_override_detour && saw_override_released,
+        "Seat B override input must switch destination to DETOUR while vault is open and restore GOAL on release"
+    );
+    assert!(
         rerouted && progressed_detour,
         "guard did not follow the post-carve detour"
     );
+    let mover_x = {
+        let world = relay.peers[0].simulation().unwrap().runner().app().world();
+        let mover = scenario::entities(world).mover;
+        world
+            .get::<nara_scene::spatial::Transform>(mover)
+            .unwrap()
+            .translation
+            .x
+    };
     assert!(
-        saw_peer_b_smooth_blend && peer_b_blend_max > 0.05,
-        "expected Peer B smooth CameraBrain blend across rollback, max={peer_b_blend_max}"
+        mover_x > 3.0,
+        "Seat A movement input must displace mover significantly, got x={mover_x}"
+    );
+    assert!(
+        !relay.settled_effects[0].is_empty(),
+        "expected non-empty AI DeferredUntilSettlement published effects"
+    );
+    assert_eq!(
+        relay.settled_effects[0], relay.settled_effects[1],
+        "Seat A and Seat B must publish identical settled AI effects in identical order"
+    );
+    let unique_keys: std::collections::BTreeSet<(u64, u32)> = relay.settled_effects[0]
+        .iter()
+        .map(|(tick, ordinal, _)| (*tick, *ordinal))
+        .collect();
+    assert_eq!(
+        unique_keys.len(),
+        relay.settled_effects[0].len(),
+        "settled AI effects must publish exact-once per (tick, ordinal)"
+    );
+    assert!(
+        relay.settled_effects[2]
+            .iter()
+            .all(|(tick, _, _)| *tick > ANCHOR),
+        "Peer C must not re-emit pre-anchor AI effects after tick-120 swap: {:?}",
+        relay.settled_effects[2]
+    );
+    let combined_c_effects: Vec<_> = relay
+        .pre_anchor_c_effects
+        .iter()
+        .chain(relay.settled_effects[2].iter())
+        .cloned()
+        .collect();
+    assert_eq!(
+        combined_c_effects, relay.settled_effects[0],
+        "Peer C pre-anchor + post-anchor AI effects must match authoritative Seat A stream"
+    );
+    assert!(
+        relay.replay_in_blend_window > 0,
+        "expected rollback replays to occur during smooth camera blend window (31..=55)"
+    );
+    assert!(
+        saw_peer_b_smooth_blend && (peer_b_blend_max - 1.0).abs() < 1e-5,
+        "expected Peer B smooth CameraBrain blend to reach 1.0 monotonically across rollback, max={peer_b_blend_max}"
     );
     assert!(
         peer_b_hard_cut_snapped && peer_c_hard_cut_snapped,
@@ -911,8 +1088,14 @@ pub fn run_three_seat_proof() {
                 .state_digest
         };
         assert_eq!(settled(0), settled(1), "B at {completed:?}");
-        if tick >= ANCHOR {
-            assert_eq!(settled(0), settled(2), "C at {completed:?}");
+        if tick < ANCHOR {
+            assert_eq!(
+                settled(0),
+                relay.pre_anchor_c_digests[tick as usize],
+                "pre-anchor C at {completed:?}"
+            );
+        } else {
+            assert_eq!(settled(0), settled(2), "post-anchor C at {completed:?}");
         }
     }
 }

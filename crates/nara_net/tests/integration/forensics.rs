@@ -1078,4 +1078,209 @@ mod arena {
         assert_eq!(steps[0].value, 1);
         session.close(&mut rescued);
     }
+
+    #[test]
+    fn evicted_unsampled_prefix_and_late_origin_never_claim_exact_diverged() {
+        let ep = ForensicsEpoch {
+            basis: ChecksumBasis::new(77, BeforeFrame(0)),
+            anchor: None,
+        };
+        let build = |cfg: ForensicsConfig,
+                     ticks: std::ops::RangeInclusive<u64>,
+                     diverge_at: Option<u64>| {
+            let mut r = DesyncForensicsRecorder::new(cfg);
+            for t in ticks {
+                let sampled = t % cfg.digest_interval.max(1) == 0;
+                let digest = sampled.then(|| {
+                    let b = u8::from(diverge_at.is_some_and(|d| t >= d));
+                    SubsystemDigestBreakdown {
+                        root: [b; 32],
+                        clock_input: [b; 32],
+                        ..Default::default()
+                    }
+                });
+                r.record_settled(
+                    ep,
+                    StepTick {
+                        completed_tick: CompletedTick(t),
+                        nara_tick: t + 1,
+                        restore_generation: 0,
+                        pass: SimulationPass::Live,
+                    },
+                    &[],
+                    digest,
+                )
+                .unwrap();
+            }
+            r
+        };
+
+        // Evicted unsampled prefix with non-zero common origin and cadence > 1.
+        let cfg = ForensicsConfig {
+            digest_interval: 3,
+            max_ticks: 1,
+            ..Default::default()
+        };
+        let a = build(cfg, 1..=3, None);
+        let b = build(cfg, 1..=3, Some(3));
+        let rep = DesyncForensicsReport::compare(&a, &b);
+        assert_eq!(
+            rep.status,
+            DivergenceStatus::EvictedOrIntervalGap {
+                narrowest_range: CompletedTick(0)..=CompletedTick(3),
+            }
+        );
+        assert_eq!(rep.first_divergent_tick, None);
+
+        // Late asymmetric origin starting at tick 6 with mismatch at tick 6.
+        let cfg1 = ForensicsConfig::default();
+        let full = build(cfg1, 0..=10, None);
+        let late = build(cfg1, 6..=10, Some(6));
+        let late_rep = DesyncForensicsReport::compare(&full, &late);
+        assert_eq!(
+            late_rep.status,
+            DivergenceStatus::EvictedOrIntervalGap {
+                narrowest_range: CompletedTick(0)..=CompletedTick(6),
+            }
+        );
+        assert_eq!(late_rep.first_divergent_tick, None);
+    }
+
+    #[test]
+    fn compare_notice_preserves_verified_match_narrows_range_and_checks_digests() {
+        let ep = ForensicsEpoch {
+            basis: ChecksumBasis::new(88, BeforeFrame(0)),
+            anchor: None,
+        };
+        let build = |cfg: ForensicsConfig, through: u64, fill: u8| {
+            let mut r = DesyncForensicsRecorder::new(cfg);
+            for t in 0..=through {
+                let sampled = t % cfg.digest_interval.max(1) == 0;
+                let digest = sampled.then(|| SubsystemDigestBreakdown {
+                    root: [fill; 32],
+                    clock_input: [fill; 32],
+                    ..Default::default()
+                });
+                r.record_settled(
+                    ep,
+                    StepTick {
+                        completed_tick: CompletedTick(t),
+                        nara_tick: t + 1,
+                        restore_generation: 0,
+                        pass: SimulationPass::Live,
+                    },
+                    &[],
+                    digest,
+                )
+                .unwrap();
+            }
+            r
+        };
+
+        // Verified full match on a healthy peer pair (e.g., Peer A vs Peer C on Peer B's notice).
+        let a = build(ForensicsConfig::default(), 10, 1);
+        let c = build(ForensicsConfig::default(), 10, 1);
+        let notice = reelback_core::DesyncReport {
+            detected_tick: CompletedTick(10),
+            first_divergent_tick: None,
+            local_digest: [1; 32],
+            remote_digest: [2; 32],
+            basis_token: ep.basis.token,
+            first_divergent_stage: None,
+        };
+        let matched = DesyncForensicsReport::compare_notice(&a, &c, &notice);
+        assert_eq!(matched.status, DivergenceStatus::Matched);
+        assert_eq!(matched.last_matching_tick, Some(CompletedTick(10)));
+
+        // Mismatched basis_token returns BasisMismatch.
+        let wrong_basis = reelback_core::DesyncReport {
+            basis_token: ep.basis.token.wrapping_add(1),
+            ..notice
+        };
+        assert_eq!(
+            DesyncForensicsReport::compare_notice(&a, &c, &wrong_basis).status,
+            DivergenceStatus::BasisMismatch
+        );
+
+        // Verified prefix with cadence > 1 narrows EvictedOrIntervalGap instead of falling back to 0.
+        let cfg4 = ForensicsConfig {
+            digest_interval: 4,
+            ..Default::default()
+        };
+        let a4 = build(cfg4, 10, 1);
+        let b4 = build(cfg4, 10, 1);
+        let narrowed = DesyncForensicsReport::compare_notice(&a4, &b4, &notice);
+        assert_eq!(
+            narrowed.status,
+            DivergenceStatus::EvictedOrIntervalGap {
+                narrowest_range: CompletedTick(9)..=CompletedTick(10),
+            }
+        );
+        assert_eq!(narrowed.last_matching_tick, Some(CompletedTick(8)));
+    }
+
+    #[test]
+    fn observer_epoch_retiring_swap_direct_restore_and_failed_cross_basis_step() {
+        use reelback_core::PortableCheckpoint;
+
+        let mut sim = portable_simulation();
+        sim.set_step_observer(|_, tick| tick.nara_tick);
+        sim.enable_forensics(ForensicsConfig::default());
+        let basis0 = ChecksumBasis::new(manifest(1).seed, BeforeFrame(0));
+        let mut snap0 = None;
+        sim.capture(&mut snap0).unwrap();
+        sim.step_observed(basis0, BeforeFrame(0), &[Input::default()])
+            .unwrap();
+        sim.step_observed(basis0, BeforeFrame(1), &[Input::default()])
+            .unwrap();
+
+        // Failed cross-basis step must preserve prior unread observations and forensics.
+        let other_basis = ChecksumBasis::new(999, BeforeFrame(0));
+        assert!(
+            sim.step_observed(other_basis, BeforeFrame(99), &[Input::default()])
+                .is_err()
+        );
+        assert_eq!(sim.forensics().unwrap().epoch().unwrap().basis, basis0);
+        assert_eq!(sim.forensics().unwrap().records().len(), 2);
+
+        // Direct out-of-transaction RollbackBackend::restore must truncate undone steps.
+        let s0 = snap0.as_ref().unwrap();
+        sim.restore(s0).unwrap();
+        assert_eq!(sim.forensics().unwrap().records().len(), 0);
+        assert!(sim.drain_step_observations::<u64>().unwrap().is_empty());
+
+        // Retain old snapshot, import candidate, swap observer type, restore old world: zero panic.
+        sim.step_observed(basis0, BeforeFrame(0), &[Input::default()])
+            .unwrap();
+        let mut bytes = Vec::new();
+        assert_eq!(sim.encode_checkpoint(&mut bytes).unwrap(), BeforeFrame(1));
+        let mut s1 = None;
+        sim.capture(&mut s1).unwrap();
+        assert_eq!(sim.decode_checkpoint(&bytes).unwrap(), BeforeFrame(1));
+        sim.set_step_observer(|_, tick| format!("t{}", tick.nara_tick));
+        sim.restore(s1.as_ref().unwrap()).unwrap();
+        assert!(sim.drain_step_observations::<String>().unwrap().is_empty());
+        // Type mismatch must fail cleanly without consuming valid unread values.
+        sim.step_observed(basis0, BeforeFrame(1), &[Input::default()])
+            .unwrap();
+        assert!(sim.drain_step_observations::<u64>().is_err());
+        let drained = sim.drain_step_observations::<String>().unwrap();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].value, "t2");
+    }
+
+    #[test]
+    fn portable_entity_key_rejects_rollback_local_symmetrically() {
+        let mut app = nara_app::App::new();
+        let id = nara_scene_data::EntityIdentity(
+            "97ff874b-ee5c-4757-929b-fd069e1c62bf".parse().unwrap(),
+        );
+        let local = app
+            .world_mut()
+            .unwrap()
+            .spawn((nara_net::rollback::RollbackLocal, id))
+            .id();
+        assert!(PortableSetup::entity_key(app.world(), local).is_err());
+        assert!(PortableSetup::entity_map(app.world()).unwrap().is_empty());
+    }
 }

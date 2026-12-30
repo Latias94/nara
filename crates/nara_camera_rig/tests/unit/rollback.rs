@@ -184,6 +184,35 @@ fn mid_blend_rollback_resumes_monotonically_including_after_completion() {
     }
 }
 
+#[test]
+fn manual_retarget_does_not_inherit_prior_fixed_blend_progress() {
+    for &flat in PIPELINES {
+        let (mut app, eye, [_, b, _]) = fixture(flat);
+        app.update_with_delta(Duration::ZERO).unwrap();
+        cut(&mut app, b, 1.);
+        app.update_display_boundary(true).unwrap();
+        for _ in 0..8 {
+            app.update_display_frame(Duration::from_millis(100), false)
+                .unwrap();
+        }
+        assert!((brain(&app, eye).blend_progress() - 0.80).abs() < 1e-5);
+
+        let fallback = brain(&app, eye).current_shot().unwrap();
+        app.world_mut()
+            .unwrap()
+            .get_mut::<CameraBrain>(eye)
+            .unwrap()
+            .blend_state_mut()
+            .retarget(Some(b), fallback, 0.5, nara_scene::Easing::Linear, true);
+        app.update_display_boundary(true).unwrap();
+        assert_eq!(
+            brain(&app, eye).blend_progress(),
+            0.0,
+            "flat={flat}: manual retarget must start fresh instead of inheriting 0.8s fixed blend receipt"
+        );
+    }
+}
+
 #[cfg(any(feature = "2d", not(feature = "3d")))]
 #[test]
 fn flat_cuts_remain_queued_until_viewport_extraction() {

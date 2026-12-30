@@ -35,7 +35,7 @@ impl DigestLeaf {
         Self {
             subsystem: match id {
                 "navigation-2d" | "navigation-3d" => "nav",
-                "physics-2d" | "physics-3d" => "physics",
+                "physics-2d" | "physics-3d" | "baryx-2d" | "baryx-3d" => "physics",
                 _ => plugin_subsystem(id),
             },
             raw_key: SubsystemRawKey::Participant(id),
@@ -53,7 +53,11 @@ impl DigestLeaf {
 
     pub(super) fn registration(kind: &'static str, key: &'static str, digest: Hash) -> Self {
         Self {
-            subsystem: if kind == "navigation" { "nav" } else { "game" },
+            subsystem: match kind {
+                "navigation" => "nav",
+                "physics-event" => "physics",
+                _ => "game",
+            },
             raw_key: SubsystemRawKey::Registration { kind, key },
             digest,
         }
@@ -78,6 +82,7 @@ fn plugin_subsystem(key: &str) -> &'static str {
         Some("timeline") => "timeline",
         Some("despawn-after") => "ecs/spatial",
         Some("nav") => "nav",
+        Some("physics") => "physics",
         Some(
             "physics-disable-policy-2d"
             | "compound-collider-2d"
@@ -495,15 +500,33 @@ impl DesyncForensicsReport {
         }
         let mut report = Self::compare_through(local, remote, Some(notice.detected_tick));
         if matches!(report.status, DivergenceStatus::Matched) {
-            let first = local
+            let epoch_first = local
                 .epoch
                 .expect("matched epoch")
                 .basis
                 .origin_frame
                 .after_step();
-            report.status = DivergenceStatus::EvictedOrIntervalGap {
-                narrowest_range: first..=notice.detected_tick,
-            };
+            let cadence = local.config.digest_interval.max(1);
+            let full_origin =
+                local.origin == Some(epoch_first) && remote.origin == Some(epoch_first);
+            if !(full_origin
+                && cadence == 1
+                && report.last_matching_tick == Some(notice.detected_tick))
+            {
+                let lower = if full_origin {
+                    report
+                        .last_matching_tick
+                        .map_or(epoch_first, |last| CompletedTick(last.get() + 1))
+                        .min(notice.detected_tick)
+                } else {
+                    epoch_first
+                };
+                let upper = notice
+                    .first_divergent_tick
+                    .filter(|&tick| tick >= lower && tick <= notice.detected_tick)
+                    .unwrap_or(notice.detected_tick);
+                report.gap(lower, upper);
+            }
         }
         report
     }
@@ -600,9 +623,15 @@ impl DesyncForensicsReport {
             report.last_matching_tick =
                 last_sample(CompletedTick(lo - 1), start, cadence).or(report.last_matching_tick);
         }
+        let epoch_first = local
+            .epoch
+            .expect("aligned epoch")
+            .basis
+            .origin_frame
+            .after_step();
         let first_possible = report
             .last_matching_tick
-            .map_or(start, |last| CompletedTick(last.get() + 1));
+            .map_or(epoch_first, |last| CompletedTick(last.get() + 1));
         let local_record = local.get(tick).expect("aligned divergent tick");
         let remote_record = remote.get(tick).expect("aligned divergent tick");
         if let (Some(x), Some(y)) = (&local_record.digest, &remote_record.digest) {

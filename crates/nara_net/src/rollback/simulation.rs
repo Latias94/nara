@@ -232,6 +232,7 @@ struct CapturedStep {
 
 #[derive(Default)]
 struct CaptureHistory {
+    observer_epoch: u64,
     epoch: Option<ForensicsEpoch>,
     unread: Vec<StepObservation<ErasedValue>>,
     forensics: Option<DesyncForensicsRecorder>,
@@ -262,7 +263,9 @@ impl CaptureHistory {
 #[derive(Default)]
 struct StepCapture {
     observer: Option<StepObserver>,
+    observer_epoch: u64,
     history: CaptureHistory,
+    pending_epoch: Option<ForensicsEpoch>,
     before: Option<BeforeFrame>,
     replay_from: Option<BeforeFrame>,
     pending: Vec<CapturedStep>,
@@ -286,6 +289,12 @@ impl StepCapture {
 
     fn finish(&mut self, after: BeforeFrame, replayed: u64, settled: Option<CompletedTick>) {
         let before = self.before.take().expect("active step capture");
+        let pending_epoch = self.pending_epoch.take();
+        if let Some(epoch) = pending_epoch
+            && (self.history.epoch.is_none() || replayed > 0 || after != before)
+        {
+            self.history.set_epoch(epoch);
+        }
         let first = if replayed == 0 {
             before
         } else {
@@ -377,6 +386,7 @@ impl<I: NetworkInput> NaraSimulation<I> {
     ) {
         let history = self.step_capture.as_mut().map(|capture| {
             let mut next = CaptureHistory {
+                observer_epoch: capture.observer_epoch,
                 forensics: capture
                     .history
                     .forensics
@@ -452,17 +462,29 @@ impl<I: NetworkInput> NaraSimulation<I> {
         extract: impl Fn(&World, StepTick) -> T + 'static,
     ) {
         let capture = self.step_capture.get_or_insert_with(Box::default);
+        capture.observer_epoch = capture.observer_epoch.wrapping_add(1);
         capture.observer = Some(StepObserver {
             output: TypeId::of::<T>(),
             extract: Box::new(move |world, tick| Box::new(extract(world, tick))),
         });
+        capture.history.observer_epoch = capture.observer_epoch;
         capture.history.unread.clear();
+        if let Some(history) = self.retiring.as_mut().and_then(|old| old.history.as_mut()) {
+            history.observer_epoch = capture.observer_epoch;
+            history.unread.clear();
+        }
     }
 
     pub fn clear_step_observer(&mut self) {
         if let Some(capture) = &mut self.step_capture {
+            capture.observer_epoch = capture.observer_epoch.wrapping_add(1);
             capture.observer = None;
+            capture.history.observer_epoch = capture.observer_epoch;
             capture.history.unread.clear();
+            if let Some(history) = self.retiring.as_mut().and_then(|old| old.history.as_mut()) {
+                history.observer_epoch = capture.observer_epoch;
+                history.unread.clear();
+            }
             if capture.history.forensics.is_none() {
                 self.step_capture = None;
             }
@@ -481,6 +503,11 @@ impl<I: NetworkInput> NaraSimulation<I> {
             .observer
             .as_ref()
             .is_some_and(|observer| observer.output != TypeId::of::<T>())
+            || capture
+                .history
+                .unread
+                .iter()
+                .any(|step| !step.value.is::<T>())
         {
             return Err(NetError::InvalidConfig("step observer output type"));
         }
@@ -490,7 +517,7 @@ impl<I: NetworkInput> NaraSimulation<I> {
             .drain(..)
             .map(|step| StepObservation {
                 tick: step.tick,
-                value: *step.value.downcast::<T>().expect("registered output type"),
+                value: *step.value.downcast::<T>().expect("validated output type"),
             })
             .collect())
     }
@@ -538,11 +565,11 @@ impl<I: NetworkInput> NaraSimulation<I> {
         if capturing {
             let settled = result.is_ok().then_some(frame.after_step());
             if settled.is_some() {
-                self.step_capture
-                    .as_mut()
-                    .expect("active capture")
-                    .history
-                    .rewrite_from(frame);
+                let capture = self.step_capture.as_mut().expect("active capture");
+                if let Some(epoch) = capture.pending_epoch.take() {
+                    capture.history.set_epoch(epoch);
+                }
+                capture.history.rewrite_from(frame);
             }
             self.finish_step_capture(if settled.is_some() { next } else { frame }, 0, settled);
         }
@@ -601,7 +628,7 @@ impl<I: NetworkInput> NaraSimulation<I> {
             .as_ref()
             .map(|setup| setup.state.anchor)
             .filter(|anchor| self.installed_checkpoint && anchor.basis == basis);
-        capture.history.set_epoch(ForensicsEpoch { basis, anchor });
+        capture.pending_epoch = Some(ForensicsEpoch { basis, anchor });
         capture.pending.clear();
         capture.before = Some(before);
         capture.replay_from = None;
@@ -998,15 +1025,22 @@ impl<I: NetworkInput> RollbackBackend for NaraSimulation<I> {
             );
             if let (Some(capture), Some(history)) = (&mut self.step_capture, &mut old.history) {
                 std::mem::swap(&mut capture.history, history);
+                if capture.history.observer_epoch != capture.observer_epoch {
+                    capture.history.unread.clear();
+                    capture.history.observer_epoch = capture.observer_epoch;
+                }
             }
         } else {
             self.runner.restore_checkpoint(s)?;
         }
         self.generation = self.generation.saturating_add(1);
-        if let Some(capture) = &mut self.step_capture
-            && capture.before.is_some()
-        {
-            capture.restored(BeforeFrame(self.runner.tick()?));
+        let restored_frame = BeforeFrame(self.runner.tick()?);
+        if let Some(capture) = &mut self.step_capture {
+            if capture.before.is_some() {
+                capture.restored(restored_frame);
+            } else {
+                capture.history.rewrite_from(restored_frame);
+            }
         }
         Ok(())
     }
@@ -1026,19 +1060,27 @@ impl<I: NetworkInput> RollbackBackend for NaraSimulation<I> {
         self.step_internal(frame, inputs, None)
     }
     fn state_digest(&self) -> Result<[u8; 32], NetError> {
+        let current_tick = self.runner.tick()?;
         if let Some(digest) = self
             .step_capture
             .as_ref()
+            .filter(|capture| capture.before.is_some())
             .and_then(|capture| capture.pending.last())
+            .filter(|step| {
+                step.tick.nara_tick == current_tick
+                    && step.tick.restore_generation == self.generation
+            })
             .and_then(|step| step.forensics.as_ref())
             .and_then(|record| record.digest.as_ref())
         {
-            return match digest {
-                Ok(digest) => Ok(digest.root),
-                Err(error) => Err(error
-                    .take()
-                    .unwrap_or(NetError::InvalidConfig("step digest failed"))),
-            };
+            match digest {
+                Ok(digest) => return Ok(digest.root),
+                Err(error) => {
+                    if let Some(err) = error.take() {
+                        return Err(err);
+                    }
+                }
+            }
         }
         self.runner.canonical_digest()
     }

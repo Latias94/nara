@@ -80,6 +80,7 @@ impl FrameTime {
             exact_step,
             resuming: true,
             presentation: false,
+            presentation_remainder: None,
         })
     }
 

@@ -54,7 +54,7 @@ pub fn inputs() -> Vec<[QuantizedInputFrame; 3]> {
         .map(|frame| {
             let states = [
                 (18..45).contains(&frame) || (152..181).contains(&frame),
-                (74..82).contains(&frame) || (202..209).contains(&frame),
+                (10..18).contains(&frame) || (202..209).contains(&frame),
                 frame == TOGGLE_FRAME,
             ];
             for (index, (_, key)) in bindings.into_iter().enumerate() {

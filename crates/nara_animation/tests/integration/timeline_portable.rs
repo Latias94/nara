@@ -444,3 +444,81 @@ fn competing_claims_recover_winner_and_release_to_original_state() {
     assert_eq!(source.canonical(), candidate.canonical());
     assert_eq!(source.bytes(), candidate.bytes());
 }
+
+#[test]
+fn standalone_bindings_survive_player_removal_and_reattach() {
+    let mut source = Fixture::new(false);
+    let mut candidate = Fixture::new(true);
+    let owner_src = source.entities[0];
+    source.step();
+    // Remove TimelinePlayer while leaving TimelineBindings intact on owner_src.
+    source
+        .app
+        .world_mut()
+        .unwrap()
+        .entity_mut(owner_src)
+        .remove::<TimelinePlayer>();
+    source.step();
+    candidate
+        .app
+        .import_fixed_clock(source.app.capture_fixed_clock().unwrap())
+        .unwrap();
+    candidate.restore(&source.bytes()).unwrap();
+    assert_eq!(source.canonical(), candidate.canonical());
+    assert!(
+        candidate
+            .app
+            .world()
+            .get::<TimelineBindings>(candidate.entities[0])
+            .is_some(),
+        "standalone TimelineBindings must survive portable restore"
+    );
+    // Re-attach a fresh player relying on the preserved TimelineBindings on both worlds.
+    for fixture in [&mut source, &mut candidate] {
+        let mut p = TimelinePlayer::new_fixed(fixture.handles[0], 99);
+        p.speed = 2.;
+        fixture
+            .app
+            .world_mut()
+            .unwrap()
+            .entity_mut(fixture.entities[0])
+            .insert(p);
+        fixture.step();
+    }
+    assert_eq!(source.canonical(), candidate.canonical());
+    assert_eq!(source.bytes(), candidate.bytes());
+}
+
+#[test]
+fn once_finished_player_replaced_before_next_tick_captures_and_restores() {
+    let mut source = Fixture::new(false);
+    let mut candidate = Fixture::new(true);
+    {
+        let mut p = source
+            .app
+            .world_mut()
+            .unwrap()
+            .get_mut::<TimelinePlayer>(source.entities[0])
+            .unwrap();
+        p.loop_mode = TimelineLoopMode::Once;
+        p.speed = 3.;
+    }
+    source.step();
+    // Once completion cleaned up runtime.players; replace with same incarnation before next tick.
+    source
+        .app
+        .world_mut()
+        .unwrap()
+        .entity_mut(source.entities[0])
+        .insert(TimelinePlayer::new_fixed(source.handles[0], 7));
+    candidate
+        .app
+        .import_fixed_clock(source.app.capture_fixed_clock().unwrap())
+        .unwrap();
+    candidate.restore(&source.bytes()).unwrap();
+    assert_eq!(source.canonical(), candidate.canonical());
+    source.step();
+    candidate.step();
+    assert_eq!(source.canonical(), candidate.canonical());
+    assert_eq!(source.bytes(), candidate.bytes());
+}

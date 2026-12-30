@@ -210,6 +210,11 @@ impl CameraBrain {
             self.presented.blend = None;
             return if starting { 0. } else { delta };
         };
+        if self.state.fixed_blend_generation != self.state.blend.transition_generation() {
+            self.state.fixed_blend = None;
+            self.presented.blend = None;
+            return if starting { 0. } else { delta };
+        }
         let Some(blend) = self.transition() else {
             return delta;
         };
@@ -300,6 +305,7 @@ impl CameraBrain {
                 }),
                 _ => None,
             };
+            self.state.fixed_blend_generation = state.transition_generation();
             if kind == ShotKind::Pbr3d && state.transition().is_none() {
                 self.state.hard_cut = Some(super::HardCut {
                     tick: fixed_tick,

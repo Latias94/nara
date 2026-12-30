@@ -61,6 +61,11 @@ pub struct PortableSetup {
 impl PortableSetup {
     /// Canonical topology identity for host portable sections, including physics bindings.
     pub fn entity_key(world: &World, entity: Entity) -> Result<[u8; 17], NetError> {
+        if world.get::<super::RollbackLocal>(entity).is_some() {
+            return Err(NetError::PortableCheckpoint(
+                "rollback-local entity cannot carry a portable identity".into(),
+            ));
+        }
         super::topology::identity(world, entity)
     }
 
