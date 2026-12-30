@@ -528,6 +528,11 @@ path = "examples/neon_swarm_2d/main.rs"
 required-features = ["render-2d", "physics-2d", "nav-2d", "desktop-winit", "debug-hud"]
 
 [[example]]
+name = "ember_cavern_2d"
+path = "examples/ember_cavern_2d/main.rs"
+required-features = ["render-2d", "physics-2d", "nav-2d", "desktop-winit", "debug-hud"]
+
+[[example]]
 name = "rollback_arena_2d"
 path = "examples/rollback_arena_2d/main.rs"
 required-features = ["desktop-winit", "render-2d", "physics-2d", "net-rollback", "net-simnet", "debug-hud"]

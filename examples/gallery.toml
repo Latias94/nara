@@ -224,6 +224,24 @@ controls = "WASD Move · 1–4 Stress Presets · Z EMP Surge · L Lighting · Sp
 source = "examples/neon_swarm_2d/main.rs"
 
 [[example]]
+slug = "ember_cavern_2d"
+title = "Ember Cavern 2D"
+category = "2D"
+description = "Follow the lantern into a ruined sanctuary, prise open a crystal vault with ember bombs, and rewind the masonry to see light and shadow return."
+run = "cargo run --release --locked --example ember_cavern_2d --no-default-features --features render-2d,physics-2d,nav-2d,desktop-winit,debug-hud"
+features = ["render-2d", "physics-2d", "nav-2d", "desktop-winit", "debug-hud"]
+primary_capture = "ember_cavern_panorama.png"
+secondary_captures = ["ember_cavern_breach_gi.png", "ember_cavern_normals_split.png", "ember_cavern_gi_off.png"]
+capture_size = [1280, 720]
+automated = true
+web_export = true
+web_kind = "example"
+web_features = ["render-2d", "physics-2d", "nav-2d", "desktop-winit", "debug-hud"]
+web_group = "examples-2d"
+controls = "A/D or Arrows Move · W/Up Jump · Space/E/Click Throw · R Rewind · G GI · P Pixel Lock · 1–4 Views · F3 Debug HUD"
+source = "examples/ember_cavern_2d/main.rs"
+
+[[example]]
 slug = "rollback_arena_2d"
 title = "Rollback Arena 2D"
 category = "2D"
