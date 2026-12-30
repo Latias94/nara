@@ -663,3 +663,52 @@ fn mesh_pixels_follow_the_extracted_parallax_switch_after_live_camera_edits() {
     }
     harness.renderer.check_errors().unwrap();
 }
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn water_offscreen_snapshot_reflects_and_refracts() {
+    use crate::{WaterSplash2d, WaterSurface2d, water2d::tests::scene};
+    use nara_render_host::{OffscreenRunner, OffscreenRunnerConfig};
+    let (mut app, target) = scene();
+    let world = app.world_mut().unwrap();
+    // Vertical amber and turquoise landmarks sit above the line, with a red
+    // submerged post for checking that refraction uses screen rather than mesh UVs.
+    for (x, y, w, h, color) in [
+        (-4., 1.5, 2., 3., Color::rgb(1., 0.36, 0.035)),
+        (4., 2., 2., 4., Color::rgb(0.015, 0.9, 0.77)),
+        (0., -2.5, 1., 5., Color::RED),
+    ] {
+        world.spawn((
+            Sprite::from_color(Vec2::new(w, h), color),
+            Transform::from_xy(x, y),
+        ));
+    }
+    let entity = world
+        .spawn(WaterSurface2d {
+            reflection_strength: 0.85,
+            ..WaterSurface2d::new(16., 5.)
+        })
+        .id();
+    world.write_message(WaterSplash2d {
+        entity,
+        local_x: -1.,
+        velocity: 12.,
+        radius: 1.5,
+    });
+    let gpu = OffscreenRunner::request_gpu(None, None).unwrap();
+    let mut runner =
+        OffscreenRunner::new(gpu, app, Some(target), OffscreenRunnerConfig::default()).unwrap();
+    let frame = runner.step_frames(8, Duration::from_millis(16)).unwrap();
+    if let Some(path) = std::env::var_os("NARA_WATER_CAPTURE") {
+        runner
+            .write_primary_png(&frame, std::path::PathBuf::from(path))
+            .unwrap();
+    }
+    let pixels = runner.readback_primary(&frame).unwrap();
+    let pixel = |x: usize, y: usize| &pixels[(y * 640 + x) * 4..(y * 640 + x) * 4 + 3];
+    assert!(pixel(160, 232)[0] > pixel(480, 232)[0] + 40);
+    assert!(pixel(480, 232)[1] > pixel(160, 232)[1]);
+    assert!(pixel(320, 280)[0] > pixel(260, 280)[0] + 30);
+    runner.renderer_mut().check_errors().unwrap();
+    runner.finish().unwrap();
+}

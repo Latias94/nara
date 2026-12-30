@@ -395,14 +395,14 @@ mod build_shaders {
             &[("edge_color", "vec4<f32>"), ("progress", "f32")],
             &["noise"],
         )?;
-        write_combat_hooks(&out, bases)
+        write_stock_hooks(&out, bases)
     }
 
     #[cfg(feature = "material")]
-    fn write_combat_hooks(out: &std::path::Path, bases: [&str; 3]) -> Result<(), Box<dyn Error>> {
+    fn write_stock_hooks(out: &std::path::Path, bases: [&str; 3]) -> Result<(), Box<dyn Error>> {
         use nara_shader_build::wesl::{WeslSource, lower};
 
-        // Match the field order of the typed MaterialParameters in material::combat_fx.
+        // Match the field order of the typed MaterialParameters in the stock presets.
         const COLOR: &str = "vec4<f32>";
         const UV: &str = "vec2<f32>";
         type Fields = &'static [(&'static str, &'static str)];
@@ -410,6 +410,22 @@ mod build_shaders {
             (
                 "flash_white",
                 &[("flash_color", COLOR), ("flash_amount", "f32")],
+            ),
+            (
+                "water_2d",
+                &[
+                    ("shallow_color", COLOR),
+                    ("deep_color", COLOR),
+                    ("foam_color", COLOR),
+                    ("refraction_strength", "f32"),
+                    ("reflection_strength", "f32"),
+                    ("caustics_strength", "f32"),
+                    ("foam_thickness", "f32"),
+                    ("wave_freq", "f32"),
+                    ("phase", "f32"),
+                    ("surface_screen_y", "f32"),
+                    ("screen_height_uv", "f32"),
+                ],
             ),
             (
                 "sdf_shape",
@@ -454,7 +470,7 @@ mod build_shaders {
             ),
         ];
         for &(name, fields) in EFFECTS {
-            let path = if name == "sdf_shape" {
+            let path = if matches!(name, "sdf_shape" | "water_2d") {
                 format!("shaders/render2d/{name}.wesl")
             } else {
                 format!("shaders/render2d/combat/{name}.wesl")
@@ -465,7 +481,7 @@ mod build_shaders {
                 WeslSource::new(&path, &source),
                 &[],
                 |_| true,
-                |path, _| Err(format!("unexpected combat hook import {path}")),
+                |path, _| Err(format!("unexpected stock hook import {path}")),
                 false,
             )?;
             write_hook(out, bases, name, hook.wgsl(), fields, &[])?;

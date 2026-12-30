@@ -151,6 +151,9 @@ fn nara_material_color(input: VertexOutput, replace_coverage: bool) -> vec4f {
     return vec4f(tinted * select(alpha, input.color.a, nara_premultiplied_texture), alpha);
 }
 
+// Fragment-local viewport coordinates for custom hooks. Keep mesh UVs independent.
+@if(!STOCK_TEXTURE_ALPHA) var<private> nara_screen_uv: vec2f;
+
 @if(!TWO_COLOR)
 fn nara_material_color(input: VertexOutput, replace_coverage: bool) -> vec4<f32> {
     var sampled = textureSample(sprite_texture, sprite_sampler, input.uv);
@@ -161,6 +164,9 @@ fn nara_material_color(input: VertexOutput, replace_coverage: bool) -> vec4<f32>
             // RGB already includes sampled coverage. Only the tint adds new coverage.
             sampled = vec4(sampled.rgb * input.color.a, sampled.a);
         }
+    }
+    @if(!STOCK_TEXTURE_ALPHA) {
+        nara_screen_uv = (input.position.xy - nara_view.viewport.xy) / max(nara_view.viewport.zw, vec2f(1.0));
     }
     return material_fragment(sampled, input.color, input.uv);
 }

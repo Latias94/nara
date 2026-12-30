@@ -91,6 +91,7 @@ type MeshInstances<'w, 's> = Query<
         Option<&'static RenderLayers>,
         Has<Unlit2d>,
         Has<Pickable2d>,
+        Has<crate::BackBufferSprite2d>,
         Option<&'static MeshSkin2d>,
         Option<&'static ShaderMaterial2d>,
         Option<&'static nara_render_data::MaterialParameterOverrides>,
@@ -120,6 +121,7 @@ fn extract(
             layers,
             unlit,
             pickable,
+            back_buffer,
             skin,
             material,
             overrides,
@@ -139,7 +141,10 @@ fn extract(
                 .map(|_| skin_scene.palette(entity, affine, &geometry))
                 .transpose();
             let palette = warnings.palette_for_draw(entity, palette, emit_diagnostic_to_tracing)?;
-            let image = images.texture(mesh.texture.as_ref())?;
+            // A pending primary image only matters in views without a preceding copy.
+            let image = images
+                .texture(mesh.texture.as_ref())
+                .or_else(|| back_buffer.then_some(None))?;
             let (normal, normal_scale) = skin
                 .filter(|_| palette.is_some() && !unlit)
                 .map_or((NormalMapState::Absent, 1.0), |skin| {

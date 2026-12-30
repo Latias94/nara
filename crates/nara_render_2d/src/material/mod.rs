@@ -5,7 +5,9 @@ mod asset;
 #[cfg(feature = "material")]
 pub mod combat_fx;
 mod sdf_shape;
+mod water_2d;
 pub use sdf_shape::{SdfPrimitive2d, SdfShape2d, SdfShapeParams, sdf_shape, sdf_shape_from};
+pub use water_2d::{Water2dParams, water_2d};
 #[cfg(feature = "material")]
 mod declaration;
 #[cfg(feature = "wgpu")]
@@ -90,8 +92,8 @@ pub mod prelude {
         MaterialDeclarationError, MaterialParameterKind, MaterialParameterLayout,
         MaterialParameterValue, MaterialParameterValues, MaterialParameters,
         MaterialShaderArtifact, MaterialTextureDeclaration, MaterialUniformField, SdfPrimitive2d,
-        SdfShape2d, SdfShapeParams, Shader2dAsset, ShaderCompileError, ShaderMaterial2d, combat_fx,
-        sdf_shape, sdf_shape_from,
+        SdfShape2d, SdfShapeParams, Shader2dAsset, ShaderCompileError, ShaderMaterial2d,
+        Water2dParams, combat_fx, sdf_shape, sdf_shape_from, water_2d,
     };
     #[cfg(feature = "shader-reflect")]
     pub use crate::material::{Material2dLibrary, MaterialUpdateError, PreparedMaterial2dUpdate};

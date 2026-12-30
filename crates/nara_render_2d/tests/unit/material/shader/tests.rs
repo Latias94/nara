@@ -296,9 +296,20 @@ fn material_fragment(sampled: vec4<f32>, tint: vec4<f32>, uv: vec2<f32>) -> vec4
         let module = validated_module(shader.source());
         assert_eq!(module.entry_points.len(), STOCK_ENTRY_POINTS.len());
         assert_eq!(
-            module.global_variables.len(),
+            module
+                .global_variables
+                .iter()
+                .filter(|(_, v)| v.binding.is_some())
+                .count(),
             declaration.textures().len() + 4
         );
+        let private: Vec<_> = module
+            .global_variables
+            .iter()
+            .filter(|(_, v)| v.binding.is_none())
+            .map(|(_, v)| (v.name.as_deref(), v.space))
+            .collect();
+        assert_eq!(private, [(Some("nara_screen_uv"), AddressSpace::Private)]);
         assert_eq!(
             shader.digest(),
             *blake3::hash(shader.source().as_bytes()).as_bytes()
@@ -516,11 +527,20 @@ fn material_fragment(sampled: vec4<f32>, tint: vec4<f32>, uv: vec2<f32>) -> vec4
     assert_eq!(declaration.parameters().byte_size(), 16);
 }
 
+// Keep deliberately missing, renamed and retyped views valid WGSL so each
+// mutation reaches the interface validator and digest checks below.
+fn view_mutation_fixture(artifact: &MaterialShaderArtifact) -> String {
+    artifact
+        .source()
+        .replace("\r\n", "\n")
+        .replace("nara_view.viewport", "vec4f(1.0)")
+}
+
 #[test]
 fn rejects_compiler_observed_view_name_type_and_layout_mismatches() {
     let declaration = tint_declaration();
     let artifact = MaterialShaderArtifact::compile(&declaration, PASS_THROUGH).unwrap();
-    let source = artifact.source().replace("\r\n", "\n");
+    let source = view_mutation_fixture(&artifact);
     for (original, replacement) in [
         ("NaraView", "ForeignView"),
         ("@group(2) @binding(0)", "@group(2) @binding(2)"),
@@ -564,7 +584,7 @@ fn rejects_compiler_observed_view_name_type_and_layout_mismatches() {
 fn view_types_and_layout_contribute_to_the_canonical_interface_digest() {
     let declaration = tint_declaration();
     let artifact = MaterialShaderArtifact::compile(&declaration, PASS_THROUGH).unwrap();
-    let source = artifact.source().replace("\r\n", "\n");
+    let source = view_mutation_fixture(&artifact);
     for (original, replacement) in [
         ("world_to_clip: mat3x3<f32>", "world_to_clip: mat3x4<f32>"),
         ("clip_to_world: mat3x3<f32>", "clip_to_world: mat4x3<f32>"),

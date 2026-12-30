@@ -11,7 +11,7 @@ use super::{
     MaterialParameters, ShaderMaterial2d, shader::decode_with_interface,
 };
 
-fn bind<T: MaterialParameters>(
+pub(super) fn bind<T: MaterialParameters>(
     cache: &'static OnceLock<Material2dGeneration>,
     id: &str,
     product: &[u8],
@@ -47,7 +47,7 @@ macro_rules! preset {
 }
 
 // Let the material encoder report non-finite values with their semantic field IDs.
-fn bounded(value: f32, min: f32, max: f32) -> f32 {
+pub(super) fn bounded(value: f32, min: f32, max: f32) -> f32 {
     if value.is_finite() {
         value.clamp(min, max)
     } else {
