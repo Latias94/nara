@@ -73,3 +73,38 @@ fn sweep_checks_for_shutdown_between_unlinks() {
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
     assert_eq!(report.removed_entries, 1);
 }
+
+#[test]
+fn idle_window_bounds_work_and_counts_bytes_outside_the_window() {
+    let mut candidates = Candidates::default();
+    let now = SystemTime::now();
+    for i in (0..IDLE_CANDIDATES * 2).rev() {
+        candidates.insert(
+            format!("{i:05}"),
+            CacheEntry {
+                bytes: 1,
+                modified: now,
+            },
+            false,
+        );
+        candidates.trim_idle_window();
+        assert!(candidates.sizes.len() <= IDLE_CANDIDATES);
+    }
+    assert_eq!(candidates.retained, (IDLE_CANDIDATES * 2) as u128);
+    assert_eq!(candidates.sizes.first_key_value().unwrap().0.name, "00000");
+    let mut report = ImportCacheGcReport::default();
+    sweep(
+        candidates,
+        ImportCacheGcPolicy {
+            max_bytes: IDLE_CANDIDATES as u64,
+            ..Default::default()
+        },
+        now,
+        &mut report,
+        || false,
+        |_, _, _| Ok(true),
+    )
+    .unwrap();
+    assert_eq!(report.removed_entries, IDLE_CANDIDATES);
+    assert_eq!(report.retained_bytes, IDLE_CANDIDATES as u64);
+}

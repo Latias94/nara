@@ -206,11 +206,10 @@ pub(crate) type LeaseCounts = RwLock<BTreeMap<AssetProductRef, usize>>;
 pub struct AssetLeaseRegistry(pub(crate) Arc<LeaseCounts>);
 
 impl AssetLeaseRegistry {
-    /// Hold all distinct mount pins stable through an eviction decision.
-    pub fn with_pins<R>(
-        mut mounts: Vec<Arc<Self>>,
-        apply: impl FnOnce(&dyn Fn(AssetProductRef) -> bool) -> R,
-    ) -> R {
+    /// One atomic eviction decision across all mounted registries. The caller
+    /// must own the resident store exclusively through the removal step.
+    #[must_use]
+    pub fn pinned_products(mut mounts: Vec<Arc<Self>>) -> BTreeSet<AssetProductRef> {
         mounts.sort_unstable_by_key(|mount| Arc::as_ptr(&mount.0));
         mounts.dedup_by(|a, b| Arc::ptr_eq(&a.0, &b.0));
         let counts: Vec<_> = mounts
@@ -222,11 +221,10 @@ impl AssetLeaseRegistry {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
             })
             .collect();
-        apply(&|reference| {
-            counts
-                .iter()
-                .any(|registry| registry.contains_key(&reference))
-        })
+        counts
+            .iter()
+            .flat_map(|pins| pins.keys().copied())
+            .collect()
     }
 
     #[must_use]
@@ -332,9 +330,19 @@ impl AssetLeaseRegistry {
     }
 
     #[cfg(feature = "runtime")]
-    pub fn if_unleased<T>(&self, target: AssetProductRef, evict: impl FnOnce() -> T) -> Option<T> {
+    pub fn take_unleased<T: crate::Asset>(
+        &self,
+        target: AssetProductRef,
+        store: &mut crate::Assets<T>,
+        handle: crate::Handle<T>,
+    ) -> Option<T> {
         let counts = self.0.read().unwrap_or_else(PoisonError::into_inner);
-        (!counts.contains_key(&target)).then(evict)
+        if counts.contains_key(&target) {
+            return None;
+        }
+        // Move the slot out atomically. Destructors, state events and graph
+        // updates run only after this guard has been released.
+        store.remove(handle)
     }
 
     fn pin(&self, products: Arc<[AssetProductRef]>) -> AssetLease {

@@ -295,3 +295,23 @@ fn watch_matches_portable_nested_dirs_and_mixed_verbatim_casing() {
         assert_eq!(remount.kind, ChangeKind::Remount);
     }
 }
+
+#[test]
+fn watch_suffix_tracks_real_directory_identity_with_missing_children() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("Project");
+    let other = temp.path().join("project");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    let same = nara_core::fs::SafeDir::open_root(&root)
+        .unwrap()
+        .is_same_directory(&nara_core::fs::SafeDir::open_root(&other).unwrap())
+        .unwrap();
+    let result = directory_suffix(&other.join("missing/assets"), &root);
+    assert_eq!(result.is_ok(), same);
+    assert_eq!(
+        directory_suffix(&root.join("missing/assets"), &root).unwrap(),
+        Path::new("missing/assets")
+    );
+    assert!(directory_suffix(&temp.path().join("other/assets"), &root).is_err());
+}

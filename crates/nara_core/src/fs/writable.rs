@@ -183,6 +183,17 @@ pub struct StagedFile<'a> {
 }
 
 impl StagedFile<'_> {
+    #[cfg(feature = "journal-fs")]
+    pub(super) fn validate_stage(&self, directory: &SafeDir) -> io::Result<()> {
+        if self.published || !directory.is_same_directory(self.directory)? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected an unpublished file staged in the journal directory",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn file(&mut self) -> &mut File {
         &mut self.file
     }

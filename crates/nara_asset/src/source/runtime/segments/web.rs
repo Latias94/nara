@@ -90,10 +90,25 @@ impl SegmentTransport for BrowserGet {
                 }
             }
             .await;
-            sink.complete(result);
+            sink.complete_cooperatively(result, yield_browser_turn)
+                .await;
         });
         Ok(Box::new(abort))
     }
+}
+
+// A timer returns control to the browser task queue, including rendering and input.
+async fn yield_browser_turn() -> Result<(), SegmentError> {
+    let global = js_sys::global();
+    let timer = method(&global, "setTimeout")?;
+    Promise::new(&mut |resolve, reject| {
+        if let Err(error) = timer.call2(&global, &resolve, &JsValue::from(0)) {
+            let _ = reject.call1(&JsValue::UNDEFINED, &error);
+        }
+    })
+    .await
+    .map_err(js_error)?;
+    Ok(())
 }
 
 pub(super) fn browser_backend(

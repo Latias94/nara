@@ -415,7 +415,48 @@ fn strip_canonical_base_prefix(
     Ok(None)
 }
 
-pub(crate) fn strip_prefix_under(base: &Path, target: &Path) -> Option<PathBuf> {
+#[cfg(windows)]
+fn same_windows_prefix(left: &Path, right: &Path) -> bool {
+    // Walk missing components in lockstep. Never fold two distinct existing
+    // directories together, even when their spellings differ only in case.
+    let mut suffix_case_differs = false;
+    for (a, b) in left.ancestors().zip(right.ancestors()) {
+        #[cfg(feature = "native-fs")]
+        let identity = crate::fs::FileIdentity::at;
+        #[cfg(not(feature = "native-fs"))]
+        let identity = |path: &Path| fs::canonicalize(path);
+        match (identity(a), identity(b)) {
+            (Ok(x), Ok(y)) => {
+                #[cfg(feature = "native-fs")]
+                let suffix_matches = !suffix_case_differs
+                    || matches!(crate::fs::FileIdentity::case_sensitive(a), Ok(false));
+                #[cfg(not(feature = "native-fs"))]
+                let suffix_matches = !suffix_case_differs;
+                return x == y && suffix_matches;
+            }
+            // An offline drive or UNC share may have no reachable ancestor.
+            // Retain the portable lexical comparison only for unresolved pairs.
+            (Err(_), Err(_)) => {}
+            _ => return false,
+        }
+        if a.parent().is_none() && b.parent().is_none() {
+            return a.as_os_str().eq_ignore_ascii_case(b.as_os_str());
+        }
+        let (Some(x), Some(y)) = (a.file_name(), b.file_name()) else {
+            return false;
+        };
+        if x != y {
+            if !x.eq_ignore_ascii_case(y) {
+                return false;
+            }
+            suffix_case_differs = true;
+        }
+    }
+    true
+}
+
+/// Return the relative suffix below a native root, preserving its spelling.
+pub fn strip_prefix_under(base: &Path, target: &Path) -> Option<PathBuf> {
     #[cfg(not(windows))]
     {
         target.strip_prefix(base).ok().map(Path::to_path_buf)
@@ -424,16 +465,13 @@ pub(crate) fn strip_prefix_under(base: &Path, target: &Path) -> Option<PathBuf> 
     {
         let base_norm = strip_verbatim_prefix(base);
         let target_norm = strip_verbatim_prefix(target);
-        let mut base_components = base_norm.components();
         let mut target_components = target_norm.components();
-        for expected in &mut base_components {
-            let actual = target_components.next()?;
-            if !expected
-                .as_os_str()
-                .eq_ignore_ascii_case(actual.as_os_str())
-            {
-                return None;
-            }
+        let mut prefix = PathBuf::new();
+        for _ in base_norm.components() {
+            prefix.push(target_components.next()?);
+        }
+        if base_norm.as_ref() != prefix && !same_windows_prefix(&base_norm, &prefix) {
+            return None;
         }
         Some(target_components.as_path().to_path_buf())
     }

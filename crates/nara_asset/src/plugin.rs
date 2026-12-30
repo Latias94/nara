@@ -107,16 +107,15 @@ impl<T: Asset> AssetStore<'_, T> {
             )?);
         };
         let leases = self.server.leases().clone();
-        Ok(leases
-            .if_unleased(product, || {
-                let removed =
-                    self.assets
-                        .remove_with_state(handle, &mut self.states, &mut self.events)?;
-                self.server.dependency_graph_mut().remove_owner(product);
-                Ok::<_, AssetStateError>(removed)
-            })
-            .transpose()?
-            .flatten())
+        let ticket = self.states.prepare_commit(handle)?;
+        let epoch = AssetStates::reserve_removal_epoch()?;
+        let Some(removed) = leases.take_unleased(product, &mut self.assets, handle) else {
+            return Ok(None);
+        };
+        self.states
+            .commit_removal(ticket, epoch, &mut self.events)?;
+        self.server.dependency_graph_mut().remove_owner(product);
+        Ok(Some(removed))
     }
 }
 

@@ -30,6 +30,26 @@ impl<T: Asset> AssetResolver<T> {
         states: Option<&AssetStates>,
         assets: Option<&'a Assets<T>>,
     ) -> AssetResolution<'a, T> {
+        // Direct procedural handles may intentionally have no publication record.
+        // A recorded publication must still match its exact typed slot.
+        let handle = match slot {
+            Some(AssetSlot::Handle(handle)) => Some(*handle),
+            Some(AssetSlot::Product(product)) => {
+                server.and_then(|s| s.get_product_handle::<T>(*product))
+            }
+            _ => None,
+        };
+        let assets = assets.filter(|assets| {
+            handle.is_none_or(|handle| {
+                states
+                    .and_then(|states| states.state(handle.id()))
+                    .is_none_or(|state| {
+                        state
+                            .published_value(Some(assets.slot_revision(handle)))
+                            .is_some()
+                    })
+            })
+        });
         nara_asset_formats::resolve_slot(
             slot,
             server.map(AsRef::as_ref),

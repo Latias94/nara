@@ -138,12 +138,27 @@ fn a_shared_get_survives_one_cancellation_and_product_waits_for_linked_packs() {
     feed(&manual, &later, SegmentHttpResponse::Full);
     assert!(poll(product.as_mut()).is_pending());
     assert_eq!(manual.latest().0.segment, linked_segment);
+    let policy = nara_asset::AssetResidencyPolicy {
+        bytes: Some((0, 0)),
+        ..Default::default()
+    };
+    for _ in 0..3 {
+        backend.maintain_residency(policy);
+    }
+    assert!(!backend.evict_segment(LATER));
+    assert_eq!(
+        backend.read_resident(key(2), None).unwrap().bytes,
+        LATER_BYTES
+    );
     assert!(matches!(
         backend.read_resident(key(3), None),
         Err(AssetLoadError::NotResident { .. })
     ));
     feed(&manual, &linked, SegmentHttpResponse::Full);
+    assert!(!backend.evict_segment(linked_segment));
     assert!(matches!(poll(product.as_mut()), Poll::Ready(Ok(()))));
+    assert!(backend.evict_segment(linked_segment));
+    assert!(backend.evict_segment(LATER));
 }
 
 #[test]
@@ -1031,5 +1046,151 @@ mod managed {
                 .lease_count(key(1)),
             0
         );
+    }
+}
+
+fn linked_build() -> (AssetBuildManifest, Vec<Vec<u8>>) {
+    let packs: Vec<_> = (1..=4).map(|id| pack(key(id), b"data")).collect();
+    let mut descriptors: Vec<_> = packs[1..].iter().map(|bytes| descriptor(bytes)).collect();
+    descriptors[2].dependencies.push(SegmentId(2));
+    descriptors[1].dependencies.push(LATER);
+    let build = AssetBuildManifest::new(
+        descriptor(&packs[0]),
+        descriptors,
+        (0..4)
+            .map(|i| (key(u128::from(i) + 1), product(SegmentId(i))))
+            .collect(),
+    )
+    .unwrap();
+    (build, packs)
+}
+
+#[test]
+fn impossible_closure_fails_before_transport_and_cancellation_releases_pins() {
+    let (build, packs) = linked_build();
+    let manual = Manual::default();
+    let cancel = SegmentCancellation::default();
+    let backend = SegmentedAssetBackend::new(
+        build.clone(),
+        manual.clone(),
+        SegmentBudgetConfig {
+            resident_output_bytes: SegmentBudgetConfig::resident_product_bytes(4) as usize * 2,
+            ..Default::default()
+        },
+    );
+    let mut request = Box::pin(backend.request_product(key(4), &cancel));
+    assert!(matches!(
+        poll(request.as_mut()),
+        Poll::Ready(Err(AssetLoadError::Segment(SegmentError::Budget {
+            memory: SegmentMemory::ResidentOutput,
+            ..
+        })))
+    ));
+    assert!(manual.gets.lock().unwrap().is_empty());
+    let backend = SegmentedAssetBackend::new(build, manual.clone(), SegmentBudgetConfig::default());
+    let mut request = Box::pin(backend.request_product(key(4), &cancel));
+    assert!(poll(request.as_mut()).is_pending());
+    feed(&manual, &packs[1], SegmentHttpResponse::Full);
+    assert!(poll(request.as_mut()).is_pending());
+    assert!(!backend.evict_segment(LATER));
+    drop(request);
+    assert!(backend.evict_segment(LATER));
+    assert_eq!(backend.budget_used(SegmentMemory::Transfer), 0);
+}
+
+#[test]
+fn managed_prefetch_hands_transitive_pack_pins_to_publication_lease() {
+    let (build, packs) = linked_build();
+    let manual = Manual::default();
+    let backend = SegmentedAssetBackend::new(build, manual.clone(), SegmentBudgetConfig::default());
+    let mut app = App::new();
+    app.add_plugin(AssetPlugin)
+        .unwrap()
+        .set_asset_source(RuntimeAssetSource::new(backend.clone()))
+        .unwrap();
+    let world = app.world();
+    let mut prefetch = nara_asset::AssetPrefetches::default();
+    let policy = nara_asset::AssetResidencyPolicy {
+        bytes: Some((0, 0)),
+        ..Default::default()
+    };
+    for (i, pack) in packs.iter().enumerate().skip(1) {
+        assert!(!prefetch.advance(world, key(4)).unwrap());
+        assert_eq!(manual.latest().0.segment, SegmentId(i as u32));
+        feed(&manual, pack, SegmentHttpResponse::Full);
+        for _ in 0..3 {
+            backend.maintain_residency(policy);
+        }
+    }
+    assert!(prefetch.advance(world, key(4)).unwrap());
+    let published = world
+        .resource::<AssetServer>()
+        .acquire_lease_closure(key(4));
+    drop(prefetch);
+    for id in 1..=3 {
+        assert!(!backend.evict_segment(SegmentId(id)));
+    }
+    drop(published);
+    for id in 1..=3 {
+        assert!(backend.evict_segment(SegmentId(id)));
+    }
+}
+
+#[test]
+fn verified_pack_sizes_reject_an_over_budget_closure_even_after_eviction() {
+    let (build, packs) = linked_build();
+    let manual = Manual::default();
+    let cancel = SegmentCancellation::default();
+    let limit = SegmentBudgetConfig::resident_product_bytes(4) as usize * 3 - 1;
+    let backend = SegmentedAssetBackend::new(
+        build,
+        manual.clone(),
+        SegmentBudgetConfig {
+            resident_output_bytes: limit,
+            ..Default::default()
+        },
+    );
+    for (i, pack) in packs.iter().enumerate().skip(1) {
+        let id = SegmentId(i as u32);
+        let mut request = Box::pin(backend.request_segment(id, &cancel));
+        assert!(poll(request.as_mut()).is_pending());
+        feed(&manual, pack, SegmentHttpResponse::Full);
+        assert_eq!(poll(request.as_mut()), Poll::Ready(Ok(())));
+        assert!(backend.evict_segment(id));
+    }
+    let mut request = Box::pin(backend.request_product(key(4), &cancel));
+    assert!(
+        matches!(poll(request.as_mut()),Poll::Ready(Err(AssetLoadError::Segment(SegmentError::Budget{memory:SegmentMemory::ResidentOutput,requested,..}))) if requested == limit+1)
+    );
+    assert_eq!(manual.gets.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn standalone_prefetch_lease_spans_decode_and_releases_together() {
+    let (build, packs) = linked_build();
+    let manual = Manual::default();
+    let cancel = SegmentCancellation::default();
+    let backend = SegmentedAssetBackend::new(build, manual.clone(), SegmentBudgetConfig::default());
+    let mut request = Box::pin(backend.request_product_pinned(key(4), &cancel));
+    for pack in &packs[1..] {
+        assert!(poll(request.as_mut()).is_pending());
+        feed(&manual, pack, SegmentHttpResponse::Full);
+    }
+    let Poll::Ready(Ok(pin)) = poll(request.as_mut()) else {
+        panic!("missing closure pin")
+    };
+    for id in 1..=3 {
+        assert!(!backend.evict_segment(SegmentId(id)));
+        assert_eq!(
+            backend
+                .read_resident(key(u128::from(id) + 1), None)
+                .unwrap()
+                .bytes,
+            b"data"
+        );
+    }
+    drop(pin);
+    for id in 1..=3 {
+        assert!(backend.evict_segment(SegmentId(id)));
     }
 }

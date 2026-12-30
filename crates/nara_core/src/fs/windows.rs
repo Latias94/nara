@@ -297,13 +297,38 @@ pub(super) fn directory_id(directory: &File) -> io::Result<FileId> {
     Ok((info.VolumeSerialNumber, info.FileId.Identifier))
 }
 
-pub(super) fn directory_id_at(path: &Path) -> io::Result<(u64, [u8; 16])> {
-    let directory = OpenOptions::new()
+fn open_attributes(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
         .share_mode(SHARING)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(path)?;
-    directory_id(&directory)
+        .open(path)
+}
+
+pub(super) fn directory_id_at(path: &Path) -> io::Result<FileId> {
+    directory_id(&open_attributes(path)?)
+}
+
+pub(super) fn case_sensitive(path: &Path) -> io::Result<bool> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_CASE_SENSITIVE_INFO, FileCaseSensitiveInfo,
+    };
+    let directory = open_attributes(path)?;
+    let mut info = FILE_CASE_SENSITIVE_INFO::default();
+    // SAFETY: The handle is live and the writable buffer matches the information class.
+    let success = unsafe {
+        GetFileInformationByHandleEx(
+            directory.as_raw_handle(),
+            FileCaseSensitiveInfo,
+            (&mut info as *mut FILE_CASE_SENSITIVE_INFO).cast(),
+            size_of::<FILE_CASE_SENSITIVE_INFO>() as u32,
+        )
+    };
+    if success == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    const FILE_CS_FLAG_CASE_SENSITIVE_DIR: u32 = 1;
+    Ok(info.Flags & FILE_CS_FLAG_CASE_SENSITIVE_DIR != 0)
 }
 
 #[cfg(test)]

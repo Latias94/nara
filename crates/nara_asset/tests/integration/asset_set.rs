@@ -566,7 +566,11 @@ fn direct_removal_and_unpublished_replacement_invalidate_the_lease() {
     let mut tracker = AssetSetTracker::new();
     let set = tracker.subscribe(AssetSetRequest::from_products([product]));
     let initial = poll(&mut tracker, set, world).usable_revision.unwrap();
+    assert!(nara_asset::runtime_assets_ready(world));
+    assert!(nara_asset::is_runtime_asset_resident(world, handle.id()));
     world.resource_mut::<Assets<u8>>().remove(handle);
+    assert!(!nara_asset::runtime_assets_ready(world));
+    assert!(!nara_asset::is_runtime_asset_resident(world, handle.id()));
     assert!(!poll(&mut tracker, set, world).is_usable());
     assert!(tracker.lease(set).is_none());
     assert_eq!(
@@ -577,9 +581,69 @@ fn direct_removal_and_unpublished_replacement_invalidate_the_lease() {
         0
     );
     world.resource_mut::<Assets<u8>>().insert(handle, 4);
+    assert!(!nara_asset::runtime_assets_ready(world));
+    assert!(!nara_asset::is_runtime_asset_resident(world, handle.id()));
     assert!(!poll(&mut tracker, set, world).is_usable());
     reload_asset_product_sync::<u8>(world, product).unwrap();
     assert!(poll(&mut tracker, set, world).usable_revision.unwrap() > initial);
     world.resource_mut::<Assets<u8>>().insert(handle, 5);
     assert!(!poll(&mut tracker, set, world).is_usable());
+}
+
+#[test]
+fn direct_replacement_requires_new_publication_for_sync_and_managed_loads() {
+    let mut app = app(Arc::new(AtomicU8::new(1)));
+    let world = app.world_mut().unwrap();
+    let product = secondary("ready");
+    let handle = load_asset_product_sync::<u8>(world, product).unwrap();
+    let original = *world.resource::<Assets<u8>>().get(handle).unwrap();
+    world.resource_mut::<Assets<u8>>().insert(handle, 99);
+    assert_eq!(
+        load_asset_product_sync::<u8>(world, product).unwrap(),
+        handle
+    );
+    assert_eq!(world.resource::<Assets<u8>>().get(handle), Some(&original));
+    world.resource_mut::<Assets<u8>>().insert(handle, 98);
+    let slot = nara_asset::AssetSlot::<u8>::Product(product);
+    let stale = nara_asset::AssetResolver::resolve(world, Some(&slot));
+    assert_eq!(stale.state, nara_asset::AssetResolutionState::Pending);
+    assert!(stale.value.is_none());
+    let ticket = world
+        .resource_mut::<nara_asset::AssetRequests>()
+        .request_product::<u8>(product);
+    for _ in 0..1000 {
+        app.update().unwrap();
+        if let nara_asset::AssetRequestStatus::Ready(value) = ticket.status() {
+            assert_eq!(value, handle);
+            let world = app.world_mut().unwrap();
+            assert_eq!(world.resource::<Assets<u8>>().get(handle), Some(&original));
+            assert!(nara_asset::runtime_assets_ready(world));
+            return;
+        }
+        std::thread::yield_now();
+    }
+    panic!("managed request did not republish the stale slot");
+}
+
+#[test]
+fn resolver_requeues_replaced_slot_without_an_explicit_retry() {
+    let mut app = app(Arc::new(AtomicU8::new(1)));
+    let world = app.world_mut().unwrap();
+    let product = secondary("ready");
+    let handle = load_asset_product_sync::<u8>(world, product).unwrap();
+    world.resource_mut::<Assets<u8>>().insert(handle, 99);
+    let slot = nara_asset::AssetSlot::<u8>::Product(product);
+    assert_eq!(
+        nara_asset::AssetResolver::request(world, &slot).unwrap(),
+        Some(handle)
+    );
+    for _ in 0..1000 {
+        app.update().unwrap();
+        if nara_asset::runtime_assets_ready(app.world()) {
+            assert_eq!(app.world().resource::<Assets<u8>>().get(handle), Some(&1));
+            return;
+        }
+        std::thread::yield_now();
+    }
+    panic!("stale slot was never requested");
 }

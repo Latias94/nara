@@ -292,10 +292,25 @@ fn cleanup_only_phases_preserve_edits_without_a_lease() {
     for (point, forward) in [(BeforeCleanup, 1), (AfterJournalWrite, 0)] {
         let tmp = interrupted_pair(point);
         fs::write(tmp.path().join("a"), b"external").unwrap();
+        if point == BeforeCleanup {
+            let before = snapshot(tmp.path());
+            assert!(matches!(
+                recover_pending_transactions_with_hook(tmp.path(), &mut |_| panic!()),
+                Err(TxError::Conflict(_))
+            ));
+            assert_eq!(snapshot(tmp.path()), before);
+            assert_eq!(fs::read(tmp.path().join("a")).unwrap(), b"external");
+            fs::write(tmp.path().join("a"), b"ours").unwrap();
+        }
         let report = recover_pending_transactions_with_hook(tmp.path(), &mut |_| panic!()).unwrap();
         assert_eq!(report.rolled_forward, forward);
         assert_eq!(report.rolled_back, 1 - forward);
-        assert_eq!(fs::read(tmp.path().join("a")).unwrap(), b"external");
+        let expected: &[u8] = if point == BeforeCleanup {
+            b"ours"
+        } else {
+            b"external"
+        };
+        assert_eq!(fs::read(tmp.path().join("a")).unwrap(), expected);
     }
 }
 #[test]
@@ -420,7 +435,16 @@ fn hook_cannot_replace_an_overwrite_target_or_edit_an_earlier_publish() {
             }
             Ok(())
         });
-        assert!(matches!(result, Err(TxError::Conflict(_))), "{result:?}");
+        if edit_first {
+            let Err(TxError::Rollback { operation, source }) = result else {
+                panic!("expected a failed rollback, got {result:?}");
+            };
+            assert_eq!(operation, TxError::Hook("abort".into()).to_string());
+            assert!(matches!(*source, TxError::Conflict(_)));
+        } else {
+            assert!(matches!(result, Err(TxError::Conflict(_))), "{result:?}");
+            assert!(tx_entries(root).is_empty());
+        }
         assert_eq!(
             fs::read(root.join(if edit_first { "a" } else { "b" })).unwrap(),
             b"user edit"
@@ -452,4 +476,152 @@ fn recovery_keeps_replaced_and_nonempty_directories() {
             assert_eq!(fs::read(created.join("user")).unwrap(), b"keep");
         }
     }
+}
+
+#[test]
+fn committed_sync_failure_never_rolls_back_and_mismatch_retains_undo() {
+    let (tmp, tx) = fixture();
+    IO_FAILURE.set(Some(CommittedSync));
+    assert!(matches!(
+        tx.commit(),
+        Err(TxError::CommittedSyncUncertain { .. })
+    ));
+    let dest = tmp.path().join("assets/b/y");
+    assert_eq!(fs::read(&dest).unwrap(), b"asset");
+    assert!(!tmp.path().join("assets/a/x").exists());
+    fs::write(&dest, b"external").unwrap();
+    assert!(matches!(
+        recover_pending_transactions(tmp.path()),
+        Err(TxError::Conflict(_))
+    ));
+    assert_eq!(tx_entries(tmp.path()).len(), 2);
+    assert_eq!(fs::read(&dest).unwrap(), b"external");
+    fs::write(dest, b"asset").unwrap();
+    assert_eq!(
+        recover_pending_transactions(tmp.path())
+            .unwrap()
+            .rolled_forward,
+        1
+    );
+    assert!(tx_entries(tmp.path()).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn same_bytes_different_modes_detect_conflicts_and_restore_on_recovery() {
+    use std::os::unix::fs::PermissionsExt;
+    for moving in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        for (file, mode) in [(&src, 0o751), (&dst, 0o640)] {
+            fs::write(file, b"same").unwrap();
+            fs::set_permissions(file, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let op = if moving {
+            TxOp::MoveFile {
+                from_rel_path: "src".into(),
+                to_rel_path: "dst".into(),
+                overwrite: true,
+            }
+        } else {
+            TxOp::CopyFile {
+                from_rel_path: "src".into(),
+                to_rel_path: "dst".into(),
+                overwrite: true,
+            }
+        };
+        let tx = AuthoringTransaction::new(tmp.path())
+            .unwrap()
+            .with_op(op)
+            .with_op(TxOp::WriteFile {
+                rel_path: "later".into(),
+                bytes: vec![1],
+                overwrite: false,
+            });
+        FAULT.set(Some(DuringApplyAt(0)));
+        tx.commit().unwrap_err();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dst), 0o751);
+        fs::set_permissions(&dst, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(
+            recover_pending_transactions(tmp.path()),
+            Err(TxError::Conflict(_))
+        ));
+        fs::set_permissions(&dst, fs::Permissions::from_mode(0o751)).unwrap();
+        assert_eq!(
+            recover_pending_transactions(tmp.path())
+                .unwrap()
+                .rolled_back,
+            1
+        );
+        assert_eq!(mode(&dst), 0o640);
+        assert_eq!(mode(&src), 0o751);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn copy_mode_change_during_hook_conflicts_and_write_preserves_overwrite_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    fs::write(&src, b"same").unwrap();
+    fs::set_permissions(&src, fs::Permissions::from_mode(0o751)).unwrap();
+    let tx = AuthoringTransaction::new(tmp.path())
+        .unwrap()
+        .with_op(TxOp::CopyFile {
+            from_rel_path: "src".into(),
+            to_rel_path: "dst".into(),
+            overwrite: false,
+        });
+    assert!(matches!(
+        tx.commit_with_hooks(&mut |_| Ok(()), &mut || {
+            fs::set_permissions(&src, fs::Permissions::from_mode(0o640))?;
+            Ok(())
+        }),
+        Err(TxError::Conflict(_))
+    ));
+    assert!(!tmp.path().join("dst").exists());
+    AuthoringTransaction::new(tmp.path())
+        .unwrap()
+        .with_op(TxOp::WriteFile {
+            rel_path: "src".into(),
+            bytes: b"overwrite".to_vec(),
+            overwrite: true,
+        })
+        .commit()
+        .unwrap();
+    assert_eq!(
+        fs::metadata(src).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+}
+
+#[test]
+fn restore_failure_wraps_the_original_operation_and_retains_recovery_data() {
+    let (tmp, tx) = fixture();
+    let original = snapshot(tmp.path());
+    IO_FAILURE.set(Some(AfterRestore(0)));
+    let mut calls = 0;
+    let result = tx.commit_with_hooks(&mut |_| Ok(()), &mut || {
+        calls += 1;
+        if calls == 2 {
+            return Err(TxError::Conflict("second target changed".into()));
+        }
+        Ok(())
+    });
+    let Err(TxError::Rollback { operation, source }) = result else {
+        panic!("expected a failed rollback, got {result:?}");
+    };
+    assert!(operation.contains("second target changed"));
+    assert!(matches!(*source, TxError::Io(_)));
+    assert_eq!(tx_entries(tmp.path()).len(), 2);
+    assert_eq!(
+        recover_pending_transactions(tmp.path())
+            .unwrap()
+            .rolled_back,
+        1
+    );
+    assert_eq!(snapshot(tmp.path()), original);
 }

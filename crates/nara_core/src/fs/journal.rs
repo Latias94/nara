@@ -5,7 +5,9 @@ use std::{
     io::{self, Read as _, Seek as _, Write as _},
 };
 
-use super::{SafeDir, StagedFile};
+use super::{FileIdentity, SafeDir, StagedFile};
+mod ownership;
+use ownership::Ownership;
 
 const ABSENT_DIGEST: blake3::Hash = blake3::Hash::from_bytes([0; 32]);
 
@@ -74,6 +76,7 @@ pub struct PendingJournal<'dir, 'spec> {
     spec: JournalSpec<'spec>,
     previous: Vec<Option<blake3::Hash>>,
     journal: StagedFile<'dir>,
+    _lock: File,
 }
 
 impl<'dir, 'spec> JournaledDirCommit<'dir, 'spec> {
@@ -84,6 +87,7 @@ impl<'dir, 'spec> JournaledDirCommit<'dir, 'spec> {
 
     /// Returns whether an unfinished commit record exists in the directory.
     pub fn has_pending(&self) -> io::Result<bool> {
+        self.spec.validate_names()?;
         Ok(optional_not_found(self.directory.open_file(self.spec.pending_name))?.is_some())
     }
 
@@ -107,6 +111,9 @@ impl<'dir, 'spec> JournaledDirCommit<'dir, 'spec> {
         &self,
         mut map_io: impl FnMut(JournalOp, Option<usize>, io::Error) -> E,
     ) -> Result<JournalOutcome<E>, E> {
+        let _lock = self
+            .lock()
+            .map_err(|e| map_io(JournalOp::OpenJournal, None, e))?;
         let Some(mut journal) =
             optional_not_found(self.directory.open_publish_file(self.spec.pending_name))
                 .map_err(|error| map_io(JournalOp::OpenJournal, None, error))?
@@ -117,6 +124,8 @@ impl<'dir, 'spec> JournaledDirCommit<'dir, 'spec> {
         };
         let (next, previous) = read_journal(journal.file(), &self.spec)
             .map_err(|error| map_io(JournalOp::ReadJournal, None, error))?;
+        Ownership::read(self.directory, &self.spec)
+            .map_err(|e| map_io(JournalOp::ReadJournal, None, e))?;
         let already_committed = match next {
             Some(ref expected) => self
                 .publication_matches(expected)
@@ -130,7 +139,7 @@ impl<'dir, 'spec> JournaledDirCommit<'dir, 'spec> {
                 rollback_reverse(self.directory, &self.spec, &previous, &mut map_io)?;
             }
         }
-        finish_commit_with(self.directory, &self.spec, journal, &mut map_io)
+        finish_commit_with(self.directory, &self.spec, journal, &previous, &mut map_io)
     }
 
     /// Backs up existing target files and publishes the durable pending journal record.
@@ -149,6 +158,9 @@ impl<'dir, 'spec> JournaledDirCommit<'dir, 'spec> {
         mut check_prior: impl FnMut(usize, bool) -> Result<(), E>,
         mut map_io: impl FnMut(JournalOp, Option<usize>, io::Error) -> E,
     ) -> Result<PendingJournal<'dir, 'spec>, E> {
+        let lock = self
+            .lock()
+            .map_err(|e| map_io(JournalOp::OpenJournal, None, e))?;
         if self
             .has_pending()
             .map_err(|error| map_io(JournalOp::OpenJournal, None, error))?
@@ -182,19 +194,28 @@ impl<'dir, 'spec> JournaledDirCommit<'dir, 'spec> {
             }
         }
         self.remove_backups_with(&mut map_io)?;
+        let mut backups = Vec::with_capacity(self.spec.entries.len());
         let mut previous = Vec::with_capacity(self.spec.entries.len());
         for (index, &(name, backup)) in self.spec.entries.iter().enumerate() {
             let prior = optional_not_found(self.directory.open_file(name))
                 .map_err(|error| map_io(JournalOp::OpenTarget, Some(index), error))?;
             check_prior(index, prior.is_some())?;
-            let digest = match prior {
-                Some(file) => Some(
-                    backup_file(self.directory, file, backup, self.spec.public_backups)
-                        .map_err(|error| map_io(JournalOp::BackupTarget, Some(index), error))?,
-                ),
-                None => None,
-            };
-            previous.push(digest);
+            let staged = prior
+                .map(|file| backup_file(self.directory, file, self.spec.public_backups))
+                .transpose()
+                .map_err(|e| map_io(JournalOp::BackupTarget, Some(index), e))?;
+            previous.push(staged.as_ref().map(|(_, digest)| *digest));
+            backups.push((backup, staged.map(|(file, _)| file)));
+        }
+        // Record identities before the first backup rename, including the crash
+        // window before marker publication.
+        Ownership::record(self.directory, &self.spec, &mut backups)
+            .map_err(|e| map_io(JournalOp::WriteJournal, None, e))?;
+        for (index, (name, staged)) in backups.into_iter().enumerate() {
+            if let Some(mut file) = staged {
+                file.publish(name, false)
+                    .map_err(|e| map_io(JournalOp::BackupTarget, Some(index), e))?;
+            }
         }
         let mut journal = self
             .directory
@@ -218,6 +239,7 @@ impl<'dir, 'spec> JournaledDirCommit<'dir, 'spec> {
             spec: self.spec,
             previous,
             journal,
+            _lock: lock,
         })
     }
 
@@ -235,8 +257,17 @@ impl<'dir, 'spec> JournaledDirCommit<'dir, 'spec> {
     /// Like [Self::commit_staged], retaining any post-commit cleanup error.
     pub fn commit_staged_outcome(
         &self,
+        staged: Vec<Option<StagedFile<'_>>>,
+        precomputed: &[Option<blake3::Hash>],
+    ) -> io::Result<JournalOutcome> {
+        self.commit_with_sync(staged, precomputed, File::sync_all)
+    }
+
+    fn commit_with_sync(
+        &self,
         mut staged: Vec<Option<StagedFile<'_>>>,
         precomputed: &[Option<blake3::Hash>],
+        mut sync: impl FnMut(&File) -> io::Result<()>,
     ) -> io::Result<JournalOutcome> {
         if staged.len() != self.spec.entries.len() || precomputed.len() != self.spec.entries.len() {
             return Err(io::Error::new(
@@ -244,8 +275,15 @@ impl<'dir, 'spec> JournaledDirCommit<'dir, 'spec> {
                 "staged file count does not match journal specification",
             ));
         }
+        self.spec.validate_names()?;
+        for file in staged.iter().flatten() {
+            file.validate_stage(self.directory)?;
+        }
         let mut next = Vec::with_capacity(self.spec.entries.len());
         for (file, &known) in staged.iter_mut().zip(precomputed) {
+            if let Some(file) = file {
+                sync(file.file())?;
+            }
             let digest = match (file, known) {
                 (Some(_), Some(digest)) => Some(digest),
                 (Some(file), None) => {
@@ -309,7 +347,7 @@ impl<'dir, 'spec> JournaledDirCommit<'dir, 'spec> {
         &self,
         map_io: &mut impl FnMut(JournalOp, Option<usize>, io::Error) -> E,
     ) -> Result<(), E> {
-        remove_backups_with(self.directory, &self.spec, map_io)
+        ownership::cleanup(self.directory, &self.spec, None, map_io)
     }
 }
 
@@ -359,7 +397,13 @@ impl PendingJournal<'_, '_> {
         self,
         mut map_io: impl FnMut(JournalOp, Option<usize>, io::Error) -> E,
     ) -> Result<JournalOutcome<E>, E> {
-        finish_commit_with(self.directory, &self.spec, self.journal, &mut map_io)
+        finish_commit_with(
+            self.directory,
+            &self.spec,
+            self.journal,
+            &self.previous,
+            &mut map_io,
+        )
     }
 }
 
@@ -451,14 +495,18 @@ pub fn directory_identity(dir: &SafeDir) -> io::Result<super::FileIdentity> {
 
 /// Stable representation for matching a journal's directory on the same machine.
 pub fn directory_token(dir: &SafeDir) -> io::Result<[u8; 24]> {
-    let (volume, id) = directory_identity(dir)?.0;
+    Ok(identity_token(directory_identity(dir)?))
+}
+
+fn identity_token(identity: FileIdentity) -> [u8; 24] {
+    let (volume, id) = identity.0;
     let mut token = [0; 24];
     token[..8].copy_from_slice(&volume.to_le_bytes());
     #[cfg(unix)]
     token[8..16].copy_from_slice(&id.to_le_bytes());
     #[cfg(windows)]
     token[8..].copy_from_slice(&id);
-    Ok(token)
+    token
 }
 
 /// Computes the BLAKE3 digest of the remaining bytes of an open file.
@@ -512,16 +560,14 @@ pub fn remove_empty_directory(
 fn backup_file(
     directory: &SafeDir,
     mut original: File,
-    backup_name: &str,
     public: bool,
-) -> io::Result<blake3::Hash> {
+) -> io::Result<(StagedFile<'_>, blake3::Hash)> {
     let mut staged = directory.stage_file(public)?;
     io::copy(&mut original, staged.file())?;
     staged.file().sync_all()?;
     staged.file().rewind()?;
     let digest = hash_file(staged.file())?;
-    staged.publish(backup_name, true)?;
-    Ok(digest)
+    Ok((staged, digest))
 }
 
 fn write_journal(
@@ -684,6 +730,7 @@ fn finish_commit_with<E>(
     directory: &SafeDir,
     spec: &JournalSpec<'_>,
     journal: StagedFile<'_>,
+    previous: &[Option<blake3::Hash>],
     map_io: &mut impl FnMut(JournalOp, Option<usize>, io::Error) -> E,
 ) -> Result<JournalOutcome<E>, E> {
     // Keep the recovery record until all published names are durable.
@@ -696,22 +743,12 @@ fn finish_commit_with<E>(
     directory
         .sync_entries()
         .map_err(|error| map_io(JournalOp::SyncDirectory, None, error))?;
-    Ok(match remove_backups_with(directory, spec, map_io) {
-        Ok(()) => JournalOutcome::Complete,
-        Err(error) => JournalOutcome::CleanupPending(error),
-    })
-}
-
-fn remove_backups_with<E>(
-    directory: &SafeDir,
-    spec: &JournalSpec<'_>,
-    map_io: &mut impl FnMut(JournalOp, Option<usize>, io::Error) -> E,
-) -> Result<(), E> {
-    for (index, &(_, backup)) in spec.entries.iter().enumerate() {
-        remove_if_present(directory, backup)
-            .map_err(|error| map_io(JournalOp::RemoveBackup, Some(index), error))?;
-    }
-    Ok(())
+    Ok(
+        match ownership::cleanup(directory, spec, Some(previous), map_io) {
+            Ok(()) => JournalOutcome::Complete,
+            Err(error) => JournalOutcome::CleanupPending(error),
+        },
+    )
 }
 
 fn remove_if_present(directory: &SafeDir, name: &str) -> io::Result<()> {
@@ -903,5 +940,164 @@ mod tests {
         assert!(!journal.has_pending().unwrap());
         assert_eq!(fs::read(tmp.path().join("a.bin")).unwrap(), b"v1-a");
         assert_eq!(fs::read(tmp.path().join("b.bin")).unwrap(), b"v1-b");
+    }
+
+    #[test]
+    fn competing_handles_cannot_begin_or_recover_until_finish() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = SafeDir::open_root(tmp.path()).unwrap();
+        let other = SafeDir::open_root(tmp.path()).unwrap();
+        let contender = JournaledDirCommit::new(&other, SPEC);
+        let journal = JournaledDirCommit::new(&dir, SPEC);
+        dir.write_atomic("a.bin", b"old", false).unwrap();
+        let pending = journal
+            .begin_with(
+                Some(&[None, None]),
+                |_, _| {
+                    assert!(contender.recover().is_err());
+                    Ok(())
+                },
+                |_, _, e| e,
+            )
+            .unwrap();
+        dir.write_atomic("a.bin", b"partial", false).unwrap();
+        assert!(contender.recover().is_err());
+        assert!(contender.begin(Some(&[None, None])).is_err());
+        assert_eq!(fs::read(tmp.path().join(".a.bak")).unwrap(), b"old");
+        pending.rollback_planned().unwrap();
+        assert!(contender.recover().is_err());
+        pending.finish().unwrap();
+        contender.recover().unwrap();
+        assert_eq!(fs::read(tmp.path().join("a.bin")).unwrap(), b"old");
+    }
+
+    #[test]
+    fn unowned_backups_survive_cleanup_and_begin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = SafeDir::open_root(tmp.path()).unwrap();
+        let journal = JournaledDirCommit::new(&dir, SPEC);
+        dir.write_atomic("a.bin", b"old", false).unwrap();
+        let pending = journal.begin(Some(&[None, None])).unwrap();
+        dir.write_atomic(".a.bak", b"unrelated", false).unwrap();
+        assert!(matches!(
+            pending.finish_outcome_with(|_, _, e| e).unwrap(),
+            JournalOutcome::CleanupPending(_)
+        ));
+        assert!(journal.recover().is_err());
+        assert!(journal.begin(Some(&[None, None])).is_err());
+        assert_eq!(fs::read(tmp.path().join(".a.bak")).unwrap(), b"unrelated");
+    }
+
+    #[test]
+    fn rejects_invalid_names_before_creating_lock_or_removing_any_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = SafeDir::open_root(tmp.path()).unwrap();
+        dir.write_atomic("b", b"original", false).unwrap();
+        for entries in [
+            [("a", "b"), ("b", "c")],
+            [("a", "b"), ("c", "B")],
+            [("a", "b"), ("A", "c")],
+            [("a", "b"), ("pending", "c")],
+            [("a", "b"), ("c", "PENDING")],
+            [("a", "b"), ("c", "../d")],
+            [("a", "b"), ("c", ".nara-journal.lock")],
+        ] {
+            let journal = JournaledDirCommit::new(
+                &dir,
+                JournalSpec {
+                    entries: &entries,
+                    ..SPEC
+                },
+            );
+            assert_eq!(
+                journal.recover().unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                journal.begin(Some(&[None, None])).err().unwrap().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+        assert_eq!(fs::read(tmp.path().join("b")).unwrap(), b"original");
+    }
+
+    #[test]
+    fn foreign_and_published_files_are_never_transaction_inputs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = SafeDir::open_root(tmp.path()).unwrap();
+        let other = dir.ensure_dir("other").unwrap();
+        dir.write_atomic("source", b"old", false).unwrap();
+        let journal = JournaledDirCommit::new(&dir, SPEC);
+        for input in [
+            stage_bytes(&other, b"foreign"),
+            dir.open_publish_file("source").unwrap(),
+        ] {
+            let err = journal
+                .commit_staged(vec![None, Some(input)], &[None, None])
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+        assert!(!tmp.path().join("other/b.bin").exists());
+        assert!(!tmp.path().join("b.bin").exists());
+        assert_eq!(fs::read(tmp.path().join("source")).unwrap(), b"old");
+        assert!(!journal.has_pending().unwrap());
+    }
+
+    #[test]
+    fn all_stages_must_sync_before_any_publication_even_with_known_hashes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = SafeDir::open_root(tmp.path()).unwrap();
+        let journal = JournaledDirCommit::new(&dir, SPEC);
+        for known in [None, Some(blake3::hash(b"new"))] {
+            let staged = (0..2)
+                .map(|_| {
+                    let mut f = dir.stage_file(false).unwrap();
+                    f.file().write_all(b"new").unwrap();
+                    Some(f)
+                })
+                .collect();
+            let mut calls = 0;
+            let err = journal
+                .commit_with_sync(staged, &[known, known], |f| {
+                    calls += 1;
+                    if calls == 2 {
+                        return Err(io::ErrorKind::StorageFull.into());
+                    }
+                    f.sync_all()
+                })
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+            assert_eq!(calls, 2);
+            assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn hard_link_aliases_and_foreign_recovery_specs_cannot_claim_backups() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = SafeDir::open_root(tmp.path()).unwrap();
+        let journal = JournaledDirCommit::new(&dir, SPEC);
+        dir.write_atomic("a.bin", b"before", false).unwrap();
+        fs::hard_link(tmp.path().join("a.bin"), tmp.path().join(".b.bak")).unwrap();
+        assert_eq!(
+            journal.recover().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(fs::read(tmp.path().join(".b.bak")).unwrap(), b"before");
+        fs::remove_file(tmp.path().join(".b.bak")).unwrap();
+        drop(journal.begin(Some(&[None, None])).unwrap());
+        let other = JournaledDirCommit::new(
+            &dir,
+            JournalSpec {
+                pending_name: "other",
+                ..SPEC
+            },
+        );
+        assert!(other.recover().is_err());
+        assert!(other.begin(Some(&[None, None])).is_err());
+        assert_eq!(fs::read(tmp.path().join(".a.bak")).unwrap(), b"before");
+        journal.recover().unwrap();
+        assert!(!journal.has_pending().unwrap());
     }
 }

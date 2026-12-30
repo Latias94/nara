@@ -629,3 +629,53 @@ fn replacing_a_pending_waker_runs_its_destructor_outside_the_waiter_lock() {
     assert!(poll(request.as_mut()).is_pending());
     assert!(dropped.load(Ordering::SeqCst));
 }
+
+#[test]
+fn cooperative_decode_yields_between_products_and_drop_cancels_without_publication() {
+    let boot = pack(key(1), BOOT_BYTES);
+    let inputs: Vec<_> = (2..=34)
+        .map(|id| {
+            NpakInput::for_product(key(id), NpakEntryKind::Raw, b"bytes", NpakCompression::None)
+        })
+        .collect();
+    let later = encode_npak(&inputs).unwrap();
+    let mut desc = descriptor(&later);
+    desc.product_count = 33;
+    let index = std::iter::once((key(1), product(SegmentId::BOOT)))
+        .chain((2..=34).map(|id| (key(id), product(LATER))))
+        .collect();
+    let manifest = AssetBuildManifest::new(descriptor(&boot), vec![desc], index).unwrap();
+    let manual = Manual::default();
+    let archive = SegmentedArchive::new(manifest, manual.clone(), SegmentBudgetConfig::default());
+    let cancel = SegmentCancellation::default();
+    let mut request = Box::pin(archive.request_segment(LATER, &cancel));
+    assert!(poll(request.as_mut()).is_pending());
+    let (_, sink) = manual.latest();
+    sink.response(SegmentHttpResponse::Full).unwrap();
+    sink.push(&later).unwrap();
+    let mut work = Box::pin(sink.complete_cooperatively(Ok(()), || {
+        let mut first = true;
+        std::future::poll_fn(move |cx| {
+            if std::mem::take(&mut first) {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        })
+    }));
+    for _ in 0..3 {
+        assert!(poll(work.as_mut()).is_pending());
+        assert!(!archive.is_resident(LATER));
+        assert!(poll(request.as_mut()).is_pending());
+    }
+    assert!(archive.budget_used(SegmentMemory::ResidentOutput) > 0);
+    drop(work);
+    assert_eq!(
+        poll(request.as_mut()),
+        Poll::Ready(Err(SegmentError::Cancelled))
+    );
+    assert_eq!(archive.budget_used(SegmentMemory::ResidentOutput), 0);
+    assert_eq!(archive.budget_used(SegmentMemory::InputDecode), 0);
+    assert!(!archive.is_resident(LATER));
+}
