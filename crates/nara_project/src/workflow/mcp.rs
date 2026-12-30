@@ -5,6 +5,17 @@ mod editor;
 mod rpc;
 mod tools;
 
+/// Query the running editor using the same read-only IPC request as nara_inspect.
+pub fn prefab_provenance(
+    project: &Path,
+    document_id: nara_core::DocumentId,
+    entity: Option<nara_core::EntityUuid>,
+) -> super::operation::Outcome {
+    let args = serde_json::from_value(json!({"document_id":document_id,"entity":entity}))?;
+    let output = editor::prefab_provenance(project, None, args);
+    super::operation::Report::from_output(&output.value)
+}
+
 use std::{
     cell::Cell,
     collections::{BTreeMap, HashMap, VecDeque},
@@ -85,6 +96,7 @@ fn serve_io_with_shutdown(
     mut output: impl Write,
     shutdown: Arc<AtomicBool>,
 ) -> io::Result<()> {
+    let project = std::path::absolute(project)?;
     if options.editor_ipc && !options.trusted {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -125,7 +137,6 @@ fn serve_io_with_shutdown(
                     })
             })
         })?;
-    let project = project.to_path_buf();
     let options = *options;
     let editor_ipc_dir = editor_ipc_dir.map(Path::to_path_buf);
     let executor = thread::Builder::new()
@@ -533,11 +544,22 @@ impl<'a> ToolControl<'a> {
     }
 
     fn finish(&self, tool: Tool, mut output: ToolOutput) -> ToolOutput {
+        // A completed publish wins a race with cancellation of the RPC reply.
+        if output
+            .execution
+            .as_ref()
+            .is_some_and(|e| e.applied == Some(true) || e.needs_recovery)
+        {
+            return output;
+        }
         self.stop();
         let Some(diagnostic) = self.interruption_diagnostic(tool) else {
             return output;
         };
         output.ok = false;
+        if let Some(execution) = &output.execution {
+            execution.attach(&mut output.value, true, None);
+        }
         output.value["ok"] = json!(false);
         if let Some(diagnostics) = output.value["diagnostics"].as_array_mut() {
             diagnostics.insert(0, json!(diagnostic));

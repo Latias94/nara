@@ -3,10 +3,9 @@ use std::{
     path::Path,
 };
 
-use nara_asset::{AssetSourcePath, SHADER_LIB_IMPORTER, image::inspect_png_dimensions};
+use nara_asset::{AssetSourcePath, image::inspect_png_dimensions};
 use nara_cook::{
     import_2d::import_aseprite_json,
-    source::{Inspection, InspectionMode, inspection_catalog},
     sprite_atlas::{
         MAX_OUTPUT_BYTES, MAX_SPRITES, SpriteAtlasInput, SpriteAtlasPackConfig, SpriteDecodeBudget,
         pack_sprite_atlas,
@@ -105,12 +104,13 @@ pub(super) fn sprite_atlas(
                 &json!({"out":options.out, "size":[page.width, page.height], "sprites":sprites}),
                 &[],
             )
+            .executed(super::Execution::known(true))
         }
         Err(error) => asset_error(error),
     }
 }
 
-pub(super) fn sprite_slice(project: &Path, path: &str) -> ToolOutput {
+pub(super) fn aseprite_slices(project: &Path, path: &str) -> ToolOutput {
     let bytes = match read(project, path, 32 * 1024 * 1024) {
         Ok(bytes) => bytes,
         Err(error) => return asset_error(error),
@@ -125,44 +125,6 @@ pub(super) fn sprite_slice(project: &Path, path: &str) -> ToolOutput {
         }
         Err(error) => asset_error(error),
     }
-}
-
-pub(super) fn shader_check(project: &Path, target: &str, control: &ToolControl<'_>) -> ToolOutput {
-    let index = match Inspection::open_metadata_only(project) {
-        Ok(index) => index,
-        Err(error) => return ToolOutput::from_diagnostics(error.diagnostics()),
-    };
-    let asset = match index.resolve(target) {
-        Ok(asset) => asset,
-        Err(error) => return ToolOutput::from_diagnostics(error.diagnostics()),
-    };
-    if !nara_cook::check::is_shader_importer(asset.meta().importer()) {
-        return if asset.meta().importer() == SHADER_LIB_IMPORTER {
-            ToolOutput::unsupported("Check a shader entry point that imports this library.")
-        } else {
-            ToolOutput::invalid("The target is not a shader entry point")
-        };
-    }
-    let mut diagnostics = Vec::new();
-    let catalog = match inspection_catalog(project, &mut diagnostics) {
-        Ok(catalog) => catalog,
-        Err(error) => return ToolOutput::from_diagnostics(error.diagnostics()),
-    };
-    match index.inspect_dependencies(
-        None,
-        &[asset],
-        Some(&catalog),
-        InspectionMode::Validate,
-        &mut || control.stop(),
-    ) {
-        Ok(report) => diagnostics.extend(report.diagnostics),
-        Err(error) => diagnostics
-            .extend_from_slice(crate::workflow::inspect::InspectError::from(error).diagnostics()),
-    }
-    ToolOutput::report(
-        &json!({"asset_id":asset.id(), "path":asset.path()}),
-        &diagnostics,
-    )
 }
 
 fn parent(project: &Path, path: &str) -> io::Result<(SafeDir, String)> {

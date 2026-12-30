@@ -235,7 +235,7 @@ fn check_budgets(metrics: &PerfReport, report: &mut VerifyReport, capture_failed
         && budgets.max_cooked_products.is_none()
     {
         report.diagnostics.push(Diagnostic::new("nara.verify.archive_unavailable", DiagnosticSeverity::Info,
-            "verify", "Cooked archive size and product count are unavailable. Run `nara cook` to measure delivery artifacts."));
+            "verify", "Cooked archive size and product count are unavailable. Run `nara build` to measure delivery artifacts."));
     }
 }
 

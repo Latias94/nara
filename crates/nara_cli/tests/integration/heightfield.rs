@@ -52,13 +52,7 @@ fn inspect_and_check_report_heightfield_products_and_reject_invalid_sources() {
         assert_eq!(report["ok"], success);
         report
     };
-    let inspect = [
-        "inspect",
-        "asset",
-        ".",
-        "terrain/hill.heightfield.ron",
-        "--json",
-    ];
+    let inspect = ["inspect", "asset", "terrain/hill.heightfield.ron", "--json"];
     let report = cli(&inspect, true);
     assert_eq!(report["asset_id"], id.to_string());
     assert_eq!(report["products"][0]["kind"], "heightfield");
@@ -81,7 +75,7 @@ fn inspect_and_check_report_heightfield_products_and_reject_invalid_sources() {
             report["diagnostics"].to_string().contains(message),
             "{report}"
         );
-        let report = cli(&["check", ".", "--json"], false);
+        let report = cli(&["check", "--json"], false);
         assert!(
             report["diagnostics"].to_string().contains(message),
             "{report}"

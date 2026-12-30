@@ -21,9 +21,9 @@ contains `nara.toml` and `assets/`.
 
 ```text
 nara check
-nara inspect schema refresh --trusted
-nara build cook --trusted
-nara capture --offline --cook --trusted --out frame.png
+nara asset schema-refresh --trusted
+nara build --trusted
+nara capture scene --cook --trusted --out frame.png
 ```
 
 Check validates the manifests and asset sidecars. Register scene components in
@@ -36,8 +36,8 @@ and Rust code you trust to run.
 ## Export
 
 ```text
-nara build export --trusted
-nara build export --target web --trusted
+nara export --trusted
+nara export --target web --trusted
 ```
 
 By default exports land in `dist/host/`, `dist/web/`, or `dist/<preset>/` (pass `--out <dir>` to

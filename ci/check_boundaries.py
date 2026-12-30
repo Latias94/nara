@@ -34,7 +34,7 @@ EDITOR_CRATES = (
 )
 UI_PACKAGE_PATTERN = r"^(?:dockspace|fret|egui|iced|slint|gtk4?|imgui)(?:[-_]|$)"
 TOOLING_PACKAGES = (
-    "nara_manifest", "nara_bake_lighting", "nara_cook", "nara_project", "nara_cli", "nara_shot", "nara_dev_capture",
+    "nara_manifest", "nara_bake_lighting", "nara_cook", "nara_project", "nara_cli", "nara_capture_args", "nara_shot", "nara_dev_capture",
 )
 TOOLING_PATTERN = rf"^(?:{'|'.join(TOOLING_PACKAGES)})$"
 DEPENDENCY_BANS = re.compile(
@@ -941,9 +941,39 @@ def dw10_dependencies(manifest, inherited):
                 yield spec.get("package", alias) if isinstance(spec, dict) else alias
 
 
+def workspace_members(root):
+    """Yield package directories, Cargo names and Rust source roots, including nested members."""
+    manifest = root / "Cargo.toml"
+    config = tomllib.loads(manifest.read_text(encoding="utf-8")) if manifest.exists() else {}
+    workspace = config.get("workspace", {})
+    # Small source-only fixtures may omit a workspace manifest.
+    packages = {root}
+    for pattern in workspace.get("members", ["crates/*", "tools/*"]):
+        if pattern != ".":
+            packages.update(path for path in root.glob(pattern) if path.is_dir())
+    # Cargo also admits in-tree path dependencies (including nested crates)
+    # without requiring a second entry under workspace.members.
+    for spec in workspace.get("dependencies", {}).values():
+        if isinstance(spec, dict) and "path" in spec:
+            relative = Path(spec["path"])
+            if not relative.is_absolute() and ".." not in relative.parts and (root / relative / "Cargo.toml").is_file():
+                packages.add(root / relative)
+    for pattern in workspace.get("exclude", []):
+        packages.difference_update(root.glob(pattern))
+    for directory in sorted(packages):
+        manifest = directory / "Cargo.toml"
+        data = tomllib.loads(manifest.read_text(encoding="utf-8")) if manifest.exists() else {}
+        name = data.get("package", {}).get("name", "nara" if directory == root else directory.name)
+        source = directory / "src"
+        if any(Path(target.get("path", "src/main.rs")).parent == Path(".") for target in data.get("bin", [])):
+            source = directory
+        yield directory, name, source
+
+
 def check_dw10_workspace_manifests(root=Path(".")):
     unstable = "web_sys_unstable_apis"
-    paths = set((root / "crates").glob("*/Cargo.toml")) | set((root / "tools").glob("*/Cargo.toml"))
+    members = list(workspace_members(root))
+    paths = {directory / "Cargo.toml" for directory, _, _ in members}
     for lockfile in LOCKFILES:
         lock = root / lockfile
         paths.add(lock.with_name("Cargo.toml"))
@@ -952,8 +982,6 @@ def check_dw10_workspace_manifests(root=Path(".")):
                 raise SystemExit(f"{lock}: forbidden SDK {package['name']}")
     config = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
     inherited = config.get("workspace", {}).get("dependencies", {})
-    for member in config.get("workspace", {}).get("members", []):
-        paths.update(root.glob(f"{member}/Cargo.toml"))
     for path in sorted(paths):
         source = path.read_text(encoding="utf-8")
         manifest = tomllib.loads(source)
@@ -973,10 +1001,13 @@ def check_dw10_workspace_manifests(root=Path(".")):
             raise SystemExit(f"{crate} requires #![forbid(unsafe_code)]")
         if crate == "nara_platform" and re.search(r'#!\s*\[\s*crate_type\s*=\s*"c?dylib"', lib.read_text(encoding="utf-8")):
             raise SystemExit("nara_platform must not build a dynamic library")
-    for pattern in (".cargo/config*", ".github/workflows/*.y*ml", "crates/*/src/**/*.rs", "crates/*/build.rs", "src/**/*.rs"):
-        for path in root.glob(pattern):
-            if path.is_file() and unstable in path.read_text(encoding="utf-8"):
-                raise SystemExit(f"{path}: forbidden {unstable}")
+    sources = [*root.glob(".cargo/config*"), *root.glob(".github/workflows/*.y*ml")]
+    for directory, _, source in members:
+        sources.append(directory / "build.rs")
+        sources.extend(source.rglob("*.rs"))
+    for path in sources:
+        if path.is_file() and unstable in path.read_text(encoding="utf-8"):
+            raise SystemExit(f"{path}: forbidden {unstable}")
     if any(unstable in os.getenv(key, "") for key in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS")):
         raise SystemExit(f"forbidden {unstable}")
 
@@ -999,6 +1030,7 @@ def check_dw10_profiler_features():
 
 
 def check_dw10_shipping_graph(graph, arguments):
+    check_dependency_bans("shipping CLI", graph, re.compile(r"^clap(?:_.*)?$"), arguments)
     check_dependency_bans("DW-10 shipping", graph, DW10_SHIPPING_BANS, arguments)
     forbidden = {(name, feature) for name, features in graph.items() for feature in features
                  if (name, feature) in DW10_FORBIDDEN_FEATURES or
@@ -1048,15 +1080,17 @@ def resolved_features(*arguments, edges="normal,build"):
 
 
 MCP_SCHEMA = Path("crates/nara_project/src/workflow/mcp/tools/schema.rs")
-MCP_SCHEMA_SHA256 = "eef5eda9c42315603924b6835296fd3ebdd720c20aa7d55bde87b2f2ed6c30e8"
+MCP_SCHEMA_MAX_BYTES = 16 * 1024
 
 
 def check_dw10_frozen_sources(root=Path(".")):
     data = (root / MCP_SCHEMA).read_bytes().replace(b"\r\n", b"\n")
-    if len(data) >= 8192:
-        raise SystemExit("MCP schema must be below 8192 bytes")
-    if hashlib.sha256(data).hexdigest() != MCP_SCHEMA_SHA256:
-        raise SystemExit("MCP schema content changed")
+    if len(data) >= MCP_SCHEMA_MAX_BYTES:
+        raise SystemExit("MCP schema must be below 16384 bytes")
+    if re.search(rb'"[^"\n]*\blive\b[^"\n]*"', data):
+        raise SystemExit("MCP schema must not advertise live capture")
+    if b"sprite_slice" not in data or b"aseprite_slices" not in data:
+        raise SystemExit("MCP asset schema must expose distinct sprite and Aseprite operations")
     if sum(len(text.splitlines()) for text in read_rust_sources(root / "src").values()) > 1500:
         raise SystemExit("DW-10 root src exceeds 1,500 Rust lines")
 
@@ -1143,6 +1177,8 @@ def check_reference_game_profiles(game):
 
 
 def check_play_graph(graph, arguments, *, development=False):
+    if not development:
+        check_dependency_bans("shipping CLI", graph, re.compile(r"^clap(?:_.*)?$"), arguments)
     found = {
         f"{name}/{feature}"
         for name, features in graph.items()
@@ -1336,10 +1372,10 @@ def check_workspace_dag_health(root=Path(".")):
     config = tomllib.loads(workspace.read_text(encoding="utf-8")) if workspace.exists() else {}
     inherited = config.get("workspace", {}).get("dependencies", {})
     manifests = {}
-    crate_paths = sorted((root / "crates").glob("*/Cargo.toml"))
+    crate_paths = [directory / "Cargo.toml" for directory, _, _ in workspace_members(root) if directory != root]
     if not crate_paths:
         raise SystemExit(f"No crate manifests found under {root / 'crates'}")
-    for path in (*crate_paths, root / "tools/nara_shot/Cargo.toml"):
+    for path in crate_paths:
         if not path.is_file():
             continue
         manifest = tomllib.loads(path.read_text(encoding="utf-8"))
@@ -1398,6 +1434,7 @@ def check_workspace_dag_health(root=Path(".")):
 def check_dev_session_profiles():
     selected = ("--no-default-features", "--features", "workflow")
     forbidden = re.compile(r"^nara_dev_runtime$")
+    check_dependencies("nara_project", re.compile(r"^clap(?:_.*)?$"), "--all-features", "--target", "all")
     check_dependencies("nara_project", forbidden, "--no-default-features")
     check_dependencies("nara_project", forbidden, *selected, "--target", "wasm32-unknown-unknown")
     check_dependencies("nara_project", re.compile(r"^syn$"), "--no-default-features", edges="no-proc-macro")
@@ -1501,8 +1538,7 @@ def check_registry_identities(path, entries):
 def check_locked_versions():
     root = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
     release = root["workspace"]["package"]["version"]
-    manifests = [Path("Cargo.toml"), *Path("crates").glob("nara_*/Cargo.toml"),
-                 *Path("tools").glob("nara_*/Cargo.toml")]
+    manifests = [directory / "Cargo.toml" for directory, _, _ in workspace_members(Path("."))]
     manifests += [Path(path).with_name("Cargo.toml") for path in LOCKFILES[1:]]
     for manifest in sorted(set(manifests)):
         package = tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]
@@ -1867,10 +1903,7 @@ def rust_test_cases(path, binary, prefix="", ancestors=()):
 
 def workspace_test_cases(root):
     """Enumerate test targets without requiring nextest or compiling all features in CI."""
-    for package in [root, *sorted((root / "crates").glob("*")), *sorted((root / "tools").glob("*"))]:
-        if not package.is_dir():
-            continue
-        name = "nara" if package == root else package.name
+    for package, name, _ in workspace_members(root):
         manifest = package / "Cargo.toml"
         data = tomllib.loads(manifest.read_text(encoding="utf-8")) if manifest.exists() else {}
         name = data.get("package", {}).get("name", name)
@@ -2329,6 +2362,8 @@ def check_retired_camera_tokens(root=Path(".")):
 
 
 def check_rust_sources(root=Path(".")):
+    source_roots = {source for package, name, source in workspace_members(root)
+                    if package.is_relative_to(root / "crates") and name != "nara_core"}
     prohibited = re.compile(
         r"\bpub\s+mod\s+__private\b|\b__RuntimeDriverPort\b|"
         r"\b(?:std::)?process::abort\s*\(|\b(?:std::)?mem::forget\s*\("
@@ -2348,10 +2383,9 @@ def check_rust_sources(root=Path(".")):
             continue
         source = file.read_text(encoding="utf-8")
         parts = Path(path).parts
-        if (len(parts) >= 4 and parts[0] == "crates" and parts[1] != "nara_core"
-                and parts[2] == "src" and "tests" not in parts and file.name != "tests.rs"
-                and "is_symlink" in source):
-            tests = rust_test_ranges(read_rust_sources(root.joinpath(*parts[:3])))[file]
+        if ("is_symlink" in source and "tests" not in parts and file.name != "tests.rs"
+                and (directory := next((p for p in file.parents if p in source_roots), None))):
+            tests = rust_test_ranges(read_rust_sources(directory))[file]
             tokens = list(rust_tokens(source))
             for index, (word, offset) in enumerate(tokens):
                 if (word == "is_symlink" and index and tokens[index - 1][0] == "."
@@ -2469,7 +2503,9 @@ def check_gpu_debug_annotations(root=Path(".")):
         r"Pipeline(?:Layout|Cache)|QuerySet|Render(?:Bundle(?:Encoder)?|Pass|Pipeline)|Sampler|"
         r"ShaderModule|Texture(?:View)?|Tlas|Blas)Descriptor"
     )
-    for directory in sorted((root / "crates").glob("*/src")):
+    for package, _, directory in workspace_members(root):
+        if not package.is_relative_to(root / "crates"):
+            continue
         sources = read_rust_sources(directory)
         paths = [path for path, source in sources.items() if candidates.search(source)]
         if not paths:
@@ -2543,18 +2579,10 @@ CRATE_PRODUCTION_WARN_OVERRIDES = {
 
 
 def check_source_size(root=Path(".")):
-    packages = [(Path("."), ROOT_SOURCE_LIMIT)]
-    packages.extend(
-        (
-            manifest.parent.relative_to(root),
-            CRATE_PRODUCTION_WARN_OVERRIDES.get(manifest.parent.name, CRATE_PRODUCTION_WARN),
-        )
-        for manifest in sorted((root / "crates").glob("*/Cargo.toml"))
-    )
-    capture = Path("tools/nara_shot")
-    packages.append((capture, CRATE_PRODUCTION_WARN))
-    for package, limit in packages:
-        source = package if package == capture else package / "src"
+    for directory, name, source_root in workspace_members(root):
+        package = directory.relative_to(root)
+        source = source_root.relative_to(root)
+        limit = ROOT_SOURCE_LIMIT if directory == root else CRATE_PRODUCTION_WARN_OVERRIDES.get(name, CRATE_PRODUCTION_WARN)
         sources = read_rust_sources(root / source)
         total = sum(len(source.splitlines()) for source in sources.values())
         if not package.name:
@@ -2562,9 +2590,9 @@ def check_source_size(root=Path(".")):
             if total > limit:
                 raise SystemExit(f"root src has {total:,} Rust lines, above the {limit:,}-line limit")
             continue
-        if package.name in TOOLING_PACKAGES:
+        if name in TOOLING_PACKAGES:
             print(f"{source.as_posix()}: {total:,} Rust lines")
-        report_production = package.name in (
+        report_production = name in (
             "nara_render_data", "nara_render_data_3d", "nara_render_2d", *ASSET_CRATES, *EDITOR_CRATES,
             "nara_nav", "nara_nav_bake", "nara_render_3d",
         )
@@ -2641,7 +2669,7 @@ GAMEPLAY_BANS = re.compile(
 )
 # Audited external identities include Hodox 0.3, hodox-grid for 2D and allocation-counter for host tests.
 GAMEPLAY_LOCKS = {
-    "Cargo.lock": (798, "f4dd4cd3d5a1fb7513cde76612a4748653b99a95f49bb11413bfdce4643777b9"),
+    "Cargo.lock": (805, "6899282bc884c641b4ca16a5b443fd2e3a7d4214bbf1f0bc75ff74773e02aef4"),
     # 2D Cook reuses the workspace base64 0.23.1 identity for Tiled data.
     "reference-game/Cargo.lock": (529, "98e6ecea54f2d3f24e71be69327a360360c909c6e228f7e4fff5fc95eeec3370"),
     "reference-game-3d/Cargo.lock": (549, "3c7aae59b252f1bee277a5cecd135cf9c22859ac79f5b7aa8d36894495ac22ac"),
@@ -3038,7 +3066,10 @@ def main(argv=None):
         required=("fret-host", "fret-dockspace", "fret-ui-assets", "dockspace"),
     )
     editor_packages = re.compile(EDITOR_PACKAGE_PATTERN)
-    for manifest in sorted(Path("crates").glob("nara_*/Cargo.toml")):
+    for directory, _, _ in workspace_members(Path(".")):
+        if not directory.is_relative_to(Path("crates")):
+            continue
+        manifest = directory / "Cargo.toml"
         with manifest.open("rb") as stream:
             package = tomllib.load(stream)["package"]["name"]
         if not editor_packages.match(package) and package not in (*TOOLING_PACKAGES, "nara_import_baozi"):

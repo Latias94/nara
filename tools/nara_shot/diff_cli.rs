@@ -1,6 +1,4 @@
 use std::{
-    collections::BTreeSet,
-    ffi::OsString,
     io::{self, Write},
     path::PathBuf,
     process::ExitCode,
@@ -16,62 +14,26 @@ pub struct Options {
     out: Option<PathBuf>,
 }
 
-pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Options, String> {
-    use crate::args::value;
-    let actual = value(args.next(), "actual PNG")?.into();
-    let golden = value(args.next(), "golden PNG")?.into();
-    let mut tolerance = VisualTolerance::strict();
-    let mut out = None;
-    let mut seen = BTreeSet::new();
-    while let Some(arg) = args.next() {
-        let flag = arg.to_str().ok_or("expected a UTF-8 diff option")?;
-        if !seen.insert(flag.to_owned()) {
-            return Err(format!("repeated option {flag}"));
-        }
-        if flag == "--json" {
-            continue;
-        }
-        let raw = value(args.next(), flag)?;
-        if flag == "--out-diff" {
-            out = Some(raw.into());
-            continue;
-        }
-        let raw = raw.to_str().ok_or_else(|| format!("invalid {flag}"))?;
-        let number = || {
-            raw.parse::<f64>()
-                .map_err(|_| format!("invalid number for {flag}"))
-        };
-        match flag {
-            "--min-ssim" => tolerance.min_ssim = number()?,
-            "--max-mae" => tolerance.max_mae = number()?,
-            "--max-mismatch-ratio" => tolerance.max_mismatch_ratio = number()?,
-            "--channel-tolerance" => {
-                tolerance.channel_tolerance = raw
-                    .parse()
-                    .map_err(|_| format!("expected a byte for {flag}"))?
-            }
-            _ => return Err(format!("unknown diff option {flag}")),
-        }
-    }
-    if !tolerance.is_valid() {
-        return Err(VisualDiffError::InvalidTolerance.to_string());
-    }
+pub fn options(args: nara_capture_args::DiffArgs) -> Result<Options, String> {
     Ok(Options {
-        actual,
-        golden,
-        tolerance,
-        out,
+        tolerance: args.tolerance()?,
+        actual: args.actual,
+        golden: args.golden,
+        out: args.out,
     })
 }
 
-pub fn run(options: Options, machine: bool) -> Result<ExitCode, VisualDiffError> {
+pub fn run(
+    options: Options,
+    output: crate::args::OutputFormat,
+) -> Result<ExitCode, VisualDiffError> {
     let report = assert_png_matches(
         &options.actual,
         &options.golden,
         options.tolerance,
         options.out.as_deref(),
     )?;
-    if machine {
+    if output.machine() {
         let mut payload = serde_json::to_value(&report).map_err(io::Error::other)?;
         payload["schema_version"] = 1.into();
         payload["ok"] = report.passed.into();
@@ -87,7 +49,11 @@ pub fn run(options: Options, machine: bool) -> Result<ExitCode, VisualDiffError>
             })
             .collect();
         payload["diagnostics"] = serde_json::to_value(diagnostics).map_err(io::Error::other)?;
-        return Ok(crate::write_json(Ok(payload), u8::from(!report.passed)));
+        return Ok(crate::write_json(
+            Ok(payload),
+            u8::from(!report.passed),
+            output,
+        ));
     }
     let mut stdout = io::stdout().lock();
     writeln!(
@@ -116,8 +82,19 @@ mod tests {
 
     #[test]
     fn diff_options_are_independent_of_capture_budgets() {
-        let parse_words = |words: &str| parse(words.split_whitespace().map(OsString::from));
-        let options = parse_words("a.png b.png --min-ssim 0.985 --max-mae 0.02 --max-mismatch-ratio 0.01 --channel-tolerance 4 --out-diff diff.png --json").unwrap();
+        let parse_words = |words: &str| {
+            crate::args::parse(
+                std::iter::once("diff")
+                    .chain(words.split_whitespace())
+                    .map(Into::into)
+                    .collect(),
+            )
+            .map(|command| match command {
+                crate::args::Command::Diff(options) => options,
+                _ => panic!(),
+            })
+        };
+        let options = parse_words("a.png b.png --min-ssim 0.985 --max-mae 0.02 --max-mismatch-ratio 0.01 --channel-tolerance 4 --out diff.png --json").unwrap();
         assert_eq!(options.tolerance.min_ssim, 0.985);
         assert_eq!(options.tolerance.max_mae, 0.02);
         assert_eq!(options.tolerance.max_mismatch_ratio, 0.01);
@@ -127,7 +104,7 @@ mod tests {
             "a.png",
             "a b --channel-tolerance 256",
             "a b --json --json",
-            "a b --out-diff --json",
+            "a b --out --json",
             "a b --max-mae x",
             "a b --max-mae NaN",
             "a b --min-ssim -1.1",

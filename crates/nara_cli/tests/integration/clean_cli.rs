@@ -231,6 +231,9 @@ fn clean_local_always_protects_pending_save_journal_and_tx_wals() {
     let layout = ProjectWorkspaceLayout::new(root);
 
     let report = clean_json(root, &["--local"]);
+    assert_eq!(report["receipt"]["needs_recovery"], true);
+    assert_eq!(report["receipt"]["next_command"], "nara asset recover");
+    assert_eq!(report["receipt"]["retry_safe"], false);
     assert!(!layout.editor_layout().exists());
     assert!(!layout.editor_state().exists());
     assert!(!layout.autosave_dir().exists());
@@ -731,4 +734,43 @@ fn clean_never_follows_symlinks_outside_project_root() {
             .any(|entry| entry["reason"] == "symlink"),
         "{report}"
     );
+}
+
+#[test]
+fn a_late_clean_error_retains_completed_removals() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path();
+    let layout = ProjectWorkspaceLayout::new(project);
+    write_bytes(&layout.import_cache_dir().join("data"), b"removed");
+    fs::create_dir_all(
+        layout
+            .cook_archive()
+            .parent()
+            .unwrap()
+            .join(ProjectWorkspaceLayout::COOK_LOCK_FILE),
+    )
+    .unwrap();
+    let out = run_nara(project, &["clean", "--cache", "--cook", "--json"]);
+    let data: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(!out.status.success(), "{data}");
+    assert_eq!(data["reclaimed_files"], 1);
+    assert_eq!(data["receipt"]["applied"], true);
+    assert_eq!(data["receipt"]["retry_safe"], false);
+}
+
+#[test]
+fn pending_wal_alone_requires_recovery_without_claiming_removals() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path();
+    let journal = ProjectWorkspaceLayout::new(project)
+        .tx_dir()
+        .join("pending.journal");
+    write_bytes(&journal, b"pending");
+    let report = clean_json(project, &["--local"]);
+    assert!(journal.exists());
+    let receipt = &report["receipt"];
+    assert_eq!(receipt["applied"], false);
+    assert_eq!(receipt["needs_recovery"], true);
+    assert_eq!(receipt["next_command"], "nara asset recover");
+    assert_eq!(receipt["retry_safe"], false);
 }

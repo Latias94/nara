@@ -1238,6 +1238,17 @@ class WorkspaceDagTests(unittest.TestCase):
             f'[package]\nname = "{name}"\nversion = "1.0.0"\n{dependencies}\n', encoding="utf-8",
         )
 
+    def test_nested_cli_member_has_one_inventory(self):
+        self.crate("cli", '[dependencies]\nargs = "1"')
+        (self.root / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/cli"]\n[workspace.dependencies]\nargs = {path="crates/cli/capture_args"}', encoding="utf-8")
+        member = self.root / "crates/cli/capture_args"
+        (member / "src").mkdir(parents=True)
+        (member / "Cargo.toml").write_text('[package]\nname = "args"', encoding="utf-8")
+        (member / "src/lib.rs").write_text("#[test] fn contract() {}", encoding="utf-8")
+        self.assertIn((member, "args", member / "src"), list(check_boundaries.workspace_members(self.root)))
+        self.assertEqual(check_boundaries.check_workspace_dag_health(self.root), (1, 1))
+        self.assertIn(("args", "contract"), [(binary, test) for binary, test, *_ in check_boundaries.workspace_test_cases(self.root)])
+
     def test_real_workspace(self):
         required, full = check_boundaries.check_workspace_dag_health(Path(__file__).resolve().parents[1])
         self.assertLessEqual(required, check_boundaries.MAX_REQUIRED_DEPTH)
@@ -2502,7 +2513,7 @@ class Dw10ShippingTests(unittest.TestCase):
                 "profiling": {"default", "procmacros", "profiling-procmacros"},
                 "wgpu": {"default"}, "rapier3d": {"default"},
             }, arguments)
-            for package in (*check_boundaries.DW10_CRATES, "tracy-client", "rerun-sdk", "ffmpeg-sys-next",
+            for package in (*check_boundaries.DW10_CRATES, "clap", "clap_complete", "clap_builder", "tracy-client", "rerun-sdk", "ffmpeg-sys-next",
                             "steamworks-sys", "eos-sdk", "tracing-tracy", "nara_video_decoder"):
                 with self.subTest(arguments=arguments, package=package), self.assertRaisesRegex(SystemExit, package):
                     check_boundaries.check_dw10_shipping_graph({package: set()}, arguments)
@@ -2599,6 +2610,7 @@ class Dw10ManifestTests(unittest.TestCase):
             rejected("crates/nara_platform/Cargo.toml", lambda s: s + f'\n[lib]\ncrate-type=["{kind}"]\n', "dynamic")
         for owner in check_boundaries.DW10_CRATES:
             rejected(f"crates/{owner}/src/lib.rs", lambda s: s.replace("#![forbid", "// #![forbid"), "unsafe_code")
+        rejected("crates/nara_cli/capture_args/src/lib.rs", lambda s: s + "\n#[cfg(web_sys_unstable_apis)]", "unstable")
         rejected("crates/nara_video_web/src/lib.rs", lambda s: s + "\n#[cfg(web_sys_unstable_apis)]", "unstable")
 
     def test_asset_core_has_no_reflection_dependency(self):
@@ -2614,12 +2626,12 @@ class Dw10ManifestTests(unittest.TestCase):
         # extending the required graph or changing the real workspace manifests.
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        manifests = list((self.root / "crates").glob("*/Cargo.toml"))
+        members = list(check_boundaries.workspace_members(self.root))
         for name, target in (("hop1", "nara_cli"), ("hop2", "hop1")):
             path = Path(temporary.name) / name / "Cargo.toml"
             path.parent.mkdir()
             path.write_text(f'[package]\nname="{name}"\n[dependencies.{target}]\noptional=true\n', encoding="utf-8")
-            manifests.append(path)
+            members.append((path.parent, name, path.parent / "src"))
 
         for owner, dep, optional, error in (
             ("core", "telemetry", True, "Full DAG depth 18"), ("ecs", "telemetry", True, "Full DAG depth 18"),
@@ -2633,7 +2645,7 @@ class Dw10ManifestTests(unittest.TestCase):
                 return source + f'\n[dependencies.dw10_test]\npackage="nara_{dep}"\noptional={str(optional).lower()}\n'
             with self.subTest(owner=owner, dep=dep), self.mutation(f"crates/nara_{owner}/Cargo.toml", change), ExitStack() as stack:
                 if error.startswith("Full DAG"):
-                    stack.enter_context(patch.object(Path, "glob", return_value=manifests))
+                    stack.enter_context(patch.object(check_boundaries, "workspace_members", return_value=members))
                 with self.assertRaisesRegex(SystemExit, error):
                     check_boundaries.check_workspace_dag_health(self.root)
 
@@ -2680,17 +2692,13 @@ class Dw10FrozenTests(unittest.TestCase):
         for data in (original, original.replace(b"\n", b"\r\n")):
             with patch.object(Path, "read_bytes", return_value=data):
                 check_boundaries.check_dw10_frozen_sources()
-        for size in (8191, 8192):
-            data = b"x" * size
-            with patch.object(Path, "read_bytes", return_value=data), patch.object(
-                check_boundaries, "MCP_SCHEMA_SHA256", check_boundaries.hashlib.sha256(data).hexdigest()
-            ):
-                if size == 8191:
-                    check_boundaries.check_dw10_frozen_sources()
-                else:
-                    with self.assertRaisesRegex(SystemExit, "8192"):
-                        check_boundaries.check_dw10_frozen_sources()
-        with patch.object(Path, "read_bytes", return_value=b"x" + original[1:]), self.assertRaisesRegex(SystemExit, "content"):
+        for missing in (b"sprite_slice", b"aseprite_slices"):
+            with patch.object(Path, "read_bytes", return_value=original.replace(missing, b"")), self.assertRaisesRegex(SystemExit, "Aseprite"):
+                check_boundaries.check_dw10_frozen_sources()
+        data = b"x" * check_boundaries.MCP_SCHEMA_MAX_BYTES
+        with patch.object(Path, "read_bytes", return_value=data), self.assertRaisesRegex(SystemExit, "16384"):
+            check_boundaries.check_dw10_frozen_sources()
+        with patch.object(Path, "read_bytes", return_value=b'"offline live ui_preview"'), self.assertRaisesRegex(SystemExit, "live"):
             check_boundaries.check_dw10_frozen_sources()
         with patch.object(check_boundaries, "read_rust_sources", return_value={"lib": "x\n" * 1501}), self.assertRaisesRegex(SystemExit, "1,500"):
             check_boundaries.check_dw10_frozen_sources()

@@ -1,6 +1,14 @@
 //! Project creation, data checks, Schema discovery, and standalone delivery.
 
+#[cfg(feature = "replay")]
+pub mod asset;
+#[cfg(feature = "replay")]
+pub mod clean;
 mod external_tools;
+#[cfg(feature = "replay")]
+pub mod operation;
+#[cfg(feature = "replay")]
+pub mod session;
 pub use external_tools::external_importers;
 pub mod inspect;
 #[cfg(feature = "replay")]

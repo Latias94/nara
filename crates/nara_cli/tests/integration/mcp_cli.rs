@@ -233,8 +233,8 @@ fn lifecycle_advertises_tools_and_enforces_stdio_trust() {
     assert_eq!(replies[1]["result"]["capabilities"], json!({ "tools": {} }));
     let tools_wire = serde_json::to_string(&replies[2]).unwrap();
     assert!(
-        tools_wire.len() < 8192,
-        "tools/list wire payload must stay under 8 KiB, got {} bytes",
+        tools_wire.len() <= 16 * 1024 - 4096,
+        "tools/list wire payload must stay within 12 KiB, got {} bytes",
         tools_wire.len()
     );
     let tools = replies[2]["result"]["tools"].as_array().unwrap();
@@ -725,7 +725,7 @@ fn cli_and_mcp_dispatch_ui_preview_and_validate_the_request() {
     let capture = |flags: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_nara"))
             .current_dir(root)
-            .args(["capture", "--ui-preview", "hud.fret", "--json"])
+            .args(["capture", "ui", "hud.fret", "--json"])
             .args(flags)
             .output()
             .unwrap()
@@ -818,11 +818,61 @@ fn cli_and_mcp_dispatch_ui_preview_and_validate_the_request() {
         "2",
         "--helper",
         &helper,
-        "--timeout-secs",
-        "1",
+        "--timeout",
+        "1s",
     ]);
     assert_eq!(late.status.code(), Some(3));
     let reply: Value = serde_json::from_slice(&late.stdout).unwrap();
     assert_eq!(reply["diagnostics"][0]["code"], "nara.shot.helper_timeout");
     assert!(!root.join("late.png").exists());
+}
+
+#[cfg(feature = "delivery")]
+#[test]
+fn trusted_asset_operations_share_the_cli_workflows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    project(root);
+    fs::write(
+        root.join("assets/a.png"),
+        nara_asset::image::encode_rgba8_png(2, 2, &[255; 16]).unwrap(),
+    )
+    .unwrap();
+    fs::write(root.join("assets/a.png.meta"),r#"AssetMeta(id: "0193f100-2222-7000-8000-000000000042", importer: "nara.image", settings: (color_space: Srgb))"#).unwrap();
+    let replies = run(
+        root,
+        &["--trusted"],
+        &[
+            initialize(),
+            initialized(),
+            call(
+                2,
+                "nara_asset",
+                json!({"op":"apply","path":"assets/a.png","options":{"settings":"(color_space: Linear)","overwrite":true}}),
+            ),
+        ],
+    );
+    let applied = payload(&replies[1]);
+    assert_eq!(applied["receipt"]["applied"], true, "{applied}");
+    assert!(
+        fs::read_to_string(root.join("assets/a.png.meta"))
+            .unwrap()
+            .contains("Linear")
+    );
+    let replies = run(
+        root,
+        &["--trusted"],
+        &[
+            initialize(),
+            initialized(),
+            call(
+                2,
+                "nara_asset",
+                json!({"op":"sprite_slice","path":"assets/a.png","options":{"cols":2,"rows":1,"out":"assets/a.flipbook.ron"}}),
+            ),
+        ],
+    );
+    let sliced = payload(&replies[1]);
+    assert_eq!(sliced["receipt"]["applied"], true, "{sliced}");
+    assert!(root.join("assets/a.flipbook.ron").is_file());
 }

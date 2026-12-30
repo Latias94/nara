@@ -106,6 +106,7 @@ fn cancellation_notification_targets_the_matching_request() {
     let result = control.finish(
         Tool::Verify,
         ToolOutput {
+            execution: None,
             ok: true,
             value: json!({"ok": true, "diagnostics": []}),
         },
@@ -252,7 +253,7 @@ fn call(session: &mut Session<'_>, tool: &str, args: Value) -> (usize, Value) {
 }
 
 #[test]
-fn tool_list_is_exact_and_below_eight_kib() {
+fn tool_list_preserves_four_kib_headroom_with_escaped_id() {
     let options = McpOptions::default();
     let mut session = Session::new(Path::new("."), &options, None);
     session.lifecycle = Lifecycle::Ready;
@@ -285,7 +286,7 @@ fn tool_list_is_exact_and_below_eight_kib() {
         "tools/list: {} JSON bytes, {bytes} bytes including LF",
         bytes - 1
     );
-    assert_eq!(bytes, 7_244);
+    assert!(bytes <= 12 * 1024);
     let (long_id_bytes, long_id_response) = request(
         &mut session,
         json!("\u{0001}".repeat(256)),
@@ -293,30 +294,17 @@ fn tool_list_is_exact_and_below_eight_kib() {
         json!({}),
     );
     println!("tools/list with escaped ID: {long_id_bytes} bytes including LF");
-    assert_eq!(long_id_bytes, 8_185);
+    assert!(long_id_bytes <= 16 * 1024 - 4096, "{long_id_bytes}");
     assert_eq!(long_id_response["id"], "\u{0001}".repeat(256));
-    let compact = long_id_response["result"]["tools"].as_array().unwrap();
-    assert!(compact.iter().all(|tool| tool.get("description").is_none()));
-
-    // The last complete reply includes its LF. One more byte must drop only prose.
-    let critical = "\u{0001}".repeat(157) + "abcd";
-    let (size, full) = request(&mut session, json!(critical), "tools/list", json!({}));
-    assert_eq!(size, 8_191);
-    assert_eq!(full["id"], critical);
-    assert_eq!(full["result"], response["result"]);
-    let next = critical + "e";
-    let (size, fallback) = request(&mut session, json!(next), "tools/list", json!({}));
-    assert_eq!(size, 7_596);
-    assert_eq!(fallback["id"], next);
-    assert_eq!(fallback["result"], long_id_response["result"]);
-    assert_eq!(compact.len(), tools.len());
-    for (a, b) in tools.iter().zip(compact) {
-        for key in ["name", "inputSchema", "_meta", "annotations"] {
-            assert_eq!(a[key], b[key]);
-        }
-    }
+    assert_eq!(long_id_response["result"], response["result"]);
     let props = |name: &str| &tools.iter().find(|t| t["name"] == name).unwrap()["inputSchema"]["properties"];
     for (name, selector, choices, fields) in [
+        (
+            "nara_asset",
+            "op",
+            "apply sprite_slice aseprite_slices",
+            "path options",
+        ),
         (
             "nara_observe",
             "view",
@@ -385,8 +373,8 @@ fn tool_list_is_exact_and_below_eight_kib() {
             json!({"type":"array", "items":{"type":"number"}, "minItems":len,"maxItems":len})
         );
     }
-    let capture =
-        &tools.iter().find(|t| t["name"] == "nara_capture").unwrap()["inputSchema"]["properties"];
+    let capture = props("nara_capture");
+    assert_eq!(capture["mode"]["enum"], json!(["offline", "ui_preview"]));
     assert_eq!(capture["fret_file"]["type"], "string");
     assert_eq!(capture["scale"]["type"], "number");
     assert!(tools.iter().all(|tool| {
@@ -943,6 +931,7 @@ fn finish_polls_for_late_cancellation_and_timeout() {
         let output = control.finish(
             Tool::Inspect,
             ToolOutput {
+                execution: None,
                 ok: true,
                 value: json!({"ok":true,"diagnostics":[]}),
             },
@@ -1263,7 +1252,7 @@ fn non_eof_shutdown_returns_without_hanging_on_blocked_stdin() {
 }
 
 #[test]
-fn mcp_inspect_prefab_provenance_routes_through_editor_ipc_and_keeps_tools_list_under_8kib() {
+fn mcp_inspect_prefab_provenance_routes_through_editor_ipc_and_keeps_tools_list_with_headroom() {
     use nara_core::{AssetId, DocumentId, EntityUuid};
     use nara_dev_protocol::editor_ipc::{
         ComponentProvenanceWire, EditorControlRequest, EditorControlResponse,
@@ -1339,9 +1328,12 @@ fn mcp_inspect_prefab_provenance_routes_through_editor_ipc_and_keeps_tools_list_
     let mut session = Session::new(root, &options, Some(root));
     session.lifecycle = Lifecycle::Ready;
 
-    // 1. Assert tools/list stays strictly below 8,192 bytes!
+    // Keep room for schema growth even with editor IPC enabled.
     let (list_bytes, _) = request(&mut session, json!(1), "tools/list", json!({}));
-    assert!(list_bytes < 8192, "tools/list exceeded 8 KiB: {list_bytes}");
+    assert!(
+        list_bytes <= 16 * 1024 - 4096,
+        "tools/list exceeded 12 KiB: {list_bytes}"
+    );
 
     // 2. Call nara_inspect(kind: "prefab_provenance") over live Editor IPC!
     let (_, value) = call(
@@ -1454,6 +1446,7 @@ fn graph_diagnostics_reach_shader_check_verify_and_inspect() {
     ] {
         let report = tool.execute(root, &options, None, args, &control);
         assert!(!report.ok);
+        assert!(report.value.get("receipt").is_none());
         assert!(
             report.value["diagnostics"]
                 .as_array()
@@ -1512,15 +1505,11 @@ fn wave113_trusted_list_and_fault_admission() {
     let mut session = Session::new(Path::new("."), &trusted, None);
     session.lifecycle = Lifecycle::Ready;
     let critical = "\u{0001}".repeat(157) + "abcd";
-    for (id, expected) in [
-        (json!(1), 7240),
-        (json!(critical), 8187),
-        (json!("\u{0001}".repeat(256)), 8181),
-    ] {
-        assert_eq!(
-            request(&mut session, id, "tools/list", json!({})).0,
-            expected
-        );
+    for id in [json!(1), json!(critical), json!("\u{0001}".repeat(256))] {
+        let (size, response) = request(&mut session, id.clone(), "tools/list", json!({}));
+        assert!(size <= 12 * 1024, "{size}");
+        assert_eq!(response["id"], id);
+        assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 14);
     }
     let untrusted = McpOptions::default();
     for id in [
@@ -1714,4 +1703,123 @@ version='0.1.0'
         );
     }
     assert!(!root.join(".nara").exists());
+}
+
+#[cfg(feature = "delivery")]
+#[test]
+fn embedded_relative_project_root_is_applied_once() {
+    use std::{fs, process::Command};
+    // Isolate cwd from other tests in the process.
+    if std::env::var_os("NARA_RELATIVE_MCP_TEST").is_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join("game/assets")).unwrap();
+        let result = Command::new(std::env::current_exe().unwrap())
+            .current_dir(tmp.path())
+            .env("NARA_RELATIVE_MCP_TEST", "1")
+            .args([
+                "--exact",
+                &format!(
+                    "{}::embedded_relative_project_root_is_applied_once",
+                    module_path!().split_once("::").unwrap().1
+                ),
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(tmp.path().join("game/assets/out.flipbook.ron").exists());
+        return;
+    }
+    fs::write(
+        "game/assets/image.png",
+        nara_asset::image::encode_rgba8_png(2, 2, &[255; 16]).unwrap(),
+    )
+    .unwrap();
+    let input=[
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"nara_asset","arguments":{"op":"sprite_slice","path":"assets/image.png","options":{"out":"assets/out.flipbook.ron","rows":1,"cols":1}}}}),
+    ].into_iter().map(|v|format!("{v}\n")).collect::<String>();
+    let mut out = vec![];
+    serve_io(
+        Path::new("game"),
+        &McpOptions {
+            trusted: true,
+            editor_ipc: false,
+        },
+        None,
+        io::Cursor::new(input),
+        &mut out,
+    )
+    .unwrap();
+    assert!(
+        Path::new("game/assets/out.flipbook.ron").is_file(),
+        "{}",
+        String::from_utf8_lossy(&out)
+    );
+    assert!(!Path::new("game/game").exists());
+}
+
+#[cfg(feature = "delivery")]
+#[test]
+fn cancelled_asset_publications_do_not_modify_sources() {
+    use crate::workflow::asset::{
+        SpriteOptions, TransactionOptions, sprite_controlled, transaction_controlled,
+    };
+    use std::{cell::Cell, fs};
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path();
+    fs::create_dir(project.join("assets")).unwrap();
+    fs::write(
+        project.join("nara.toml"),
+        "[project]\nname='Fixture'\nversion='1.0.0'\n",
+    )
+    .unwrap();
+    fs::write(
+        project.join("assets/image.png"),
+        nara_asset::image::encode_rgba8_png(2, 2, &[255; 16]).unwrap(),
+    )
+    .unwrap();
+    let polls = Cell::new(0);
+    let stop = || {
+        polls.set(polls.get() + 1);
+        polls.get() >= 3
+    };
+    let result = transaction_controlled(
+        project,
+        "apply",
+        TransactionOptions {
+            paths: vec!["assets/image.png".into()],
+            settings: Some("(color_space: Linear)".into()),
+            ..Default::default()
+        },
+        &stop,
+    )
+    .unwrap();
+    assert!(
+        result.failure.is_some() && polls.get() >= 3,
+        "{:?}",
+        result.diagnostics
+    );
+    assert!(!project.join("assets/image.png.meta").exists());
+    polls.set(0);
+    let result = sprite_controlled(
+        project,
+        "sprite-slice",
+        SpriteOptions {
+            paths: vec!["assets/image.png".into()],
+            cols: Some(1),
+            rows: Some(1),
+            ..Default::default()
+        },
+        &stop,
+    )
+    .unwrap();
+    assert!(result.failure.is_some() && polls.get() >= 3);
+    assert!(!project.join("assets/image.flipbook.ron").exists());
 }

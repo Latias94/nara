@@ -40,6 +40,7 @@ pub struct AssetOpReport {
     pub action: String,
     pub dry_run: bool,
     pub applied: bool,
+    pub transaction_id: Option<String>,
     pub asset_id: Option<AssetId>,
     pub preserved_asset_id: Option<AssetId>,
     pub affected_paths: Vec<String>,
@@ -174,11 +175,12 @@ fn finish(
     dry_run: bool,
     hook: &mut TxPreCommitHook<'_>,
     before_publish: &mut TxBeforePublishHook<'_>,
-) -> Result<Vec<String>, TxError> {
+) -> Result<(Option<String>, Vec<String>), TxError> {
     if dry_run {
-        tx.preflight(&mut |_| Ok(()))
+        Ok((None, tx.preflight(&mut |_| Ok(()))?))
     } else {
-        Ok(tx.commit_with_hooks(hook, before_publish)?.affected_paths)
+        let committed = tx.commit_with_hooks(hook, before_publish)?;
+        Ok((Some(committed.transaction_id), committed.affected_paths))
     }
 }
 
@@ -208,13 +210,15 @@ pub fn asset_mv_with_hooks(
         });
         moves.push(AssetMove { from, to });
     }
+    let (transaction_id, affected_paths) = finish(tx, req.dry_run, hook, before_publish)?;
     Ok(AssetOpReport {
         action: "asset_mv".into(),
         dry_run: req.dry_run,
         applied: !req.dry_run,
         asset_id: Some(meta.id()),
         preserved_asset_id: Some(meta.id()),
-        affected_paths: finish(tx, req.dry_run, hook, before_publish)?,
+        transaction_id,
+        affected_paths,
         diagnostics: vec![],
         would_move: moves,
         meta_diff: None,
@@ -313,13 +317,15 @@ pub fn asset_cp_with_hooks(
         bytes: with_id(&meta, id)?.into_bytes(),
         overwrite: req.overwrite,
     });
+    let (transaction_id, affected_paths) = finish(tx, req.dry_run, hook, before_publish)?;
     Ok(AssetOpReport {
         action: "asset_cp".into(),
         dry_run: req.dry_run,
         applied: !req.dry_run,
         asset_id: Some(id),
         preserved_asset_id: None,
-        affected_paths: finish(tx, req.dry_run, hook, before_publish)?,
+        transaction_id,
+        affected_paths,
         diagnostics: vec![],
         would_move: vec![],
         meta_diff: None,
@@ -530,13 +536,15 @@ fn apply(
         before: existing.map(|m| m.as_ron().into()),
         after,
     };
+    let (transaction_id, affected_paths) = finish(tx, dry_run, hook, before_publish)?;
     Ok(AssetOpReport {
         action: "asset_apply".into(),
         dry_run,
         applied: !dry_run,
         asset_id: Some(id),
         preserved_asset_id,
-        affected_paths: finish(tx, dry_run, hook, before_publish)?,
+        transaction_id,
+        affected_paths,
         diagnostics: vec![],
         would_move: vec![],
         meta_diff: Some(diff),

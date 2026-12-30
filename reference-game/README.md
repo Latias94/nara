@@ -41,7 +41,7 @@ cannot set the process working directory. Launches from the repository root also
 
 ## Standalone export
 
-Run `nara build export reference-game --out <directory> --trusted` from the repository root. Export
+Run `nara export -p reference-game --out <directory> --trusted` from the repository root. Export
 builds the game with `--release --no-default-features --features desktop` and cooks both sectors,
 their expanded prefabs, images, tileset, courier and power-cell animations, gate material and
 shader, `arrival.wav`, and the callsign fallback fonts with their license into `game.npak`.
@@ -166,10 +166,10 @@ cargo run --features simulation,source --bin headless -- --stress 8
 Run these from the repository root with the Nara CLI on `PATH`.
 
 ```sh
-nara check reference-game
-nara inspect schema reference-game refresh --trusted
-nara run --source reference-game --trusted
-nara run reference-game --trusted --bin headless -- --stress 8
+nara check -p reference-game
+nara asset schema-refresh -p reference-game --trusted
+nara run --source -p reference-game --trusted
+nara run -p reference-game --trusted --bin headless -- --stress 8
 ```
 
 The `nara_schema` target builds with the default `schema` feature and exports `RunRules`, the four

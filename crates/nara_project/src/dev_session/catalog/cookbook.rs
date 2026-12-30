@@ -82,10 +82,10 @@ pub(super) fn items() -> Vec<Value> {
         json!({"id":"post-process","title":"Shade silhouettes from depth and normals","profile":"dev-3d","files":{"rim.post.wesl":shaders::POST},
             "rust":"use nara::prelude::*; fn install(world: &mut World, camera: Entity, shader: Handle<PostProcessShaderAsset>) { world.entity_mut(camera).insert(CustomPostProcess::new(shader, PostProcessStage::AfterView)); }"}),
         json!({"id":"fret-hud","title":"Count presses on a HUD panel","profile":"full-2d","files":{"hud.fret":fret::HUD},"rust":HUD,
-            "steps":["Compile hud.fret with nara build ui.","Call mount after installing DefaultPlugins. Register a font face for visible text."]}),
+            "steps":["Compile hud.fret with nara ui compile.","Call mount after installing DefaultPlugins. Register a font face for visible text."]}),
         json!({"id":"fixed-physics-replay","title":"Replay fixed-tick physics input","profile":"full-2d","rust":REPLAY,
             "steps":["Use DefaultPlugins with replay. Observe simulation state in stable identity order.","Call finish_recording on FixedInputReplay. Restore initial bodies, seed and fixed timestep.","Replay the log with the same observer and frame grouping. Stop at playback_progress completion."]}),
-        json!({"id":"agent-loop","title":"Inspect before changing assets","steps":["nara check","nara inspect project","nara asset probe assets/hero.png","nara build cook --trusted","nara verify all --trusted","nara clean --dry-run","nara mcp serve"],
+        json!({"id":"agent-loop","title":"Inspect before changing assets","steps":["nara check","nara inspect project","nara asset probe assets/hero.png","nara build --trusted","nara verify all --trusted","nara clean --dry-run","nara mcp serve"],
             "note":"Supply project-relative inputs. Resolve diagnostics with nara explain. Grant trust only for reviewed project code."}),
     ]
 }

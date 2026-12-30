@@ -66,14 +66,16 @@ pub(super) fn bake_lighting(
         samples: args.samples,
         bounces: args.bounces,
         atlas_size: args.atlas_size,
-        output_dir: args.output_dir,
+        output_dir: args.output_dir.map(|path| project.join(path)),
         mode,
         directional_lightmaps: args.directional_lightmaps,
         pin_baked: args.pin_baked,
         dry_run: args.dry_run,
     };
     let report = bake_project_lighting(project, &options, || control.stop());
-    ToolOutput::report(&report, &report.diagnostics)
+    ToolOutput::report(&report, &report.diagnostics).executed(super::Execution::known(
+        !report.scenes.is_empty() && !report.dry_run,
+    ))
 }
 
 pub(super) fn cook(project: &Path, control: &ToolControl<'_>) -> ToolOutput {
@@ -144,6 +146,7 @@ pub(super) fn cook_with_options(
         }),
         &diagnostics,
     )
+    .executed(super::Execution::known(true))
 }
 
 #[cfg(test)]
@@ -160,6 +163,7 @@ pub(super) struct ShotArgs {
     cook: bool,
     helper: Option<PathBuf>,
     timeout_secs: Option<u64>,
+    timeout_ms: Option<u64>,
     width: Option<u32>,
     height: Option<u32>,
     steps: Option<u32>,
@@ -190,7 +194,11 @@ pub(super) struct ShotArgs {
 
 impl ShotArgs {
     fn options(self, project: &Path) -> Result<ShotOptions, String> {
-        let timeout = Duration::from_secs(self.timeout_secs.unwrap_or(120));
+        let timeout = match (self.timeout_secs, self.timeout_ms) {
+            (Some(_), Some(_)) => return Err("specify one timeout".into()),
+            (_, Some(ms)) => Duration::from_millis(ms),
+            (secs, None) => Duration::from_secs(secs.unwrap_or(120)),
+        };
         let archive = match (self.archive, self.cook) {
             (Some(_), true) => return Err("archive and cook are mutually exclusive".to_owned()),
             (Some(archive), false) => ArchiveSelection::Explicit(project.join(archive)),

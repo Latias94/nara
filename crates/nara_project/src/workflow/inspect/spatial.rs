@@ -182,7 +182,7 @@ impl<'a> SpatialScene<'a> {
                     Some(*target),
                 );
                 diagnostic.component_id = Some(component.clone());
-                diagnostic.suggested_command = Some("nara inspect schema refresh --trusted".into());
+                diagnostic.suggested_command = Some("nara asset schema-refresh --trusted".into());
                 diagnostics.push(diagnostic);
             }
         }

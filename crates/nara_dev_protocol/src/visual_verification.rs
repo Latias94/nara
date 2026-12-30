@@ -235,7 +235,7 @@ impl std::fmt::Display for CaptureValidationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Bounds(message) | Self::Comparison(message) => f.write_str(message),
-            Self::Timeout => f.write_str("timeout_secs must be in 1..=3600"),
+            Self::Timeout => f.write_str("timeout must be between 1ms and 1h"),
             Self::Output => f.write_str("capture output must have a .png extension"),
             Self::Budget => f.write_str("--budget cannot be combined with PNG output, comparisons, AOVs, GI requirements or visual probes"),
             Self::Camera(message) => f.write_str(message),
@@ -487,7 +487,7 @@ impl CaptureSettings {
             }
         }
         if timeout
-            .is_some_and(|v| !(Duration::from_secs(1)..=Duration::from_secs(3600)).contains(&v))
+            .is_some_and(|v| !(Duration::from_millis(1)..=Duration::from_secs(3600)).contains(&v))
         {
             return Err(Error::Timeout);
         }
@@ -731,6 +731,44 @@ fn camera_3d(value: &str) -> Result<CameraOverride, String> {
     };
     validate_camera_override(camera, None)?;
     Ok(camera)
+}
+
+/// Budget sampling includes informational timing counters, unlike image capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetSeverity {
+    Info,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct BudgetDiagnostic {
+    pub code: String,
+    pub stage: String,
+    pub message: String,
+    pub severity: BudgetSeverity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asset_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sample_count: Option<u32>,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BudgetCaptureReport {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub exit_code: u8,
+    pub failure_kind: Option<String>,
+    pub scene_id: nara_core::AssetId,
+    pub archive_blake3: String,
+    pub adapter: CaptureAdapter,
+    pub skipped_component_count: usize,
+    pub skipped_dependency_count: usize,
+    pub vram_bytes_source: String,
+    pub diagnostics: Vec<BudgetDiagnostic>,
+    pub snapshots: Vec<serde_json::Value>,
 }
 
 /// The capture result exchanged by the standalone GPU helper and the CLI.

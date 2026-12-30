@@ -4,6 +4,7 @@
 mod bake_lighting;
 mod clean_cli;
 mod cli_json;
+mod discovery;
 #[cfg(feature = "delivery")]
 mod heightfield;
 mod mcp_cli;

@@ -627,7 +627,7 @@ pub enum DeliveryError {
     #[error(transparent)]
     Archive(#[from] NpakError),
     #[error(
-        "recook required for .nara/derived/cook/game.npak ({0}). Run `nara build cook` with the project's importers"
+        "recook required for .nara/derived/cook/game.npak ({0}). Run `nara build` with the project's importers"
     )]
     RecookRequired(#[source] io::Error),
     #[error(transparent)]

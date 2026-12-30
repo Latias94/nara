@@ -215,6 +215,10 @@ pub struct UiPreviewRequest {
     pub scale: Option<f32>,
     pub helper: Option<PathBuf>,
     pub timeout_secs: Option<u64>,
+    pub timeout_ms: Option<u64>,
+    pub detail: Option<String>,
+    pub max_nodes: Option<usize>,
+    pub backend: Option<String>,
 }
 
 #[cfg(any(unix, windows))]
@@ -228,9 +232,13 @@ impl UiPreviewRequest {
     }
 
     pub fn validate(&self) -> Result<Duration, &'static str> {
-        let secs = self.timeout_secs.unwrap_or(120);
-        if !(1..=3600).contains(&secs) {
-            return Err("timeout_secs must be in 1..=3600");
+        let timeout = match (self.timeout_secs, self.timeout_ms) {
+            (Some(_), Some(_)) => return Err("specify one timeout"),
+            (_, Some(ms)) => Duration::from_millis(ms),
+            (secs, None) => Duration::from_secs(secs.unwrap_or(120)),
+        };
+        if !(Duration::from_millis(1)..=Duration::from_secs(3600)).contains(&timeout) {
+            return Err("timeout must be between 1ms and 1h");
         }
         if self.fret_file.extension().is_none_or(|ext| ext != "fret")
             || self
@@ -242,13 +250,13 @@ impl UiPreviewRequest {
         }
         let (w, h, scale) = self.dimensions();
         preview_extent(w, h, scale)?;
-        Ok(Duration::from_secs(secs))
+        Ok(timeout)
     }
 
     /// The helper runs in its own directory. Supply resolved paths here.
     pub fn arguments(&self, file: &Path, out: &Path, project: Option<&Path>) -> Vec<OsString> {
         let mut args: Vec<OsString> = vec![
-            "--ui-preview".into(),
+            "ui".into(),
             file.into(),
             "--out".into(),
             out.into(),
@@ -264,6 +272,15 @@ impl UiPreviewRequest {
             ("--scale", scale.to_string()),
         ] {
             args.extend([flag.into(), value.into()]);
+        }
+        if let Some(n) = self.max_nodes {
+            args.extend(["--max-nodes".into(), n.to_string().into()]);
+        }
+        if let Some(backend) = &self.backend {
+            args.extend(["--backend".into(), backend.into()]);
+        }
+        if let Some(detail) = &self.detail {
+            args.extend(["--detail".into(), detail.into()]);
         }
         args
     }

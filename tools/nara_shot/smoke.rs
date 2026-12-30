@@ -83,6 +83,7 @@ fn capture_archive_with_setup(
     configure_app: impl FnOnce(&mut nara::app::App),
 ) -> Result<CaptureReport, Box<capture::CaptureError>> {
     let arguments = [
+        "scene".into(),
         "--archive".into(),
         archive.as_os_str().to_owned(),
         "--out".into(),
@@ -165,6 +166,7 @@ fn preview_hydrates_cooked_nms2_without_skipping_content() {
     let archive = dir.path().join("scene.npak");
     write_nms2_scene(&archive);
     let Command::Capture(options, _) = args::parse(vec![
+        "scene".into(),
         "--archive".into(),
         archive.as_os_str().to_owned(),
         "--out".into(),
@@ -460,6 +462,7 @@ fn captures_multiple_cameras_with_aovs_and_visual_probes() {
     let out = folder.join("shot.png");
     write_archive(&archive);
     let args = [
+        OsString::from("scene"),
         OsString::from("--archive"),
         archive.into_os_string(),
         "--out".into(),
@@ -632,6 +635,7 @@ fn captures_multiple_cameras_with_aovs_and_visual_probes() {
 
     // A second capture at the same output reports only artifacts produced by that capture.
     let args = [
+        OsString::from("scene"),
         OsString::from("--archive"),
         options.archive.as_os_str().to_owned(),
         "--out".into(),
@@ -1073,11 +1077,11 @@ fn captures_multiple_cameras_with_budget_profile_json_and_material_evidence() {
     let path = dir.path().join("profile.json");
     write_archive(&archive);
     let Command::Budget(options, profile) = args::parse(vec![
-        "--budget".into(),
+        "budget".into(),
         "--json".into(),
         "--archive".into(),
         archive.into_os_string(),
-        "--profile-json".into(),
+        "--profile-out".into(),
         path.clone().into_os_string(),
         "--camera".into(),
         MAIN_CAMERA.into(),

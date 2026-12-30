@@ -871,7 +871,7 @@ fn starter_3d_static_verify_warns_on_deferred_custom_override_without_failing() 
     );
     assert_eq!(
         deferred.suggested_command.as_deref(),
-        Some("nara inspect schema refresh --trusted")
+        Some("nara asset schema-refresh --trusted")
     );
     assert!(
         report

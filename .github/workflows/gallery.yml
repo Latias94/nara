@@ -197,6 +197,7 @@ jobs:
         run: |
           cli_args=()
           if [[ "$GROUP" == "projects" ]]; then
+            "$CARGO_TARGET_DIR/debug/nara" help export --json > "$RUNNER_TEMP/export-command.json"
             cli_args=(--cli "$CARGO_TARGET_DIR/debug/nara")
           fi
           python tools/gallery/export_web_demos.py --group "$GROUP" "${cli_args[@]}" \
