@@ -45,6 +45,20 @@ impl App {
         self.drive_headless(Duration::ZERO, FrameDrive::DisplayBoundary { paused }, true)
     }
 
+    /// Runs a presentation-only display frame advancing `RealTime` and `VirtualTime` by `delta`
+    /// without stepping `FixedUpdate` or mutating `FixedTime` debt or remainder.
+    ///
+    /// Use this for rollback/networked hosts where fixed simulation ticks are stepped explicitly
+    /// by the session runner while local presentation systems (camera blends, UI, VFX) still
+    /// advance at display cadence.
+    pub fn update_display_frame(
+        &mut self,
+        delta: Duration,
+        paused: bool,
+    ) -> Result<AppFrameOutcome, AppRunError> {
+        self.drive_headless(delta, FrameDrive::Presentation { paused }, true)
+    }
+
     /// Runs one fixed tick with service polling, intent, state transitions, and frame cleanup.
     /// Any elapsed-time debt is preserved.
     pub fn step_fixed(&mut self, delta: Duration) -> Result<AppFrameOutcome, AppRunError> {

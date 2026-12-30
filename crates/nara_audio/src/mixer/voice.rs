@@ -109,6 +109,7 @@ pub(super) struct VoiceStatus {
     pub(super) retired: AtomicBool,
     decoder: std::sync::OnceLock<Weak<()>>,
     state: AtomicU8,
+    cancelling: AtomicBool,
     priority: AtomicU8,
     realtime: AtomicBool,
     use_virtual_pause: bool,
@@ -127,7 +128,7 @@ impl VoiceStatus {
             || self.decoder.get().is_some_and(|d| d.strong_count() != 0)
     }
     pub(super) fn active(&self) -> bool {
-        self.state.load(Ordering::Relaxed) == ACTIVE
+        self.state.load(Ordering::Acquire) == ACTIVE
     }
 
     pub(super) fn priority(&self) -> u8 {
@@ -140,7 +141,7 @@ impl VoiceStatus {
         let _ = self.gate.try_cancel();
         let _ = self
             .state
-            .compare_exchange(ACTIVE, state, Ordering::Relaxed, Ordering::Relaxed);
+            .compare_exchange(ACTIVE, state, Ordering::Release, Ordering::Relaxed);
     }
 
     fn is_paused(&self, pause_gate: &PauseGate) -> bool {
@@ -178,6 +179,13 @@ pub(crate) struct RoutedVoice<H> {
     send_control: Option<VoiceSendControl>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VoiceLifecycle {
+    Active,
+    Finished,
+    Stopped,
+}
+
 impl<H> RoutedVoice<H> {
     pub(crate) fn quarantine(&self) {
         self.status.fatal.store(true, Ordering::Release);
@@ -187,6 +195,9 @@ impl<H> RoutedVoice<H> {
         self.status.gate.clone()
     }
     pub(crate) fn reconcile(&self, envelope: Option<(u32, u32)>) {
+        self.status
+            .cancelling
+            .store(envelope.is_some(), Ordering::Release);
         match self.reconcile.lock() {
             Ok(mut writer) => writer.write(envelope),
             Err(_) => self.quarantine(),
@@ -219,7 +230,19 @@ impl<H> RoutedVoice<H> {
     }
 
     pub(crate) fn was_stolen(&self) -> bool {
-        self.status.state.load(Ordering::Relaxed) >= STOLEN
+        self.status.state.load(Ordering::Acquire) >= STOLEN
+    }
+
+    pub(crate) fn is_cancelling(&self) -> bool {
+        self.status.cancelling.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn lifecycle_state(&self) -> VoiceLifecycle {
+        match self.status.state.load(Ordering::Acquire) {
+            ACTIVE => VoiceLifecycle::Active,
+            FINISHED => VoiceLifecycle::Finished,
+            _ => VoiceLifecycle::Stopped,
+        }
     }
 
     pub(crate) fn release(&self) {
@@ -371,6 +394,7 @@ impl VoiceSlots {
             retired: Default::default(),
             decoder: Default::default(),
             state: AtomicU8::new(ACTIVE),
+            cancelling: AtomicBool::new(false),
             priority: AtomicU8::new(config.priority.unwrap_or(u8::MAX)),
             realtime: AtomicBool::new(config.clock_mode == Some(AudioClockMode::Realtime)),
             use_virtual_pause: config.clock_mode.is_some(),
@@ -519,7 +543,7 @@ impl Sound for RoutedSound {
             }
             self.sound.process(out, dt, info);
             if self.correction.apply(out) {
-                self.status.end(FINISHED);
+                self.status.end(CANCELLED);
             }
             if let Some(effect) = &mut self.effect {
                 effect.process(out, dt, info);
@@ -540,7 +564,11 @@ impl Sound for RoutedSound {
                 .filter(|_| audible && !self.paused),
         );
         if self.sound.finished() {
-            self.status.end(FINISHED);
+            self.status.end(if self.correction.is_cancelling() {
+                CANCELLED
+            } else {
+                FINISHED
+            });
         }
     }
 }
@@ -550,7 +578,13 @@ impl Drop for RoutedSound {
         self.status.retired.store(true, Ordering::Release);
         // A rejected preparation never owned the deferred intent's start gate.
         if self.status.generation.load(Ordering::Acquire) != 0 {
-            self.status.end(FINISHED);
+            self.status.end(
+                if self.sound.finished() && !self.correction.is_cancelling() {
+                    FINISHED
+                } else {
+                    CANCELLED
+                },
+            );
         }
     }
 }

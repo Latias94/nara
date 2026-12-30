@@ -170,6 +170,7 @@ mod prediction {
     use crate::{
         input::validate_input_mtu,
         participant::{AuthorityDomain, SettledHostEffect},
+        rollback::{DesyncForensicsRecorder, ForensicsConfig, StepObservation, StepTick},
         rooms::SettlementCoordinator,
         schema::{HostManifest, NetMode},
     };
@@ -205,6 +206,13 @@ mod prediction {
         fn local_committed(&mut self, _: &Self::Input) -> Result<(), NetError> {
             Ok(())
         }
+        /// Opens a step capture transaction before entering Reelback. Return true to receive
+        /// its committed replay and forward boundaries when the call returns.
+        fn begin_step_capture(&mut self, _: ChecksumBasis, _: BeforeFrame) -> bool {
+            false
+        }
+        fn finish_step_capture(&mut self, _: BeforeFrame, _: u64, _: Option<CompletedTick>) {}
+        fn update_step_settlement(&mut self, _: Option<CompletedTick>) {}
     }
     type Room<S, D, P> = ArenaRoom<ArenaDemux<D>, S, P, SettledHostEffect>;
     pub struct ArenaPoll<E> {
@@ -344,12 +352,14 @@ mod prediction {
                     reconciled_before_abort |= a.reconciled_before_abort.is_some()
                 }
             }
+            let committed = room.session().frontier().committed;
+            self.sim.update_step_settlement(committed);
             ArenaPoll {
                 events,
                 control: room.driver_mut().take_control(),
                 bulk: room.driver_mut().take_bulk(),
                 outcome,
-                committed: room.session().frontier().committed,
+                committed,
                 total_replay_steps: room.session().total_replay_steps(),
                 reconciled_before_abort,
             }
@@ -445,7 +455,22 @@ mod prediction {
             self.preflight(&input)?;
             let room = self.room.as_mut().expect("open until drop");
             let before = room.session().current_frame();
+            let replay = self
+                .sim
+                .begin_step_capture(room.session().basis(), before)
+                .then(|| room.session().total_replay_steps());
             let result = room.advance_local_frame_effectful(&mut self.sim, input.clone(), now);
+            if let Some(prior_replay) = replay {
+                let session = room.session();
+                // Reelback commits a correction before attempting the live step. The replay
+                // counter advances only on commit, even when the returned outcome is an error
+                // or WaitingForInputs.
+                self.sim.finish_step_capture(
+                    session.current_frame(),
+                    session.total_replay_steps() - prior_replay,
+                    session.frontier().committed,
+                );
+            }
             // A send error can follow a committed step. Never consume a wait or retry.
             if room.session().current_frame() > before
                 && let Err(e) = self.sim.local_committed_at(
@@ -493,6 +518,37 @@ mod prediction {
     impl<I: crate::input::NetworkInput, D: TransportDriver, P: InputPredictor<I>>
         ArenaHost<crate::rollback::NaraSimulation<I>, I, D, P>
     {
+        pub fn set_step_observer<T: 'static>(
+            &mut self,
+            extract: impl Fn(&nara_ecs::World, StepTick) -> T + 'static,
+        ) {
+            self.sim.set_step_observer(extract);
+        }
+
+        pub fn clear_step_observer(&mut self) {
+            self.sim.clear_step_observer();
+        }
+
+        /// Available even if the next advance or its rescue failed. Captures from an earlier
+        /// committed correction can already be ready to present.
+        pub fn drain_step_observations<T: 'static>(
+            &mut self,
+        ) -> Result<Vec<StepObservation<T>>, NetError> {
+            self.sim.drain_step_observations()
+        }
+
+        pub fn enable_forensics(&mut self, config: ForensicsConfig) {
+            self.sim.enable_forensics(config);
+        }
+
+        pub fn forensics(&self) -> Option<&DesyncForensicsRecorder> {
+            self.sim.forensics()
+        }
+
+        pub fn take_forensics(&mut self) -> Option<DesyncForensicsRecorder> {
+            self.sim.take_forensics()
+        }
+
         pub fn export_confirmed_portable_checkpoint(
             &self,
             out: &mut Vec<u8>,

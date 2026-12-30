@@ -250,6 +250,51 @@ fn t15_render_start_arbitrates_silent_cancel_and_grace() {
         assert_eq!(pcm.iter().any(|s| *s != 0.), started);
         assert!(pcm[300..].iter().all(|s| *s == 0.));
         assert_eq!(ledger.physical_starts(c.key), u32::from(started));
+        if started {
+            let shot = ledger
+                .voice(c.key)
+                .expect("started cancelled voice kept in ledger");
+            assert_eq!(shot.state(), PlaybackState::Stopped);
+            assert!(!shot.is_playing());
+        } else {
+            assert!(ledger.voice(c.key).is_none());
+        }
+    }
+}
+
+#[test]
+fn short_tail_grace_fade_reports_stopped_regardless_of_pcm_chunking() {
+    for chunk_frames in [64usize, 128usize] {
+        let mut m = AudioMixer::mock().unwrap();
+        let mut clips = Assets::default();
+        let c = cue(1, allocate_anonymous_handle().unwrap());
+        // 148-frame clip: after 128 initial frames only 20 frames remain, shorter than
+        // grace (40) + fade (80) = 120 frames, testing 64- vs 128-frame chunk independence.
+        clips.insert(
+            c.clip,
+            AudioClip::from_mono_f32(48000, &[0.2; 148]).unwrap(),
+        );
+        let mut ledger = AudioRollbackReconciler::default();
+        ledger.begin_replay_batch(1, 1, 0).unwrap();
+        ledger
+            .record_tick_cues(1, std::slice::from_ref(&c))
+            .unwrap();
+        ledger.finish_replay_batch(&mut m, &clips).unwrap();
+        render(&mut m, 128);
+        ledger.begin_replay_batch(1, 1, 1).unwrap();
+        ledger.record_tick_cues(1, &[]).unwrap();
+        ledger.finish_replay_batch(&mut m, &clips).unwrap();
+        for _ in 0..(256 / chunk_frames) {
+            render(&mut m, chunk_frames);
+        }
+        let shot = ledger
+            .voice(c.key)
+            .expect("cancelled short-tail voice kept in ledger");
+        assert_eq!(
+            shot.state(),
+            PlaybackState::Stopped,
+            "chunk_frames={chunk_frames}: cancellation must win deterministically over short-tail EOF"
+        );
     }
 }
 

@@ -79,6 +79,8 @@ impl FrameTime {
             clamped: exact_step.is_none() && real.delta > settings.max_delta,
             exact_step,
             resuming: true,
+            presentation: false,
+            presentation_remainder: None,
         })
     }
 

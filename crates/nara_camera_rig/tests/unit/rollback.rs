@@ -122,7 +122,7 @@ fn rollback_resumes_the_displayed_blend_and_prefab_clone_starts_empty() {
     assert_eq!(prefab.checkpoint(), saved);
     let progress = prefab.blend_progress();
     assert!(progress > 0. && progress < 1.);
-    let mut expected = None;
+    let mut expected_progress = progress;
     for _ in 0..3 {
         cut(&mut app, c, 0.);
         app.restore_fixed_timeline(&snapshot).unwrap();
@@ -132,10 +132,84 @@ fn rollback_resumes_the_displayed_blend_and_prefab_clone_starts_empty() {
         app.update_with_delta(Duration::from_millis(50)).unwrap();
         let live = brain(&app, eye);
         assert_eq!(live.active(), Some(b));
-        assert!(live.blend_progress() > progress);
-        let sample = (live.current_shot(), live.transition());
-        assert_eq!(*expected.get_or_insert(sample), sample);
+        expected_progress += 0.05;
+        assert!(
+            (live.blend_progress() - expected_progress).abs() < 1e-5,
+            "expected monotonic blend progress {expected_progress}, got {}",
+            live.blend_progress()
+        );
         assert_eq!(revision(&app, eye), history);
+    }
+}
+
+#[test]
+fn mid_blend_rollback_resumes_monotonically_including_after_completion() {
+    for &flat in PIPELINES {
+        let (mut app, eye, [_, b, _]) = fixture(flat);
+        app.update_with_delta(Duration::ZERO).unwrap();
+        cut(&mut app, b, 1.);
+        app.update_display_boundary(true).unwrap();
+        app.update_display_frame(Duration::from_millis(100), false)
+            .unwrap();
+        let mid_snapshot = app.capture_fixed_timeline().unwrap();
+        assert!((brain(&app, eye).blend_progress() - 0.10).abs() < 1e-5);
+
+        app.update_display_frame(Duration::from_millis(150), false)
+            .unwrap();
+        assert!((brain(&app, eye).blend_progress() - 0.25).abs() < 1e-5);
+
+        // Rolling back to the 100ms checkpoint while displaying 250ms must resume at 250ms+.
+        app.restore_fixed_timeline(&mid_snapshot).unwrap();
+        assert!((brain(&app, eye).blend_progress() - 0.10).abs() < 1e-5);
+        app.update_display_boundary(true).unwrap();
+        assert!((brain(&app, eye).blend_progress() - 0.25).abs() < 1e-5);
+        app.update_display_frame(Duration::from_millis(50), false)
+            .unwrap();
+        assert!((brain(&app, eye).blend_progress() - 0.30).abs() < 1e-5);
+
+        // Once completed, rolling back into the mid-blend snapshot must not un-finish the blend.
+        for _ in 0..8 {
+            app.update_display_frame(Duration::from_millis(100), false)
+                .unwrap();
+        }
+        assert!(brain(&app, eye).transition().is_none());
+        app.restore_fixed_timeline(&mid_snapshot).unwrap();
+        assert!(brain(&app, eye).transition().is_some());
+        app.update_display_boundary(true).unwrap();
+        assert_eq!(brain(&app, eye).active(), Some(b));
+        assert!(
+            brain(&app, eye).transition().is_none(),
+            "flat={flat}: completed blend must not un-finish after mid-blend rollback"
+        );
+    }
+}
+
+#[test]
+fn manual_retarget_does_not_inherit_prior_fixed_blend_progress() {
+    for &flat in PIPELINES {
+        let (mut app, eye, [_, b, _]) = fixture(flat);
+        app.update_with_delta(Duration::ZERO).unwrap();
+        cut(&mut app, b, 1.);
+        app.update_display_boundary(true).unwrap();
+        for _ in 0..8 {
+            app.update_display_frame(Duration::from_millis(100), false)
+                .unwrap();
+        }
+        assert!((brain(&app, eye).blend_progress() - 0.80).abs() < 1e-5);
+
+        let fallback = brain(&app, eye).current_shot().unwrap();
+        app.world_mut()
+            .unwrap()
+            .get_mut::<CameraBrain>(eye)
+            .unwrap()
+            .blend_state_mut()
+            .retarget(Some(b), fallback, 0.5, nara_scene::Easing::Linear, true);
+        app.update_display_boundary(true).unwrap();
+        assert_eq!(
+            brain(&app, eye).blend_progress(),
+            0.0,
+            "flat={flat}: manual retarget must start fresh instead of inheriting 0.8s fixed blend receipt"
+        );
     }
 }
 

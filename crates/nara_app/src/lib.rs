@@ -562,6 +562,7 @@ impl App {
         let mut world = World::new();
         world.init_resource::<RealTime>();
         world.init_resource::<VirtualTime>();
+        world.init_resource::<time::PresentationTimeRemainder>();
         world.init_resource::<FixedTime>();
         world.init_resource::<RenderTime>();
         world.init_resource::<RuntimeTimeSettings>();

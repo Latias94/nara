@@ -89,6 +89,9 @@ pub struct VirtualTime {
     pub frame: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Resource)]
+pub(crate) struct PresentationTimeRemainder(pub(crate) ScaledTimeRemainder);
+
 impl VirtualTime {
     fn advance(self, delta: Duration) -> Result<Self, TimeFrameError> {
         Ok(Self {

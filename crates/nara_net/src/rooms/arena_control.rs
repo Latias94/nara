@@ -3,9 +3,26 @@ use super::*;
 use crate::{
     drivers::{BulkAnchor, BulkSendStatus, BulkSnapshot, FramedEndpoint},
     input::NetworkInput,
-    rollback::{NaraSimulation, RollbackFrame},
+    rollback::{DesyncForensicsRecorder, DesyncForensicsReport, NaraSimulation, RollbackFrame},
 };
 use std::sync::Arc;
+
+impl<I: NetworkInput, D: TransportDriver, P: InputPredictor<I>>
+    ArenaHost<NaraSimulation<I>, I, D, P>
+{
+    /// Compare this host's local recording with a peer recording at an online desync notice.
+    pub fn compare_desync(
+        &self,
+        remote: &DesyncForensicsRecorder,
+        notice: &DesyncReport,
+    ) -> Option<DesyncForensicsReport> {
+        Some(DesyncForensicsReport::compare_notice(
+            self.forensics()?,
+            remote,
+            notice,
+        ))
+    }
+}
 
 impl<S, I, D, P> ArenaHost<S, I, D, P>
 where
