@@ -14,12 +14,11 @@ use super::{
 };
 use crate::PropertyAnimationClip;
 
-/// Clip reference accepted by [`AnimationGraph::new_skeletal`], supporting both `NPAN` property
-/// clips and compressed `prepose` `PCLIP` skeletal clips inside the same graph.
-#[cfg(feature = "skeletal-3d")]
+/// Resolved property or skeletal clip in the runtime graph.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GraphClipHandle {
     Property(Handle<PropertyAnimationClip>),
+    #[cfg(feature = "skeletal-3d")]
     Skeletal(Handle<crate::SkeletalClipAsset>),
 }
 
@@ -61,18 +60,7 @@ impl AnimationGraph {
         root: AnimationNode,
         parameters: impl IntoIterator<Item = AnimParameter>,
     ) -> Result<Self, AnimationGraphError> {
-        let graph = GraphData::compile(
-            root,
-            parameters.into_iter().collect(),
-            ClipLink::Direct,
-            |points| {
-                BlendSpace2d::new(points).ok_or(AnimationGraphError::InvalidGraph(
-                    "2D samples must be finite, nonempty and distinct",
-                ))
-            },
-            |space| space.points.len(),
-        )?;
-        Ok(Self(Arc::new(graph), Arc::new([])))
+        Self::compile(root, parameters, ClipLink::Direct)
     }
 
     /// Builds a graph whose clip leaves may reference either `NPAN` [`PropertyAnimationClip`]s
@@ -82,13 +70,20 @@ impl AnimationGraph {
         root: AnimationNode<GraphClipHandle>,
         parameters: impl IntoIterator<Item = AnimParameter>,
     ) -> Result<Self, AnimationGraphError> {
+        Self::compile(root, parameters, |handle| match handle {
+            GraphClipHandle::Property(clip) => ClipLink::Direct(clip),
+            GraphClipHandle::Skeletal(clip) => ClipLink::Skeletal(clip),
+        })
+    }
+    fn compile<C>(
+        root: AnimationNode<C>,
+        parameters: impl IntoIterator<Item = AnimParameter>,
+        link: impl Fn(C) -> ClipLink,
+    ) -> Result<Self, AnimationGraphError> {
         let graph = GraphData::compile(
             root,
             parameters.into_iter().collect(),
-            |handle| match handle {
-                GraphClipHandle::Property(clip) => ClipLink::Direct(clip),
-                GraphClipHandle::Skeletal(clip) => ClipLink::Skeletal(clip),
-            },
+            link,
             |points| {
                 BlendSpace2d::new(points).ok_or(AnimationGraphError::InvalidGraph(
                     "2D samples must be finite, nonempty and distinct",
@@ -105,7 +100,7 @@ impl AnimationGraph {
         group: impl Into<String>,
         role: SyncGroupRole,
     ) -> Result<Self, AnimationGraphError> {
-        let slot = self.0.base_slot_public(self.0.root());
+        let slot = self.0.base_slot(self.0.root());
         self.with_node_sync_group(slot, group, role)
     }
 
@@ -165,7 +160,7 @@ impl From<CookedAnimationGraph> for AnimationGraph {
         let data = graph
             .data
             .map(ClipLink::Dependency, Ok::<_, Infallible>)
-            .unwrap();
+            .unwrap_or_else(|never| match never {});
         Self(Arc::new(data), graph.clip_dependencies.into())
     }
 }

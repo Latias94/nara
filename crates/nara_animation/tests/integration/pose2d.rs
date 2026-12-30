@@ -596,3 +596,30 @@ fn spring_fixed_substeps_match_across_frame_rates_and_reinsertions() {
     };
     assert_eq!(run(10, 20), run(4, 50));
 }
+
+#[test]
+fn overflowing_spring_force_does_not_poison_the_next_frame() {
+    let mut app = app();
+    let joints = chain(&mut app, 2);
+    let owner = app
+        .world_mut()
+        .unwrap()
+        .spawn(SpringBone2d {
+            gravity: Vec2::splat(f32::MAX),
+            wind: Vec2::splat(f32::MAX),
+            ..SpringBone2d::new(joints.iter().copied())
+        })
+        .id();
+    tick(&mut app);
+    assert_eq!(point(&app, joints[2]), Vec2::X * 2.);
+    let mut spring = app
+        .world_mut()
+        .unwrap()
+        .get_mut::<SpringBone2d>(owner)
+        .unwrap();
+    spring.gravity = -Vec2::Y * 40.;
+    spring.wind = Vec2::ZERO;
+    tick(&mut app);
+    check_lengths(&app, &joints);
+    assert!(point(&app, joints[2]).y < 0.);
+}

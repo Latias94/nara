@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use nara_ecs::bevy_ecs::entity::EntityHashMap;
 
 use afterpose::inertialize::{InertializerConfig, InertializerState, TransitionMode};
 use nara_core::{Quat, Vec3};
@@ -14,33 +14,89 @@ use crate::{
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct GraphInertializer {
-    property: Option<PropertyInertializer>,
+    property: Option<Spring<Vec<Entity>>>,
     #[cfg(feature = "skeletal-3d")]
-    skeletal: Option<SkeletalInertializer>,
+    skeletal: Option<Spring<()>>,
+}
+
+#[derive(Default)]
+pub(super) struct PropertyScratch {
+    targets: EntityHashMap<TargetSlots>,
+    ordered: Vec<(Entity, TargetSlots)>,
+    locals: Vec<afterpose::Transform>,
+}
+
+struct TargetSlots {
+    first_binding: usize,
+    translation: Option<usize>,
+    rotation: Option<usize>,
+    scale: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct PropertyInertializer {
-    /// Deterministic target order keyed by each entity's first binding slot.
-    entities: Vec<Entity>,
+struct Spring<T> {
+    entities: T,
     config: InertializerConfig,
     state: InertializerState,
-    cut_generation: u64,
     has_skipped: bool,
     unfastforwarded_dt: f32,
     last_output: Vec<afterpose::Transform>,
 }
 
-#[cfg(feature = "skeletal-3d")]
-#[derive(Clone, Debug, PartialEq)]
-struct SkeletalInertializer {
-    bone_count: usize,
-    config: InertializerConfig,
-    state: InertializerState,
-    cut_generation: u64,
-    has_skipped: bool,
-    unfastforwarded_dt: f32,
-    last_output: Vec<afterpose::Transform>,
+impl<T> Spring<T> {
+    fn new(
+        entities: T,
+        last_output: Vec<afterpose::Transform>,
+        skeleton: &afterpose::Skeleton,
+        cut: Option<f32>,
+    ) -> Self {
+        Self {
+            entities,
+            last_output,
+            state: InertializerState::new(skeleton, TransitionMode::Spring),
+            config: InertializerConfig {
+                mode: TransitionMode::Spring,
+                default_halflife: cut.unwrap_or(0.1).max(1e-4),
+                inertialize_scale: true,
+                ..Default::default()
+            },
+            has_skipped: false,
+            unfastforwarded_dt: 0.0,
+        }
+    }
+    fn skip(&mut self, dt: f32) {
+        if self.state.is_active()
+            && self
+                .state
+                .fast_forward_spring_ticks(&self.config, 1, dt)
+                .is_ok()
+        {
+            self.has_skipped = true;
+        } else {
+            self.unfastforwarded_dt = (self.unfastforwarded_dt + dt).min(f32::MAX);
+        }
+    }
+    fn advance(&mut self, locals: &mut [afterpose::Transform], dt: f32, cut: Option<f32>) -> bool {
+        let was_active = self.state.is_active();
+        let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+        let elapsed = std::mem::take(&mut self.unfastforwarded_dt);
+        let step = if let Some(halflife) = cut {
+            if self.has_skipped {
+                self.state
+                    .update_locals(&self.config, &mut self.last_output, None, elapsed);
+            }
+            self.config.default_halflife = halflife.max(1e-4);
+            self.state
+                .trigger_transition(&self.config, locals, None, None);
+            dt
+        } else {
+            (dt + elapsed).min(f32::MAX)
+        };
+        self.has_skipped = false;
+        self.state.update_locals(&self.config, locals, None, step);
+        self.last_output.copy_from_slice(locals);
+        was_active || cut.is_some() || self.state.is_active()
+    }
 }
 
 fn flat_skeleton(bone_count: usize) -> Option<afterpose::Skeleton> {
@@ -59,23 +115,11 @@ fn nara_transform_to_afterpose(t: Transform) -> afterpose::Transform {
     afterpose::Transform::new(t.translation, t.orientation(), t.scale)
 }
 
+fn normalized(q: Quat) -> Option<Quat> {
+    let norm = q.length_squared();
+    (norm.is_finite() && norm > 1e-12).then(|| q.normalize())
+}
 impl GraphInertializer {
-    pub(super) const fn new() -> Self {
-        Self {
-            property: None,
-            #[cfg(feature = "skeletal-3d")]
-            skeletal: None,
-        }
-    }
-
-    pub(super) fn reset(&mut self) {
-        self.property = None;
-        #[cfg(feature = "skeletal-3d")]
-        {
-            self.skeletal = None;
-        }
-    }
-
     #[cfg(feature = "skeletal-3d")]
     pub(super) fn clear_skeletal(&mut self) {
         self.skeletal = None;
@@ -83,18 +127,11 @@ impl GraphInertializer {
 
     #[must_use]
     pub(super) fn is_active(&self) -> bool {
-        let prop = self
-            .property
-            .as_ref()
-            .is_some_and(|item| item.state.is_active());
         #[cfg(feature = "skeletal-3d")]
-        let skel = self
-            .skeletal
-            .as_ref()
-            .is_some_and(|item| item.state.is_active());
-        #[cfg(not(feature = "skeletal-3d"))]
-        let skel = false;
-        prop || skel
+        if self.skeletal.as_ref().is_some_and(|s| s.state.is_active()) {
+            return true;
+        }
+        self.property.as_ref().is_some_and(|s| s.state.is_active())
     }
 
     pub(super) fn remove_despawned(&mut self, despawned: &[Entity]) {
@@ -119,29 +156,11 @@ impl GraphInertializer {
             return;
         }
         if let Some(prop) = &mut self.property {
-            if prop.state.is_active()
-                && prop
-                    .state
-                    .fast_forward_spring_ticks(&prop.config, 1, dt_secs)
-                    .is_ok()
-            {
-                prop.has_skipped = true;
-            } else {
-                prop.unfastforwarded_dt = (prop.unfastforwarded_dt + dt_secs).min(f32::MAX);
-            }
+            prop.skip(dt_secs);
         }
         #[cfg(feature = "skeletal-3d")]
         if let Some(skel) = &mut self.skeletal {
-            if skel.state.is_active()
-                && skel
-                    .state
-                    .fast_forward_spring_ticks(&skel.config, 1, dt_secs)
-                    .is_ok()
-            {
-                skel.has_skipped = true;
-            } else {
-                skel.unfastforwarded_dt = (skel.unfastforwarded_dt + dt_secs).min(f32::MAX);
-            }
+            skel.skip(dt_secs);
         }
     }
 
@@ -160,57 +179,16 @@ impl GraphInertializer {
         let rebuild = self
             .skeletal
             .as_ref()
-            .is_none_or(|state| state.bone_count != bone_count);
+            .is_none_or(|state| state.last_output.len() != bone_count);
         if rebuild {
             let Some(skeleton) = flat_skeleton(bone_count) else {
                 return;
             };
-            let config = InertializerConfig {
-                mode: TransitionMode::Spring,
-                default_halflife: cut_halflife.unwrap_or(0.1).max(1e-4),
-                inertialize_scale: true,
-                ..InertializerConfig::default()
-            };
-            let state = InertializerState::new(&skeleton, TransitionMode::Spring);
-            self.skeletal = Some(SkeletalInertializer {
-                bone_count,
-                config,
-                state,
-                cut_generation: 0,
-                has_skipped: false,
-                unfastforwarded_dt: 0.0,
-                last_output: locals.to_vec(),
-            });
+            self.skeletal = Some(Spring::new((), locals.to_vec(), &skeleton, cut_halflife));
         }
-        let skel = self.skeletal.as_mut().expect("skeletal inertializer");
-        let dt = if dt_secs.is_finite() && dt_secs >= 0.0 {
-            dt_secs
-        } else {
-            0.0
-        };
-        if let Some(halflife) = cut_halflife {
-            if skel.has_skipped {
-                let mut held = skel.last_output.clone();
-                skel.state
-                    .update_locals(&skel.config, &mut held, None, skel.unfastforwarded_dt);
-                skel.last_output = held;
-                skel.has_skipped = false;
-                skel.unfastforwarded_dt = 0.0;
-            }
-            skel.config.default_halflife = halflife.max(1e-4);
-            skel.config.inertialize_scale = true;
-            skel.state
-                .trigger_transition(&skel.config, locals, None, None);
-            skel.cut_generation = skel.cut_generation.wrapping_add(1);
-            skel.unfastforwarded_dt = 0.0;
+        if let Some(spring) = &mut self.skeletal {
+            spring.advance(locals, dt_secs, cut_halflife);
         }
-        let step_dt = (dt + skel.unfastforwarded_dt).min(f32::MAX);
-        skel.has_skipped = false;
-        skel.unfastforwarded_dt = 0.0;
-        skel.state
-            .update_locals(&skel.config, locals, None, step_dt);
-        skel.last_output.clear();
-        skel.last_output.extend_from_slice(locals);
     }
 
     /// Runs `afterpose` single-cut spring inertialization on bound ECS `Transform` fields in `pose`.
@@ -222,27 +200,22 @@ impl GraphInertializer {
         world: &World,
         pose: &mut Pose,
         fields: BindingFields<'_>,
+        scratch: &mut PropertyScratch,
         snapshot: &Snapshot,
         dt_secs: f32,
         keep_tracking: bool,
         cut_halflife: Option<f32>,
     ) {
-        let already_active = self
-            .property
-            .as_ref()
-            .is_some_and(|item| item.state.is_active());
-        if !keep_tracking && cut_halflife.is_none() && !already_active && self.property.is_none() {
+        if !keep_tracking && cut_halflife.is_none() && self.property.is_none() {
             return;
         }
-
-        // Collect all bound Transform targets with whole translation/rotation/scale channels.
-        struct TargetSlots {
-            first_binding: usize,
-            translation: Option<usize>,
-            rotation: Option<usize>,
-            scale: Option<usize>,
-        }
-        let mut by_entity: BTreeMap<Entity, TargetSlots> = BTreeMap::new();
+        let PropertyScratch {
+            targets: by_entity,
+            ordered,
+            locals: dst_locals,
+        } = scratch;
+        ordered.clear();
+        dst_locals.clear();
         for (&binding_idx, sample) in &pose.fields {
             if sample.restore_native {
                 continue;
@@ -270,88 +243,54 @@ impl GraphInertializer {
                 _ => {}
             }
         }
-        let mut ordered: Vec<(Entity, TargetSlots)> = by_entity
-            .into_iter()
-            .filter(|(_, slots)| {
-                slots.translation.is_some() || slots.rotation.is_some() || slots.scale.is_some()
-            })
-            .collect();
+        ordered.extend(by_entity.drain().filter(|(_, slots)| {
+            slots.translation.is_some() || slots.rotation.is_some() || slots.scale.is_some()
+        }));
         if ordered.is_empty() {
             return;
         }
         ordered.sort_unstable_by_key(|(_, slots)| slots.first_binding);
-        let entities: Vec<Entity> = ordered.iter().map(|(entity, _)| *entity).collect();
-
-        let mut dst_locals = Vec::with_capacity(ordered.len());
-        for &(entity, ref slots) in &ordered {
+        for &(entity, ref slots) in ordered.iter() {
             let live = world.get::<Transform>(entity).copied().unwrap_or_default();
-            let translation = slots
-                .translation
-                .and_then(|idx| match pose.fields.get(&idx)?.value {
-                    KeyframeValue::Vec3(v) => Some(v),
-                    _ => None,
-                })
-                .unwrap_or(live.translation);
-            let rotation = slots
-                .rotation
-                .and_then(|idx| match pose.fields.get(&idx)?.value {
-                    KeyframeValue::Quat(q) => Some(q),
-                    _ => None,
-                })
-                .unwrap_or_else(|| live.orientation());
-            let scale = slots
-                .scale
-                .and_then(|idx| match pose.fields.get(&idx)?.value {
-                    KeyframeValue::Vec3(v) => Some(v),
-                    _ => None,
-                })
-                .unwrap_or(live.scale);
-            let rotation = if rotation.is_finite() && rotation.length_squared() > 1e-12 {
-                rotation.normalize()
-            } else {
-                Quat::IDENTITY
-            };
-            dst_locals.push(afterpose::Transform::new(translation, rotation, scale));
+            let mut local = nara_transform_to_afterpose(live);
+            let value = |slot: Option<usize>| Some(&pose.fields.get(&slot?)?.value);
+            if let Some(KeyframeValue::Vec3(v)) = value(slots.translation) {
+                local.translation = *v;
+            }
+            if let Some(KeyframeValue::Vec3(v)) = value(slots.scale) {
+                local.scale = *v;
+            }
+            if let Some(KeyframeValue::Quat(q)) = value(slots.rotation) {
+                local.rotation = *q;
+            }
+            local.rotation = normalized(local.rotation).unwrap_or(Quat::IDENTITY);
+            dst_locals.push(local);
         }
 
-        let need_rebuild = self
-            .property
-            .as_ref()
-            .is_none_or(|prop| prop.entities != entities);
+        let need_rebuild = self.property.as_ref().is_none_or(|prop| {
+            !prop
+                .entities
+                .iter()
+                .eq(ordered.iter().map(|(entity, _)| entity))
+        });
         if need_rebuild {
-            let Some(skeleton) = flat_skeleton(entities.len()) else {
+            let Some(skeleton) = flat_skeleton(ordered.len()) else {
                 return;
             };
-            let config = InertializerConfig {
-                mode: TransitionMode::Spring,
-                default_halflife: cut_halflife.unwrap_or(0.1).max(1e-4),
-                inertialize_scale: true,
-                ..InertializerConfig::default()
-            };
-            let mut state = InertializerState::new(&skeleton, TransitionMode::Spring);
-            let prev_index: nara_ecs::bevy_ecs::entity::EntityHashMap<usize> = self
+            let previous: EntityHashMap<_> = self
                 .property
-                .as_ref()
-                .map(|prev| {
-                    prev.entities
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, &entity)| (entity, idx))
-                        .collect()
-                })
-                .unwrap_or_default();
+                .iter()
+                .flat_map(|p| p.entities.iter().copied().zip(&p.last_output))
+                .collect();
             let mut seed_locals = Vec::with_capacity(ordered.len());
             let mut seed_vels = Vec::with_capacity(ordered.len());
             let mut has_seed = false;
-            for &(entity, ref slots) in &ordered {
+            for &(entity, ref slots) in ordered.iter() {
                 let live = world.get::<Transform>(entity).copied().unwrap_or_default();
                 let mut tr = nara_transform_to_afterpose(live);
                 let mut vel = afterpose::JointVelocity::default();
-                if let Some(prev) = &self.property
-                    && let Some(&pos) = prev_index.get(&entity)
-                    && let Some(&prev_tr) = prev.last_output.get(pos)
-                {
-                    tr = prev_tr;
+                if let Some(&&prior) = previous.get(&entity) {
+                    tr = prior;
                     has_seed = true;
                 } else {
                     if let Some(idx) = slots.translation
@@ -364,9 +303,7 @@ impl GraphInertializer {
                     if let Some(idx) = slots.rotation
                         && let Some((KeyframeValue::Quat(q), sv)) = snapshot.field(idx)
                     {
-                        if q.is_finite() && q.length_squared() > 1e-12 {
-                            tr.rotation = q.normalize();
-                        }
+                        tr.rotation = normalized(*q).unwrap_or(tr.rotation);
                         vel.angular = Vec3::new(sv[0] as f32, sv[1] as f32, sv[2] as f32);
                         has_seed = true;
                     }
@@ -380,66 +317,28 @@ impl GraphInertializer {
                 seed_locals.push(tr);
                 seed_vels.push(vel);
             }
+            let entities = ordered.iter().map(|(entity, _)| *entity).collect();
+            let mut spring = Spring::new(entities, seed_locals, &skeleton, cut_halflife);
             if has_seed {
-                let _ = state.try_seed_current_pose(&seed_locals, Some(&seed_vels));
+                let _ = spring
+                    .state
+                    .try_seed_current_pose(&spring.last_output, Some(&seed_vels));
             }
-            self.property = Some(PropertyInertializer {
-                entities,
-                config,
-                state,
-                cut_generation: 0,
-                has_skipped: false,
-                unfastforwarded_dt: 0.0,
-                last_output: seed_locals,
-            });
+            drop(previous);
+            self.property = Some(spring);
         }
-
-        let prop = self.property.as_mut().expect("property inertializer");
-        let was_active = prop.state.is_active();
-        let dt = if dt_secs.is_finite() && dt_secs >= 0.0 {
-            dt_secs
-        } else {
-            0.0
-        };
-        if let Some(halflife) = cut_halflife {
-            if prop.has_skipped {
-                let mut held = prop.last_output.clone();
-                prop.state
-                    .update_locals(&prop.config, &mut held, None, prop.unfastforwarded_dt);
-                prop.last_output = held;
-                prop.has_skipped = false;
-                prop.unfastforwarded_dt = 0.0;
-            }
-            prop.config.default_halflife = halflife.max(1e-4);
-            prop.config.inertialize_scale = true;
-            prop.state
-                .trigger_transition(&prop.config, &dst_locals, None, None);
-            prop.cut_generation = prop.cut_generation.wrapping_add(1);
-            prop.unfastforwarded_dt = 0.0;
-        }
-        let step_dt = (dt + prop.unfastforwarded_dt).min(f32::MAX);
-        prop.has_skipped = false;
-        prop.unfastforwarded_dt = 0.0;
-        prop.state
-            .update_locals(&prop.config, &mut dst_locals, None, step_dt);
-        prop.last_output.clone_from(&dst_locals);
-
-        if was_active || cut_halflife.is_some() || prop.state.is_active() {
-            for ((_, slots), output) in ordered.iter().zip(&dst_locals) {
-                if let Some(idx) = slots.translation
-                    && let Some(sample) = pose.fields.get_mut(&idx)
-                {
-                    sample.value = KeyframeValue::Vec3(output.translation);
-                }
-                if let Some(idx) = slots.rotation
-                    && let Some(sample) = pose.fields.get_mut(&idx)
-                {
-                    sample.value = KeyframeValue::Quat(output.rotation);
-                }
-                if let Some(idx) = slots.scale
-                    && let Some(sample) = pose.fields.get_mut(&idx)
-                {
-                    sample.value = KeyframeValue::Vec3(output.scale);
+        if let Some(prop) = &mut self.property
+            && prop.advance(dst_locals, dt_secs, cut_halflife)
+        {
+            for ((_, slots), output) in ordered.iter().zip(dst_locals) {
+                for (slot, value) in [
+                    (slots.translation, KeyframeValue::Vec3(output.translation)),
+                    (slots.rotation, KeyframeValue::Quat(output.rotation)),
+                    (slots.scale, KeyframeValue::Vec3(output.scale)),
+                ] {
+                    if let Some(sample) = slot.and_then(|idx| pose.fields.get_mut(&idx)) {
+                        sample.value = value;
+                    }
                 }
             }
         }

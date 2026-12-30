@@ -184,7 +184,7 @@ const EASINGS: [Easing; 23] = [
 
 #[derive(Clone, Copy)]
 #[repr(u8)]
-enum ValueKind {
+pub(crate) enum ValueKind {
     F32 = 0,
     Vec2 = 1,
     Color = 2,
@@ -197,7 +197,7 @@ enum ValueKind {
 }
 
 impl ValueKind {
-    const TAGS: [Self; 9] = [
+    pub(crate) const TAGS: [Self; 9] = [
         Self::F32,
         Self::Vec2,
         Self::Color,
@@ -209,7 +209,7 @@ impl ValueKind {
         Self::Quat,
     ];
 
-    fn of(value: &KeyframeValue) -> Self {
+    pub(crate) fn of(value: &KeyframeValue) -> Self {
         match value {
             KeyframeValue::F32(_) => Self::F32,
             KeyframeValue::Vec2(_) => Self::Vec2,
@@ -242,28 +242,41 @@ impl ValueKind {
         }
     }
 
-    fn read(self, reader: &mut Reader<'_>) -> Result<KeyframeValue, PropertyAnimationClipError> {
+    // NPAN and NTML share the numeric wire format. Text lengths are u16 and u32 respectively.
+    pub(crate) fn read_payload(
+        self,
+        r: &mut ByteReader<'_>,
+        text: impl FnOnce(&mut ByteReader<'_>) -> Result<String, WireError>,
+    ) -> Result<KeyframeValue, WireError> {
+        use KeyframeValue as V;
         Ok(match self {
-            Self::F32 => KeyframeValue::F32(reader.float()?),
-            Self::Vec2 => KeyframeValue::Vec2(Vec2::from_array(reader.floats()?)),
-            Self::Vec3 => KeyframeValue::Vec3(Vec3::from_array(reader.floats()?)),
-            Self::Vec4 => KeyframeValue::Vec4(Vec4::from_array(reader.floats()?)),
-            Self::Quat => KeyframeValue::Quat(Quat::from_array(reader.floats()?)),
+            Self::F32 => V::F32(r.f32()?),
+            Self::Vec2 => V::Vec2(Vec2::from_array(r.floats()?)),
+            Self::Vec3 => V::Vec3(Vec3::from_array(r.floats()?)),
+            Self::Vec4 => V::Vec4(Vec4::from_array(r.floats()?)),
+            Self::Quat => V::Quat(Quat::from_array(r.floats()?)),
             Self::Color => {
-                let [r, g, b, a] = reader.floats()?;
-                KeyframeValue::Color(Color::rgba(r, g, b, a))
+                let [r, g, b, a] = r.floats()?;
+                V::Color(Color::rgba(r, g, b, a))
             }
-            Self::Bool => KeyframeValue::Bool(match reader.byte()? {
-                0 => false,
-                1 => true,
-                _ => return Err(InvalidCooked("invalid boolean")),
-            }),
-            Self::I64 => KeyframeValue::I64(i64::from_le_bytes(reader.array()?)),
-            Self::String => KeyframeValue::String(
-                reader
-                    .text("keyframe string bytes", MAX_STRING_BYTES)?
-                    .to_owned(),
-            ),
+            Self::Bool => V::Bool(r.bool()?),
+            Self::I64 => V::I64(r.i64()?),
+            Self::String => V::String(text(r)?),
+        })
+    }
+    fn read(self, reader: &mut Reader<'_>) -> Result<KeyframeValue, PropertyAnimationClipError> {
+        self.read_payload(&mut reader.0, |r| {
+            r.str_u16(MAX_STRING_BYTES).map(str::to_owned)
+        })
+        .map_err(|e| match e {
+            WireError::LimitExceeded { limit, actual } => PropertyAnimationClipError::Limit {
+                what: "keyframe string bytes",
+                actual,
+                maximum: limit,
+            },
+            WireError::InvalidUtf8(_) => InvalidCooked("non-UTF-8 text"),
+            WireError::Truncated => InvalidCooked("truncated data"),
+            _ => InvalidCooked("invalid boolean"),
         })
     }
 }
@@ -360,21 +373,29 @@ fn write_value(
     writer: &mut BoundedByteWriter,
     value: &KeyframeValue,
 ) -> Result<(), PropertyAnimationClipError> {
-    match value {
-        KeyframeValue::F32(value) => writer.put_f32(*value).map_err(map_wire_limit),
-        KeyframeValue::Vec2(value) => writer.put_floats(value.to_array()).map_err(map_wire_limit),
-        KeyframeValue::Vec3(value) => writer.put_floats(value.to_array()).map_err(map_wire_limit),
-        KeyframeValue::Vec4(value) => writer.put_floats(value.to_array()).map_err(map_wire_limit),
-        KeyframeValue::Quat(value) => writer.put_floats(value.to_array()).map_err(map_wire_limit),
-        KeyframeValue::Color(Color { r, g, b, a }) => {
-            writer.put_floats([*r, *g, *b, *a]).map_err(map_wire_limit)
+    value
+        .write_payload(writer, |w, t| w.put_str_u16(t, u16::MAX as usize))
+        .map_err(map_wire_limit)
+}
+impl KeyframeValue {
+    pub(crate) fn write_payload(
+        &self,
+        writer: &mut BoundedByteWriter,
+        text: impl FnOnce(&mut BoundedByteWriter, &str) -> Result<(), WireError>,
+    ) -> Result<(), WireError> {
+        match self {
+            Self::F32(value) => writer.put_f32(*value),
+            Self::Vec2(value) => writer.put_floats(value.to_array()),
+            Self::Vec3(value) => writer.put_floats(value.to_array()),
+            Self::Vec4(value) => writer.put_floats(value.to_array()),
+            Self::Quat(value) => writer.put_floats(value.to_array()),
+            Self::Color(Color { r, g, b, a }) => writer.put_floats([*r, *g, *b, *a]),
+            Self::Bool(value) => writer.put_bool(*value),
+            Self::I64(value) => writer.put_i64(*value),
+            Self::String(value) => text(writer, value),
         }
-        KeyframeValue::Bool(value) => writer.put_bool(*value).map_err(map_wire_limit),
-        KeyframeValue::I64(value) => writer.put_i64(*value).map_err(map_wire_limit),
-        KeyframeValue::String(value) => write_text(writer, value),
     }
 }
-
 fn read_tag<T: Copy>(
     reader: &mut Reader<'_>,
     table: &[T],
@@ -401,14 +422,6 @@ impl<'a> Reader<'a> {
         Ok(Duration::from_nanos(
             self.0.u64().map_err(|_| InvalidCooked("truncated data"))?,
         ))
-    }
-
-    fn float(&mut self) -> Result<f32, PropertyAnimationClipError> {
-        self.0.f32().map_err(|_| InvalidCooked("truncated data"))
-    }
-
-    fn floats<const N: usize>(&mut self) -> Result<[f32; N], PropertyAnimationClipError> {
-        self.0.floats().map_err(|_| InvalidCooked("truncated data"))
     }
 
     fn text(
