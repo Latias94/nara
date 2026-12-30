@@ -225,7 +225,7 @@ pub(in crate::delivery) fn registry() -> Result<ImporterRegistry, ImportError> {
         &mut importers,
         TILESET_IMPORTER,
         TILESET_EXTENSIONS,
-        "nara.tileset.ntls.v2",
+        "nara.tileset.ntls.v1",
         MAX_TILESET_SOURCE_BYTES,
         NpakEntryKind::TileSet,
         |bytes, _| {
