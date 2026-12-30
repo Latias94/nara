@@ -612,6 +612,7 @@ fn bake_scene(
         triangles,
         lights,
         pages,
+        page_layouts,
         bindings,
         probes,
         ambient_grids,
@@ -619,17 +620,6 @@ fn bake_scene(
         ambient,
         light_rows,
     } = input::LightingInput::gather(&document, &frames, report, products, stop)?;
-    let page_layouts: Vec<_> = bindings
-        .values()
-        .map(|entries| {
-            let layers = entries
-                .iter()
-                .fold(RenderLayers::NONE, |layers, &(row, _)| {
-                    layers.union(frames[&document.entities[row].id].layers)
-                });
-            input::page_layout(report, &lights, layers)
-        })
-        .collect();
     let atlas_pages = page_layouts
         .iter()
         .map(|layout| layout.pages_per_set() as usize)

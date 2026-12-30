@@ -47,12 +47,20 @@ pub(crate) struct Lens {
     eye: Vec3,
     forward: Vec3,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WinnerPhase {
+    Solid,
+    Transparent,
+    Mixed,
+}
 struct Occupancy<'a> {
     ids: &'a [u32],
     depth: Option<&'a [f32]>,
     tiles: Vec<bool>,
     columns: usize,
-    blended: BTreeSet<u32>,
+    width: usize,
+    height: usize,
+    phases: BTreeMap<u32, WinnerPhase>,
     empty: bool,
 }
 const TILE: usize = 16;
@@ -288,20 +296,18 @@ impl Lens {
                 }
                 let lo = a.min(b).min(c).max(Vec2::ZERO);
                 let hi = a.max(b).max(c).min(self.size).ceil();
-                for ty in lo.y as usize / TILE..(hi.y as usize).div_ceil(TILE) {
-                    for tx in lo.x as usize / TILE..(hi.x as usize).div_ceil(TILE) {
+                let right = (hi.x as usize).min(grid.width);
+                let bottom = (hi.y as usize).min(grid.height);
+                for ty in lo.y as usize / TILE..bottom.div_ceil(TILE) {
+                    for tx in lo.x as usize / TILE..right.div_ceil(TILE) {
                         work = work.checked_sub(1)?;
                         if !grid.tiles[ty * grid.columns + tx] {
                             continue;
                         }
-                        for y in
-                            (lo.y as usize).max(ty * TILE)..(hi.y as usize).min((ty + 1) * TILE)
-                        {
-                            for x in
-                                (lo.x as usize).max(tx * TILE)..(hi.x as usize).min((tx + 1) * TILE)
-                            {
+                        for y in (lo.y as usize).max(ty * TILE)..bottom.min((ty + 1) * TILE) {
+                            for x in (lo.x as usize).max(tx * TILE)..right.min((tx + 1) * TILE) {
                                 work = work.checked_sub(1)?;
-                                let index = y * self.size.x as usize + x;
+                                let index = y * grid.width + x;
                                 let id = grid.ids[index];
                                 if id == 0 || id == d.id {
                                     continue;
@@ -319,19 +325,24 @@ impl Lens {
                                         &(u * tri_ndc[0].z + v * tri_ndc[1].z + w * tri_ndc[2].z),
                                     )
                                 {
-                                    evidence = Reason::InsufficientEvidence;
-                                    if grid.blended.contains(&id) {
-                                        return Some(Reason::TransparentOverlay);
-                                    }
-                                    if self.flat {
-                                        return Some(Reason::DrawOrderOverlay);
+                                    if evidence == Reason::NotSubmitted {
+                                        evidence = Reason::InsufficientEvidence;
                                     }
                                     let z = u * tri_ndc[0].z + v * tri_ndc[1].z + w * tri_ndc[2].z;
-                                    if grid
-                                        .depth
-                                        .is_some_and(|depth| depth[index] >= 0. && depth[index] < z)
+                                    if !self.flat
+                                        && grid.depth.is_some_and(|depth| {
+                                            depth[index] >= 0. && depth[index] < z
+                                        })
                                     {
                                         return Some(Reason::OccludedByDepth);
+                                    }
+                                    match grid.phases.get(&id) {
+                                        Some(WinnerPhase::Transparent) => {
+                                            evidence = Reason::TransparentOverlay
+                                        }
+                                        Some(WinnerPhase::Mixed) => (),
+                                        _ if self.flat => return Some(Reason::DrawOrderOverlay),
+                                        _ => (),
                                     }
                                 }
                             }
@@ -435,17 +446,9 @@ impl Draw {
 
 /// Reports are grouped by requested UUID across all instances. With no ID buffer,
 /// Visible denotes geometric eligibility only and the observed pixel count stays zero.
+/// Supply the captured depth plane for 3D occlusion. Mixed public IDs alone
+/// cannot identify the winning material and yield insufficient evidence.
 pub fn diagnose_why_invisible(
-    snapshot: &FrozenCaptureSnapshot,
-    camera: &Camera,
-    som_ids: Option<&[u32]>,
-    color_rgba: Option<&[u8]>,
-    target_uuids: &[String],
-) -> Vec<WhyInvisibleReport> {
-    diagnose_with_depth(snapshot, camera, som_ids, None, color_rgba, target_uuids)
-}
-
-pub fn diagnose_with_depth(
     snapshot: &FrozenCaptureSnapshot,
     camera: &Camera,
     som_ids: Option<&[u32]>,
@@ -457,7 +460,8 @@ pub fn diagnose_with_depth(
     let area = (camera.width as usize)
         .checked_mul(camera.height as usize)
         .filter(|&n| n != 0);
-    let invalid_ids = depth.is_some_and(|d| Some(d.len()) != area)
+    let invalid_ids = camera.width.max(camera.height) > (1 << 24)
+        || depth.is_some_and(|d| Some(d.len()) != area)
         || som_ids.is_some_and(|ids| Some(ids.len()) != area);
     let som_ids = som_ids.filter(|_| !invalid_ids);
     let mut counts = BTreeMap::<u32, u64>::new();
@@ -471,24 +475,39 @@ pub fn diagnose_with_depth(
                 tiles[i / width / TILE * columns + i % width / TILE] = true;
             }
         }
+        let mut phases = BTreeMap::new();
+        for d in snapshot
+            .draws
+            .iter()
+            .filter(|d| counts.contains_key(&d.id) && lens.is_some_and(|l| l.submitted(d)))
+        {
+            let transparent = d.surface.alpha.is_blended()
+                && (!d.flat()
+                    || d.surface.image.is_some()
+                    || d.geometry.triangles().flatten().any(|v| v.tint.w < 1.));
+            let phase = if transparent {
+                WinnerPhase::Transparent
+            } else {
+                WinnerPhase::Solid
+            };
+            phases
+                .entry(d.id)
+                .and_modify(|prior| {
+                    if *prior != phase {
+                        *prior = WinnerPhase::Mixed
+                    }
+                })
+                .or_insert(phase);
+        }
         Occupancy {
+            width,
+            height: camera.height as usize,
+            phases,
             ids,
             depth,
             tiles,
             columns,
             empty: counts.is_empty(),
-            blended: snapshot
-                .draws
-                .iter()
-                .filter(|d| {
-                    counts.contains_key(&d.id)
-                        && d.surface.alpha.is_blended()
-                        && (!d.flat()
-                            || d.surface.image.is_some()
-                            || d.geometry.triangles().flatten().any(|v| v.tint.w < 1.))
-                })
-                .map(|d| d.id)
-                .collect(),
         }
     });
     let black_screen = color_rgba.map(|color| {
@@ -568,4 +587,53 @@ pub fn diagnose_with_depth(
             }
         })
         .collect()
+}
+
+#[cfg(all(test, feature = "3d"))]
+#[test]
+fn mixed_primitive_identity_is_not_transparency_evidence() {
+    use nara_render_data_3d::Mesh3d;
+    use nara_scene::{EntityIdentity, spatial::GlobalTransform};
+    let mut world = nara_ecs::World::new();
+    for i in 1..=3 {
+        world.spawn((
+            EntityIdentity(format!("00000000-0000-4000-8000-{i:012}").parse().unwrap()),
+            GlobalTransform::default(),
+            Mesh3d::from_mesh(nara_render_3d::geometry::cuboid(Vec3::ONE).unwrap()),
+        ));
+    }
+    let mut snapshot = FrozenCaptureSnapshot::extract(&world, 1);
+    let target = snapshot.draws[0]
+        .key
+        .as_ref()
+        .unwrap()
+        .address
+        .entity_uuid
+        .clone();
+    let winner = snapshot.draws[1].id;
+    snapshot.draws[2].id = winner;
+    snapshot.draws[2].surface.alpha = nara_asset::AlphaMode::Blend(nara_asset::BlendMode::Straight);
+    let camera = Camera {
+        name: "mixed".into(),
+        width: 64,
+        height: 64,
+        projection: Projection::Perspective3d {
+            fov_y_degrees: 90.,
+            near: 1.,
+            far: 10.,
+        },
+        position: [0., 0., 4.],
+        target: [0.; 3],
+        up: [0., 1., 0.],
+        layer_mask: None,
+    };
+    let report = diagnose_why_invisible(
+        &snapshot,
+        &camera,
+        Some(&[winner; 4096]),
+        None,
+        None,
+        &[target],
+    );
+    assert_eq!(report[0].reasons, [Reason::InsufficientEvidence]);
 }

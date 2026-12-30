@@ -897,3 +897,34 @@ fn horizontal(half: f32, y: f32, up: bool) -> [Vec3; 4] {
     }
     result
 }
+
+#[test]
+fn non_shadow_casting_panel_lights_receiver_and_probe() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    fixture(root);
+    edit_scene(&root.join("assets/box.scene.ron"), |scene| {
+        scene
+            .entities
+            .retain(|row| [1, 4, 10, 11].map(entity).contains(&row.id));
+        let panel = scene
+            .entities
+            .iter_mut()
+            .find(|row| row.id == entity(4))
+            .unwrap();
+        panel.set(&nara_render_data_3d::NotShadowCaster).unwrap();
+    });
+    cook(root);
+    let report = json(run(
+        root,
+        BakeLightingOptions {
+            samples: 128,
+            bounces: 1,
+            atlas_size: 64,
+            ..Default::default()
+        },
+    ));
+    let (atlas, probe) = decode(&read_output(root, &report));
+    assert!(half(atlas.half_pixels(0)[32 * 64 + 32][0]) > 0.01);
+    assert!(probe.sh.evaluate(Vec3::Y).x > 0.01);
+}

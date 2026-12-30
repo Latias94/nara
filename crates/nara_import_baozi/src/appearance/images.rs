@@ -260,7 +260,20 @@ impl<'scene> Images<'scene> {
         Ok((identity, key, slot))
     }
 
-    pub(crate) fn request(
+    pub(super) fn resolve(
+        &self,
+        scene: &Scene,
+        format: &str,
+        id: ImageId,
+        profile: ImageProfile,
+    ) -> Result<AssetProductRef, ImportError> {
+        let (_, _, slot) = self.keys(scene, format, id, profile)?;
+        self.slots
+            .get(&slot)
+            .copied()
+            .ok_or_else(|| ImportError::adapter("image missing from material plan"))
+    }
+    pub(super) fn request(
         &mut self,
         scene: &'scene Scene,
         format: &str,

@@ -122,7 +122,7 @@ const IRIDESCENCE: &str = "KHR_materials_iridescence";
 const DISPERSION: &str = "KHR_materials_dispersion";
 const TRANSMISSION: &str = "KHR_materials_diffuse_transmission";
 const MTOON: &str = "VRMC_materials_mtoon";
-fn extension_for_role(role: TextureRole) -> Option<&'static str> {
+pub(crate) fn extension_for_role(role: TextureRole) -> Option<&'static str> {
     use TextureRole::*;
     match role {
         SpecularFactor | SpecularColor => Some(SPECULAR),
@@ -224,10 +224,12 @@ pub(crate) fn inspect_mode(
             .filter_map(|(id, m)| material_source_index(scene, id).and(m.name.as_deref())),
     );
     let mut checks = std::collections::HashMap::new();
-    let mut image_keys = images::Images::new(scene, report.format.id);
+    let image_keys = images::Images::new(scene, report.format.id);
     let mut meshes = std::collections::HashSet::new();
     let mut materials = std::collections::HashSet::new();
     let mut diagnostic_bytes = 0usize;
+    let mut decisions = Vec::new();
+    let mut decision_bytes = 0usize;
     let mut overflow = false;
     let mut reported_bindings = std::collections::HashSet::new();
     for instance in &scene.mesh_instances {
@@ -263,14 +265,18 @@ pub(crate) fn inspect_mode(
                 }
                 let size =
                     node_name.len() + material_slot.len() + subject.len() + detail_text.len();
-                if result.findings.len() >= 8192 || size > 4 * 1024 * 1024 - diagnostic_bytes {
-                    if !matches!(disposition, Ready | Warning) {
-                        overflow = true;
-                    }
+                let sample = matches!(disposition, Ready | Warning);
+                let (buffer, bytes) = if sample {
+                    (&mut result.findings, &mut diagnostic_bytes)
+                } else {
+                    (&mut decisions, &mut decision_bytes)
+                };
+                if buffer.len() >= 8192 || size > 4 * 1024 * 1024 - *bytes {
+                    overflow |= !sample;
                     return;
                 }
-                diagnostic_bytes += size;
-                result.findings.push(PreflightFinding {
+                *bytes += size;
+                buffer.push(PreflightFinding {
                     mesh_index,
                     primitive_index,
                     node_name: node_name.clone(),
@@ -444,14 +450,6 @@ pub(crate) fn inspect_mode(
                         );
                         continue;
                     }
-                    image_keys.request(
-                        scene,
-                        "gltf",
-                        ctx,
-                        texture.image,
-                        profile,
-                        &settings.texture_overrides,
-                    )?;
                     needs_source = true;
                 }
                 if !needs_source {
@@ -479,12 +477,15 @@ pub(crate) fn inspect_mode(
     if overflow {
         return Err(ImportError::adapter("preflight diagnostic budget exceeded"));
     }
+    result.findings.extend(decisions);
     if !result
         .findings
         .iter()
         .any(|f| matches!(f.disposition, Blocked | Convert))
     {
-        image_keys.admit(report.format.id)?;
+        appearance::image_plan(scene, report.format.id, ctx, settings)?
+            .images
+            .admit(report.format.id)?;
     }
     Ok((outcome, result))
 }

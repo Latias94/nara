@@ -63,6 +63,7 @@ pub struct DevChannelHost {
     cancel_accept: Arc<AtomicBool>,
     peer: Option<DevChannelClient>,
     refusal: Option<DevChannelFrame>,
+    refusal_due: bool,
 }
 
 impl DevChannelHost {
@@ -92,6 +93,7 @@ impl DevChannelHost {
             cancel_accept,
             peer: None,
             refusal: None,
+            refusal_due: false,
         })
     }
 
@@ -148,13 +150,17 @@ impl DevChannelHost {
 
     /// Returns `Ok(None)` when no frame is ready, including while waiting for authentication.
     pub fn try_recv(&mut self) -> io::Result<Option<DevChannelFrame>> {
-        if let Some(reply) = self.refusal.take() {
-            return Ok(Some(reply));
+        if self.refusal_due {
+            self.refusal_due = false;
+            return Ok(self.refusal.take());
         }
-        match self.peer()? {
-            Some(peer) => peer.try_recv(),
-            None => Ok(None),
+        if let Some(peer) = self.peer()?
+            && let Some(frame) = peer.try_recv()?
+        {
+            self.refusal_due = self.refusal.is_some();
+            return Ok(Some(frame));
         }
+        Ok(self.refusal.take())
     }
 
     /// Reports whether a peer has completed authentication, even before sending its first frame.

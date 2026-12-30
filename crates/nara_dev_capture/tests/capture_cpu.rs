@@ -140,6 +140,33 @@ mod scene {
         }
     }
     #[test]
+    fn depth_occlusion_takes_priority_over_transparent_winner() {
+        let mut world = World::new();
+        let material = Material3dAsset::new(Material3dDescriptor {
+            alpha_mode: AlphaMode::Blend(nara_asset::BlendMode::Straight),
+            ..Default::default()
+        })
+        .unwrap();
+        world.spawn((
+            identity(1),
+            cube(),
+            pos(Vec3::NEG_Z * 2.),
+            StandardMaterial::from_asset(material),
+        ));
+        world.spawn((identity(2), cube(), pos(Vec3::NEG_Z * 6.)));
+        let snap = FrozenCaptureSnapshot::extract(&world, 1);
+        let diagnose = |depth: Option<&[f32]>| {
+            diagnose_why_invisible(&snap, &camera(), Some(&[1; 4096]), depth, None, &[uuid(2)])
+                .remove(0)
+                .reasons
+        };
+        assert_eq!(diagnose(None), [WhyInvisibleReason::TransparentOverlay]);
+        assert_eq!(
+            diagnose(Some(&[0.4; 4096])),
+            [WhyInvisibleReason::OccludedByDepth]
+        );
+    }
+    #[test]
     fn every_visibility_reason_and_frozen_bounds() {
         use WhyInvisibleReason::*;
         let mut world = World::new();
@@ -180,7 +207,7 @@ mod scene {
         world.entity_mut(live).insert(pos(Vec3::Z));
         let mut camera = camera();
         let ids = vec![1; 4096];
-        let reports = diagnose_with_depth(
+        let reports = diagnose_why_invisible(
             &snapshot,
             &camera,
             Some(&ids),
@@ -206,9 +233,23 @@ mod scene {
         assert_eq!(reports[0].world_bounds_min, Some([-0.5, -0.5, -4.5]));
         assert_eq!(reports[0].visible_pixels, 4096);
         assert!(reports[0].screen_rect.unwrap()[2] > 8.);
+        camera.width = 16_777_219;
+        camera.height = 1;
+        assert_eq!(
+            diagnose_why_invisible(
+                &snapshot,
+                &camera,
+                Some(&vec![0; 16_777_219]),
+                None,
+                None,
+                &[uuid(1)]
+            )[0]
+            .reasons,
+            [InvalidBuffer]
+        );
         camera.width = 0;
         assert_eq!(
-            diagnose_why_invisible(&snapshot, &camera, None, None, &[uuid(1)])[0].reasons,
+            diagnose_why_invisible(&snapshot, &camera, None, None, None, &[uuid(1)])[0].reasons,
             [NoActiveCamera]
         );
     }
@@ -285,7 +326,8 @@ mod scene {
             cam.layer_mask = Some(1u64 << layer);
             let decoded = serde_json::from_slice(&serde_json::to_vec(&cam).unwrap()).unwrap();
             let snap = FrozenCaptureSnapshot::extract(&world, 1);
-            let reports = diagnose_why_invisible(&snap, &decoded, None, None, &[uuid(1), uuid(2)]);
+            let reports =
+                diagnose_why_invisible(&snap, &decoded, None, None, None, &[uuid(1), uuid(2)]);
             assert_eq!(reports[0].reasons, [WhyInvisibleReason::Visible]);
             assert_eq!(reports[1].reasons, [WhyInvisibleReason::NearFarClipped]);
         }
@@ -301,6 +343,7 @@ mod scene {
                 &snapshot,
                 &camera(),
                 Some(&vec![1; len]),
+                None,
                 Some(&vec![0; 4 * len]),
                 &[uuid(1)],
             );
@@ -346,6 +389,7 @@ mod scene {
                 &FrozenCaptureSnapshot::extract(world, 1),
                 &cam,
                 Some(&ids),
+                None,
                 Some(&black),
                 &[uuid(1)],
             )
@@ -398,7 +442,7 @@ mod scene {
                 ),
             ));
             let snapshot = FrozenCaptureSnapshot::extract(&world, 1);
-            let reports = diagnose_why_invisible(&snapshot, &cam, None, None, &[uuid(1)]);
+            let reports = diagnose_why_invisible(&snapshot, &cam, None, None, None, &[uuid(1)]);
             assert_eq!(reports.len(), 1);
             assert_eq!(reports[0].reasons, [WhyInvisibleReason::NearFarClipped]);
         }
@@ -420,12 +464,13 @@ mod scene {
         let snapshot = FrozenCaptureSnapshot::extract(&world, 1);
         let mut ids = vec![0; 64 * 64];
         ids[33 * 64 + 32] = 99;
-        let unverified = diagnose_why_invisible(&snapshot, &camera(), Some(&ids), None, &[uuid(1)]);
+        let unverified =
+            diagnose_why_invisible(&snapshot, &camera(), Some(&ids), None, None, &[uuid(1)]);
         assert_eq!(
             unverified[0].reasons,
             [WhyInvisibleReason::InsufficientEvidence]
         );
-        let reports = diagnose_with_depth(
+        let reports = diagnose_why_invisible(
             &snapshot,
             &camera(),
             Some(&ids),
@@ -506,7 +551,7 @@ mod scene {
         let targets: Vec<_> = (1..=5).map(uuid).collect();
 
         // Geometric eligibility check (no ID buffer).
-        let reports = diagnose_why_invisible(&snapshot, &cam, None, None, &targets);
+        let reports = diagnose_why_invisible(&snapshot, &cam, None, None, None, &targets);
         assert_eq!(reports.len(), 5);
         for (report, expected) in reports.iter().zip([
             Visible,
@@ -521,7 +566,7 @@ mod scene {
         // Depth-occlusion check: the clipped front-facing triangles (1 and 3) covered by
         // a foreign ID must report OccludedByDepth rather than falling through to NotSubmitted.
         let foreign_ids = vec![99; 4096];
-        let occluded = diagnose_with_depth(
+        let occluded = diagnose_why_invisible(
             &snapshot,
             &cam,
             Some(&foreign_ids),
@@ -574,6 +619,7 @@ fn transparent_atlas_region_ignores_opaque_neighbors() {
     let reports = diagnose_why_invisible(
         &FrozenCaptureSnapshot::extract(&world, 1),
         &camera,
+        None,
         None,
         None,
         &[uuid.into()],

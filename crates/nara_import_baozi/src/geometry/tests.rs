@@ -1372,3 +1372,5 @@ fn rest_and_animated_bounds_apply_morphs_before_skinning() {
     assert_eq!(b.min(), Vec3::new(-8., 1., 0.));
     assert_eq!(b.max(), Vec3::new(0., 5., 0.));
 }
+
+mod admission;

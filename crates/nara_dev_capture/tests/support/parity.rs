@@ -66,7 +66,7 @@ fn translucent_order_color_depth_and_id_are_independent_of_uuid() {
             .id();
         let first = capture(&world, &mut renderer);
         let snapshot = FrozenCaptureSnapshot::extract(&world, 1);
-        let reports = diagnose_with_depth(
+        let reports = diagnose_why_invisible(
             &snapshot,
             &first.camera,
             Some(&first.entity_ids),

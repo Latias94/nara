@@ -45,7 +45,9 @@ impl SimulationRunner {
 
     pub fn run(mut self) -> Result<AppExit, SimulationRunnerError> {
         let result = self.drive();
+        let cleanup = self.host.shutdown(&mut self.runtime);
         let retirement = self.runtime.finish().map_err(Box::new);
+        cleanup?;
         let exit = result?;
         retirement?;
         Ok(exit)
@@ -63,16 +65,9 @@ impl SimulationRunner {
                 return Ok(AppExit::Requested);
             }
             let now = Instant::now();
-            let frame = match self
+            let frame = self
                 .runtime
-                .drive_elapsed(now.saturating_duration_since(last_frame))
-            {
-                Ok(frame) => frame,
-                Err(error) => {
-                    self.host.interrupt_run(&mut self.runtime);
-                    return Err(error.into());
-                }
-            };
+                .drive_elapsed(now.saturating_duration_since(last_frame))?;
             last_frame = now;
             if let Some(exit) = frame.frame().and_then(|frame| frame.exit) {
                 return Ok(exit);

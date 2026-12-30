@@ -249,18 +249,28 @@ impl Node {
         };
         Ok(Some(Self { bounds, content }))
     }
-    fn candidates(&self, point: Vec3, order: &[usize], out: &mut Vec<usize>) {
+    fn candidates(
+        &self,
+        point: Vec3,
+        order: &[usize],
+        out: &mut std::collections::BTreeSet<usize>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<(), BakeError> {
+        if stop() {
+            return Err(BakeError::Interrupted);
+        }
         if point.cmplt(self.bounds.min).any() || point.cmpgt(self.bounds.max).any() {
-            return;
+            return Ok(());
         }
         match &self.content {
-            NodeContent::Leaf(range) => out.extend_from_slice(&order[range.clone()]),
+            NodeContent::Leaf(range) => out.extend(&order[range.clone()]),
             NodeContent::Branch(children) => {
                 for child in children.iter() {
-                    child.candidates(point, order, out);
+                    child.candidates(point, order, out, stop)?;
                 }
             }
         }
+        Ok(())
     }
 
     fn hit(
@@ -310,6 +320,7 @@ pub(super) struct PageLighting {
 }
 pub(super) struct Tracer {
     pub(super) triangles: Vec<Triangle>,
+    by_uuid: std::collections::BTreeMap<nara_core::EntityUuid, usize>,
     global: Vec<usize>,
     local: Vec<usize>,
     local_tree: Option<Node>,
@@ -335,8 +346,22 @@ impl Tracer {
         let (samples, bounces, include_direct) = sampling;
         let mut order: Vec<_> = (0..triangles.len()).collect();
         let bvh = Node::build(&|i| triangles[i].bounds(), &mut order, 0, stop)?;
-        let (global, mut local): (Vec<_>, Vec<_>) =
-            (0..lights.len()).partition(|&i| lights[i].extent().is_none());
+        let mut by_uuid = std::collections::BTreeMap::new();
+        let mut global = Vec::new();
+        let mut local = Vec::new();
+        for (i, l) in lights.iter().enumerate() {
+            if i % 128 == 0 && stop() {
+                return Err(BakeError::Interrupted);
+            }
+            if let Some(id) = l.uuid {
+                by_uuid.insert(id, i);
+            }
+            if l.extent().is_some() {
+                local.push(i);
+            } else {
+                global.push(i);
+            }
+        }
         let local_tree = Node::build(
             &|i| {
                 let (min, max) = lights[i].extent().unwrap();
@@ -347,6 +372,7 @@ impl Tracer {
             stop,
         )?;
         Ok(Self {
+            by_uuid,
             global,
             local,
             local_tree,
@@ -368,12 +394,7 @@ impl Tracer {
             shadowmask: layout
                 .shadowmask_lights
                 .iter()
-                .map(|uuid| {
-                    self.lights
-                        .iter()
-                        .position(|l| l.uuid == Some(*uuid))
-                        .expect("planned shadowmask light")
-                })
+                .map(|uuid| *self.by_uuid.get(uuid).expect("planned shadowmask light"))
                 .collect(),
         }
     }
@@ -381,20 +402,26 @@ impl Tracer {
         &'a self,
         point: Vec3,
         stop: &'a dyn Fn() -> bool,
-    ) -> impl Iterator<Item = Result<&'a Light, BakeError>> {
-        let mut candidates = self.global.clone();
-        if let Some(tree) = &self.local_tree {
-            tree.candidates(point, &self.local, &mut candidates);
-            candidates.sort_unstable();
+    ) -> Result<impl Iterator<Item = Result<&'a Light, BakeError>>, BakeError> {
+        // Incremental ordered insertion keeps deterministic accumulation order without
+        // an uninterruptible sort of all overlapping local lights.
+        let mut candidates = std::collections::BTreeSet::new();
+        for chunk in self.global.chunks(128) {
+            if stop() {
+                return Err(BakeError::Interrupted);
+            }
+            candidates.extend(chunk);
         }
-        candidates.into_iter().enumerate().map(move |(i, index)| {
-            let light = &self.lights[index];
+        if let Some(tree) = &self.local_tree {
+            tree.candidates(point, &self.local, &mut candidates, stop)?;
+        }
+        Ok(candidates.into_iter().enumerate().map(move |(i, index)| {
             if i.is_multiple_of(32) && stop() {
                 Err(BakeError::Interrupted)
             } else {
-                Ok(light)
+                Ok(&self.lights[index])
             }
-        })
+        }))
     }
 
     fn direct_samples(
@@ -407,7 +434,7 @@ impl Tracer {
         mut visit: impl FnMut(LightSample),
     ) -> Result<(), BakeError> {
         let start = offset(origin, geometric);
-        for light in self.checked_lights(origin, stop) {
+        for light in self.checked_lights(origin, stop)? {
             let light = light?;
             if !layers.intersects(light.layers) {
                 continue;
@@ -729,7 +756,7 @@ impl Tracer {
         stop: &dyn Fn() -> bool,
         mut visit: impl FnMut(LightSample),
     ) -> Result<(), BakeError> {
-        for light in self.checked_lights(point, stop) {
+        for light in self.checked_lights(point, stop)? {
             let light = light?;
             if !layers.intersects(light.layers)
                 || light.layers.bits() & !stripped_layers.bits() != 0
@@ -944,4 +971,57 @@ fn adjacent_samples_do_not_shift_dimensions() {
             }
         }
     }
+}
+
+#[test]
+fn area_node_at_cancellation_boundary_matches_exhaustive_scan() {
+    let d = 2. * 0.577_350_26;
+    let tiny = 2f32.powi(-27);
+    let make = || {
+        Light::area(
+            nara_render_data_3d::AreaLight3d {
+                width: 4.,
+                height: 4.,
+                range: 2f32.powi(-25),
+                ..Default::default()
+            },
+            nara_core::Affine3A::from_translation(Vec3::new(-d, -d, 0.)),
+            RenderLayers::DEFAULT,
+        )
+        .unwrap()
+    };
+    let point = Vec3::new(tiny, 0., -tiny);
+    let tracer = Tracer::new(vec![], vec![make()], vec![], (1, 1, true), 1, &|| false).unwrap();
+    let expected: Vec<_> = tracer
+        .lights
+        .iter()
+        .flat_map(|l| l.samples_at(point))
+        .map(|s| s.radiance)
+        .collect();
+    assert!(!expected.is_empty());
+    let actual: Vec<_> = tracer
+        .checked_lights(point, &|| false)
+        .unwrap()
+        .flat_map(|l| l.unwrap().samples_at(point))
+        .map(|s| s.radiance)
+        .collect();
+    assert_eq!(actual, expected);
+    let many = Tracer::new(
+        vec![],
+        (0..1024).map(|_| make()).collect(),
+        vec![],
+        (1, 1, true),
+        1,
+        &|| false,
+    )
+    .unwrap();
+    let checks = std::cell::Cell::new(0);
+    let stop = || {
+        checks.set(checks.get() + 1);
+        checks.get() == 5
+    };
+    assert!(matches!(
+        many.checked_lights(point, &stop),
+        Err(BakeError::Interrupted)
+    ));
 }

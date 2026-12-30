@@ -44,6 +44,20 @@ impl Phase {
         }
     }
 }
+pub(crate) fn texture_key(s: &Surface) -> impl Eq + std::hash::Hash + use<> {
+    (
+        Phase::of(s),
+        s.image.as_ref().map(|i| i.content_hash()),
+        s.sampler,
+    )
+}
+pub(crate) fn hit_bytes(d: &Draw) -> u64 {
+    size_of::<SomHitSummary>() as u64
+        + d.key
+            .as_ref()
+            .map_or(0, |k| k.address.entity_uuid.len() as u64)
+        + d.name.as_ref().map_or(0, |s| s.len() as u64)
+}
 const PASS: PassId = PassId("nara.dev.capture");
 pub(crate) const STRIDE: u64 = 64;
 
@@ -234,7 +248,7 @@ impl RenderViewPass for Raster {
                     ids.is_some(),
                 )
             });
-            let key = (phase, s.image.as_ref().map(|i| i.content_hash()), s.sampler);
+            let key = texture_key(s);
             let binding = groups
                 .entry(key)
                 .or_insert_with(|| bind(device, ctx.queue, pipeline, s));
@@ -455,7 +469,8 @@ pub(crate) fn summarize(
     snapshot: &FrozenCaptureSnapshot,
     ids: &mut [u32],
     width: u32,
-) -> Vec<SomHitSummary> {
+    remaining: &mut u64,
+) -> Result<Vec<SomHitSummary>, CaptureError> {
     let mut stats = BTreeMap::new();
     // Resolve winning draw tokens to public stable IDs only after attributing
     // each pixel to its actual submitted source (including imported siblings).
@@ -475,9 +490,12 @@ pub(crate) fn summarize(
         *r = x.max(*r);
         *b = y.max(*b);
     }
-    let mut hits = Vec::new();
+    let mut hits = Vec::with_capacity(stats.len());
     for (d, pixel_count, l, t, r, b) in stats.into_values() {
         if let Some(key) = &d.key {
+            *remaining = remaining
+                .checked_sub(hit_bytes(d))
+                .ok_or(CaptureError::Invalid("diagnostic memory budget exceeded"))?;
             hits.push(SomHitSummary {
                 som_id: d.id,
                 key: key.clone(),
@@ -489,8 +507,7 @@ pub(crate) fn summarize(
             });
         }
     }
-    hits.sort_by_key(|h| h.som_id);
-    hits
+    Ok(hits)
 }
 
 #[cfg(all(test, feature = "3d"))]
@@ -547,7 +564,7 @@ fn multimesh_hit_json_tracks_only_the_edited_scene_buffer() {
             })
         });
         let mut pixels: Vec<_> = (1..=12).collect();
-        let hits = summarize(&snapshot, &mut pixels, 4);
+        let hits = summarize(&snapshot, &mut pixels, 4, &mut { u64::MAX }).unwrap();
         assert_eq!(hits.len(), 12);
         assert_eq!(snapshot.ids().len(), 12);
         for hit in hits.iter().filter(|h| !h.key.identity_verified) {
@@ -577,4 +594,31 @@ fn multimesh_hit_json_tracks_only_the_edited_scene_buffer() {
             );
         }
     }
+}
+
+#[test]
+fn shared_image_is_charged_once_per_blend_phase() {
+    use nara_asset::image::{ImageAsset, ImageExtent, ImageFormat, SamplerDescriptor};
+    let mut surface = Surface {
+        image: Some(std::sync::Arc::new(
+            ImageAsset::new(
+                ImageExtent::new(1, 1),
+                ImageFormat::Rgba8,
+                ImageColorSpace::Linear,
+                vec![255; 4],
+            )
+            .unwrap(),
+        )),
+        sampler: SamplerDescriptor::LINEAR_CLAMP,
+        alpha: AlphaMode::Blend(BlendMode::Straight),
+        cull: false,
+        missing: false,
+        max_alpha: 1.,
+    };
+    let mut keys = std::collections::HashSet::new();
+    assert!(keys.insert(texture_key(&surface)));
+    assert!(!keys.insert(texture_key(&surface)));
+    surface.alpha = AlphaMode::Blend(BlendMode::Additive);
+    assert!(keys.insert(texture_key(&surface)));
+    assert_eq!(keys.len(), 2);
 }

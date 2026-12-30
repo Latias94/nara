@@ -439,19 +439,26 @@ impl ActiveRun {
         &self,
         rt: &mut impl DevRuntimeDriver,
     ) -> Result<Option<replay::HostFrame>, Box<Response>> {
+        if let Some(ticket) = self.ticket
+            && rt.control_status(ticket) == Some(RuntimeControlStatus::Pending)
+        {
+            let cancelled = rt
+                .with_driver_scope(|scope| scope.cancel_pending_control(ticket))
+                .map_err(|e| error("replay_cleanup", e))?;
+            if !cancelled.output || cancelled.post_operation_fault.is_some() {
+                return Err(Box::new(error(
+                    "replay_cleanup",
+                    "pending control cancellation failed",
+                )));
+            }
+        }
         if self.frame.is_some() && rt.world().contains_resource::<replay::HostFrame>() {
             return scoped(rt, replay::HostFrame::finish)?
                 .map(Some)
                 .map_err(|e| Box::new(error("replay_cleanup", e)));
         }
-        if !self.replay.is_empty()
-            && rt
-                .world()
-                .contains_resource::<nara_input::FixedInputOverride>()
-        {
-            scoped(rt, |w| {
-                w.remove_resource::<nara_input::FixedInputOverride>();
-            })?;
+        if !self.replay.is_empty() && rt.world().contains_resource::<replay::ReplayOverride>() {
+            scoped(rt, replay::ReplayOverride::clear)?;
         }
         Ok(None)
     }
@@ -544,6 +551,21 @@ impl ActiveRun {
     }
 }
 impl DevRuntimeHost {
+    /// Release replay resources before the driver goes away. Retry on failure with the same runtime.
+    pub fn shutdown(&mut self, rt: &mut impl DevRuntimeDriver) -> io::Result<()> {
+        if let Some(run) = &self.run {
+            run.teardown(rt).map_err(|failure| {
+                io::Error::other(format!("replay teardown failed: {failure:?}"))
+            })?;
+            scoped(rt, |w| self.synthetic.release(w)).map_err(|failure| {
+                io::Error::other(format!("input teardown failed: {failure:?}"))
+            })?;
+            self.run = None;
+        }
+        self.channel = None;
+        self.lease = None;
+        Ok(())
+    }
     pub(crate) fn interrupt_run(&mut self, rt: &mut impl DevRuntimeDriver) {
         if let Some(run) = self.run.take() {
             self.end_run(

@@ -5,15 +5,64 @@ use baozi::{
     scene::{LogicalMesh, MorphDelta},
 };
 use nara_animation::{KeyframeValue, PropertyAnimationClip};
-use nara_asset::{AssetProductRef, ImportError, model::ModelNode};
+use nara_asset::{
+    AssetProductRef, ImportError,
+    model::{ModelNode, VertexSkin},
+};
 use nara_core::{Aabb3d, Affine3A, Mat4, Quat, Vec3};
 use nara_reflect::{ComponentFieldPath, ComponentFieldPathSegment as Segment};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    rc::Rc,
+};
+
+// A mesh can be placed many times with different skins. Compact the vertex rows
+// once, then resolve only the referenced palette slots against each skin.
+#[derive(Default)]
+struct Influences {
+    rows: Vec<Vec<VertexSkin>>,
+    slots: Vec<usize>,
+}
+
+impl Influences {
+    fn new(mesh: &LogicalMesh) -> Result<Self, ImportError> {
+        let mut result = Self::default();
+        let mut remap = HashMap::new();
+        for primitive in &mesh.primitives {
+            let rows = primitive
+                .influences
+                .as_ref()
+                .ok_or_else(|| ImportError::adapter("missing vertex influences"))?;
+            let mut vertices = Vec::with_capacity(primitive.positions.len());
+            for i in 0..primitive.positions.len() {
+                let (slots, values) = rows
+                    .row(i)
+                    .ok_or_else(|| ImportError::adapter("missing vertex influences"))?;
+                let mut vertex = crate::geometry::weights(slots, values)?;
+                for (slot, weight) in vertex.joints.iter_mut().zip(vertex.weights) {
+                    if weight > 0. {
+                        let source = usize::from(*slot);
+                        *slot = *remap.entry(source).or_insert_with(|| {
+                            // Source slots are u16, so their unique indices also fit.
+                            let active = result.slots.len() as u16;
+                            result.slots.push(source);
+                            active
+                        });
+                    }
+                }
+                vertices.push(vertex);
+            }
+            result.rows.push(vertices);
+        }
+        Ok(result)
+    }
+}
 
 struct DeformedMesh<'a> {
     index: usize,
     mesh: &'a LogicalMesh,
     joints: Vec<(usize, Affine3A)>,
+    influences: Rc<Influences>,
 }
 
 pub(super) struct ModelBounds<'a> {
@@ -63,7 +112,7 @@ impl DeformedMesh<'_> {
             .collect();
         let mut min = Vec3::splat(f32::INFINITY);
         let mut max = Vec3::splat(f32::NEG_INFINITY);
-        for primitive in &self.mesh.primitives {
+        for (primitive_index, primitive) in self.mesh.primitives.iter().enumerate() {
             if weights.len() != primitive.morph_deltas.len() {
                 return Err(ImportError::adapter("morph weight count mismatch"));
             }
@@ -87,12 +136,7 @@ impl DeformedMesh<'_> {
                 let point = if palette.is_empty() {
                     world[self.index].transform_point3(p)
                 } else {
-                    let (slots, values) = primitive
-                        .influences
-                        .as_ref()
-                        .and_then(|v| v.row(i))
-                        .ok_or_else(|| ImportError::adapter("missing vertex influences"))?;
-                    let skin = crate::geometry::weights(slots, values)?;
+                    let skin = &self.influences.rows[primitive_index][i];
                     let mut sum = Vec3::ZERO;
                     for (slot, w) in skin.joints.into_iter().zip(skin.weights) {
                         if w > 0.0 {
@@ -140,10 +184,14 @@ impl<'a> ModelBounds<'a> {
         }
         let mut world: Vec<_> = nodes.iter().map(|n| n.local_transform).collect();
         world_transforms(nodes, &order, &mut world);
+        if world.iter().any(|transform| !transform.is_finite()) {
+            return Err(ImportError::adapter("non-finite world transform"));
+        }
         let mut remaining = 128 * 1024 * 1024usize;
         let mut rest: Option<Aabb3d> = None;
         let mut rigid = Vec::new();
         let mut deformed = Vec::new();
+        let mut cached = HashMap::new();
         for (&index, instance) in instance_nodes.iter().zip(&scene.mesh_instances) {
             let mesh = &scene[instance.mesh];
             let node = &nodes[index];
@@ -160,19 +208,34 @@ impl<'a> ModelBounds<'a> {
                 continue;
             }
             let mut joints = Vec::new();
-            if let Some(id) = instance.skin {
+            let influences = if let Some(id) = instance.skin {
                 let skin = &scene[id];
-                for (joint, bind) in skin.joints.iter().zip(&skin.inverse_bind_matrices) {
+                let shared = match cached.entry(instance.mesh) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(Rc::new(Influences::new(mesh)?))
+                    }
+                };
+                for &source in &shared.slots {
+                    let (joint, bind) = skin
+                        .joints
+                        .get(source)
+                        .zip(skin.inverse_bind_matrices.get(source))
+                        .ok_or_else(|| ImportError::adapter("invalid skin joint"))?;
                     joints.push((
                         node_to_model[joint.index()] as usize,
                         Affine3A::from_mat4(Mat4::from_cols_array_2d(&bind.columns)),
                     ));
                 }
-            }
+                Rc::clone(shared)
+            } else {
+                Rc::default()
+            };
             let placement = DeformedMesh {
                 index,
                 mesh,
                 joints,
+                influences,
             };
             let weights = node
                 .morph_weights

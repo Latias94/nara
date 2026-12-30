@@ -186,25 +186,30 @@ struct PendingPng {
 }
 
 impl PendingPng {
-    fn publish(&mut self) -> io::Result<()> {
+    fn prepare(&mut self) -> io::Result<()> {
         match open_regular(&self.target) {
-            Ok(mut original) => {
-                let mut copy = StagedPng::create(&self.target, |out| {
-                    io::copy(&mut original, out).map(|_| ())
-                })?;
-                let mut backup = OriginalBackup {
-                    path: std::mem::take(&mut copy.0),
+            Ok(_) => {
+                let path = self
+                    .target
+                    .with_file_name(format!(".nara-shot-{}.bak", try_uuid_v7()?));
+                fs::hard_link(&self.target, &path)?;
+                self.backup = Some(OriginalBackup {
+                    path,
                     needed: false,
-                };
-                fs::rename(&self.staged.0, &self.target)?;
-                backup.needed = true;
-                self.backup = Some(backup);
+                });
                 Ok(())
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                fs::hard_link(&self.staged.0, &self.target)
-            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e),
+        }
+    }
+    fn publish(&mut self) -> io::Result<()> {
+        if let Some(backup) = &mut self.backup {
+            fs::rename(&self.staged.0, &self.target)?;
+            backup.needed = true;
+            Ok(())
+        } else {
+            fs::hard_link(&self.staged.0, &self.target)
         }
     }
 }
@@ -235,6 +240,12 @@ impl PngBatch {
                         io::Error::new(io::ErrorKind::AlreadyExists, "duplicate PNG target"),
                     ));
                 }
+            }
+            for file in &mut self.files {
+                file.prepare()
+                    .map_err(|e| (false, file.target.clone(), e))?;
+            }
+            for file in &mut self.files {
                 file.publish()
                     .map_err(|e| (false, file.target.clone(), e))?;
                 published += 1;
@@ -453,6 +464,31 @@ mod tests {
     }
 
     #[test]
+    fn rollback_preserves_permissions_and_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("old.png");
+        let alias = dir.path().join("alias");
+        fs::write(&original, b"old").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&original, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let perms = fs::metadata(&original).unwrap().permissions();
+        fs::hard_link(&original, &alias).unwrap();
+        let mut batch = PngBatch::default();
+        batch.stage(&original, b"new").unwrap();
+        batch
+            .stage(&dir.path().join("missing.png"), b"missing")
+            .unwrap();
+        fs::remove_file(&batch.files[1].staged.0).unwrap();
+        assert!(batch.commit().is_err());
+        assert_eq!(fs::read(&original).unwrap(), b"old");
+        assert_eq!(fs::metadata(&original).unwrap().permissions(), perms);
+        fs::write(alias, b"linked").unwrap();
+        assert_eq!(fs::read(original).unwrap(), b"linked");
+    }
+    #[test]
     fn failed_restore_keeps_original_copy() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("original.png");
@@ -490,7 +526,7 @@ mod tests {
         let mut batch = PngBatch::default();
         batch.stage(&original, b"replacement").unwrap();
         batch.stage(&new_file, b"new").unwrap();
-        // Force a no-replace collision after publishing both earlier files.
+        // Duplicate targets fail before publishing either file.
         batch.stage(&new_file, b"duplicate").unwrap();
         assert!(batch.commit().is_err());
         assert_eq!(std::fs::read(&original).unwrap(), b"old");

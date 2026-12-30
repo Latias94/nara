@@ -67,7 +67,7 @@ impl AssetImporter for BaoziImporter {
     }
 
     fn version(&self) -> &str {
-        "nara.baozi.v1+baozi-0.4.0"
+        "nara.baozi.v2+baozi-0.4.0"
     }
 
     fn extensions(&self) -> &[&str] {
@@ -188,19 +188,17 @@ fn import_model(
         Some((metadata, rig_ref)) => (Some(metadata), Some(rig_ref)),
         None => (None, None),
     };
-    let bounds = detail
-        .then(|| {
-            bounds::ModelBounds::new(
-                &prepared.scene,
-                &nodes,
-                &node_to_model,
-                &instance_nodes,
-                &mesh_bounds,
-                &prepared.authored_joints,
-            )
-        })
-        .transpose()?;
-    let rest_bounds = bounds.as_ref().and_then(|b| b.rest);
+    // Static world transforms and rest poses are part of admission in both modes.
+    let bounds = bounds::ModelBounds::new(
+        &prepared.scene,
+        &nodes,
+        &node_to_model,
+        &instance_nodes,
+        &mesh_bounds,
+        &prepared.authored_joints,
+    )?;
+    let rest_bounds = bounds.rest;
+    let bounds = detail.then_some(bounds);
     let (animations, typed_clips) = animation::encode(
         &prepared.scene,
         ctx,

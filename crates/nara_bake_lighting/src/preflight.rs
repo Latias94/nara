@@ -33,7 +33,10 @@ pub struct LightmapUvPreflightReport {
     pub min_chart_padding_px: u32,
     /// Unique pairs in draw-triangle order, including overlaps within a chart.
     pub overlap_count: u64,
+    /// True only when known pairs did not fit the example list.
     pub pairs_truncated: bool,
+    /// Counts are lower bounds when a work or storage limit stopped the scan.
+    pub scan_incomplete: bool,
     pub overlapping_triangles: Vec<[usize; 2]>,
     pub uncovered_triangles: Vec<usize>,
     /// Exact [x, y] texel coordinates, unique and in row-major order.
@@ -71,6 +74,7 @@ pub fn preflight_with_cancel(
         overlapping_triangles: Vec::new(),
         overlap_count: 0,
         pairs_truncated: false,
+        scan_incomplete: false,
         uncovered_triangles: Vec::new(),
         overlap_heatmap_cells: Vec::new(),
         rebake_reasons: Vec::new(),
@@ -111,8 +115,8 @@ pub fn preflight_with_cancel(
             return Err(super::BakeError::Interrupted);
         }
         if triangle >= 262144 {
-            reasons.push(Reason::BudgetExceeded);
-            return Ok(report);
+            report.scan_incomplete = true;
+            break;
         }
         hits.clear();
         input::connect_chart(&mut charts, &mut edges, vertices);
@@ -139,8 +143,8 @@ pub fn preflight_with_cancel(
         let span = ((a.max(b).max(c) - a.min(b).min(c)) * size as f32).ceil();
         let cost = (span.x as usize + 1) * (span.y as usize + 1);
         if cost > work {
-            reasons.push(Reason::BudgetExceeded);
-            return Ok(report);
+            report.scan_incomplete = true;
+            break;
         }
         work -= cost;
         let density = (f64::from(atlas_size) * ratio.sqrt()) as f32;
@@ -177,14 +181,6 @@ pub fn preflight_with_cancel(
             }
             Ok(())
         });
-        let covered = match covered {
-            Ok(c) => c,
-            Err(super::BakeError::Interrupted) => return Err(super::BakeError::Interrupted),
-            Err(_) => {
-                reasons.push(Reason::BudgetExceeded);
-                return Ok(report);
-            }
-        };
         for (&block, &bits) in &hits {
             report.overlap_count += u64::from(bits.count_ones());
             let mut bits = bits;
@@ -194,13 +190,24 @@ pub fn preflight_with_cancel(
             }
         }
         report.pairs_truncated = report.overlap_count > pairs.len() as u64;
+        let covered = match covered {
+            Ok(c) => c,
+            Err(super::BakeError::Interrupted) => return Err(super::BakeError::Interrupted),
+            Err(_) => {
+                report.scan_incomplete = true;
+                break;
+            }
+        };
         if !covered {
             report.uncovered_triangles.push(triangle);
         }
     }
+    if report.scan_incomplete {
+        reasons.push(Reason::BudgetExceeded);
+    }
     if minimum.is_finite() {
         report.texel_density_min = minimum;
-    } else {
+    } else if !report.scan_incomplete {
         reasons.push(Reason::NoDrawableTriangles);
     }
     if !pairs.is_empty() {
@@ -209,13 +216,13 @@ pub fn preflight_with_cancel(
         report
             .overlap_heatmap_cells
             .sort_unstable_by_key(|&[x, y]| (y, x));
-    } else {
+    } else if !report.scan_incomplete {
         report.min_chart_padding_px = padding(labels, &mut charts, size, stop)?;
     }
     if !report.uncovered_triangles.is_empty() {
         reasons.push(Reason::NoTexelCenter);
     }
-    if report.min_chart_padding_px < required_padding_px {
+    if !report.scan_incomplete && report.min_chart_padding_px < required_padding_px {
         reasons.push(Reason::InsufficientPadding {
             required_px: required_padding_px,
             deficit_px: required_padding_px - report.min_chart_padding_px,

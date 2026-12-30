@@ -93,6 +93,7 @@ struct PendingControl {
 }
 
 /// Drives NDC1 at host boundaries. Only the authenticated supervisor can request a lease.
+/// Call [Self::shutdown] before detaching from a runtime that can outlive this host.
 pub struct DevRuntimeHost {
     perf: nara_dev_protocol::dev_channel::PerfPublisher,
     stepped: bool,
@@ -198,6 +199,24 @@ impl DevRuntimeHost {
 
     /// Observes the initialized app and polls bounded batches without waiting for network I/O.
     pub fn poll_commands(&mut self, runtime: &mut impl DevRuntimeDriver) -> io::Result<()> {
+        // Window drivers poll once more on exit. Do not start new work during retirement.
+        if self.run.is_some()
+            && runtime
+                .world()
+                .get_resource::<nara_app::AppExitRequests>()
+                .and_then(nara_app::AppExitRequests::requested)
+                .is_some()
+        {
+            return self.shutdown(runtime);
+        }
+        let outcome = self.poll_session(runtime);
+        if outcome.is_err() {
+            self.shutdown(runtime)?;
+        }
+        outcome
+    }
+
+    fn poll_session(&mut self, runtime: &mut impl DevRuntimeDriver) -> io::Result<()> {
         self.observe(runtime.world());
         if self.channel.is_none() {
             self.retry_disconnect(runtime);
@@ -404,6 +423,9 @@ impl DevRuntimeHost {
         if matches!(action, RuntimeControl::Pause | RuntimeControl::Stop) {
             let interrupted = self.run.is_some();
             self.interrupt_run(runtime);
+            if self.run.is_some() && action == RuntimeControl::Pause {
+                return Some(rejection("run cleanup failed"));
+            }
             if interrupted
                 && action == RuntimeControl::Pause
                 && runtime

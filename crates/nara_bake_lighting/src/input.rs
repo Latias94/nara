@@ -106,6 +106,59 @@ impl<'a> Products<'a> {
         }
     }
 
+    /// Validate a source once on first use in each scene, including decoded cache hits.
+    fn validate_source(&mut self, reference: AssetProductRef) -> Result<(), BakeError> {
+        let id = reference.source_id();
+        if self.used_sources.contains(&id) {
+            return Ok(());
+        }
+        if (self.stop)() {
+            return Err(BakeError::Interrupted);
+        }
+        #[cfg(feature = "baozi-importer")]
+        if let Some((old, observations)) = self.bundles.get(&id) {
+            let asset = self
+                .index
+                .record_for_id(id)
+                .and_then(|row| self.index.indexed_asset(row))
+                .ok_or_else(|| invalid("missing cached model"))?;
+            // Cook keeps file digests opaque. Merge fresh observations to compare the
+            // source and every companion, including edits with identical output bytes.
+            let fresh = nara_cook::delivery::import_bake_model(self.index, asset)
+                .map_err(BakeError::Archive)?;
+            let mut verified = BakeDependencies::default();
+            verified.extend(observations).map_err(invalid)?;
+            if verified.extend(&fresh.1).is_err() || old != &fresh.0 {
+                self.meshes.retain(|r, _| r.source_id() != id);
+                self.materials.retain(|r, _| r.source_id() != id);
+                self.images.retain(|r, _| r.source_id() != id);
+                self.environment_images.retain(|r, _| r.source_id() != id);
+                self.cookie_images.retain(|r, _| r.source_id() != id);
+                for product in fresh.0.products() {
+                    self.cached_bytes = self.cached_bytes.saturating_add(product.bytes.len());
+                }
+                self.bundles.insert(id, fresh);
+            }
+            self.used_sources.insert(id);
+            return Ok(());
+        }
+        if let Some(archive) = &self.archive {
+            #[cfg(feature = "baozi-importer")]
+            if self
+                .index
+                .record_for_id(id)
+                .and_then(|r| self.index.indexed_asset(r))
+                .is_some_and(|a| a.meta().importer() == MODEL_IMPORTER)
+            {
+                return Ok(());
+            }
+            archive
+                .record_dependencies(self.index, id, &mut BakeDependencies::default())
+                .map_err(BakeError::Archive)?;
+            self.used_sources.insert(id);
+        }
+        Ok(())
+    }
     pub(super) fn record_dependencies(
         &self,
         inputs: &mut BakeDependencies,
@@ -134,6 +187,7 @@ impl<'a> Products<'a> {
         if (self.stop)() {
             return Err(BakeError::Interrupted);
         }
+        self.validate_source(reference)?;
         #[cfg(feature = "baozi-importer")]
         {
             let id = reference.source_id();
@@ -194,6 +248,7 @@ impl<'a> Products<'a> {
     }
 
     pub(super) fn mesh(&mut self, reference: AssetProductRef) -> Result<Arc<MeshAsset>, BakeError> {
+        self.validate_source(reference)?;
         if let Some(mesh) = self.meshes.get(&reference) {
             self.used_sources.insert(reference.source_id());
             return Ok(Arc::clone(mesh));
@@ -206,6 +261,7 @@ impl<'a> Products<'a> {
     }
 
     fn material(&mut self, reference: AssetProductRef) -> Result<Arc<Material3dAsset>, BakeError> {
+        self.validate_source(reference)?;
         if let Some(material) = self.materials.get(&reference) {
             self.used_sources.insert(reference.source_id());
             return Ok(Arc::clone(material));
@@ -223,6 +279,7 @@ impl<'a> Products<'a> {
         &mut self,
         reference: AssetProductRef,
     ) -> Result<Arc<ImageAsset>, BakeError> {
+        self.validate_source(reference)?;
         if let Some(image) = self.images.get(&reference) {
             self.used_sources.insert(reference.source_id());
             return Ok(Arc::clone(image));
@@ -245,6 +302,7 @@ impl<'a> Products<'a> {
         &mut self,
         reference: AssetProductRef,
     ) -> Result<Arc<ImageAsset>, BakeError> {
+        self.validate_source(reference)?;
         if let Some(image) = self.environment_images.get(&reference) {
             self.used_sources.insert(reference.source_id());
             return Ok(Arc::clone(image));
@@ -287,6 +345,7 @@ impl<'a> Products<'a> {
         else {
             return Ok(None);
         };
+        self.validate_source(reference)?;
         let image = if let Some(image) = self.cookie_images.get(&reference) {
             self.used_sources.insert(reference.source_id());
             image.clone()
@@ -327,6 +386,7 @@ pub(super) struct AmbientGrid {
 pub(super) struct LightingInput {
     pub(super) triangles: Vec<Triangle>,
     pub(super) lights: Vec<Light>,
+    pub(super) page_layouts: Vec<nara_render_data_3d::LightmapPageLayout>,
     pub(super) pages: BTreeMap<Page, Vec<UvTriangle>>,
     pub(super) bindings: BTreeMap<Page, Vec<(usize, Lightmap3dSource)>>,
     pub(super) probes: Vec<Probe>,
@@ -368,10 +428,11 @@ impl BakePlan {
         material: &Arc<Material3dDescriptor>,
         placement: MeshPlacement,
         dry: bool,
+        stop: &dyn Fn() -> bool,
     ) -> Result<(), BakeError> {
         if !static_triangles(mesh)
             || material.alpha_mode.is_blended()
-            || placement.binding.is_none() && (dry || !placement.casts_shadows)
+            || placement.binding.is_none() && dry
         {
             return Ok(());
         }
@@ -392,6 +453,32 @@ impl BakePlan {
         }
         if let Some(binding) = placement.binding {
             self.charge(count, 2 * size_of::<UvTriangle>() + 256)?;
+            // Keep the raw expansion charge even when no face survives world-space projection.
+            let mut valid = false;
+            for (i, vertices) in mesh.draw_triangles().enumerate() {
+                if i % 256 == 0 && stop() {
+                    return Err(BakeError::Interrupted);
+                }
+                let points = vertices.map(|v| {
+                    placement
+                        .frame
+                        .world
+                        .transform_point3(mesh.positions()[v as usize])
+                });
+                if points.iter().any(|p| !p.is_finite()) {
+                    return Err(invalid(format!(
+                        "invalid world position on {}",
+                        placement.id
+                    )));
+                }
+                if geometry(points).is_some() {
+                    valid = true;
+                    break;
+                }
+            }
+            if !valid {
+                return Ok(());
+            }
             let layers = self
                 .layers
                 .entry((binding.atlas.unwrap_or(placement.id), binding.layer))
@@ -406,18 +493,36 @@ impl BakePlan {
         &mut self,
         report: &super::BakeLightingReport,
         lights: &[Light],
-    ) -> Result<(), BakeError> {
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Vec<nara_render_data_3d::LightmapPageLayout>, BakeError> {
+        let size = report.effective_atlas_size;
+        let mut layouts = Vec::new();
         let mut pages = 0usize;
         let mut peak = 0;
+        // Reject a provably oversized set before indexing even a single light.
+        super::atlas::check_budget(size, self.layers.len())?;
+        let index =
+            if !self.layers.is_empty() && report.mode == super::BakeLightingMode::MixedShadowmask {
+                super::light::ShadowIndex::build(lights, stop)?
+            } else {
+                Default::default()
+            };
         for &layers in self.layers.values() {
-            let count = page_layout(report, lights, layers).pages_per_set() as usize;
+            if stop() {
+                return Err(BakeError::Interrupted);
+            }
+            let layout = nara_render_data_3d::LightmapPageLayout {
+                directional: report.directional_lightmaps,
+                shadowmask_lights: index.select(layers),
+            };
+            let count = layout.pages_per_set() as usize;
             pages = pages
                 .checked_add(count)
                 .ok_or_else(|| invalid("page count overflow"))?;
+            super::atlas::check_budget(size, pages)?;
             peak = peak.max(count);
+            layouts.push(layout);
         }
-        let size = report.effective_atlas_size;
-        super::atlas::check_budget(size, pages)?;
         if pages != 0 {
             let cells = (size as usize)
                 .checked_pow(2)
@@ -431,21 +536,7 @@ impl BakePlan {
                 self.charge(cells, stride)?;
             }
         }
-        Ok(())
-    }
-}
-pub(super) fn page_layout(
-    report: &super::BakeLightingReport,
-    lights: &[Light],
-    layers: RenderLayers,
-) -> nara_render_data_3d::LightmapPageLayout {
-    nara_render_data_3d::LightmapPageLayout {
-        directional: report.directional_lightmaps,
-        shadowmask_lights: if report.mode == super::BakeLightingMode::MixedShadowmask {
-            super::light::shadowmask_lights(lights, layers)
-        } else {
-            Vec::new()
-        },
+        Ok(layouts)
     }
 }
 impl LightingInput {
@@ -538,6 +629,7 @@ impl LightingInput {
                         color: Vec4::ONE,
                     },
                     report.dry_run,
+                    stop,
                 )?;
             }
             if let Some((source, multi)) = multi {
@@ -589,11 +681,12 @@ impl LightingInput {
                             color: instance.color,
                         },
                         report.dry_run,
+                        stop,
                     )?;
                 }
             }
         }
-        plan.admit_atlas(report, &input.lights)?;
+        input.page_layouts = plan.admit_atlas(report, &input.lights, stop)?;
         for (mesh, material, placement) in plan.placements {
             if stop() {
                 return Err(BakeError::Interrupted);
@@ -1045,9 +1138,11 @@ fn repeated_placements_rejected_before_expansion() {
         color: Vec4::ONE,
     };
     let mut plan = BakePlan::default();
-    plan.stage(&mesh, &material, placement(), true).unwrap();
+    plan.stage(&mesh, &material, placement(), true, &|| false)
+        .unwrap();
     assert!(plan.placements.is_empty());
-    let result = (0..4096).try_for_each(|_| plan.stage(&mesh, &material, placement(), false));
+    let result =
+        (0..4096).try_for_each(|_| plan.stage(&mesh, &material, placement(), false, &|| false));
     assert!(result.is_err());
     assert!(plan.placements.len() > 1);
     assert!(plan.bytes <= WORKING_LIMIT);
@@ -1058,4 +1153,151 @@ fn finite_large_triangle_retains_unit_normal() {
     let (_, normal) = geometry([Vec3::ZERO, Vec3::X * 1e30, Vec3::Y * 1e30]).unwrap();
     assert_eq!(normal, Vec3::Z);
     assert!(uv_area([Vec2::ZERO, Vec2::splat(0.5), Vec2::ONE]).is_none());
+}
+
+#[test]
+fn degenerate_receivers_do_not_consume_pages_and_planning_stops_early() {
+    let mut plan = BakePlan::default();
+    let material = Arc::new(Material3dDescriptor::default());
+    let good = Arc::new(
+        MeshAsset::new(
+            vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+            vec![0, 1, 2],
+            Default::default(),
+        )
+        .unwrap(),
+    );
+    let bad = Arc::new(
+        MeshAsset::new(
+            vec![Vec3::ZERO, Vec3::X, Vec3::X * 2.],
+            vec![0, 1, 2],
+            Default::default(),
+        )
+        .unwrap(),
+    );
+    for row in 0..8 {
+        let placement = MeshPlacement {
+            frame: Frame {
+                row,
+                world: Affine3A::IDENTITY,
+                moving: false,
+                visible: true,
+                layers: RenderLayers::DEFAULT,
+            },
+            id: format!("00000000-0000-4000-8000-{row:012}")
+                .parse()
+                .unwrap(),
+            binding: Some(Default::default()),
+            casts_shadows: true,
+            receives_shadows: true,
+            color: Vec4::ONE,
+        };
+        plan.stage(
+            if row == 0 { &good } else { &bad },
+            &material,
+            placement,
+            true,
+            &|| false,
+        )
+        .unwrap();
+    }
+    let mut report = super::BakeLightingReport {
+        schema_version: 1,
+        ok: false,
+        interrupted: false,
+        dry_run: true,
+        mode: super::BakeLightingMode::MixedShadowmask,
+        directional_lightmaps: false,
+        include_direct: false,
+        samples: 1,
+        bounces: 1,
+        atlas_size: 2048,
+        effective_atlas_size: 2048,
+        elapsed_ms: 0,
+        probe_count: 0,
+        atlas_texel_coverage: 0,
+        scenes: vec![],
+        diagnostics: vec![],
+    };
+    assert_eq!(plan.admit_atlas(&report, &[], &|| false).unwrap().len(), 1);
+    assert!(matches!(
+        plan.admit_atlas(&report, &[], &|| true),
+        Err(BakeError::Interrupted)
+    ));
+    let id = plan.layers.keys().next().unwrap().0;
+    for i in 1..10 {
+        plan.layers.insert((id, i), RenderLayers::DEFAULT);
+    }
+    assert!(
+        plan.admit_atlas(&report, &[], &|| panic!(
+            "oversized set reached light planning"
+        ))
+        .is_err()
+    );
+    report.directional_lightmaps = true;
+    report.effective_atlas_size = 1024;
+    let polls = std::cell::Cell::new(0);
+    assert!(
+        plan.admit_atlas(&report, &[], &|| {
+            polls.set(polls.get() + 1);
+            false
+        })
+        .is_err()
+    );
+    assert_eq!(polls.get(), 8);
+}
+
+#[cfg(all(test, feature = "baozi-importer"))]
+#[test]
+fn next_scene_revalidates_companion_before_decoded_mesh_hit() {
+    use std::fs;
+    const ALBEDO_PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xb8,
+        0x1d, 0xa7, 0xfd, 0x1f, 0x00, 0x05, 0xe0, 0x02, 0x64, 0x73, 0x39, 0x52, 0xcf, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    const EDITED_ALBEDO_PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x50,
+        0x9e, 0x72, 0xef, 0x3f, 0x00, 0x05, 0x08, 0x02, 0x95, 0xdc, 0x8f, 0x90, 0xfb, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let assets = root.join("assets");
+    fs::create_dir(&assets).unwrap();
+    fs::write(
+        root.join("nara.toml"),
+        "[project]\nname='Example'\nversion='0.1.0'\n",
+    )
+    .unwrap();
+    for (i,(file,importer,bytes)) in [("panel.obj","nara.baozi",b"mtllib panel.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nusemtl Paint\nf 1/1 2/2 3/3\n".as_slice()),("panel.mtl","nara.raw",b"newmtl Paint\nKd 1 1 1\nmap_Kd color.png\n"),("color.png","nara.image",ALBEDO_PNG)].into_iter().enumerate(){
+ fs::write(assets.join(file),bytes).unwrap();fs::write(assets.join(format!("{file}.meta")),format!(r#"(id:"a3f0ba10-0100-7000-8000-{i:012}",importer:"{importer}",settings:())"#)).unwrap();
+ }
+    let index = Inspection::open(root).unwrap();
+    let mut products = Products::new(&index, root, &|| false);
+    let id = "a3f0ba10-0100-7000-8000-000000000000".parse().unwrap();
+    products.begin_scene();
+    products
+        .product(AssetProductRef::primary(id), NpakEntryKind::Model, |_| {
+            Ok(())
+        })
+        .unwrap();
+    let [mesh, image] = [NpakEntryKind::Mesh, NpakEntryKind::Image].map(|kind| {
+        products.bundles[&id]
+            .0
+            .products()
+            .find(|p| p.kind == kind)
+            .unwrap()
+            .reference
+    });
+    let original = products.mesh(mesh).unwrap();
+    let pixels = products.image(image).unwrap();
+    fs::write(assets.join("color.png"), EDITED_ALBEDO_PNG).unwrap();
+    products.begin_scene();
+    assert!(!Arc::ptr_eq(&original, &products.mesh(mesh).unwrap()));
+    assert_ne!(pixels.pixels(), products.image(image).unwrap().pixels());
 }

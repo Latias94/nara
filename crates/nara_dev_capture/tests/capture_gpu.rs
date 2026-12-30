@@ -322,6 +322,7 @@ fn capture_2d_sprites_cutout_and_why_invisible() {
         &snapshot,
         &v.camera,
         Some(ids),
+        Some(&v.depth),
         Some(&v.rgba[&CaptureAovKind::Color]),
         &(1..=6).map(uuid).collect::<Vec<_>>(),
     );

@@ -60,17 +60,20 @@ pub(super) fn encode(
     )
 }
 
-pub(super) fn encode_with_ordinals(
-    scene: &Scene,
+type PrimitiveUses = HashMap<MaterialId, Vec<(MeshId, usize)>>;
+pub(crate) struct ImagePlan<'a> {
+    pub(crate) images: images::Images<'a>,
+    used_primitives: PrimitiveUses,
+    name_counts: HashMap<&'a str, usize>,
+}
+/// Plan all emitted materials (including uninstantiated source materials). Only
+/// instantiated slots are replaceable. The encoder may only resolve planned keys.
+pub(crate) fn image_plan<'a>(
+    scene: &'a Scene,
     format: &str,
     ctx: &ImportContext<'_>,
     settings: &BaoziImportSettings,
-    split_mesh_ordinals: &HashMap<MeshId, u32>,
-    products: &mut Vec<ImportedProduct>,
-    warnings: &mut Vec<ModelImportWarning>,
-) -> Result<EncodedAppearance, ImportError> {
-    let mut materials = HashMap::new();
-    let mut staged = Vec::with_capacity(scene.materials.len());
+) -> Result<ImagePlan<'a>, ImportError> {
     let mut images = images::Images::new(scene, format);
     let mut used_primitives = HashMap::<MaterialId, Vec<_>>::new();
     let used_meshes: HashSet<_> = scene
@@ -91,9 +94,6 @@ pub(super) fn encode_with_ordinals(
             }
         }
     }
-    let mut material_slots = BTreeMap::new();
-    let mut slot_by_material = HashMap::new();
-    let mut replaced = HashSet::new();
     let name_counts = if format == "gltf" {
         super::name_counts(scene.materials_iter().filter_map(|(id, material)| {
             material_source_index(scene, id).and(material.name.as_deref())
@@ -101,6 +101,73 @@ pub(super) fn encode_with_ordinals(
     } else {
         HashMap::new()
     };
+    for (id, material) in scene.materials_iter() {
+        let source = material_source_index(scene, id);
+        let key = material_key(format, source, material.name.as_deref(), &name_counts);
+        let uses = used_primitives.get(&id).map_or(&[][..], Vec::as_slice);
+        if !uses.is_empty()
+            && settings
+                .material_overrides
+                .contains_key(&material_slot_key(&key, source))
+        {
+            continue;
+        }
+        for binding in &material.bindings {
+            if crate::preflight::extension_for_role(binding.role).is_some()
+                && !(binding.role == TextureRole::IridescenceThickness
+                    && material.iridescence.is_none())
+            {
+                continue;
+            }
+            let (space, _, _) = texture_options(binding).map_err(|e| {
+                material_error(
+                    material,
+                    source.map_or(id.index(), |i| i as usize),
+                    format!("{:?} texture: {e}", binding.role),
+                )
+            })?;
+            let plan = VariantPlan::new(material, format, binding.role, space);
+            let profiles = std::iter::once(plan.base).chain(
+                uses.iter()
+                    .filter_map(|&(mesh, p)| plan.variant(&scene[mesh].primitives[p])),
+            );
+            for profile in profiles {
+                images.request(
+                    scene,
+                    format,
+                    ctx,
+                    scene[binding.texture].image,
+                    profile,
+                    &settings.texture_overrides,
+                )?;
+            }
+        }
+    }
+    Ok(ImagePlan {
+        images,
+        used_primitives,
+        name_counts,
+    })
+}
+pub(super) fn encode_with_ordinals(
+    scene: &Scene,
+    format: &str,
+    ctx: &ImportContext<'_>,
+    settings: &BaoziImportSettings,
+    split_mesh_ordinals: &HashMap<MeshId, u32>,
+    products: &mut Vec<ImportedProduct>,
+    warnings: &mut Vec<ModelImportWarning>,
+) -> Result<EncodedAppearance, ImportError> {
+    let mut materials = HashMap::new();
+    let mut staged = Vec::with_capacity(scene.materials.len());
+    let ImagePlan {
+        images,
+        used_primitives,
+        name_counts,
+    } = image_plan(scene, format, ctx, settings)?;
+    let mut material_slots = BTreeMap::new();
+    let mut slot_by_material = HashMap::new();
+    let mut replaced = HashSet::new();
     for (id, material) in scene.materials_iter() {
         let source_index = material_source_index(scene, id);
         let index = source_index.map_or(id.index(), |source| source as usize);
@@ -247,14 +314,7 @@ pub(super) fn encode_with_ordinals(
             }
             let texture = &scene[binding.texture];
             let source = &scene[texture.image];
-            let image = images.request(
-                scene,
-                format,
-                ctx,
-                texture.image,
-                profile,
-                &settings.texture_overrides,
-            )?;
+            let image = images.resolve(scene, format, texture.image, profile)?;
             if image.source_id() == ctx.source_id()
                 && matches!(source.data, baozi::scene::ImageData::External { .. })
                 && role == Diffuse
@@ -275,14 +335,7 @@ pub(super) fn encode_with_ordinals(
 
             if !mask_profiles.is_empty() {
                 for (profile, primitives) in mask_profiles {
-                    let profile_image = images.request(
-                        scene,
-                        format,
-                        ctx,
-                        texture.image,
-                        profile,
-                        &settings.texture_overrides,
-                    )?;
+                    let profile_image = images.resolve(scene, format, texture.image, profile)?;
                     let variant = if profile_image == image {
                         reference
                     } else {

@@ -150,13 +150,31 @@ impl DevRuntimeHost {
                 let Some(frame) = self.channel.as_ref().unwrap().try_recv_rpc()? else {
                     break;
                 };
-                if frame.topic == nara_dev_protocol::dev_channel::DETAIL_TOPIC {
-                    self.perf.request(&frame, || {
-                        rt.world()
-                            .get_resource::<nara_app::RuntimeTelemetry>()
-                            .map(|t| t.capture())
-                    });
+                use nara_dev_protocol::dev_channel::{
+                    DETAIL_TOPIC, DevFrameEncoding, TOPIC_SESSION_RPC,
+                };
+                if frame.kind != DevFrameKind::Request {
                     continue;
+                }
+                match frame.topic.as_str() {
+                    DETAIL_TOPIC => {
+                        self.perf.request(&frame, || {
+                            rt.world()
+                                .get_resource::<nara_app::RuntimeTelemetry>()
+                                .map(|t| t.capture())
+                        });
+                        continue;
+                    }
+                    TOPIC_SESSION_RPC => (),
+                    _ => {
+                        self.rpc_replies.push_back(DevChannelFrame::ack(
+                            frame.sequence,
+                            &frame.topic,
+                            DevFrameEncoding::Json,
+                            br#"{"error":"unsupported_topic"}"#.to_vec(),
+                        ));
+                        continue;
+                    }
                 }
                 let seq = frame.sequence;
                 let reply = match wire::decode_request(&frame) {
@@ -197,36 +215,41 @@ impl DevRuntimeHost {
             }
         }
         self.send_rpc()?;
-        let drains = rt
+        let (total, drains) = rt
             .world()
             .get_resource::<DevRuntimeProviders>()
-            .map(|p| p.event_drains.clone())
+            .map(|p| {
+                let all = &p.event_drains;
+                let drains = (0..all.len().min(32))
+                    .map(|offset| all[(self.drain_cursor + offset) % all.len()].clone())
+                    .collect::<Vec<_>>();
+                (all.len(), drains)
+            })
             .unwrap_or_default();
         if !drains.is_empty() {
             let stamp = self.stamp(rt.world());
             let _ = scoped(rt, |w| {
                 let mut remaining = POLL_BYTES;
                 let mut work = 512usize;
-                for _ in 0..drains.len().min(32) {
+                for drain in drains {
                     if work == 0 || remaining == 0 {
                         break;
                     }
-                    let drain = &drains[self.drain_cursor % drains.len()];
-                    self.drain_cursor = (self.drain_cursor + 1) % drains.len();
-                    let mut events = drain(w).into_iter();
-                    while let Some(mut event) = events.next() {
+                    self.drain_cursor = (self.drain_cursor + 1) % total;
+                    let batch = drain(
+                        w,
+                        crate::EventBudget {
+                            count: work,
+                            bytes: remaining,
+                        },
+                    );
+                    self.runtime_dropped_events = self
+                        .runtime_dropped_events
+                        .saturating_add(batch.dropped)
+                        .saturating_add(batch.events.len().saturating_sub(work) as u64);
+                    self.dropped_bytes = self.dropped_bytes.saturating_add(batch.dropped_bytes);
+                    for mut event in batch.events.into_iter().take(work) {
                         let size = event_bytes(&event);
-                        if work == 0 {
-                            self.runtime_dropped_events = self
-                                .runtime_dropped_events
-                                .saturating_add(1 + events.len() as u64);
-                            self.dropped_bytes =
-                                events.as_slice().iter().fold(
-                                    self.dropped_bytes.saturating_add(size as u64),
-                                    |n, e| n.saturating_add(event_bytes(e) as u64),
-                                );
-                            break;
-                        }
                         work -= 1;
                         if self.pending_events.len() >= MAX_PENDING_EVENTS
                             || size >= POLL_BYTES
@@ -239,6 +262,7 @@ impl DevRuntimeHost {
                             self.drop_event(size);
                             continue;
                         }
+
                         remaining -= size;
                         event.project_diagnostic();
                         event.session_epoch = Some(self.session_epoch);
