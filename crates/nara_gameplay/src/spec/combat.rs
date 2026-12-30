@@ -11,8 +11,9 @@ pub enum HitShape {
     ThreeD(HitShape3d),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub struct DamageSpec {
     pub attribute_id: AttributeId,
     pub amount: GameplayValue,
@@ -24,6 +25,7 @@ pub struct DamageSpec {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub struct HitboxSpec {
     pub shape: HitShape,
     pub mask: CollisionMask,
@@ -34,6 +36,7 @@ pub struct HitboxSpec {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub struct HurtboxSpec {
     pub shape: HitShape,
     pub mask: CollisionMask,
@@ -41,6 +44,7 @@ pub struct HurtboxSpec {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub enum WindowKind {
     Hitbox(HitboxSpec),
     Hurtbox(HurtboxSpec),
@@ -51,6 +55,7 @@ pub enum WindowKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub struct ActionWindow {
     pub id: WindowId,
     pub start: ActionTick,
@@ -69,6 +74,7 @@ pub enum PointEventKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub struct PointEvent {
     pub tick: ActionTick,
     pub ordinal: u32,
@@ -77,6 +83,7 @@ pub struct PointEvent {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub struct ComboTransition {
     pub action_id: ActionId,
     pub target: AbilityId,
@@ -88,6 +95,7 @@ pub struct ComboTransition {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub struct AbilitySpec {
     pub id: AbilityId,
     pub action_id: ActionId,

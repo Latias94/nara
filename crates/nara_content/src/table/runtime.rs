@@ -72,11 +72,11 @@ pub struct DataTableReloaded {
 /// It accepts registrations before publication. [`Self::typed`] becomes available after
 /// `DataTablePlugin` accepts the first revision and follows subsequent accepted revisions.
 ///
-/// The first resident handle for an ID stays selected until removal. If multiple handles first
-/// become resident together, higher explicit priority wins, then stable [`AssetProductRef`] order
+/// Discovery selects the highest priority handle, then stable [`AssetProductRef`] order
 /// (product-backed assets ahead of anonymous in-memory handles), falling back to handle ID only
 /// for anonymous handles with equal priority — unless an explicit handle was registered.
-/// Table IDs are stable within a slot generation.
+/// A rejected candidate leaves the published table intact until its slot is removed or a
+/// replacement is accepted. Table IDs are stable within a slot generation.
 #[derive(Default, Resource)]
 pub struct DataTableRegistry {
     tables: BTreeMap<String, Registration>,
@@ -147,7 +147,9 @@ impl DataTableRegistry {
         let target = target.into();
         if let Some(handle) = target
             && let Some((id, _)) = self.tables.iter().find(|(id, entry)| {
-                id.as_str() != table_id && entry.selected_handle() == Some(handle)
+                id.as_str() != table_id
+                    && (entry.selected_handle() == Some(handle)
+                        || entry.resident_handle() == Some(handle))
             })
         {
             return Err(DataTableError::TableIdMismatch {
@@ -164,7 +166,10 @@ impl DataTableRegistry {
                 .selected_handle()
                 .is_some_and(|current| current != handle)
             {
-                entry.clear_slot();
+                entry.clear_observation();
+                if entry.resident_handle() != Some(handle) {
+                    entry.resident = None;
+                }
             }
         }
         self.dirty |= entry.add_view::<K, R>()?;
@@ -202,6 +207,20 @@ impl DataTableRegistry {
         self.dirty = false;
         let mut pinned_handles = BTreeSet::new();
         for (table_id, entry) in &mut self.tables {
+            // The last accepted slot may differ from the last attempted candidate.
+            if let Some(resident) = &entry.resident {
+                if !resident
+                    .revision
+                    .same_generation(&assets.slot_revision(resident.handle))
+                {
+                    entry.resident = None;
+                } else if assets
+                    .get(resident.handle)
+                    .is_some_and(|table| table.table_id() != table_id)
+                {
+                    pinned_handles.insert(resident.handle.id());
+                }
+            }
             let Some(handle) = entry.selected_handle() else {
                 continue;
             };
@@ -209,12 +228,13 @@ impl DataTableRegistry {
             if let Some(candidate) = assets.get(handle)
                 && (entry.target.is_some() || entry.is_generation(handle, &revision))
             {
-                entry.observe(table_id, handle, candidate, revision, messages);
+                // Rank implicit candidates before decoding so only one can publish per sync.
                 if entry.target.is_some() || candidate.table_id() != table_id {
                     pinned_handles.insert(handle.id());
+                    entry.observe(table_id, handle, candidate, revision, messages);
                 }
             } else {
-                entry.clear_slot();
+                entry.clear_observation();
             }
         }
 
@@ -248,13 +268,14 @@ impl DataTableRegistry {
             }
         }
         for (id, (best_rank, handle, table)) in best_implicit {
-            let should_switch = self
-                .tables
-                .get(id)
-                .and_then(Registration::selected_handle)
-                .is_none_or(|current| current != handle && best_rank < rank(current));
-            if should_switch {
-                let entry = self.tables.entry(id.to_owned()).or_default();
+            let entry = match self.tables.get_mut(id) {
+                Some(entry) => entry,
+                None => self.tables.entry(id.to_owned()).or_default(),
+            };
+            if entry
+                .selected_handle()
+                .is_none_or(|current| current == handle || best_rank < rank(current))
+            {
                 entry.observe(id, handle, table, assets.slot_revision(handle), messages);
             }
         }
@@ -281,9 +302,14 @@ impl Registration {
         Ok(true)
     }
 
+    fn resident_handle(&self) -> Option<Handle<DataTableAsset>> {
+        self.resident.as_ref().map(|resident| resident.handle)
+    }
+
     fn selected_handle(&self) -> Option<Handle<DataTableAsset>> {
         self.target
             .or_else(|| self.observed.as_ref().map(|(handle, _)| *handle))
+            .or_else(|| self.resident_handle())
     }
 
     fn is_generation(&self, handle: Handle<DataTableAsset>, revision: &AssetSlotRevision) -> bool {
@@ -292,9 +318,8 @@ impl Registration {
         })
     }
 
-    fn clear_slot(&mut self) {
+    fn clear_observation(&mut self) {
         self.observed = None;
-        self.resident = None;
         self.error = None;
     }
 
@@ -313,26 +338,31 @@ impl Registration {
         {
             return;
         }
-        if !self.is_generation(handle, &revision) {
-            self.clear_slot();
-        }
         self.observed = Some((handle, revision));
+        if self
+            .resident
+            .as_ref()
+            .is_some_and(|resident| resident.handle == handle && resident.revision == revision)
+        {
+            self.error = None;
+            return;
+        }
         match self.decode_views(table_id, candidate) {
             Ok(views) => {
                 self.error = None;
-                if self.resident.is_some() {
+                let previous = self.resident.replace(ResidentTable {
+                    handle,
+                    table: candidate.clone(),
+                    revision,
+                    views,
+                });
+                if previous.is_some() {
                     messages.write(DataTableReloaded {
                         handle,
                         table_id: table_id.to_owned(),
                         revision,
                     });
                 }
-                self.resident = Some(ResidentTable {
-                    handle,
-                    table: candidate.clone(),
-                    revision,
-                    views,
-                });
             }
             Err(error) => self.error = Some(error),
         }
@@ -546,6 +576,129 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn rejected_priority_switch_keeps_views_until_the_published_slot_is_removed() {
+        let mut app = App::new();
+        app.add_plugins((AssetPlugin, DataTablePlugin)).unwrap();
+        let low = allocate_anonymous_handle().unwrap();
+        let high = allocate_anonymous_handle().unwrap();
+        let mut registry = app.world_mut().unwrap().resource_mut::<DataTableRegistry>();
+        registry
+            .register_typed::<u32, Cost>("inventory", None)
+            .unwrap();
+        registry
+            .register_typed::<u32, WideCost>("inventory", None)
+            .unwrap();
+        registry.set_priority(high, 1);
+        let good = table("inventory", 4);
+        publish(&mut app, low, good.clone());
+        let accepted = *app
+            .world()
+            .resource::<DataTableRegistry>()
+            .revision("inventory")
+            .unwrap();
+        publish(&mut app, high, table("inventory", i64::MAX));
+        let registry = app.world().resource::<DataTableRegistry>();
+        assert_eq!(registry.handle("inventory"), Some(low));
+        assert_eq!(registry.revision("inventory"), Some(&accepted));
+        assert_eq!(registry.table("inventory"), Some(&good));
+        assert_eq!(
+            registry
+                .typed::<u32, Cost>("inventory")
+                .unwrap()
+                .get(&1)
+                .unwrap()
+                .0,
+            4
+        );
+        assert_eq!(
+            registry
+                .typed::<u32, WideCost>("inventory")
+                .unwrap()
+                .get(&1)
+                .unwrap()
+                .0,
+            4
+        );
+        assert!(matches!(
+            registry.last_reload_error("inventory"),
+            Some(DataTableError::TypedRow { .. })
+        ));
+        let mut cursor = MessageCursor::<DataTableReloaded>::default();
+        assert_eq!(
+            cursor
+                .read(app.world().resource::<Messages<DataTableReloaded>>())
+                .count(),
+            0
+        );
+
+        let mut registry = app.world_mut().unwrap().resource_mut::<DataTableRegistry>();
+        assert!(matches!(
+            registry.register_typed::<u32, Cost>("other", low),
+            Err(DataTableError::TableIdMismatch { .. })
+        ));
+        registry.set_priority(high, -1);
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let registry = app.world().resource::<DataTableRegistry>();
+        assert_eq!(registry.revision("inventory"), Some(&accepted));
+        assert!(registry.last_reload_error("inventory").is_none());
+        assert_eq!(
+            cursor
+                .read(app.world().resource::<Messages<DataTableReloaded>>())
+                .count(),
+            0
+        );
+
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<DataTableRegistry>()
+            .set_priority(high, 1);
+        app.update_with_delta(Duration::ZERO).unwrap();
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<Assets<DataTableAsset>>()
+            .remove(low)
+            .unwrap();
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let registry = app.world().resource::<DataTableRegistry>();
+        assert!(registry.table("inventory").is_none());
+        assert!(registry.typed::<u32, Cost>("inventory").is_none());
+        assert!(registry.last_reload_error("inventory").is_some());
+    }
+
+    #[test]
+    fn valid_priority_switch_publishes_one_reload_with_the_new_views() {
+        let mut app = App::new();
+        app.add_plugins((AssetPlugin, DataTablePlugin)).unwrap();
+        let low = allocate_anonymous_handle().unwrap();
+        let high = allocate_anonymous_handle().unwrap();
+        let mut registry = app.world_mut().unwrap().resource_mut::<DataTableRegistry>();
+        registry
+            .register_typed::<u32, Cost>("inventory", None)
+            .unwrap();
+        registry.set_priority(high, 1);
+        publish(&mut app, low, table("inventory", 4));
+        publish(&mut app, high, table("inventory", 9));
+        let registry = app.world().resource::<DataTableRegistry>();
+        assert_eq!(registry.handle("inventory"), Some(high));
+        assert_eq!(
+            registry
+                .typed::<u32, Cost>("inventory")
+                .unwrap()
+                .get(&1)
+                .unwrap()
+                .0,
+            9
+        );
+        let mut cursor = MessageCursor::<DataTableReloaded>::default();
+        let mut events = cursor.read(app.world().resource::<Messages<DataTableReloaded>>());
+        let event = events.next().unwrap();
+        assert_eq!(event.table_id, "inventory");
+        assert_eq!(event.handle, high);
+        assert_eq!(Some(&event.revision), registry.revision("inventory"));
+        assert!(events.next().is_none());
     }
 
     #[test]

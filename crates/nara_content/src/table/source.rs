@@ -330,6 +330,24 @@ impl DataTableSource {
         schema.check_row_count(rows.len())?;
 
         let mut compiled_rows = Vec::with_capacity(rows.len());
+        let default_key = schema.columns[schema.primary]
+            .default
+            .as_ref()
+            .and_then(TableKeyRef::from_value);
+        let mut first_default = None;
+        let duplicate = |first_row_index, row_index, key: TableKeyRef<'_>| {
+            // The diagnostic is the only owned key. Explicit CSV defaults can come from
+            // outside the source buffer, so bound that single copy too.
+            if matches!(key, TableKeyRef::String(text) if text.len() > MAX_DATA_TABLE_SOURCE_BYTES)
+            {
+                return DataTableError::Limit("primary key bytes");
+            }
+            DataTableError::DuplicatePrimaryKey {
+                first_row_index,
+                row_index,
+                key: key.to_owned(),
+            }
+        };
         for (row_index, row) in rows.enumerate() {
             let mut cells = vec![ComponentValue::Null; schema.columns.len()];
             for (column, value) in row {
@@ -354,32 +372,38 @@ impl DataTableSource {
                     schema.check_presence(row_index, column)?;
                 }
             }
-            let key = schema
-                .resolve_cell(&cells, schema.primary)
-                .and_then(TableKeyRef::from_value)
-                .ok_or_else(|| DataTableError::MissingRequiredColumn {
+            let key = schema.resolve_key(&cells).ok_or_else(|| {
+                DataTableError::MissingRequiredColumn {
                     row_index,
                     column: primary_key.to_owned(),
-                })?;
-            compiled_rows.push((key.to_owned(), row_index, cells.into_boxed_slice()));
+                }
+            })?;
+            // An explicit key equal to the default also counts as its first use.
+            if let Some(default) = default_key
+                && (matches!(cells[schema.primary], ComponentValue::Null) || key == default)
+                && let Some(first) = first_default.replace(row_index)
+            {
+                return Err(duplicate(first, row_index, key).into());
+            }
+            compiled_rows.push((row_index, cells.into_boxed_slice()));
         }
-        compiled_rows.sort_unstable_by(|(a, a_index, _), (b, b_index, _)| {
-            a.cmp(b).then(a_index.cmp(b_index))
+        compiled_rows.sort_unstable_by(|(a_index, a), (b_index, b)| {
+            schema
+                .resolve_key(a)
+                .cmp(&schema.resolve_key(b))
+                .then(a_index.cmp(b_index))
         });
         for pair in compiled_rows.windows(2) {
-            let [(a, first_row_index, _), (b, row_index, _)] = pair else {
+            let [(first_row_index, a), (row_index, b)] = pair else {
                 continue;
             };
-            if a == b {
-                return Err(DataTableError::DuplicatePrimaryKey {
-                    row_index: *row_index,
-                    first_row_index: *first_row_index,
-                    key: b.clone(),
-                }
-                .into());
+            if let Some(key) = schema.resolve_key(b)
+                && schema.resolve_key(a) == Some(key)
+            {
+                return Err(duplicate(*first_row_index, *row_index, key).into());
             }
         }
-        let rows = compiled_rows.into_iter().map(|(_, _, row)| row).collect();
+        let rows = compiled_rows.into_iter().map(|(_, row)| row).collect();
         #[cfg(feature = "cooked")]
         let hash = super::wire::hash_schema(&schema)?;
         Ok(Self(DataTableAsset::from_sorted(

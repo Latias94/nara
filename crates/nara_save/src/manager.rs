@@ -134,6 +134,8 @@ impl<T: Schema, B: ManagedBackend> ManagedSaveSlot<T, B> {
 
     /// Admit one exclusive operation. Typed validation and strict CAS run on the worker.
     pub fn try_import_verified(&mut self, request: ManagedImportRequest) -> Result<(), SaveError> {
+        #[cfg(any(unix, windows))]
+        self.check_coordinates()?;
         if self.closing {
             return Err(SaveError::Closing);
         }
@@ -421,6 +423,8 @@ impl<T: Schema, B: ManagedBackend> SaveManager<T, B> {
 
     /// Registers an explicitly constructed slot. An occupied name requires [`Self::replace`].
     pub fn try_insert(&mut self, slot: ManagedSaveSlot<T, B>) -> Result<(), SaveError> {
+        #[cfg(any(unix, windows))]
+        slot.check_coordinates()?;
         self.check_namespace(slot.namespace())?;
         match self.slots.entry(slot.key().as_str().to_owned()) {
             Entry::Occupied(entry) => Err(SaveError::SlotAlreadyRegistered(entry.key().clone())),
@@ -438,6 +442,8 @@ impl<T: Schema, B: ManagedBackend> SaveManager<T, B> {
         &mut self,
         slot: ManagedSaveSlot<T, B>,
     ) -> Result<Option<ReplacedSaveSlot<T, B>>, SaveError> {
+        #[cfg(any(unix, windows))]
+        slot.check_coordinates()?;
         self.check_namespace(slot.namespace())?;
         self.binding.bind(slot.namespace());
         Ok(self
@@ -536,6 +542,15 @@ impl<T: Schema, B: ManagedBackend> ReplacedSaveSlot<T, B> {
 
 /// Registers and polls typed save slots from independent game modules.
 pub trait SaveAppExt {
+    /// Include a game-owned slot in the runtime close barrier. The game keeps polling
+    /// during play. An absent resource or optional slot has no work to drain.
+    fn register_save_slot_close<R, T: Schema, B: ManagedBackend>(
+        &mut self,
+        slot: fn(&mut R) -> Option<&mut ManagedSaveSlot<T, B>>,
+    ) -> Result<&mut Self, PluginError>
+    where
+        R: Resource<Mutability = nara_ecs::bevy_ecs::component::Mutable>;
+
     /// Opens the slot once and shares one poll system per schema.
     fn register_save_slot<T: Schema>(
         &mut self,
@@ -552,6 +567,17 @@ pub enum RegisterSaveSlotError {
 }
 
 impl SaveAppExt for App {
+    fn register_save_slot_close<R, T: Schema, B: ManagedBackend>(
+        &mut self,
+        slot: fn(&mut R) -> Option<&mut ManagedSaveSlot<T, B>>,
+    ) -> Result<&mut Self, PluginError>
+    where
+        R: Resource<Mutability = nara_ecs::bevy_ecs::component::Mutable>,
+    {
+        close::standalone(self, slot)?;
+        Ok(self)
+    }
+
     fn register_save_slot<T: Schema>(
         &mut self,
         config: SaveManagerConfig<T>,

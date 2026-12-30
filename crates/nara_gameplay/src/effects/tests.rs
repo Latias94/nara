@@ -1,6 +1,116 @@
 use super::*;
 use fixture::*;
 
+// Each branch costs 1 + 64 leaf applications. The timer costs one detach.
+fn fanout(branches: usize) -> GameplayCatalogAsset {
+    let mut catalog = sample_catalog_asset();
+    let mut leaf = catalog.spec.effects[0].clone();
+    leaf.id = "leaf".into();
+    leaf.on_apply.clear();
+    let branch = GameplayEffectSpec {
+        id: "instant".into(),
+        on_expire: vec![leaf.id.clone(); 64],
+        ..leaf.clone()
+    };
+    let timer = GameplayEffectSpec {
+        id: "heal".into(),
+        duration: EffectDuration::Finite(NonZeroU32::MIN),
+        on_expire: vec![branch.id.clone(); branches],
+        ..leaf.clone()
+    };
+    catalog.spec.effects = vec![timer, branch, leaf];
+    catalog
+}
+
+#[cfg(feature = "cooked")]
+#[test]
+fn catalog_counts_every_path_through_shared_instant_nodes() {
+    let mut catalog = fanout(126);
+    encode_cooked(&catalog).unwrap();
+    catalog.spec.effects[0].on_expire.push("instant".into());
+    for duration in [
+        EffectDuration::Finite(NonZeroU32::MIN),
+        EffectDuration::Instant,
+        EffectDuration::Infinite,
+    ] {
+        catalog.spec.effects[0].duration = duration;
+        assert!(matches!(
+            encode_cooked(&catalog),
+            Err(GameplayError::LimitExceeded { actual: 8256, .. })
+        ));
+        let bytes = crate::wire::encode_validated(&catalog).unwrap();
+        assert!(matches!(
+            decode_cooked(&bytes),
+            Err(GameplayError::LimitExceeded { actual: 8256, .. })
+        ));
+    }
+}
+
+#[test]
+fn coincident_expiry_is_reserved_before_commit_and_can_spend_the_full_tick() {
+    let catalog = fanout(63);
+    let mut state = sample_gameplay_state();
+    let actor = *state.actors.keys().next().unwrap();
+    let apply = GameplayCommand::ApplyEffect {
+        source: actor,
+        target: actor,
+        effect_id: "heal".into(),
+    };
+    let before = state.clone();
+    let mut input = GameplayTickInput {
+        commands: vec![apply; 3],
+        ..Default::default()
+    };
+    assert!(matches!(
+        step_tick(&catalog, &mut state, &input),
+        Err(GameplayError::LimitExceeded {
+            budget: "expiration and periodic mutations",
+            actual: 12288,
+            ..
+        })
+    ));
+    assert_eq!(state, before);
+    input.commands.truncate(2);
+    step_tick(&catalog, &mut state, &input).unwrap();
+    assert_eq!(state.actors[&actor].effects.len(), 2);
+    input.commands.clear();
+    input.sim_tick = SimTick(1);
+    step_tick(&catalog, &mut state, &input).unwrap();
+    assert_eq!(state.sim_tick, SimTick(2));
+    assert!(state.actors[&actor].effects.is_empty());
+}
+
+#[test]
+fn deferred_children_reserve_their_own_expiry_and_periodic_work() {
+    let mut catalog = fanout(63);
+    let mut state = sample_gameplay_state();
+    let actor = *state.actors.keys().next().unwrap();
+    let mut parent = catalog.spec.effects[0].clone();
+    parent.id = "parent".into();
+    parent.on_expire = vec!["heal".into()];
+    catalog.spec.effects.push(parent);
+    catalog.spec.effects[0].period = Some(NonZeroU32::MIN);
+    apply_effect(&catalog, &mut state, actor, actor, &"parent".into()).unwrap();
+    let before = state.clone();
+    assert!(matches!(
+        apply_effect(&catalog, &mut state, actor, actor, &"parent".into()),
+        Err(GameplayError::LimitExceeded { actual: 8194, .. })
+    ));
+    assert_eq!(state, before);
+    catalog.spec.effects[0].on_expire.clear();
+    catalog.spec.effects[0].periodic =
+        vec![sample_catalog_spec().effects[0].on_apply[0].clone(); 2048];
+    assert!(matches!(
+        apply_effect(&catalog, &mut state, actor, actor, &"parent".into()),
+        Err(GameplayError::LimitExceeded {
+            budget: "periodic mutations",
+            actual: 4098,
+            ..
+        })
+    ));
+    assert_eq!(state, before);
+}
+
 fn setup() -> (GameplayCatalogAsset, GameplayState, ActorKey, ActorKey) {
     let mut catalog = sample_catalog_asset();
     let state = sample_gameplay_state();

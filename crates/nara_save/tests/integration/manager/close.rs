@@ -47,6 +47,45 @@ impl SaveBackend for Gate {
     }
 }
 #[test]
+fn exit_frame_waits_for_game_owned_slots_and_queued_writes() {
+    #[derive(nara_ecs::Resource)]
+    struct Campaign(Option<DesktopSaveSlot<Progress, Gate>>);
+    let (started, entered) = mpsc::channel();
+    let (unblock, release) = mpsc::channel();
+    let backend = MemorySaveBackend::default();
+    let gate = Gate {
+        backend: backend.clone(),
+        first: Mutex::new(Some((started, release))),
+    };
+    let mut app = App::new();
+    app.register_save_slot_close(|campaign: &mut Campaign| campaign.0.as_mut())
+        .unwrap();
+    let mut slot = DesktopSaveSlot::with_store_blocking(config(), SaveStore::with_backend(gate));
+    slot.checkpoint(Progress::new(1, 0)).unwrap();
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    slot.checkpoint(Progress::new(2, 1)).unwrap();
+    app.insert_resource(Campaign(Some(slot))).unwrap();
+    let runtime =
+        RuntimeInstance::start_with_close_policy(app, RuntimeClosePolicy::new(Duration::ZERO))
+            .unwrap();
+    let mut retiring = runtime.finish().unwrap_err();
+    assert_eq!(retiring.close_evidence().pending_participants().len(), 1);
+    unblock.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while retiring.drive_retirement() != RuntimeCandidateRetirementState::Retired {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert!(!retiring.close_evidence().has_terminal_failure());
+    assert_eq!(
+        SaveStore::with_backend(backend)
+            .load::<Progress>("progress")
+            .unwrap(),
+        Progress::new(2, 1)
+    );
+}
+
+#[test]
 fn aggregate_close_retains_both_schemas_and_drains_the_queued_successor() {
     for delete in [false, true] {
         let (started, entered) = mpsc::channel();

@@ -258,14 +258,29 @@ impl NarrativeCondition {
     /// Evaluates the condition against `blackboard` with strict type matching.
     #[must_use]
     pub fn evaluate(&self, blackboard: &NarrativeBlackboard) -> bool {
-        self.evaluate_depth(blackboard, 1)
+        let Ok(value) = self.try_evaluate(blackboard, || Ok::<_, std::convert::Infallible>(()));
+        value
     }
 
-    fn evaluate_depth(&self, blackboard: &NarrativeBlackboard, depth: usize) -> bool {
+    pub(crate) fn try_evaluate<E>(
+        &self,
+        blackboard: &NarrativeBlackboard,
+        mut visit: impl FnMut() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        self.evaluate_depth(blackboard, 1, &mut visit)
+    }
+
+    fn evaluate_depth<E>(
+        &self,
+        blackboard: &NarrativeBlackboard,
+        depth: usize,
+        visit: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        visit()?;
         if depth > MAX_CONDITION_DEPTH {
-            return false;
+            return Ok(false);
         }
-        match self {
+        Ok(match self {
             Self::FlagSet(key) => matches!(blackboard.get(key), Some(NarrativeValue::Bool(true))),
             Self::Equals { key, value } => blackboard.get(key) == Some(value),
             Self::NotEquals { key, value } => blackboard.get(key) != Some(value),
@@ -273,14 +288,17 @@ impl NarrativeCondition {
                 Some(NarrativeValue::Int(lhs)) => op.eval(*lhs, *rhs),
                 _ => false,
             },
-            Self::All(children) => children
-                .iter()
-                .all(|child| child.evaluate_depth(blackboard, depth + 1)),
-            Self::Any(children) => children
-                .iter()
-                .any(|child| child.evaluate_depth(blackboard, depth + 1)),
-            Self::Not(inner) => !inner.evaluate_depth(blackboard, depth + 1),
-        }
+            Self::All(children) | Self::Any(children) => {
+                let all = matches!(self, Self::All(_));
+                for child in children {
+                    if child.evaluate_depth(blackboard, depth + 1, visit)? != all {
+                        return Ok(!all);
+                    }
+                }
+                all
+            }
+            Self::Not(inner) => !inner.evaluate_depth(blackboard, depth + 1, visit)?,
+        })
     }
 }
 

@@ -196,12 +196,7 @@ impl DataTableAsset {
         let index = self
             .0
             .rows
-            .binary_search_by(|row| {
-                schema
-                    .resolve_cell(row, schema.primary)
-                    .and_then(TableKeyRef::from_value)
-                    .cmp(&Some(key))
-            })
+            .binary_search_by(|row| schema.resolve_key(row).cmp(&Some(key)))
             .ok()?;
         Some(self.row(index))
     }
@@ -278,8 +273,7 @@ impl<'a> TableRowRef<'a> {
     #[must_use]
     pub fn key(self) -> TableKeyRef<'a> {
         self.schema
-            .resolve_cell(self.cells, self.schema.primary)
-            .and_then(TableKeyRef::from_value)
+            .resolve_key(self.cells)
             .expect("a validated row has a primary key")
     }
 

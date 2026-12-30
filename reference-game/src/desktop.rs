@@ -165,7 +165,7 @@ fn persistent_title_app() -> Result<App, Box<dyn Error>> {
         return title_app(Campaign::default(), None);
     }
     let open = |slot| {
-        SaveStore::for_app("night-relay")
+        SaveStore::for_app(crate::campaign::SAVE_APP)
             .map_err(|error| {
                 eprintln!("Night Relay could not open its {slot} save: {error}");
             })
@@ -374,6 +374,11 @@ fn configure_presentation(
 }
 
 fn install_presentation_systems(app: &mut App, target: RenderTarget) -> Result<(), Box<dyn Error>> {
+    use nara::save::prelude::{ManagedSaveSlot, SaveAppExt};
+    app.register_save_slot_close(|campaign: &mut Campaign| campaign.save.as_mut())?
+        .register_save_slot_close(|slot: &mut ManagedSaveSlot<settings::SettingsSnapshot>| {
+            Some(slot)
+        })?;
     // route applies committed settings before projecting prompts or reading actions.
     let controls = (menu::route, read_controls)
         .chain()

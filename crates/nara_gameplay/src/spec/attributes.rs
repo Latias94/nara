@@ -2,6 +2,7 @@ use crate::{AttributeId, GameplayValue};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub struct AttributeSpec {
     pub id: AttributeId,
     pub min: GameplayValue,
@@ -21,6 +22,7 @@ pub enum ModifierOp {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub struct AttributeModifier {
     pub attribute_id: AttributeId,
     pub op: ModifierOp,
@@ -30,6 +32,7 @@ pub struct AttributeModifier {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 pub struct AttributeDelta {
     pub attribute_id: AttributeId,
     pub amount: GameplayValue,

@@ -15,15 +15,28 @@ use crate::simulation::{bind_arena, validate_arena};
 pub(crate) const ARRIVAL_AUDIO: &str = "0193f100-2222-7000-8000-000000000003";
 #[cfg(any(feature = "desktop", all(test, not(target_arch = "wasm32"))))]
 pub(crate) const PROGRESS_SLOT: &str = "progress";
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "desktop", test)))]
+pub(crate) const SAVE_APP: &str = "night-relay";
+
 #[cfg(any(feature = "desktop", all(test, not(target_arch = "wasm32"))))]
-pub(crate) const PROJECT_ID: &str = "93ed26c5-a753-4c36-a39f-a17f33201102";
+pub(crate) fn save_config<T>(slot: &str) -> Result<SaveManagerConfig<T>, SaveError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        SaveManagerConfig::for_app(SAVE_APP, slot)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        const PROJECT_ID: &str = "93ed26c5-a753-4c36-a39f-a17f33201102";
+        let project = PROJECT_ID
+            .parse()
+            .map_err(|_| SaveError::InvalidAppId(PROJECT_ID.into()))?;
+        Ok(SaveManagerConfig::new(project, SaveSlotKey::new(slot)?))
+    }
+}
 
 #[cfg(any(feature = "desktop", all(test, not(target_arch = "wasm32"))))]
 pub(crate) fn progress_config(slot: &str) -> Result<SaveManagerConfig<SaveSnapshot>, SaveError> {
-    let project = PROJECT_ID
-        .parse()
-        .map_err(|_| SaveError::InvalidAppId(PROJECT_ID.into()))?;
-    Ok(SaveManagerConfig::new(project, SaveSlotKey::new(slot)?)
+    Ok(save_config(slot)?
         .with_merge(|local: &SaveSnapshot, remote: &SaveSnapshot| local.merged(*remote)))
 }
 

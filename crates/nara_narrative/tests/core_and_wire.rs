@@ -1087,6 +1087,46 @@ fn static_constant_branch_conditions_cannot_bypass_termination_check() {
 }
 
 #[test]
+fn scan_budget_bounds_idle_quests_and_nested_conditions_and_rolls_back() {
+    // Sorted quests depend on their successor, so only one more can start per cascade.
+    let mut template = sample_quest_catalog().quests()[0].clone();
+    template.stages[0].on_enter.push(NarrativeMutation::Set {
+        key: "entered".into(),
+        value: NarrativeValue::Bool(true),
+    });
+    for (chain_len, count, nested) in [(128, nara_narrative::MAX_QUESTS, false), (40, 104, true)] {
+        let mut defs = Vec::new();
+        for i in 0..count {
+            let mut quest = template.clone();
+            quest.quest_id = format!("q{i:04}");
+            quest.prerequisites.clear();
+            if i + 1 < chain_len {
+                quest.prerequisites.push(format!("q{:04}", i + 1));
+            } else if i >= chain_len {
+                quest.auto_start = nested;
+                if nested {
+                    quest.start_condition = Some(NarrativeCondition::Any(vec![
+                        NarrativeCondition::FlagSet("unset".into()); 64
+                    ]));
+                }
+            }
+            defs.push(quest);
+        }
+        let catalog = QuestCatalogAsset::new("scan", defs).unwrap();
+        let mut tracker = QuestTracker::new();
+        let mut bb = NarrativeBlackboard::new();
+        bb.set("airlock_reached", 1_i64).unwrap();
+        let before = bb.clone();
+        assert_eq!(
+            tracker.evaluate_with_budget(&catalog, &mut bb, u32::MAX),
+            Err(QuestError::ScanBudgetExceeded)
+        );
+        assert_eq!(bb, before);
+        assert!(tracker.states().is_empty());
+    }
+}
+
+#[test]
 fn work_budgets_handle_zero_and_u32_max_without_overflow() {
     let graph = sample_dialogue();
     let mut bb = NarrativeBlackboard::new();

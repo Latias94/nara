@@ -315,8 +315,8 @@ impl PluralRules<'_> {
                 return Err(po_error(
                     line,
                     format!(
-                        "unsupported Plural-Forms expression for {}: {expression}",
-                        self.locale
+                        "unsupported Plural-Forms expression for {}: {:.256}",
+                        self.locale, expression
                     ),
                 ));
             }
@@ -326,10 +326,17 @@ impl PluralRules<'_> {
 }
 
 fn supported_plural_expression(locale: &LocaleId, expression: &str) -> bool {
+    // All accepted formulas are short ASCII literals. Bound normalization and peeling
+    // even when an otherwise valid formula is wrapped in redundant parentheses.
+    const MAX_EXPRESSION_BYTES: usize = 256;
     let compact: String = expression
         .chars()
         .filter(|c| !c.is_ascii_whitespace())
+        .take(MAX_EXPRESSION_BYTES + 1)
         .collect();
+    if compact.len() > MAX_EXPRESSION_BYTES {
+        return false;
+    }
     let mut expression = compact.as_str();
     while let Some(inner) = expression
         .strip_prefix('(')

@@ -112,9 +112,15 @@ fn setup(error: impl std::fmt::Display) -> PluginError {
 }
 impl Plugin for GameplayPlugin {
     fn declaration() -> &'static PluginDeclaration {
+        #[cfg(feature = "rollback")]
+        const ROLLBACK: RollbackCompatibility = RollbackCompatibility::Checkpointable;
+        #[cfg(not(feature = "rollback"))]
+        const ROLLBACK: RollbackCompatibility = RollbackCompatibility::Incompatible {
+            reason: "gameplay state checkpoints require the nara_gameplay rollback feature",
+        };
         const DECLARATION: PluginDeclaration =
             PluginDeclaration::new(GAMEPLAY_PLUGIN_ID, PluginCategory::Runtime)
-                .with_rollback_compatibility(RollbackCompatibility::Checkpointable);
+                .with_rollback_compatibility(ROLLBACK);
         &DECLARATION
     }
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
@@ -155,4 +161,16 @@ impl Plugin for GameplayPlugin {
     fn finish(&self, app: &mut App) -> Result<(), PluginError> {
         register_loader(app)
     }
+}
+
+#[test]
+fn rollback_declaration_matches_checkpoint_registration() {
+    let compatibility = GameplayPlugin::declaration().rollback_compatibility;
+    #[cfg(feature = "rollback")]
+    assert_eq!(compatibility, RollbackCompatibility::Checkpointable);
+    #[cfg(not(feature = "rollback"))]
+    assert!(matches!(
+        compatibility,
+        RollbackCompatibility::Incompatible { .. }
+    ));
 }

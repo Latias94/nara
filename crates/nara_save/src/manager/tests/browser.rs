@@ -50,9 +50,11 @@ pub async fn run_save_session_wasm_tests() {
     recover_uncertain_and_aborted_writes().await;
     recover_newer_revision_and_skip_redundant_write().await;
     let backend = ResilientWebSaveBackend::memory_fallback(SaveError::PermissionDenied);
-    let mut slot =
-        ManagedSaveSlot::with_backend(config().with_startup_timeout(Some(Duration::ZERO)), backend)
-            .unwrap();
+    let mut slot = ManagedSaveSlot::with_backend(
+        config().with_startup_timeout(Some(Duration::ZERO)),
+        backend.clone(),
+    )
+    .unwrap();
     slot.poll(Duration::ZERO);
     assert!(matches!(slot.status(), SaveSlotStatus::ReadOnly(_)));
     // Opening is still pending. Superseding the queued checkpoint starts a new
@@ -79,6 +81,28 @@ pub async fn run_save_session_wasm_tests() {
     assert_eq!(slot.status(), &SaveSlotStatus::Ready);
     assert_eq!(slot.snapshot(), Some(&Progress::new(2, 0)));
     assert_eq!(slot.last_receipt().unwrap().revision.revision, 1);
+
+    for (config, expected) in [
+        (config().with_role("settings"), None),
+        (
+            SaveManagerConfig::for_app("other", "progress").unwrap(),
+            None,
+        ),
+        (config(), Some(Progress::new(2, 0))),
+    ] {
+        let mut reopened = ManagedSaveSlot::with_backend(config, backend.clone()).unwrap();
+        for _ in 0..32 {
+            JsFuture::from(Promise::resolve(&JsValue::UNDEFINED))
+                .await
+                .unwrap();
+            reopened.poll(Duration::ZERO);
+            if reopened.status() == &SaveSlotStatus::Ready {
+                break;
+            }
+        }
+        assert_eq!(reopened.status(), &SaveSlotStatus::Ready);
+        assert_eq!(reopened.snapshot(), expected.as_ref());
+    }
 }
 
 /// Run from a browser on a fresh origin alongside `run_indexed_db_browser_tests`.
@@ -147,6 +171,32 @@ pub async fn run_managed_save_browser_tests() {
             .value,
         Some(Progress::new(9, 8))
     );
+
+    let restore = crate::indexed_db::browser_tests::block_open(remote.backend());
+    let mut blocked = ManagedSaveSlot::<Progress>::new(config).unwrap();
+    blocked.checkpoint(Progress::new(20, 20)).unwrap();
+    for _ in 0..32 {
+        JsFuture::from(Promise::resolve(&JsValue::UNDEFINED))
+            .await
+            .unwrap();
+        blocked.poll(Duration::ZERO);
+        if matches!(blocked.request_state(), SaveRequestState::Retrying { .. }) {
+            break;
+        }
+    }
+    restore.call0(&JsValue::UNDEFINED).unwrap();
+    assert!(matches!(
+        blocked.request_state(),
+        SaveRequestState::Retrying { .. }
+    ));
+    blocked.closing = true;
+    blocked.poll(RETRY_INTERVAL);
+    assert!(!blocked.has_active_task());
+    assert!(!blocked.has_pending_write());
+    assert!(matches!(
+        blocked.request_state(),
+        SaveRequestState::Rejected(_)
+    ));
 
     notify_web_save_status(Some("Managed save test"));
     notify_web_save_status(None);

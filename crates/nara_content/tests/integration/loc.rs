@@ -1126,9 +1126,12 @@ fn mounted_locale_conflicts_prefer_priority_then_product_ref_deterministically()
         let mut loc = app.world_mut().unwrap().resource_mut::<Localization>();
         assert!(loc.set_mount_priority(handle_high, 10));
         assert_eq!(loc.tr("hello"), "High");
+        assert_eq!(loc.format_strict("hello", &[], None).unwrap(), "High");
         assert!(loc.set_mount_priority(anon, 20));
         assert_eq!(loc.tr("hello"), "Anon");
+        assert_eq!(loc.format_strict("hello", &[], None).unwrap(), "Anon");
         assert!(loc.unload_locale(&locale("fr")));
+        assert!(loc.format_strict("hello", &[], None).is_err());
         assert!(!loc.unmount(anon));
         assert!(!loc.unmount(handle_low));
         assert!(!loc.unmount(handle_high));

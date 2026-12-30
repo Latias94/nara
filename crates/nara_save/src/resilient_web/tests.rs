@@ -43,6 +43,46 @@ fn explicit_memory_fallback_uses_volatile_storage() {
 }
 
 #[test]
+fn fallback_coordinates_isolate_revisions_tombstones_and_receipts() {
+    let root = MemorySaveBackend::default();
+    let bind = |namespace: &str, role: &str| {
+        let mut backend = root.clone();
+        backend.bind_coordinates(namespace.into(), role.into());
+        backend
+    };
+    let key = SaveSlotKey::new("progress").unwrap();
+    let operation = SaveOperationId(7);
+    let campaign = bind("a", "game");
+    let receipt = block_on(campaign.commit(SaveCommitRequest::new(
+        key.clone(),
+        None,
+        operation,
+        SaveMutation::Delete,
+    )))
+    .unwrap();
+    let same = bind("a", "game");
+    assert_eq!(
+        block_on(same.inspect_operation(&key, operation)).unwrap(),
+        Some(receipt)
+    );
+    assert!(
+        block_on(same.load_slot(&key))
+            .unwrap()
+            .unwrap()
+            .is_tombstone()
+    );
+    for other in [bind("b", "game"), bind("a", "settings"), root.clone()] {
+        let loaded = block_on(other.load_slot(&key)).unwrap().unwrap();
+        assert!(loaded.is_empty());
+        assert_eq!(loaded.revision.revision, 0);
+        assert_eq!(
+            block_on(other.inspect_operation(&key, operation)).unwrap(),
+            None
+        );
+    }
+}
+
+#[test]
 fn fallback_operation_ids_are_shared_and_monotonic_across_session_stores() {
     let campaign = std::sync::Arc::new(LockedBackend::<MemorySaveBackend>::memory_fallback(
         SaveError::PermissionDenied,

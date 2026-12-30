@@ -276,11 +276,6 @@ fn simulate_tick(
     }
     let limits = GameplayLimits::MAX;
     limit(
-        "interaction candidates",
-        limits.max_interaction_candidates,
-        input.interaction.candidates.len(),
-    )?;
-    limit(
         "mutations per tick",
         limits.max_mutations_per_tick,
         input.commands.len(),
@@ -301,7 +296,6 @@ fn simulate_tick(
         input.combat.hitboxes.len(),
         input.combat.hurtboxes.len(),
         input.combat.contacts.len(),
-        input.interaction.actors.len(),
     ] {
         limit("frame records", limits.max_records, count)?;
     }

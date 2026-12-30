@@ -170,13 +170,13 @@ fn validate_records(
             }
         }
         let mut expected = BTreeMap::new();
-        let mut exclusive = BTreeSet::new();
+        let mut stack_keys = BTreeSet::new();
         for effect in actor.effects.values() {
             let spec = catalog
                 .effect(&effect.effect_id)
                 .ok_or(GameplayError::InvalidState)?;
-            if let Some(StackingPolicy::ReplaceStrongest { group, .. }) = &spec.stacking
-                && !exclusive.insert(group)
+            if let Some(key) = effects::stack_key(spec, effect.source)
+                && !stack_keys.insert(key)
             {
                 return Err(GameplayError::InvalidState);
             }

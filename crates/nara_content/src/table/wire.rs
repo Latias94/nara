@@ -7,7 +7,7 @@ use nara_reflect::{ComponentCodecError, ComponentValue, SchemaValue};
 
 use super::{
     DataTableAsset, DataTableError, MAX_TABLE_COLUMNS, MAX_TABLE_ROWS, TableColumnSchema,
-    TableFieldType, TableKeyRef,
+    TableFieldType,
     asset::Row,
     schema::{TableSchema, ValueBudget},
 };
@@ -110,15 +110,12 @@ impl DataTableAsset {
                 cells.push(value);
             }
             let key = schema
-                .resolve_cell(&cells, schema.primary)
-                .and_then(TableKeyRef::from_value)
+                .resolve_key(&cells)
                 .ok_or(Invalid("row is missing its primary key"))?;
-            if rows.last().is_some_and(|row| {
-                schema
-                    .resolve_cell(row, schema.primary)
-                    .and_then(TableKeyRef::from_value)
-                    >= Some(key)
-            }) {
+            if rows
+                .last()
+                .is_some_and(|row| schema.resolve_key(row) >= Some(key))
+            {
                 return Err(Invalid("rows must be sorted by unique primary keys"));
             }
             rows.push(cells.into_boxed_slice());
@@ -130,7 +127,7 @@ impl DataTableAsset {
     }
 }
 
-#[cfg(feature = "authoring")]
+#[cfg(any(feature = "authoring", all(test, feature = "runtime")))]
 pub(super) fn hash_schema(schema: &TableSchema) -> Result<[u8; 32]> {
     let mut writer = Writer::default();
     writer.schema(schema)?;

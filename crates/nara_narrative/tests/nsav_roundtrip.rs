@@ -748,6 +748,54 @@ fn corrupt_snapshots_rejected_by_validate_reconcile_and_quest_restore() {
 }
 
 #[test]
+fn pending_command_migration_requires_the_same_payload_and_destination() {
+    let graph = dialogue_v1();
+    let mut bb = NarrativeBlackboard::new();
+    let mut session = DialogueSession::start(product_ref(91), &graph);
+    session.step(&graph, &mut bb).unwrap();
+    session.step(&graph, &mut bb).unwrap();
+    session.select_choice(&graph, "bypass").unwrap();
+    session.step(&graph, &mut bb).unwrap();
+    let original = session.to_snapshot();
+    let mut nodes = graph.nodes().to_vec();
+    for node in &mut nodes {
+        if let DialogueNodeKind::Command { command, .. } = &mut node.kind {
+            *command = NarrativeCommand::new("unlock_airlock").with_arg("bay", 4_i64);
+        }
+    }
+    let changed = DialogueGraphAsset::new("airlock.talk", "intro", nodes).unwrap();
+    for incompatible in [changed, dialogue_v3_deleted_node()] {
+        assert!(matches!(
+            session.reconcile_graph(
+                &incompatible,
+                &bb,
+                ContentMismatchPolicy::ResumeIfNodeExists
+            ),
+            Err(NarrativeRestoreError::IncompatibleWaitState { .. })
+        ));
+        assert_eq!(session.to_snapshot(), original);
+    }
+
+    let compatible = dialogue_v2_shifted_indices();
+    let (migrated, _) = DialogueSession::from_snapshot(
+        &original,
+        &compatible,
+        &bb,
+        ContentMismatchPolicy::ResumeIfNodeExists,
+    )
+    .unwrap();
+    let saved =
+        NarrativeSnapshot::capture(&bb, Some(&migrated), &QuestTracker::new(), vec![]).unwrap();
+    let (restored, outcome) = saved
+        .restore_dialogue(&compatible, ContentMismatchPolicy::Error)
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome, ReconcileOutcome::ExactMatch);
+    assert_eq!(restored, migrated);
+    assert_eq!(restored.pending_commands(), session.pending_commands());
+}
+
+#[test]
 fn resume_if_node_exists_reevaluates_choice_conditions_against_blackboard() {
     let graph_ref = product_ref(40);
     let graph_v1 = dialogue_v1();

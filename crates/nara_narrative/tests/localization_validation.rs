@@ -38,6 +38,54 @@ fn asset_ref() -> AssetProductRef {
 }
 
 #[test]
+fn strict_dialogue_formatting_tracks_fallback_and_signature_revisions() {
+    let mut loc = Localization::new(locale("fr-CA"), locale("en"));
+    loc.register_catalog(catalog(
+        "en",
+        &[],
+        &[
+            ("speaker", LocEntry::Text("Pilot".into())),
+            ("line", LocEntry::Text("Hello {name}".into())),
+        ],
+    ));
+    let line = nara_narrative::DialogueStepOutcome::Line {
+        node_id: "intro".into(),
+        speaker_key: Some("speaker".into()),
+        text_key: "line".into(),
+        resolved_args: BTreeMap::from([("name".into(), NarrativeValue::Text("Ada".into()))]),
+        plural_count: None,
+    };
+    let render =
+        |loc: &Localization| format_dialogue_outcome(loc, &line, &NarrativeBoolFormat::Literal);
+    let original = render(&loc).unwrap();
+    assert!(
+        matches!(&original, Some(FormattedDialogueOutput::Line {text, ..}) if text == "Hello Ada")
+    );
+    loc.register_catalog(catalog(
+        "fr",
+        &[],
+        &[("line", LocEntry::Text("Bonjour {other}".into()))],
+    ));
+    let expected_error = loc
+        .validate_template_call("line", &[("name", LocArg::Str("Ada"))], None)
+        .unwrap_err();
+    assert_eq!(
+        render(&loc),
+        Err(nara_narrative::NarrativeLocError::Template(expected_error))
+    );
+    loc.register_catalog(catalog(
+        "fr",
+        &[],
+        &[("line", LocEntry::Text("Bonjour {name}".into()))],
+    ));
+    assert!(
+        matches!(render(&loc).unwrap(), Some(FormattedDialogueOutput::Line { speaker: Some(speaker), text, .. }) if speaker == "Pilot" && text == "Bonjour Ada")
+    );
+    assert!(loc.unload_locale(&locale("fr")));
+    assert_eq!(render(&loc).unwrap(), original);
+}
+
+#[test]
 fn catches_placeholder_mismatches_even_with_100_percent_key_coverage() {
     let graph = DialogueGraphAsset::new(
         "loc.test",
