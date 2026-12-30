@@ -24,6 +24,14 @@ fn coverage_is_unique_sorted_and_uses_fallback_faces() {
     );
 }
 
+#[test]
+fn visible_format_signs_need_glyphs_but_default_ignorables_do_not() {
+    let report =
+        DeliveryImporters::audit_font_corpus_coverage(&[], "\u{0600}\u{034f}\u{2065}\u{e0fff}");
+    assert_eq!(report.total_unique, 1);
+    assert_eq!(report.missing, ['\u{0600}']);
+}
+
 // Two independent directory entries can share the same SFNT data.
 fn collection() -> Vec<u8> {
     let mut bytes = b"ttcf\0\x01\0\0\0\0\0\x02\0\0\0\x14\0\0\0\x14".to_vec();

@@ -366,9 +366,12 @@ impl NarrativeSnapshot {
             });
         }
         let mut seen_catalogs = BTreeSet::new();
+        let mut seen_products = BTreeSet::new();
         for record in &self.quest_catalogs {
             validate_identifier(&record.catalog_id, "snapshot catalog_id")?;
-            if !seen_catalogs.insert(record.catalog_id.as_str()) {
+            if !seen_catalogs.insert(record.catalog_id.as_str())
+                || !seen_products.insert(record.catalog)
+            {
                 return Err(NarrativeSnapshotError::DuplicateCatalogRecord {
                     catalog_id: record.catalog_id.clone(),
                 });
@@ -403,12 +406,6 @@ impl NarrativeSnapshot {
         policy: ContentMismatchPolicy,
     ) -> Result<(QuestTracker, Vec<CatalogReconcileOutcome>), NarrativeRestoreError> {
         self.validate()?;
-        if catalogs.len() > MAX_CATALOG_RECORDS {
-            return Err(NarrativeSnapshotError::TooManyCatalogRecords {
-                actual: catalogs.len(),
-            }
-            .into());
-        }
         let mut catalog_ids = BTreeSet::new();
         let mut quest_ids = BTreeSet::new();
         for &catalog in catalogs {

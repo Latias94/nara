@@ -58,7 +58,11 @@ pub(super) fn parse(bytes: &[u8]) -> Result<BitmapFontMetrics> {
     let mut file = Reader(bytes.strip_prefix(b"BMF\x03").ok_or(Error::Malformed)?);
     let mut info = file.block(1)?;
     let size = info.i16()?;
-    info.take::<12>()?; // style, charset, stretch, AA, padding, spacing, outline
+    let [flags, charset] = info.take()?;
+    if flags & 0x04 == 0 || charset != 0 {
+        return Err(Error::UnsupportedEncoding);
+    }
+    info.take::<10>()?; // stretch, AA, padding, spacing, outline
     let face = info.name()?;
     info.end()?;
     let mut common = file.block(2)?;

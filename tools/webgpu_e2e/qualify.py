@@ -77,7 +77,9 @@ def generate_project(project: Path, scenario: str):
         )
         for region in ("SC", "JP"):
             shutil.copy2(REPO / f"reference-game/assets/fonts/NotoSans{region}-Callsign.otf", project / "src")
-        shutil.copy2(ui / "assets/fret-ui-app/fonts/JetBrainsMonoVariable.ttf", project / "src")
+        shutil.copy2(ui / "assets/FiraSans-Regular.ttf", project / "src")
+        for face in ("JetBrainsMonoVariable.ttf", "InterVariable.ttf"):
+            shutil.copy2(ui / "assets/fret-ui-app/fonts" / face, project / "src")
     if scenario == "waves_10b_10e":
         render_frame = json.dumps((REPO / "crates/nara_render_frame").as_posix(), ensure_ascii=False)
         extra_dependencies += (

@@ -17,6 +17,7 @@ const MAX_STRING: usize = 4096;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BmFontError {
     Malformed,
+    UnsupportedEncoding,
     Field(&'static str),
     Limit(&'static str),
     Duplicate(&'static str),
@@ -31,6 +32,7 @@ impl std::fmt::Display for BmFontError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Malformed => f.write_str("invalid BMFont structure or encoding"),
+            Self::UnsupportedEncoding => f.write_str("BMFont requires Unicode character IDs"),
             Self::Field(key) => write!(f, "missing or invalid BMFont field {key}"),
             Self::Limit(key) => write!(f, "BMFont limit exceeded for {key}"),
             Self::Duplicate(key) => write!(f, "duplicate BMFont {key}"),
@@ -102,6 +104,8 @@ pub struct BitmapFontMetrics {
     pub channels: [BmFontChannel; 4],
     /// Indexed by contiguous page ID.
     pub pages: Vec<BmFontPage>,
+    /// AngelCode's default glyph (ID -1), separate from Unicode scalars.
+    pub missing_glyph: Option<BmFontGlyph>,
     pub glyphs: BTreeMap<u32, BmFontGlyph>,
     pub kernings: BTreeMap<(u32, u32), i16>,
 }
@@ -190,6 +194,7 @@ impl BitmapFontMetrics {
                 blue.try_into()?,
             ],
             pages: Vec::new(),
+            missing_glyph: None,
             glyphs: BTreeMap::new(),
             kernings: BTreeMap::new(),
         })
@@ -215,7 +220,9 @@ impl BitmapFontMetrics {
     }
 
     fn glyph(&mut self, glyph: BmFontGlyph) -> Result<()> {
-        scalar(glyph.id)?;
+        if glyph.id != u32::MAX {
+            scalar(glyph.id)?;
+        }
         if usize::from(glyph.page) >= self.pages.len() {
             return Err(Error::Field("page"));
         }
@@ -233,7 +240,12 @@ impl BitmapFontMetrics {
         {
             return Err(Error::Bounds(glyph.id));
         }
-        if self.glyphs.insert(glyph.id, glyph).is_some() {
+        let previous = if glyph.id == u32::MAX {
+            self.missing_glyph.replace(glyph)
+        } else {
+            self.glyphs.insert(glyph.id, glyph)
+        };
+        if previous.is_some() {
             return Err(Error::Duplicate("glyph"));
         }
         Ok(())

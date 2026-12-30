@@ -468,6 +468,7 @@ async function qualifyWave11({ evaluate, sample, wait, screenshot }, filename, r
 }
 
 async function qualifyFont({ evaluate, sample, wait, screenshot }, args, report) {
+  let initialImage;
   const capture = async (filename, switched) => {
     const state = await wait(({ gpu, font_phase0: font }) =>
       (font.settled && font.locale_switched === switched || gpu.lastPresented === FONT_FRAME_LIMIT) &&
@@ -476,7 +477,8 @@ async function qualifyFont({ evaluate, sample, wait, screenshot }, args, report)
     assert.ok(state.font_phase0.settled, "Font convergence exceeded the frame limit");
     const image = await screenshot(filename);
     assert.equal((await sample()).gpu.lastPresented, frame, "Font frame advanced during screenshot");
-    const pixels = fontPixels(image);
+    const pixels = fontPixels(image, initialImage);
+    if (!switched) initialImage = image;
     report.pixels[switched ? "after" : "before"] = pixels;
     verifyFontPixels(pixels);
     return frame;

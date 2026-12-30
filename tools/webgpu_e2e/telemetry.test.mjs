@@ -112,7 +112,8 @@ test("font qualification requires actual throttling, two settled presentations a
     device.queue.submit([]);
     await proof.mapAsync(1);
     proof.getMappedRange();
-    const panel = { locale: frame < 2 ? "ja-JP" : "zh-Hans", namespace: "1", revision: "2", glyphs: 12,
+    const panel = { locale: frame < 2 ? "ja-JP" : "zh-Hans", namespace: "1", revision: frame < 2 ? "2" : "3",
+      face_signature: frame < 2 ? "Fira Sans" : "Inter Variable", glyphs: 12,
       draws: 2, rasters: 1, has_deferred_glyphs: false, pending: 0, pressure: "None" };
     api.fontPanel("screen", frame ? panel : { ...panel, has_deferred_glyphs: true, pending: 9, pressure: "WorkQuota" });
     api.fontPanel("world", { ...panel, namespace: "2" });
@@ -127,6 +128,14 @@ test("font qualification requires actual throttling, two settled presentations a
     (s) => { s.gpu.frames[0].screen.pressure = "None"; },
     (s) => { s.gpu.frames[1].screen.revision = "3"; },
     (s) => { s.gpu.frames[2].world.namespace = "3"; },
+    (s) => { s.gpu.frames[2].screen.revision = "2"; },
+    (s) => { s.gpu.frames[2].world.face_signature = "Fira Sans"; },
+    (s) => {
+      for (const name of ["screen", "world"]) {
+        s.gpu.frames[2][name] = { ...s.gpu.frames[1][name], locale: "zh-Hans" };
+        s.font_phase0.face_signatures[name] = "Fira Sans";
+      }
+    },
     (s) => { s.gpu.frames[2].world.glyphs = 0; },
     (s) => { s.gpu.frames[2].screen.has_deferred_glyphs = true; },
     (s) => { s.gpu.frames[2].proofVerified = false; },
@@ -138,27 +147,57 @@ test("font qualification requires actual throttling, two settled presentations a
   }
 });
 
-test("font pixel checks reject blank panels and solid foreground blocks on either side", () => {
+test("font pixels require multi-row strokes and a changed title on each panel", () => {
   const image = { width: 1280, height: 720, channels: 3, data: Buffer.alloc(1280 * 720 * 3) };
-  const paint = (left, step) => {
-    for (let y = 270; y < 405; y++) {
-      for (let x = left; x < left + 160; x += step) {
-        const i = (y * image.width + x) * 3;
-        image.data.fill(255, i, i + 3);
-      }
+  const rect = (left, top, width, height, value = 255) => {
+    for (let y = top; y < top + height; y++) {
+      const i = (y * image.width + left) * 3;
+      image.data.fill(value, i, i + width * 3);
     }
   };
-  paint(150, 4);
+  // Seven-row bitmap letters with stems, diagonals and crossbars.
+  const letters = [
+    ["10001", "11001", "11001", "10101", "10011", "10011", "10001"],
+    ["01110", "10001", "10001", "11111", "10001", "10001", "10001"],
+    ["11110", "10001", "10001", "11110", "10100", "10010", "10001"],
+  ];
+  const line = (left, top, scale) => {
+    for (let n = 0; n < 9; n++) {
+      letters[n % letters.length].forEach((row, y) => {
+        for (let x = 0; x < row.length; x++) {
+          if (row[x] === "1") rect(left + (n * 6 + x) * scale, top + y * scale, scale, scale);
+        }
+      });
+    }
+  };
+  const panel = (left) => {
+    line(left, 270, 3);
+    line(left, 315, 5);
+    line(left, 375, 4);
+  };
+  panel(150);
   assert.throws(() => verifyFontPixels(fontPixels(image)), /world/);
-  paint(750, 4);
+  panel(750);
   assert.throws(() => verifyFontPixels(fontPixels(image)), /keycap/);
-  for (let y = 433; y < 443; y++) {
-    const i = (y * image.width + 190) * 3;
-    image.data.fill(255, i, i + 30);
-  }
+  rect(190, 433, 10, 10);
   verifyFontPixels(fontPixels(image));
-  paint(150, 1);
-  assert.throws(() => verifyFontPixels(fontPixels(image)), /screen/);
+  const before = structuredClone(image);
+  assert.throws(() => verifyFontPixels(fontPixels(image, before)), /screen unchanged title/);
+  for (const left of [150, 750]) {
+    rect(left, 315, 270, 35, 0);
+    line(left, 315, 4);
+    if (left === 150) assert.throws(() => verifyFontPixels(fontPixels(image, before)), /world unchanged title/);
+  }
+  verifyFontPixels(fontPixels(image, before));
+  for (const [left, name] of [[150, "screen"], [750, "world"]]) {
+    rect(left, 265, 270, 152, 0);
+    for (let x = left; x < left + 160; x += 4) rect(x, 270, 1, 135);
+    assert.throws(() => verifyFontPixels(fontPixels(image)), new RegExp(name));
+    rect(left, 270, 160, 135);
+    assert.throws(() => verifyFontPixels(fontPixels(image)), new RegExp(name));
+    rect(left, 265, 270, 152, 0);
+    panel(left);
+  }
 });
 
 async function submitProof(marker) {

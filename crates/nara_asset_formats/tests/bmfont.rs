@@ -27,9 +27,14 @@ fn block(data: &mut Vec<u8>, id: u8, bytes: &[u8]) {
 }
 
 fn binary() -> Vec<u8> {
+    binary_with_missing(0)
+}
+
+fn binary_with_missing(count: usize) -> Vec<u8> {
     let mut data = b"BMF\x03".to_vec();
     let mut info = vec![0; 14];
     info[..2].copy_from_slice(&(-16i16).to_le_bytes());
+    info[2] = 0x04; // Unicode
     info.extend(b"Test \"A\" & B\0");
     block(&mut data, 1, &info);
     block(
@@ -38,13 +43,15 @@ fn binary() -> Vec<u8> {
         &[20, 0, 15, 0, 64, 0, 32, 0, 1, 0, 128, 0, 1, 2, 4],
     );
     block(&mut data, 3, b"sprite 0.png\0");
-    block(
-        &mut data,
-        4,
-        &[
-            65, 0, 0, 0, 8, 0, 4, 0, 16, 0, 8, 0, 254, 255, 3, 0, 14, 0, 0, 8,
-        ],
-    );
+    let mut glyph = [
+        65, 0, 0, 0, 8, 0, 4, 0, 16, 0, 8, 0, 254, 255, 3, 0, 14, 0, 0, 8,
+    ];
+    let mut glyphs = glyph.to_vec();
+    glyph[..4].fill(0xff);
+    for _ in 0..count {
+        glyphs.extend(glyph);
+    }
+    block(&mut data, 4, &glyphs);
     block(&mut data, 5, &[65, 0, 0, 0, 65, 0, 0, 0, 254, 255]);
     data
 }
@@ -65,6 +72,71 @@ fn all_encodings_produce_identical_metrics_and_coordinates() {
     assert_eq!(metrics.glyph_bearing_y_up(a), [-2., 12.]);
     assert_eq!(metrics.uv_rect(a), [0.125, 0.125, 0.375, 0.375]);
     assert_eq!(metrics.kernings[&(65, 65)], -2);
+}
+
+#[test]
+fn missing_glyph_is_separate_and_validated_in_every_encoding() {
+    let row = TEXT.lines().find(|s| s.starts_with("char ")).unwrap();
+    let missing_row = row.replace("id=65", "id=-1");
+    let xml_row = &XML[XML.find("<char ").unwrap()..XML.find("</chars>").unwrap()];
+    let missing_xml = xml_row.replace("id=\"65\"", "id=\"-1\"");
+    let mut expected = parse_bmfont(TEXT.as_bytes()).unwrap();
+    let mut missing = expected.glyphs[&65];
+    missing.id = u32::MAX;
+    expected.missing_glyph = Some(missing);
+    for count in 1..=2 {
+        let text = TEXT
+            .replace("chars count=1", &format!("chars count={}", count + 1))
+            .replace(
+                row,
+                &format!("{row}{}", format!("\n{missing_row}").repeat(count)),
+            );
+        let xml = XML
+            .replace(
+                "<chars count=\"1\"",
+                &format!("<chars count=\"{}\"", count + 1),
+            )
+            .replace(
+                "</chars>",
+                &format!("{}</chars>", missing_xml.repeat(count)),
+            );
+        let data = binary_with_missing(count);
+        for input in [text.as_bytes(), xml.as_bytes(), &data] {
+            if count == 2 {
+                assert_eq!(parse_bmfont(input), Err(BmFontError::Duplicate("glyph")));
+            } else {
+                assert_eq!(parse_bmfont(input).unwrap(), expected);
+            }
+        }
+    }
+    for (old, new) in [("page=0", "page=1"), ("chnl=8", "chnl=16"), ("x=8", "x=64")] {
+        assert!(parse_bmfont(TEXT.replace("id=65", "id=-1").replace(old, new).as_bytes()).is_err());
+    }
+}
+
+#[test]
+fn legacy_character_sets_are_rejected_in_every_encoding() {
+    for (unicode, charset) in [(0, 0), (0, 128), (1, 128)] {
+        let name = if charset == 0 { "" } else { "SHIFTJIS" };
+        let text = TEXT.replace(
+            "charset=\"\" unicode=1",
+            &format!("charset=\"{name}\" unicode={unicode}"),
+        );
+        let xml = XML.replace(
+            "<info ",
+            &format!("<info charset='{name}' unicode='{unicode}' "),
+        );
+        let mut data = binary();
+        data[11] = unicode << 2;
+        data[12] = charset;
+        for input in [text.as_bytes(), xml.as_bytes(), &data] {
+            assert_eq!(parse_bmfont(input), Err(BmFontError::UnsupportedEncoding));
+        }
+    }
+    assert_eq!(
+        parse_bmfont(XML.replace("<info ", "<info charset='ANSI' ").as_bytes()),
+        Err(BmFontError::UnsupportedEncoding)
+    );
 }
 
 #[test]
@@ -147,6 +219,9 @@ fn rejects_invalid_fields_counts_and_unicode() {
         ("page=0", "page=1"),
         ("id=65", "id=1114112"),
         ("id=65", "id=55296"),
+        ("id=65", "id=-2"),
+        ("id=65", "id=4294967295"),
+        ("unicode=1", "unicode=2"),
         ("first=65", "first=1114112"),
         ("x=8", "x=65535"),
         ("height=8", "height=29"),

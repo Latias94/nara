@@ -129,6 +129,37 @@ fn catalog_binding_is_transactional_and_quest_ids_are_global() {
 }
 
 #[test]
+fn renaming_a_bound_product_cannot_corrupt_a_snapshot() {
+    let mut state = NarrativeState::new();
+    let product = product_ref(1);
+    let catalog = reactor_quests();
+    state.register_quest_catalog(product, &catalog).unwrap();
+    let mut saved = state.capture_snapshot().unwrap();
+    let renamed = QuestCatalogAsset::new("renamed", vec![]).unwrap();
+    assert!(matches!(
+        state.register_quest_catalog(product, &renamed),
+        Err(QuestError::CatalogMismatch { .. })
+    ));
+    assert_eq!(state.capture_snapshot().unwrap(), saved);
+    let mut restored = NarrativeState::new();
+    restored
+        .restore_snapshot(&saved, None, &[&catalog], ContentMismatchPolicy::Error)
+        .unwrap();
+    assert_eq!(restored, state);
+    saved
+        .quest_catalogs
+        .push(nara_narrative::QuestCatalogRecord {
+            catalog_id: renamed.catalog_id().into(),
+            catalog: product,
+            content_digest: renamed.content_digest(),
+        });
+    assert!(matches!(
+        saved.validate(),
+        Err(nara_narrative::NarrativeSnapshotError::DuplicateCatalogRecord { .. })
+    ));
+}
+
+#[test]
 fn catalog_limit_allows_idempotent_registration_and_preserves_a_valid_save() {
     let mut state = NarrativeState::new();
     for i in 0..MAX_CATALOG_RECORDS {

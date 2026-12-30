@@ -611,12 +611,26 @@ pub enum QuestError {
 struct ScanBudget(usize);
 
 impl ScanBudget {
-    fn charge(&mut self, visits: usize) -> Result<(), QuestError> {
+    fn charge(&mut self) -> Result<(), QuestError> {
         self.0 = self
             .0
-            .checked_sub(visits)
+            .checked_sub(1)
             .ok_or(QuestError::ScanBudgetExceeded)?;
         Ok(())
+    }
+
+    fn all<T>(
+        &mut self,
+        items: &[T],
+        mut predicate: impl FnMut(&T) -> bool,
+    ) -> Result<bool, QuestError> {
+        for item in items {
+            self.charge()?;
+            if !predicate(item) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn condition(
@@ -626,7 +640,7 @@ impl ScanBudget {
         default: bool,
     ) -> Result<bool, QuestError> {
         match condition {
-            Some(condition) => condition.try_evaluate(blackboard, || self.charge(1)),
+            Some(condition) => condition.try_evaluate(blackboard, || self.charge()),
             None => Ok(default),
         }
     }
@@ -826,7 +840,7 @@ impl QuestTracker {
             loop {
                 let mut changed = false;
                 for quest in catalog.quests() {
-                    scans.charge(1)?;
+                    scans.charge()?;
                     let current_state = self.state(&quest.quest_id).clone();
                     match current_state {
                         QuestState::Completed | QuestState::Failed => continue,
@@ -834,8 +848,7 @@ impl QuestTracker {
                             if !quest.auto_start {
                                 continue;
                             }
-                            scans.charge(quest.prerequisites.len())?;
-                            if !self.prerequisites_met(quest)
+                            if !scans.all(&quest.prerequisites, |id| self.is_completed(id))?
                                 || !scans.condition(
                                     quest.start_condition.as_ref(),
                                     blackboard,
@@ -877,12 +890,11 @@ impl QuestTracker {
                                 });
                             };
                             let stage = &quest.stages[stage_idx];
-                            // Reserve both the progress and completion passes up front.
-                            scans.charge(2 * stage.objectives.len())?;
 
                             // 1. Sync blackboard-driven objective progress deterministically.
                             let mut progress_updated = false;
                             for obj in &stage.objectives {
+                                scans.charge()?;
                                 if let Some(key) = &obj.progress_key
                                     && let Some(val) = blackboard.get_int(key)
                                 {
@@ -935,9 +947,9 @@ impl QuestTracker {
                             }
 
                             // 3. Stage completion check.
-                            let all_objectives_done = stage.objectives.iter().all(|obj| {
+                            let all_objectives_done = scans.all(&stage.objectives, |obj| {
                                 *progress.get(&obj.objective_id).unwrap_or(&0) >= obj.target_count
-                            });
+                            })?;
                             if !all_objectives_done
                                 || !scans.condition(
                                     stage.completion_condition.as_ref(),

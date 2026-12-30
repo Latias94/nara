@@ -2,7 +2,7 @@
 //! clocks align and every conditional branch succeeds. A persistent child
 //! starts a new tick of work, while an instant child runs in its parent's tick.
 use crate::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Default)]
 struct Expansion {
@@ -23,8 +23,8 @@ impl Expansion {
             // timers expire later, so reserve the larger of those two bounds.
             self.expiry = self.expiry.max(change.saturating_add(self.apply));
         }
-        // The expired instance frees at least its own record before spawning.
-        self.records = self.records.max(1).saturating_add(spec.grants.len());
+        // Detach removes this instance and all its grants before spawning children.
+        self.records = self.records.max(instance_records(spec));
         self
     }
 
@@ -67,14 +67,24 @@ fn periodic(spec: &GameplayEffectSpec, stacks: usize) -> usize {
 
 // Apply and detach each charge one operation, all grants, and at most one
 // recomputed write per modified attribute, irrespective of stack count.
-fn change(spec: &GameplayEffectSpec, attributes: usize) -> usize {
-    1 + spec.grants.len() + spec.modifiers.len().min(attributes)
+fn change(spec: &GameplayEffectSpec) -> usize {
+    let attributes = spec
+        .modifiers
+        .iter()
+        .map(|m| &m.attribute_id)
+        .collect::<BTreeSet<_>>();
+    1 + spec.grants.len() + attributes.len()
+}
+
+fn instance_records(spec: &GameplayEffectSpec) -> usize {
+    // Repeated grants increment a single (tag, instance) entry.
+    1 + spec.grants.iter().collect::<BTreeSet<_>>().len()
 }
 
 #[derive(Default)]
 struct Costs<'a> {
     memo: BTreeMap<&'a EffectId, Expansion>,
-    groups: Option<BTreeMap<&'a str, usize>>,
+    groups: Option<BTreeMap<&'a str, BTreeMap<i32, usize>>>,
     pending: Vec<(&'a GameplayEffectSpec, bool)>,
 }
 
@@ -84,21 +94,32 @@ impl<'a> Costs<'a> {
         catalog: &'a GameplayCatalogSpec,
         spec: &GameplayEffectSpec,
     ) -> usize {
-        let Some(StackingPolicy::ReplaceStrongest { group, .. }) = &spec.stacking else {
+        let Some(StackingPolicy::ReplaceStrongest { group, strength }) = &spec.stacking else {
             return 0;
         };
-        // A replacement can detach an incumbent, but never runs its expiry chain.
         let groups = self.groups.get_or_insert_with(|| {
             let mut groups = BTreeMap::new();
             for other in &catalog.effects {
-                if let Some(StackingPolicy::ReplaceStrongest { group, .. }) = &other.stacking {
-                    let cost = groups.entry(group.as_str()).or_insert(0usize);
-                    *cost = (*cost).max(change(other, catalog.attributes.len()));
+                if let Some(StackingPolicy::ReplaceStrongest { group, strength }) = &other.stacking
+                {
+                    let members = groups.entry(group.as_str()).or_insert_with(BTreeMap::new);
+                    let cost = members.entry(*strength).or_insert(0usize);
+                    *cost = (*cost).max(change(other));
+                }
+            }
+            // Equal strength keeps the incumbent. Each entry reserves only the
+            // most expensive detach among strictly weaker members of its group.
+            for members in groups.values_mut() {
+                let mut weaker = 0;
+                for cost in members.values_mut() {
+                    let next = weaker.max(*cost);
+                    *cost = weaker;
+                    weaker = next;
                 }
             }
             groups
         });
-        groups[group.as_str()]
+        groups[group.as_str()][strength]
     }
 
     // The catalog is acyclic but may contain arbitrarily long deferred chains.
@@ -125,7 +146,7 @@ impl<'a> Costs<'a> {
             for id in &spec.on_expire {
                 cost.add(self.memo[id]);
             }
-            let change = change(spec, catalog.attributes.len());
+            let change = change(spec);
             let apply = change.saturating_add(spec.on_apply.len());
             if spec.duration == EffectDuration::Instant {
                 cost.apply = cost.apply.saturating_add(apply);
@@ -190,13 +211,13 @@ pub(crate) fn check_pending(
             let stacks = effect.stacks.get() as usize;
             let mut cost = if spec.on_expire.is_empty() || spec.duration == EffectDuration::Infinite
             {
-                Expansion::default().persistent(spec, change(spec, catalog.attributes.len()))
+                Expansion::default().persistent(spec, change(spec))
             } else {
                 costs.expansion(catalog, spec)?
             };
             cost.reserve_stacks(spec, stacks);
             // The current instance and grants are already in the record count.
-            cost.records = cost.records.saturating_sub(1 + spec.grants.len());
+            cost.records = cost.records.saturating_sub(instance_records(spec));
             total.add(cost);
             total.check_scheduled(limits)?;
             sim::limit("state records", limits.max_records, total.records)?;

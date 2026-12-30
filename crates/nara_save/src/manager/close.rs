@@ -41,11 +41,11 @@ impl<T: Schema, B: ManagedBackend> ManagedSaveSlot<T, B> {
         if self.has_active_task() {
             return SaveCloseOutcome::Pending;
         }
-        if self
-            .idle
-            .as_ref()
-            .is_some_and(session::Session::indeterminate)
-        {
+        // Without a worker or an idle session, no queued request can make progress.
+        let Some(session) = &self.idle else {
+            return SaveCloseOutcome::Rejected;
+        };
+        if session.indeterminate() {
             return SaveCloseOutcome::Indeterminate;
         }
         if self.queued.is_none() && matches!(self.request_state(), SaveRequestState::Rejected(_)) {

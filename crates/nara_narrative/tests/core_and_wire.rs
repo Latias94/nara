@@ -1087,6 +1087,56 @@ fn static_constant_branch_conditions_cannot_bypass_termination_check() {
 }
 
 #[test]
+fn loaded_catalogs_can_outnumber_saved_records() {
+    let catalogs: Vec<_> = (0..=nara_narrative::MAX_CATALOG_RECORDS)
+        .map(|i| QuestCatalogAsset::new(format!("catalog_{i}"), vec![]).unwrap())
+        .collect();
+    let (tracker, outcomes) = nara_narrative::NarrativeSnapshot::default()
+        .restore_quest_tracker(
+            &catalogs.iter().collect::<Vec<_>>(),
+            nara_narrative::ContentMismatchPolicy::Error,
+        )
+        .unwrap();
+    assert!(tracker.states().is_empty());
+    assert_eq!(outcomes.len(), 257);
+}
+
+#[test]
+fn short_circuited_prerequisites_leave_room_for_a_full_stage_cascade() {
+    let mut template = sample_quest_catalog().quests()[0].clone();
+    template.prerequisites.clear();
+    let mut defs = Vec::new();
+    for i in 0..32 {
+        let mut gate = template.clone();
+        gate.quest_id = format!("gate_{i}");
+        gate.auto_start = false;
+        defs.push(gate);
+    }
+    let prerequisites: Vec<_> = defs.iter().map(|q| q.quest_id.clone()).collect();
+    for i in 0..128 {
+        let mut blocked = template.clone();
+        blocked.quest_id = format!("blocked_{i}");
+        blocked.prerequisites = prerequisites.clone();
+        defs.push(blocked);
+    }
+    let stage = template.stages[0].clone();
+    template.stages = (0..64)
+        .map(|i| QuestStageDef {
+            stage_id: format!("stage_{i}"),
+            ..stage.clone()
+        })
+        .collect();
+    defs.push(template);
+    let catalog = QuestCatalogAsset::new("scan", defs).unwrap();
+    let mut tracker = QuestTracker::new();
+    let mut bb = NarrativeBlackboard::new();
+    bb.set("airlock_reached", 1_i64).unwrap();
+    tracker.evaluate(&catalog, &mut bb).unwrap();
+    assert!(tracker.is_completed("escape_facility"));
+    assert_eq!(tracker.states().len(), 1);
+}
+
+#[test]
 fn scan_budget_bounds_idle_quests_and_nested_conditions_and_rolls_back() {
     // Sorted quests depend on their successor, so only one more can start per cascade.
     let mut template = sample_quest_catalog().quests()[0].clone();

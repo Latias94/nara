@@ -154,11 +154,12 @@ export function countPixels(image, left, top, right, bottom, matches) {
   return count;
 }
 
-export function fontPixels(image) {
-  // Stay inside the two panels, away from borders. Count horizontal ink transitions
-  // as well as bright and dark pixels so a solid rectangle cannot stand in for text.
+export function fontPixels(image, before) {
+  // Stay inside the panels. Track transitions along both axes and count distinct
+  // nonempty row widths per line, excluding padding around the text.
   function strokes(left) {
-    let foreground = 0, background = 0, edges = 0;
+    let foreground = 0, background = 0, hEdges = 0, vEdges = 0;
+    const previous = new Uint8Array(390);
     for (let y = 245; y < 475; y++) {
       let ink = false;
       for (let x = left; x < left + 390; x++) {
@@ -166,13 +167,32 @@ export function fontPixels(image) {
         const luma = (image.data[i] + 2 * image.data[i + 1] + image.data[i + 2]) / 4;
         if (luma >= 160) foreground++;
         if (luma <= 90) background++;
-        if (ink !== (luma >= 128)) edges++;
+        if (ink !== (luma >= 128)) hEdges++;
         ink = luma >= 128;
+        if (y > 245 && Boolean(previous[x - left]) !== ink) vEdges++;
+        previous[x - left] = Number(ink);
       }
     }
-    const line = (top, bottom) => countPixels(image, left, top, left + 290, bottom, (_, g) => g > 140);
-    return { foreground, background, edges,
-      mono: line(265, 300), latin: line(305, 365), cjk: line(370, 417) };
+    const rowProfiles = [];
+    let latinChanged = before ? 0 : undefined;
+    function line(top, bottom, title = false) {
+      const widths = new Set();
+      let total = 0;
+      for (let y = top; y < bottom; y++) {
+        let width = 0;
+        for (let x = left; x < left + 290; x++) {
+          const ink = image.data[rgbOffset(image, x, y) + 1] > 140;
+          if (ink) width++;
+          if (title && before && ink !== (before.data[rgbOffset(before, x, y) + 1] > 140)) latinChanged++;
+        }
+        if (width) widths.add(width);
+        total += width;
+      }
+      rowProfiles.push(widths.size);
+      return total;
+    }
+    return { foreground, background, hEdges, vEdges,
+      mono: line(265, 300), latin: line(305, 365, true), cjk: line(370, 417), rowProfiles, latinChanged };
   }
   // The generated Enter keycap has a black fill on the blue HUD and a white caption.
   const keycap = (predicate) => countPixels(image, 178, 429, 221, 448, predicate);

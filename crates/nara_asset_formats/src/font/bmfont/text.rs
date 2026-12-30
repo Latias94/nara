@@ -285,6 +285,17 @@ pub(super) fn parse(input: &str) -> Result<BitmapFontMetrics> {
         return Err(Error::Malformed);
     }
     let info = source.leaf("info")?;
+    match info.get("unicode") {
+        Some("0") => return Err(Error::UnsupportedEncoding),
+        Some("1") | None => {}
+        Some(_) => return Err(Error::Field("unicode")),
+    }
+    if info
+        .get("charset")
+        .is_some_and(|name| !name.is_empty() && !name.eq_ignore_ascii_case("unicode"))
+    {
+        return Err(Error::UnsupportedEncoding);
+    }
     let common = source.leaf("common")?;
     let count = common.number("pages")?;
     let mut metrics = BitmapFontMetrics::new(Header {
@@ -320,7 +331,10 @@ pub(super) fn parse(input: &str) -> Result<BitmapFontMetrics> {
     source.close("pages")?;
     source.records("chars", "char", MAX_GLYPHS, |row| {
         metrics.glyph(BmFontGlyph {
-            id: row.number("id")?,
+            id: match row.required("id")? {
+                "-1" => u32::MAX,
+                _ => u32::try_from(row.number::<i32>("id")?).map_err(|_| Error::Field("id"))?,
+            },
             x: row.number("x")?,
             y: row.number("y")?,
             width: row.number("width")?,

@@ -621,6 +621,16 @@ impl NarrativeState {
             }
             return Ok(false);
         }
+        if let Some(product) = catalog_ref
+            && self
+                .quest_catalog_digests
+                .values()
+                .any(|&(bound, _)| bound == product)
+        {
+            return Err(QuestError::CatalogMismatch {
+                catalog_id: catalog.catalog_id().into(),
+            });
+        }
         if self.quest_catalog_digests.len() >= MAX_CATALOG_RECORDS {
             return Err(QuestError::CatalogCapacityExceeded);
         }

@@ -111,6 +111,152 @@ fn deferred_children_reserve_their_own_expiry_and_periodic_work() {
     assert_eq!(state, before);
 }
 
+#[test]
+fn finite_chains_reserve_only_the_peak_live_grant_records() {
+    let mut catalog = fanout(0);
+    let timer = catalog.spec.effects.remove(0);
+    catalog.spec.effects = (0..32)
+        .map(|i| GameplayEffectSpec {
+            id: EffectId(format!("stage_{i:02}")),
+            grants: if i == 31 {
+                vec![TagId(1), TagId(2)]
+            } else {
+                vec![TagId(1); 17]
+            },
+            on_expire: if i == 31 {
+                vec![]
+            } else {
+                vec![EffectId(format!("stage_{:02}", i + 1))]
+            },
+            ..timer.clone()
+        })
+        .collect();
+    let mut state = sample_gameplay_state();
+    let actor = *state.actors.keys().next().unwrap();
+    let base = crate::limits::check_record_budget(&state, GameplayLimits::MAX).unwrap();
+    step_tick(
+        &catalog,
+        &mut state,
+        &GameplayTickInput {
+            commands: vec![
+                GameplayCommand::ApplyEffect {
+                    source: actor,
+                    target: actor,
+                    effect_id: "stage_00".into()
+                };
+                128
+            ],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(state.actors[&actor].tags.grants.len(), 128);
+    // Each final stage needs one more record than its predecessor.
+    let mut limits = GameplayLimits {
+        max_records: base + 128 * 3,
+        ..GameplayLimits::MAX
+    };
+    check_state_budgets(&state, &catalog, limits).unwrap();
+    limits.max_records -= 1;
+    assert!(matches!(
+        check_state_budgets(&state, &catalog, limits),
+        Err(GameplayError::LimitExceeded {
+            budget: "state records",
+            ..
+        })
+    ));
+}
+
+fn spawned_children() -> GameplayCatalogAsset {
+    let mut catalog = sample_catalog_asset();
+    let timer = &mut catalog.spec.effects[0];
+    timer.on_apply.clear();
+    timer.duration = EffectDuration::Finite(NonZeroU32::MIN);
+    let child = GameplayEffectSpec {
+        id: "spawn".into(),
+        duration: EffectDuration::Infinite,
+        ..timer.clone()
+    };
+    timer.on_expire = vec![child.id.clone(); 256];
+    catalog.spec.effects.push(child);
+    catalog
+}
+
+#[test]
+fn spawned_modifiers_charge_each_attribute_once() {
+    let mut catalog = spawned_children();
+    let attribute = catalog.spec.attributes.remove(0);
+    for i in 0..32 {
+        catalog.spec.attributes.push(AttributeSpec {
+            id: AttributeId(format!("attr_{i:02}")),
+            ..attribute.clone()
+        });
+    }
+    catalog.spec.effects[1].modifiers = vec![
+        AttributeModifier {
+            attribute_id: catalog.attributes[0].id.clone(),
+            op: ModifierOp::Add,
+            value: GameplayValue::from_raw(-1),
+            priority: 0,
+        };
+        32
+    ];
+    let actor = *sample_gameplay_state().actors.keys().next().unwrap();
+    let mut state = GameplayState::new(catalog.binding());
+    state
+        .actors
+        .insert(actor, GameplayActor::new(actor, &catalog));
+    apply_effect(&catalog, &mut state, actor, actor, &"heal".into()).unwrap();
+    for (modifier, attribute) in catalog.spec.effects[1]
+        .modifiers
+        .iter_mut()
+        .zip(&catalog.spec.attributes)
+    {
+        modifier.attribute_id = attribute.id.clone();
+    }
+    assert!(matches!(
+        check_state_budgets(&state, &catalog, GameplayLimits::MAX),
+        Err(GameplayError::LimitExceeded {
+            budget: "expiration and periodic mutations",
+            actual: 8449,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn spawned_replacements_only_reserve_strictly_weaker_detaches() {
+    let mut catalog = spawned_children();
+    let policy = |strength| {
+        Some(StackingPolicy::ReplaceStrongest {
+            group: "haste".into(),
+            strength,
+        })
+    };
+    let child = &mut catalog.spec.effects[1];
+    child.stacking = policy(10);
+    child.grants = vec![TagId(1); 16];
+    let mut state = sample_gameplay_state();
+    let actor = *state.actors.keys().next().unwrap();
+    apply_effect(&catalog, &mut state, actor, actor, &"heal".into()).unwrap();
+    let mut peer = catalog.effects[1].clone();
+    peer.id = "stronger".into();
+    catalog.spec.effects.push(peer);
+    for strength in [10, 11] {
+        catalog.spec.effects[2].stacking = policy(strength);
+        check_state_budgets(&state, &catalog, GameplayLimits::MAX).unwrap();
+    }
+    catalog.spec.effects[2].stacking = policy(9);
+    assert!(matches!(
+        check_state_budgets(&state, &catalog, GameplayLimits::MAX),
+        Err(GameplayError::LimitExceeded {
+            budget: "expiration and periodic mutations",
+            actual: 8705,
+            ..
+        })
+    ));
+}
+
 fn setup() -> (GameplayCatalogAsset, GameplayState, ActorKey, ActorKey) {
     let mut catalog = sample_catalog_asset();
     let state = sample_gameplay_state();

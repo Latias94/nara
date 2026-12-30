@@ -20,6 +20,8 @@ use super::{boot, canvas};
 
 const SC: &[u8] = include_bytes!("NotoSansSC-Callsign.otf");
 const JP: &[u8] = include_bytes!("NotoSansJP-Callsign.otf");
+const FIRA: &[u8] = include_bytes!("FiraSans-Regular.ttf");
+const INTER: &[u8] = include_bytes!("InterVariable.ttf");
 const MONO: &[u8] = include_bytes!("JetBrainsMonoVariable.ttf");
 
 #[derive(Resource)]
@@ -38,9 +40,9 @@ export function switch_requested() {
 export function report_budget(transfer, decode, resident, staging) {
     globalThis.__nara_e2e?.fontBudget({transfer, decode, resident, staging});
 }
-export function report_panel(name, locale, namespace, revision, glyphs, draws, rasters, deferred, pending, pressure) {
+export function report_panel(name, locale, namespace, revision, face_signature, glyphs, draws, rasters, deferred, pending, pressure) {
     globalThis.__nara_e2e?.fontPanel(name, {locale, namespace: String(namespace), revision: String(revision),
-        glyphs, draws, rasters, has_deferred_glyphs: deferred, pending, pressure});
+        face_signature, glyphs, draws, rasters, has_deferred_glyphs: deferred, pending, pressure});
 }
 "#)]
 extern "C" {
@@ -51,6 +53,7 @@ extern "C" {
         locale: &str,
         namespace: u64,
         revision: u64,
+        face_signature: &str,
         glyphs: usize,
         draws: u32,
         rasters: u32,
@@ -101,17 +104,33 @@ pub async fn nara_segmented_start() -> Result<(), wasm_bindgen::JsValue> {
     .map_err(|error| wasm_bindgen::JsValue::from_str(&error.to_string()))
 }
 
-fn profile(locale: &str) -> UiLanguageProfile {
-    UiLanguageProfile::new(locale)
-        .cjk_fallback_fonts(CjkLocale::Ja, ["Noto Sans JP", "Noto Sans SC"])
-        .cjk_fallback_fonts(CjkLocale::ZhHans, ["Noto Sans SC", "Noto Sans JP"])
+fn apply_profile(doc: &mut UiDocument, locale: &str) -> Result<(), Box<dyn Error>> {
+    let (primary, fallback) = match locale {
+        "ja-JP" => ("Fira Sans", "Inter Variable"),
+        "zh-Hans" => ("Inter Variable", "Fira Sans"),
+        _ => return Err("unexpected fixture locale".into()),
+    };
+    // Bind the title explicitly so the generic sans stack cannot mask the switch.
+    let data = doc.data_mut();
+    let path = data.path("title_font");
+    if !data.set(path, UiValue::Str(primary.into())) {
+        return Err("failed to bind the title face".into());
+    }
+    doc.set_language_profile(
+        UiLanguageProfile::new(locale)
+            .font_family(primary)
+            .fallback_font(fallback)
+            .cjk_fallback_fonts(CjkLocale::Ja, ["Noto Sans JP", "Noto Sans SC"])
+            .cjk_fallback_fonts(CjkLocale::ZhHans, ["Noto Sans SC", "Noto Sans JP"]),
+    )?;
+    Ok(())
 }
 
 fn mount(ui: &mut Ui) -> Result<Panels, Box<dyn Error>> {
     let image = include_bytes!(concat!(env!("OUT_DIR"), "/panels.fretb"));
     let mut hud = UiDocument::from_fretb(image, "Hud")?;
     let mut beacon = UiDocument::from_fretb(image, "Beacon")?;
-    for bytes in [SC, JP, MONO] {
+    for bytes in [SC, JP, MONO, FIRA, INTER] {
         let face = FontFace::from_bytes(bytes.to_vec(), 0)?;
         hud.register_font_face(&face);
         beacon.register_font_face(&face);
@@ -122,7 +141,7 @@ fn mount(ui: &mut Ui) -> Result<Panels, Box<dyn Error>> {
         if !data.set(path, UiValue::Str("monospace".into())) {
             return Err("failed to bind the monospace stack".into());
         }
-        doc.set_language_profile(profile("ja-JP"))?;
+        apply_profile(doc, "ja-JP")?;
     }
     // Flush the authored text binding before replacing it with the inline keycap.
     hud.prepare_for_inspection(1280.0, 720.0, 1.0)?;
@@ -186,9 +205,7 @@ fn mount(ui: &mut Ui) -> Result<Panels, Box<dyn Error>> {
 fn switch_locale(panels: Res<Panels>, mut ui: NonSendMut<Ui>) {
     if switch_requested() {
         for id in [panels.screen, panels.world] {
-            ui.document_mut(id)
-                .expect("mounted panel")
-                .set_language_profile(profile("zh-Hans"))
+            apply_profile(&mut ui.document_mut(id).expect("mounted panel"), "zh-Hans")
                 .expect("valid locale");
         }
     }
@@ -202,9 +219,28 @@ fn observe(world: &World, _: &RenderReport, _: RenderFrameTarget) -> Result<(), 
         let doc = ui.document(id).ok_or("missing panel")?;
         let list = doc.draw_list();
         let locale = &doc.language_profile().ok_or("missing locale")?.locale;
+        // The title is the only 40px run. Use relative size across surface densities.
+        let title = list
+            .glyphs()
+            .iter()
+            .max_by_key(|g| g.key.size_px_q4)
+            .ok_or("missing title")?;
+        let face = doc.font(title.key.font_id).ok_or("unresolved title font")?;
+        let face_signature = if face.data == FIRA {
+            "Fira Sans"
+        } else if face.data == INTER {
+            "Inter Variable"
+        } else {
+            return Err(format!("unexpected title face on {name}").into());
+        };
         if !work.has_deferred_glyphs {
             let mut faces = [false; 3];
             for glyph in list.glyphs() {
+                if glyph.key.size_px_q4 == title.key.size_px_q4
+                    && glyph.key.font_id != title.key.font_id
+                {
+                    return Err(format!("mixed title faces on {name}").into());
+                }
                 if glyph.key.glyph_id == 0 {
                     return Err(format!("missing glyph on {name}").into());
                 }
@@ -225,6 +261,7 @@ fn observe(world: &World, _: &RenderReport, _: RenderFrameTarget) -> Result<(), 
             locale,
             list.font_scope().namespace,
             list.cache_key().revision,
+            face_signature,
             work.glyphs,
             work.draw_calls,
             work.atlas_rasterizations,

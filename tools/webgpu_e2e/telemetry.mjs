@@ -110,6 +110,7 @@ export function installTelemetry(scenario, baselineFrame) {
       telemetry.pressure = screen.pressure;
       telemetry.screen_glyphs = screen.glyphs;
       telemetry.world_glyphs = world.glyphs;
+      telemetry.face_signatures = { screen: screen.face_signature, world: world.face_signature };
       telemetry.locale_switched = screen.locale === "zh-Hans" && world.locale === "zh-Hans";
       telemetry.settled = [screen, world].every((panel) => panel.glyphs > 0 && panel.draws > 0 &&
         !panel.has_deferred_glyphs && panel.pending === 0 && panel.pressure === "None");

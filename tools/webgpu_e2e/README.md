@@ -65,16 +65,18 @@ raw stderr log are created in the scratch directory used by the run.
   response for the boot pack.
 - `font_phase0` boots `full-3d` with `SegmentBudgetConfig::wasm_standard()` and a
   cooked boot pack. It rejects OPFS root access and COOP/COEP response headers.
-  The generator copies the callsign Noto Sans SC and JP subsets and JetBrains
-  Mono into the temporary project. Its build script compiles the two Fret
-  components before Wasm startup. Both draw lists must use all three faces
-  without missing glyphs.
+  The generator copies the callsign Noto Sans SC and JP subsets, JetBrains
+  Mono, Fira Sans and Inter Variable into the temporary project. Its build script
+  compiles the two Fret components before Wasm startup. Both draw lists must
+  use SC, JP and Mono without missing glyphs. The title switches from Fira Sans
+  to Inter Variable on both panels. Resolved face signatures, draw list revisions
+  and title pixels must all change.
 - The left MTSDF HUD uses explicit gamma, a 14 px inline Enter prompt, prewarm
   and one new raster per prepare. Frame zero must report `WorkQuota`. The right
   panel uses depth-tested world UI with quantized density and linear coverage
   before tone mapping. CDP captures `webgpu_font_phase0_before.png` when both
   static panels settle in `ja-JP`, switches to `zh-Hans` and captures
-  `webgpu_font_phase0.png` by frame 96. Both images must show contrasting
+  `webgpu_font_phase0.png` by frame 144. Both images must show contrasting
   strokes inside each panel. The report includes `font_phase0` (also exposed as
   `window.__naraWebgpuTelemetry`) and `state.gpu.frames` with per-surface work,
   draw list revisions, preserved font namespaces and GPU completion receipts.

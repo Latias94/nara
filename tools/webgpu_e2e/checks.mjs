@@ -9,7 +9,7 @@ export const WAVE11_REBASE_FRAME = 48;
 export const WAVE11_NEUTRAL_FRAME = 72;
 export const WAVE11_FINAL_FRAME = 96;
 export const WAVE11_REPORT_VERSION = 1;
-export const FONT_FRAME_LIMIT = 96;
+export const FONT_FRAME_LIMIT = 144;
 const WAVE11_STEADY_START = 32;
 const CUT_FRAME = 30;
 
@@ -85,10 +85,19 @@ export function verifyFontPhase0({ gpu, font_phase0: font }, before) {
   assert.equal(first.pressure, "WorkQuota");
   assert.ok(first.pending > 0 && first.rasters === 1, "Expected one initial raster and a backlog");
   assert.ok(frames.every(verifiedPresentation), "Missing font frame GPU receipt");
+  for (const name of ["screen", "world"]) {
+    const initial = frames[before][name], switched = last[name];
+    assert.ok(initial.revision && switched.revision, name + " missing draw list revision");
+    assert.notEqual(initial.revision, switched.revision, name + " unchanged draw list revision");
+    assert.notEqual(initial.face_signature, switched.face_signature, name + " unchanged title face");
+    assert.equal(font.face_signatures[name], switched.face_signature);
+  }
   for (const { frame, screen, world } of frames) {
     assert.ok(screen.rasters <= 1, "Exceeded HUD prepare quota");
     for (const [name, panel] of Object.entries({ screen, world })) {
       assert.equal(panel.locale, frame <= before ? "ja-JP" : "zh-Hans");
+      assert.equal(panel.face_signature, frame <= before ? "Fira Sans" : "Inter Variable",
+        name + " unexpected resolved title face");
       assert.equal(panel.namespace, frames[0][name].namespace, name + " font namespace changed");
       assert.equal(panel.revision, frames[frame <= before ? 0 : before + 1][name].revision,
         name + " draw list changed during static convergence");
@@ -108,9 +117,11 @@ export function verifyFontPhase0({ gpu, font_phase0: font }, before) {
 
 export function verifyFontPixels(pixels) {
   for (const name of ["screen", "world"]) {
-    const { foreground, background, edges, mono, latin, cjk } = pixels[name];
-    assert.ok(foreground >= 1000 && background >= 15000 && edges >= 500 && mono > 150 && latin > 500 && cjk > 500,
+    const { foreground, background, hEdges, vEdges, mono, latin, cjk, rowProfiles, latinChanged } = pixels[name];
+    assert.ok(foreground >= 1000 && background >= 15000 && hEdges >= 500 && vEdges >= 300 &&
+      mono > 150 && latin > 500 && cjk > 500 && rowProfiles.every((count) => count >= 3),
       name + " lacks contrasting text strokes: " + JSON.stringify(pixels[name]));
+    if (latinChanged !== undefined) assert.ok(latinChanged > 0, name + " unchanged title pixels");
   }
   assert.ok(pixels.keycap.fill > 300 && pixels.keycap.ink > 30, "Missing inline Enter keycap");
 }
