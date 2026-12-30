@@ -2816,6 +2816,7 @@ dependencies = [
  "nara_content",
  "nara_core",
  "nara_dev_protocol",
+ "nara_gridmap_3d",
  "nara_import_baozi",
  "nara_manifest",
  "nara_narrative",

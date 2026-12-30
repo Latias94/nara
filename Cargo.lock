@@ -4131,6 +4131,7 @@ dependencies = [
  "nara_dev_protocol",
  "nara_ecs",
  "nara_gameplay",
+ "nara_gridmap_3d",
  "nara_import_baozi",
  "nara_manifest",
  "nara_narrative",

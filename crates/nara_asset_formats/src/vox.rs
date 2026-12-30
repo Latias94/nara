@@ -346,7 +346,7 @@ fn parse_chunk(c: &Chunk<'_>, state: &mut ParseState) -> Result<(), VoxError> {
                 return Err(VoxError::ExcessiveVoxelCount(count));
             }
             let mut voxels = Vec::with_capacity(count as usize);
-            for raw in c.content[4..].chunks_exact(4) {
+            for raw in c.content[4..].as_chunks::<4>().0 {
                 let position = [raw[0], raw[1], raw[2]];
                 if position
                     .iter()

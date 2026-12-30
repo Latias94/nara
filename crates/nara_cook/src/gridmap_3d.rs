@@ -613,8 +613,8 @@ mod tests {
         props.insert("_rough".into(), "0.7".into());
         let a = ([1, 2, -3], 17, 2, [42; 4], Some(&props));
         let b = ([2, 2, -3], 4, 9, [77; 4], None);
-        let invalid = stamp_vox(&mut map, [Ok::<_, &str>(a), Err("overflow")]);
-        assert!(invalid.is_err());
+        let failed_stamp = stamp_vox(&mut map, [Ok::<_, &str>(a), Err("overflow")]);
+        assert!(failed_stamp.is_err());
         assert_eq!(map.palette_revision(), 0);
         let stamp = stamp_vox(&mut map, [Ok::<_, &str>(a), Ok(b)]).unwrap();
         assert_eq!(stamp.bindings[&2].material, props);
