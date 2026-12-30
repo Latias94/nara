@@ -33,7 +33,7 @@ fn new_infers_a_package_and_the_generated_project_is_the_default_operand() {
         &[
             "new",
             "Beacon Relay",
-            "--nara-checkout",
+            "--engine-path",
             checkout.to_str().unwrap(),
             "--json",
         ],
@@ -44,7 +44,10 @@ fn new_infers_a_package_and_the_generated_project_is_the_default_operand() {
     assert_eq!(created["diagnostics"], serde_json::json!([]));
     assert_eq!(created["template"], "2d");
     assert_eq!(created["package"], "beacon-relay");
-    assert_eq!(created["destination"], "Beacon Relay");
+    assert_eq!(
+        created["destination"],
+        root.join("Beacon Relay").to_string_lossy().as_ref()
+    );
     let project = root.join("Beacon Relay");
     let check: Value =
         serde_json::from_str(&nara(&project, &target, &["check", "--json"])).unwrap();
@@ -52,53 +55,25 @@ fn new_infers_a_package_and_the_generated_project_is_the_default_operand() {
     let inspect: Value =
         serde_json::from_str(&nara(&project, &target, &["inspect", "project", "--json"])).unwrap();
     assert_eq!(inspect["cargo_package"], "beacon-relay", "{inspect}");
-    let migration: Value = serde_json::from_str(&nara(
-        &project,
-        &target,
-        &["migrate", "spatial", "--out", "migration", "--json"],
-    ))
-    .unwrap();
-    assert_eq!(migration["files"], serde_json::json!([]));
-    assert!(!project.join("migration").exists());
-    let report: Value = serde_json::from_str(&nara(
-        root,
-        &target,
-        &[
-            "migrate",
-            "camera",
-            "--project",
-            "Beacon Relay",
-            "--out",
-            "camera-migration",
-            "--json",
-        ],
-    ))
-    .unwrap();
-    assert_eq!(report["changed"], 0);
-    assert_eq!(report["blocked"], 0);
-    assert!(report["unchanged"].as_u64().unwrap() >= 2);
-    assert!(!root.join("camera-migration").exists());
-    for (out, blocked) in [("assets/inside", 0), ("outside", 1)] {
-        if blocked == 1 {
-            fs::write(project.join("assets/main.scene.ron"), "bad scene").unwrap();
-        }
-        let output = Command::new(env!("CARGO_BIN_EXE_nara"))
-            .current_dir(&project)
-            .env("CARGO_TARGET_DIR", &target)
-            .args(["migrate", "camera", "--out", out, "--json"])
-            .output()
-            .unwrap();
-        let failed: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(output.status.code(), Some(1), "{failed}");
-        assert_eq!(failed["failure_kind"], "domain", "{failed}");
-        assert_eq!(failed["blocked"], blocked, "{failed}");
-        assert_eq!(failed["changed"], 0);
-        assert!(failed["unchanged"].is_null());
-        assert!(!project.join(out).exists());
-    }
     for command in [
-        "new", "check", "clean", "inspect", "run", "verify", "mcp", "build", "migrate", "session",
-        "capture", "find", "explain", "asset",
+        "new",
+        "check",
+        "clean",
+        "inspect",
+        "run",
+        "verify",
+        "mcp",
+        "export",
+        "session",
+        "ui",
+        "codegen",
+        "replay",
+        "completions",
+        "help",
+        "capture",
+        "find",
+        "explain",
+        "asset",
     ] {
         assert!(nara(root, &target, &[command, "--help"]).contains(&format!("nara {command}")));
     }
@@ -128,7 +103,7 @@ fn locked_export_requires_a_lockfile_and_only_unlocked_creates_it() {
             .env("CARGO_TARGET_DIR", &target)
             .env("CARGO_NET_OFFLINE", "true")
             .env("NARA_SHARED_CACHE_MODE", "off")
-            .args(["build", "export", "--out", out, "--trusted", "--json"])
+            .args(["export", "--out", out, "--trusted", "--json"])
             .args(flags)
             .output()
             .unwrap()
@@ -237,7 +212,6 @@ fn web_export_rejects_missing_startup_before_publishing() {
             .env("CARGO_NET_OFFLINE", "true")
             .env("NARA_SHARED_CACHE_MODE", "off")
             .args([
-                "build",
                 "export",
                 "--target",
                 "web",
@@ -369,28 +343,19 @@ fn main() {
         ],
     );
     assert!(cooked.contains("cooked runner started"), "{cooked}");
-    let cook: Value =
-        serde_json::from_str(&nara(root, &target, &["build", "cook", "--json"])).unwrap();
+    let cook: Value = serde_json::from_str(&nara(root, &target, &["build", "--json"])).unwrap();
     assert_eq!(cook["cache_misses"], 1, "{cook}");
     let warm: Value = serde_json::from_str(&nara(
         root,
         &target,
-        &["build", "export", "--out", "warm", "--trusted", "--json"],
+        &["export", "--out", "warm", "--trusted", "--json"],
     ))
     .unwrap();
     assert_eq!(warm["cache_hits"], 1, "{warm}");
     let force: Value = serde_json::from_str(&nara(
         root,
         &target,
-        &[
-            "build",
-            "export",
-            "--force",
-            "--out",
-            "force",
-            "--trusted",
-            "--json",
-        ],
+        &["export", "--force", "--out", "force", "--trusted", "--json"],
     ))
     .unwrap();
     assert_eq!(force["cache_hits"], 0, "{force}");
@@ -456,7 +421,7 @@ fn export_defaults_to_dist_target_and_cli_wires_shared_ddc() {
     let exported_host = run_with_ddc(
         project_a.path(),
         "read-write",
-        &["build", "export", "--unlocked", "--trusted", "--json"],
+        &["export", "--unlocked", "--trusted", "--json"],
     );
     assert_eq!(exported_host["cache_misses"], 1, "{exported_host}");
     assert!(project_a.path().join("dist/host/game.npak").is_file());
@@ -465,20 +430,13 @@ fn export_defaults_to_dist_target_and_cli_wires_shared_ddc() {
     let exported_preset = run_with_ddc(
         project_a.path(),
         "read-write",
-        &[
-            "build",
-            "export",
-            "--preset",
-            "release-pc",
-            "--trusted",
-            "--json",
-        ],
+        &["export", "--preset", "release-pc", "--trusted", "--json"],
     );
     assert_eq!(exported_preset["cache_hits"], 1, "{exported_preset}");
     assert!(project_a.path().join("dist/release-pc/game.npak").is_file());
 
     // 3. A brand-new project with cold L1 gets an L2 Shared DDC hit via CLI cook.
-    let cooked_b = run_with_ddc(project_b.path(), "read-only", &["build", "cook", "--json"]);
+    let cooked_b = run_with_ddc(project_b.path(), "read-only", &["build", "--json"]);
     assert_eq!(cooked_b["cache_hits"], 1, "{cooked_b}");
     assert_eq!(cooked_b["cache_misses"], 0, "{cooked_b}");
     assert!(

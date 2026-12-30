@@ -235,7 +235,7 @@ impl std::fmt::Display for CaptureValidationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Bounds(message) | Self::Comparison(message) => f.write_str(message),
-            Self::Timeout => f.write_str("timeout_secs must be in 1..=3600"),
+            Self::Timeout => f.write_str("timeout must be between 1ms and 1h"),
             Self::Output => f.write_str("capture output must have a .png extension"),
             Self::Budget => f.write_str("--budget cannot be combined with PNG output, comparisons, AOVs, GI requirements or visual probes"),
             Self::Camera(message) => f.write_str(message),
@@ -487,7 +487,7 @@ impl CaptureSettings {
             }
         }
         if timeout
-            .is_some_and(|v| !(Duration::from_secs(1)..=Duration::from_secs(3600)).contains(&v))
+            .is_some_and(|v| !(Duration::from_millis(1)..=Duration::from_secs(3600)).contains(&v))
         {
             return Err(Error::Timeout);
         }

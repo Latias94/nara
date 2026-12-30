@@ -30,8 +30,7 @@ fn diff_status_and_machine_output_agree() {
     assert!(exact.passed && exact.psnr_db.is_infinite());
     image.put_pixel(8, 8, Rgba([101, 100, 100, 255]));
     image.save(&actual).unwrap();
-    let failed: VisualDiffReport =
-        serde_json::from_value(run(&["--out-diff", "diff.png"], 1)).unwrap();
+    let failed: VisualDiffReport = serde_json::from_value(run(&["--out", "diff.png"], 1)).unwrap();
     assert!(!failed.passed);
     assert_eq!(failed.mismatch_pixels, 1);
     assert!(dir.path().join("diff.png").is_file());
@@ -52,4 +51,23 @@ fn diff_status_and_machine_output_agree() {
     RgbaImage::new(1, 1).save(&actual).unwrap();
     let error = run(&[], 1);
     assert_eq!(error["diagnostics"][0]["code"], "nara.shot.diff_failed");
+}
+
+#[test]
+fn json_lines_usage_error_has_a_diagnostic_and_a_summary() {
+    let output = Command::new(env!("CARGO_BIN_EXE_nara-shot"))
+        .args(["diff", "--bogus", "--format", "json-lines"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stderr.is_empty());
+    let rows: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows[0]["type"], "diagnostic");
+    assert_eq!(rows[1]["type"], "summary");
+    assert_eq!(rows[1]["exit_code"], 2);
+    assert_eq!(rows[1]["failure_kind"], "usage");
 }

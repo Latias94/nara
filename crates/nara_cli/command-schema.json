@@ -1,0 +1,3111 @@
+{
+  "about": "Create, inspect, build and verify Nara projects",
+  "arguments": [
+    {
+      "defaults": [
+        "."
+      ],
+      "env": "NARA_PROJECT_ROOT",
+      "global": true,
+      "id": "project",
+      "long": "project",
+      "path_base": "cwd",
+      "short": "p",
+      "takes_value": true
+    },
+    {
+      "conflicts": [
+        "format"
+      ],
+      "defaults": [
+        "false"
+      ],
+      "global": true,
+      "id": "json",
+      "long": "json"
+    },
+    {
+      "defaults": [
+        "human"
+      ],
+      "global": true,
+      "id": "format",
+      "long": "format",
+      "takes_value": true,
+      "values": [
+        "human",
+        "short",
+        "json",
+        "json-lines"
+      ]
+    },
+    {
+      "defaults": [
+        "auto"
+      ],
+      "global": true,
+      "id": "color",
+      "long": "color",
+      "takes_value": true,
+      "values": [
+        "auto",
+        "always",
+        "never"
+      ]
+    },
+    {
+      "conflicts": [
+        "verbose"
+      ],
+      "defaults": [
+        "false"
+      ],
+      "global": true,
+      "id": "quiet",
+      "long": "quiet",
+      "short": "q"
+    },
+    {
+      "conflicts": [
+        "quiet"
+      ],
+      "defaults": [
+        "false"
+      ],
+      "global": true,
+      "id": "verbose",
+      "long": "verbose",
+      "short": "v"
+    },
+    {
+      "defaults": [
+        "false"
+      ],
+      "global": true,
+      "id": "deny_warnings",
+      "long": "deny-warnings"
+    },
+    {
+      "defaults": [
+        "false"
+      ],
+      "global": true,
+      "id": "trusted",
+      "long": "trusted"
+    },
+    {
+      "id": "help",
+      "long": "help",
+      "short": "h"
+    },
+    {
+      "id": "version",
+      "long": "version",
+      "short": "V"
+    }
+  ],
+  "mcp": null,
+  "name": "nara",
+  "path": "",
+  "required_groups": [],
+  "requires_delivery": false,
+  "requires_trust": false,
+  "subcommands": [
+    {
+      "about": "Create a starter project",
+      "arguments": [
+        {
+          "id": "destination",
+          "path_base": "cwd",
+          "positional": 1,
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "id": "engine_path",
+          "long": "engine-path",
+          "path_base": "cwd",
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "id": "package",
+          "long": "package",
+          "takes_value": true
+        },
+        {
+          "defaults": [
+            "2d"
+          ],
+          "id": "template",
+          "long": "template",
+          "takes_value": true,
+          "values": [
+            "2d",
+            "3d"
+          ]
+        },
+        {
+          "id": "help",
+          "long": "help",
+          "short": "h"
+        }
+      ],
+      "mcp": null,
+      "name": "new",
+      "path": "new",
+      "required_groups": [],
+      "requires_delivery": false,
+      "requires_trust": false,
+      "subcommands": []
+    },
+    {
+      "about": "Validate project data and optionally apply safe fixes",
+      "arguments": [
+        {
+          "defaults": [
+            "all"
+          ],
+          "id": "scope",
+          "long": "scope",
+          "takes_value": true,
+          "values": [
+            "all",
+            "assets",
+            "scenes",
+            "schemas",
+            "ui",
+            "shaders"
+          ]
+        },
+        {
+          "id": "scene",
+          "long": "scene",
+          "path_base": "project",
+          "takes_value": true
+        },
+        {
+          "defaults": [
+            "false"
+          ],
+          "id": "fix",
+          "long": "fix"
+        },
+        {
+          "defaults": [
+            "false"
+          ],
+          "id": "dry_run",
+          "long": "dry-run",
+          "requires": [
+            "fix"
+          ]
+        },
+        {
+          "id": "max_diagnostics",
+          "long": "max-diagnostics",
+          "takes_value": true
+        },
+        {
+          "id": "help",
+          "long": "help",
+          "short": "h"
+        }
+      ],
+      "mcp": "nara_verify",
+      "name": "check",
+      "path": "check",
+      "required_groups": [],
+      "requires_delivery": false,
+      "requires_trust": false,
+      "subcommands": []
+    },
+    {
+      "about": "Build and launch a game",
+      "arguments": [
+        {
+          "id": "mode",
+          "long": "mode",
+          "takes_value": true,
+          "values": [
+            "windowed",
+            "offscreen",
+            "headless"
+          ]
+        },
+        {
+          "conflicts": [
+            "cooked"
+          ],
+          "defaults": [
+            "false"
+          ],
+          "id": "source",
+          "long": "source"
+        },
+        {
+          "conflicts": [
+            "source"
+          ],
+          "defaults": [
+            "false"
+          ],
+          "id": "cooked",
+          "long": "cooked"
+        },
+        {
+          "id": "bin",
+          "long": "bin",
+          "takes_value": true
+        },
+        {
+          "id": "features",
+          "long": "features",
+          "repeatable": true,
+          "short": "F",
+          "takes_value": true
+        },
+        {
+          "defaults": [
+            "false"
+          ],
+          "id": "release",
+          "long": "release"
+        },
+        {
+          "id": "game_args",
+          "last": true,
+          "positional": 1,
+          "repeatable": true,
+          "takes_value": true
+        },
+        {
+          "id": "help",
+          "long": "help",
+          "short": "h"
+        }
+      ],
+      "mcp": null,
+      "name": "run",
+      "path": "run",
+      "required_groups": [],
+      "requires_delivery": false,
+      "requires_trust": true,
+      "subcommands": []
+    },
+    {
+      "about": "Cook runtime assets",
+      "arguments": [
+        {
+          "id": "help",
+          "long": "help",
+          "short": "h"
+        }
+      ],
+      "mcp": "nara_asset",
+      "name": "build",
+      "path": "build",
+      "required_groups": [],
+      "requires_delivery": true,
+      "requires_trust": false,
+      "subcommands": []
+    },
+    {
+      "about": "Package a desktop or WebGPU build",
+      "arguments": [
+        {
+          "id": "target",
+          "long": "target",
+          "takes_value": true,
+          "values": [
+            "host",
+            "web"
+          ]
+        },
+        {
+          "id": "preset",
+          "long": "preset",
+          "takes_value": true
+        },
+        {
+          "id": "out",
+          "long": "out",
+          "path_base": "cwd",
+          "short": "o",
+          "takes_value": true
+        },
+        {
+          "defaults": [
+            "false"
+          ],
+          "id": "force",
+          "long": "force"
+        },
+        {
+          "defaults": [
+            "false"
+          ],
+          "id": "unlocked",
+          "long": "unlocked"
+        },
+        {
+          "id": "help",
+          "long": "help",
+          "short": "h"
+        }
+      ],
+      "mcp": null,
+      "name": "export",
+      "path": "export",
+      "required_groups": [],
+      "requires_delivery": true,
+      "requires_trust": true,
+      "subcommands": []
+    },
+    {
+      "about": "Remove selected caches and project artifacts",
+      "arguments": [
+        {
+          "defaults": [
+            "false"
+          ],
+          "id": "cache",
+          "long": "cache"
+        },
+        {
+          "defaults": [
+            "false"
+          ],
+          "id": "cook",
+          "long": "cook"
+        },
+        {
+          "defaults": [
+            "false"
+          ],
+          "id": "rebuild",
+          "long": "rebuild"
+        },
+        {
+          "defaults": [
+            "false"
+          ],
+          "id": "run",
+          "long": "run"
+        },
+        {
+          "defaults": [
+            "false"
+          ],
+          "id": "trash",
+          "long": "trash"
+        },
+        {
+          "defaults": [
+            "false"
+          ],
+          "id": "local",
+          "long": "local"
+        },
+        {
+          "defaults": [
+            "false"
+          ],
+          "id": "all",
+          "long": "all"
+        },
+        {
+          "defaults": [
+            "false"
+          ],
+          "id": "shared_cache",
+          "long": "shared-cache"
+        },
+        {
+          "defaults": [
+            "false"
+          ],
+          "id": "gpu_cache",
+          "long": "gpu-cache"
+        },
+        {
+          "defaults": [
+            "false"
+          ],
+          "id": "dry_run",
+          "long": "dry-run"
+        },
+        {
+          "id": "help",
+          "long": "help",
+          "short": "h"
+        }
+      ],
+      "mcp": null,
+      "name": "clean",
+      "path": "clean",
+      "required_groups": [],
+      "requires_delivery": false,
+      "requires_trust": false,
+      "subcommands": []
+    },
+    {
+      "about": "Generate project sources or check for drift",
+      "arguments": [
+        {
+          "defaults": [
+            "false"
+          ],
+          "id": "check",
+          "long": "check"
+        },
+        {
+          "id": "editor_ipc_dir",
+          "long": "editor-ipc-dir",
+          "path_base": "absolute",
+          "takes_value": true
+        },
+        {
+          "id": "help",
+          "long": "help",
+          "short": "h"
+        }
+      ],
+      "mcp": null,
+      "name": "codegen",
+      "path": "codegen",
+      "required_groups": [],
+      "requires_delivery": false,
+      "requires_trust": false,
+      "subcommands": []
+    },
+    {
+      "about": "Read project, scene and asset metadata",
+      "arguments": [
+        {
+          "id": "help",
+          "long": "help",
+          "short": "h"
+        }
+      ],
+      "mcp": null,
+      "name": "inspect",
+      "path": "inspect",
+      "required_groups": [],
+      "requires_delivery": false,
+      "requires_trust": false,
+      "subcommands": [
+        {
+          "about": null,
+          "arguments": [
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": "nara_inspect",
+          "name": "project",
+          "path": "inspect project",
+          "required_groups": [],
+          "requires_delivery": false,
+          "requires_trust": false,
+          "subcommands": []
+        },
+        {
+          "about": null,
+          "arguments": [
+            {
+              "id": "scene",
+              "path_base": "project",
+              "positional": 1,
+              "required": true,
+              "takes_value": true
+            },
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": "nara_inspect",
+          "name": "scene",
+          "path": "inspect scene",
+          "required_groups": [],
+          "requires_delivery": false,
+          "requires_trust": false,
+          "subcommands": []
+        },
+        {
+          "about": null,
+          "arguments": [
+            {
+              "id": "asset",
+              "path_base": "project",
+              "positional": 1,
+              "required": true,
+              "takes_value": true
+            },
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": "nara_inspect",
+          "name": "asset",
+          "path": "inspect asset",
+          "required_groups": [],
+          "requires_delivery": false,
+          "requires_trust": false,
+          "subcommands": []
+        },
+        {
+          "about": null,
+          "arguments": [
+            {
+              "conflicts": [
+                "query"
+              ],
+              "defaults": [
+                "false"
+              ],
+              "id": "digest",
+              "long": "digest"
+            },
+            {
+              "conflicts": [
+                "digest"
+              ],
+              "id": "query",
+              "long": "query",
+              "path_base": "project",
+              "takes_value": true
+            },
+            {
+              "id": "scene",
+              "long": "scene",
+              "path_base": "project",
+              "takes_value": true
+            },
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": "nara_inspect",
+          "name": "space",
+          "path": "inspect space",
+          "required_groups": [
+            {
+              "members": [
+                "digest",
+                "query"
+              ],
+              "multiple": false
+            }
+          ],
+          "requires_delivery": false,
+          "requires_trust": false,
+          "subcommands": []
+        },
+        {
+          "about": null,
+          "arguments": [
+            {
+              "id": "example",
+              "long": "example",
+              "takes_value": true
+            },
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": "nara_inspect",
+          "name": "schema",
+          "path": "inspect schema",
+          "required_groups": [],
+          "requires_delivery": false,
+          "requires_trust": false,
+          "subcommands": []
+        },
+        {
+          "about": null,
+          "arguments": [
+            {
+              "id": "preset",
+              "long": "preset",
+              "takes_value": true
+            },
+            {
+              "id": "target",
+              "long": "target",
+              "takes_value": true,
+              "values": [
+                "host",
+                "web"
+              ]
+            },
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": null,
+          "name": "export-profile",
+          "path": "inspect export-profile",
+          "required_groups": [],
+          "requires_delivery": true,
+          "requires_trust": false,
+          "subcommands": []
+        },
+        {
+          "about": null,
+          "arguments": [
+            {
+              "id": "scene",
+              "long": "scene",
+              "path_base": "project",
+              "takes_value": true
+            },
+            {
+              "id": "entity",
+              "long": "entity",
+              "takes_value": true
+            },
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": "nara_inspect",
+          "name": "prefab-provenance",
+          "path": "inspect prefab-provenance",
+          "required_groups": [],
+          "requires_delivery": false,
+          "requires_trust": true,
+          "subcommands": []
+        }
+      ]
+    },
+    {
+      "about": "Search the engine catalog",
+      "arguments": [
+        {
+          "id": "topic",
+          "positional": 1,
+          "takes_value": true
+        },
+        {
+          "id": "query",
+          "positional": 2,
+          "takes_value": true
+        },
+        {
+          "id": "limit",
+          "long": "limit",
+          "takes_value": true
+        },
+        {
+          "id": "help",
+          "long": "help",
+          "short": "h"
+        }
+      ],
+      "mcp": "nara_find",
+      "name": "find",
+      "path": "find",
+      "required_groups": [],
+      "requires_delivery": false,
+      "requires_trust": false,
+      "subcommands": []
+    },
+    {
+      "about": "Explain a diagnostic code",
+      "arguments": [
+        {
+          "id": "diagnostic_code",
+          "positional": 1,
+          "required": true,
+          "takes_value": true
+        },
+        {
+          "id": "help",
+          "long": "help",
+          "short": "h"
+        }
+      ],
+      "mcp": "nara_find",
+      "name": "explain",
+      "path": "explain",
+      "required_groups": [],
+      "requires_delivery": false,
+      "requires_trust": false,
+      "subcommands": []
+    },
+    {
+      "about": "Inspect and edit authored assets",
+      "arguments": [
+        {
+          "id": "help",
+          "long": "help",
+          "short": "h"
+        }
+      ],
+      "mcp": null,
+      "name": "asset",
+      "path": "asset",
+      "required_groups": [],
+      "requires_delivery": false,
+      "requires_trust": false,
+      "subcommands": [
+        {
+          "about": null,
+          "arguments": [
+            {
+              "id": "path",
+              "path_base": "project",
+              "positional": 1,
+              "required": true,
+              "takes_value": true
+            },
+            {
+              "id": "max_ram_mb",
+              "long": "max-ram-mb",
+              "takes_value": true
+            },
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": "nara_asset",
+          "name": "probe",
+          "path": "asset probe",
+          "required_groups": [],
+          "requires_delivery": false,
+          "requires_trust": false,
+          "subcommands": []
+        },
+        {
+          "about": null,
+          "arguments": [
+            {
+              "id": "path",
+              "path_base": "project",
+              "positional": 1,
+              "required": true,
+              "takes_value": true
+            },
+            {
+              "id": "target_height",
+              "long": "target-height",
+              "takes_value": true
+            },
+            {
+              "id": "max_ram_mb",
+              "long": "max-ram-mb",
+              "takes_value": true
+            },
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": "nara_asset",
+          "name": "plan",
+          "path": "asset plan",
+          "required_groups": [],
+          "requires_delivery": false,
+          "requires_trust": false,
+          "subcommands": []
+        },
+        {
+          "about": null,
+          "arguments": [
+            {
+              "id": "asset",
+              "path_base": "project",
+              "positional": 1,
+              "required": true,
+              "takes_value": true
+            },
+            {
+              "id": "settings",
+              "long": "settings",
+              "path_base": "project",
+              "takes_value": true
+            },
+            {
+              "id": "target_height",
+              "long": "target-height",
+              "takes_value": true
+            },
+            {
+              "defaults": [
+                "false"
+              ],
+              "id": "dry_run",
+              "long": "dry-run"
+            },
+            {
+              "defaults": [
+                "false"
+              ],
+              "id": "overwrite",
+              "long": "overwrite"
+            },
+            {
+              "id": "editor_ipc_dir",
+              "long": "editor-ipc-dir",
+              "path_base": "absolute",
+              "takes_value": true
+            },
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": "nara_asset",
+          "name": "apply",
+          "path": "asset apply",
+          "required_groups": [
+            {
+              "members": [
+                "settings",
+                "target_height"
+              ],
+              "multiple": true
+            }
+          ],
+          "requires_delivery": false,
+          "requires_trust": false,
+          "subcommands": []
+        },
+        {
+          "about": null,
+          "arguments": [
+            {
+              "id": "source",
+              "path_base": "project",
+              "positional": 1,
+              "required": true,
+              "takes_value": true
+            },
+            {
+              "id": "destination",
+              "path_base": "project",
+              "positional": 2,
+              "required": true,
+              "takes_value": true
+            },
+            {
+              "defaults": [
+                "false"
+              ],
+              "id": "dry_run",
+              "long": "dry-run"
+            },
+            {
+              "defaults": [
+                "false"
+              ],
+              "id": "overwrite",
+              "long": "overwrite"
+            },
+            {
+              "id": "editor_ipc_dir",
+              "long": "editor-ipc-dir",
+              "path_base": "absolute",
+              "takes_value": true
+            },
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": null,
+          "name": "mv",
+          "path": "asset mv",
+          "required_groups": [],
+          "requires_delivery": false,
+          "requires_trust": false,
+          "subcommands": []
+        },
+        {
+          "about": null,
+          "arguments": [
+            {
+              "id": "source",
+              "path_base": "project",
+              "positional": 1,
+              "required": true,
+              "takes_value": true
+            },
+            {
+              "id": "destination",
+              "path_base": "project",
+              "positional": 2,
+              "required": true,
+              "takes_value": true
+            },
+            {
+              "defaults": [
+                "false"
+              ],
+              "id": "dry_run",
+              "long": "dry-run"
+            },
+            {
+              "defaults": [
+                "false"
+              ],
+              "id": "overwrite",
+              "long": "overwrite"
+            },
+            {
+              "id": "editor_ipc_dir",
+              "long": "editor-ipc-dir",
+              "path_base": "absolute",
+              "takes_value": true
+            },
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": null,
+          "name": "cp",
+          "path": "asset cp",
+          "required_groups": [],
+          "requires_delivery": false,
+          "requires_trust": false,
+          "subcommands": []
+        },
+        {
+          "about": null,
+          "arguments": [
+            {
+              "id": "editor_ipc_dir",
+              "long": "editor-ipc-dir",
+              "path_base": "absolute",
+              "takes_value": true
+            },
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": null,
+          "name": "recover",
+          "path": "asset recover",
+          "required_groups": [],
+          "requires_delivery": false,
+          "requires_trust": false,
+          "subcommands": []
+        },
+        {
+          "about": null,
+          "arguments": [
+            {
+              "id": "source",
+              "path_base": "project",
+              "positional": 1,
+              "required": true,
+              "takes_value": true
+            },
+            {
+              "id": "cols",
+              "long": "cols",
+              "requires": [
+                "rows"
+              ],
+              "takes_value": true
+            },
+            {
+              "id": "rows",
+              "long": "rows",
+              "requires": [
+                "cols"
+              ],
+              "takes_value": true
+            },
+            {
+              "id": "cell_width",
+              "long": "cell-width",
+              "requires": [
+                "cell_height"
+              ],
+              "takes_value": true
+            },
+            {
+              "id": "cell_height",
+              "long": "cell-height",
+              "requires": [
+                "cell_width"
+              ],
+              "takes_value": true
+            },
+            {
+              "defaults": [
+                "false"
+              ],
+              "id": "alpha_islands",
+              "long": "alpha-islands"
+            },
+            {
+              "id": "out",
+              "long": "out",
+              "path_base": "cwd",
+              "short": "o",
+              "takes_value": true
+            },
+            {
+              "defaults": [
+                "false"
+              ],
+              "id": "dry_run",
+              "long": "dry-run"
+            },
+            {
+              "defaults": [
+                "false"
+              ],
+              "id": "overwrite",
+              "long": "overwrite"
+            },
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": "nara_asset",
+          "name": "sprite-slice",
+          "path": "asset sprite-slice",
+          "required_groups": [
+            {
+              "members": [
+                "cols",
+                "cell_width",
+                "alpha_islands"
+              ],
+              "multiple": false
+            }
+          ],
+          "requires_delivery": true,
+          "requires_trust": false,
+          "subcommands": []
+        },
+        {
+          "about": null,
+          "arguments": [
+            {
+              "id": "source_dir",
+              "path_base": "project",
+              "positional": 1,
+              "required": true,
+              "takes_value": true
+            },
+            {
+              "id": "padding",
+              "long": "padding",
+              "takes_value": true
+            },
+            {
+              "id": "extrude",
+              "long": "extrude",
+              "takes_value": true
+            },
+            {
+              "id": "max_size",
+              "long": "max-size",
+              "takes_value": true
+            },
+            {
+              "defaults": [
+                "false"
+              ],
+              "id": "allow_rotation",
+              "long": "allow-rotation"
+            },
+            {
+              "id": "out",
+              "long": "out",
+              "path_base": "cwd",
+              "short": "o",
+              "takes_value": true
+            },
+            {
+              "defaults": [
+                "false"
+              ],
+              "id": "dry_run",
+              "long": "dry-run"
+            },
+            {
+              "defaults": [
+                "false"
+              ],
+              "id": "overwrite",
+              "long": "overwrite"
+            },
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": "nara_asset",
+          "name": "sprite-atlas",
+          "path": "asset sprite-atlas",
+          "required_groups": [],
+          "requires_delivery": true,
+          "requires_trust": false,
+          "subcommands": []
+        },
+        {
+          "about": null,
+          "arguments": [
+            {
+              "id": "role",
+              "positional": 1,
+              "required": true,
+              "takes_value": true,
+              "values": [
+                "2d",
+                "3d",
+                "post",
+                "ui"
+              ]
+            },
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": null,
+          "name": "shader-scaffold",
+          "path": "asset shader-scaffold",
+          "required_groups": [],
+          "requires_delivery": false,
+          "requires_trust": false,
+          "subcommands": []
+        },
+        {
+          "about": null,
+          "arguments": [
+            {
+              "id": "path",
+              "path_base": "project",
+              "positional": 1,
+              "required": true,
+              "takes_value": true
+            },
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": "nara_asset",
+          "name": "shader-check",
+          "path": "asset shader-check",
+          "required_groups": [],
+          "requires_delivery": true,
+          "requires_trust": false,
+          "subcommands": []
+        },
+        {
+          "about": null,
+          "arguments": [
+            {
+              "id": "scene",
+              "long": "scene",
+              "path_base": "project",
+              "takes_value": true
+            },
+            {
+              "defaults": [
+                "32"
+              ],
+              "id": "samples",
+              "long": "samples",
+              "takes_value": true
+            },
+            {
+              "defaults": [
+                "2"
+              ],
+              "id": "bounces",
+              "long": "bounces",
+              "takes_value": true
+            },
+            {
+              "defaults": [
+                "256"
+              ],
+              "id": "atlas_size",
+              "long": "atlas-size",
+              "takes_value": true
+            },
+            {
+              "id": "out",
+              "long": "out",
+              "path_base": "cwd",
+              "short": "o",
+              "takes_value": true
+            },
+            {
+              "id": "mode",
+              "long": "mode",
+              "takes_value": true,
+              "values": [
+                "indirect",
+                "static",
+                "mixed-shadowmask"
+              ]
+            },
+            {
+              "defaults": [
+                "false"
+              ],
+              "id": "directional",
+              "long": "directional"
+            },
+            {
+              "defaults": [
+                "false"
+              ],
+              "id": "include_direct",
+              "long": "include-direct"
+            },
+            {
+              "defaults": [
+                "false"
+              ],
+              "id": "pin_baked",
+              "long": "pin-baked"
+            },
+            {
+              "defaults": [
+                "false"
+              ],
+              "id": "dry_run",
+              "long": "dry-run"
+            },
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": "nara_asset",
+          "name": "bake-lighting",
+          "path": "asset bake-lighting",
+          "required_groups": [],
+          "requires_delivery": true,
+          "requires_trust": false,
+          "subcommands": []
+        },
+        {
+          "about": null,
+          "arguments": [
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": "nara_asset",
+          "name": "schema-refresh",
+          "path": "asset schema-refresh",
+          "required_groups": [],
+          "requires_delivery": false,
+          "requires_trust": true,
+          "subcommands": []
+        }
+      ]
+    },
+    {
+      "about": "Compile Fret UI documents",
+      "arguments": [
+        {
+          "id": "help",
+          "long": "help",
+          "short": "h"
+        }
+      ],
+      "mcp": null,
+      "name": "ui",
+      "path": "ui",
+      "required_groups": [],
+      "requires_delivery": false,
+      "requires_trust": false,
+      "subcommands": [
+        {
+          "about": null,
+          "arguments": [
+            {
+              "id": "input",
+              "path_base": "cwd",
+              "positional": 1,
+              "required": true,
+              "takes_value": true
+            },
+            {
+              "id": "out",
+              "long": "out",
+              "path_base": "cwd",
+              "required": true,
+              "short": "o",
+              "takes_value": true
+            },
+            {
+              "defaults": [
+                "false"
+              ],
+              "id": "check",
+              "long": "check"
+            },
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": null,
+          "name": "compile",
+          "path": "ui compile",
+          "required_groups": [],
+          "requires_delivery": false,
+          "requires_trust": false,
+          "subcommands": []
+        }
+      ]
+    },
+    {
+      "about": "Run static, gameplay, performance or budget checks",
+      "arguments": [
+        {
+          "id": "help",
+          "long": "help",
+          "short": "h"
+        }
+      ],
+      "mcp": null,
+      "name": "verify",
+      "path": "verify",
+      "required_groups": [],
+      "requires_delivery": false,
+      "requires_trust": false,
+      "subcommands": [
+        {
+          "about": null,
+          "arguments": [
+            {
+              "id": "scene",
+              "long": "scene",
+              "path_base": "project",
+              "takes_value": true
+            },
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": "nara_verify",
+          "name": "static",
+          "path": "verify static",
+          "required_groups": [],
+          "requires_delivery": false,
+          "requires_trust": false,
+          "subcommands": []
+        },
+        {
+          "about": null,
+          "arguments": [
+            {
+              "id": "log",
+              "long": "log",
+              "path_base": "cwd",
+              "takes_value": true
+            },
+            {
+              "id": "bin",
+              "long": "bin",
+              "takes_value": true
+            },
+            {
+              "id": "features",
+              "long": "features",
+              "repeatable": true,
+              "short": "F",
+              "takes_value": true
+            },
+            {
+              "defaults": [
+                "false"
+              ],
+              "id": "release",
+              "long": "release"
+            },
+            {
+              "defaults": [
+                "false"
+              ],
+              "id": "budget",
+              "long": "budget"
+            },
+            {
+              "id": "scene",
+              "long": "scene",
+              "path_base": "project",
+              "takes_value": true
+            },
+            {
+              "id": "helper",
+              "long": "helper",
+              "path_base": "cwd",
+              "takes_value": true
+            },
+            {
+              "id": "budget_file",
+              "long": "budget-file",
+              "path_base": "cwd",
+              "takes_value": true
+            },
+            {
+              "id": "budget_report",
+              "long": "budget-report",
+              "path_base": "cwd",
+              "takes_value": true
+            },
+            {
+              "defaults": [
+                "false"
+              ],
+              "id": "strict",
+              "long": "strict"
+            },
+            {
+              "id": "trace_out",
+              "long": "trace-out",
+              "path_base": "cwd",
+              "takes_value": true
+            },
+            {
+              "id": "max_vram_mb",
+              "long": "max-vram-mb",
+              "takes_value": true
+            },
+            {
+              "id": "max_steady_gpu_allocs",
+              "long": "max-steady-gpu-allocs",
+              "takes_value": true
+            },
+            {
+              "id": "max_frame_p95_ms",
+              "long": "max-frame-p95-ms",
+              "takes_value": true
+            },
+            {
+              "id": "max_resident_assets",
+              "long": "max-resident-assets",
+              "takes_value": true
+            },
+            {
+              "id": "max_entities",
+              "long": "max-entities",
+              "takes_value": true
+            },
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": "nara_verify",
+          "name": "gameplay",
+          "path": "verify gameplay",
+          "required_groups": [],
+          "requires_delivery": false,
+          "requires_trust": true,
+          "subcommands": []
+        },
+        {
+          "about": null,
+          "arguments": [
+            {
+              "id": "max_assets",
+              "long": "max-assets",
+              "takes_value": true
+            },
+            {
+              "id": "max_source_bytes",
+              "long": "max-source-bytes",
+              "takes_value": true
+            },
+            {
+              "id": "max_archive_bytes",
+              "long": "max-archive-bytes",
+              "takes_value": true
+            },
+            {
+              "id": "max_cooked_products",
+              "long": "max-cooked-products",
+              "takes_value": true
+            },
+            {
+              "id": "max_draw_calls",
+              "long": "max-draw-calls",
+              "takes_value": true
+            },
+            {
+              "id": "max_frame_ns",
+              "long": "max-frame-ns",
+              "takes_value": true
+            },
+            {
+              "id": "baseline_draw_calls",
+              "long": "baseline-draw-calls",
+              "takes_value": true
+            },
+            {
+              "defaults": [
+                "false"
+              ],
+              "id": "budget",
+              "long": "budget"
+            },
+            {
+              "id": "scene",
+              "long": "scene",
+              "path_base": "project",
+              "takes_value": true
+            },
+            {
+              "id": "helper",
+              "long": "helper",
+              "path_base": "cwd",
+              "takes_value": true
+            },
+            {
+              "id": "budget_file",
+              "long": "budget-file",
+              "path_base": "cwd",
+              "takes_value": true
+            },
+            {
+              "id": "budget_report",
+              "long": "budget-report",
+              "path_base": "cwd",
+              "takes_value": true
+            },
+            {
+              "defaults": [
+                "false"
+              ],
+              "id": "strict",
+              "long": "strict"
+            },
+            {
+              "id": "trace_out",
+              "long": "trace-out",
+              "path_base": "cwd",
+              "takes_value": true
+            },
+            {
+              "id": "max_vram_mb",
+              "long": "max-vram-mb",
+              "takes_value": true
+            },
+            {
+              "id": "max_steady_gpu_allocs",
+              "long": "max-steady-gpu-allocs",
+              "takes_value": true
+            },
+            {
+              "id": "max_frame_p95_ms",
+              "long": "max-frame-p95-ms",
+              "takes_value": true
+            },
+            {
+              "id": "max_resident_assets",
+              "long": "max-resident-assets",
+              "takes_value": true
+            },
+            {
+              "id": "max_entities",
+              "long": "max-entities",
+              "takes_value": true
+            },
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": "nara_verify",
+          "name": "perf",
+          "path": "verify perf",
+          "required_groups": [],
+          "requires_delivery": false,
+          "requires_trust": false,
+          "subcommands": [],
+          "trust_when": "running a capture or budget helper"
+        },
+        {
+          "about": null,
+          "arguments": [
+            {
+              "id": "scene",
+              "long": "scene",
+              "path_base": "project",
+              "takes_value": true
+            },
+            {
+              "id": "helper",
+              "long": "helper",
+              "path_base": "cwd",
+              "takes_value": true
+            },
+            {
+              "id": "budget_file",
+              "long": "budget-file",
+              "path_base": "cwd",
+              "takes_value": true
+            },
+            {
+              "id": "budget_report",
+              "long": "budget-report",
+              "path_base": "cwd",
+              "takes_value": true
+            },
+            {
+              "defaults": [
+                "false"
+              ],
+              "id": "strict",
+              "long": "strict"
+            },
+            {
+              "id": "trace_out",
+              "long": "trace-out",
+              "path_base": "cwd",
+              "takes_value": true
+            },
+            {
+              "id": "max_vram_mb",
+              "long": "max-vram-mb",
+              "takes_value": true
+            },
+            {
+              "id": "max_steady_gpu_allocs",
+              "long": "max-steady-gpu-allocs",
+              "takes_value": true
+            },
+            {
+              "id": "max_frame_p95_ms",
+              "long": "max-frame-p95-ms",
+              "takes_value": true
+            },
+            {
+              "id": "max_resident_assets",
+              "long": "max-resident-assets",
+              "takes_value": true
+            },
+            {
+              "id": "max_entities",
+              "long": "max-entities",
+              "takes_value": true
+            },
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": "nara_verify",
+          "name": "budget",
+          "path": "verify budget",
+          "required_groups": [],
+          "requires_delivery": false,
+          "requires_trust": false,
+          "subcommands": [],
+          "trust_when": "without --budget-report"
+        },
+        {
+          "about": null,
+          "arguments": [
+            {
+              "id": "log",
+              "long": "log",
+              "path_base": "cwd",
+              "takes_value": true
+            },
+            {
+              "id": "bin",
+              "long": "bin",
+              "takes_value": true
+            },
+            {
+              "id": "features",
+              "long": "features",
+              "repeatable": true,
+              "short": "F",
+              "takes_value": true
+            },
+            {
+              "defaults": [
+                "false"
+              ],
+              "id": "release",
+              "long": "release"
+            },
+            {
+              "id": "max_assets",
+              "long": "max-assets",
+              "takes_value": true
+            },
+            {
+              "id": "max_source_bytes",
+              "long": "max-source-bytes",
+              "takes_value": true
+            },
+            {
+              "id": "max_archive_bytes",
+              "long": "max-archive-bytes",
+              "takes_value": true
+            },
+            {
+              "id": "max_cooked_products",
+              "long": "max-cooked-products",
+              "takes_value": true
+            },
+            {
+              "id": "max_draw_calls",
+              "long": "max-draw-calls",
+              "takes_value": true
+            },
+            {
+              "id": "max_frame_ns",
+              "long": "max-frame-ns",
+              "takes_value": true
+            },
+            {
+              "id": "baseline_draw_calls",
+              "long": "baseline-draw-calls",
+              "takes_value": true
+            },
+            {
+              "defaults": [
+                "false"
+              ],
+              "id": "budget",
+              "long": "budget"
+            },
+            {
+              "id": "scene",
+              "long": "scene",
+              "path_base": "project",
+              "takes_value": true
+            },
+            {
+              "id": "helper",
+              "long": "helper",
+              "path_base": "cwd",
+              "takes_value": true
+            },
+            {
+              "id": "budget_file",
+              "long": "budget-file",
+              "path_base": "cwd",
+              "takes_value": true
+            },
+            {
+              "id": "budget_report",
+              "long": "budget-report",
+              "path_base": "cwd",
+              "takes_value": true
+            },
+            {
+              "defaults": [
+                "false"
+              ],
+              "id": "strict",
+              "long": "strict"
+            },
+            {
+              "id": "trace_out",
+              "long": "trace-out",
+              "path_base": "cwd",
+              "takes_value": true
+            },
+            {
+              "id": "max_vram_mb",
+              "long": "max-vram-mb",
+              "takes_value": true
+            },
+            {
+              "id": "max_steady_gpu_allocs",
+              "long": "max-steady-gpu-allocs",
+              "takes_value": true
+            },
+            {
+              "id": "max_frame_p95_ms",
+              "long": "max-frame-p95-ms",
+              "takes_value": true
+            },
+            {
+              "id": "max_resident_assets",
+              "long": "max-resident-assets",
+              "takes_value": true
+            },
+            {
+              "id": "max_entities",
+              "long": "max-entities",
+              "takes_value": true
+            },
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": "nara_verify",
+          "name": "all",
+          "path": "verify all",
+          "required_groups": [],
+          "requires_delivery": false,
+          "requires_trust": true,
+          "subcommands": []
+        }
+      ]
+    },
+    {
+      "about": "Compare logs or run a verification probe",
+      "arguments": [
+        {
+          "id": "help",
+          "long": "help",
+          "short": "h"
+        }
+      ],
+      "mcp": null,
+      "name": "replay",
+      "path": "replay",
+      "required_groups": [],
+      "requires_delivery": false,
+      "requires_trust": false,
+      "subcommands": [
+        {
+          "about": null,
+          "arguments": [
+            {
+              "id": "expected",
+              "path_base": "cwd",
+              "positional": 1,
+              "required": true,
+              "takes_value": true
+            },
+            {
+              "id": "actual",
+              "path_base": "cwd",
+              "positional": 2,
+              "required": true,
+              "takes_value": true
+            },
+            {
+              "defaults": [
+                "bit-exact"
+              ],
+              "id": "tier",
+              "long": "tier",
+              "takes_value": true,
+              "values": [
+                "bit-exact",
+                "tolerance"
+              ]
+            },
+            {
+              "id": "tolerance",
+              "long": "tolerance",
+              "repeatable": true,
+              "takes_value": true
+            },
+            {
+              "id": "default_tolerance",
+              "long": "default-tolerance",
+              "takes_value": true
+            },
+            {
+              "id": "event_tick_window",
+              "long": "event-tick-window",
+              "takes_value": true
+            },
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": "nara_verify",
+          "name": "compare",
+          "path": "replay compare",
+          "required_groups": [],
+          "requires_delivery": false,
+          "requires_trust": false,
+          "subcommands": []
+        },
+        {
+          "about": null,
+          "arguments": [
+            {
+              "id": "log",
+              "long": "log",
+              "path_base": "cwd",
+              "required": true,
+              "takes_value": true
+            },
+            {
+              "defaults": [
+                "bit-exact"
+              ],
+              "id": "tier",
+              "long": "tier",
+              "takes_value": true,
+              "values": [
+                "bit-exact",
+                "tolerance"
+              ]
+            },
+            {
+              "id": "tolerance",
+              "long": "tolerance",
+              "repeatable": true,
+              "takes_value": true
+            },
+            {
+              "id": "default_tolerance",
+              "long": "default-tolerance",
+              "takes_value": true
+            },
+            {
+              "id": "event_tick_window",
+              "long": "event-tick-window",
+              "takes_value": true
+            },
+            {
+              "conflicts": [
+                "bin",
+                "features",
+                "release",
+                "game_args",
+                "mode",
+                "drive",
+                "continue_ticks"
+              ],
+              "id": "wasm",
+              "long": "wasm",
+              "path_base": "cwd",
+              "takes_value": true
+            },
+            {
+              "id": "bin",
+              "long": "bin",
+              "takes_value": true
+            },
+            {
+              "id": "features",
+              "long": "features",
+              "repeatable": true,
+              "short": "F",
+              "takes_value": true
+            },
+            {
+              "defaults": [
+                "false"
+              ],
+              "id": "release",
+              "long": "release"
+            },
+            {
+              "id": "mode",
+              "long": "mode",
+              "takes_value": true,
+              "values": [
+                "regression",
+                "reconstruction"
+              ]
+            },
+            {
+              "id": "drive",
+              "long": "drive",
+              "takes_value": true,
+              "values": [
+                "batch",
+                "per-tick",
+                "host-frame"
+              ]
+            },
+            {
+              "id": "continue_ticks",
+              "long": "continue-ticks",
+              "takes_value": true
+            },
+            {
+              "id": "game_args",
+              "last": true,
+              "positional": 1,
+              "repeatable": true,
+              "takes_value": true
+            },
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": "nara_checkpoint",
+          "name": "run",
+          "path": "replay run",
+          "required_groups": [],
+          "requires_delivery": false,
+          "requires_trust": true,
+          "subcommands": []
+        }
+      ]
+    },
+    {
+      "about": "Capture scenes and UI, compare images or collect budgets",
+      "arguments": [
+        {
+          "id": "help",
+          "long": "help",
+          "short": "h"
+        }
+      ],
+      "mcp": null,
+      "name": "capture",
+      "path": "capture",
+      "required_groups": [],
+      "requires_delivery": true,
+      "requires_trust": false,
+      "subcommands": [
+        {
+          "about": null,
+          "arguments": [
+            {
+              "id": "out",
+              "long": "out",
+              "path_base": "cwd",
+              "required": true,
+              "short": "o",
+              "takes_value": true
+            },
+            {
+              "conflicts": [
+                "archive"
+              ],
+              "defaults": [
+                "false"
+              ],
+              "id": "cook",
+              "long": "cook"
+            },
+            {
+              "id": "scene",
+              "long": "scene",
+              "path_base": "project",
+              "takes_value": true
+            },
+            {
+              "id": "archive",
+              "long": "archive",
+              "path_base": "cwd",
+              "takes_value": true
+            },
+            {
+              "id": "width",
+              "long": "width",
+              "takes_value": true
+            },
+            {
+              "id": "height",
+              "long": "height",
+              "takes_value": true
+            },
+            {
+              "id": "steps",
+              "long": "steps",
+              "takes_value": true
+            },
+            {
+              "id": "frames",
+              "long": "frames",
+              "takes_value": true
+            },
+            {
+              "id": "fixed_dt_ms",
+              "long": "fixed-dt-ms",
+              "takes_value": true
+            },
+            {
+              "id": "camera",
+              "long": "camera",
+              "repeatable": true,
+              "takes_value": true
+            },
+            {
+              "conflicts": [
+                "camera_3d"
+              ],
+              "id": "camera_2d",
+              "long": "camera-2d",
+              "takes_value": true
+            },
+            {
+              "id": "camera_3d",
+              "long": "camera-3d",
+              "takes_value": true
+            },
+            {
+              "defaults": [
+                "false"
+              ],
+              "id": "default_light",
+              "long": "default-light"
+            },
+            {
+              "defaults": [
+                "false"
+              ],
+              "id": "strict",
+              "long": "strict"
+            },
+            {
+              "id": "color_conversion",
+              "long": "color-conversion",
+              "takes_value": true,
+              "values": [
+                "srgb-straight",
+                "srgb-opaque"
+              ]
+            },
+            {
+              "id": "backend",
+              "long": "backend",
+              "takes_value": true,
+              "values": [
+                "auto",
+                "dx12",
+                "vulkan",
+                "metal",
+                "gl"
+              ]
+            },
+            {
+              "defaults": [
+                "false"
+              ],
+              "id": "require_gi",
+              "long": "require-gi"
+            },
+            {
+              "id": "aov",
+              "long": "aov",
+              "repeatable": true,
+              "takes_value": true,
+              "values": [
+                "3d.depth",
+                "3d.normal",
+                "entity_id"
+              ]
+            },
+            {
+              "id": "probe",
+              "long": "probe",
+              "repeatable": true,
+              "takes_value": true,
+              "values": [
+                "zfight",
+                "missing_mat",
+                "luma_hist"
+              ]
+            },
+            {
+              "id": "compare",
+              "long": "compare",
+              "path_base": "cwd",
+              "takes_value": true
+            },
+            {
+              "id": "channel_tolerance",
+              "long": "channel-tolerance",
+              "takes_value": true
+            },
+            {
+              "id": "max_channel_diff",
+              "long": "max-channel-diff",
+              "takes_value": true
+            },
+            {
+              "id": "max_mean_abs_error",
+              "long": "max-mean-abs-error",
+              "takes_value": true
+            },
+            {
+              "id": "max_outlier_ratio",
+              "long": "max-outlier-ratio",
+              "takes_value": true
+            },
+            {
+              "id": "helper",
+              "long": "helper",
+              "path_base": "cwd",
+              "takes_value": true
+            },
+            {
+              "defaults": [
+                "120s"
+              ],
+              "id": "timeout",
+              "long": "timeout",
+              "takes_value": true
+            },
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": "nara_capture",
+          "name": "scene",
+          "path": "capture scene",
+          "required_groups": [],
+          "requires_delivery": true,
+          "requires_trust": false,
+          "subcommands": []
+        },
+        {
+          "about": null,
+          "arguments": [
+            {
+              "id": "file",
+              "path_base": "project",
+              "positional": 1,
+              "required": true,
+              "takes_value": true
+            },
+            {
+              "id": "out",
+              "long": "out",
+              "path_base": "cwd",
+              "required": true,
+              "short": "o",
+              "takes_value": true
+            },
+            {
+              "id": "width",
+              "long": "width",
+              "takes_value": true
+            },
+            {
+              "id": "height",
+              "long": "height",
+              "takes_value": true
+            },
+            {
+              "id": "scale",
+              "long": "scale",
+              "takes_value": true
+            },
+            {
+              "id": "max_nodes",
+              "long": "max-nodes",
+              "takes_value": true
+            },
+            {
+              "id": "backend",
+              "long": "backend",
+              "takes_value": true,
+              "values": [
+                "auto",
+                "vulkan",
+                "dx12",
+                "gl",
+                "metal"
+              ]
+            },
+            {
+              "defaults": [
+                "full"
+              ],
+              "id": "detail",
+              "long": "detail",
+              "takes_value": true,
+              "values": [
+                "summary",
+                "focused",
+                "full"
+              ]
+            },
+            {
+              "id": "helper",
+              "long": "helper",
+              "path_base": "cwd",
+              "takes_value": true
+            },
+            {
+              "defaults": [
+                "120s"
+              ],
+              "id": "timeout",
+              "long": "timeout",
+              "takes_value": true
+            },
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": "nara_capture",
+          "name": "ui",
+          "path": "capture ui",
+          "required_groups": [],
+          "requires_delivery": true,
+          "requires_trust": false,
+          "subcommands": []
+        },
+        {
+          "about": null,
+          "arguments": [
+            {
+              "id": "actual",
+              "path_base": "cwd",
+              "positional": 1,
+              "required": true,
+              "takes_value": true
+            },
+            {
+              "id": "golden",
+              "path_base": "cwd",
+              "positional": 2,
+              "required": true,
+              "takes_value": true
+            },
+            {
+              "id": "out",
+              "long": "out",
+              "path_base": "cwd",
+              "short": "o",
+              "takes_value": true
+            },
+            {
+              "id": "min_ssim",
+              "long": "min-ssim",
+              "takes_value": true
+            },
+            {
+              "id": "max_mae",
+              "long": "max-mae",
+              "takes_value": true
+            },
+            {
+              "id": "max_mismatch_ratio",
+              "long": "max-mismatch-ratio",
+              "takes_value": true
+            },
+            {
+              "id": "channel_tolerance",
+              "long": "channel-tolerance",
+              "takes_value": true
+            },
+            {
+              "id": "helper",
+              "long": "helper",
+              "path_base": "cwd",
+              "takes_value": true
+            },
+            {
+              "defaults": [
+                "120s"
+              ],
+              "id": "timeout",
+              "long": "timeout",
+              "takes_value": true
+            },
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": null,
+          "name": "diff",
+          "path": "capture diff",
+          "required_groups": [],
+          "requires_delivery": true,
+          "requires_trust": false,
+          "subcommands": []
+        },
+        {
+          "about": null,
+          "arguments": [
+            {
+              "id": "scene",
+              "long": "scene",
+              "path_base": "project",
+              "takes_value": true
+            },
+            {
+              "id": "archive",
+              "long": "archive",
+              "path_base": "cwd",
+              "takes_value": true
+            },
+            {
+              "id": "profile_out",
+              "long": "profile-out",
+              "path_base": "cwd",
+              "takes_value": true
+            },
+            {
+              "id": "width",
+              "long": "width",
+              "takes_value": true
+            },
+            {
+              "id": "height",
+              "long": "height",
+              "takes_value": true
+            },
+            {
+              "id": "steps",
+              "long": "steps",
+              "takes_value": true
+            },
+            {
+              "id": "frames",
+              "long": "frames",
+              "takes_value": true
+            },
+            {
+              "id": "fixed_dt_ms",
+              "long": "fixed-dt-ms",
+              "takes_value": true
+            },
+            {
+              "id": "camera",
+              "long": "camera",
+              "repeatable": true,
+              "takes_value": true
+            },
+            {
+              "conflicts": [
+                "camera_3d"
+              ],
+              "id": "camera_2d",
+              "long": "camera-2d",
+              "takes_value": true
+            },
+            {
+              "id": "camera_3d",
+              "long": "camera-3d",
+              "takes_value": true
+            },
+            {
+              "defaults": [
+                "false"
+              ],
+              "id": "default_light",
+              "long": "default-light"
+            },
+            {
+              "defaults": [
+                "false"
+              ],
+              "id": "strict",
+              "long": "strict"
+            },
+            {
+              "id": "color_conversion",
+              "long": "color-conversion",
+              "takes_value": true,
+              "values": [
+                "srgb-straight",
+                "srgb-opaque"
+              ]
+            },
+            {
+              "id": "backend",
+              "long": "backend",
+              "takes_value": true,
+              "values": [
+                "auto",
+                "dx12",
+                "vulkan",
+                "metal",
+                "gl"
+              ]
+            },
+            {
+              "id": "helper",
+              "long": "helper",
+              "path_base": "cwd",
+              "takes_value": true
+            },
+            {
+              "defaults": [
+                "120s"
+              ],
+              "id": "timeout",
+              "long": "timeout",
+              "takes_value": true
+            },
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": null,
+          "name": "budget",
+          "path": "capture budget",
+          "required_groups": [],
+          "requires_delivery": true,
+          "requires_trust": false,
+          "subcommands": []
+        }
+      ]
+    },
+    {
+      "about": "Start and control a supervised game",
+      "arguments": [
+        {
+          "id": "help",
+          "long": "help",
+          "short": "h"
+        }
+      ],
+      "mcp": null,
+      "name": "session",
+      "path": "session",
+      "required_groups": [],
+      "requires_delivery": false,
+      "requires_trust": false,
+      "subcommands": [
+        {
+          "about": null,
+          "arguments": [
+            {
+              "id": "mode",
+              "long": "mode",
+              "takes_value": true,
+              "values": [
+                "windowed",
+                "offscreen",
+                "headless"
+              ]
+            },
+            {
+              "defaults": [
+                "false"
+              ],
+              "id": "source",
+              "long": "source"
+            },
+            {
+              "id": "bin",
+              "long": "bin",
+              "takes_value": true
+            },
+            {
+              "id": "features",
+              "long": "features",
+              "repeatable": true,
+              "short": "F",
+              "takes_value": true
+            },
+            {
+              "defaults": [
+                "false"
+              ],
+              "id": "release",
+              "long": "release"
+            },
+            {
+              "id": "game_args",
+              "last": true,
+              "positional": 1,
+              "repeatable": true,
+              "takes_value": true
+            },
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": "nara_session",
+          "name": "start",
+          "path": "session start",
+          "required_groups": [],
+          "requires_delivery": false,
+          "requires_trust": true,
+          "subcommands": []
+        },
+        {
+          "about": null,
+          "arguments": [
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": "nara_session",
+          "name": "status",
+          "path": "session status",
+          "required_groups": [],
+          "requires_delivery": false,
+          "requires_trust": false,
+          "subcommands": []
+        },
+        {
+          "about": null,
+          "arguments": [
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": "nara_session",
+          "name": "pause",
+          "path": "session pause",
+          "required_groups": [],
+          "requires_delivery": false,
+          "requires_trust": false,
+          "subcommands": []
+        },
+        {
+          "about": null,
+          "arguments": [
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": "nara_session",
+          "name": "resume",
+          "path": "session resume",
+          "required_groups": [],
+          "requires_delivery": false,
+          "requires_trust": false,
+          "subcommands": []
+        },
+        {
+          "about": null,
+          "arguments": [
+            {
+              "id": "mode",
+              "long": "mode",
+              "takes_value": true,
+              "values": [
+                "regression",
+                "reconstruction"
+              ]
+            },
+            {
+              "id": "drive",
+              "long": "drive",
+              "takes_value": true,
+              "values": [
+                "batch",
+                "per-tick",
+                "host-frame"
+              ]
+            },
+            {
+              "id": "bin",
+              "long": "bin",
+              "takes_value": true
+            },
+            {
+              "id": "replay",
+              "long": "replay",
+              "path_base": "cwd",
+              "takes_value": true
+            },
+            {
+              "id": "target_tick",
+              "long": "target-tick",
+              "takes_value": true
+            },
+            {
+              "defaults": [
+                "false"
+              ],
+              "id": "release",
+              "long": "release"
+            },
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": "nara_session",
+          "name": "rebuild",
+          "path": "session rebuild",
+          "required_groups": [],
+          "requires_delivery": false,
+          "requires_trust": false,
+          "subcommands": []
+        },
+        {
+          "about": null,
+          "arguments": [
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": "nara_session",
+          "name": "stop",
+          "path": "session stop",
+          "required_groups": [],
+          "requires_delivery": false,
+          "requires_trust": false,
+          "subcommands": []
+        },
+        {
+          "about": null,
+          "arguments": [
+            {
+              "id": "ticks",
+              "long": "ticks",
+              "takes_value": true
+            },
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": "nara_run",
+          "name": "step",
+          "path": "session step",
+          "required_groups": [],
+          "requires_delivery": false,
+          "requires_trust": false,
+          "subcommands": []
+        },
+        {
+          "about": null,
+          "arguments": [
+            {
+              "id": "view",
+              "long": "view",
+              "required": true,
+              "takes_value": true
+            },
+            {
+              "id": "filter",
+              "long": "filter",
+              "takes_value": true
+            },
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": "nara_observe",
+          "name": "observe",
+          "path": "session observe",
+          "required_groups": [],
+          "requires_delivery": false,
+          "requires_trust": false,
+          "subcommands": []
+        },
+        {
+          "about": null,
+          "arguments": [
+            {
+              "id": "op",
+              "long": "op",
+              "required": true,
+              "takes_value": true
+            },
+            {
+              "id": "ticks",
+              "long": "ticks",
+              "takes_value": true
+            },
+            {
+              "id": "payload",
+              "long": "payload",
+              "takes_value": true
+            },
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": "nara_run",
+          "name": "run",
+          "path": "session run",
+          "required_groups": [],
+          "requires_delivery": false,
+          "requires_trust": false,
+          "subcommands": []
+        },
+        {
+          "about": null,
+          "arguments": [
+            {
+              "id": "op",
+              "long": "op",
+              "required": true,
+              "takes_value": true
+            },
+            {
+              "id": "payload",
+              "long": "payload",
+              "required": true,
+              "takes_value": true
+            },
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": "nara_patch",
+          "name": "patch",
+          "path": "session patch",
+          "required_groups": [],
+          "requires_delivery": false,
+          "requires_trust": false,
+          "subcommands": []
+        },
+        {
+          "about": null,
+          "arguments": [
+            {
+              "id": "stage",
+              "long": "stage",
+              "required": true,
+              "takes_value": true,
+              "values": [
+                "observed",
+                "applied",
+                "presented"
+              ]
+            },
+            {
+              "id": "path",
+              "long": "path",
+              "path_base": "project",
+              "repeatable": true,
+              "takes_value": true
+            },
+            {
+              "id": "timeout",
+              "long": "timeout",
+              "takes_value": true
+            },
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": "nara_sync",
+          "name": "sync",
+          "path": "session sync",
+          "required_groups": [],
+          "requires_delivery": false,
+          "requires_trust": false,
+          "subcommands": []
+        },
+        {
+          "about": null,
+          "arguments": [
+            {
+              "id": "op",
+              "long": "op",
+              "required": true,
+              "takes_value": true
+            },
+            {
+              "id": "checkpoint_id",
+              "long": "checkpoint-id",
+              "takes_value": true
+            },
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": "nara_checkpoint",
+          "name": "checkpoint",
+          "path": "session checkpoint",
+          "required_groups": [],
+          "requires_delivery": false,
+          "requires_trust": false,
+          "subcommands": []
+        },
+        {
+          "about": null,
+          "arguments": [
+            {
+              "id": "since",
+              "long": "since",
+              "takes_value": true
+            },
+            {
+              "id": "limit",
+              "long": "limit",
+              "takes_value": true
+            },
+            {
+              "id": "channel",
+              "long": "channel",
+              "repeatable": true,
+              "takes_value": true
+            },
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": "nara_events",
+          "name": "events",
+          "path": "session events",
+          "required_groups": [],
+          "requires_delivery": false,
+          "requires_trust": false,
+          "subcommands": []
+        }
+      ]
+    },
+    {
+      "about": "Serve project tools over JSON-RPC",
+      "arguments": [
+        {
+          "id": "help",
+          "long": "help",
+          "short": "h"
+        }
+      ],
+      "mcp": null,
+      "name": "mcp",
+      "path": "mcp",
+      "required_groups": [],
+      "requires_delivery": false,
+      "requires_trust": false,
+      "subcommands": [
+        {
+          "about": null,
+          "arguments": [
+            {
+              "defaults": [
+                "false"
+              ],
+              "id": "editor_ipc",
+              "long": "editor-ipc"
+            },
+            {
+              "id": "help",
+              "long": "help",
+              "short": "h"
+            }
+          ],
+          "mcp": null,
+          "name": "serve",
+          "path": "mcp serve",
+          "required_groups": [],
+          "requires_delivery": false,
+          "requires_trust": false,
+          "subcommands": [],
+          "trust_when": "--editor-ipc"
+        }
+      ]
+    },
+    {
+      "about": "Generate shell completions",
+      "arguments": [
+        {
+          "id": "shell",
+          "positional": 1,
+          "required": true,
+          "takes_value": true,
+          "values": [
+            "bash",
+            "zsh",
+            "fish",
+            "powershell"
+          ]
+        },
+        {
+          "id": "help",
+          "long": "help",
+          "short": "h"
+        }
+      ],
+      "mcp": null,
+      "name": "completions",
+      "path": "completions",
+      "required_groups": [],
+      "requires_delivery": false,
+      "requires_trust": false,
+      "subcommands": []
+    },
+    {
+      "about": "Show command help or a machine-readable schema",
+      "arguments": [
+        {
+          "id": "path",
+          "positional": 1,
+          "repeatable": true,
+          "takes_value": true
+        },
+        {
+          "id": "help",
+          "long": "help",
+          "short": "h"
+        }
+      ],
+      "mcp": null,
+      "name": "help",
+      "path": "help",
+      "required_groups": [],
+      "requires_delivery": false,
+      "requires_trust": false,
+      "subcommands": []
+    }
+  ]
+}

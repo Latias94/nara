@@ -5,6 +5,17 @@ mod editor;
 mod rpc;
 mod tools;
 
+/// Query the running editor using the same read-only IPC request as nara_inspect.
+pub fn prefab_provenance(
+    project: &Path,
+    document_id: nara_core::DocumentId,
+    entity: Option<nara_core::EntityUuid>,
+) -> super::operation::Outcome {
+    let args = serde_json::from_value(json!({"document_id":document_id,"entity":entity}))?;
+    let output = editor::prefab_provenance(project, None, args);
+    super::operation::Report::from_output(&output.value)
+}
+
 use std::{
     cell::Cell,
     collections::{BTreeMap, HashMap, VecDeque},

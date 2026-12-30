@@ -16,24 +16,21 @@ Disable default features. Shipping targets are Windows, Linux, macOS and wasm32-
 
 Keep nara_dev_*, nara_editor*, nara_project, nara_asset_authoring, fret-compiler, runtime WESL and supervised Play out of all five shipping profiles. Use cooked shaders and UI. Cargo features are additive, so inspect the consuming graph.
 
-## Wave 100B CLI contract (ADR-011)
+## CLI contract (ADR-011)
 
-Use nara --help to check the installed version. Pass --project <dir> to select a project. Global options include --message-format human|short|json|json-lines, --json, --color, -q, -v, --deny-warnings and --trusted. Reserve --trusted for reviewed project code. Read machine results on stdout and progress on stderr. Exit codes are 0 success, 1 failure, 2 usage and 3 trust or infrastructure failure.
+Use `nara help --json` for commands, flags, path bases, trust and MCP mappings. Select a project with `--project <dir>` or NARA_PROJECT_ROOT. Reserve --trusted for reviewed code. Machine output goes to stdout and progress to stderr. Exit codes are 0 success, 1 domain failure, 2 usage and 3 trust or infrastructure failure.
 
-- nara new creates a project.
-- nara check collects diagnostics. Use --ui for Fret and --fix for machine-applicable fixes.
-- nara build ui compiles UI. nara build cook creates delivery data.
-- nara run launches a game.
-- nara verify checks project behavior and budgets.
-- nara session controls supervised execution.
-- nara capture requests visual evidence.
-- nara find <topic> queries engine contracts.
-- nara explain <code> returns a cause, remedy, example and reference.
-- nara inspect reads project, scene or asset facts.
-- nara asset probe inspects a source in an isolated worker. Preserve IDs on moves and mint new IDs for copies.
-- nara mcp serve starts the tool server.
+- `nara new ../game --engine-path .` creates a project.
+- `nara check --scope ui` checks Fret. Preview sidecar changes with `nara check --fix --dry-run`.
+- `nara ui compile hud.fret -o hud.fretb` compiles UI. `nara build` cooks assets. `nara export --trusted` packages a game.
+- `nara run --trusted` launches a game. `nara session start --trusted` supervises it.
+- `nara verify static` checks project content. `nara replay compare expected.json actual.json` compares logs.
+- `nara capture scene -o preview.png` renders a cooked scene.
+- `nara find <topic>` queries engine contracts. `nara explain <code>` explains a diagnostic.
+- `nara inspect project` reads project facts. `nara asset probe <path>` inspects a source in an isolated worker.
+- `nara mcp serve` starts the tool server.
 
-Start with nara check --json. Resolve the first causal error, then rerun the relevant check, Cook and verification. Treat probe resource_limit as a partial result.
+Start with `nara check --json`. Resolve the first causal error, then rerun the relevant check, build and verification. Treat probe resource_limit as a partial result.
 
 ## MCP tools
 
@@ -58,4 +55,4 @@ Use .wesl or .wgsl with a role suffix. Bare modules use nara.shader-lib and have
 
 ## Ask for details
 
-Use nara find api for profiles and owners, nara find prelude for imports, nara find capabilities for suffixes, nara find shader-abi for source templates, nara find fret for a HUD, nara find cookbook for recipes, nara find actions for the discovery schema and nara find explain for diagnostics. Try nara explain nara.assets.missing_sidecar. Read docs/architecture/overview.md for ownership and docs/guides/shaders-and-rendering.md for complete hooks.
+Use `nara find api` for profiles and owners, `nara find prelude` for imports, `nara find capabilities` for suffixes, `nara find shader-abi` for source templates, `nara find fret` for a HUD, `nara find cookbook` for recipes, `nara find actions` for the discovery schema and `nara find explain` for diagnostics. Try `nara explain nara.assets.missing_sidecar`. Read docs/architecture/overview.md for ownership and docs/guides/shaders-and-rendering.md for complete hooks.

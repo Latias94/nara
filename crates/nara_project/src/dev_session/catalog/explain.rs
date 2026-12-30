@@ -155,7 +155,7 @@ const GUIDES: &[Guide] = &[
         "nara.ui.fret.*",
         "Fret compiler diagnostic",
         "The embedded Fret compiler reported a source diagnostic.",
-        "Follow its file and span. Check @fret(1), imports, exported components and extern types. Run nara check --ui again.",
+        "Follow its file and span. Check @fret(1), imports, exported components and extern types. Run nara check --scope ui again.",
         "nara explain nara.ui.fret.E101",
         FRET,
     ),
@@ -164,7 +164,7 @@ const GUIDES: &[Guide] = &[
         "Missing cooked product",
         "A requested product was absent from delivery.",
         "Check the producing importer and delivery dependencies, then recook.",
-        "nara build cook",
+        "nara build",
         ENGINE,
     ),
     Guide(
@@ -268,7 +268,7 @@ const GUIDES: &[Guide] = &[
         "Project execution requires trust",
         "The command builds or executes project code.",
         "Review the project before supplying --trusted.",
-        "nara build cook --trusted",
+        "nara build --trusted",
         TOOLS,
     ),
     Guide(
@@ -315,8 +315,8 @@ const GUIDES: &[Guide] = &[
         "nara.ui.compile",
         "Fret UI compilation failed",
         "The standalone Fret UI source failed to compile to .fretb.",
-        "Inspect the reported source span and run nara check --ui.",
-        "nara build ui assets/hud.fret --out assets/hud.fretb",
+        "Inspect the reported source span and run nara check --scope ui.",
+        "nara ui compile assets/hud.fret --out assets/hud.fretb",
         FRET,
     ),
     Guide(
@@ -340,7 +340,7 @@ const GUIDES: &[Guide] = &[
         "Verification budget exceeded",
         "A measured metric exceeded the configured limit.",
         "Compare the violating scene and metric with a baseline, then reduce its cost.",
-        "nara verify --budget",
+        "nara verify budget",
         TOOLS,
     ),
     Guide(

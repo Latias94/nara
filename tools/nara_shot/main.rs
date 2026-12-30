@@ -18,44 +18,62 @@ fn main() -> std::process::ExitCode {
     use std::{env, process::ExitCode};
 
     let arguments: Vec<_> = env::args_os().skip(1).collect();
-    let machine = arguments.iter().any(|arg| arg == "--json");
-    let (report, code): (wire::CaptureReport, u8) = match secure_library_search()
-        .map(|()| args::parse(arguments))
-    {
-        Err(error) => (
-            failure("nara.shot.library_search_failed", &error.to_string()),
-            3,
-        ),
-        Ok(Ok(args::Command::Version)) => {
-            println!("nara-shot {}", env!("CARGO_PKG_VERSION"));
-            return ExitCode::SUCCESS;
+    use args::OutputFormat;
+    // Preserve the requested encoding even when clap rejects the command.
+    let mut output = OutputFormat::Human;
+    let mut previous_format = false;
+    for arg in arguments.iter().take_while(|a| *a != "--") {
+        match arg.to_str() {
+            Some("--json" | "--format=json") => output = OutputFormat::Json,
+            Some("--format=json-lines") => output = OutputFormat::JsonLines,
+            Some("json") if previous_format => output = OutputFormat::Json,
+            Some("json-lines") if previous_format => output = OutputFormat::JsonLines,
+            _ => (),
         }
-        Ok(Ok(args::Command::Help)) => {
-            print!("{}", args::HELP);
-            return ExitCode::SUCCESS;
-        }
-        Ok(Ok(args::Command::UiPreview(args))) => return ui_preview::run(args, machine),
-        Ok(Ok(args::Command::Diff(options))) => match diff_cli::run(options, machine) {
-            Ok(code) => return code,
-            Err(error) => (failure("nara.shot.diff_failed", &error.to_string()), 1),
-        },
-        Ok(Ok(args::Command::Budget(options, profile))) => {
-            match budget::run_with_profile(&options, profile.as_deref()) {
-                Ok(result) => return write_json(Ok(budget::report(&result)), u8::from(!result.ok)),
+        previous_format = arg == "--format";
+    }
+    let (report, code): (wire::CaptureReport, u8) =
+        match secure_library_search().map(|()| args::parse(arguments)) {
+            Err(error) => (
+                failure("nara.shot.library_search_failed", &error.to_string()),
+                3,
+            ),
+            Ok(Ok(args::Command::Display(message))) => {
+                print!("{message}");
+                return ExitCode::SUCCESS;
+            }
+            Ok(Ok(args::Command::UiPreview(args))) => return ui_preview::run(args, output),
+            Ok(Ok(args::Command::Diff(options))) => match diff_cli::run(options, output) {
+                Ok(code) => return code,
+                Err(error) => (failure("nara.shot.diff_failed", &error.to_string()), 1),
+            },
+            Ok(Ok(args::Command::Budget(options, profile))) => {
+                match budget::run_with_profile(&options, profile.as_deref()) {
+                    Ok(result) => {
+                        let code = u8::from(!result.ok);
+                        if output.machine() {
+                            return write_json(Ok(budget::report(&result)), code, output);
+                        }
+                        println!("Budget capture: {} samples", result.samples.len());
+                        for diagnostic in result.diagnostics {
+                            eprintln!("{}: {}", diagnostic.code, diagnostic.message);
+                        }
+                        return ExitCode::from(code);
+                    }
+                    Err(error) => (failure(error.code(), &error.to_string()), error.exit_code()),
+                }
+            }
+            Ok(Ok(args::Command::Capture(options, out))) => match capture::run(&options, &out) {
+                Ok(report) => {
+                    let code = u8::from(!report.ok);
+                    (report, code)
+                }
                 Err(error) => (failure(error.code(), &error.to_string()), error.exit_code()),
-            }
-        }
-        Ok(Ok(args::Command::Capture(options, out))) => match capture::run(&options, &out) {
-            Ok(report) => {
-                let code = u8::from(!report.ok);
-                (report, code)
-            }
-            Err(error) => (failure(error.code(), &error.to_string()), error.exit_code()),
-        },
-        Ok(Err(error)) => (failure("nara.shot.invalid_arguments", &error), 2),
-    };
-    if machine {
-        return write_json(serde_json::to_value(&report), code);
+            },
+            Ok(Err(error)) => (failure("nara.shot.invalid_arguments", &error), 2),
+        };
+    if output.machine() {
+        return write_json(serde_json::to_value(&report), code, output);
     }
     if let Some(evidence) = report.evidence {
         for view in evidence.views {
@@ -113,7 +131,11 @@ fn main() -> std::process::ExitCode {
 }
 
 #[cfg(any(unix, windows))]
-fn write_json(report: serde_json::Result<serde_json::Value>, code: u8) -> std::process::ExitCode {
+fn write_json(
+    report: serde_json::Result<serde_json::Value>,
+    code: u8,
+    output: args::OutputFormat,
+) -> std::process::ExitCode {
     use std::io::{self, Write};
     let stdout = &mut io::stdout().lock();
     let kind = match code {
@@ -123,8 +145,22 @@ fn write_json(report: serde_json::Result<serde_json::Value>, code: u8) -> std::p
         _ => None,
     };
     let encoded = report.and_then(|mut payload| {
+        payload["exit_code"] = code.into();
         if let Some(kind) = kind {
             payload["failure_kind"] = kind.into();
+        }
+        if output == args::OutputFormat::JsonLines {
+            if let Some(serde_json::Value::Array(entries)) = payload
+                .as_object_mut()
+                .and_then(|map| map.remove("diagnostics"))
+            {
+                for mut entry in entries {
+                    entry["type"] = "diagnostic".into();
+                    serde_json::to_writer(&mut *stdout, &entry)?;
+                    writeln!(stdout).map_err(serde_json::Error::io)?;
+                }
+            }
+            payload["type"] = "summary".into();
         }
         serde_json::to_writer(&mut *stdout, &payload)
     });

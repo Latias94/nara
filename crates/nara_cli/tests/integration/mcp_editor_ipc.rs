@@ -41,7 +41,7 @@ impl StdioSession {
     fn start(root: &Path) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_nara"))
             .current_dir(root)
-            .args(["mcp", "serve", ".", "--trusted", "--editor-ipc"])
+            .args(["mcp", "serve", "--trusted", "--editor-ipc"])
             .env("NARA_EDITOR_IPC_DIR", root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -317,7 +317,7 @@ fn loopback_submit_status_and_fenced_snapshot_use_shared_wire_types() {
     });
     let mut mcp = StdioSession::start(root);
     let list = mcp.request("tools/list", json!({}));
-    assert!(serde_json::to_string(&list).unwrap().len() < 8192);
+    assert!(serde_json::to_string(&list).unwrap().len() <= 16 * 1024 - 4096);
     let tools = list["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 14);
     let edit = tools

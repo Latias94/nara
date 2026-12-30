@@ -1,0 +1,12 @@
+[package]
+name = "nara_capture_args"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shared native capture arguments for nara and nara-shot."
+
+[target.'cfg(any(unix, windows))'.dependencies]
+clap.workspace = true
+nara_dev_protocol.workspace = true

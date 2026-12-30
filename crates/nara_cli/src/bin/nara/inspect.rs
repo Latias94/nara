@@ -39,7 +39,7 @@ pub(super) fn schema(project: &Path, refresh: bool, g: &Global) -> Outcome {
             }
         }
     } else {
-        read_schema_cache(project)?.ok_or_else(||format!("no Schema cache at {SCHEMA_CACHE_PATH}. Create it with nara inspect schema refresh --trusted"))?
+        read_schema_cache(project)?.ok_or_else(||format!("no Schema cache at {SCHEMA_CACHE_PATH}. Create it with nara asset schema-refresh --trusted"))?
     };
     let raw = catalog.to_json_string()?;
     Ok(
@@ -117,7 +117,7 @@ fn asset(project: &Path, name: &str) -> Outcome {
             &mut || false,
         )?);
     }
-    let probe = tools::probe_asset(project, a.path(), None, false, None)?;
+    let probe = asset::probe_asset(project, a.path(), None, false, None)?;
     let mut r = if a.meta().importer() == "nara.heightfield" && probe.failure.is_none() {
         Report::from_output(&nara_project::workflow::inspect::inspect_asset_with_index(
             &index,
@@ -138,6 +138,18 @@ pub(super) fn show(project: &Path, target: InspectTarget, trusted: bool) -> Outc
     match target {
         InspectTarget::Project if !trusted => metadata(project),
         InspectTarget::Project => Report::from_output(&inspect_project(project)?),
+        InspectTarget::Prefab(scene, entity) => {
+            let selector = match scene {
+                Some(name) => name,
+                None => nara_cook::project::read_manifest_config(project)?
+                    .delivery
+                    .and_then(|d| d.entry_scene().cloned())
+                    .ok_or("specify --scene when there is no delivery entry")?
+                    .to_string(),
+            };
+            let scene = inspect_scene(project, &selector)?;
+            mcp::prefab_provenance(project, scene.document_id, entity).map(Into::into)
+        }
         InspectTarget::Scene(name) => {
             let r = inspect_scene(project, &name)?;
             let msg = format!(

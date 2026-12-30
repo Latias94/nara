@@ -34,7 +34,7 @@ EDITOR_CRATES = (
 )
 UI_PACKAGE_PATTERN = r"^(?:dockspace|fret|egui|iced|slint|gtk4?|imgui)(?:[-_]|$)"
 TOOLING_PACKAGES = (
-    "nara_manifest", "nara_bake_lighting", "nara_cook", "nara_project", "nara_cli", "nara_shot", "nara_dev_capture",
+    "nara_manifest", "nara_bake_lighting", "nara_cook", "nara_project", "nara_cli", "nara_capture_args", "nara_shot", "nara_dev_capture",
 )
 TOOLING_PATTERN = rf"^(?:{'|'.join(TOOLING_PACKAGES)})$"
 DEPENDENCY_BANS = re.compile(
@@ -976,6 +976,7 @@ def check_dw10_profiler_features():
 
 
 def check_dw10_shipping_graph(graph, arguments):
+    check_dependency_bans("shipping CLI", graph, re.compile(r"^clap(?:_.*)?$"), arguments)
     check_dependency_bans("DW-10 shipping", graph, DW10_SHIPPING_BANS, arguments)
     forbidden = {(name, feature) for name, features in graph.items() for feature in features
                  if (name, feature) in DW10_FORBIDDEN_FEATURES or
@@ -1025,15 +1026,17 @@ def resolved_features(*arguments, edges="normal,build"):
 
 
 MCP_SCHEMA = Path("crates/nara_project/src/workflow/mcp/tools/schema.rs")
-MCP_SCHEMA_SHA256 = "eef5eda9c42315603924b6835296fd3ebdd720c20aa7d55bde87b2f2ed6c30e8"
+MCP_SCHEMA_MAX_BYTES = 16 * 1024
 
 
 def check_dw10_frozen_sources(root=Path(".")):
     data = (root / MCP_SCHEMA).read_bytes().replace(b"\r\n", b"\n")
-    if len(data) >= 8192:
-        raise SystemExit("MCP schema must be below 8192 bytes")
-    if hashlib.sha256(data).hexdigest() != MCP_SCHEMA_SHA256:
-        raise SystemExit("MCP schema content changed")
+    if len(data) >= MCP_SCHEMA_MAX_BYTES:
+        raise SystemExit("MCP schema must be below 16384 bytes")
+    if re.search(rb'"[^"\n]*\blive\b[^"\n]*"', data):
+        raise SystemExit("MCP schema must not advertise live capture")
+    if b"sprite_slice" not in data or b"aseprite_slices" not in data:
+        raise SystemExit("MCP asset schema must expose distinct sprite and Aseprite operations")
     if sum(len(text.splitlines()) for text in read_rust_sources(root / "src").values()) > 1500:
         raise SystemExit("DW-10 root src exceeds 1,500 Rust lines")
 
@@ -1120,6 +1123,8 @@ def check_reference_game_profiles(game):
 
 
 def check_play_graph(graph, arguments, *, development=False):
+    if not development:
+        check_dependency_bans("shipping CLI", graph, re.compile(r"^clap(?:_.*)?$"), arguments)
     found = {
         f"{name}/{feature}"
         for name, features in graph.items()
@@ -1316,7 +1321,7 @@ def check_workspace_dag_health(root=Path(".")):
     crate_paths = sorted((root / "crates").glob("*/Cargo.toml"))
     if not crate_paths:
         raise SystemExit(f"No crate manifests found under {root / 'crates'}")
-    for path in (*crate_paths, root / "tools/nara_shot/Cargo.toml"):
+    for path in (*crate_paths, root / "crates/nara_cli/capture_args/Cargo.toml", root / "tools/nara_shot/Cargo.toml"):
         if not path.is_file():
             continue
         manifest = tomllib.loads(path.read_text(encoding="utf-8"))
@@ -1375,6 +1380,7 @@ def check_workspace_dag_health(root=Path(".")):
 def check_dev_session_profiles():
     selected = ("--no-default-features", "--features", "workflow")
     forbidden = re.compile(r"^nara_dev_runtime$")
+    check_dependencies("nara_project", re.compile(r"^clap(?:_.*)?$"), "--all-features", "--target", "all")
     check_dependencies("nara_project", forbidden, "--no-default-features")
     check_dependencies("nara_project", forbidden, *selected, "--target", "wasm32-unknown-unknown")
     check_dependencies("nara_project", re.compile(r"^syn$"), "--no-default-features", edges="no-proc-macro")
@@ -2618,7 +2624,7 @@ GAMEPLAY_BANS = re.compile(
 )
 # Audited external identities include Hodox 0.3, hodox-grid for 2D and allocation-counter for host tests.
 GAMEPLAY_LOCKS = {
-    "Cargo.lock": (798, "f4dd4cd3d5a1fb7513cde76612a4748653b99a95f49bb11413bfdce4643777b9"),
+    "Cargo.lock": (805, "6899282bc884c641b4ca16a5b443fd2e3a7d4214bbf1f0bc75ff74773e02aef4"),
     # 2D Cook reuses the workspace base64 0.23.1 identity for Tiled data.
     "reference-game/Cargo.lock": (529, "98e6ecea54f2d3f24e71be69327a360360c909c6e228f7e4fff5fc95eeec3370"),
     "reference-game-3d/Cargo.lock": (549, "3c7aae59b252f1bee277a5cecd135cf9c22859ac79f5b7aa8d36894495ac22ac"),

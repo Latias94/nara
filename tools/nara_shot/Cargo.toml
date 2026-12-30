@@ -8,6 +8,8 @@ description = "Offscreen scene capture and visual verification for Nara."
 repository.workspace = true
 
 [target.'cfg(any(unix, windows))'.dependencies]
+clap.workspace = true
+nara_capture_args.workspace = true
 nara_core.workspace = true
 nara_dev_capture = { workspace = true, default-features = false, features = ["shot"] }
 nara_dev_protocol.workspace = true

@@ -3,8 +3,8 @@ use std::{env, fs, process::ExitCode};
 fn main() -> ExitCode {
     let arguments: Vec<_> = env::args().skip(1).collect();
     let (strict, scene) = match arguments.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        ["--budget", "--json", "--strict", "--scene", scene] => (true, *scene),
-        ["--budget", "--json", "--scene", scene] => (false, *scene),
+        ["budget", "--json", "--strict", "--scene", scene] => (true, *scene),
+        ["budget", "--json", "--scene", scene] => (false, *scene),
         _ => panic!("unexpected budget probe arguments: {arguments:?}"),
     };
     assert!(fs::exists("nara.toml").unwrap());

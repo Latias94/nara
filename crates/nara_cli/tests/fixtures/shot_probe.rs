@@ -20,10 +20,10 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let path = |flag| Path::new(&args[args.iter().position(|value| value == flag).unwrap() + 1]);
-    if args.iter().any(|arg| arg == "--ui-preview") {
-        let file = path("--ui-preview");
+    if args.iter().any(|arg| arg == "ui") {
+        let file = path("ui");
         assert_eq!(
-            args.iter().any(|arg| arg == "--summary-only"),
+            args.iter().any(|arg| arg == "summary"),
             path("--out").ends_with("mcp.png")
         );
         let out = path("--out");

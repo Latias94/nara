@@ -55,19 +55,6 @@ impl Report {
         err: &mut impl io::Write,
     ) -> io::Result<ExitCode> {
         let ds = &mut self.diagnostics;
-        for d in ds.iter_mut() {
-            for s in std::iter::once(&mut d.message)
-                .chain(d.suggested_command.iter_mut())
-                .chain(&mut d.notes)
-            {
-                if s.contains("nara cook") {
-                    *s = s.replace("nara cook", "nara build cook");
-                }
-                if s.contains("--fix-sidecars") {
-                    *s = s.replace("--fix-sidecars", "--fix");
-                }
-            }
-        }
         sort_and_dedup_diagnostics(ds);
         let failure = self
             .failure
@@ -255,6 +242,14 @@ fn snippet(w: &mut impl io::Write, root: &Path, s: &DiagnosticSpan, arrow: &str)
         writeln!(w, "  = note: {label}")?;
     }
     Ok(())
+}
+
+impl From<nara_project::workflow::operation::Report> for Report {
+    fn from(r: nara_project::workflow::operation::Report) -> Self {
+        let mut out = Self::new(r.data).with(r.diagnostics);
+        out.failure = r.failure;
+        out
+    }
 }
 
 #[cfg(test)]

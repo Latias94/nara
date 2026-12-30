@@ -15,6 +15,7 @@ use std::{
     time::Duration,
 };
 
+use clap_complete::generate;
 use serde::Serialize;
 
 #[cfg(feature = "delivery")]
@@ -56,12 +57,12 @@ use nara_project::workflow::{
 mod args;
 mod check;
 mod clean;
-mod help;
 mod inspect;
 mod render;
 mod session;
 mod tools;
 use args::{Command, Global, InspectTarget, RunOptions};
+use nara_project::workflow::asset;
 use nara_project::workflow::{catalog, probe};
 use render::Report;
 use serde_json::{Value, json};
@@ -76,8 +77,24 @@ pub(super) fn run() -> ExitCode {
         };
     }
     let mut global = Global::default();
+    let mut previous_format = false;
+    for arg in input.iter().take_while(|arg| *arg != "--") {
+        match arg.to_str() {
+            Some("--json" | "--format=json") => global.format = args::Format::Json,
+            Some("--format=json-lines") => global.format = args::Format::JsonLines,
+            Some("json") if previous_format => global.format = args::Format::Json,
+            Some("json-lines") if previous_format => global.format = args::Format::JsonLines,
+            _ => (),
+        }
+        previous_format = arg == "--format";
+    }
     let mut root = std::path::PathBuf::from(".");
-    let report = match args::parse_with(input, &mut global) {
+    let mut mutation = false;
+    let mut report = match args::parse_with(input, &mut global) {
+        Err(args::ParseError::Display(message)) => {
+            print!("{message}");
+            return ExitCode::SUCCESS;
+        }
         Err(args::ParseError::Usage(message)) => {
             Report::error(FailureKind::Usage, "nara.cli.invalid_arguments", message)
         }
@@ -87,35 +104,10 @@ pub(super) fn run() -> ExitCode {
             format!("{action} requires --trusted"),
         ),
         Ok(command) => {
-            match &command {
-                Command::Check { project, .. }
-                | Command::Clean { project, .. }
-                | Command::Schema { project, .. }
-                | Command::Inspect { project, .. }
-                | Command::Verify { project, .. }
-                | Command::Run { project, .. }
-                | Command::Replay { project, .. }
-                | Command::Codegen { project, .. }
-                | Command::Transaction { project, .. }
-                | Command::Session { project, .. }
-                | Command::Sprite { project, .. }
-                | Command::Probe { project, .. } => root.clone_from(project),
-                #[cfg(feature = "delivery")]
-                Command::Cook { project, .. }
-                | Command::Export { project, .. }
-                | Command::BakeLighting { project, .. }
-                | Command::UiPreview {
-                    project: Some(project),
-                    ..
-                }
-                | Command::Capture { project, .. }
-                | Command::MigrateSources { project, .. } => root.clone_from(project),
-                _ => {
-                    if let Some(project) = &global.project {
-                        root.clone_from(project)
-                    }
-                }
+            if let Some(project) = &global.project {
+                root.clone_from(project)
             }
+            mutation = command.has_receipt();
             if global.verbose {
                 eprintln!("Project {}", root.display());
             }
@@ -134,6 +126,13 @@ pub(super) fn run() -> ExitCode {
             })
         }
     };
+    if mutation && global.machine() {
+        nara_project::workflow::operation::attach_receipt(
+            &mut report.data,
+            &report.diagnostics,
+            report.failure,
+        );
+    }
     report
         .emit(&global, &root, &mut io::stdout(), &mut io::stderr())
         .unwrap_or_else(|_| ExitCode::from(3))
@@ -197,15 +196,21 @@ fn cli_failure(error: &(dyn Error + 'static)) -> (FailureKind, Vec<Diagnostic>) 
 
 fn execute(command: Command, g: &Global) -> Outcome {
     match command {
-        Command::Help => {
-            let usage = help::usage();
-            Ok(Report::new(json!({"help":usage})).text(usage))
+        Command::Help(schema, help) => Ok(Report::new(schema).text(help)),
+        #[cfg(feature = "delivery")]
+        Command::ShaderCheck(path) => Ok(asset::shader_check(
+            g.project.as_deref().unwrap_or(Path::new(".")),
+            &path.to_string_lossy(),
+            || false,
+        )
+        .into()),
+        Command::Completions(shell) => {
+            let mut command = args::completion_command();
+            let mut output = Vec::new();
+            generate(shell, &mut command, "nara", &mut output);
+            Ok(Report::new(json!({"shell": format!("{shell:?}")}))
+                .text(String::from_utf8_lossy(&output).into_owned()))
         }
-        Command::SubcommandHelp(help) => {
-            Ok(Report::new(json!({"help":help})).text(format!("Usage: {help}\n{}", help::GLOBAL)))
-        }
-        Command::Version => Ok(Report::new(json!({"version":env!("CARGO_PKG_VERSION")}))
-            .text(format!("nara {}", env!("CARGO_PKG_VERSION")))),
         Command::New {
             destination,
             package,
@@ -227,8 +232,14 @@ fn execute(command: Command, g: &Global) -> Outcome {
             output,
             check,
         } => {
-            let root = g.project.as_deref().unwrap_or(Path::new(""));
-            compile_ui(&root.join(&input), &root.join(output), check, &input)
+            let cwd = env::current_dir()?;
+            let display = input
+                .strip_prefix(&cwd)
+                .ok()
+                .filter(|p| !p.components().any(|c| c == std::path::Component::ParentDir))
+                .or_else(|| input.file_name().map(Path::new))
+                .unwrap_or(&input);
+            compile_ui(&input, &output, check, display)
         }
         Command::Check { project, options } => check::run(&project, options, g.deny_warnings),
         Command::Clean { project, options } => clean::run(&project, options),
@@ -239,7 +250,9 @@ fn execute(command: Command, g: &Global) -> Outcome {
             options,
             game_args,
         } => session::run(&project, &options, &game_args, g),
-        Command::Session { project, options } => session::control(&project, options),
+        Command::Session { project, options } => {
+            nara_project::workflow::session::control(&project, options).map(Into::into)
+        }
         Command::Find(query) => Ok(Report::new(catalog::query_catalog(&query))),
         Command::Explain(code) => tools::explain(&code),
         Command::Probe {
@@ -248,35 +261,28 @@ fn execute(command: Command, g: &Global) -> Outcome {
             ram,
             plan,
             target_height,
-        } => tools::probe_asset(&project, &path, ram, plan, target_height),
+        } => asset::probe_asset(&project, &path, ram, plan, target_height).map(Into::into),
         Command::Sprite {
             project,
             action,
             options,
-        } => tools::run_sprite_action(&project, &action, options),
+        } => asset::run_sprite_action(&project, &action, options).map(Into::into),
         Command::Scaffold(role) => tools::scaffold(&role),
         Command::Codegen {
             project,
             check,
             editor_ipc,
-        } => tools::codegen(&project, check, editor_ipc.as_deref(), g.trusted),
+        } => asset::codegen(&project, check, editor_ipc.as_deref(), g.trusted).map(Into::into),
         Command::Transaction {
             project,
             action,
             options,
-        } => tools::transaction(&project, &action, options),
+        } => asset::transaction(&project, &action, options).map(Into::into),
         Command::ReplayCompare {
             expected,
             actual,
             verification,
-        } => {
-            let root = g.project.as_deref().unwrap_or(Path::new(""));
-            show_replay(compare_logs(
-                &root.join(expected),
-                &root.join(actual),
-                &verification,
-            ))
-        }
+        } => show_replay(compare_logs(&expected, &actual, &verification)),
         Command::Replay {
             project,
             log,
@@ -383,20 +389,19 @@ fn execute(command: Command, g: &Global) -> Outcome {
             Ok(result)
         }
         #[cfg(feature = "delivery")]
-        Command::Capture {
-            project,
-            options,
-            session,
-        } => {
-            if let Some(id) = session {
-                let mut r = Report::error(
-                    FailureKind::Tool,
-                    "nara.capture.no_server",
-                    "capture server is not attached to this session",
-                );
-                r.data = json!({"domain":"live_game","session":id});
-                return Ok(r);
-            }
+        Command::Auxiliary(options) => {
+            let interrupted = watch_interrupt()?;
+            let console = WorkflowConsole::start(g)?;
+            let report = nara_project::workflow::shot::capture_auxiliary(
+                options,
+                || interrupted.load(Ordering::Relaxed),
+                |line| console.stderr(line),
+            );
+            console.finish(&interrupted, g);
+            Ok(report.into())
+        }
+        #[cfg(feature = "delivery")]
+        Command::Capture { project, options } => {
             let interrupted = watch_interrupt()?;
             let console = WorkflowConsole::start(g)?;
             let report = capture_project(
@@ -419,49 +424,6 @@ fn execute(command: Command, g: &Global) -> Outcome {
                 }
             }
             Ok(result.text(text))
-        }
-        #[cfg(feature = "delivery")]
-        Command::MigrateSources {
-            project,
-            camera,
-            output,
-            depth_targets,
-        } => {
-            let (files, unchanged) = if camera {
-                match nara_project::workflow::stage_camera_migration(&project, &output) {
-                    Ok(r) => (r.files, Some(r.unchanged)),
-                    Err(error) => {
-                        let (kind, ds) = cli_failure(&error);
-                        let blocked = ds
-                            .iter()
-                            .filter_map(|d| d.asset_id)
-                            .collect::<std::collections::BTreeSet<_>>()
-                            .len();
-                        return Ok(Report::new(
-                            json!({"blocked":blocked,"files":[],"changed":0,"unchanged":null}),
-                        )
-                        .failed(kind)
-                        .with(ds));
-                    }
-                }
-            } else {
-                (
-                    nara_project::workflow::stage_spatial_migration(
-                        &project,
-                        &output,
-                        &depth_targets,
-                    )?,
-                    None,
-                )
-            };
-            Ok(Report::new(
-                json!({"files":files,"changed":files.len(),"unchanged":unchanged,"blocked":0}),
-            )
-            .text(format!(
-                "Staged {} files in {}.",
-                files.len(),
-                output.display()
-            )))
         }
         #[cfg(feature = "delivery")]
         Command::Cook { project, trusted } => deliver(g, |stop, emit| {
@@ -570,14 +532,14 @@ fn compile_ui(input: &Path, output: &Path, check: bool, display: &Path) -> Outco
             }
             Ok(_) => {
                 return Err(format!(
-                    "{} is out of date. Run nara build ui without --check.",
+                    "{} is out of date. Run nara ui compile without --check.",
                     output.display()
                 )
                 .into());
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(format!(
-                    "{} is missing. Run nara build ui without --check.",
+                    "{} is missing. Run nara ui compile without --check.",
                     output.display()
                 )
                 .into());
@@ -595,7 +557,7 @@ fn compile_ui(input: &Path, output: &Path, check: bool, display: &Path) -> Outco
         nara_core::fs::CanonicalPath::resolve_existing(input)
             .is_ok_and(|input| path.same_as(&input))
     }) {
-        return Err("build ui requires different input and output paths".into());
+        return Err("ui compile requires different input and output paths".into());
     }
     nara_core::vfs::write_atomic(output, &image).map_err(|error| {
         io::Error::new(

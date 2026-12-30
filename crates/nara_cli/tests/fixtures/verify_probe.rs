@@ -4,7 +4,7 @@ fn main() {
     let args: Vec<_> = env::args_os().skip(1).collect();
     if args == ["--version"] {
         println!("nara-shot {}", env!("SHOT_TEST_VERSION"));
-    } else if args.starts_with(&["--budget".into(), "--json".into(), "--scene".into()]) {
+    } else if args.starts_with(&["budget".into(), "--json".into(), "--scene".into()]) {
         assert_eq!(args.len(), 4);
         let scene = args[3].to_str().unwrap();
         fs::write("live-budget-probe-ran", scene).unwrap();

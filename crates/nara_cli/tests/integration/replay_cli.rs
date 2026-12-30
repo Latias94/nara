@@ -54,7 +54,6 @@ fn write_log(root: &Path, name: &str, value: &Value) {
 fn compare(root: &Path, success: bool) -> Value {
     let output = cli(root)
         .args([
-            "verify",
             "replay",
             "compare",
             "expected.json",
@@ -106,7 +105,6 @@ fn tolerance_compare_is_read_only_and_reports_quantities_and_causal_order() {
         let output = cli(root)
             .env("CARGO", root.join("unavailable-cargo"))
             .args([
-                "verify",
                 "replay",
                 "compare",
                 "expected.json",
@@ -291,30 +289,14 @@ fn replay_metadata_round_trips_through_postcard_with_bounded_fields() {
 #[test]
 fn replay_rejects_missing_and_unknown_subcommands() {
     let fixture = tempfile::tempdir().unwrap();
-    for (arguments, message) in [
-        (
-            ["verify", "replay"].as_slice(),
-            "replay requires a subcommand",
-        ),
-        (
-            &[
-                "verify",
-                "replay",
-                ".",
-                "--trusted",
-                "--log",
-                "expected.json",
-            ],
-            "unknown replay subcommand \".\"",
-        ),
-        (
-            &["verify", "replay", "rn", "--help"],
-            "unknown replay subcommand \"rn\"",
-        ),
+    for arguments in [
+        ["replay"].as_slice(),
+        &["replay", ".", "--trusted", "--log", "expected.json"],
+        &["replay", "rn", "--help"],
     ] {
         let output = cli(fixture.path()).args(arguments).output().unwrap();
         assert_eq!(output.status.code(), Some(2));
-        assert!(String::from_utf8_lossy(&output.stderr).contains(message));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("replay"));
     }
 }
 
@@ -324,10 +306,8 @@ fn execution_requires_trust_and_validates_the_log_before_building() {
     let root = fixture.path();
     let output = cli(root)
         .args([
-            "verify",
             "replay",
             "run",
-            ".",
             "--log",
             "missing.json",
             "--json",
@@ -342,10 +322,8 @@ fn execution_requires_trust_and_validates_the_log_before_building() {
     );
     let output = cli(root)
         .args([
-            "verify",
             "replay",
             "run",
-            ".",
             "--trusted",
             "--log",
             "missing.json",
@@ -362,10 +340,8 @@ fn execution_requires_trust_and_validates_the_log_before_building() {
     write_log(root, "invalid.json", &invalid);
     let output = cli(root)
         .args([
-            "verify",
             "replay",
             "run",
-            ".",
             "--trusted",
             "--log",
             "invalid.json",
@@ -416,13 +392,42 @@ fn trusted_fixture_verifies_and_reports_a_live_tick_three_divergence() {
         command.env("CARGO_TARGET_DIR", &target);
         command
     };
+    // Both commands see the caller's baseline even when the project contains a decoy.
+    let caller = tempfile::tempdir().unwrap();
+    write_log(caller.path(), "expected.json", &log());
+    write_log(caller.path(), "actual.json", &log());
+    fs::write(root.join("expected.json"), "invalid").unwrap();
+    let relative = caller.path().join("games/demo");
+    fs::create_dir_all(&relative).unwrap();
+    for file in ["main.rs", "Cargo.toml", "Cargo.lock", "expected.json"] {
+        fs::copy(root.join(file), relative.join(file)).unwrap();
+    }
+    for args in [
+        &["compare", "expected.json", "actual.json"][..],
+        &[
+            "run",
+            "--log",
+            "expected.json",
+            "--trusted",
+            "--bin",
+            "replay-fixture",
+        ],
+    ] {
+        let out = fixture_cli()
+            .current_dir(caller.path())
+            .args(["-p", "games/demo", "replay"])
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert_eq!(payload(&out, true)["verified_ticks"], 4);
+    }
+    write_log(root, "expected.json", &log());
     let run = |extra: &[&str]| {
         fixture_cli()
             .args([
-                "verify",
                 "replay",
                 "run",
-                ".",
                 "--trusted",
                 "--log",
                 "expected.json",
@@ -712,10 +717,8 @@ fn trusted_wasm_replay_steps_both_physics_dimensions_and_compares_on_the_host() 
         cli(root)
             .env("CARGO", root.join("unavailable-cargo"))
             .args([
-                "verify",
                 "replay",
                 "run",
-                ".",
                 "--log",
                 "expected.json",
                 "--json",

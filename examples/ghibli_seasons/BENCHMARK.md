@@ -38,7 +38,7 @@ The verification workload includes accumulation, settling and seasonal scrubs. C
 with another verification run. `tideport --verify --out shots` writes `tideport-benchmark.json`
 beside the three captures, with 16 warmup frames followed by eight measured frames per view.
 
-For an exact image check, use `nara-shot diff actual.png golden.png --out-diff diff.png --json`.
+For an exact image check, use `nara capture diff actual.png golden.png --out diff.png --json`.
 The heatmap shows all changes, including those under the mismatch threshold. To set independent
 limits, append `--min-ssim 0.985 --max-mae 0.02 --max-mismatch-ratio 0.01 --channel-tolerance 4`.
 The PSNR field is null for identical images, representing positive infinity.

@@ -353,7 +353,10 @@ fn cli_rejects_malformed_config_snapshot_and_trace_with_typed_diagnostics() {
             report["diagnostics"][0]["code"],
             "nara.verify.budget_config_invalid"
         );
-        assert_eq!(report["diagnostics"][0]["path"], file);
+        assert_eq!(
+            report["diagnostics"][0]["path"],
+            serde_json::json!(root.join(file))
+        );
         assert!(report.get("budget").is_none());
     }
     for (source, code) in [
@@ -391,7 +394,10 @@ fn cli_rejects_malformed_config_snapshot_and_trace_with_typed_diagnostics() {
             1,
         );
         assert_eq!(report["diagnostics"][0]["code"], code);
-        assert_eq!(report["diagnostics"][0]["path"], "bad.json");
+        assert_eq!(
+            report["diagnostics"][0]["path"],
+            serde_json::json!(root.join("bad.json"))
+        );
         assert!(!root.join("invalid.trace.json").exists());
     }
 }
@@ -778,7 +784,10 @@ fn cli_rejects_trace_destinations_that_name_verification_inputs() {
             report["diagnostics"][0]["code"],
             "nara.verify.budget_trace_write"
         );
-        assert_eq!(report["diagnostics"][0]["path"], destination);
+        assert_eq!(
+            report["diagnostics"][0]["path"],
+            serde_json::json!(root.join(destination))
+        );
         assert_eq!(fs::read_to_string(root.join(input)).unwrap(), contents);
     }
 }
@@ -819,7 +828,8 @@ fn cli_protects_the_default_and_explicit_gameplay_logs() {
                 .unwrap()
                 .iter()
                 .any(|entry| {
-                    entry["code"] == "nara.verify.budget_trace_write" && entry["path"] == target
+                    entry["code"] == "nara.verify.budget_trace_write"
+                        && entry["path"] == serde_json::json!(root.join(target))
                 })
         );
         assert_eq!(report["gameplay"]["expected_metadata"]["seed"], seed);

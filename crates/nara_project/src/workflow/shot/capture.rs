@@ -220,6 +220,7 @@ pub fn capture_project(
             };
         let archive = temporary_archive.as_deref().unwrap_or(&archive);
         let mut arguments: Vec<OsString> = vec![
+            "scene".into(),
             "--json".into(),
             "--archive".into(),
             archive.as_os_str().to_owned(),
@@ -340,6 +341,127 @@ fn run_helper<T: serde::de::DeserializeOwned>(
         )]
     })?;
     Ok((report, status))
+}
+
+#[derive(Debug)]
+pub struct AuxiliaryShot {
+    pub helper: Option<PathBuf>,
+    pub timeout: Duration,
+    pub mode: AuxiliaryMode,
+}
+#[derive(Debug)]
+pub enum AuxiliaryMode {
+    Diff {
+        actual: PathBuf,
+        golden: PathBuf,
+        out: Option<PathBuf>,
+        tolerance: nara_dev_protocol::visual_verification::VisualTolerance,
+    },
+    Budget {
+        archive: PathBuf,
+        scene: Option<String>,
+        profile_out: Option<PathBuf>,
+        settings: CaptureSettings,
+    },
+}
+impl AuxiliaryMode {
+    fn arguments(self) -> Vec<OsString> {
+        match self {
+            Self::Diff {
+                actual,
+                golden,
+                out,
+                tolerance: t,
+            } => {
+                let mut args = vec![
+                    "diff".into(),
+                    actual.into_os_string(),
+                    golden.into_os_string(),
+                    "--json".into(),
+                ];
+                for (flag, value) in [
+                    ("--min-ssim", t.min_ssim.to_string()),
+                    ("--max-mae", t.max_mae.to_string()),
+                    ("--max-mismatch-ratio", t.max_mismatch_ratio.to_string()),
+                    ("--channel-tolerance", t.channel_tolerance.to_string()),
+                ] {
+                    args.push(format!("{flag}={value}").into());
+                }
+                if let Some(out) = out {
+                    args.extend(["--out".into(), out.into_os_string()]);
+                }
+                args
+            }
+            Self::Budget {
+                archive,
+                scene,
+                profile_out,
+                settings,
+            } => {
+                let mut args = vec![
+                    "budget".into(),
+                    "--json".into(),
+                    "--archive".into(),
+                    archive.into_os_string(),
+                ];
+                if let Some(scene) = scene {
+                    args.extend(["--scene".into(), scene.into()]);
+                }
+                if let Some(path) = profile_out {
+                    args.extend(["--profile-out".into(), path.into_os_string()]);
+                }
+                settings.append_arguments(&mut args, None);
+                args
+            }
+        }
+    }
+}
+pub fn capture_auxiliary(
+    options: AuxiliaryShot,
+    mut stop: impl FnMut() -> bool,
+    mut stderr: impl FnMut(OutputLine),
+) -> crate::workflow::operation::Report {
+    use crate::workflow::operation::Report;
+    use serde_json::{Value, json};
+    let deadline = Instant::now() + options.timeout;
+    let result = (|| {
+        let helper = check_helper(options.helper.as_deref(), deadline, &mut stop, &mut stderr)
+            .map_err(|e| vec![*e])?;
+        let (mut data, status) = run_helper::<Value>(
+            &helper,
+            &options.mode.arguments(),
+            deadline,
+            &mut stop,
+            stderr,
+        )?;
+        let invalid = || {
+            vec![failure(
+                "invalid_helper_report",
+                "Inconsistent nara-shot report",
+            )]
+        };
+        if data["schema_version"] != SCHEMA_VERSION || data["ok"] != status.success() {
+            return Err(invalid());
+        }
+        let entries = serde_json::from_value(data["diagnostics"].take()).map_err(|_| invalid())?;
+        let diagnostics = helper_diagnostics(entries).collect::<Vec<_>>();
+        if diagnostics_ok(&diagnostics) != status.success() {
+            return Err(invalid());
+        }
+        let mut report = Report::new(data).with(diagnostics);
+        report.failure = match status.code() {
+            Some(0) => None,
+            Some(1) => Some(FailureKind::Domain),
+            Some(2) => Some(FailureKind::Usage),
+            _ => Some(FailureKind::Tool),
+        };
+        Ok(report)
+    })();
+    result.unwrap_or_else(|errors| {
+        Report::new(json!({}))
+            .with(errors)
+            .failed(FailureKind::Tool)
+    })
 }
 
 fn invalid_archive(path: &Path, error: impl std::fmt::Display) -> Diagnostic {

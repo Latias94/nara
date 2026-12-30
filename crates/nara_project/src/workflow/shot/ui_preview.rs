@@ -52,8 +52,8 @@ pub(crate) fn preview(
             .map(|p| absolute(p, "invalid_arguments"))
             .transpose()?;
         let mut args = options.arguments(&file, out, root.as_deref());
-        if summary {
-            args.push("--summary-only".into());
+        if summary && options.detail.is_none() {
+            args.extend(["--detail".into(), "summary".into()]);
         }
         let deadline = Instant::now() + timeout;
         let helper = check_helper(options.helper.as_deref(), deadline, &mut stop, &mut stderr)

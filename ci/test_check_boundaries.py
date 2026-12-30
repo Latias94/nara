@@ -2474,7 +2474,7 @@ class Dw10ShippingTests(unittest.TestCase):
                 "profiling": {"default", "procmacros", "profiling-procmacros"},
                 "wgpu": {"default"}, "rapier3d": {"default"},
             }, arguments)
-            for package in (*check_boundaries.DW10_CRATES, "tracy-client", "rerun-sdk", "ffmpeg-sys-next",
+            for package in (*check_boundaries.DW10_CRATES, "clap", "clap_complete", "clap_builder", "tracy-client", "rerun-sdk", "ffmpeg-sys-next",
                             "steamworks-sys", "eos-sdk", "tracing-tracy", "nara_video_decoder"):
                 with self.subTest(arguments=arguments, package=package), self.assertRaisesRegex(SystemExit, package):
                     check_boundaries.check_dw10_shipping_graph({package: set()}, arguments)
@@ -2652,17 +2652,13 @@ class Dw10FrozenTests(unittest.TestCase):
         for data in (original, original.replace(b"\n", b"\r\n")):
             with patch.object(Path, "read_bytes", return_value=data):
                 check_boundaries.check_dw10_frozen_sources()
-        for size in (8191, 8192):
-            data = b"x" * size
-            with patch.object(Path, "read_bytes", return_value=data), patch.object(
-                check_boundaries, "MCP_SCHEMA_SHA256", check_boundaries.hashlib.sha256(data).hexdigest()
-            ):
-                if size == 8191:
-                    check_boundaries.check_dw10_frozen_sources()
-                else:
-                    with self.assertRaisesRegex(SystemExit, "8192"):
-                        check_boundaries.check_dw10_frozen_sources()
-        with patch.object(Path, "read_bytes", return_value=b"x" + original[1:]), self.assertRaisesRegex(SystemExit, "content"):
+        for missing in (b"sprite_slice", b"aseprite_slices"):
+            with patch.object(Path, "read_bytes", return_value=original.replace(missing, b"")), self.assertRaisesRegex(SystemExit, "Aseprite"):
+                check_boundaries.check_dw10_frozen_sources()
+        data = b"x" * check_boundaries.MCP_SCHEMA_MAX_BYTES
+        with patch.object(Path, "read_bytes", return_value=data), self.assertRaisesRegex(SystemExit, "16384"):
+            check_boundaries.check_dw10_frozen_sources()
+        with patch.object(Path, "read_bytes", return_value=b'"offline live ui_preview"'), self.assertRaisesRegex(SystemExit, "live"):
             check_boundaries.check_dw10_frozen_sources()
         with patch.object(check_boundaries, "read_rust_sources", return_value={"lib": "x\n" * 1501}), self.assertRaisesRegex(SystemExit, "1,500"):
             check_boundaries.check_dw10_frozen_sources()

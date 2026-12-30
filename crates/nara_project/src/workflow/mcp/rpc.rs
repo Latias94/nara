@@ -115,7 +115,8 @@ pub(super) fn send_result(output: &mut impl Write, id: &Value, result: &Value) -
     })?;
     // A 256-byte ID can occupy 1538 JSON bytes after escaping. Preserve the
     // full schema and annotations by trimming optional prose only when needed.
-    if encoded.total_bytes + 1 >= 8192
+    const TOOL_LIST_WIRE_LIMIT: usize = 16 * 1024;
+    if encoded.total_bytes + 1 >= TOOL_LIST_WIRE_LIMIT
         && let Some(tools) = result["tools"].as_array()
     {
         let mut tools = tools.clone();
@@ -129,7 +130,7 @@ pub(super) fn send_result(output: &mut impl Write, id: &Value, result: &Value) -
             id,
             result: json!({"tools":tools}),
         })?;
-        if compact.total_bytes + 1 < 8192 {
+        if compact.total_bytes + 1 < TOOL_LIST_WIRE_LIMIT {
             return compact.send(output);
         }
         return send_error(
@@ -444,4 +445,20 @@ fn mcp_perf_default_and_focused_wire() {
         assert_eq!(wire.last(), Some(&10));
         assert!(wire.len() <= cap);
     }
+}
+
+#[test]
+fn tools_list_wire_budget_with_escaped_id() {
+    use super::{McpOptions, tools::Tool};
+    let tools = Tool::ALL.map(|tool| tool.definition(&McpOptions::default()));
+    let mut wire = Vec::new();
+    send_result(
+        &mut wire,
+        &json!("\u{1}".repeat(256)),
+        &json!({"tools":tools}),
+    )
+    .unwrap();
+    let response: Value = serde_json::from_slice(&wire).unwrap();
+    assert_eq!(response["result"]["tools"], json!(tools));
+    assert!(wire.len() <= 16 * 1024 - 4096, "{} bytes", wire.len());
 }

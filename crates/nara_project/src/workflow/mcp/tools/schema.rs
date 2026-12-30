@@ -58,8 +58,8 @@ pub(super) fn definition(tool: Tool, options: &McpOptions) -> Value {
         Tool::Capture => (
             "Capture PNGs.",
             "mode",
-            "offline live ui_preview",
-            "out scene archive fret_file scale:n width:i height:i timeout_secs:i cameras:a aovs:a probes:a cook:b helper async:b",
+            "offline ui_preview",
+            "out scene archive fret_file scale:n width:i height:i timeout_secs:i timeout_ms:i max_nodes:i backend cameras:a aovs:a probes:a cook:b helper async:b",
             false,
         ),
         Tool::Events => (
@@ -86,7 +86,7 @@ pub(super) fn definition(tool: Tool, options: &McpOptions) -> Value {
         Tool::Asset => (
             "Probe or cook assets.",
             "op",
-            "probe plan apply sprite_slice sprite_atlas shader_check cook bake_lighting schema_refresh",
+            "probe plan apply sprite_slice aseprite_slices sprite_atlas shader_check cook bake_lighting schema_refresh",
             "path scene options:o async:b",
             false,
         ),

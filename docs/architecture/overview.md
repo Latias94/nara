@@ -90,7 +90,7 @@ validated WGSL. `nara_render_shaders` publishes shared core and post WESL roots 
 and world renderers own their draw passes.
 
 Build the command line with `cargo build --locked -p nara_cli --bin nara` and the capture helper with
-`cargo build --locked -p nara_shot --bin nara-shot`. `nara shot` dispatches the version-matched helper as a child
+`cargo build --locked -p nara_shot --bin nara-shot`. `nara capture scene -o frame.png` dispatches the version-matched helper as a child
 process. The shipping profiles exclude project tooling.
 
 `nara_cook` supports `2d`, `3d`, and `baozi-importer`. `2d` cooks 2D schemas, sprite shaders, and
@@ -150,7 +150,7 @@ for source editing. `ui-authoring` adds the Cook importers and asset links.
 | [ADR-008](adr/ADR-008-agent-tooling-and-verification-contract.md) | Read-only inspection, machine diagnostics, capture, and replay |
 | [ADR-009](adr/ADR-009-modular-plugins-and-runtime-seams.md) | Plugins, editor descriptors, runtime capabilities, and scripting seams |
 | [ADR-010](adr/ADR-010-unified-spatial-and-hd2d-architecture.md) | Unified affine hierarchy, optional planar painter order, origin domains, and spatial handoffs |
-| [ADR-011](adr/ADR-011-ai-native-runtime-cli-and-creation.md) | AI-native runtime sessions, 12-verb CLI/MCP diagnostics, transactions, and composable creation |
+| [ADR-011](adr/ADR-011-ai-native-runtime-cli-and-creation.md) | AI-native runtime sessions, CLI discovery, MCP diagnostics, transactions, and composable creation |
 | [ADR-012](adr/ADR-012-workspace-layout-and-caches.md) | Unified 3-tier `.nara/{derived,local,run}/` layout, L1/L2 Shared DDC, and `NPLC v1` pipeline caches |
 | [ADR-013](adr/ADR-013-nested-prefabs-and-world-streaming.md) | Nested prefabs, sparse baselines, `KeyedListPatch`, and off-world budgeted partition streaming |
 | [ADR-014](adr/ADR-014-vfx-lit-decals-and-offline-graphs.md) | Clustered Lit PBR Decals, next-gen 3D VFX, Froxel noise fog, offline graphs, and effect PSO prewarm |

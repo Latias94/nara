@@ -5,7 +5,7 @@ Rust 1.100.0 or newer. Generate it from the engine checkout.
 
 ```text
 cargo install --locked --path crates/nara_cli --bin nara
-nara new ../beacon --template 3d --nara-checkout .
+nara new ../beacon --template 3d --engine-path .
 cd ../beacon
 nara check
 nara run --source --trusted
@@ -13,7 +13,7 @@ nara run --source --trusted
 
 `cargo run` uses the same source-mode defaults. Change `game.Turntable.radians_per_second` in
 `assets/main.scene.ron` and relaunch. The starter uses a shared `register_game_components` function
-for the game and `nara inspect schema refresh --trusted`. Enable `editor-play` for the editor to launch a snapshot
+for the game and `nara asset schema-refresh --trusted`. Enable `editor-play` for the editor to launch a snapshot
 of the current scene. [Native editor guide](native-editor.md)
 
 ## Launch a 3D scene
@@ -81,7 +81,7 @@ image-based lighting, use a procedural sky or pass linear RGB pixels to
 
 Use `dev-3d` to prototype with `load_image`, `compile_material_3d_wesl`, and `UiDocument::new`.
 To ship code-first Fret HUDs under `full-3d`, compile `.fret` files into `.fretb` bytecode with
-`nara build ui hud.fret --out hud.fretb` (or `nara::ui::compile_fretb` under `ui-source`) and
+`nara ui compile hud.fret --out hud.fretb` (or `nara::ui::compile_fretb` under `ui-source`) and
 mount them via `UiDocument::from_fretb` (with optional `UiLivePreviewMode::Live` transactional
 bindings). The starter's `source` feature enables project-asset preview. Shipping builds use
 `AssetServer` to resolve cooked assets and `mount_ui_asset` or `UiOverlay::from_asset` for cooked
@@ -113,8 +113,8 @@ sidecars. Commit `Cargo.lock` for locked export. `--unlocked` allows Cargo to up
 ```text
 nara inspect asset model.glb --json
 cargo generate-lockfile
-nara build cook --trusted
-nara build export --out ../beacon-desktop --trusted
+nara build --trusted
+nara export --out ../beacon-desktop --trusted
 ```
 
 Mount `.nara/derived/cook/game.npak` with `nara::scene::cooked::boot::project_cooked_archive` and

@@ -140,6 +140,7 @@ impl Tool {
                     Some(
                         "apply"
                             | "sprite_slice"
+                            | "aseprite_slices"
                             | "sprite_atlas"
                             | "shader_check"
                             | "cook"
@@ -188,7 +189,7 @@ impl Tool {
         let result = match self {
             Self::Find => with_args(args, find),
             Self::Inspect => with_args(args, |args| inspect(project, editor_dir, args, control)),
-            Self::Asset => with_args(args, |args| asset(project, args, control)),
+            Self::Asset => with_args(args, |args| asset(project, editor_dir, args, control)),
             Self::Verify => verify_dispatch(project, args, options.trusted, control),
             Self::Checkpoint => with_args(args, |args| checkpoint(project, args, control)),
             #[cfg(feature = "delivery")]
@@ -197,6 +198,9 @@ impl Tool {
                 Some("ui_preview") => {
                     with_args(args, |args| delivery::ui_preview(project, args, control))
                 }
+                Some("live") => ToolOutput::unsupported(
+                    "Live capture has no provider. Use offline or ui_preview.",
+                ),
                 _ => ToolOutput::unsupported("Expected offline or ui_preview capture."),
             },
             #[cfg(not(feature = "delivery"))]
@@ -605,6 +609,7 @@ enum AssetOp {
     Plan,
     Apply,
     SpriteSlice,
+    AsepriteSlices,
     SpriteAtlas,
     ShaderCheck,
     Cook,
@@ -612,11 +617,30 @@ enum AssetOp {
     SchemaRefresh,
 }
 
-fn asset(project: &Path, args: AssetArgs, control: &ToolControl<'_>) -> ToolOutput {
+fn workflow_output(result: crate::workflow::operation::Outcome) -> ToolOutput {
+    match result {
+        Ok(mut r) => {
+            crate::workflow::operation::attach_receipt(&mut r.data, &r.diagnostics, r.failure);
+            let mut result = ToolOutput::report(&r.data, &r.diagnostics);
+            if r.failure.is_some() {
+                result.ok = false;
+                result.value["ok"] = false.into();
+            }
+            result
+        }
+        Err(e) => ToolOutput::error("nara.asset.failed", e.to_string()),
+    }
+}
+fn asset(
+    project: &Path,
+    editor_dir: Option<&Path>,
+    args: AssetArgs,
+    control: &ToolControl<'_>,
+) -> ToolOutput {
     if !args.options.is_empty()
         && !matches!(
             args.op,
-            AssetOp::BakeLighting | AssetOp::SpriteAtlas | AssetOp::Apply
+            AssetOp::BakeLighting | AssetOp::SpriteAtlas | AssetOp::SpriteSlice | AssetOp::Apply
         )
     {
         return ToolOutput::invalid("This asset operation does not accept options");
@@ -633,14 +657,55 @@ fn asset(project: &Path, args: AssetArgs, control: &ToolControl<'_>) -> ToolOutp
         ),
         AssetOp::SchemaRefresh => refresh_schema(project, control),
         #[cfg(feature = "delivery")]
-        AssetOp::SpriteSlice | AssetOp::ShaderCheck => {
+        AssetOp::AsepriteSlices | AssetOp::ShaderCheck => {
             let Some(path) = args.path else {
                 return ToolOutput::invalid("Specify the asset path");
             };
-            if matches!(args.op, AssetOp::SpriteSlice) {
-                assets::sprite_slice(project, &path)
+            if matches!(args.op, AssetOp::AsepriteSlices) {
+                assets::aseprite_slices(project, &path)
             } else {
-                assets::shader_check(project, &path, control)
+                workflow_output(Ok(crate::workflow::asset::shader_check(
+                    project,
+                    &path,
+                    || control.stop(),
+                )))
+            }
+        }
+        AssetOp::Apply | AssetOp::SpriteSlice => {
+            use crate::workflow::asset;
+            let Some(path) = args.path else {
+                return ToolOutput::invalid("Specify the asset path");
+            };
+            let mut fields = args.options;
+            if fields.contains_key("paths") || fields.contains_key("editor_ipc") {
+                return ToolOutput::invalid("Use path and the server's editor IPC grant");
+            }
+            fields.insert("paths".into(), json!([path]));
+            if matches!(args.op, AssetOp::Apply) {
+                with_args(
+                    Value::Object(fields),
+                    |mut options: asset::TransactionOptions| {
+                        options.editor_ipc = editor_dir.map(Path::to_owned);
+                        if options
+                            .target_height
+                            .is_some_and(|h| !h.is_finite() || h <= 0.)
+                        {
+                            return ToolOutput::invalid("Expected positive target_height");
+                        }
+                        workflow_output(asset::transaction(project, "apply", options))
+                    },
+                )
+            } else {
+                if let Some(out) = fields.remove("out") {
+                    fields.insert("output".into(), out);
+                }
+                with_args(
+                    Value::Object(fields),
+                    |mut options: asset::SpriteOptions| {
+                        options.output = options.output.map(|p| project.join(p));
+                        workflow_output(asset::run_sprite_action(project, "sprite-slice", options))
+                    },
+                )
             }
         }
         #[cfg(feature = "delivery")]
@@ -662,12 +727,11 @@ fn asset(project: &Path, args: AssetArgs, control: &ToolControl<'_>) -> ToolOutp
         #[cfg(not(feature = "delivery"))]
         AssetOp::Cook
         | AssetOp::BakeLighting
-        | AssetOp::SpriteSlice
+        | AssetOp::AsepriteSlices
         | AssetOp::SpriteAtlas
         | AssetOp::ShaderCheck => {
             ToolOutput::unsupported("This operation requires the delivery feature.")
         }
-        _ => ToolOutput::unsupported("This operation has no asset provider."),
     }
 }
 

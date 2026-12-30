@@ -139,7 +139,7 @@ fn directional_mixed_bake_is_delivered_by_cook() {
     };
     let cook = |scene| -> Value {
         select(scene);
-        let output = command(&["build", "cook", "--json"]);
+        let output = command(&["build", "--json"]);
         assert!(
             output.status.success(),
             "{}\n{}",
@@ -206,7 +206,7 @@ fn directional_mixed_bake_is_delivered_by_cook() {
     for args in [
         &["inspect", "project", "--json"][..],
         &["check", "--json"],
-        &["build", "cook", "--json"],
+        &["build", "--json"],
     ] {
         let output = command(args);
         let name = args[0];
@@ -223,7 +223,7 @@ fn directional_mixed_bake_is_delivered_by_cook() {
         assert_eq!(stale["first_changed_dependency"], "assets/floor.mtl");
         assert_eq!(stale["baked_digest"], entry["baked_digest"]);
     }
-    let text = command(&["build", "cook"]);
+    let text = command(&["build"]);
     assert!(String::from_utf8_lossy(&text.stderr).contains("assets/floor.mtl"));
     assert!(
         String::from_utf8_lossy(&text.stdout).contains(&format!("Delivery scene {baked} (stale)"))
@@ -267,7 +267,7 @@ fn bake_filesystem_failure_preserves_the_diagnostic_and_exit_code() {
 
     let text = Command::new(env!("CARGO_BIN_EXE_nara"))
         .current_dir(root)
-        .args(["build", "bake-lighting"])
+        .args(["asset", "bake-lighting"])
         .output()
         .unwrap();
     assert_eq!(text.status.code(), Some(3));
@@ -277,7 +277,7 @@ fn bake_filesystem_failure_preserves_the_diagnostic_and_exit_code() {
 fn run(root: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_nara"))
         .current_dir(root)
-        .args(["build", "bake-lighting", "--json"])
+        .args(["asset", "bake-lighting", "--json"])
         .args(args)
         .output()
         .unwrap()
