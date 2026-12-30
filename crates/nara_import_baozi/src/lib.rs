@@ -17,6 +17,7 @@ mod bounds;
 mod geometry;
 mod gltf_diagnostics;
 mod gltf_displacement;
+pub mod gridmap_kit;
 mod io;
 pub mod optimize;
 mod preflight;
