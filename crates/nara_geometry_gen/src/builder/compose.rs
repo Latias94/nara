@@ -1,5 +1,5 @@
 use super::{MeshBuilder3d, Vertex3d, budget, default_aux};
-use crate::{GeometryGenError, Result};
+use crate::{GeometryGenError, Invalid, Result};
 use nara_asset_formats::model::{Indices, MeshAsset, MeshAuxVertex, MeshTopology, SubMeshRange};
 use nara_core::{Affine3A, Vec2, Vec3, Vec4};
 
@@ -76,7 +76,7 @@ impl MeshBuilder3d {
         part.indices.extend(mesh.draw_triangles().flatten());
         part.validate_faces()?;
         if attributes.normals.is_none() {
-            part.fill_missing_normals();
+            part.fill_missing_normals()?;
         } else {
             part.tangents = copy_rows(attributes.tangents.as_deref())?;
         }
@@ -101,12 +101,28 @@ impl MeshBuilder3d {
 
     /// Sets primary UVs from the vertex index and position. Regenerates tangents and splits
     /// vertices shared by mirrored UV islands as needed.
-    pub fn set_uv0(&mut self, mut uv: impl FnMut(usize, Vec3) -> Vec2) -> &mut Self {
-        for (index, vertex) in self.vertices.iter_mut().enumerate() {
-            vertex.uv = uv(index, vertex.position);
+    /// On error the mesh stays unchanged. Use [Self::try_set_uv0] to receive the error.
+    pub fn set_uv0(&mut self, uv: impl FnMut(usize, Vec3) -> Vec2) -> &mut Self {
+        let _ = self.try_set_uv0(uv);
+        self
+    }
+
+    /// Atomically replaces UVs and regenerates tangent charts within the mesh budget.
+    pub fn try_set_uv0(&mut self, mut uv: impl FnMut(usize, Vec3) -> Vec2) -> Result<&mut Self> {
+        let mut staged = self.try_clone()?;
+        for (index, vertex) in staged.vertices.iter_mut().enumerate() {
+            let value = uv(index, vertex.position);
+            if !value.is_finite() {
+                return Err(Invalid("non-finite UV"));
+            }
+            vertex.uv = value;
         }
-        self.seams.clear();
-        self.generate_tangents()
+        staged.seams.clear();
+        if !staged.indices.is_empty() {
+            staged.recompute_tangents()?;
+        }
+        *self = staged;
+        Ok(self)
     }
 
     /// Sets secondary UVs from the current vertex index and builder-space position.

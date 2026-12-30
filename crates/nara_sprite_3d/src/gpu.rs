@@ -63,9 +63,17 @@ impl Plugin for Sprite3dRenderPlugin {
 pub(crate) type CommittedPicks = PresentedSpriteQuads<RenderPresentationStamp>;
 // Refresh the borrowed-slice API for editor clients. Ray queries pin the submission directly.
 pub(crate) fn publish_views(
+    pointer: nara_render_core::WorldPointer,
     queue: Res<CommittedPicks>,
     mut snapshot: ResMut<Sprite3dPickSnapshot>,
 ) {
+    for (target, stamp) in queue.stamps() {
+        if let RenderTarget::Window(window) = target
+            && pointer.presentation_stamp(window) == Some(stamp)
+        {
+            queue.confirm(target, stamp);
+        }
+    }
     queue.sync_views(&mut snapshot);
 }
 
@@ -129,6 +137,7 @@ impl Sprite3dFeature {
     fn retire(&mut self, id: RenderViewId) {
         if let Some(owner) = self.targets.remove(&id)
             && let Some(queue) = &self.picks
+            && matches!(owner.presentation, RenderTarget::Image(_))
         {
             queue.retire(owner.presentation, owner.stamp, id);
         }
@@ -348,6 +357,7 @@ impl RenderFeature3d for Sprite3dFeature {
                         stamp: frame.presentation_stamp(),
                     },
                 )
+                && matches!(previous.presentation, RenderTarget::Image(_))
                 && previous.presentation != frame.presentation_target()
                 && let Some(queue) = &self.picks
             {
@@ -367,11 +377,21 @@ impl RenderFeature3d for Sprite3dFeature {
                     Some((v.id, Arc::new(batch)))
                 })
                 .collect();
-            queue.publish(
+            queue.stage_with(
                 frame.presentation_target(),
                 frame.presentation_stamp(),
+                || {
+                    frame
+                        .composited_views()
+                        .iter()
+                        .map(|v| v.id)
+                        .collect::<Vec<_>>()
+                },
                 views,
             );
+            if frame.presentation_window().is_none() {
+                queue.confirm(frame.presentation_target(), frame.presentation_stamp());
+            }
         }
     }
     fn finish_frame_extraction(&mut self, submitted: bool) {
@@ -383,6 +403,13 @@ impl RenderFeature3d for Sprite3dFeature {
         self.retirements.clear();
     }
     fn retire_targets(&mut self, retired: &dyn Fn(RenderTarget, RenderPresentationStamp) -> bool) {
+        if let Some(queue) = &self.picks {
+            for (target, stamp) in queue.stamps() {
+                if retired(target, stamp) {
+                    queue.discard(target, stamp);
+                }
+            }
+        }
         let ids: Vec<_> = self
             .targets
             .iter()

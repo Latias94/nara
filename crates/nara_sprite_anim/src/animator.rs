@@ -328,7 +328,7 @@ pub struct SpriteAnimationSpeedError(pub f32);
 /// A marker crossed or a clip completed by a [`SpriteAnimator`].
 ///
 /// Markers are sent in playback order on entering a frame, including the initial frame and
-/// cycle wraps. Each step shares [`MAX_STEP_MARKERS`] in entity order, with up to
+/// cycle wraps. Each step shares [`MAX_STEP_MARKERS`] in playback-clock order, with up to
 /// [`super::MAX_MARKERS_PER_STEP`] markers per animator.
 /// The elapsed time and sampled frame include the entire step. `Once` sends one completion after
 /// its final frame's duration, after that step's markers. Read messages after
@@ -443,6 +443,7 @@ type AnimatedFrames<'w, 's> = Query<
         Entity,
         &'static mut SpriteAnimator,
         &'static mut SpriteFrameState,
+        Option<&'static nara_scene::EntityIdentity>,
     ),
 >;
 
@@ -471,7 +472,7 @@ fn resample_animations(
     mut sampled: ResMut<SampledSpriteFrames>,
 ) {
     sampled.0.clear();
-    for (entity, mut animator, state) in &mut animators {
+    for (entity, mut animator, state, _) in &mut animators {
         // A resident set can remove a clip. An evicted set can still be reloading.
         let Some(set) = assets.get(animator.set) else {
             continue;
@@ -544,6 +545,8 @@ fn advance_fixed(
 }
 
 /// Maximum number of marker events across all animators in one clock step.
+/// Fixed steps give authored UUIDs priority in logical order. Entities without
+/// a UUID follow in local entity order, which is stable within the same world.
 pub const MAX_STEP_MARKERS: usize = 4096;
 struct MarkerBudget {
     remaining: usize,
@@ -565,14 +568,24 @@ fn advance_animations(
     sampled.0.extend(
         frames
             .iter()
-            .filter(|(_, animator, _)| {
+            .filter(|(_, animator, _, _)| {
                 animator.clock == clock && assets.get(animator.set).is_some()
             })
-            .map(|(e, _, _)| e),
+            .map(|(entity, _, _, _)| entity),
     );
-    sampled.0.sort_unstable();
+    if clock == SpriteAnimationClock::Fixed {
+        sampled.0.sort_unstable_by_key(|&entity| {
+            let identity = frames
+                .get(entity)
+                .ok()
+                .and_then(|(_, _, _, identity)| identity);
+            nara_scene::EntityOrderKey::new(entity, identity)
+        });
+    } else {
+        sampled.0.sort_unstable();
+    }
     for &entity in &sampled.0 {
-        let Ok((_, mut animator, state)) = frames.get_mut(entity) else {
+        let Ok((_, mut animator, state, _)) = frames.get_mut(entity) else {
             continue;
         };
         let Some(set) = assets.get(animator.set) else {

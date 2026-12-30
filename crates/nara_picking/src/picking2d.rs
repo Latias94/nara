@@ -327,7 +327,10 @@ impl RayPickQuery2d {
         world
             .get_resource::<crate::OriginHistory>()
             .ok_or(crate::PickUnavailable::MissingPresentation)?
-            .require_epoch(epoch)?;
+            .validate(target, stamp, view, epoch)?;
+        world
+            .get_resource::<PresentedSpritePicks2d>()
+            .ok_or(crate::PickUnavailable::MissingPresentation)?;
         Ok(Self::pick_presented_pointer(
             world,
             target,
@@ -382,7 +385,7 @@ mod plugin {
         App,
         CoreStage::{Extract, First},
         FrameIngress, FrameIntent, Plugin, PluginCategory, PluginDeclaration, PluginError,
-        PluginId, RealTime,
+        PluginId,
     };
     use nara_asset::{AssetServer, Assets, image::ImageAsset};
     use nara_core::Vec2;
@@ -395,7 +398,7 @@ mod plugin {
     use nara_input::{INPUT_PLUGIN_ID, InputFrame, InputSet, InputWindowEvent};
     use nara_render_data::{CanvasGroup2d, ClipMask2d, RenderLayers};
     use nara_render_frame::{
-        PresentedPoint2d, RenderPresentationStamp, RenderViewId, ViewMapping2d, WorldPointer,
+        PresentedPoint2d, RenderPresentationStamp, ViewMapping2d, WorldPointer,
         view::{AdditionalViews, RenderExtractSet, ViewDimension},
     };
     use nara_scene::{
@@ -460,8 +463,7 @@ mod plugin {
                 )?
                 .add_systems(
                     Extract,
-                    (capture_parallax, publish_pick_origin)
-                        .chain()
+                    publish_pick_origin
                         .after(SpatialExtractSet::FlatViews)
                         .before(SpatialExtractSet::MergeViews)
                         .in_set(RenderExtractSet::AdditionalViews),
@@ -490,55 +492,11 @@ mod plugin {
     struct PickWindows2d {
         focus: WindowFocus,
         stale: BTreeMap<WindowId, RenderPresentationStamp>,
-        captured: BTreeMap<u64, PickOrigin>,
-        // CPU-only packets have no submitted geometry. Keep policy changes until
-        // the displayed windows have advanced past the corresponding extraction.
-        without_parallax: BTreeMap<u64, Vec<RenderViewId>>,
-    }
-
-    #[derive(Clone, Copy, PartialEq)]
-    struct PickOrigin {
-        offset: [f64; 3],
-        cursor: u64,
-    }
-
-    fn capture_parallax(
-        prepared: Option<Res<nara_render_2d::PreparedFlatViews>>,
-        pointer: WorldPointer,
-        windows: Query<&Window>,
-        now: Res<RealTime>,
-        mut state: ResMut<PickWindows2d>,
-    ) {
-        if let Some(prepared) = prepared {
-            let fixed = prepared.views_without_parallax();
-            let previous = state
-                .without_parallax
-                .last_key_value()
-                .map_or(&[][..], |(_, ids)| ids.as_slice());
-            if fixed != previous {
-                state.without_parallax.insert(now.frame, fixed.to_vec());
-            }
-            if state.without_parallax.len() > 1 {
-                let oldest = windows
-                    .iter()
-                    .filter_map(|window| pointer.presentation_stamp(window.id))
-                    .filter(|stamp| stamp.submission_id.is_none())
-                    .map(|stamp| stamp.frame_index)
-                    .min()
-                    .unwrap_or(now.frame);
-                if let Some((&keep, _)) = state.without_parallax.range(..=oldest).next_back() {
-                    state.without_parallax.retain(|&frame, _| frame >= keep);
-                }
-            }
-        }
     }
 
     fn publish_pick_origin(
         views: Option<ResMut<AdditionalViews>>,
         origin: Option<Res<WorldOriginOffset3d>>,
-        history: Res<OriginHistory>,
-        now: Res<RealTime>,
-        mut state: ResMut<PickWindows2d>,
     ) {
         if let (Some(mut views), Some(origin)) = (views, origin)
             && views
@@ -546,28 +504,13 @@ mod plugin {
                 .is_some_and(|views| !views.is_empty())
         {
             views.set_world_origin_offset(origin.accumulated_offset);
-            let sample = PickOrigin {
-                offset: origin.accumulated_offset,
-                cursor: history.cursor(),
-            };
-            // Store one entry per origin epoch. A packet may be presented after a rebase
-            // that ran before the host had published any views for that window.
-            if state
-                .captured
-                .last_key_value()
-                .is_none_or(|(_, previous)| *previous != sample)
-            {
-                state.captured.insert(now.frame, sample);
-            }
         }
     }
 
     fn rebase_pointer_routes(
         event: Res<WorldOriginRebaseEvent>,
         poses: Res<WorldOriginRebasePoses3d>,
-        mut state: ResMut<PickWindows2d>,
         mut routes: ResMut<PointerRoutes<RayPickHit2d>>,
-        history: Res<OriginHistory>,
     ) {
         routes.for_each_pick_mut(|pick| {
             pick.hit.world_position = poses
@@ -578,9 +521,6 @@ mod plugin {
                 )
                 .truncate();
         });
-        state
-            .captured
-            .retain(|_, sample| history.is_live(sample.cursor));
     }
 
     fn capture_window_focus(
@@ -768,29 +708,17 @@ mod plugin {
             return None;
         }
         let projected = pointer.topmost_point_2d(window, logical_position)?;
-        let captured = state
-            .captured
-            .range(..=projected.frame_index)
-            .next_back()
-            .map(|(_, sample)| *sample);
-        let retained = sources
+        let (epoch, offset, parallax) =
+            sources
+                .history
+                .window_origin(window, projected.presentation, projected.view)?;
+        let current = sources
+            .world_origin
+            .as_ref()
+            .map_or([0.; 3], |o| o.accumulated_offset);
+        let shift = sources
             .history
-            .window_origin(window, projected.presentation)
-            .map(|(cursor, offset)| PickOrigin { cursor, offset });
-        let shift = captured
-            .or(retained)
-            .map_or_else(
-                || Ok(PresentationShift::default()),
-                |origin| {
-                    let current = sources
-                        .world_origin
-                        .as_ref()
-                        .map_or([0.0; 3], |offset| offset.accumulated_offset);
-                    sources
-                        .history
-                        .since(origin.cursor, subtract(origin.offset, current))
-                },
-            )
+            .since(epoch, subtract(offset, current))
             .ok()?;
         Some(PointerPick2d {
             window,
@@ -799,15 +727,7 @@ mod plugin {
             seat,
             pointer: source,
             logical_position,
-            hit: sources.pick(
-                projected,
-                shift,
-                state
-                    .without_parallax
-                    .range(..=projected.frame_index)
-                    .next_back()
-                    .is_none_or(|(_, fixed)| !fixed.contains(&projected.view)),
-            )?,
+            hit: sources.pick(projected, shift, parallax)?,
         })
     }
 

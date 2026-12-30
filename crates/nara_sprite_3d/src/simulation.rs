@@ -135,6 +135,19 @@ impl Sprite3d {
 }
 
 impl Card<'_> {
+    /// Uses the resolved local mirror axes and split center, even far from the origin.
+    pub fn intersect_ray(
+        &self,
+        entity: Entity,
+        sprite: &Sprite3d,
+        image: Option<Arc<ImageAsset>>,
+        ray: nara_core::Ray3d,
+        limit: f32,
+    ) -> Option<nara_render_data_3d::Sprite3dPickHit> {
+        self.pick_quad(entity, sprite, sprite.render_layers, image)?
+            .intersect_split(ray, limit, self.pose.anchor, self.pose.local_center_offset)
+    }
+    /// World-space compatibility geometry. Prefer [Self::intersect_ray] for precise hits.
     pub fn pick_quad(
         &self,
         entity: Entity,

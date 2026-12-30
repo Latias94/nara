@@ -1,7 +1,7 @@
 //! Transactional mesh edits. Failed projections or deformations preserve the input.
 use crate::{
     Invalid, MeshBuilder3d, Result,
-    builder::{budget, face, gather, unit},
+    builder::{budget, face, gather, try_copy, unit},
     positive,
 };
 use nara_core::{Vec2, Vec3};
@@ -41,7 +41,7 @@ pub fn uv_project(mesh: &mut MeshBuilder3d, mode: UvProjection) -> Result<()> {
             positive(scale)?;
             let (u, v) = (unit(axis_u)?, unit(axis_v)?);
             unit(u.cross(v))?;
-            let mut vertices = mesh.vertices.clone();
+            let mut vertices = try_copy(&mesh.vertices)?;
             for vert in &mut vertices {
                 let p = vert.position - origin;
                 vert.uv = Vec2::new(p.dot(u), p.dot(v)) * scale;
@@ -71,7 +71,7 @@ pub fn uv_project(mesh: &mut MeshBuilder3d, mode: UvProjection) -> Result<()> {
                 }
                 output.push_triangle(base, base + 1, base + 2)?;
             }
-            output.face_groups.clone_from(&mesh.face_groups);
+            output.face_groups.copy_from_slice(&mesh.face_groups);
             output.uv1 = gather(&mesh.uv1, &mesh.indices)?;
             output.aux = gather(&mesh.aux, &mesh.indices)?;
             *mesh = output;
@@ -88,11 +88,15 @@ pub fn uv_project(mesh: &mut MeshBuilder3d, mode: UvProjection) -> Result<()> {
             let axis = unit(axis)?;
             let x = axis.any_orthonormal_vector();
             let y = axis.cross(x);
-            let mut output = mesh.clone();
-            output.tangents = None;
-            output.seams.clear();
-            let mut poles = Vec::with_capacity(output.vertices.len());
-            for v in &mut output.vertices {
+            let mut output = MeshBuilder3d {
+                indices: try_copy(&mesh.indices)?,
+                face_groups: try_copy(&mesh.face_groups)?,
+                ..Default::default()
+            };
+            let mut projected = try_copy(&mesh.vertices)?;
+            let mut poles = Vec::new();
+            poles.try_reserve_exact(projected.len())?;
+            for v in &mut projected {
                 let d = v.position - center;
                 poles.push(d.dot(x).hypot(d.dot(y)) <= 1e-6);
                 v.uv = Vec2::new(
@@ -105,9 +109,10 @@ pub fn uv_project(mesh: &mut MeshBuilder3d, mode: UvProjection) -> Result<()> {
             }
             // Index each chart independently to avoid unused vertices. Only
             // vertices used on both sides of the seam need a second copy.
-            let mut charts = vec![[None; 2]; mesh.vertices.len()];
+            let mut charts = Vec::new();
+            charts.try_reserve_exact(projected.len())?;
+            charts.resize(projected.len(), [None; 2]);
             let mut sources = Vec::new();
-            let projected = std::mem::take(&mut output.vertices);
             for tri in output.indices.as_chunks_mut::<3>().0 {
                 let mut angles =
                     tri.map(|i| (!poles[i as usize]).then_some(projected[i as usize].uv.x));
@@ -165,30 +170,22 @@ pub fn deform_positions(
     if mesh.indices.is_empty() {
         return Err(Invalid("no triangles to deform"));
     }
-    let vertices = mesh
-        .vertices
-        .iter()
-        .map(|&v| crate::Vertex3d {
-            position: deform(v.position, v.normal, v.uv),
-            ..v
-        })
-        .collect();
+    let mut vertices = try_copy(&mesh.vertices)?;
+    for v in &mut vertices {
+        v.position = deform(v.position, v.normal, v.uv);
+    }
     let mut output = MeshBuilder3d {
-        indices: mesh.indices.clone(),
-        face_groups: mesh.face_groups.clone(),
-        uv1: mesh.uv1.clone(),
-        aux: mesh.aux.clone(),
+        indices: try_copy(&mesh.indices)?,
+        face_groups: try_copy(&mesh.face_groups)?,
+        uv1: mesh.uv1.as_deref().map(try_copy).transpose()?,
+        aux: mesh.aux.as_deref().map(try_copy).transpose()?,
+        seams: try_copy(&mesh.seams)?,
         ..Default::default()
     };
     output.replace_vertices(vertices)?;
-    output.seams = mesh
-        .seams
-        .iter()
-        .copied()
-        .filter(|&(a, b)| {
-            output.vertices[a as usize].position == output.vertices[b as usize].position
-        })
-        .collect();
+    output.seams.retain(|&(a, b)| {
+        output.vertices[a as usize].position == output.vertices[b as usize].position
+    });
     if recompute_normals {
         output.recompute_smooth_normals()?;
     }

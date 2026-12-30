@@ -1,7 +1,7 @@
 use super::*;
 use crate::{RigDiagnostics, RigIssue};
 use nara_core::Affine2;
-use nara_ecs::{DetectChanges, Entity, Res, ResMut, SystemParam};
+use nara_ecs::{Entity, Res, ResMut, SystemParam};
 use nara_scene::{SpatialRoots, WorldOriginOffset3d};
 
 #[derive(SystemParam)]
@@ -28,8 +28,8 @@ impl Constraints<'_, '_> {
         };
         let cache = self.flat_cache.entry(e).or_default();
         // Content equality also catches in-place edits and same-tick replacements.
-        if cache.version != Some(c.last_changed()) || cache.origin != offset.accumulated_offset {
-            cache.version = Some(c.last_changed());
+        if cache.bounds.as_ref() != Some(&c.bounds) || cache.origin != offset.accumulated_offset {
+            cache.bounds = Some(c.bounds.clone());
             cache.origin = offset.accumulated_offset;
             let point = |p: Vec2| {
                 offset
@@ -60,14 +60,9 @@ impl Constraints<'_, '_> {
         }
         cache.prepared.as_mut()
     }
-    pub fn local(
-        &mut self,
-        e: Entity,
-        c: Option<&CameraConfiner>,
-        flat: bool,
-    ) -> Option<CameraBounds> {
+    pub fn local(&mut self, e: Entity, c: Option<&CameraConfiner>) -> Option<CameraBounds> {
         let c = c?;
-        if !c.is_valid() || flat && matches!(c.bounds, CameraBounds::Obb { .. }) {
+        if !c.is_valid() {
             self.diagnostics.report(e, RigIssue::InvalidBounds);
             return None;
         }
@@ -78,12 +73,8 @@ impl Constraints<'_, '_> {
         };
         let local = |v: Vec3| offset.world_f64_to_local(v.to_array().map(f64::from));
         let local2 = |p: Vec2| {
-            if flat {
-                local(p.extend(0.)).truncate()
-            } else {
-                let v = local(Vec3::new(p.x, 0., p.y));
-                Vec2::new(v.x, v.z)
-            }
+            let v = local(Vec3::new(p.x, 0., p.y));
+            Vec2::new(v.x, v.z)
         };
         Some(match &c.bounds {
             CameraBounds::Rect { min, max } => CameraBounds::Rect {
@@ -120,7 +111,7 @@ impl Rect {
 
 #[derive(Default)]
 struct FlatCache {
-    version: Option<nara_ecs::bevy_ecs::change_detection::Tick>,
+    bounds: Option<CameraBounds>,
     origin: [f64; 3],
     prepared: Option<PreparedBounds>,
 }
@@ -128,12 +119,19 @@ struct FlatCache {
 struct Plane {
     normal: [f64; 2],
     limit: f64,
-    support: [f64; 2],
+}
+impl Plane {
+    fn support(self, axes: [Vec2; 2]) -> [f64; 2] {
+        axes.map(|axis| {
+            (self.normal[0] * f64::from(axis.x) + self.normal[1] * f64::from(axis.y)).abs()
+        })
+    }
 }
 struct Hull {
     planes: [Plane; 64],
     len: usize,
     basis: Option<[Vec2; 2]>,
+    support: [[f64; 2]; 64],
     zoom: Option<(Vec2, f32, f32, f32)>,
     #[cfg(test)]
     searches: usize,
@@ -145,6 +143,7 @@ impl Hull {
             planes: [Plane::default(); 64],
             len: v.len(),
             basis: None,
+            support: [[0.; 2]; 64],
             zoom: None,
             #[cfg(test)]
             searches: 0,
@@ -171,10 +170,8 @@ impl Hull {
         }
         self.basis = Some(axes);
         self.zoom = None;
-        for p in &mut self.planes[..self.len] {
-            p.support = axes.map(|axis| {
-                (p.normal[0] * f64::from(axis.x) + p.normal[1] * f64::from(axis.y)).abs()
-            });
+        for (support, plane) in self.support.iter_mut().zip(&self.planes[..self.len]) {
+            *support = plane.support(axes);
         }
     }
     fn solve(
@@ -184,17 +181,31 @@ impl Hull {
         snap: Option<f32>,
         feasibility: bool,
     ) -> Option<Vec2> {
+        self.solve_with_basis(center, half, snap, feasibility, None)
+    }
+
+    fn solve_with_basis(
+        &self,
+        center: Vec2,
+        half: Vec2,
+        snap: Option<f32>,
+        feasibility: bool,
+        basis: Option<Affine2>,
+    ) -> Option<Vec2> {
         if !self.valid {
             return None;
         }
         let mut scratch = [(Vec2::ZERO.as_dvec2(), 0.); 64];
         let planes = &mut scratch[..self.len];
-        for (pair, p) in planes.iter_mut().zip(&self.planes) {
+        for ((pair, p), &cached) in planes.iter_mut().zip(&self.planes).zip(&self.support) {
             let [x, y] = p.normal;
             let mut n = Vec2::ZERO.as_dvec2();
             n.x = x;
             n.y = y;
-            let support = p.support[0] * f64::from(half.x) + p.support[1] * f64::from(half.y);
+            let [x, y] = basis.map_or(cached, |basis| {
+                p.support([basis.matrix2.x_axis, basis.matrix2.y_axis])
+            });
+            let support = x * f64::from(half.x) + y * f64::from(half.y);
             *pair = (n, p.limit - support);
         }
         if feasibility {
@@ -390,7 +401,7 @@ pub(crate) fn project_flat(
             let hull = hull.unwrap();
             hull.prepare(base);
             let projected = if display.matrix2 != base.matrix2 {
-                polygon(vertices, center, display, half, snap)
+                hull.solve_with_basis(center, half, snap, false, Some(display))
             } else {
                 None
             };

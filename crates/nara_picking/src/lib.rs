@@ -212,6 +212,9 @@ mod tests {
             )
             .unwrap()
             .unwrap();
+            let mut history = world.resource_mut::<crate::OriginHistory>();
+            let lease = history.lease();
+            history.bind_presentation(&packet, &lease).unwrap();
             publish_presented_world_frame(world, &packet, Some(WorldInputMapping2d::identity()));
             app.step_fixed(Duration::from_millis(17)).unwrap();
 

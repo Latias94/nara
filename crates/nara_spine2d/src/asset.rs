@@ -3,6 +3,12 @@ use nara_render_data::AlphaEncoding2d;
 use spine2d::{Atlas, AtlasId, AtlasPage, AttachmentData, SkeletonData};
 use std::sync::Arc;
 
+#[cfg(feature = "binary")]
+type ParsedExports = std::collections::HashMap<usize, (std::sync::Weak<SkeletonData>, [u8; 32])>;
+#[cfg(feature = "binary")]
+static PARSED_EXPORTS: std::sync::LazyLock<std::sync::Mutex<ParsedExports>> =
+    std::sync::LazyLock::new(Default::default);
+
 /// Each file's byte cap applies before parsing, limited further by
 /// `runtime.max_input_bytes`. spine2d's JSON loader still builds its serde
 /// `Root` before converting structural tables, so these budgets cannot bound
@@ -302,14 +308,12 @@ impl SpineAsset {
         resolve: impl FnMut(&AtlasPage) -> Option<SpinePageTextures>,
     ) -> Result<Self, SpineAssetError> {
         let atlas = Atlas::parse_with_limits(atlas, &limits.parser(limits.max_atlas_bytes))?;
-        let data = SkeletonData::from_skel_bytes_with_limits(
-            bytes,
-            1.,
-            limits.parser(limits.max_binary_bytes),
-        )?;
-        let mut asset = Self::bind(data, Arc::new(atlas), limits, resolve)?;
-        asset.digest = Some(nara_asset::source::content_digest(bytes));
-        Ok(asset)
+        Self::bind(
+            Self::parse_skel(bytes, limits)?,
+            Arc::new(atlas),
+            limits,
+            resolve,
+        )
     }
 
     /// Decode a binary export and verify page metadata before resolving images.
@@ -337,12 +341,10 @@ impl SpineAsset {
             return Err(SpineAssetError::PageMismatch);
         }
         let data = Self::parse_skel(&cooked.skel_bytes, limits)?;
-        let mut asset = Self::bind(data, Arc::new(atlas), limits, |page| {
+        Self::bind(data, Arc::new(atlas), limits, |page| {
             let binding = cooked.pages.get(page.index)?;
             Some(resolve_page(binding)?.with_size(binding.width, binding.height))
-        })?;
-        asset.digest = Some(nara_asset::source::content_digest(&cooked.skel_bytes));
-        Ok(asset)
+        })
     }
 
     /// Validate a binary authoring source under the same limits as runtime loading.
@@ -357,6 +359,12 @@ impl SpineAsset {
             limits.parser(limits.max_binary_bytes),
         )?;
         limits.admit_skeleton(&data)?;
+        let digest = nara_asset::source::content_digest(bytes);
+        let mut exports = PARSED_EXPORTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        exports.retain(|_, (data, _)| data.strong_count() != 0);
+        exports.insert(Arc::as_ptr(&data) as usize, (Arc::downgrade(&data), digest));
         Ok(data)
     }
 
@@ -424,9 +432,17 @@ impl SpineAsset {
             pages.push(SpinePage { textures, encoding });
         }
         let pages: Arc<[SpinePage]> = pages.into();
+        #[cfg(feature = "binary")]
+        let digest = PARSED_EXPORTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&(Arc::as_ptr(&data) as usize))
+            .map(|(_, digest)| *digest);
+        #[cfg(not(feature = "binary"))]
+        let digest = None;
         Ok(Self {
             data,
-            digest: None,
+            digest,
             source: Arc::new(PageSource {
                 atlas,
                 pages: pages.clone(),

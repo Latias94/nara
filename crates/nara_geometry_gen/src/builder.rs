@@ -249,12 +249,18 @@ impl MeshBuilder3d {
         if self.tangents.is_some() && other.tangents.is_none() && !other.indices.is_empty() {
             other.recompute_tangents()?;
         } else if self.tangents.is_none() && other.tangents.is_some() && !self.indices.is_empty() {
-            let mut staged = self.clone();
+            let mut staged = self.try_clone()?;
             staged.recompute_tangents()?;
             staged.extend(other)?;
             *self = staged;
             return Ok(());
         }
+        let streams = self.reserve_append(&other)?;
+        self.append_reserved(other, streams);
+        Ok(())
+    }
+
+    pub(crate) fn reserve_append(&mut self, other: &Self) -> Result<AppendStreams> {
         let base = self.vertices.len();
         let added = other.vertices.len();
         budget(
@@ -265,17 +271,24 @@ impl MeshBuilder3d {
         self.face_groups.try_reserve(other.face_groups.len())?;
         self.seams.try_reserve(other.seams.len())?;
         self.reserve_vertices(added)?;
-        let uv = missing_rows(&self.uv1, &other.uv1, base, added)?;
-        let aux = missing_rows(&self.aux, &other.aux, base, added)?;
-        let tangents = missing_rows(&self.tangents, &other.tangents, base, added)?;
-        if uv.is_some() {
-            self.uv1 = uv;
+        Ok(AppendStreams {
+            uv1: missing_rows(&self.uv1, &other.uv1, base, added)?,
+            aux: missing_rows(&self.aux, &other.aux, base, added)?,
+            tangents: missing_rows(&self.tangents, &other.tangents, base, added)?,
+        })
+    }
+
+    pub(crate) fn append_reserved(&mut self, other: Self, streams: AppendStreams) {
+        let base = self.vertices.len();
+        let added = other.vertices.len();
+        if streams.uv1.is_some() {
+            self.uv1 = streams.uv1;
         }
-        if aux.is_some() {
-            self.aux = aux;
+        if streams.aux.is_some() {
+            self.aux = streams.aux;
         }
-        if tangents.is_some() {
-            self.tangents = tangents;
+        if streams.tangents.is_some() {
+            self.tangents = streams.tangents;
         }
         append_rows(&mut self.uv1, other.uv1, base, added);
         append_rows(&mut self.aux, other.aux, base, added);
@@ -287,7 +300,18 @@ impl MeshBuilder3d {
         self.indices
             .extend(other.indices.into_iter().map(|i| i + base));
         self.face_groups.extend(other.face_groups);
-        Ok(())
+    }
+
+    fn try_clone(&self) -> Result<Self> {
+        Ok(Self {
+            vertices: try_copy(&self.vertices)?,
+            indices: try_copy(&self.indices)?,
+            face_groups: try_copy(&self.face_groups)?,
+            seams: try_copy(&self.seams)?,
+            uv1: self.uv1.as_deref().map(try_copy).transpose()?,
+            aux: self.aux.as_deref().map(try_copy).transpose()?,
+            tangents: self.tangents.as_deref().map(try_copy).transpose()?,
+        })
     }
 
     pub fn append_mesh(&mut self, other: &Self, transform: Mat4) -> Result<()> {
@@ -295,7 +319,7 @@ impl MeshBuilder3d {
             self.vertices.len() + other.vertices.len(),
             self.indices.len() + other.indices.len(),
         )?;
-        let mut part = other.clone();
+        let mut part = other.try_clone()?;
         part.transform(transform)?;
         self.extend(part)
     }
@@ -316,7 +340,7 @@ impl MeshBuilder3d {
                 .normalize()
                 .as_vec3()
         };
-        let mut vertices = self.vertices.clone();
+        let mut vertices = try_copy(&self.vertices)?;
         for v in &mut vertices {
             v.position = wide.transform_point3(v.position.as_dvec3()).as_vec3();
             v.normal = normal(v.normal);
@@ -418,7 +442,9 @@ impl MeshBuilder3d {
         if self.indices.is_empty() {
             return Err(Invalid("no triangles"));
         }
-        let mut sums = vec![DVec3::ZERO; self.vertices.len()];
+        let mut sums = Vec::new();
+        sums.try_reserve_exact(self.vertices.len())?;
+        sums.resize(self.vertices.len(), DVec3::ZERO);
         for tri in self.indices.as_chunks::<3>().0 {
             let cross = face(self.triangle(tri))?;
             for &i in tri {
@@ -429,7 +455,7 @@ impl MeshBuilder3d {
             &mut sums,
             self.seams.iter().map(|&(i, j)| (i as usize, j as usize)),
             |a, b| *a += b,
-        );
+        )?;
         for n in &mut sums {
             *n = n.try_normalize().ok_or(Invalid("degenerate normal"))?;
         }
@@ -447,15 +473,16 @@ impl MeshBuilder3d {
         &mut self,
         components: impl Iterator<Item = usize>,
     ) -> Result<Vec<usize>> {
-        let mut copies = std::collections::BTreeMap::new();
+        let mut copies = std::collections::HashMap::new();
         let mut sources = Vec::new();
         let mut keys = Vec::new();
         let mut indices = Vec::new();
         indices.try_reserve_exact(self.indices.len())?;
         for (&id, key) in self.indices.iter().zip(components) {
+            copies.try_reserve(1)?;
             let index = match copies.entry((id, key)) {
-                std::collections::btree_map::Entry::Occupied(e) => *e.get(),
-                std::collections::btree_map::Entry::Vacant(e) => {
+                std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                std::collections::hash_map::Entry::Vacant(e) => {
                     budget(sources.len() + 1, self.indices.len())?;
                     sources.try_reserve(1)?;
                     keys.try_reserve(1)?;
@@ -468,8 +495,15 @@ impl MeshBuilder3d {
         }
         budget(sources.len(), indices.len())?;
         let mut seams = Vec::new();
+        let mut ordered = Vec::new();
+        if !self.seams.is_empty() {
+            ordered.try_reserve_exact(copies.len())?;
+            ordered.extend(copies.iter().map(|(&key, &index)| (key, index)));
+            ordered.sort_unstable();
+        }
         for &(a, b) in &self.seams {
-            for (&(_, key), &first) in copies.range((a, 0)..=(a, usize::MAX)) {
+            let start = ordered.partition_point(|&((id, _), _)| id < a);
+            for &((_, key), first) in ordered[start..].iter().take_while(|row| row.0.0 == a) {
                 if let Some(&second) = copies.get(&(b, key)) {
                     seams.try_reserve(1)?;
                     seams.push((first, second));
@@ -582,7 +616,7 @@ impl MeshBuilder3d {
         merge_seams(&mut sums, pairs(), |a, b| {
             a.0 += b.0;
             a.1 += b.1;
-        });
+        })?;
         self.reserve_vertices(splits.len())?;
         if let Some(rows) = &mut preserved {
             rows.try_reserve(splits.len())?;
@@ -719,11 +753,27 @@ fn default_aux(normal: Vec3) -> MeshAuxVertex {
     }
 }
 
+pub(crate) struct AppendStreams {
+    uv1: Option<Vec<Option<Vec2>>>,
+    aux: Option<Vec<Option<MeshAuxVertex>>>,
+    tangents: Option<Vec<Option<Vec4>>>,
+}
+
+pub(crate) fn try_copy<T: Copy>(source: &[T]) -> Result<Vec<T>> {
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(source.len())?;
+    copy.extend_from_slice(source);
+    Ok(copy)
+}
+
 struct Components(Vec<usize>);
 
 impl Components {
-    fn new(count: usize) -> Self {
-        Self((0..count).collect())
+    fn new(count: usize) -> Result<Self> {
+        let mut parents = Vec::new();
+        parents.try_reserve_exact(count)?;
+        parents.extend(0..count);
+        Ok(Self(parents))
     }
 
     fn root(&mut self, mut index: usize) -> usize {
@@ -756,12 +806,12 @@ fn merge_seams<T: Copy>(
     values: &mut [T],
     pairs: impl Iterator<Item = (usize, usize)>,
     merge: impl Fn(&mut T, T),
-) {
+) -> Result<()> {
     let mut pairs = pairs.peekable();
     if pairs.peek().is_none() {
-        return;
+        return Ok(());
     }
-    let mut components = Components::new(values.len());
+    let mut components = Components::new(values.len())?;
     for (a, b) in pairs {
         components.join(a, b);
     }
@@ -775,6 +825,7 @@ fn merge_seams<T: Copy>(
     for i in 0..values.len() {
         values[i] = values[components.root(i)];
     }
+    Ok(())
 }
 pub(crate) fn gather<T: Copy>(rows: &Option<Vec<T>>, sources: &[u32]) -> Result<Option<Vec<T>>> {
     let Some(rows) = rows else { return Ok(None) };
@@ -802,7 +853,9 @@ mod budget_tests {
     #[test]
     fn large_planar_ao_needs_no_candidates() {
         let mut b = grid(256);
-        b.bake_vertex_ao_with_budget(2., 0).unwrap();
+        let count = b.vertices.len();
+        assert!(b.bake_vertex_ao_with_budget(2., count - 1).is_err());
+        b.bake_vertex_ao_with_budget(2., count).unwrap();
         assert!(b.vertices.iter().all(|v| v.color == Some(Vec4::ONE)));
     }
     #[test]
@@ -851,5 +904,66 @@ mod budget_tests {
         for &(i, j) in &b.seams {
             assert_eq!(b.vertices[i as usize].normal, b.vertices[j as usize].normal);
         }
+    }
+
+    #[test]
+    fn splitting_a_torus_along_u_preserves_both_v_seams() {
+        let steps = 8;
+        let mut mesh = crate::parametric_grid(steps, steps, true, true, |u, v| {
+            let (su, cu) = (u * std::f32::consts::TAU).sin_cos();
+            let (sv, cv) = (v * std::f32::consts::TAU).sin_cos();
+            Vec3::new((3. + cv) * cu, (3. + cv) * su, sv)
+        })
+        .unwrap();
+        crate::deform_positions(
+            &mut mesh,
+            |position, _, uv| position + if uv.x == 1. { Vec3::Z } else { Vec3::ZERO },
+            true,
+        )
+        .unwrap();
+        mesh.recompute_tangents().unwrap();
+        let row = (steps + 1) as usize;
+        let last = steps as usize * row;
+        for column in [0, steps as usize] {
+            let first = mesh.vertices[column];
+            let second = mesh.vertices[last + column];
+            assert_eq!(first.position, second.position);
+            assert_eq!(first.normal, second.normal);
+            let tangents = mesh.tangents.as_ref().unwrap();
+            assert_eq!(tangents[column], tangents[last + column]);
+        }
+        assert_ne!(mesh.vertices[0].position, mesh.vertices[row - 1].position);
+    }
+
+    #[test]
+    fn mirrored_uv_splits_preserve_full_mesh_on_capacity_error() {
+        let mut mesh = grid(1);
+        mesh.set_uv1(|_, _| Vec2::ONE);
+        mesh.set_vertex_colors(|_, _| Vec4::splat(0.25));
+        mesh.vertices.resize(MAX_VERTICES, mesh.vertices[0]);
+        mesh.uv1
+            .as_mut()
+            .unwrap()
+            .resize(MAX_VERTICES, Some(Vec2::ONE));
+        mesh.seams.push((0, 4));
+        let uv = |index, position: Vec3| {
+            if index == 2 {
+                Vec2::X
+            } else {
+                position.truncate()
+            }
+        };
+        let before = mesh.clone();
+        assert!(matches!(
+            mesh.try_set_uv0(uv),
+            Err(GeometryGenError::Capacity(_))
+        ));
+        assert_eq!(mesh.vertices, before.vertices);
+        assert_eq!(mesh.indices, before.indices);
+        assert_eq!(mesh.face_groups, before.face_groups);
+        assert_eq!(mesh.uv1, before.uv1);
+        assert_eq!(mesh.aux, before.aux);
+        assert_eq!(mesh.tangents, before.tangents);
+        assert_eq!(mesh.seams, before.seams);
     }
 }

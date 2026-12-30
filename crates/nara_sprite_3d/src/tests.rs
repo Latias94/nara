@@ -244,6 +244,15 @@ fn local_mirror_survives_rotated_parent_and_small_offsets_survive_large_anchor()
     batch.push(q, card.pose.anchor, card.pose.local_center_offset);
     let ray = nara_core::Ray3d::new(global.translation() + Vec3::Z, Vec3::NEG_Z).unwrap();
     assert_eq!(batch.intersect(0, ray, 2.).unwrap().uv.y, 1.);
+    for x in [0., 0.25] {
+        let ray = nara_core::Ray3d::new(ray.origin() + Vec3::X * x, Vec3::NEG_Z).unwrap();
+        assert_eq!(
+            card.intersect_ray(nara_ecs::Entity::PLACEHOLDER, &s, None, ray, 2.)
+                .unwrap()
+                .uv,
+            batch.intersect(0, ray, 2.).unwrap().uv
+        );
+    }
     assert!(
         card.pick_quad(nara_ecs::Entity::PLACEHOLDER, &s, s.render_layers, None)
             .unwrap()

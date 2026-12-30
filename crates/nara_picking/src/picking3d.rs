@@ -222,19 +222,22 @@ impl RayPickQuery3d<'_, '_> {
             )
         };
         if ray.presentation.submission_id.is_some() {
-            let sprites = match &self.submitted {
-                Some(table) => Some(
-                    table
-                        .snapshot(ray.target, ray.view, ray.presentation)
-                        .ok_or(MissingPresentation)?,
-                ),
-                None if self.sprites.as_ref().is_some_and(|s| !s.is_empty()) => {
-                    return Err(MissingPresentation);
-                }
-                None => None,
-            };
             self.meshes
                 .with_presented_draws(ray, |draws, presented| {
+                    let sprites = match &self.submitted {
+                        Some(table) => {
+                            table.confirm(ray.target, ray.presentation);
+                            Some(
+                                table
+                                    .snapshot(ray.target, ray.view, ray.presentation)
+                                    .ok_or(MissingPresentation)?,
+                            )
+                        }
+                        None if self.sprites.as_ref().is_some_and(|s| !s.is_empty()) => {
+                            return Err(MissingPresentation);
+                        }
+                        None => None,
+                    };
                     Ok(query(PresentedSceneView {
                         ray,
                         draws: Some(draws),
@@ -248,10 +251,10 @@ impl RayPickQuery3d<'_, '_> {
                 .pointer
                 .world_origin_offset(ray)
                 .ok_or(MissingPresentation)?;
-            let sprites = self
-                .submitted
-                .as_ref()
-                .and_then(|table| table.snapshot(ray.target, ray.view, ray.presentation));
+            let sprites = self.submitted.as_ref().and_then(|table| {
+                table.confirm(ray.target, ray.presentation);
+                table.snapshot(ray.target, ray.view, ray.presentation)
+            });
             Ok(query(PresentedSceneView {
                 ray,
                 draws: None,

@@ -416,3 +416,129 @@ fn extracted_cards_use_local_mirrors_under_a_rotated_parent() {
     );
     assert!(quad.up_half.abs_diff_eq(Vec3::Y * 0.5, 1e-5));
 }
+
+#[test]
+fn previous_center_rounds_only_after_cross_origin_and_offset() {
+    let mut h = History::default();
+    let id = Entity::PLACEHOLDER;
+    let pose = crate::geometry::Pose {
+        anchor: Vec3::X * 2.,
+        local_center_offset: Vec3::X * (f32::EPSILON * 0.25),
+        right: Vec3::X,
+        up: Vec3::Y,
+    };
+    let item = (id, (pose, false));
+    h.stage(
+        [f64::from(f32::EPSILON) * 0.5, 0., 0.],
+        std::iter::once(item),
+    );
+    h.finish(true);
+    h.stage([0.; 3], std::iter::once(item));
+    assert_eq!(
+        h.previous(id, Vec3::X, false)
+            .unwrap()
+            .relative_center(Vec3::ZERO)
+            .x,
+        1. + f32::EPSILON
+    );
+}
+
+#[test]
+fn sprite_features_stage_a_window_until_its_exact_receipt_arrives() {
+    use nara_render_core::{
+        RenderFrameBuilder, WorldInputMapping2d, runtime_integration::publish_presented_world_frame,
+    };
+    let mut world = World::new();
+    world.init_resource::<CommittedPicks>();
+    world.init_resource::<Sprite3dPickSnapshot>();
+    let mut sync = nara_ecs::Schedule::default();
+    sync.add_systems(publish_views);
+    let window = Default::default();
+    let routes = [
+        ViewPipelineId::RENDER_3D,
+        ViewPipelineId::new("right"),
+        ViewPipelineId::new("empty"),
+    ];
+    let first = world.spawn(routes[0]).id();
+    let second = world.spawn(routes[1]).id();
+    let [left, right] = std::array::from_fn(|_| RenderViewId::try_acquire().unwrap());
+    let image = image_target();
+    let mut views = ExtractedViews::default();
+    for (camera, view) in [(first, left), (second, right)] {
+        let capture = packet(camera, view, image);
+        let mut view = capture.views()[0];
+        view.target = RenderTarget::PrimaryWindow;
+        if camera == second {
+            view.load = nara_render_core::ViewLoadOp::Load;
+            view.order = 1;
+        }
+        views.push(view);
+    }
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let frame = |index| {
+        let mut builder = RenderFrameBuilder::new(source, index, &views);
+        builder.add_window(&window, false);
+        builder.primary_window(Some(window.id));
+        builder.build().unwrap().packets()[0].clone()
+    };
+    world.spawn(window.clone());
+    let entity = world
+        .spawn((
+            crate::tests::sprite(),
+            GlobalTransform::IDENTITY,
+            InheritedVisibility::VISIBLE,
+        ))
+        .id();
+    let (a, b, c) = (frame(1), frame(2), frame(3));
+    let mut pipelines = [
+        Sprite3dFeature::default(),
+        Sprite3dFeature::default(),
+        Sprite3dFeature::default(),
+    ];
+    let submit =
+        |pipelines: &mut [Sprite3dFeature; 3], world: &World, frame: &RenderFramePacket| {
+            for (pipeline, route) in pipelines.iter_mut().zip(routes) {
+                let filtered = frame.for_pipeline(world, route);
+                pipeline.extract(world, &[&filtered]);
+                pipeline.finish_target(frame, true);
+            }
+        };
+    let target = a.presentation_target();
+    let table = world.resource::<CommittedPicks>().clone();
+    submit(&mut pipelines, &world, &a);
+    assert!(
+        table
+            .snapshot(target, left, a.presentation_stamp())
+            .is_none()
+    );
+    publish_presented_world_frame(&mut world, &a, Some(WorldInputMapping2d::identity()));
+    sync.run(&mut world);
+    let picks = |stamp, id| table.snapshot(target, id, stamp).unwrap().quads()[0].entity;
+    assert_eq!(picks(a.presentation_stamp(), left), entity);
+    assert_eq!(picks(a.presentation_stamp(), right), entity);
+    let dropped = frame(4);
+    submit(&mut pipelines, &world, &dropped);
+    pipelines[0].retire_targets(&|t, stamp| t == target && stamp == dropped.presentation_stamp());
+    sync.run(&mut world);
+    assert_eq!(picks(a.presentation_stamp(), left), entity);
+    assert!(
+        !table
+            .stamps()
+            .contains(&(target, dropped.presentation_stamp()))
+    );
+    submit(&mut pipelines, &world, &b);
+    sync.run(&mut world);
+    assert_eq!(picks(a.presentation_stamp(), right), entity);
+    submit(&mut pipelines, &world, &c);
+    publish_presented_world_frame(&mut world, &c, Some(WorldInputMapping2d::identity()));
+    sync.run(&mut world);
+    assert_eq!(picks(c.presentation_stamp(), left), entity);
+    publish_presented_world_frame(&mut world, &b, Some(WorldInputMapping2d::identity()));
+    sync.run(&mut world);
+    assert_eq!(picks(b.presentation_stamp(), right), entity);
+    assert!(
+        table
+            .snapshot(target, left, c.presentation_stamp())
+            .is_none()
+    );
+}

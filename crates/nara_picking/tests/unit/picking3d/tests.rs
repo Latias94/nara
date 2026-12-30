@@ -31,6 +31,7 @@ struct Fixture {
     camera: Entity,
     view: RenderViewId,
     presentation: RenderPresentationStamp,
+    packet: nara_render_frame::RenderFramePacket,
 }
 
 impl Fixture {
@@ -101,6 +102,9 @@ impl Fixture {
         )
         .unwrap()
         .unwrap();
+        let mut history = world.resource_mut::<OriginHistory>();
+        let lease = history.lease();
+        history.bind_presentation(&packet, &lease).unwrap();
         publish_presented_world_frame(world, &packet, Some(WorldInputMapping2d::identity()));
         app.step_fixed(Duration::from_millis(17)).unwrap();
         Self {
@@ -109,7 +113,26 @@ impl Fixture {
             camera,
             view,
             presentation: packet.presentation_stamp(),
+            packet,
         }
+    }
+
+    fn bind_mesh_submission(
+        world: &mut nara_ecs::World,
+        packet: &nara_render_frame::RenderFramePacket,
+        presentation: RenderPresentationStamp,
+    ) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        let mut packet = packet.clone();
+        let live = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        packet.set_submission(
+            presentation.submission_id.unwrap(),
+            nara_render_frame::frame::PresentationEpoch::new(std::sync::Arc::downgrade(&live)),
+        );
+        let mut history = world.resource_mut::<OriginHistory>();
+        let lease = history.lease();
+        history.bind_presentation(&packet, &lease).unwrap();
+        publish_presented_world_frame(world, &packet, Some(WorldInputMapping2d::identity()));
+        live
     }
 
     fn present_depth_panel(&mut self) {
@@ -681,6 +704,14 @@ fn submitted_mesh_uses_the_frozen_ray_but_reports_the_current_world_basis() {
         0.0,
     )
     .with_pickable(Some(nara_render_frame::PresentedMeshPick3d::Triangles));
+    let _live = Fixture::bind_mesh_submission(
+        world,
+        &fixture
+            .packet
+            .clone()
+            .with_world_origin_offset(world_origin_offset),
+        presentation,
+    );
     world.resource::<PresentedMeshes3d>().publish(
         target,
         TargetMeshes::new(
@@ -783,6 +814,7 @@ fn presented_50k_instances_match_direct_ties_layers_and_reject_stale_ordinals() 
         submission_id: Some(1.try_into().unwrap()),
         ..fixture.presentation
     };
+    let _live = Fixture::bind_mesh_submission(world, &fixture.packet, presentation);
     world.resource::<PresentedMeshes3d>().publish(
         target,
         TargetMeshes::new(
@@ -902,6 +934,7 @@ fn submitted_mesh_eligibility_is_frozen_but_despawn_reveals_the_next_hit() {
         draw(front, 0.5, Some(PresentedMeshPick3d::Triangles)),
         draw(back, 0.25, Some(PresentedMeshPick3d::Bounds)),
     ];
+    let _live = Fixture::bind_mesh_submission(world, &fixture.packet, presentation);
     world.resource::<PresentedMeshes3d>().publish(
         target,
         TargetMeshes::new(

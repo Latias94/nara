@@ -305,23 +305,30 @@ impl MeshAssembly3d {
         validate_affine(transform)?;
         let imported = MeshBuilder3d::from_mesh(mesh)?;
         let submesh_count = mesh.draw_index_ranges().count();
-        let mut target_slots = Vec::with_capacity(submesh_count);
+        let mut target_slots = Vec::new();
+        target_slots.try_reserve_exact(submesh_count)?;
         for ordinal in 0..submesh_count {
             let slot = slot_for_submesh(ordinal)?;
             let slot_index = self.checked_slot_index(slot)?;
-            target_slots.push((ordinal as u32, slot, slot_index));
+            target_slots.push((slot, slot_index));
         }
 
-        let mut partitions: Vec<Vec<u32>> = vec![Vec::new(); submesh_count];
+        let mut partitions: Vec<Vec<u32>> = Vec::new();
+        partitions.try_reserve_exact(submesh_count)?;
+        partitions.resize_with(submesh_count, Vec::new);
         for (face_idx, &group) in imported.face_groups.iter().enumerate() {
             let tri = &imported.indices[face_idx * 3..face_idx * 3 + 3];
-            partitions[group as usize].extend_from_slice(tri);
+            let partition = &mut partitions[group as usize];
+            partition.try_reserve(tri.len())?;
+            partition.extend_from_slice(tri);
         }
 
-        let mut staged_parts = std::collections::BTreeMap::new();
+        let mut staged_parts = Vec::new();
+        staged_parts.try_reserve_exact(self.slots.len())?;
+        staged_parts.resize_with(self.slots.len(), || None);
         let mut scratch = PartitionScratch::new(&imported)?;
         let (mut total_v, mut total_i) = self.total_counts();
-        for ((_, slot, slot_index), indices) in target_slots.into_iter().zip(partitions) {
+        for ((slot, slot_index), indices) in target_slots.into_iter().zip(partitions) {
             if indices.is_empty() {
                 continue;
             }
@@ -331,13 +338,21 @@ impl MeshAssembly3d {
             total_v = total_v.saturating_add(compacted.vertices.len());
             total_i = total_i.saturating_add(compacted.indices.len());
             budget(total_v, total_i)?;
-            let builder = staged_parts
-                .entry(slot_index)
-                .or_insert_with(|| self.slots[slot_index].builder.clone());
+            let builder = staged_parts[slot_index].get_or_insert_with(MeshBuilder3d::new);
             builder.merge(compacted, Affine3A::IDENTITY)?;
         }
-        for (slot_index, part) in staged_parts {
-            self.slots[slot_index].builder = part;
+        let mut reserved = Vec::new();
+        reserved.try_reserve_exact(submesh_count.min(self.slots.len()))?;
+        for (slot_index, part) in staged_parts.into_iter().enumerate() {
+            if let Some(part) = part {
+                let streams = self.slots[slot_index].builder.reserve_append(&part)?;
+                reserved.push((slot_index, part, streams));
+            }
+        }
+        for (slot_index, part, streams) in reserved {
+            self.slots[slot_index]
+                .builder
+                .append_reserved(part, streams);
         }
         Ok(self)
     }
@@ -552,7 +567,10 @@ impl PartitionScratch {
         remap.resize(source.vertices.len(), (0, 0));
         let mut adjacent = std::collections::HashMap::<_, Vec<_>>::new();
         for &(a, b) in &source.seams {
-            adjacent.entry(a).or_default().push(b);
+            adjacent.try_reserve(1)?;
+            let neighbors = adjacent.entry(a).or_default();
+            neighbors.try_reserve(1)?;
+            neighbors.push(b);
         }
         Ok(Self {
             generation: 0,
@@ -599,6 +617,7 @@ impl PartitionScratch {
         for &old in indices {
             let mapped = &mut remap[old as usize];
             if mapped.0 != generation {
+                kept.try_reserve(1)?;
                 *mapped = (generation, kept.len() as u32);
                 kept.push(old);
             }
@@ -619,6 +638,7 @@ impl PartitionScratch {
             for &b in self.adjacent.get(&a).into_iter().flatten() {
                 let (stamp, j) = remap[b as usize];
                 if stamp == generation {
+                    seams.try_reserve(1)?;
                     seams.push((remap[a as usize].1, j));
                 }
             }

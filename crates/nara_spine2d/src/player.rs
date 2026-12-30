@@ -366,7 +366,12 @@ impl Plugin for Spine2dPlugin {
             CoreStage::TaskUpdate,
             sync_sources.after(AssetLoadSet::Publish),
         )?;
-        app.add_systems(CoreStage::PostUpdate, publish_coalesced)?
+        app.init_resource::<CoalescedPublishFrame>()?
+            .add_systems(CoreStage::PostUpdate, publish_coalesced::<true>)?
+            .add_systems(
+                nara_app::FrameCleanup,
+                publish_coalesced::<false>.in_set(nara_app::FrameCleanupSet::Prepare),
+            )?
             .add_message::<SpineEvent>()?
             .add_message::<SpineFailure>()?
             .add_systems(CoreStage::First, latch_clocks)?
@@ -381,11 +386,18 @@ impl Plugin for Spine2dPlugin {
         Ok(())
     }
 }
-fn publish_coalesced(
+#[derive(Default, nara_ecs::Resource)]
+struct CoalescedPublishFrame(bool);
+
+fn publish_coalesced<const BEFORE_EXTRACT: bool>(
     mut players: Query<(Entity, &mut SpinePlayer, Option<&mut DynamicMesh2d>)>,
     mut scratch: Local<SpineRenderScratch>,
     mut failures: MessageWriter<SpineFailure>,
+    mut completed: nara_ecs::ResMut<CoalescedPublishFrame>,
 ) {
+    if std::mem::replace(&mut completed.0, BEFORE_EXTRACT) && !BEFORE_EXTRACT {
+        return;
+    }
     for (entity, mut player, mut mesh) in &mut players {
         if player.publish_mode == SpinePublishMode::Coalesced
             && (player.bindings_dirty || player.pose_revision != player.published_mesh_revision)

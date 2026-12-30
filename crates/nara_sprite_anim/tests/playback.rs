@@ -261,3 +261,77 @@ fn repeated_markers_are_shared_and_bounded_per_step() {
         assert!(Arc::ptr_eq(clip, c) && Arc::ptr_eq(marker, m));
     }
 }
+
+#[cfg(feature = "runtime")]
+#[test]
+fn fixed_marker_budget_is_stable_across_spawn_order_and_checkpoint_replay() {
+    use nara_app::{App, FixedEventLog, FixedMessage, FixedTime};
+    use nara_scene::EntityIdentity;
+
+    fn step(app: &mut App) -> (Vec<nara_core::EntityUuid>, Vec<SpriteMarkerOverflow>) {
+        app.step_fixed(Duration::from_millis(10)).unwrap();
+        let world = app.world();
+        let tick = world.resource::<FixedTime>().tick();
+        let ids = world
+            .resource::<FixedEventLog<FixedMessage<SpriteAnimationEvent>>>()
+            .at(tick)
+            .iter()
+            .map(|event| {
+                let SpriteAnimationEvent::FrameMarker { entity, .. } = &event.0 else {
+                    panic!("unexpected event")
+                };
+                world.get::<EntityIdentity>(*entity).unwrap().0
+            })
+            .collect();
+        let diagnostics = world
+            .resource::<FixedEventLog<FixedMessage<SpriteMarkerOverflow>>>()
+            .at(tick)
+            .iter()
+            .map(|event| event.0)
+            .collect();
+        (ids, diagnostics)
+    }
+
+    fn run(
+        order: impl Iterator<Item = u32>,
+    ) -> (Vec<nara_core::EntityUuid>, Vec<SpriteMarkerOverflow>) {
+        let mut app = App::new();
+        app.add_plugins((nara_asset::AssetPlugin, SpriteAnimationPlugin))
+            .unwrap();
+        let world = app.world_mut().unwrap();
+        let frame = Frame::new(TextureRegion::FULL, Duration::from_nanos(1))
+            .unwrap()
+            .with_event("hit")
+            .unwrap();
+        let clip = Clip::new(PlaybackMode::Loop, [frame]).unwrap();
+        let handle = nara_asset::add_asset(
+            world,
+            SpriteAnimationSet::new([("walk".into(), clip)]).unwrap(),
+        )
+        .unwrap();
+        for ordinal in order {
+            let uuid = format!("41000000-0000-4000-8000-{ordinal:012}")
+                .parse()
+                .unwrap();
+            world.spawn((
+                EntityIdentity(uuid),
+                SpriteAnimator::new(handle, "walk").with_clock(SpriteAnimationClock::Fixed),
+            ));
+        }
+        let checkpoint = app.capture_fixed_timeline().unwrap();
+        let first = step(&mut app);
+        assert_eq!(first.0.len(), MAX_STEP_MARKERS);
+        assert_eq!(
+            first.1,
+            [SpriteMarkerOverflow {
+                truncated_animators: 6
+            }]
+        );
+        assert!(first.0.windows(2).all(|ids| ids[0] <= ids[1]));
+        app.restore_fixed_timeline(&checkpoint).unwrap();
+        assert_eq!(step(&mut app), first);
+        first
+    }
+
+    assert_eq!(run(1..7), run((1..7).rev()));
+}

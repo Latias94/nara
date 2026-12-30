@@ -338,6 +338,99 @@ fn fixed_catchup_can_publish_only_the_last_pose() {
     assert_eq!((p.pose_revision(), p.published_mesh_revision()), (4, 4));
     assert_eq!(app.world().get::<DynamicMesh2d>(e).unwrap().revision, 1);
 }
+
+#[test]
+fn coalesced_publication_flushes_exact_batches_and_retries_at_zero_steps() {
+    let mut app = App::new();
+    app.add_plugins(Spine2dPlugin).unwrap();
+    let id = app
+        .world_mut()
+        .unwrap()
+        .spawn(
+            SpinePlayer::new(empty(), SimClock::Fixed)
+                .with_publish_mode(SpinePublishMode::Coalesced),
+        )
+        .id();
+    let revision = |app: &App| {
+        let player = app.world().get::<SpinePlayer>(id).unwrap();
+        (player.pose_revision(), player.published_mesh_revision())
+    };
+    let step = Duration::from_millis(10);
+    app.step_fixed_batch(step, 3.try_into().unwrap()).unwrap();
+    assert_eq!(revision(&app), (3, 3));
+    assert_eq!(app.world().get::<DynamicMesh2d>(id).unwrap().revision, 1);
+    app.advance_simulation_frame_boundary(false).unwrap();
+    assert_eq!(app.world().get::<DynamicMesh2d>(id).unwrap().revision, 1);
+    app.world_mut()
+        .unwrap()
+        .entity_mut(id)
+        .remove::<DynamicMesh2d>();
+    app.replay_fixed_frame(step, 2.try_into().unwrap()).unwrap();
+    assert_eq!(revision(&app), (5, 3));
+    let failures = app.world().resource::<nara_ecs::Messages<SpineFailure>>();
+    assert_eq!(
+        failures
+            .get_cursor()
+            .read(failures)
+            .filter(
+                |failure| failure.entity == id && matches!(failure.error, SpineError::MissingMesh)
+            )
+            .count(),
+        1
+    );
+    app.world_mut()
+        .unwrap()
+        .entity_mut(id)
+        .insert(DynamicMesh2d::default());
+    app.advance_simulation_frame_boundary(false).unwrap();
+    assert_eq!(revision(&app), (5, 5));
+    assert_eq!(app.world().get::<DynamicMesh2d>(id).unwrap().revision, 1);
+}
+
+#[cfg(all(feature = "json", feature = "binary"))]
+#[test]
+fn independently_parsed_binary_rebinds_without_resetting_mix() {
+    let limits = LoadLimits::default();
+    let json = r#"{"skeleton":{"spine":"4.3.00"},"bones":[{"name":"root"}],"animations":{"idle":{},"slide":{}}}"#;
+    let bytes =
+        SpineAsset::cook_json_to_skel(json, limits, spine2d::SkelEncodeOptions::default()).unwrap();
+    let parse = || {
+        SpineAsset::bind(
+            SpineAsset::parse_skel(&bytes, limits).unwrap(),
+            Arc::new(Atlas::parse(ATLAS).unwrap()),
+            limits,
+            |_| Some(texture()),
+        )
+        .unwrap()
+    };
+    let (first, second) = (parse(), parse());
+    assert_ne!(first.data().id(), second.data().id());
+    let original = first.data().clone();
+    let mut app = App::new();
+    app.add_plugins(Spine2dPlugin).unwrap();
+    let handle = nara_asset::allocate_anonymous_handle().unwrap();
+    let mut player = SpinePlayer::new(first, SimClock::Virtual).with_source_handle(handle);
+    player.mix_data_mut().set_default_mix(1.).unwrap();
+    player.set_animation(0, "idle", true);
+    let id = app.world_mut().unwrap().spawn(player).id();
+    app.update_with_delta(Duration::from_millis(10)).unwrap();
+    app.world_mut()
+        .unwrap()
+        .get_mut::<SpinePlayer>(id)
+        .unwrap()
+        .set_animation(0, "slide", true);
+    app.update_with_delta(Duration::from_millis(10)).unwrap();
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<nara_asset::Assets<SpineAsset>>()
+        .insert(handle, second.clone());
+    app.update_with_delta(Duration::from_millis(10)).unwrap();
+    let player = app.world().get::<SpinePlayer>(id).unwrap();
+    assert!(Arc::ptr_eq(player.asset().data(), &original));
+    assert!(player.asset().same_pages(&second));
+    let state = player.state();
+    assert!(state.track(0).unwrap().mixing_from(state).is_some());
+}
 #[cfg(feature = "json")]
 #[test]
 fn page_rebind_and_republication_keep_active_mix() {

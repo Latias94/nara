@@ -289,8 +289,10 @@ impl History {
                 } else {
                     self.origin[i] - self.next_origin[i]
                 }
-                - f64::from(prev_origin[i])) as f32
+                - f64::from(prev_origin[i])
+                + f64::from(p.local_center_offset[i])) as f32
         }));
+        p.local_center_offset = Vec3::ZERO;
         Some(p)
     }
 }

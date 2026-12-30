@@ -207,6 +207,7 @@ impl MeshBuilder3d {
                     visits = visits
                         .checked_sub(1)
                         .ok_or(GeometryGenError::Capacity("AO candidates"))?;
+                    let Some(face) = face else { return Ok(()) };
                     let triangle = spatial.triangles[face];
                     let (weights, distance_sq) = closest_triangle(point, triangle);
                     if distance_sq > (radius * 1e-7).powi(2) && distance_sq < radius * radius {
@@ -240,6 +241,52 @@ pub(super) struct TriangleIndex {
     root: Node,
 }
 
+#[test]
+fn ao_charges_nodes_even_when_every_leaf_is_culled() {
+    let normal = Vec3::new(1., 1., 0.).normalize();
+    let mut mesh = MeshBuilder3d::new();
+    mesh.push_vertex(Vec3::ZERO, normal, nara_core::Vec2::ZERO, None)
+        .unwrap();
+    let triangles: Vec<_> = (0..32)
+        .map(|index| {
+            let x = if index < 16 { -16. } else { 16. };
+            let point = Vec3::new(x, -x - 2., index as f32 * 0.01);
+            [point, point + Vec3::X, point + Vec3::Z]
+        })
+        .collect();
+    for triangle in &triangles {
+        let mut indices = [0; 3];
+        for (out, &position) in indices.iter_mut().zip(triangle) {
+            *out = mesh
+                .push_vertex(position, normal, nara_core::Vec2::ZERO, None)
+                .unwrap();
+        }
+        mesh.push_triangle(indices[0], indices[1], indices[2])
+            .unwrap();
+    }
+    let spatial = TriangleIndex::new(triangles);
+    let mut nodes = 0;
+    spatial
+        .visit(
+            Vec3::ZERO,
+            Some(normal.as_dvec3()),
+            &mut 10_000.,
+            &mut |face, _| {
+                assert!(face.is_none());
+                nodes += 1;
+                Ok::<_, std::convert::Infallible>(())
+            },
+        )
+        .unwrap();
+    assert!(nodes > 1);
+    let original = mesh.vertices.clone();
+    assert!(matches!(
+        mesh.bake_vertex_ao_with_budget(100., nodes - 1),
+        Err(GeometryGenError::Capacity(_))
+    ));
+    assert_eq!(mesh.vertices, original);
+}
+
 struct Node {
     lower: Vec3,
     upper: Vec3,
@@ -269,6 +316,7 @@ impl TriangleIndex {
         let mut best = (usize::MAX, [1.0, 0.0, 0.0]);
         let mut limit = f64::INFINITY;
         self.visit(point, None, &mut limit, &mut |face, limit| {
+            let Some(face) = face else { return Ok(()) };
             let (weights, distance_sq) = closest_triangle(point, self.triangles[face]);
             if distance_sq < *limit || (distance_sq == *limit && face < best.0) {
                 *limit = distance_sq;
@@ -285,7 +333,7 @@ impl TriangleIndex {
         point: Vec3,
         normal: Option<glam::DVec3>,
         limit: &mut f64,
-        visit: &mut impl FnMut(usize, &mut f64) -> Result<(), E>,
+        visit: &mut impl FnMut(Option<usize>, &mut f64) -> Result<(), E>,
     ) -> Result<(), E> {
         self.root.visit(
             point,
@@ -350,8 +398,9 @@ impl Node {
         order: &[usize],
         limit: &mut f64,
         distance: f64,
-        visit: &mut impl FnMut(usize, &mut f64) -> Result<(), E>,
+        visit: &mut impl FnMut(Option<usize>, &mut f64) -> Result<(), E>,
     ) -> Result<(), E> {
+        visit(None, limit)?;
         if distance > *limit {
             return Ok(());
         }
@@ -375,7 +424,7 @@ impl Node {
             }
         } else {
             for &index in &order[self.range.clone()] {
-                visit(index, limit)?;
+                visit(Some(index), limit)?;
             }
         }
         Ok(())
