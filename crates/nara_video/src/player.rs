@@ -42,6 +42,8 @@ pub struct VideoPlayer<D: VideoDecoder> {
     playing: bool,
     eos: bool,
     drained: bool,
+    stalled_polls: u16,
+    input_blocked: bool,
     suspended: bool,
     poster: bool,
     position: MediaTime,
@@ -66,6 +68,8 @@ impl<D: VideoDecoder> VideoPlayer<D> {
             playing: false,
             eos: false,
             drained: false,
+            stalled_polls: 0,
+            input_blocked: false,
             suspended: false,
             poster: false,
             position: MediaTime(0),
@@ -114,6 +118,8 @@ impl<D: VideoDecoder> VideoPlayer<D> {
         self.packets.clear();
         self.eos = false;
         self.drained = false;
+        self.input_blocked = false;
+        self.stalled_polls = 0;
         self.generation = self.generation.next()?;
         self.decoder.reset(self.generation)
     }
@@ -152,6 +158,10 @@ impl<D: VideoDecoder> VideoPlayer<D> {
             || self.limits.encoded_bytes == 0
         {
             return Err(VideoError::Budget);
+        }
+        let required = self.decoder.minimum_input_window();
+        if self.limits.max_encoded_packets < required || self.limits.encoded_bytes < required {
+            return Err(VideoError::InsufficientInputWindow { required });
         }
         self.decoder.configure(cfg)?;
         self.decoder.set_output_credit(self.capacity);
@@ -260,7 +270,8 @@ impl<D: VideoDecoder> VideoPlayer<D> {
             return Err(VideoError::Budget);
         }
         let (slots, bytes) = self.packet_room();
-        if self.state == VideoState::Paused || slots == 0 || p.data.len() > bytes {
+        self.input_blocked = slots == 0 || p.data.len() > bytes;
+        if self.state == VideoState::Paused || self.input_blocked {
             return Ok(EnqueueResult::Backpressure(p));
         }
         self.packets.push_back(p);
@@ -282,6 +293,8 @@ impl<D: VideoDecoder> VideoPlayer<D> {
         self.process().map_err(|e| self.fail(e))
     }
     fn process(&mut self) -> Result<(), VideoError> {
+        let before = self.decoder.pending_packets();
+        let mut progress = false;
         for _ in 0..8 {
             if self.frames.len() == self.capacity {
                 break;
@@ -289,6 +302,7 @@ impl<D: VideoDecoder> VideoPlayer<D> {
             self.decoder
                 .set_output_credit(self.capacity - self.frames.len());
             if let Some(f) = self.decoder.poll_frame()? {
+                progress = true;
                 if f.stream_generation != self.generation {
                     continue;
                 }
@@ -321,6 +335,26 @@ impl<D: VideoDecoder> VideoPlayer<D> {
                 self.packets.push_front(p);
                 break;
             }
+            progress = true;
+        }
+        // Count only decoder work, never time spent waiting for the source or presentation.
+        let after = self.decoder.pending_packets();
+        if !progress
+            && before == after
+            && self.frames.is_empty()
+            && !self.drained
+            && (self.eos
+                || !self.packets.is_empty()
+                || self.input_blocked
+                || self.packet_room().0 == 0
+                || after.0 >= self.decoder.minimum_input_window())
+        {
+            self.stalled_polls += 1;
+            if self.stalled_polls >= 256 {
+                return Err(VideoError::DecoderStalled);
+            }
+        } else {
+            self.stalled_polls = 0;
         }
         if self.drained && self.frames.is_empty() {
             if let Some(t) = self.loop_start {
@@ -329,7 +363,10 @@ impl<D: VideoDecoder> VideoPlayer<D> {
                 self.state = VideoState::Ended;
                 self.playing = false;
             }
-        } else if self.frames.len() >= self.capacity.min(2) || self.drained {
+        } else if self.frames.len() >= self.capacity.min(2)
+            || self.drained
+            || (!self.frames.is_empty() && (!progress || self.packet_room().0 == 0))
+        {
             self.state = if self.playing {
                 VideoState::Playing
             } else {

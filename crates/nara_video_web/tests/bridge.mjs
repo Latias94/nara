@@ -19,8 +19,13 @@ const expected=Array.from({length:8},(_,i)=>i*33333);
 for(const mode of ['immediate','delayed','flush']) {
   const s=bridge.create('vp09.00.10.08',16,16);
   const callbacks=[], seen=[];
-  const deliver=()=>{for(const f of callbacks.splice(0))s.decoder.callbacks.output(f)};
+  const deliver=()=>{
+    s.decoder.decodeQueueSize=0;
+    s.decoder.ondequeue();
+    for(const f of callbacks.splice(0))s.decoder.callbacks.output(f)
+  };
   s.decoder.decode=chunk=>{
+    s.decoder.decodeQueueSize++;
     callbacks.push(frame(chunk.timestamp));
     if(mode==='immediate')deliver();
   };
@@ -70,8 +75,14 @@ const invisible=bridge.create('vp09.00.10.08',16,16);
 bridge.credit(invisible,1);
 assert(bridge.send(invisible,true,0,0,bytes));
 invisible.decoder.decodeQueueSize=0;
-assert.equal(bridge.send(invisible,true,1,1,bytes),false);
 assert.equal(bridge.queued(invisible),1);
+assert(bridge.send(invisible,true,1,1,bytes));
+assert(bridge.send(invisible,true,2,1,bytes));
+assert.equal(bridge.send(invisible,true,3,1,bytes),false);
+assert.equal(bridge.queued(invisible),3);
+invisible.decoder.decodeQueueSize=0;
+invisible.decoder.ondequeue();
+assert.equal(bridge.queued(invisible),0);
 assert.equal(bridge.drain(invisible),false);
 await Promise.resolve();
 assert(bridge.drain(invisible));
@@ -87,4 +98,31 @@ cancelled.decoder.callbacks.error();
 await Promise.resolve();
 assert.equal(cancelled.failed,false);
 assert.equal(closed,28);
-console.log('28 frames closed exactly once. Timestamp order, backpressure, revoke, late output, failure, reset and drain passed.');
+
+
+const delayed=bridge.create('vp09.00.10.08',16,16);
+bridge.credit(delayed,1);
+assert(bridge.send(delayed,true,1,1,bytes));
+assert(bridge.send(delayed,false,2,1,bytes));
+delayed.decoder.decodeQueueSize=0;
+delayed.decoder.ondequeue();
+delayed.decoder.callbacks.output(frame(2));
+assert.equal(bridge.send(delayed,false,3,1,bytes),false);
+const visible=bridge.receive(delayed);
+assert.equal(visible.timestamp,2);
+bridge.release(delayed,visible);
+assert.equal(bridge.drain(delayed),false);
+await Promise.resolve();
+assert(bridge.drain(delayed));
+bridge.revoke(delayed);
+assert.equal(closed,29);
+// Multiple outputs from one input cannot overrun a single decoded slot.
+const burst=bridge.create('vp09.00.10.08',16,16);
+bridge.credit(burst,1);
+assert(bridge.send(burst,true,0,1,bytes));
+burst.decoder.callbacks.output(frame(0));
+burst.decoder.callbacks.output(frame(1));
+assert(bridge.overflowed(burst));
+assert.equal(burst.frames.length,0);
+assert.equal(closed,31);
+console.log('31 frames closed exactly once. Timestamp order, backpressure, revoke, late output, failure, reset and drain passed.');

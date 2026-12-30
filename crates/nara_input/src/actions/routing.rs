@@ -13,19 +13,66 @@ pub(super) fn token<'a>(
     }
 }
 
-// Leave the compiled slot order and allocation-free iteration intact for base maps.
-pub(super) fn ordered(
+fn index<'a>(
     maps: &ActionMaps,
     seat: InputSeatId,
-    map: &ActionMap,
-    mut slots: impl Iterator<Item = usize>,
-) -> impl Iterator<Item = usize> {
-    let mut sorted = Vec::<usize>::new();
+    map: &'a ActionMap,
+) -> &'a crate::state::RoutingIndex {
+    map.routing.get_or_init(|| {
+        let mut order: Vec<_> = (0..map.bindings().len()).collect();
+        order.sort_unstable_by_key(|&i| (maps.order(seat, &map.bindings()[i].context), i));
+        let mut rank = vec![0; order.len()];
+        for (n, i) in order.into_iter().enumerate() {
+            rank[i] = n;
+        }
+        let mut slots = map.definition().input_slots().to_vec();
+        slots.sort_unstable_by_key(|&(input, i)| (input, rank[i]));
+        Box::new(crate::state::RoutingIndex { slots, rank })
+    })
+}
+
+pub(super) fn rank(maps: &ActionMaps, seat: InputSeatId, map: &ActionMap, slot: usize) -> usize {
     if maps.layered(seat) {
-        sorted.extend(slots.by_ref());
-        sorted.sort_by_key(|&slot| maps.order(seat, &map.bindings()[slot].context));
+        index(maps, seat, map).rank[slot]
+    } else {
+        slot
     }
-    sorted.into_iter().chain(slots)
+}
+
+// Navigation always filters to one context and uses compiled slot order.
+pub(super) fn ordered<'a>(
+    maps: &ActionMaps,
+    seat: InputSeatId,
+    map: &'a ActionMap,
+    input: InputBinding,
+    paired: Option<InputBinding>,
+    navigation: bool,
+) -> impl Iterator<Item = usize> + 'a {
+    let cache = (!navigation && maps.layered(seat)).then(|| index(maps, seat, map));
+    let slots = cache.map_or_else(|| map.definition().input_slots(), |c| c.slots.as_slice());
+    let range = move |input| {
+        let start = slots.partition_point(|&(k, _)| k < input);
+        slots[start..]
+            .iter()
+            .take_while(move |&&(k, _)| k == input)
+            .map(|&(_, slot)| slot)
+    };
+    // Only evaluation includes bindings indexed by a secondary axis or modifier.
+    // Occupancy and paired relative routing use primary inputs exactly once.
+    let primary = move |key| {
+        range(key).filter(move |&slot| paired.is_none() || map.bindings()[slot].input == key)
+    };
+    let mut left = primary(input).peekable();
+    let mut right = paired
+        .filter(|_| cache.is_some())
+        .into_iter()
+        .flat_map(primary)
+        .peekable();
+    std::iter::from_fn(move || match (left.peek(), right.peek()) {
+        (Some(&a), Some(&b)) if cache.is_some_and(|c| c.rank[b] < c.rank[a]) => right.next(),
+        (None, _) => right.next(),
+        _ => left.next(),
+    })
 }
 
 pub(super) fn secondary_axis(binding: &ActionBinding) -> Option<InputBinding> {

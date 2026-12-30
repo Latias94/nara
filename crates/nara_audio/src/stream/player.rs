@@ -19,8 +19,8 @@ use crate::{
 };
 
 use super::{
-    AudioStream, AudioStreamOptions, AudioStreamSettings, ResidentStreamOpenError, StreamDecoder,
-    StreamPlayback, StreamSource, open_resident_stream, probe_decoder, start_stream,
+    AudioStream, AudioStreamOptions, AudioStreamSettings, ResidentStreamOpenError, StreamPlayback,
+    StreamSource, open_resident_stream, probe_decoder, start_stream,
 };
 
 /// Stream selection and controls for a seekable Vorbis or Opus track.
@@ -209,13 +209,17 @@ pub struct AudioStreamPlayback {
 }
 
 struct Opening {
-    task: Task<Result<StreamDecoder, AudioError>>,
+    task: Task<Result<PreparedStream, AudioError>>,
     output: OutputIdentity,
     epoch: crate::AudioEpoch,
     generation: u64,
 }
 
 impl AudioStreamPlayback {
+    pub(crate) fn cancel_open(&mut self) {
+        self.opening = None;
+        self.asset = None;
+    }
     /// Starts from the beginning using the player's current settings.
     pub fn play(&mut self) {
         self.request = Some(Request::Play);
@@ -331,7 +335,7 @@ impl AudioStreamPlayback {
             {
                 self.terminal_file = None;
             }
-            let Some(stream) = self.resolve_asset(clip, assets) else {
+            let Some(stream) = self.resolve_asset(clip, assets, mixer, &player.bus) else {
                 return;
             };
             Some((stream.source, Some(stream.info)))
@@ -425,10 +429,16 @@ impl AudioStreamPlayback {
                 || mixer.output() == crate::AudioOutput::Device
             {
                 self.state = PlaybackState::WaitingForClip;
-                self.open_async(selected, expected, mixer);
+                self.open_async(selected, expected, mixer, player);
                 return;
             }
-            self.start(player, mixer, probe_decoder(&selected, expected));
+            let prepared = PreparedStream::prepare(
+                &selected,
+                expected,
+                Controls::from(player),
+                (mixer.output(), mixer.pump.clone()),
+            );
+            self.start(player, mixer, prepared);
         } else if self
             .opening
             .as_ref()
@@ -457,12 +467,22 @@ impl AudioStreamPlayback {
         selected: Arc<StreamSource>,
         expected: Option<super::StreamInfo>,
         mixer: &AudioMixer,
+        player: &AudioStreamPlayer,
     ) {
+        let lease = match mixer.pump.task_lease() {
+            Ok(lease) => lease,
+            Err(error) => return self.fail(error),
+        };
+        let controls = Controls::from(player);
+        let output = (mixer.output(), mixer.pump.clone());
         self.opening = Some(Opening {
             output: mixer.output_identity(),
             epoch: mixer.audio_epoch(),
             generation: self.generation,
-            task: io_pool().spawn(async move { probe_decoder(&selected, expected) }),
+            task: io_pool().spawn(async move {
+                let _lease = lease;
+                PreparedStream::prepare(&selected, expected, controls, output)
+            }),
         });
     }
 
@@ -470,10 +490,10 @@ impl AudioStreamPlayback {
         &mut self,
         player: &AudioStreamPlayer,
         mixer: &mut AudioMixer,
-        decoder: Result<StreamDecoder, AudioError>,
+        decoder: Result<PreparedStream, AudioError>,
     ) {
         match decoder
-            .inspect_err(|_| mixer.rejected(&player.bus, crate::VoiceDecisionReason::DecoderLimit))
+            .inspect_err(|e| mixer.rejected(&player.bus, rejection(e)))
             .and_then(|decoder| PlayerVoice::start(player, decoder, mixer))
         {
             Ok(voice) => {
@@ -487,6 +507,8 @@ impl AudioStreamPlayback {
         &mut self,
         clip: AssetId,
         assets: Option<(&RuntimeAssetSource, u64)>,
+        mixer: &mut AudioMixer,
+        bus: &AudioBusId,
     ) -> Option<AudioStream> {
         let Some((source, generation)) = assets else {
             self.asset = None;
@@ -511,6 +533,7 @@ impl AudioStreamPlayback {
         }
         if self.asset.as_ref().is_none_or(|asset| {
             asset.key != key
+                || matches!(&asset.state,StreamAssetState::Loading(r) if !r.output.matches(&mixer.output_identity(),r.epoch))
                 || matches!(
                     asset.state,
                     StreamAssetState::Failed
@@ -520,7 +543,10 @@ impl AudioStreamPlayback {
         }) {
             self.asset = Some(StreamAsset {
                 key,
-                state: StreamAssetState::Loading(StreamRequest::new(source.clone(), clip)),
+                state: StreamAssetState::Loading(match StreamRequest::new(source.clone(),clip,mixer) {
+                    Ok(request)=>request,
+                    Err(error)=>{self.fail(error);return None;}
+                }),
             });
             self.source = None;
             self.terminal_source = None;
@@ -534,6 +560,7 @@ impl AudioStreamPlayback {
             match block_on(task) {
                 Ok(stream) => asset.state = StreamAssetState::Ready(stream),
                 Err(error) => {
+                    mixer.rejected(bus, rejection(&error));
                     asset.state = StreamAssetState::Failed;
                     self.request = None;
                     self.fail(error);
@@ -562,18 +589,28 @@ enum StreamAssetState {
 }
 
 struct StreamRequest {
+    output: OutputIdentity,
+    epoch: crate::AudioEpoch,
     task: Option<Task<Result<AudioStream, AudioError>>>,
     #[cfg(feature = "cooked")]
     cancel: nara_asset::SegmentCancellation,
 }
 
 impl StreamRequest {
-    fn new(source: RuntimeAssetSource, clip: AssetId) -> Self {
+    fn new(
+        source: RuntimeAssetSource,
+        clip: AssetId,
+        mixer: &AudioMixer,
+    ) -> Result<Self, AudioError> {
+        let output = mixer.output_identity();
+        let epoch = mixer.audio_epoch();
+        let lease = mixer.pump.task_lease()?;
         #[cfg(feature = "cooked")]
         let cancel = nara_asset::SegmentCancellation::default();
         #[cfg(feature = "cooked")]
         let request_cancel = cancel.clone();
         let task = io_pool().spawn(async move {
+            let _lease = lease;
             let reference = AssetProductRef::primary(clip);
             let first = open_resident_stream(&source, reference);
             #[cfg(feature = "cooked")]
@@ -599,11 +636,13 @@ impl StreamRequest {
                 ResidentStreamOpenError::Stream(error) => AudioError::from(error),
             })
         });
-        Self {
+        Ok(Self {
+            output,
+            epoch,
             task: Some(task),
             #[cfg(feature = "cooked")]
             cancel,
-        }
+        })
     }
 }
 
@@ -648,13 +687,28 @@ struct PlayerVoice {
     controls: Controls,
 }
 
-impl PlayerVoice {
-    fn start(
-        player: &AudioStreamPlayer,
-        decoder: StreamDecoder,
-        mixer: &mut AudioMixer,
+fn rejection(error: &AudioError) -> crate::VoiceDecisionReason {
+    match error {
+        AudioError::Stream(e) => e.rejection(),
+        AudioError::ClipLoadFailed(_) => crate::VoiceDecisionReason::StreamOpenFailed,
+        _ => crate::VoiceDecisionReason::InvalidStreamSettings,
+    }
+}
+
+struct PreparedStream {
+    controls: Controls,
+    input: super::StreamInput,
+    settings: super::StreamSettings,
+}
+impl PreparedStream {
+    fn prepare(
+        source: &StreamSource,
+        expected: Option<super::StreamInfo>,
+        controls: Controls,
+        output: (crate::AudioOutput, super::PcmPump),
     ) -> Result<Self, AudioError> {
-        let controls = Controls::from(player);
+        use kira::sound::SoundData;
+        let decoder = probe_decoder(source, expected)?;
         let mut settings = AudioStreamSettings {
             volume: controls.volume,
             ..AudioStreamSettings::default()
@@ -665,17 +719,39 @@ impl PlayerVoice {
             paused: controls.paused,
         })?;
         settings.loop_region = controls.looping.then_some(0..decoder.info().frames);
+        let info = decoder.info();
+        let (sound, handle) =
+            super::StreamSoundData::new(decoder, settings.clone(), output).into_sound()?;
+        Ok(Self {
+            controls,
+            input: super::StreamInput::Ready(info, sound, handle),
+            settings,
+        })
+    }
+}
+impl PlayerVoice {
+    fn start(
+        player: &AudioStreamPlayer,
+        prepared: PreparedStream,
+        mixer: &mut AudioMixer,
+    ) -> Result<Self, AudioError> {
+        let latest = Controls::from(player);
+        validate_volume(latest.volume)?;
+        validate_pitch(latest.pitch)?;
+        let PreparedStream {
+            input,
+            settings,
+            controls,
+        } = prepared;
         let output = (mixer.output(), mixer.pump.clone());
         let gain = settings.volume * mixer.voice_route(&player.bus).map_or(0., |(_, g)| g);
         let route = mixer.sound_bus(&player.bus)?;
-        let playback = start_stream(
-            super::StreamInput::Ready(decoder),
-            &player.bus,
-            settings,
-            output,
-            |data| route.play_ecs_stream(data, controls.clock_mode, controls.priority, gain),
-        )?;
-        Ok(Self { playback, controls })
+        let playback = start_stream(input, &player.bus, settings, output, |data| {
+            route.play_ecs_stream(data, latest.clock_mode, latest.priority, gain)
+        })?;
+        let mut voice = Self { playback, controls };
+        voice.update(latest)?;
+        Ok(voice)
     }
 
     fn update(&mut self, controls: Controls) -> Result<(), AudioError> {
@@ -785,7 +861,7 @@ fn completed_async_probe_is_reissued_for_replacement_epoch_or_generation() {
         // A completed error must not leak into a subsequent output's manual play.
         let mut wrong = stream.info;
         wrong.frames += 1;
-        playback.open_async(stream.source.clone(), Some(wrong), &mixer);
+        playback.open_async(stream.source.clone(), Some(wrong), &mixer, &player);
         let deadline = Instant::now() + Duration::from_secs(3);
         while !playback.opening.as_ref().unwrap().task.is_finished() {
             assert!(Instant::now() < deadline);
@@ -819,4 +895,129 @@ fn completed_async_probe_is_reissued_for_replacement_epoch_or_generation() {
             assert!(playback.position().unwrap() > Duration::ZERO);
         }
     }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+fn completed_open_owns_first_packet_before_publication() {
+    let stream = AudioStream::from_bytes(super::test_ogg::fixture()).unwrap();
+    let mut player = AudioStreamPlayer::from_stream(stream.clone());
+    let mut mixer = AudioMixer::mock().unwrap();
+    let mut playback = AudioStreamPlayback::default();
+    playback.open_async(stream.source.clone(), Some(stream.info), &mixer, &player);
+    let prepared = block_on(playback.opening.take().unwrap().task).unwrap();
+    assert!(matches!(prepared.input, super::StreamInput::Ready(..)));
+    assert_eq!(mixer.voice_totals().streaming, 0);
+    player.paused = true;
+    playback.start(&player, &mut mixer, Ok(prepared));
+    assert!(playback.voice.as_ref().unwrap().controls.paused);
+    assert_eq!(mixer.voice_totals().streaming, 1);
+    assert_eq!(
+        rejection(&super::AudioStreamError::SourceChanged.into()),
+        crate::VoiceDecisionReason::StreamSourceChanged
+    );
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+fn retired_preopen_cannot_publish_a_stale_error() {
+    let mut mixer = AudioMixer::mock().unwrap();
+    let empty = RuntimeAssetSource::from_memory(
+        nara_asset::RuntimeAssetMode::Source,
+        nara_core::vfs::MemoryAssetSource::new(),
+    );
+    let id = "0193a100-1111-7000-8000-000000000809".parse().unwrap();
+    let mut files = nara_core::vfs::MemoryAssetSource::new();
+    files
+        .insert(
+            &nara_asset::source::asset_id_path(id),
+            super::test_ogg::fixture(),
+        )
+        .unwrap();
+    let source = RuntimeAssetSource::from_memory(nara_asset::RuntimeAssetMode::Source, files);
+    let mut playback = AudioStreamPlayback::default();
+    let request = StreamRequest::new(empty, id, &mixer).unwrap();
+    let old = request.epoch;
+    playback.asset = Some(StreamAsset {
+        key: (id, 1),
+        state: StreamAssetState::Loading(request),
+    });
+    mixer
+        .render_control()
+        .unwrap()
+        .epoch_counter()
+        .fetch_add(1, std::sync::atomic::Ordering::Release);
+    assert_ne!(old, mixer.audio_epoch());
+    let start = std::time::Instant::now();
+    while playback
+        .resolve_asset(id, Some((&source, 1)), &mut mixer, &AudioBusId::BGM)
+        .is_none()
+    {
+        assert!(playback.error().is_none());
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::yield_now();
+    }
+    assert!(mixer.voice_decisions().is_empty());
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+fn blocked_probe_keeps_close_pending_until_io_returns() {
+    use nara_app::{App, RuntimeCandidateRetirementState, RuntimeClosePolicy, RuntimeInstance};
+    use std::sync::{Mutex, mpsc};
+    struct Blocked {
+        entered: mpsc::Sender<()>,
+        resume: Mutex<mpsc::Receiver<()>>,
+    }
+    impl nara_core::ReopenableBytes for Blocked {
+        fn byte_len(&self) -> u64 {
+            1
+        }
+        fn open_reader(&self) -> std::io::Result<Box<dyn nara_core::SeekableRead>> {
+            self.entered.send(()).unwrap();
+            self.resume
+                .lock()
+                .expect("probe channel")
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap();
+            Err(std::io::Error::other("cancelled probe"))
+        }
+    }
+    let mut app = App::new();
+    app.add_plugin(crate::AudioPlugin::mock()).unwrap();
+    let (entered, started) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let source = Arc::new(StreamSource::AssetSlice(Arc::new(Blocked {
+        entered,
+        resume: Mutex::new(resume),
+    })));
+    let mut playback = AudioStreamPlayback::default();
+    let player = AudioStreamPlayer::from_stream(
+        AudioStream::from_bytes(super::test_ogg::fixture()).unwrap(),
+    );
+    let mixer = app.world().resource::<AudioMixer>();
+    let pump = mixer.pump.clone();
+    playback.open_async(source, None, mixer, &player);
+    app.world_mut()
+        .unwrap()
+        .spawn((player, playback, nara_ecs::Disabled));
+    started.recv_timeout(Duration::from_secs(10)).unwrap();
+    let runtime =
+        RuntimeInstance::start_with_close_policy(app, RuntimeClosePolicy::new(Duration::ZERO))
+            .unwrap();
+    let mut retirement = runtime.finish().unwrap_err();
+    assert_eq!(
+        retirement.drive_retirement(),
+        RuntimeCandidateRetirementState::RetirementIncomplete
+    );
+    release.send(()).unwrap();
+    let now = std::time::Instant::now();
+    while pump.workers_pending() {
+        assert!(now.elapsed() < Duration::from_secs(10));
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        retirement.drive_retirement(),
+        RuntimeCandidateRetirementState::Retired
+    );
 }

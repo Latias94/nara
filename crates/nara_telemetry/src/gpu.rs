@@ -81,6 +81,7 @@ type Key = (u64, SubmissionTicket);
 pub struct SubmissionCorrelator {
     capacity: usize,
     // Serials are issued monotonically per session/device. Completions can arrive in any order.
+    retired_through: Option<(u64, u64)>,
     registered: HashMap<(u64, u64), u64>,
     pending: HashMap<Key, (FrameKey, Vec<u64>)>,
     recent: HashMap<Key, Completion>,
@@ -94,6 +95,7 @@ impl SubmissionCorrelator {
         Self {
             capacity,
             registered: HashMap::new(),
+            retired_through: None,
             pending: HashMap::new(),
             recent: HashMap::new(),
             order: VecDeque::new(),
@@ -110,15 +112,19 @@ impl SubmissionCorrelator {
     ) -> Measurement<u64> {
         let key = (frame.session_epoch, ticket);
         let stream = (frame.session_epoch, ticket.epoch);
-        if self
-            .registered
-            .get(&stream)
-            .is_some_and(|&n| n >= ticket.serial)
+        if self.retired_through.is_some_and(|end| stream <= end)
+            || self
+                .registered
+                .get(&stream)
+                .is_some_and(|&n| n >= ticket.serial)
         {
             self.rejected += 1;
             return Measurement::Unavailable(ReasonCode::InvalidSample);
         }
-        if self.pending.len() >= self.capacity || targets.len() > 256 {
+        if self.pending.len() >= self.capacity
+            || targets.len() > 256
+            || (self.registered.len() >= self.capacity && !self.registered.contains_key(&stream))
+        {
             self.dropped += 1;
             return Measurement::Overflowed(ReasonCode::SlotExhausted);
         }
@@ -160,13 +166,24 @@ impl SubmissionCorrelator {
         self.recent.insert(key, record);
         Some(frame)
     }
+    pub fn retire_session(&mut self, session: u64) {
+        self.expire_epoch(session, u64::MAX);
+    }
+    /// Retire through this session/device in issue order. Late registrations are rejected.
     pub fn expire_epoch(&mut self, session: u64, epoch: u64) {
-        let keys: Vec<_> = self
+        let end = (session, epoch);
+        if self.retired_through.is_some_and(|prior| prior >= end) {
+            return;
+        }
+        self.retired_through = Some(end);
+        self.registered.retain(|&stream, _| stream > end);
+        let mut keys: Vec<_> = self
             .pending
             .keys()
-            .filter(|(s, t)| *s == session && t.epoch == epoch)
+            .filter(|(s, t)| (*s, t.epoch) <= end)
             .copied()
             .collect();
+        keys.sort_unstable_by_key(|&(s, t)| (t, s));
         for (s, t) in keys {
             self.complete(s, t, Measurement::Expired(ReasonCode::EpochReplaced));
         }
@@ -176,5 +193,27 @@ impl SubmissionCorrelator {
     }
     pub fn drain_completed(&mut self) -> impl Iterator<Item = Completion> + '_ {
         self.stream.drain(..)
+    }
+}
+
+#[test]
+fn epoch_retirement_prunes_and_orders_pending_tickets() {
+    let mut c = SubmissionCorrelator::new(8);
+    for session_epoch in 0..100 {
+        let key = FrameKey {
+            session_epoch,
+            ..Default::default()
+        };
+        let ticket = |serial| SubmissionTicket { epoch: 1, serial };
+        for serial in 1..=8 {
+            assert_eq!(c.register(key, ticket(serial), &[]), Measurement::Pending);
+        }
+        c.retire_session(session_epoch);
+        assert!(c.registered.is_empty());
+        assert!(c.drain_completed().map(|r| r.ticket.serial).eq(1..=8));
+        assert!(matches!(
+            c.register(key, ticket(9), &[]),
+            Measurement::Unavailable(_)
+        ));
     }
 }

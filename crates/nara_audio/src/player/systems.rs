@@ -148,7 +148,7 @@ impl AudioPlayerUpdate<'_, '_> {
                 // Replay never kills, despawns or retargets a live presentation voice.
                 continue;
             }
-            if !simulation && playback.finish_pending {
+            if !simulation && !playback.finishes.is_empty() {
                 playback.notify_end(entity, player, &mut self.commands);
             }
             if clock.is_some_and(|mode| player.clock_mode != mode) {
@@ -328,7 +328,7 @@ pub fn reconcile_audio_voices(mut update: AudioPlayerUpdate) {
     }
     update.candidates.clear();
     for (entity, player, mut playback, ..) in &mut update.players {
-        if playback.finish_pending {
+        if !playback.finishes.is_empty() {
             playback.notify_end(entity, player, &mut update.commands);
         }
         playback.enqueue(

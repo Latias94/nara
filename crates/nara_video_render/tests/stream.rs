@@ -17,6 +17,13 @@ fn element(id: u32, bytes: &[u8]) -> Vec<u8> {
 
 #[test]
 fn segmented_stream_seeks_across_split_block_with_no_default_duration() {
+    run(true);
+}
+#[test]
+fn cue_less_stream_starts_but_rejects_random_seek() {
+    run(false);
+}
+fn run(indexed: bool) {
     let id = "0193a100-1111-7000-8000-000000000809".parse().unwrap();
     let primary = AssetProductRef::primary(id);
     let header = element(0x1a45dfa3, &element(0x4282, b"webm"));
@@ -64,6 +71,30 @@ fn segmented_stream_seeks_across_split_block_with_no_default_duration() {
         }],
         ..Default::default()
     };
+    if indexed {
+        let mut second = layout.tracks[0].clone();
+        second.number = 2;
+        layout.tracks.push(second);
+        layout.cues.push(VideoCue {
+            track_number: 2,
+            pts_us: 10000,
+            cluster_offset: cluster_offset + 1,
+            relative_offset: 0,
+        });
+        assert_eq!(
+            layout
+                .seek_point_for_track(1, 15000)
+                .unwrap()
+                .cluster_offset,
+            cluster_offset
+        );
+        assert_eq!(
+            layout.seek_point_for_track(2, 15000).unwrap().track_number,
+            2
+        );
+    } else {
+        layout.cues.clear();
+    }
     let mut files = MemoryAssetSource::new();
     let mut kinds = vec![(primary, NpakEntryKind::Video)];
     for (i, chunk) in bytes.chunks(7).enumerate() {
@@ -82,7 +113,11 @@ fn segmented_stream_seeks_across_split_block_with_no_default_duration() {
     let src = RuntimeAssetSource::from_memory_products(RuntimeAssetMode::Cooked, files, kinds);
     let prepared = prepare_asset_product(&src, primary, &VideoAssetLoader).unwrap();
     let mut stream = VideoStream::new(prepared.value().clone()).unwrap();
-    let mut player = VideoPlayer::new(MockVideoDecoder::default(), Default::default());
+    let limits = VideoLimits {
+        max_encoded_packets: 2,
+        ..Default::default()
+    };
+    let mut player = VideoPlayer::new(MockVideoDecoder::default(), limits);
     player
         .open(VideoStreamConfig {
             codec: VideoCodec::Vp9,
@@ -97,6 +132,13 @@ fn segmented_stream_seeks_across_split_block_with_no_default_duration() {
     for t in [0, 15000, 29999, 30000, 45000, 59999, 0] {
         let g = player.seek(MediaTime(t)).unwrap();
         player.play().unwrap();
+        if !indexed && t > 0 {
+            assert!(matches!(
+                stream.pump(&mut player),
+                Err(nara_video_render::StreamError::NonSeekable { track: 1 })
+            ));
+            return;
+        }
         assert_eq!(stream.pump(&mut player).unwrap(), StreamStep::End);
         stream.pump(&mut player).unwrap();
         let mut clock = MediaClock::new(MediaClockMode::Monotonic, g, 0, MediaTime(t));

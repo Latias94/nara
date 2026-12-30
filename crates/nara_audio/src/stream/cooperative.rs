@@ -124,15 +124,26 @@ struct PumpState {
     feeders: std::sync::Mutex<Vec<Feeder>>,
     // One baseline reference per output, independent of the number of pump
     // handles. Each native decoder state holds another until it is reclaimed.
-    #[cfg(not(target_arch = "wasm32"))]
     workers: Arc<()>,
+    closing: std::sync::atomic::AtomicBool,
 }
 impl PcmPump {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn worker_lease(&self) -> Arc<()> {
         self.0.workers.clone()
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn begin_close(&self) {
+        self.0
+            .closing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    pub(crate) fn task_lease(&self) -> Result<Arc<()>, crate::AudioError> {
+        let lease = self.0.workers.clone();
+        if self.0.closing.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(crate::AudioError::OutputChanged);
+        }
+        Ok(lease)
+    }
     pub(crate) fn workers_pending(&self) -> bool {
         Arc::strong_count(&self.0.workers) > 1
     }

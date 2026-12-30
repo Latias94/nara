@@ -452,6 +452,7 @@ impl Default for AudioStreamOptions {
     }
 }
 
+#[derive(Clone)]
 struct StreamSettings {
     volume: f32,
     pitch: f32,
@@ -492,6 +493,21 @@ pub enum AudioStreamError {
     DecoderCapacity { limit: usize },
     #[error("audio stream decoder panicked")]
     DecoderPanicked,
+}
+
+impl AudioStreamError {
+    pub(crate) fn rejection(&self) -> crate::VoiceDecisionReason {
+        use crate::VoiceDecisionReason as R;
+        match self {
+            Self::Io(_) => R::StreamOpenFailed,
+            Self::SourceChanged => R::StreamSourceChanged,
+            Self::Decode(_) => R::StreamDecodeFailed,
+            Self::DecoderCapacity { .. } | Self::DecoderThread(_) | Self::DecoderPanicked => {
+                R::StreamWorkerFailed
+            }
+            Self::InvalidStart | Self::InvalidSeek | Self::InvalidLoop => R::InvalidStreamSettings,
+        }
+    }
 }
 
 /// Owns playback of a stream. Dropping the handle stops it unless a stop fade is already pending.
@@ -746,9 +762,10 @@ impl AudioMixer {
 
 enum StreamInput {
     Open(AudioStream),
-    Ready(StreamDecoder),
+    Ready(StreamInfo, Box<dyn Sound>, StreamSoundHandle),
 }
 enum StreamSoundData {
+    Prepared(Box<dyn Sound>, StreamSoundHandle),
     Open(AudioStream, StreamSettings, (AudioOutput, PcmPump)),
     Cooperative(transport::StreamSoundData<cooperative::CooperativeWindow>),
     #[cfg(not(target_arch = "wasm32"))]
@@ -779,6 +796,7 @@ impl SoundData for StreamSoundData {
 
     fn into_sound(self) -> Result<(Box<dyn Sound>, Self::Handle), Self::Error> {
         match self {
+            Self::Prepared(sound, handle) => Ok((sound, handle)),
             Self::Open(stream, settings, output) => {
                 Self::new(open_decoder(&stream)?, settings, output).into_sound()
             }
@@ -819,13 +837,13 @@ fn start_stream(
     ) -> Result<RoutedVoice<StreamSoundHandle>, VoiceError<AudioStreamError>>,
 ) -> Result<StreamPlayback, AudioError> {
     let info = match &input {
-        StreamInput::Ready(decoder) => decoder.info(),
+        StreamInput::Ready(info, ..) => *info,
         StreamInput::Open(stream) => stream.info,
     };
     let loop_region = settings.loop_region.clone();
     let (volume, pitch, paused) = (settings.volume, settings.pitch, settings.paused);
     let voice = play(match input {
-        StreamInput::Ready(decoder) => StreamSoundData::new(decoder, settings, output),
+        StreamInput::Ready(_, sound, handle) => StreamSoundData::Prepared(sound, handle),
         StreamInput::Open(stream) => StreamSoundData::Open(stream, settings, output),
     })
     .map_err(|error| match error {

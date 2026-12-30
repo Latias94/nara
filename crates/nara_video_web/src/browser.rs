@@ -21,32 +21,42 @@ export function revoke(s) {
   if(s.decoder.state!=='closed') s.decoder.close();
 }
 export function create(codec,w,h) {
-  const s={active:true,issued:new Set(),inFlight:[],frames:[],credit:3,failed:false,draining:false,done:false};
+  const s={active:true,issued:new Set(),inFlight:[],frames:[],credit:3,outputLimit:3,failed:false,draining:false,done:false};
   const fail=()=>{if(s.active){s.failed=true; revoke(s)}};
   s.decoder=new VideoDecoder({output(f){
     if(!s.active) { f.close();return; }
-    const i=s.inFlight.findIndex(p=>p.pts===f.timestamp);
-    if(i<0){ f.close();fail();return; }
-    s.inFlight.splice(i,1);
+    if(s.frames.length+s.issued.size>=s.outputLimit){
+      s.overflow=true;
+      f.close();fail();return;
+    }
+    // Output may be reordered, invisible, or one of several frames per chunk.
+    // Only the decoder queue (not timestamps) determines input ownership.
     s.frames.push(f);
   },error:fail});
+  s.decoder.ondequeue=()=>{
+    // WebCodecs has consumed the compressed bytes even for invisible packets.
+    s.inFlight.splice(0,Math.max(0,s.inFlight.length-s.decoder.decodeQueueSize));
+  };
   try{s.decoder.configure({codec,codedWidth:w,codedHeight:h})}catch(e){revoke(s);throw e}
   return s;
 }
-// Credit limits future admissions. Already accepted packets own their output slots
-// even after dequeue, until the output callback or a successful EOS flush.
-export function credit(s,n){s.credit=n}
+// Credits limit decoded frames only. Shrinking a live window cannot revoke leases.
+export function credit(s,n){
+  s.credit=n;
+  if(!s.started)s.outputLimit=n;
+}
+export function overflowed(s){return s.overflow===true}
 export function queued(s){return s.inFlight.length}
 export function pending(s){return s.inFlight.reduce((a,p)=>a+p.bytes,0)}
 export function release(s,f){if(s.issued.delete(f))f.close()}
 export function send(s,key,pts,duration,bytes){
   if(s.failed || !s.active || s.draining)throw Error('decoder unavailable');
-  const reserved=s.frames.length+queued(s);
-  if(reserved>=s.credit || reserved+s.issued.size>=3 ||
-     s.decoder.decodeQueueSize>=8 || pending(s)+bytes.length>8388608)return false;
+  if(s.frames.length>=s.credit || s.frames.length+s.issued.size>=s.outputLimit ||
+     queued(s)>=3 || s.decoder.decodeQueueSize>=8 || pending(s)+bytes.length>8388608)return false;
   const init={type:key?'key':'delta',timestamp:pts,data:bytes};
   if(duration>0)init.duration=duration;
-  s.inFlight.push({pts,bytes:bytes.length});
+  s.started=true;
+  s.inFlight.push({bytes:bytes.length});
   try{s.decoder.decode(new EncodedVideoChunk(init))}catch(e){s.inFlight.pop();throw e}
   return true;
 }
@@ -70,6 +80,7 @@ extern "C" {
     fn create(codec: &str, w: u32, h: u32) -> Result<JsValue, JsValue>;
     #[wasm_bindgen(catch)]
     fn revoke(state: &JsValue) -> Result<(), JsValue>;
+    fn overflowed(state: &JsValue) -> bool;
     fn queued(state: &JsValue) -> u32;
     fn pending(state: &JsValue) -> u32;
     fn release(state: &JsValue, frame: &VideoFrame);
@@ -162,7 +173,11 @@ impl WebVideoDecoder {
         })
     }
     fn state(&self) -> Result<&JsValue, VideoError> {
-        self.state.as_ref().ok_or(VideoError::InvalidState)
+        let state = self.state.as_ref().ok_or(VideoError::InvalidState)?;
+        if overflowed(state) {
+            return Err(VideoError::Budget);
+        }
+        Ok(state)
     }
     fn close(&mut self) {
         if let Some(state) = self.state.take() {
@@ -200,6 +215,9 @@ impl VideoDecoder for WebVideoDecoder {
         self.state =
             Some(create(&self.codec, self.size[0], self.size[1]).map_err(|_| VideoError::Decoder)?);
         Ok(())
+    }
+    fn minimum_input_window(&self) -> usize {
+        2
     }
     fn set_output_credit(&mut self, n: usize) {
         if let Some(state) = &self.state {

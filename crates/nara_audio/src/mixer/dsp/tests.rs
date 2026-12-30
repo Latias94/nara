@@ -336,12 +336,16 @@ fn first_dag_release(delayed: bool) {
     m.dry.delay_receipt.store(delayed, Ordering::Release);
     let result = m.apply_mix(&AudioMixAsset::try_from(AudioMixSource::default()).unwrap());
     if delayed {
+        result.unwrap();
+        assert!(m.graph_change_pending());
+        let result = m.apply_mix(&AudioMixAsset::try_from(AudioMixSource::default()).unwrap());
         assert!(matches!(result, Err(AudioError::GraphReleaseTimeout)));
         assert_eq!(m.dry.exchange.load(Ordering::Acquire), RELEASING);
         m.sync_dsp().unwrap();
         assert!(m.graph.is_none());
         m.dry.exchange.store(RELEASED, Ordering::Release);
         m.sync_dsp().unwrap();
+        assert!(!m.graph_change_pending());
         play(&mut m, 48000, [Frame::from_mono(0.25); 512]);
         let mut pcm = [0.; 256];
         render(&mut m, &mut pcm);

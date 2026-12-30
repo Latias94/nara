@@ -14,6 +14,8 @@ impl Drop for MockLease {
 #[derive(Default)]
 pub struct MockVideoDecoder {
     pub delay: usize,
+    pub input_window: usize,
+    pub draining: bool,
     pub reorder: bool,
     pub backpressure: usize,
     pub stale_once: bool,
@@ -43,6 +45,9 @@ impl VideoDecoder for MockVideoDecoder {
         self.config = Some(c.clone());
         Ok(())
     }
+    fn minimum_input_window(&self) -> usize {
+        self.input_window.max(1)
+    }
     fn set_output_credit(&mut self, n: usize) {
         self.credit = n.min(3)
     }
@@ -53,7 +58,7 @@ impl VideoDecoder for MockVideoDecoder {
         )
     }
     fn enqueue(&mut self, p: EncodedVideoPacket) -> Result<EnqueueResult, VideoError> {
-        if self.backpressure > 0 || self.pending.len() >= self.credit {
+        if self.backpressure > 0 || self.pending.len() >= self.credit.max(self.input_window) {
             self.backpressure = self.backpressure.saturating_sub(1);
             return Ok(EnqueueResult::Backpressure(p));
         }
@@ -63,6 +68,9 @@ impl VideoDecoder for MockVideoDecoder {
     fn poll_frame(&mut self) -> Result<Option<DecodedVideoFrame<MockLease>>, VideoError> {
         if self.fail_decode {
             return Err(VideoError::Decoder);
+        }
+        if !self.draining && self.pending.len() < self.input_window {
+            return Ok(None);
         }
         if self.delay > 0 {
             self.delay -= 1;
@@ -95,9 +103,11 @@ impl VideoDecoder for MockVideoDecoder {
         }))
     }
     fn drain_eos(&mut self) -> Result<bool, VideoError> {
+        self.draining = true;
         Ok(self.pending.is_empty())
     }
     fn reset(&mut self, _: StreamGeneration) -> Result<(), VideoError> {
+        self.draining = false;
         self.pending.clear();
         self.config = None;
         Ok(())

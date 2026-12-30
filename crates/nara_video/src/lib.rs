@@ -29,6 +29,8 @@ pub enum VideoError {
     UnsupportedCodec,
     UnsupportedColorTransfer,
     Decoder,
+    DecoderStalled,
+    InsufficientInputWindow { required: usize },
     StaleGeneration,
     InvalidPacket,
 }
@@ -245,6 +247,10 @@ pub trait VideoDecoder {
     fn capabilities(&self) -> DecoderCapabilities;
     fn configure(&mut self, config: &VideoStreamConfig) -> Result<(), VideoError>;
     fn set_output_credit(&mut self, frames: usize);
+    /// Compressed packets required to make progress before any output is available.
+    fn minimum_input_window(&self) -> usize {
+        1
+    }
     /// Compressed packets still waiting inside the decoder (count, bytes).
     fn pending_packets(&self) -> (usize, usize) {
         (0, 0)

@@ -237,6 +237,7 @@ impl CloudStorageService for MockPlatformAdapter {
         request: CloudRequest,
     ) -> Result<(), PlatformError> {
         let mut s = self.state.borrow_mut();
+        request.validate()?;
         let generation = id.account_generation;
         let reply = match request {
             CloudRequest::Get { slot } => {

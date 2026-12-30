@@ -110,6 +110,9 @@ impl FixedActionState {
         self.live_snapshot = Weak::new();
         self.state.load_recorded(snapshot);
         self.continuous.clone_from(&snapshot.continuous);
+        if let Some(rows) = &mut self.continuous {
+            sort_actions(rows);
+        }
         self.buffer_discards.clone_from(&snapshot.buffer_discards);
     }
 
@@ -229,9 +232,21 @@ impl fmt::Display for RecordedActionsError {
 
 impl Error for RecordedActionsError {}
 
+fn sort_actions<T>(rows: &mut [(InputSeatId, ActionId, ActionContext, T)]) {
+    fn key<T>(
+        r: &(InputSeatId, ActionId, ActionContext, T),
+    ) -> crate::actions::RecordedActionKey<&ActionContext, &ActionId> {
+        crate::actions::RecordedActionKey {
+            seat: r.0,
+            context: &r.2,
+            action: &r.1,
+        }
+    }
+    rows.sort_unstable_by(|a, b| key(a).cmp(&key(b)));
+}
+
 impl RecordedActions {
-    /// Constructs a validated snapshot. Held values and progress are keyed by `(seat, action,
-    /// context)`. Edges preserve the caller's order.
+    /// Constructs a validated snapshot. Held values and progress are ordered by seat, context, then action. Edges preserve the caller's order.
     pub fn from_parts(
         held: impl IntoIterator<Item = RecordedHeldAction>,
         edges: impl IntoIterator<Item = ActionEdge>,
@@ -253,12 +268,8 @@ impl RecordedActions {
             edge.value = edge.value.canonicalized();
         }
         snapshot.validate()?;
-        snapshot
-            .held
-            .sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
-        snapshot
-            .progress
-            .sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
+        sort_actions(&mut snapshot.held);
+        sort_actions(&mut snapshot.progress);
         Ok(snapshot)
     }
 
@@ -280,7 +291,7 @@ impl RecordedActions {
         for (_, _, _, value) in &mut values {
             *value = value.canonicalized();
         }
-        values.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
+        sort_actions(&mut values);
         self.continuous = (values != self.held).then_some(values);
         self.validate()?;
         Ok(self)

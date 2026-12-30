@@ -349,6 +349,7 @@ pub struct AudioMixer {
     dry: routing::DryControl,
     graph_sender: crate::handoff::AudioSender<plan::ActiveGraph>,
     graph: Option<plan::GraphControls>,
+    pending_graph: Option<mix::PendingGraph>,
     pub(crate) backend: OutputBackend,
     pub(crate) lifecycle: crate::backend::Lifecycle,
     pub(crate) intents: crate::PendingAudioIntents,
@@ -503,6 +504,7 @@ impl AudioMixer {
             dry: controls.dry,
             graph_sender: controls.graph_sender,
             graph: None,
+            pending_graph: None,
             pump,
             backend,
             lifecycle: Default::default(),
@@ -1159,18 +1161,20 @@ impl AudioBus {
             },
         )
     }
-    pub(super) fn play_stream<D: SoundData>(
+    pub(super) fn play_stream<D: SoundData<Error = crate::AudioStreamError>>(
         &mut self,
         data: D,
         gain: f32,
     ) -> Result<RoutedVoice<D::Handle>, VoiceError<D::Error>> {
-        self.voices.play(
-            data,
+        self.voices.play_classified(
+            || data,
             VoiceConfig {
                 stream: true,
                 gain: Some(gain),
                 ..Default::default()
             },
+            Arc::default(),
+            crate::AudioStreamError::rejection,
         )
     }
     #[cfg(test)]

@@ -18,11 +18,17 @@ use crate::{
 /// or serializable; immutable bindings share their actual data owner instead.
 pub struct ActionMap {
     bindings: ActionMapBindings,
+    pub(crate) routing: std::sync::OnceLock<Box<RoutingIndex>>,
     enabled: Box<[Option<Arc<()>>]>,
     pub(crate) revision: Arc<()>,
     pub(crate) generation: crate::BindingRevision,
     pub(crate) flags_revision: crate::BindingRevision,
     _state_owner: Option<Arc<dyn Any + Send + Sync>>,
+}
+
+pub(crate) struct RoutingIndex {
+    pub(crate) slots: Vec<(InputBinding, usize)>,
+    pub(crate) rank: Vec<usize>,
 }
 
 /// Maximum independently configured action seats in one World.
@@ -110,6 +116,7 @@ impl ActionMaps {
         }
         // Even reinstalling the same owned map starts a new seat lifetime.
         let mut map = map;
+        map.routing.take();
         map.revision = Arc::new(());
         map.generation = next_revision();
         Ok(self.maps.insert(seat, map))
@@ -208,6 +215,7 @@ impl ActionMap {
             state_limit.get(),
         )?;
         Ok(Self {
+            routing: Default::default(),
             enabled: enabled_contexts(&bindings),
             bindings,
             revision: Arc::new(()),
@@ -252,6 +260,7 @@ impl ActionMap {
                 },
             )
             .collect();
+        self.routing.take();
         self.bindings = bindings;
         self.revision = Arc::new(());
         self.generation = next_revision();
@@ -515,6 +524,11 @@ impl ActionMaps {
             .unwrap_or(self.context_revision)
     }
     fn routing_changed(&mut self, scope: Option<InputSeatId>) {
+        for (&seat, map) in &mut self.maps {
+            if scope.is_none_or(|s| s == seat) {
+                map.routing.take();
+            }
+        }
         let revision = next_revision();
         if let Some(seat) = scope {
             self.seat_revisions.insert(seat, revision);

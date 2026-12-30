@@ -163,6 +163,15 @@ impl RuntimeCloseParticipant for AudioClose {
             ctx.with_world_mut(|world| world.remove_resource::<crate::MusicDirector>());
             self.output = Some(mixer.render.0.clone());
             self.pool = Some(mixer.pool.clone());
+            mixer.pump.begin_close();
+            ctx.with_world_mut(|world| {
+                use nara_ecs::bevy_ecs::query::Allow;
+                let mut query = world
+                    .query_filtered::<&mut crate::AudioStreamPlayback, Allow<nara_ecs::Disabled>>();
+                for mut playback in query.iter_mut(world) {
+                    playback.cancel_open();
+                }
+            });
             self.pump = Some(mixer.pump.clone());
             mixer.render.1 = false;
             drop(mixer);
@@ -185,7 +194,6 @@ impl RuntimeCloseParticipant for AudioClose {
         // Dropping the final control endpoint releases queued and active sounds,
         // signalling native decoder workers before polling their weak leases.
         self.output = None;
-        #[cfg(not(target_arch = "wasm32"))]
         if self
             .pump
             .as_ref()
@@ -258,6 +266,27 @@ mod tests {
         }
     }
     #[test]
+    fn preopen_lease_blocks_close_and_seals_output() {
+        let mut app = App::new();
+        app.add_plugin(AudioPlugin::mock()).unwrap();
+        let pump = app.world().resource::<AudioMixer>().pump.clone();
+        let lease = pump.task_lease().unwrap();
+        let runtime =
+            RuntimeInstance::start_with_close_policy(app, RuntimeClosePolicy::new(Duration::ZERO))
+                .unwrap();
+        let mut close = runtime.finish().unwrap_err();
+        assert!(pump.task_lease().is_err());
+        assert_eq!(
+            close.drive_retirement(),
+            RuntimeCandidateRetirementState::RetirementIncomplete
+        );
+        drop(lease);
+        assert_eq!(
+            close.drive_retirement(),
+            RuntimeCandidateRetirementState::Retired
+        );
+    }
+    #[test]
     fn close_waits_for_decoder_lease_after_renderer_exit() {
         let mut app = App::new();
         app.add_plugin(AudioPlugin::mock()).unwrap();
@@ -266,7 +295,7 @@ mod tests {
         let voice = mixer
             .sound_bus(&crate::AudioBusId::BGM)
             .unwrap()
-            .play_stream(clip.0, 1.)
+            .play_ecs_stream(clip.0, crate::AudioClockMode::Gameplay, 0, 1.)
             .unwrap();
         let decoder = Arc::new(());
         voice.track_decoder(Arc::downgrade(&decoder));

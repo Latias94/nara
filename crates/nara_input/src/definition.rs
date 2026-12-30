@@ -595,6 +595,10 @@ impl ActionMapDefinition {
             .filter(move |&index| self.data.bindings[index].input == input)
     }
 
+    pub(crate) fn input_slots(&self) -> &[(InputBinding, usize)] {
+        &self.data.by_input
+    }
+
     pub(crate) fn affected_by_input(
         &self,
         input: InputBinding,

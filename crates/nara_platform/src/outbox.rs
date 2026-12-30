@@ -80,17 +80,19 @@ pub enum OutboxError {
 pub struct AchievementOutbox {
     snapshot: AchievementOutboxSnapshot,
     profile: String,
-    version: Arc<()>,
+    active: std::sync::Weak<PersistenceBatch>,
 }
 pub struct OutboxCommit {
-    version: Arc<()>,
+    batch: Arc<PersistenceBatch>,
     operation_id: u128,
+}
+struct PersistenceBatch {
     snapshot: AchievementOutboxSnapshot,
     dispatch: Option<AchievementKey>,
 }
 impl OutboxCommit {
     pub fn snapshot(&self) -> &AchievementOutboxSnapshot {
-        &self.snapshot
+        &self.batch.snapshot
     }
 }
 fn valid(id: &str) -> bool {
@@ -155,7 +157,7 @@ impl AchievementOutbox {
         Ok(Self {
             snapshot,
             profile: profile.into(),
-            version: Arc::new(()),
+            active: Default::default(),
         })
     }
     pub fn entries(&self) -> &[AchievementOutboxEntry] {
@@ -198,14 +200,12 @@ impl AchievementOutbox {
                 duplicate_callbacks: 0,
             },
         );
-        self.version = Arc::new(());
         Ok(true)
     }
     pub fn rollback_from(&mut self, tick: u64) {
         for e in &mut self.snapshot.entries {
             if e.state == Speculative && e.confirmed_tick >= tick {
                 e.state = Discarded;
-                self.version = Arc::new(())
             }
         }
     }
@@ -213,13 +213,19 @@ impl AchievementOutbox {
         for e in &mut self.snapshot.entries {
             if e.state == Speculative && e.confirmed_tick <= tick {
                 e.state = Staged;
-                self.version = Arc::new(())
             }
         }
     }
     /// Write ahead even for the first attempt. A crash between dispatch and ACK
     /// must never cause blind resubmission to an unverifiable provider.
-    pub fn prepare(&self, operation_id: u128, capability: CapabilityStatus) -> OutboxCommit {
+    pub fn prepare(&mut self, operation_id: u128, capability: CapabilityStatus) -> OutboxCommit {
+        // Concurrent save handles share the same immutable write-ahead batch.
+        if let Some(batch) = self.active.upgrade() {
+            return OutboxCommit {
+                batch,
+                operation_id,
+            };
+        }
         let mut snapshot = self.snapshot.clone();
         snapshot
             .entries
@@ -237,11 +243,11 @@ impl AchievementOutbox {
                 _ => {}
             }
         }
+        let batch = Arc::new(PersistenceBatch { snapshot, dispatch });
+        self.active = Arc::downgrade(&batch);
         OutboxCommit {
-            version: self.version.clone(),
+            batch,
             operation_id,
-            snapshot,
-            dispatch,
         }
     }
     pub fn committed(
@@ -253,17 +259,28 @@ impl AchievementOutbox {
         if !durability.persistent() {
             return Err(OutboxError::NotDurable);
         }
-        if !Arc::ptr_eq(&self.version, &commit.version) || commit.operation_id != receipt_id {
+        if !self.active.ptr_eq(&Arc::downgrade(&commit.batch)) || commit.operation_id != receipt_id
+        {
             return Err(OutboxError::StaleReceipt);
         }
-        let mut entries = commit.snapshot.entries.into_iter();
-        for e in &mut self.snapshot.entries {
-            if !matches!(e.state, Speculative | Discarded) {
-                *e = entries.next().ok_or(OutboxError::StaleReceipt)?
+        self.active = Default::default();
+        // Apply only persistence transitions. Concurrent callbacks, counters and new
+        // confirmations are live changes for the following batch.
+        let batch = &commit.batch;
+        for saved in &batch.snapshot.entries {
+            let i = self.snapshot.entries.partition_point(|e| e.key < saved.key);
+            let current = &mut self.snapshot.entries[i];
+            debug_assert_eq!(current.key, saved.key);
+            match (current.state, saved.state) {
+                (Staged, Pending) | (AckPendingSave, Acknowledged) => current.state = saved.state,
+                (Pending, InFlight) if batch.dispatch.as_ref() == Some(&saved.key) => {
+                    current.state = InFlight;
+                    current.physical_attempts = saved.physical_attempts;
+                }
+                _ => {}
             }
         }
-        self.version = Arc::new(());
-        Ok(commit.dispatch.map(PlatformCommand::Unlock))
+        Ok(batch.dispatch.clone().map(PlatformCommand::Unlock))
     }
     /// A negative query or synchronous rejection proves it is safe to retry.
     pub fn complete(
@@ -290,7 +307,6 @@ impl AchievementOutbox {
             (VerifyRemote | UnknownOutcome, None) => {}
             _ => return Err(OutboxError::InvalidTransition),
         }
-        self.version = Arc::new(());
         Ok(())
     }
 }

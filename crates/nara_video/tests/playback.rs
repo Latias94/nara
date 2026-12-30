@@ -375,3 +375,124 @@ fn low_rate_and_variable_duration_frames_hold_without_resync() {
         assert_eq!(player.generation(), g);
     }
 }
+
+#[test]
+fn one_resident_byte_advances_across_headers_and_seek_validation() {
+    struct Single(Missing);
+    impl Seek for Single {
+        fn seek(&mut self, p: SeekFrom) -> std::io::Result<u64> {
+            self.0.seek(p)
+        }
+    }
+    impl Read for Single {
+        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+            if self.0.c.position() + 1 != self.0.end {
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            self.0.read(b)
+        }
+    }
+    let bytes = webm(&[]);
+    let limit = bytes.len() + 10;
+    let mut d = WebmDemuxer::new(
+        Single(Missing {
+            c: Cursor::new(bytes),
+            end: 0,
+        }),
+        Default::default(),
+    )
+    .unwrap();
+    let mut count = 0;
+    for _ in 0..limit {
+        match d.poll() {
+            Err(DemuxError::NeedSegment(at)) => {
+                assert!(at >= d.reader_mut().0.end);
+                d.reader_mut().0.end = at + 1;
+            }
+            Ok(DemuxStep::Packet(_)) => count += 1,
+            Ok(DemuxStep::End) => break,
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(count, 3);
+    let cue = d.cues[0];
+    let mut validated = false;
+    for _ in 0..limit {
+        match if validated {
+            d.poll()
+        } else {
+            d.seek_to(cue).map(|()| {
+                validated = true;
+                DemuxStep::Yield
+            })
+        } {
+            Err(DemuxError::NeedSegment(at)) => d.reader_mut().0.end = at + 1,
+            Ok(DemuxStep::Packet(p)) => {
+                assert_eq!(p.pts_us, 0);
+                return;
+            }
+            Ok(DemuxStep::Yield) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    panic!("seek stalled");
+}
+
+#[test]
+fn delayed_decoder_separates_input_window_from_single_frame_credit() {
+    let decoder = || MockVideoDecoder {
+        input_window: 2,
+        ..Default::default()
+    };
+    let limits = |max_encoded_packets| VideoLimits {
+        max_decoded_frames: 1,
+        max_encoded_packets,
+        ..Default::default()
+    };
+    let mut impossible = VideoPlayer::new(decoder(), limits(1));
+    assert_eq!(
+        impossible.open(config()),
+        Err(VideoError::InsufficientInputWindow { required: 2 })
+    );
+    let mut player = VideoPlayer::new(decoder(), limits(2));
+    let g = player.open(config()).unwrap();
+    player.play().unwrap();
+    for pts in [0, 1] {
+        assert!(matches!(
+            player.enqueue(packet(g, pts)),
+            Ok(EnqueueResult::Accepted)
+        ));
+        player.pump().unwrap();
+    }
+    assert_eq!(player.buffered(), 1);
+    player.end_of_stream(g).unwrap();
+    let mut clock = MediaClock::new(MediaClockMode::Monotonic, g, 0, MediaTime(0));
+    let mut displayed = Vec::new();
+    for _ in 0..8 {
+        player.pump().unwrap();
+        if let Some(f) = player.present(&mut clock, Duration::ZERO).unwrap() {
+            displayed.push(f.pts.0);
+        }
+    }
+    assert_eq!(displayed, [0, 1]);
+    assert_eq!(player.state(), VideoState::Ended);
+}
+#[test]
+fn nonresponsive_backend_cannot_wait_forever_at_eos() {
+    let mut player = VideoPlayer::new(
+        MockVideoDecoder {
+            backpressure: usize::MAX,
+            ..Default::default()
+        },
+        Default::default(),
+    );
+    let g = player.open(config()).unwrap();
+    player.play().unwrap();
+    player.enqueue(packet(g, 0)).unwrap();
+    player.end_of_stream(g).unwrap();
+    assert_eq!(
+        (0..300).find_map(|_| player.pump().err()),
+        Some(VideoError::DecoderStalled)
+    );
+    assert_eq!(player.state(), VideoState::Failed);
+}

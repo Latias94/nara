@@ -1038,3 +1038,82 @@ fn virtual_transport_digest_is_identical_across_host_pause_policies() {
     };
     assert_eq!(peer(false), peer(true));
 }
+#[test]
+fn pending_finish_survives_restore_without_retargeting_a_replacement() {
+    use nara_ecs::{On, ResMut, Resource};
+    #[derive(Default, Resource)]
+    struct Notifications(Vec<nara_asset::Handle<AudioClip>>);
+    let mut app = App::new();
+    app.add_plugin(AudioPlugin::mock()).unwrap();
+    let world = app.world_mut().unwrap();
+    world.init_resource::<Notifications>();
+    world.add_observer(
+        |event: On<AudioFinished>, mut count: ResMut<Notifications>| count.0.push(event.clip),
+    );
+    let clip = add_tone(world, 5);
+    let other = add_tone(world, 100);
+    let e = world
+        .spawn(AudioPlayer::one_shot(clip).with_virtualization(VoiceVirtualization::Virtualize))
+        .id();
+    app.step_fixed(STEP).unwrap();
+    for _ in 0..2 {
+        app.step_fixed_simulation(STEP).unwrap();
+    }
+    assert_eq!(app.world().resource::<Notifications>().0.len(), 0);
+    assert!(app.world().get::<AudioPlayback>(e).unwrap().is_finished());
+
+    let checkpoint = app.capture_fixed_timeline().unwrap();
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AudioPlayer>(e)
+        .unwrap()
+        .clip = other;
+    let pending = digest(&app, &[e]);
+    app.world_mut()
+        .unwrap()
+        .run_system_once(nara_audio::reconcile_audio_voices)
+        .unwrap();
+    assert_ne!(pending, digest(&app, &[e]));
+    assert_eq!(app.world().resource::<Notifications>().0, [clip]);
+    app.restore_fixed_timeline(&checkpoint).unwrap();
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AudioPlayer>(e)
+        .unwrap()
+        .clip = other;
+    assert_eq!(pending, digest(&app, &[e]));
+    app.step_fixed(STEP).unwrap();
+    assert_eq!(app.world().resource::<Notifications>().0, [clip, clip]);
+    assert_eq!(app.world().get::<AudioPlayer>(e).unwrap().clip, other);
+}
+
+#[test]
+fn pending_finish_honors_original_policy_and_same_clip_restart() {
+    for restart in [false, true] {
+        let mut app = App::new();
+        app.add_plugin(AudioPlugin::mock()).unwrap();
+        let world = app.world_mut().unwrap();
+        let clip = add_tone(world, 5);
+        let e = world
+            .spawn(
+                AudioPlayer::new(clip)
+                    .with_despawn_on_finish(restart)
+                    .with_virtualization(VoiceVirtualization::Virtualize),
+            )
+            .id();
+        app.step_fixed(STEP).unwrap();
+        for _ in 0..2 {
+            app.step_fixed_simulation(STEP).unwrap();
+        }
+        let world = app.world_mut().unwrap();
+        assert!(world.get::<AudioPlayback>(e).unwrap().is_finished());
+        world.get_mut::<AudioPlayer>(e).unwrap().despawn_on_finish = true;
+        if restart {
+            world.get_mut::<AudioPlayback>(e).unwrap().play();
+        }
+        world
+            .run_system_once(nara_audio::reconcile_audio_voices)
+            .unwrap();
+        assert!(world.get_entity(e).is_ok());
+    }
+}

@@ -42,6 +42,8 @@ impl PlatformCapabilitiesSnapshot {
 pub enum PlatformError {
     #[error("platform queue full")]
     QueueFull,
+    #[error("cloud slot must be non-empty")]
+    InvalidCloudSlot,
     #[error("duplicate platform provider")]
     DuplicateProvider,
     #[error("inconsistent provider capabilities")]

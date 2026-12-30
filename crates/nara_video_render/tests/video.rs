@@ -45,6 +45,14 @@ fn setup_ring(
     count: usize,
 ) -> (OffscreenRunner, VideoTexture) {
     let texture = VideoTexture::new(c.clone(), size, StreamGeneration(1), count, false).unwrap();
+    setup_texture(gpu, size, ui, texture)
+}
+fn setup_texture(
+    gpu: GpuContext,
+    size: [u32; 2],
+    ui: bool,
+    texture: VideoTexture,
+) -> (OffscreenRunner, VideoTexture) {
     let extent = Extent2d::new(size[0], size[1]).unwrap();
     let packet = RenderImagePacket::new(texture.image(), extent).unwrap();
     let mut builder =
@@ -569,4 +577,40 @@ fn linear_premultiplied_rgba_survives_video_rtt_and_ui_composite() {
     let inside = pixel(24usize, 24usize);
     check(&composite[outside..outside + 4], [188, 0, 0, 128]);
     check(&composite[inside..inside + 4], [225, 0, 0, 192]);
+}
+
+struct Reentrant(VideoTexture, std::rc::Rc<std::cell::Cell<usize>>);
+impl ExternalFrameCopy for Reentrant {
+    fn copy(&self, _: &wgpu::Queue, _: &wgpu::Texture) -> Result<(), WgpuRenderError> {
+        assert_eq!(self.0.stats().commits, 0);
+        assert_eq!(
+            self.0.reset(StreamGeneration(2)),
+            Err(VideoError::InvalidState)
+        );
+        self.1.set(self.1.get() + 1);
+        Ok(())
+    }
+}
+impl Drop for Reentrant {
+    fn drop(&mut self) {
+        let _ = self.0.stats();
+        self.1.set(self.1.get() + 1);
+    }
+}
+#[test]
+#[ignore = "native GPU"]
+fn external_copy_and_commit_allow_reentrant_stats() {
+    let c = config(PixelFormat::Rgba8, [8, 8]);
+    let texture = VideoTexture::new(c, [8, 8], StreamGeneration(1), 2, true).unwrap();
+    let (mut runner, texture) = setup_texture(gpu(), [8, 8], false, texture);
+    let count = std::rc::Rc::new(std::cell::Cell::new(0));
+    texture
+        .submit_external(
+            StreamGeneration(1),
+            Reentrant(texture.clone(), count.clone()),
+        )
+        .unwrap();
+    runner.step(Duration::ZERO).unwrap();
+    assert_eq!(count.get(), 2);
+    assert_eq!(texture.stats().commits, 1);
 }

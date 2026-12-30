@@ -132,7 +132,9 @@ fn deterministic_invite_order_status_and_soft_budget() {
         .unwrap();
     assert_eq!(host.stats().over_budget, 1);
     assert_eq!(host.ingress().overlays.sequence, 2);
-    assert!(matches!(&take(&mut host)[..],[PlatformEvent::JoinRequested(r)] if *r==invite));
+    assert!(
+        matches!(&take(&mut host)[..],[PlatformEvent::JoinRequested(r)] if r.request==invite && r.account_generation==0)
+    );
     pump(&mut host);
     assert_eq!(host.ingress().depth(), 0);
 }
@@ -600,4 +602,80 @@ fn single_event_polls_progress_under_blocked_invites() {
             matches!(&take(&mut host)[..],[PlatformEvent::JoinRequested(r)] if r.lobby==i.to_string())
         );
     }
+}
+
+#[test]
+fn staged_invites_are_revoked_before_projection_and_drain() {
+    for restage in [false, true] {
+        let (mut host, sdk, mut q) = fixture(2);
+        sdk.inject(InviteReceived(JoinRequest {
+            provider: "store".into(),
+            lobby: "l".into(),
+            join_descriptor: vec![1],
+        }));
+        pump(&mut host);
+        let mut ingress = PlatformIngress::default();
+        host.stage_ingress(&mut ingress);
+        assert_eq!(ingress.depth(), 1);
+        q.try_push("store", 0, PlatformCommand::Refresh).unwrap();
+        host.dispatch_commands(&mut q, 1);
+        sdk.switch_account();
+        pump(&mut host);
+        if restage {
+            host.stage_ingress(&mut ingress);
+        } else {
+            assert!(ingress.drain().next().is_none());
+            host.stage_ingress(&mut ingress);
+        }
+        assert!(matches!(
+            ingress.drain().collect::<Vec<_>>().as_slice(),
+            [PlatformEvent::Completed(
+                _,
+                Err(PlatformError::StaleAccount)
+            )]
+        ));
+    }
+}
+#[test]
+fn independent_confirmations_wait_for_the_next_outbox_batch() {
+    let mut out = pending(AchievementDelivery::Unverifiable);
+    let first = out.prepare(1, CapabilityStatus::Available);
+    let mut next = key();
+    next.achievement_id = "another".into();
+    out.speculate(next, 743, AchievementDelivery::Unverifiable)
+        .unwrap();
+    out.confirm_through(743);
+    let same = out.prepare(2, CapabilityStatus::Available);
+    assert_eq!(same.snapshot(), first.snapshot());
+    assert!(
+        matches!(out.committed(first,1,StorageDurability::Strict),Ok(Some(PlatformCommand::Unlock(k))) if k==key())
+    );
+    assert_eq!(out.entries()[0].state, AchievementState::Staged);
+    assert_eq!(
+        out.prepare(3, CapabilityStatus::Available)
+            .snapshot()
+            .entries[0]
+            .state,
+        AchievementState::Pending
+    );
+}
+#[test]
+fn empty_cloud_slots_never_enter_the_queue() {
+    let mut q = PlatformCommands::default();
+    for request in [
+        CloudRequest::Get {
+            slot: String::new(),
+        },
+        CloudRequest::Put {
+            slot: String::new(),
+            expected_etag: None,
+            bytes: None,
+        },
+    ] {
+        assert_eq!(
+            q.try_push("store", 0, PlatformCommand::Cloud(request)),
+            Err(PlatformError::InvalidCloudSlot)
+        );
+    }
+    assert_eq!(q.depth(), 0);
 }

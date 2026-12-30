@@ -304,3 +304,60 @@ fn opening_a_consuming_menu_cancels_only_the_matching_held_control() {
     assert!(fixed.pressed("other"));
     assert!(!fixed.pressed_in(&context("menu"), "accept"));
 }
+
+#[test]
+fn crossing_action_and_context_names_round_trip_in_one_order() {
+    let held = |a, c| {
+        (
+            ONE,
+            ActionId::new(a).unwrap(),
+            context(c),
+            ActionValue::Button(true),
+        )
+    };
+    let rows = [held("a", "z"), held("z", "a")];
+    let progress = rows.clone().map(|(s, a, c, _)| (s, a, c, 0.5));
+    let snapshot = RecordedActions::from_parts(rows.clone(), [], progress)
+        .unwrap()
+        .with_continuous([rows[0].clone()])
+        .unwrap();
+    let mut state = FixedActionState::default();
+    state.restore(&snapshot);
+    assert_eq!(snapshot, state.snapshot());
+    let mut merged = RecordedActions::merge_seats(snapshot.split_by_seat()).unwrap();
+    merged.replace_seat(ONE, &snapshot).unwrap();
+    assert_eq!(merged, snapshot);
+}
+#[test]
+fn layered_candidates_reuse_indices_until_routing_or_mapping_changes() {
+    let mut app = fixture();
+    push(&mut app, "menu", 10, PassThrough);
+    let first = |m: &ActionMaps| {
+        m.evaluator()
+            .candidates(
+                ONE,
+                InputBinding::Key(KeyCode::Space),
+                crate::BindingPurpose::Gameplay,
+            )
+            .next()
+            .unwrap()
+            .binding
+            .context
+            .clone()
+    };
+    let index = |m: &ActionMaps| m.get(ONE).unwrap().routing.get().map(|i| i.slots.as_ptr());
+    {
+        let m = maps(&mut app);
+        assert_eq!(first(&m), context("menu"));
+        let original = index(&m).unwrap();
+        assert_eq!(first(&m), context("menu"));
+        assert_eq!(index(&m), Some(original));
+    }
+    push(&mut app, "dialog", 20, PassThrough);
+    let mut m = maps(&mut app);
+    assert!(index(&m).is_none());
+    assert_eq!(first(&m), context("dialog"));
+    let bindings = m.get(ONE).unwrap().bindings_handle();
+    m.get_mut(ONE).unwrap().replace_bindings(bindings);
+    assert!(index(&m).is_none());
+}

@@ -199,6 +199,14 @@ pub enum PlaybackState {
     Failed,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PendingFinish {
+    clip: Handle<AudioClip>,
+    content: u64,
+    generation: u64,
+    despawn: bool,
+}
+
 /// Transport and status for an [`AudioPlayer`], inserted automatically with the player.
 ///
 /// Transport methods set the next update's command. When called several times between updates,
@@ -213,7 +221,8 @@ pub struct AudioPlayback {
     residency: Residency,
     resync: bool,
     pub(super) clock_paused: bool,
-    finish_pending: bool,
+    generation: u64,
+    finishes: Vec<PendingFinish>,
     sends: SpatialSendLevels,
     transport: Option<Transport>,
     command: Option<PlaybackCommand>,
@@ -242,7 +251,6 @@ impl AudioPlayback {
     fn reset(&mut self, state: PlaybackState) {
         self.voice = None;
         self.residency = Residency::Pending;
-        self.finish_pending = state == PlaybackState::Finished;
         self.resync = false;
         self.transport = None;
         self.state = state;

@@ -348,6 +348,17 @@ impl VoiceSlots {
         config: VoiceConfig,
         gate: Arc<nara_app::CueStartGate>,
     ) -> Result<RoutedVoice<D::Handle>, VoiceError<D::Error>> {
+        self.play_classified(prepare, config, gate, |_| {
+            crate::VoiceDecisionReason::SoundPreparationFailed
+        })
+    }
+    pub(super) fn play_classified<D: SoundData>(
+        &mut self,
+        prepare: impl FnOnce() -> D,
+        config: VoiceConfig,
+        gate: Arc<nara_app::CueStartGate>,
+        classify: fn(&D::Error) -> crate::VoiceDecisionReason,
+    ) -> Result<RoutedVoice<D::Handle>, VoiceError<D::Error>> {
         use crate::VoiceDecisionReason as Reason;
         self.control.reclaim()?;
         let (token, stamp, id) = {
@@ -373,7 +384,7 @@ impl VoiceSlots {
                 let control = self.control.control()?;
                 let mut pool = self.control.lock(&self.pool)?;
                 let decision = pool.request(self.bus, config, &control);
-                pool.reject(decision, Reason::DecoderLimit, config);
+                pool.reject(decision, classify(&error), config);
                 return Err(VoiceError::IntoSoundError(error));
             }
         };

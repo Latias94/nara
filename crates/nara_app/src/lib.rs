@@ -663,6 +663,12 @@ impl App {
 
 impl Drop for App {
     fn drop(&mut self) {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.finish_close()));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // Only explicit retirement APIs may retry an incomplete shutdown.
+            if self.close.is_open() {
+                self.close.begin();
+            }
+            self.drive_close();
+        }));
     }
 }

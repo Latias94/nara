@@ -16,7 +16,8 @@ impl AudioPlayback {
             && self.seek == saved.seek
             && self.state == saved.state
             && self.fade_in == saved.fade_in
-            && self.finish_pending == saved.finish_pending
+            && self.generation == saved.generation
+            && self.finishes == saved.finishes
             && self.failed_while_paused == saved.failed_while_paused
             && match (&self.transport, &saved.transport) {
                 (None, None) => true,
@@ -37,7 +38,8 @@ impl AudioPlayback {
     fn snapshot(&self) -> Self {
         Self {
             clip: self.clip,
-            finish_pending: self.finish_pending,
+            generation: self.generation,
+            finishes: self.finishes.clone(),
             transport: self.transport.clone(),
             command: self.command,
             seek: self.seek,
@@ -94,7 +96,26 @@ impl FixedCheckpoint for AudioPlayer {
         out.option(self.virtualization, |out, p| out.tag(p as u8));
         out.option(world.get::<AudioPlayback>(owner), |out, p| {
             out.flag(p.clip == Some(self.clip));
-            out.tag(p.state as u8);
+            // Reserve the high bit for a nonempty playback history. A pristine
+            // transport retains its canonical single-byte state tag.
+            let history = p.generation != 0 || !p.finishes.is_empty();
+            out.tag(p.state as u8 | (u8::from(history) << 7));
+            if history {
+                out.u64(p.generation);
+                out.len_prefix(p.finishes.len());
+                for end in &p.finishes {
+                    out.u64(end.generation);
+                    out.u64(end.content);
+                    out.flag(end.despawn);
+                    out.flag(end.clip == self.clip);
+                    out.option(
+                        world
+                            .get_resource::<nara_asset::AssetServer>()
+                            .and_then(|s| s.product(end.clip.id())),
+                        |out, id| out.bytes(&id.to_bytes()),
+                    );
+                }
+            }
             out.flag(p.failed_while_paused);
             out.duration(p.fade_in);
             out.option(p.seek, FixedBytes::duration);

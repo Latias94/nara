@@ -248,6 +248,7 @@ struct State {
     count: usize,
     input: Option<Input>,
     pool: Option<Pool>,
+    recording: bool,
     recorded: Option<usize>,
     clear_pending: bool,
     clear_recorded: bool,
@@ -285,6 +286,7 @@ impl VideoTexture {
                 count,
                 input: None,
                 pool: None,
+                recording: false,
                 recorded: None,
                 clear_pending: false,
                 clear_recorded: false,
@@ -315,14 +317,16 @@ impl VideoTexture {
         if g <= s.generation {
             return Err(VideoError::StaleGeneration);
         }
-        if s.recorded.is_some() || s.clear_recorded {
+        if s.recording || s.recorded.is_some() || s.clear_recorded {
             return Err(VideoError::InvalidState);
         }
-        s.input = None;
+        let retired = s.input.take();
         // NotReady retains the last committed output. Explicitly clear it if
         // the new generation has not produced its first frame by the next pass.
         s.clear_pending = s.pool.is_some();
         s.generation = g;
+        drop(s);
+        drop(retired);
         Ok(())
     }
     pub fn submit(&self, f: DecodedVideoFrame) -> std::result::Result<(), VideoError> {
@@ -360,7 +364,7 @@ impl VideoTexture {
         if s.generation != g {
             return Err(VideoError::StaleGeneration);
         }
-        if !s.external || s.input.is_some() {
+        if !s.external || s.recording || s.input.is_some() {
             return Err(VideoError::InvalidState);
         }
         s.input = Some(Input::External(Box::new(frame)));
@@ -379,9 +383,36 @@ impl VideoTexture {
             }
             if commit {
                 pool.cursor = (i + 1) % pool.slots.len();
-                s.input = None;
+                let retired = s.input.take();
                 s.stats.commits += 1;
+                drop(s);
+                drop(retired);
             }
+        }
+    }
+}
+// No RefCell guard crosses an application callback or an external destructor.
+struct ExternalRecording<'a> {
+    state: &'a RefCell<State>,
+    frame: Option<Box<dyn ExternalFrameCopy>>,
+    slot: usize,
+}
+impl ExternalRecording<'_> {
+    fn complete(&mut self) -> Result<()> {
+        let mut state = self.state.borrow_mut();
+        if state.pool.is_none() {
+            return Err(WgpuRenderError::InvalidTarget("video recording cancelled"));
+        }
+        state.recorded = Some(self.slot);
+        Ok(())
+    }
+}
+impl Drop for ExternalRecording<'_> {
+    fn drop(&mut self) {
+        let mut state = self.state.borrow_mut();
+        state.recording = false;
+        if state.pool.is_some() {
+            state.input = self.frame.take().map(Input::External);
         }
     }
 }
@@ -426,7 +457,13 @@ impl PersistentImageProducer for VideoTexture {
         Ok(ImageProducerPlan::outputs(c.image, new_leases))
     }
     fn record(&mut self, c: &mut ImageProducerContext<'_>) -> Result<ImageProduction> {
-        let s = &mut *self.state.borrow_mut();
+        let mut state = self.state.borrow_mut();
+        let s = &mut *state;
+        if s.recording || s.recorded.is_some() {
+            return Err(WgpuRenderError::InvalidTarget(
+                "video recording in progress",
+            ));
+        }
         if s.input.is_none() {
             return s.fallback(c);
         }
@@ -487,7 +524,25 @@ impl PersistentImageProducer for VideoTexture {
                         f,
                     )?
                 }
-                Input::External(frame) => frame.copy(c.queue(), out.native_texture().unwrap())?,
+                Input::External(_) => {
+                    let Some(Input::External(frame)) = s.input.take() else {
+                        unreachable!()
+                    };
+                    s.recording = true;
+                    drop(state);
+                    let mut guard = ExternalRecording {
+                        state: &self.state,
+                        frame: Some(frame),
+                        slot: i,
+                    };
+                    guard
+                        .frame
+                        .as_ref()
+                        .unwrap()
+                        .copy(c.queue(), out.native_texture().unwrap())?;
+                    guard.complete()?;
+                    return Ok(ImageProduction::Updated(out));
+                }
             }
             s.recorded = Some(i);
             return Ok(ImageProduction::Updated(out));
@@ -507,6 +562,50 @@ impl PersistentImageProducer for VideoTexture {
         s.clear_pending = false;
         s.clear_recorded = false;
         s.pool = None;
-        s.input = None;
+        let retired = s.input.take();
+        drop(s);
+        drop(retired);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn external_drop_can_inspect_reset_and_clear() {
+    struct Reentrant(VideoTexture, Rc<std::cell::Cell<usize>>);
+    impl ExternalFrameCopy for Reentrant {
+        fn copy(&self, _: &wgpu::Queue, _: &wgpu::Texture) -> Result<()> {
+            unreachable!()
+        }
+    }
+    impl Drop for Reentrant {
+        fn drop(&mut self) {
+            let _ = self.0.stats();
+            self.1.set(self.1.get() + 1);
+        }
+    }
+    let c = VideoStreamConfig {
+        codec: VideoCodec::Vp9,
+        coded_size: [8, 8],
+        format: PixelFormat::Rgba8,
+        profile: 0,
+        bit_depth: 8,
+        codec_private: vec![],
+        color: Default::default(),
+    };
+    let mut texture = VideoTexture::new(c, [8, 8], StreamGeneration(1), 2, true).unwrap();
+    let count = std::rc::Rc::new(std::cell::Cell::new(0));
+    for g in 1..=2 {
+        texture
+            .submit_external(
+                StreamGeneration(g),
+                Reentrant(texture.clone(), count.clone()),
+            )
+            .unwrap();
+        if g == 1 {
+            texture.reset(StreamGeneration(2)).unwrap();
+        } else {
+            texture.clear_caches();
+        }
+        assert_eq!(count.get(), g as usize);
     }
 }

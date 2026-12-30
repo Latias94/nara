@@ -43,15 +43,45 @@ impl AudioPlayback {
         player: &AudioPlayer,
         commands: &mut Commands,
     ) {
-        if std::mem::take(&mut self.finish_pending) {
-            commands.trigger(AudioFinished {
-                entity,
-                clip: player.clip,
-            });
-        }
-        if player.despawn_on_finish {
+        if self.finishes.is_empty() && player.despawn_on_finish {
+            // Stolen voices have no natural completion event.
             commands.entity(entity).try_despawn();
         }
+        for end in self.finishes.drain(..) {
+            commands.trigger(AudioFinished {
+                entity,
+                clip: end.clip,
+            });
+            if end.despawn {
+                // Observers may restart or replace the player before this command runs.
+                commands.queue(move |world: &mut World| {
+                    if world
+                        .get::<AudioPlayer>(entity)
+                        .is_some_and(|p| p.clip == end.clip)
+                        && world.get::<AudioPlayback>(entity).is_some_and(|p| {
+                            p.generation == end.generation
+                                && p.state == PlaybackState::Finished
+                                && !matches!(p.command, Some(PlaybackCommand::Play(_)))
+                        })
+                    {
+                        world.despawn(entity);
+                    }
+                });
+            }
+        }
+    }
+
+    fn finish(&mut self, player: &AudioPlayer) {
+        self.finishes.push(PendingFinish {
+            clip: player.clip,
+            generation: self.generation,
+            despawn: player.despawn_on_finish,
+            content: self
+                .transport
+                .as_ref()
+                .map_or(0, |t| t.clip.content_hash_u64()),
+        });
+        self.reset(PlaybackState::Finished);
     }
 
     pub(super) fn prepare(
@@ -119,7 +149,7 @@ impl AudioPlayback {
                     self.reset(PlaybackState::Stopped);
                     return None;
                 }
-                self.reset(PlaybackState::Finished);
+                self.finish(player);
                 return Some(PlaybackEnd::Natural);
             }
         }
@@ -139,7 +169,7 @@ impl AudioPlayback {
                     }
                 }
                 if track.advance(tick.delta) {
-                    self.reset(PlaybackState::Finished);
+                    self.finish(player);
                     return Some(PlaybackEnd::Natural);
                 }
             }
@@ -153,6 +183,7 @@ impl AudioPlayback {
                 }
                 return None;
             };
+            self.generation = self.generation.wrapping_add(1);
             self.transport = Some(Transport::new(clip, player));
             self.state = PlaybackState::Playing;
         } else {
