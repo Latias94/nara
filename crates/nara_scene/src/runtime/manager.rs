@@ -1042,6 +1042,12 @@ impl SceneManager {
             .then_some(SceneActivationKey::new(region, instance, entry.generation))
     }
 
+    /// A published visit has left the active index and teardown is still pending.
+    #[must_use]
+    pub fn is_region_retiring(&self, region: RegionId) -> bool {
+        self.retiring_regions.contains_key(&region)
+    }
+
     /// Both partition preloads and direct region loads register here, in region order.
     pub(crate) fn ready_region_activations(&self) -> impl Iterator<Item = SceneActivationKey> + '_ {
         self.region_instances

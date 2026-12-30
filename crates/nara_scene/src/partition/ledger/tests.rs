@@ -892,6 +892,30 @@ fn restored_max_revision_refuses_mutation_without_changing_the_save() {
         ledger.try_record_region_mutated(region, entity, "key", "value"),
         Err(PartitionLedgerError::LimitExceeded("entity revision"))
     );
+    let chunk = ChunkCoord2d::new(0, 0);
+    assert_eq!(
+        ledger.try_record_mutated(chunk, region.scene, entity, "key", "value"),
+        Err(PartitionLedgerError::LimitExceeded("entity revision"))
+    );
+    assert_eq!(
+        ledger.try_record_mutated_in_world(
+            &mut World::new(),
+            chunk,
+            region.scene,
+            entity,
+            "key",
+            "value"
+        ),
+        Err(PartitionLedgerError::LimitExceeded("entity revision"))
+    );
+    assert_eq!(
+        ledger.record_region_mutated(region, entity, "key", "value"),
+        0
+    );
+    assert_eq!(
+        ledger.record_mutated(chunk, region.scene, entity, "key", "value"),
+        0
+    );
     assert_eq!(before, (ledger.stamp(), ledger.usage.bytes));
     assert_eq!(ledger.snapshot(), snapshot);
 }

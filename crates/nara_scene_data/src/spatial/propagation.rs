@@ -163,16 +163,15 @@ impl FromWorld for SpatialPass {
 
 impl SpatialPropagation<'_, '_> {
     fn run(mut self, apply: impl FnOnce(SpatialQueries)) {
+        register_spatial(self.world);
         let state = &mut self.pass.0;
-        let since = self
-            .world
-            .get_resource::<DirtySpatial>()
-            .and_then(|dirty| dirty.last_pass);
+        let since = self.world.resource::<DirtySpatial>().last_pass;
         state.meta_mut().set_last_run(since.unwrap_or_default());
-        if let Ok(queries) = state.get_mut(self.world) {
-            apply(queries);
-            state.apply(self.world);
-        }
+        let queries = state
+            .get_mut(self.world)
+            .expect("spatial propagation parameters must be valid after registration");
+        apply(queries);
+        state.apply(self.world);
     }
 }
 
@@ -1006,6 +1005,31 @@ impl PropagationWork {
 mod tests {
     use super::*;
     use nara_core::Vec3;
+
+    #[test]
+    fn standalone_schedule_registers_and_publishes_existing_hierarchies() {
+        let mut world = World::new();
+        let root = world
+            .spawn((
+                Transform::from_translation(Vec3::X),
+                RenderOrder2d {
+                    sub_order: 3.,
+                    ..Default::default()
+                },
+            ))
+            .id();
+        let child = world
+            .spawn((Transform::from_translation(Vec3::Y), ChildOf(root)))
+            .id();
+        let mut schedule = nara_ecs::Schedule::default();
+        schedule.add_systems(propagate_spatial);
+        schedule.run(&mut world);
+        assert_eq!(
+            world.get::<GlobalTransform>(child).unwrap().translation(),
+            Vec3::X + Vec3::Y
+        );
+        assert_eq!(effective_sub_order_2d(&world, child), 3.);
+    }
 
     #[test]
     fn explicit_publication_cleans_only_orphans_in_requested_branches() {

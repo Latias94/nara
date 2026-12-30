@@ -2,24 +2,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nara_gridmap_3d::{
-    CHUNK_SIZE, CHUNK_VOLUME, ChunkResidency, GridChunkCoord, GridMap3d, GridMap3dError, HexFace,
-    UnloadedChunks,
+    CHUNK_SIZE, CHUNK_VOLUME, GridChunkCoord, GridMap3d, GridMap3dError, HexFace,
+    UnloadedChunkGroups,
 };
 use nara_scene::partition::PartitionResidencySnapshot;
 
 /// Keep one bridge with each map for as long as any of its chunks are detached.
 /// The bridge owns the suspended payloads. Restore them with an empty snapshot before
-/// removing the bridge or changing the map's rollback epoch.
-#[derive(Default, Debug, nara_ecs::Component)]
+/// removing the bridge or changing the epoch outside paired checkpoint restore.
+#[derive(Clone, Default, Debug, nara_ecs::Component)]
 pub struct GridMapPartitionResidencyBridge {
-    detached: BTreeMap<GridChunkCoord, Detached>,
-}
-
-#[derive(Debug)]
-struct Detached {
-    epoch: (u64, u64),
-    generations: Vec<(GridChunkCoord, u64)>,
-    payload: UnloadedChunks,
+    pub(crate) detached: UnloadedChunkGroups,
 }
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -31,6 +24,12 @@ pub struct GridMapResidencyChanges {
 }
 
 impl GridMapPartitionResidencyBridge {
+    /// Clone the complete map for full-map serialization, leaving live residency intact.
+    /// Fails if any unloaded destination is unowned or its generation has changed.
+    pub fn materialize_complete_map(&self, map: &GridMap3d) -> Result<GridMap3d, GridMap3dError> {
+        self.detached.materialize_complete_map(map)
+    }
+
     /// Synchronize before the existing fixed-step and render adapters run. Pass the
     /// absolute map origin (independent of floating-origin shifts), in world units.
     /// Only occupied chunks overlapping authored cells are managed. Any resident or
@@ -44,23 +43,15 @@ impl GridMapPartitionResidencyBridge {
         if !origin.into_iter().all(f64::is_finite) {
             return Err(GridMap3dError::CoordinateOverflow);
         }
-        let epoch = map.publication_epoch();
-        let mut restore = Vec::new();
-        for (&id, group) in &self.detached {
-            if group.epoch != epoch {
-                return Err(GridMap3dError::StalePatch);
-            }
-            let mut needed = false;
-            for &(coord, generation) in &group.generations {
-                let stamp = map.ledger().stamp(coord);
-                if stamp.residency != ChunkResidency::Unloaded || stamp.residency_gen != generation
-                {
-                    return Err(GridMap3dError::StalePatch);
+        let mut changes = GridMapResidencyChanges::default();
+        let mut restore = BTreeSet::new();
+        for (id, coords) in self.detached.groups() {
+            for coord in coords.clone() {
+                if !released(map, snapshot, origin, coord)? {
+                    restore.insert(id);
+                    changes.reloaded.extend(coords);
+                    break;
                 }
-                needed |= !released(map, snapshot, origin, coord)?;
-            }
-            if needed {
-                restore.push(id);
             }
         }
         let mut released_chunks = BTreeSet::new();
@@ -69,9 +60,13 @@ impl GridMapPartitionResidencyBridge {
                 released_chunks.insert(coord);
             }
         }
-        let mut changes = GridMapResidencyChanges::default();
+        let mut unload = Vec::new();
         if !released_chunks.is_empty() {
-            let mut links = piece_links(map)?;
+            let mut links = BTreeMap::<_, BTreeSet<_>>::new();
+            for (a, b) in map.piece_spans().chunk_links() {
+                links.entry(a).or_default().insert(b);
+                links.entry(b).or_default().insert(a);
+            }
             while let Some(start) = released_chunks.pop_first() {
                 let mut group = BTreeSet::from([start]);
                 let mut stack = vec![start];
@@ -92,67 +87,13 @@ impl GridMapPartitionResidencyBridge {
                     }
                     continue;
                 }
-                let coords: Vec<_> = group.into_iter().collect();
-                // Reserve room for both transitions before giving up the live payload.
-                for &coord in &coords {
-                    let stamp = map.ledger().stamp(coord);
-                    if stamp.revision.checked_add(2).is_none()
-                        || stamp.residency_gen.checked_add(2).is_none()
-                    {
-                        return Err(GridMap3dError::RevisionOverflow);
-                    }
-                }
-                // GridMap validates the complete PieceSpanIndex before changing any chunk.
-                let payload = map.unload_chunks(&coords)?;
-                changes.unloaded.extend(&coords);
-                let generations = coords
-                    .into_iter()
-                    .map(|c| (c, map.ledger().stamp(c).residency_gen))
-                    .collect();
-                self.detached.insert(
-                    start,
-                    Detached {
-                        epoch,
-                        generations,
-                        payload,
-                    },
-                );
+                changes.unloaded.extend(&group);
+                unload.push(group.into_iter().collect());
             }
         }
-        for id in restore {
-            let group = self
-                .detached
-                .remove(&id)
-                .ok_or(GridMap3dError::StalePatch)?;
-            map.reload_chunks(group.payload)?;
-            changes
-                .reloaded
-                .extend(group.generations.into_iter().map(|(coord, _)| coord));
-        }
+        self.detached.sync(map, &unload, &restore)?;
         Ok(changes)
     }
-}
-
-// The public span index exposes counts. Follower offsets give the actual edges,
-// including the reverse links needed when the anchor's partition releases first.
-fn piece_links(
-    map: &GridMap3d,
-) -> Result<BTreeMap<GridChunkCoord, BTreeSet<GridChunkCoord>>, GridMap3dError> {
-    let mut links = BTreeMap::<_, BTreeSet<_>>::new();
-    for (cell, value) in map.cells() {
-        if value.offset().is_none() {
-            continue;
-        }
-        let (anchor, _) = map
-            .anchor_at(cell)
-            .ok_or(GridMap3dError::InvalidPiece(cell))?;
-        let (a, b) = (cell.chunk_coord(), anchor.chunk_coord());
-        if a != b {
-            links.entry(a).or_default().insert(b);
-            links.entry(b).or_default().insert(a);
-        }
-    }
-    Ok(links)
 }
 
 fn released(

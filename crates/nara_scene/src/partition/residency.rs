@@ -12,7 +12,7 @@ pub struct PartitionCellResidency {
     pub bounds: WorldPartitionBounds3d,
     /// Only published visits are resident. Generation is monotonic within a scene manager.
     pub activation: Option<SceneActivationKey>,
-    /// Volume demand can pin a scene even while its activation is pending.
+    /// Volume demand or unfinished retirement can retain a cell without a Ready visit.
     pub pinned: bool,
 }
 
@@ -132,19 +132,21 @@ impl WorldPartitionState {
         manager: &SceneManager,
     ) -> Result<PartitionResidencySnapshot, PartitionResidencyError> {
         let (size, cells) = self.index.geometry();
+        let ready: std::collections::BTreeMap<_, _> = manager
+            .ready_region_activations()
+            .map(|key| (key.region, key))
+            .collect();
         PartitionResidencySnapshot::from_cells(
             size,
             cells.iter().map(|&cell| {
                 let region = self.index.owner(cell.scene);
-                let activation = self
-                    .instance_for_region(region)
-                    .and_then(|instance| manager.ready_region_activation(instance))
-                    .filter(|key| key.region == region);
-                let pinned = self
-                    .demand
-                    .desired
-                    .get(&region)
-                    .is_some_and(|demand| demand.pinned);
+                let activation = ready.get(&region).copied();
+                let pinned = manager.is_region_retiring(region)
+                    || self
+                        .demand
+                        .desired
+                        .get(&region)
+                        .is_some_and(|demand| demand.pinned);
                 (cell, activation, pinned)
             }),
         )
