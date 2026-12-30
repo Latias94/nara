@@ -5,9 +5,14 @@ use nara_nav::{NavMesh3dAsset, NavMeshTile3d, hodox::identity::WallClearanceConv
 pub(super) struct Frame {
     pub translation: [f64; 3],
     pub size: Vec3,
+    pub topology: GridTopology,
 }
 impl Frame {
     fn point(self, base: GridCellCoord, local: Vec3) -> [f64; 3] {
+        if self.topology.is_hex() {
+            let offset = self.topology.local_origin(base, self.size).unwrap();
+            return std::array::from_fn(|i| self.translation[i] + offset[i] + f64::from(local[i]));
+        }
         // Reconstruct lattice boundaries before scaling to keep opposing chunk edges identical.
         std::array::from_fn(|i| {
             let cell = f64::from(local[i]) / f64::from(self.size[i]);
@@ -22,6 +27,26 @@ impl Frame {
     pub fn bounds(self, c: GridChunkCoord) -> NavTileBounds {
         let base = c.origin().unwrap();
         let xz = |[x, _, z]: [f64; 3]| Vec2::new(x as f32, z as f32);
+        if self.topology.is_hex() {
+            // Both axial basis vectors are monotone in XZ. Include the cap overhang.
+            let last = base
+                .checked_add([CHUNK_SIZE as i32 - 1, 0, CHUNK_SIZE as i32 - 1])
+                .unwrap();
+            let mut min = Vec2::INFINITY;
+            let mut max = Vec2::NEG_INFINITY;
+            for cell in [base, last] {
+                for corner in self
+                    .topology
+                    .hex_corners(cell, self.size, HexFace::PosY)
+                    .unwrap()
+                {
+                    let point = xz(std::array::from_fn(|i| self.translation[i] + corner[i]));
+                    min = min.min(point);
+                    max = max.max(point);
+                }
+            }
+            return NavTileBounds { min, max };
+        }
         NavTileBounds {
             min: xz(self.point(base, Vec3::ZERO)),
             max: xz(self.point(base, self.size * CHUNK_SIZE as f32)),
@@ -112,7 +137,12 @@ pub(super) fn build_tiles(
         if snapshot.token != *token {
             return Err(GridMapNavError::Stale);
         }
-        let product = bake_chunk(&snapshot)?.walkable_surface;
+        let product = if frame.topology.is_hex() {
+            bake_hex_chunk(&snapshot)?
+        } else {
+            bake_chunk(&snapshot)?
+        }
+        .walkable_surface;
         let base = chunk.origin().unwrap();
         for face in product.indices {
             let local = face.map(|i| product.vertices[i as usize]);
@@ -122,13 +152,14 @@ pub(super) fn build_tiles(
                 continue;
             }
             // Each input triangle belongs to exactly one cell, including sloped tops and treads.
-            let center = (a + b + c) / 3. / frame.size.as_dvec3();
+            let mut center = (a + b + c) / 3.;
+            center.y -= 1e-6 * f64::from(frame.size.y);
+            let cell = frame
+                .topology
+                .cell_at_local(center.to_array(), frame.size)
+                .ok_or(GridMap3dError::CoordinateOverflow)?;
             let p = base
-                .checked_add([
-                    center.x.floor() as i32,
-                    (center.y - 1e-6).floor() as i32,
-                    center.z.floor() as i32,
-                ])
+                .checked_add(cell.array())
                 .ok_or(GridMap3dError::CoordinateOverflow)?;
             if !next.graph.column(p.into()).is_some_and(|col| {
                 col.floors.iter().any(|s| {

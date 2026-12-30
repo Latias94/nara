@@ -351,10 +351,22 @@ fn kit_ao_tracks_terrain_edits_without_republishing_other_regions() {
             .custom
             .x
     };
+    let geometry = w
+        .get::<MultiMesh3d>(near)
+        .unwrap()
+        .instances
+        .geometry_revision();
     assert_eq!(ao(w), 1.);
     put(&mut w.get_mut::<GridMap3d>(owner).unwrap(), 16, 1, false);
     let w = frame(&mut app);
     assert!((ao(w) - 0.9).abs() < 1e-6);
+    assert_eq!(
+        geometry,
+        w.get::<MultiMesh3d>(near)
+            .unwrap()
+            .instances
+            .geometry_revision()
+    );
     assert_ne!(
         w.get::<GridKitPickMap>(near).unwrap().instances_revision,
         revision
@@ -412,4 +424,80 @@ fn all_kit_orientations_match_unit_geometry_under_nonuniform_scale() {
             );
         }
     }
+}
+
+#[test]
+fn hex_terrain_proxy_uses_axial_chunk_origin() {
+    for topology in [GridTopology::HexPointyPrism, GridTopology::HexFlatPrism] {
+        let mut app = app();
+        let mut grid =
+            GridMap3d::new(Vec3::ONE, topology, GridCellPalette::for_topology(topology)).unwrap();
+        grid.insert_palette_entry(GridPaletteEntry::new(id(1), "prism", GridBlockShape::Solid))
+            .unwrap();
+        put(&mut grid, -17, 1, false);
+        app.world_mut().unwrap().spawn(grid);
+        let world = frame(&mut app);
+        let proxy = proxies(world)[0];
+        let expected = topology.local_origin(P::new(-32, 0, 0), Vec3::ONE).unwrap();
+        assert_eq!(
+            world.get::<Transform>(proxy).unwrap().translation,
+            Vec3::from_array(expected.map(|v| v as f32))
+        );
+    }
+}
+
+#[test]
+fn changed_halo_token_requeues_even_when_dirty_bits_are_clean() {
+    let mut app = app();
+    let mut grid = map();
+    let mut rule = GridPaletteEntry::new(id(5), "edge", GridBlockShape::Solid);
+    rule.visual = VisualRepr::AutoTileLogical {
+        ruleset_id: 1,
+        fallback_shape: GridBlockShape::Solid,
+        faces: FaceMaterialSlots::all(GridMaterialSlotId(1)),
+        uv_scale: 1.,
+    };
+    grid.insert_palette_entry(rule).unwrap();
+    grid.insert_palette_entry(GridPaletteEntry::new(
+        id(6),
+        "half",
+        GridBlockShape::Slab { height: 0.5 },
+    ))
+    .unwrap();
+    grid.set_rules(RuleTileResolver {
+        rules: vec![RuleTile {
+            ruleset_id: 1,
+            required: 1 << CubeFace::PosX as u8,
+            forbidden: 0,
+            target: id(6),
+            yaw: Yaw4::Rot0,
+        }],
+    })
+    .unwrap();
+    put(&mut grid, 15, 1, false);
+    put(&mut grid, 16, 5, false);
+    let owner = app.world_mut().unwrap().spawn(grid).id();
+    let w = frame(&mut app);
+    let first = proxies(w)
+        .into_iter()
+        .find(|&e| w.get::<Transform>(e).unwrap().translation == Vec3::ZERO)
+        .unwrap();
+    let triangles = |w: &World| {
+        w.get::<Mesh3d>(first)
+            .unwrap()
+            .0
+            .inline_asset()
+            .unwrap()
+            .draw_triangles()
+            .count()
+    };
+    assert_eq!(triangles(w), 10);
+    let mut grid = w.get_mut::<GridMap3d>(owner).unwrap();
+    put(&mut grid, 17, 1, false);
+    let token = grid.publication_token(C::default()).unwrap();
+    assert!(grid.acknowledge(
+        &token,
+        ChunkDirtyDomains::RENDER_TERRAIN | ChunkDirtyDomains::RENDER_INSTANCES
+    ));
+    assert_eq!(triangles(frame(&mut app)), 12);
 }

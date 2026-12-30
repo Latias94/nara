@@ -113,7 +113,10 @@ impl MapState {
         for c in map.occupied_chunks() {
             let dirty = map.chunk(c).unwrap().dirty;
             if all
-                || !self.chunks.contains_key(&c)
+                || !self
+                    .chunks
+                    .get(&c)
+                    .is_some_and(|chunk| map.is_token_current(&chunk.token))
                 || dirty.contains(Dirty::RENDER_TERRAIN)
                 || dirty.contains(Dirty::RENDER_INSTANCES)
             {
@@ -130,11 +133,12 @@ impl MapState {
         palette: Option<&GridMaterialPalette>,
         c: GridChunkCoord,
     ) -> Result<(), GridMap3dError> {
-        let output = bake_render_chunk(
-            &map.snapshot(c)?,
-            self.config.meshing,
-            self.config.enable_vertex_ao,
-        )?;
+        let snapshot = map.snapshot(c)?;
+        let output = if map.topology().is_hex() {
+            nara_gridmap_3d::bake_hex_chunk(&snapshot)?
+        } else {
+            bake_render_chunk(&snapshot, self.config.meshing, self.config.enable_vertex_ao)?
+        };
         let mut parts = Vec::new();
         if let Some(mesh) = output.mesh {
             if mesh.slots.len() == 1 {
@@ -214,6 +218,7 @@ fn hydrate(
     mut state: ResMut<GridMapRenderHydrator>,
     mut maps: Maps,
     transforms: Transforms,
+    mut kits: kits::Proxies,
 ) {
     state.maps.retain(|&id, cache| {
         if maps.contains(id) {
@@ -255,9 +260,10 @@ fn hydrate(
         cache.regions.flush(
             &mut commands,
             owner,
-            map.cell_size(),
+            &map,
             config.region_chunks,
             &transforms,
+            &mut kits,
         );
     }
 }

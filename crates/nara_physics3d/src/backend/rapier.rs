@@ -647,10 +647,28 @@ impl RapierWorld3d {
             refresh_vehicle_queries(&mut self.native, changed);
             vehicles.apply(self, vehicle_inputs, dt);
         }
+        // The hook cannot borrow the mutable joint sets during the step.
+        let contacts_disabled = self
+            .native
+            .impulse_joints
+            .iter()
+            .filter(|(_, joint)| !joint.data.contacts_enabled)
+            .map(|(_, joint)| (joint.body1(), joint.body2()))
+            .collect();
+        // An articulation may filter self-contacts across nonadjacent links.
+        // Keep native manifolds for those bodies without affecting unrelated pairs.
+        let articulated = self
+            .native
+            .multibody_joints
+            .multibodies()
+            .flat_map(|body| body.links().map(|link| link.rigid_body_handle()))
+            .collect();
         self.native.step_with_events(
             &seams::CompoundSeams {
                 contacts: &self.active_contacts,
                 bodies: &self.bodies,
+                contacts_disabled,
+                articulated,
             },
             events.handler(),
         );

@@ -427,3 +427,35 @@ fn profile_rejects_steep_slopes_and_stairs_only_publish_treads() {
         assert!(grid.find_nearest_point(p, 0.01).is_some());
     }
 }
+
+#[test]
+fn hex_tiles_cover_translated_negative_axial_chunks() {
+    for topology in [GridTopology::HexPointyPrism, GridTopology::HexFlatPrism] {
+        let mut map = fixture(1., topology);
+        let p = P::new(-18, 0, 19);
+        cell(&mut map, p, 1);
+        let mut grid = config().create_grid().unwrap();
+        let mut state = GridMapTacticalState::default();
+        let translation = Vec3::new(1., 2., 3.);
+        state
+            .prepare(&map, config(), translation, Default::default(), &mut grid)
+            .unwrap()
+            .unwrap()
+            .decide(&mut map, true)
+            .unwrap();
+        let center = topology.local_origin(p, Vec3::ONE).unwrap();
+        let top = translation + Vec3::from_array(center.map(|v| v as f32)) + Vec3::Y;
+        assert!(
+            grid.find_nearest_point(top, 0.01).is_some(),
+            "{topology:?} {top}"
+        );
+        cell(&mut map, p, 0);
+        state
+            .prepare(&map, config(), translation, Default::default(), &mut grid)
+            .unwrap()
+            .unwrap()
+            .decide(&mut map, true)
+            .unwrap();
+        assert_eq!(grid.tile_count(), 0);
+    }
+}

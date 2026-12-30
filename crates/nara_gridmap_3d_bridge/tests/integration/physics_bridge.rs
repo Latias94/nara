@@ -701,3 +701,89 @@ fn explicit_backend_selection_builds_the_committed_hulls() {
     }
     assert!(exercised.contains(&Physics3dPlugin::default_backend()));
 }
+
+#[test]
+fn first_motor_sweep_hits_initial_terrain() {
+    let mut map = grid(Vec3::ONE, &[Solid]);
+    GridMap3dPatch::new()
+        .fill_box(&map, P::default(), P::new(2, 0, 2), value(1))
+        .unwrap()
+        .apply(&mut map)
+        .unwrap();
+    let (mut app, owner) = setup(map);
+    let actor = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            CharacterMotor3d {
+                velocity: Vec3::NEG_Y * 300.,
+                ..Default::default()
+            },
+            Collider3d::sphere(0.5),
+            Transform::from_xyz(1.5, 3., 1.5),
+        ))
+        .id();
+    // Force the collider slot to reuse a nonzero entity generation.
+    let world = app.world_mut().unwrap();
+    let old = world.spawn_empty().id();
+    world.despawn(old);
+    step(&mut app);
+    let state = app.world().get::<CharacterState3d>(actor).unwrap();
+    assert_eq!(
+        state.ground_entity(),
+        Some(slot(&app, owner, 0)),
+        "{state:?}"
+    );
+    let y = app.world().get::<Transform>(actor).unwrap().translation.y;
+    assert!((1.5..1.54).contains(&y), "{y}");
+}
+
+#[test]
+fn scaled_and_mirrored_parents_reject_publication() {
+    for scale in [
+        Vec3::splat(2.),
+        Vec3::new(-1., 1., 1.),
+        Vec3::new(1., 2., 1.),
+    ] {
+        let (mut app, owner) = setup(gate_map());
+        let world = app.world_mut().unwrap();
+        let parent = world
+            .spawn(Transform {
+                scale,
+                ..Default::default()
+            })
+            .id();
+        world.entity_mut(owner).insert((
+            ChildOf(parent),
+            Transform::from_rotation(Quat::from_rotation_z(0.4)),
+        ));
+        app.step_fixed(STEP).unwrap();
+        assert!(
+            matches!(app.world().resource::<GridColliderDiagnostics3d>().rejected,Some((e,GridColliderError3d::UnsupportedMapTransform)) if e==owner)
+        );
+        assert!(physics(&app).committed_bodies().is_empty());
+    }
+}
+
+#[test]
+fn prune_only_reclaims_retired_children() {
+    let (mut app, owner) = setup(gate_map());
+    step(&mut app);
+    let live = slot(&app, owner, 0);
+    let retired = slot(&app, owner, 1);
+    remove_gate(&mut app, owner);
+    step(&mut app);
+    let world = app.world_mut().unwrap();
+    assert_eq!(GridMapColliders3d::prune_retired_slots(world, owner), 1);
+    assert_eq!(GridMapColliders3d::prune_retired_slots(world, owner), 0);
+    assert!(!world.entities().contains_spawned(retired));
+    assert_eq!(
+        world
+            .get::<GridMapColliders3d>(owner)
+            .unwrap()
+            .entity(key(1)),
+        None
+    );
+    step(&mut app);
+    assert_eq!(slot(&app, owner, 0), live);
+}

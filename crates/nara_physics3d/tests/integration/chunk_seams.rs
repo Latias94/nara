@@ -174,3 +174,66 @@ fn motor_observes_chunk_publication_on_the_next_tick() {
     app.step_fixed(STEP).unwrap();
     assert_eq!(support(&app), Some(chunk));
 }
+
+#[cfg(feature = "rapier")]
+#[test]
+fn joint_disabling_previous_support_keeps_the_other_slabs_manifold() {
+    use nara_physics3d::{Joint3d, JointKind3d};
+    let run = |compound_support: bool| {
+        let mut app = App::new();
+        app.add_plugin(Physics3dPlugin::rapier()).unwrap();
+        let world = app.world_mut().unwrap();
+        let slab = Collider3d::cuboid(Vec3::new(16., 1., 16.));
+        let compound = CompoundCollider3d::new([(PhysicsPose3d::IDENTITY, slab.clone())]).unwrap();
+        // A plain cuboid is ineligible for seam suppression and supplies the reference impulse.
+        let mut support = world.spawn(Transform::from_xyz(8., -0.5, 8.));
+        if compound_support {
+            support.insert(compound.clone());
+        } else {
+            support.insert(slab);
+        }
+        let a = support.id();
+        world.spawn((compound, Transform::from_xyz(24., -0.5, 8.)));
+        let ball = world
+            .spawn((
+                RigidBody3d::Dynamic,
+                Collider3d::sphere(0.5),
+                Transform::from_xyz(15.97, 0.5, 8.),
+            ))
+            .id();
+        app.step_fixed(STEP).unwrap();
+        let world = app.world_mut().unwrap();
+        let physics = world.resource::<PhysicsWorld3d>();
+        assert!(
+            physics
+                .contacts_with(ball)
+                .iter()
+                .any(|pair| pair.a == a || pair.b == a)
+        );
+        let joint = world
+            .spawn(Joint3d::new(
+                ball,
+                a,
+                JointKind3d::Spring {
+                    rest_length: 8.,
+                    stiffness: 0.001,
+                    damping: 0.001,
+                },
+            ))
+            .id();
+        world.entity_mut(ball).insert(Velocity3d {
+            linear: Vec3::X * 4.,
+            angular: Vec3::NEG_Z * 8.,
+        });
+        app.step_fixed(STEP).unwrap();
+        assert!(
+            app.world()
+                .resource::<PhysicsWorld3d>()
+                .contains_joint(joint)
+        );
+        app.world().get::<Velocity3d>(ball).unwrap().linear
+    };
+    let reference = run(false);
+    assert!(reference.y > -0.1, "{reference:?}");
+    assert!(run(true).abs_diff_eq(reference, 1e-5));
+}

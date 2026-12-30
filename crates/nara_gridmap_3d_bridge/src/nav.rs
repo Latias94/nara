@@ -3,7 +3,7 @@ mod surface;
 
 use nara_app::{App, CoreStage, FixedSimSet, FixedUpdateSet, PluginError};
 use nara_core::{Quat, Vec2, Vec3};
-use nara_ecs::{Component, DetectChanges, Entity, IntoScheduleConfigs, Local, Query, Res, ResMut};
+use nara_ecs::{Component, DetectChanges, Entity, IntoScheduleConfigs, Resource, World};
 use nara_gridmap_3d::prelude::*;
 use nara_nav::{
     NavTileBounds, NavTileConfig, NavTileCoord, NavTileError, TiledNavMesh3d, hodox::TileOwner,
@@ -19,6 +19,8 @@ pub use nara_nav::hodox::identity::AgentProfile as NavMeshProfile;
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
 #[require(GridMapTacticalState)]
 pub struct GridMapNavBridgeConfig {
+    /// Stable simulation identity. Assign distinct IDs to independent map producers.
+    pub owner_id: u64,
     pub tile_size: f32,
     pub agent_profile: NavMeshProfile,
     pub cell_clearance_substeps: u32,
@@ -27,6 +29,7 @@ pub struct GridMapNavBridgeConfig {
 impl Default for GridMapNavBridgeConfig {
     fn default() -> Self {
         Self {
+            owner_id: 0,
             tile_size: NavTileConfig::default().tile_size,
             agent_profile: NavMeshProfile::humanoid_default(),
             cell_clearance_substeps: 0,
@@ -119,6 +122,7 @@ impl GridMapTacticalState {
         let frame = Frame {
             translation,
             size: map.cell_size(),
+            topology: map.topology(),
         };
         if !frame.translation.iter().all(|v| v.is_finite())
             || config.tile_size != grid.config().tile_size
@@ -214,19 +218,22 @@ impl GridMapTacticalState {
             last_error: None,
         };
         let incoming = surface::build_tiles(&next, map, source, &affected, origin)?;
+        let view = grid.view();
         let mut outgoing = Vec::new();
         for coord in affected {
             if let Some(owner) = next.owners.remove(&coord) {
+                if grid.tile(coord).is_some() && view.tile_owner(coord.into()) != Some(owner) {
+                    return Err(GridMapNavError::TileConflict(coord));
+                }
                 outgoing.push((coord, owner));
             }
         }
         let epoch = map.publication_epoch();
         let owner = TileOwner {
-            region: epoch.0,
-            instance: epoch.1,
+            region: config.owner_id,
+            instance: 1,
             generation,
         };
-        let view = grid.view();
         for (coord, _) in &incoming {
             if grid.tile(*coord).is_some()
                 && self
@@ -305,7 +312,7 @@ impl Drop for GridMapNavBatch<'_> {
 }
 
 pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
-    app.add_systems(
+    app.init_resource::<GridMapNavOwners3d>()?.add_systems(
         CoreStage::FixedUpdate,
         publish
             .in_set(FixedUpdateSet::Finalize)
@@ -314,55 +321,93 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
     )?;
     Ok(())
 }
-fn publish(
-    mut maps: Query<(
-        Entity,
-        &mut GridMap3d,
-        &GridMapNavBridgeConfig,
-        &Transform,
-        &mut GridMapTacticalState,
-    )>,
-    mut grid: ResMut<TiledNavMesh3d>,
-    origin: Option<Res<WorldOriginOffset3d>>,
-    mut installed: Local<BTreeMap<Entity, Owners>>,
-) {
-    let origin = origin.as_deref().copied().unwrap_or_default();
-    installed.retain(|entity, owners| {
-        if maps.contains(*entity) {
-            return true;
-        }
-        let Some(&owner) = owners.values().next() else {
-            return false;
-        };
-        // Retry after an overlapping producer releases its provisional transaction.
-        grid.prepare_tile_replacement([], owner, owners.iter().map(|(&c, &o)| (c, o)))
-            .and_then(|()| grid.decide_batch(true).map_err(NavTileError::Publication))
-            .is_err()
-    });
-    for (entity, mut map, config, transform, mut state) in &mut maps {
-        if installed.contains_key(&entity)
-            && state.last_error.is_none()
-            && !map.is_changed()
-            && state.config == *config
-            && state
-                .frame
-                .is_some_and(|f| origin.world_f64_to_local(f.translation) == transform.translation)
-            && transform.rotation == Quat::IDENTITY
-            && transform.scale == Vec3::ONE
-        {
-            continue;
-        }
-        if transform.rotation != Quat::IDENTITY || transform.scale != Vec3::ONE {
-            state.last_error = Some(GridMapNavError::UnsupportedTransform);
-            continue;
-        }
-        let result = state
-            .prepare(&map, *config, transform.translation, origin, &mut grid)
-            .and_then(|batch| match batch {
-                Some(batch) => batch.decide(&mut map, true),
-                None => Ok(()),
-            });
-        state.last_error = result.err();
-        installed.insert(entity, state.owners.clone());
+#[derive(Resource, Default, Clone)]
+pub(crate) struct GridMapNavOwners3d(BTreeMap<Entity, Owners>);
+
+#[cfg(feature = "physics")]
+pub(crate) mod checkpoint;
+
+fn publish(world: &mut World) {
+    // When installed, the physics adapter drives both publications under one exclusive borrow.
+    #[cfg(feature = "physics")]
+    if world.contains_resource::<crate::GridMapSimCommitGate3d>() {
+        return;
     }
+    coordinate(world, &mut Default::default());
+}
+
+pub(crate) fn coordinate(world: &mut World, gate: &mut crate::GridMapSimCommitGate3d) {
+    if !world.contains_resource::<GridMapNavOwners3d>() {
+        return;
+    }
+    let retry = world
+        .get_resource::<crate::GridMapSimCommitGate3d>()
+        .map(|previous| previous.rejected.clone())
+        .unwrap_or_default();
+    let origin = world
+        .get_resource::<WorldOriginOffset3d>()
+        .copied()
+        .unwrap_or_default();
+    world.resource_scope(|world, mut installed: nara_ecs::Mut<GridMapNavOwners3d>| {
+        world.resource_scope(|world, mut grid: nara_ecs::Mut<TiledNavMesh3d>| {
+            let mut maps = world.query::<(
+                Entity,
+                &mut GridMap3d,
+                &GridMapNavBridgeConfig,
+                &Transform,
+                &mut GridMapTacticalState,
+            )>();
+            installed.0.retain(|entity, owners| {
+                if gate.rejected.contains(entity) || maps.get(world, *entity).is_ok() {
+                    return true;
+                }
+                let Some(&owner) = owners.values().next() else {
+                    return false;
+                };
+                if grid
+                    .prepare_tile_replacement([], owner, owners.iter().map(|(&c, &o)| (c, o)))
+                    .and_then(|()| grid.decide_batch(true).map_err(NavTileError::Publication))
+                    .is_err()
+                {
+                    gate.rejected.insert(*entity);
+                    return true;
+                }
+                false
+            });
+            for (entity, mut map, config, transform, mut state) in maps.iter_mut(world) {
+                if gate.rejected.contains(&entity) {
+                    continue;
+                }
+                if installed.0.contains_key(&entity)
+                    && state.last_error.is_none()
+                    && !retry.contains(&entity)
+                    && !map.is_changed()
+                    && state.config == *config
+                    && state.frame.is_some_and(|f| {
+                        origin.world_f64_to_local(f.translation) == transform.translation
+                    })
+                    && transform.rotation == Quat::IDENTITY
+                    && transform.scale == Vec3::ONE
+                {
+                    continue;
+                }
+                let result = if transform.rotation != Quat::IDENTITY || transform.scale != Vec3::ONE
+                {
+                    Err(GridMapNavError::UnsupportedTransform)
+                } else {
+                    state
+                        .prepare(&map, *config, transform.translation, origin, &mut grid)
+                        .and_then(|batch| match batch {
+                            Some(batch) => batch.decide(&mut map, true),
+                            None => Ok(()),
+                        })
+                };
+                if result.is_err() {
+                    gate.rejected.insert(entity);
+                }
+                state.last_error = result.err();
+                installed.0.insert(entity, state.owners.clone());
+            }
+        });
+    });
 }
