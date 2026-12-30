@@ -19,6 +19,7 @@ pub use partition::{
     PartitionedGridPath2d,
 };
 pub use search::{GridPath2d, GridPathOptions};
+pub(crate) use tilemap::sync_tilemap_grids;
 
 const DEFAULT_COST: u16 = 10;
 const DIRECTIONS: [IVec2; 8] = [
@@ -125,8 +126,11 @@ struct BlockEdit {
 }
 
 /// A rectangular grid with a lower-left origin. New cells are open, cost 10 and use area bit 1.
-#[derive(Debug)]
+/// Attach to a tilemap entity with a mutation log for automatic local obstacle updates
+/// by Nav2dPlugin. The radius defaults to zero until the first explicit tilemap update.
+#[derive(Debug, nara_ecs::Component)]
 pub struct GridNav2d {
+    tilemap: Option<tilemap::Cursor>,
     layout: Layout,
     cells: Vec<Terrain>,
     revision: u64,
@@ -174,6 +178,7 @@ impl GridNav2d {
             blocked: AtomicBool::new(false),
         });
         Ok(Self {
+            tilemap: None,
             layout: Layout {
                 width,
                 height,

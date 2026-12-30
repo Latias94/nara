@@ -10,7 +10,7 @@ publish = false
 # Workspace tests exercise the authoring stack through nara_shot as well.
 default = ["scene-cook", "ui-source"]
 ui-source = ["dep:nara_ui"]
-scene-cook = ["nara_cook/2d", "nara_cook/3d", "nara_cook/baozi-importer", "dep:nara_editor_core", "dep:nara_manifest"]
+scene-cook = ["nara_cook/test-fixtures", "nara_cook/2d", "nara_cook/3d", "nara_cook/baozi-importer", "dep:nara_editor_core", "dep:nara_manifest"]
 
 gameplay = [
     "nara_gameplay/runtime", "nara_gameplay/rollback", "nara_gameplay/cook",

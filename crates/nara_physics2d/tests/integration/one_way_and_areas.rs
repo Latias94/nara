@@ -2098,3 +2098,82 @@ fn tilemap_fixed_intent_overrides_both_empty_and_solid_visual_ids_before_hydrati
         );
     }
 }
+
+#[cfg(feature = "scene-runtime")]
+#[test]
+fn tileset_slot_changes_replace_native_colliders_on_the_next_fixed_step() {
+    use nara_asset::{
+        AssetServer, Assets,
+        tilemap::{HydratedSource, TileDefinition, TileSetAsset, TilemapMutationLog},
+    };
+    use nara_ecs::DetectChanges;
+    use nara_physics2d::TilemapColliders2d;
+    use nara_scene::components::TilemapSource;
+
+    for hydrated in [false, true] {
+        let (mut app, entity) = tilemap_app();
+        let source = app
+            .world()
+            .entity(entity)
+            .get_ref::<TilemapSource>()
+            .unwrap();
+        let handle = app
+            .world()
+            .resource::<AssetServer>()
+            .get_product_handle::<TileSetAsset>(source.tileset)
+            .unwrap();
+        let tick = source.last_changed();
+        let log = TilemapMutationLog::new(source.tile_size);
+        for (solid, one_way) in [
+            (true, false),
+            (true, true),
+            (false, false),
+            (false, true),
+            (true, false),
+        ] {
+            let world = app.world_mut().unwrap();
+            let mut assets = world.resource_mut::<Assets<TileSetAsset>>();
+            let tile = TileDefinition {
+                solid,
+                one_way,
+                ..Default::default()
+            };
+            assets
+                .get_mut(handle)
+                .unwrap()
+                .tiles
+                .copy_from_slice(&[tile, TileDefinition::default()]);
+            let revision = assets.slot_revision(handle);
+            if hydrated {
+                // The renderer publishes this shared log and source stamp together.
+                log.record((0, 0), tile);
+                world.entity_mut(entity).insert(
+                    log.clone()
+                        .with_source(HydratedSource(tick, handle, revision)),
+                );
+            }
+            step(&mut app, 1);
+            let world = app.world();
+            let children = world.get::<TilemapColliders2d>(entity).unwrap().entities();
+            assert_eq!(children.len(), usize::from(solid || one_way));
+            if let Some(&id) = children.first() {
+                assert_eq!(world.get::<OneWayCollider2d>(id).is_some(), one_way);
+            }
+            let hit = |x| {
+                world
+                    .resource::<PhysicsWorld2d>()
+                    .cast_ray(Vec2::new(x, 1.), Vec2::NEG_Y, 2., Default::default())
+                    .unwrap()
+                    .is_some()
+            };
+            assert_eq!(hit(1.5), solid || one_way);
+            assert!(!hit(4.5));
+            if hydrated {
+                assert_eq!(
+                    log.revisions().physics_rev,
+                    log.revisions().logical_revision
+                );
+            }
+        }
+    }
+}

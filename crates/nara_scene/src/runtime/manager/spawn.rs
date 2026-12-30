@@ -113,7 +113,7 @@ pub fn instantiate_scene_asset_sync(
     require_plugin(world)?;
     let root_pin = world
         .resource::<AssetServer>()
-        .acquire_lease(AssetProductRef::primary(scene_id));
+        .acquire_lease(asset.root(scene_id));
     activate_sync(
         world,
         scene_id,
@@ -188,7 +188,7 @@ pub fn switch_scene_asset_sync_with_options(
     let kind = world.resource::<SceneManager>().sync_replacement();
     let root_pin = world
         .resource::<AssetServer>()
-        .acquire_lease(AssetProductRef::primary(scene_id));
+        .acquire_lease(asset.root(scene_id));
     activate_sync(
         world,
         scene_id,
@@ -304,7 +304,7 @@ pub(in crate::runtime) fn prepare_reload_scene(
     let dependencies = SceneDependencies::stage_reload(
         world,
         batch,
-        AssetProductRef::primary(scene_id),
+        reload.asset.root(scene_id),
         reload.asset.asset_dependencies(),
         reload.include_published_root,
         reload.options.skip_unregistered_dependencies,
@@ -341,7 +341,7 @@ fn activate_sync(
     let mut prepared = prepare_scene(world, scene_id, &scene, options, None)?;
     validate_activation_parent(world, scene_id, options.parent, kind.replaces_main())?;
     kind.prepare_origin(world, &mut prepared, options.parent, false)?;
-    let root = AssetProductRef::primary(scene_id);
+    let root = asset.root(scene_id);
     let include_published_root =
         is_published_snapshot(world, root, asset.bytes(), SceneAsset::bytes);
     let mut dependencies = SceneDependencies::new(

@@ -2,7 +2,8 @@ use super::{
     Import2dError, Invalid, TilesetCompanionMapPaths, TilesetGrid, cells, dimensions, parse,
 };
 use nara_asset::tilemap::{
-    TileAnimationFrame, TileAnimationSequence, TileSetAsset, TileSetMaps, validate_tile_animations,
+    TileAnimationFrame, TileAnimationSequence, TileDefinition, TileSetAsset, TileSetMaps,
+    validate_tile_animations,
 };
 use nara_core::AssetId;
 use serde::{Deserialize, de};
@@ -37,6 +38,8 @@ pub struct TiledTilesetDef {
     pub name: String,
     pub image: Option<String>,
     pub grid: TilesetGrid,
+    /// Collision flags indexed by local tile ID.
+    pub collisions: BTreeMap<u16, TileDefinition>,
     pub animations: Vec<TileAnimationSequence>,
     pub properties: TiledProperties,
 }
@@ -81,6 +84,12 @@ impl TiledTilesetDef {
         maps: TileSetMaps,
     ) -> Result<TileSetAsset, Import2dError> {
         let mut asset = self.grid.asset_with_maps(image_id, maps)?;
+        for (&id, &tile) in &self.collisions {
+            *asset
+                .tiles
+                .get_mut(id as usize)
+                .ok_or(Invalid("invalid collision tile ID"))? = tile;
+        }
         asset.animations.clone_from(&self.animations);
         Ok(asset)
     }
@@ -304,6 +313,8 @@ pub(super) struct Tileset {
 
 #[derive(Deserialize)]
 pub(super) struct TileMetadata {
+    #[serde(default, deserialize_with = "properties")]
+    pub(super) properties: TiledProperties,
     pub(super) probability: Option<f64>,
     pub(super) id: u16,
     pub(super) animation: Option<Vec<TiledFrame>>,
@@ -562,6 +573,28 @@ pub(super) fn finish_map(map: Map) -> Result<ImportedTiledMap, Import2dError> {
         if next_gid > 0x1000_0000 {
             return Err(Invalid("tileset GID range"));
         }
+        let mut collisions = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        for tile in &t.tiles {
+            if u32::from(tile.id) >= t.tilecount || !seen.insert(tile.id) {
+                return Err(Invalid("duplicate or invalid Tiled tile ID"));
+            }
+            let flag = |name: &str| match tile.properties.get(name) {
+                None => Ok(false),
+                Some(TiledPropertyValue::Bool(value)) => Ok(*value),
+                _ => Err(Invalid(
+                    "Tiled solid and one_way properties must be booleans",
+                )),
+            };
+            let definition = TileDefinition {
+                solid: flag("solid")?,
+                one_way: flag("one_way")?,
+                ..Default::default()
+            };
+            if definition.solid || definition.one_way {
+                collisions.insert(tile.id, definition);
+            }
+        }
         let weights: BTreeMap<_, _> = t
             .tiles
             .iter()
@@ -612,6 +645,7 @@ pub(super) fn finish_map(map: Map) -> Result<ImportedTiledMap, Import2dError> {
         }
         tilesets.push(TiledTilesetDef {
             wang_sets: t.wangsets,
+            collisions,
             animations,
             first_gid: t.firstgid,
             object_alignment: match t.objectalignment.as_deref().unwrap_or("unspecified") {

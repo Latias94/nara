@@ -28,6 +28,14 @@ mod first_game_bundle;
 #[cfg(feature = "gpu-timestamps")]
 mod gpu_profiling_api;
 #[cfg(all(
+    any(target_os = "linux", target_os = "macos", windows),
+    feature = "scene-hot-reload",
+    feature = "presentation-2d",
+    feature = "physics-2d",
+    feature = "nav-2d"
+))]
+mod hot_reload_2d;
+#[cfg(all(
     feature = "presentation-ui",
     feature = "render-wgpu",
     not(target_family = "wasm")

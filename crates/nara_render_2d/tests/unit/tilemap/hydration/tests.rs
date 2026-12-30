@@ -1008,7 +1008,7 @@ fn dual_grid_hydration_covers_empty_edges_without_adopting_cached_atlas_collisio
         layer: 0,
         cells: vec![1, 0, 2].into(),
     };
-    let (mut app, _) = two_tile_app(source.tileset.source_id(), &tileset);
+    let (mut app, handle) = two_tile_app(source.tileset.source_id(), &tileset);
     let intent = TilemapTerrainIntent::from_terrains(17, &[Some(id), None, None]);
     let expected = tileset
         .rule_lookup()
@@ -1030,4 +1030,31 @@ fn dual_grid_hydration_covers_empty_edges_without_adopting_cached_atlas_collisio
     assert_eq!(state.solid_count(), 2);
     assert!(state.solid((-1, 0)) && state.solid((1, 0)));
     assert!(!state.solid((0, 0)) && !state.solid((-2, -1)));
+
+    // A new rule changes every dual-grid anchor, while only logical owners
+    // and the manual tile can affect the collision plane.
+    let log = map.mutation_log().clone();
+    let before = log.revisions();
+    let mut updated = tileset;
+    updated.rules[0].candidates[0].tile = TileIndex(0);
+    updated.terrains[0].collision.one_way = true;
+    updated.tiles[1].solid = false;
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<Assets<TileSetAsset>>()
+        .insert(handle, updated);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let map = app.world().get::<Tilemap>(entity).unwrap();
+    assert_eq!(map.mutation_log(), &log);
+    assert!(log.revisions().logical_revision > before.logical_revision);
+    assert_eq!(log.snapshot().solid_count(), 0);
+    assert_eq!(map.terrain_at(TileCoord::new(-1, 0)), Some(id));
+    for x in -2..=1 {
+        for y in -1..=0 {
+            assert_eq!(
+                map.auto_cell(4, TileCoord::new(x, y)).unwrap().tile,
+                TileIndex(0)
+            );
+        }
+    }
 }

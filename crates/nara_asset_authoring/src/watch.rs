@@ -120,30 +120,72 @@ impl AssetWatcher {
         let signal = Arc::clone(&changes);
         let target = root.clone();
         let project = watch_ignore_files.then(|| anchor.clone());
-        let mut watcher = RecommendedWatcher::new(
-            move |event| {
-                if let Some(change) = relevant_change(event, &target, project.as_deref(), &ignored)
-                {
-                    signal
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .record(Instant::now(), change);
-                }
-            },
-            Config::default().with_follow_symlinks(false),
-        )?;
+        let ignored = Arc::new(Mutex::new(ignored));
+        let handle = move |event| {
+            let ignored = ignored.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(change) = relevant_change(event, &target, project.as_deref(), &*ignored) {
+                signal
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .record(Instant::now(), change);
+            }
+        };
+        let config = Config::default().with_follow_symlinks(false);
         let mode = if same_path(&root, &anchor) {
             RecursiveMode::Recursive
         } else {
             RecursiveMode::NonRecursive
         };
-        watcher.watch(&anchor, mode)?;
-        let mut watches = DirectoryWatches {
-            anchor,
-            mounted: Vec::new(),
-            watcher,
+        let mount = |mut watcher: Box<dyn Watcher + Send>| -> notify::Result<_> {
+            watcher.watch(&anchor, mode)?;
+            let mut watches = DirectoryWatches {
+                anchor: anchor.clone(),
+                mounted: Vec::new(),
+                watcher,
+            };
+            watches.remount(&root)?;
+            Ok(watches)
         };
-        watches.remount(&root)?;
+        let native = RecommendedWatcher::new(handle.clone(), config.clone())
+            .and_then(|watcher| mount(Box::new(watcher)));
+        let watches = match native {
+            // FSEvents can be unavailable in a sandbox even for readable projects.
+            // Compare bytes so same-size edits within one timestamp tick still fire.
+            Err(error) if matches!(error.kind, notify::ErrorKind::WatchStartFailed) => {
+                let polling = config
+                    .with_poll_interval(Duration::from_millis(250))
+                    .with_compare_contents(true);
+                // Polling rounds directory mtimes to seconds. A rename followed by
+                // immediate replacement can appear as only a new sibling directory.
+                let directory = root.clone();
+                let created = move || {
+                    fs::symlink_metadata(&directory)
+                        .and_then(|metadata| metadata.created())
+                        .ok()
+                };
+                let mut previous = created();
+                let poll = move |event: notify::Result<notify::Event>| {
+                    if let Ok(event) = &event
+                        && matches!(
+                            event.kind,
+                            EventKind::Create(CreateKind::Folder)
+                                | EventKind::Remove(RemoveKind::Folder)
+                                | EventKind::Modify(ModifyKind::Metadata(_))
+                        )
+                    {
+                        let current = created();
+                        if previous != current {
+                            previous = current;
+                            return handle(Ok(notify::Event::new(EventKind::Any)
+                                .set_flag(notify::event::Flag::Rescan)));
+                        }
+                    }
+                    handle(event);
+                };
+                mount(Box::new(notify::PollWatcher::new(poll, polling)?))?
+            }
+            result => result?,
+        };
         Ok(Self {
             root,
             changes,
@@ -384,7 +426,7 @@ fn relevant_change(
 struct DirectoryWatches {
     anchor: PathBuf,
     mounted: Vec<PathBuf>,
-    watcher: RecommendedWatcher,
+    watcher: Box<dyn Watcher + Send>,
 }
 
 impl DirectoryWatches {

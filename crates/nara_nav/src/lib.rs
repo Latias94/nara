@@ -346,6 +346,16 @@ impl Plugin for Nav2dPlugin {
                         .in_set(Nav2dUpdateSet),
                 )?;
         }
+        app.add_systems(
+            CoreStage::TaskUpdate,
+            grid2d::sync_tilemap_grids.after(nara_scene::spatial::SpatialTaskSet::Tilemaps),
+        )?
+        .add_systems(
+            CoreStage::FixedUpdate,
+            grid2d::sync_tilemap_grids
+                .in_set(Nav2dUpdateSet)
+                .before(steering2d::update),
+        )?;
         app.init_resource::<NavMesh2dQuery>()?
             .init_resource::<NavRepathConfig>()?
             .init_resource::<repath::RepathLatch>()?
