@@ -1,0 +1,174 @@
+use super::*;
+use nara_app::FixedTime;
+use nara_ecs::{Allow, bevy_ecs::world::WorldId};
+use nara_physics3d::PhysicsCheckpoint3d;
+
+struct SavedMap {
+    map: GridMap3d,
+    transform: Transform,
+    disabled: bool,
+    proxies: Option<GridKitCollisionProxies>,
+    state: GridMapColliders3d,
+}
+
+/// Local checkpoint for a fixed set of map owners. The host restores its fixed
+/// clock and actor components (including motor state) at the same boundary.
+/// Recipes contain immutable shapes and local poses, never solver handles.
+pub struct GridMapColliderCheckpoint3d {
+    world: WorldId,
+    tick: u64,
+    maps: BTreeMap<Entity, SavedMap>,
+}
+
+fn owners(world: &World) -> BTreeSet<Entity> {
+    world
+        .try_query_filtered::<Entity, (With<GridMap3d>, Allow<Disabled>)>()
+        .map(|mut q| q.iter(world).collect())
+        .unwrap_or_default()
+}
+
+impl GridMapColliderCheckpoint3d {
+    pub fn tick(&self) -> u64 {
+        self.tick
+    }
+
+    pub fn capture(world: &World) -> Self {
+        let mut maps = BTreeMap::new();
+        for owner in owners(world) {
+            let map = world.get::<GridMap3d>(owner).unwrap();
+            let mut state = world
+                .get::<GridMapColliders3d>(owner)
+                .cloned()
+                .unwrap_or_default();
+            let proxies = world.get::<GridKitCollisionProxies>(owner).cloned();
+            let disabled = world.get::<Disabled>(owner).is_some();
+            state.pending = state.dirty(
+                (!disabled).then_some(map),
+                state.proxy_tick
+                    != world
+                        .entity(owner)
+                        .get_ref::<GridKitCollisionProxies>()
+                        .map(|p| p.last_changed()),
+            );
+            maps.insert(
+                owner,
+                SavedMap {
+                    map: map.clone(),
+                    transform: world.get::<Transform>(owner).copied().unwrap_or_default(),
+                    disabled,
+                    proxies,
+                    state,
+                },
+            );
+        }
+        Self {
+            world: world.id(),
+            tick: world.resource::<FixedTime>().tick(),
+            maps,
+        }
+    }
+
+    pub fn capture_pair(world: &World) -> Result<(Self, PhysicsCheckpoint3d), GridColliderError3d> {
+        let solver = world
+            .get_resource::<PhysicsWorld3d>()
+            .ok_or(GridColliderError3d::MissingPhysics)?;
+        Ok((
+            Self::capture(world),
+            solver
+                .try_capture_checkpoint()
+                .map_err(GridColliderError3d::Physics)?,
+        ))
+    }
+
+    pub fn restore(&self, world: &mut World) -> Result<(), GridColliderError3d> {
+        self.restore_inner(world, None)
+    }
+
+    /// Preflight every owner, retained slot and epoch before attempting the
+    /// fallible solver restore. Only infallible ECS writes follow its success.
+    pub fn restore_pair(
+        &self,
+        world: &mut World,
+        physics: &PhysicsCheckpoint3d,
+    ) -> Result<(), GridColliderError3d> {
+        self.restore_inner(world, Some(physics))
+    }
+
+    fn restore_inner(
+        &self,
+        world: &mut World,
+        physics: Option<&PhysicsCheckpoint3d>,
+    ) -> Result<(), GridColliderError3d> {
+        if world.id() != self.world {
+            return Err(GridColliderError3d::WrongWorld);
+        }
+        if let Some(&extra) = owners(world).iter().find(|e| !self.maps.contains_key(e)) {
+            return Err(GridColliderError3d::UnexpectedMap(extra));
+        }
+        let mut staged = Vec::new();
+        for (&owner, saved) in &self.maps {
+            let live = world
+                .get::<GridMap3d>(owner)
+                .ok_or(GridColliderError3d::MissingEntity(owner))?;
+            let map = live
+                .prepare_rollback(&saved.map)
+                .map_err(GridColliderError3d::Geometry)?;
+            let mut state = saved.state.clone();
+            // Slots allocated after capture stay in the pool for a later replay.
+            if let Some(current) = world.get::<GridMapColliders3d>(owner) {
+                for (&key, slot) in &current.slots {
+                    state.slots.entry(key).or_insert(Slot {
+                        entity: slot.entity,
+                        active: None,
+                    });
+                }
+            }
+            for (&key, slot) in &state.slots {
+                if world.get::<GridCollider3d>(slot.entity) != Some(&GridCollider3d(key))
+                    || world.get::<ChildOf>(slot.entity).map(ChildOf::parent) != Some(owner)
+                {
+                    return Err(GridColliderError3d::MissingEntity(slot.entity));
+                }
+            }
+            for (&chunk, token) in &mut state.committed {
+                if !state.pending.contains(&chunk) {
+                    *token = map
+                        .publication_token(chunk)
+                        .map_err(GridColliderError3d::Geometry)?;
+                }
+            }
+            staged.push((owner, saved, map, state));
+        }
+        if let Some(cp) = physics {
+            world
+                .get_resource_mut::<PhysicsWorld3d>()
+                .ok_or(GridColliderError3d::MissingPhysics)?
+                .try_restore_checkpoint(cp)
+                .map_err(GridColliderError3d::Physics)?;
+        }
+        for (owner, saved, map, mut state) in staged {
+            for slot in state.slots.values() {
+                write_slot(world, slot);
+            }
+            let mut entity = world.entity_mut(owner);
+            if saved.disabled {
+                entity.insert(Disabled);
+            } else {
+                entity.remove::<Disabled>();
+            }
+            if let Some(proxies) = &saved.proxies {
+                entity.insert(proxies.clone());
+            } else {
+                entity.remove::<GridKitCollisionProxies>();
+            }
+            state.proxy_tick = entity
+                .get_ref::<GridKitCollisionProxies>()
+                .map(|p| p.last_changed());
+            entity.insert((map, state, saved.transform));
+        }
+        if let Some(mut diagnostics) = world.get_resource_mut::<GridColliderDiagnostics3d>() {
+            diagnostics.rejected = None;
+        }
+        Ok(())
+    }
+}

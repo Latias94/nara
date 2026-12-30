@@ -1,6 +1,11 @@
 #![forbid(unsafe_code)]
 //! Feature-selected GridMap3d adapters. The host selects the physics backend.
 
+#[cfg(feature = "physics")]
+pub mod physics;
+#[cfg(feature = "render")]
+pub mod render;
+
 #[cfg(any(feature = "render", feature = "physics", feature = "nav"))]
 use nara_app::{
     App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId, RollbackCompatibility,
@@ -33,8 +38,6 @@ macro_rules! bridge {
 }
 
 #[cfg(feature = "render")]
-pub mod render;
-#[cfg(feature = "render")]
 bridge!(
     GridMap3dRenderBridgePlugin,
     "nara.gridmap3d.render",
@@ -45,7 +48,8 @@ bridge!(
 bridge!(
     GridMap3dPhysicsBridgePlugin,
     "nara.gridmap3d.physics",
-    PluginId::new(nara_physics3d::PHYSICS_3D_PLUGIN_KEY)
+    PluginId::new(nara_physics3d::PHYSICS_3D_PLUGIN_KEY),
+    physics::install
 );
 #[cfg(feature = "nav")]
 bridge!(

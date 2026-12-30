@@ -4,6 +4,7 @@
 mod bake;
 mod cell;
 mod chunk;
+mod collision;
 mod coord;
 mod digest;
 mod geometry;
@@ -21,6 +22,7 @@ pub mod prelude {
         bake::*,
         cell::*,
         chunk::*,
+        collision::*,
         coord::*,
         geometry::*,
         map::*,
