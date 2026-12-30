@@ -25,6 +25,7 @@ fn write_effect(w: &mut WireWriter<'_>, e: &AiEffect) -> Result<(), WireError> {
 #[derive(Clone, Default)]
 pub(crate) struct HostState {
     pub budget: u32,
+    pub htn: Option<[u8; 32]>,
     pub deferred: Deferred,
     #[cfg(feature = "spatial")]
     pub navigation: spatial::Navigation,
@@ -37,6 +38,7 @@ impl HostState {
     pub fn capture(rt: &AiRuntime) -> Self {
         Self {
             budget: rt.optional_budget,
+            htn: rt.htn_identity(),
             deferred: rt.delivery.deferred.clone(),
             #[cfg(feature = "spatial")]
             navigation: rt
@@ -57,6 +59,10 @@ impl HostState {
         }
     }
     pub fn prepare_restore(&self, rt: &AiRuntime) -> Result<Self, AiError> {
+        rt.check_deferred(self.deferred.len())?;
+        if self.htn != rt.htn_identity() {
+            return Err(AiError::InvalidSnapshot);
+        }
         #[cfg(feature = "spatial")]
         if self.budgets.is_some() != rt.spatial.is_some() {
             return Err(AiError::InvalidSnapshot);
@@ -163,6 +169,12 @@ impl HostState {
                     }
                 }
             }
+            w.u8(u8::from(self.htn.is_some()))?;
+            if let Some(identity) = self.htn {
+                for b in identity {
+                    w.u8(b)?;
+                }
+            }
             Ok(())
         };
         let mut size = WireWriter::sizing();
@@ -188,8 +200,6 @@ pub(crate) struct Slot {
     pub(crate) host: HostState,
     #[cfg(feature = "htn")]
     pub(crate) plans: planning::SavedPlans,
-    #[cfg(feature = "htn")]
-    pub(crate) htn_configured: bool,
     #[cfg(feature = "spatial")]
     pub(crate) fields: Option<Fields>,
     #[cfg(feature = "crowd")]
@@ -311,22 +321,32 @@ impl AiRuntime {
         }
         self.published.clone().ok_or(AiError::Unpublished)
     }
-    pub(crate) fn reserve_snapshot(&mut self) -> Result<(), AiError> {
-        self.drain_retired()?;
-        if self.pool.next == u64::MAX {
+    pub(crate) fn check_snapshot(&self) -> Result<(), AiError> {
+        if self.pool.next == u64::MAX
+            || (self.pool.free.is_empty()
+                && self.pool.allocated >= self.pool.capacity
+                && self
+                    .pool
+                    .returns
+                    .lock()
+                    .map_err(|_| AiError::InvalidSnapshot)?
+                    .is_empty())
+        {
             return Err(AiError::SnapshotPoolExhausted);
         }
+        Ok(())
+    }
+    fn reserve_snapshot(&mut self) -> Result<(), AiError> {
+        // A returned lease can arrive concurrently. Check before draining so a
+        // published return can never be mistaken for permission to allocate.
+        self.check_snapshot()?;
+        self.drain_retired()?;
         if self.pool.free.is_empty() {
-            if self.pool.allocated >= self.pool.capacity {
-                return Err(AiError::SnapshotPoolExhausted);
-            }
             self.pool.free.push(Slot {
                 core: self.kernel.alloc_snapshot(),
                 host: Default::default(),
                 #[cfg(feature = "htn")]
                 plans: Default::default(),
-                #[cfg(feature = "htn")]
-                htn_configured: false,
                 #[cfg(feature = "spatial")]
                 fields: None,
                 #[cfg(feature = "crowd")]
@@ -342,21 +362,30 @@ impl AiRuntime {
         if let Some(error) = &self.fault {
             return Err(error.clone());
         }
-        self.capture_with_edges(&[])
+        let lease = self.take_lease()?;
+        self.capture_with_edges(lease, &[])
     }
     pub(crate) fn capture_with_edges(
         &mut self,
+        reserved: AiSnapshotLease,
         edges: &[AiEffect],
     ) -> Result<Arc<AiSnapshotLease>, AiError> {
         let mut host = HostState::capture(self);
         host.deferred.append(edges)?;
         let deferred = host.deferred.clone();
-        let lease = self.build_lease(host)?;
+        let lease = self.fill_lease(reserved, host)?;
         self.delivery.deferred = deferred;
         Ok(self.publish_lease(lease))
     }
     pub(crate) fn build_lease(&mut self, host: HostState) -> Result<Arc<AiSnapshotLease>, AiError> {
-        let mut lease = self.take_lease()?;
+        let lease = self.take_lease()?;
+        self.fill_lease(lease, host)
+    }
+    fn fill_lease(
+        &mut self,
+        mut lease: AiSnapshotLease,
+        host: HostState,
+    ) -> Result<Arc<AiSnapshotLease>, AiError> {
         let slot = lease.slot.as_mut().ok_or(AiError::SnapshotPoolExhausted)?;
         self.kernel.capture_with_digest(&mut slot.core)?;
         slot.host = host;
@@ -384,16 +413,12 @@ impl AiRuntime {
     }
     pub(crate) fn take_lease(&mut self) -> Result<AiSnapshotLease, AiError> {
         self.reserve_snapshot()?;
-        #[cfg(any(feature = "htn", feature = "spatial", feature = "crowd"))]
+        #[cfg(any(feature = "spatial", feature = "crowd"))]
         let slot = self
             .pool
             .free
             .last_mut()
             .ok_or(AiError::SnapshotPoolExhausted)?;
-        #[cfg(feature = "htn")]
-        {
-            slot.htn_configured = self.planners.configured();
-        }
         #[cfg(feature = "spatial")]
         if slot.fields.is_none()
             && let Some(s) = &self.spatial
@@ -463,10 +488,6 @@ impl AiRuntime {
         lease.verify_snapshot_digest()?;
         let epoch = self.next_epoch()?;
         let slot = lease.slot.as_ref().ok_or(AiError::InvalidSnapshot)?;
-        #[cfg(feature = "htn")]
-        if slot.htn_configured != self.planners.configured() {
-            return Err(AiError::InvalidSnapshot);
-        }
         let core = self.kernel.prepare_restore(&slot.core)?;
         #[cfg(feature = "htn")]
         let plans = self.planners.prepare_restore(&slot.plans)?;
@@ -517,7 +538,7 @@ fn local_digest(simulation: [u8; 32], host: &[u8]) -> [u8; 32] {
 }
 impl Slot {
     fn simulation_digest(&self, host_bytes: &[u8]) -> [u8; 32] {
-        let mut h = CanonicalHasher::new(b"nara.ai.simulation.v3");
+        let mut h = CanonicalHasher::new(b"nara.ai.simulation.v4");
         // Krisix captures the kernel digest, including active executions and the
         // full intent events (delivery policies and effect IDs) before host filtering.
         h.update(&self.core.canonical_digest().expect("captured core"));

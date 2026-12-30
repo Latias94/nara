@@ -72,6 +72,7 @@ pub struct RelayClientHost<D> {
     client: RelayClient<D>,
     period: u64,
     sent: BTreeMap<EntityKey, Sent>,
+    recovery_cursor: Option<EntityKey>,
     states: BTreeMap<EntityKey, RelayState>,
     migrating: BTreeMap<EntityKey, Timestamp>,
     now: Timestamp,
@@ -85,6 +86,7 @@ impl<D: TransportDriver> RelayClientHost<D> {
             client: RelayClient::new(driver),
             period: recovery_period.max(1),
             sent: Default::default(),
+            recovery_cursor: None,
             states: Default::default(),
             migrating: Default::default(),
             now: Timestamp(0),
@@ -209,6 +211,7 @@ impl<D: TransportDriver> RelayClientHost<D> {
                     self.settlement_epoch = None;
                     self.migrating.clear();
                     self.sent.clear();
+                    self.recovery_cursor = None;
                     self.states.clear();
                     self.bootstrapping = false;
                 }
@@ -288,16 +291,34 @@ impl<D: TransportDriver> RelayClientHost<D> {
                 },
             );
         }
-        for (&e, s) in &mut self.sent {
-            if t.get().saturating_sub(s.last_sent_at.get()) >= self.period
-                && !self.migrating.contains_key(&e)
-                && matches!(self.client.authority_status(e),AuthorityStatus::Local(b) if b.authority_epoch==s.epoch)
-                && self.client.teleport_epoch(e) == s.teleport
-            {
-                match self.client.send_state_update(e, s.position, &s.bytes) {
-                    Ok(()) => s.last_sent_at = t,
-                    Err(RelayClientError::Send(SendError::WouldBlock)) => {}
-                    Err(error) => events.push(RelayClientEvent::Fault { error }),
+        // Resume at a blocked record, or immediately after the last attempt.
+        // A removed cursor naturally advances to its ordered successor.
+        const MAX_RECOVERIES: usize = 32;
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        let mut remaining = MAX_RECOVERIES;
+        let start = self.recovery_cursor;
+        let tail = (start.map_or(Unbounded, Included), Unbounded);
+        let head = start.map(|key| (Unbounded, Excluded(key)));
+        'poll: for range in std::iter::once(tail).chain(head) {
+            for (&e, s) in self.sent.range_mut(range) {
+                if remaining == 0 {
+                    self.recovery_cursor = Some(e);
+                    break 'poll;
+                }
+                if t.get().saturating_sub(s.last_sent_at.get()) >= self.period
+                    && !self.migrating.contains_key(&e)
+                    && matches!(self.client.authority_status(e),AuthorityStatus::Local(b) if b.authority_epoch==s.epoch)
+                    && self.client.teleport_epoch(e) == s.teleport
+                {
+                    match self.client.send_state_update(e, s.position, &s.bytes) {
+                        Ok(()) => s.last_sent_at = t,
+                        Err(RelayClientError::Send(SendError::WouldBlock)) => {
+                            self.recovery_cursor = Some(e);
+                            break 'poll;
+                        }
+                        Err(error) => events.push(RelayClientEvent::Fault { error }),
+                    }
+                    remaining -= 1;
                 }
             }
         }
@@ -459,4 +480,47 @@ fn blocked_periodic_send_keeps_events_and_retries() {
             _ => {}
         }
     }
+}
+
+#[test]
+fn one_periodic_send_per_poll_reaches_every_entity() {
+    let mut driver = InMemoryServerDriver::new(
+        InMemoryConfig {
+            max_pending_messages: 8,
+            ..Default::default()
+        },
+        SequentialAuthHook::default(),
+    );
+    let mut owner = RelayClientHost::new(driver.connect_local_client(vec![]), 1);
+    let mut server = RelayServerHost::new(Default::default(), PeerId(1)).unwrap();
+    let keys = [1, 2, 3].map(|i| EntityKey::try_from_raw(i, 0).unwrap());
+    let mut sends = [0; 3];
+    for i in 0..23 {
+        let now = Timestamp::from_millis(i * 16);
+        let t = BeforeFrame(i);
+        let _ = server.tick(&mut driver, now, t, Default::default());
+        if i >= 11 {
+            for _ in 0..7 {
+                owner.release(keys[0]).unwrap();
+            }
+        }
+        owner.poll(now, t, Default::default()).unwrap();
+        if i == 5 {
+            for key in keys {
+                owner.register(key, [0.; 3]).unwrap();
+            }
+        }
+        if i == 10 {
+            for key in keys {
+                owner.send(key, t, [0.; 3], b"state").unwrap();
+            }
+        }
+        if i >= 11 {
+            for (count, key) in sends.iter_mut().zip(keys) {
+                *count += usize::from(owner.sent[&key].last_sent_at == t);
+            }
+            assert_eq!(sends.iter().sum::<usize>(), (i - 10) as usize);
+        }
+    }
+    assert_eq!(sends, [4; 3]);
 }

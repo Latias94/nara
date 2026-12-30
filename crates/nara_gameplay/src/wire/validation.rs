@@ -11,18 +11,8 @@ fn invalid(path: &str, reason: &str) -> GameplayError {
         reason: reason.into(),
     }
 }
-fn limit(budget: &'static str, actual: usize, limit: usize) -> Result<()> {
-    if actual > limit {
-        return Err(GameplayError::LimitExceeded {
-            budget,
-            limit,
-            actual,
-        });
-    }
-    Ok(())
-}
 fn id(domain: &'static str, value: &str) -> Result<()> {
-    limit("identifier bytes", value.len(), MAX.max_id_bytes)?;
+    bound("identifier bytes", value.len(), MAX.max_id_bytes)?;
     if value.trim().is_empty() || value.chars().any(char::is_control) {
         return Err(GameplayError::InvalidId {
             domain,
@@ -61,7 +51,7 @@ pub(crate) fn check_budget(c: &GameplayCatalogSpec) -> Result<()> {
     let mut used = 0usize;
     let mut add = |n| {
         used = used.saturating_add(n);
-        limit("catalog records", used, MAX.max_records)
+        bound("catalog records", used, MAX.max_records)
     };
     for n in [
         c.tags.len(),
@@ -119,10 +109,10 @@ pub(crate) fn check_budget(c: &GameplayCatalogSpec) -> Result<()> {
         let mut pending = vec![(root, 1)];
         let mut count = 1usize;
         while let Some((node, depth)) = pending.pop() {
-            limit("query depth", depth, MAX.max_tag_depth)?;
+            bound("query depth", depth, MAX.max_tag_depth)?;
             if let TagQuery::Any(v) | TagQuery::All(v) | TagQuery::None(v) = node {
                 count = count.saturating_add(v.len());
-                limit("query nodes", count, MAX.max_query_nodes)?;
+                bound("query nodes", count, MAX.max_query_nodes)?;
                 pending.extend(v.iter().map(|child| (child, depth + 1)));
             }
         }
@@ -132,13 +122,13 @@ pub(crate) fn check_budget(c: &GameplayCatalogSpec) -> Result<()> {
 }
 
 pub(crate) fn materialize(tags: &[GameplayTagSpec]) -> Result<Vec<GameplayTagSpec>> {
-    limit("tags", tags.len(), MAX.max_tags)?;
+    bound("tags", tags.len(), MAX.max_tags)?;
     let mut paths = BTreeSet::new();
     let mut declared = BTreeSet::new();
     for tag in tags {
         let path = tag.path.as_str();
         id("tag", path)?;
-        limit("tag depth", path.split('.').count(), MAX.max_tag_depth)?;
+        bound("tag depth", path.split('.').count(), MAX.max_tag_depth)?;
         if path.split('.').any(|part| {
             part.is_empty()
                 || !part
@@ -157,7 +147,7 @@ pub(crate) fn materialize(tags: &[GameplayTagSpec]) -> Result<Vec<GameplayTagSpe
             paths.insert(&path[..end]);
         }
         paths.insert(path);
-        limit("tags", paths.len(), MAX.max_tags)?;
+        bound("tags", paths.len(), MAX.max_tags)?;
     }
     // '.' sorts before every legal segment byte. Ancestors are contiguous in this order.
     let mut result: Vec<GameplayTagSpec> = Vec::with_capacity(paths.len());
@@ -266,7 +256,7 @@ fn reaction_depth(c: &GameplayCatalogSpec, order: Vec<&EffectId>) -> Result<()> 
     }
     for key in order {
         let depth = depths.get(key).copied().unwrap_or_default();
-        limit("reaction depth", depth, MAX.max_reaction_depth)?;
+        bound("reaction depth", depth, MAX.max_reaction_depth)?;
         let spec = c.effect(key).ok_or(GameplayError::InvalidState)?;
         let child = if spec.duration == EffectDuration::Instant {
             depth + 1
@@ -486,7 +476,7 @@ fn validate_pulses(ability: &AbilitySpec) -> Result<()> {
                 .chain(active.range((damage, i)..));
             for &(_, j) in others {
                 comparisons += 1;
-                limit(
+                bound(
                     "hit pulse comparisons",
                     comparisons,
                     MAX.max_collision_pairs,

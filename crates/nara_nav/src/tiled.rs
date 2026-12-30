@@ -302,7 +302,19 @@ impl TiledNavMesh3d {
 
     /// Replaces the scene baker, requeuing running jobs and dropping old completions.
     pub fn set_baker(&mut self, baker: impl NavTileBaker) {
-        self.baker = Some(dispatch::BakeSource(Arc::new(baker)));
+        self.install_baker(Arc::new(baker));
+    }
+
+    fn install_baker(&mut self, baker: Arc<dyn NavTileBaker>) {
+        let minimum = baker.minimum_border(self.source_config.tile_size);
+        if minimum > self.source_config.tile_border
+            && minimum.is_finite()
+            && baker.border_error(minimum).is_none()
+        {
+            self.source_config.tile_border = minimum;
+            self.expand_obstacle_coverage();
+        }
+        self.baker = Some(dispatch::BakeSource(baker, minimum));
         self.baker_generation = self.baker_generation.wrapping_add(1);
         self.completed.clear();
         self.dirty.requeue_running(self.source_config);

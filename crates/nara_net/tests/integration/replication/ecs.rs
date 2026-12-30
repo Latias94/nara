@@ -110,6 +110,9 @@ impl Pair {
         rows: &[(EntityKey, Entity)],
         budget: usize,
     ) -> Result<(), NetError> {
+        // This fixture uses a single unsharded scope and preflights it before
+        // publishing. Multi-connection rooms plan only their individual AOIs.
+        nara_net::rooms::RecoveryPlan::single(self.registry.table(), rows.len(), budget)?;
         self.source.publish(
             &self.world,
             &self.registry,
@@ -678,4 +681,132 @@ fn projection_must_represent_the_zero_removal_record() {
             .is_err()
     );
     assert!(projections.table().schemas().is_empty());
+}
+
+#[test]
+fn large_shadow_recovers_only_the_connection_visible_set() {
+    let mut net = Pair::new(health_registry(), false);
+    let rows: Vec<_> = (1..=4100)
+        .map(|i| (key(i, 1), net.world.spawn(Health { value: i as u32 }).id()))
+        .collect();
+    net.source
+        .publish(
+            &net.world,
+            &net.registry,
+            &mut net.room,
+            CompletedTick(1),
+            rows,
+            1200,
+        )
+        .unwrap();
+    let visible = [(key(1, 1), 1), (key(4100, 1), 1)];
+    let mut queue = nara_net::rooms::CutQueue::default();
+    for (limit, count) in [(100, 2), (200, 1)] {
+        let limits = reelback_core::PayloadLimits {
+            max_reliable_message: limit,
+            max_unreliable_payload: 0,
+            preferred_bulk_chunk: 0,
+            revision: 0,
+        };
+        let parts = net
+            .source
+            .recovery(&net.room, ScopeId::DEFAULT, 0, visible, limits)
+            .unwrap();
+        assert_eq!(parts.len(), count);
+        for part in parts.into_iter().rev() {
+            assert!(part.encode().unwrap().len() < limit);
+            if count == 2 {
+                queue.insert(part).unwrap();
+            }
+        }
+    }
+    let verified = queue
+        .verified(
+            CompletedTick(1),
+            ScopeId::DEFAULT,
+            &ScopeEpochTracker::new(),
+            &mut reelback_core::ConfirmationCutTracker::new(),
+        )
+        .unwrap();
+    assert_eq!(
+        net.client
+            .apply_verified(&mut World::new(), verified)
+            .unwrap()
+            .spawned
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn settled_vacancies_cannot_replay_pre_epoch_inputs() {
+    use nara_net::schema::ProjectionTick;
+    let mut net = Pair::new(health_registry(), false);
+    let mut world = World::new();
+    let k = key(1, 1);
+    let e = net.world.spawn(Health { value: 3 }).id();
+    let mut stale = net.cut(1, &[(k, e)]);
+    apply(&mut net.client, &mut world, &stale).unwrap();
+    let empty = net.cut(2, &[]);
+    apply(&mut net.client, &mut world, &empty).unwrap();
+    let mut epochs = ScopeEpochTracker::new();
+    let epoch = epochs.bump(ScopeId::DEFAULT);
+    net.source.settle_epoch(epoch).unwrap();
+    net.client.settle_epoch(&epochs).unwrap();
+    stale.tick = CompletedTick(3);
+    assert!(net.publish(3, &[(k, e)], 4096).is_err());
+    assert!(net.client.apply(&mut world, &[stale], &epochs).is_err());
+    assert_eq!(net.client.tick(), Some(CompletedTick(2)));
+    net.source
+        .publish(
+            &net.world,
+            &net.registry,
+            &mut net.room,
+            ProjectionTick {
+                tick: CompletedTick(3),
+                epoch,
+            },
+            [(k, e)],
+            4096,
+        )
+        .unwrap();
+    assert!(
+        net.source
+            .cut(&net.room, ScopeId::DEFAULT, 0, [(k, 1)])
+            .is_err()
+    );
+    let current = net
+        .source
+        .cut(&net.room, ScopeId::DEFAULT, epoch, [(k, 1)])
+        .unwrap();
+    assert_eq!(
+        net.client
+            .apply(&mut world, &[current], &epochs)
+            .unwrap()
+            .spawned,
+        [k]
+    );
+}
+
+#[test]
+fn settlement_cannot_forget_vacancies_created_in_the_same_epoch() {
+    let mut net = Pair::new(health_registry(), false);
+    let mut world = World::new();
+    let k = key(7, 1);
+    let e = net.world.spawn(Health { value: 3 }).id();
+    let mut epochs = ScopeEpochTracker::new();
+    let epoch = epochs.bump(ScopeId::DEFAULT);
+    let mut part = net.cut(1, &[(k, e)]);
+    part.required_structural_epoch = epoch;
+    net.client
+        .apply(&mut world, std::slice::from_ref(&part), &epochs)
+        .unwrap();
+    let mut empty = net.cut(2, &[]);
+    empty.required_structural_epoch = epoch;
+    net.client.apply(&mut world, &[empty], &epochs).unwrap();
+    assert!(net.client.settle_epoch(&epochs).is_err());
+    part.tick = CompletedTick(3);
+    assert!(net.client.apply(&mut world, &[part], &epochs).is_err());
+    assert_eq!(net.client.tick(), Some(CompletedTick(2)));
+    assert!(net.client.entity(k).is_none());
 }

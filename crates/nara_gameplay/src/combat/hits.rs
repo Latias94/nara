@@ -75,14 +75,16 @@ fn defenses(
         let spec = catalog
             .ability(&a.ability_id)
             .ok_or(GameplayError::InvalidState)?;
-        for w in &spec.windows {
-            // The last sample survives a duration exit for this resolution only.
-            if a.active_windows.contains(&w.id)
-                || (a.cursor == spec.duration && w.end == spec.duration)
-            {
-                invuln |= w.kind == WindowKind::Invuln;
-                armor |= w.kind == WindowKind::SuperArmor;
-            }
+        let timeline = catalog.timeline(&a.ability_id)?;
+        let mut observe = |w: &ActionWindow| {
+            invuln |= w.kind == WindowKind::Invuln;
+            armor |= w.kind == WindowKind::SuperArmor;
+        };
+        for id in &a.active_windows {
+            observe(timeline.window(spec, id)?);
+        }
+        if a.cursor == spec.duration {
+            timeline.final_windows(spec).for_each(observe);
         }
     }
     Ok((invuln, armor))
@@ -142,12 +144,14 @@ pub fn sample_with_frozen(
         frame.hurtboxes.len(),
         frame.contacts.len(),
     ] {
-        sim::limit("frame records", GameplayLimits::MAX.max_records, count)?;
+        bound("frame records", count, GameplayLimits::MAX.max_records)?;
     }
+    let mut frame = Projections::new(frame);
+    frame.collect_defenses(catalog, state)?;
     sample(
         catalog,
         state,
-        &Projections::new(frame),
+        &frame,
         frozen,
         GameplayLimits::MAX.max_mutations_per_tick,
     )
@@ -162,14 +166,35 @@ pub(super) struct Strike<'a> {
     pub damage: &'a DamageSpec,
 }
 pub(crate) struct Projections<'a> {
+    pub(super) defenses: BTreeMap<ActorKey, (bool, bool)>,
     pub(super) origins: &'a [(ActorKey, Position3)],
     pub(super) hitboxes: Vec<Strike<'a>>,
     pub(super) hurtboxes: Vec<HurtboxProjection>,
     contacts: &'a [HitContactProjection],
 }
 impl<'a> Projections<'a> {
+    fn collect_defenses(
+        &mut self,
+        catalog: &GameplayCatalogAsset,
+        state: &GameplayState,
+    ) -> Result<(), GameplayError> {
+        for (&key, actor) in &state.actors {
+            if actor.combat.active_attack.is_some() {
+                self.defenses.insert(key, defenses(catalog, &actor.combat)?);
+            }
+        }
+        Ok(())
+    }
+    fn defense(&self, target: &GameplayActor) -> (bool, bool) {
+        self.defenses
+            .get(&target.key)
+            .copied()
+            .unwrap_or((target.combat.invuln, target.combat.super_armor))
+    }
+
     pub(crate) fn new(frame: &'a CombatFrame) -> Self {
         Self {
+            defenses: Default::default(),
             origins: &frame.origins,
             contacts: &frame.contacts,
             hurtboxes: frame.hurtboxes.clone(),
@@ -234,10 +259,10 @@ fn sweep<'a>(
             continue;
         }
         pairs += open[1 - side].len();
-        sim::limit(
+        bound(
             "collision pairs",
-            GameplayLimits::MAX.max_collision_pairs,
             pairs,
+            GameplayLimits::MAX.max_collision_pairs,
         )?;
         for &j in &open[1 - side] {
             let (hit, hurt) = if side == 1 { (i, j) } else { (j, i) };
@@ -268,7 +293,7 @@ fn sample<'a>(
     remaining: usize,
 ) -> Result<HitBatch, GameplayError> {
     use std::sync::Arc;
-    sim::validate_binding(catalog, state)?;
+    check_binding(&state.binding, catalog)?;
     let mut hits = BTreeMap::new();
     let mut work = 0usize;
     let mut contact = |key: HitKey, damage: &'a DamageSpec| -> Result<(), GameplayError> {
@@ -283,7 +308,7 @@ fn sample<'a>(
         if !owns_attack(&source.combat, key.attack) {
             return Err(GameplayError::StaleRevision);
         }
-        let (invuln, armor) = defenses(catalog, &target.combat)?;
+        let (invuln, armor) = frame.defense(target);
         if invuln {
             return Ok(());
         }
@@ -295,7 +320,7 @@ fn sample<'a>(
         }
         // Each accepted hit spends at least one resolution, one write and one apply per reaction.
         work = work.saturating_add(2).saturating_add(damage.effects.len());
-        sim::limit("mutations per tick", remaining, work)?;
+        bound("mutations per tick", work, remaining)?;
         if damage.amount < GameplayValue::ZERO {
             return Err(GameplayError::InvalidRange);
         }
@@ -339,7 +364,10 @@ pub fn resolve_hits(
     output: &mut GameplayTickOutput,
 ) -> Result<(), GameplayError> {
     let mut draft = sim::Draft::new(catalog, state)?;
-    draft.resolve_combat(batch)?;
+    let empty = CombatFrame::default();
+    let mut frame = Projections::new(&empty);
+    frame.collect_defenses(catalog, state)?;
+    draft.resolve_combat(batch, &frame)?;
     if !draft.output.hits.hits.is_empty() {
         sim::bump(&mut draft.state.revision)?;
     }
@@ -359,7 +387,11 @@ impl sim::Draft<'_> {
             self.remaining_mutations(),
         )
     }
-    pub(crate) fn resolve_combat(&mut self, batch: &HitBatch) -> Result<(), GameplayError> {
+    pub(crate) fn resolve_combat(
+        &mut self,
+        batch: &HitBatch,
+        frame: &Projections<'_>,
+    ) -> Result<(), GameplayError> {
         self.charge(batch.hits.len())?;
         let mut ordered: Vec<_> = batch.hits.iter().collect();
         ordered.sort_unstable_by_key(|h| h.key);
@@ -372,7 +404,7 @@ impl sim::Draft<'_> {
         for hit in ordered {
             let key = hit.key;
             let target = actor(&self.state, key.target)?;
-            let (invuln, armor) = defenses(self.catalog, &target.combat)?;
+            let (invuln, armor) = frame.defense(target);
             if invuln || key.attack.actor == key.target {
                 continue;
             }

@@ -63,9 +63,13 @@ impl Plugin for AiPlugin {
             .add_systems(CoreStage::FixedUpdate, fixed.in_set(AiSet))?;
         // Earlier fixed systems can spawn agents, so reserve for the configured roster.
         app.add_fixed_tick_gate(|world| {
-            world
-                .get_resource::<AiRuntime>()
-                .is_none_or(|rt| rt.reserve_delivery(rt.kernel.config().max_agents).is_ok())
+            world.get_resource::<AiRuntime>().is_none_or(|rt| {
+                rt.fault().is_some()
+                    || !matches!(
+                        rt.check_step(rt.kernel.config().max_agents),
+                        Err(AiError::SnapshotPoolExhausted | AiError::DeferredCapacity)
+                    )
+            })
         });
         #[cfg(feature = "cooked")]
         if app.world().contains_resource::<nara_asset::AssetServer>() {
@@ -104,31 +108,39 @@ fn fixed(
         }
         return Ok(());
     };
-    let generation = gen_id.map_or(0, |g| g.get());
-    if generation != rt.generation {
-        rt.generation = generation;
-        rt.trace.clear();
-        *source = Default::default();
-    }
     let digest = rt.published.as_ref().map_or_else(
         || source.summary(None, Some(0)).summary.digest,
         |p| p.snapshot_digest(),
     );
     let _fp = verim::fp_guard::DeterministicFpGuard::enter();
     let result = (|| {
-        if let Some(e) = rt.fault() {
-            return Err(e.clone());
+        let agents_max = rt.kernel.config().max_agents;
+        let reserved = rt.reserve_step(agents_max)?;
+        let generation = gen_id.map_or(0, |g| g.get());
+        if generation != rt.generation {
+            rt.generation = generation;
+            rt.trace.clear();
+            *source = Default::default();
         }
-        rt.reserve_snapshot()?;
         rt.sync_agents(agents.iter().copied())?;
         // Only the ECS bridge owns the despawn race. Direct admission stays strict.
         inputs
             .feedback
             .retain(|(cb, _)| rt.kernel.contains_agent(cb.key.agent));
-        rt.step(krisix::tick::Tick(time.tick()), &*view, &mut inputs)
+        rt.step_reserved(
+            reserved,
+            krisix::tick::Tick(time.tick()),
+            &view,
+            &mut inputs,
+        )
     })();
     match result {
         Ok(snapshot) => *source = snapshot,
+        Err(e @ (AiError::SnapshotPoolExhausted | AiError::DeferredCapacity))
+            if rt.fault().is_none() =>
+        {
+            return Err(BevyError::error(e));
+        }
         Err(e) => {
             rt.clear_ready_effects();
             *source = AiObserveSnapshotSource::faulted(time.tick(), digest)

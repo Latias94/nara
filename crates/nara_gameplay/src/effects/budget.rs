@@ -44,15 +44,15 @@ impl Expansion {
     }
 
     fn check_scheduled(self, limits: GameplayLimits) -> Result<(), GameplayError> {
-        sim::limit(
+        bound(
             "periodic mutations",
-            limits.max_mutations_per_tick / 2,
             self.periodic,
+            limits.max_mutations_per_tick / 2,
         )?;
-        sim::limit(
+        bound(
             "expiration and periodic mutations",
-            limits.max_mutations_per_tick,
             self.expiry.saturating_add(self.periodic),
+            limits.max_mutations_per_tick,
         )
     }
 }
@@ -152,10 +152,10 @@ impl<'a> Costs<'a> {
                 cost.apply = cost.apply.saturating_add(apply);
             } else {
                 if spec.duration == EffectDuration::Infinite && !spec.on_expire.is_empty() {
-                    sim::limit(
+                    bound(
                         "removal mutations",
-                        GameplayLimits::MAX.max_mutations_per_tick,
                         change.saturating_add(cost.apply),
+                        GameplayLimits::MAX.max_mutations_per_tick,
                     )?;
                 }
                 cost = cost.persistent(spec, change);
@@ -180,10 +180,10 @@ pub(crate) fn validate_expansions(catalog: &GameplayCatalogSpec) -> Result<(), G
     for spec in &catalog.effects {
         let cost = costs.expansion(catalog, spec)?;
         if spec.duration == EffectDuration::Instant {
-            sim::limit(
+            bound(
                 "instant mutations",
-                GameplayLimits::MAX.max_mutations_per_tick,
                 cost.apply,
+                GameplayLimits::MAX.max_mutations_per_tick,
             )?;
         }
         cost.check_scheduled(GameplayLimits::MAX)?;
@@ -220,8 +220,8 @@ pub(crate) fn check_pending(
             cost.records = cost.records.saturating_sub(instance_records(spec));
             total.add(cost);
             total.check_scheduled(limits)?;
-            sim::limit("state records", limits.max_records, total.records)?;
-            sim::limit("active modifiers", limits.max_records, total.modifiers)?;
+            bound("state records", total.records, limits.max_records)?;
+            bound("active modifiers", total.modifiers, limits.max_records)?;
         }
     }
     Ok(())

@@ -60,28 +60,13 @@ fn template<'a>(
         })
 }
 
-pub(crate) fn press(
+fn manual(
+    index: &input_buffer::InputIndex,
     state: &GameplayState,
+    plan: &mut InteractionPlan,
     actor: ActorKey,
-    action: &ActionId,
-) -> Option<InputToken> {
-    state
-        .input
-        .seats
-        .iter()
-        .filter(|(seat, _)| state.input.seat_bindings.get(seat) == Some(&actor))
-        .flat_map(|(_, queue)| queue)
-        .filter(|i| {
-            i.actor == actor
-                && i.action_id == *action
-                && i.phase == GameplayInputPhase::Started
-                && i.expires_at > state.actors[&actor].clock.tick
-        })
-        .map(|i| i.token)
-        .min()
-}
-
-fn manual(state: &GameplayState, plan: &mut InteractionPlan, actor: ActorKey, focus: Focus<'_>) {
+    focus: Focus<'_>,
+) {
     let Focus { spec, target, .. } = focus;
     let action = &spec.action_id;
     let required_ticks = TickSpan(if spec.mode == InteractionMode::Hold {
@@ -92,13 +77,14 @@ fn manual(state: &GameplayState, plan: &mut InteractionPlan, actor: ActorKey, fo
     let mut held_ticks = TickSpan(0);
     let mut trigger = false;
     if spec.mode == InteractionMode::Press {
-        trigger = press(state, actor, action).is_some();
-    } else if let Some((&seat, _)) = state.input.seat_bindings.iter().find(|(seat, bound)| {
-        let k = (**seat, action.clone());
-        **bound == actor
-            && state.input.held.contains_key(&k)
-            && !plan.next.release_latches.contains(&k)
-    }) {
+        if let Some(press) = index.press(state, actor, action) {
+            plan.presses.insert((actor, target), press);
+            trigger = true;
+        }
+    } else if let Some(seat) = index
+        .held(actor, action)
+        .find(|seat| !plan.next.release_latches.contains(&(*seat, action.clone())))
+    {
         let old = state.interactions.holds.get(&seat).filter(|h| {
             h.actor == actor
                 && h.target == target
@@ -130,7 +116,6 @@ fn manual(state: &GameplayState, plan: &mut InteractionPlan, actor: ActorKey, fo
         prompt_key: spec.prompt_key.clone(),
         held_ticks,
         required_ticks,
-        cooldown_remaining: TickSpan(0),
         enabled: true,
     });
     if trigger {
@@ -143,16 +128,24 @@ pub fn plan_interactions(
     state: &GameplayState,
     frame: &InteractionFrame,
 ) -> Result<InteractionPlan, GameplayError> {
-    sim::validate_binding(catalog, state)?;
-    sim::limit(
+    check_binding(&state.binding, catalog)?;
+    plan_indexed(catalog, state, frame, &input_buffer::InputIndex::new(state))
+}
+pub(crate) fn plan_indexed(
+    catalog: &GameplayCatalogAsset,
+    state: &GameplayState,
+    frame: &InteractionFrame,
+    index: &input_buffer::InputIndex,
+) -> Result<InteractionPlan, GameplayError> {
+    bound(
         "interaction candidates",
-        GameplayLimits::MAX.max_interaction_candidates,
         frame.candidates.len(),
+        GameplayLimits::MAX.max_interaction_candidates,
     )?;
-    sim::limit(
+    bound(
         "interaction actors",
-        GameplayLimits::MAX.max_records,
         frame.actors.len(),
+        GameplayLimits::MAX.max_records,
     )?;
     let mut actors = BTreeMap::new();
     for projection in &frame.actors {
@@ -190,10 +183,10 @@ pub fn plan_interactions(
         let start = by_x.partition_point(|(actor, _)| x(actor) < min);
         let end = by_x.partition_point(|(actor, _)| x(actor) <= max);
         pairs += end - start;
-        sim::limit(
+        bound(
             "interaction pairs",
-            GameplayLimits::MAX.max_collision_pairs,
             pairs,
+            GameplayLimits::MAX.max_collision_pairs,
         )?;
         for (_, matches) in &mut by_x[start..end] {
             matches.push((target, candidate, spec));
@@ -237,10 +230,10 @@ pub fn plan_interactions(
                 .previous_inside
                 .get(&(actor, target))
                 .filter(|v| v.template == spec.id);
-            sim::limit(
+            bound(
                 "inside interactions",
-                GameplayLimits::MAX.max_records,
                 plan.next.previous_inside.len() + 1,
+                GameplayLimits::MAX.max_records,
             )?;
             let inside = plan
                 .next
@@ -290,7 +283,7 @@ pub fn plan_interactions(
             }
         }
         if let Some(focus) = best {
-            manual(state, &mut plan, actor, focus);
+            manual(index, state, &mut plan, actor, focus);
         }
     }
     for (&(actor, target), previous) in &state.interactions.previous_inside {
@@ -308,21 +301,18 @@ pub fn plan_interactions(
     // Resolve competing triggers after every actor has sampled the same snapshot.
     plan.triggered.sort_unstable();
     let mut claimed = BTreeSet::new();
+    let mut losers = BTreeSet::new();
+    let mut lost_holds = BTreeSet::new();
     for (actor, target, id) in std::mem::take(&mut plan.triggered) {
         let spec = template(catalog, &id)?;
         let key = key(actor, target, spec);
         if (spec.one_shot || spec.cooldown.0 != 0) && !claimed.insert(key) {
-            plan.prompts
-                .retain(|p| p.actor != actor || p.target != target);
+            losers.insert((actor, target));
             if spec.mode == InteractionMode::Hold {
-                plan.next.release_latches.retain(|(seat, action)| {
-                    state.input.seat_bindings.get(seat) != Some(&actor)
-                        || action != &spec.action_id
-                        || state
-                            .interactions
-                            .release_latches
-                            .contains(&(*seat, action.clone()))
-                });
+                lost_holds.insert((actor, spec.action_id.clone()));
+            }
+            if spec.mode == InteractionMode::Press {
+                plan.presses.remove(&(actor, target));
             }
             continue;
         }
@@ -344,14 +334,26 @@ pub fn plan_interactions(
             .contains(&key(actor, target, spec))
     };
     plan.next.holds.retain(|_, h| !consumed(h.actor, h.target));
-    for prompt in &mut plan.prompts {
+    plan.next.release_latches.retain(|k| {
+        state.interactions.release_latches.contains(k)
+            || !state
+                .input
+                .seat_bindings
+                .get(&k.0)
+                .is_some_and(|&actor| lost_holds.contains(&(actor, k.1.clone())))
+    });
+    plan.prompts.retain_mut(|prompt| {
+        if losers.contains(&(prompt.actor, prompt.target)) {
+            return false;
+        }
         if consumed(prompt.actor, prompt.target) {
             prompt.enabled = false;
             if prompt.held_ticks < prompt.required_ticks {
                 prompt.held_ticks = TickSpan(0);
             }
         }
-    }
+        true
+    });
     Ok(plan)
 }
 #[cfg(test)]
@@ -469,6 +471,50 @@ mod tests {
             assert_eq!(actual, expected);
         }
     }
+    #[test]
+    fn combat_and_interaction_spend_distinct_tokens_in_ingestion_order() {
+        let mut catalog = sample_catalog_asset();
+        let mut state = sample_gameplay_state();
+        let actor = *state.actors.keys().next().unwrap();
+        let spec = &mut catalog.spec.interactables[0];
+        spec.mode = InteractionMode::Press;
+        spec.action_id = "attack".into();
+        let mut input = GameplayTickInput::default();
+        for seat in [2, 1, 0].map(InputSeatId::new) {
+            input.input.seat_bindings.push((seat, actor));
+            input.input.edges.push(GameplayInputEdge {
+                seat,
+                action_id: spec.action_id.clone(),
+                phase: GameplayInputPhase::Started,
+                value: GameplayValue::ONE,
+            });
+        }
+        input
+            .commands
+            .push(GameplayCommand::Transition(TransitionRequest {
+                actor,
+                ability_id: "strike".into(),
+                input_token: Some(state.input.next_token),
+            }));
+        input.interaction.actors.push(InteractionActor {
+            actor,
+            position: Position3::default(),
+            facing: FacingQ15::new(1, 0, 0).unwrap(),
+        });
+        input.interaction.candidates.push(InteractionCandidate {
+            target: actor.entity,
+            template: spec.id.clone(),
+            volume: spec.volume,
+            enabled: true,
+        });
+        step_tick(&catalog, &mut state, &input).unwrap();
+        assert!(state.actors[&actor].combat.active_attack.is_some());
+        assert_eq!(state.interactions.consumed_one_shots.len(), 1);
+        assert_eq!(state.input.seats[&InputSeatId::new(0)].len(), 1);
+        assert!(state.input.seats[&InputSeatId::new(1)].is_empty());
+        assert!(state.input.seats[&InputSeatId::new(2)].is_empty());
+    }
+
     #[test]
     fn per_actor_press_spends_the_winning_token_once() {
         let mut catalog = sample_catalog_asset();

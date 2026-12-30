@@ -82,25 +82,27 @@ impl Search {
                 },
             );
         }
-        // Streamed grids only need a temporary directory for allocating queries.
-        let cardinal = (!options.diagonal && grid.topology() != GridTopology::Square4)
-            .then(|| cardinal_view(grid));
-        let grid = cardinal.as_ref().unwrap_or(grid);
         let find = match self {
             Self::Astar => ChunkedGrid::find_path_astar,
             Self::Jps => ChunkedGrid::find_path_jps,
         };
         // Size for short local paths first. A distant resident region must not
         // force the allocation of its entire search space on every query.
-        let mut capacity = 256;
+        thread_local! {
+            static WORK: std::cell::RefCell<(usize, GridScratch)> = std::cell::RefCell::new((256, GridScratch::with_capacity(256)));
+        }
         let rule = AreaMaskRule(filter(options.area_mask));
-        let path = loop {
-            let mut scratch = GridScratch::with_capacity(capacity);
-            match find(grid, start, goal, &rule, options.options(), &mut scratch) {
-                Err(GridError::ScratchTooSmall) => capacity *= 2,
-                result => break result.ok().flatten(),
+        let path = WORK.with_borrow_mut(|(capacity, scratch)| {
+            loop {
+                match find(grid, start, goal, &rule, options.options(), scratch) {
+                    Err(GridError::ScratchTooSmall) => {
+                        *capacity = capacity.checked_mul(2)?;
+                        *scratch = GridScratch::with_capacity(*capacity);
+                    }
+                    result => break result.ok().flatten(),
+                }
             }
-        }?;
+        })?;
         Some(PartitionedGridPath2d {
             cells: path.cells,
             total_cost: path.total_cost,
@@ -190,8 +192,47 @@ impl GridNav2d {
         search: Search,
     ) -> Result<Option<PathStats>, GridError> {
         out.clear();
+        if !self.layout.contains(start) || !self.layout.contains(goal) {
+            if options.max_expansions == 0 {
+                return Err(GridError::InvalidBudget);
+            }
+            return Ok(None);
+        }
+        // Vec's in-place collect reuses the allocation for equal-sized, equally
+        // aligned cells on the pinned toolchain. Gate B measures both conversions.
+        let mut cells = std::mem::take(out)
+            .into_iter()
+            .map(GridCell::graph)
+            .collect();
+        let result = search.path_into(
+            self.search_grid(options),
+            start.graph(),
+            goal.graph(),
+            options,
+            scratch,
+            &mut cells,
+        );
+        *out = cells.into_iter().map(GridCell::local).collect();
+        result
+    }
+}
+impl Search {
+    pub(super) fn path_into(
+        self,
+        grid: &ChunkedGrid,
+        start: GlobalGridCell,
+        goal: GlobalGridCell,
+        options: GridPathOptions,
+        scratch: &mut GridScratch,
+        out: &mut Vec<GlobalGridCell>,
+    ) -> Result<Option<PathStats>, GridError> {
+        out.clear();
         if options.max_expansions == 0 {
-            if start != goal || !self.is_walkable(start, options.area_mask) {
+            if start != goal
+                || !grid
+                    .get_cell(start)
+                    .is_some_and(|v| v.is_passable(options.area_mask))
+            {
                 return Err(GridError::InvalidBudget);
             }
             if out.capacity() == 0 {
@@ -200,32 +241,22 @@ impl GridNav2d {
             out.push(start);
             return Ok(Some(PathStats::default()));
         }
-        if !self.layout.contains(start) || !self.layout.contains(goal) {
-            return Ok(None);
-        }
-        let find = match search {
-            Search::Astar => ChunkedGrid::find_path_astar_into,
-            Search::Jps => ChunkedGrid::find_path_jps_into,
+        let find = match self {
+            Self::Astar => ChunkedGrid::find_path_astar_into,
+            Self::Jps => ChunkedGrid::find_path_jps_into,
         };
-        // Vec's in-place collect reuses the allocation for equal-sized, equally
-        // aligned cells on the pinned toolchain. Gate B measures both conversions.
-        let mut cells = std::mem::take(out)
-            .into_iter()
-            .map(GridCell::graph)
-            .collect();
         let result = find(
-            self.search_grid(options),
-            start.graph(),
-            goal.graph(),
+            grid,
+            start,
+            goal,
             &AreaMaskRule(filter(options.area_mask)),
             options.options(),
             scratch,
-            &mut cells,
+            out,
         );
         if result.is_err() {
-            cells.clear();
+            out.clear();
         }
-        *out = cells.into_iter().map(GridCell::local).collect();
         Ok(result?.map(|mut stats| {
             stats.expansions = stats.expansions.saturating_sub(1);
             stats

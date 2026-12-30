@@ -301,16 +301,36 @@ impl TiledNavMesh3d {
                         .is_none_or(|t| t.obstacle_revision >= *revision)
                 })
     }
+    // A wider halo can expose already settled obstacles to additional tiles.
+    pub(super) fn expand_obstacle_coverage(&mut self) {
+        if self.obstacles.active.is_empty() {
+            return;
+        }
+        self.obstacles.revision += 1;
+        let changes = self
+            .obstacles
+            .active
+            .values_mut()
+            .map(|(obstacle, revision, _)| {
+                *revision = self.obstacles.revision;
+                obstacle.bounds()
+            })
+            .collect();
+        self.queue_obstacle_changes(changes);
+    }
     pub(super) fn track_obstacles(
         &mut self,
         epsilon: f32,
         obstacles: impl Iterator<Item = SourceObstacle>,
     ) {
-        let mut touched = BTreeMap::new();
-        for rect in self
+        let changes = self
             .obstacles
-            .update(self.source_config, epsilon, obstacles)
-        {
+            .update(self.source_config, epsilon, obstacles);
+        self.queue_obstacle_changes(changes);
+    }
+    fn queue_obstacle_changes(&mut self, changes: Vec<SourceBounds>) {
+        let mut touched = BTreeMap::new();
+        for rect in changes {
             let Some(range) = overlap(self.source_config, rect) else {
                 continue;
             };

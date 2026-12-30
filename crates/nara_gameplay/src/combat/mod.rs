@@ -1,5 +1,5 @@
 pub(crate) mod hits;
-mod timeline;
+pub(crate) mod timeline;
 mod transition;
 
 pub use hits::{resolve_hits, retire_sweeps_through, sample_hits, sample_with_frozen};

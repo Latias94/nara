@@ -6,10 +6,7 @@
 //! Persistent modifiers are defined by the saved effect instances and the bound catalog.
 mod digest;
 mod records;
-use crate::{
-    rollback::validation::{self, bound},
-    *,
-};
+use crate::{rollback::validation, *};
 use nara_reflect::SchemaValue;
 pub use records::*;
 use std::num::NonZeroU32;
@@ -292,7 +289,7 @@ pub fn restore_snapshot(
         rules_version: saved.rules_version,
         catalog_digest: saved.catalog_digest,
     };
-    validation::check_binding(&binding, catalog)?;
+    check_binding(&binding, catalog)?;
     snapshot.validate_records()?;
     let tick = SimTick(snapshot.sim_tick);
     let next = EffectInstanceId(snapshot.next_effect_instance);

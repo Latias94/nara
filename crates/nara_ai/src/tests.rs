@@ -533,6 +533,13 @@ mod htn {
     use super::*;
     use krisix_htn::prelude::*;
     fn domain(action: u16, target: TargetKey) -> Arc<CompiledDomain<'static>> {
+        domain_with_default(action, target, false)
+    }
+    fn domain_with_default(
+        action: u16,
+        target: TargetKey,
+        default: bool,
+    ) -> Arc<CompiledDomain<'static>> {
         let task = TaskDef::Primitive {
             action: ActionId(action),
             default_target: target,
@@ -548,7 +555,7 @@ mod htn {
             CompiledDomain::bind_owned(DomainSpec {
                 facts: &[FactDef {
                     kind: FactKind::Bool,
-                    default: FactValue::Bool(false),
+                    default: FactValue::Bool(default),
                 }],
                 tasks: &[task],
                 methods: &[],
@@ -698,6 +705,38 @@ mod htn {
             check(slot, slot, TargetKey::None, bad),
             Err(AiError::InvalidTarget(ActionId(0)))
         );
+    }
+    #[test]
+    fn empty_planner_config_is_part_of_checkpoint_identity() {
+        let make = |max_depth, default| {
+            let mut rt = simple();
+            rt.configure_htn(
+                domain_with_default(0, TargetKey::None, default),
+                PlannerLimits {
+                    max_depth,
+                    max_frames: 8,
+                    max_facts: 1,
+                    max_expansions: 16,
+                    max_plan_steps: 4,
+                    max_undo_entries: 4,
+                },
+            )
+            .unwrap();
+            rt.capture().unwrap();
+            rt
+        };
+        let src = make(4, false);
+        let portable = AiSnapshot::capture(&src).unwrap();
+        for mut dst in [simple(), make(5, false), make(4, true)] {
+            let before = dst.checkpoint().unwrap();
+            assert_ne!(
+                before.simulation_digest(),
+                src.checkpoint().unwrap().simulation_digest()
+            );
+            assert_eq!(portable.restore(&mut dst), Err(AiError::InvalidSnapshot));
+            assert!(Arc::ptr_eq(&before, &dst.checkpoint().unwrap()));
+        }
+        portable.restore(&mut make(4, false)).unwrap();
     }
     fn start(r: &mut AiRuntime) {
         let id = AgentId(1);
@@ -2080,14 +2119,15 @@ fn deferred_anchors_share_history_and_prune_by_tick() {
     let mut pins = Vec::new();
     for tick in 2..=1024 {
         edge.tick = Tick(tick);
-        let lease = rt.capture_with_edges(&[edge]).unwrap();
+        let reserved = rt.take_lease().unwrap();
+        let lease = rt.capture_with_edges(reserved, &[edge]).unwrap();
         if [8, 64, 256, 1024].contains(&tick) {
             pins.push(lease);
         }
     }
     let digest = pins[0].simulation_digest();
     assert_eq!(
-        rt.reserve_delivery(AiRuntime::MAX_DEFERRED_EFFECTS),
+        rt.check_step(AiRuntime::MAX_DEFERRED_EFFECTS),
         Err(AiError::DeferredCapacity)
     );
     for (lease, count) in pins.iter().zip([8, 64, 256, 1024]) {
@@ -2233,4 +2273,38 @@ fn portable_restore_rejects_checksummed_deferred_tick_beyond_core() {
     let before = target.checkpoint().unwrap();
     assert_eq!(bad.restore(&mut target), Err(AiError::InvalidSnapshot));
     assert!(Arc::ptr_eq(&before, &target.checkpoint().unwrap()));
+}
+
+#[test]
+fn ecs_retries_same_tick_after_snapshot_pressure() {
+    let mut app = nara_app::App::new();
+    app.add_plugin(AiPlugin).unwrap();
+    let rt = runtime(1, 2, ActionDeliveryPolicy::Continuous);
+    let pin = rt.checkpoint().unwrap();
+    app.insert_resource(rt).unwrap();
+    app.world_mut().unwrap().spawn(agent(1));
+    let dt = std::time::Duration::from_millis(16);
+    assert_eq!(app.step_fixed(dt).unwrap().status.fixed_steps, 1);
+    assert!(app.step_fixed(dt).unwrap().status.simulation_paused);
+    assert_eq!(app.capture_fixed_clock().unwrap().time().tick(), 1);
+    assert!(app.world().resource::<AiRuntime>().fault().is_none());
+    drop(pin);
+    assert_eq!(app.step_fixed(dt).unwrap().status.fixed_steps, 1);
+    assert_eq!(app.capture_fixed_clock().unwrap().time().tick(), 2);
+}
+#[test]
+fn portable_restore_rejects_target_deferred_overflow_atomically() {
+    let policy = [ActionDeliveryPolicy::DeferredUntilSettlement];
+    let mut src = limited(&policy, 2).unwrap();
+    src.sync_agents([agent(1)]).unwrap();
+    step(&mut src, 1);
+    src.sync_agents([agent(2)]).unwrap();
+    step(&mut src, 2);
+    assert_eq!(src.pending_deferred_effects(), 2);
+    let snap = AiSnapshot::capture(&src).unwrap();
+    let mut dst = limited(&policy, 1).unwrap();
+    let before = dst.checkpoint().unwrap();
+    assert_eq!(snap.restore(&mut dst), Err(AiError::DeferredCapacity));
+    assert!(Arc::ptr_eq(&before, &dst.checkpoint().unwrap()));
+    assert_eq!(dst.pending_deferred_effects(), 0);
 }

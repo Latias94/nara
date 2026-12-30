@@ -543,3 +543,74 @@ fn gridmap_hex_tiles_bake_beyond_cartesian_chunk_bounds() {
         assert!(baker.bake(CENTER, request).unwrap().is_some());
     }
 }
+
+#[test]
+fn gridmap_zero_border_carves_across_the_seam_for_positive_radius() {
+    use nara_gridmap_3d::{GridCellCoord as P, prelude::*};
+    use nara_nav_bake::{GridMapNavSnapshot, GridMapNavTileBaker};
+    let mut map = GridMap3d::default();
+    let id = PaletteId::new(1).unwrap();
+    map.insert_palette_entry(GridPaletteEntry::new(id, "floor", GridBlockShape::Solid))
+        .unwrap();
+    GridMap3dPatch::new()
+        .fill_box(
+            &map,
+            P::new(0, 0, 0),
+            P::new(15, 0, 7),
+            GridCellValue::new(id),
+        )
+        .unwrap()
+        .apply(&mut map)
+        .unwrap();
+    let settings = NavBake3dSettings {
+        agent_radius: 0.375,
+        ..Default::default()
+    };
+    let baker =
+        GridMapNavTileBaker::new(GridMapNavSnapshot::from_map(&map).unwrap().into(), settings)
+            .unwrap();
+    let mut grid = TiledNavMesh3d::new(NavTileConfig {
+        tile_size: 8.,
+        tile_border: 0.,
+        ..Default::default()
+    })
+    .unwrap()
+    .with_baker(baker);
+    assert_eq!(grid.config().tile_border, 0.75);
+    let east = NavTileCoord::new(1, 0);
+    grid.mark_dirty(CENTER).unwrap();
+    grid.mark_dirty(east).unwrap();
+    let mut app = deterministic_app();
+    app.insert_resource(grid).unwrap();
+    let step = Duration::from_millis(16);
+    app.step_fixed_simulation(step).unwrap();
+    let grid = app.world().resource::<TiledNavMesh3d>();
+    let generation = grid.tile_generation(east).unwrap();
+    let probe = Vec3::new(8.06, 1., 4.);
+    assert!(grid.find_nearest_point(probe, 0.1).is_some());
+    // The box ends at x=7.95. Only its clearance overlaps the east tile.
+    let obstacle = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Transform::from_translation(Vec3::new(7.85, 1.5, 4.)),
+            NavObstacle3d {
+                shape: NavObstacleShape3d::Box {
+                    half_extents: Vec3::new(0.1, 1., 1.),
+                },
+                carve: true,
+                padding: 0.,
+                ..Default::default()
+            },
+        ))
+        .id();
+    app.step_fixed_simulation(step).unwrap();
+    let grid = app.world().resource::<TiledNavMesh3d>();
+    assert!(grid.tile_generation(east).unwrap() > generation);
+    assert!(grid.find_nearest_point(probe, 0.1).is_none());
+    app.world_mut().unwrap().despawn(obstacle);
+    app.step_fixed_simulation(step).unwrap();
+    let grid = app.world().resource::<TiledNavMesh3d>();
+    assert!(grid.find_nearest_point(probe, 0.1).is_some());
+    assert_eq!(app.world().resource::<TiledNavMeshStats>().failed_bakes, 0);
+}

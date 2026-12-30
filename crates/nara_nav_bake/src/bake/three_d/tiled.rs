@@ -8,6 +8,30 @@ use nara_nav::{
 };
 use std::sync::Arc;
 
+impl NavBake3dSettings {
+    // Hodox fits integral cells to the tile and erodes by whole voxels, with
+    // three additional contour cells. Round outward at both conversions.
+    pub(super) fn tile_border(self, size: f32, guard_cells: f64) -> f32 {
+        let cell = (self.sampling_radius() / 3.).min(size / 4.);
+        let size = f64::from(size);
+        let spacing = size / (size / f64::from(cell)).round();
+        let radius = f64::from(self.agent_radius);
+        let cells = (radius / spacing).ceil();
+        let guard = if cells * spacing < radius {
+            guard_cells + 1.
+        } else {
+            guard_cells
+        };
+        let exact = (cells + guard) * spacing;
+        let rounded = exact as f32;
+        if f64::from(rounded) < exact {
+            rounded.next_up()
+        } else {
+            rounded
+        }
+    }
+}
+
 struct Obstacle(NavTileObstacle);
 impl VoxelObstacle3d for Obstacle {
     fn bounds(&self) -> Aabb<3> {
@@ -66,7 +90,7 @@ impl RerecastTileBaker {
             Arc::new(TiledBaker3d::new(source, settings, grid).map_err(bake_error)?)
         };
         // The outermost raster cell is a guard supplied by the immutable source.
-        let minimum = (baker.required_border() - baker.cell_size()) as f32;
+        let minimum = self.minimum_border(grid.tile_size as f32);
         if !border.is_finite() || border < minimum {
             return Err(NavBakeError::TileBorder { minimum });
         }
@@ -103,6 +127,14 @@ fn tile_asset(bundle: CookedBundle3d) -> Result<NavMeshTile3d, NavBakeError> {
     Ok(NavMeshTile3d::new(NavMesh3dAsset::from_bundle(bundle)?))
 }
 impl NavTileBaker for RerecastTileBaker {
+    fn minimum_border(&self, size: f32) -> f32 {
+        // The immutable indexed surface supplies the outer guard cell.
+        self.settings.tile_border(size, 2.)
+    }
+    fn border_error(&self, minimum: f32) -> Option<NavTileBakeError> {
+        Some(NavBakeError::TileBorder { minimum }.into())
+    }
+
     fn bake(
         &self,
         coord: NavTileCoord,

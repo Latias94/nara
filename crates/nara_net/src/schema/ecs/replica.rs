@@ -1,14 +1,12 @@
 //! Stage every fallible edit, including spatial promotion, before ECS publication.
 use super::*;
-use crate::rooms::CutQueue;
+use crate::rooms::VerifiedCut;
 use nara_core::Affine3A;
 use nara_ecs::{ChildOf, Children};
 use nara_scene_data::spatial::{
     RenderOrder2d, SpatialAffineOverride, hierarchy_into, is_origin_exempt,
 };
-use reelback_core::{
-    ConfirmationCutTracker, EntityMap, EntityResolver, QuarantineTable, ScopeEpochTracker,
-};
+use reelback_core::{EntityMap, EntityResolver, QuarantineTable, ScopeEpochTracker};
 use std::{collections::HashSet, sync::Arc};
 
 #[derive(Component)]
@@ -41,7 +39,7 @@ pub struct ReplicaScope {
     epoch: u32,
     current: Rows,
     handles: EntityMap<Entity>,
-    latest: BTreeMap<NetworkEntityId, (u32, u64)>,
+    slots: IdentitySlots<(u32, u64)>,
     quarantine: QuarantineTable,
     promoted: BTreeMap<Entity, BTreeSet<ComponentId>>,
 }
@@ -56,7 +54,7 @@ impl ReplicaScope {
             epoch: 0,
             current: BTreeMap::new(),
             handles: EntityMap::new(),
-            latest: BTreeMap::new(),
+            slots: Default::default(),
             quarantine: QuarantineTable::new(),
             promoted: BTreeMap::new(),
         }
@@ -88,26 +86,25 @@ impl ReplicaScope {
         parts: &[AuthorityCutV1],
         epochs: &ScopeEpochTracker,
     ) -> Result<ProjectionChanges, NetError> {
-        let first = parts.first().ok_or(NetError::Malformed("missing cut"))?;
+        self.apply_verified(world, VerifiedCut::verify(parts, epochs)?)
+    }
+    pub fn apply_verified(
+        &mut self,
+        world: &mut World,
+        verified: VerifiedCut<'_>,
+    ) -> Result<ProjectionChanges, NetError> {
+        let complete = verified.parts();
+        let first = &complete[0];
         if first.scope != self.scope
             || self.tick.is_some_and(|t| t >= first.tick)
             || first.required_structural_epoch < self.epoch
-            || parts.len() != usize::from(first.expected_parts)
         {
             return Err(NetError::Malformed("stale or incomplete cut"));
         }
-        let mut queue = CutQueue::default();
-        for part in parts {
-            queue.insert(part.clone())?;
-        }
-        let complete = queue
-            .materialize(
-                first.tick,
-                self.scope,
-                epochs,
-                &mut ConfirmationCutTracker::new(),
-            )
-            .ok_or(NetError::Malformed("cut not materialized"))?;
+        self.slots.check(
+            first.required_structural_epoch,
+            first.members.iter().copied(),
+        )?;
         let mut rows = Rows::new();
         for &key in &first.members {
             rows.insert(key, Row::default());
@@ -118,9 +115,13 @@ impl ReplicaScope {
             let identity = (key.spawn_incarnation, e.spawn_gen);
             if e.view != ViewMask::ALL
                 || e.revision == 0
-                || self.latest.get(&key.network_id).is_some_and(|&last| {
-                    identity < last || identity == last && !self.current.contains_key(&key)
-                })
+                || self
+                    .slots
+                    .generations
+                    .get(&key.network_id)
+                    .is_some_and(|&last| {
+                        identity < last || identity == last && !self.current.contains_key(&key)
+                    })
             {
                 return Err(NetError::Malformed(
                     "partial view or stale replica generation",
@@ -186,7 +187,8 @@ impl ReplicaScope {
         }
         self.commit(world, &rows, edits);
         for (&k, row) in &rows {
-            self.latest
+            self.slots
+                .generations
                 .insert(k.network_id, (k.spawn_incarnation, row.spawn_gen));
         }
         self.tick = Some(first.tick);
@@ -196,6 +198,23 @@ impl ReplicaScope {
         Ok(changes)
     }
 
+    /// Release vacant slots only at an explicitly confirmed structural barrier.
+    /// Settle before applying the first cut in the new epoch. Once that epoch
+    /// has admitted IDs, its own vacancies must keep their replay protection.
+    /// Quarantined handles still own their previous generation until reclaim.
+    pub fn settle_epoch(&mut self, epochs: &ScopeEpochTracker) -> Result<(), NetError> {
+        let epoch = epochs.epoch(self.scope);
+        if epoch <= self.epoch {
+            return Err(NetError::Malformed("stale structural barrier"));
+        }
+        self.slots.settle(
+            epoch,
+            self.current
+                .keys()
+                .copied()
+                .chain(self.quarantine.iter().map(|(key, _)| key)),
+        )
+    }
     /// Use the minimum of committed and the oldest still referenced tick.
     pub fn reclaim(
         &mut self,

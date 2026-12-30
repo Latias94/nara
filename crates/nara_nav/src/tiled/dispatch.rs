@@ -54,6 +54,29 @@ pub trait NavTileBaker: Send + Sync + 'static {
         request: NavTileBakeRequest,
     ) -> Result<Option<NavMeshTile3d>, NavTileBakeError>;
 
+    /// Dispatch has already admitted the grid margin and selected obstacles.
+    /// Use that exact margin even if subtracting rounded world coordinates would
+    /// produce a slightly different tile size. Standalone callers use bake.
+    fn bake_prepared(
+        &self,
+        coord: NavTileCoord,
+        request: NavTileBakeRequest,
+    ) -> Result<Option<NavMeshTile3d>, NavTileBakeError> {
+        self.bake(coord, request)
+    }
+
+    /// Minimum source and obstacle halo in world units for this tile spacing.
+    /// Implementations must return a finite nonnegative value.
+    fn minimum_border(&self, _tile_size: f32) -> f32 {
+        0.
+    }
+
+    /// Bakers with a fixed source envelope can reject an insufficient authored
+    /// margin instead of widening it. Dispatch preserves the typed diagnostic.
+    fn border_error(&self, _minimum: f32) -> Option<NavTileBakeError> {
+        None
+    }
+
     /// Clearance above a surface that pending obstacles can block before a bake publishes.
     fn obstacle_clearance_height(&self) -> f32 {
         0.0
@@ -248,10 +271,10 @@ impl Plugin for TiledNavMesh3dPlugin {
                     .in_set(Nav3dUpdateSet),
             )?;
         if let Some(baker) = &self.baker {
-            app.world_mut()?
-                .resource_mut::<TiledNavMesh3d>()
-                .baker
-                .get_or_insert_with(|| BakeSource(Arc::clone(baker)));
+            let mut grid = app.world_mut()?.resource_mut::<TiledNavMesh3d>();
+            if grid.baker.is_none() {
+                grid.install_baker(Arc::clone(baker));
+            }
         }
         if !app.has_plugin(Nav3dPlugin::declaration().id) {
             crate::install_steering(app)?;
@@ -261,7 +284,20 @@ impl Plugin for TiledNavMesh3dPlugin {
 }
 
 #[cfg_attr(feature = "rollback", derive(Clone))]
-pub(super) struct BakeSource(pub(super) Arc<dyn NavTileBaker>);
+pub(super) struct BakeSource(pub(super) Arc<dyn NavTileBaker>, pub(super) f32);
+impl BakeSource {
+    fn check(&self, margin: f32) -> Result<(), NavTileBakeError> {
+        if !self.1.is_finite() || self.1 < 0. {
+            return Err(NavTileError::InvalidConfig.into());
+        }
+        if margin < self.1
+            && let Some(error) = self.0.border_error(self.1)
+        {
+            return Err(error);
+        }
+        Ok(())
+    }
+}
 
 impl fmt::Debug for BakeSource {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -476,6 +512,15 @@ impl BakeState {
                     entry,
                     obstacle_revision: grid.obstacles.revision(),
                 };
+                if let Err(error) = grid
+                    .baker
+                    .as_ref()
+                    .expect("installed baker")
+                    .check(grid.source_config.tile_border)
+                {
+                    publish_bake::<FIXED>(grid, stats, &stamp, Err(error));
+                    continue;
+                }
                 let Some(bounds) = grid.source_config.tile_bounds(coord) else {
                     publish_bake::<FIXED>(
                         grid,
@@ -526,7 +571,7 @@ fn run_bake(
     request: NavTileBakeRequest,
 ) -> BakeResult {
     let _fp = hodox::verim::fp_guard::DeterministicFpGuard::enter();
-    catch_unwind(AssertUnwindSafe(|| baker.bake(coord, request)))
+    catch_unwind(AssertUnwindSafe(|| baker.bake_prepared(coord, request)))
         .unwrap_or(Err(NavTileBakeError::Panicked))
 }
 

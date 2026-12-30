@@ -628,3 +628,53 @@ fn bulk_modifier_changes_share_the_write_budget() {
     ));
     assert_eq!(state, before);
 }
+
+#[test]
+fn periodic_writes_and_refresh_reuse_the_modifier_index() {
+    use std::sync::Arc;
+    let (mut catalog, mut state, a, b) = setup();
+    catalog.spec.effects[0].modifiers.push(AttributeModifier {
+        attribute_id: "health".into(),
+        op: ModifierOp::Add,
+        value: GameplayValue::from_int_checked(-2).unwrap(),
+        priority: 0,
+    });
+    apply_effect(&catalog, &mut state, a, b, &"heal".into()).unwrap();
+    let index = state.actors[&b].attributes.aggregator.clone().unwrap();
+    for tick in 0..=1 {
+        step_tick(
+            &catalog,
+            &mut state,
+            &GameplayTickInput {
+                sim_tick: SimTick(tick),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(
+            &index,
+            state.actors[&b].attributes.aggregator.as_ref().unwrap()
+        ));
+    }
+    assert_eq!(
+        state.actors[&b].attributes.current[&"health".into()],
+        GameplayValue::from_int_checked(97).unwrap()
+    );
+    apply_effect(&catalog, &mut state, a, b, &"heal".into()).unwrap();
+    assert!(Arc::ptr_eq(
+        &index,
+        state.actors[&b].attributes.aggregator.as_ref().unwrap()
+    ));
+    #[cfg(feature = "rollback")]
+    {
+        let saved = capture_checkpoint(&state, &catalog).unwrap();
+        assert!(saved.state.actors[&b].attributes.aggregator.is_none());
+        let bytes = export_portable(&state, &catalog).unwrap();
+        let restored = import_portable(&bytes, &catalog).unwrap();
+        assert_eq!(
+            restored.actors[&b].attributes.aggregator.as_deref(),
+            Some(index.as_ref())
+        );
+        assert_eq!(restored, state);
+    }
+}

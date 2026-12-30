@@ -101,10 +101,10 @@ pub(crate) fn ingest_into(
                 .ok_or(GameplayError::Overflow)?,
         );
         let queue = buffer.seats.entry(edge.seat).or_default();
-        sim::limit(
+        bound(
             "buffer per seat",
-            GameplayLimits::MAX.max_buffer_per_seat,
             queue.len() + 1,
+            GameplayLimits::MAX.max_buffer_per_seat,
         )?;
         let token = buffer.next_token;
         sim::bump(&mut buffer.next_token.0)?;
@@ -213,4 +213,103 @@ impl CoyoteState {
         self.consumed = true;
         true
     }
+}
+
+/// Immutable selection for a tick. Commands may remove actors, so construct
+/// after commands. A transition can spend at most one token per actor.
+#[derive(Default)]
+pub(crate) struct InputIndex {
+    tokens: std::collections::BTreeMap<(ActorKey, InputToken), (InputSeatId, ActionId)>,
+    presses: std::collections::BTreeMap<(ActorKey, ActionId), Vec<(InputToken, InputSeatId)>>,
+    held: std::collections::BTreeMap<(ActorKey, ActionId), Vec<InputSeatId>>,
+}
+impl InputIndex {
+    pub fn new(state: &GameplayState) -> Self {
+        let mut index = Self::default();
+        for (&seat, queue) in &state.input.seats {
+            let Some(&actor) = state.input.seat_bindings.get(&seat) else {
+                continue;
+            };
+            let Some(a) = state.actors.get(&actor) else {
+                continue;
+            };
+            for i in queue {
+                if i.actor == actor
+                    && i.phase == GameplayInputPhase::Started
+                    && i.expires_at > a.clock.tick
+                {
+                    index
+                        .tokens
+                        .insert((actor, i.token), (seat, i.action_id.clone()));
+                    index
+                        .presses
+                        .entry((actor, i.action_id.clone()))
+                        .or_default()
+                        .push((i.token, seat));
+                }
+            }
+        }
+        for presses in index.presses.values_mut() {
+            presses.sort_unstable();
+        }
+        for (seat, action) in state.input.held.keys() {
+            if let Some(&actor) = state.input.seat_bindings.get(seat) {
+                index
+                    .held
+                    .entry((actor, action.clone()))
+                    .or_default()
+                    .push(*seat);
+            }
+        }
+        index
+    }
+    pub fn token(&self, actor: ActorKey, token: InputToken) -> Option<&(InputSeatId, ActionId)> {
+        self.tokens.get(&(actor, token))
+    }
+    pub fn press(
+        &self,
+        state: &GameplayState,
+        actor: ActorKey,
+        action: &ActionId,
+    ) -> Option<(InputSeatId, InputToken)> {
+        self.presses
+            .get(&(actor, action.clone()))?
+            .iter()
+            .find_map(|&(token, seat)| {
+                state
+                    .input
+                    .seats
+                    .get(&seat)?
+                    .iter()
+                    .any(|i| i.token == token)
+                    .then_some((seat, token))
+            })
+    }
+    pub fn held(
+        &self,
+        actor: ActorKey,
+        action: &ActionId,
+    ) -> impl Iterator<Item = InputSeatId> + '_ {
+        self.held
+            .get(&(actor, action.clone()))
+            .into_iter()
+            .flatten()
+            .copied()
+    }
+}
+
+pub(crate) fn consume_at(
+    buffer: &mut GameplayInputBuffer,
+    actor: ActorKey,
+    (seat, token): (InputSeatId, InputToken),
+) -> Result<BufferedIntent, GameplayError> {
+    let queue = buffer
+        .seats
+        .get_mut(&seat)
+        .ok_or(GameplayError::StaleRevision)?;
+    let i = queue
+        .iter()
+        .position(|i| i.actor == actor && i.token == token)
+        .ok_or(GameplayError::StaleRevision)?;
+    queue.remove(i).ok_or(GameplayError::StaleRevision)
 }

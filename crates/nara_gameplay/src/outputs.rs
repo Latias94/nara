@@ -55,7 +55,6 @@ pub struct InteractionPrompt {
     pub prompt_key: PromptKey,
     pub held_ticks: TickSpan,
     pub required_ticks: TickSpan,
-    pub cooldown_remaining: TickSpan,
     pub enabled: bool,
 }
 
@@ -77,6 +76,10 @@ pub struct HitBatch {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InteractionPlan {
+    pub(crate) presses: std::collections::BTreeMap<
+        (ActorKey, GameplayEntityKey),
+        (crate::InputSeatId, crate::InputToken),
+    >,
     pub next: InteractionState,
     pub prompts: Vec<InteractionPrompt>,
     pub triggered: Vec<(ActorKey, GameplayEntityKey, crate::InteractableTemplateId)>,
