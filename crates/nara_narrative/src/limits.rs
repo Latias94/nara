@@ -61,7 +61,7 @@ pub const MAX_CATALOG_RECORDS: usize = 256;
 
 /// Unified collection element cap across an entire [`crate::NarrativeSnapshot`], strictly
 /// matching `nara_reflect::DEFAULT_MAX_POSTCARD_ELEMENTS` (`65_536`).
-pub const MAX_SNAPSHOT_COLLECTION_ELEMENTS: usize = 65_536;
+pub const MAX_SNAPSHOT_COLLECTION_ELEMENTS: usize = nara_reflect::DEFAULT_MAX_POSTCARD_ELEMENTS;
 
 /// Default deterministic per-`step()` operation budget for [`crate::DialogueSession`].
 pub const DEFAULT_MAX_STEP_OPS: u32 = 256;
@@ -138,4 +138,60 @@ pub fn validate_text(value: &str, kind: &'static str) -> Result<(), NarrativeVal
         });
     }
     Ok(())
+}
+
+/// Cached quest contribution. All other live counts come from the current transaction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SnapshotElements(usize);
+
+impl SnapshotElements {
+    pub(crate) fn quest(state: &crate::QuestState) -> usize {
+        match state {
+            crate::QuestState::Active { progress, .. } => 1 + progress.len(),
+            _ => 1,
+        }
+    }
+
+    pub(crate) fn count<'a>(states: impl Iterator<Item = &'a crate::QuestState>) -> Self {
+        Self(states.map(Self::quest).sum())
+    }
+
+    pub(crate) fn total(self, board: usize, catalogs: usize, dialogue: usize) -> usize {
+        self.0
+            .saturating_add(board)
+            .saturating_add(catalogs)
+            .saturating_add(dialogue)
+    }
+
+    pub(crate) fn dialogue(
+        wait: &crate::DialogueWaitState,
+        pending: &[crate::PendingNarrativeCommand],
+    ) -> usize {
+        let choices = match wait {
+            crate::DialogueWaitState::WaitingChoice {
+                available_choice_ids,
+            } => available_choice_ids.len(),
+            _ => 0,
+        };
+        pending.iter().fold(choices, |count, item| {
+            count.saturating_add(1 + item.command.args.len())
+        })
+    }
+
+    pub(crate) fn replace(self, old: usize, new: usize) -> Self {
+        Self(self.0 - old + new)
+    }
+
+    pub(crate) fn admit(self, other: usize) -> Result<Self, usize> {
+        Self::check(self.0.saturating_add(other))?;
+        Ok(self)
+    }
+
+    pub(crate) fn check(total: usize) -> Result<(), usize> {
+        if total > MAX_SNAPSHOT_COLLECTION_ELEMENTS {
+            Err(total)
+        } else {
+            Ok(())
+        }
+    }
 }

@@ -544,6 +544,8 @@ pub enum DialogueStepOutcome {
 /// Errors returned while stepping, choosing, or acknowledging commands in a [`DialogueSession`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum NarrativeStepError {
+    #[error("dialogue step requires {actual} snapshot elements")]
+    CollectionBudgetExceeded { actual: usize },
     #[error(
         "dialogue graph content digest mismatch (session expects {expected}, asset has {actual})"
     )]
@@ -864,8 +866,15 @@ impl DialogueSession {
         graph: &DialogueGraphAsset,
         blackboard: &mut NarrativeBlackboard,
         sequence_floor: u64,
+        other: usize,
     ) -> Result<DialogueStepOutcome, NarrativeStepError> {
-        self.step_with_budget_and_floor(graph, blackboard, DEFAULT_MAX_STEP_OPS, sequence_floor)
+        self.step_with_budget_and_floor(
+            graph,
+            blackboard,
+            DEFAULT_MAX_STEP_OPS,
+            sequence_floor,
+            other,
+        )
     }
 
     /// Advances the dialogue with an explicit deterministic work budget.
@@ -879,7 +888,7 @@ impl DialogueSession {
         blackboard: &mut NarrativeBlackboard,
         max_ops: u32,
     ) -> Result<DialogueStepOutcome, NarrativeStepError> {
-        self.step_with_budget_and_floor(graph, blackboard, max_ops, 0)
+        self.step_with_budget_and_floor(graph, blackboard, max_ops, 0, 0)
     }
 
     fn step_with_budget_and_floor(
@@ -888,6 +897,7 @@ impl DialogueSession {
         blackboard: &mut NarrativeBlackboard,
         max_ops: u32,
         sequence_floor: u64,
+        other: usize,
     ) -> Result<DialogueStepOutcome, NarrativeStepError> {
         if graph.content_digest() != self.content_digest {
             return Err(NarrativeStepError::ContentDigestMismatch {
@@ -908,6 +918,15 @@ impl DialogueSession {
             DialogueWaitState::Finished => return Err(NarrativeStepError::SessionFinished),
         }
 
+        let admit = |board: &mut NarrativeBlackboard, waiting: usize, undo: &mut Vec<_>| {
+            if let Err(actual) =
+                crate::limits::SnapshotElements::check(other + board.len() + waiting)
+            {
+                board.rollback_undo(std::mem::take(undo));
+                return Err(NarrativeStepError::CollectionBudgetExceeded { actual });
+            }
+            Ok(())
+        };
         let mut cursor = self.current_node_id.clone();
         let mut ops: u32 = 0;
         let mut undo: Vec<(String, Option<NarrativeValue>)> = Vec::new();
@@ -947,6 +966,7 @@ impl DialogueSession {
                                 return Err(err);
                             }
                         };
+                    admit(blackboard, 0, &mut undo)?;
                     self.current_node_id = next.clone();
                     self.wait_state = DialogueWaitState::Ready;
                     return Ok(DialogueStepOutcome::Line {
@@ -1021,6 +1041,7 @@ impl DialogueSession {
                             node_id: node.id.clone(),
                         });
                     }
+                    admit(blackboard, available_ids.len(), &mut undo)?;
                     self.current_node_id = node.id.clone();
                     self.wait_state = DialogueWaitState::WaitingChoice {
                         available_choice_ids: available_ids,
@@ -1061,6 +1082,7 @@ impl DialogueSession {
                         blackboard.rollback_undo(undo);
                         return Err(NarrativeStepError::SequenceOverflow);
                     };
+                    admit(blackboard, 1 + command.args.len(), &mut undo)?;
                     self.sequence = next_seq;
                     self.current_node_id = next.clone();
                     self.wait_state = DialogueWaitState::WaitingCommandAck { sequence: next_seq };
@@ -1078,6 +1100,7 @@ impl DialogueSession {
                     cursor = target.clone();
                 }
                 DialogueNodeKind::End => {
+                    admit(blackboard, 0, &mut undo)?;
                     self.current_node_id = node.id.clone();
                     self.wait_state = DialogueWaitState::Finished;
                     return Ok(DialogueStepOutcome::Finished {

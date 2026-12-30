@@ -1,3 +1,4 @@
+use crate::store::{CommitIo, Recovery};
 use std::sync::Arc;
 
 use nara_reflect::Schema;
@@ -89,10 +90,28 @@ struct Attempt<T> {
     fingerprint: Option<blake3::Hash>,
 }
 
-enum Import<T> {
+// A checkpoint can automatically replay its CAS. Imports require explicit
+// authorization for each replay, and get one observation during retirement.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImportAction {
+    CheckReceipt,
+    Observed,
+    ReplayOnce,
+}
+
+enum Submission<T> {
     Validate(ManagedImportRequest),
-    Observe(SaveCommitRequest, Arc<T>, blake3::Hash),
-    Recover(SaveCommitRequest, Arc<T>, blake3::Hash),
+    Import(Attempt<T>, ImportAction),
+    Checkpoint(Attempt<T>),
+}
+
+impl<T> Submission<T> {
+    fn attempt(&self) -> Option<&Attempt<T>> {
+        match self {
+            Self::Validate(_) => None,
+            Self::Checkpoint(attempt) | Self::Import(attempt, _) => Some(attempt),
+        }
+    }
 }
 
 pub(super) struct Session<T, B> {
@@ -108,13 +127,10 @@ pub(super) struct Session<T, B> {
     copy_digests: (Option<blake3::Hash>, Option<blake3::Hash>),
     verified_primary: bool,
     queued: Option<Pending<T>>,
-    unresolved: Option<Attempt<T>>,
-    import: Option<Import<T>>,
-    import_checked: bool,
+    submission: Option<Submission<T>>,
     pub(super) refresh_import: bool,
     pending_remote_merge: bool,
     read_only_reason: Option<String>,
-    #[cfg(any(unix, windows))]
     pub(super) direct_blocking: bool,
 }
 
@@ -133,13 +149,10 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
             copy_digests: (None, None),
             verified_primary: false,
             queued: None,
-            unresolved: None,
-            import: None,
-            import_checked: false,
+            submission: None,
             refresh_import: false,
             pending_remote_merge: false,
             read_only_reason: None,
-            #[cfg(any(unix, windows))]
             direct_blocking: false,
         }
     }
@@ -164,8 +177,9 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
             || self.pending_remote_merge
             || self.queued.as_ref().is_some_and(needs_merge)
             || self
-                .unresolved
+                .submission
                 .as_ref()
+                .and_then(Submission::attempt)
                 .and_then(|attempt| attempt.pending.as_ref())
                 .is_some_and(needs_merge);
         self.pending_remote_merge = false;
@@ -189,17 +203,12 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
     }
 
     pub(super) fn needs_retry(&self) -> bool {
-        if self.unsupported_database_version {
-            return false;
-        }
-        self.import.is_some()
-            || !matches!(self.baseline, Baseline::Observed(_))
-            || self.unresolved.is_some()
-            || (self.store.backend().capabilities().writable && self.queued.is_some())
+        !self.unsupported_database_version
+            && (self.has_pending_write() || !matches!(self.baseline, Baseline::Observed(_)))
     }
 
     pub(super) fn has_pending_write(&self) -> bool {
-        self.import.is_some() || self.queued.is_some() || self.unresolved.is_some()
+        self.submission.is_some() || self.queued.is_some()
     }
 
     pub(super) fn begin_import(&mut self, request: ManagedImportRequest) -> Result<(), SaveError> {
@@ -221,7 +230,7 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
             return Err(SaveError::Conflict { current_revision });
         }
         self.view.import = Some((request.operation_id, ManagedImportStatus::Import));
-        self.import = Some(Import::Validate(request));
+        self.submission = Some(Submission::Validate(request));
         Ok(())
     }
 
@@ -229,34 +238,55 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
         if self.unsupported_database_version {
             return Err(SaveError::UnsupportedDatabaseVersion);
         }
-        if !matches!(&self.import,Some(Import::Observe(request,..)) if request.operation_id==id) {
-            return Err(SaveError::SlotBusy);
+        match &mut self.submission {
+            Some(Submission::Import(attempt, action)) if attempt.request.operation_id == id => {
+                *action = ImportAction::ReplayOnce;
+                Ok(())
+            }
+            _ => Err(SaveError::SlotBusy),
         }
-        if let Some(Import::Observe(request, value, digest)) = self.import.take() {
-            self.import = Some(Import::Recover(request, value, digest));
-        }
-        Ok(())
     }
-    pub(super) fn indeterminate(&self) -> bool {
+
+    pub(super) fn recovery_stalled(&self) -> bool {
         (self.unsupported_database_version && self.has_pending_write())
-            || (self.import_checked && matches!(self.import, Some(Import::Observe(..))))
+            || matches!(
+                self.submission,
+                Some(Submission::Import(_, ImportAction::Observed))
+            )
     }
     pub(super) fn needs_receipt_check(&self) -> bool {
-        !self.import_checked && matches!(self.import, Some(Import::Observe(..)))
+        matches!(
+            self.submission,
+            Some(Submission::Import(_, ImportAction::CheckReceipt))
+        )
     }
     #[cfg(any(unix, windows))]
     pub(super) fn is_write_request(&self) -> bool {
-        self.has_pending_write() && !matches!(self.import, Some(Import::Observe(..)))
+        self.has_pending_write()
+            && !matches!(
+                self.submission,
+                Some(Submission::Import(
+                    _,
+                    ImportAction::CheckReceipt | ImportAction::Observed
+                ))
+            )
     }
 
-    // Automatic polls only observe. An explicit recovery may resubmit the exact
-    // validated request once under the original revision and operation ID.
-    async fn advance_import(&mut self, import: Import<T>) -> Result<(), SaveError> {
-        self.import_checked = matches!(import, Import::Observe(..));
-        let recovering = matches!(import, Import::Recover(..));
-        let observing = matches!(import, Import::Observe(..)) || recovering;
-        let (request, value, digest) = match import {
-            Import::Validate(input) => {
+    fn io(&self) -> CommitIo<'_, B> {
+        CommitIo::new(self.store.backend(), self.direct_blocking)
+    }
+
+    pub(super) fn pending_operation(&self) -> Option<SaveOperationId> {
+        self.submission
+            .as_ref()?
+            .attempt()
+            .map(|a| a.request.operation_id)
+    }
+
+    async fn advance_submission(&mut self) -> Result<(), SaveError> {
+        let (attempt, decision, action) = match self.submission.take().expect("submitted operation")
+        {
+            Submission::Validate(input) => {
                 let digest = blake3::hash(&input.bytes);
                 let (request, value) = SaveCommitRequest::verified_import::<T>(
                     self.key.clone(),
@@ -265,58 +295,67 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
                     input.bytes,
                     self.store.limits(),
                 )?;
-                (request, Arc::new(value), digest)
+                let decision = Recovery::fresh(self.io().commit(&request).await);
+                let attempt = Attempt {
+                    request,
+                    pending: None,
+                    snapshot: Some(Arc::new(value)),
+                    fingerprint: Some(digest),
+                };
+                (attempt, decision, Some(ImportAction::CheckReceipt))
             }
-            Import::Observe(request, value, digest) | Import::Recover(request, value, digest) => {
-                (request, value, digest)
+            Submission::Import(attempt, action) => {
+                let replay = action == ImportAction::ReplayOnce;
+                let decision = self.io().resume(&attempt.request, replay).await;
+                let next = if replay {
+                    ImportAction::CheckReceipt
+                } else {
+                    ImportAction::Observed
+                };
+                (attempt, decision, Some(next))
+            }
+            Submission::Checkpoint(attempt) => {
+                let decision = self.io().resume(&attempt.request, true).await;
+                (attempt, decision, None)
             }
         };
-        let id = request.operation_id;
-        let expected = request.expected_revision;
-        let result = {
-            let asynchronous = async {
-                if recovering {
-                    self.store.recover_request(&request).await
-                } else if observing {
-                    self.store
-                        .recover_commit_async(&self.key, expected, id)
-                        .await
-                } else {
-                    self.store.backend().commit(request.clone()).await
-                }
-            };
-            #[cfg(any(unix, windows))]
-            let result = if self.direct_blocking {
-                if recovering {
-                    self.store.recover_request_blocking(&request)
-                } else if observing {
-                    self.store.recover_commit_blocking(&self.key, expected, id)
-                } else {
-                    self.store.backend().commit_blocking(request.clone())
-                }
+        if let Some((operation_id, cause, reason)) = decision.uncertainty() {
+            if let Recovery::Indeterminate { last_error, .. } = &decision {
+                self.view.status = SaveSlotStatus::from_error(last_error);
             } else {
-                asynchronous.await
+                self.view.status = SaveSlotStatus::Error(reason.clone());
+            }
+            self.view.request_state = SaveRequestState::Indeterminate {
+                operation_id,
+                cause,
+                reason,
             };
-            #[cfg(not(any(unix, windows)))]
-            let result = asynchronous.await;
-            result
-        };
-        match result {
+            self.submission = Some(match action {
+                Some(next) => Submission::Import(attempt, next),
+                None => Submission::Checkpoint(attempt),
+            });
+            return decision.into_result().map(|_| ());
+        }
+        match decision.into_result() {
             Ok(receipt) => {
-                self.confirm(receipt, Some(value), Some(digest), None);
-                // A recovered receipt may predate another writer's current revision.
-                self.refresh_import = true;
-                self.view.import = Some((id, ManagedImportStatus::Committed(receipt)));
+                let migration = attempt
+                    .request
+                    .migration_evidence
+                    .as_ref()
+                    .map(|e| e.source);
+                self.confirm(receipt, attempt.snapshot, attempt.fingerprint, migration);
+                if action.is_some() {
+                    self.refresh_import = true;
+                    self.view.import = Some((
+                        receipt.operation_id,
+                        ManagedImportStatus::Committed(receipt),
+                    ));
+                }
                 Ok(())
             }
             Err(error) => {
-                if matches!(
-                    error,
-                    SaveError::Indeterminate { .. }
-                        | SaveError::ReceiptPresentButUnconfirmed { .. }
-                ) || (observing && !matches!(error, SaveError::Conflict { .. }))
-                {
-                    self.import = Some(Import::Observe(request, value, digest));
+                if let Some(pending @ Pending::Put(_)) = attempt.pending {
+                    self.queued.get_or_insert(pending);
                 }
                 Err(error)
             }
@@ -342,16 +381,19 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
             self.opening_rejected = false;
         }
         let previous_receipt = self.view.receipt;
-        let result = if let Some(import) = self.import.take() {
+        let result = if matches!(
+            self.submission,
+            Some(Submission::Validate(_) | Submission::Import(..))
+        ) {
             let id = self.view.import.as_ref().expect("admitted import").0;
-            let result = self.advance_import(import).await;
+            let result = self.advance_submission().await;
             if let Err(error) = &result {
                 let status = match error {
                     SaveError::Conflict { current_revision } => {
                         self.refresh_import = true;
                         ManagedImportStatus::Conflict(*current_revision)
                     }
-                    _ if self.import.is_some() => ManagedImportStatus::Indeterminate,
+                    _ if self.pending_operation().is_some() => ManagedImportStatus::Indeterminate,
                     _ => ManagedImportStatus::Rejected(error.to_string()),
                 };
                 self.view.import = Some((id, status));
@@ -367,6 +409,12 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
             self.view.revision = revision;
         }
         self.view.capabilities = Some(self.store.backend().capabilities());
+        // Public results may collapse a replay error to Indeterminate. Keep its actual status.
+        if self.pending_operation().is_some() {
+            self.unsupported_database_version =
+                matches!(result, Err(SaveError::UnsupportedDatabaseVersion));
+            return result;
+        }
         // Keep the original decode error visible while the quarantined revision is unchanged.
         self.view.status = match (&result, &self.baseline) {
             (
@@ -409,6 +457,13 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
                     matches!(error, SaveError::UnsupportedDatabaseVersion);
                 let terminal =
                     !self.store.backend().capabilities().writable || is_terminal_write_error(error);
+                // Only a refresh after confirmation may keep that confirmation visible.
+                if self.view.receipt != previous_receipt
+                    && self.queued.is_none()
+                    && matches!(self.view.request_state, SaveRequestState::Committed(_))
+                {
+                    return result;
+                }
                 if terminal {
                     if let Some(Pending::Put(checkpoint)) = self.queued.take()
                         && checkpoint.merge
@@ -419,7 +474,7 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
                     }
                 }
                 if had_write {
-                    if !self.has_pending_write() || (terminal && self.import.is_none()) {
+                    if !self.has_pending_write() {
                         self.view.request_state = SaveRequestState::Rejected(error.to_string());
                     } else {
                         self.view.request_state = SaveRequestState::Retrying {
@@ -453,45 +508,12 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
         let mut retry_conflict = true;
         let mut next_reload = None;
         loop {
-            if let Some(attempt) = &self.unresolved {
-                let recovered = {
-                    #[cfg(any(unix, windows))]
-                    if self.direct_blocking {
-                        self.store.recover_request_blocking(&attempt.request)
-                    } else {
-                        self.store.recover_request(&attempt.request).await
-                    }
-                    #[cfg(not(any(unix, windows)))]
-                    {
-                        self.store.recover_request(&attempt.request).await
-                    }
-                };
-                match recovered {
-                    Ok(receipt) => {
-                        let migration = attempt
-                            .request
-                            .migration_evidence
-                            .as_ref()
-                            .map(|evidence| evidence.source);
-                        self.confirm(
-                            receipt,
-                            attempt.snapshot.clone(),
-                            attempt.fingerprint,
-                            migration,
-                        );
-                        // A receipt proves that our request committed, even if another writer
-                        // has already advanced the slot.
-                        refresh = true;
-                    }
+            if let Some(Submission::Checkpoint(attempt)) = &self.submission {
+                let delete = matches!(attempt.pending, Some(Pending::Delete { .. }));
+                match self.advance_submission().await {
+                    // The recovered receipt can predate the current revision.
+                    Ok(()) => refresh = true,
                     Err(error @ SaveError::Conflict { .. }) => {
-                        let delete = matches!(attempt.pending, Some(Pending::Delete { .. }));
-                        if let Some(Attempt {
-                            pending: Some(pending @ Pending::Put(_)),
-                            ..
-                        }) = self.unresolved.take()
-                        {
-                            self.queued.get_or_insert(pending);
-                        }
                         self.baseline = Baseline::Reload;
                         if delete {
                             let _ = self.reload(&mut operation_id).await;
@@ -514,8 +536,8 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
                 };
                 match reloaded {
                     Reload::Migration(mut request) => {
-                        match self.commit_fresh(&mut request, &mut operation_id).await {
-                            Ok(receipt) => {
+                        match self.io().fresh(&mut request, &mut operation_id, true).await {
+                            Recovery::Committed(receipt) => {
                                 self.record_receipt(
                                     receipt,
                                     request
@@ -525,15 +547,15 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
                                 );
                                 self.baseline = Baseline::Reload;
                             }
-                            Err(SaveError::Indeterminate { .. }) => {
-                                self.unresolved = Some(Attempt {
+                            Recovery::AwaitingReceipt { .. } | Recovery::Indeterminate { .. } => {
+                                self.submission = Some(Submission::Checkpoint(Attempt {
                                     request,
                                     pending: None,
                                     snapshot: self.view.snapshot.clone(),
                                     fingerprint: None,
-                                });
+                                }));
                             }
-                            Err(error) => return Err(error),
+                            Recovery::DefinitivelyRejected(error) => return Err(error),
                         }
                         continue;
                     }
@@ -543,6 +565,8 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
             let Some(pending) = self.queued.as_ref() else {
                 return Ok(());
             };
+            // A successor owns the request state even if its CAS fails before submission.
+            self.view.request_state = SaveRequestState::Writing;
             let revision = match self.baseline {
                 Baseline::Observed(revision) => revision,
                 Baseline::Quarantined { revision, .. }
@@ -616,21 +640,21 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
                 }
                 continue;
             }
-            match self.commit_fresh(&mut request, &mut operation_id).await {
-                Ok(receipt) => {
+            match self.io().fresh(&mut request, &mut operation_id, true).await {
+                Recovery::Committed(receipt) => {
                     self.confirm(receipt, snapshot, fingerprint, None);
                     self.queued = None;
                     return Ok(());
                 }
-                Err(SaveError::Indeterminate { .. }) => {
-                    self.unresolved = Some(Attempt {
+                Recovery::AwaitingReceipt { .. } | Recovery::Indeterminate { .. } => {
+                    self.submission = Some(Submission::Checkpoint(Attempt {
                         request,
                         pending: self.queued.take(),
                         snapshot,
                         fingerprint,
-                    });
+                    }));
                 }
-                Err(error @ SaveError::Conflict { .. }) => {
+                Recovery::DefinitivelyRejected(error @ SaveError::Conflict { .. }) => {
                     self.baseline = Baseline::Reload;
                     if matches!(self.queued, Some(Pending::Delete { .. })) {
                         let _ = self.reload(&mut operation_id).await;
@@ -641,40 +665,8 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
                         return Err(error);
                     }
                 }
-                Err(error) => return Err(error),
+                Recovery::DefinitivelyRejected(error) => return Err(error),
             }
-        }
-    }
-
-    // A receipt for a fresh ID belongs to another writer. Only unresolved attempts
-    // have evidence of a previous submission of this exact mutation.
-    async fn commit_fresh(
-        &self,
-        request: &mut SaveCommitRequest,
-        next: &mut impl FnMut(&B) -> Result<SaveOperationId, SaveError>,
-    ) -> Result<SaveCommitReceipt, SaveError> {
-        for _ in 0..crate::store::ID_RETRIES {
-            match self.commit(request).await {
-                Err(SaveError::OperationAlreadyCommitted(_)) => {
-                    request.operation_id = next(self.store.backend())?
-                }
-                result => return result,
-            }
-        }
-        self.commit(request).await
-    }
-
-    async fn commit(&self, request: &SaveCommitRequest) -> Result<SaveCommitReceipt, SaveError> {
-        #[cfg(any(unix, windows))]
-        if self.direct_blocking {
-            return match self.store.backend().commit_blocking(request.clone()) {
-                Err(SaveError::Aborted) => self.store.backend().commit_blocking(request.clone()),
-                result => result,
-            };
-        }
-        match self.store.backend().commit(request.clone()).await {
-            Err(SaveError::Aborted) => self.store.backend().commit(request.clone()).await,
-            result => result,
         }
     }
 
@@ -690,18 +682,7 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
         &mut self,
         operation_id: &mut impl FnMut(&B) -> Result<SaveOperationId, SaveError>,
     ) -> Result<Reload, SaveError> {
-        let loaded = {
-            #[cfg(any(unix, windows))]
-            if self.direct_blocking {
-                self.store.backend().load_slot_blocking(&self.key)
-            } else {
-                self.store.backend().load_slot(&self.key).await
-            }
-            #[cfg(not(any(unix, windows)))]
-            {
-                self.store.backend().load_slot(&self.key).await
-            }
-        };
+        let loaded = self.io().load(&self.key).await;
         let raw = loaded.inspect_err(|_| {
             self.baseline = Baseline::Reload;
         })?;
@@ -827,7 +808,6 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
         self.verified_primary = primary.is_some();
         self.view.snapshot = snapshot;
         self.record_receipt(receipt, migration);
-        self.unresolved = None;
         self.pending_remote_merge = false;
     }
 }

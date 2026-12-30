@@ -38,7 +38,10 @@ use crate::{
         NarrativeStepError,
     },
     digest::ContentDigest,
-    limits::{MAX_CATALOG_RECORDS, MAX_QUEST_REWARD_COMMANDS},
+    limits::{
+        DEFAULT_MAX_QUEST_CASCADE_OPS, MAX_CATALOG_RECORDS, MAX_QUEST_REWARD_COMMANDS,
+        SnapshotElements,
+    },
     quest::{QuestCatalogAsset, QuestError, QuestEvent, QuestState, QuestTracker},
     snapshot::{
         ContentMismatchPolicy, NarrativeRestoreError, NarrativeSnapshot, NarrativeSnapshotError,
@@ -444,9 +447,9 @@ pub struct NarrativeCommandEvent {
 /// Deterministic, checkpointable fixed-step narrative simulation state.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Resource)]
 pub struct NarrativeState {
-    pub blackboard: NarrativeBlackboard,
-    pub active_dialogue: Option<DialogueSession>,
-    pub quests: QuestTracker,
+    blackboard: NarrativeBlackboard,
+    active_dialogue: Option<DialogueSession>,
+    quests: QuestTracker,
     quest_catalog_digests: BTreeMap<String, (AssetProductRef, ContentDigest)>,
     // Derived exclusively from bound catalog contents. Checkpoints share this immutable index.
     bound_quest_ids: Arc<BTreeSet<String>>,
@@ -458,6 +461,67 @@ impl NarrativeState {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[must_use]
+    pub fn quests(&self) -> &QuestTracker {
+        &self.quests
+    }
+
+    #[must_use]
+    pub fn active_dialogue(&self) -> Option<&DialogueSession> {
+        self.active_dialogue.as_ref()
+    }
+
+    #[must_use]
+    pub fn blackboard(&self) -> &NarrativeBlackboard {
+        &self.blackboard
+    }
+
+    fn catalog_and_dialogue_elements(&self) -> usize {
+        self.quest_catalog_digests.len()
+            + self.active_dialogue.as_ref().map_or(0, |session| {
+                SnapshotElements::dialogue(session.wait_state(), session.pending_commands())
+            })
+    }
+
+    fn admit_growth(&self, growth: usize) -> Result<(), QuestError> {
+        self.quests
+            .elements()
+            .admit(self.catalog_and_dialogue_elements() + self.blackboard.len() + growth)
+            .map(|_| ())
+            .map_err(|actual| QuestError::CollectionBudgetExceeded { actual })
+    }
+
+    pub fn set_blackboard(
+        &mut self,
+        key: impl Into<String>,
+        value: impl Into<NarrativeValue>,
+    ) -> Result<Option<NarrativeValue>, QuestError> {
+        let key = key.into();
+        self.admit_growth(usize::from(!self.blackboard.contains_key(&key)))?;
+        Ok(self.blackboard.set(key, value)?)
+    }
+
+    pub fn clear_blackboard(&mut self, key: &str) -> Option<NarrativeValue> {
+        self.blackboard.clear(key)
+    }
+
+    /// Apply a batch atomically, charging its net change in live entries.
+    pub fn apply_blackboard(
+        &mut self,
+        mutations: &[crate::NarrativeMutation],
+    ) -> Result<(), QuestError> {
+        let mut undo = Vec::new();
+        let result = self
+            .blackboard
+            .apply_batch_recording_undo(mutations, &mut undo)
+            .map_err(QuestError::from)
+            .and_then(|()| self.admit_growth(0));
+        if result.is_err() {
+            self.blackboard.rollback_undo(undo);
+        }
+        result
     }
 
     /// Captures an in-memory rollback checkpoint of this resource.
@@ -535,8 +599,14 @@ impl NarrativeState {
             return Err(NarrativeStepError::SessionFinished);
         };
         let graph_ref = session.graph_ref();
-        let outcome =
-            session.step_with_sequence_floor(graph, &mut self.blackboard, sequence_floor)?;
+        let outcome = session.step_with_sequence_floor(
+            graph,
+            &mut self.blackboard,
+            sequence_floor,
+            self.quests
+                .elements()
+                .total(0, self.quest_catalog_digests.len(), 0),
+        )?;
         if let DialogueStepOutcome::Command {
             node_id,
             sequence,
@@ -603,6 +673,7 @@ impl NarrativeState {
         catalog: &QuestCatalogAsset,
     ) -> Result<(), QuestError> {
         if self.needs_binding(Some(catalog_ref), catalog)? {
+            self.admit_growth(1)?;
             self.bind_catalog(catalog_ref, catalog);
         }
         Ok(())
@@ -664,9 +735,10 @@ impl NarrativeState {
         quest_events: Option<&mut MessageWriter<QuestEvent>>,
     ) -> Result<Vec<QuestEvent>, QuestError> {
         let bind = self.needs_binding(Some(catalog_ref), catalog)?;
-        let events = self
-            .quests
-            .start_quest(catalog, quest_id, &mut self.blackboard)?;
+        let other = self.catalog_and_dialogue_elements() + usize::from(bind);
+        let events =
+            self.quests
+                .start_quest_within(catalog, quest_id, &mut self.blackboard, other)?;
         if bind {
             self.bind_catalog(catalog_ref, catalog);
         }
@@ -686,9 +758,13 @@ impl NarrativeState {
         quest_events: Option<&mut MessageWriter<QuestEvent>>,
     ) -> Result<Option<QuestEvent>, QuestError> {
         self.needs_binding(None, catalog)?;
-        let event = self
-            .quests
-            .record_progress(catalog, quest_id, objective_id, delta)?;
+        let event = self.quests.record_progress_within(
+            catalog,
+            quest_id,
+            objective_id,
+            delta,
+            self.catalog_and_dialogue_elements() + self.blackboard.len(),
+        )?;
         if let (Some(writer), Some(ev)) = (quest_events, &event) {
             writer.write(ev.clone());
         }
@@ -707,16 +783,27 @@ impl NarrativeState {
         quest_events: Option<&mut MessageWriter<QuestEvent>>,
     ) -> Result<Vec<QuestEvent>, QuestError> {
         let bind = self.needs_binding(Some(catalog_ref), catalog)?;
+        let other = self.catalog_and_dialogue_elements() + usize::from(bind);
         // A quest can complete at most once. Only stage a private evaluation when the
         // upper bound does not fit, so ordinary ticks never clone the whole blackboard.
         let available = u64::MAX - self.committed_effect_sequence;
         let max_rewards = (catalog.quests().len() * MAX_QUEST_REWARD_COMMANDS) as u64;
         let events = if available >= max_rewards {
-            self.quests.evaluate(catalog, &mut self.blackboard)?
+            self.quests.evaluate_with_limits(
+                catalog,
+                &mut self.blackboard,
+                DEFAULT_MAX_QUEST_CASCADE_OPS,
+                other,
+            )?
         } else {
             let mut quests = self.quests.clone();
             let mut blackboard = self.blackboard.clone();
-            let events = quests.evaluate(catalog, &mut blackboard)?;
+            let events = quests.evaluate_with_limits(
+                catalog,
+                &mut blackboard,
+                DEFAULT_MAX_QUEST_CASCADE_OPS,
+                other,
+            )?;
             let required: u64 = events
                 .iter()
                 .map(|event| match event {
@@ -808,37 +895,25 @@ impl NarrativeState {
             }
             (None, _) => None,
         };
-        let (quests, _) = snapshot.restore_quest_tracker(quest_catalogs, policy)?;
-
-        let loaded: BTreeMap<_, _> = quest_catalogs
-            .iter()
-            .map(|&c| (c.catalog_id(), c))
-            .collect();
-        let mut digests = BTreeMap::new();
-        let mut bound_quest_ids = BTreeSet::new();
-        for record in &snapshot.quest_catalogs {
-            let catalog = loaded.get(record.catalog_id.as_str()).ok_or_else(|| {
-                NarrativeRestoreError::MissingQuestCatalog {
-                    catalog_id: record.catalog_id.clone(),
-                }
-            })?;
-            bound_quest_ids.extend(catalog.quests().iter().map(|q| q.quest_id.clone()));
-            digests.insert(
-                record.catalog_id.clone(),
-                (record.catalog, catalog.content_digest()),
-            );
-        }
-
+        let restored = snapshot.reconcile_quests(quest_catalogs, policy, false)?;
         let dialogue_seq = active_dialogue
             .as_ref()
             .map_or(0, DialogueSession::sequence);
-        self.blackboard = snapshot.blackboard.clone();
-        self.active_dialogue = active_dialogue;
-        self.quests = quests;
-        self.quest_catalog_digests = digests;
-        self.bound_quest_ids = Arc::new(bound_quest_ids);
-        self.committed_effect_sequence = snapshot.committed_effect_sequence.max(dialogue_seq);
-        self.last_step_outcome = None;
+        let candidate = Self {
+            blackboard: snapshot.blackboard.clone(),
+            active_dialogue,
+            quests: restored.tracker,
+            quest_catalog_digests: restored.digests,
+            bound_quest_ids: Arc::new(restored.bound_ids),
+            committed_effect_sequence: snapshot.committed_effect_sequence.max(dialogue_seq),
+            last_step_outcome: None,
+        };
+        candidate
+            .quests
+            .elements()
+            .admit(candidate.blackboard.len() + candidate.catalog_and_dialogue_elements())
+            .map_err(|actual| NarrativeSnapshotError::CollectionBudgetExceeded { actual })?;
+        *self = candidate;
         Ok(())
     }
 
