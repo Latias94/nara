@@ -54,6 +54,7 @@ fn field() -> SpatialAiWorld {
     // Both writable and published pages can remain pinned by a replay slot.
     let pages = 32;
     let grid = ChunkedGridField::new_owned(GridConfig {
+        layer_params: [None; MAX_LAYERS],
         chunk_size: 16,
         chunks_x: 2,
         chunks_y: 1,
@@ -86,6 +87,7 @@ fn field() -> SpatialAiWorld {
         .unwrap();
     let graph = TacticalGraphField::new_owned(
         GraphConfig {
+            layer_params: [None; MAX_LAYERS],
             layers: 1,
             update_policy: UpdatePolicy::EveryTick,
             diffusion: 1.,
@@ -172,7 +174,12 @@ impl Crew {
                     .min_by(|a, b| a.distance_squared(p).total_cmp(&b.distance_squared(p)))
                     .expect("permanent quay cells");
                 self.target = center;
-            } else if field.flow.goals().any(|c| c == cell(center)) {
+            } else if field
+                .flow
+                .goals()
+                .iter()
+                .any(|goal| goal.cell == cell(center))
+            {
                 // Completed deliveries rejoin the next shift at the western staging area.
                 self.pose.translation = self.home;
                 self.target = self.home;

@@ -124,7 +124,7 @@ impl SpatialAiWorld {
             tick,
             self.query_budget,
             &self.graph,
-            |a, t| view.eqs_scores.get(&(a, t)).copied(),
+            |ctx, target| view.eqs_scores.get(&(ctx.agent, target)).copied(),
             &mut self.wakes,
         )?;
         self.wakes[..n].sort_unstable_by_key(|w| (w.agent, w.tag));

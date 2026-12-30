@@ -885,6 +885,27 @@ fn resize_bytes(bytes: &mut Vec<u8>, len: usize) -> Result<(), TryReserveError> 
     Ok(())
 }
 
+#[test]
+fn lz4_rejects_corrupt_and_truncated_blocks() {
+    let block = lz4_flex::block::compress(&[3; 4096]);
+    let corrupt = vec![0xff; block.len()];
+    for bytes in [&block[..block.len() - 1], &corrupt[..]] {
+        let entry = NpakEntry {
+            id: "0193a100-1111-7000-8000-000000000701".parse().unwrap(),
+            product: ImportedProductId::PRIMARY,
+            kind: NpakEntryKind::Raw,
+            offset: 0,
+            stored_len: bytes.len() as u64,
+            uncompressed_len: 4096,
+            compression: NpakCompression::Lz4,
+        };
+        assert!(matches!(
+            decode_entry(Cow::Borrowed(bytes), &entry),
+            Err(NpakError::Decompress { reference, .. }) if reference == entry.reference()
+        ));
+    }
+}
+
 #[cfg(all(test, feature = "write", any(unix, windows)))]
 mod positional_tests {
     use super::*;

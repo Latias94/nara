@@ -72,6 +72,7 @@ pub fn runtime() -> AiRuntime {
     let capacity = AiRuntime::recommended_snapshot_pool_capacity(64, 12, 4);
     let mut runtime = AiRuntime::new(brain, config, 1, capacity).unwrap();
     let grid = ChunkedGridField::new_owned(GridConfig {
+        layer_params: [None; MAX_LAYERS],
         chunk_size: 16,
         chunks_x: 1,
         chunks_y: 1,
@@ -104,6 +105,7 @@ pub fn runtime() -> AiRuntime {
         .unwrap();
     let graph = TacticalGraphField::new_owned(
         GraphConfig {
+            layer_params: [None; MAX_LAYERS],
             layers: 1,
             update_policy: UpdatePolicy::EveryTick,
             diffusion: 1.,

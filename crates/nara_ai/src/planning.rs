@@ -7,8 +7,7 @@ pub(crate) fn validate(
     brain: &CompiledBrain<'_>,
     domain: &CompiledDomain<'_>,
 ) -> Result<(), AiError> {
-    let valid_slot =
-        |v: FactValue| matches!(v, FactValue::Target(TargetKey::None | TargetKey::Slot(_)));
+    let non_slot_targets = std::cell::LazyCell::new(|| possible_non_slots(domain));
     for &task in domain.tasks() {
         let TaskDef::Primitive {
             action,
@@ -23,9 +22,14 @@ pub(crate) fn validate(
         let keyed = def
             .quota_pool
             .and_then(|id| brain.quota_pool(id))
-            .is_some_and(|p| p.keyed_by_target_slot);
+            .is_some_and(|p| {
+                matches!(
+                    p.keying,
+                    QuotaKeying::ByTargetSlot | QuotaKeying::ByGroupAndSlot
+                )
+            });
         if def.targeted != (target_fact.is_some() || default_target != TargetKey::None)
-            || target_fact.is_none() && keyed && !valid_slot(FactValue::Target(default_target))
+            || target_fact.is_none() && keyed && !matches!(default_target, TargetKey::Slot(_))
         {
             return Err(AiError::InvalidTarget(action));
         }
@@ -34,19 +38,41 @@ pub(crate) fn validate(
                 .facts()
                 .get(key.0 as usize)
                 .ok_or(AiError::InvalidTarget(action))?;
-            if fact.kind != FactKind::Target
-                || keyed
-                    && (!valid_slot(fact.default)
-                        || domain.effects().iter().any(|e| {
-                            e.key == key && matches!(e.op,FactEffectOp::Set(v) if !valid_slot(v))
-                        }))
-            {
+            if fact.kind != FactKind::Target || keyed && non_slot_targets[usize::from(key.0)] {
                 return Err(AiError::InvalidTarget(action));
             }
         }
     }
     Ok(())
 }
+
+// A slot quota permits an unset dynamic target. Propagate every other non-slot
+// value through the bound domain's typed copies, visiting cycles only once.
+fn possible_non_slots(domain: &CompiledDomain<'_>) -> Vec<bool> {
+    let non_slot =
+        |v| matches!(v, FactValue::Target(t) if !matches!(t, TargetKey::None | TargetKey::Slot(_)));
+    let mut invalid: Vec<_> = domain.facts().iter().map(|f| non_slot(f.default)).collect();
+    let mut copies = vec![Vec::new(); invalid.len()];
+    for effect in domain.effects() {
+        let dst = usize::from(effect.key.0);
+        match effect.op {
+            FactEffectOp::Set(value) => invalid[dst] |= non_slot(value),
+            FactEffectOp::CopyFact(src) => copies[usize::from(src.0)].push(dst),
+            _ => {}
+        }
+    }
+    let mut pending: Vec<_> = (0..invalid.len()).filter(|&i| invalid[i]).collect();
+    while let Some(src) = pending.pop() {
+        for &dst in &copies[src] {
+            if !invalid[dst] {
+                invalid[dst] = true;
+                pending.push(dst);
+            }
+        }
+    }
+    invalid
+}
+
 pub(crate) type Planner = HtnPlanner<'static, 'static>;
 pub(crate) type SavedPlans = BTreeMap<AgentId, HtnSnapshot<'static>>;
 #[derive(Default)]
@@ -114,7 +140,7 @@ impl Planners {
         &mut self,
         tick: Tick,
         k: &mut Kernel<'_, '_>,
-    ) -> Result<BTreeMap<AgentId, ActionProposal>, AiError> {
+    ) -> Result<BTreeMap<AgentId, PlanStep>, AiError> {
         let mut submitted = BTreeMap::new();
         for (&id, p) in &mut self.live {
             if let Some(wake) = p.step_plan(tick, p.limits().max_expansions).1 {
@@ -129,7 +155,7 @@ impl Planners {
                     .ok_or(AiError::UnknownAction(s.action))?;
                 if let Some(proposal) = p.propose_current_step(a, UtilityValue::ONE, false)? {
                     k.push_external_proposal(proposal)?;
-                    submitted.insert(id, proposal);
+                    submitted.insert(id, s);
                 }
             }
         }
@@ -140,34 +166,13 @@ impl Planners {
         tick: Tick,
         k: &Kernel<'_, '_>,
         token: &PreparedCommit,
-        submitted: &BTreeMap<AgentId, ActionProposal>,
+        submitted: &BTreeMap<AgentId, PlanStep>,
     ) -> Result<Vec<PreparedHtnCommit>, AiError> {
-        use StepCommitOutcome as O;
         self.live
             .iter()
             .map(|(&id, p)| {
-                let outcome = if let Some(s) = submitted.get(&id) {
-                    let a = k
-                        .brain()
-                        .action(s.action)
-                        .ok_or(AiError::UnknownAction(s.action))?;
-                    match k.prepared_verdict(token, id, a.channel)? {
-                        Some(v) if v.accepted && v.action == s.action && v.target == s.target => {
-                            O::AcceptedInFlight(
-                                v.feedback_key.ok_or(AiError::InvalidConfiguration)?,
-                            )
-                        }
-                        _ => O::Rejected,
-                    }
-                } else if let Some(key) = p.active_step_key() {
-                    match k.prepared_exit(token, key)? {
-                        Some(ExitReason::Success) => O::StepCompleted(key),
-                        Some(_) => O::Cancelled(key),
-                        None => O::None,
-                    }
-                } else {
-                    O::None
-                };
+                let outcome =
+                    p.resolve_step_commit_outcome(k, token, submitted.get(&id).copied())?;
                 Ok(p.prepare_commit(tick, outcome)?)
             })
             .collect()

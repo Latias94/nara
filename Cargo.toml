@@ -112,17 +112,17 @@ nara_telemetry = { version = "0.1.0", path = "crates/nara_telemetry" }
 nara_video = { version = "0.1.0", path = "crates/nara_video" }
 nara_video_render = { version = "0.1.0", path = "crates/nara_video_render" }
 nara_video_web = { version = "0.1.0", path = "crates/nara_video_web" }
-krisix = { version = "0.1.0", default-features = false }
-krisix-spatial = { version = "0.1.0", default-features = false }
-krisix-htn = { version = "0.1.0", default-features = false }
-krisix-crowd = { version = "0.1.0", default-features = false }
-krisix-cook = { version = "0.1.0", default-features = false }
+krisix = { version = "0.2.0", default-features = false }
+krisix-spatial = { version = "0.2.0", default-features = false }
+krisix-htn = { version = "0.2.0", default-features = false }
+krisix-crowd = { version = "0.2.0", default-features = false }
+krisix-cook = { version = "0.2.0", default-features = false }
 hodox = { version = "0.3.0", default-features = false }
 hodox-avoid = { version = "0.3.0", default-features = false }
 hodox-grid = { version = "0.3.0", default-features = false }
 hodox-cook = { version = "0.3.0", default-features = false }
 hodox-bake = { version = "0.3.0", default-features = false }
-verim = { version = "0.4.1", default-features = false }
+verim = { version = "0.4.3", default-features = false }
 nara_sprite_anim = { version = "0.1.0", path = "crates/nara_sprite_anim", default-features = false }
 nara_animation = { version = "0.1.0", path = "crates/nara_animation" }
 nara_ai = { version = "0.1.0", path = "crates/nara_ai", default-features = false }
@@ -212,10 +212,10 @@ clap = { version = "4.5", features = ["derive", "env", "wrap_help"] }
 clap_complete = "4.5"
 blake3 = "1"
 bytemuck = { version = "1", features = ["derive"] }
-dockspace = "0.11.1"
+dockspace = "0.11.2"
 dopesheet = "0.4.0"
 encase = "=0.13.0"
-flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+flate2 = { version = "1.2", default-features = false, features = ["zlib-rs"] }
 fret-a11y = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "b1dae56a2f3bf29d32cec32c92f093e860487ab5" }
 fret-base = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "b1dae56a2f3bf29d32cec32c92f093e860487ab5" }
 fret-compiler = { version = "0.1.0", git = "https://github.com/fret-ui/fret", rev = "b1dae56a2f3bf29d32cec32c92f093e860487ab5" }
@@ -235,14 +235,14 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 js-sys = "0.3.108"
 kira = { version = "0.12.6", default-features = false }
 libc = "0.2"
-lz4_flex = { version = "=0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
-notify = "=9.0.0"
+lz4_flex = { version = "1.0.1", default-features = false, features = ["std"] }
+notify = "=9.0.1"
 naga = { version = "=30.0.2", features = ["wgsl-in"] }
 postcard = { version = "1.1.3", default-features = false }
-prepose = { version = "0.4.0", default-features = false }
-prepose-baozi = { version = "0.4.0", default-features = false }
-prepose-cook = { version = "0.4.0", default-features = false }
-quick-xml = "0.41"
+prepose = { version = "0.4.1", default-features = false }
+prepose-baozi = { version = "0.4.1", default-features = false }
+prepose-cook = { version = "0.4.1", default-features = false }
+quick-xml = "0.43"
 raw-window-handle = "0.6"
 reelback = { version = "0.1.0", default-features = false }
 reelback-baryx = { version = "0.1.0", default-features = false }
@@ -262,7 +262,7 @@ send_wrapper = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 spade = "2.15.1"
-spine2d = { version = "=0.7.0", default-features = false }
+spine2d = { version = "=0.7.1", default-features = false }
 skrifa = { version = "=0.50.0", default-features = false, features = ["std"] }
 tempfile = "3.27"
 tex-packer-core = { version = "0.7", default-features = false }
@@ -271,7 +271,7 @@ thiserror = "2"
 tokio = { version = "1.55", default-features = false, features = ["rt"] }
 toml = "1.2"
 tracing = "0.1"
-uuid = "1.29.3"
+uuid = "1.30.0"
 wasm-bindgen = "0.2.131"
 wasm-bindgen-futures = "0.4.81"
 web-sys = "0.3.108"
@@ -284,7 +284,7 @@ proc-macro-crate = "3.5"
 proc-macro2 = "1"
 quote = "1"
 syn = { version = "2", features = ["full", "visit"] }
-trybuild = "1.0.118"
+trybuild = "1.0.128"
 wgpu = "=30.0.2"
 windows-sys = "0.101.0"
 
