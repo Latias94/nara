@@ -79,7 +79,7 @@ fn local_costs_visibility_and_replay() {
         );
         results.push((grid.digest(), astar, visible));
         let rev = grid.revision();
-        assert!(grid.restore_snapshot(&snapshot));
+        grid.restore_snapshot(&snapshot).unwrap();
         assert_eq!(grid.revision(), rev + 1);
         assert_eq!(grid.digest(), before);
     }
@@ -102,8 +102,14 @@ fn fixed_buffers_are_allocation_free_and_report_shortage() {
         grid.compute_fov_with_scratch_into(a, 16, &mut scratch, &mut visible)
             .unwrap();
         assert_eq!(visible.len(), 256);
-        grid.extract_wall_segments_with_scratch_into(a, b, &mut scratch, &mut walls)
-            .unwrap();
+        grid.extract_wall_segments_with_scratch_into(
+            a,
+            b,
+            h::GridWallClearance::SolidBoundary,
+            &mut scratch,
+            &mut walls,
+        )
+        .unwrap();
         assert_eq!(walls.len(), 4);
         for diagonal in [true, false] {
             let opts = GridPathOptions {
@@ -187,8 +193,13 @@ fn flow_drives_orca_against_extracted_walls() {
     assert_eq!(dir, Vec2::X);
     assert!(field.as_hodox_flow_field().is_goal(Cell::new(4, 1)));
     let mut segments = Vec::new();
-    grid.extract_wall_segments_into(GridCell::default(), GridCell::new(4, 2), &mut segments)
-        .unwrap();
+    grid.extract_wall_segments_into(
+        GridCell::default(),
+        GridCell::new(4, 2),
+        h::GridWallClearance::SolidBoundary,
+        &mut segments,
+    )
+    .unwrap();
     assert_eq!(segments.len(), 4);
     let walls: Vec<_> = segments
         .iter()
@@ -266,7 +277,7 @@ fn streamed_seams_and_tilemap_rollback_publish_both_views() {
         assert!(!nav.is_walkable(seam, 1));
         nav.unmount_chunk(right).unwrap();
         assert!(!nav.is_walkable(b, 1) && nav.is_opaque(b));
-        nav.restore_snapshot(&saved);
+        nav.restore_snapshot(&saved).unwrap();
         assert_eq!(nav.digest(), digest);
         assert!(nav.has_line_of_sight(a, b));
         let log = TilemapMutationLog::new(Vec2::ONE);
@@ -286,7 +297,10 @@ fn streamed_seams_and_tilemap_rollback_publish_both_views() {
                 .is_walkable(GridCell::new(0, 1), 1)
         );
         assert!(!nav.is_walkable(seam, 1));
-        assert_eq!(nav.update_tilemap_region(&log, 1.).unwrap(), 0);
+        let idle = allocation_counter::measure(|| {
+            assert_eq!(nav.update_tilemap_region(&log, 1.).unwrap(), 0);
+        });
+        assert_eq!(idle.count_total, 0);
         let blocked = nav.digest();
         let checkpoint = log.checkpoint();
         log.record((-1, 1), TileDefinition::default());
@@ -459,6 +473,7 @@ fn check_projection(layout: Layout, size: Vec2, hex: bool) {
             );
             assert_eq!(projection.world_to_cell(world), Some(cell));
             assert_eq!(layout.world_to_cell_local(local, size), Some(tile));
+            assert_eq!(layout.world_to_logical(local, size), Some(cell));
             let delta = center - origin;
             assert_eq!(
                 layout.world_to_cell_local_f64([delta.x, delta.y], size),
@@ -483,7 +498,16 @@ fn check_projection(layout: Layout, size: Vec2, hex: bool) {
 #[test]
 fn stretched_hexes_keep_checked_storage_without_projecting_distorted_geometry() {
     let span = 3.0_f32.sqrt() * 10.;
-    for hex_side_length in [0., 10., 10.005, 10.02, -1., f32::NAN, f32::INFINITY] {
+    for hex_side_length in [
+        0.,
+        10.,
+        10.00005,
+        10.005,
+        10.02,
+        -1.,
+        f32::NAN,
+        f32::INFINITY,
+    ] {
         let stagger_index = Index::Even;
         for (layout, size) in [
             (
@@ -507,7 +531,7 @@ fn stretched_hexes_keep_checked_storage_without_projecting_distorted_geometry() 
             assert_eq!(layout.hodox_projection(Vec2::splat(20.), DVec2::ZERO), None);
             assert_eq!(
                 layout.hodox_projection(size, DVec2::ZERO).is_some(),
-                matches!(hex_side_length, 0. | 10. | 10.005)
+                matches!(hex_side_length, 0. | 10. | 10.00005)
             );
         }
     }
@@ -678,4 +702,210 @@ fn staggered_and_hex_tile_obstacles_guide_paths_flow_and_projected_walls() {
             );
         }
     }
+}
+
+#[test]
+fn distant_hex_picking_preserves_authored_pitch_and_diamond_edge_ownership() {
+    for (layout, rounded, regular) in [
+        (
+            Layout::HexPointy {
+                stagger_index: Index::Odd,
+                hex_side_length: 15.,
+            },
+            Vec2::new(26., 30.),
+            Vec2::new(15. * 3_f32.sqrt(), 30.),
+        ),
+        (
+            Layout::HexFlat {
+                stagger_index: Index::Even,
+                hex_side_length: 15.,
+            },
+            Vec2::new(30., 26.),
+            Vec2::new(30., 15. * 3_f32.sqrt()),
+        ),
+    ] {
+        assert_eq!(layout.hodox_projection(rounded, DVec2::ZERO), None);
+        let projection = layout.hodox_projection(regular, DVec2::ZERO).unwrap();
+        for tile in [
+            TileCoord::new(700, 0),
+            TileCoord::new(-700, 350),
+            TileCoord::new(0, 700),
+        ] {
+            let cell = layout.storage_to_logical(tile).unwrap();
+            let local = layout.cell_center_local(tile, rounded);
+            assert_eq!(layout.world_to_logical(local, rounded), Some(cell));
+            let local = layout.cell_center_local(tile, regular);
+            assert_eq!(
+                projection.world_to_cell(DVec2::new(local.x.into(), local.y.into())),
+                Some(cell)
+            );
+            let center = projection.cell_center(cell);
+            assert_eq!(
+                layout.world_to_logical_f64([center.x, center.y], regular),
+                Some(cell)
+            );
+        }
+    }
+    let layout = Layout::IsometricDiamond;
+    let size = Vec2::splat(2.);
+    assert_eq!(
+        layout.world_to_cell_local(Vec2::new(1.5, 0.5), size),
+        Some(TileCoord::new(1, 0))
+    );
+    assert_eq!(
+        layout.world_to_logical(Vec2::new(1.5, 0.5), size),
+        Some(Cell::new(0, -1))
+    );
+    assert_eq!(
+        layout.world_to_logical_f64([1.5, 0.5], size),
+        Some(Cell::new(0, -1))
+    );
+    assert_eq!(
+        layout
+            .hodox_projection(size, DVec2::ZERO)
+            .unwrap()
+            .world_to_cell(DVec2::new(1.5, 0.5)),
+        Some(Cell::new(0, 0))
+    );
+}
+
+#[test]
+fn explicit_wall_conventions_survive_manual_edits_and_mixed_dilation() {
+    use h::GridWallClearance::{ErodedAgentCenter, SolidBoundary};
+    let log = TilemapMutationLog::new(Vec2::ONE);
+    let mut nav = PartitionedGridNav2d::new(4, 4, 1., Vec2::ZERO).unwrap();
+    for (x, radius) in [(0, 0.4), (1, 1.2)] {
+        let mut grid = GridNav2d::new(4, 4, 1., Vec2::new(4. * x as f32, 0.)).unwrap();
+        grid.rebuild_tilemap(&log, radius).unwrap();
+        grid.set_blocked(GridCell::new(1, 1), true);
+        for clearance in [SolidBoundary, ErodedAgentCenter] {
+            let mut walls = Vec::new();
+            grid.extract_wall_segments_into(
+                GridCell::default(),
+                GridCell::new(3, 3),
+                clearance,
+                &mut walls,
+            )
+            .unwrap();
+            assert_eq!(walls.len(), 8);
+            assert!(walls.iter().all(|w| w.clearance == clearance));
+        }
+        nav.mount_chunk(NavChunkCoord2d::new(x, 0), grid).unwrap();
+    }
+    for clearance in [SolidBoundary, ErodedAgentCenter] {
+        let mut walls = Vec::new();
+        nav.extract_wall_segments_into(Cell::default(), Cell::new(7, 3), clearance, &mut walls)
+            .unwrap();
+        assert_eq!(walls.len(), 12);
+        assert!(walls.iter().all(|w| w.clearance == clearance));
+    }
+}
+
+#[test]
+fn cardinal_search_uses_manhattan_and_zero_budget_never_scans_neighbors() {
+    for (side, budget) in [(3, 4), (64, 126)] {
+        let grid = GridNav2d::new(side, side, 1., Vec2::ZERO).unwrap();
+        let start = GridCell::default();
+        let goal = GridCell::new(side - 1, side - 1);
+        let options = GridPathOptions {
+            diagonal: false,
+            max_expansions: budget,
+            ..Default::default()
+        };
+        let mut out = Vec::with_capacity(budget + 1);
+        let mut scratch = GridScratch::with_capacity(256);
+        for path in [
+            grid.find_path_astar(start, goal, options),
+            grid.find_path_jps(start, goal, options),
+        ] {
+            let path = path.unwrap();
+            assert_eq!(path.expansions, budget);
+            assert_eq!(path.total_cost, 10 * budget as u64);
+        }
+        let stats = allocation_counter::measure(|| {
+            for find in [
+                GridNav2d::find_path_astar_into,
+                GridNav2d::find_path_jps_into,
+            ] {
+                let result = find(&grid, start, goal, options, &mut scratch, &mut out)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(result.expansions, budget);
+                assert_eq!(out.len(), budget + 1);
+            }
+        });
+        assert_eq!(stats.count_total, 0);
+        let mut nav = PartitionedGridNav2d::new(side, side, 1., Vec2::ZERO).unwrap();
+        nav.mount_chunk(Default::default(), grid).unwrap();
+        let goal = Cell::new(side as i32 - 1, side as i32 - 1);
+        assert_eq!(
+            nav.find_path_astar(Cell::default(), goal, options)
+                .unwrap()
+                .expansions,
+            budget
+        );
+    }
+    let mut grid = GridNav2d::new(3, 1, 1., Vec2::ZERO).unwrap();
+    grid.set_blocked(GridCell::new(1, 0), true);
+    let start = GridCell::default();
+    let goal = GridCell::new(2, 0);
+    let mut scratch = GridScratch::with_capacity(1);
+    let mut out = vec![goal];
+    for diagonal in [false, true] {
+        let options = GridPathOptions {
+            diagonal,
+            max_expansions: 0,
+            ..Default::default()
+        };
+        for find in [GridNav2d::find_path_astar, GridNav2d::find_path_jps] {
+            assert!(find(&grid, start, goal, options).is_none());
+            assert_eq!(find(&grid, start, start, options).unwrap().expansions, 0);
+        }
+        for find in [
+            GridNav2d::find_path_astar_into,
+            GridNav2d::find_path_jps_into,
+        ] {
+            assert_eq!(
+                find(&grid, start, goal, options, &mut scratch, &mut out),
+                Err(h::GridError::InvalidBudget)
+            );
+            assert!(out.is_empty());
+            assert_eq!(
+                find(&grid, start, start, options, &mut scratch, &mut out).unwrap(),
+                Some(h::PathStats::default())
+            );
+            assert_eq!(out, [start]);
+            assert_eq!(
+                find(
+                    &grid,
+                    start,
+                    start,
+                    GridPathOptions {
+                        area_mask: 0,
+                        ..options
+                    },
+                    &mut scratch,
+                    &mut out
+                ),
+                Err(h::GridError::InvalidBudget)
+            );
+        }
+    }
+}
+
+#[test]
+fn world_queries_agree_just_below_a_projected_edge() {
+    let origin = Vec2::new(-1., 0.);
+    let point = Vec2::new(-1e-20, 0.5);
+    let mut grid = GridNav2d::new(2, 2, 1., origin).unwrap();
+    grid.set_blocked(GridCell::new(1, 0), true);
+    let field = grid.build_flow_field(&[GridCell::new(0, 1)], 1);
+    assert_eq!(grid.world_to_cell(point), Some(GridCell::default()));
+    assert!(grid.is_world_walkable(point, 1));
+    assert_eq!(field.sample_world_direction(point), Vec2::Y);
+    assert_eq!(field.sample_blended_world_direction(&grid, point), Vec2::Y);
+    let mut nav = PartitionedGridNav2d::new(2, 2, 1., origin).unwrap();
+    nav.mount_chunk(Default::default(), grid).unwrap();
+    assert_eq!(nav.world_to_global_cell(point), Some(Cell::default()));
+    assert!(nav.is_world_walkable(point, 1));
 }

@@ -5,25 +5,37 @@ use nara_asset::tilemap::{
 
 use super::{GlobalGridCell, GridNav2d, GridNavError};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SyncScope {
+    Local(TileRect),
+    Partition(TileRect),
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Cursor {
     log: TilemapMutationLog,
     epoch: u64,
     revision: u64,
-    pub(super) agent_radius: f32,
+    pub(super) scope: SyncScope,
 }
 
 impl Cursor {
-    pub(super) fn new(
-        log: &TilemapMutationLog,
-        state: &TilemapSnapshot,
-        agent_radius: f32,
-    ) -> Self {
+    fn new(log: &TilemapMutationLog, state: &TilemapSnapshot, scope: SyncScope) -> Self {
         Self {
             log: log.clone(),
             epoch: state.epoch(),
             revision: state.revisions().nav_rev,
-            agent_radius,
+            scope,
+        }
+    }
+    pub(super) fn committed(
+        log: &TilemapMutationLog,
+        state: &TilemapSnapshot,
+        scope: SyncScope,
+    ) -> Self {
+        Self {
+            revision: state.revisions().logical_revision,
+            ..Self::new(log, state, scope)
         }
     }
     fn stale(
@@ -31,15 +43,18 @@ impl Cursor {
         log: &TilemapMutationLog,
         state: &TilemapSnapshot,
         agent_radius: f32,
+        scope: SyncScope,
     ) -> bool {
-        grid.tilemap
-            .as_ref()
-            .map_or(state.revisions().nav_rev != 0, |cursor| {
+        grid.tilemap.as_ref().map_or(
+            grid.tilemap_agent_radius.is_some() || state.revisions().nav_rev != 0,
+            |cursor| {
                 cursor.log != *log
                     || cursor.epoch != state.epoch()
                     || cursor.revision != state.revisions().nav_rev
-                    || cursor.agent_radius != agent_radius
-            })
+                    || cursor.scope != scope
+                    || grid.tilemap_agent_radius != Some(agent_radius)
+            },
+        )
     }
 }
 
@@ -48,10 +63,7 @@ pub(crate) fn sync_tilemap_grids(
 ) -> nara_ecs::bevy_ecs::error::Result {
     use nara_ecs::DetectChangesMut;
     for (log, mut grid) in &mut maps {
-        let radius = grid
-            .tilemap
-            .as_ref()
-            .map_or(0., |cursor| cursor.agent_radius);
+        let radius = grid.tilemap_agent_radius.unwrap_or(0.);
         if grid
             .bypass_change_detection()
             .update_tilemap_region(log, radius)?
@@ -65,14 +77,17 @@ pub(crate) fn sync_tilemap_grids(
 
 impl GridNav2d {
     /// Compile the walkable footprint for one mask into a uniform-cost runtime
-    /// surface. Use `hodox_cook::Tilemap2d::from_area_grid` for authored area costs.
+    /// surface. Select clearance explicitly. Tile dilation tests cell centers
+    /// and does not guarantee clearance at cell edges. Use
+    /// `hodox_cook::Tilemap2d::from_area_grid` for authored area costs.
     pub fn compile_nav_mesh(
         &self,
         area_mask: u32,
         grid: hodox_cook::TileGridSpec,
         mode: hodox_cook::TilemapMeshMode,
+        profile: hodox::identity::AgentProfile,
+        clearance: hodox::identity::WallClearanceConvention,
     ) -> Result<crate::NavMesh2dAsset, crate::NavMeshError> {
-        use hodox::identity::WallClearanceConvention;
         let cells = (0..self.height())
             .flat_map(|y| {
                 (0..self.width()).map(move |x| {
@@ -86,15 +101,10 @@ impl GridNav2d {
             self.height() as usize,
             self.cell_size().into(),
             cells,
-            None,
+            profile,
         );
         map.origin = self.origin().as_dvec2().to_array();
-        map.wall_clearance = match self.clearance() {
-            hodox_grid::GridWallClearance::SolidBoundary => WallClearanceConvention::SolidBoundary,
-            hodox_grid::GridWallClearance::ErodedAgentCenter => {
-                WallClearanceConvention::ErodedAgentCenter
-            }
-        };
+        map.wall_clearance = clearance;
         crate::NavMesh2dAsset::from_bundle(hodox_cook::compile_tilemap_2d(&map, grid, mode)?)
     }
 
@@ -154,7 +164,7 @@ pub(super) fn tile_origin(world_origin: Vec2, size: f32) -> Result<(i32, i32), G
     Ok((rounded.x as i32, rounded.y as i32))
 }
 
-const MAX_OPTIMISTIC_RETRIES: usize = 8;
+pub(super) const MAX_OPTIMISTIC_RETRIES: usize = 8;
 
 fn patch_with_retry(
     grid: &mut GridNav2d,
@@ -165,28 +175,21 @@ fn patch_with_retry(
     mut before_publish: impl FnMut(),
 ) -> Result<usize, GridNavError> {
     let size = grid.cell_size();
-    let radius = f64::from(agent_radius) / f64::from(size);
-    // Distance from a candidate cell center to the nearest edge of a solid square.
-    let margin = (radius - 0.5).ceil().max(0.0) as i32;
+    let Dilation { radius, margin, .. } = Dilation::new(agent_radius, size);
     let capture = |grid: &GridNav2d, state: &mut TilemapSnapshot| {
         // Dirty rectangles belong to the last committed consumer. A new scene can
         // have the same revision but no dirty cells at the previous wall position.
-        let reset = Cursor::stale(grid, log, state, agent_radius);
+        let reset = Cursor::stale(grid, log, state, agent_radius, SyncScope::Local(bounds));
         TilePatch::capture(state, bounds, size, margin, rebuild || reset)
     };
     let remember = |grid: &mut GridNav2d, state: &TilemapSnapshot| {
-        grid.tilemap = Some(Cursor::new(log, state, agent_radius));
+        grid.tilemap_agent_radius = Some(agent_radius);
+        grid.tilemap = Some(Cursor::new(log, state, SyncScope::Local(bounds)));
     };
     for attempt in 0..=MAX_OPTIMISTIC_RETRIES {
         let mut state = log.snapshot();
         let Some(mut patch) = capture(grid, &mut state)? else {
-            if grid
-                .tilemap
-                .as_ref()
-                .is_none_or(|cursor| cursor.revision != state.revisions().nav_rev)
-            {
-                remember(grid, &state);
-            }
+            remember(grid, &state);
             return Ok(0);
         };
         // Hold the lock through dilation only on the last retry under contention.
@@ -216,8 +219,58 @@ fn width(rect: TileRect) -> usize {
     (rect.max.0 - rect.min.0 + 1) as usize
 }
 
-fn area(rect: TileRect) -> usize {
+pub(super) fn area(rect: TileRect) -> usize {
     width(rect) * (rect.max.1 - rect.min.1 + 1) as usize
+}
+
+// For narrow inputs probe only covered chunk keys. For huge halos scan the
+// smaller resident directory, rejecting unrelated chunks before reading tiles.
+fn visit_solids(state: &TilemapSnapshot, input: TileRect, mut visit: impl FnMut(i32, i32)) {
+    let chunks = input.chunks();
+    let mut scan = |tiles: &std::collections::BTreeMap<_, nara_asset::tilemap::TileDefinition>| {
+        for (&(x, y), tile) in tiles {
+            if tile.solid && !tile.one_way && input.contains((x, y)) {
+                visit(x, y);
+            }
+        }
+    };
+    let count = (u64::from(chunks.max.0.abs_diff(chunks.min.0)) + 1)
+        * (u64::from(chunks.max.1.abs_diff(chunks.min.1)) + 1);
+    if count <= state.collision_chunk_count() as u64 {
+        for y in chunks.min.1..=chunks.max.1 {
+            for x in chunks.min.0..=chunks.max.0 {
+                if let Some(tiles) = state.collision_chunk((x, y)) {
+                    scan(tiles);
+                }
+            }
+        }
+    } else {
+        for (key, tiles) in state.collision_chunks() {
+            if chunks.contains(key) {
+                scan(tiles);
+            }
+        }
+    }
+}
+
+// Bound temporary dense dilation storage independently of the transaction budget.
+const MAX_HALO_DENSE_CELLS: u64 = 256 * 1024;
+
+#[derive(Clone, Copy)]
+pub(super) struct Dilation {
+    radius: f64,
+    margin: i32,
+    pub(super) agent_radius: f32,
+}
+impl Dilation {
+    pub(super) fn new(agent_radius: f32, size: f32) -> Self {
+        let radius = f64::from(agent_radius) / f64::from(size);
+        Self {
+            radius,
+            margin: (radius - 0.5).ceil().max(0.) as i32,
+            agent_radius,
+        }
+    }
 }
 
 pub(super) struct TilePatch {
@@ -256,50 +309,59 @@ impl TilePatch {
         Self::read(state, output, input).map(Some)
     }
 
-    pub(super) fn scanned(&self) -> usize {
-        area(self.output)
-    }
-
-    pub(super) fn partition(
+    pub(super) fn partition_output(
         grid: &GridNav2d,
         log: &TilemapMutationLog,
         state: &TilemapSnapshot,
         bounds: TileRect,
-        agent_radius: f32,
-    ) -> Result<Option<Self>, GridNavError> {
-        let radius = f64::from(agent_radius) / f64::from(grid.cell_size());
-        let margin = (radius - 0.5).ceil().max(0.) as i32;
-        let output = if state.nav_rebuild_required()
-            || Cursor::stale(grid, log, state, agent_radius)
-            || (margin == i32::MAX && state.pending(TilemapConsumer::Nav).is_some())
+        dilation: Dilation,
+    ) -> Option<TileRect> {
+        if state.nav_rebuild_required()
+            || Cursor::stale(
+                grid,
+                log,
+                state,
+                dilation.agent_radius,
+                SyncScope::Partition(bounds),
+            )
         {
-            bounds
+            return Some(bounds);
+        }
+        let dirty = state.pending(TilemapConsumer::Nav)?;
+        if dilation.margin == i32::MAX {
+            return Some(bounds);
+        }
+        intersect(dirty.expanded(dilation.margin), bounds)
+    }
+
+    pub(super) fn partition(
+        state: &TilemapSnapshot,
+        output: TileRect,
+        dilation: Dilation,
+    ) -> Result<Self, GridNavError> {
+        let Dilation { radius, margin, .. } = dilation;
+        // At saturation, a tile on the opposite side of signed space can still matter.
+        let input = if margin == i32::MAX {
+            TileRect {
+                min: (i32::MIN, i32::MIN),
+                max: (i32::MAX, i32::MAX),
+            }
         } else {
-            let Some(rect) = state
-                .pending(TilemapConsumer::Nav)
-                .and_then(|dirty| intersect(dirty.expanded(margin), bounds))
-            else {
-                return Ok(None);
-            };
-            rect
+            output.expanded(margin)
         };
-        // Input deliberately crosses chunk seams, including unchanged neighbors.
-        let input = output.expanded(margin);
         let cells = (u64::from(input.max.0.abs_diff(input.min.0)) + 1)
             .saturating_mul(u64::from(input.max.1.abs_diff(input.min.1)) + 1);
-        if cells > GridNav2d::MAX_CELLS as u64 {
-            // The halo can be much larger than the partition. Rasterize only
-            // the spans contributed by sparse solid tiles inside the output.
-            let mut patch = Self::read(state, output, output)?;
-            patch.inflate_sparse(state, radius);
-            return Ok(Some(patch));
+        if margin > 0 && cells > MAX_HALO_DENSE_CELLS {
+            let mut patch = Self::empty(state, output, output)?;
+            patch.inflate_sparse(state, input, radius);
+            return Ok(patch);
         }
         let mut patch = Self::read(state, output, input)?;
         patch.inflate(radius)?;
-        Ok(Some(patch))
+        Ok(patch)
     }
 
-    fn read(
+    fn empty(
         state: &TilemapSnapshot,
         output: TileRect,
         input: TileRect,
@@ -307,13 +369,21 @@ impl TilePatch {
         let mut blocked = Vec::new();
         blocked.try_reserve_exact(area(input))?;
         blocked.resize(area(input), false);
-        let mut patch = Self {
+        Ok(Self {
             epoch: state.epoch(),
             revision: state.revisions().logical_revision,
             output,
             input,
             blocked,
-        };
+        })
+    }
+
+    fn read(
+        state: &TilemapSnapshot,
+        output: TileRect,
+        input: TileRect,
+    ) -> Result<Self, GridNavError> {
+        let mut patch = Self::empty(state, output, input)?;
         // For small edits probe only the halo, independent of the size of the map.
         if area(input) <= (SYNC_CHUNK_SIDE as usize).pow(2) {
             for y in input.min.1..=input.max.1 {
@@ -323,31 +393,10 @@ impl TilePatch {
                 }
             }
         } else {
-            let chunks = input.chunks();
-            let mut visit =
-                |cells: &std::collections::BTreeMap<_, nara_asset::tilemap::TileDefinition>| {
-                    for (&(x, y), tile) in cells {
-                        if tile.solid && !tile.one_way && input.contains((x, y)) {
-                            let index = patch.index(x, y);
-                            patch.blocked[index] = true;
-                        }
-                    }
-                };
-            if area(chunks) <= state.collision_chunk_count() {
-                for y in chunks.min.1..=chunks.max.1 {
-                    for x in chunks.min.0..=chunks.max.0 {
-                        if let Some(cells) = state.collision_chunk((x, y)) {
-                            visit(cells);
-                        }
-                    }
-                }
-            } else {
-                for (chunk, cells) in state.collision_chunks() {
-                    if chunks.contains(chunk) {
-                        visit(cells);
-                    }
-                }
-            }
+            visit_solids(state, input, |x, y| {
+                let index = patch.index(x, y);
+                patch.blocked[index] = true;
+            });
         }
         Ok(patch)
     }
@@ -356,30 +405,33 @@ impl TilePatch {
         (y - self.input.min.1) as usize * width(self.input) + (x - self.input.min.0) as usize
     }
 
-    fn inflate_sparse(&mut self, state: &TilemapSnapshot, radius: f64) {
+    fn inflate_sparse(&mut self, state: &TilemapSnapshot, input: TileRect, radius: f64) {
         let limit = ((radius * radius * 4.0).ceil() as u128).saturating_sub(1);
         let (left, bottom) = self.output.min;
         let (right, top) = self.output.max;
-        for (_, tiles) in state.collision_chunks() {
-            for (&(sx, sy), tile) in tiles {
-                if !tile.solid || tile.one_way {
+        visit_solids(state, input, |sx, sy| {
+            let nearest = sx.clamp(left, right);
+            let dx = (2 * u128::from(nearest.abs_diff(sx))).saturating_sub(1);
+            let Some(vertical) = limit.checked_sub(dx * dx) else {
+                return;
+            };
+            let max_dy = vertical.isqrt().div_ceil(2).min(u128::from(u32::MAX)) as u32;
+            let first = bottom.max(sy.saturating_sub_unsigned(max_dy));
+            let last = top.min(sy.saturating_add_unsigned(max_dy));
+            for y in first..=last {
+                let dy = (2 * u128::from(y.abs_diff(sy))).saturating_sub(1);
+                let Some(rest) = limit.checked_sub(dy * dy) else {
                     continue;
-                }
-                for y in bottom..=top {
-                    let dy = (2 * u128::from(y.abs_diff(sy))).saturating_sub(1);
-                    let Some(rest) = limit.checked_sub(dy * dy) else {
-                        continue;
-                    };
-                    let reach = rest.isqrt().div_ceil(2).min(u128::from(u32::MAX)) as u32;
-                    let lo = left.max(sx.saturating_sub_unsigned(reach));
-                    let hi = right.min(sx.saturating_add_unsigned(reach));
-                    if lo <= hi {
-                        let range = self.index(lo, y)..=self.index(hi, y);
-                        self.blocked[range].fill(true);
-                    }
+                };
+                let reach = rest.isqrt().div_ceil(2).min(u128::from(u32::MAX)) as u32;
+                let lo = left.max(sx.saturating_sub_unsigned(reach));
+                let hi = right.min(sx.saturating_add_unsigned(reach));
+                if lo <= hi {
+                    let range = self.index(lo, y)..=self.index(hi, y);
+                    self.blocked[range].fill(true);
                 }
             }
-        }
+        });
     }
 
     fn inflate(&mut self, radius: f64) -> Result<(), GridNavError> {
@@ -432,6 +484,17 @@ impl TilePatch {
                 self.blocked[i] |= remaining > 0;
             }
         }
+        drop(spans);
+        if self.input != self.output {
+            let mut cropped = Vec::new();
+            cropped.try_reserve_exact(area(self.output))?;
+            for y in self.output.min.1..=self.output.max.1 {
+                let start = self.index(self.output.min.0, y);
+                cropped.extend_from_slice(&self.blocked[start..start + width(self.output)]);
+            }
+            self.blocked = cropped;
+            self.input = self.output;
+        }
         Ok(())
     }
 
@@ -457,26 +520,27 @@ impl TilePatch {
         let local = |x, y| GlobalGridCell::new(x - bounds.min.0, y - bounds.min.1);
         let (left, bottom) = self.output.min;
         let (right, top) = self.output.max;
-        let first = self.blocked[self.index(left, bottom)];
-        let row = |y| {
-            let start = self.index(left, y);
-            &self.blocked[start..start + width(self.output)]
-        };
-        // A single cell or a uniform rectangle needs just one page rebuild.
-        if (bottom..=top).all(|y| row(y).iter().all(|&b| b == first)) {
-            grid.grid
-                .set_rect_blocked(local(left, bottom), local(right, top), first)
-                .expect("validated output");
-        } else {
-            for y in bottom..=top {
-                let mut x = left;
-                for run in row(y).chunk_by(|a, b| a == b) {
-                    let end = x + (run.len() - 1) as i32;
-                    grid.grid
-                        .set_rect_blocked(local(x, y), local(end, y), run[0])
-                        .expect("validated output");
-                    x = end.saturating_add(1);
+        let min = local(left, bottom);
+        let max = local(right, top);
+        if min == max {
+            grid.set_blocked(super::GridCell::local(min), self.blocked[0]);
+            return;
+        }
+        let side = i32::from(grid.grid.chunk_size());
+        for py in min.y / side..=max.y / side {
+            for px in min.x / side..=max.x / side {
+                let key = hodox_grid::ChunkCoord::new(px, py);
+                let mut cells = grid.grid.resident_chunks()[&key].cells().to_vec();
+                let (ox, oy) = (px * side, py * side);
+                for y in min.y.max(oy)..=max.y.min(oy + side - 1) {
+                    for x in min.x.max(ox)..=max.x.min(ox + side - 1) {
+                        cells[((y - oy) * side + x - ox) as usize].blocked =
+                            self.blocked[self.index(bounds.min.0 + x, bounds.min.1 + y)];
+                    }
                 }
+                let page = hodox_grid::GridChunk::new(side as u16, cells).expect("complete page");
+                grid.grid.mount_chunk(key, page).expect("resident page");
+                grid.share_page(key);
             }
         }
         grid.advance_revision(area(self.output) as u64);
@@ -791,5 +855,112 @@ mod tests {
         grid.update_tilemap_region(&log, 0.).unwrap();
         assert!(!grid.is_walkable(GridCell::new(1, 1), 1));
         assert!(grid.is_walkable(GridCell::new(33, 33), 1));
+    }
+}
+
+#[cfg(test)]
+mod regressions {
+    use super::super::GridCell;
+    use super::*;
+    use nara_asset::tilemap::TileDefinition;
+    use nara_ecs::{World, bevy_ecs::system::RunSystemOnce};
+
+    fn solid() -> TileDefinition {
+        TileDefinition {
+            solid: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn automatic_sync_reconciles_with_the_restored_radius() {
+        let log = TilemapMutationLog::new(Vec2::ONE);
+        log.record((2, 1), solid());
+        let mut grid = GridNav2d::new(4, 3, 1., Vec2::ZERO).unwrap();
+        grid.rebuild_tilemap(&log, 1.).unwrap();
+        let snapshot = grid.capture_snapshot();
+        grid.rebuild_tilemap(&log, 0.).unwrap();
+        let neighbor = GridCell::new(1, 1);
+        assert!(grid.is_walkable(neighbor, 1));
+        grid.restore_snapshot(&snapshot).unwrap();
+        let mut world = World::new();
+        let entity = world.spawn((grid, log.clone())).id();
+        world
+            .run_system_once::<_, (), _>(sync_tilemap_grids)
+            .unwrap();
+        assert!(
+            !world
+                .get::<GridNav2d>(entity)
+                .unwrap()
+                .is_walkable(neighbor, 1)
+        );
+        assert_eq!(log.revisions().nav.last_scanned_cells, 12);
+        log.record((2, 1), TileDefinition::default());
+        world
+            .run_system_once::<_, (), _>(sync_tilemap_grids)
+            .unwrap();
+        assert!(
+            world
+                .get::<GridNav2d>(entity)
+                .unwrap()
+                .is_walkable(neighbor, 1)
+        );
+        assert_eq!(log.revisions().nav.last_scanned_cells, 9);
+    }
+
+    #[test]
+    fn checkerboard_rebuilds_each_page_only_once_and_preserves_other_layers() {
+        let log = TilemapMutationLog::new(Vec2::ONE);
+        let mut grid = GridNav2d::new(256, 256, 1., Vec2::ZERO).unwrap();
+        let marker = GridCell::new(64, 63);
+        grid.set_cost(marker, 77);
+        grid.set_opaque(marker, true);
+        grid.set_area_mask(marker, 3);
+        for y in 0..256 {
+            for x in (y % 2..256).step_by(2) {
+                log.record((x, y), solid());
+            }
+        }
+        grid.clear_dirty_chunks();
+        let before = grid.grid.revision();
+        assert_eq!(grid.rebuild_tilemap(&log, 0.).unwrap(), 65536);
+        assert_eq!(grid.grid.revision() - before, 16);
+        assert_eq!(grid.take_dirty_chunks().len(), 16);
+        assert!(grid.dirty_chunks().is_empty());
+        for (key, page) in grid.grid.resident_chunks() {
+            assert!(std::sync::Arc::ptr_eq(
+                page,
+                &grid.cardinal.resident_chunks()[key]
+            ));
+        }
+        for y in 0..256 {
+            for x in 0..256 {
+                assert_eq!(grid.is_walkable(GridCell::new(x, y), 1), (x + y) % 2 != 0);
+            }
+        }
+        let data = grid.grid.get_cell(marker.graph()).unwrap();
+        assert_eq!((data.cost, data.area_mask, data.opaque), (77, 3, true));
+    }
+
+    #[test]
+    fn dense_halo_is_released_and_sparse_inflation_clips_to_input_and_reach() {
+        let log = TilemapMutationLog::new(Vec2::ONE);
+        log.record((0, 0), solid());
+        log.record((0, 100), solid());
+        let state = log.snapshot();
+        let small = TileRect::cell(1, 1).expanded(1);
+        let dense = TilePatch::partition(&state, small, Dilation::new(100., 1.)).unwrap();
+        assert_eq!(dense.input, small);
+        assert_eq!(dense.blocked.capacity(), 9);
+        assert!(dense.blocked.iter().all(|v| *v));
+        let output = TileRect {
+            min: (0, -500),
+            max: (0, 500),
+        };
+        let mut sparse = TilePatch::empty(&state, output, output).unwrap();
+        sparse.inflate_sparse(&state, TileRect::cell(0, 0).expanded(10), 2.5);
+        for y in -500..=500 {
+            assert_eq!(sparse.blocked[sparse.index(0, y)], (-2..=2).contains(&y));
+        }
     }
 }

@@ -170,6 +170,13 @@ fn nav2d_bridge_mounts_on_pre_publish_unmounts_before_despawn_and_guards_stale_g
             .is_some()
     );
 
+    assert!(
+        app.world()
+            .resource::<PartitionedGridNav2d>()
+            .dirty_chunks()
+            .is_empty()
+    );
+
     // 2. Unload: Retiring must unmount nav chunk STRICTLY BEFORE static collider despawns!
     app.world_mut()
         .unwrap()
@@ -195,6 +202,13 @@ fn nav2d_bridge_mounts_on_pre_publish_unmounts_before_despawn_and_guards_stale_g
                 .is_some_and(SceneLoadState::is_retiring)
         );
     }
+
+    assert!(
+        app.world()
+            .resource::<PartitionedGridNav2d>()
+            .dirty_chunks()
+            .is_empty()
+    );
 
     // Next fixed tick: SceneManager consumes retire ack and despawns static collider!
     app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();

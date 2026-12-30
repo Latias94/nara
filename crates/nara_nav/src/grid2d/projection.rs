@@ -26,12 +26,20 @@ pub const fn cell_to_hex_axial(cell: GridCell) -> HexAxial {
 pub trait TileGridProjectionExt {
     fn storage_to_logical(&self, coord: TileCoord) -> Option<GridCell>;
     fn logical_to_storage(&self, cell: GridCell) -> Option<TileCoord>;
+    /// Use Nara's tile ownership for picking. The reflected diamond X axis
+    /// reverses half-open edge ownership relative to Hodox. This also works
+    /// for stretched hexagons, without accumulating regular-hex pitch error.
+    fn world_to_logical(self, local: Vec2, tile_size: Vec2) -> Option<GridCell>;
+    /// Same ownership contract, preserving precision after a world transform.
+    fn world_to_logical_f64(self, local: [f64; 2], tile_size: Vec2) -> Option<GridCell>;
     /// Tight inclusive bounds, or `None` for inverted or unrepresentable rectangles.
     fn dirty_rect_to_logical_bounds(&self, rect: TileRect) -> Option<(GridCell, GridCell)>;
     /// Hex maps always use the six axial neighbors.
     fn topology(&self, diagonal: bool) -> GridTopology;
     /// Translate tilemap-local coordinates by `origin`. Hodox requires regular
-    /// hexagons, accepting relative errors up to 0.1% in span and side length.
+    /// hexagons (relative tolerance 1e-5). For pixel-art or stretched hexes
+    /// use [`TileGridProjection2d::cell_center_local`] with [`Self::world_to_logical`]
+    /// or [`Self::storage_to_logical`] to retain the authored pitch at any distance.
     fn hodox_projection(&self, tile_size: Vec2, origin: DVec2) -> Option<GridProjection>;
 }
 
@@ -71,7 +79,7 @@ fn storage(projection: TileGridProjection2d) -> Storage {
 }
 
 fn regular_radius(diameter: f64, span: f64, side: f32) -> Option<f64> {
-    const TOLERANCE: f64 = 1e-3;
+    const TOLERANCE: f64 = 1e-5;
     let radius = diameter * 0.5;
     let close = |value: f64, expected: f64| (value - expected).abs() <= TOLERANCE * expected;
     (close(span, 3.0_f64.sqrt() * radius) && (side == 0.0 || close(side.into(), radius)))
@@ -97,6 +105,14 @@ impl TileGridProjectionExt for TileGridProjection2d {
             Storage::Hex(a) => a.logical_to_offset(cell)?,
         };
         Some(TileCoord::new(x, y))
+    }
+
+    fn world_to_logical(self, local: Vec2, tile_size: Vec2) -> Option<GridCell> {
+        self.world_to_logical_f64(local.to_array().map(f64::from), tile_size)
+    }
+
+    fn world_to_logical_f64(self, local: [f64; 2], tile_size: Vec2) -> Option<GridCell> {
+        self.storage_to_logical(self.world_to_cell_local_f64(local, tile_size)?)
     }
 
     fn dirty_rect_to_logical_bounds(&self, rect: TileRect) -> Option<(GridCell, GridCell)> {

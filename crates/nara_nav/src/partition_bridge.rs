@@ -613,13 +613,8 @@ impl Bridge for PartitionNav2dBridgeState {
                     .map_err(|e| e.to_string())?,
                     None => return Ok(None),
                 };
-                if grid.width() != nav.chunk_width()
-                    || grid.height() != nav.chunk_height()
-                    || (grid.cell_size() - nav.cell_size()).abs()
-                        > f32::EPSILON * nav.cell_size().max(1.)
-                {
-                    return Err("incompatible chunk layout".into());
-                }
+                nav.validate_mount(coord, &grid)
+                    .map_err(|e| e.to_string())?;
                 let tile = chunk_product(&grid, origin)?;
                 let id = hodox::identity::TileCoord(coord.x, coord.y);
                 Ok(Some((coord, grid, id, tile)))
@@ -675,6 +670,7 @@ impl Bridge for PartitionNav2dBridgeState {
             if let Some((coord, grid)) = staged {
                 nav.mount_owned(coord, grid, *k);
             }
+            nav.clear_dirty_chunks();
         }
         true
     }
@@ -690,6 +686,7 @@ impl Bridge for PartitionNav2dBridgeState {
             if !nav.unmount_owned(c, key) {
                 return Retirement::StaleOwner;
             }
+            nav.clear_dirty_chunks();
         }
         result
     }

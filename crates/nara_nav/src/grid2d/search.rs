@@ -1,6 +1,6 @@
 use super::{GlobalGridCell, GridCell, GridNav2d, PartitionedGridPath2d};
 use hodox_grid::{
-    AreaMaskRule, ChunkedGrid, GridError, GridFilter, GridRule, GridScratch, PathStats,
+    AreaMaskRule, ChunkedGrid, GridError, GridFilter, GridScratch, GridTopology, PathStats,
     SearchOptions,
 };
 
@@ -33,20 +33,13 @@ pub struct GridPath2d {
     pub expansions: usize,
 }
 
-struct CardinalOnlyRule {
-    area_mask: u32,
-}
-impl GridRule for CardinalOnlyRule {
-    fn filter(&self) -> GridFilter {
-        filter(self.area_mask)
+pub(super) fn cardinal_view(grid: &ChunkedGrid) -> ChunkedGrid {
+    let mut view = ChunkedGrid::new(GridTopology::Square4, grid.chunk_size()).expect("valid side");
+    for (&key, page) in grid.resident_chunks() {
+        view.mount_chunk(key, page.clone())
+            .expect("same page geometry");
     }
-    fn extra_cost(&self, _: &ChunkedGrid, from: GlobalGridCell, to: GlobalGridCell) -> u64 {
-        if from.x != to.x && from.y != to.y {
-            u64::MAX
-        } else {
-            0
-        }
-    }
+    view
 }
 
 pub(super) fn filter(area_mask: u32) -> GridFilter {
@@ -57,21 +50,11 @@ pub(super) fn filter(area_mask: u32) -> GridFilter {
 }
 
 impl GridPathOptions {
-    fn query<T>(self, run: impl FnOnce(&dyn GridRule, SearchOptions) -> T) -> T {
-        let options = SearchOptions {
+    fn options(self) -> SearchOptions {
+        SearchOptions {
             max_expansions: self.max_expansions.saturating_add(1),
             smooth: self.smooth,
             ..Default::default()
-        };
-        if self.diagonal {
-            run(&AreaMaskRule(filter(self.area_mask)), options)
-        } else {
-            run(
-                &CardinalOnlyRule {
-                    area_mask: self.area_mask,
-                },
-                options,
-            )
         }
     }
 }
@@ -90,6 +73,19 @@ impl Search {
         goal: GlobalGridCell,
         options: GridPathOptions,
     ) -> Option<PartitionedGridPath2d> {
+        if options.max_expansions == 0 {
+            return (start == goal && grid.get_cell(start)?.is_passable(options.area_mask)).then(
+                || PartitionedGridPath2d {
+                    cells: vec![start],
+                    total_cost: 0,
+                    expansions: 0,
+                },
+            );
+        }
+        // Streamed grids only need a temporary directory for allocating queries.
+        let cardinal = (!options.diagonal && grid.topology() != GridTopology::Square4)
+            .then(|| cardinal_view(grid));
+        let grid = cardinal.as_ref().unwrap_or(grid);
         let find = match self {
             Self::Astar => ChunkedGrid::find_path_astar,
             Self::Jps => ChunkedGrid::find_path_jps,
@@ -97,15 +93,14 @@ impl Search {
         // Size for short local paths first. A distant resident region must not
         // force the allocation of its entire search space on every query.
         let mut capacity = 256;
-        let path = options.query(|rule, opts| {
-            loop {
-                let mut scratch = GridScratch::with_capacity(capacity);
-                match find(grid, start, goal, rule, opts, &mut scratch) {
-                    Err(GridError::ScratchTooSmall) => capacity *= 2,
-                    result => break result.ok().flatten(),
-                }
+        let rule = AreaMaskRule(filter(options.area_mask));
+        let path = loop {
+            let mut scratch = GridScratch::with_capacity(capacity);
+            match find(grid, start, goal, &rule, options.options(), &mut scratch) {
+                Err(GridError::ScratchTooSmall) => capacity *= 2,
+                result => break result.ok().flatten(),
             }
-        })?;
+        }?;
         Some(PartitionedGridPath2d {
             cells: path.cells,
             total_cost: path.total_cost,
@@ -115,6 +110,14 @@ impl Search {
 }
 
 impl GridNav2d {
+    fn search_grid(&self, options: GridPathOptions) -> &ChunkedGrid {
+        if options.diagonal {
+            &self.grid
+        } else {
+            &self.cardinal
+        }
+    }
+
     pub fn find_path_astar(
         &self,
         start: GridCell,
@@ -141,7 +144,12 @@ impl GridNav2d {
         if !self.layout.contains(start) || !self.layout.contains(goal) {
             return None;
         }
-        let path = search.path(&self.grid, start.graph(), goal.graph(), options)?;
+        let path = search.path(
+            self.search_grid(options),
+            start.graph(),
+            goal.graph(),
+            options,
+        )?;
         Some(GridPath2d {
             cells: path.cells.into_iter().map(GridCell::local).collect(),
             total_cost: path.total_cost,
@@ -182,6 +190,16 @@ impl GridNav2d {
         search: Search,
     ) -> Result<Option<PathStats>, GridError> {
         out.clear();
+        if options.max_expansions == 0 {
+            if start != goal || !self.is_walkable(start, options.area_mask) {
+                return Err(GridError::InvalidBudget);
+            }
+            if out.capacity() == 0 {
+                return Err(GridError::ScratchTooSmall);
+            }
+            out.push(start);
+            return Ok(Some(PathStats::default()));
+        }
         if !self.layout.contains(start) || !self.layout.contains(goal) {
             return Ok(None);
         }
@@ -195,17 +213,15 @@ impl GridNav2d {
             .into_iter()
             .map(GridCell::graph)
             .collect();
-        let result = options.query(|rule, opts| {
-            find(
-                &self.grid,
-                start.graph(),
-                goal.graph(),
-                rule,
-                opts,
-                scratch,
-                &mut cells,
-            )
-        });
+        let result = find(
+            self.search_grid(options),
+            start.graph(),
+            goal.graph(),
+            &AreaMaskRule(filter(options.area_mask)),
+            options.options(),
+            scratch,
+            &mut cells,
+        );
         if result.is_err() {
             cells.clear();
         }

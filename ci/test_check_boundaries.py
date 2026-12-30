@@ -1749,12 +1749,45 @@ class CoreDependencyTests(unittest.TestCase):
                     graph.return_value = complete
 
 
+class GridShippingTests(unittest.TestCase):
+    def test_grid_presence_and_features_are_dimension_specific(self):
+        for target in ((), ("--target", "wasm32-unknown-unknown")):
+            for options, required in (
+                (("--features", "full-2d"), True),
+                (("--features", "nav-2d"), True),
+                (("--features", "2d"), False),
+                (("--features", "3d"), False),
+                (("--features", "full-3d"), False),
+                (("--manifest-path", "reference-game-3d/Cargo.toml", "--features", "desktop"), False),
+            ):
+                with self.subTest(target=target, options=options):
+                    valid = {"hodox-grid": set()} if required else {}
+                    check_boundaries.check_play_graph(valid, (*options, *target))
+                    invalid = {} if required else {"hodox-grid": set()}
+                    for graph in (invalid, {"hodox-grid": {"std"}}, {"hodox-grid": {"other"}}):
+                        with self.assertRaisesRegex(SystemExit, "hodox-grid"):
+                            check_boundaries.check_play_graph(graph, (*options, *target))
+            ref_2d = ("--manifest-path", "reference-game/Cargo.toml", "--features", "desktop", *target)
+            check_boundaries.check_play_graph({}, ref_2d)
+            check_boundaries.check_play_graph({"hodox-grid": set()}, ref_2d)
+            with self.assertRaisesRegex(SystemExit, "hodox-grid"):
+                check_boundaries.check_play_graph({"hodox-grid": {"std"}}, ref_2d)
+
+    def test_gate_b_and_both_tilemap_soak_configurations_run_in_ci(self):
+        workflow = " ".join(Path(".github/workflows/ci.yml").read_text().split())
+        self.assertRegex(workflow, r"cargo nextest run --locked -p nara --test hodox_gate_b .*?--features [^ ]+ --no-tests fail")
+        self.assertRegex(workflow, r"--features (?![^ ]*nav-2d)[^ ]+ --test perf_soak -- --test-threads=1")
+        self.assertRegex(workflow, r"--features [^ ]*nav-2d[^ ]* --test perf_soak -- render_2d::tilemap_edit_sync --exact")
+
+
 class ShippingProfileSelectionTests(unittest.TestCase):
     graph = {"nara": set(), "nara_asset": {"cooked"}, "nara_scene": {"runtime"}}
 
     def test_compares_default_and_explicit_packages_and_features_on_host_and_wasm(self):
         for profile in check_boundaries.SHIPPING_PROFILES:
             graph = self.graph
+            if profile == "full-2d":
+                graph = graph | {"hodox-grid": set()}
             if profile in ("3d", "full-3d"):
                 graph = graph | {"nara_vfx_3d": {"runtime", "wgpu"}}
             for target in ((), ("--target", "wasm32-unknown-unknown")):
@@ -1786,12 +1819,13 @@ class ShippingProfileSelectionTests(unittest.TestCase):
                     check_boundaries.check_play_features("--features", "desktop")
 
     def test_rejects_package_and_feature_differences_even_without_a_banned_dependency(self):
-        extra = self.graph | {"nara_input": set()}
+        base = self.graph | {"hodox-grid": set()}
+        extra = base | {"nara_input": set()}
         for default, explicit, name in (
-            (extra, self.graph, "nara_input is present only with default selection"),
-            (self.graph, extra, "nara_input is present only with -p nara"),
-            (self.graph | {"nara_asset": {"runtime"}}, self.graph, "nara_asset features"),
-            (self.graph | {"nara_scene": {"cooked"}}, self.graph, "nara_scene features"),
+            (extra, base, "nara_input is present only with default selection"),
+            (base, extra, "nara_input is present only with -p nara"),
+            (base | {"nara_asset": {"runtime"}}, base, "nara_asset features"),
+            (base | {"nara_scene": {"cooked"}}, base, "nara_scene features"),
         ):
             with self.subTest(name=name), patch.object(
                 check_boundaries, "resolved_features", side_effect=[default, explicit],
@@ -1824,7 +1858,7 @@ class ShippingProfileSelectionTests(unittest.TestCase):
                     check_boundaries.check_shipping_profile_selection("full-2d", check_boundaries.SHIPPING_BANS)
 
     def test_png_is_allowed_only_for_fret_bitmap_font_rasterization(self):
-        graph = self.graph | {"png": set(), "fret-render": {"raster-png"}}
+        graph = self.graph | {"hodox-grid": set(), "png": set(), "fret-render": {"raster-png"}}
         with patch.object(check_boundaries, "resolved_features", return_value=graph), patch.object(
             check_boundaries, "packages", return_value={"png", "fret-render"},
         ) as dependents:
@@ -2694,7 +2728,8 @@ class GameplayBoundaryTests(unittest.TestCase):
         if "gameplay" in features:
             if args[1] in ("nara_cook", "nara_project", "nara_cli"):
                 return {"nara_gameplay": {"cook"}}
-            return {"nara": features, "nara_gameplay": {"runtime"}}
+            grid = {"hodox-grid": set()} if "full-2d" in features else {}
+            return {"nara": features, "nara_gameplay": {"runtime"}, **grid}
         return {}
 
     def assert_graph_rejected(self, args, mutation, gate):

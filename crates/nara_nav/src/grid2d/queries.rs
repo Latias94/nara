@@ -184,14 +184,17 @@ impl GridNav2d {
         out.retain(|c| self.layout.contains(GridCell::local(*c)));
         Ok(())
     }
+    /// Use `SolidBoundary` unless the terrain already accounts for agent
+    /// clearance along the entire edge. Tilemap dilation tests centers only.
     pub fn extract_wall_segments_into(
         &self,
         min: GridCell,
         max: GridCell,
+        clearance: h::GridWallClearance,
         out: &mut Vec<GridWallSegment>,
     ) -> Result<(), GridError> {
         buffered(out, |scratch, out| {
-            self.extract_wall_segments_with_scratch_into(min, max, scratch, out)
+            self.extract_wall_segments_with_scratch_into(min, max, clearance, scratch, out)
         })
     }
     /// Clip Hodox wall geometry to the inclusive cell rectangle using fixed storage.
@@ -199,6 +202,7 @@ impl GridNav2d {
         &self,
         min: GridCell,
         max: GridCell,
+        clearance: h::GridWallClearance,
         scratch: &mut GridScratch,
         out: &mut Vec<GridWallSegment>,
     ) -> Result<(), GridError> {
@@ -211,17 +215,10 @@ impl GridNav2d {
             self.projection(),
             min.graph(),
             max.graph(),
-            self.clearance(),
+            clearance,
             scratch,
             out,
         )
-    }
-    pub(super) fn clearance(&self) -> h::GridWallClearance {
-        if self.tilemap.as_ref().is_some_and(|c| c.agent_radius > 0.) {
-            h::GridWallClearance::ErodedAgentCenter
-        } else {
-            h::GridWallClearance::SolidBoundary
-        }
     }
     /// Capture a multi-goal field. Rebuild after editing the terrain.
     pub fn build_flow_field(&self, goals: &[GridCell], area_mask: u32) -> FlowField2d {

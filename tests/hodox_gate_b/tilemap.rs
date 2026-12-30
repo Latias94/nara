@@ -78,7 +78,9 @@ fn incremental_gate_matches_full_compile_and_checkpoint_v2() {
             let mut grid = GridNav2d::new(4, 2, 1., Vec2::ZERO).unwrap();
             grid.set_blocked(GridCell::new(1, 0), !open);
             grid.set_blocked(GridCell::new(1, 1), true);
-            let asset = grid.compile_nav_mesh(1, spec, mode).unwrap();
+            let asset = grid
+                .compile_nav_mesh(1, spec, mode, map.profile, map.wall_clearance)
+                .unwrap();
             assert_eq!(asset.digest(), full.digest().unwrap());
             let query = NavMesh2dQuery::new(Arc::new(asset)).unwrap();
             assert_eq!(
@@ -119,5 +121,28 @@ fn axial_hex_maps_mount_as_runtime_surfaces() {
                 .find_path(Vec2::ZERO, end, &NavQueryFilter::default())
                 .is_some()
         );
+    }
+}
+
+#[test]
+fn grid_mesh_preserves_explicit_profile_and_clearance() {
+    let grid = GridNav2d::new(4, 4, 1., Vec2::ZERO).unwrap();
+    let profile = AgentProfile::new(0.625, 1.75, 0.25, 0.75).unwrap();
+    for clearance in [
+        WallClearanceConvention::SolidBoundary,
+        WallClearanceConvention::ErodedAgentCenter,
+    ] {
+        let asset = grid
+            .compile_nav_mesh(
+                1,
+                TileGridSpec::origin_zero(4.),
+                TilemapMeshMode::GreedyRectMerged,
+                profile,
+                clearance,
+            )
+            .unwrap();
+        assert_eq!(asset.agent_profile(), profile);
+        assert_eq!(asset.agent_profile().radius(), 0.625);
+        assert_eq!(asset.wall_clearance(), clearance);
     }
 }

@@ -561,6 +561,8 @@ def shipping_profile_bans(target):
             forbidden += r"|^zstd-sys$"
         elif profile in ("full-2d", "full-3d"):
             forbidden += r"|^web-sys$"
+        if profile in ("2d", "3d", "full-3d", "nav-3d"):
+            forbidden += r"|^hodox-grid$"
         profile_bans[profile] = forbidden
     return profile_bans
 
@@ -1163,6 +1165,17 @@ def check_play_graph(graph, arguments, *, development=False):
         expected |= {"nara_dev_runtime", "nara/dev-agent", "nara_render_host/dev-runtime"}
     if play != expected:
         raise SystemExit(f"Unexpected Play feature graph for {' '.join(arguments)}: {sorted(play)}")
+
+    if not development:
+        profiles = {part for arg in arguments for part in arg.split(",")}
+        if profiles & {"full-2d", "nav-2d"}:
+            if graph.get("hodox-grid") != set():
+                raise SystemExit(f"Expected hodox-grid with empty features for {' '.join(arguments)}")
+        elif profiles & {"2d", "3d", "full-3d", "nav-3d", "reference-game-3d/Cargo.toml", "nara-reference-game-3d", "reference-game-3d"}:
+            if "hodox-grid" in graph:
+                raise SystemExit(f"Unexpected hodox-grid for {' '.join(arguments)}")
+        elif "hodox-grid" in graph and graph["hodox-grid"] != set():
+            raise SystemExit(f"Expected hodox-grid with empty features for {' '.join(arguments)}")
 
 
 def fret_bitmap_png(package, *options):

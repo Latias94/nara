@@ -16,7 +16,7 @@ pub use projection::{TileGridProjectionExt, cell_to_hex_axial, hex_axial_to_cell
 pub use search::{GridPath2d, GridPathOptions};
 pub(crate) use tilemap::sync_tilemap_grids;
 
-pub use hodox_grid::{GridFlowField, GridScratch, GridSnapshot as GridSnapshot2d};
+pub use hodox_grid::{GridFlowField, GridScratch};
 pub use queries::FlowField2d;
 
 const TOPOLOGY: GridTopology = GridTopology::Square8 {
@@ -67,6 +67,8 @@ pub enum GridNavError {
     InvalidTilemapGrid,
     #[error("agent radius must be finite and non-negative")]
     InvalidAgentRadius,
+    #[error("snapshot layout differs from this grid")]
+    SnapshotLayoutMismatch,
     #[error("could not allocate grid storage")]
     Allocate(#[from] std::collections::TryReserveError),
 }
@@ -85,17 +87,51 @@ impl Layout {
     }
 
     fn world_to_cell(self, world: Vec2) -> Option<GridCell> {
-        let local = (world.as_dvec2() - self.origin.as_dvec2()) / f64::from(self.cell_size);
-        if local.x >= 0.0
-            && local.y >= 0.0
-            && local.x < f64::from(self.width)
-            && local.y < f64::from(self.height)
-        {
-            Some(GridCell::new(local.x as u32, local.y as u32))
-        } else {
-            None
-        }
+        let cell = queries::projection(self.origin, self.cell_size).world_to_cell(
+            hodox_grid::verim::DVec2::new(world.x.into(), world.y.into()),
+        )?;
+        let local = GridCell::local(cell);
+        self.contains(local).then_some(local)
     }
+
+    fn matches(self, other: Self) -> bool {
+        self.width == other.width
+            && self.height == other.height
+            && self.cell_size.to_bits() == other.cell_size.to_bits()
+            && self.origin.to_array().map(f32::to_bits) == other.origin.to_array().map(f32::to_bits)
+    }
+}
+
+/// A sealed snapshot includes the exact geometry and dilation configuration.
+#[derive(Clone, Debug)]
+pub struct GridSnapshot2d {
+    layout: Layout,
+    hodox: hodox_grid::GridSnapshot,
+    tilemap_agent_radius: Option<f32>,
+}
+
+// Budget every page as independently writable, even when open templates are shared.
+// Include the clearance byte, page metadata and directory entries in both topologies.
+fn page_bytes(side: u32) -> u64 {
+    (size_of::<GridChunk>() + 128) as u64
+        + u64::from(side).pow(2) * (size_of::<CellData>() + 1) as u64
+}
+
+fn fits_pages(pages: u64, side: u32, max_cells: usize) -> bool {
+    let budget = max_cells as u64;
+    pages * u64::from(side).pow(2) <= 2 * budget + 64
+        && pages * page_bytes(side)
+            <= 2 * budget * (size_of::<CellData>() + 1) as u64 + 2 * page_bytes(1)
+}
+
+fn page_side(w: u32, h: u32, max_cells: usize) -> Option<u32> {
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > max_cells as u64 {
+        return None;
+    }
+    let pages = |s| u64::from(w.div_ceil(s)) * u64::from(h.div_ceil(s));
+    (1..=w.max(h).min(64))
+        .filter(|&s| fits_pages(pages(s), s, max_cells))
+        .min_by_key(|&s| pages(s) * page_bytes(s))
 }
 
 /// A rectangular grid with a lower-left origin. New cells are open, cost 10 and use area bit 1.
@@ -104,6 +140,8 @@ impl Layout {
 #[derive(Clone, Debug, nara_ecs::Component)]
 pub struct GridNav2d {
     tilemap: Option<tilemap::Cursor>,
+    tilemap_agent_radius: Option<f32>,
+    cardinal: ChunkedGrid,
     layout: Layout,
     grid: ChunkedGrid,
     revision: u64,
@@ -130,15 +168,12 @@ impl GridNav2d {
         max_cells: usize,
     ) -> Result<Self, GridNavError> {
         let max_cells = max_cells.min(Self::MAX_CELLS);
-        let count = u64::from(width) * u64::from(height);
-        if count == 0 || count > max_cells as u64 {
-            return Err(GridNavError::InvalidDimensions { max_cells });
-        }
+        let side = page_side(width, height, max_cells)
+            .ok_or(GridNavError::InvalidDimensions { max_cells })?;
         let end = origin + Vec2::new(width as f32, height as f32) * cell_size;
         if cell_size <= 0.0 || !end.is_finite() || !origin.is_finite() || !end.cmpgt(origin).all() {
             return Err(GridNavError::InvalidGeometry);
         }
-        let side = width.max(height).clamp(1, 64);
         let mut grid = ChunkedGrid::new(TOPOLOGY, side as u16).expect("clamped chunk size");
         // Reuse equal page shapes, including long, thin maps with mostly padding.
         let mut templates = [None, None, None, None];
@@ -171,6 +206,8 @@ impl GridNav2d {
         }
         Ok(Self {
             tilemap: None,
+            tilemap_agent_radius: None,
+            cardinal: search::cardinal_view(&grid),
             layout: Layout {
                 width,
                 height,
@@ -224,9 +261,32 @@ impl GridNav2d {
         if min.x > max.x || min.y > max.y || !self.layout.contains(max) {
             return false;
         }
-        write(&mut self.grid, min.graph(), max.graph()).expect("resident rectangle");
+        let (a, b) = (min.graph(), max.graph());
+        let (first, _, _) = self.grid.cell_to_chunk_local(a);
+        let (last, _, _) = self.grid.cell_to_chunk_local(b);
+        let keys =
+            (first.x..=last.x).flat_map(|x| (first.y..=last.y).map(move |y| ChunkCoord::new(x, y)));
+        // Release the second directory's references before Arc::make_mut.
+        for key in keys.clone() {
+            self.cardinal.unmount_chunk(key);
+        }
+        write(&mut self.grid, a, b).expect("resident rectangle");
+        for key in keys {
+            self.share_page(key);
+        }
         self.advance_revision(1);
         true
+    }
+
+    fn share_page(&mut self, key: ChunkCoord) {
+        self.cardinal
+            .mount_chunk(key, self.grid.resident_chunks()[&key].clone())
+            .expect("same page geometry");
+    }
+
+    pub fn is_world_walkable(&self, world: Vec2, mask: u32) -> bool {
+        self.world_to_cell(world)
+            .is_some_and(|c| self.is_walkable(c, mask))
     }
 
     fn advance_revision(&mut self, count: u64) {
@@ -279,41 +339,35 @@ impl GridNav2d {
         self.grid.digest()
     }
     pub fn capture_snapshot(&self) -> GridSnapshot2d {
-        self.grid.capture_snapshot()
+        GridSnapshot2d {
+            layout: self.layout,
+            hodox: self.grid.capture_snapshot(),
+            tilemap_agent_radius: self.tilemap_agent_radius,
+        }
     }
 
-    /// Restore Hodox terrain and tracking exactly. Advance the host revision once
-    /// and invalidate tilemap synchronization. Reject incompatible pages or padding.
-    pub fn restore_snapshot(&mut self, snapshot: &GridSnapshot2d) -> bool {
-        let mut candidate = self.grid.clone();
-        candidate.restore_snapshot(snapshot);
-        if candidate.topology() != TOPOLOGY
-            || candidate.chunk_size() != self.grid.chunk_size()
-            || !candidate
-                .resident_chunks()
-                .keys()
-                .eq(self.grid.resident_chunks().keys())
-        {
-            return false;
+    /// Restore terrain and radius, advancing the host revision once. The next
+    /// tilemap sync reconciles the restored terrain with the current log.
+    pub fn restore_snapshot(&mut self, snapshot: &GridSnapshot2d) -> Result<(), GridNavError> {
+        if !self.layout.matches(snapshot.layout) {
+            return Err(GridNavError::SnapshotLayoutMismatch);
         }
-        let n = u32::from(candidate.chunk_size());
-        for (key, page) in candidate.resident_chunks() {
-            let w = self.width() - key.x as u32 * n;
-            let h = self.height() - key.y as u32 * n;
-            if (w < n || h < n)
-                && page
-                    .cells()
-                    .iter()
-                    .enumerate()
-                    .any(|(i, c)| (i as u32 % n >= w || i as u32 / n >= h) && *c != PADDING)
-            {
-                return false;
-            }
-        }
-        self.grid = candidate;
+        self.grid.restore_snapshot(&snapshot.hodox);
+        self.cardinal = search::cardinal_view(&self.grid);
+        self.tilemap_agent_radius = snapshot.tilemap_agent_radius;
         self.tilemap = None;
         self.advance_revision(1);
-        true
+        Ok(())
+    }
+
+    pub fn dirty_chunks(&self) -> &std::collections::BTreeSet<ChunkCoord> {
+        self.grid.dirty_chunks()
+    }
+    pub fn take_dirty_chunks(&mut self) -> std::collections::BTreeSet<ChunkCoord> {
+        self.grid.take_dirty_chunks()
+    }
+    pub fn clear_dirty_chunks(&mut self) {
+        self.grid.clear_dirty_chunks();
     }
 }
 
@@ -333,4 +387,60 @@ fn weighted_summaries_follow_masks_block_batches_and_edits() {
     assert_eq!(grid.as_hodox_grid().cost_range_for_mask(7), Some((10, 30)));
     grid.set_cost(center, 0);
     assert_eq!(grid.as_hodox_grid().cost_range_for_mask(7), Some((10, 10)));
+}
+
+#[test]
+fn snapshot_layout_mismatch_is_atomic_even_for_identical_page_shapes() {
+    let mut grid = GridNav2d::new(4, 4, 1., Vec2::ZERO).unwrap();
+    grid.set_blocked(GridCell::new(2, 2), true);
+    let before = (grid.revision(), grid.digest());
+    for (w, h, size, origin) in [
+        (4, 3, 1., Vec2::ZERO),
+        (3, 4, 1., Vec2::ZERO),
+        (4, 4, 1. + f32::EPSILON, Vec2::ZERO),
+        (4, 4, 1., Vec2::new(-0., 0.)),
+        (4, 4, 1., Vec2::Y),
+    ] {
+        let snapshot = GridNav2d::new(w, h, size, origin)
+            .unwrap()
+            .capture_snapshot();
+        assert!(matches!(
+            grid.restore_snapshot(&snapshot),
+            Err(GridNavError::SnapshotLayoutMismatch)
+        ));
+        assert_eq!((grid.revision(), grid.digest()), before);
+        assert!(grid.is_walkable(GridCell::new(3, 3), 1));
+    }
+}
+
+#[test]
+fn page_budget_accounts_for_padding_and_directory_costs() {
+    for (w, h) in [(4194304, 1), (1, 4194304)] {
+        assert!(matches!(
+            GridNav2d::new(w, h, 1., Vec2::ZERO),
+            Err(GridNavError::InvalidDimensions { .. })
+        ));
+        assert!(PartitionedGridNav2d::new(w, h, 1., Vec2::ZERO).is_err());
+    }
+    for (w, h) in [
+        (64, 64),
+        (512, 512),
+        (49, 25),
+        (15, 8),
+        (10, 1),
+        (3, 1),
+        (2, 1),
+        (1, 1),
+    ] {
+        let grid = GridNav2d::new(w, h, 1., Vec2::ZERO).unwrap();
+        let side = u32::from(grid.grid.chunk_size());
+        let bytes = |n| u64::from(w.div_ceil(n)) * u64::from(h.div_ceil(n)) * page_bytes(n);
+        assert_eq!(bytes(side), (1..=64).map(bytes).min().unwrap());
+        if w == 64 {
+            assert_eq!(side, 64);
+            assert_eq!(grid.grid.resident_chunks().len(), 1);
+        }
+    }
+    assert!(GridNav2d::new(200000, 1, 1., Vec2::ZERO).is_ok());
+    assert!(PartitionedGridNav2d::new(200000, 1, 1., Vec2::ZERO).is_err());
 }
