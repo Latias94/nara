@@ -399,3 +399,231 @@ fn adjacent_mixed_chunks_keep_world_cells_and_ids_across_reordering() {
     map["layers"][0]["chunks"].as_array_mut().unwrap().reverse();
     assert_eq!(before, observe(&map));
 }
+
+#[test]
+fn commercial_2d_tiled_projections_keep_world_centers_through_archive_and_decode() {
+    use nara_asset::tilemap::{
+        TileCoord,
+        TileGridProjection2d::*,
+        TileStaggerAxis::{X, Y},
+        TileStaggerIndex::{Even, Odd},
+    };
+    let dir = project();
+    let root = dir.path();
+    png(root, "ground.png", 23);
+    let mut expected = Vec::new();
+    for height in [2, 3] {
+        let origin = height as f32 * 8.;
+        for (case, (orientation, axis, index, side, projection, centers)) in [
+            (
+                "isometric",
+                "",
+                "",
+                0,
+                IsometricDiamond,
+                [(origin, -4.), (origin + 8., -8.), (origin - 8., -8.)],
+            ),
+            (
+                "staggered",
+                "y",
+                "odd",
+                0,
+                IsometricStaggered {
+                    axis: Y,
+                    index: Even,
+                },
+                [(8., -4.), (24., -4.), (16., -8.)],
+            ),
+            (
+                "staggered",
+                "x",
+                "even",
+                0,
+                IsometricStaggered {
+                    axis: X,
+                    index: Odd,
+                },
+                [(8., -8.), (16., -4.), (8., -16.)],
+            ),
+            (
+                "hexagonal",
+                "y",
+                "even",
+                2,
+                HexPointy {
+                    stagger_index: Odd,
+                    hex_side_length: 2.,
+                },
+                [(16., -4.), (32., -4.), (8., -9.)],
+            ),
+            (
+                "hexagonal",
+                "x",
+                "odd",
+                6,
+                HexFlat {
+                    stagger_index: Even,
+                    hex_side_length: 6.,
+                },
+                [(8., -4.), (19., -8.), (8., -12.)],
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut map = tiled("../ground.png");
+            map["orientation"] = json!(orientation);
+            map["tilewidth"] = json!(16);
+            map["tileheight"] = json!(8);
+            map["height"] = json!(height);
+            let mut attrs = String::new();
+            if !axis.is_empty() {
+                map["staggeraxis"] = json!(axis);
+                map["staggerindex"] = json!(index);
+                attrs = format!(r#"staggeraxis="{axis}" staggerindex="{index}""#);
+            }
+            if side != 0 {
+                map["hexsidelength"] = json!(side);
+                attrs.push_str(&format!(r#" hexsidelength="{side}""#));
+            }
+            let ids = &[7, 8, 8, 7, 7, 7][..height * 2];
+            map["layers"][0]["data"] = json!(ids);
+            map["layers"][0]["offsetx"] = json!(3);
+            map["layers"][0]["offsety"] = json!(5);
+            let csv = ids.iter().map(i32::to_string).collect::<Vec<_>>().join(",");
+            let base = format!("maps/grid-{case}-{height}");
+            write_json(root, &format!("{base}.tmj"), &map);
+            fs::write(root.join(format!("assets/{base}.tmx")),format!(r#"<map orientation="{orientation}" {attrs} width="2" height="{height}" tilewidth="16" tileheight="8">
+                <tileset firstgid="7" name="ground" tilewidth="2" tileheight="2" columns="2" tilecount="2"><image source="../ground.png" width="4" height="2"/></tileset>
+                <layer id="1" name="floor" offsetx="3" offsety="5"><data encoding="csv">{csv}</data></layer></map>"#)).unwrap();
+            expected.push((base, projection, centers));
+        }
+    }
+    let pack = archive(root);
+    let mut registry = CookedRegistry::new();
+    registry.register_builtins().unwrap();
+    for (base, projection, centers) in expected {
+        for extension in ["tmj", "tmx"] {
+            let path = format!("{base}.{extension}");
+            let id = meta(root, &path, TILED_IMPORTER);
+            let bytes = pack
+                .read_product_kind(
+                    AssetProductRef::named(id, "tilemap").unwrap(),
+                    NpakEntryKind::Scene,
+                )
+                .unwrap();
+            let scene = CookedScene::parse(&bytes).unwrap();
+            let prepared = scene.prepare(&registry).unwrap();
+            let row = prepared.rows().next().unwrap();
+            let grid = row.get::<TilemapSource>().unwrap();
+            let translation = row.get::<Transform>().unwrap().translation.truncate();
+            assert_eq!(grid.projection, projection, "{path}");
+            for ((x, y), (cx, cy)) in [(0, 0), (1, 0), (0, 1)].into_iter().zip(centers) {
+                let i = (grid.height as usize - 1 - y) * 2 + x;
+                let (col, line) = grid.cell_coordinates(i).unwrap();
+                assert_eq!(grid.cells.0[i], if x + y == 0 { 1 } else { 2 });
+                let world = translation
+                    + grid
+                        .projection
+                        .cell_center_local(TileCoord::new(col, line), grid.tile_size);
+                assert_eq!(world, Vec2::new(cx + 3., cy - 5.), "{path} ({x},{y})");
+            }
+        }
+    }
+}
+
+#[test]
+fn commercial_2d_tiled_rejects_invalid_projection_attributes() {
+    use nara_cook::import_2d::import_tiled_tmx;
+    for (field, value) in [
+        ("orientation", "unknown"),
+        ("staggeraxis", "z"),
+        ("staggerindex", "both"),
+        ("hexsidelength", "-1"),
+        ("hexsidelength", "3"),
+    ] {
+        let mut map = tiled("ground.png");
+        map["orientation"] = json!("hexagonal");
+        map["staggeraxis"] = json!("x");
+        map["staggerindex"] = json!("odd");
+        map[field] = if field == "hexsidelength" {
+            json!(value.parse::<i32>().unwrap())
+        } else {
+            json!(value)
+        };
+        let error = import_tiled_json(&serde_json::to_vec(&map).unwrap()).unwrap_err();
+        assert!(
+            matches!(error,Import2dError::Invalid(message) if message.contains(field)),
+            "{error:?}"
+        );
+        let attrs = [
+            "orientation",
+            "staggeraxis",
+            "staggerindex",
+            "hexsidelength",
+        ]
+        .into_iter()
+        .filter_map(|key| {
+            map.get(key)
+                .map(|v| format!(r#"{key}="{}""#, v.to_string().trim_matches('"')))
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+        let xml =
+            format!(r#"<map {attrs} width="2" height="2" tilewidth="2" tileheight="2"></map>"#);
+        let error = import_tiled_tmx(xml.as_bytes(), &mut |_| unreachable!()).unwrap_err();
+        assert!(
+            matches!(error,Import2dError::Invalid(message) if message.contains(field)),
+            "{error:?}"
+        );
+    }
+}
+
+#[test]
+fn commercial_2d_negative_hex_chunks_use_global_row_parity() {
+    use nara_asset::{TileCoord, TileGridProjection2d, TileStaggerIndex};
+    let mut map = tiled("ground.png");
+    map["infinite"] = json!(true);
+    map["orientation"] = json!("hexagonal");
+    map["staggeraxis"] = json!("y");
+    map["staggerindex"] = json!("odd");
+    map["tilewidth"] = json!(16);
+    map["tileheight"] = json!(8);
+    map["layers"] = json!([{"id":1,"type":"tilelayer","name":"ground","chunks":[
+        {"x":-1,"y":-2,"width":1,"height":1,"data":[7]},
+        {"x":-1,"y":-1,"width":1,"height":2,"data":[7,8]}
+    ]}]);
+    let parsed = import_tiled_json(&serde_json::to_vec(&map).unwrap()).unwrap();
+    assert_eq!(
+        parsed.projection,
+        TileGridProjection2d::HexPointy {
+            stagger_index: TileStaggerIndex::Odd,
+            hex_side_length: 0.
+        }
+    );
+    let id = "0193f100-2222-7000-8000-000000000104".parse().unwrap();
+    let lowered = lower_tiled_scene(id, &parsed, &Default::default()).unwrap();
+    let scene = CookedScene::parse(&lowered.scene.bytes).unwrap();
+    let mut registry = CookedRegistry::new();
+    registry.register_builtins().unwrap();
+    let prepared = scene.prepare(&registry).unwrap();
+    let mut centers = Vec::new();
+    for row in prepared.rows() {
+        let map = row.get::<TilemapSource>().unwrap();
+        let offset = row.get::<Transform>().unwrap().xy();
+        for i in 0..map.cells.0.len() {
+            let (x, y) = map.cell_coordinates(i).unwrap();
+            centers.push(
+                offset
+                    + map
+                        .projection
+                        .cell_center_local(TileCoord::new(x, y), map.tile_size),
+            );
+        }
+    }
+    centers.sort_by(|a, b| a.y.total_cmp(&b.y));
+    assert_eq!(
+        centers,
+        [Vec2::new(-8., -4.), Vec2::new(0., 2.), Vec2::new(-8., 8.)]
+    );
+}

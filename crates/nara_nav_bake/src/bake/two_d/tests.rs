@@ -46,6 +46,7 @@ fn tilemap_and_polygon_obstacles_bake_in_the_same_xy_space() {
         rules: Vec::new(),
     };
     let tilemap = TilemapSource {
+        projection: Default::default(),
         tileset: nara_asset::AssetProductRef::primary(image),
         tile_size: Vec2::new(2.0, 3.0),
         width: 4,

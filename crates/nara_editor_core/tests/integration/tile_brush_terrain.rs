@@ -27,6 +27,7 @@ const MOSS: TileTerrainId = TileTerrainId(1);
 
 fn base_map(width: u32, height: u32, origin: (i32, i32)) -> TilemapSource {
     TilemapSource {
+        projection: Default::default(),
         tileset: nara_asset::AssetProductRef::primary(TILESET_ID.parse().unwrap()),
         tile_size: Vec2::new(8.0, 8.0),
         width,

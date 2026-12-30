@@ -32,5 +32,5 @@ authoring = ["schema", "dep:nara_asset", "nara_reflect/serde", "dep:ron", "dep:s
 cooked = ["schema", "dep:nara_asset", "nara_reflect/postcard", "dep:uuid"]
 cook = ["authoring", "cooked"]
 runtime = ["nara_reflect/runtime", "cooked", "nara_app/diagnostics", "nara_asset/runtime"]
-serde = ["runtime", "dep:serde", "nara_core/serde", "nara_reflect/serde"]
+serde = ["runtime", "nara_asset/serde", "dep:serde", "nara_core/serde", "nara_reflect/serde"]
 postcard = ["runtime", "dep:serde", "nara_core/serde"]

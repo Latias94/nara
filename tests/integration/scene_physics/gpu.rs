@@ -53,6 +53,7 @@ fn repeated_scene_switches_release_unused_native_textures() {
         } else {
             entity
                 .set(&TilemapSource {
+                    projection: Default::default(),
                     tileset: nara::asset::AssetProductRef::primary(tileset),
                     tile_size: Vec2::splat(8.0),
                     width: 1,

@@ -1754,6 +1754,7 @@ fn tileset_preview_adapter_unifies_native_tiled_and_ldtk_with_fallback() {
         let mut row = SceneEntity::new(id, "Map");
         row.set(&Transform::IDENTITY).unwrap();
         row.set(&TilemapSource {
+            projection: Default::default(),
             tileset: nara_asset::AssetProductRef::primary(tileset),
             tile_size: Vec2::splat(16.0),
             width: 2,
@@ -2101,6 +2102,7 @@ fn preview_scene_2d_picking_unifies_sprite_and_tilemap_order_empty_tiles_alpha_m
         let mut row = SceneEntity::new(id, "Tilemap");
         row.set(&Transform::IDENTITY).unwrap();
         row.set(&TilemapSource {
+            projection: Default::default(),
             tileset: nara_asset::AssetProductRef::primary(asset_id(200)),
             tile_size: Vec2::splat(16.0),
             width: 2,
@@ -2225,6 +2227,7 @@ fn preview_scene_2d_picking_unifies_sprite_and_tilemap_order_empty_tiles_alpha_m
         .find(|row| row.id == lower_map_id)
         .unwrap()
         .set(&TilemapSource {
+            projection: Default::default(),
             tileset: nara_asset::AssetProductRef::primary(asset_id(200)),
             tile_size: Vec2::splat(16.0),
             width: 2,
@@ -2268,6 +2271,7 @@ fn shared_png_refresh_survives_failed_tileset_in_either_id_order() {
                 "map",
             );
             row.set(&TilemapSource {
+                projection: Default::default(),
                 tileset: nara_asset::AssetProductRef::primary(id),
                 tile_size: Vec2::ONE,
                 width: 1,
@@ -2347,6 +2351,7 @@ fn invalid_tilemap_validation_does_not_poison_shared_tileset_or_remain_pickable(
         let mut row = SceneEntity::new(id, name);
         row.set(&Transform::IDENTITY).unwrap();
         row.set(&TilemapSource {
+            projection: Default::default(),
             tileset: nara_asset::AssetProductRef::primary(tileset_id),
             tile_size: Vec2::splat(16.0),
             width: 2,
@@ -2530,6 +2535,7 @@ fn tilemap_pick_occupancy_reuses_arc_across_camera_redraws_and_updates_on_edit()
     map_row.set(&Transform::IDENTITY).unwrap();
     map_row
         .set(&TilemapSource {
+            projection: Default::default(),
             tileset: nara_asset::AssetProductRef::primary(tileset_id),
             tile_size: Vec2::splat(16.0),
             width: 16,
@@ -2923,6 +2929,7 @@ fn named_tileset_preview_retains_both_products_on_external_edit_failure() {
             .map(|(i, &tileset)| {
                 let mut row = SceneEntity::new(entity_id(500 + i as u16), "layer");
                 row.set(&TilemapSource {
+                    projection: Default::default(),
                     tileset,
                     tile_size: Vec2::ONE,
                     width: 1,

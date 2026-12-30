@@ -11,6 +11,8 @@ mod sync;
 #[cfg(feature = "runtime")]
 pub use sync::*;
 mod animation;
+mod projection;
+pub use projection::*;
 mod cooked;
 pub use animation::{TileAnimationFrame, TileAnimationSequence, validate_tile_animations};
 mod rules;

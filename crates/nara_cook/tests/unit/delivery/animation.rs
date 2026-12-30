@@ -199,6 +199,7 @@ fn tilemap_cook_links_and_caches_the_atlas_and_rejects_missing_tiles() {
     let scene_path = root.join("entry.scene.ron");
     let id = "0193a100-1111-7000-8000-000000000022";
     let mut source = TilemapSource {
+        projection: Default::default(),
         tileset: nara_asset::AssetProductRef::primary(id.parse().unwrap()),
         tile_size: Vec2::splat(2.0),
         width: 2,

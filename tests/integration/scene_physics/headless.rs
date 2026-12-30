@@ -40,6 +40,7 @@ fn tileset() -> TileSetAsset {
 
 fn tilemap(cells: [u16; 2]) -> TilemapSource {
     TilemapSource {
+        projection: Default::default(),
         tileset: nara::asset::AssetProductRef::primary(TILESET.parse().unwrap()),
         tile_size: Vec2::ONE,
         width: 2,

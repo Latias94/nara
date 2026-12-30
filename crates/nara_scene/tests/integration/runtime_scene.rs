@@ -163,6 +163,7 @@ fn scene_and_3d_spatial_apps_leave_tilemaps_unresolved() {
             .world_mut()
             .unwrap()
             .spawn(TilemapSource {
+                projection: Default::default(),
                 tileset: AssetProductRef::primary(IMAGE.parse().unwrap()),
                 tile_size: Vec2::ONE,
                 width: 1,
