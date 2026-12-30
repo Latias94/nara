@@ -103,8 +103,8 @@ impl AiSnapshot {
     }
     pub(crate) fn capture_limited(rt: &AiRuntime, limits: WireLimits) -> Result<Self, AiError> {
         let mut parts = BTreeMap::new();
-        let mut core = rt.kernel.alloc_snapshot()?;
-        rt.kernel.capture_snapshot(&mut core)?;
+        let mut core = rt.kernel.alloc_snapshot();
+        rt.kernel.capture(&mut core)?;
         parts.insert(SectionKind::CORE, encode_snapshot_payload_owned(&core)?);
         #[cfg(feature = "spatial")]
         if let Some(s) = &rt.spatial {
@@ -138,7 +138,7 @@ impl AiSnapshot {
         if let Some(c) = &rt.crowd {
             parts.insert(
                 SectionKind::CROWD_STATE,
-                encode_crowd_state_owned(&c.world)?,
+                encode_crowd_checkpoint_owned(&c.world)?,
             );
         }
         let mut host = HostState::capture(rt).encode(
@@ -303,9 +303,9 @@ impl AiSnapshot {
             decode_graph_checkpoint_into(required(&v, SectionKind::SPATIAL_GRAPH)?, &mut f.graph)?;
             decode_eqs_checkpoint_into(required(&v, SectionKind::SPATIAL_EQS)?, &mut f.eqs)?;
             s.grid.capture_with_digest(&mut f.grid)?;
-            s.grid.try_recycle(&mut f.grid)?;
+            s.grid.recycle(&mut f.grid)?;
             s.flow.capture_with_digest(&mut f.flow)?;
-            s.flow.try_recycle(&mut f.flow)?;
+            s.flow.recycle(&mut f.flow)?;
             Some((
                 prepare_grid_wire_restore(&s.grid, required(&v, SectionKind::SPATIAL_GRID)?)?,
                 prepare_flow_wire_restore(&s.flow, required(&v, SectionKind::SPATIAL_FLOW_FIELD)?)?,
@@ -333,7 +333,7 @@ impl AiSnapshot {
             (Some(c), Some(data)) => {
                 let snapshot = slot.crowd.as_mut().ok_or(AiError::InvalidSnapshot)?;
                 c.world.capture_with_digest(snapshot)?;
-                c.world.try_recycle(snapshot)?;
+                c.world.recycle(snapshot)?;
                 let token = prepare_crowd_wire_restore(&c.world, data)?;
                 validate_units(data, &host)?;
                 Some((token, snapshot))
@@ -480,20 +480,30 @@ fn decode_host(data: &[u8], _rt: &AiRuntime) -> Result<HostState, AiError> {
 }
 #[cfg(feature = "crowd")]
 fn validate_units(data: &[u8], host: &HostState) -> Result<(), AiError> {
-    // CROWD_STATE v1 places orders before fixed-size unit records sorted by ID.
+    // prepare_crowd_wire_restore has validated all records. CROWD_STATE v1 ends
+    // with sorted, fixed-size units after the variable order and cadence tables.
+    const UNIT_BYTES: usize = 39;
     let (_, motion) = host.motion.as_ref().ok_or(AiError::InvalidSnapshot)?;
     let mut r = WireReader::new(data);
     r.bytes(72)?;
     if r.count()? != motion.0.len() {
         return Err(AiError::InvalidSnapshot);
     }
-    let orders = r.count()?;
-    r.bytes(orders.checked_mul(16).ok_or(WireError::Overflow)?)?;
+    let unit_bytes = motion
+        .0
+        .len()
+        .checked_mul(UNIT_BYTES)
+        .ok_or(WireError::Overflow)?;
+    let start = data
+        .len()
+        .checked_sub(unit_bytes)
+        .ok_or(AiError::InvalidSnapshot)?;
+    let mut r = WireReader::new(&data[start..]);
     for &id in motion.0.keys() {
         if r.u64()? != id.0 {
             return Err(AiError::InvalidSnapshot);
         }
-        r.bytes(31)?;
+        r.bytes(UNIT_BYTES - size_of::<u64>())?;
     }
     r.finish()?;
     Ok(())

@@ -709,13 +709,7 @@ impl AiRuntime {
         } else {
             None
         };
-        let plan = k.plan_tick(
-            view,
-            tick,
-            self.optional_budget,
-            &mut self.trace,
-            digests.as_mut(),
-        )?;
+        let plan = k.plan_tick(view, tick, self.optional_budget, trace)?;
         let count = self.batches.len();
         let shared = &*k;
         let results = nara_app::tasks::compute_pool().scope(|scope| {
@@ -739,6 +733,13 @@ impl AiRuntime {
             r?;
         }
         let prepared = k.prepare_commit(&plan, &self.batches)?;
+        // Arbitration covers both worker and HTN proposals. Retained channels
+        // without a fresh winner have no utility sample for this tick.
+        let scores: BTreeMap<_, _> = k
+            .prepared_verdicts(&prepared)?
+            .filter(|v| v.is_accepted())
+            .map(|v| ((v.agent, v.channel), v.utility.get()))
+            .collect();
         #[cfg(feature = "crowd")]
         let orders = self
             .crowd
@@ -751,7 +752,7 @@ impl AiRuntime {
         if let Some(c) = &mut self.crowd {
             c.run(tick, view)?;
         }
-        k.publish_commit(prepared, &self.batches, &mut self.trace, digests.as_mut());
+        k.publish_commit(prepared, &mut self.trace, digests.as_mut());
         if let Some(digests) = digests {
             self.trace.stages.clear();
             self.trace.stages.extend_from_slice(digests.as_slice());
@@ -769,18 +770,6 @@ impl AiRuntime {
         }
         let digest = self.capture_with_edges(&routed.deferred)?.digest;
         self.delivery.commit_route(routed);
-        // Preserve actual paired utility for evaluated winners. Renewals without a
-        // fresh proposal do not have a sample this tick.
-        let proposals = self.batches.iter().flat_map(|batch| batch.proposals());
-        #[cfg(feature = "htn")]
-        let proposals = proposals.chain(submitted.values());
-        let mut scores = BTreeMap::new();
-        for p in proposals {
-            let score = scores
-                .entry((p.agent, p.action, p.target))
-                .or_insert(p.utility);
-            *score = (*score).max(p.utility);
-        }
         let mut rows = BTreeMap::<u64, AiAgentObservation>::new();
         for id in self.kernel.live_agent_ids() {
             let row = AiAgentObservation {
@@ -806,9 +795,7 @@ impl AiRuntime {
                     TargetKey::Entity(id) => Some(id),
                     _ => None,
                 },
-                score: scores
-                    .get(&(slot.key.agent, slot.action, slot.target))
-                    .map(|s| s.get()),
+                score: scores.get(&(slot.key.agent, slot.key.channel)).copied(),
             });
         }
         for row in rows.values_mut() {

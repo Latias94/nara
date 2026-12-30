@@ -125,6 +125,7 @@ fn workers_trace_and_archetype_order_are_observational() {
         assert_eq!(stages[5].stage_id, StageId::AtomicCommit);
         assert_eq!(stages[5].digest, one.kernel().canonical_digest());
         assert_eq!(stages[6].stage_id, StageId::IntentPublication);
+        assert_eq!(stages[6].digest, one.kernel().intent_digest());
         assert_eq!(a.entries[0].1.decisions[0].target_entity, Some(1));
         assert_eq!(
             one.kernel().committed_slots(),
@@ -510,6 +511,7 @@ fn portable_core_retains_unsettled_effect_and_rejects_corruption() {
     let mut r = runtime(1, 5, ActionDeliveryPolicy::DeferredUntilSettlement);
     r.sync_agents([agent(3)]).unwrap();
     let digest = step(&mut r, 0);
+    let intent = r.kernel().intent_digest();
     let mut s = AiSnapshot::capture(&r).unwrap();
     assert_eq!(r.settle_and_publish(Tick(0)).unwrap().len(), 1);
     s.restore(&mut r).unwrap();
@@ -519,6 +521,7 @@ fn portable_core_retains_unsettled_effect_and_rejects_corruption() {
     let mut r = runtime(1, 5, ActionDeliveryPolicy::DeferredUntilSettlement);
     s.restore(&mut r).unwrap();
     assert_eq!(r.checkpoint().unwrap().digest, digest);
+    assert_eq!(r.kernel().intent_digest(), intent);
     s.payload_words[8] ^= 1;
     assert!(s.restore(&mut r).is_err());
     assert_eq!(r.host_branch_epoch(), 1);
@@ -603,7 +606,7 @@ mod htn {
         for id in [AgentId(1), AgentId(2)] {
             r.planner_mut(id)
                 .unwrap()
-                .begin_plan(TaskId(0), Tick(0), TickDelta(12), false)
+                .begin_plan(TaskId(0), Tick(0), TickDelta(12), ReplanMode::Replace)
                 .unwrap();
         }
         let mut v = AiReadView::default();
@@ -634,7 +637,7 @@ mod htn {
         let pools = [QuotaPoolDef {
             id: PoolId(0),
             capacity: 1,
-            keyed_by_target_slot: true,
+            keying: QuotaKeying::ByTargetSlot,
         }];
         let b = CompiledBrain::bind(BrainSpec {
             actions: &actions,
@@ -642,7 +645,7 @@ mod htn {
             ..base.as_spec()
         })
         .unwrap();
-        let check = |default, write, unused| {
+        let check = |default, write, unused, copied| {
             let task = TaskDef::Primitive {
                 action: ActionId(0),
                 default_target: unused,
@@ -652,36 +655,47 @@ mod htn {
                 exec_cond_start: 0,
                 exec_cond_len: 0,
                 effect_start: 0,
-                effect_len: 1,
+                effect_len: 4,
+            };
+            let fact = |target| FactDef {
+                kind: FactKind::Target,
+                default: FactValue::Target(target),
+            };
+            let effect = |dst, op| FactEffect {
+                key: FactKey(dst),
+                op,
+                effect_type: EffectType::PlanAndExecute,
             };
             let d = CompiledDomain::bind_owned(DomainSpec {
-                facts: &[FactDef {
-                    kind: FactKind::Target,
-                    default: FactValue::Target(default),
-                }],
+                facts: &[fact(default), fact(TargetKey::None), fact(copied)],
                 tasks: &[task],
                 methods: &[],
                 subtasks: &[],
                 conditions: &[],
-                effects: &[FactEffect {
-                    key: FactKey(0),
-                    op: FactEffectOp::Set(FactValue::Target(write)),
-                    effect_type: EffectType::PlanAndExecute,
-                }],
+                effects: &[
+                    effect(0, FactEffectOp::Set(FactValue::Target(write))),
+                    effect(1, FactEffectOp::CopyFact(FactKey(2))),
+                    effect(0, FactEffectOp::CopyFact(FactKey(1))),
+                    effect(2, FactEffectOp::CopyFact(FactKey(0))),
+                ],
             })
             .unwrap();
             planning::validate(&b, &d)
         };
         let slot = TargetKey::Slot(SlotId(2));
         let bad = TargetKey::Entity(5);
-        assert!(check(slot, slot, bad).is_ok());
-        assert!(check(TargetKey::None, slot, TargetKey::None).is_ok());
+        assert!(check(slot, slot, bad, slot).is_ok());
+        assert!(check(TargetKey::None, slot, TargetKey::None, slot).is_ok());
         assert_eq!(
-            check(bad, slot, TargetKey::None),
+            check(bad, slot, TargetKey::None, slot),
             Err(AiError::InvalidTarget(ActionId(0)))
         );
         assert_eq!(
-            check(slot, bad, TargetKey::None),
+            check(slot, bad, TargetKey::None, slot),
+            Err(AiError::InvalidTarget(ActionId(0)))
+        );
+        assert_eq!(
+            check(slot, slot, TargetKey::None, bad),
             Err(AiError::InvalidTarget(ActionId(0)))
         );
     }
@@ -702,7 +716,7 @@ mod htn {
         .unwrap();
         r.planner_mut(id)
             .unwrap()
-            .begin_plan(TaskId(0), Tick(0), TickDelta(12), false)
+            .begin_plan(TaskId(0), Tick(0), TickDelta(12), ReplanMode::Replace)
             .unwrap();
         step(r, 0);
         assert!(r.planner(id).unwrap().current_step().is_none());
@@ -748,6 +762,7 @@ fn spatial(side: u16) -> SpatialAiWorld {
     let _fp = DeterministicFpGuard::enter();
     let tiles = usize::from(side).pow(2);
     let grid = ChunkedGridField::new_owned(GridConfig {
+        layer_params: [None; MAX_LAYERS],
         chunk_size: 16,
         chunks_x: side,
         chunks_y: side,
@@ -779,6 +794,7 @@ fn spatial(side: u16) -> SpatialAiWorld {
     flow.set_goal(flow.local_to_cell(0, 0, 8).unwrap()).unwrap();
     let graph = TacticalGraphField::new_owned(
         GraphConfig {
+            layer_params: [None; MAX_LAYERS],
             layers: 1,
             update_policy: UpdatePolicy::EveryTick,
             diffusion: 1.,
@@ -814,9 +830,7 @@ fn expired_eqs_queries_enqueue_exact_agent_then_tag_order() {
             .submit(
                 EqsRequest {
                     agent,
-                    top_k: 1,
-                    restart_policy: EqsRestartPolicy::FailOnChange,
-                    timeout: TickDelta(1),
+                    ..EqsRequest::default()
                 },
                 s.graph.source_stamp(),
                 Tick(0),
@@ -864,9 +878,8 @@ fn mid_search_wall_masks_stale_front_and_agent_despawn_releases_eqs() {
         .submit(
             EqsRequest {
                 agent: AgentId(7),
-                top_k: 1,
-                restart_policy: EqsRestartPolicy::FailOnChange,
                 timeout: TickDelta(3),
+                ..EqsRequest::default()
             },
             s.graph.source_stamp(),
             Tick(1),
@@ -983,7 +996,19 @@ fn postcard_256_square_active_flow_and_ten_thousand_units() {
     use nara_reflect::{Schema, SchemaValue};
     let mut r = simple();
     r.attach_spatial(spatial(16)).unwrap();
-    r.attach_crowd(crowd(10_000, 4)).unwrap();
+    use krisix_crowd::prelude::{CrowdGroup, CrowdGroupCadence};
+    let mut units = crowd(10_000, 4);
+    units
+        .world
+        .set_group_cadence(
+            CrowdGroup::Regiment(AgentId(1)),
+            CrowdGroupCadence {
+                period: 2,
+                phase: 0,
+            },
+        )
+        .unwrap();
+    r.attach_crowd(units).unwrap();
     r.sync_agents([agent(1)]).unwrap();
     let expected = step(&mut r, 0);
     let s = AiSnapshot::capture(&r).unwrap();
@@ -1119,9 +1144,8 @@ fn committed_overlay_follows_spatial_visibility_and_preserves_digest() {
         .submit(
             EqsRequest {
                 agent: owner,
-                top_k: 1,
-                restart_policy: EqsRestartPolicy::FailOnChange,
                 timeout: TickDelta(10),
+                ..EqsRequest::default()
             },
             s.graph.source_stamp(),
             Tick(0),
@@ -1881,7 +1905,7 @@ fn undersized_flow_after_grid_retain_preserves_ledger_and_publication() {
     // grid capture retains pages, so the retry must also recycle a partial lease.
     let mut lease = r.take_lease().unwrap();
     let field = &mut lease.slot.as_mut().unwrap().fields.as_mut().unwrap().grid;
-    let good_grid = std::mem::replace(field, spatial(1).grid.alloc_snapshot().unwrap());
+    let good_grid = std::mem::replace(field, spatial(1).grid.alloc_snapshot());
     drop(lease);
     assert_eq!(
         r.settle_and_publish(Tick(1)).unwrap_err(),
@@ -1892,7 +1916,7 @@ fn undersized_flow_after_grid_retain_preserves_ledger_and_publication() {
     let fields = lease.slot.as_mut().unwrap().fields.as_mut().unwrap();
     fields.grid = good_grid;
     let field = &mut fields.flow;
-    let good = std::mem::replace(field, spatial(1).flow.alloc_snapshot().unwrap());
+    let good = std::mem::replace(field, spatial(1).flow.alloc_snapshot());
     drop(lease);
     assert_eq!(
         r.settle_and_publish(Tick(1)).unwrap_err(),

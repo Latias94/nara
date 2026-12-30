@@ -278,8 +278,8 @@ impl AiRuntime {
                 #[cfg(feature = "spatial")]
                 if let Some(f) = &mut slot.fields {
                     let s = self.spatial.as_mut().ok_or(AiError::InvalidSnapshot)?;
-                    s.grid.try_recycle(&mut f.grid)?;
-                    s.flow.try_recycle(&mut f.flow)?;
+                    s.grid.recycle(&mut f.grid)?;
+                    s.flow.recycle(&mut f.flow)?;
                 }
                 #[cfg(feature = "crowd")]
                 if let Some(snapshot) = &mut slot.crowd {
@@ -287,7 +287,7 @@ impl AiRuntime {
                         .as_mut()
                         .ok_or(AiError::InvalidSnapshot)?
                         .world
-                        .try_recycle(snapshot)?;
+                        .recycle(snapshot)?;
                 }
                 slot.core.mark_recycled();
                 Ok(())
@@ -321,7 +321,7 @@ impl AiRuntime {
                 return Err(AiError::SnapshotPoolExhausted);
             }
             self.pool.free.push(Slot {
-                core: self.kernel.alloc_snapshot()?,
+                core: self.kernel.alloc_snapshot(),
                 host: Default::default(),
                 #[cfg(feature = "htn")]
                 plans: Default::default(),
@@ -358,7 +358,7 @@ impl AiRuntime {
     pub(crate) fn build_lease(&mut self, host: HostState) -> Result<Arc<AiSnapshotLease>, AiError> {
         let mut lease = self.take_lease()?;
         let slot = lease.slot.as_mut().ok_or(AiError::SnapshotPoolExhausted)?;
-        self.kernel.capture_snapshot(&mut slot.core)?;
+        self.kernel.capture_with_digest(&mut slot.core)?;
         slot.host = host;
 
         #[cfg(feature = "htn")]
@@ -399,8 +399,8 @@ impl AiRuntime {
             && let Some(s) = &self.spatial
         {
             slot.fields = Some(Fields {
-                grid: s.grid.alloc_snapshot()?,
-                flow: s.flow.alloc_snapshot()?,
+                grid: s.grid.alloc_snapshot(),
+                flow: s.flow.alloc_snapshot(),
                 graph: s.graph.alloc_snapshot(),
                 eqs: s.eqs.alloc_snapshot(),
             });
@@ -409,7 +409,7 @@ impl AiRuntime {
         if slot.crowd.is_none()
             && let Some(c) = &self.crowd
         {
-            slot.crowd = Some(c.world.alloc_snapshot()?);
+            slot.crowd = Some(c.world.alloc_snapshot());
         }
         Ok(AiSnapshotLease {
             generation: self.pool.next + 1,
@@ -520,19 +520,19 @@ impl Slot {
         let mut h = CanonicalHasher::new(b"nara.ai.simulation.v3");
         // Krisix captures the kernel digest, including active executions and the
         // full intent events (delivery policies and effect IDs) before host filtering.
-        h.update(&self.core.canonical_digest());
+        h.update(&self.core.canonical_digest().expect("captured core"));
         h.update(host_bytes);
         #[cfg(feature = "htn")]
         for (id, s) in &self.plans {
             h.update(&id.0.to_le_bytes());
-            h.update(&s.canonical_digest());
+            h.update(&s.canonical_digest().expect("captured planner"));
         }
         #[cfg(feature = "spatial")]
         if let Some(f) = &self.fields {
             h.update(&f.grid.canonical_digest().expect("captured grid"));
             h.update(&f.flow.canonical_digest().expect("captured flow"));
-            h.update(&f.graph.canonical_digest());
-            h.update(&f.eqs.canonical_digest());
+            h.update(&f.graph.canonical_digest().expect("captured graph"));
+            h.update(&f.eqs.canonical_digest().expect("captured EQS"));
         }
         #[cfg(feature = "crowd")]
         if let Some(c) = &self.crowd {

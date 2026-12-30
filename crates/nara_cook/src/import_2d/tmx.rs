@@ -72,7 +72,7 @@ impl<'a, 'b> Xml<'a, 'b> {
             .bytes
             .checked_sub(bytes.len())
             .ok_or(Import2dError::SourceTooLarge)?;
-        let mut reader = Reader::from_reader(bytes);
+        let mut reader = Reader::from_str(utf8(bytes)?);
         reader.config_mut().expand_empty_elements = true;
         reader.config_mut().check_comments = true;
         Ok(Self {
@@ -102,12 +102,12 @@ impl<'a, 'b> Xml<'a, 'b> {
                         charge(&mut self.limits.attributes, 1)?;
                         let a = item.map_err(|_| Invalid("invalid XML attribute"))?;
                         attrs.insert(
-                            utf8(a.key.as_ref())?.to_owned(),
+                            a.key.as_ref().to_owned(),
                             a.normalized_value(XmlVersion::Implicit1_0)?.into_owned(),
                         );
                     }
                     return Ok(Some(Start {
-                        name: utf8(s.name().as_ref())?.to_owned(),
+                        name: s.name().as_ref().to_owned(),
                         attrs,
                     }));
                 }
@@ -119,14 +119,14 @@ impl<'a, 'b> Xml<'a, 'b> {
                     return Ok(None);
                 }
                 Event::Eof if self.depth == 0 => return Ok(None),
-                Event::Text(t) => text.push_str(utf8(t.as_ref())?),
-                Event::CData(t) if self.depth > 0 => text.push_str(utf8(t.as_ref())?),
+                Event::Text(t) => text.push_str(t.as_ref()),
+                Event::CData(t) if self.depth > 0 => text.push_str(t.as_ref()),
                 Event::GeneralRef(r) if self.depth > 0 => {
                     if let Some(c) = r.resolve_char_ref()? {
                         text.push(c);
                     } else {
                         text.push_str(
-                            quick_xml::escape::resolve_xml_entity(utf8(r.as_ref())?)
+                            quick_xml::escape::resolve_xml_entity(r.as_ref())
                                 .ok_or(Invalid("unknown XML entity"))?,
                         );
                     }

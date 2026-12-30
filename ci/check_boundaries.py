@@ -1495,7 +1495,7 @@ def check_tool_targets(root, packages):
 
 REGISTRY_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
 COMMON_PINS = {
-    "wgpu": "30.0.2", "verim": "0.4.1", "wasm-bindgen": "0.2.131",
+    "wgpu": "30.0.2", "verim": "0.4.3", "wasm-bindgen": "0.2.131",
     "wasm-bindgen-futures": "0.4.81", "web-sys": "0.3.108", "js-sys": "0.3.108", "rtrb": "0.4.1",
 }
 REELBACK_PACKAGES = (
@@ -1513,7 +1513,7 @@ def check_registry_identities(path, entries):
         pins.update(dict.fromkeys(REELBACK_PACKAGES, "0.1.0"))
         pins.update(dict.fromkeys(BARYX_PACKAGES, "0.5.0"))
         pins["afterpose-baryx"] = "0.4.0"
-        pins["spine2d"] = "0.7.0"
+        pins["spine2d"] = "0.7.1"
     for entry in entries:
         name = entry["name"]
         if name.startswith("reelback"):
@@ -1523,7 +1523,7 @@ def check_registry_identities(path, entries):
         elif name == "spine2d" or name.startswith("spine2d-"):
             if path != "Cargo.lock":
                 raise SystemExit(f"{path} resolves forbidden package {name}")
-            pins[name] = "0.7.0"
+            pins[name] = pins["spine2d"]
         elif name.startswith("baryx-"):
             pins[name] = "0.5.0"
         elif name == "afterpose-baryx":
@@ -2669,10 +2669,10 @@ GAMEPLAY_BANS = re.compile(
 )
 # Audited external identities include Hodox 0.3, hodox-grid for 2D and allocation-counter for host tests.
 GAMEPLAY_LOCKS = {
-    "Cargo.lock": (805, "6899282bc884c641b4ca16a5b443fd2e3a7d4214bbf1f0bc75ff74773e02aef4"),
-    # 2D Cook reuses the workspace base64 0.23.1 identity for Tiled data.
-    "reference-game/Cargo.lock": (529, "98e6ecea54f2d3f24e71be69327a360360c909c6e228f7e4fff5fc95eeec3370"),
-    "reference-game-3d/Cargo.lock": (549, "3c7aae59b252f1bee277a5cecd135cf9c22859ac79f5b7aa8d36894495ac22ac"),
+    "Cargo.lock": (809, "0675ac1acb8f80b173ce847d34a4df916aba40e6a00f9f549c748d6be65bc740"),
+    # 2D Cook uses quick-xml 0.43 for Tiled data. Wayland's scanner still requires 0.41.
+    "reference-game/Cargo.lock": (533, "ca6ef9c711aafaf271c87cf3eb308ad68565647e7075bec151dc98b315f7d2c4"),
+    "reference-game-3d/Cargo.lock": (552, "750afaab63ca53d48a986ddf74ec5cb449d2679c9227fa16066d798bf5b1fd83"),
 }
 
 

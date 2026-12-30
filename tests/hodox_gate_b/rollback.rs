@@ -101,6 +101,7 @@ fn field(side: u16, capacity: usize) -> SpatialAiWorld {
     // Both writable and published pages can remain pinned by a replay slot.
     let tiles = usize::from(side).pow(2);
     let grid = ChunkedGridField::new_owned(GridConfig {
+        layer_params: [None; MAX_LAYERS],
         chunk_size: 16,
         chunks_x: side,
         chunks_y: side,
@@ -132,6 +133,7 @@ fn field(side: u16, capacity: usize) -> SpatialAiWorld {
     flow.set_goal(flow.local_to_cell(0, 0, 8).unwrap()).unwrap();
     let graph = TacticalGraphField::new_owned(
         GraphConfig {
+            layer_params: [None; MAX_LAYERS],
             layers: 1,
             update_policy: UpdatePolicy::EveryTick,
             diffusion: 1.,

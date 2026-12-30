@@ -747,7 +747,7 @@ impl CookedImageMip<'_> {
         };
         let actual = match codec {
             NimgPayloadCodec::Raw => return Err(error("compressed mip with a raw codec".into())),
-            // The crate enables checked LZ4 decoding. The destination is bounded by the extent.
+            // The mip extent bounds the destination for checked block decoding.
             NimgPayloadCodec::Lz4 => lz4_flex::block::decompress_into(self.bytes, output)
                 .map_err(|source| error(source.to_string()))?,
             NimgPayloadCodec::Zstd => {

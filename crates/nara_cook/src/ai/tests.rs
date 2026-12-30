@@ -335,7 +335,7 @@ fn ai_archive_receipt_rejects_changed_builtin_version() {
 #[test]
 fn cooked_project_runs_all_ai_sections_from_npak() {
     use krisix::prelude::*;
-    use krisix_htn::prelude::{PlannerLimits, TaskId};
+    use krisix_htn::prelude::{PlannerLimits, ReplanMode, TaskId};
     use krisix_spatial::prelude::*;
     use nara_ai::{
         AiAgent, AiInputs, AiReadView, AiRuntime, CrowdAiWorld, CrowdMotion, SpatialAiWorld,
@@ -366,7 +366,7 @@ fn cooked_project_runs_all_ai_sections_from_npak() {
     .unwrap();
     rt.planner_mut(agent)
         .unwrap()
-        .begin_plan(TaskId(0), Tick(0), TickDelta(12), false)
+        .begin_plan(TaskId(0), Tick(0), TickDelta(12), ReplanMode::Replace)
         .unwrap();
     let cfg = bundle.grid.unwrap();
     let grid = ChunkedGridField::new_owned(cfg).unwrap();
@@ -389,6 +389,7 @@ fn cooked_project_runs_all_ai_sections_from_npak() {
     flow.set_goal(flow.local_to_cell(0, 0, 1).unwrap()).unwrap();
     let graph = TacticalGraphField::new_owned(
         GraphConfig {
+            layer_params: [None; MAX_LAYERS],
             layers: 1,
             update_policy: UpdatePolicy::EveryTick,
             diffusion: 1.,
@@ -451,7 +452,7 @@ fn dynamic_target_bundle(fallback: krisix::prelude::TargetKey) -> Vec<u8> {
     use krisix::prelude::*;
     let _fp = DeterministicFpGuard::enter();
     let mut brain = BrainBuilder::new(1, 1);
-    let pool = brain.add_quota_pool("slots", 2, true);
+    let pool = brain.add_quota_pool("slots", 2, QuotaKeying::ByTargetSlot);
     let action = brain.add_action(
         "use",
         ActionDraft::new(ChannelId(0))

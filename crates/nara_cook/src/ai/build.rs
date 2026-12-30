@@ -2,7 +2,7 @@ use super::{AiDiagnostics, document as doc};
 use krisix::prelude::*;
 use krisix_cook::prelude::*;
 use krisix_htn::prelude::*;
-use krisix_spatial::prelude::{FieldLayoutSkew, GridConfig, UpdatePolicy};
+use krisix_spatial::prelude::{FieldLayoutSkew, GridConfig, MAX_LAYERS, UpdatePolicy};
 
 fn curve(value: &doc::Curve) -> Result<ResponseCurve, KrisixError> {
     let score = NormalizedScore::try_new;
@@ -30,7 +30,12 @@ pub(super) fn brain(
 ) -> Option<BuiltBrain> {
     let mut b = BrainBuilder::new(d.channels, d.cadence);
     for p in &d.quota_pools {
-        b.add_quota_pool(&p.name, p.capacity, p.keyed_by_target_slot);
+        let keying = if p.keyed_by_target_slot {
+            QuotaKeying::ByTargetSlot
+        } else {
+            QuotaKeying::Global
+        };
+        b.add_quota_pool(&p.name, p.capacity, keying);
     }
     for a in &d.actions {
         let mut draft = ActionDraft::new(ChannelId(a.channel))
@@ -197,6 +202,7 @@ pub(super) fn crowd(c: &doc::Crowd, report: &mut AiDiagnostics) -> Option<BuiltC
 
 pub(super) fn grid(g: &doc::Grid) -> GridConfig {
     let mut config = GridConfig {
+        layer_params: [None; MAX_LAYERS],
         chunk_size: g.chunk_size,
         chunks_x: g.chunks_x,
         chunks_y: g.chunks_y,

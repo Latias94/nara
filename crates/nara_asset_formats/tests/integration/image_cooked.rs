@@ -237,6 +237,17 @@ fn compressed_mip_output_length_is_checked_independently_of_the_directory() {
     .unwrap();
     let short_lz4 = lz4_flex::block::compress(&[3; 4095]);
     let mut bytes = encode(&image, NimgCompression::Lz4);
+    let block = &bytes[HEADER + ROW..];
+    let truncated = block[..block.len() - 1].to_vec();
+    replace_single_mip(&mut bytes, &truncated);
+    assert!(matches!(
+        ImageAsset::from_cooked(&bytes),
+        Err(CookedImageError::Decode {
+            level: 0,
+            codec: NimgPayloadCodec::Lz4,
+            ..
+        })
+    ));
     replace_single_mip(&mut bytes, &short_lz4);
     assert!(matches!(
         ImageAsset::from_cooked(&bytes),

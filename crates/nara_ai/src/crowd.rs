@@ -190,7 +190,7 @@ impl CrowdAiWorld {
             }
         }
         for v in k.prepared_verdicts(prepared)? {
-            if v.accepted && commanders.contains(&v.agent) {
+            if v.is_accepted() && commanders.contains(&v.agent) {
                 slots.insert((v.agent, v.channel), v.action);
             }
         }
