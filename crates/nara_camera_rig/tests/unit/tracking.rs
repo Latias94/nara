@@ -155,7 +155,7 @@ fn convex_framing_finds_the_minimum_zoom_for_the_full_view() {
         &CameraFraming::default(),
         shot,
         ViewportRect::new(0, 0, 100, 100).unwrap(),
-        Some(&bounds),
+        Some(&mut PreparedBounds::new(bounds)),
         &origin,
     )
     .unwrap();

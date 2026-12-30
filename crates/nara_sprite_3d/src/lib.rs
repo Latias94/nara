@@ -36,6 +36,8 @@ pub use authored::*;
 #[cfg(feature = "runtime")]
 mod geometry;
 #[cfg(feature = "runtime")]
+pub use geometry::{Card as ResolvedSprite3dCard, Pose as Sprite3dCardPose};
+#[cfg(feature = "runtime")]
 mod simulation;
 #[cfg(feature = "runtime")]
 pub use components::*;

@@ -235,24 +235,30 @@ impl Field2d {
                     };
                     f64::from(field.values[index(i)])
                 };
-                let mut sum = match wrap {
+                let mut sum = WindowSum::default();
+                match wrap {
                     WrapMode::Clamp => {
-                        f64::from(r) * sample(0)
-                            + (0..=r.min(n - 1)).map(sample).sum::<f64>()
-                            + f64::from((r + 1 - n).max(0)) * sample(n - 1)
+                        sum.add(sample(0), r);
+                        for i in 0..=r.min(n - 1) {
+                            sum.add(sample(i), 1);
+                        }
+                        sum.add(sample(n - 1), (r + 1 - n).max(0));
                     }
                     WrapMode::Repeat => {
-                        let full = if size >= n {
-                            (0..n).map(sample).sum::<f64>()
-                        } else {
-                            0.
-                        };
-                        full * f64::from(size / n) + (-r..-r + size % n).map(sample).sum::<f64>()
+                        if size >= n {
+                            for i in 0..n {
+                                sum.add(sample(i), size / n);
+                            }
+                        }
+                        for i in -r..-r + size % n {
+                            sum.add(sample(i), 1);
+                        }
                     }
-                };
+                }
                 for i in 0..n {
-                    output.values[index(i)] = (sum / f64::from(size)) as f32;
-                    sum += sample(i + r + 1) - sample(i - r);
+                    output.values[index(i)] = (sum.total() / f64::from(size)) as f32;
+                    sum.add(sample(i - r), -1);
+                    sum.add(sample(i + r + 1), 1);
                 }
             }
             Ok::<_, Error>(output)
@@ -332,4 +338,47 @@ impl Field2d {
             Color::rgba(1., 1., 1., self.values[i])
         })
     }
+}
+
+// Bins span eight exponents, so even a full window of f32 significands and
+// repeat counts fits exactly in f64. Leaving a bin never erases smaller bins.
+#[derive(Default)]
+struct WindowSum {
+    bins: [f64; 32],
+    active: u32,
+}
+impl WindowSum {
+    fn add(&mut self, x: f64, count: i32) {
+        let i = (((x as f32).to_bits() >> 26) & 31) as usize;
+        self.bins[i] += x * f64::from(count);
+        if self.bins[i] == 0. {
+            self.active &= !(1 << i);
+        } else {
+            self.active |= 1 << i;
+        }
+    }
+    fn total(&self) -> f64 {
+        let mut mask = self.active;
+        let (mut sum, mut error) = (0f64, 0f64);
+        while mask != 0 {
+            let x = self.bins[mask.trailing_zeros() as usize];
+            mask &= mask - 1;
+            let next = sum + x;
+            error += if sum.abs() >= x.abs() {
+                (sum - next) + x
+            } else {
+                (x - next) + sum
+            };
+            sum = next;
+        }
+        sum + error
+    }
+}
+#[test]
+fn leaving_large_sample_restores_small_window() {
+    let mut f = Field2d::new(4, 1, 1.).unwrap();
+    f.values_mut()[0] = 1e20;
+    let result = f.box_blur(1, WrapMode::Clamp).unwrap();
+    assert_eq!(&result.values()[2..], &[1., 1.]);
+    assert_eq!(f.box_blur(1, WrapMode::Repeat).unwrap().values()[2], 1.);
 }

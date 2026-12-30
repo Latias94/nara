@@ -6,19 +6,63 @@ use nara_scene::{SpatialRoots, WorldOriginOffset3d};
 
 #[derive(SystemParam)]
 pub(crate) struct Constraints<'w, 's> {
+    flat_cache: nara_ecs::Local<'s, nara_ecs::bevy_ecs::entity::EntityHashMap<FlatCache>>,
     pub(crate) roots: SpatialRoots<'w, 's>,
     origin: Res<'w, WorldOriginOffset3d>,
     pub diagnostics: ResMut<'w, RigDiagnostics>,
 }
 impl Constraints<'_, '_> {
-    pub fn local(
+    pub fn prune(&mut self, live: impl Fn(Entity) -> bool) {
+        self.flat_cache.retain(|&e, _| live(e));
+    }
+    pub fn flat(
         &mut self,
         e: Entity,
-        c: Option<&CameraConfiner>,
-        flat: bool,
-    ) -> Option<CameraBounds> {
+        c: Option<nara_ecs::Ref<'_, CameraConfiner>>,
+    ) -> Option<&mut PreparedBounds> {
         let c = c?;
-        if !c.is_valid() || flat && matches!(c.bounds, CameraBounds::Obb { .. }) {
+        let offset = if self.roots.is_exempt(e) {
+            WorldOriginOffset3d::default()
+        } else {
+            *self.origin
+        };
+        let cache = self.flat_cache.entry(e).or_default();
+        // Content equality also catches in-place edits and same-tick replacements.
+        if cache.bounds.as_ref() != Some(&c.bounds) || cache.origin != offset.accumulated_offset {
+            cache.bounds = Some(c.bounds.clone());
+            cache.origin = offset.accumulated_offset;
+            let point = |p: Vec2| {
+                offset
+                    .world_f64_to_local(p.extend(0.).to_array().map(f64::from))
+                    .truncate()
+            };
+            cache.prepared = if c.is_valid() {
+                match &c.bounds {
+                    CameraBounds::Rect { min, max } => {
+                        Some(PreparedBounds::new(CameraBounds::Rect {
+                            min: point(*min),
+                            max: point(*max),
+                        }))
+                    }
+                    CameraBounds::Convex { vertices } => {
+                        Some(PreparedBounds::new(CameraBounds::Convex {
+                            vertices: vertices.iter().copied().map(point).collect(),
+                        }))
+                    }
+                    CameraBounds::Obb { .. } => None,
+                }
+            } else {
+                None
+            };
+        }
+        if cache.prepared.is_none() {
+            self.diagnostics.report(e, RigIssue::InvalidBounds);
+        }
+        cache.prepared.as_mut()
+    }
+    pub fn local(&mut self, e: Entity, c: Option<&CameraConfiner>) -> Option<CameraBounds> {
+        let c = c?;
+        if !c.is_valid() {
             self.diagnostics.report(e, RigIssue::InvalidBounds);
             return None;
         }
@@ -29,12 +73,8 @@ impl Constraints<'_, '_> {
         };
         let local = |v: Vec3| offset.world_f64_to_local(v.to_array().map(f64::from));
         let local2 = |p: Vec2| {
-            if flat {
-                local(p.extend(0.)).truncate()
-            } else {
-                let v = local(Vec3::new(p.x, 0., p.y));
-                Vec2::new(v.x, v.z)
-            }
+            let v = local(Vec3::new(p.x, 0., p.y));
+            Vec2::new(v.x, v.z)
         };
         Some(match &c.bounds {
             CameraBounds::Rect { min, max } => CameraBounds::Rect {
@@ -69,8 +109,202 @@ impl Rect {
     }
 }
 
-// Clip each displaced edge against all other half spaces. Keeping the source order also
-// resolves ties at vertices and supports a feasible set that has collapsed to a segment.
+#[derive(Default)]
+struct FlatCache {
+    bounds: Option<CameraBounds>,
+    origin: [f64; 3],
+    prepared: Option<PreparedBounds>,
+}
+#[derive(Clone, Copy, Default)]
+struct Plane {
+    normal: [f64; 2],
+    limit: f64,
+}
+impl Plane {
+    fn support(self, axes: [Vec2; 2]) -> [f64; 2] {
+        axes.map(|axis| {
+            (self.normal[0] * f64::from(axis.x) + self.normal[1] * f64::from(axis.y)).abs()
+        })
+    }
+}
+struct Hull {
+    planes: [Plane; 64],
+    len: usize,
+    basis: Option<[Vec2; 2]>,
+    support: [[f64; 2]; 64],
+    zoom: Option<(Vec2, f32, f32, f32)>,
+    #[cfg(test)]
+    searches: usize,
+    valid: bool,
+}
+impl Hull {
+    fn new(v: &[Vec2]) -> Self {
+        let mut hull = Self {
+            planes: [Plane::default(); 64],
+            len: v.len(),
+            basis: None,
+            support: [[0.; 2]; 64],
+            zoom: None,
+            #[cfg(test)]
+            searches: 0,
+            valid: (3..=64).contains(&v.len()),
+        };
+        for (plane, (&a, &b)) in hull
+            .planes
+            .iter_mut()
+            .zip(v.iter().zip(v.iter().cycle().skip(1)))
+        {
+            let Some(n) = (-(b.as_dvec2() - a.as_dvec2()).perp()).try_normalize() else {
+                hull.valid = false;
+                break;
+            };
+            plane.normal = n.to_array();
+            plane.limit = n.dot(a.as_dvec2());
+        }
+        hull
+    }
+    fn prepare(&mut self, basis: Affine2) {
+        let axes = [basis.matrix2.x_axis, basis.matrix2.y_axis];
+        if self.basis == Some(axes) {
+            return;
+        }
+        self.basis = Some(axes);
+        self.zoom = None;
+        for (support, plane) in self.support.iter_mut().zip(&self.planes[..self.len]) {
+            *support = plane.support(axes);
+        }
+    }
+    fn solve(
+        &self,
+        center: Vec2,
+        half: Vec2,
+        snap: Option<f32>,
+        feasibility: bool,
+    ) -> Option<Vec2> {
+        self.solve_with_basis(center, half, snap, feasibility, None)
+    }
+
+    fn solve_with_basis(
+        &self,
+        center: Vec2,
+        half: Vec2,
+        snap: Option<f32>,
+        feasibility: bool,
+        basis: Option<Affine2>,
+    ) -> Option<Vec2> {
+        if !self.valid {
+            return None;
+        }
+        let mut scratch = [(Vec2::ZERO.as_dvec2(), 0.); 64];
+        let planes = &mut scratch[..self.len];
+        for ((pair, p), &cached) in planes.iter_mut().zip(&self.planes).zip(&self.support) {
+            let [x, y] = p.normal;
+            let mut n = Vec2::ZERO.as_dvec2();
+            n.x = x;
+            n.y = y;
+            let [x, y] = basis.map_or(cached, |basis| {
+                p.support([basis.matrix2.x_axis, basis.matrix2.y_axis])
+            });
+            let support = x * f64::from(half.x) + y * f64::from(half.y);
+            *pair = (n, p.limit - support);
+        }
+        if feasibility {
+            // Incremental half-space feasibility. Only violated constraints need a line clip.
+            let mut q = Vec2::ZERO.as_dvec2();
+            for (i, &(n, c)) in planes.iter().enumerate() {
+                if n.dot(q) <= c {
+                    continue;
+                }
+                let start = n * c;
+                let dir = n.perp();
+                let mut range = (f64::NEG_INFINITY, f64::INFINITY);
+                for &(other, d) in &planes[..i] {
+                    if !clip(&mut range, other.dot(dir), d - other.dot(start)) {
+                        return None;
+                    }
+                }
+                q = start + dir * 0f64.clamp(range.0, range.1);
+            }
+            return Some(q.as_vec2());
+        }
+        let inside = |p| planes.iter().all(|&(n, c)| n.dot(p) <= c);
+        let p = center.as_dvec2();
+        let mut nearest = inside(p).then_some(p);
+        let mut distance = if nearest.is_some() { 0. } else { f64::INFINITY };
+        // Source order resolves ties when the feasible set collapses to a segment.
+        if nearest.is_none() {
+            for (i, &(normal, c)) in planes.iter().enumerate() {
+                let origin = normal * c;
+                let dir = normal.perp();
+                let mut range = (f64::NEG_INFINITY, f64::INFINITY);
+                if planes
+                    .iter()
+                    .enumerate()
+                    .all(|(j, &(n, d))| i == j || clip(&mut range, n.dot(dir), d - n.dot(origin)))
+                {
+                    let q = origin + dir * dir.dot(p - origin).clamp(range.0, range.1);
+                    let d = p.distance_squared(q);
+                    if d < distance {
+                        distance = d;
+                        nearest = Some(q)
+                    }
+                }
+            }
+        }
+        let q = nearest?;
+        if let Some(ppu) = snap.filter(|v| v.is_finite() && *v > 0.).map(f64::from) {
+            let grid = ((q * ppu).round() / ppu).as_vec2();
+            if inside(grid.as_dvec2()) {
+                return Some(grid);
+            }
+        }
+        Some(q.as_vec2())
+    }
+}
+
+pub(crate) struct PreparedBounds {
+    pub bounds: CameraBounds,
+    hull: Option<Box<Hull>>,
+}
+impl PreparedBounds {
+    pub fn new(bounds: CameraBounds) -> Self {
+        let hull = match &bounds {
+            CameraBounds::Convex { vertices } => Some(Box::new(Hull::new(vertices))),
+            _ => None,
+        };
+        Self { bounds, hull }
+    }
+    pub fn minimum_zoom(&mut self, basis: Affine2, half: Vec2, min: f32, max: f32) -> f32 {
+        let Some(hull) = self.hull.as_mut() else {
+            return min;
+        };
+        hull.prepare(basis);
+        if let Some((v, a, b, z)) = hull.zoom
+            && (v, a, b) == (half, min, max)
+        {
+            return z;
+        }
+        #[cfg(test)]
+        {
+            hull.searches += 1;
+        }
+        let (mut lo, mut hi) = (min.to_bits(), max.to_bits());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if hull
+                .solve(Vec2::ZERO, half / f32::from_bits(mid), None, true)
+                .is_some()
+            {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        let zoom = f32::from_bits(lo);
+        hull.zoom = Some((half, min, max, zoom));
+        zoom
+    }
+}
 fn polygon(
     v: &[Vec2],
     center: Vec2,
@@ -78,45 +312,9 @@ fn polygon(
     half: Vec2,
     snap: Option<f32>,
 ) -> Option<Vec2> {
-    let mut planes = Vec::with_capacity(v.len());
-    for (&a, &b) in v.iter().zip(v.iter().cycle().skip(1)) {
-        let edge = b.as_dvec2() - a.as_dvec2();
-        let n = -edge.perp().try_normalize()?;
-        let support = n.dot(basis.matrix2.x_axis.as_dvec2()).abs() * f64::from(half.x)
-            + n.dot(basis.matrix2.y_axis.as_dvec2()).abs() * f64::from(half.y);
-        planes.push((n, n.dot(a.as_dvec2()) - support));
-    }
-    let inside = |p| planes.iter().all(|&(n, c)| n.dot(p) <= c);
-    let p = center.as_dvec2();
-    let mut nearest = inside(p).then_some(p);
-    let mut distance = if nearest.is_some() { 0. } else { f64::INFINITY };
-    if nearest.is_none() {
-        for (i, &(normal, c)) in planes.iter().enumerate() {
-            let origin = normal * c;
-            let dir = normal.perp();
-            let mut range = (f64::NEG_INFINITY, f64::INFINITY);
-            if planes
-                .iter()
-                .enumerate()
-                .all(|(j, &(n, d))| i == j || clip(&mut range, n.dot(dir), d - n.dot(origin)))
-            {
-                let q = origin + dir * dir.dot(p - origin).clamp(range.0, range.1);
-                let d = p.distance_squared(q);
-                if d < distance {
-                    distance = d;
-                    nearest = Some(q)
-                }
-            }
-        }
-    }
-    let q = nearest?;
-    if let Some(ppu) = snap.filter(|v| v.is_finite() && *v > 0.).map(f64::from) {
-        let grid = ((q * ppu).round() / ppu).as_vec2();
-        if inside(grid.as_dvec2()) {
-            return Some(grid);
-        }
-    }
-    Some(q.as_vec2())
+    let mut hull = Hull::new(v);
+    hull.prepare(basis);
+    hull.solve(center, half, snap, false)
 }
 fn clip(range: &mut (f64, f64), slope: f64, limit: f64) -> bool {
     if slope > 0. {
@@ -145,8 +343,24 @@ fn centroid(v: &[Vec2]) -> Vec2 {
     }
     (origin + sum / (3. * area)).as_vec2()
 }
+#[cfg(test)]
 pub(crate) fn flat_pose(
     bounds: Option<&CameraBounds>,
+    base: Affine2,
+    half: Vec2,
+    shake: Affine2,
+    snap: Option<f32>,
+) -> (Affine2, bool) {
+    project_flat(
+        bounds.cloned().map(PreparedBounds::new).as_mut(),
+        base,
+        half,
+        shake,
+        snap,
+    )
+}
+pub(crate) fn project_flat(
+    bounds: Option<&mut PreparedBounds>,
     base: Affine2,
     half: Vec2,
     shake: Affine2,
@@ -161,6 +375,7 @@ pub(crate) fn flat_pose(
     }
     let center = display.translation;
     let mut small = false;
+    let (bounds, hull) = bounds.map_or((None, None), |b| (Some(&b.bounds), b.hull.as_deref_mut()));
     display.translation = match bounds {
         Some(CameraBounds::Rect { min, max }) => {
             let world = *max * 0.5 - *min * 0.5;
@@ -182,18 +397,24 @@ pub(crate) fn flat_pose(
                 snap,
             )
         }
-        Some(CameraBounds::Convex { vertices }) => polygon(vertices, center, display, half, snap)
-            .or_else(|| {
-                if display.matrix2 == base.matrix2 {
-                    return None;
-                }
-                display.matrix2 = base.matrix2;
-                polygon(vertices, center, base, half, snap)
-            })
-            .unwrap_or_else(|| {
-                small = true;
-                centroid(vertices)
-            }),
+        Some(CameraBounds::Convex { vertices }) => {
+            let hull = hull.unwrap();
+            hull.prepare(base);
+            let projected = if display.matrix2 != base.matrix2 {
+                hull.solve_with_basis(center, half, snap, false, Some(display))
+            } else {
+                None
+            };
+            projected
+                .or_else(|| {
+                    display.matrix2 = base.matrix2;
+                    hull.solve(center, half, snap, false)
+                })
+                .unwrap_or_else(|| {
+                    small = true;
+                    centroid(vertices)
+                })
+        }
         _ => constrain(center, None, snap),
     };
     (display, small)
@@ -288,4 +509,25 @@ pub(crate) fn constrain(
         (pixel / ppu) as f32
     };
     Vec2::new(snap(center.x, min.x, max.x), snap(center.y, min.y, max.y)).clamp(min, max)
+}
+
+#[test]
+fn cached_full_hull_matches_projection_search() {
+    let vertices: Vec<_> = (0..64)
+        .map(|i| Vec2::from_angle(i as f32 * std::f32::consts::TAU / 64.) * 5.)
+        .collect();
+    let mut b = PreparedBounds::new(CameraBounds::Convex { vertices });
+    let half = Vec2::new(5., 4.);
+    let basis = Affine2::from_angle(0.31);
+    let z = b.minimum_zoom(basis, half, 0.1, 10.);
+    let cached = b.hull.as_ref().unwrap().zoom;
+    assert_eq!(z, b.minimum_zoom(basis, half, 0.1, 10.));
+    assert_eq!(cached, b.hull.as_ref().unwrap().zoom);
+    assert_eq!(b.hull.as_ref().unwrap().searches, 1);
+    for (zoom, small) in [(z, false), (z.next_down(), true)] {
+        assert_eq!(
+            flat_pose(Some(&b.bounds), basis, half / zoom, Affine2::IDENTITY, None).1,
+            small
+        );
+    }
 }

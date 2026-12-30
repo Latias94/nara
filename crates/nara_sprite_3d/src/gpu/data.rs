@@ -2,6 +2,7 @@ use super::*;
 use crate::{Sprite3d, Sprite3dShadowPolicy, geometry::Pose};
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Color, Mat4, Vec2};
+use nara_render_data_3d::Sprite3dPickQuad;
 use nara_scene::spatial::GlobalTransform;
 
 type V = [f32; 4];
@@ -118,6 +119,7 @@ pub(super) struct SpriteInstanceGpu {
 pub(super) struct Item {
     pub origin_exempt: bool,
     pub quad: Sprite3dPickQuad,
+    pub pose: Pose,
     pub sprite: Sprite3d,
     pub normal: Option<Arc<ImageAsset>>,
     pub transform: GlobalTransform,
@@ -135,11 +137,7 @@ impl Item {
         [&self.quad.image, &self.normal].map(|i| i.as_ref().map(|i| i.content_hash().as_bytes()))
     }
     pub fn pose(&self) -> Pose {
-        Pose {
-            center: self.quad.center,
-            right: self.quad.right_half,
-            up: self.quad.up_half,
-        }
+        self.pose
     }
     pub fn radius(&self) -> f32 {
         let scale = self.scale.abs();
@@ -169,7 +167,8 @@ impl Item {
             }
         };
         Some(Pose {
-            center: self.transform.translation() + x * offset.x + y * offset.y,
+            anchor: self.transform.translation(),
+            local_center_offset: x * offset.x + y * offset.y,
             right: x * (extent.x * 0.5),
             up: y * (extent.y * 0.5),
         })
@@ -189,10 +188,14 @@ impl Item {
         let old = previous.unwrap_or(p);
         Some(SpriteInstanceGpu {
             anchor: v(self.transform.translation() - origin),
-            center: v(p.center - origin),
+            center: v(p.relative_center(origin)),
             right: v(p.right),
             up: v(p.up),
-            old_center: v(old.center),
+            old_center: v(old.relative_center(if previous.is_some() {
+                Vec3::ZERO
+            } else {
+                origin
+            })),
             old_right: v(old.right),
             old_up: v(old.up),
             region: [q.uv_min.x, q.uv_min.y, q.uv_max.x, q.uv_max.y],
@@ -279,15 +282,17 @@ impl History {
         if self.pending.get(&entity)?.1 != exempt {
             return None;
         }
-        p.center = Vec3::from_array(std::array::from_fn(|i| {
-            (f64::from(p.center[i])
+        p.anchor = Vec3::from_array(std::array::from_fn(|i| {
+            (f64::from(p.anchor[i])
                 + if exempt {
                     0.
                 } else {
                     self.origin[i] - self.next_origin[i]
                 }
-                - f64::from(prev_origin[i])) as f32
+                - f64::from(prev_origin[i])
+                + f64::from(p.local_center_offset[i])) as f32
         }));
+        p.local_center_offset = Vec3::ZERO;
         Some(p)
     }
 }

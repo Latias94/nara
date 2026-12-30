@@ -236,6 +236,7 @@ pub(crate) fn prepare_flat(
         ResMut<crate::ViewVolumeObservers>,
     ),
 ) {
+    rigs.prune_confiners();
     let mut time = *time;
     if last_frame.replace(now.frame) == Some(now.frame) {
         time.delta = std::time::Duration::ZERO;

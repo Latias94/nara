@@ -37,7 +37,8 @@ pub fn parametric_grid(
             Vec2::new(u, v)
         }
     };
-    let mut points = Vec::with_capacity(((w + 1) * (h + 1)) as usize);
+    let mut points = Vec::new();
+    points.try_reserve_exact(((w + 1) * (h + 1)) as usize)?;
     for y in 0..=h {
         for x in 0..=w {
             let t = uv(
@@ -89,6 +90,9 @@ pub fn parametric_grid(
         }
     };
     let mut mesh = MeshBuilder3d::new();
+    if periodic {
+        mesh.seams.try_reserve_exact(h as usize + 1)?;
+    }
     let mut previous = 0;
     for y in 0..=h {
         let pole = (y == 0 && poles[0]) || (y == h && poles[1]);
@@ -131,7 +135,8 @@ pub fn parametric_grid(
         previous = base;
     }
     if looped {
-        mesh.seams.extend((0..w).map(|x| (x, previous + x)));
+        mesh.seams.try_reserve_exact(w as usize + 1)?;
+        mesh.seams.extend((0..=w).map(|x| (x, previous + x)));
     }
     if swap {
         mesh.flip_winding();

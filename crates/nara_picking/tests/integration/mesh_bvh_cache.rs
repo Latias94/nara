@@ -267,3 +267,17 @@ fn byte_budget_evicts_least_recently_used_and_bypasses_oversized_trees() {
         (0, 0, 0, 0, 0)
     );
 }
+
+#[test]
+fn one_tree_budget_builds_each_interleaved_geometry_once() {
+    let _guard = reset();
+    set_mesh_bvh_cache_budget_bytes(28 * 1024);
+    let (a, b) = (grid(23), grid(23));
+    let mut world = scene(&[a.clone(), b.clone(), a, b]);
+    pick(&mut world);
+    let stats = mesh_bvh_cache_stats();
+    assert_eq!(
+        (stats.entry_count, stats.builds, stats.evictions),
+        (1, 2, 1)
+    );
+}

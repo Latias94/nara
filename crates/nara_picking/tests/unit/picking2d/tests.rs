@@ -11,7 +11,6 @@ use nara_render_data::RenderLayers;
 use nara_render_frame::{
     Color, ExtractedView, ExtractedViews, RenderTarget, RenderViewId, ViewLoadOp, ViewMapping2d,
     ViewportRect, WorldInputMapping2d, build_render_frame_packet_with_world_canvas,
-    runtime_integration::publish_presented_world_frame,
 };
 use nara_scene::spatial::{SpatialPlugin, Transform, Visibility};
 use nara_window::{Window, WindowResolution};
@@ -22,6 +21,25 @@ use super::*;
 
 #[path = "tests/audit_regressions.rs"]
 mod audit_regressions;
+
+fn publish_presented_world_frame(
+    world: &mut World,
+    packet: &nara_render_frame::RenderFramePacket,
+    mapping: Option<WorldInputMapping2d>,
+) {
+    let mut history = world.resource_mut::<crate::OriginHistory>();
+    if packet.views().iter().any(|view| {
+        packet
+            .view_override::<crate::PickOriginLease>(view.id)
+            .is_some()
+    }) {
+        history.bind_extracted_presentation(packet).unwrap();
+    } else {
+        let lease = history.lease();
+        history.bind_presentation(packet, &lease).unwrap();
+    }
+    nara_render_frame::runtime_integration::publish_presented_world_frame(world, packet, mapping);
+}
 
 fn mapping_2d(origin: Vec2, viewport: ViewportRect) -> ViewMapping2d {
     // World origin at viewport center, 1 physical pixel == 1 world unit (+Y up).
@@ -1058,6 +1076,9 @@ fn submitted_pointer_click_skips_locked_foreground_in_painter_order() {
             let screen_position = match position {
                 SpritePickPosition2d::Raster(p) | SpritePickPosition2d::Target(p) => p,
             };
+            if screen_position.x < 0. {
+                return None;
+            }
             let entity = self
                 .candidates
                 .into_iter()
@@ -1150,6 +1171,30 @@ fn submitted_pointer_click_skips_locked_foreground_in_painter_order() {
             expected
         );
     }
+    app.world_mut().unwrap().spawn((
+        nara_scene::FloatingOrigin3d,
+        Transform::from_xyz(4096., 0., 0.),
+    ));
+    app.step_fixed(Duration::from_millis(17)).unwrap();
+    let world = app.world();
+    let stamp = packet.presentation_stamp();
+    let target = packet.presentation_target();
+    let current = world.resource::<crate::OriginHistory>().cursor();
+    assert_eq!(current, 1);
+    assert!(world.resource::<crate::OriginHistory>().is_live(0));
+    let pick = |stamp, position, epoch| {
+        RayPickQuery2d::try_pick_presented_pointer(world, target, stamp, view, position, epoch)
+    };
+    assert!(pick(stamp, center, 0).unwrap().is_some());
+    assert_eq!(
+        pick(stamp, center, current),
+        Err(crate::PickUnavailable::RetiredOrigin)
+    );
+    assert_eq!(
+        pick(stamp.extracted(), center, 0),
+        Err(crate::PickUnavailable::MissingPresentation)
+    );
+    assert_eq!(pick(stamp, Vec2::NEG_ONE, 0), Ok(None));
 }
 
 #[test]

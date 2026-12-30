@@ -40,7 +40,7 @@ fn standing_anchor_and_facing_modes() {
             .with_facing_mode(mode)
             .resolve(&global, Vec2::ONE, toward, None, None)
             .pose;
-        assert_eq!(p.center, p.up);
+        assert_eq!(p.relative_center(Vec3::ZERO), p.up);
         assert!(p.right.cross(p.up).normalize().abs_diff_eq(normal, 1e-5));
     }
 }
@@ -108,12 +108,15 @@ fn trimmed_animation_uses_canvas_pivot_and_socket_before_mirroring() {
         Some(&frame),
     );
     assert_eq!(card.region, region);
-    assert_eq!(card.pose.center, Vec3::new(0.25, 0.625, 0.));
+    assert_eq!(
+        card.pose.relative_center(Vec3::ZERO),
+        Vec3::new(0.25, 0.625, 0.)
+    );
     assert_eq!(card.pose.right, Vec3::X * 0.25);
     assert_eq!(card.pose.up, Vec3::Y * 0.125);
     assert_eq!(
         sprite.resolve_socket_world_position("hand", &transform, Vec3::Z, None, Some(&frame)),
-        Some(card.pose.center)
+        Some(card.pose.relative_center(Vec3::ZERO))
     );
 }
 #[test]
@@ -206,6 +209,91 @@ fn authored_card_mirrors_survive_parent_rotation_and_ignore_normal_scale() {
                 assert!(card.pose.up.abs_diff_eq(rotation * Vec3::Y * 0.5, 1e-5));
                 assert!(card.pose.right.cross(card.pose.up).dot(rotation * Vec3::Z) > 0.);
             }
+        }
+    }
+}
+
+#[test]
+fn local_mirror_survives_rotated_parent_and_small_offsets_survive_large_anchor() {
+    let s = sprite().with_size(Vec2::new(1., 0.08));
+    let local = Transform::from_scale(Vec3::new(-1., 1., -1.));
+    let global = GlobalTransform::from_transform(Transform {
+        translation: Vec3::Y * 1048576.,
+        rotation: nara_core::Quat::from_rotation_y(0.7),
+        ..local
+    });
+    let dirs = Sprite3dDirectionalSet {
+        slices: vec![
+            Sprite3dSlice {
+                sockets: vec![Sprite3dSocket {
+                    name: "hand".into(),
+                    offset: Vec2::X * 0.25
+                }],
+                ..Sprite3dSlice::new(TextureRegion::FULL)
+            };
+            4
+        ],
+        ..Default::default()
+    };
+    let card = s.resolve_card(&global, Some(&local), Vec3::Z, Some(&dirs), None);
+    assert_eq!(card.pose.relative_center(global.translation()).y, 0.04);
+    let mut batch = nara_render_data_3d::Sprite3dPickBatch::default();
+    let q = card
+        .pick_quad(nara_ecs::Entity::PLACEHOLDER, &s, s.render_layers, None)
+        .unwrap();
+    batch.push(q, card.pose.anchor, card.pose.local_center_offset);
+    let ray = nara_core::Ray3d::new(global.translation() + Vec3::Z, Vec3::NEG_Z).unwrap();
+    assert_eq!(batch.intersect(0, ray, 2.).unwrap().uv.y, 1.);
+    for x in [0., 0.25] {
+        let ray = nara_core::Ray3d::new(ray.origin() + Vec3::X * x, Vec3::NEG_Z).unwrap();
+        assert_eq!(
+            card.intersect_ray(nara_ecs::Entity::PLACEHOLDER, &s, None, ray, 2.)
+                .unwrap()
+                .uv,
+            batch.intersect(0, ray, 2.).unwrap().uv
+        );
+    }
+    assert!(
+        card.pick_quad(nara_ecs::Entity::PLACEHOLDER, &s, s.render_layers, None)
+            .unwrap()
+            .flip_x
+    );
+    assert!(
+        s.resolve_socket_with_local("hand", &global, Some(&local), Vec3::Z, Some(&dirs), None)
+            .unwrap()
+            .x
+            < 0.
+    );
+}
+
+#[test]
+fn simulation_shares_resident_atlas_across_entities_and_frames() {
+    use nara_asset::{AssetSlot, Assets, allocate_anonymous_handle};
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, SpatialPlugin, Sprite3dSimulationPlugin))
+        .unwrap();
+    let mut card = sprite();
+    let image = card.image.inline_asset().unwrap().as_ref().clone();
+    let handle = allocate_anonymous_handle().unwrap();
+    let mut images = Assets::<ImageAsset>::default();
+    images.insert(handle, image);
+    let world = app.world_mut().unwrap();
+    world.insert_resource(images);
+    card.image = AssetSlot::handle(handle);
+    for _ in 0..32 {
+        world.spawn((card.clone(), Transform::IDENTITY));
+    }
+    let mut old = None;
+    for _ in 0..2 {
+        app.update_with_delta(std::time::Duration::ZERO).unwrap();
+        let quads = app
+            .world()
+            .resource::<Sprite3dPickSnapshot>()
+            .quads_for_view(None);
+        assert_eq!(quads.len(), 32);
+        for quad in quads {
+            let image = quad.image.as_ref().unwrap();
+            assert!(Arc::ptr_eq(image, old.get_or_insert_with(|| image.clone())));
         }
     }
 }

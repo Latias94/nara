@@ -574,3 +574,77 @@ fn add_mesh_by_submesh_compacts_each_submesh_independently_and_fails_atomically(
         }
     }
 }
+
+#[test]
+fn partitions_many_submeshes_without_cross_generation_indices() {
+    let mut source = MeshAssembly3d::new();
+    let count = 256;
+    for i in 0..count {
+        let slot = source
+            .add_slot(AssemblySlotDesc::new(format!("part{i}")))
+            .unwrap();
+        source
+            .add_builder(
+                slot,
+                unit_box_builder(),
+                Affine3A::from_translation(Vec3::X * (i as f32 * 2.)),
+            )
+            .unwrap();
+    }
+    let mesh = source.build_combined().unwrap().mesh;
+    assert_eq!(mesh.submeshes().len(), count);
+    let mut target = MeshAssembly3d::new();
+    let slot = target.add_slot(AssemblySlotDesc::new("all")).unwrap();
+    target
+        .add_mesh_by_submesh(&mesh, Affine3A::IDENTITY, |_| Ok(slot))
+        .unwrap();
+    let result = target.build_combined().unwrap().mesh;
+    assert_eq!(result.positions(), mesh.positions());
+    assert_eq!(result.indices(), mesh.indices());
+}
+
+#[test]
+fn repeated_small_submesh_appends_keep_prepopulated_slot_streams() {
+    let mut large = MeshBuilder3d::new();
+    large
+        .push_grid(128, 128, |x, y| {
+            (
+                Vec3::new(x as f32, y as f32, 0.),
+                Vec3::Z,
+                Vec2::new(x as f32, y as f32),
+            )
+        })
+        .unwrap();
+    large.set_uv1(|_, point| point.truncate());
+    let mut assembly = MeshAssembly3d::new();
+    let slot = assembly.add_slot(AssemblySlotDesc::new("surface")).unwrap();
+    assembly
+        .add_builder(slot, large, Affine3A::IDENTITY)
+        .unwrap();
+    let before = assembly.build_combined().unwrap().mesh;
+    let small = unit_box_builder().build().unwrap();
+    for ordinal in 0..32 {
+        assembly
+            .add_mesh_by_submesh(
+                &small,
+                Affine3A::from_translation(Vec3::Z * (ordinal + 1) as f32),
+                |_| Ok(slot),
+            )
+            .unwrap();
+    }
+    let after = assembly.build_combined().unwrap().mesh;
+    let count = before.positions().len();
+    assert_eq!(&after.positions()[..count], before.positions());
+    assert_eq!(
+        after.positions().len(),
+        count + 32 * small.positions().len()
+    );
+    assert_eq!(
+        &after.attributes().tex_coords_1.as_ref().unwrap()[..count],
+        before.attributes().tex_coords_1.as_ref().unwrap()
+    );
+    assert_eq!(
+        &after.attributes().tangents.as_ref().unwrap()[..count],
+        before.attributes().tangents.as_ref().unwrap()
+    );
+}

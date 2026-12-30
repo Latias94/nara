@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 use nara_asset_formats::model::{MeshAsset, MeshTopology};
 use nara_core::Vec3;
@@ -42,9 +42,10 @@ impl MeshBuilder3d {
                 .to_array()
                 .map(|value| if value == 0.0 { 0 } else { value.to_bits() })
         };
-        let mut edge_corners = BTreeMap::new();
-        let mut components = Components::new(self.indices.len());
-        let mut normals = Vec::with_capacity(self.face_groups.len());
+        let mut edge_corners = HashMap::new();
+        let mut components = Components::new(self.indices.len())?;
+        let mut normals = Vec::new();
+        normals.try_reserve_exact(self.face_groups.len())?;
         for (face_id, face) in self.indices.as_chunks::<3>().0.iter().enumerate() {
             let [first, second, third] =
                 face.map(|i| self.vertices[i as usize].position.as_dvec3());
@@ -52,17 +53,15 @@ impl MeshBuilder3d {
             for (start, end) in [(0, 1), (1, 2), (2, 0)] {
                 let keys = [position_key(face[start]), position_key(face[end])];
                 let corners = [face_id * 3 + start, face_id * 3 + end];
-                if keys[0] < keys[1] {
-                    edge_corners
-                        .entry(keys)
-                        .or_insert_with(Vec::new)
-                        .push((corners, true));
+                let (edge, corners, forward) = if keys[0] < keys[1] {
+                    (keys, corners, true)
                 } else {
-                    edge_corners
-                        .entry([keys[1], keys[0]])
-                        .or_insert_with(Vec::new)
-                        .push(([corners[1], corners[0]], false));
-                }
+                    ([keys[1], keys[0]], [corners[1], corners[0]], false)
+                };
+                edge_corners.try_reserve(1)?;
+                let adjacent = edge_corners.entry(edge).or_insert_with(Vec::new);
+                adjacent.try_reserve(1)?;
+                adjacent.push((corners, forward));
             }
         }
         let minimum_dot = f64::from(crease_angle).cos() - 1e-12;
@@ -78,7 +77,9 @@ impl MeshBuilder3d {
                 components.join(first[1], second[1]);
             }
         }
-        let mut sums = vec![Vec3::ZERO.as_dvec3(); self.indices.len()];
+        let mut sums = Vec::new();
+        sums.try_reserve_exact(self.indices.len())?;
+        sums.resize(self.indices.len(), Vec3::ZERO.as_dvec3());
         for (face_id, face) in self.indices.as_chunks::<3>().0.iter().enumerate() {
             let positions = face.map(|i| self.vertices[i as usize].position.as_dvec3());
             let area_normal = normals[face_id];
@@ -95,15 +96,19 @@ impl MeshBuilder3d {
                 sums[components.root(face_id * 3 + corner)] += contribution;
             }
         }
-        let roots = self.split_by_component((0..self.indices.len()).map(|i| components.root(i)))?;
-        for (vertex, root) in self.vertices.iter_mut().zip(roots) {
+        let mut staged = self.try_clone()?;
+        let roots =
+            staged.split_by_component((0..self.indices.len()).map(|i| components.root(i)))?;
+        for (vertex, root) in staged.vertices.iter_mut().zip(roots) {
             vertex.normal = sums[root]
                 .try_normalize()
                 .unwrap_or_else(|| normals[root / 3].normalize())
                 .as_vec3();
         }
-        self.sync_geometric_normals();
-        Ok(self.generate_tangents())
+        staged.sync_geometric_normals();
+        staged.recompute_tangents()?;
+        *self = staged;
+        Ok(self)
     }
 
     /// Transfers smooth normals from overlapping proxy volumes in builder coordinates.
@@ -232,8 +237,10 @@ impl MeshBuilder3d {
         self.generate_tangents();
     }
 
-    pub(super) fn fill_missing_normals(&mut self) {
-        let mut sums = vec![Vec3::ZERO.as_dvec3(); self.vertices.len()];
+    pub(super) fn fill_missing_normals(&mut self) -> Result<(), GeometryGenError> {
+        let mut sums = Vec::new();
+        sums.try_reserve_exact(self.vertices.len())?;
+        sums.resize(self.vertices.len(), Vec3::ZERO.as_dvec3());
         for face in self.indices.as_chunks::<3>().0 {
             let [first, second, third] =
                 face.map(|i| self.vertices[i as usize].position.as_dvec3());
@@ -245,6 +252,7 @@ impl MeshBuilder3d {
         for (vertex, sum) in self.vertices.iter_mut().zip(sums) {
             vertex.normal = sum.try_normalize().map_or(Vec3::Y, |value| value.as_vec3());
         }
+        Ok(())
     }
 }
 

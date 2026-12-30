@@ -312,8 +312,7 @@ impl EyeSolution {
 
 impl EyeSolver<'_, '_> {
     pub fn local_bounds(&mut self, entity: Entity) -> Option<crate::CameraBounds> {
-        self.constraints
-            .local(entity, self.bounds.get(entity).ok(), false)
+        self.constraints.local(entity, self.bounds.get(entity).ok())
     }
 
     // Trials may query collision geometry, but only the adopted eye commits history and issues.
