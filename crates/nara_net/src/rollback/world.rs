@@ -1,6 +1,7 @@
 use std::{
     any::{TypeId, type_name},
     collections::{BTreeMap, HashMap, HashSet},
+    io::Read,
     time::Duration,
 };
 
@@ -25,12 +26,192 @@ use nara_reflect::Schema;
 use nara_scene_data::spatial::WorldOriginOffset3d;
 
 use super::{
-    CanonicalDigest, RollbackAdmissionPolicy, RollbackLocal, RollbackPlan, RollbackPlanAudit,
-    RollbackTracked,
+    RollbackAdmissionPolicy, RollbackLocal, RollbackPlan, RollbackPlanAudit, RollbackTracked,
+    canonical_fields,
     digest::entity_order,
+    forensics::{DigestLeaf, SubsystemDigestBreakdown},
     scope::{EntityScope, ScopeSource},
     spatial,
 };
+
+type DigestError = nara_input::replay::CanonicalDigestError;
+type LeafHasher = Option<Box<blake3::Hasher>>;
+
+/// The rollback digest writer. The root uses the canonical replay framing. A scoped tap
+/// can also hash the same fields into a diagnostic leaf during world traversal.
+pub struct CanonicalDigest {
+    root: canonical_fields::CanonicalDigest,
+    leaf: LeafHasher,
+}
+
+macro_rules! push_integer {
+    ($method:ident, $width:ty) => {
+        #[inline]
+        pub fn $method(&mut self, value: $width) {
+            self.root.$method(value);
+            if let Some(leaf) = &mut self.leaf {
+                leaf.update(&value.to_le_bytes());
+            }
+        }
+    };
+}
+
+impl CanonicalDigest {
+    #[must_use]
+    pub fn new(domain: &str) -> Self {
+        Self {
+            root: canonical_fields::CanonicalDigest::new(domain),
+            leaf: None,
+        }
+    }
+
+    push_integer!(push_u8, u8);
+    push_integer!(push_u16, u16);
+    push_integer!(push_u32, u32);
+    push_integer!(push_u64, u64);
+    push_integer!(push_i32, i32);
+    push_integer!(push_i64, i64);
+
+    pub fn push_bool(&mut self, value: bool) {
+        self.push_u8(u8::from(value));
+    }
+
+    pub fn push_str(&mut self, value: &str) {
+        self.push_bytes(value.as_bytes());
+    }
+
+    pub fn push_bytes(&mut self, bytes: &[u8]) {
+        self.root.push_bytes(bytes);
+        if let Some(leaf) = &mut self.leaf {
+            leaf.update(&(bytes.len() as u64).to_le_bytes());
+            leaf.update(bytes);
+        }
+    }
+
+    /// Streams one length-framed field. A short read or I/O error leaves both hashes intact.
+    pub fn push_bytes_from_reader(&mut self, len: u64, reader: impl Read) -> std::io::Result<()> {
+        struct Tap<'a, R>(R, &'a mut blake3::Hasher);
+        impl<R: Read> Read for Tap<'_, R> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let written = self.0.read(buf)?;
+                self.1.update(&buf[..written]);
+                Ok(written)
+            }
+        }
+        if let Some(leaf) = &mut self.leaf {
+            let mut next = (**leaf).clone();
+            next.update(&len.to_le_bytes());
+            self.root
+                .push_bytes_from_reader(len, Tap(reader, &mut next))?;
+            **leaf = next;
+            Ok(())
+        } else {
+            self.root.push_bytes_from_reader(len, reader)
+        }
+    }
+
+    pub fn push_f32(&mut self, value: f32) -> Result<(), DigestError> {
+        self.push_f32s([value])
+    }
+
+    pub fn push_f64(&mut self, value: f64) -> Result<(), DigestError> {
+        if !value.is_finite() {
+            return Err(DigestError::NonFinite);
+        }
+        self.push_u64(if value == 0.0 { 0 } else { value.to_bits() });
+        Ok(())
+    }
+
+    pub fn push_vec2(&mut self, value: nara_core::Vec2) -> Result<(), DigestError> {
+        self.push_f32s(value.to_array())
+    }
+
+    pub fn push_vec3(&mut self, value: nara_core::Vec3) -> Result<(), DigestError> {
+        self.push_f32s(value.to_array())
+    }
+
+    pub fn push_quat(&mut self, value: nara_core::Quat) -> Result<(), DigestError> {
+        self.push_f32s(value.to_array())
+    }
+
+    fn push_f32s<const N: usize>(&mut self, values: [f32; N]) -> Result<(), DigestError> {
+        if !values.iter().all(|value| value.is_finite()) {
+            return Err(DigestError::NonFinite);
+        }
+        for value in values {
+            self.push_u32(if value == 0.0 { 0 } else { value.to_bits() });
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn finish(self) -> [u8; 32] {
+        self.root.finish()
+    }
+
+    #[must_use]
+    pub fn finish_hex(self) -> String {
+        self.root.finish_hex()
+    }
+
+    #[inline]
+    fn write_section<const LEAVES: bool>(
+        &mut self,
+        leaf: &mut LeafHasher,
+        encode: impl FnOnce(&mut Self) -> Result<(), NetError>,
+    ) -> Result<(), NetError> {
+        if LEAVES {
+            std::mem::swap(&mut self.leaf, leaf);
+        }
+        let result = encode(self);
+        if LEAVES {
+            std::mem::swap(&mut self.leaf, leaf);
+        }
+        result
+    }
+}
+
+// Dependency encoders such as navigation write into their own participant/registration
+// digest. They use the original writer type, with the resulting digest fed into the root.
+impl std::ops::Deref for CanonicalDigest {
+    type Target = canonical_fields::CanonicalDigest;
+
+    fn deref(&self) -> &Self::Target {
+        &self.root
+    }
+}
+
+impl std::ops::DerefMut for CanonicalDigest {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        assert!(
+            self.leaf.is_none(),
+            "a tapped section must use the rollback digest writer"
+        );
+        &mut self.root
+    }
+}
+
+pub(super) fn push_rotation(
+    digest: &mut CanonicalDigest,
+    q: nara_core::Quat,
+) -> Result<(), NetError> {
+    if digest.leaf.is_none() {
+        return canonical_fields::push_rotation(&mut digest.root, q);
+    }
+    digest.push_f32s(nara_core::canonical_quat_hemisphere(q).ok_or(NetError::NonFinite)?)?;
+    Ok(())
+}
+
+fn start_leaf<const LEAVES: bool>() -> LeafHasher {
+    LEAVES.then(|| Box::new(blake3::Hasher::new()))
+}
+
+fn finish_leaf(leaf: &mut LeafHasher) -> [u8; 32] {
+    let leaf = leaf.as_mut().expect("diagnostic section enabled");
+    let digest = *leaf.finalize().as_bytes();
+    leaf.reset();
+    digest
+}
 
 /// The deterministic random stream owned by the simulation. Fixed systems can use it directly
 /// or register other mutable streams as simulation resources.
@@ -644,70 +825,128 @@ impl RollbackWorldRunner {
     }
 
     pub fn canonical_digest(&self) -> Result<[u8; 32], NetError> {
+        self.write_canonical_digest::<false>(None)
+    }
+
+    /// Captures the existing canonical root and independently comparable leaves in one pass.
+    pub fn canonical_digest_with_leaves(&self) -> Result<SubsystemDigestBreakdown, NetError> {
+        let mut leaves = SubsystemDigestBreakdown::default();
+        leaves.root = self.write_canonical_digest::<true>(Some(&mut leaves))?;
+        Ok(leaves)
+    }
+
+    fn write_canonical_digest<const LEAVES: bool>(
+        &self,
+        mut leaves: Option<&mut SubsystemDigestBreakdown>,
+    ) -> Result<[u8; 32], NetError> {
         self.validate_checkpoint_resources()?;
         let world = self.app.world();
         let scope = self.entity_scope()?;
         let clock = self.app.capture_fixed_clock()?;
         let time = clock.time();
         let mut digest = CanonicalDigest::new("nara.net.rollback.v1");
-        digest.push_u64(time.tick());
-        for span in [time.delta(), time.elapsed(), time.timestep()] {
-            push_duration(&mut digest, span);
-        }
-        for word in required::<RollbackRng>(world)?.0.state() {
-            digest.push_u64(word);
-        }
-        required::<super::NetworkBindings>(world)?.digest(&mut digest)?;
-        let actions = required::<FixedActionState>(world)?.snapshot();
-        digest.push_bytes(&postcard::to_stdvec(&actions)?);
+        let mut leaf = start_leaf::<LEAVES>();
+        digest.write_section::<LEAVES>(&mut leaf, |digest| {
+            digest.push_u64(time.tick());
+            for span in [time.delta(), time.elapsed(), time.timestep()] {
+                push_duration(digest, span);
+            }
+            for word in required::<RollbackRng>(world)?.0.state() {
+                digest.push_u64(word);
+            }
+            required::<super::NetworkBindings>(world)?.digest(digest)?;
+            let actions = required::<FixedActionState>(world)?.snapshot();
+            digest.push_bytes(&postcard::to_stdvec(&actions)?);
+            Ok(())
+        })?;
         for (id, p) in &self.participants {
             let mut sub = CanonicalDigest::new(id);
             p.digest(world, &mut sub)?;
+            let sub = sub.finish();
             digest.push_str(id);
-            digest.push_bytes(&sub.finish());
+            digest.push_bytes(&sub);
+            if let Some(leaves) = &mut leaves {
+                leaves.participants.push(DigestLeaf::participant(id, sub));
+            }
         }
-        let buffer = required::<ActionBuffer>(world)?.snapshot();
-        digest.push_u64(buffer.presses().count() as u64);
-        for (seat, action, remaining) in buffer.presses() {
-            digest.push_u32(seat.get());
-            digest.push_str(action);
-            push_duration(&mut digest, remaining);
+        digest.write_section::<LEAVES>(&mut leaf, |digest| {
+            let buffer = required::<ActionBuffer>(world)?.snapshot();
+            digest.push_u64(buffer.presses().count() as u64);
+            for (seat, action, remaining) in buffer.presses() {
+                digest.push_u32(seat.get());
+                digest.push_str(action);
+                push_duration(digest, remaining);
+            }
+            Ok(())
+        })?;
+        if let Some(leaves) = &mut leaves {
+            leaves.clock_input = finish_leaf(&mut leaf);
         }
         #[cfg(any(feature = "physics-2d", feature = "physics-3d"))]
         {
-            self.geometry
-                .borrow_mut()
-                .pass(|cache| super::physics::digest(world, &scope, &mut digest, cache))?;
-            for encode in self.physics_fields.values() {
-                encode(&self.app, &scope, &mut digest)?;
+            digest.write_section::<LEAVES>(&mut leaf, |digest| {
+                self.geometry
+                    .borrow_mut()
+                    .pass(|cache| super::physics::digest(world, &scope, digest, cache))?;
+                for encode in self.physics_fields.values() {
+                    encode(&self.app, &scope, digest)?;
+                }
+                Ok(())
+            })?;
+            if let Some(leaves) = &mut leaves {
+                leaves.physics = Some(finish_leaf(&mut leaf));
             }
         }
-        scope.write_digest(world, &mut digest)?;
+        digest.write_section::<LEAVES>(&mut leaf, |digest| scope.write_digest(world, digest))?;
         let ordinal = |e| scope.ordinal(e);
         let mut fixed = nara_app::FixedBytes::new(&ordinal);
-        self.app
-            .encode_fixed_checkpoints(scope.entities(), &mut fixed);
+        if let Some(leaves) = &mut leaves {
+            self.app.encode_fixed_checkpoints_with_leaves(
+                scope.entities(),
+                &mut fixed,
+                |key, bytes| {
+                    leaves
+                        .fixed_plugins
+                        .push(DigestLeaf::fixed_plugin(key, bytes));
+                },
+            );
+        } else {
+            self.app
+                .encode_fixed_checkpoints(scope.entities(), &mut fixed);
+        }
         let fixed = fixed.try_finish()?;
         if !fixed.is_empty() {
             digest.push_str("fixed-plugins");
             digest.push_bytes(&fixed);
         }
-        spatial::write_digest(world, &scope, &mut digest)?;
-        let tracked: Vec<_> = scope.rows::<RollbackTracked>(world).collect();
-        if !tracked.is_empty() {
-            digest.push_str("rollback-tracked");
-            digest.push_u64(tracked.len() as u64);
-            for (entity, _) in tracked {
-                scope.push_entity(&mut digest, entity_order(world, entity));
+        digest.write_section::<LEAVES>(&mut leaf, |digest| {
+            spatial::write_digest(world, &scope, digest)?;
+            let tracked: Vec<_> = scope.rows::<RollbackTracked>(world).collect();
+            if !tracked.is_empty() {
+                digest.push_str("rollback-tracked");
+                digest.push_u64(tracked.len() as u64);
+                for (entity, _) in tracked {
+                    scope.push_entity(digest, entity_order(world, entity));
+                }
             }
+            Ok(())
+        })?;
+        if let Some(leaves) = &mut leaves {
+            leaves.ecs_spatial = finish_leaf(&mut leaf);
         }
         digest.push_u64(self.digests.len() as u64);
-        for ((kind, key), encode) in &self.digests {
+        for (&(kind, key), encode) in &self.digests {
             let mut entry = CanonicalDigest::new("nara.net.rollback.registration.v1");
             encode(&self.app, &scope, &mut entry)?;
+            let entry = entry.finish();
             digest.push_str(kind);
             digest.push_str(key);
-            digest.push_bytes(&entry.finish());
+            digest.push_bytes(&entry);
+            if let Some(leaves) = &mut leaves {
+                leaves
+                    .registrations
+                    .push(DigestLeaf::registration(kind, key, entry));
+            }
         }
         Ok(digest.finish())
     }

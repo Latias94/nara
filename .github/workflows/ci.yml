@@ -429,6 +429,12 @@ jobs:
           cargo nextest run --locked --profile ci -p nara_net_web --no-tests fail
           cargo nextest run --locked --profile ci -p nara_spine2d --no-default-features --no-tests fail
           cargo nextest run --locked --profile ci -p nara_spine2d --all-features --no-tests fail
+      - name: Test Wave 123 cross-track deterministic multiplayer proof
+        if: matrix.suite == 'core' && runner.os == 'Linux'
+        run: >-
+          cargo nextest run --locked --profile ci -p nara --no-default-features
+          --features net-rollback,net-simnet,nav-bake-2d,ai-nav-2d,animation-3d,camera-rig-2d,audio
+          --test wave123_cross_track --no-tests fail
       - name: Test deterministic networking and physics rollback
         if: matrix.suite == 'core'
         run: cargo nextest run --locked -p nara_net --all-features --no-tests fail

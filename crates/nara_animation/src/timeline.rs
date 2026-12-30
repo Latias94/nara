@@ -23,7 +23,8 @@ pub use runtime::{
     TimelineAudioCueEvent, TimelineBindings, TimelineCameraCutEvent, TimelineFinished,
     TimelineLoader, TimelineLoaderError, TimelineLoopMode, TimelineOccurrence, TimelineOutput,
     TimelineOutputs, TimelinePlaybackError, TimelinePlaybackState, TimelinePlayer, TimelinePlugin,
-    TimelineSeek, TimelineSignalEvent, TimelineUpdateSet, timeline_activation_owner,
+    TimelinePortableError, TimelinePortableSnapshot, TimelineSeek, TimelineSignalEvent,
+    TimelineUpdateSet, timeline_activation_owner,
 };
 #[cfg(feature = "cook")]
 pub use source::register_timeline_importer;

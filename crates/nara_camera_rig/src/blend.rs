@@ -39,6 +39,7 @@ pub struct CameraBlendState<T> {
     shot_origin: Option<ShotOrigin>,
     blend_origins: Vec<(ShotOrigin, f64)>,
     directed: bool,
+    transition_generation: u64,
     pub(crate) fixed_cut_frame: Option<u64>,
 }
 
@@ -152,6 +153,7 @@ impl<T> Default for CameraBlendState<T> {
             shot_origin: None,
             blend_origins: Vec::new(),
             directed: false,
+            transition_generation: 0,
             fixed_cut_frame: None,
         }
     }
@@ -304,6 +306,7 @@ impl<T: Copy> CameraBlendState<T> {
         self.active = target;
         {
             self.directed = false;
+            self.transition_generation = self.transition_generation.wrapping_add(1);
         }
         self.blend = self
             .current
@@ -336,6 +339,10 @@ impl<T: Copy> CameraBlendState<T> {
 
     pub(crate) fn is_directed_blend(&self) -> bool {
         self.directed && self.blend.is_some()
+    }
+
+    pub(crate) const fn transition_generation(&self) -> u64 {
+        self.transition_generation
     }
 
     pub(crate) fn end_manual_transition(&mut self) {

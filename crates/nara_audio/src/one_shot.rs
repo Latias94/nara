@@ -435,14 +435,18 @@ impl OneShot {
                 };
             }
         };
-        if voice.was_stolen() {
-            PlaybackState::Stopped
-        } else if voice.handle.state() == KiraPlaybackState::Stopped {
-            PlaybackState::Finished
-        } else if voice.is_paused() {
-            PlaybackState::Paused
-        } else {
-            PlaybackState::Playing
+        match voice.lifecycle_state() {
+            crate::mixer::voice::VoiceLifecycle::Stopped => PlaybackState::Stopped,
+            crate::mixer::voice::VoiceLifecycle::Finished => PlaybackState::Finished,
+            crate::mixer::voice::VoiceLifecycle::Active => {
+                if !voice.is_cancelling() && voice.handle.state() == KiraPlaybackState::Stopped {
+                    PlaybackState::Finished
+                } else if voice.is_paused() {
+                    PlaybackState::Paused
+                } else {
+                    PlaybackState::Playing
+                }
+            }
         }
     }
 

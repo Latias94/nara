@@ -1,5 +1,9 @@
 //! Headless comparisons at every completed tick, including the final tail.
-use crate::NetError;
+use crate::{
+    NetError,
+    input::NetworkInput,
+    rollback::{DesyncForensicsRecorder, ForensicsConfig, NaraSimulation},
+};
 use reelback_core::*;
 #[derive(Debug, Clone)]
 pub struct SyncLog {
@@ -34,6 +38,25 @@ pub struct SyncTest {
 impl SyncTest {
     pub fn new(seed: u64, ticks: usize) -> Self {
         Self { seed, ticks }
+    }
+
+    /// Records a confirmed input tape for subsystem comparison with another run or an arena.
+    pub fn record_forensics<I: NetworkInput>(
+        &self,
+        mut sim: NaraSimulation<I>,
+        inputs: &[[I; 2]],
+        config: ForensicsConfig,
+    ) -> Result<DesyncForensicsRecorder, SyncFailure> {
+        if self.ticks == 0 || inputs.len() != self.ticks {
+            return Err(SyncFailure::Coverage);
+        }
+        let start = sim.tick()?;
+        let basis = ChecksumBasis::new(self.seed, start);
+        sim.enable_forensics(config);
+        for row in inputs {
+            sim.step_observed(basis, sim.tick()?, row)?;
+        }
+        sim.take_forensics().ok_or(SyncFailure::Coverage)
     }
     pub fn compare(&self, a: &SyncLog, b: &SyncLog) -> Result<(), SyncFailure> {
         if self.ticks == 0

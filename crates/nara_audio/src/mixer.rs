@@ -60,7 +60,7 @@ pub use snapshots::SnapshotLayer;
 mod ducking;
 mod mix;
 mod sends;
-mod voice;
+pub(crate) mod voice;
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum VoiceError<E> {
     #[error("voice capacity reached")]

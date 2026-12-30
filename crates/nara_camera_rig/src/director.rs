@@ -22,6 +22,7 @@ type TransitionField = ();
 pub struct CameraBrainCheckpoint {
     hard_cut: Option<HardCut>,
     fixed_blend: Option<FixedBlend>,
+    fixed_blend_generation: u64,
     blend: CameraBlendState<CameraShot>,
     pending: Vec<crate::effects::CameraCut<'static>>,
     kind: Option<ShotKind>,

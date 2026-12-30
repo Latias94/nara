@@ -46,7 +46,6 @@ impl super::topology::FixedInput for GlobalTransform {
 }
 
 // SpatialPlugin installs this fixed hook even in a world without timed entities.
-#[cfg(any(feature = "baryx-2d", feature = "baryx-3d"))]
 impl super::topology::FixedInput for nara_scene_data::DespawnAfter {
     type Value = (
         std::time::Duration,
@@ -100,6 +99,9 @@ impl super::topology::FixedInput for nara_scene_data::DespawnAfter {
 }
 
 pub(super) fn register(runner: &mut RollbackWorldRunner) {
+    // Spatial registration runs first, before any host or physics sections.
+    super::topology::register_input::<nara_scene_data::DespawnAfter>(runner)
+        .expect("the built-in despawn key is valid and the registry is still empty");
     runner.cover_plugin(nara_scene_data::spatial::SPATIAL_PLUGIN_ID);
     runner.register_scoped_capture::<nara_scene_data::EntityIdentity>(PartialEq::eq);
     runner.register_component_capture::<FloatingOrigin3d>(PartialEq::eq);

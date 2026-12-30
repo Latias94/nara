@@ -25,6 +25,9 @@ impl Default for Correction {
     }
 }
 impl Correction {
+    pub(crate) const fn is_cancelling(&self) -> bool {
+        self.cancel
+    }
     pub(crate) fn set(&mut self, update: Option<(u32, u32)>) {
         self.cancel = update.is_some();
         if let Some((grace, fade)) = update {

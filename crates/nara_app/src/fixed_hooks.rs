@@ -168,6 +168,10 @@ impl<'a> FixedBytes<'a> {
     pub fn try_finish(self) -> Result<Vec<u8>, FixedDigestError> {
         self.error.map_or(Ok(self.bytes), Err)
     }
+    /// Borrows the bytes written so far. Validate the complete stream with `Self::try_finish`.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
     /// Returns the raw accumulated bytes. Use `try_finish` to validate digest input.
     pub fn finish(self) -> Vec<u8> {
         self.bytes
@@ -682,9 +686,34 @@ impl App {
         }
     }
     pub fn encode_fixed_checkpoints(&self, ordered: &[Entity], out: &mut FixedBytes<'_>) {
+        self.write_fixed_checkpoints::<false>(ordered, out, |_, _| {});
+    }
+
+    /// Visits each simulation descriptor's newly written bytes, including its framed key.
+    /// All descriptors share the same ordinal map and asset cache. Validate the stream with
+    /// `FixedBytes::try_finish` before using the digest input.
+    pub fn encode_fixed_checkpoints_with_leaves(
+        &self,
+        ordered: &[Entity],
+        out: &mut FixedBytes<'_>,
+        on_leaf: impl FnMut(&'static str, &[u8]),
+    ) {
+        self.write_fixed_checkpoints::<true>(ordered, out, on_leaf);
+    }
+
+    fn write_fixed_checkpoints<const LEAVES: bool>(
+        &self,
+        ordered: &[Entity],
+        out: &mut FixedBytes<'_>,
+        mut on_leaf: impl FnMut(&'static str, &[u8]),
+    ) {
         for hooks in self.simulation_checkpoints() {
+            let start = if LEAVES { out.as_bytes().len() } else { 0 };
             out.text(hooks.key);
             (hooks.encode)(&self.world, ordered, out);
+            if LEAVES {
+                on_leaf(hooks.key, &out.as_bytes()[start..]);
+            }
         }
     }
 }

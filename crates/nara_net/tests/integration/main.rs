@@ -1,3 +1,5 @@
+#[cfg(feature = "rollback")]
+mod forensics;
 #[cfg(all(
     feature = "rollback",
     any(feature = "physics-2d", feature = "physics-3d")
