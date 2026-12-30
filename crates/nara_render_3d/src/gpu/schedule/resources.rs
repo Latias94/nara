@@ -2,75 +2,46 @@ use nara_render_core::gpu::ViewStepId;
 
 pub(in crate::gpu) mod texture {
     use nara_render_core::gpu::GraphResourceKey;
-    // Scratch indices and scope aliases also belong to the renderer.
-    pub(in crate::gpu::schedule) fn reserved(resource: GraphResourceKey) -> bool {
-        resource.domain == "nara.3d"
-            && (matches!(
-                key(resource.name),
-                DEPTH
-                    | DEPTH_SNAPSHOT
-                    | NORMAL
-                    | VELOCITY
-                    | VELOCITY_SAMPLES
-                    | PREVIOUS_VELOCITY
-                    | CSM
-                    | ATLAS
-                    | GTAO_RAW
-                    | GTAO
-                    | ENVIRONMENT_BAKE
-                    | PROBE_RADIANCE
-                    | COLOR
-                    | RESOLVE_COLOR
-                    | COPY_SOURCE
-                    | COPY_DESTINATION
-                    | OPAQUE_COLOR
-                    | OIT_ACCUM
-                    | OIT_REVEAL
-                    | DECAL_EXCLUSIONS
-                    | SSR_SURFACE
-                    | SSR_F0
-                    | SSR_ENVIRONMENT
-                    | OUTLINE
-                    | TRANSMISSION_RESOLVE
-                    | SCENE_COLOR_MIPS
-                    | FEATURE_SCRATCH
-            ) || matches!(
-                resource.name,
-                "previous_depth" | "previous_normals" | crate::Render3dShared::REACTIVE_MASK_LABEL
-            ))
-    }
+    // Declaring a stock attachment also reserves its indexed and scoped aliases.
+    macro_rules! attachments {
+        ($($id:ident => $name:expr),* $(,)?) => {
+            $(pub(in crate::gpu) const $id: GraphResourceKey = GraphResourceKey::new("nara.3d", $name);)*
 
-    const fn key(name: &'static str) -> GraphResourceKey {
-        GraphResourceKey::new("nara.3d", name)
+            pub(in crate::gpu::schedule) fn reserved(resource: GraphResourceKey) -> bool {
+                resource.domain == "nara.3d" && (matches!(GraphResourceKey::new("nara.3d", resource.name), $($id)|*)
+                    || matches!(resource.name, "previous_depth" | "previous_normals" | crate::Render3dShared::REACTIVE_MASK_LABEL))
+            }
+        };
     }
-    pub(in crate::gpu) const DEPTH: GraphResourceKey = key("3d.depth");
-    pub(in crate::gpu) const DEPTH_SNAPSHOT: GraphResourceKey = key("3d.opaque_depth");
-    pub(in crate::gpu) const NORMAL: GraphResourceKey = key("3d.normal");
-    pub(in crate::gpu) const VELOCITY: GraphResourceKey = key("3d.velocity");
-    pub(in crate::gpu) const VELOCITY_SAMPLES: GraphResourceKey = key("3d.velocity_samples");
-    pub(in crate::gpu) const PREVIOUS_VELOCITY: GraphResourceKey = key("3d.previous_velocity");
-    pub(in crate::gpu) const CSM: GraphResourceKey = key("3d.cascades");
-    pub(in crate::gpu) const ATLAS: GraphResourceKey = key("3d.local_shadow_atlas");
-    pub(in crate::gpu) const GTAO_RAW: GraphResourceKey = key("3d.gtao_raw");
-    pub(in crate::gpu) const GTAO: GraphResourceKey = key("3d.gtao_filtered");
-    pub(in crate::gpu) const ENVIRONMENT_BAKE: GraphResourceKey = key("3d.ibl_radiance");
-    pub(in crate::gpu) const PROBE_RADIANCE: GraphResourceKey = key("3d.probe_radiance");
-    pub(in crate::gpu) const COLOR: GraphResourceKey = key("3d.color");
-    pub(in crate::gpu) const RESOLVE_COLOR: GraphResourceKey = key("3d.resolve_color");
-    pub(in crate::gpu) const COPY_SOURCE: GraphResourceKey = key("3d.copy_source");
-    pub(in crate::gpu) const COPY_DESTINATION: GraphResourceKey = key("3d.copy_destination");
-    pub(in crate::gpu) const OPAQUE_COLOR: GraphResourceKey = key("3d.scene_color_copy");
-    pub(in crate::gpu) const OIT_ACCUM: GraphResourceKey = key("3d.oit_accum");
-    pub(in crate::gpu) const OIT_REVEAL: GraphResourceKey = key("3d.oit_reveal");
-    pub(in crate::gpu) const DECAL_EXCLUSIONS: GraphResourceKey = key("3d.decal_exclusions");
-    pub(in crate::gpu) const SSR_SURFACE: GraphResourceKey = key("3d.ssr.surface");
-    pub(in crate::gpu) const SSR_F0: GraphResourceKey = key("3d.ssr.f0");
-    pub(in crate::gpu) const SSR_ENVIRONMENT: GraphResourceKey = key("3d.ssr.environment");
-    pub(in crate::gpu) const OUTLINE: GraphResourceKey = key("3d.outline");
-    pub(in crate::gpu) const TRANSMISSION_RESOLVE: GraphResourceKey =
-        key("3d.transmission_resolve");
-    pub(in crate::gpu) const SCENE_COLOR_MIPS: GraphResourceKey = key("3d.scene_color_mips");
-    pub(in crate::gpu) const FEATURE_SCRATCH: GraphResourceKey = key("3d.feature_scratch");
+    attachments! {
+        DEPTH => "3d.depth",
+        DEPTH_SNAPSHOT => "3d.opaque_depth",
+        NORMAL => "3d.normal",
+        VELOCITY => "3d.velocity",
+        VELOCITY_SAMPLES => "3d.velocity_samples",
+        PREVIOUS_VELOCITY => "3d.previous_velocity",
+        CSM => "3d.cascades",
+        ATLAS => "3d.local_shadow_atlas",
+        GTAO_RAW => "3d.gtao_raw",
+        GTAO => "3d.gtao_filtered",
+        ENVIRONMENT_BAKE => "3d.ibl_radiance",
+        PROBE_RADIANCE => "3d.probe_radiance",
+        COLOR => "3d.color",
+        RESOLVE_COLOR => "3d.resolve_color",
+        COPY_SOURCE => "3d.copy_source",
+        COPY_DESTINATION => "3d.copy_destination",
+        OPAQUE_COLOR => "3d.scene_color_copy",
+        OIT_ACCUM => "3d.oit_accum",
+        OIT_REVEAL => "3d.oit_reveal",
+        DECAL_EXCLUSIONS => "3d.decal_exclusions",
+        SSR_SURFACE => crate::Render3dShared::SSR_SURFACE_LABEL,
+        SSR_F0 => crate::Render3dShared::SSR_F0_LABEL,
+        SSR_ENVIRONMENT => crate::Render3dShared::SSR_ENVIRONMENT_LABEL,
+        OUTLINE => "3d.outline",
+        TRANSMISSION_RESOLVE => "3d.transmission_resolve",
+        SCENE_COLOR_MIPS => "3d.scene_color_mips",
+        FEATURE_SCRATCH => "3d.feature_scratch",
+    }
 }
 
 pub(in crate::gpu) const CLEAR: ViewStepId = ViewStepId::new("clear");

@@ -6,6 +6,8 @@ use super::*;
 
 #[test]
 fn cull_limits_require_reflected_compaction_storage() {
+    const CULL_WORKGROUP_BYTES: u32 =
+        crate::shader::builtin::culling::PBR_CULL_COMPACT_MAIN_REFLECTION.workgroup_storage_bytes;
     assert_eq!(CULL_WORKGROUP_BYTES, 544);
     let supported = |bytes| {
         let limits = wgpu::Limits {

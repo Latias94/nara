@@ -324,7 +324,11 @@ impl SceneActivationGate {
             return false;
         }
         if let std::collections::btree_map::Entry::Vacant(slot) = self.pending_publish.entry(key) {
-            self.last_attempt += 1;
+            let Some(attempt) = self.last_attempt.checked_add(1) else {
+                self.aborted.insert(key);
+                return true;
+            };
+            self.last_attempt = attempt;
             slot.insert(PublishBarrier {
                 attempt: self.last_attempt,
                 participants: self.publish_participants.clone(),
@@ -422,7 +426,11 @@ impl SceneActivationGate {
             return false;
         }
         if let std::collections::btree_map::Entry::Vacant(slot) = self.pending_retire.entry(key) {
-            self.last_attempt += 1;
+            let Some(attempt) = self.last_attempt.checked_add(1) else {
+                // Keep the old resources mounted if we cannot issue a fresh barrier.
+                return true;
+            };
+            self.last_attempt = attempt;
             slot.insert((self.last_attempt, self.retire_participants.clone()));
         }
         true
@@ -523,4 +531,25 @@ impl ScenePrePublishHooks {
             Ok(())
         })
     }
+}
+
+#[test]
+fn exhausted_barrier_attempts_cannot_publish_or_ack_a_reused_attempt() {
+    let region = RegionId::new(AssetId::try_from_bytes([1; 16]).unwrap(), [0; 3]);
+    let key = SceneActivationKey::new(region, SceneInstanceId::from_raw(1), 1);
+    let mut gate = SceneActivationGate {
+        last_attempt: u64::MAX - 1,
+        ..Default::default()
+    };
+    gate.register_participant("tiles");
+    assert!(gate.prepare_publish(key));
+    assert_eq!(gate.publish_attempt(key), Some(u64::MAX));
+    gate.cancel_publish(key);
+    assert!(gate.prepare_publish(key));
+    assert!(gate.is_aborted(key));
+    assert!(!gate.ack_publish(key, "tiles"));
+    assert!(!gate.commit_publish(key));
+    assert!(gate.prepare_retire(key));
+    assert!(!gate.ack_retire(key, "tiles"));
+    assert!(!gate.commit_retire(key));
 }

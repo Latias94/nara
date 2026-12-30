@@ -581,3 +581,187 @@ fn one_rewind_restores_distinct_map_owners_and_generations() {
         assert_eq!(owners(app.world()), before);
     }
 }
+
+#[test]
+fn partition_release_retires_and_rehydrates_all_consumers() {
+    use super::streaming::snapshot;
+    use nara_gridmap_3d_bridge::streaming::GridMapPartitionResidencyBridge;
+    for backend in [PhysicsBackend::Rapier, PhysicsBackend::Baryx] {
+        if matches!(
+            PhysicsWorld3d::try_with_backend(backend),
+            Err(nara_physics3d::PhysicsError3d::BackendUnavailable(_))
+        ) {
+            continue;
+        }
+        let (mut app, owner) = gate(backend);
+        let children = check(&mut app, owner, true);
+        let mut bridge = GridMapPartitionResidencyBridge::default();
+        // First one enclosing partition, then two partitions sharing the same piece.
+        for size in [32., 16.] {
+            let mut map = app
+                .world_mut()
+                .unwrap()
+                .get_mut::<GridMap3d>(owner)
+                .unwrap();
+            let tokens = chunks().map(|c| map.publication_token(c).unwrap());
+            if size == 16. {
+                for (a, b, pinned) in [(0, 1, 0), (1, 0, 1)] {
+                    let partial = snapshot(size, &[(0, a, false), (1, b, false)]);
+                    let changes = bridge.sync(&mut map, &partial, [0.; 3]).unwrap();
+                    assert_eq!(changes.pinned, [chunks()[pinned]].into());
+                    assert!(tokens.iter().all(|t| map.is_token_current(t)));
+                    settle(&mut app);
+                    assert_eq!(check(&mut app, owner, true), children);
+                    map = app
+                        .world_mut()
+                        .unwrap()
+                        .get_mut::<GridMap3d>(owner)
+                        .unwrap();
+                }
+            }
+            let released = snapshot(size, &[(0, 0, false), (1, 0, false)]);
+            assert_eq!(
+                bridge.sync(&mut map, &released, [0.; 3]).unwrap().unloaded,
+                chunks().into()
+            );
+            settle(&mut app);
+            assert_eq!(check(&mut app, owner, false), children);
+            let mut map = app
+                .world_mut()
+                .unwrap()
+                .get_mut::<GridMap3d>(owner)
+                .unwrap();
+            let live = snapshot(size, &[(0, 2, false), (1, 0, false)]);
+            assert_eq!(
+                bridge.sync(&mut map, &live, [0.; 3]).unwrap().reloaded,
+                chunks().into()
+            );
+            for token in tokens {
+                assert!(
+                    map.publication_token(token.chunk).unwrap().residency_gen > token.residency_gen
+                );
+                assert!(!map.acknowledge(&token, ChunkDirtyDomains::ALL));
+            }
+            settle(&mut app);
+            assert_eq!(check(&mut app, owner, true), children);
+        }
+    }
+}
+
+#[test]
+fn suspended_checkpoint_rebinds_whole_piece_and_republishes_all_consumers() {
+    use nara_gridmap_3d_bridge::streaming::GridMapPartitionResidencyBridge as Bridge;
+    use nara_scene::PartitionResidencySnapshot;
+    let (mut app, owner) = gate(Physics3dPlugin::default_backend());
+    let children = check(&mut app, owner, true);
+    let initial = GridMapColliderCheckpoint3d::try_capture(app.world()).unwrap();
+    let map = app.world().get::<GridMap3d>(owner).unwrap();
+    let expected = map.cells().collect::<Vec<_>>();
+    let mut stale_edit = GridMap3dPatch::new();
+    stale_edit.clear_cell(map, P::new(15, 0, 2)).unwrap();
+    let sync = |app: &mut App, snapshot: &PartitionResidencySnapshot| {
+        let world = app.world_mut().unwrap();
+        let (mut map, mut bridge) = world
+            .query::<(&mut GridMap3d, &mut Bridge)>()
+            .get_mut(world, owner)
+            .unwrap();
+        bridge.sync(&mut map, snapshot, [0.; 3]).unwrap()
+    };
+    app.world_mut()
+        .unwrap()
+        .entity_mut(owner)
+        .insert(Bridge::default());
+    // A published visit and then its retirement barrier both retain the same bodies.
+    for visit in [(0, 1, false), (0, 0, true)] {
+        let retained = super::streaming::snapshot(32., &[visit]);
+        assert_eq!(sync(&mut app, &retained), Default::default());
+        settle(&mut app);
+        assert_eq!(check(&mut app, owner, true), children);
+    }
+    let released = super::streaming::snapshot(32., &[(0, 0, false)]);
+    assert_eq!(sync(&mut app, &released).unloaded, chunks().into());
+    settle(&mut app);
+    assert_eq!(check(&mut app, owner, false), children);
+    let mut stale = app.world().get::<Bridge>(owner).unwrap().clone();
+    let clock = app.capture_fixed_clock().unwrap();
+    let (grid, solver) = GridMapColliderCheckpoint3d::capture_pair(app.world()).unwrap();
+    let live = PartitionResidencySnapshot::default();
+    assert_eq!(sync(&mut app, &live).reloaded, chunks().into());
+    app.world_mut()
+        .unwrap()
+        .entity_mut(owner)
+        .remove::<Bridge>();
+    settle(&mut app);
+    assert_eq!(check(&mut app, owner, true), children);
+
+    grid.restore_pair(app.world_mut().unwrap(), &solver)
+        .unwrap();
+    app.restore_fixed_clock(clock).unwrap();
+    let mut map = app
+        .world_mut()
+        .unwrap()
+        .get_mut::<GridMap3d>(owner)
+        .unwrap();
+    assert!(map.has_unloaded_chunks());
+    assert!(matches!(
+        stale.sync(&mut map, &live, [0.; 3]),
+        Err(GridMap3dError::StalePatch)
+    ));
+    settle(&mut app);
+    assert_eq!(check(&mut app, owner, false), children);
+    assert_eq!(sync(&mut app, &live).reloaded, chunks().into());
+    let mut map = app
+        .world_mut()
+        .unwrap()
+        .get_mut::<GridMap3d>(owner)
+        .unwrap();
+    assert!(matches!(
+        stale_edit.apply(&mut map),
+        Err(GridMap3dError::StalePatch)
+    ));
+    assert_eq!(map.cells().collect::<Vec<_>>(), expected);
+    assert_eq!(chunks().map(|c| map.piece_spans().pins(c)), [1, 1]);
+    settle(&mut app);
+    assert_eq!(check(&mut app, owner, true), children);
+    initial.restore(app.world_mut().unwrap()).unwrap();
+    assert!(app.world().get::<Bridge>(owner).is_none());
+}
+
+#[test]
+fn checkpoint_rejects_unowned_and_partially_covered_destinations() {
+    use nara_gridmap_3d_bridge::streaming::GridMapPartitionResidencyBridge as Bridge;
+    let (mut app, owner) = gate(Physics3dPlugin::default_backend());
+    let payload = app
+        .world_mut()
+        .unwrap()
+        .get_mut::<GridMap3d>(owner)
+        .unwrap()
+        .unload_chunks(&chunks())
+        .unwrap();
+    assert!(
+        matches!(GridMapColliderCheckpoint3d::try_capture(app.world()), Err(GridColliderError3d::MissingResidencyBridge(id)) if id == owner)
+    );
+    let world = app.world_mut().unwrap();
+    let mut map = world.get_mut::<GridMap3d>(owner).unwrap();
+    map.reload_chunks(payload).unwrap();
+    let mut bridge = Bridge::default();
+    bridge
+        .sync(
+            &mut map,
+            &super::streaming::snapshot(32., &[(0, 0, false)]),
+            [0.; 3],
+        )
+        .unwrap();
+    let external = C::new(3, 0, 0);
+    let empty = map.unload_chunk(external).unwrap();
+    world.entity_mut(owner).insert(bridge);
+    assert!(matches!(GridMapColliderCheckpoint3d::capture_pair(world),
+        Err(GridColliderError3d::Geometry(GridMap3dError::ChunkUnloaded(c))) if c == external));
+    let mut map = world.get_mut::<GridMap3d>(owner).unwrap();
+    map.reload_chunks(empty).unwrap();
+    map.advance_rollback_epoch().unwrap();
+    assert!(matches!(
+        GridMapColliderCheckpoint3d::try_capture(world),
+        Err(GridColliderError3d::Geometry(GridMap3dError::StalePatch))
+    ));
+}

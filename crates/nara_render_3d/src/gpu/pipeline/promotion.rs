@@ -1,3 +1,4 @@
+use crate::gpu::GpuResult;
 use nara_render_core::gpu::WgpuRenderError;
 #[cfg(test)]
 pub(in crate::gpu) use nara_render_core::shader::PipelineScope as Validation;
@@ -19,7 +20,7 @@ impl<T> Default for Promotion<T> {
 }
 
 impl<T> Promotion<T> {
-    pub(super) fn apply(&mut self, candidate: Poll<Result<T, WgpuRenderError>>) {
+    pub(super) fn apply(&mut self, candidate: Poll<GpuResult<T>>) {
         self.rejection = None;
         match candidate {
             Poll::Ready(Ok(ready)) => self.active = Some(ready),
@@ -29,9 +30,7 @@ impl<T> Promotion<T> {
     }
 }
 
-pub(super) fn resource_readiness<T>(
-    result: Result<T, WgpuRenderError>,
-) -> Poll<Result<T, WgpuRenderError>> {
+pub(super) fn resource_readiness<T>(result: GpuResult<T>) -> Poll<GpuResult<T>> {
     match result {
         Err(WgpuRenderError::TargetsBusy) => Poll::Pending,
         ready => Poll::Ready(ready),

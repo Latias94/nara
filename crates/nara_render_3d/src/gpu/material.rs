@@ -1,3 +1,5 @@
+use crate::gpu::bindings;
+use crate::gpu::{GpuResult, Required};
 use nara_render_core::gpu::{GpuAllocation, GpuAllocationId, PhysicalImageRevision};
 use nara_render_settings::{GpuByteBudget, GpuByteReservation};
 use std::{
@@ -58,27 +60,20 @@ fn mtoon_fallback(slot: usize) -> FallbackTexture {
 fn static_fallback_asset(kind: FallbackTexture) -> &'static ImageAsset {
     static BLACK: OnceLock<ImageAsset> = OnceLock::new();
     static FLAT_NORMAL: OnceLock<ImageAsset> = OnceLock::new();
-    match kind {
+    let (slot, rgb) = match kind {
         FallbackTexture::White => unreachable!("white fallback uses context.white_image()"),
-        FallbackTexture::Black => BLACK.get_or_init(|| {
-            ImageAsset::new(
-                ImageExtent::new(1, 1),
-                ImageFormat::Rgba8,
-                ImageColorSpace::Linear,
-                vec![0, 0, 0, 255],
-            )
-            .expect("1x1 black fallback image")
-        }),
-        FallbackTexture::FlatNormal => FLAT_NORMAL.get_or_init(|| {
-            ImageAsset::new(
-                ImageExtent::new(1, 1),
-                ImageFormat::Rgba8,
-                ImageColorSpace::Linear,
-                vec![128, 128, 255, 255],
-            )
-            .expect("1x1 flat normal fallback image")
-        }),
-    }
+        FallbackTexture::Black => (&BLACK, [0, 0, 0, 255]),
+        FallbackTexture::FlatNormal => (&FLAT_NORMAL, [128, 128, 255, 255]),
+    };
+    slot.get_or_init(|| {
+        ImageAsset::new(
+            ImageExtent::new(1, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Linear,
+            rgb.to_vec(),
+        )
+        .expect("1x1 fallback image")
+    })
 }
 
 fn stock_texture_binding(tier: MaterialLayoutTier, binding: u32) -> bool {
@@ -88,48 +83,38 @@ fn stock_texture_binding(tier: MaterialLayoutTier, binding: u32) -> bool {
 
 /// Bind group layout entries for the stock material textures and samplers.
 pub(super) fn stock_material_entries(tier: MaterialLayoutTier) -> Vec<wgpu::BindGroupLayoutEntry> {
-    if tier == MaterialLayoutTier::MToon {
-        let mut entries = Vec::with_capacity(19);
-        for binding in 0..MTOON_BINDING_OUTLINE_WIDTH_IMAGE {
-            entries.push(if binding.is_multiple_of(2) {
-                texture_layout_entry(binding)
-            } else {
-                sampler_layout_entry(binding)
-            });
-        }
-        // Vertex-only bindings 16..=17 for inverted-hull outline extrusion (0 fragment slots).
-        entries.push(wgpu::BindGroupLayoutEntry {
-            visibility: wgpu::ShaderStages::VERTEX,
-            ..texture_layout_entry(MTOON_BINDING_OUTLINE_WIDTH_IMAGE)
-        });
-        entries.push(wgpu::BindGroupLayoutEntry {
-            visibility: wgpu::ShaderStages::VERTEX,
-            ..sampler_layout_entry(MTOON_BINDING_OUTLINE_WIDTH_SAMPLER)
-        });
-        entries.push(super::pipeline::buffer_entry::<MToonParams>(
-            MTOON_BINDING_PARAMS_UNIFORM,
-            wgpu::ShaderStages::VERTEX_FRAGMENT,
-            wgpu::BufferBindingType::Uniform,
-        ));
-        return entries;
-    }
-    (0..(TEXTURE_SLOTS * 2) as u32)
-        .filter(|&binding| stock_texture_binding(tier, binding))
-        .map(|binding| match binding {
-            SCALAR_ATLAS_BINDING if tier == MaterialLayoutTier::FullPbr => {
-                wgpu::BindGroupLayoutEntry {
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Uint,
-                        view_dimension: wgpu::TextureViewDimension::D2Array,
-                        multisampled: false,
-                    },
-                    ..texture_layout_entry(binding)
-                }
+    use nara_render_core::gpu::LayoutEntries;
+    use wgpu::ShaderStages as S;
+    let mut entries = Vec::with_capacity(tier.material_texture_slots() * 2 + 1);
+    for i in (0..(TEXTURE_SLOTS * 2) as u32).filter(|&i| stock_texture_binding(tier, i)) {
+        let mut entry = if i.is_multiple_of(2) {
+            texture_layout_entry(i)
+        } else {
+            sampler_layout_entry(i)
+        };
+        match (tier, i) {
+            (
+                MaterialLayoutTier::MToon,
+                MTOON_BINDING_OUTLINE_WIDTH_IMAGE | MTOON_BINDING_OUTLINE_WIDTH_SAMPLER,
+            ) => entry.visibility = S::VERTEX,
+            (MaterialLayoutTier::FullPbr, SCALAR_ATLAS_BINDING) => {
+                entry.ty = LayoutEntries::sampled(
+                    wgpu::TextureSampleType::Uint,
+                    wgpu::TextureViewDimension::D2Array,
+                    false,
+                )
             }
-            _ if binding.is_multiple_of(2) => texture_layout_entry(binding),
-            _ => sampler_layout_entry(binding),
-        })
-        .collect()
+            _ => {}
+        }
+        entries.push(entry);
+    }
+    if tier == MaterialLayoutTier::MToon {
+        entries.push(LayoutEntries(S::VERTEX_FRAGMENT).at(
+            MTOON_BINDING_PARAMS_UNIFORM,
+            LayoutEntries::uniform::<MToonParams>(false),
+        ));
+    }
+    entries
 }
 
 type ScalarImages = [Option<ImageContentHash>; SCALAR_COUNT];
@@ -143,7 +128,7 @@ fn scalar_allocation(
     layout: &ScalarLayout,
     limits: &wgpu::Limits,
     backend: wgpu::Backend,
-) -> Result<(wgpu::Extent3d, u64), WgpuRenderError> {
+) -> GpuResult<(wgpu::Extent3d, u64)> {
     let ([width, height, depth_or_array_layers], bytes) = layout
         .atlas_size(
             limits.max_texture_dimension_2d,
@@ -264,22 +249,28 @@ impl ImageBindings {
     pub(super) fn set_scalar_budget_bytes(&mut self, bytes: u64) {
         self.scalar_budget.set_limit(bytes);
         while self.scalar_budget.used() > self.scalar_budget.limit() {
-            let victim = self
-                .packed
-                .iter()
-                .min_by_key(|(images, entry)| {
-                    (
-                        entry.used,
-                        images.map(|hash| hash.map(ImageContentHash::as_bytes)),
-                    )
-                })
-                .map(|(&key, _)| key);
-            let Some(victim) = victim else {
+            if !self.evict_scalar(None) {
                 break;
-            };
-            self.packed.remove(&victim);
-            self.prune_packed_groups();
+            }
         }
+    }
+
+    fn evict_scalar(&mut self, before: Option<u64>) -> bool {
+        let victim = self
+            .packed
+            .iter()
+            .filter(|(_, entry)| before.is_none_or(|frame| entry.used < frame))
+            .min_by_key(|(images, entry)| {
+                (
+                    entry.used,
+                    images.map(|hash| hash.map(ImageContentHash::as_bytes)),
+                )
+            })
+            .map(|(&key, _)| key);
+        let Some(victim) = victim else { return false };
+        self.packed.remove(&victim);
+        self.prune_packed_groups();
+        true
     }
 
     pub(super) fn prewarm_scalar_packer(
@@ -359,30 +350,15 @@ impl ImageBindings {
         }
     }
 
-    fn reserve_scalar_bytes(
-        &mut self,
-        bytes: u64,
-        frame: u64,
-    ) -> Result<GpuByteReservation, WgpuRenderError> {
+    fn reserve_scalar_bytes(&mut self, bytes: u64, frame: u64) -> GpuResult<GpuByteReservation> {
         if bytes <= self.scalar_budget.limit() {
             loop {
                 if let Some(reservation) = self.scalar_budget.reserve(bytes) {
                     return Ok(reservation);
                 }
-                let victim = self
-                    .packed
-                    .iter()
-                    .filter(|(_, entry)| entry.used < frame)
-                    .min_by_key(|(images, entry)| {
-                        (
-                            entry.used,
-                            images.map(|hash| hash.map(ImageContentHash::as_bytes)),
-                        )
-                    })
-                    .map(|(&key, _)| key);
-                let Some(victim) = victim else { break };
-                self.packed.remove(&victim);
-                self.prune_packed_groups();
+                if !self.evict_scalar(Some(frame)) {
+                    break;
+                }
             }
         }
         Err(WgpuRenderError::ByteBudget {
@@ -402,7 +378,7 @@ impl ImageBindings {
         &mut self,
         context: &mut RenderPassContext<'_>,
         image: Option<&ImageAsset>,
-    ) -> Result<(wgpu::TextureView, Option<GpuAllocationId>), WgpuRenderError> {
+    ) -> GpuResult<(wgpu::TextureView, Option<GpuAllocationId>)> {
         let hash = image.map(ImageAsset::content_hash);
         let (view, id, _) = Self::cache_view(&mut self.views, context, hash, image)?;
         Ok((view.clone(), *id))
@@ -412,7 +388,7 @@ impl ImageBindings {
         &mut self,
         context: &mut RenderPassContext<'_>,
         image: &ImageAsset,
-    ) -> Result<(wgpu::TextureView, GpuAllocationId, PhysicalImageRevision), WgpuRenderError> {
+    ) -> GpuResult<(wgpu::TextureView, GpuAllocationId, PhysicalImageRevision)> {
         let hash = Some(image.content_hash());
         let (view, id, rev) = Self::cache_view(&mut self.views, context, hash, Some(image))?;
         Ok((
@@ -427,7 +403,7 @@ impl ImageBindings {
         context: &mut RenderPassContext<'_>,
         hash: Option<ImageContentHash>,
         image: Option<&ImageAsset>,
-    ) -> Result<&'a CachedImageView, WgpuRenderError> {
+    ) -> GpuResult<&'a CachedImageView> {
         Ok(match views.entry(hash) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => entry.insert(match image {
@@ -443,7 +419,7 @@ impl ImageBindings {
     fn cache_full_res_view(
         context: &mut RenderPassContext<'_>,
         image: Option<&ImageAsset>,
-    ) -> Result<wgpu::TextureView, WgpuRenderError> {
+    ) -> GpuResult<wgpu::TextureView> {
         match image {
             Some(image) => context.sampled_image_full_res(image),
             None => context.white_image(),
@@ -481,12 +457,12 @@ impl ImageBindings {
         }
         let bytes = params.to_bytes();
         if self.mtoon_uniforms.len() < MAX_MATERIAL_BINDINGS {
-            let buffer = context.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("nara_3d_mtoon_params"),
-                size: MTOON_PARAMS_SIZE as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+            let buffer = bindings::buffer(
+                context,
+                "nara_3d_mtoon_params",
+                MTOON_PARAMS_SIZE as u64,
+                bindings::UNIFORM_UPLOAD,
+            );
             #[cfg(test)]
             {
                 self.mtoon_buffers_created += 1;
@@ -509,12 +485,12 @@ impl ImageBindings {
         let buffer = if let Some(existing) = self.mtoon_overflow.get(cursor) {
             existing.clone()
         } else {
-            let buffer = context.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("nara_3d_mtoon_params_overflow"),
-                size: MTOON_PARAMS_SIZE as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+            let buffer = bindings::buffer(
+                context,
+                "nara_3d_mtoon_params_overflow",
+                MTOON_PARAMS_SIZE as u64,
+                bindings::UNIFORM_UPLOAD,
+            );
             #[cfg(test)]
             {
                 self.mtoon_buffers_created += 1;
@@ -534,25 +510,19 @@ impl ImageBindings {
         images: &MaterialImages,
         mtoon: Option<&MToonMaterial>,
         frame: u64,
-    ) -> Result<wgpu::BindGroup, WgpuRenderError> {
+    ) -> GpuResult<wgpu::BindGroup> {
         // Full PBR packs additional scalar maps beyond the directly bound slots;
         // MToon embeds per-material uniform parameters at Group 2 binding 18.
-        if tier != MaterialLayoutTier::MToon && images.is_solid_default_samplers() {
-            if let Some(group) = &self.solid[tier as usize] {
-                return Ok(group.clone());
-            }
-            let group = self.resolve_material(
-                context,
-                (tier, layout),
-                material_slot,
-                images,
-                mtoon,
-                frame,
-            )?;
-            self.solid[tier as usize] = Some(group.clone());
-            return Ok(group);
+        let solid = tier != MaterialLayoutTier::MToon && images.is_solid_default_samplers();
+        if solid && let Some(group) = &self.solid[tier as usize] {
+            return Ok(group.clone());
         }
-        self.resolve_material(context, (tier, layout), material_slot, images, mtoon, frame)
+        let group =
+            self.resolve_material(context, (tier, layout), material_slot, images, mtoon, frame)?;
+        if solid {
+            self.solid[tier as usize] = Some(group.clone());
+        }
+        Ok(group)
     }
 
     fn resolve_material(
@@ -563,7 +533,7 @@ impl ImageBindings {
         images: &MaterialImages,
         mtoon: Option<&MToonMaterial>,
         frame: u64,
-    ) -> Result<wgpu::BindGroup, WgpuRenderError> {
+    ) -> GpuResult<wgpu::BindGroup> {
         let slot_count = tier.material_texture_slots();
         let mut frame_views = std::array::from_fn(|_| None);
         let mut residency = std::array::from_fn(|_| None);
@@ -572,9 +542,7 @@ impl ImageBindings {
                 let (output, view) = context
                     .frame_image_output(target)
                     .and_then(|output| output.native_view().map(|view| (output, view)))
-                    .ok_or(WgpuRenderError::InvalidTarget(
-                        "3D material image was not produced in the frame",
-                    ))?;
+                    .required("3D material image was not produced in the frame")?;
                 frame_views[index] = Some(view.clone());
                 residency[index] = Some(output.allocation_id());
             }
@@ -612,11 +580,7 @@ impl ImageBindings {
             }
         });
         let packed = if tier == MaterialLayoutTier::FullPbr {
-            if !context
-                .gpu_context()
-                .capabilities()
-                .supports_compute_storage_textures()
-            {
+            if super::binding_budget::scalar(context.gpu_context()).is_err() {
                 return Err(WgpuRenderError::InvalidTarget(
                     "FullPbr requires scalar atlas compute",
                 ));
@@ -782,7 +746,7 @@ impl ImageBindings {
         context: &mut RenderPassContext<'_>,
         (bytes, digest): (&[u8], blake3::Hash),
         frame: u64,
-    ) -> Result<wgpu::Buffer, WgpuRenderError> {
+    ) -> GpuResult<wgpu::Buffer> {
         if let Some((buffer, used)) = self.storage.get_mut(&digest) {
             *used = frame;
             return Ok(buffer.clone());
@@ -800,12 +764,12 @@ impl ImageBindings {
             }
             .into());
         }
-        let buffer = context.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("nara_3d_material_storage"),
+        let buffer = bindings::buffer(
+            context,
+            "nara_3d_material_storage",
             size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+            bindings::STORAGE_UPLOAD,
+        );
         context.write_buffer(&buffer, 0, bytes);
         if self.storage.len() < MAX_MATERIAL_BINDINGS {
             self.storage.insert(digest, (buffer.clone(), frame));
@@ -822,7 +786,7 @@ struct PackedScalars {
     reservation: GpuByteReservation,
 }
 
-struct ScalarPacker {
+pub(super) struct ScalarPacker {
     pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
 }
@@ -830,62 +794,31 @@ struct ScalarPacker {
 impl ScalarPacker {
     const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Uint;
 
+    pub(super) fn entries() -> [wgpu::BindGroupLayoutEntry; 3] {
+        use nara_render_core::gpu::LayoutEntries;
+        use wgpu::TextureViewDimension::{D2, D2Array};
+        LayoutEntries(wgpu::ShaderStages::COMPUTE).sequential([
+            LayoutEntries::sampled(
+                wgpu::TextureSampleType::Float { filterable: false },
+                D2,
+                false,
+            ),
+            LayoutEntries::storage_texture(
+                wgpu::StorageTextureAccess::WriteOnly,
+                Self::FORMAT,
+                D2Array,
+            ),
+            LayoutEntries::uniform::<[u32; 8]>(false),
+        ])
+    }
     fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("nara_pbr_pack_layer"),
-            source: wgpu::ShaderSource::Wgsl(crate::shader::builtin::PBR_PACK_LAYER().into()),
-        });
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("nara_pbr_pack_layer"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::StorageTexture {
-                        access: wgpu::StorageTextureAccess::WriteOnly,
-                        format: Self::FORMAT,
-                        view_dimension: wgpu::TextureViewDimension::D2Array,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: wgpu::BufferSize::new(32),
-                    },
-                    count: None,
-                },
-            ],
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("nara_pbr_pack_layer"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let pipeline = nara_render_core::gpu::create_compute_pipeline(
-            device,
-            &wgpu::ComputePipelineDescriptor {
-                label: Some("nara_pbr_pack_layer"),
-                layout: Some(&pipeline_layout),
-                module: &shader,
-                entry_point: Some("pack"),
-                compilation_options: Default::default(),
-                cache,
-            },
-        );
+        use nara_render_core::gpu::compute_pipeline;
+        const LABEL: &str = "nara_pbr_pack_layer";
+        let entries = Self::entries();
+        let shader =
+            super::bindings::shader(device, LABEL, crate::shader::builtin::PBR_PACK_LAYER());
+        let layout = super::bindings::layout(device, LABEL, &entries);
+        let pipeline = compute_pipeline(device, &shader, &layout, "pack", cache);
         Self { pipeline, layout }
     }
 
@@ -896,7 +829,7 @@ impl ScalarPacker {
         layout: ScalarLayout,
         size: wgpu::Extent3d,
         reservation: GpuByteReservation,
-    ) -> Result<PackedScalars, WgpuRenderError> {
+    ) -> GpuResult<PackedScalars> {
         const PARAM_BYTES: u64 = 32;
         let alignment =
             u64::from(context.device.limits().min_uniform_buffer_offset_alignment).max(1);
@@ -917,16 +850,12 @@ impl ScalarPacker {
                 context.upload_buffer("nara_pbr_pack_layer", wgpu::BufferUsages::UNIFORM, &bytes)
             })
             .transpose()?;
-        let texture = context.create_texture(&wgpu::TextureDescriptor {
-            label: Some("nara_pbr_scalar_layers"),
+        let texture = context.create_texture(&crate::gpu::bindings::texture(
+            "nara_pbr_scalar_layers",
             size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: Self::FORMAT,
-            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
+            Self::FORMAT,
+            wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+        ));
         let view = texture.create_view(&wgpu::TextureViewDescriptor {
             label: Some("nara_pbr_scalar_layers"),
             dimension: Some(wgpu::TextureViewDimension::D2Array),

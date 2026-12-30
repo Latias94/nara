@@ -22,8 +22,6 @@ impl AnimationGraphPlayer {
             marker_overlays: HashMap::new(),
             notify_config_rev: 0,
             notify_windows: HashMap::new(),
-            #[cfg(feature = "skeletal-3d")]
-            skeletal_notify_windows: HashMap::new(),
             active_notify_windows: BTreeMap::new(),
             sync_group_bindings: BTreeMap::new(),
             sync_groups: BTreeMap::new(),
@@ -34,7 +32,7 @@ impl AnimationGraphPlayer {
             sampling: false,
             runtime: None,
             candidate: None,
-            bindings: Bindings::new(),
+            bindings: Bindings::default(),
             held_fields: Vec::new(),
             error: None,
         }
@@ -56,17 +54,10 @@ impl AnimationGraphPlayer {
     pub fn restart(&mut self) {
         self.runtime = None;
         self.navigation.clear();
-        self.presentation.request_halflives.clear();
         self.candidate = None;
-        self.presentation.snapshot = Snapshot::new();
-        self.presentation.dead_blend = None;
+        self.reset_presentation();
         self.active_notify_windows.clear();
         self.sync_groups.clear();
-        self.presentation.uro_tick = 0;
-        self.presentation.uro_skipped_pose_evals = 0;
-        self.presentation.uro_accumulated_delta = Duration::ZERO;
-        self.presentation.pending_inertialize_cut = None;
-        self.presentation.inertializer.reset();
         #[cfg(feature = "skeletal-3d")]
         self.skeletal_scalars.clear();
         self.playing = true;
@@ -185,9 +176,6 @@ impl AnimationGraphPlayer {
         state: &str,
         halflife_secs: f32,
     ) -> Result<(), AnimationGraphError> {
-        if !(halflife_secs.is_finite() && halflife_secs > 0.0) {
-            return Err(AnimationGraphError::InvalidInertializeHalflife);
-        }
         self.request_state(
             machine_path(machine),
             state,
@@ -203,9 +191,6 @@ impl AnimationGraphPlayer {
         state: &str,
         halflife_secs: f32,
     ) -> Result<(), AnimationGraphError> {
-        if !(halflife_secs.is_finite() && halflife_secs > 0.0) {
-            return Err(AnimationGraphError::InvalidInertializeHalflife);
-        }
         self.request_state(
             path.iter().copied(),
             state,
@@ -250,43 +235,13 @@ impl AnimationGraphPlayer {
         self.presentation.inertializer.is_active()
     }
 
-    fn check_window_count(&self, added: usize, replaced: usize) -> Result<(), AnimationGraphError> {
-        let count = self
-            .notify_windows
-            .values()
-            .map(|v| v.1.len())
-            .sum::<usize>();
-        #[cfg(feature = "skeletal-3d")]
-        let count = count
-            + self
-                .skeletal_notify_windows
-                .values()
-                .map(|v| v.1.len())
-                .sum::<usize>();
-        if added > 4096 - (count - replaced) {
-            return Err(AnimationGraphError::NotifyBudgetExceeded);
-        }
-        Ok(())
-    }
     /// Registers rollback-safe Anim Notify State windows (`Begin` / `Tick` / `End`) on a property clip.
     pub fn set_notify_windows(
         &mut self,
         clip: Handle<PropertyAnimationClip>,
         windows: Vec<AnimNotifyStateWindow>,
     ) -> Result<(), AnimationGraphError> {
-        self.check_window_count(
-            windows.len(),
-            self.notify_windows.get(&clip).map_or(0, |v| v.1.len()),
-        )?;
-        validate_notify_windows(windows.as_slice())?;
-        self.notify_config_rev = self.notify_config_rev.wrapping_add(1);
-        if windows.is_empty() {
-            self.notify_windows.remove(&clip);
-        } else {
-            self.notify_windows
-                .insert(clip, (self.notify_config_rev, windows));
-        }
-        Ok(())
+        self.replace_windows(GraphClipHandle::Property(clip), windows)
     }
 
     /// Registers rollback-safe Anim Notify State windows (`Begin` / `Tick` / `End`) on a `PCLIP` skeletal clip.
@@ -296,18 +251,29 @@ impl AnimationGraphPlayer {
         clip: Handle<crate::SkeletalClipAsset>,
         windows: Vec<AnimNotifyStateWindow>,
     ) -> Result<(), AnimationGraphError> {
-        self.check_window_count(
-            windows.len(),
-            self.skeletal_notify_windows
-                .get(&clip)
-                .map_or(0, |v| v.1.len()),
-        )?;
+        self.replace_windows(GraphClipHandle::Skeletal(clip), windows)
+    }
+
+    fn replace_windows(
+        &mut self,
+        clip: GraphClipHandle,
+        windows: Vec<AnimNotifyStateWindow>,
+    ) -> Result<(), AnimationGraphError> {
+        let retained: usize = self
+            .notify_windows
+            .iter()
+            .filter(|(key, _)| **key != clip)
+            .map(|(_, (_, list))| list.len())
+            .sum();
+        if windows.len() > 4096 - retained {
+            return Err(AnimationGraphError::NotifyBudgetExceeded);
+        }
         validate_notify_windows(windows.as_slice())?;
         self.notify_config_rev = self.notify_config_rev.wrapping_add(1);
         if windows.is_empty() {
-            self.skeletal_notify_windows.remove(&clip);
+            self.notify_windows.remove(&clip);
         } else {
-            self.skeletal_notify_windows
+            self.notify_windows
                 .insert(clip, (self.notify_config_rev, windows));
         }
         Ok(())
@@ -428,6 +394,9 @@ impl AnimationGraphPlayer {
         duration: Duration,
         inertialize_halflife: Option<f32>,
     ) -> Result<(), AnimationGraphError> {
+        if inertialize_halflife.is_some_and(|t| !t.is_finite() || t <= 0.) {
+            return Err(AnimationGraphError::InvalidInertializeHalflife);
+        }
         let mut machine = Vec::new();
         for segment in path {
             if segment.is_empty() || segment.len() > MAX_NAME_BYTES || machine.len() == MAX_NODES {
@@ -505,7 +474,9 @@ impl AnimationGraphPlayer {
             .flat_map(|runtime| &runtime.nodes)
             .filter_map(move |node| match node {
                 NodeState::Clip {
-                    handle, play_id, ..
+                    handle: GraphClipHandle::Property(handle),
+                    play_id,
+                    ..
                 } if *handle == clip => Some(*play_id),
                 _ => None,
             })

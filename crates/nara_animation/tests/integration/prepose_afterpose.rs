@@ -4918,3 +4918,144 @@ fn planar_default_model_host_maps_unique_scene_skeleton_root() {
         assert!(app.world().get::<Transform>(node).unwrap().translation.y > 0.9);
     }
 }
+
+#[test]
+fn empty_skeletal_clip_commits_its_clock_without_sampling_or_notifying() {
+    use prepose::format;
+    let mut bytes = vec![0; format::FRONT_MATTER_WORDS * 4];
+    write_u32_at(&mut bytes, 0, format::MAGIC);
+    write_u32_at(
+        &mut bytes,
+        1,
+        u32::from(format::VERSION_MAJOR) | (u32::from(format::VERSION_MINOR) << 16),
+    );
+    write_u32_at(&mut bytes, 2, format::FRONT_MATTER_WORDS as u32);
+    write_u32_at(&mut bytes, 7, 30);
+    write_u32_at(&mut bytes, 8, 1);
+    write_u32_at(&mut bytes, 10, u32::from(format::SEGMENT_SHIFT_16));
+    let hash = format::compute_content_hash(&bytes);
+    write_u32_at(&mut bytes, 15, hash);
+    let empty = SkeletalClipAsset::from_bytes(bytes).unwrap();
+    assert_eq!(
+        (
+            empty.logical_frames(),
+            empty.joint_count(),
+            empty.scalar_count()
+        ),
+        (0, 0, 0)
+    );
+    let mut app = build_app();
+    let w = app.world_mut().unwrap();
+    let h = add_asset(w, empty.clone()).unwrap();
+    let machine = StateMachineNode {
+        initial: 0,
+        states: vec![AnimationState::new("empty", ClipNode::skeletal(h).into())],
+        aliases: vec![],
+        transitions: vec![],
+    };
+    let graph = AnimationGraph::new_skeletal(AnimationNode::StateMachine(machine), []).unwrap();
+    let mut p = AnimationGraphPlayer::new(add_asset(w, graph).unwrap());
+    p.set_skeletal_notify_windows(
+        h,
+        vec![AnimNotifyStateWindow::new("empty", Duration::ZERO, STEP)],
+    )
+    .unwrap();
+    let e = w.spawn(p).id();
+    for tick in 1..=2 {
+        app.step_fixed_simulation(STEP).unwrap();
+        let p = app.world().get::<AnimationGraphPlayer>(e).unwrap();
+        assert!(p.error().is_none(), "{:?}", p.error());
+        assert_eq!(p.state_elapsed(), Some(STEP * tick));
+        assert!(
+            app.world()
+                .resource::<FixedEventLog<FixedMessage<AnimNotifyStateEvent>>>()
+                .at(u64::from(tick))
+                .is_empty()
+        );
+    }
+    let current = fixed_checkpoint_bytes(&app);
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<nara_asset::Assets<SkeletalClipAsset>>()
+        .insert(h, empty);
+    assert_ne!(current, fixed_checkpoint_bytes(&app));
+}
+
+#[test]
+fn failed_skeletal_clip_checkpoint_ignores_handle_allocation_order() {
+    use nara_asset::{AssetEvents, AssetServer, AssetStates};
+    let run = |padding| {
+        let mut app = build_app();
+        let w = app.world_mut().unwrap();
+        let mut server = w.resource_mut::<AssetServer>();
+        for _ in 0..padding {
+            let _ = server.reserve_anonymous::<SkeletalClipAsset>().unwrap();
+        }
+        let h = server.reserve_anonymous::<SkeletalClipAsset>().unwrap();
+        let mut states = w.resource_mut::<AssetStates>();
+        states.set_loading(h.id(), false);
+        states.fail_loading(h.id(), "missing".into(), &mut AssetEvents::default());
+        let graph = AnimationGraph::new_skeletal(ClipNode::skeletal(h).into(), []).unwrap();
+        let g = add_asset(w, graph).unwrap();
+        let e = w.spawn(AnimationGraphPlayer::new(g)).id();
+        app.step_fixed_simulation(STEP).unwrap();
+        let error = app.world().get::<AnimationGraphPlayer>(e).unwrap().error();
+        assert!(matches!(
+            error,
+            Some(nara_animation::graph::AnimationGraphError::FailedSkeletalClip(handle)) if *handle == h
+        ));
+        (h.id(), fixed_checkpoint_bytes(&app))
+    };
+    let a = run(0);
+    let b = run(4);
+    assert_ne!(a.0, b.0);
+    assert_eq!(a.1, b.1);
+}
+
+#[test]
+fn rounded_skeletal_endpoint_reaches_last_pose_scalar_and_root_frame() {
+    let last = prepose::Transform::new(Vec3::Y, Quat::IDENTITY, Vec3::ONE);
+    let bytes = build_pclip_bytes(
+        &[vec![prepose::Transform::IDENTITY], vec![last]],
+        800_000_000,
+        false,
+        None,
+        Some((
+            (Vec3::X, Quat::IDENTITY),
+            vec![(Vec3::ZERO, Quat::IDENTITY), (Vec3::X, Quat::IDENTITY)],
+        )),
+        &[vec![0., 1.]],
+    );
+    let clip = SkeletalClipAsset::from_bytes(bytes).unwrap();
+    assert_eq!(clip.duration(), Duration::from_nanos(1));
+    let mut app = build_app();
+    let w = app.world_mut().unwrap();
+    let h = add_asset(w, clip).unwrap();
+    let graph = AnimationGraph::new_skeletal(ClipNode::skeletal(h).into(), []).unwrap();
+    let g = add_asset(w, graph).unwrap();
+    let joint_entity = w.spawn(Transform::IDENTITY).id();
+    let skeleton =
+        Arc::new(SkeletonAsset::new(vec![joint("root", None, Transform::IDENTITY)]).unwrap());
+    let skin = MeshSkin3d::new(skeleton, vec![joint_entity]).unwrap();
+    let e = w
+        .spawn((
+            Transform::IDENTITY,
+            skin,
+            RootMotion3d::new(None),
+            AnimationGraphPlayer::new(g),
+        ))
+        .id();
+    app.step_fixed_simulation(STEP).unwrap();
+    let w = app.world();
+    let player = w.get::<AnimationGraphPlayer>(e).unwrap();
+    assert!(player.error().is_none(), "{:?}", player.error());
+    assert_eq!(player.skeletal_scalars(), &[1.]);
+    assert_eq!(
+        w.get::<Transform>(joint_entity).unwrap().translation,
+        Vec3::Y
+    );
+    assert_eq!(
+        w.get::<RootMotion3d>(e).unwrap().delta().translation,
+        Vec3::X
+    );
+}

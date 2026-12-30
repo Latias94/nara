@@ -1,4 +1,5 @@
 use crate::SortedTransparency3d;
+use crate::gpu::{GpuResult, Required};
 use nara_render_core::{
     ViewLoadOp,
     gpu::{
@@ -46,7 +47,7 @@ impl DeviceData {
         feature_base: FeatureViewBase<'a>,
         features: &mut [Box<dyn RenderFeature3d>],
         extensions: &mut ViewMetadata,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         let has_mtoon_outline = record.plan.steps.has_mtoon_outline;
         let post_snapshot = record.plan.steps.scene_color_opaque;
         let load = record.plan.color.opaque_load(record.view.load);
@@ -145,7 +146,7 @@ impl DeviceData {
             let binding = record.data.atmospheric_sky_view(
                 &mut self.sky_groups,
                 context.device,
-                &self.pipelines.atmospheric_sky_layout,
+                self.pipelines.sky_layout(true),
                 record.view.id,
             )?;
             sky = Some((pipeline, binding));
@@ -224,94 +225,87 @@ impl DeviceData {
         Ok(())
     }
 
-    pub(super) fn record_mtoon_outline(
+    pub(super) fn record_color_step(
         &mut self,
         context: &mut RenderPassContext<'_>,
         record: ViewRecord<'_>,
         graph: ViewPassResources<'_>,
-    ) -> Result<(), WgpuRenderError> {
-        let mut bindings = record
-            .recording
-            .color
-            .take()
-            .ok_or(WgpuRenderError::InvalidTarget(
-                "3D MToon outline pass requires its opaque bindings",
-            ))?;
-        let post_snapshot = record.plan.steps.scene_color_opaque;
-        let later_color = post_snapshot || record.plan.color.after_ssr;
-        let resolves = graph.has_write(texture::RESOLVE_COLOR);
-        let mut attachments =
-            ColorAttachments::new(graph, resolves, wgpu::LoadOp::Load, true, OpaqueMrt::COLOR)?;
-        attachments.resolve_store = resolve_store(later_color);
-        self.record_color(
-            context,
-            record,
-            attachments,
-            &mut bindings,
-            ColorLayer::MToonOutline,
-            None,
-        )?;
-        *record.recording.color.borrow_mut() = (post_snapshot
-            || record.plan.first_transparent.is_some()
-            || record.batches.shadows.feature_lighting
-            || record.plan.color.surface_replay)
-            .then_some(bindings);
-        Ok(())
-    }
-
-    pub(super) fn record_transparent_z_write(
-        &mut self,
-        context: &mut RenderPassContext<'_>,
-        record: ViewRecord<'_>,
-        graph: ViewPassResources<'_>,
-        later_transparent: bool,
-    ) -> Result<(), WgpuRenderError> {
-        let mut bindings = Self::transparent_bindings(record, graph)?;
-        let resolves = graph.has_write(texture::RESOLVE_COLOR);
-        let mut attachments =
-            ColorAttachments::new(graph, resolves, wgpu::LoadOp::Load, true, OpaqueMrt::COLOR)?;
-        attachments.resolve_store =
-            resolve_store(later_transparent || record.plan.steps.after_transparent);
-        self.record_color(
-            context,
-            record,
-            attachments,
-            &mut bindings,
-            ColorLayer::TransparentWithZWrite,
-            None,
-        )?;
-        *record.recording.color.borrow_mut() = (later_transparent
-            || record.batches.shadows.feature_lighting
-            || record.plan.color.surface_replay)
-            .then_some(bindings);
-        Ok(())
-    }
-
-    pub(super) fn record_transparent_pre_oit(
-        &mut self,
-        context: &mut RenderPassContext<'_>,
-        record: ViewRecord<'_>,
-        graph: ViewPassResources<'_>,
-    ) -> Result<(), WgpuRenderError> {
-        let mut bindings = Self::transparent_bindings(record, graph)?;
-        let mut attachments =
-            ColorAttachments::new(graph, false, wgpu::LoadOp::Load, false, OpaqueMrt::COLOR)?;
-        attachments.resolve_store = wgpu::StoreOp::Store;
-        let snapshot = opaque_scene_color(graph, record.batches.uses_scene_color)?;
-        self.record_color(
-            context,
-            record,
-            attachments,
-            &mut bindings,
-            ColorLayer::Transparent {
-                batches: record.batches.pre_oit_transparent(),
-                vfx: None,
-                until: f32::NEG_INFINITY,
-                scene_color: (snapshot, None),
-            },
-            None,
-        )?;
-        *record.recording.color.borrow_mut() = Some(bindings);
+        step: nara_render_core::gpu::ViewStepId,
+    ) -> GpuResult {
+        use schedule::{
+            MTOON_OUTLINE, OIT_ACCUM, SCENE_COLOR_OPAQUE, TRANSPARENT_PRE_OIT, TRANSPARENT_Z_WRITE,
+        };
+        let plan = record.plan;
+        let opaque = matches!(step, MTOON_OUTLINE | SCENE_COLOR_OPAQUE);
+        let mut bindings = if opaque {
+            Self::take_color(record)?
+        } else {
+            Self::transparent_bindings(record, graph)?
+        };
+        let mut keep = plan.color.surface_replay || record.batches.shadows.feature_lighting;
+        let mut attachments = if step == OIT_ACCUM {
+            ColorAttachments {
+                surfaces: Default::default(),
+                color: graph.write(texture::OIT_ACCUM)?.target,
+                resolve: None,
+                depth: graph.read(texture::DEPTH)?.target.view,
+                depth_write: false,
+                resolve_store: wgpu::StoreOp::Store,
+                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+            }
+        } else {
+            let mrt = if step == SCENE_COLOR_OPAQUE {
+                plan.mrt
+            } else {
+                OpaqueMrt::COLOR
+            };
+            let resolves = graph.has_write(texture::RESOLVE_COLOR);
+            ColorAttachments::new(
+                graph,
+                resolves,
+                wgpu::LoadOp::Load,
+                step != TRANSPARENT_PRE_OIT,
+                mrt,
+            )?
+        };
+        let layer = match step {
+            MTOON_OUTLINE | SCENE_COLOR_OPAQUE => {
+                let snapshot = step == MTOON_OUTLINE && plan.steps.scene_color_opaque;
+                keep |= snapshot || plan.first_transparent.is_some();
+                attachments.resolve_store = resolve_store(snapshot || plan.color.after_ssr);
+                if step == MTOON_OUTLINE {
+                    ColorLayer::MToonOutline
+                } else {
+                    ColorLayer::SceneColorOpaque((Some(graph.read(texture::OPAQUE_COLOR)?), None))
+                }
+            }
+            TRANSPARENT_Z_WRITE => {
+                keep |= plan.later_transparent;
+                attachments.resolve_store =
+                    resolve_store(plan.later_transparent || plan.steps.after_transparent);
+                ColorLayer::TransparentWithZWrite
+            }
+            TRANSPARENT_PRE_OIT => {
+                keep = true;
+                attachments.resolve_store = wgpu::StoreOp::Store;
+                ColorLayer::Transparent {
+                    batches: record.batches.pre_oit_transparent(),
+                    vfx: None,
+                    until: f32::NEG_INFINITY,
+                    scene_color: (
+                        opaque_scene_color(graph, record.batches.uses_scene_color)?,
+                        None,
+                    ),
+                }
+            }
+            OIT_ACCUM => {
+                keep = true;
+                ColorLayer::Oit(graph.write(texture::OIT_REVEAL)?.target.view)
+            }
+            _ => return Err(WgpuRenderError::InvalidTarget("unknown 3D color step")),
+        };
+        self.record_color(context, record, attachments, &mut bindings, layer, None)?;
+        *record.recording.color.borrow_mut() = keep.then_some(bindings);
         Ok(())
     }
 
@@ -322,7 +316,7 @@ impl DeviceData {
         graph: ViewPassResources<'_>,
         (ibl, probes): (IblBindings, ProbeBinding),
         cloud_shadow: Option<GraphTexture<'_>>,
-    ) -> Result<PbrLightingBindings, WgpuRenderError> {
+    ) -> GpuResult<PbrLightingBindings> {
         let lit = record.batches.needs_lighting();
         let has_atlas = lit && record.data.local_atlas(record.view.id).is_some();
         let csm = record.csm;
@@ -339,6 +333,7 @@ impl DeviceData {
                 ]
             }
         };
+        super::screen_lighting::check(context.gpu_context())?;
         let fallback = self.screen_fallbacks.get_or_insert_with(|| {
             crate::ScreenLightingFallbacks::new(context.device, context.queue)
         });
@@ -373,51 +368,19 @@ impl DeviceData {
         })
     }
 
-    pub(super) fn record_scene_color_opaque(
-        &mut self,
-        context: &mut RenderPassContext<'_>,
-        record: ViewRecord<'_>,
-        graph: ViewPassResources<'_>,
-    ) -> Result<(), WgpuRenderError> {
-        let mut bindings = record
+    fn take_color(record: ViewRecord<'_>) -> GpuResult<ColorBindings> {
+        record
             .recording
             .color
             .take()
-            .ok_or(WgpuRenderError::InvalidTarget(
-                "3D scene-color opaque pass requires its opaque bindings",
-            ))?;
-        let later_after_scene_color_opaque = record.plan.color.after_ssr;
-        let resolves = graph.has_write(texture::RESOLVE_COLOR);
-        let mut attachments =
-            ColorAttachments::new(graph, resolves, wgpu::LoadOp::Load, true, record.plan.mrt)?;
-        attachments.resolve_store = resolve_store(later_after_scene_color_opaque);
-        let scene_color = (Some(graph.read(texture::OPAQUE_COLOR)?), None);
-        self.record_color(
-            context,
-            record,
-            attachments,
-            &mut bindings,
-            ColorLayer::SceneColorOpaque(scene_color),
-            None,
-        )?;
-        *record.recording.color.borrow_mut() = (record.plan.first_transparent.is_some()
-            || record.batches.shadows.feature_lighting
-            || record.plan.color.surface_replay)
-            .then_some(bindings);
-        Ok(())
+            .required("3D color pass requires its opaque bindings")
     }
 
     fn transparent_bindings(
         record: ViewRecord<'_>,
         graph: ViewPassResources<'_>,
-    ) -> Result<ColorBindings, WgpuRenderError> {
-        let mut bindings = record
-            .recording
-            .color
-            .take()
-            .ok_or(WgpuRenderError::InvalidTarget(
-                "3D transparent pass requires its opaque pass bindings",
-            ))?;
+    ) -> GpuResult<ColorBindings> {
+        let mut bindings = Self::take_color(record)?;
         if !graph.has_read(AtmosphereLut::TEXTURE) {
             return Ok(bindings);
         }
@@ -426,41 +389,13 @@ impl DeviceData {
         Ok(bindings)
     }
 
-    pub(super) fn record_oit_accum(
-        &mut self,
-        context: &mut RenderPassContext<'_>,
-        record: ViewRecord<'_>,
-        graph: ViewPassResources<'_>,
-    ) -> Result<(), WgpuRenderError> {
-        let mut bindings = Self::transparent_bindings(record, graph)?;
-        let attachments = ColorAttachments {
-            surfaces: Default::default(),
-            color: graph.write(texture::OIT_ACCUM)?.target,
-            resolve: None,
-            depth: graph.read(texture::DEPTH)?.target.view,
-            depth_write: false,
-            resolve_store: wgpu::StoreOp::Store,
-            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-        };
-        self.record_color(
-            context,
-            record,
-            attachments,
-            &mut bindings,
-            ColorLayer::Oit(graph.write(texture::OIT_REVEAL)?.target.view),
-            None,
-        )?;
-        *record.recording.color.borrow_mut() = Some(bindings);
-        Ok(())
-    }
-
     pub(super) fn record_transparent(
         &mut self,
         context: &mut RenderPassContext<'_>,
         record: ViewRecord<'_>,
         graph: ViewPassResources<'_>,
         vfx: Option<&mut (dyn SortedTransparency3d + 'static)>,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         let mut scratch = std::mem::take(&mut self.transmission);
         let result = self.record_transparent_with(context, record, graph, vfx, &mut scratch);
         self.transmission = scratch;
@@ -474,7 +409,7 @@ impl DeviceData {
         graph: ViewPassResources<'_>,
         mut vfx: Option<&mut (dyn SortedTransparency3d + 'static)>,
         scratch: &mut super::batch::TransmissionScratch,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         let mut bindings = Self::transparent_bindings(record, graph)?;
         vfx = vfx.filter(|v| v.instance_count() != 0);
         let multisampled = record.samples == MsaaSamples::X4;
@@ -583,8 +518,7 @@ impl DeviceData {
                                 return None;
                             }
                             let viewport = record.view.viewport;
-                            let indices = &record.draw_indices
-                                [batch.instances.start as usize..batch.instances.end as usize];
+                            let indices = batch.slots(record.draw_indices);
                             let level = transmission_mip_level(
                                 max_level,
                                 table.materials.surfaces[draw.material].transmission_lod_fraction(),
@@ -700,7 +634,7 @@ impl DeviceData {
             ViewPassResources<'_>,
             &mut ViewMetadata,
         )>,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         let (batches, label, scene_color) = match &layer {
             ColorLayer::Opaque { .. } => {
                 (record.batches.opaque(), "nara_3d_opaque_sky", (None, None))
@@ -727,46 +661,26 @@ impl DeviceData {
                 ..
             } => (*batches, "nara_3d_transparent", *scene_color),
         };
-        let wireframe = record.batches.shading == CameraShading3d::Wireframe;
-        let draw_pass = if matches!(layer, ColorLayer::Oit(_)) {
-            DrawPass::Oit
-        } else if matches!(layer, ColorLayer::MToonOutline) {
-            DrawPass::MToonOutline(
-                attachments.color.format,
-                record.samples,
-                super::batch::DrawLayer::Opaque,
-            )
-        } else if wireframe {
-            DrawPass::Wireframe(attachments.color.format, record.samples)
-        } else {
-            DrawPass::Scene(
-                attachments.color.format,
-                record.samples,
-                attachments.surfaces.mrt(),
-            )
-        };
-        let transparent_outlines = if !super::batch::draws_mtoon_outlines(record.batches.shading) {
-            None
-        } else {
-            match &layer {
-                ColorLayer::TransparentWithZWrite => Some(DrawPass::MToonOutline(
-                    attachments.color.format,
-                    record.samples,
-                    super::batch::DrawLayer::TransparentWithZWrite,
-                )),
-                ColorLayer::Transparent { .. } => Some(DrawPass::MToonOutline(
-                    attachments.color.format,
-                    record.samples,
-                    super::batch::DrawLayer::Transparent,
-                )),
-                ColorLayer::Oit(_) => Some(DrawPass::MToonOutline(
-                    super::oit::ACCUM_FORMAT,
-                    MsaaSamples::Off,
-                    super::batch::DrawLayer::Oit,
-                )),
-                _ => None,
+        use super::batch::DrawLayer;
+        let format = attachments.color.format;
+        let samples = record.samples;
+        let outline = |layer| DrawPass::outline(format, samples, layer);
+        let draw_pass = match layer {
+            ColorLayer::Oit(_) => DrawPass::Oit,
+            ColorLayer::MToonOutline => outline(DrawLayer::Opaque),
+            _ if record.batches.shading == CameraShading3d::Wireframe => {
+                DrawPass::Wireframe(format, samples)
             }
+            _ => DrawPass::Scene(format, samples, attachments.surfaces.mrt()),
         };
+        let transparent_outlines = match layer {
+            ColorLayer::TransparentWithZWrite => Some(DrawLayer::TransparentWithZWrite),
+            ColorLayer::Transparent { .. } => Some(DrawLayer::Transparent),
+            ColorLayer::Oit(_) => Some(DrawLayer::Oit),
+            _ => None,
+        }
+        .filter(|_| super::batch::draws_mtoon_outlines(record.batches.shading))
+        .map(outline);
         self.prepare_color_commands(
             context,
             record,
@@ -847,7 +761,7 @@ impl DeviceData {
             pass.insert_debug_marker("3d.transparent.draw");
         }
         let mut previous_mask = None;
-        pass.set_bind_group(1, &record.data.geometry, &[]);
+        pass.set_bind_group(1, record.data.geometry.as_ref(), &[]);
         let mut state = crate::gpu::draw::DrawState::resume(record);
         let mut bound_view = None;
         let mut last_batch = None;
@@ -884,7 +798,7 @@ impl DeviceData {
                     state.reset_bindings(&mut pass);
                     draws += vfx.draw_before(&mut pass, cursor);
                     // External encoders may change bindings even when they emit no draws.
-                    pass.set_bind_group(1, &record.data.geometry, &[]);
+                    pass.set_bind_group(1, record.data.geometry.as_ref(), &[]);
                     bound_view = None;
                 }
             }
@@ -938,7 +852,7 @@ pub(super) fn transparent_vfx_cursor(queue: i8, distance: f32, flushed: &mut boo
 pub(super) fn opaque_scene_color(
     graph: ViewPassResources<'_>,
     required: bool,
-) -> Result<Option<nara_render_core::gpu::GraphTexture<'_>>, WgpuRenderError> {
+) -> GpuResult<Option<nara_render_core::gpu::GraphTexture<'_>>> {
     required
         .then(|| graph.read(texture::OPAQUE_COLOR))
         .transpose()
@@ -974,7 +888,7 @@ pub(super) fn record_feature_stage(
     feature_base: FeatureViewBase<'_>,
     features: &mut [Box<dyn RenderFeature3d>],
     metadata: &mut ViewMetadata,
-) -> Result<(), WgpuRenderError> {
+) -> GpuResult {
     let attachments = ColorAttachments::new(
         graph,
         stage.resolves,
@@ -1014,70 +928,107 @@ pub(super) fn record_feature_stage(
     draw_features(&mut pass, &view, features, graph, metadata)
 }
 
+/// Feature slots are global for stability tracking, but blackboard indices are stage-local.
+pub(super) struct FeatureOperation<'a, 'view, 'features> {
+    pub(super) features: &'a mut [FeatureSlice<'features>],
+    pub(super) metadata: &'a mut crate::ViewMetadata,
+    pub(super) graph: ViewPassResources<'view>,
+    pub(super) camera: &'a crate::RenderFeature3dView<'view>,
+}
+
+impl FeatureOperation<'_, '_, '_> {
+    pub(super) fn visit(
+        &mut self,
+        hook: FeatureHook,
+        enabled: impl Fn(usize, &dyn crate::RenderFeature3d) -> bool,
+        mut call: impl FnMut(
+            &mut dyn crate::RenderFeature3d,
+            &mut crate::ViewBlackboard<'_, '_>,
+        ) -> GpuResult,
+    ) -> GpuResult {
+        for (slot, (index, feature)) in self
+            .features
+            .iter_mut()
+            .flat_map(|stage| stage.iter_mut().enumerate())
+            .enumerate()
+        {
+            if enabled(slot, feature.as_ref()) {
+                let mut board = crate::ViewBlackboard::new(
+                    self.metadata,
+                    self.graph,
+                    self.camera,
+                    feature.as_ref(),
+                    index,
+                    hook,
+                );
+                call(feature.as_mut(), &mut board)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn color(
+        &mut self,
+        hook: FeatureHook,
+        mut call: impl FnMut(&mut dyn RenderFeature3d, &mut ViewBlackboard<'_, '_>) -> GpuResult,
+    ) -> GpuResult {
+        let view = self.camera;
+        let active = |_: usize, f: &dyn RenderFeature3d| {
+            schedule::raster_feature_active(f, view.view, view.shadow_cascades.is_some())
+        };
+        self.visit(hook, active, |f, board| call(f, board))
+    }
+}
+
 fn prepare_features(
     context: &mut RenderPassContext<'_>,
-    view: &RenderFeature3dView<'_>,
-    features: &mut [Box<dyn RenderFeature3d>],
+    camera: &RenderFeature3dView<'_>,
+    features: FeatureSlice<'_>,
     graph: ViewPassResources<'_>,
     metadata: &mut ViewMetadata,
     scene_lighting_layout: Option<&wgpu::BindGroupLayout>,
-) -> Result<(), WgpuRenderError> {
-    for (index, feature) in features.iter_mut().enumerate() {
-        if !schedule::raster_feature_active(
-            feature.as_ref(),
-            view.view,
-            view.shadow_cascades.is_some(),
-        ) {
-            continue;
-        }
-        let key = texture::FEATURE_SCRATCH.indexed(index);
+) -> GpuResult {
+    FeatureOperation {
+        features: &mut [features],
+        metadata,
+        graph,
+        camera,
+    }
+    .color(FeatureHook::Prepare, |feature, board| {
+        let key = texture::FEATURE_SCRATCH.indexed(board.location.index);
         let scratch = graph
             .has_read(key)
             .then(|| graph.read(key))
             .transpose()?
             .and_then(|texture| Some((texture.target.view, texture.allocation_id?)));
-        let mut board = ViewBlackboard::new(
-            metadata,
-            graph,
-            view,
-            feature.as_ref(),
-            index,
-            FeatureHook::Prepare,
-        );
         feature.prepare(
             &mut RenderFeature3dPrepare {
                 context,
                 scratch,
                 scene_lighting_layout,
             },
-            &mut board,
-        )?;
-    }
-    Ok(())
+            board,
+        )
+    })
 }
 
 fn draw_features(
     pass: &mut wgpu::RenderPass<'_>,
-    view: &RenderFeature3dView<'_>,
-    features: &mut [Box<dyn RenderFeature3d>],
+    camera: &RenderFeature3dView<'_>,
+    features: FeatureSlice<'_>,
     graph: ViewPassResources<'_>,
     metadata: &mut ViewMetadata,
-) -> Result<(), WgpuRenderError> {
-    for (index, feature) in features.iter_mut().enumerate().filter(|(_, f)| {
-        schedule::raster_feature_active(f.as_ref(), view.view, view.shadow_cascades.is_some())
-    }) {
-        set_viewport(pass, view.viewport);
-        let mut board = ViewBlackboard::new(
-            metadata,
-            graph,
-            view,
-            feature.as_ref(),
-            index,
-            FeatureHook::Draw,
-        );
-        feature.draw(pass, &mut board)?;
+) -> GpuResult {
+    FeatureOperation {
+        features: &mut [features],
+        metadata,
+        graph,
+        camera,
     }
-    Ok(())
+    .color(FeatureHook::Draw, |feature, board| {
+        set_viewport(pass, camera.viewport);
+        feature.draw(pass, board)
+    })
 }
 
 enum ColorLayer<'a> {
@@ -1101,13 +1052,13 @@ pub(super) struct ColorBindings {
     pub(super) groups: PbrViewGroups,
     lighting: Option<PbrLightingBindings>,
     motion: Option<super::motion::MotionGeometry>,
-    fog: (wgpu::TextureView, Option<GpuAllocationId>),
+    fog: (Option<wgpu::TextureView>, Option<GpuAllocationId>),
 }
 
 impl ColorBindings {
     pub(super) fn set_fog(&mut self, fog: nara_render_core::gpu::GraphTexture<'_>) {
-        if self.fog.0 != *fog.target.view || self.fog.1 != fog.allocation_id {
-            self.fog = (fog.target.view.clone(), fog.allocation_id);
+        if self.fog.0.as_ref() != Some(fog.target.view) || self.fog.1 != fog.allocation_id {
+            self.fog = (Some(fog.target.view.clone()), fog.allocation_id);
             self.groups = PbrViewGroups::default();
         }
     }
@@ -1117,14 +1068,14 @@ impl ColorBindings {
         pipelines: &Pipelines,
         data: &super::frame::FrameData,
         id: nara_render_core::RenderViewId,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         self.groups.prepare([PbrViewLayoutKey::LIT], |key| {
             data.material_view(
                 context,
                 pipelines,
                 id,
                 key,
-                (&self.fog.0, self.fog.1),
+                (self.fog.0.as_ref(), self.fog.1),
                 (self.lighting.as_ref(), None),
             )
         })
@@ -1136,14 +1087,14 @@ impl ColorBindings {
         pipelines: &Pipelines,
         record: ViewRecord<'_>,
         keys: impl IntoIterator<Item = PbrViewLayoutKey>,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         self.groups.prepare(keys, |key| {
             record.data.material_view(
                 context,
                 pipelines,
                 record.view.id,
                 key,
-                (&self.fog.0, self.fog.1),
+                (self.fog.0.as_ref(), self.fog.1),
                 (self.lighting.as_ref(), self.motion.as_ref()),
             )
         })
@@ -1176,7 +1127,7 @@ impl<'a> ColorAttachments<'a> {
         load: wgpu::LoadOp<wgpu::Color>,
         depth_write: bool,
         mrt: OpaqueMrt,
-    ) -> Result<Self, WgpuRenderError> {
+    ) -> GpuResult<Self> {
         let attachment = |enabled: bool, key| {
             if !enabled {
                 return Ok(None);

@@ -320,14 +320,8 @@ pub fn compose_keyed_list_patches(
                 continue;
             }
             // Remove any strict descendants shadowed by this wider path.
-            let descendants: Vec<ComponentFieldPath> = target_fields
-                .keys()
-                .filter(|existing| existing.segments().starts_with(rel_path.segments()))
-                .cloned()
-                .collect();
-            for desc in descendants {
-                target_fields.remove(&desc);
-            }
+            target_fields
+                .retain(|existing, _| !existing.segments().starts_with(rel_path.segments()));
             target_fields.insert(rel_path.clone(), replacement.clone());
         }
     }
@@ -382,6 +376,12 @@ impl WorkingOrder {
             order.insert(key, &InsertAnchor::End);
         }
         order
+    }
+    fn has_anchor(&self, anchor: &InsertAnchor) -> bool {
+        match anchor {
+            InsertAnchor::Start | InsertAnchor::End => true,
+            InsertAnchor::Before(key) | InsertAnchor::After(key) => self.slots.contains_key(key),
+        }
     }
     fn before(&self, anchor: &InsertAnchor) -> usize {
         match anchor {
@@ -499,18 +499,27 @@ pub fn reconcile_keyed_list_patch(
             merged_patch: patch.clone(),
         };
     };
-    let old_order: Vec<ComponentPropertyKey> = ordered_keys(old_val, key_member);
-    let new_order: Vec<ComponentPropertyKey> = ordered_keys(new_list, key_member);
-
-    let shared_positions = |keys: &[ComponentPropertyKey], other: &HashMap<_, _>| {
-        keys.iter()
-            .filter(|k| other.contains_key(*k))
-            .enumerate()
-            .map(|(i, k)| (k.clone(), i))
-            .collect::<HashMap<_, _>>()
+    // Scalar and removal-only patches need neither a linked order nor ordinal maps.
+    let new_order = if patch.insert.is_empty() && patch.reorder.is_empty() {
+        Vec::new()
+    } else {
+        ordered_keys(new_list, key_member)
     };
-    let old_positions = shared_positions(&old_order, &new_by_key);
-    let new_positions = shared_positions(&new_order, &old_by_key);
+    let (old_positions, new_positions) = if patch.reorder.is_empty() {
+        (HashMap::new(), HashMap::new())
+    } else {
+        let shared_positions = |keys: &[ComponentPropertyKey], other: &HashMap<_, _>| {
+            keys.iter()
+                .filter(|k| other.contains_key(*k))
+                .enumerate()
+                .map(|(i, k)| (k.clone(), i))
+                .collect::<HashMap<_, _>>()
+        };
+        (
+            shared_positions(&ordered_keys(old_val, key_member), &new_by_key),
+            shared_positions(&new_order, &old_by_key),
+        )
+    };
     // 1. Reconcile removals.
     for key in &patch.remove {
         let key_path = append_key_path(list_path, key, None);
@@ -603,13 +612,7 @@ pub fn reconcile_keyed_list_patch(
             }));
             continue;
         }
-        let anchor_missing = match &ins.anchor {
-            InsertAnchor::Start | InsertAnchor::End => false,
-            InsertAnchor::Before(anchor) | InsertAnchor::After(anchor) => {
-                !order.slots.contains_key(anchor)
-            }
-        };
-        if anchor_missing {
+        if !order.has_anchor(&ins.anchor) {
             merged.insert.push(ins.clone());
             outcomes.push(PrefabOverrideOutcome::Conflict(PrefabThreeWayConflict {
                 identity: None,
@@ -640,14 +643,7 @@ pub fn reconcile_keyed_list_patch(
     // 3. Reconcile reorders.
     for reorder in &patch.reorder {
         let key_path = append_key_path(list_path, &reorder.key, None);
-        let key_present = order.slots.contains_key(&reorder.key);
-        let anchor_missing = match &reorder.anchor {
-            InsertAnchor::Start | InsertAnchor::End => false,
-            InsertAnchor::Before(anchor) | InsertAnchor::After(anchor) => {
-                !order.slots.contains_key(anchor)
-            }
-        };
-        if !key_present || anchor_missing {
+        if !order.slots.contains_key(&reorder.key) || !order.has_anchor(&reorder.anchor) {
             merged.reorder.push(reorder.clone());
             outcomes.push(PrefabOverrideOutcome::Conflict(PrefabThreeWayConflict {
                 identity: None,
@@ -695,27 +691,29 @@ pub fn reconcile_keyed_list_patch(
     if !shared.is_empty() {
         // Keep unplaceable operations available for their own decisions. Unrelated
         // conflicts must not suppress the order correction for a shared insert.
-        let unresolved_moves: Vec<_> = merged.reorder.extract_if(.., |r| {
-            !order.slots.contains_key(&r.key) || matches!(&r.anchor, InsertAnchor::Before(k) | InsertAnchor::After(k) if !order.slots.contains_key(k))
-        }).collect();
-        let mut moved = shared;
-        moved.extend(merged.reorder.iter().map(|r| r.key.clone()));
-        let mut inserts: HashMap<_, _> = merged
-            .insert
-            .extract_if(.., |ins| {
-                ins.value
-                    .get(key_member)
-                    .and_then(|v| ComponentPropertyKey::from_value(v.into()))
-                    .is_some_and(|key| inserted_keys.contains_key(&key))
-            })
-            .map(|ins| {
-                let k = ComponentPropertyKey::from_value(
-                    ins.value.get(key_member).expect("validated key").into(),
-                )
-                .expect("validated key");
-                (k, ins)
+        let unresolved_moves: Vec<_> = merged
+            .reorder
+            .extract_if(.., |r| {
+                !order.slots.contains_key(&r.key) || !order.has_anchor(&r.anchor)
             })
             .collect();
+        let mut moved = shared;
+        moved.extend(merged.reorder.iter().map(|r| r.key.clone()));
+        let mut inserts = HashMap::new();
+        for ins in std::mem::take(&mut merged.insert) {
+            let Some(key) = ins
+                .value
+                .get(key_member)
+                .and_then(|v| ComponentPropertyKey::from_value(v.into()))
+            else {
+                return incompatible();
+            };
+            if inserted_keys.contains_key(&key) {
+                inserts.insert(key, ins);
+            } else {
+                merged.insert.push(ins);
+            }
+        }
         let mut ordered = vec![None; order.links.len()];
         for (key, slot) in &order.slots {
             ordered[*slot] = Some(key);
@@ -727,7 +725,9 @@ pub fn reconcile_keyed_list_patch(
             WorkingOrder::new(new_order.into_iter().filter(|k| !merged.remove.contains(k)));
         merged.reorder.clear();
         while slot != 0 {
-            let key = ordered[slot].expect("linked slot");
+            let Some(&Some(key)) = ordered.get(slot) else {
+                return incompatible();
+            };
             if let Some(mut ins) = inserts.remove(key) {
                 ins.anchor = stable;
                 actual.insert(key.clone(), &ins.anchor);
@@ -780,7 +780,11 @@ pub fn reconcile_keyed_list_patch(
                 .or_default()
                 .insert(rel.clone(), replacement.clone());
             let old = old_by_key.get(key).and_then(|item| read(item));
-            let new = incoming.and_then(read);
+            let new = if matches!(working, Some(std::borrow::Cow::Borrowed(_))) {
+                current
+            } else {
+                incoming.and_then(read)
+            };
             let writable = working.as_mut().is_some_and(|item| {
                 let Ok(resolved) = item.resolve_set_path_with_shape(rel, item_shape) else {
                     return false;

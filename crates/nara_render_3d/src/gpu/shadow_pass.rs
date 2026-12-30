@@ -1,3 +1,4 @@
+use crate::gpu::{GpuResult, Required};
 use std::{ops::Range, sync::Arc};
 
 use nara_core::{Aabb3d, Affine3A};
@@ -88,45 +89,9 @@ impl IndirectShadowGroup {
     }
 }
 
-/// Feature slots are global for stability tracking, but blackboard indices are stage-local.
-struct ShadowLayerOperation<'a, 'view, 'features> {
-    features: &'a mut [FeatureSlice<'features>],
-    metadata: &'a mut crate::ViewMetadata,
-    graph: ViewPassResources<'view>,
-    camera: &'a crate::RenderFeature3dView<'view>,
-}
+use super::raster::FeatureOperation;
 
-impl ShadowLayerOperation<'_, '_, '_> {
-    fn visit(
-        &mut self,
-        hook: FeatureHook,
-        enabled: impl Fn(usize, &dyn crate::RenderFeature3d) -> bool,
-        mut call: impl FnMut(
-            &mut dyn crate::RenderFeature3d,
-            &mut crate::ViewBlackboard<'_, '_>,
-        ) -> Result<(), WgpuRenderError>,
-    ) -> Result<(), WgpuRenderError> {
-        for (slot, (index, feature)) in self
-            .features
-            .iter_mut()
-            .flat_map(|stage| stage.iter_mut().enumerate())
-            .enumerate()
-        {
-            if enabled(slot, feature.as_ref()) {
-                let mut board = crate::ViewBlackboard::new(
-                    self.metadata,
-                    self.graph,
-                    self.camera,
-                    feature.as_ref(),
-                    index,
-                    hook,
-                );
-                call(feature.as_mut(), &mut board)?;
-            }
-        }
-        Ok(())
-    }
-
+impl FeatureOperation<'_, '_, '_> {
     fn cascade(
         &mut self,
         context: &mut RenderPassContext<'_>,
@@ -134,8 +99,8 @@ impl ShadowLayerOperation<'_, '_, '_> {
         depth: &wgpu::TextureView,
         features: &[crate::ShadowStability],
         pass_static: Option<bool>,
-        draw: impl FnOnce(&mut wgpu::RenderPass<'_>) -> Result<(), WgpuRenderError>,
-    ) -> Result<(), WgpuRenderError> {
+        draw: impl FnOnce(&mut wgpu::RenderPass<'_>) -> GpuResult,
+    ) -> GpuResult {
         use crate::ShadowStability::{Dynamic, Inactive, Stable};
         let enabled = |slot: usize, _: &dyn crate::RenderFeature3d| match pass_static {
             Some(true) => matches!(features[slot], Stable { .. }),
@@ -235,7 +200,7 @@ impl DeviceData {
             &mut crate::ViewMetadata,
         ),
         history: &mut nara_render_core::gpu::ViewHistory<shadows::Cache>,
-    ) -> Result<(), WgpuRenderError> {
+    ) -> GpuResult {
         let view = record.view;
         let cascades = record.data.cascades(view.id);
         let config = record.scene.shadow_config;
@@ -244,7 +209,7 @@ impl DeviceData {
             let (layout, cameras) = record
                 .data
                 .local_atlas(view.id)
-                .ok_or(WgpuRenderError::InvalidTarget("missing shadow tiles"))?;
+                .required("missing shadow tiles")?;
             (ShadowTarget::Atlas, Some(layout), cameras)
         } else {
             (ShadowTarget::Csm, None, cascades)
@@ -363,12 +328,12 @@ impl DeviceData {
                           i: usize,
                           compact: Option<u32>,
                           pass_static: Option<bool>|
-         -> Result<_, WgpuRenderError> {
+         -> GpuResult<_> {
             let mut count = 0;
             let offset = cameras[i].offset;
             let commands = &self.commands;
             let groups = &self.indirect_shadow_groups;
-            pass.set_bind_group(1, &record.data.geometry, &[]);
+            pass.set_bind_group(1, record.data.geometry.as_ref(), &[]);
             if let (Some(args), Some(compact_idx)) = (indirect, compact) {
                 let layer = (compact_idx, lod(i) as usize, layout.is_none() && i == 2);
                 count += record_indirect_shadow_groups(
@@ -405,7 +370,7 @@ impl DeviceData {
             context
                 .record_shadow_frustum(camera.projection.relative_to(nara_core::Vec3::ZERO), color);
         }
-        let mut operation = ShadowLayerOperation {
+        let mut operation = FeatureOperation {
             features,
             metadata,
             graph,
@@ -642,7 +607,7 @@ impl DeviceData {
         (cameras, mode): (&[ShadowCamera], ShadowPassMode),
         resolution_for: impl Fn(usize) -> [f32; 2],
         lod_bias_for: impl Fn(usize) -> u32,
-    ) -> Result<PreparedShadowLayers, WgpuRenderError> {
+    ) -> GpuResult<PreparedShadowLayers> {
         self.commands.clear();
         self.shadow_commands.clear();
         self.indirect_shadow_map.clear();
@@ -1152,39 +1117,13 @@ impl DeviceData {
                 }
             }
             scratch.slots_per_layer = slot_cursor;
-            if split_csm {
+            let mut emit = |dirty: u64, flags, mut compact: Option<&mut [Option<u32>]>| {
                 for (index, camera) in cameras.iter().enumerate() {
-                    if static_dirty & (1 << index) != 0 {
-                        prepared_layers.static_compact[index] = Some(scratch.layers.len() as u32);
-                        scratch.layers.push(ShadowLayerCamera::new(
-                            index as u32,
-                            camera.relative_clip,
-                            camera.origin,
-                            resolution_for(index),
-                            min_texels,
-                            lod_bias_for(index)
-                                | SHADOW_LAYER_FILTER_STATIC
-                                | SHADOW_LAYER_FREEZE_LOD,
-                        ));
-                    }
-                }
-                for (index, camera) in cameras.iter().enumerate() {
-                    if dynamic_dirty & (1 << index) != 0 {
-                        prepared_layers.dynamic_compact[index] = Some(scratch.layers.len() as u32);
-                        scratch.layers.push(ShadowLayerCamera::new(
-                            index as u32,
-                            camera.relative_clip,
-                            camera.origin,
-                            resolution_for(index),
-                            min_texels,
-                            lod_bias_for(index) | SHADOW_LAYER_FILTER_DYNAMIC,
-                        ));
-                    }
-                }
-            } else {
-                for (index, camera) in cameras.iter().enumerate() {
-                    if combined_dirty & (1 << index) == 0 {
+                    if dirty & (1 << index) == 0 {
                         continue;
+                    }
+                    if let Some(map) = compact.as_mut() {
+                        map[index] = Some(scratch.layers.len() as u32);
                     }
                     scratch.layers.push(ShadowLayerCamera::new(
                         index as u32,
@@ -1192,9 +1131,23 @@ impl DeviceData {
                         camera.origin,
                         resolution_for(index),
                         min_texels,
-                        lod_bias_for(index),
+                        lod_bias_for(index) | flags,
                     ));
                 }
+            };
+            if split_csm {
+                emit(
+                    static_dirty,
+                    SHADOW_LAYER_FILTER_STATIC | SHADOW_LAYER_FREEZE_LOD,
+                    Some(&mut prepared_layers.static_compact),
+                );
+                emit(
+                    dynamic_dirty,
+                    SHADOW_LAYER_FILTER_DYNAMIC,
+                    Some(&mut prepared_layers.dynamic_compact),
+                );
+            } else {
+                emit(combined_dirty, 0, None);
             }
         }
         Ok(prepared_layers)
@@ -1260,7 +1213,7 @@ fn record_indirect_shadow_groups<'a>(
     indirect: ShadowIndirectView<'a>,
     (layer, min_lod_bias, far): (u32, usize, bool),
     pass_static: Option<bool>,
-) -> Result<usize, WgpuRenderError> {
+) -> GpuResult<usize> {
     let mut bound_view = None;
     let mut draws = 0;
     for (index, run) in indirect.runs.iter().enumerate() {
@@ -1350,7 +1303,7 @@ fn record_spans<'a>(
     views: &PbrViewGroups,
     offset: u32,
     (layer, bias, pass_static): (usize, bool, Option<bool>),
-) -> Result<usize, WgpuRenderError> {
+) -> GpuResult<usize> {
     let mut bound_view = None;
     let mut bound = None;
     let mut draws = 0;

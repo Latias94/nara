@@ -1,4 +1,5 @@
 use super::*;
+use crate::gpu::GpuResult;
 use crate::gpu::{batch::ViewBatches, clusters::ClusterSpan, lightmap::decal_images};
 use nara_render_data_3d::{DecalCoverage3d, LitDecalItem3d, clusters::CELLS};
 
@@ -108,7 +109,7 @@ pub(super) fn target_budget(
     alignment: usize,
     max: u64,
     mut prefixes: impl Iterator<Item = usize>,
-) -> Result<u64, WgpuRenderError> {
+) -> GpuResult<u64> {
     let padding = alignment.checked_sub(1).ok_or(CAPACITY)?;
     let reserved = prefixes
         .try_fold(bytes, |sum, len| {

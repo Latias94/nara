@@ -1,3 +1,5 @@
+use crate::gpu::bindings;
+use crate::gpu::{GpuResult, Required};
 use std::{collections::HashSet, mem::size_of};
 
 use bytemuck::{Pod, Zeroable};
@@ -126,7 +128,7 @@ impl Environments {
         view: RenderViewId,
         renderer: Option<&IblRenderer>,
         camera: impl Fn(RenderViewId) -> Option<IblSource<'a>>,
-    ) -> Result<bool, WgpuRenderError> {
+    ) -> GpuResult<bool> {
         if self.capacity_exceeded {
             return Err(WgpuRenderError::Capacity(
                 "3D camera environment cube array",
@@ -249,12 +251,12 @@ impl ProbeBuffer {
             .get_or_insert_with(|| {
                 let size = size_of::<ProbeBufferLayout>() as u64;
                 ProbeBinding {
-                    buffer: context.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("nara_3d_empty_probes"),
+                    buffer: bindings::buffer(
+                        context,
+                        "nara_3d_empty_probes",
                         size,
-                        usage: wgpu::BufferUsages::STORAGE,
-                        mapped_at_creation: false,
-                    }),
+                        wgpu::BufferUsages::STORAGE,
+                    ),
                     size,
                 }
             })
@@ -267,7 +269,7 @@ impl ProbeBuffer {
         cache: &mut IblCache,
         inputs: ProbeInputs<'a>,
         camera_environment: impl Fn(RenderViewId) -> Option<IblSource<'a>>,
-    ) -> Result<ProbeBinding, WgpuRenderError> {
+    ) -> GpuResult<ProbeBinding> {
         const LABEL: &str = "nara_3d_probes";
         const HEADER_SIZE: usize = size_of::<ProbeHeader>();
         const REFLECTION_STRIDE: usize = size_of::<ReflectionProbeData>();
@@ -349,9 +351,7 @@ impl ProbeBuffer {
                 None => probe.data(baked_slot(
                     cache,
                     context.frame,
-                    probe
-                        .source()
-                        .ok_or(WgpuRenderError::InvalidTarget("missing 3D probe source"))?,
+                    probe.source().required("missing 3D probe source")?,
                 )?),
             };
             self.bytes.extend_from_slice(bytemuck::bytes_of(&data));
@@ -481,12 +481,10 @@ fn baked_slot(
     cache: &mut IblCache,
     frame: &RenderFramePacket,
     source: IblSource<'_>,
-) -> Result<u32, WgpuRenderError> {
+) -> GpuResult<u32> {
     cache
         .slot(frame, source)
-        .ok_or(WgpuRenderError::InvalidTarget(
-            "3D environment must be baked before shading",
-        ))
+        .required("3D environment must be baked before shading")
 }
 
 #[derive(Clone)]
@@ -625,14 +623,11 @@ impl Probe {
         if !blend.is_finite() || !visible(&entity) {
             return None;
         }
-        let transform = GlobalTransform::from_affine(
-            world
-                .get_resource::<nara_render_data::CameraPresentationPoses>()
-                .map_or_else(
-                    || transform.affine(),
-                    |poses| poses.resolve(entity.id(), transform),
-                ),
-        );
+        let transform = GlobalTransform::from_affine(crate::gpu::presentation_pose(
+            world,
+            entity.id(),
+            transform,
+        ));
         let ProbeBox {
             world_to_box,
             bounds,

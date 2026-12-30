@@ -192,7 +192,9 @@ pub(super) fn delete_project_asset_with_hooks(
         } else {
             !matches!(
                 error,
-                TxError::CommittedCleanup { .. } | TxError::Rollback { .. }
+                TxError::CommittedCleanup { .. }
+                    | TxError::CommittedSyncUncertain { .. }
+                    | TxError::Rollback { .. }
             ) && asset_digest.is_some_and(|expected_asset| {
                 let expected_meta = if item.has_meta {
                     let Some(digest) = meta_digest else {

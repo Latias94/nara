@@ -44,7 +44,9 @@ impl SpringBone2dState {
     }
     pub(super) fn rebase(&mut self, world: &World, delta: Vec2) {
         for h in self.histories.values_mut() {
-            if !is_origin_exempt(world, h.joints[0]) {
+            if let Some(&root) = h.joints.first()
+                && !is_origin_exempt(world, root)
+            {
                 h.root -= delta;
             }
         }
@@ -87,7 +89,8 @@ fn simulate(
     history: &mut History,
     dt: Duration,
     colliders: &[Collider],
-) -> Option<Vec<f32>> {
+    angles: &mut Vec<f32>,
+) -> Option<()> {
     let limit = s.max_angle.unwrap_or(PI);
     let force = s.wind + s.gravity;
     if !force.is_finite()
@@ -145,7 +148,7 @@ fn simulate(
     }
     let steps = (history.remainder / TICK) as usize;
     history.remainder %= TICK;
-    let mut angles = vec![0.; chain.links.len()];
+    angles.resize(chain.links.len(), 0.);
     let retention = 1. - s.damping.clamp(0., 1.);
     let stiffness = (s.stiffness.max(0.) * DT * DT).min(1.);
     // Even paused frames follow animated pivots and moving colliders. Do not
@@ -157,7 +160,7 @@ fn simulate(
             .links
             .iter()
             .zip(&mut history.particles)
-            .zip(&mut angles)
+            .zip(angles.iter_mut())
         {
             let rest = link.vector(basis, link.angle);
             rest.try_normalize()?;
@@ -167,6 +170,12 @@ fn simulate(
                     + (pivot + rest - p.current) * stiffness
                     + force * (DT * DT);
                 p.previous = p.current;
+            }
+            if !predicted.is_finite()
+                || !(root + pivot).is_finite()
+                || !(predicted - pivot).is_finite()
+            {
+                return None;
             }
             let v = constrain(
                 root + pivot,
@@ -184,17 +193,21 @@ fn simulate(
             if steps == 0 {
                 p.previous += pivot - p.current;
             }
+            if !pivot.is_finite() || !p.previous.is_finite() {
+                return None;
+            }
             p.current = pivot;
             basis = link.advance(basis, *angle);
         }
     }
-    Some(angles)
+    Some(())
 }
 
 pub(super) fn solve(
     world: &mut World,
     owners: &mut QueryState<(Entity, &SpringBone2d)>,
     shapes: &mut QueryState<(Entity, &SpringCollider2d)>,
+    mut angles: nara_ecs::Local<Vec<f32>>,
 ) {
     let _fp = verim::fp_guard::DeterministicFpGuard::enter();
     world.resource_scope(|world, mut state: Mut<SpringBone2dState>| {
@@ -243,7 +256,7 @@ pub(super) fn solve(
                 }
             }
             let history = state.histories.entry(owner).or_default();
-            if let Some(angles) = simulate(world, s, &chain, history, dt, &selected) {
+            if simulate(world, s, &chain, history, dt, &selected, &mut angles).is_some() {
                 world.resource_scope(|world, mut cache: Mut<PoseCache>| {
                     cache.apply(world, &chain, &angles, 1.)
                 });

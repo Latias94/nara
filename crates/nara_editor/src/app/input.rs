@@ -1,6 +1,8 @@
 use super::*;
 use crate::inspector::{ControlResult, row_binding};
 use crate::panels::PopupPlacement;
+mod inspector;
+mod popup;
 use fret_base::{WriteOutcome, WriteRejection};
 use fret_data::PathId;
 
@@ -28,26 +30,28 @@ fn readback(store: &DataStore, path: PathId, result: &ControlResult, index: usiz
     }
 }
 
+fn trigger_command(name: &str) -> Option<u64> {
+    Some(match name {
+        "nara.project.refresh_schema" => CMD_REFRESH_SCHEMA,
+        "nara.live.keep_all" => CMD_KEEP_LIVE,
+        "nara.hierarchy.create" => CMD_CREATE_ENTITY,
+        "nara.editor.duplicate" => CMD_DUPLICATE,
+        "nara.editor.rename" => CMD_RENAME,
+        "nara.hierarchy.create_child" => CMD_CREATE_CHILD,
+        "nara.hierarchy.unparent" => CMD_UNPARENT,
+        "nara.hierarchy.parent_previous" => CMD_PARENT_PREVIOUS,
+        "nara.hierarchy.delete" => CMD_DELETE_SELECTION,
+        "nara.hierarchy.tab.remote" => CMD_TAB_REMOTE,
+        "nara.assets.refresh" => CMD_REFRESH_ASSETS,
+        "nara.console.tab.console" => CMD_TAB_CONSOLE,
+        "nara.console.tab.profiler" => CMD_TAB_PROFILER,
+        "nara.profiler.toggle_pause" => CMD_PROFILER_PAUSE,
+        "nara.profiler.clear" => CMD_PROFILER_CLEAR,
+        _ => return None,
+    })
+}
+
 impl EditorApp {
-    // Fret blurs the previous dock surface before focusing the next one. Both
-    // events belong to one native dispatch, so settle unmatched blur at frame start.
-    pub(super) fn settle_popup_focus(&mut self) {
-        if self.blurred_pane.take().is_some() {
-            self.open_menu = None;
-            self.context_open = false;
-        }
-    }
-
-    pub(super) fn dismiss_popups(&mut self, commands: &mut Vec<HostCommand>) {
-        self.blurred_pane = None;
-        if self.open_menu.take().is_some() {
-            commands.extend([HEADER, OVERLAY].map(HostCommand::Redraw));
-        }
-        if std::mem::take(&mut self.context_open) {
-            commands.push(HostCommand::Redraw(HIERARCHY));
-        }
-    }
-
     // A view command never invalidates document data or restarts thumbnail work.
     pub(super) fn route_command(&mut self, key: u64, commands: &mut Vec<HostCommand>) -> bool {
         if !self.execute_command(key, commands) {
@@ -85,79 +89,6 @@ impl EditorApp {
             _ => return true,
         }
         false
-    }
-
-    pub(super) fn align_menu(&mut self, header: &HostedSurface) {
-        let Some(id) = self.open_menu else {
-            return;
-        };
-        let width = header.tree.bounds(header.root).unwrap_or_default().width;
-        let mut triggers = Vec::new();
-        let mut pending = vec![header.root];
-        while let Some(node) = pending.pop() {
-            match header.tree.key(node) {
-                Some("history-toggle") if id == HISTORY_MENU => {
-                    if let Some(bounds) = header.tree.bounds(node) {
-                        self.menu_x = PopupPlacement::HISTORY.place([bounds.x, 0.], [width, 0.])[0];
-                    }
-                    return;
-                }
-                Some("menu-trigger") => {
-                    if let Some(bounds) = header.tree.bounds(node) {
-                        triggers.push(bounds.x);
-                    }
-                }
-                _ => pending.extend_from_slice(header.tree.children(node)),
-            }
-        }
-        triggers.sort_by(f32::total_cmp);
-        // Extension groups use a separate ID range but share header ordering.
-        let index = if id >= 1000 {
-            id - 1000
-        } else {
-            id.saturating_sub(1)
-        };
-        if let Some(x) = triggers.get(index as usize) {
-            self.menu_x = PopupPlacement::MENU.place([*x, 0.], [width, 0.])[0];
-        }
-    }
-
-    pub(super) fn outside_popup(
-        &self,
-        id: SurfaceId,
-        ui: &HostedSurface,
-        event: &InputEvent,
-    ) -> bool {
-        if self.open_menu.is_none() && !self.context_open {
-            return false;
-        }
-        match event {
-            InputEvent::PointerDown { .. } if self.context_open => id != HIERARCHY,
-            InputEvent::PointerDown { button, .. } if id == OVERLAY => {
-                *button != fret_core::PointerButton::Primary
-            }
-            InputEvent::PointerDown { point, .. } if id == HEADER => {
-                // Keep the current menu until the next trigger receives its click.
-                let mut nodes = vec![ui.root];
-                let mut trigger = false;
-                while let Some(node) = nodes.pop() {
-                    if matches!(
-                        ui.tree.key(node),
-                        Some("menu-trigger" | "history-toggle" | "palette-open")
-                    ) && ui.tree.visual_bounds(node).is_some_and(|b| {
-                        (b.x..b.x + b.width).contains(&point[0])
-                            && (b.y..b.y + b.height).contains(&point[1])
-                    }) {
-                        trigger = true;
-                        break;
-                    }
-                    nodes.extend_from_slice(ui.tree.children(node));
-                }
-                !trigger
-            }
-            InputEvent::PointerDown { .. } => true,
-            _ => false,
-        }
     }
 
     pub(super) fn dispatch_input(
@@ -510,6 +441,10 @@ impl EditorApp {
                     if name != "nara.menu.toggle" && self.open_menu.is_some() {
                         self.dismiss_popups(&mut commands);
                     }
+                    if let Some(command) = trigger_command(&name) {
+                        mutated |= self.execute_command(command, &mut commands);
+                        continue;
+                    }
                     match name.as_str() {
                         "nara.window.minimize" if id == HEADER => {
                             commands.push(HostCommand::SetMinimized {
@@ -645,9 +580,6 @@ impl EditorApp {
                         "nara.project.trust" => {
                             mutated |= self.execute_command(CMD_TRUST, &mut commands)
                         }
-                        "nara.project.refresh_schema" => {
-                            mutated |= self.execute_command(CMD_REFRESH_SCHEMA, &mut commands);
-                        }
                         "nara.scene.save_all" => {
                             mutated |= self.execute_command(CMD_SAVE_ALL, &mut commands)
                         }
@@ -659,9 +591,6 @@ impl EditorApp {
                         }
                         "nara.scene.redo" => {
                             mutated |= self.execute_command(CMD_REDO, &mut commands)
-                        }
-                        "nara.live.keep_all" => {
-                            mutated |= self.execute_command(CMD_KEEP_LIVE, &mut commands);
                         }
                         "nara.live.keep_field" => {
                             if let (Some(row_id), Some(ws)) = (
@@ -831,9 +760,6 @@ impl EditorApp {
                                 mutated = true;
                             }
                         }
-                        "nara.hierarchy.create" => {
-                            mutated |= self.execute_command(CMD_CREATE_ENTITY, &mut commands);
-                        }
                         "nara.editor.copy" | "nara.editor.paste"
                             if !response.accepts_text
                                 && !response.ime_owned
@@ -846,27 +772,6 @@ impl EditorApp {
                             };
                             mutated |= self.route_command(command, &mut commands);
                         }
-                        "nara.editor.duplicate" => {
-                            mutated |= self.execute_command(CMD_DUPLICATE, &mut commands);
-                        }
-                        "nara.editor.rename" => {
-                            mutated |= self.execute_command(CMD_RENAME, &mut commands);
-                        }
-                        "nara.hierarchy.create_child" => {
-                            mutated |= self.execute_command(CMD_CREATE_CHILD, &mut commands);
-                        }
-                        "nara.hierarchy.unparent" => {
-                            mutated |= self.execute_command(CMD_UNPARENT, &mut commands);
-                        }
-                        "nara.hierarchy.parent_previous" => {
-                            mutated |= self.execute_command(CMD_PARENT_PREVIOUS, &mut commands);
-                        }
-                        "nara.hierarchy.delete" => {
-                            mutated |= self.execute_command(CMD_DELETE_SELECTION, &mut commands);
-                        }
-                        "nara.hierarchy.tab.remote" => {
-                            mutated |= self.execute_command(CMD_TAB_REMOTE, &mut commands);
-                        }
                         "nara.hierarchy.lens" => {
                             if let (Some(lens), Some(ws)) = (
                                 payload.as_ref().and_then(UiValue::as_str),
@@ -877,207 +782,6 @@ impl EditorApp {
                                     _ => OutlinerLensKind::Spatial,
                                 };
                                 mutated = true;
-                            }
-                        }
-                        "nara.inspector.link" => {
-                            if let Some(row) = payload.as_ref().and_then(UiValue::as_str)
-                                && self.inspector_panel.toggle_link(row)
-                            {
-                                self.panels.mark(self.dispatching_inspector);
-                                commands.push(HostCommand::Redraw(self.dispatching_inspector));
-                            }
-                        }
-                        "nara.inspector.locate" | "nara.inspector.clear_reference" => {
-                            if let (Some(row), Some(ws)) = (
-                                payload.as_ref().and_then(UiValue::as_str),
-                                &mut self.workspace,
-                            ) {
-                                if name == "nara.inspector.locate" {
-                                    if let Some(pane) =
-                                        self.inspector_panel.locate_reference(row, ws)
-                                    {
-                                        self.assets_panel.reveal = pane == ASSETS;
-                                        self.hierarchy_panel.reveal = pane == HIERARCHY;
-                                        commands.push(HostCommand::Show(pane));
-                                        mutated = true;
-                                    }
-                                } else {
-                                    mutated |= self.inspector_panel.clear_reference(row, ws);
-                                }
-                            }
-                        }
-                        "nara.inspector.fold" => {
-                            if let Some(section) = payload.as_ref().and_then(UiValue::as_str) {
-                                mutated |= self.inspector_panel.toggle_section(section);
-                            }
-                        }
-                        "nara.inspector.toggle_bool" => {
-                            if let (Some(row_id), Some(ws)) = (
-                                payload.as_ref().and_then(UiValue::as_str),
-                                &mut self.workspace,
-                            ) {
-                                mutated |= self.inspector_panel.toggle_bool(row_id, ws);
-                            }
-                        }
-                        "nara.inspector.collider_2d" => {
-                            if let (Some(shape), Some(ws)) = (
-                                payload.as_ref().and_then(UiValue::as_str),
-                                &mut self.workspace,
-                            ) {
-                                let shape = match shape {
-                                    "box" => nara_editor_core::Collider2dShape::Box,
-                                    "circle" => nara_editor_core::Collider2dShape::Circle,
-                                    _ => continue,
-                                };
-                                mutated |= self.inspector_panel.switch_collider_2d(shape, ws);
-                            }
-                        }
-                        "nara.inspector.pick_asset" => {
-                            if let Some(row) = payload.as_ref().and_then(UiValue::as_str) {
-                                self.inspector_panel.toggle_picker(&mut ui.store, row);
-                                mutated = true;
-                            }
-                        }
-                        "nara.inspector.choose_asset" | "nara.inspector.clear_asset" => {
-                            if let Some(ws) = &mut self.workspace {
-                                let path = if name == "nara.inspector.clear_asset" {
-                                    None
-                                } else {
-                                    let Some(path) = payload
-                                        .as_ref()
-                                        .and_then(UiValue::as_str)
-                                        .and_then(|s| nara_core::vfs::VfsPath::new(s).ok())
-                                    else {
-                                        continue;
-                                    };
-                                    Some(path)
-                                };
-                                self.inspector_panel.choose_asset(path.as_ref(), ws);
-                                mutated = true;
-                            }
-                        }
-                        "nara.inspector.revert" => {
-                            if let (Some(row_id), Some(ws)) = (
-                                payload.as_ref().and_then(UiValue::as_str),
-                                &mut self.workspace,
-                            ) {
-                                mutated |= self.inspector_panel.revert_field(row_id, ws);
-                            }
-                        }
-                        "nara.inspector.apply_prefab" => {
-                            if let Some(row_id) = payload.as_ref().and_then(UiValue::as_str)
-                                && let Some((stamp, edit)) =
-                                    self.inspector_panel.request_apply_prefab(row_id)
-                            {
-                                self.pending_prefab_apply =
-                                    Some((self.dispatching_inspector, stamp, edit));
-                                mutated = true;
-                            }
-                        }
-                        "nara.inspector.remove_component" => {
-                            if let (Some(sec), Some(ws)) = (
-                                payload.as_ref().and_then(UiValue::as_str),
-                                &mut self.workspace,
-                            ) {
-                                mutated |= self.inspector_panel.remove_component(sec, ws);
-                            }
-                        }
-                        "nara.inspector.add_component" => {
-                            if let (Some(comp), Some(ws)) = (
-                                payload.as_ref().and_then(UiValue::as_str),
-                                &mut self.workspace,
-                            ) && self.inspector_panel.add_component(comp, ws)
-                            {
-                                set_str(&mut ui.store, "nara.inspector.search", "");
-                                set_bool(&mut ui.store, "nara.inspector.adding", false);
-                                mutated = true;
-                            }
-                        }
-                        "nara.inspector.submit_field" => {
-                            if let (Some(row), Some(ws)) = (
-                                payload.as_ref().and_then(UiValue::as_str),
-                                &mut self.workspace,
-                            ) {
-                                mutated |=
-                                    self.inspector_panel.submit_field(&mut ui.store, ws, row);
-                            }
-                        }
-                        "nara.inspector.commit_name" => {
-                            if let Some(ws) = &mut self.workspace {
-                                mutated |=
-                                    self.inspector_panel.commit_entity_name(&mut ui.store, ws);
-                            }
-                        }
-                        "nara.inspector.apply_drafts" => {
-                            if let Some(ws) = &mut self.workspace {
-                                mutated |=
-                                    self.inspector_panel.apply_pending_drafts(&mut ui.store, ws);
-                            }
-                        }
-                        "nara.inspector.cancel_drafts" => {
-                            mutated |= self.inspector_panel.cancel_drafts(&mut ui.store, true);
-                        }
-                        "nara.import.edit" => {
-                            if let (Some(action), Some(ws)) = (
-                                payload.as_ref().and_then(UiValue::as_str),
-                                &mut self.workspace,
-                            ) {
-                                self.inspector_panel.edit_import(action, ws);
-                                mutated = true;
-                            }
-                        }
-                        "nara.flipbook.edit" => {
-                            if let (Some(action), Some(ws)) = (
-                                payload.as_ref().and_then(UiValue::as_str),
-                                &mut self.workspace,
-                            ) {
-                                self.inspector_panel.edit_flipbook(action, ws);
-                                mutated = true;
-                            }
-                        }
-                        "nara.assets.manage" => {
-                            if let (Some(action), Some(ws)) = (
-                                payload.as_ref().and_then(UiValue::as_str),
-                                &mut self.workspace,
-                            ) {
-                                if self.inspector_panel.animation_pending() {
-                                    ws.warn("Save or revert the animation first");
-                                } else if self.inspector_panel.import_pending() {
-                                    ws.warn("Apply or revert import settings first");
-                                } else {
-                                    self.assets_panel.manage(&mut ui.store, ws, action);
-                                }
-                                mutated = true;
-                            }
-                        }
-                        "nara.timeline.command" => {
-                            if let (Some(action), Some(ws)) = (
-                                payload.as_ref().and_then(UiValue::as_str),
-                                &mut self.workspace,
-                            ) {
-                                if ws
-                                    .selected_asset
-                                    .as_ref()
-                                    .is_some_and(commands::animation_graph::is_graph)
-                                {
-                                    commands::animation_graph::update(
-                                        ws,
-                                        &mut ui.store,
-                                        0.,
-                                        Some(action),
-                                    );
-                                    self.panels.mark(ANIMATION);
-                                    commands.push(HostCommand::Redraw(ANIMATION));
-                                    continue;
-                                }
-                                self.inspector_panel
-                                    .timeline_command(action, &mut ui.store, ws);
-                                if InspectorPanel::timeline_view_command(action) {
-                                    self.panels.mark(ANIMATION);
-                                    commands.push(HostCommand::Redraw(ANIMATION));
-                                } else {
-                                    mutated = true;
-                                }
                             }
                         }
                         "nara.assets.select" => {
@@ -1162,9 +866,6 @@ impl EditorApp {
                                 }
                             }
                         }
-                        "nara.assets.refresh" => {
-                            mutated |= self.execute_command(CMD_REFRESH_ASSETS, &mut commands);
-                        }
                         "nara.assets.folder" => {
                             if let Some(idx) = payload.as_ref().and_then(UiValue::as_u64) {
                                 self.assets_panel.set_folder_by_key(idx);
@@ -1201,18 +902,6 @@ impl EditorApp {
                             ) {
                                 mutated |= self.assets_panel.create_asset(ws, kind);
                             }
-                        }
-                        "nara.console.tab.console" => {
-                            mutated |= self.execute_command(CMD_TAB_CONSOLE, &mut commands);
-                        }
-                        "nara.console.tab.profiler" => {
-                            mutated |= self.execute_command(CMD_TAB_PROFILER, &mut commands);
-                        }
-                        "nara.profiler.toggle_pause" => {
-                            mutated |= self.execute_command(CMD_PROFILER_PAUSE, &mut commands);
-                        }
-                        "nara.profiler.clear" => {
-                            mutated |= self.execute_command(CMD_PROFILER_CLEAR, &mut commands);
                         }
                         "nara.console.toggle" => {
                             if let Some(filter) = payload.as_ref().and_then(UiValue::as_str) {
@@ -1253,16 +942,17 @@ impl EditorApp {
                                 mutated = true;
                             }
                         }
-                        name if id == INSPECTOR => {
-                            if let Some(action) = name.strip_prefix("nara.inspector.anim.") {
-                                mutated |= self.animation_command(
+                        action => {
+                            mutated |= self
+                                .inspector_trigger(
+                                    id,
+                                    ui,
                                     action,
                                     payload.as_ref().and_then(UiValue::as_str),
-                                    &mut ui.store,
-                                );
-                            }
+                                    &mut commands,
+                                )
+                                .unwrap_or(false);
                         }
-                        _ => {}
                     }
                 }
                 UiAction::SetPath {

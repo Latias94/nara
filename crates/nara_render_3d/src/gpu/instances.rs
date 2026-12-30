@@ -738,12 +738,11 @@ impl InstanceTable {
                             DrawSource {
                                 entity,
                                 mesh,
-                                transform: world
-                                    .get_resource::<CameraPresentationPoses>()
-                                    .map_or_else(
-                                        || transform.affine(),
-                                        |poses| poses.resolve(entity.id(), transform),
-                                    ),
+                                transform: crate::gpu::presentation_pose(
+                                    world,
+                                    entity.id(),
+                                    transform,
+                                ),
                                 layers,
                                 request,
                                 lod_group: true,

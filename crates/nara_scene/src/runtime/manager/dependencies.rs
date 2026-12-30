@@ -263,26 +263,41 @@ impl SceneDependencies {
             if requirement.skipped.is_some() {
                 continue;
             }
-            let resident = if requirement.linked {
-                requirement
-                    .handle
-                    .is_some_and(|handle| is_runtime_asset_resident(world, handle))
+            if requirement.linked {
+                let Some(handle) = requirement.handle else {
+                    return Err(SceneError::DependencyNotResident {
+                        scene_id,
+                        reference,
+                    });
+                };
+                if runtime_asset_slot_revision(world, handle).is_none() {
+                    return Err(SceneError::DependencyNotResident {
+                        scene_id,
+                        reference,
+                    });
+                }
+                requirement.validate_snapshot(world, scene_id, reference)?;
+                if !is_runtime_asset_resident(world, handle) {
+                    return Err(SceneError::DependencyNotResident {
+                        scene_id,
+                        reference,
+                    });
+                }
             } else {
                 let source = world
                     .get_resource::<RuntimeAssetSource>()
                     .ok_or(AssetError::MissingRuntimeSource)?;
-                matches!(
+                if !matches!(
                     source.residency(reference, requirement.expected),
                     AssetResidency::Resident | AssetResidency::Unknown
-                )
-            };
-            if !resident {
-                return Err(SceneError::DependencyNotResident {
-                    scene_id,
-                    reference,
-                });
+                ) {
+                    return Err(SceneError::DependencyNotResident {
+                        scene_id,
+                        reference,
+                    });
+                }
+                requirement.validate_snapshot(world, scene_id, reference)?;
             }
-            requirement.validate_snapshot(world, scene_id, reference)?;
         }
         Ok(())
     }

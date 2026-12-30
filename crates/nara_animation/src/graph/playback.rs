@@ -16,7 +16,7 @@ use super::{
     AnimationGraphError, AnimationPlayId, AnimationStateEvent, AnimationStateEventKind,
     AnimationUpdateCadence, RootMotion3d, RootMotionDelta, SyncGroupBinding, TransitionBlendMode,
     definition::{MAX_NAME_BYTES, MAX_NODES, Machine, State},
-    loader::RuntimeNode as Node,
+    loader::{GraphClipHandle, RuntimeNode as Node},
     pose::{Bindings, Motion, MotionScratch, Pose, PoseScratch, Sample},
     root_motion::{RootMotionContext, preserve_owner_plane},
 };
@@ -48,7 +48,7 @@ use assets::{Candidate, request_clips, resolve_graph};
 use evaluate::{Evaluation, Influence};
 use inertialize::GraphInertializer;
 use reload::{DeadBlend, Snapshot};
-pub(crate) use tick::{advance_fixed, advance_frame};
+pub(crate) use tick::advance;
 
 const STATE_EVENTS_PER_TICK: usize = 1024;
 const NOTIFY_EVENTS_PER_TICK: usize = 2048;
@@ -68,10 +68,7 @@ pub struct AnimationGraphPlayer {
     marker_threshold: f32,
     marker_overlays: HashMap<Handle<PropertyAnimationClip>, Vec<PropertyMarker>>,
     notify_config_rev: u64,
-    notify_windows: HashMap<Handle<PropertyAnimationClip>, (u64, Vec<AnimNotifyStateWindow>)>,
-    #[cfg(feature = "skeletal-3d")]
-    skeletal_notify_windows:
-        HashMap<Handle<crate::SkeletalClipAsset>, (u64, Vec<AnimNotifyStateWindow>)>,
+    notify_windows: NotifyWindows,
     active_notify_windows: BTreeMap<NotifyWindowKey, ActiveNotifyWindow>,
     sync_group_bindings: BTreeMap<Vec<String>, SyncGroupBinding>,
     sync_groups: BTreeMap<String, SyncGroupState>,
@@ -113,7 +110,7 @@ impl Default for GraphPresentation {
             uro_skipped_pose_evals: 0,
             uro_accumulated_delta: Duration::ZERO,
             pending_inertialize_cut: None,
-            inertializer: GraphInertializer::new(),
+            inertializer: GraphInertializer::default(),
             snapshot: Snapshot::new(),
             dead_blend: None,
             hot_reload_blend_duration: Duration::from_millis(150),
@@ -171,6 +168,8 @@ struct SyncGroupState {
     leader_period: Duration,
 }
 
+type NotifyWindows = HashMap<GraphClipHandle, (u64, Vec<AnimNotifyStateWindow>)>;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct NotifyWindowKey {
     slot: usize,
@@ -205,10 +204,6 @@ struct ResolvedGraph {
 }
 
 impl super::loader::RuntimeGraph {
-    pub(super) fn base_slot_public(&self, slot: usize) -> usize {
-        self.base_slot(slot)
-    }
-
     pub(super) fn state_clock_slot<'a>(
         &self,
         machine_path: impl Iterator<Item = &'a str>,
@@ -225,7 +220,7 @@ impl super::loader::RuntimeGraph {
         Ok(self.base_slot(entry.node))
     }
 
-    fn base_slot(&self, mut slot: usize) -> usize {
+    pub(super) fn base_slot(&self, mut slot: usize) -> usize {
         while let Node::Layer { base, .. } = self.nodes[slot].kind {
             slot = base;
         }
@@ -269,19 +264,12 @@ impl super::loader::RuntimeGraph {
     }
 }
 
-#[derive(Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 enum NodeState {
     #[default]
     New,
     Clip {
-        handle: Handle<PropertyAnimationClip>,
-        play_id: AnimationPlayId,
-        elapsed: Duration,
-        revision: AssetSlotRevision,
-    },
-    #[cfg(feature = "skeletal-3d")]
-    SkeletalClip {
-        handle: Handle<crate::SkeletalClipAsset>,
+        handle: GraphClipHandle,
         play_id: AnimationPlayId,
         elapsed: Duration,
         revision: AssetSlotRevision,
@@ -297,58 +285,22 @@ enum NodeState {
     Machine(MachineState),
 }
 
-impl Clone for NodeState {
-    fn clone(&self) -> Self {
-        match self {
-            Self::New => Self::New,
-            Self::Clip {
-                handle,
-                play_id,
-                elapsed,
-                revision,
-            } => Self::Clip {
-                handle: *handle,
-                play_id: *play_id,
-                elapsed: *elapsed,
-                revision: *revision,
-            },
-            #[cfg(feature = "skeletal-3d")]
-            Self::SkeletalClip {
-                handle,
-                play_id,
-                elapsed,
-                revision,
-            } => Self::SkeletalClip {
-                handle: *handle,
-                play_id: *play_id,
-                elapsed: *elapsed,
-                revision: *revision,
-            },
-            Self::Blend { cycles } => Self::Blend { cycles: *cycles },
-            Self::Blend2D {
-                cycles,
-                face,
-                hull_edge,
-            } => Self::Blend2D {
-                cycles: *cycles,
-                face: *face,
-                hull_edge: *hull_edge,
-            },
-            Self::Machine(machine) => Self::Machine(machine.clone()),
-        }
-    }
-
-    fn clone_from(&mut self, source: &Self) {
-        match (self, source) {
-            (Self::Machine(target), Self::Machine(source)) => {
-                target.current = source.current;
-                target.age = source.age;
-                target.cycles = source.cycles;
-                target.fade.elapsed = source.fade.elapsed;
-                target.fade.duration = source.fade.duration;
-                target.fade.sources.clone_from(&source.fade.sources);
+impl NodeState {
+    // Retain interrupted crossfade source capacity when copying clocks for a tick or preview.
+    fn copy_clocks(dst: &mut Vec<Self>, src: &[Self]) {
+        dst.resize(src.len(), Self::New);
+        for (target, source) in dst.iter_mut().zip(src) {
+            match (target, source) {
+                (Self::Machine(target), Self::Machine(source)) => {
+                    target.current = source.current;
+                    target.age = source.age;
+                    target.cycles = source.cycles;
+                    target.fade.elapsed = source.fade.elapsed;
+                    target.fade.duration = source.fade.duration;
+                    target.fade.sources.clone_from(&source.fade.sources);
+                }
+                (target, source) => *target = source.clone(),
             }
-            (target, source) => *target = source.clone(),
         }
     }
 }
@@ -413,7 +365,6 @@ pub(crate) struct TickScratch {
     active_notify_windows: BTreeMap<NotifyWindowKey, ActiveNotifyWindow>,
     visited_notify_keys: HashSet<NotifyWindowKey>,
     notify_state_events: BinaryHeap<QueuedEvent<AnimNotifyStateEvent>>,
-    ordered_notify_state_events: Vec<AnimNotifyStateEvent>,
     notify_event_order: usize,
     notify_scans: usize,
     inertialize_cut: Option<f32>,
@@ -423,14 +374,13 @@ pub(crate) struct TickScratch {
     held_fields: Vec<usize>,
     unavailable_restores: Vec<usize>,
     field_order: Vec<usize>,
+    property_scratch: inertialize::PropertyScratch,
     poses: PoseScratch,
     motions: MotionScratch,
     masks: Vec<usize>,
     influences: Vec<Influence>,
     events: BinaryHeap<QueuedEvent<AnimationEvent>>,
-    ordered_events: Vec<AnimationEvent>,
     state_events: BinaryHeap<QueuedEvent<AnimationStateEvent>>,
-    ordered_state_events: Vec<AnimationStateEvent>,
     state_event_order: usize,
     clock: SimClock,
     last_play_id: u64,
@@ -506,30 +456,38 @@ impl TickScratch {
         if self.notify_scans > NOTIFY_SCANS_PER_TICK {
             return;
         }
-        let mut ended = Vec::new();
-        self.active_notify_windows.retain(|key, active| {
-            if subtree.contains(&key.slot) {
-                ended.push(AnimNotifyStateEvent {
+        self.end_windows(entity, time, |key, _| subtree.contains(&key.slot));
+    }
+
+    // BTreeMap extraction preserves slot/play/config/window order for simultaneous ends.
+    fn end_windows(
+        &mut self,
+        entity: Entity,
+        time: Duration,
+        mut should_end: impl FnMut(&NotifyWindowKey, &HashSet<NotifyWindowKey>) -> bool,
+    ) {
+        let mut active = std::mem::take(&mut self.active_notify_windows);
+        let visited = std::mem::take(&mut self.visited_notify_keys);
+        for (_, window) in active.extract_if(.., |key, _| should_end(key, &visited)) {
+            self.queue_notify_state_event(
+                time,
+                AnimNotifyStateEvent {
                     entity,
                     clock: self.clock,
-                    play_id: active.play_id,
-                    name: active.name.clone(),
+                    play_id: window.play_id,
+                    name: window.name,
                     phase: super::AnimNotifyStatePhase::End,
-                    clip_time: active.last_clip_time,
+                    clip_time: window.last_clip_time,
                     normalized_time: notify_normalized_time(
-                        active.last_clip_time,
-                        active.start,
-                        active.end,
+                        window.last_clip_time,
+                        window.start,
+                        window.end,
                     ),
-                });
-                false
-            } else {
-                true
-            }
-        });
-        for event in ended {
-            self.queue_notify_state_event(time, event);
+                },
+            );
         }
+        self.visited_notify_keys = visited;
+        self.active_notify_windows = active;
     }
 
     pub(super) fn queue_notify_state_event(&mut self, time: Duration, event: AnimNotifyStateEvent) {

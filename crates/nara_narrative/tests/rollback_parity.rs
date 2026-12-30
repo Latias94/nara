@@ -269,8 +269,7 @@ fn fixed_narrative_game_system(
     // Tick 1: collect battery & start reactor dialogue.
     if tick == 1 {
         narrative
-            .blackboard
-            .set("batteries", 2_i64)
+            .set_blackboard("batteries", 2_i64)
             .expect("set batteries");
         narrative.start_dialogue(dialogue_ref, graph);
         let outcome = narrative
@@ -328,7 +327,11 @@ fn fixed_narrative_game_system(
 
     // Ticks 101..=108: progress whichever quest branch is currently active!
     if (101..=108).contains(&tick) {
-        if narrative.quests.state("quest_override_escape").is_active() {
+        if narrative
+            .quests()
+            .state("quest_override_escape")
+            .is_active()
+        {
             narrative
                 .record_quest_progress(
                     catalog,
@@ -340,7 +343,7 @@ fn fixed_narrative_game_system(
                 .expect("progress override");
         }
         if let QuestState::Active { stage_id, .. } =
-            narrative.quests.state("quest_stabilize_escape").clone()
+            narrative.quests().state("quest_stabilize_escape").clone()
         {
             let obj = if stage_id == "align_core" {
                 "core_pulses"
@@ -476,10 +479,10 @@ fn rollback_mispredicted_choice_a_to_authoritative_choice_b_matches_clean_run_an
     {
         let world = run_a.world();
         let state = world.resource::<NarrativeState>();
-        assert_eq!(state.blackboard.get_bool("branch_a_selected"), Some(true));
-        assert_eq!(state.blackboard.get_bool("alpha_escaped"), Some(true));
+        assert_eq!(state.blackboard().get_bool("branch_a_selected"), Some(true));
+        assert_eq!(state.blackboard().get_bool("alpha_escaped"), Some(true));
         assert_eq!(
-            state.quests.state("quest_override_escape"),
+            state.quests().state("quest_override_escape"),
             &QuestState::Completed
         );
         // Both Branch A speculative effects (grant_override_key + unlock_campaign_alpha) are pending.
@@ -537,9 +540,9 @@ fn rollback_mispredicted_choice_a_to_authoritative_choice_b_matches_clean_run_an
     // 4. Parity assertions: Run A == Run B on EVERY state field and canonical BLAKE3 digest!
     let state_a = run_a.world().resource::<NarrativeState>();
     let state_b = run_b.world().resource::<NarrativeState>();
-    assert_eq!(state_a.blackboard, state_b.blackboard);
-    assert_eq!(state_a.active_dialogue, state_b.active_dialogue);
-    assert_eq!(state_a.quests, state_b.quests);
+    assert_eq!(state_a.blackboard(), state_b.blackboard());
+    assert_eq!(state_a.active_dialogue(), state_b.active_dialogue());
+    assert_eq!(state_a.quests(), state_b.quests());
     assert_eq!(state_a, state_b);
     assert_eq!(state_a.canonical_digest(), state_b.canonical_digest());
     assert_eq!(
@@ -548,17 +551,20 @@ fn rollback_mispredicted_choice_a_to_authoritative_choice_b_matches_clean_run_an
     );
 
     // Verify exact final Branch B gameplay state (and ZERO Branch A leftovers!).
-    assert_eq!(state_a.blackboard.get_bool("branch_a_selected"), None);
-    assert_eq!(state_a.blackboard.get_bool("alpha_escaped"), None);
-    assert_eq!(state_a.blackboard.get_bool("branch_b_selected"), Some(true));
-    assert_eq!(state_a.blackboard.get_bool("core_aligned"), Some(true));
-    assert_eq!(state_a.blackboard.get_bool("beta_escaped"), Some(true));
+    assert_eq!(state_a.blackboard().get_bool("branch_a_selected"), None);
+    assert_eq!(state_a.blackboard().get_bool("alpha_escaped"), None);
     assert_eq!(
-        state_a.quests.state("quest_override_escape"),
+        state_a.blackboard().get_bool("branch_b_selected"),
+        Some(true)
+    );
+    assert_eq!(state_a.blackboard().get_bool("core_aligned"), Some(true));
+    assert_eq!(state_a.blackboard().get_bool("beta_escaped"), Some(true));
+    assert_eq!(
+        state_a.quests().state("quest_override_escape"),
         &QuestState::Inactive
     );
     assert_eq!(
-        state_a.quests.state("quest_stabilize_escape"),
+        state_a.quests().state("quest_stabilize_escape"),
         &QuestState::Completed
     );
 
@@ -1020,7 +1026,7 @@ fn dialogue_and_quest_command_sequences_stay_aligned_across_quests_and_sequentia
 
         if tick == 1 {
             // (a) Quest completes with 2 reward commands (seq 1, 2) THEN dialogue 1 hits Command (seq 3).
-            state.blackboard.set("q1_done", 1_i64).unwrap();
+            state.set_blackboard("q1_done", 1_i64).unwrap();
             state
                 .evaluate_quests(
                     tick,
@@ -1042,7 +1048,7 @@ fn dialogue_and_quest_command_sequences_stay_aligned_across_quests_and_sequentia
                 DialogueStepOutcome::Command { sequence: 3, .. }
             ));
             assert_eq!(
-                state.active_dialogue.as_ref().unwrap().wait_state(),
+                state.active_dialogue().as_ref().unwrap().wait_state(),
                 &DialogueWaitState::WaitingCommandAck { sequence: 3 }
             );
             assert_eq!(state.committed_effect_sequence, 3);
@@ -1068,14 +1074,14 @@ fn dialogue_and_quest_command_sequences_stay_aligned_across_quests_and_sequentia
                 DialogueStepOutcome::Command { sequence: 4, .. }
             ));
             assert_eq!(
-                state.active_dialogue.as_ref().unwrap().wait_state(),
+                state.active_dialogue().as_ref().unwrap().wait_state(),
                 &DialogueWaitState::WaitingCommandAck { sequence: 4 }
             );
             assert_eq!(state.committed_effect_sequence, 4);
         }
         if tick == 3 {
             // Complete quest 2 (seq 5) BEFORE acking dialogue 2 (seq 4) and stepping to second Command (seq 6)!
-            state.blackboard.set("q2_done", 1_i64).unwrap();
+            state.set_blackboard("q2_done", 1_i64).unwrap();
             state
                 .evaluate_quests(
                     tick,

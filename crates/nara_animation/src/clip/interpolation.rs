@@ -2,7 +2,7 @@ use nara_core::{Color, Quat, Vec2, Vec3, Vec4};
 
 use super::KeyframeValue as Value;
 
-pub(super) fn valid_tangent(value: &Value, tangent: &Value) -> bool {
+pub(crate) fn valid_tangent(value: &Value, tangent: &Value) -> bool {
     tangent.is_finite()
         && matches!(
             (value, tangent),

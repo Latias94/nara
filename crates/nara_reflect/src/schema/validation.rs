@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     error::Error,
     fmt::{self, Display, Formatter},
 };
@@ -145,6 +145,11 @@ impl ComponentRecordSchema {
         }
     }
 
+    /// Check the cached shape and default bounds before traversing projected cells.
+    pub fn validate(&self) -> Result<(), ComponentShapeError> {
+        self.validation.clone()
+    }
+
     pub fn members(&self) -> &[ComponentShapeMember] {
         &self.members
     }
@@ -190,7 +195,7 @@ impl ComponentRecordSchema {
         &self,
         cell: &impl Fn(usize) -> Option<ComponentValueRef<'a>>,
     ) -> Result<(), ComponentShapeError> {
-        self.validation.as_ref().map_err(Clone::clone)?;
+        self.validate()?;
         validate_record_members(&self.members, |index, _| cell(index), 0, &[])?;
         if let Some(geometry) = record_geometry(&self.members) {
             geometry
@@ -560,7 +565,7 @@ impl ComponentValueShape {
                 let values = value.as_list().expect("List kind checked");
                 let member =
                     keyed_list_member(item, key).map_err(|kind| shape_error(path, kind))?;
-                let mut keys = BTreeSet::new();
+                let mut keys = HashSet::with_capacity(values.len());
                 for (index, value) in values.iter().enumerate() {
                     path.push(ComponentFieldPathSegment::index(index as u32));
                     item.validate_value_node(value, absolute_depth + 1, path)?;
@@ -610,14 +615,12 @@ fn validate_record_members<'a>(
 ) -> Result<(), ComponentShapeError> {
     let mut relative = Vec::new();
     for (index, member) in members.iter().enumerate() {
-        let value = cell(index, member)
-            .or_else(|| member.default_value.as_ref().map(Into::into))
-            .ok_or_else(|| {
-                shape_error(
-                    path,
-                    ComponentShapeErrorKind::MissingMember(member.name.clone()),
-                )
-            })?;
+        let value = member.resolve_cell(cell(index, member)).ok_or_else(|| {
+            shape_error(
+                path,
+                ComponentShapeErrorKind::MissingMember(member.name.clone()),
+            )
+        })?;
         validate_member_value(member, value, absolute_depth + 1, &mut relative).map_err(
             |error| ComponentShapeError {
                 path: path

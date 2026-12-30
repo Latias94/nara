@@ -98,7 +98,7 @@ impl EditableStateMachine {
         {
             return Err(InvalidGraph("expected a permutation of state IDs"));
         }
-        self.states.sort_by_key(|s| ranks[&s.id]);
+        self.states.sort_unstable_by_key(|s| ranks[&s.id]);
         Ok(())
     }
 }

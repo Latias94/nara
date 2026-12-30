@@ -17,7 +17,7 @@ use crate::{
     limits::{
         MAX_CATALOG_RECORDS, MAX_NODE_CHOICES, MAX_OBJECTIVE_TARGET, MAX_PENDING_COMMANDS,
         MAX_QUEST_TRACKER_ENTRIES, MAX_SNAPSHOT_COLLECTION_ELEMENTS, MAX_STAGE_OBJECTIVES,
-        NarrativeValidationError, validate_identifier,
+        NarrativeValidationError, SnapshotElements, validate_identifier,
     },
     quest::{QuestCatalogAsset, QuestState, QuestTracker, initial_stage_progress},
 };
@@ -132,10 +132,12 @@ pub struct QuestCatalogRecord {
 pub enum ContentMismatchPolicy {
     /// Reject restoration whenever the loaded asset digest differs from the saved digest.
     Error,
-    /// Reset cursor/active progress for the changed asset back to its entry point.
+    /// Reset surviving active progress to entry and retire deleted quest IDs.
+    /// Terminal history is retained only for surviving IDs.
     ResetToEntry,
     /// Resume at the exact saved stable `node_id` / `stage_id` if it still exists in the updated
-    /// asset (immune to inserted/reordered nodes shifting array indices), or error if removed.
+    /// asset, or error if the node, active quest, or stage was removed. Deleted
+    /// terminal history is retired so a later binding cannot inherit it.
     ResumeIfNodeExists,
 }
 
@@ -202,6 +204,8 @@ pub enum NarrativeSnapshotError {
 pub enum NarrativeRestoreError {
     #[error("missing registered quest catalog '{catalog_id}'")]
     MissingQuestCatalog { catalog_id: String },
+    #[error("no bound catalog contains saved quest '{quest_id}'")]
+    MissingQuest { quest_id: String },
     #[error("multiple loaded catalogs have id '{catalog_id}'")]
     DuplicateQuestCatalog { catalog_id: String },
     #[error("quest '{quest_id}' belongs to multiple loaded catalogs")]
@@ -255,6 +259,15 @@ pub struct NarrativeSnapshot {
     pub committed_effect_sequence: u64,
 }
 
+pub(crate) struct ReconciledQuests {
+    pub tracker: QuestTracker,
+    pub outcomes: Vec<CatalogReconcileOutcome>,
+    #[cfg(feature = "runtime")]
+    pub bound_ids: BTreeSet<String>,
+    #[cfg(feature = "runtime")]
+    pub digests: BTreeMap<String, (AssetProductRef, ContentDigest)>,
+}
+
 impl NarrativeSnapshot {
     /// Captures and validates a complete snapshot from live pure-data narrative state.
     pub fn capture(
@@ -300,27 +313,14 @@ impl NarrativeSnapshot {
     /// Counts all nested collection elements to enforce the unified `<= 65_536` postcard budget.
     #[must_use]
     pub fn total_collection_elements(&self) -> usize {
-        let mut total = self.blackboard.len();
-        if let Some(dialogue) = &self.active_dialogue {
-            if let DialogueWaitState::WaitingChoice {
-                available_choice_ids,
-            } = &dialogue.wait_state
-            {
-                total = total.saturating_add(available_choice_ids.len());
-            }
-            total = total.saturating_add(dialogue.pending_commands.len());
-            for pending in &dialogue.pending_commands {
-                total = total.saturating_add(pending.command.args.len());
-            }
-        }
-        total = total.saturating_add(self.quests.len());
-        for state in self.quests.values() {
-            if let QuestState::Active { progress, .. } = state {
-                total = total.saturating_add(progress.len());
-            }
-        }
-        total = total.saturating_add(self.quest_catalogs.len());
-        total
+        let total = self.active_dialogue.as_ref().map_or(0, |dialogue| {
+            SnapshotElements::dialogue(&dialogue.wait_state, &dialogue.pending_commands)
+        });
+        SnapshotElements::count(self.quests.values()).total(
+            self.blackboard.len(),
+            self.quest_catalogs.len(),
+            total,
+        )
     }
 
     /// Validates all nested identifiers, capacities, command sequences, and the unified
@@ -378,11 +378,8 @@ impl NarrativeSnapshot {
             }
         }
 
-        let total = self.total_collection_elements();
-        if total > MAX_SNAPSHOT_COLLECTION_ELEMENTS {
-            return Err(NarrativeSnapshotError::CollectionBudgetExceeded { actual: total });
-        }
-        Ok(())
+        SnapshotElements::check(self.total_collection_elements())
+            .map_err(|actual| NarrativeSnapshotError::CollectionBudgetExceeded { actual })
     }
 
     /// Restores the active dialogue session (if any) against `graph` using `policy`.
@@ -405,11 +402,21 @@ impl NarrativeSnapshot {
         catalogs: &[&QuestCatalogAsset],
         policy: ContentMismatchPolicy,
     ) -> Result<(QuestTracker, Vec<CatalogReconcileOutcome>), NarrativeRestoreError> {
+        let restored = self.reconcile_quests(catalogs, policy, self.quest_catalogs.is_empty())?;
+        Ok((restored.tracker, restored.outcomes))
+    }
+
+    pub(crate) fn reconcile_quests(
+        &self,
+        catalogs: &[&QuestCatalogAsset],
+        policy: ContentMismatchPolicy,
+        standalone: bool,
+    ) -> Result<ReconciledQuests, NarrativeRestoreError> {
         self.validate()?;
-        let mut catalog_ids = BTreeSet::new();
+        let mut loaded = BTreeMap::new();
         let mut quest_ids = BTreeSet::new();
         for &catalog in catalogs {
-            if !catalog_ids.insert(catalog.catalog_id()) {
+            if loaded.insert(catalog.catalog_id(), catalog).is_some() {
                 return Err(NarrativeRestoreError::DuplicateQuestCatalog {
                     catalog_id: catalog.catalog_id().into(),
                 });
@@ -422,18 +429,40 @@ impl NarrativeSnapshot {
                 }
             }
         }
-        let saved_digests: BTreeMap<&str, ContentDigest> = self
-            .quest_catalogs
-            .iter()
-            .map(|r| (r.catalog_id.as_str(), r.content_digest))
-            .collect();
+        // A standalone tracker can be captured without any product records.
+        // Runtime state always requires an explicit binding for each retained quest.
+        let mut covered = if standalone {
+            quest_ids
+        } else {
+            BTreeSet::new()
+        };
+        let mut saved_digests = BTreeMap::new();
+        #[cfg(feature = "runtime")]
+        let mut digests = BTreeMap::new();
+        for record in &self.quest_catalogs {
+            let catalog = loaded.get(record.catalog_id.as_str()).ok_or_else(|| {
+                NarrativeRestoreError::MissingQuestCatalog {
+                    catalog_id: record.catalog_id.clone(),
+                }
+            })?;
+            covered.extend(catalog.quests().iter().map(|q| q.quest_id.as_str()));
+            saved_digests.insert(record.catalog_id.as_str(), record.content_digest);
+            #[cfg(feature = "runtime")]
+            digests.insert(
+                record.catalog_id.clone(),
+                (record.catalog, catalog.content_digest()),
+            );
+        }
 
         let mut states = self.quests.clone();
         let mut outcomes = Vec::with_capacity(catalogs.len());
 
         for &catalog in catalogs {
             let Some(&saved_digest) = saved_digests.get(catalog.catalog_id()) else {
-                validate_active_quests_against_catalog(catalog, &states)?;
+                // A loose tracker without product records still needs stage validation.
+                if standalone {
+                    validate_active_quests_against_catalog(catalog, &states)?;
+                }
                 outcomes.push(CatalogReconcileOutcome::NewCatalog {
                     catalog_id: catalog.catalog_id().to_owned(),
                 });
@@ -502,7 +531,28 @@ impl NarrativeSnapshot {
             }
         }
 
-        Ok((QuestTracker::from_states(states), outcomes))
+        // Retain terminal history only for surviving IDs. Resume requires every
+        // active quest, while reset retires deleted quests without firing hooks.
+        if let Some((id, _)) = states.iter().find(|(id, state)| {
+            !covered.contains(id.as_str())
+                && (policy == ContentMismatchPolicy::Error
+                    || (state.is_active() && policy == ContentMismatchPolicy::ResumeIfNodeExists))
+        }) {
+            return Err(NarrativeRestoreError::MissingQuest {
+                quest_id: id.clone(),
+            });
+        }
+        states.retain(|id, _| covered.contains(id.as_str()));
+        let tracker = QuestTracker::from_states(states)
+            .map_err(|actual| NarrativeSnapshotError::CollectionBudgetExceeded { actual })?;
+        Ok(ReconciledQuests {
+            tracker,
+            outcomes,
+            #[cfg(feature = "runtime")]
+            bound_ids: covered.into_iter().map(str::to_owned).collect(),
+            #[cfg(feature = "runtime")]
+            digests,
+        })
     }
 }
 

@@ -23,6 +23,8 @@ type ByPass = BTreeMap<&'static str, PassPsoStats>;
 
 #[derive(Clone, Debug, Default)]
 pub struct FramePsoStats {
+    /// Most recent capability rejection for each pass in this frame.
+    pub skipped: BTreeMap<&'static str, super::PipelineSkip3d>,
     pub stock_draw_misses: usize,
     pub custom_missing_keys: usize,
     pub replay_missing_keys: usize,
@@ -37,7 +39,8 @@ pub struct FramePsoStats {
 
 impl crate::gpu::Gpu3dPass {
     pub fn frame_pso_stats(&self) -> FramePsoStats {
-        self.gpu
+        let mut stats = self
+            .gpu
             .as_ref()
             .map(|gpu| {
                 let pipelines = &gpu.pipelines;
@@ -53,7 +56,9 @@ impl crate::gpu::Gpu3dPass {
                 stats.prewarm_creations_by_pass.clone_from(&totals.warm);
                 stats
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        stats.skipped.extend(&*self.view_skips.borrow());
+        stats
     }
 }
 
@@ -79,7 +84,7 @@ pub(super) struct Telemetry {
 }
 
 impl Telemetry {
-    fn name(&self, pass: PassPipeline, digest: Option<[u8; 32]>) -> &'static str {
+    pub(super) fn name(&self, pass: PassPipeline, digest: Option<[u8; 32]>) -> &'static str {
         match pass {
             PassPipeline::Mesh(_, _, _, DrawLayer::Oit, ..) => "oit",
             PassPipeline::Mesh(..) if self.probes.contains(&(pass, digest)) => "probe",
