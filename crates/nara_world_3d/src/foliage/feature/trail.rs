@@ -15,7 +15,8 @@ use nara_render_3d::{
 use nara_render_core::{
     RenderFramePacket, RenderPresentationStamp, RenderTarget, RenderViewId, ViewDimension,
     gpu::{
-        GpuContext, GpuEpoch, SubmissionPassContext, SubmissionPassPlan, WgpuRenderError,
+        GpuAllocation, GpuAllocationId, GpuByteBudget, GpuContext, GpuEpoch, MeteredAllocation,
+        PassUploads, SubmissionPassContext, SubmissionPassPlan, ViewResourceMap, WgpuRenderError,
         create_compute_pipeline,
     },
 };
@@ -38,6 +39,8 @@ use super::ExtractedField;
 
 pub(super) const TRAIL_RESOLUTION: u32 = 256;
 pub(super) const MAX_TRAIL_INTERACTORS: usize = 256;
+const RING_BYTES: u64 = TRAIL_RESOLUTION as u64 * TRAIL_RESOLUTION as u64 * 16;
+const TRAIL_BUDGET: u64 = 64 << 20;
 // exp(-2.995732273553991) == 0.05: reaches 5% residual crush at `trail_recovery_seconds`.
 pub(super) const TRAIL_RECOVERY_DECAY_K: f64 = 2.995_732_273_553_991;
 // Exceeds IEEE-754 binary16 ULP across [0, 1] (~1/1024) by 4x so long recovery times never stall.
@@ -82,7 +85,7 @@ pub(super) struct TrailViewSource {
 #[derive(Clone)]
 pub(super) struct TrailSampleBinding {
     pub(super) view: wgpu::TextureView,
-    pub(super) ring_generation: u64,
+    pub(super) residency: GpuAllocationId,
     pub(super) slot_parity: usize,
     pub(super) origin_world_xz: [f64; 2],
     pub(super) extent_m: f32,
@@ -158,11 +161,25 @@ impl RingUsage {
     }
 }
 
+// Unseen history can use spare slots, but must not delay a newly visible field
+// until the idle timeout. In-flight charges alone never evict live history.
+fn retire_idle_rings(
+    ranked_bytes: u64,
+    idle: impl Iterator<Item = (TrailRingKey, u64)>,
+    pending: &mut HashSet<TrailRingKey>,
+) {
+    let spare = ((TRAIL_BUDGET - ranked_bytes) / RING_BYTES) as usize;
+    let mut idle: Vec<_> = idle.filter(|(key, _)| !pending.contains(key)).collect();
+    if idle.len() > spare {
+        idle.sort_unstable_by_key(|(key, age)| (*age, key.view, key.field, key.origin_exempt));
+        pending.extend(idle.iter().take(idle.len() - spare).map(|&(key, _)| key));
+    }
+}
+
 struct TrailRing {
-    _textures: [wgpu::Texture; 2],
+    textures: [MeteredAllocation<wgpu::Texture>; 2],
     views: [wgpu::TextureView; 2],
     compute_groups: [wgpu::BindGroup; 2],
-    generation: u64,
     usage: RingUsage,
     target: RenderTarget,
     staged_target: RenderTarget,
@@ -188,16 +205,17 @@ struct TrailRing {
 }
 
 impl TrailRing {
-    #[allow(clippy::too_many_arguments)]
     fn new(
-        device: &wgpu::Device,
+        target_gpu: &mut impl TrailEncodeTarget,
+        budget: &GpuByteBudget,
         layout: &wgpu::BindGroupLayout,
         uniform_buffer: &wgpu::Buffer,
         interactor_buffer: &wgpu::Buffer,
-        generation: u64,
-        camera: Entity,
-        target: RenderTarget,
-    ) -> Self {
+        plan: &TrailSubmissionPlan,
+    ) -> Result<Self, WgpuRenderError> {
+        let camera = plan.camera;
+        let target = plan.target;
+        let epoch = target_gpu.gpu_context().epoch();
         let descriptor = wgpu::TextureDescriptor {
             label: Some("nara_foliage3d_trail"),
             size: wgpu::Extent3d {
@@ -216,18 +234,22 @@ impl TrailRing {
             view_formats: &[],
         };
         let textures = [
-            device.create_texture(&descriptor),
-            device.create_texture(&descriptor),
+            target_gpu
+                .uploads()
+                .create_texture(&descriptor, Some(budget))?,
+            target_gpu
+                .uploads()
+                .create_texture(&descriptor, Some(budget))?,
         ];
         let views = [
-            textures[0].create_view(&wgpu::TextureViewDescriptor::default()),
-            textures[1].create_view(&wgpu::TextureViewDescriptor::default()),
+            textures[0].get(epoch)?.create_view(&Default::default()),
+            textures[1].get(epoch)?.create_view(&Default::default()),
         ];
         // Pre-create both ping-pong compute bind groups indexed by destination write slot.
         let compute_groups = [0usize, 1usize].map(|write_slot| {
             let read_slot = 1 - write_slot;
             nara_render_core::gpu::GpuContext::create_bind_group(
-                device,
+                target_gpu.device(),
                 &wgpu::BindGroupDescriptor {
                     label: Some("nara_foliage3d_trail_compute"),
                     layout,
@@ -246,11 +268,10 @@ impl TrailRing {
                 },
             )
         });
-        Self {
-            _textures: textures,
+        Ok(Self {
+            textures,
             views,
             compute_groups,
-            generation,
             usage: RingUsage::new(camera),
             target,
             staged_target: target,
@@ -273,7 +294,7 @@ impl TrailRing {
             staged_pending_decay_dt: 0.0,
             recorded_submission: None,
             recorded_by_view: None,
-        }
+        })
     }
 
     fn snapshot(&self) -> TrailRingSnapshot {
@@ -324,15 +345,14 @@ impl TrailRing {
 /// a reflection view has no matching consumer ring, or the device lacks compute storage textures.
 struct TrailFallbackTexture {
     epoch: GpuEpoch,
-    generation: u64,
+    residency: GpuAllocation,
     _texture: wgpu::Texture,
     view: wgpu::TextureView,
 }
 
 impl TrailFallbackTexture {
-    fn new(gpu: &GpuContext, generation: u64) -> Self {
-        let device = gpu.device();
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
+    fn new(gpu: &mut RenderFeature3dPrepare<'_, '_>) -> Self {
+        let texture = gpu.create_texture(&wgpu::TextureDescriptor {
             label: Some("nara_foliage3d_trail_fallback"),
             size: wgpu::Extent3d {
                 width: 1,
@@ -346,7 +366,7 @@ impl TrailFallbackTexture {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        gpu.queue().write_texture(
+        gpu.uploads().write_texture(
             texture.as_image_copy(),
             &[0u8; 8],
             wgpu::TexelCopyBufferLayout {
@@ -362,8 +382,8 @@ impl TrailFallbackTexture {
         );
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         Self {
-            epoch: gpu.epoch(),
-            generation,
+            epoch: gpu.epoch,
+            residency: GpuAllocation::default(),
             _texture: texture,
             view,
         }
@@ -376,12 +396,14 @@ struct TrailGpuState {
     compute_layout: wgpu::BindGroupLayout,
     uniform_buffer: wgpu::Buffer,
     interactor_buffer: wgpu::Buffer,
-    rings: HashMap<TrailRingKey, TrailRing>,
+    rings: ViewResourceMap<TrailRingKey, TrailRing>,
+    budget: GpuByteBudget,
 }
 
 impl TrailGpuState {
-    fn new(gpu: &GpuContext, pipeline_cache: Option<&wgpu::PipelineCache>) -> Self {
+    fn new(gpu: &mut impl TrailEncodeTarget) -> Result<Self, WgpuRenderError> {
         let device = gpu.device();
+        let epoch = gpu.gpu_context().epoch();
         let entries = trail_compute_layout_entries();
         let compute_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nara_foliage3d_trail_compute"),
@@ -404,29 +426,44 @@ impl TrailGpuState {
                 module: &module,
                 entry_point: Some("cs_trail"),
                 compilation_options: Default::default(),
-                cache: pipeline_cache,
+                cache: gpu.pipeline_cache(),
             },
         );
-        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("nara_foliage3d_trail_uniform"),
-            size: size_of::<TrailUniform>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let interactor_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("nara_foliage3d_trail_interactors"),
-            size: (MAX_TRAIL_INTERACTORS * size_of::<TrailInteractor>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        Self {
-            epoch: gpu.epoch(),
+        let uniform_buffer = gpu
+            .uploads()
+            .create_buffer(
+                &wgpu::BufferDescriptor {
+                    label: Some("nara_foliage3d_trail_uniform"),
+                    size: size_of::<TrailUniform>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                },
+                None,
+            )?
+            .get(epoch)?
+            .clone();
+        let interactor_buffer = gpu
+            .uploads()
+            .create_buffer(
+                &wgpu::BufferDescriptor {
+                    label: Some("nara_foliage3d_trail_interactors"),
+                    size: (MAX_TRAIL_INTERACTORS * size_of::<TrailInteractor>()) as u64,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                },
+                None,
+            )?
+            .get(epoch)?
+            .clone();
+        Ok(Self {
+            epoch,
             pipeline,
             compute_layout,
             uniform_buffer,
             interactor_buffer,
-            rings: HashMap::new(),
-        }
+            rings: Default::default(),
+            budget: GpuByteBudget::new(TRAIL_BUDGET),
+        })
     }
 }
 
@@ -478,6 +515,7 @@ pub(super) fn trail_motion_layout_entries() -> [wgpu::BindGroupLayoutEntry; 2] {
 }
 
 pub(super) trait TrailEncodeTarget {
+    fn uploads(&mut self) -> PassUploads<'_>;
     fn gpu_context(&self) -> &GpuContext;
     fn device(&self) -> &wgpu::Device;
     fn pipeline_cache(&self) -> Option<&wgpu::PipelineCache>;
@@ -491,6 +529,9 @@ pub(super) trait TrailEncodeTarget {
 }
 
 impl TrailEncodeTarget for SubmissionPassContext<'_> {
+    fn uploads(&mut self) -> PassUploads<'_> {
+        SubmissionPassContext::uploads(self)
+    }
     fn gpu_context(&self) -> &GpuContext {
         SubmissionPassContext::gpu_context(self)
     }
@@ -514,6 +555,9 @@ impl TrailEncodeTarget for SubmissionPassContext<'_> {
 }
 
 impl TrailEncodeTarget for RenderFeature3dPrepare<'_, '_> {
+    fn uploads(&mut self) -> PassUploads<'_> {
+        nara_render_core::gpu::RenderPassContext::uploads(self)
+    }
     fn gpu_context(&self) -> &GpuContext {
         nara_render_core::gpu::RenderPassContext::gpu_context(self)
     }
@@ -560,21 +604,16 @@ pub(super) struct FoliageTrailShared {
     ranked_interactors: Vec<RankedInteractor>,
     interactors: Vec<TrailInteractor>,
     ring_keys: Vec<TrailRingKey>,
+    candidates: Vec<(f64, RenderViewId, usize, usize, usize)>,
     extractions_since_trim: u32,
     interactor_stats: WorldBudgetCount3d,
     fallback: Option<TrailFallbackTexture>,
     gpu: Option<TrailGpuState>,
-    next_generation: u64,
 }
 
 impl FoliageTrailShared {
     pub(super) const fn interactor_stats(&self) -> WorldBudgetCount3d {
         self.interactor_stats
-    }
-
-    fn allocate_generation(&mut self) -> u64 {
-        self.next_generation = self.next_generation.saturating_add(1).max(1);
-        self.next_generation
     }
 
     pub(super) fn supports_gpu_trail(&self) -> bool {
@@ -602,6 +641,7 @@ impl FoliageTrailShared {
         self.ranked_interactors.clear();
         self.interactors.clear();
         self.ring_keys.clear();
+        self.candidates.clear();
     }
 
     // Keep capacity through ordinary fluctuations. After a spike, inspect the previous
@@ -675,7 +715,7 @@ impl FoliageTrailShared {
                 frame.views().iter().map(move |view| (target, view.id))
             }));
         }
-        for (&key, ring) in &gpu.rings {
+        for (&key, ring) in gpu.rings.iter() {
             let dead_camera = world.get_entity(ring.usage.camera).is_err();
             let dead_field = world.get_entity(key.field).is_err();
             let target_retained =
@@ -789,15 +829,6 @@ impl FoliageTrailShared {
             };
             let frame = frames[frame_index];
             let view = &frame.views()[index];
-            let mut visible_trail_fields = self
-                .trail_fields
-                .iter()
-                .map(|&i| &fields[i])
-                .filter(|field| mask.sees(field.surface.entity, field.layers))
-                .peekable();
-            if visible_trail_fields.peek().is_none() {
-                continue;
-            }
 
             let origin_exempt = is_origin_exempt(world, view.camera_entity);
             self.view_sources.insert(
@@ -819,91 +850,155 @@ impl FoliageTrailShared {
                 f64::from(eye_local.y) + frame_offset[1],
                 f64::from(eye_local.z) + frame_offset[2],
             ];
+            for &field_index in &self.trail_fields {
+                let field = &fields[field_index];
+                if !mask.sees(field.surface.entity, field.layers) {
+                    continue;
+                }
+                let offset = if is_origin_exempt(world, field.surface.entity) {
+                    [0.; 3]
+                } else {
+                    world_origin.accumulated_offset
+                };
+                if let Some(distance) = coverage_distance(field, mask.layers(), world_eye, offset) {
+                    self.candidates
+                        .push((distance, id, frame_index, index, field_index));
+                }
+            }
+        }
+        self.candidates.sort_unstable_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then(a.1.cmp(&b.1))
+                .then(fields[a.4].surface.entity.cmp(&fields[b.4].surface.entity))
+        });
+        let mut remaining = self.gpu.as_ref().map_or(TRAIL_BUDGET, |g| {
+            g.budget.limit().saturating_sub(g.budget.used())
+        });
+        // Rank against the entire budget, including already resident patches. If a
+        // better candidate cannot fit at peak, retire the displaced ring on commit
+        // and admit its replacement once the submission releases the old charge.
+        let mut ranked_bytes = 0;
+        for &(_, id, frame_index, index, field_index) in &self.candidates {
+            let frame = frames[frame_index];
+            let view = &frame.views()[index];
+            let mask = &views[&id];
+            let field = &fields[field_index];
+            let origin_exempt = self.view_sources[&id].origin_exempt;
+            let eye = camera_position(world, view).unwrap_or(Vec3::ZERO);
+            let offset = if origin_exempt {
+                [0.; 3]
+            } else {
+                frame.world_origin_offset()
+            };
+            let world_eye = std::array::from_fn(|i| f64::from(eye[i]) + offset[i]);
             let time = frame
                 .captured_time()
                 .map(|t| t.virtual_time())
                 .or_else(|| world.get_resource::<VirtualTime>().copied())
                 .unwrap_or_default();
 
-            for field in visible_trail_fields {
-                let key = TrailRingKey {
-                    view: view.id,
-                    field: field.surface.entity,
-                    origin_exempt,
-                };
-                if self.plans.contains_key(&key) {
-                    continue;
-                }
-                let settings = &field.surface.component.settings;
-                let extent_m = finite(settings.trail_extent_m, 48.0).clamp(4.0, 512.0);
-                let recovery_seconds =
-                    finite(settings.trail_recovery_seconds, 4.5).clamp(0.05, 3600.0);
-                let texel_size = extent_m / TRAIL_RESOLUTION as f32;
-                let curr_cell = [
-                    (world_eye[0] / f64::from(texel_size)).floor() as i64,
-                    (world_eye[2] / f64::from(texel_size)).floor() as i64,
-                ];
-                let half = i64::from(TRAIL_RESOLUTION / 2);
-                let origin_world_xz = [
-                    (curr_cell[0] - half) as f64 * f64::from(texel_size),
-                    (curr_cell[1] - half) as f64 * f64::from(texel_size),
-                ];
-
-                let existing_snapshot = self
-                    .gpu
-                    .as_ref()
-                    .and_then(|gpu| gpu.rings.get(&key))
-                    .filter(|_| !self.pending_retirements.contains(&key))
-                    .map(TrailRing::snapshot);
-                let step = plan_ring_step(
-                    existing_snapshot,
-                    curr_cell,
-                    extent_m,
-                    recovery_seconds,
-                    time,
-                    world_eye[1],
-                );
-
-                let start = self.interactors.len();
-                if step.stamp_live {
-                    let stats = collect_trail_interactors(
-                        &self.active_samples,
-                        field,
-                        mask.layers(),
-                        world_origin.accumulated_offset,
-                        is_origin_exempt(world, field.surface.entity),
-                        origin_world_xz,
-                        extent_m,
-                        world_eye,
-                        step.next_ref_y,
-                        &mut self.ranked_interactors,
-                        &mut self.interactors,
-                    );
-                    self.interactor_stats.record(stats.submitted, stats.applied);
-                }
-                let interactors = start..self.interactors.len();
-                self.ring_keys.push(key);
-
-                self.plans.insert(
-                    key,
-                    TrailSubmissionPlan {
-                        camera: view.camera_entity,
-                        target: frame.temporal_target(),
-                        stamp: Some(frame.presentation_stamp()),
-                        curr_cell,
-                        origin_world_xz,
-                        extent_m,
-                        texel_size,
-                        elapsed: time.elapsed,
-                        effective_reset: step.effective_reset,
-                        shift: step.shift,
-                        decay: step.decay,
-                        next_pending_decay_dt: step.next_pending_decay_dt,
-                        next_ref_y: step.next_ref_y,
-                        interactors,
-                    },
-                );
+            let key = TrailRingKey {
+                view: view.id,
+                field: field.surface.entity,
+                origin_exempt,
+            };
+            if self.plans.contains_key(&key) {
+                continue;
             }
+            let settings = &field.surface.component.settings;
+            let extent_m = finite(settings.trail_extent_m, 48.0).clamp(4.0, 512.0);
+            let recovery_seconds = finite(settings.trail_recovery_seconds, 4.5).clamp(0.05, 3600.0);
+            let texel_size = extent_m / TRAIL_RESOLUTION as f32;
+            let curr_cell = [
+                (world_eye[0] / f64::from(texel_size)).floor() as i64,
+                (world_eye[2] / f64::from(texel_size)).floor() as i64,
+            ];
+            let half = i64::from(TRAIL_RESOLUTION / 2);
+            let origin_world_xz = [
+                (curr_cell[0] - half) as f64 * f64::from(texel_size),
+                (curr_cell[1] - half) as f64 * f64::from(texel_size),
+            ];
+
+            let existing_snapshot = self
+                .gpu
+                .as_ref()
+                .and_then(|gpu| gpu.rings.get(&key))
+                .filter(|_| !self.pending_retirements.contains(&key))
+                .map(TrailRing::snapshot);
+            if ranked_bytes >= TRAIL_BUDGET {
+                if existing_snapshot.is_some() {
+                    self.pending_retirements.insert(key);
+                }
+                continue;
+            }
+            let step = plan_ring_step(
+                existing_snapshot,
+                curr_cell,
+                extent_m,
+                recovery_seconds,
+                time,
+                world_eye[1],
+            );
+
+            let start = self.interactors.len();
+            if step.stamp_live {
+                let stats = collect_trail_interactors(
+                    &self.active_samples,
+                    field,
+                    mask.layers(),
+                    world_origin.accumulated_offset,
+                    is_origin_exempt(world, field.surface.entity),
+                    origin_world_xz,
+                    extent_m,
+                    world_eye,
+                    step.next_ref_y,
+                    &mut self.ranked_interactors,
+                    &mut self.interactors,
+                );
+                self.interactor_stats.record(stats.submitted, stats.applied);
+            }
+            let interactors = start..self.interactors.len();
+            if existing_snapshot.is_some() || !interactors.is_empty() {
+                ranked_bytes += RING_BYTES;
+                if existing_snapshot.is_none() {
+                    if remaining < RING_BYTES {
+                        self.interactors.truncate(start);
+                        continue;
+                    }
+                    remaining -= RING_BYTES;
+                }
+                self.ring_keys.push(key);
+            }
+
+            self.plans.insert(
+                key,
+                TrailSubmissionPlan {
+                    camera: view.camera_entity,
+                    target: frame.temporal_target(),
+                    stamp: Some(frame.presentation_stamp()),
+                    curr_cell,
+                    origin_world_xz,
+                    extent_m,
+                    texel_size,
+                    elapsed: time.elapsed,
+                    effective_reset: step.effective_reset,
+                    shift: step.shift,
+                    decay: step.decay,
+                    next_pending_decay_dt: step.next_pending_decay_dt,
+                    next_ref_y: step.next_ref_y,
+                    interactors,
+                },
+            );
+        }
+        if ranked_bytes > self.ring_keys.len() as u64 * RING_BYTES
+            && let Some(gpu) = &self.gpu
+        {
+            let idle = gpu
+                .rings
+                .iter()
+                .filter(|(key, _)| !self.plans.contains_key(*key))
+                .map(|(&key, ring)| (key, ring.usage.last_used_submission));
+            retire_idle_rings(ranked_bytes, idle, &mut self.pending_retirements);
         }
 
         self.ring_keys
@@ -960,7 +1055,7 @@ impl FoliageTrailShared {
                 .gpu_context()
                 .capabilities()
                 .supports_compute_storage_textures()
-            || self.plans.is_empty()
+            || self.ring_keys.is_empty()
         {
             return Ok(());
         }
@@ -973,34 +1068,37 @@ impl FoliageTrailShared {
                 crate::shader::builtin::FOLIAGE_TRAIL_3D_CS_TRAIL_WORKGROUP_SIZE,
                 0,
             )?;
-            self.gpu = Some(TrailGpuState::new(
-                target.gpu_context(),
-                target.pipeline_cache(),
-            ));
+            self.gpu = Some(TrailGpuState::new(target)?);
         }
         let submission = self.submission;
         for index in 0..self.ring_keys.len() {
             let key = self.ring_keys[index];
-            let needs_new_ring = !self
-                .gpu
-                .as_ref()
-                .expect("trail gpu state initialized")
-                .rings
-                .contains_key(&key);
-            let new_generation = needs_new_ring.then(|| self.allocate_generation());
             let plan = &self.plans[&key];
-            let gpu = self.gpu.as_mut().expect("trail gpu state initialized");
-            let ring = gpu.rings.entry(key).or_insert_with(|| {
-                TrailRing::new(
-                    target.device(),
-                    &gpu.compute_layout,
-                    &gpu.uniform_buffer,
-                    &gpu.interactor_buffer,
-                    new_generation.expect("allocated generation for new ring"),
-                    plan.camera,
-                    plan.target,
-                )
-            });
+            let gpu = self
+                .gpu
+                .as_mut()
+                .ok_or(WgpuRenderError::InvalidTarget("missing trail state"))?;
+            let stamp = plan
+                .stamp
+                .ok_or(WgpuRenderError::InvalidTarget("missing trail stamp"))?;
+            let ring = gpu.rings.try_prepare(
+                key,
+                stamp,
+                |_| true,
+                || {
+                    TrailRing::new(
+                        target,
+                        &gpu.budget,
+                        &gpu.compute_layout,
+                        &gpu.uniform_buffer,
+                        &gpu.interactor_buffer,
+                        plan,
+                    )
+                },
+            )?;
+            for texture in &ring.textures {
+                target.uploads().retain_charge(texture);
+            }
 
             if ring.recorded_submission == Some(submission) {
                 continue;
@@ -1110,11 +1208,11 @@ impl FoliageTrailShared {
 
     pub(super) fn sample_binding_for_field(
         &mut self,
-        gpu_context: &GpuContext,
+        gpu_context: &mut RenderFeature3dPrepare<'_, '_>,
         view_id: RenderViewId,
         field: Entity,
     ) -> TrailSampleBinding {
-        let epoch = gpu_context.epoch();
+        let epoch = gpu_context.epoch;
         let submission = self.submission;
         if !self.storage_unavailable
             && let Some(source) = self.view_sources.get(&view_id)
@@ -1126,13 +1224,14 @@ impl FoliageTrailShared {
                 origin_exempt: source.origin_exempt,
             };
             if !self.pending_retirements.contains(&key)
-                && let Some(ring) = gpu.rings.get(&key)
+                && let Some(ring) = gpu.rings.recording(&key)
                 && (ring.initialized || ring.recorded_submission == Some(submission))
             {
                 let slot = ring.active_slot(submission);
                 return TrailSampleBinding {
                     view: ring.views[slot].clone(),
-                    ring_generation: ring.generation,
+                    // Both slots retire together. Parity selects the actual view.
+                    residency: ring.textures[0].id(),
                     slot_parity: slot,
                     origin_world_xz: ring.active_origin_world_xz(submission),
                     extent_m: ring.active_extent(submission),
@@ -1142,8 +1241,7 @@ impl FoliageTrailShared {
             }
         }
         if self.fallback.as_ref().is_none_or(|fb| fb.epoch != epoch) {
-            let generation = self.allocate_generation();
-            self.fallback = Some(TrailFallbackTexture::new(gpu_context, generation));
+            self.fallback = Some(TrailFallbackTexture::new(gpu_context));
         }
         let fallback = self
             .fallback
@@ -1151,7 +1249,7 @@ impl FoliageTrailShared {
             .expect("fallback trail texture initialized");
         TrailSampleBinding {
             view: fallback.view.clone(),
-            ring_generation: fallback.generation,
+            residency: fallback.residency.id(),
             slot_parity: 0,
             origin_world_xz: [0.0, 0.0],
             extent_m: 0.0,
@@ -1197,8 +1295,9 @@ impl FoliageTrailShared {
             return;
         };
         let submission = self.submission;
-        for ring in gpu.rings.values_mut() {
-            if ring.recorded_submission == Some(submission)
+        for key in &self.ring_keys {
+            if let Some(ring) = gpu.rings.get_mut(key)
+                && ring.recorded_submission == Some(submission)
                 && ring
                     .recorded_by_view
                     .is_some_and(|recorded| frame.views().iter().any(|view| view.id == recorded))
@@ -1213,7 +1312,6 @@ impl FoliageTrailShared {
             }
         }
     }
-
     pub(super) fn finish_submission(&mut self, submitted: bool) {
         let submission = self.submission;
         if self.finished_submission == Some(submission) {
@@ -1227,6 +1325,16 @@ impl FoliageTrailShared {
             self.pending_retirements.clear();
             return;
         };
+        for &key in &self.ring_keys {
+            if let Some(stamp) = self.plans[&key].stamp {
+                let publish = submitted
+                    && gpu
+                        .rings
+                        .recording(&key)
+                        .is_some_and(|ring| ring.recorded_submission == Some(submission));
+                gpu.rings.finish(key, stamp, publish);
+            }
+        }
         for ring in gpu.rings.values_mut() {
             if ring.recorded_submission == Some(submission) {
                 ring.usage
@@ -1253,9 +1361,9 @@ impl FoliageTrailShared {
             }
         }
         if submitted {
-            for key in self.pending_retirements.drain() {
-                gpu.rings.remove(&key);
-            }
+            gpu.rings
+                .retain(|key, _| !self.pending_retirements.contains(key));
+            self.pending_retirements.clear();
         } else {
             self.pending_retirements.clear();
         }
@@ -1434,6 +1542,33 @@ pub(super) fn resolve_trail_decay(
     }
 }
 
+// Rank the closest point of the transformed patch, including rotated height ranges.
+fn coverage_distance(
+    field: &ExtractedField,
+    layers: RenderLayers,
+    eye: [f64; 3],
+    offset: [f64; 3],
+) -> Option<f64> {
+    let hf = field
+        .clipmap(layers)
+        .map_or(&field.surface.component.heightfield, |c| &c.heightfield);
+    let half = hf.size() * 0.5;
+    let (low, high) = hf.height_range();
+    let bounds = nara_core::Aabb3d::new(
+        Vec3::new(-half.x, low, -half.y),
+        Vec3::new(half.x, high, half.y),
+    )?
+    .transformed(field.surface.world_from_local)?;
+    let extent =
+        f64::from(finite(field.surface.component.settings.trail_extent_m, 48.).clamp(4., 512.));
+    let radius = extent * (0.5 + 1. / f64::from(TRAIL_RESOLUTION));
+    let distance = [0, 2].map(|i| {
+        let p = eye[i] - offset[i];
+        (p - p.clamp(f64::from(bounds.min()[i]), f64::from(bounds.max()[i]))).abs()
+    });
+    (distance[0] <= radius && distance[1] <= radius)
+        .then_some(distance[0] * distance[0] + distance[1] * distance[1])
+}
 fn should_stamp_live(
     initialized: bool,
     effective_reset: bool,
@@ -1551,9 +1686,7 @@ fn collect_trail_interactors(
     };
 
     for &(sample, exempt) in samples {
-        if sample.render_layers.is_some_and(|layers| {
-            !view_layers.intersects(layers) || !field.layers.intersects(layers)
-        }) {
+        if !sample.eligible(super::interaction_layers(view_layers, field.layers)) {
             continue;
         }
         let row = sample.row;
@@ -2159,6 +2292,58 @@ mod tests {
     }
 
     #[test]
+    fn split_views_share_one_budget_and_skip_distant_patches() {
+        let SplitViewFixture {
+            mut world,
+            frame,
+            mut fields,
+            views,
+            reflections,
+        } = split_view_fixture();
+        for i in 0..70 {
+            let entity = world.spawn_empty().id();
+            let component = fields[0].surface.component.clone();
+            let x = if i == 0 { 1000. } else { 0. };
+            fields.push(ExtractedField {
+                surface: crate::gpu::Surface::new(
+                    entity,
+                    component,
+                    nara_core::Affine3A::from_translation(Vec3::X * x),
+                )
+                .unwrap(),
+                layers: RenderLayers::DEFAULT,
+                terrain: None,
+            });
+        }
+        let mut shared = FoliageTrailShared::default();
+        shared.extract_submission(
+            &world,
+            &[&frame],
+            &fields,
+            &views,
+            &reflections,
+            Some(frame.presentation_stamp()),
+        );
+        assert_eq!(shared.ring_keys.len() as u64 * RING_BYTES, TRAIL_BUDGET);
+        assert!(
+            !shared
+                .plans
+                .keys()
+                .any(|k| k.field == fields[1].surface.entity)
+        );
+        let [old, recent, retired] = std::array::from_fn(|i| shared.ring_keys[i]);
+        let idle = [(recent, 12), (retired, 5), (old, 7)];
+        let mut pending = HashSet::from([retired]);
+        retire_idle_rings(
+            TRAIL_BUDGET - 2 * RING_BYTES,
+            idle.into_iter(),
+            &mut pending,
+        );
+        assert_eq!(pending, HashSet::from([retired]));
+        retire_idle_rings(TRAIL_BUDGET - RING_BYTES, idle.into_iter(), &mut pending);
+        assert_eq!(pending, HashSet::from([retired, old]));
+    }
+    #[test]
     fn steady_extraction_reuses_scratch_and_disjoint_plan_ranges() {
         let SplitViewFixture {
             world,
@@ -2450,6 +2635,7 @@ mod tests {
         // Both sub-views share `shared_cam` yet get independent plans with distinct eye positions.
         assert_eq!(shared.debug_plan_interactor_count(&key_a), Some(1));
         assert_eq!(shared.debug_plan_interactor_count(&key_b), Some(0));
+        assert!(!shared.ring_keys.contains(&key_b));
         assert_eq!(shared.debug_plan_ref_y(&key_a), Some(3.0));
         assert_eq!(shared.debug_plan_ref_y(&key_b), Some(8.0));
 

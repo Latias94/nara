@@ -772,7 +772,18 @@ fn persistent_trail_stamping_height_filter_decay_pause_rebase_reflection_and_128
         Duration::from_millis(300),
         Duration::from_millis(100),
     );
-    let _stamped_live = render_primary(&mut capture, &world, eye, focus);
+    let stamp_view = make_view_with_id(
+        primary_view_id,
+        primary_img,
+        camera,
+        eye,
+        focus,
+        Color::BLACK,
+        nara_render_core::RenderLayerMask::DEFAULT,
+    );
+    let (_, report) = capture.draw(&world, &[primary_img], &[stamp_view]);
+    assert!(report.work.created_texture_calls >= 2);
+    assert!(report.work.pass_allocation_bytes >= 2 * 256 * 256 * 8);
 
     // Despawn all 128 interactors and advance slightly (50ms) so live vertex interactors = 0.
     for e in swarm {

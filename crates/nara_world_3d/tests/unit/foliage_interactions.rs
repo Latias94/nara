@@ -293,3 +293,38 @@ fn retained_footprints_follow_their_contact_domains_through_paused_rebases() {
         strength > 0.0 && strength < strength_before_pause
     }));
 }
+
+#[test]
+fn stacked_history_is_bounded_and_live_only_skips_history() {
+    let mut world = World::new();
+    let mut trail = FootprintTrail::default();
+    for y in 0..(MAX_HISTORY + 64) {
+        spawn_contact(&mut world, Vec3::Y * (2 * y) as f32, RenderLayers::layer(1));
+    }
+    sample(&mut world, &mut trail, 100, 100);
+    assert!(!trail.footprints.is_empty());
+    assert!(trail.footprints.len() <= MAX_HISTORY);
+    assert_eq!(trail.cells.len(), trail.footprints.len());
+    trail.extract_live(&world);
+    assert!(trail.footprints.is_empty() && trail.cells.is_empty() && trail.last_sample.is_none());
+    assert!(trail.active_count > 0);
+    let field = super::super::interaction_layers(RenderLayers::ALL, RenderLayers::layer(0));
+    for sample in &mut trail.samples {
+        sample.render_layers = Some(RenderLayers::layer(1));
+    }
+    let camera = view(Mat4::IDENTITY);
+    for projection in [None, Some((Mat4::IDENTITY, Vec3::ZERO))] {
+        assert!(
+            trail
+                .select_live_only(&camera, field, projection, 0.)
+                .rows()
+                .is_empty()
+        );
+        assert!(
+            !trail
+                .select_live_only(&camera, RenderLayers::ALL, projection, 0.)
+                .rows()
+                .is_empty()
+        );
+    }
+}

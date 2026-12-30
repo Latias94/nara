@@ -79,6 +79,15 @@ fn gi_reports_missing_features_invalid_ambient_grids_and_capacity() {
 #[ignore = "requires a Vulkan WGPU adapter"]
 fn ddgi_degrades_and_recovers_when_probe_history_cannot_be_reserved() {
     let mut scene = RenderTest::new(|pass| pass.register_feature(RequiredHistories(false)));
+    scene
+        .world
+        .entity_mut(scene.camera)
+        .insert(nara_gi_3d::DdgiVolume3d {
+            enabled: false,
+            ..volume()
+        });
+    scene.draw();
+    assert!(!scene.gi_status().diffuse_probes_active);
     scene.world.entity_mut(scene.camera).insert(volume());
     scene
         .world

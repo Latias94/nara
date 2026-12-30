@@ -18,6 +18,7 @@ fn shared_heightfield_clear_retires_all_buffers_and_is_idempotent() {
         epoch: Some(gpu.epoch()),
         heights: HashMap::from([((0, 1), (Arc::downgrade(&heights), buffer.clone()))]),
         splats: HashMap::from([((0, 1), (Arc::downgrade(&splats), buffer.clone()))]),
+        indexed: HashMap::new(),
         default_splat: Some(buffer),
     })));
     let other_feature = shared.clone();
@@ -32,6 +33,7 @@ fn shared_heightfield_clear_retires_all_buffers_and_is_idempotent() {
 fn assert_cleared(buffers: &SharedHeightfieldBuffers) {
     let cleared = buffers.0.lock().unwrap();
     assert!(cleared.epoch.is_none());
+    assert!(cleared.indexed.is_empty());
     assert!(cleared.heights.is_empty());
     assert!(cleared.splats.is_empty());
     assert!(cleared.default_splat.is_none());

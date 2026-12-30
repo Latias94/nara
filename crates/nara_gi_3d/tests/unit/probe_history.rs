@@ -102,7 +102,7 @@ fn gpu_ddgi_seeds_every_entered_slot_across_signed_scroll_and_full_wrap() {
         wgpu::TextureUsages::TEXTURE_BINDING,
     )
     .create_view(&Default::default());
-    let neutral = ScreenLightingFallbacks::new(device, queue);
+    let neutral = nara_render_3d::ScreenLightingFallbacks::new(device, queue);
     let uniform = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
         size: size_of::<Update>() as u64,

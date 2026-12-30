@@ -2437,3 +2437,122 @@ fn gpu_particles_overlapping_ribbons_replay_bit_exactly_without_steady_allocatio
         }
     }
 }
+
+#[test]
+fn shared_trail_admission_counts_dual_buffers_and_resize_peak() {
+    let full = TrailSize::checked(
+        crate::GpuParticleTrail3d {
+            max_trails: 64,
+            samples_per_trail: 16,
+            ..Default::default()
+        },
+        64,
+        &wgpu::Limits::default(),
+    )
+    .unwrap();
+    let bytes = full.resident_bytes().unwrap();
+    assert_eq!(bytes, 2 * 64 * 16 * 16 + 32 * 64 + 16);
+    let base = EmitterGpu::storage_bytes(64).unwrap();
+    let budget = GpuByteBudget::new(2 * base + bytes + bytes / 2);
+    let previous = budget.reserve(base + bytes).unwrap();
+    let other = budget.reserve(base).unwrap();
+    let lower = full.fit(budget.limit() - budget.used()).unwrap();
+    assert!(lower.count < full.count);
+    let reduced = budget.reserve(lower.resident_bytes().unwrap()).unwrap();
+    assert!(budget.reserve(bytes).is_none());
+    assert_eq!(
+        full.admit(Some(lower), budget.limit() - budget.used()),
+        Some(lower)
+    );
+    drop(previous);
+    assert!(budget.reserve(bytes).is_some());
+    assert_eq!(
+        full.admit(Some(lower), budget.limit() - budget.used()),
+        Some(full)
+    );
+    drop((other, reduced));
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn gpu_particles_alpha_camera_flip_and_dynamic_residency() {
+    let gpu = vulkan_without_bc();
+    let mut scene = BounceScene::new(MsaaSamples::Off, Vec3::ZERO);
+    let mut renderer = particle_renderer(&gpu);
+    let camera = scene.views.as_slice()[0].camera_entity;
+    let w = scene.app.world_mut().unwrap();
+    w.despawn(scene.wall);
+    for (e, z, color) in [
+        (scene.bounce, -1., Color::rgba(1., 0., 0., 0.6)),
+        (scene.through, -2., Color::rgba(0., 0., 1., 0.6)),
+    ] {
+        w.entity_mut(e).insert(Transform::from_xyz(0., 0., z));
+        let mut emitter = w.get_mut::<GpuParticleEmitter3d>(e).unwrap();
+        emitter.blend = VfxBlendMode::Alpha;
+        emitter.initial_velocity = Vec3::ZERO;
+        emitter.collision_camera = None;
+        emitter.start_color = color;
+        emitter.end_color = color;
+        emitter.max_particles = 1;
+    }
+    for index in 0..=1 {
+        if index == 1 {
+            scene.app.world_mut().unwrap().entity_mut(camera).insert(
+                Transform::from_xyz(0., 0., -3.)
+                    .with_rotation(nara_core::Quat::from_rotation_y(std::f32::consts::PI)),
+            );
+        }
+        let pixels = particle_frame_pixels(&gpu, &mut renderer, &mut scene, index);
+        let [red, _, blue, _] = pixels[32 * 64 + 32];
+        assert!(red > 0 && blue > 0);
+        assert_eq!(red > blue, index == 0, "{red} {blue}");
+        if let Some(dir) = std::env::var_os("NARA_TEST_READBACK_DIR") {
+            nara_render_host::write_rgba8_png(
+                std::path::PathBuf::from(dir).join(format!("alpha-{index}.png")),
+                64,
+                64,
+                bytemuck::cast_slice(&pixels),
+            )
+            .unwrap();
+        }
+    }
+    for i in 2..=4 {
+        let w = scene.app.world_mut().unwrap();
+        if i == 2 {
+            w.entity_mut(scene.bounce)
+                .insert(crate::GpuParticleTrail3d {
+                    max_trails: 1,
+                    samples_per_trail: 4,
+                    ..Default::default()
+                });
+        }
+        if i < 4 {
+            w.insert_resource(StaticSdfVolume3d {
+                dimensions: [4; 3],
+                samples: vec![i as u16; 64].into(),
+                world_to_uv: Mat4::IDENTITY,
+            });
+        }
+        let packet = scene.frame(i, false);
+        let out = renderer
+            .render_frame(scene.app.world(), &packet, &[])
+            .unwrap();
+        if let Some(work) = out.report.resource_work() {
+            assert!(work.issued_buffer_write_calls > 0);
+            if i == 2 {
+                assert!(work.pass_allocation_bytes >= 176);
+            }
+            assert_eq!(work.issued_texture_write_calls, u64::from(i < 4));
+        }
+    }
+    let w = scene.app.world_mut().unwrap();
+    let id = scene.bounce;
+    w.entity_mut(id).insert(InheritedVisibility::HIDDEN);
+    assert_eq!(pool_policy(w, id, 120), Some(true));
+    assert_eq!(pool_policy(w, id, 121), None);
+    w.entity_mut(id).remove::<crate::GpuParticleTrail3d>();
+    assert_eq!(pool_policy(w, id, 1), Some(false));
+    w.get_mut::<GpuParticleEmitter3d>(id).unwrap().max_particles = 0;
+    assert_eq!(pool_policy(w, id, 1), None);
+}

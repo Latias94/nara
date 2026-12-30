@@ -28,7 +28,7 @@ struct Footprint {
 #[derive(Default)]
 pub(super) struct FootprintTrail {
     footprints: Vec<Footprint>,
-    cells: HashMap<[i64; 2], usize>,
+    cells: HashMap<[i64; 3], usize>,
     samples: Vec<WorldInteractorSample>,
     active_count: usize,
     order: u64,
@@ -81,6 +81,15 @@ impl FootprintTrail {
         selection
     }
 
+    pub(super) fn extract_live(&mut self, world: &World) {
+        self.samples.clear();
+        self.samples
+            .extend(world_interactor_samples(world).filter(|s| s.row.velocity_strength[3] > 0.0));
+        self.active_count = self.samples.len();
+        self.footprints.clear();
+        self.cells.clear();
+        self.last_sample = None;
+    }
     pub(super) fn extract(&mut self, world: &World, time: VirtualTime) {
         let elapsed = time.elapsed;
         let previous = self
@@ -127,7 +136,7 @@ impl FootprintTrail {
         for sample in
             world_interactor_samples(world).filter(|sample| sample.row.velocity_strength[3] > 0.0)
         {
-            if stamp_contacts {
+            if stamp_contacts && self.samples.len() < MAX_HISTORY {
                 let exempt_root =
                     if hierarchy_into(world, sample.entity, &mut self.contact_ancestry) {
                         self.contact_ancestry
@@ -167,25 +176,33 @@ impl FootprintTrail {
         let center = Vec3::from_slice(&row.position_radius);
         let axis = Vec4::from_array(row.axis_half_height);
         let spacing = (0.45 * (row.position_radius[3] + row.params[0])).clamp(0.12, 1.0);
-        let [x, z] = cell(center);
+        let [x, y, z] = cell(center);
         let mut nearby: Option<usize> = None;
         for x in x.saturating_sub(1)..=x.saturating_add(1) {
-            for z in z.saturating_sub(1)..=z.saturating_add(1) {
-                let mut next = self.cells.get(&[x, z]).copied();
-                while let Some(index) = next {
-                    let previous = &self.footprints[index];
-                    next = previous.next_in_cell;
-                    let old_center = Vec3::from_slice(&previous.sample.row.position_radius);
-                    let old_axis = Vec4::from_array(previous.sample.row.axis_half_height);
-                    if exempt_root == previous.exempt_root
-                        && sample.render_layers == previous.sample.render_layers
-                        && nearby.is_none_or(|other| self.footprints[other].order < previous.order)
-                        && center.distance_squared(old_center) <= spacing * spacing
-                        && (axis.w - old_axis.w).abs() <= spacing
-                        && (axis.w + old_axis.w < spacing
-                            || axis.truncate().dot(old_axis.truncate()).abs() > 0.85)
-                    {
-                        nearby = Some(index);
+            for y in y.saturating_sub(1)..=y.saturating_add(1) {
+                for z in z.saturating_sub(1)..=z.saturating_add(1) {
+                    let mut next = self.cells.get(&[x, y, z]).copied();
+                    let mut visited = 0;
+                    while let Some(index) = next {
+                        if visited == MAX_CELL_VISITS {
+                            break;
+                        }
+                        visited += 1;
+                        let previous = &self.footprints[index];
+                        next = previous.next_in_cell;
+                        let old_center = Vec3::from_slice(&previous.sample.row.position_radius);
+                        let old_axis = Vec4::from_array(previous.sample.row.axis_half_height);
+                        if exempt_root == previous.exempt_root
+                            && sample.render_layers == previous.sample.render_layers
+                            && nearby
+                                .is_none_or(|other| self.footprints[other].order < previous.order)
+                            && center.distance_squared(old_center) <= spacing * spacing
+                            && (axis.w - old_axis.w).abs() <= spacing
+                            && (axis.w + old_axis.w < spacing
+                                || axis.truncate().dot(old_axis.truncate()).abs() > 0.85)
+                        {
+                            nearby = Some(index);
+                        }
                     }
                 }
             }
@@ -199,7 +216,10 @@ impl FootprintTrail {
             footprint.last_contact = time;
             footprint.order = self.order;
         } else {
-            let head = self.cells.insert([x, z], self.footprints.len());
+            if self.footprints.len() >= MAX_HISTORY {
+                return;
+            }
+            let head = self.cells.insert([x, y, z], self.footprints.len());
             self.footprints.push(Footprint {
                 sample,
                 exempt_root,
@@ -211,8 +231,10 @@ impl FootprintTrail {
     }
 }
 
-fn cell(center: Vec3) -> [i64; 2] {
-    [center.x.floor() as i64, center.z.floor() as i64]
+const MAX_HISTORY: usize = 8192;
+const MAX_CELL_VISITS: usize = 16;
+fn cell(center: Vec3) -> [i64; 3] {
+    center.floor().to_array().map(|v| v as i64)
 }
 
 #[cfg(test)]

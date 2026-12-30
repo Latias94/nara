@@ -755,11 +755,29 @@ fn authored_decal_hydrates_projector_and_updates_coverage() {
     );
 }
 
+fn publish_fixture<T: nara_asset::Asset>(
+    world: &mut World,
+    handle: nara_asset::Handle<T>,
+    value: T,
+) {
+    let mut states = world.remove_resource::<nara_asset::AssetStates>().unwrap();
+    world
+        .resource_mut::<nara_asset::Assets<T>>()
+        .commit_loaded(
+            handle,
+            value,
+            &mut states,
+            &mut nara_asset::AssetEvents::new(),
+        )
+        .unwrap();
+    world.insert_resource(states);
+}
+
 #[test]
 fn authored_effect_edits_keep_live_particles_and_points_and_reload_the_mesh() {
     use std::sync::Arc;
 
-    use nara_asset::{AssetPlugin, AssetProductRef, AssetServer, AssetSnapshots, Assets};
+    use nara_asset::{AssetPlugin, AssetProductRef, AssetServer, AssetSnapshots};
     use nara_scene::components::{ParticleEmitter3dSource, Trail3dSource};
 
     let mut app = App::new();
@@ -771,7 +789,8 @@ fn authored_effect_edits_keep_live_particles_and_points_and_reload_the_mesh() {
         .resource_mut::<AssetServer>()
         .reserve_product::<MeshAsset>(mesh)
         .unwrap();
-    world.resource_mut::<Assets<MeshAsset>>().insert(
+    publish_fixture(
+        world,
         mesh_handle,
         MeshAsset::new(
             vec![Vec3::ZERO, Vec3::X, Vec3::Y],
@@ -811,9 +830,7 @@ fn authored_effect_edits_keep_live_particles_and_points_and_reload_the_mesh() {
         world.get::<ParticleEmitter3d>(root).unwrap().live_count(),
         2
     );
-    world
-        .resource_mut::<Assets<MeshAsset>>()
-        .insert(mesh_handle, original.as_ref().clone());
+    publish_fixture(world, mesh_handle, original.as_ref().clone());
     crate::authored::hydrate(world, &mut snapshots);
     let ParticleShape3d::Mesh(mesh) = &world.get::<ParticleEmitter3d>(root).unwrap().settings.shape
     else {
@@ -1029,7 +1046,7 @@ fn blade_sampling_cuts_invalid_teleported_paused_and_rebound_sockets() {
 #[test]
 fn nvfx_hydration_is_atomic_and_reuses_the_running_stream() {
     use nara_asset::{
-        AssetPlugin, AssetProductRef, AssetServer, Assets, VfxEffect3dAsset, VfxEffect3dDescriptor,
+        AssetPlugin, AssetProductRef, AssetServer, VfxEffect3dAsset, VfxEffect3dDescriptor,
         VfxEmitterDef3d, VfxParameterDecl3d, VfxParameterValue3d,
     };
     use nara_scene::components::VfxEffect3dSource;
@@ -1052,8 +1069,7 @@ fn nvfx_hydration_is_atomic_and_reuses_the_running_stream() {
     })
     .unwrap();
     let bytes = asset.encode_cooked().unwrap();
-    w.resource_mut::<Assets<VfxEffect3dAsset>>()
-        .insert(handle, VfxEffect3dAsset::from_cooked(&bytes).unwrap());
+    publish_fixture(w, handle, VfxEffect3dAsset::from_cooked(&bytes).unwrap());
     let owner = w
         .spawn(VfxEffect3dSource {
             effect,
@@ -1090,9 +1106,36 @@ fn nvfx_hydration_is_atomic_and_reuses_the_running_stream() {
                 .generation(nara_render_data::GpuParticleDimension::ThreeD)
         ));
     }
+    w.get_mut::<VfxEffect3dSource>(owner)
+        .unwrap()
+        .parameter_overrides
+        .clear();
+    let mut damaged = child;
+    for playing in [false, true] {
+        if playing {
+            w.entity_mut(damaged)
+                .remove::<nara_render_data_3d::gpu_particles3d::GpuParticleSpawnClock>();
+            publish_fixture(w, handle, VfxEffect3dAsset::from_cooked(&bytes).unwrap());
+        } else {
+            w.entity_mut(damaged).remove::<GpuParticlePlayback>();
+        }
+        w.get_mut::<VfxEffect3dSource>(owner).unwrap().playing = playing;
+        crate::effect::sync(w, &mut scratch, &mut None, &mut Default::default());
+        assert!(w.get_entity(damaged).is_err());
+        damaged = w.get::<crate::VfxEffect3dInstance>(owner).unwrap().emitters[0];
+        assert_eq!(
+            w.get::<GpuParticlePlayback>(damaged).unwrap().is_playing(),
+            playing
+        );
+        assert!(
+            w.get::<nara_render_data_3d::gpu_particles3d::GpuParticleSpawnClock>(damaged)
+                .is_some()
+        );
+    }
     w.entity_mut(owner).remove::<VfxEffect3dSource>();
     crate::effect::sync(w, &mut scratch, &mut None, &mut Default::default());
     assert!(w.get_entity(child).is_err());
+    assert!(w.get_entity(damaged).is_err());
 }
 
 #[test]
@@ -1353,7 +1396,7 @@ fn camera_hydration_releases_only_its_own_binding() {
 
 #[test]
 fn nvfx_switch_restarts_and_removed_instance_reaps_the_entire_old_family() {
-    use nara_asset::{AssetPlugin, AssetProductRef, AssetServer, Assets, vfx::*};
+    use nara_asset::{AssetPlugin, AssetProductRef, AssetServer, vfx::*};
     use nara_render_data_3d::gpu_particles3d::GpuParticleSpawnClock;
     use nara_scene::components::VfxEffect3dSource;
     let mut app = App::new();
@@ -1392,7 +1435,8 @@ fn nvfx_switch_restarts_and_removed_instance_reaps_the_entire_old_family() {
                 },
             );
         }
-        w.resource_mut::<Assets<VfxEffect3dAsset>>().insert(
+        publish_fixture(
+            w,
             h,
             VfxEffect3dAsset::new(VfxEffect3dDescriptor {
                 emitters,
@@ -1494,8 +1538,7 @@ fn nvfx_waits_for_both_mesh_and_atlas_and_rejects_baked_overrides() {
             .into(),
         ..Default::default()
     };
-    w.resource_mut::<Assets<VfxEffect3dAsset>>()
-        .insert(h, VfxEffect3dAsset::new(d.clone()).unwrap());
+    publish_fixture(w, h, VfxEffect3dAsset::new(d.clone()).unwrap());
     let id = w
         .spawn(VfxEffect3dSource {
             effect,
@@ -1518,8 +1561,7 @@ fn nvfx_waits_for_both_mesh_and_atlas_and_rejects_baked_overrides() {
         texture: Some(atlas),
         ..Default::default()
     });
-    w.resource_mut::<Assets<VfxEffect3dAsset>>()
-        .insert(h, VfxEffect3dAsset::new(d).unwrap());
+    publish_fixture(w, h, VfxEffect3dAsset::new(d).unwrap());
     for step in 0..3 {
         sync(w);
         let live = w.get::<crate::VfxEffect3dInstance>(id).unwrap();
@@ -1530,7 +1572,8 @@ fn nvfx_waits_for_both_mesh_and_atlas_and_rejects_baked_overrides() {
             11.
         );
         if step == 0 {
-            w.resource_mut::<Assets<MeshAsset>>().insert(
+            publish_fixture(
+                w,
                 mh,
                 MeshAsset::new(
                     vec![Vec3::ZERO, Vec3::X, Vec3::Y],
@@ -1541,7 +1584,8 @@ fn nvfx_waits_for_both_mesh_and_atlas_and_rejects_baked_overrides() {
             );
         }
         if step == 1 {
-            w.resource_mut::<Assets<ImageAsset>>().insert(
+            publish_fixture(
+                w,
                 ah,
                 ImageAsset::new(
                     ImageExtent::new(1, 1),
@@ -1558,7 +1602,7 @@ fn nvfx_waits_for_both_mesh_and_atlas_and_rejects_baked_overrides() {
                 (live.digest, live.emitters.as_slice()),
                 (digest, [child].as_slice())
             );
-            w.resource_mut::<Assets<MeshAsset>>().insert(mh, saved);
+            publish_fixture(w, mh, saved);
             w.get_mut::<VfxEffect3dSource>(id)
                 .unwrap()
                 .parameter_overrides
@@ -1573,7 +1617,7 @@ fn nvfx_waits_for_both_mesh_and_atlas_and_rejects_baked_overrides() {
         .parameter_overrides
         .clear();
     // A failed refresh still exposes its previous value. It must not publish a new family.
-    let mut states = nara_asset::AssetStates::new();
+    let mut states = w.remove_resource::<nara_asset::AssetStates>().unwrap();
     let mut events = nara_asset::AssetEvents::new();
     let mut images = w.resource_mut::<Assets<ImageAsset>>();
     let image = images.remove(ah).unwrap();

@@ -84,6 +84,10 @@ fn virtual_history(hit: ReflectionHit, origin: vec3f, normal: vec3f, reflection:
     return vec4f(mix(color, bounded, weight) * reflection.a, reflection.a);
 }
 
+fn signed_confidence(weight: f32, roughness: f32) -> f32 {
+    return select(-weight, weight, roughness <= 0.28);
+}
+
 fn reflect_scene(pixel: vec2f, z: f32, surface: vec4f) -> vec4f {
     let texel = clamp_pixel(vec2i(pixel));
 
@@ -102,12 +106,12 @@ fn reflect_scene(pixel: vec2f, z: f32, surface: vec4f) -> vec4f {
         let right = trace_reflection(pixel, origin, incident, normalize(normal + spread));
         reflection = 0.5 * reflection + 0.25 * (left.color + right.color);
     }
-    if surface.w < 0.28 {
+    if surface.w <= 0.28 {
         reflection = virtual_history(hit, origin, normal, reflection);
     }
     // Rough hits are consumed by this frame only. Negative confidence marks
     // them invalid for the next frame's glossy reprojection.
-    return vec4f(reflection.rgb, select(-reflection.a, reflection.a, surface.w < 0.28));
+    return vec4f(reflection.rgb, signed_confidence(reflection.a, surface.w));
 }
 
 fn trace_reflection(pixel: vec2f, origin: vec3f, incident: vec3f, normal: vec3f) -> ReflectionHit {

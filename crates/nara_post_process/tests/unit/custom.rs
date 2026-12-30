@@ -144,4 +144,91 @@ fn failed_plans_age_without_recording_and_have_a_hard_capacity() {
         WgpuRenderError::Capacity(_)
     ));
     assert_eq!(pass.programs.borrow().len(), MAX_MATERIAL_PROGRAMS);
+
+    #[derive(Component)]
+    struct AssetTint(Handle<PostProcessShaderAsset>);
+    impl FullscreenMaterial for AssetTint {
+        const STAGE: PostProcessStage = PostProcessStage::AfterView;
+        const SHADER: FullscreenShader = FullscreenShader::Asset;
+        type Uniform = [f32; 4];
+        fn uniform(&self) -> Self::Uniform {
+            [1.; 4]
+        }
+        fn shader_asset(&self) -> Option<Handle<PostProcessShaderAsset>> {
+            Some(self.0)
+        }
+    }
+    let mut typed = MaterialPass::typed::<AssetTint>().unwrap();
+    world.entity_mut(camera).insert(AssetTint(shader));
+    let plan = |pass: &MaterialPass, world: &World, view: &ExtractedView| {
+        pass.plan_view_with_gpu(
+            world,
+            &frame,
+            target,
+            &gpu,
+            PostProcessInvocation {
+                view: Some(view),
+                index: 0,
+            },
+        )
+        .unwrap()
+    };
+    typed.begin_planning();
+    for _ in 0..MAX_MATERIAL_PROGRAMS {
+        view.id = RenderViewId::try_acquire().unwrap();
+        assert!(plan(&typed, &world, &view).is_some());
+    }
+    assert_eq!(typed.compiled.borrow().len(), 1);
+    world.entity_mut(camera).remove::<AssetTint>();
+    typed.begin_planning();
+    assert!(plan(&typed, &world, &view).is_none());
+    world.entity_mut(camera).insert(AssetTint(shader));
+    view.id = RenderViewId::try_acquire().unwrap();
+    assert!(plan(&typed, &world, &view).is_some());
+    let changed = SHADER
+        .replace("color: vec4f", "color: vec4u")
+        .replace("* tint.color", "* vec4f(tint.color)");
+    // Integer vectors are rejected by the asset importer before PSO planning.
+    let rejection = PostProcessShaderAsset::from_wgsl(&changed)
+        .err()
+        .unwrap()
+        .to_string();
+    let mut states = nara_asset::AssetStates::new();
+    let mut events = nara_asset::AssetEvents::new();
+    let mut assets = world.resource_mut::<Assets<PostProcessShaderAsset>>();
+    assets
+        .commit_loaded(
+            shader,
+            PostProcessShaderAsset::from_wgsl(SHADER).unwrap(),
+            &mut states,
+            &mut events,
+        )
+        .unwrap();
+    assets
+        .record_reload_failure(shader, &mut states, &mut events, rejection.clone())
+        .unwrap();
+    world.insert_resource(states);
+    typed.begin_planning();
+    assert!(plan(&typed, &world, &view).is_some());
+    assert!(
+        matches!(&typed.errors.borrow()[0].error, WgpuRenderError::Validation(message) if message == &rejection)
+    );
+    // A supported replacement with identical size must also fail the pinned ABI.
+    let changed = SHADER
+        .replace("color: vec4f", "r: u32, g: u32, b: u32, a: u32")
+        .replace(
+            "* tint.color",
+            "* vec4f(vec4u(tint.r,tint.g,tint.b,tint.a))",
+        );
+    let replacement = PostProcessShaderAsset::from_wgsl(&changed).unwrap();
+    assert_eq!(replacement.parameter_layout().unwrap().byte_size(), 16);
+    world
+        .resource_mut::<Assets<PostProcessShaderAsset>>()
+        .insert(shader, replacement);
+    typed.begin_planning();
+    assert!(plan(&typed, &world, &view).is_some());
+    assert!(
+        matches!(&typed.errors.borrow()[0].error,WgpuRenderError::Validation(message) if message.contains("binding 2"))
+    );
+    assert_eq!(typed.compiled.borrow().len(), 1);
 }

@@ -160,32 +160,50 @@ impl TerrainGpu {
         }
     }
 
+    fn ensure_uniforms(
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        slot: &mut Option<nara_render_core::gpu::ResidentBuffer>,
+        label: &'static str,
+        size: u64,
+    ) -> Result<(wgpu::Buffer, bool), WgpuRenderError> {
+        if size > u64::from(u32::MAX) {
+            return Err(WgpuRenderError::Capacity(label));
+        }
+        let resident = match slot {
+            Some(resident) => resident,
+            None => slot.insert(nara_render_core::gpu::ResidentBuffer::new(
+                label,
+                wgpu::BufferUsages::UNIFORM,
+            )?),
+        };
+        let stamp = gpu.frame_packet().presentation_stamp();
+        let grew = resident.stage_capacity(&mut gpu.uploads(), stamp, size, None)?;
+        // Uniform scratch is filled by ordered encoder copies before each draw.
+        if grew {
+            resident.finish_staged(stamp, true, None, |_| {});
+        }
+        Ok((
+            resident
+                .buffer()
+                .ok_or(WgpuRenderError::Capacity(label))?
+                .clone(),
+            grew,
+        ))
+    }
+
     pub(super) fn upload_uniforms(
         &mut self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         bytes: &[u8],
     ) -> Result<wgpu::Buffer, WgpuRenderError> {
         let size = bytes.len() as u64;
-        let limit = gpu.device().limits().max_buffer_size;
-        if size > limit.min(u64::from(u32::MAX)) {
-            return Err(WgpuRenderError::Capacity("terrain uniforms"));
+        let (uniforms, grew) =
+            Self::ensure_uniforms(gpu, &mut self.uniforms, "nara_terrain3d_uniforms", size)?;
+        if grew {
+            self.bindings.clear();
         }
         let source =
             gpu.upload_buffer("nara_terrain3d_upload", wgpu::BufferUsages::COPY_SRC, bytes)?;
-        let uniforms = match &self.uniforms {
-            Some(buffer) if buffer.size() >= size => buffer.clone(),
-            _ => {
-                let buffer = gpu.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("nara_terrain3d_uniforms"),
-                    size: size.next_power_of_two().min(limit),
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-                self.uniforms = Some(buffer.clone());
-                self.bindings.clear();
-                buffer
-            }
-        };
         // Keep view and cascade writes ordered with their draws while sharing the bind groups.
         gpu.encoder()
             .copy_buffer_to_buffer(&source, 0, &uniforms, 0, size);
@@ -198,24 +216,12 @@ impl TerrainGpu {
         bytes: &[u8],
         append_from: usize,
     ) -> Result<(wgpu::Buffer, bool), WgpuRenderError> {
-        let size = bytes.len() as u64;
-        let limit = gpu.device().limits().max_buffer_size;
-        if size > limit.min(u64::from(u32::MAX)) {
-            return Err(WgpuRenderError::Capacity("terrain local shadow uniforms"));
-        }
-        let (uniforms, reallocated) = match &self.local_shadow_uniforms {
-            Some(buffer) if buffer.size() >= size => (buffer.clone(), false),
-            _ => {
-                let buffer = gpu.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("nara_terrain3d_local_shadow_uniforms"),
-                    size: size.next_power_of_two().min(limit),
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
-                self.local_shadow_uniforms = Some(buffer.clone());
-                (buffer, true)
-            }
-        };
+        let (uniforms, reallocated) = Self::ensure_uniforms(
+            gpu,
+            &mut self.local_shadow_uniforms,
+            "nara_terrain3d_local_shadow_uniforms",
+            bytes.len() as u64,
+        )?;
         let (offset, slice) = if reallocated {
             (0u64, bytes)
         } else {
@@ -271,11 +277,12 @@ impl TerrainGpu {
     pub(super) fn material_splat(
         &mut self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        shared: &SharedHeightfieldBuffers,
         entity: Entity,
         snapshot: &Arc<Terrain3d>,
         source: &TerrainMaterialSplat3d,
     ) -> Result<wgpu::Buffer, WgpuRenderError> {
-        if let Some((cached, buffer)) = self.material_splats.get_mut(&entity) {
+        if let Some((cached, _, buffer)) = self.material_splats.get_mut(&entity) {
             if Arc::ptr_eq(cached, snapshot) {
                 return Ok(buffer.clone());
             }
@@ -285,14 +292,10 @@ impl TerrainGpu {
                 return Ok(buffer.clone());
             }
         }
-        let buffer = immutable_buffer(
-            gpu,
-            "nara_terrain3d_material_splats",
-            wgpu::BufferUsages::STORAGE,
-            bytemuck::cast_slice(&source.texels.0),
-        )?;
+        let source = Arc::new(source.clone());
+        let buffer = shared.indexed(gpu, entity, &source)?;
         self.material_splats
-            .insert(entity, (Arc::clone(snapshot), buffer.clone()));
+            .insert(entity, (Arc::clone(snapshot), source, buffer.clone()));
         Ok(buffer)
     }
 

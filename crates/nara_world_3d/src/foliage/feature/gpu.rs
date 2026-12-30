@@ -416,7 +416,11 @@ impl FoliageUniform {
                 finite(field.settings.blade_width, 0.07).clamp(0.002, 16.0),
                 minimum_height,
                 finite(field.settings.blade_height_max, 0.85).clamp(minimum_height, 64.0),
-                limits.field_capacity(&field.settings, distance, spacing) as f32,
+                clipped_capacity(
+                    limits.field_capacity(&field.settings, distance, spacing),
+                    x.count,
+                    z.count,
+                )? as f32,
             ],
             wind: [
                 direction.x,
@@ -678,10 +682,26 @@ struct IndexedTerrainSplatBuffer {
     buffer: wgpu::Buffer,
     last_used: u64,
 }
+fn clipped_capacity(limit: u32, x: u32, z: u32) -> Option<u32> {
+    Some(limit.min(x.checked_mul(z)?))
+}
+
+// Keep small patches exact. Larger allocations grow in eight tiers per octave;
+// the shader still caps output at the exact clipped candidate count.
+fn blade_capacity_tier(count: u32, limit: u32) -> u32 {
+    if count < 256 {
+        return count.min(limit);
+    }
+    let step = 1 << (count.ilog2() - 3);
+    count
+        .checked_next_multiple_of(step)
+        .unwrap_or(limit)
+        .min(limit)
+}
 
 struct Slot {
     parameters: wgpu::Buffer,
-    blades: wgpu::Buffer,
+    blades: nara_render_core::gpu::ResidentBuffer,
     indirect: wgpu::Buffer,
     render: wgpu::BindGroup,
     cull: Option<(([HeightfieldKey; 2], TerrainSplatKey), wgpu::BindGroup)>,
@@ -704,7 +724,7 @@ impl Slot {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let blades = blade_buffer(gpu, capacity);
+        let blades = blade_buffer(gpu, capacity)?;
         let indirect = immutable_buffer(
             gpu,
             "nara_foliage3d_indirect",
@@ -717,7 +737,12 @@ impl Slot {
             gpu.device(),
             "nara_foliage3d_draw",
             layout,
-            [&parameters, &blades],
+            [
+                &parameters,
+                blades
+                    .buffer()
+                    .ok_or(WgpuRenderError::Capacity("foliage blades"))?,
+            ],
         );
         Ok(Self {
             parameters,
@@ -738,8 +763,8 @@ impl Slot {
         layout: &wgpu::BindGroupLayout,
         capacity: u32,
         submission: u64,
-    ) {
-        let resident = (self.blades.size() / BLADE_SIZE) as u32;
+    ) -> Result<(), WgpuRenderError> {
+        let resident = (self.blades.capacity_bytes() / BLADE_SIZE) as u32;
         if submission - self.last_used > 1 || capacity > resident / 2 {
             self.lower_demand = None;
         }
@@ -754,26 +779,43 @@ impl Slot {
             None
         };
         if let Some(replacement) = replacement {
-            self.blades = blade_buffer(gpu, replacement);
+            self.blades = blade_buffer(gpu, replacement)?;
             self.render = bind_buffers(
                 gpu.device(),
                 "nara_foliage3d_draw",
                 layout,
-                [&self.parameters, &self.blades],
+                [
+                    &self.parameters,
+                    self.blades
+                        .buffer()
+                        .ok_or(WgpuRenderError::Capacity("foliage blades"))?,
+                ],
             );
             self.cull = None;
             self.lower_demand = None;
         }
+        Ok(())
     }
 }
 
-fn blade_buffer(gpu: &mut RenderFeature3dPrepare<'_, '_>, capacity: u32) -> wgpu::Buffer {
-    gpu.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("nara_foliage3d_blades"),
-        size: u64::from(capacity) * BLADE_SIZE,
-        usage: wgpu::BufferUsages::STORAGE,
-        mapped_at_creation: false,
-    })
+fn blade_buffer(
+    gpu: &mut RenderFeature3dPrepare<'_, '_>,
+    capacity: u32,
+) -> Result<nara_render_core::gpu::ResidentBuffer, WgpuRenderError> {
+    let mut blades = nara_render_core::gpu::ResidentBuffer::new(
+        "nara_foliage3d_blades",
+        wgpu::BufferUsages::STORAGE,
+    )?
+    .with_growth(nara_render_core::gpu::BufferGrowth::Exact);
+    let stamp = gpu.frame_packet().presentation_stamp();
+    blades.stage_capacity(
+        &mut gpu.uploads(),
+        stamp,
+        u64::from(capacity) * BLADE_SIZE,
+        None,
+    )?;
+    blades.finish_staged(stamp, true, None, |_| {});
+    Ok(blades)
 }
 
 struct CullScratch {
@@ -783,8 +825,8 @@ struct CullScratch {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct MotionGroupKey {
-    live_only: bool,
-    trail_generation: u64,
+    selection: SelectionKey,
+    trail_residency: GpuAllocationId,
 }
 
 struct MotionBindings {
@@ -793,9 +835,10 @@ struct MotionBindings {
     last_used: u64,
 }
 
+type SelectionKey = (bool, nara_render_data::RenderLayers, u32);
+type MotionKey = (RenderViewId, bool, SelectionKey);
 struct ViewMotion {
-    live_interactors: wgpu::Buffer,
-    fallback_interactors: wgpu::Buffer,
+    interactors: wgpu::Buffer,
     bindings: HashMap<MotionGroupKey, MotionBindings>,
     last_used: u64,
 }
@@ -812,7 +855,7 @@ pub(super) struct FoliageGpu {
     trail_sampler: wgpu::Sampler,
     // Shadow cascades share a buffer through ordered encoder copies. The camera retains its
     // rows separately because color reuses the depth prepass's blade data.
-    motion: HashMap<(RenderViewId, bool), ViewMotion>,
+    motion: HashMap<MotionKey, ViewMotion>,
     pipeline_layout: Option<wgpu::PipelineLayout>,
     depth_layout: wgpu::PipelineLayout,
     pub(super) lighting: crate::gpu::WorldLighting,
@@ -1156,35 +1199,21 @@ impl FoliageGpu {
     pub(super) fn prepare_motion_buffers(
         &mut self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
-        view: &RenderFeature3dView<'_>,
-        shadow: bool,
-        live_upload: Option<(&wgpu::Buffer, Range<u64>)>,
-        fallback_upload: Option<(&wgpu::Buffer, Range<u64>)>,
+        key: MotionKey,
+        source: &wgpu::Buffer,
+        range: Range<u64>,
     ) {
-        let motion = self
-            .motion
-            .entry((view.view.id, shadow))
-            .or_insert_with(|| ViewMotion {
-                live_interactors: interactor_buffer(gpu, "nara_foliage3d_interactors_live"),
-                fallback_interactors: interactor_buffer(gpu, "nara_foliage3d_interactors"),
-                bindings: HashMap::new(),
-                last_used: self.submission,
-            });
+        let motion = self.motion.entry(key).or_insert_with(|| ViewMotion {
+            interactors: interactor_buffer(gpu, "nara_foliage3d_interactors"),
+            bindings: HashMap::new(),
+            last_used: self.submission,
+        });
         motion.last_used = self.submission;
-        if let Some((source, range)) = live_upload {
+        if !range.is_empty() {
             gpu.encoder().copy_buffer_to_buffer(
                 source,
                 range.start,
-                &motion.live_interactors,
-                0,
-                range.end - range.start,
-            );
-        }
-        if let Some((source, range)) = fallback_upload {
-            gpu.encoder().copy_buffer_to_buffer(
-                source,
-                range.start,
-                &motion.fallback_interactors,
+                &motion.interactors,
                 0,
                 range.end - range.start,
             );
@@ -1194,27 +1223,21 @@ impl FoliageGpu {
     pub(super) fn prepare_motion_binding(
         &mut self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
-        view: &RenderFeature3dView<'_>,
-        shadow: bool,
+        motion_key: MotionKey,
         wind: &nara_render_3d::WindField3d,
-        live_only: bool,
         trail: &TrailSampleBinding,
     ) -> (MotionGroupKey, usize, wgpu::BindGroup) {
         let motion = self
             .motion
-            .get_mut(&(view.view.id, shadow))
+            .get_mut(&motion_key)
             .expect("view motion buffers prepared");
         motion.last_used = self.submission;
         let key = MotionGroupKey {
-            live_only,
-            trail_generation: trail.ring_generation,
+            selection: motion_key.2,
+            trail_residency: trail.residency,
         };
         let parity = trail.slot_parity & 1;
-        let interactors = if live_only {
-            &motion.live_interactors
-        } else {
-            &motion.fallback_interactors
-        };
+        let interactors = &motion.interactors;
         let entry = motion
             .bindings
             .entry(key)
@@ -1282,9 +1305,9 @@ impl FoliageGpu {
 
     pub(super) fn prune_bindings(&mut self) {
         for motion in self.motion.values_mut() {
-            motion
-                .bindings
-                .retain(|_, bindings| bindings.noise_residency.is_live());
+            motion.bindings.retain(|key, bindings| {
+                bindings.noise_residency.is_live() && key.trail_residency.is_live()
+            });
         }
         self.fields
             .retain(|_, field| field.source.strong_count() > 0);
@@ -1348,12 +1371,7 @@ impl FoliageGpu {
                 return Ok(TerrainSplatKey::Indexed(entity, cached.revision));
             }
         }
-        let buffer = immutable_buffer(
-            gpu,
-            "nara_foliage3d_terrain_material_splats",
-            wgpu::BufferUsages::STORAGE,
-            bytemuck::cast_slice(&splat.texels.0),
-        )?;
+        let buffer = self.heightfield_buffers.indexed(gpu, entity, splat)?;
         let revision = self.next_splat_revision;
         self.next_splat_revision = self.next_splat_revision.saturating_add(1).max(1);
         self.indexed_splats.insert(
@@ -1422,7 +1440,9 @@ impl FoliageGpu {
         let cache_key = (keys, terrain_splat_key);
 
         let workgroups = uniform.workgroups();
-        let side = Self::blade_limit(gpu.device()).square_side();
+        let limits = Self::blade_limit(gpu.device());
+        let capacity = blade_capacity_tier(capacity, limits.blades);
+        let side = limits.square_side();
         let max_workgroups = (side * side).div_ceil(CULL_LANES);
         if workgroups > max_workgroups {
             return Err(WgpuRenderError::Capacity("nara_foliage3d_scan"));
@@ -1459,7 +1479,7 @@ impl FoliageGpu {
         let slot = &mut self.slots[index];
         slot.needs_coverage = needs_coverage;
         slot.motion = Some(motion);
-        slot.resize_if_needed(gpu, &self.render_layout, capacity, self.submission);
+        slot.resize_if_needed(gpu, &self.render_layout, capacity, self.submission)?;
         gpu.encoder().copy_buffer_to_buffer(
             upload,
             offset,
@@ -1489,7 +1509,7 @@ impl FoliageGpu {
                         &slot.parameters,
                         &self.fields[&height_key].heights,
                         &self.fields[&splat_key].splats,
-                        &slot.blades,
+                        slot.blades.buffer().expect("allocated blade slot"),
                         &slot.indirect,
                         terrain_splat_buffer,
                     ],

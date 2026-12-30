@@ -79,6 +79,42 @@ impl VfxEffect3dInstance {
         self.emitters.get(index).copied()
     }
 }
+#[derive(Debug)]
+enum InvalidGpuChild {
+    Parent,
+    Simulation,
+    Rendering,
+}
+fn gpu_child(
+    world: &World,
+    e: Entity,
+    owner: Entity,
+    definition: &VfxEmitterDef3d,
+) -> Result<(), InvalidGpuChild> {
+    if world.get::<ChildOf>(e).is_none_or(|p| p.parent() != owner) {
+        return Err(InvalidGpuChild::Parent);
+    }
+    if world.get::<GpuParticleEmitter3d>(e).is_none()
+        || world.get::<GpuParticlePlayback>(e).is_none()
+        || world
+            .get::<nara_render_data_3d::gpu_particles3d::GpuParticleSpawnClock>(e)
+            .is_none()
+    {
+        return Err(InvalidGpuChild::Simulation);
+    }
+    if world
+        .get::<nara_scene::spatial::GlobalTransform>(e)
+        .is_none()
+        || world.get::<nara_scene::spatial::Transform>(e).is_none()
+        || world.get::<VfxLighting3d>(e).is_none()
+        || world.get::<crate::VfxBlend3d>(e).is_none()
+        || world.get::<ParticleInteractions3d>(e).is_none()
+        || definition.trail.is_some() != world.get::<GpuParticleTrail3d>(e).is_some()
+    {
+        return Err(InvalidGpuChild::Rendering);
+    }
+    Ok(())
+}
 #[derive(Component, Clone, Copy)]
 #[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
 pub(crate) struct Family {
@@ -233,7 +269,7 @@ pub(crate) fn sync(
                                 world.get::<ParticleEmitter3d>(e).is_some()
                             }
                             VfxSimulationPolicy3d::GpuVisual => {
-                                world.get::<GpuParticleEmitter3d>(e).is_some()
+                                gpu_child(world, e, owner, &i.definition.emitters[idx]).is_ok()
                             }
                         }
                 })
@@ -409,7 +445,7 @@ pub(crate) fn sync(
                     if !reuse {
                         child.insert(ParticleEmitter3d::default());
                     }
-                    let mut p = child.get_mut::<ParticleEmitter3d>().unwrap();
+                    let mut p = child.entry::<ParticleEmitter3d>().or_default().into_mut();
                     p.clock = ParticleClockPolicy3d::FixedDeterministic;
                     p.configure_births(def);
                     p.settings = ParticleSettings3d {
@@ -526,7 +562,7 @@ pub(crate) fn sync(
                     } else {
                         child.remove::<GpuParticleTrail3d>();
                     }
-                    let mut playback = child.get_mut::<GpuParticlePlayback>().unwrap();
+                    let mut playback = child.entry::<GpuParticlePlayback>().or_default().into_mut();
                     if source.playing {
                         playback.play()
                     } else {
