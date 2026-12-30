@@ -265,7 +265,11 @@ fn wall(world: &mut World, art: &Art) -> DemoResult {
         .spawn((
             map,
             live,
-            TilemapOccluder2d::default(),
+            // Three local units expose four bevel texels on the 32-texel ashlar.
+            // Cut back the rounded single-corner mask at the ends of each ledge.
+            TilemapOccluder2d::new()
+                .with_inset(3.0)
+                .with_corner_chamfer(11.0),
             Emissive2d {
                 color: Color::rgb(0.49, 0.8, 0.21),
                 intensity: 0.65,

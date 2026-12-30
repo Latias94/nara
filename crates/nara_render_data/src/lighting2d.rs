@@ -866,7 +866,7 @@ impl Default for LightTransmittance2d {
 }
 
 /// Enables runtime shadow contours from a tilemap's solid collision cells.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Component, Schema)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Component, Schema)]
 #[schema(
     id = "nara.TilemapOccluderSource2d",
     version = 1,
@@ -874,7 +874,16 @@ impl Default for LightTransmittance2d {
     default,
     authoring_initial
 )]
-pub struct TilemapOccluderSource2d;
+pub struct TilemapOccluderSource2d {
+    /// Inward distance in local tilemap units, clamped per exposed edge.
+    /// Shared edges between solid tiles stay flush.
+    #[schema(default = 0.0, range(min_inclusive = 0.0))]
+    pub inset: f32,
+    /// Length cut from each side of a convex outer corner in local tilemap units.
+    /// The 45-degree cut leaves interior and concave corners untouched.
+    #[schema(default = 0.0, range(min_inclusive = 0.0))]
+    pub corner_chamfer: f32,
+}
 
 #[cfg(test)]
 mod tests {

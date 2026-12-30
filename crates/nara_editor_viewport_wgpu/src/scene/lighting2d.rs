@@ -71,16 +71,18 @@ impl Lighting2dRow {
         set_optional(entity, self.emissive);
         set_optional(entity, self.transmittance);
         set_optional(entity, self.raster);
-        let occludes_tiles = self.tilemap_occluder.is_some() && entity.contains::<Tilemap>();
         set_optional(entity, self.tilemap_occluder);
-        match (occludes_tiles, entity.contains::<TilemapOccluder2d>()) {
-            (true, false) => {
-                entity.insert(TilemapOccluder2d::default());
+        if let Some(source) = self
+            .tilemap_occluder
+            .filter(|_| entity.contains::<Tilemap>())
+        {
+            if entity.get::<TilemapOccluder2d>().is_none_or(|current| {
+                current.inset != source.inset || current.corner_chamfer != source.corner_chamfer
+            }) {
+                entity.insert(TilemapOccluder2d::from(source));
             }
-            (false, true) => {
-                entity.remove::<TilemapOccluder2d>();
-            }
-            _ => {}
+        } else if entity.contains::<TilemapOccluder2d>() {
+            entity.remove::<TilemapOccluder2d>();
         }
         set_optional(entity, self.unlit);
         set_optional(entity, self.ambient);
