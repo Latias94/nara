@@ -288,10 +288,6 @@ impl<S: Ord> ActiveShapePairs<S> {
         &self.0
     }
 
-    pub fn map_mut(&mut self) -> &mut BTreeMap<(Entity, Entity, bool), BTreeSet<S>> {
-        &mut self.0
-    }
-
     #[must_use]
     pub fn len(&self) -> usize {
         self.0.len()

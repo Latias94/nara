@@ -178,12 +178,7 @@ impl BaryxWorld2d {
             }
             RigidBodyMode::Dynamic => BodyType::Dynamic,
         };
-        input.dynamics.validate().map_err(|error| match error {
-            PhysicsError2d::InvalidForce | PhysicsError2d::InvalidImpulse => {
-                BodySyncError::RolledBack(error)
-            }
-            _ => BodySyncError::Invalid(error),
-        })?;
+        input.dynamics.validate()?;
         let dominance = input.dynamics.dominance_or_default().0;
         if dominance != 0 {
             return Err(BodySyncError::Invalid(
@@ -238,6 +233,7 @@ impl BaryxWorld2d {
         input: &BodyInputItem<'_, '_>,
         tf: Transform2,
         cached_local_com: Vec2,
+        has_mass: bool,
     ) -> Result<BodyLoads, BodySyncError> {
         let ppm = self.state.pixels_per_meter;
         let inv_ppm = self.inv_ppm();
@@ -251,26 +247,28 @@ impl BaryxWorld2d {
         let total_torque = force.torque + lever.perp_dot(force_at_point.force);
 
         if !(total_force * inv_ppm).is_finite() || !(total_torque * inv_ppm2).is_finite() {
-            return Err(BodySyncError::RolledBack(PhysicsError2d::InvalidForce));
+            return Err(BodySyncError::Invalid(PhysicsError2d::InvalidForce));
         }
         let mut point_impulse_torque = 0.;
-        if let Some(imp) = input
-            .dynamics
-            .impulse_at_point_opt()
-            .filter(|p| p.impulse != Vec2::ZERO)
-        {
-            point_impulse_torque = (imp.point - world_com).perp_dot(imp.impulse);
-            if !(point_impulse_torque * inv_ppm2).is_finite()
-                || !(imp.impulse * inv_ppm).is_finite()
+        if has_mass {
+            if let Some(imp) = input
+                .dynamics
+                .impulse_at_point_opt()
+                .filter(|p| p.impulse != Vec2::ZERO)
             {
-                return Err(BodySyncError::RolledBack(PhysicsError2d::InvalidImpulse));
+                point_impulse_torque = (imp.point - world_com).perp_dot(imp.impulse);
+                if !(point_impulse_torque * inv_ppm2).is_finite()
+                    || !(imp.impulse * inv_ppm).is_finite()
+                {
+                    return Err(BodySyncError::Invalid(PhysicsError2d::InvalidImpulse));
+                }
             }
-        }
-        if let Some(imp) = input.dynamics.impulse_opt()
-            && (!(imp.impulse * inv_ppm).is_finite()
-                || !(imp.torque_impulse * inv_ppm2).is_finite())
-        {
-            return Err(BodySyncError::RolledBack(PhysicsError2d::InvalidImpulse));
+            if let Some(imp) = input.dynamics.impulse_opt()
+                && (!(imp.impulse * inv_ppm).is_finite()
+                    || !(imp.torque_impulse * inv_ppm2).is_finite())
+            {
+                return Err(BodySyncError::Invalid(PhysicsError2d::InvalidImpulse));
+            }
         }
         Ok(BodyLoads {
             force: total_force,
@@ -456,7 +454,12 @@ impl BaryxWorld2d {
             .map(|u| Self::resolve_dynamic_mass_2d(u, mass, inv_ppm))
             .transpose()?;
         let loads = if body_type == BodyType::Dynamic {
-            self.validate_body_loads(input, pose_tf, resolved_mass.map_or(Vec2::ZERO, |m| m.1))?
+            self.validate_body_loads(
+                input,
+                pose_tf,
+                resolved_mass.map_or(Vec2::ZERO, |m| m.1),
+                resolved_mass.is_some(),
+            )?
         } else {
             BodyLoads::default()
         };

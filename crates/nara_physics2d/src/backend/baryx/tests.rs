@@ -955,12 +955,6 @@ fn invalid_point_loads_cannot_commit_a_teleport_collider_or_velocity() {
         app.step_fixed(STEP).unwrap();
         let world = baryx_ref(app.world().resource::<PhysicsWorld2d>());
         let id = world.state.bodies[&entity].body_id;
-        let original = world.state.bodies[&entity]
-            .collider
-            .as_ref()
-            .unwrap()
-            .shapes[0]
-            .id;
         let mut body = app.world_mut().unwrap().entity_mut(entity);
         body.insert((
             Teleport2d,
@@ -984,22 +978,29 @@ fn invalid_point_loads_cannot_commit_a_teleport_collider_or_velocity() {
         app.step_fixed(STEP).unwrap();
         let world = baryx_ref(app.world().resource::<PhysicsWorld2d>());
         assert_eq!(world.body_error(entity), Some(error));
-        assert_eq!(world.body_pose(entity), Some(PhysicsPose2d::IDENTITY));
-        assert_eq!(
-            world.storage.world().body_velocity(id),
-            Some((BxVec2::ZERO, 0.))
-        );
-        assert_eq!(
-            world.state.bodies[&entity]
-                .collider
-                .as_ref()
-                .unwrap()
-                .shapes[0]
-                .id,
-            original
-        );
+        assert!(!world.contains_body(entity));
+        assert!(world.storage.world().body_transform(id).is_none());
         assert!(app.world().get::<Teleport2d>(entity).is_some());
     }
+    // Colliderless dynamic bodies ignore impulses until a mass-bearing collider attaches.
+    let mut app = zero_gravity_app();
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            RigidBody2d::Dynamic,
+            Transform::IDENTITY,
+            Velocity2d::default(),
+            ExternalImpulseAtPoint2d {
+                impulse: Vec2::Y * 2.,
+                point: Vec2::X * f32::MAX,
+            },
+        ))
+        .id();
+    app.step_fixed(STEP).unwrap();
+    let world = baryx_ref(app.world().resource::<PhysicsWorld2d>());
+    assert_eq!(world.body_error(entity), None);
+    assert!(world.contains_body(entity));
 }
 
 #[test]

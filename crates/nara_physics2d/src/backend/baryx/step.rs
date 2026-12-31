@@ -53,9 +53,15 @@ impl BaryxWorld2d {
             self.apply_persistent_forces();
             let active_areas =
                 self.sync_areas_and_effective_damping(&area_inputs, dt, &mut area_events);
-            self.prepare_and_step_native_world(dt, &drop_throughs, &mut poses);
-            self.post_step_reconcile(dt, &mut poses, &active_areas, &mut area_events);
-            self.publish_step_outputs(dt, &mut poses, &mut drop_throughs, warnings, messages);
+            #[cfg(feature = "reelback")]
+            let step_ok = self.failure.is_none();
+            #[cfg(not(feature = "reelback"))]
+            let step_ok = true;
+            if step_ok {
+                self.prepare_and_step_native_world(dt, &drop_throughs, &mut poses);
+                self.post_step_reconcile(dt, &mut poses, &active_areas, &mut area_events);
+                self.publish_step_outputs(dt, &mut poses, &mut drop_throughs, warnings, messages);
+            }
         }
         self.scratch.poses = poses;
         self.scratch.consumed = consumed_inputs;
@@ -411,15 +417,13 @@ impl BaryxWorld2d {
                 #[cfg(feature = "reelback")]
                 BaryxStorage::Networked(h) => {
                     use reelback_core::{BeforeFrame, RollbackBackend};
-                    if use_hooks {
-                        h.driver_mut().hooks = Some(std::mem::take(&mut hooks));
-                    }
+                    h.driver_mut().hooks = use_hooks.then(|| std::mem::take(&mut hooks));
                     let result = h.step(BeforeFrame(h.world().step_index()), &[]);
                     if let Some(used) = h.driver_mut().hooks.take() {
                         hooks = used;
                     }
                     if let Err(e) = result {
-                        self.failure = Some(network::network_error(e));
+                        self.failure.get_or_insert(network::network_error(e));
                     }
                 }
             }

@@ -91,12 +91,15 @@ impl BaryxWorld2d {
         } = ctx;
         let mut best_rank = None;
         let mut contacts = Vec::new();
+        let mut accepted: Vec<WorldShapeCastHit2d<BxVec2>> = Vec::new();
+        let mut excluded_shapes: Vec<ShapeId> = Vec::new();
         let rank = |h: &WorldShapeCastHit2d<BxVec2>| {
             self.character_hit_rank(self.state.body_entities[&h.body], h.shape, h.fraction)
         };
         for part in &shape.parts {
             let inflated = Self::inflated_shape_2d(part, margin);
-            let mut preferred = None;
+            accepted.clear();
+            excluded_shapes.clear();
             let mut initial_checked = false;
             let hit = self
                 .storage
@@ -160,19 +163,40 @@ impl BaryxWorld2d {
                         }
                     }
 
-                    // The native cast resolves equal fractions by slot. Keep the logical winner as well.
-                    if preferred
-                        .as_ref()
-                        .is_none_or(|old| rank(h).compare(&rank(old)).is_lt())
-                    {
-                        preferred = Some(*h);
-                    }
+                    accepted.push(*h);
                     true
                 })
                 .map_err(|_| PhysicsError2d::InvalidDisplacement)?;
-            if let Some(h) = hit {
-                // Respect the native seam weld if it rejected a nearer internal edge.
-                let h = preferred.filter(|p| p.fraction == h.fraction).unwrap_or(h);
+            if let Some(mut h) = hit {
+                // Only on exact fraction ties, re-query excluding the winner's shape so native
+                // internal-edge seam welding still rejects welded seams while preserving HitRank.
+                while accepted.iter().any(|cand| {
+                    cand.fraction == h.fraction
+                        && cand.shape != h.shape
+                        && !excluded_shapes.contains(&cand.shape)
+                        && rank(cand).compare(&rank(&h)).is_lt()
+                }) {
+                    excluded_shapes.push(h.shape);
+                    let next = self
+                        .storage
+                        .world()
+                        .cast_shape_with_collector(&inflated, tf, disp, qf, |cand| {
+                            !excluded_shapes.contains(&cand.shape)
+                                && accepted.iter().any(|prev| prev.shape == cand.shape)
+                        })
+                        .map_err(|_| PhysicsError2d::InvalidDisplacement)?;
+                    let Some(next) = next else {
+                        break;
+                    };
+                    if next.fraction != h.fraction {
+                        break;
+                    }
+                    if rank(&next).compare(&rank(&h)).is_lt() {
+                        h = next;
+                    } else {
+                        excluded_shapes.push(next.shape);
+                    }
+                }
                 let toi = (h.fraction * distance).clamp(0.0, distance);
                 let mut normal = from_bx_vec2(h.surface_normal).normalize_or_zero();
                 let hit_tf = Transform2 {

@@ -87,15 +87,24 @@ pub fn spring_softness(
     damping: f32,
     min_eff_mass: f32,
 ) -> (f32, f32) {
-    let inv_sum = inv_mass_a + inv_mass_b;
-    let eff_mass = if inv_sum > 0.0 {
-        (1.0 / inv_sum).max(min_eff_mass)
+    if !(stiffness > 0.0 && stiffness.is_finite()) {
+        return (0.01, 0.0);
+    }
+    let inv_sum = f64::from(inv_mass_a) + f64::from(inv_mass_b);
+    let eff_mass = if inv_sum > 0.0 && inv_sum.is_finite() {
+        (1.0 / inv_sum).max(f64::from(min_eff_mass))
     } else {
         1.0
     };
-    let omega = (stiffness / eff_mass).sqrt();
-    let hertz = (omega / std::f32::consts::TAU).clamp(0.01, 120.0);
-    let damping_ratio = (damping / (2.0 * (stiffness * eff_mass).sqrt())).clamp(0.0, 10.0);
+    let k = f64::from(stiffness);
+    let omega = (k / eff_mass).sqrt();
+    let hertz = (omega / std::f64::consts::TAU).clamp(0.01, 120.0) as f32;
+    let denom = 2.0 * (k * eff_mass).sqrt();
+    let damping_ratio = if damping <= 0.0 || !damping.is_finite() || denom <= 0.0 {
+        0.0
+    } else {
+        (f64::from(damping) / denom).clamp(0.0, 10.0) as f32
+    };
     (hertz, damping_ratio)
 }
 

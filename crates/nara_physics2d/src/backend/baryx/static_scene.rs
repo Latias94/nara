@@ -16,7 +16,9 @@ impl BaryxStaticScene2d {
         let mut id_shapes = HashMap::new();
         let mut total_colliders = 0;
 
-        for (id, collider) in colliders {
+        let mut ordered: Vec<_> = colliders.into_iter().collect();
+        ordered.sort_unstable_by_key(|(id, _)| *id);
+        for (id, collider) in ordered {
             total_colliders += 1;
             let tf = to_bx_tf2(*collider.position())?;
             let bx_shape = collider.shape().baryx_shape()?;

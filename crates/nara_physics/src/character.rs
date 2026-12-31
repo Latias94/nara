@@ -379,6 +379,12 @@ mod tests {
         let (hz, zeta) = crate::spring_softness(0.5, 0.5, 100.0, 2.0, 1.0e-3);
         assert!(hz > 0.01 && hz < 120.0);
         assert!(zeta > 0.0 && zeta < 10.0);
+        let (tiny_hz, tiny_zeta) = crate::spring_softness(1000.0, 0.0, 1.0e-44, 0.0, 1.0e-3);
+        assert!(tiny_hz.is_finite() && tiny_zeta.is_finite() && tiny_zeta == 0.0);
+        assert_eq!(
+            crate::spring_softness(0.5, 0.5, 0.0, 0.0, 1.0e-3),
+            (0.01, 0.0)
+        );
         assert_eq!(crate::canon_f32_bits(-0.0), crate::canon_f32_bits(0.0));
     }
 }
