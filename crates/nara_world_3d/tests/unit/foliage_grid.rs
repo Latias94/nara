@@ -327,3 +327,75 @@ fn foliage_scan_matches_compiled_shader_strides_and_lane_requirements() {
         1 << 20
     );
 }
+
+#[test]
+fn edge_patch_capacity_never_exceeds_clipped_cells() {
+    assert_eq!(clipped_capacity(1 << 20, 3, 7), Some(21));
+    assert_eq!(blade_capacity_tier(21, 1 << 20), 21);
+    assert_eq!(blade_capacity_tier(257, 1 << 20), 288);
+    assert_eq!(blade_capacity_tier(257, 270), 270);
+    assert_eq!(clipped_capacity(10, 3, 7), Some(10));
+    assert_eq!(clipped_capacity(10, u32::MAX, 3), None);
+}
+#[test]
+fn two_patches_share_validated_material_until_terrain_publication() {
+    use nara_ecs::World;
+    use nara_render_data_3d::TerrainSplatTexel3d;
+    use nara_scene::spatial::{GlobalTransform, InheritedVisibility};
+    let mut world = World::new();
+    let hf = Arc::new(crate::Heightfield3dAsset::flat(3, 3, Vec2::ONE, 0.).unwrap());
+    let mut terrain = crate::Terrain3d::new(hf.clone());
+    terrain.settings.material_splat = Some(
+        TerrainMaterialSplat3d::try_new(
+            1,
+            1,
+            [TerrainSplatTexel3d {
+                indices: [0; 4],
+                weights: [255, 0, 0, 0],
+            }],
+        )
+        .unwrap(),
+    );
+    let id = world
+        .spawn((
+            terrain,
+            GlobalTransform::IDENTITY,
+            InheritedVisibility::VISIBLE,
+        ))
+        .id();
+    for _ in 0..2 {
+        let mut field = FoliageField3d::new(hf.clone());
+        field.terrain = Some(id);
+        world.spawn((
+            field,
+            GlobalTransform::IDENTITY,
+            InheritedVisibility::VISIBLE,
+        ));
+    }
+    let camera = world.spawn_empty().id();
+    let frame = crate::gpu::test_frame(
+        &world,
+        [(
+            camera,
+            nara_core::ViewMapping3d::new(Mat4::IDENTITY).unwrap(),
+        )],
+    );
+    world.increment_change_tick();
+    let mut feature = FoliageFeature3d::default();
+    let capture = |f: &mut FoliageFeature3d, w: &World| {
+        f.inspect_demand(w, &[&frame]);
+        assert_eq!(f.fields.len(), 2);
+        let mat = |i: usize| Arc::clone(&f.fields[i].terrain.as_ref().unwrap().material);
+        assert!(Arc::ptr_eq(&mat(0), &mat(1)));
+        mat(0)
+    };
+    let first = capture(&mut feature, &world);
+    assert!(first.material_splat.is_some());
+    assert!(Arc::ptr_eq(&first, &capture(&mut feature, &world)));
+    world
+        .get_mut::<crate::Terrain3d>(id)
+        .unwrap()
+        .settings
+        .slope_start = 0.35;
+    assert!(!Arc::ptr_eq(&first, &capture(&mut feature, &world)));
+}

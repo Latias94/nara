@@ -14,19 +14,19 @@ fn visibility(pixel: vec2i) -> f32 {
     let distance = view.settings.x;
     let bias = min(min(view.settings.y * 0.1, 0.01), distance * 0.25);
     var rq: ray_query;
-    rayQueryInitialize(&rq, rt_scene, RayDesc(0x05u, 0xffu, bias, distance, origin, view.toward_light.xyz));
+    rayQueryInitialize(&rq, rt_scene, RayDesc(0x01u, 0xffu, bias, distance, origin, view.toward_light.xyz));
     while rayQueryProceed(&rq) {}
     let hit = rayQueryGetCommittedIntersection(&rq);
     if hit.kind == 1u {
-        return 1.0 - view.settings.w;
+        return 1.0 - package::gi::sscs::distance_fade(hit.t / distance) * view.settings.w;
     }
     return 1.0;
 }
 
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3u) {
-    if any(id.xy >= textureDimensions(package::gi::sscs::mask)) {
-        return;
-    }
-    textureStore(package::gi::sscs::mask, vec2i(id.xy), vec4f(visibility(vec2i(id.xy))));
+    let viewport = package::gi::sscs::view.camera.viewport;
+    if any(id.xy >= viewport.zw) { return; }
+    let pixel = vec2i(viewport.xy + id.xy);
+    textureStore(package::gi::sscs::mask, pixel, vec4f(visibility(pixel)));
 }

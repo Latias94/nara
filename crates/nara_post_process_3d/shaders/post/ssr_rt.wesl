@@ -51,7 +51,7 @@ fn hybrid(pixel: vec2f, z: f32, surface: vec4f) -> vec4f {
         }
         // Neutral hemispherical ambient for hits with no visible lighting sample.
         let radiance = material.emissive_metallic.rgb + diffuse * (0.08 + 0.22 * saturate(n.y));
-        return vec4f(clamp(radiance, vec3f(0.0), vec3f(65504.0)), 1.0);
+        return vec4f(clamp(radiance, vec3f(0.0), vec3f(65504.0)), package::post::ssr::signed_confidence(1.0, surface.w));
     }
     return vec4f(0.0);
 }

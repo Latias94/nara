@@ -541,7 +541,7 @@ impl HydrologyScope {
                 crate::shader::builtin::HYDROLOGY_CS_MAIN_WORKGROUP_SIZE,
                 0,
             )?;
-            self.gpu = Some(Producer::new(pass.device(), pass.pipeline_cache(), epoch));
+            self.gpu = Some(Producer::new(pass, epoch)?);
         }
         let state = self.gpu.as_mut().unwrap();
         let source = pass.upload_buffer(
@@ -700,7 +700,9 @@ fn hydrology_layout_entries() -> [wgpu::BindGroupLayoutEntry; 2] {
 }
 
 impl Producer {
-    fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>, epoch: GpuEpoch) -> Self {
+    fn new(pass: &mut SubmissionPassContext<'_>, epoch: GpuEpoch) -> Result<Self, WgpuRenderError> {
+        let device = pass.device();
+        let cache = pass.pipeline_cache();
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some(LABEL),
             entries: &hydrology_layout_entries(),
@@ -722,19 +724,26 @@ impl Producer {
                 cache,
             },
         );
-        let data = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(LABEL),
-            size: u64::from(SIDE * SIDE) * 16,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
-        Self {
+        let data = pass
+            .uploads()
+            .create_buffer(
+                &wgpu::BufferDescriptor {
+                    label: Some(LABEL),
+                    size: u64::from(SIDE * SIDE) * 16,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::STORAGE,
+                    mapped_at_creation: false,
+                },
+                None,
+            )?
+            .get(epoch)?
+            .clone();
+        Ok(Self {
             epoch,
             data,
             layout,
             pipeline,
             groups: HashMap::new(),
-        }
+        })
     }
 }
 

@@ -24,18 +24,15 @@ pub(crate) fn immutable_buffer(
     {
         return Err(WgpuRenderError::Capacity(label));
     }
-    let buffer = gpu.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(label),
-        size,
-        usage,
-        mapped_at_creation: true,
-    });
-    buffer
-        .get_mapped_range_mut(..)
-        .map_err(|err| WgpuRenderError::Device(err.to_string()))?
-        .copy_from_slice(bytes);
-    buffer.unmap();
-    Ok(buffer)
+    let mut resident = nara_render_core::gpu::ResidentBuffer::new(label, usage)?
+        .with_growth(nara_render_core::gpu::BufferGrowth::Exact);
+    let stamp = gpu.frame_packet().presentation_stamp();
+    resident.stage_upload(&mut gpu.uploads(), stamp, bytes, None)?;
+    resident.finish_staged(stamp, true, None, |_| {});
+    resident
+        .buffer()
+        .cloned()
+        .ok_or(WgpuRenderError::Capacity(label))
 }
 
 pub(crate) fn uniform_entry<T>(buffer: &wgpu::Buffer, offset: u64) -> wgpu::BindGroupEntry<'_> {
@@ -186,7 +183,7 @@ impl GpuInitialization {
 }
 
 // GL decides the texture target at allocation time. A view cannot change it.
-fn fallback_descriptors(
+pub(crate) fn fallback_descriptors(
     backend: wgpu::Backend,
 ) -> [(
     wgpu::TextureDescriptor<'static>,

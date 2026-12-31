@@ -96,6 +96,7 @@ impl From<&Terrain3d> for HeightSource {
 /// when the footprint extends beyond the camera frustum.
 #[derive(Default)]
 pub struct SurfaceAccumulationFeature3d {
+    heightfields: crate::heightfield::SharedHeightfieldBuffers,
     compute_unavailable: bool,
     backend: Option<wgpu::Backend>,
     config: ComponentQuery<SurfaceAccumulation3d>,
@@ -116,6 +117,14 @@ struct SurfaceScope {
 }
 
 impl SurfaceAccumulationFeature3d {
+    pub(crate) fn with_heightfield_buffers(
+        heightfields: crate::heightfield::SharedHeightfieldBuffers,
+    ) -> Self {
+        Self {
+            heightfields,
+            ..Self::default()
+        }
+    }
     /// Installs the submission producer, including camera-local metadata.
     pub fn register(self, pass: &mut Gpu3dPass) {
         pass.register_feature(self);
@@ -385,6 +394,7 @@ impl RenderFeature3d for SurfaceAccumulationFeature3d {
         gpu: &mut SubmissionPassContext<'_>,
     ) -> Result<(), WgpuRenderError> {
         let epoch = gpu.gpu_context().epoch();
+        self.heightfields.prune();
         self.history.prepare(epoch);
         for (&scope, field) in &mut self.scopes {
             if field.height.is_none() && field.accumulation.is_none() {
@@ -405,7 +415,7 @@ impl RenderFeature3d for SurfaceAccumulationFeature3d {
                     crate::shader::builtin::SURFACE_ACCUMULATION_ACCUMULATE_WORKGROUP_SIZE,
                     0,
                 )?;
-                field.gpu = Some(AccumulationGpu::new(gpu, scope));
+                field.gpu = Some(AccumulationGpu::new(gpu, scope, self.heightfields.clone())?);
             }
             field.gpu.as_mut().unwrap().record(
                 gpu,
@@ -431,6 +441,7 @@ impl RenderFeature3d for SurfaceAccumulationFeature3d {
     }
 
     fn clear_caches(&mut self) {
+        self.heightfields.clear();
         for field in self.scopes.values_mut() {
             field.gpu = None;
         }

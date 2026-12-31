@@ -866,7 +866,10 @@ fn terrain_settings_reuse_the_gpu_splat_until_texels_change() {
         .unwrap()
         .texels
         .0[1] = 254;
-    assert_eq!(scene.render(15).unwrap().1.created_buffer_calls, 1);
+    let changed = scene.render(15).unwrap().1;
+    assert_eq!(changed.created_buffer_calls, 1);
+    assert!(changed.pass_allocation_bytes >= 8);
+    assert!(changed.issued_buffer_write_calls > 0);
     assert_eq!(scene.render(16).unwrap().1.created_buffer_calls, 0);
 }
 

@@ -79,6 +79,15 @@ fn gi_reports_missing_features_invalid_ambient_grids_and_capacity() {
 #[ignore = "requires a Vulkan WGPU adapter"]
 fn ddgi_degrades_and_recovers_when_probe_history_cannot_be_reserved() {
     let mut scene = RenderTest::new(|pass| pass.register_feature(RequiredHistories(false)));
+    scene
+        .world
+        .entity_mut(scene.camera)
+        .insert(nara_gi_3d::DdgiVolume3d {
+            enabled: false,
+            ..volume()
+        });
+    scene.draw();
+    assert!(!scene.gi_status().diffuse_probes_active);
     scene.world.entity_mut(scene.camera).insert(volume());
     scene
         .world
@@ -127,5 +136,33 @@ impl RenderFeature3d for RequiredHistories {
             wgpu::TextureFormat::Rgba8Unorm,
         );
         graph.history_textures(slots.iter().map(|slot| (slot.as_str(), desc)), false);
+    }
+}
+
+#[test]
+#[ignore = "requires a Vulkan WGPU adapter"]
+fn inactive_probes_resolve_without_opaque_history() {
+    for (enabled, intensity) in [(false, 1.), (true, 0.)] {
+        let mut scene = RenderTest::new(|_| {});
+        scene
+            .world
+            .entity_mut(scene.camera)
+            .insert(nara_gi_3d::DdgiVolume3d {
+                enabled,
+                intensity,
+                ..volume()
+            });
+        let frame = scene.draw();
+        assert_eq!(
+            scene.active_textures(&frame),
+            0,
+            "no history slots after readback"
+        );
+        assert!(!frame.passes().contains(&"3d.opaque_history"));
+        let status = scene.gi_status();
+        assert!(
+            !status.diffuse_probes_active && status.issues.is_empty(),
+            "{status:?}"
+        );
     }
 }
