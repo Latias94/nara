@@ -14,6 +14,96 @@ fn webgpu_core_canvas_and_sprite_mask_layouts() {
 }
 
 #[test]
+fn stencil_falls_back_only_when_stencil8_cannot_be_attached() {
+    use wgpu::{Features, TextureFormat as T, TextureUsages};
+    assert_eq!(stencil_format(|_| None), T::Stencil8);
+    let mut caps = T::Stencil8.guaranteed_format_features(Features::empty());
+    assert_eq!(stencil_format(|_| Some(caps)), T::Stencil8);
+    caps.allowed_usages.remove(TextureUsages::RENDER_ATTACHMENT);
+    assert_eq!(
+        stencil_format(|f| {
+            assert_eq!(f, T::Stencil8);
+            Some(caps)
+        }),
+        T::Depth24PlusStencil8
+    );
+}
+
+#[test]
+fn canvas_admission_checks_only_the_requested_passes() {
+    use super::super::pipeline::CutoffMode;
+    use nara_render_core::gpu::PipelineRequirementsExt;
+    use wgpu::{Features, TextureFormat as T, TextureFormatFeatureFlags as Flags, TextureUsages};
+    let format = T::Rgba8Unorm;
+    let caps = format.guaranteed_format_features(Features::empty());
+    let admit = |view: &CanvasView, stencil, caps, variables, buffers| {
+        let limits = wgpu::Limits {
+            max_inter_stage_shader_variables: variables,
+            max_vertex_buffers: buffers,
+            ..Default::default()
+        };
+        view.admit_with(
+            format,
+            stencil,
+            caps,
+            &limits,
+            CutoffMode::Constant,
+            |target, label, groups, layouts| {
+                target
+                    .requirements(groups)
+                    .with_vertex_layouts(layouts)
+                    .check_against_device(&limits, wgpu::DownlevelFlags::all(), Features::empty())
+                    .map_err(|violation| WgpuRenderError::PipelineRequirements { label, violation })
+            },
+        )
+    };
+    let mut view = CanvasView {
+        depth: 1,
+        ..Default::default()
+    };
+    let mut restricted = caps;
+    restricted
+        .allowed_usages
+        .remove(TextureUsages::TEXTURE_BINDING);
+    assert!(matches!(
+        admit(&view, None, restricted, 8, 2),
+        Err(WgpuRenderError::InvalidTarget(_))
+    ));
+    restricted = caps;
+    restricted.flags.remove(Flags::BLENDABLE);
+    assert!(matches!(
+        admit(&view, None, restricted, 8, 2),
+        Err(WgpuRenderError::InvalidTarget(_))
+    ));
+    restricted = caps;
+    restricted.flags.remove(Flags::FILTERABLE);
+    admit(&view, None, restricted, 7, 0).unwrap();
+    view.copies.push(PainterOrder::default());
+    assert!(matches!(
+        admit(&view, None, restricted, 8, 2),
+        Err(WgpuRenderError::InvalidTarget(_))
+    ));
+    admit(&view, Some(T::Stencil8), caps, 7, 0).unwrap();
+    view.receivers
+        .insert(Entity::PLACEHOLDER, SpriteMaskReceiver2d::default());
+    admit(&view, None, caps, 7, 0).unwrap();
+    for stencil in [Some(T::Stencil8), Some(T::Depth24PlusStencil8)] {
+        assert!(matches!(
+            admit(&view, stencil, caps, 7, 2),
+            Err(WgpuRenderError::Capacity(_))
+        ));
+        assert!(matches!(
+            admit(&view, stencil, caps, 8, 1),
+            Err(WgpuRenderError::PipelineRequirements {
+                label: "nara.2d.sprite_mask",
+                ..
+            })
+        ));
+        admit(&view, stencil, caps, 8, 2).unwrap();
+    }
+}
+
+#[test]
 fn water_mesh_snapshot_obeys_copy_barriers_and_group_anchors() {
     use crate::{
         BackBufferSprite2d, CanvasGroup2d,

@@ -73,6 +73,45 @@ pub(super) fn group_count(view: bool, surface: bool) -> usize {
     }
 }
 
+// Derive the fixed layouts once, using the wider normal stream and GL cutoff stride.
+// Device limits still apply on every selection, including after device recovery.
+pub(in crate::gpu) fn forward_supported(
+    tier: LightingTier,
+    limits: &wgpu::Limits,
+    caps: &nara_render_core::gpu::DeviceCapabilityLimits,
+) -> bool {
+    use nara_render_core::gpu::{PipelineRequirements, PipelineRequirementsExt};
+    use std::sync::LazyLock;
+
+    type Layouts = [(DrawPipelineKey, PipelineRequirements); super::FORWARD_PROJECTIONS.len()];
+    fn layouts(tier: LightingTier) -> Layouts {
+        super::FORWARD_PROJECTIONS.map(|projection| {
+            let mut key = DrawPipelineKey::new(
+                (crate::gpu::lighting::SOURCE_FORMAT, false, false),
+                crate::material::AlphaMode::Opaque,
+                projection,
+                false,
+            );
+            key.normal_mapped = true;
+            key.lighting_tier = tier;
+            let requirements = key.with_inputs(None, CutoffMode::Gl, |target, groups, vertices| {
+                target.requirements(groups).with_vertex_layouts(vertices)
+            });
+            (key, requirements)
+        })
+    }
+    static TILED: LazyLock<Layouts> = LazyLock::new(|| layouts(LightingTier::Tiled));
+    static RASTER: LazyLock<Layouts> = LazyLock::new(|| layouts(LightingTier::Raster));
+    let layouts = match tier {
+        LightingTier::Tiled => &TILED,
+        LightingTier::Raster => &RASTER,
+        LightingTier::Unlit => return false,
+    };
+    layouts.iter().all(|(key, requirements)| {
+        key.validate_interface(None, limits).is_ok() && requirements.check(caps).is_ok()
+    })
+}
+
 impl DrawPipelineKey {
     pub(super) fn with_inputs<R>(
         self,
@@ -117,13 +156,7 @@ impl DrawPipelineKey {
         material: Option<&Material2dDeclaration>,
         limits: &wgpu::Limits,
     ) -> Result<(), WgpuRenderError> {
-        if (material.is_some() || matches!(self.projection, Projection::Dynamic(_)))
-            && limits.max_inter_stage_shader_variables < 8
-        {
-            return Err(WgpuRenderError::Capacity(
-                "2D material inter-stage variables",
-            ));
-        }
+        crate::gpu::admission::inter_stage(limits)?;
         let size = material.map_or(0, |m| u64::from(m.parameters().byte_size()).max(4));
         let view = match self.projection {
             Projection::Particles => size_of::<ParticleViewUniform>() as u64,

@@ -28,6 +28,7 @@ use super::{
 mod raster;
 use raster::create_pipeline;
 mod validation;
+pub(in crate::gpu) use validation::forward_supported;
 pub(super) use validation::validate_capture;
 mod uniforms;
 pub(super) use uniforms::*;
@@ -47,6 +48,17 @@ pub(super) enum Projection {
     TileUniform,
     TileImmediate,
 }
+
+const FORWARD_PROJECTIONS: [Projection; 8] = [
+    Projection::Clip,
+    Projection::Trail,
+    Projection::TileUniform,
+    Projection::TileImmediate,
+    Projection::Mesh,
+    Projection::SkinnedMesh,
+    Projection::MultiMesh,
+    Projection::Dynamic(nara_render_data::DynamicBlend2d::Normal),
+];
 
 impl Projection {
     fn is_mesh(self) -> bool {

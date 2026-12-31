@@ -63,17 +63,7 @@ mod view_msaa;
 mod view_pass;
 mod view_uniform;
 
-pub(super) fn forward_requirements(
-    tier: LightingTier,
-) -> nara_render_core::gpu::PipelineRequirements {
-    use nara_render_core::gpu::{PipelineRequirements, PipelineRequirementsExt};
-    PipelineRequirements::from_bind_group_layouts(&[
-        &textures::sprite_entries(),
-        &[],
-        &Projection::MultiMesh.view_entries(false),
-        &super::lighting::normal_entries(tier),
-    ])
-}
+pub(super) use pipeline::forward_supported;
 
 pub(crate) const TILE_VIEW_BYTES: u32 = std::mem::size_of::<WgpuTileView>() as u32;
 
@@ -241,6 +231,7 @@ struct ViewLighting {
     has_receiver_surfaces: bool,
     has_advanced_lighting: bool,
     snapshot: Option<LightingSnapshot2d>,
+    gi_outcome: Option<crate::Gi2dViewDiagnostics>,
     canvas: bool,
     stencil: Option<wgpu::TextureFormat>,
     tier: LightingTier,
@@ -287,6 +278,9 @@ impl ViewLighting {
     }
 
     fn set_snapshot(&mut self, snapshot: Option<LightingSnapshot2d>) {
+        // Keep the solver's diagnosis even when the view drops its lighting resources.
+        self.gi_outcome = snapshot.as_ref().map(|snapshot| snapshot.gi().outcome);
+        let snapshot = snapshot.filter(|_| self.tier != LightingTier::Unlit);
         self.has_advanced_lighting = snapshot.as_ref().is_some_and(|snapshot| {
             if snapshot.requires_forward()
                 || !matches!(snapshot.raster().snap, LightingSnap2d::Continuous)

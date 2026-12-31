@@ -68,6 +68,31 @@ pub(super) mod texture {
 
 mod capture;
 
+impl ViewLighting {
+    pub(super) fn gi_diagnostics(
+        &self,
+        settings: crate::Gi2dSettings,
+        frame_tier: LightingTier,
+    ) -> crate::Gi2dViewDiagnostics {
+        use crate::{Gi2dFallbackReason as Reason, Gi2dSolver, Gi2dViewDiagnostics};
+        if let Some(outcome) = self.gi_outcome {
+            return outcome;
+        }
+        let mut outcome = Gi2dViewDiagnostics::default();
+        if settings.enabled {
+            outcome.status.solver = settings.solver;
+            outcome.status.fallback = Some(if settings.solver != Gi2dSolver::RadianceCascades {
+                Reason::Disabled
+            } else if frame_tier == LightingTier::Unlit {
+                Reason::NoCompute
+            } else {
+                Reason::BudgetExceeded
+            });
+        }
+        outcome
+    }
+}
+
 impl RenderViewPass for SpriteTilePass {
     #[cfg(not(target_family = "wasm"))]
     fn pipelined_transfer(
@@ -263,9 +288,9 @@ impl RenderViewPass for SpriteTilePass {
         {
             let canvas = capture.canvas.get(index);
             lighting.canvas = canvas.is_some();
-            lighting.stencil = canvas
-                .filter(|canvas| canvas.stencil)
-                .map(|_| super::canvas::stencil_format(gpu));
+            lighting.stencil = canvas.filter(|canvas| canvas.stencil).map(|_| {
+                super::canvas::stencil_format(|format| gpu.map(|gpu| gpu.format_features(format)))
+            });
             lighting.tier = tier;
             lighting.hdr = hdr;
             lighting.msaa = ViewMsaa::select(
@@ -379,7 +404,7 @@ impl RenderViewPass for SpriteTilePass {
                         msaa_supported,
                     );
                 }
-                lighting.set_snapshot(snapshot.filter(|_| lighting.tier != LightingTier::Unlit));
+                lighting.set_snapshot(snapshot);
             }
         }
         let device_limits = gpu.map(|g| g.device().limits());
@@ -389,17 +414,7 @@ impl RenderViewPass for SpriteTilePass {
                 if view.mapping_2d().is_none() {
                     continue;
                 }
-                let mut outcome = crate::Gi2dViewDiagnostics::default();
-                if let Some(snapshot) = &lighting.snapshot {
-                    outcome = snapshot.gi().outcome;
-                } else if scene.view(view).gi.enabled {
-                    outcome.status.solver = scene.view(view).gi.solver;
-                    outcome.status.fallback = Some(if tier == LightingTier::Unlit {
-                        crate::Gi2dFallbackReason::NoCompute
-                    } else {
-                        crate::Gi2dFallbackReason::BudgetExceeded
-                    });
-                }
+                let outcome = lighting.gi_diagnostics(scene.view(view).gi, tier);
                 native.gi_pending.insert((target, view.id), outcome);
             }
         }
@@ -779,6 +794,7 @@ impl RenderViewPass for SpriteTilePass {
                 ctx,
                 view,
                 snapshot,
+                lighting.tier,
                 shadow_views(lighting, view, Some(&limits), pass)?,
             )?;
             self.lighting.solve_gi(ctx, view, snapshot, &prepared)?;

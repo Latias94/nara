@@ -50,7 +50,6 @@ fn fits(limits: &wgpu::Limits, field: [u32; 2], base: [u32; 2], gi: &GiCapture) 
     let count = gi.emitters.len() as u64;
     let emitters = (count + count / 2).max(1) * size_of::<EmitterNode>() as u64;
     if limits.max_texture_array_layers < 3
-        || limits.max_sampled_textures_per_shader_stage < 15
         || emitters > max
         || area(field) * 16 > max
         || field

@@ -44,6 +44,7 @@ impl ParticleLimits {
         use super::super::{Projection, textures::sprite_entries};
         use nara_render_core::ComputeBindingKind as Kind;
         use nara_render_core::gpu::{LayoutEntries as L, device_capability_limits};
+        crate::gpu::admission::inter_stage(limits)?;
         let mut caps = device_capability_limits(limits, flags, features);
         caps.compute &= compute;
         let check = |req: nara_render_core::gpu::PipelineRequirements| {

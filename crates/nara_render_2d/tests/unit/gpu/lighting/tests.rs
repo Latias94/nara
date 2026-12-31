@@ -615,7 +615,11 @@ fn check_standalone_lighting(downlevel: bool) {
         if downlevel {
             assert!(!gpu.capabilities().compute_shaders);
             assert!(!gpu.capabilities().storage_buffers);
-            assert_eq!(LightingTier::for_gpu(&gpu), LightingTier::Raster);
+            assert_eq!(LightingTier::for_gpu(&gpu), LightingTier::Unlit);
+            assert_eq!(
+                LightingTier::for_composite(&gpu, &view, &snapshots[0]),
+                LightingTier::Raster
+            );
         }
         assert_eq!(pixels, [[0, 64, 0, 255], [0, 191, 0, 255]]);
         if frame == 1 {
@@ -882,6 +886,31 @@ fn standalone_lighting_retires_cookie_only_state_across_epochs() {
 #[cfg(not(target_family = "wasm"))]
 #[path = "../../../integration/gi_2d.rs"]
 mod standalone_lighting_gi_2d;
+
+#[test]
+fn standalone_raster_composite_does_not_require_mesh_storage() {
+    let limits = wgpu::Limits::downlevel_webgl2_defaults();
+    let caps = nara_render_core::gpu::device_capability_limits(
+        &limits,
+        wgpu::DownlevelFlags::empty(),
+        wgpu::Features::empty(),
+    );
+    let formats = |f: wgpu::TextureFormat| f.guaranteed_format_features(wgpu::Features::empty());
+    assert_eq!(
+        LightingTier::select(&limits, &caps, formats),
+        LightingTier::Unlit
+    );
+    assert!(LightingTier::raster_records_supported(&limits, formats));
+    assert!(pipelines::raster_composite_supported(&caps));
+    let restricted = wgpu::Limits {
+        max_uniform_buffer_binding_size: resources::LIGHTING_UNIFORM_BYTES - 1,
+        ..limits
+    };
+    assert!(!LightingTier::raster_records_supported(
+        &restricted,
+        formats
+    ));
+}
 
 #[test]
 fn adr_022_lighting_matrix_and_missing_jfa_access() {
