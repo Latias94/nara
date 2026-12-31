@@ -220,11 +220,10 @@ impl BakeOptions {
     }
 }
 
-fn check_budget(
-    s: SnapshotView<'_>,
-    options: &BakeOptions,
-    emit_render: bool,
-) -> Result<(), GridMap3dError> {
+const BAKE_BYTES: u64 = 256 * 1024 * 1024;
+
+// At most 4096 envelopes of 1024 faces. Accumulate in u64 even on Wasm.
+fn estimated_bytes(s: SnapshotView<'_>, options: &BakeOptions) -> u64 {
     // Bound uncullable envelopes. Allow for Vec growth, both grouped and flattened
     // indices, and a distinct B-tree entry (key, index and node slack) per weld.
     const WELD: usize = 4 * size_of::<([u32; 3], u32)>();
@@ -236,18 +235,18 @@ fn check_budget(
     let draw = 2 * (corners * attributes + 2 * indices);
     let surface = 2 * (corners * size_of::<Vec3>() + indices);
     let welded = surface + corners * WELD;
-    let mut remaining = 256 * 1024 * 1024usize;
-    let exceeded = || GridMap3dError::BakeBudgetExceeded(s.token.chunk);
+    let mut cost = 0u64;
     for (p, cell) in s.interior() {
         let ResolvedCell::Occupied { anchor, local } = cell else {
             continue;
         };
         let e = s.palette().get(anchor.value.palette_id).unwrap();
         let block = e.visual.block();
+        let emit_render = options
+            .floor_slice
+            .is_none_or(|slice| slice.admits_cell(p.y, anchor, e));
         if emit_render && block.is_none() && anchor.coord == p {
-            remaining = remaining
-                .checked_sub(2 * size_of::<GridKitInstance>())
-                .ok_or_else(exceeded)?;
+            cost += 2 * size_of::<GridKitInstance>() as u64;
         }
         if e.occlusion.is_open(local) || (block.is_none() && !hex) {
             continue;
@@ -278,16 +277,12 @@ fn check_budget(
                 bytes += source;
             }
             if e.walkable_nav {
-                remaining = remaining
-                    .checked_sub(welded.checked_mul(tops).ok_or_else(exceeded)?)
-                    .ok_or_else(exceeded)?;
+                cost += (welded * tops) as u64;
             }
         }
-        remaining = remaining
-            .checked_sub(bytes.checked_mul(faces).ok_or_else(exceeded)?)
-            .ok_or_else(exceeded)?;
+        cost += (bytes * faces) as u64;
     }
-    Ok(())
+    cost
 }
 fn facing_mask(s: SnapshotView<'_>, q: [i32; 3], world: CubeFace) -> (FaceOcclusionMask, bool) {
     let Some(ResolvedCell::Occupied { anchor, local }) = s.cell(q) else {
@@ -370,6 +365,11 @@ pub fn bake_chunk_with_options(
     if !origin.is_finite() {
         return Err(GridMap3dError::InvalidGeometry(base));
     }
+    let full = SnapshotView::full(s, base.y);
+    // Price visible draws and complete simulation together before either pass.
+    if estimated_bytes(full, options) > BAKE_BYTES {
+        return Err(GridMap3dError::BakeBudgetExceeded(s.token.chunk));
+    }
     if let Some(slice) = options.floor_slice {
         let mut draw = bake_prepared(
             SnapshotView::sliced(s, base.y, slice),
@@ -383,28 +383,14 @@ pub fn bake_chunk_with_options(
             origin,
         )?;
         if options.simulation {
-            let full = bake_prepared(
-                SnapshotView::full(s, base.y),
-                options,
-                false,
-                base,
-                absolute,
-                origin,
-            )?;
+            let full = bake_prepared(full, options, false, base, absolute, origin)?;
             draw.collision = full.collision;
             draw.nav_source = full.nav_source;
             draw.walkable_surface = full.walkable_surface;
         }
         return Ok(draw);
     }
-    bake_prepared(
-        SnapshotView::full(s, base.y),
-        options,
-        true,
-        base,
-        absolute,
-        origin,
-    )
+    bake_prepared(full, options, true, base, absolute, origin)
 }
 
 fn bake_prepared(
@@ -415,7 +401,6 @@ fn bake_prepared(
     absolute: [f64; 3],
     origin: Vec3,
 ) -> Result<GridChunkBakeOutput, GridMap3dError> {
-    check_budget(s, options, emit_render)?;
     if s.topology.is_hex() {
         return crate::hex::bake_prepared(s, options, emit_render, base, absolute, origin);
     }
@@ -459,7 +444,7 @@ fn bake_prepared(
         }
         let r = anchor.value.orientation;
         let pos = Vec3::from_array(p.local().map(|v| v as f32));
-        for polygon in unit_geometry(shape)? {
+        for polygon in unit_geometry_at(shape, p)? {
             let f = polygon.face;
             let world = r.rotate_cube_face(f);
             let outside = std::array::from_fn(|i| p.local()[i] + world.offset()[i]);

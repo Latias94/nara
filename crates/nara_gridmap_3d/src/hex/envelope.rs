@@ -3,7 +3,7 @@ use super::*;
 use GridBlockShape::*;
 use HexFace::{NegY, PosY};
 
-pub(super) struct Facet {
+pub(crate) struct Facet {
     pub local: HexFace,
     pub world: HexFace,
     pub boundary: bool,
@@ -49,12 +49,15 @@ pub(super) fn check_thickness(
 
 /// Horizontal cuts are performed in the authored frame. Permuting the six
 /// lattice corners before interpolation avoids sin/cos drift at shared edges.
-pub(super) fn facets(
+pub(crate) fn facets(
     t: GridTopology,
     r: GridOrientation,
     shape: GridBlockShape,
     p: Cell,
 ) -> Result<Vec<Facet>, Error> {
+    if !shape.representable(t) {
+        return Err(Error::InvalidGeometry(p));
+    }
     let corners = ring(t).ok_or(Error::UnsupportedTopology)?;
     let up = r
         .rotate_hex_face(t, PosY)

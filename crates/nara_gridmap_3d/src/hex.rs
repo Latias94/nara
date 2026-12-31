@@ -6,6 +6,7 @@ mod mesh;
 mod ray;
 
 pub use dual::*;
+pub(crate) use envelope::facets;
 pub use mesh::bake_hex_chunk;
 pub(crate) use mesh::{bake_prepared, collision_faces, kit_transform};
 pub(crate) use ray::raycast_hex_grid_filtered;

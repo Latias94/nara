@@ -24,7 +24,7 @@ impl GridMap3d {
             return Ok(());
         }
         let mut anchors = Vec::new();
-        for (&anchor, span) in &self.spans.0 {
+        for (&anchor, span) in self.spans.iter() {
             let owner = destinations.get(&anchor.chunk_coord());
             for &coord in span {
                 if destinations.get(&coord) != owner {
@@ -40,8 +40,8 @@ impl GridMap3d {
             }
         }
         for (anchor, index) in anchors {
-            let span = self.spans.0.remove(&anchor).expect("validated span");
-            batches[index].spans.0.insert(anchor, span);
+            let span = self.spans.remove(&anchor).expect("validated span");
+            batches[index].spans.insert(anchor, span);
         }
         for (coord, index) in destinations {
             self.transition(coord, ChunkResidency::Unloaded);
