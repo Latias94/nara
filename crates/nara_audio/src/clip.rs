@@ -386,11 +386,23 @@ impl AudioClipPcmTracker {
         clips: &nara_asset::Assets<AudioClip>,
         ledger: &nara_core::MemoryLedger,
     ) {
-        let mut live = std::collections::HashMap::<usize, u64>::new();
+        self.sync_live(clips, std::iter::empty(), ledger);
+    }
+    fn sync_live<'a>(
+        &mut self,
+        clips: &nara_asset::Assets<AudioClip>,
+        retained: impl Iterator<Item = &'a AudioClip>,
+        ledger: &nara_core::MemoryLedger,
+    ) -> bool {
+        let mut live = std::collections::HashMap::new();
         for (_, clip) in clips.iter() {
-            let ptr = std::sync::Arc::as_ptr(&clip.0.frames) as *const Frame as usize;
-            live.entry(ptr).or_insert_with(|| clip.pcm_byte_len());
+            live.insert(clip.0.frames.as_ptr() as usize, clip.pcm_byte_len());
         }
+        let resident = live.len();
+        for clip in retained {
+            live.insert(clip.0.frames.as_ptr() as usize, clip.pcm_byte_len());
+        }
+        let orphan = live.len() != resident;
         // Release removed or resized reservations BEFORE recording replacements so transient
         // ledger totals never double-count dropped clips or same-address allocator reuse.
         self.tracked.retain(|ptr, reservation| {
@@ -402,6 +414,7 @@ impl AudioClipPcmTracker {
                 ledger.record_unbounded(nara_core::MemoryDomain::CpuAudioPcm, bytes)
             });
         }
+        orphan
     }
 
     pub fn clear(&mut self) {
@@ -413,6 +426,8 @@ pub(crate) fn sync_audio_clip_memory_ledger(
     clips: Option<nara_ecs::Res<nara_asset::Assets<AudioClip>>>,
     ledger: Option<nara_ecs::Res<nara_asset::MemoryLedgerResource>>,
     mut tracker: nara_ecs::ResMut<AudioClipPcmTracker>,
+    playback: nara_ecs::Query<&crate::AudioPlayback>,
+    mut retained: nara_ecs::Local<bool>,
 ) {
     use nara_ecs::DetectChanges;
     let (Some(clips), Some(ledger)) = (clips, ledger) else {
@@ -422,11 +437,15 @@ pub(crate) fn sync_audio_clip_memory_ledger(
     if ledger.is_changed() {
         // Re-bind all reservations if the mounted MemoryLedger resource was replaced.
         tracker.clear();
-        tracker.sync(&clips, ledger.ledger());
+    }
+    if !clips.is_changed() && !ledger.is_changed() && !*retained {
         return;
     }
-    if !clips.is_changed() {
-        return;
-    }
-    tracker.sync(&clips, ledger.ledger());
+    *retained = tracker.sync_live(
+        &clips,
+        playback
+            .iter()
+            .filter_map(crate::AudioPlayback::retained_clip),
+        ledger.ledger(),
+    );
 }

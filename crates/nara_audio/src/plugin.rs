@@ -129,7 +129,12 @@ impl Plugin for AudioPlugin {
         )?;
         app.add_systems(
             CoreStage::First,
-            (sync_gameplay_pause, sync_player_clocks, sync_stream_clocks),
+            (
+                crate::profile::govern_pcm,
+                sync_gameplay_pause,
+                sync_player_clocks,
+                sync_stream_clocks,
+            ),
         )?;
         app.add_systems(
             CoreStage::FixedUpdate,

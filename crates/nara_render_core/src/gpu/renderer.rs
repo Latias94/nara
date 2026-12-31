@@ -693,7 +693,68 @@ impl Renderer {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubmissionFeedback {
+    Pending,
+    Unavailable,
+    Ready(
+        nara_render_settings::ResolutionTimingSource,
+        std::time::Duration,
+    ),
+}
+#[cfg(feature = "gpu-resource-stats")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuWorkHealth {
+    pub pressure: MemoryPressureLevel,
+    pub epoch: u64,
+    pub submissions: usize,
+    pub maps: usize,
+    pub completed_serial: u64,
+}
 impl Renderer {
+    #[cfg(feature = "gpu-resource-stats")]
+    pub fn gpu_work_health(&self) -> GpuWorkHealth {
+        let (submissions, maps, completed_serial) = self.context.callbacks().work_counts();
+        GpuWorkHealth {
+            pressure: self.effective_memory_pressure(),
+            epoch: self.context.epoch().get(),
+            submissions,
+            maps,
+            completed_serial,
+        }
+    }
+    /// Read one ticket without consuming the timing export stream. Never substitute
+    /// a queue estimate for a pending, dropped or failed timestamp query.
+    pub fn submission_feedback(&self, submission: &GpuSubmission) -> SubmissionFeedback {
+        use SubmissionFeedback::*;
+        use nara_render_settings::ResolutionTimingSource;
+        if self.context.is_lost() || submission.ticket().epoch != self.context.epoch() {
+            return Unavailable;
+        }
+        match submission.status() {
+            super::GpuWorkStatus::Pending => return Pending,
+            super::GpuWorkStatus::Complete => {}
+            _ => return Unavailable,
+        }
+        #[cfg(feature = "timestamp-support")]
+        if let Some(profiler) = &self.timing {
+            let ticket = submission.ticket();
+            if let Some((sample, _)) = profiler.for_submission(ticket) {
+                return Ready(ResolutionTimingSource::GpuTimestamp, sample.duration);
+            }
+            return if profiler.is_pending(ticket) {
+                Pending
+            } else {
+                Unavailable
+            };
+        }
+        submission
+            .completion_latency()
+            .filter(|t| !t.is_zero() && *t < std::time::Duration::from_millis(100))
+            .map_or(Unavailable, |t| {
+                Ready(ResolutionTimingSource::CompletionEstimate, t)
+            })
+    }
     /// Number of shader counter words shared by passes in one submission.
     #[cfg(feature = "timestamp-support")]
     pub const GPU_COUNTER_COUNT: usize = timing::GPU_COUNTER_COUNT;

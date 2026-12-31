@@ -142,12 +142,12 @@ impl DecodedWindow {
     }
 }
 
-const CAPACITY: usize = 4096;
-
 /// Only the host pump can access the decoder. The renderer has the other ends
 /// of two SPSC channels, no decoder, registry lock or error string ownership.
 #[derive(Clone, Default)]
 pub(crate) struct PcmPump {
+    pub(crate) budget: crate::PcmStreamBudget,
+    pub(crate) pressure: crate::profile::PcmPressure,
     state: Arc<PumpState>,
     pub(super) reservation: Option<Arc<()>>,
 }
@@ -404,7 +404,7 @@ impl SampleWindow for CooperativeWindow {
         errors: DecodeErrors,
         pump: &PcmPump,
     ) -> Result<Self, AudioStreamError> {
-        let (tx, pcm) = rtrb::RingBuffer::new(CAPACITY);
+        let (tx, pcm) = rtrb::RingBuffer::new(pump.budget.cooperative_frames);
         let (requests, rx) = kira::command::command_writer_and_reader();
         let lease = pump.reservation.clone().unwrap_or_default();
         let ready = Arc::new(AtomicBool::new(false));
@@ -752,6 +752,27 @@ pub(super) mod tests {
             pump.fill();
         }
         assert!(voices.iter_mut().all(|(_, h)| h.ready().unwrap()));
+    }
+    #[test]
+    fn critical_pressure_allows_initial_playback_but_denies_extra_prefetch() {
+        let mut mixer = AudioMixer::mock().unwrap();
+        let stream = AudioStream::from_bytes(fixture()).unwrap();
+        mixer
+            .pump
+            .pressure
+            .set(nara_core::MemoryPressureLevel::Critical);
+        mixer.pump.budget = mixer.pump.budget.effective(mixer.pcm_pressure());
+        mixer
+            .crossfade_bgm(&stream, Default::default(), Duration::ZERO)
+            .unwrap();
+        mixer.advance_mock(Duration::from_millis(10));
+        let before = mixer.bgm_playback().unwrap().position();
+        assert!(matches!(
+            mixer.crossfade_bgm(&stream, Default::default(), Duration::ZERO),
+            Err(crate::AudioError::PrefetchCancelled)
+        ));
+        mixer.advance_mock(Duration::from_millis(10));
+        assert!(mixer.bgm_playback().unwrap().position() > before);
     }
     #[test]
     fn delayed_bad_bgm_preserves_previous_playback() {

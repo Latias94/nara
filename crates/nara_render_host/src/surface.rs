@@ -39,6 +39,7 @@ pub struct DesktopSurface {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ConfiguredSurface {
+    latency: u32,
     binding: nara_window::SurfaceBindingGen,
     epoch: GpuEpoch,
     extent: Extent2d,
@@ -55,8 +56,9 @@ impl ConfiguredSurface {
         current: &WindowSurfaceLifecycle,
         epoch: GpuEpoch,
         requested: PresentMode,
+        latency: u32,
     ) -> bool {
-        self.matches(current, epoch) && self.requested == requested
+        self.matches(current, epoch) && self.requested == requested && self.latency == latency
     }
     fn matches(&self, current: &WindowSurfaceLifecycle, epoch: GpuEpoch) -> bool {
         self.binding == current.stamp.binding
@@ -304,7 +306,9 @@ impl DesktopSurface {
         context: &GpuContext,
         extent: Extent2d,
         requested: PresentMode,
+        pacing: nara_render_settings::FramePacingConfig,
     ) -> Result<bool, SurfaceError> {
+        let latency = pacing.effective_limit();
         let _operation = self.lease.lock_operations();
         let Some((current, owner)) = configuration_boundary(context.callbacks(), &self.lease)?
         else {
@@ -317,13 +321,13 @@ impl DesktopSurface {
         }
         if self
             .configured
-            .is_some_and(|config| config.reusable(&current, context.epoch(), requested))
+            .is_some_and(|config| config.reusable(&current, context.epoch(), requested, latency))
         {
             return Ok(false);
         }
         let maximum = context.device().limits().max_texture_dimension_2d;
         let caps = self.handle.get_capabilities(context.adapter());
-        let config = configuration(
+        let mut config = configuration(
             &caps,
             extent,
             requested,
@@ -333,8 +337,10 @@ impl DesktopSurface {
         )
         .ok_or(SurfaceError::Unsupported)?;
         context.check_device_health(&owner)?;
+        config.desired_maximum_frame_latency = latency;
         self.handle.configure(context.device(), &config);
         self.configured = Some(ConfiguredSurface {
+            latency,
             binding: current.stamp.binding,
             epoch: context.epoch(),
             extent,
@@ -571,7 +577,8 @@ fn configuration(
         color_space: wgpu::SurfaceColorSpace::Auto,
         width: extent.width,
         height: extent.height,
-        desired_maximum_frame_latency: 2,
+        desired_maximum_frame_latency: nara_render_settings::FramePacingConfig::default()
+            .effective_limit(),
         present_mode,
         alpha_mode: wgpu::CompositeAlphaMode::Auto,
         view_formats: if flags.contains(wgpu::DownlevelFlags::SURFACE_VIEW_FORMATS)

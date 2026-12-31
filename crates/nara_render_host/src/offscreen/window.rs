@@ -16,9 +16,24 @@ use nara_window::{RecoveryPhase as Phase, RecoveryResult};
 use std::num::NonZeroU64;
 
 impl OffscreenRunner {
+    pub fn gpu_recovery(&self) -> crate::GpuRecoveryStats {
+        self.transition.history.stats
+    }
     /// Run only at submission boundaries, after the previous frame has been
     /// committed or discarded. No device is replaced under a pending frame.
     pub(super) fn recover_window(&mut self) -> Result<(), OffscreenRunnerError> {
+        self.recover_window_at(std::time::Instant::now(), |requirements, passes| {
+            Self::request_gpu_for_passes(None, Some(requirements), passes)
+        })
+    }
+    fn recover_window_at(
+        &mut self,
+        now: std::time::Instant,
+        request: impl FnOnce(
+            super::GpuDeviceRequirements,
+            &super::RenderPassRegistry,
+        ) -> Result<super::GpuContext, WgpuRenderError>,
+    ) -> Result<(), OffscreenRunnerError> {
         let Some(window) = self
             .window
             .as_ref()
@@ -28,7 +43,27 @@ impl OffscreenRunner {
             return Ok(());
         };
         let machine = self.runtime.world().resource::<Lifecycle>();
-        machine.advance_clock(std::time::Instant::now());
+        machine.advance_clock(now);
+        let before = self.gpu_recovery();
+        self.transition.history.tick(
+            now,
+            machine.gpu().phase == Phase::Available
+                && machine.application() == nara_window::ApplicationPhase::Active,
+        );
+        if before != self.gpu_recovery() {
+            let outcome = self.runtime.with_driver_scope(|scope| {
+                scope.with_world_mut(|world| {
+                    world.insert_resource(self.transition.history.stats);
+                    if before.breaker != self.transition.history.stats.breaker {
+                        crate::install_render_config(world, self.renderer.context());
+                    }
+                })
+            })?;
+            if let Some(fault) = outcome.post_operation_fault {
+                return Err(nara_app::RuntimeScopeError::Faulted { fault }.into());
+            }
+        }
+        let machine = self.runtime.world().resource::<Lifecycle>();
         let Some(state) = machine.window(window) else {
             return Err(OffscreenRunnerError::WindowSuspended);
         };
@@ -42,10 +77,16 @@ impl OffscreenRunner {
         {
             let device = machine.gpu().phase == Phase::WaitingForRetirement;
 
+            if device {
+                self.transition
+                    .history
+                    .lose(self.renderer.context().epoch().nonzero().get(), now);
+            }
             let outcome = self.runtime.with_driver_scope(|scope| {
                 scope.with_world_mut(|world| {
                     self.renderer.on_surface_invalidated(world, window);
                     if device {
+                        world.insert_resource(self.transition.history.stats);
                         self.transition.retire(world, &mut self.renderer)?;
                     }
                     clear_presented_window_frame(world, window);
@@ -68,19 +109,33 @@ impl OffscreenRunner {
             }
         }
         let machine = self.runtime.world().resource::<Lifecycle>();
+        if let Some(fault) = self.transition.history.stats.fault {
+            return Err(fault.into());
+        }
         if let Some(ticket) = machine.dispatch_due(machine.gpu().scheduled)? {
             let requirements = self
                 .runtime
                 .world()
                 .get_resource::<super::GpuDeviceRequirements>()
-                .cloned();
-            let result = Self::request_gpu_for_passes(
-                None,
+                .cloned()
+                .unwrap_or_default();
+            let requirements = self.transition.history.requirements(requirements)?;
+            let result = request(
                 requirements,
                 self.transition.passes().unwrap_or(self.renderer.passes()),
             );
             let gpu = match result {
                 Ok(gpu) if !gpu.is_lost() => gpu,
+                Err(WgpuRenderError::DeviceRequirements(_))
+                    if self.transition.history.stats.breaker
+                        == crate::GpuBreakerState::Degraded =>
+                {
+                    machine.record(Event::RecoveryFinished {
+                        ticket,
+                        result: RecoveryResult::Failed,
+                    })?;
+                    return Err(self.transition.history.incompatible().into());
+                }
                 _ => {
                     machine.record(Event::RecoveryFinished {
                         ticket,
@@ -104,10 +159,12 @@ impl OffscreenRunner {
                 return Err(OffscreenRunnerError::WindowSuspended);
             }
 
+            self.transition.history.install(epoch.get(), now);
             self.readback = Default::default();
 
             let outcome = self.runtime.with_driver_scope(|scope| {
                 scope.with_world_mut(|world| {
+                    world.insert_resource(self.transition.history.stats);
                     self.renderer = self.transition.install(world, gpu);
                 })
             })?;
@@ -503,4 +560,66 @@ fn offscreen_submission_rejects_unobserved_a_b_a_and_resume() {
     let fresh = backing.acquire(&runtime, epoch).unwrap();
     assert!(backing.confirm(&runtime, fresh, epoch, stamp(fresh)));
     assert!(!backing.confirm(&runtime, fresh, epoch, stamp(fresh)));
+}
+
+#[test]
+fn g13_offscreen_retires_three_epochs_and_stops_requesting() {
+    use crate::{GpuBreakerState, GpuRecoveryFault, GpuRecoveryStats};
+    use nara_render_core::gpu::GpuContext;
+    fn noop() -> GpuContext {
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = wgpu::Backends::NOOP;
+        descriptor.backend_options.noop = wgpu::NoopBackendOptions::enabled();
+        descriptor.backend_options.noop.features = Some(wgpu::Features::empty());
+        GpuContext::request(wgpu::Instance::new(descriptor), None).unwrap()
+    }
+    let mut app = nara_app::App::new();
+    app.add_plugin(nara_window::WindowPlugin::default())
+        .unwrap();
+    app.add_plugins(nara_render_core::RenderPlugin::default())
+        .unwrap();
+    let mut runner = OffscreenRunner::new_window(noop(), app, Default::default()).unwrap();
+    let mut now = std::time::Instant::now();
+    for loss in 1..=3 {
+        let epoch = runner.renderer.context().epoch().nonzero();
+        runner
+            .runtime
+            .world()
+            .resource::<Lifecycle>()
+            .record(Event::DeviceLost { epoch })
+            .unwrap();
+        let result = runner.recover_window_at(now, |_, _| panic!("request before retirement"));
+        let stats = runner.gpu_recovery();
+        assert_eq!(stats.device_losses, loss);
+        assert_eq!(stats.device_recoveries, loss - 1);
+        assert_eq!(
+            *runner.runtime.world().resource::<GpuRecoveryStats>(),
+            stats
+        );
+        assert!(runner.transition.passes().is_some());
+        now += std::time::Duration::from_secs(1);
+        if loss == 3 {
+            assert_eq!(stats.breaker, GpuBreakerState::Open);
+            assert!(
+                matches!(result, Err(OffscreenRunnerError::Recovery(GpuRecoveryFault::RepeatedDeviceLoss { last_epoch, .. })) if last_epoch == epoch.get())
+            );
+            assert!(
+                runner
+                    .recover_window_at(now, |_, _| panic!("request after breaker opened"))
+                    .is_err()
+            );
+        } else {
+            assert!(matches!(result, Err(OffscreenRunnerError::WindowSuspended)));
+            runner
+                .recover_window_at(now, |req, _| {
+                    if loss == 2 {
+                        assert!(req.optional_features.is_empty());
+                        assert!(!req.experimental_ray_query);
+                    }
+                    Ok(noop())
+                })
+                .unwrap();
+            assert_ne!(runner.renderer.context().epoch().nonzero(), epoch);
+        }
+    }
 }

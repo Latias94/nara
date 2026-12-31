@@ -603,6 +603,16 @@ impl GpuContext {
             requirements.max_feature_tier = Some(GpuFeatureTier::DownlevelNoCompute);
         }
         let flags = adapter.get_downlevel_capabilities().flags;
+        let incompatible =
+            |error: WgpuRenderError| WgpuRenderError::DeviceRequirements(error.to_string());
+        #[cfg(not(target_family = "wasm"))]
+        if requirements.required_limits != wgpu::Limits::default()
+            && !requirements.required_limits.check_limits(&supported_limits)
+        {
+            return Err(WgpuRenderError::DeviceRequirements(
+                "mandatory limits exceed adapter capabilities".into(),
+            ));
+        }
         if requirements.required_limits == wgpu::Limits::default() {
             requirements.required_limits = resolve_device_limits_for_contract(
                 &supported_limits,
@@ -610,12 +620,13 @@ impl GpuContext {
                 info.backend,
                 requirements.contract,
                 requirements.strict_contract,
-            )?;
+            )
+            .map_err(incompatible)?;
         } else if requirements.strict_contract
             && requirements.contract != GpuShaderContract::Restricted
         {
-            validate_core(&supported_limits, flags)?;
-            validate_core(&requirements.required_limits, flags)?;
+            validate_core(&supported_limits, flags).map_err(incompatible)?;
+            validate_core(&requirements.required_limits, flags).map_err(incompatible)?;
         }
         #[cfg(not(target_family = "wasm"))]
         {
@@ -624,7 +635,8 @@ impl GpuContext {
                 requirements.required_features,
                 supported_features,
                 &requirements.required_limits,
-            )?;
+            )
+            .map_err(incompatible)?;
             requirements.required_features = submission::negotiate_native_material_submission(
                 &info,
                 optional_features,
@@ -654,7 +666,8 @@ impl GpuContext {
                 supported_features,
                 &supported_limits,
                 optional_features,
-            )?;
+            )
+            .map_err(incompatible)?;
         }
         #[cfg(not(target_family = "wasm"))]
         let experimental_features =
@@ -1069,7 +1082,9 @@ impl GpuContext {
             })
             .collect();
         let hub = Arc::downgrade(&self.binding.hub.ingress);
+        let completion = submission.clone();
         self.queue().on_submitted_work_done(move || {
+            completion.mark_completed();
             if let Some(hub) = hub.upgrade() {
                 #[cfg(not(target_arch = "wasm32"))]
                 hub.enqueue(GpuEvent::Verified(ticket));

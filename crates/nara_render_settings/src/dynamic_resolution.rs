@@ -71,7 +71,44 @@ impl Default for DynamicResolutionController {
     }
 }
 
+/// Host policy is independent of per-effect controllers and their ECS config.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq)]
+pub struct HostDynamicResolutionPolicy(pub DynamicResolutionConfig);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ResolutionTimingSource {
+    GpuTimestamp,
+    CompletionEstimate,
+    #[default]
+    Unavailable,
+}
+
+#[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FramePacingConfig {
+    pub max_frames_in_flight: u32,
+}
+impl Default for FramePacingConfig {
+    fn default() -> Self {
+        Self {
+            max_frames_in_flight: 2,
+        }
+    }
+}
+impl FramePacingConfig {
+    pub fn effective_limit(self) -> u32 {
+        if cfg!(target_family = "wasm") {
+            1
+        } else {
+            self.max_frames_in_flight.clamp(1, 3)
+        }
+    }
+}
 impl DynamicResolutionController {
+    /// Drop history when the clock domain changes without jumping to native size.
+    pub fn reset_timing(&mut self) {
+        self.cooldown = 0;
+        self.ema_ms = None;
+    }
     #[must_use]
     pub const fn current_scale(&self) -> f32 {
         self.scale

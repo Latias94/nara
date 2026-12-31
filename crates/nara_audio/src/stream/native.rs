@@ -19,6 +19,7 @@ use super::{
 };
 
 const BATCH_FRAMES: usize = 1_024;
+#[cfg(test)]
 const QUEUED_BATCHES: usize = 16;
 const MAX_DECODER_THREADS: usize = 64;
 
@@ -199,8 +200,8 @@ struct Pcm {
 struct Producer(rtrb::Producer<PcmBatch>);
 type Consumer = rtrb::Consumer<PcmBatch>;
 
-fn pcm_queue() -> (Producer, Consumer) {
-    let (tx, rx) = rtrb::RingBuffer::new(QUEUED_BATCHES);
+fn pcm_queue(capacity: usize) -> (Producer, Consumer) {
+    let (tx, rx) = rtrb::RingBuffer::new(capacity);
     (Producer(tx), rx)
 }
 
@@ -244,7 +245,7 @@ impl NativeWindow {
             return Ok(Some(frame));
         }
 
-        for _ in 0..QUEUED_BATCHES {
+        for _ in 0..self.batches.buffer().capacity() {
             let Ok(batch) = self.batches.pop() else {
                 break;
             };
@@ -281,7 +282,7 @@ impl SampleWindow for NativeWindow {
         });
         // Prime the initial packet before admission so an invalid start cannot replace current BGM.
         let window = DecodedWindow::new(decoder, range)?;
-        let (send, batches) = pcm_queue();
+        let (send, batches) = pcm_queue(pump.budget.native_batches);
         let (requests, read_requests) = command_writer_and_reader();
         let worker = spawn_decoder(pump, output_lease, &state, move |state| {
             if let Err(_panic) = catch_unwind(AssertUnwindSafe(|| {
@@ -367,7 +368,7 @@ impl MusicWorker {
             lease,
             ..Default::default()
         });
-        let (send, batches) = pcm_queue();
+        let (send, batches) = pcm_queue(pump.budget.native_batches);
         let (requests, read_requests) = command_writer_and_reader();
         let (tx, errors) = rtrb::RingBuffer::new(8);
         let mut failures = DecodeErrors(tx);
@@ -407,7 +408,9 @@ impl MusicWorker {
         })
     }
     pub(super) fn request(&mut self, phase: u64) {
-        if phase.saturating_sub(self.next) > (QUEUED_BATCHES * BATCH_FRAMES) as u64 {
+        if phase.saturating_sub(self.next)
+            > (self.window.batches.buffer().capacity() * BATCH_FRAMES) as u64
+        {
             self.base = phase;
             self.next = phase;
             self.window.reset(ReadRange {
@@ -456,7 +459,8 @@ fn prefetch(
             ended = false;
             pending = None;
         }
-        if pending.is_none() && !ended {
+        // Never decode a speculative extra batch when the bounded ring is full.
+        if pending.is_none() && !ended && !send.0.is_full() {
             match Pcm::read(&mut window, offset) {
                 Ok(pcm) => {
                     offset += pcm.len as u64;
@@ -513,7 +517,7 @@ mod tests {
 
     #[test]
     fn queue_exposes_only_committed_slots_and_preserves_fifo_at_capacity() {
-        let (mut producer, mut consumer) = pcm_queue();
+        let (mut producer, mut consumer) = pcm_queue(QUEUED_BATCHES);
         assert!(producer.try_publish(|| {
             assert!(consumer.pop().is_err());
             error_batch(0)
@@ -537,7 +541,7 @@ mod tests {
             end: 8_000,
             loop_start: None,
         };
-        let (mut producer, batches) = pcm_queue();
+        let (mut producer, batches) = pcm_queue(QUEUED_BATCHES);
         let (requests, mut reader) = command_writer_and_reader();
         let mut window = NativeWindow {
             request: ReadRequest {

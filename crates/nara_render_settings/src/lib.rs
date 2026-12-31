@@ -11,7 +11,10 @@ mod volumes;
 pub use volumes::*;
 mod shadow;
 mod temporal;
-pub use dynamic_resolution::{DynamicResolutionConfig, DynamicResolutionController};
+pub use dynamic_resolution::{
+    DynamicResolutionConfig, DynamicResolutionController, FramePacingConfig,
+    HostDynamicResolutionPolicy, ResolutionTimingSource,
+};
 pub use metrics::{OffscreenDurationSummary, WgpuNativeWorkStats};
 pub use shadow::{ShadowBias3d, ShadowConfig3d};
 pub use temporal::{ViewTemporalCamera, ViewTemporalCuts};

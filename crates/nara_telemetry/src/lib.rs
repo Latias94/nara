@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 mod budget;
 mod gpu;
+mod health;
+pub use health::*;
 mod profile;
 mod span;
 mod trace;

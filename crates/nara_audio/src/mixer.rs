@@ -189,6 +189,8 @@ pub struct AudioBusMeter {
 
 #[derive(Debug, thiserror::Error)]
 pub enum AudioError {
+    #[error("music prefetch cancelled under critical memory pressure")]
+    PrefetchCancelled,
     #[error(transparent)]
     Music(#[from] crate::MusicError),
     #[error("audio output epoch is quarantined")]
@@ -394,7 +396,8 @@ impl Drop for AudioMixer {
 impl AudioMixer {
     /// Opens the default output when the `device` feature is enabled.
     /// A device startup failure leaves a working [`AudioOutput::Mock`] mixer.
-    /// Kira's desktop backend owns device reconnection after a successful start.
+    /// Native streams retry on a control thread. The same graph and audio epoch
+    /// survive route changes, including a temporary silent startup clock.
     pub fn new() -> Result<Self, AudioError> {
         Self::with_send_pool(SendPoolConfig::default())
     }

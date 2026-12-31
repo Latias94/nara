@@ -359,6 +359,8 @@ impl SteadyStateBudget {
 #[non_exhaustive]
 pub enum OffscreenRunnerError {
     #[error(transparent)]
+    Recovery(#[from] crate::GpuRecoveryFault),
+    #[error(transparent)]
     Lifecycle(#[from] nara_window::LifecycleError),
     #[error(transparent)]
     Gpu(#[from] WgpuRenderError),
@@ -627,6 +629,10 @@ impl OffscreenRunner {
     ) -> Result<Self, E> {
         let mut transition = crate::device::DeviceTransition::default();
         transition.track(renderer.context());
+        transition.history.install(
+            renderer.context().epoch().nonzero().get(),
+            std::time::Instant::now(),
+        );
         let mut runner = Self {
             worker: Default::default(),
             returned: Default::default(),
@@ -661,6 +667,7 @@ impl OffscreenRunner {
             .runtime
             .with_driver_scope(|scope| {
                 scope.with_world_mut(|world| {
+                    world.insert_resource(runner.transition.history.stats);
                     world.insert_resource(runner.renderer.idle_texture_cap());
                     crate::install_render_config(world, runner.renderer.context());
                     let result = configure(&mut runner.renderer, world);
@@ -1245,12 +1252,16 @@ impl OffscreenRunner {
             self.runtime.simulation_availability(),
             nara_app::SimulationAvailability::Suspended
         );
+        let resume = self.runtime.resume_simulation_report().resume_serial;
+        if suspended || resume != self.resume_serial {
+            self.transition.history.interrupt();
+        }
         crate::sync_host_pressure(
             &mut self.renderer,
             self.runtime.world(),
             suspended,
             &mut self.resume_serial,
-            self.runtime.resume_simulation_report().resume_serial,
+            resume,
         );
     }
 

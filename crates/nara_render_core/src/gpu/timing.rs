@@ -865,11 +865,7 @@ impl GpuTimestampProfiler {
             Measured(sample.frame.duration.as_nanos() as u64)
         } else if self.failures.contains(&ticket) {
             Unavailable(MapFailed)
-        } else if self
-            .slots
-            .iter()
-            .any(|s| s.pending.as_ref().is_some_and(|p| p.ticket() == ticket))
-        {
+        } else if self.is_pending(ticket) {
             Pending
         } else if self.overflow.iter().any(|(id, _)| *id == ticket) {
             Expired(HistoryEvicted)
@@ -878,6 +874,11 @@ impl GpuTimestampProfiler {
         }
     }
 
+    pub(super) fn is_pending(&self, ticket: SubmissionTicket) -> bool {
+        self.slots
+            .iter()
+            .any(|s| s.pending.as_ref().is_some_and(|p| p.ticket() == ticket))
+    }
     pub fn dropped_scopes(&self, ticket: SubmissionTicket) -> u32 {
         self.overflow
             .iter()

@@ -156,10 +156,12 @@ pub use producer::{
 };
 #[cfg(not(target_family = "wasm"))]
 pub use readback::{FrameReadback, TextureReadback, poll_gpu, readback_rgba8};
+#[cfg(feature = "gpu-resource-stats")]
+pub use renderer::GpuWorkHealth;
 pub use renderer::{
     DesktopSubmission, GpuTimingState, PrewarmBudget, RenderFrameOutput, RenderInput,
     RenderMemoryBudget, RenderMemoryPressure, RenderReport, Renderer, RendererRecovery,
-    SurfaceFrameTarget,
+    SubmissionFeedback, SurfaceFrameTarget,
 };
 pub use scene_color_mips::SceneColorMips;
 pub use submission::{SubmissionGraph, SubmissionPassContext, SubmissionPassPlan};
