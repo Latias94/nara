@@ -279,7 +279,7 @@ fn copy(
             }],
         });
     let mut pass = begin_color_pass(
-        context.encoder,
+        context,
         target,
         "nara-shot graph readback",
         wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),

@@ -254,12 +254,10 @@ impl Exposure {
         context.encoder.clear_buffer(histogram, 0, None);
         // Each dispatch has its own usage scope. Rebinding the histogram read-only
         // makes the storage write -> read dependency visible inside this pass.
-        let mut pass = context
-            .encoder
-            .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("nara_auto_exposure"),
-                timestamp_writes: None,
-            });
+        let mut pass = context.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("nara_auto_exposure"),
+            timestamp_writes: None,
+        });
         let workgroups = [
             crate::shader::builtin::dispatch::dispatch_workgroups_2d(
                 [viewport.physical_width, viewport.physical_height],

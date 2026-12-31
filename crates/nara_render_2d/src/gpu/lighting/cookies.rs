@@ -378,7 +378,7 @@ impl CookieAtlas {
         }
         if !tiles.is_empty() {
             let mut pass = nara_render_core::gpu::begin_color_pass(
-                ctx.encoder,
+                ctx,
                 self.view().expect("allocated cookie atlas"),
                 LABEL,
                 if self.ready.is_empty() {

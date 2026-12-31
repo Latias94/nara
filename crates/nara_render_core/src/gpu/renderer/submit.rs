@@ -1008,7 +1008,7 @@ impl Renderer {
         #[cfg(feature = "timestamp-support")]
         let mut timing = active_jobs.first().and_then(|(frame, _)| {
             self.timing
-                .as_ref()?
+                .as_mut()?
                 .begin_recording(&mut encoder, profiling.0, profiling.1)
                 .map(|recording| (recording, frame.packet()))
         });
@@ -1091,7 +1091,11 @@ impl Renderer {
             1
         });
         #[cfg(feature = "timestamp-support")]
-        if isolate_targets && timing.is_some() {
+        if isolate_targets
+            && timing
+                .as_ref()
+                .is_some_and(|(r, _)| r.writes_encoder_timestamps())
+        {
             commands.push(encoder.finish());
             encoder = self.context.create_command_encoder("nara_frame");
         }
@@ -1116,6 +1120,8 @@ impl Renderer {
                     nara_app::profile_scope!("nara.render.record_submission", pass = pass.id.0);
                     self.passes.record_submission(&mut SubmissionPassContext {
                         encoder: recording.encoder,
+                        #[cfg(feature = "timestamp-support")]
+                        timing: recording.timing.as_deref_mut(),
                         gpu: context,
                         resources: &mut self.resources,
                         work: recording.work,

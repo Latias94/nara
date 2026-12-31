@@ -1638,21 +1638,19 @@ impl RenderViewPass for ToonShrinePipeline {
             let meshes = &self.cached_view_meshes;
             let cache = self.cache.as_ref().expect("pipeline cache initialized");
             let shadows_on = self.settings.as_ref().is_none_or(|s| s.shadows_enabled);
-            let mut rpass = context
-                .encoder
-                .begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("toon.shadow_map"),
-                    color_attachments: &[],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: shadow_target.view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(1.0),
-                            store: wgpu::StoreOp::Store,
-                        }),
-                        stencil_ops: None,
+            let mut rpass = context.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("toon.shadow_map"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: shadow_target.view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
                     }),
-                    ..Default::default()
-                });
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
             let mut draws = 0usize;
             if shadows_on {
                 rpass.set_pipeline(&cache.shadow_pipeline);
@@ -1689,21 +1687,19 @@ impl RenderViewPass for ToonShrinePipeline {
                     .cached_scene_bg
                     .as_ref()
                     .expect("view GPU data prepared");
-                let mut rpass = context
-                    .encoder
-                    .begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("toon.sky_dome"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: color_target.view,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        ..Default::default()
-                    });
+                let mut rpass = context.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("toon.sky_dome"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: color_target.view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
                 nara::render_wgpu::set_viewport(&mut rpass, view.viewport);
                 rpass.set_pipeline(pipeline);
                 rpass.set_bind_group(0, scene_bg, &[]);
@@ -1781,21 +1777,19 @@ impl RenderViewPass for ToonShrinePipeline {
                 ];
                 let attachment_count = if with_normals { 2 } else { 1 };
 
-                let mut rpass = context
-                    .encoder
-                    .begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("toon.cel_main"),
-                        color_attachments: &attachments[..attachment_count],
-                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                            view: depth_target.view,
-                            depth_ops: Some(wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(0.0),
-                                store: wgpu::StoreOp::Store,
-                            }),
-                            stencil_ops: None,
+                let mut rpass = context.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("toon.cel_main"),
+                    color_attachments: &attachments[..attachment_count],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: depth_target.view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(0.0),
+                            store: wgpu::StoreOp::Store,
                         }),
-                        ..Default::default()
-                    });
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
                 nara::render_wgpu::set_viewport(&mut rpass, view.viewport);
                 rpass.set_pipeline(pipeline);
                 rpass.set_bind_group(0, scene_bg, &[]);
@@ -1830,29 +1824,27 @@ impl RenderViewPass for ToonShrinePipeline {
                     .expect("view GPU data prepared");
                 let meshes = &self.cached_view_meshes;
 
-                let mut rpass = context
-                    .encoder
-                    .begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("toon.inverted_hull"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: color_target.view,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                            view: depth_target.view,
-                            depth_ops: Some(wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
-                                store: wgpu::StoreOp::Store,
-                            }),
-                            stencil_ops: None,
+                let mut rpass = context.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("toon.inverted_hull"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: color_target.view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: depth_target.view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
                         }),
-                        ..Default::default()
-                    });
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
                 nara::render_wgpu::set_viewport(&mut rpass, view.viewport);
                 rpass.set_pipeline(pipeline);
                 rpass.set_bind_group(0, scene_bg, &[]);

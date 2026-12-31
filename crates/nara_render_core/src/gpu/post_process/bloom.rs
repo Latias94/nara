@@ -250,7 +250,7 @@ impl BloomPipelines {
                     });
                     let clear = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
                     let mut pass = begin_raster_pass(
-                        context.encoder,
+                        context,
                         "nara_bloom_temporal",
                         &[
                             color_attachment(&view, clear, None),
@@ -289,7 +289,7 @@ impl BloomPipelines {
                             context.pipeline_cache(),
                         )
                     });
-                    pipeline.draw_to(context.encoder, &view, &[&source_group, &settings.uniform]);
+                    pipeline.draw_to(context, &view, &[&source_group, &settings.uniform]);
                 }
             }
             BloomStep::Horizontal | BloomStep::Vertical => {
@@ -319,11 +319,7 @@ impl BloomPipelines {
                     vertical
                 };
                 let group = bindings.texture(context, source.target.view);
-                pipeline.draw_to(
-                    context.encoder,
-                    output.target.view,
-                    &[&group, &settings.uniform],
-                );
+                pipeline.draw_to(context, output.target.view, &[&group, &settings.uniform]);
             }
             BloomStep::Downsample { fine_mip } | BloomStep::Upsample { fine_mip } => {
                 let texture = mip_texture(output)?;
@@ -360,7 +356,7 @@ impl BloomPipelines {
                 let coarse = bound_mip(mips, fine_mip + 1)?;
                 if matches!(step, BloomStep::Upsample { .. }) {
                     let weight = upsample_weight(settings.mip_depth, fine_mip);
-                    let mut pass = upsample.begin(context.encoder, &fine.view, wgpu::LoadOp::Load);
+                    let mut pass = upsample.begin(context, &fine.view, wgpu::LoadOp::Load);
                     pass.set_blend_constant(wgpu::Color {
                         r: weight,
                         g: weight,
@@ -369,7 +365,7 @@ impl BloomPipelines {
                     });
                     upsample.draw(&mut pass, &[&coarse.group]);
                 } else {
-                    downsample.draw_to(context.encoder, &coarse.view, &[&fine.group]);
+                    downsample.draw_to(context, &coarse.view, &[&fine.group]);
                 }
             }
         }

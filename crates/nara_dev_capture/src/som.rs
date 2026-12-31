@@ -271,7 +271,7 @@ impl RenderViewPass for Raster {
                 },
             })
         });
-        let mut pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        let mut pass = ctx.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("capture color normals IDs depth"),
             color_attachments: &attachments,
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {

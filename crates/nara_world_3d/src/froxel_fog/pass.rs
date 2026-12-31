@@ -544,21 +544,19 @@ impl RenderFeature3d for VolumetricFogFeature3d {
         {
             // The stock PBR lighting layout exposes its cluster and shadow resources to
             // fragment shaders. Shade each froxel once in a viewport-independent atlas.
-            let mut pass = gpu
-                .encoder()
-                .begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("froxel lighting"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &atlas.view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    ..Default::default()
-                });
+            let mut pass = gpu.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("froxel lighting"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &atlas.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
             pass.set_pipeline(pipelines.light.as_ref().unwrap());
             pass.set_bind_group(0, lights, &[]);
             pass.set_bind_group(1, &light, &[]);

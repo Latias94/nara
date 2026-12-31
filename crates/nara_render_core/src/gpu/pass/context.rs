@@ -55,6 +55,8 @@ pub struct RenderPassContext<'a> {
     overlay: Option<GraphPass<'a>>,
 }
 
+crate::gpu::descriptor::impl_pass_encoder!(RenderPassContext<'_>);
+
 impl<'a> RenderPassContext<'a> {
     /// Check the actual output attachment and device before consuming a prepared overlay.
     /// A manual CPU capture without a submission binds to the device on its first use.
@@ -616,7 +618,8 @@ impl<'a> RenderPassContext<'a> {
         load: wgpu::LoadOp<wgpu::Color>,
     ) -> wgpu::RenderPass<'_> {
         let viewport = self.active_viewport().filter(|_| self.scoped_post_process);
-        let mut pass = begin_color_pass(self.encoder, self.target.view, label, load);
+        let target = self.target.view;
+        let mut pass = begin_color_pass(self, target, label, load);
         if let Some(viewport) = viewport {
             pass.set_scissor_rect(
                 viewport.physical_x,
@@ -635,10 +638,11 @@ impl<'a> RenderPassContext<'a> {
         load: wgpu::LoadOp<wgpu::Color>,
     ) -> Option<wgpu::RenderPass<'_>> {
         let depth = self.view_depth?;
+        let target = self.target.view;
         Some(crate::gpu::begin_raster_pass(
-            self.encoder,
+            self,
             label,
-            &[crate::gpu::color_attachment(self.target.view, load, None)],
+            &[crate::gpu::color_attachment(target, load, None)],
             Some(crate::gpu::depth_attachment(
                 depth.view,
                 None,
@@ -805,7 +809,7 @@ impl ScopeContext for RenderPassContext<'_> {
 }
 
 pub fn begin_color_pass<'a>(
-    encoder: &'a mut wgpu::CommandEncoder,
+    encoder: &'a mut (impl crate::gpu::PassEncoder + ?Sized),
     target: &wgpu::TextureView,
     label: &str,
     load: wgpu::LoadOp<wgpu::Color>,

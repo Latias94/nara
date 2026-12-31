@@ -162,7 +162,7 @@ impl ProbeUpdateGpu {
             pass.set_bind_group(1, scene, &[]);
             pass.dispatch_workgroups(workgroups[0], workgroups[1], workgroups[2]);
         } else {
-            dispatch_compute(gpu.encoder(), Some(UPDATE), pipeline, &group, workgroups);
+            dispatch_compute(gpu, Some(UPDATE), pipeline, &group, workgroups);
         }
     }
 }
@@ -202,7 +202,7 @@ impl ViewGpu {
             )
         });
         gpu.insert_debug_marker("3d.ddgi.resolve");
-        dispatch_compute(gpu.encoder(), Some(RESOLVE), pipeline, &group, workgroups);
+        dispatch_compute(gpu, Some(RESOLVE), pipeline, &group, workgroups);
     }
 }
 

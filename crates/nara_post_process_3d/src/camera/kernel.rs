@@ -391,7 +391,7 @@ impl CameraDraw<'_> {
         let attachments = targets.map(|target| {
             color_attachment(target, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), None)
         });
-        let mut pass = begin_raster_pass(context.encoder, "nara_dof_layers", &attachments, None);
+        let mut pass = begin_raster_pass(context, "nara_dof_layers", &attachments, None);
         pass.set_pipeline(&self.device.dof.as_ref().expect("DoF layers")[3 - N]);
         pass.set_bind_group(0, &group, &[self.dynamic_offset]);
         pass.draw(0..3, 0..1);
@@ -413,8 +413,7 @@ impl CameraDraw<'_> {
         } else {
             &device.pipeline
         };
-        let mut pass =
-            begin_color_pass(context.encoder, target, "nara_camera_post", coverage.load());
+        let mut pass = begin_color_pass(context, target, "nara_camera_post", coverage.load());
         pass.set_scissor_rect(x, y, width, height);
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &group, &[self.dynamic_offset]);

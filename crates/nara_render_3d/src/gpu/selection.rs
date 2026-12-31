@@ -643,7 +643,7 @@ impl RenderPass for SelectionMask3dPass {
         });
         let depth = ctx.scratch_texture(0)?.target.view;
         let mut pass = begin_raster_pass(
-            ctx.encoder,
+            ctx,
             LABEL,
             &[color_attachment(ctx.target.view, clear, None)],
             Some(depth_attachment(

@@ -185,10 +185,12 @@ impl GpuClusterCuller {
             outputs: Vec::new(),
         }
     }
+
+    /// The caller must clear the active mask range before the projection dispatch.
     pub(super) fn encode(
         &self,
         gpu: &GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
+        encoder: &mut (impl nara_render_core::gpu::PassEncoder + ?Sized),
         input: &ClusterInput,
         source: &wgpu::Buffer,
         masks: &wgpu::Buffer,
@@ -210,7 +212,6 @@ impl GpuClusterCuller {
                 ),
             ],
         );
-        encoder.clear_buffer(masks, 0, Some(input.mask_bytes()));
         for (pipeline, groups) in self.pipelines.iter().zip([
             input
                 .count()
@@ -336,14 +337,11 @@ impl super::ClusterLists {
         let output = &mut culler.outputs[slot];
         output.bytes = bytes;
         let result = output.clone();
-        culler.encode(
-            gpu,
-            context.encoder,
-            input,
-            &source,
-            culler.masks.as_ref().expect("allocated masks"),
-            &result.buffer,
-        );
+        let masks = culler.masks.as_ref().expect("allocated masks");
+        context
+            .encoder
+            .clear_buffer(masks, 0, Some(input.mask_bytes()));
+        culler.encode(gpu, context, input, &source, masks, &result.buffer);
         if let Some((frame, offset, len)) = suffix {
             context
                 .encoder

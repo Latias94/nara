@@ -188,12 +188,10 @@ impl CameraDraw<'_> {
             )
         };
         context.insert_debug_marker("3d.ssr.trace");
-        let mut pass = context
-            .encoder
-            .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("nara_ssr"),
-                timestamp_writes: None,
-            });
+        let mut pass = context.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("nara_ssr"),
+            timestamp_writes: None,
+        });
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, group, &[self.dynamic_offset]);
         if let Some(scene) = scene_group {

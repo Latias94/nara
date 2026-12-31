@@ -641,21 +641,19 @@ impl RenderViewPass for ToonCustomPipeline {
         ];
         let attachment_count = if with_normals { 2 } else { 1 };
 
-        let mut rpass = context
-            .encoder
-            .begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("foundry.toon.main"),
-                color_attachments: &color_attachments[..attachment_count],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: depth_target.view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(0.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
+        let mut rpass = context.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("foundry.toon.main"),
+            color_attachments: &color_attachments[..attachment_count],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth_target.view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0.0),
+                    store: wgpu::StoreOp::Store,
                 }),
-                ..Default::default()
-            });
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
         rpass.set_viewport(
             view.viewport.physical_x as f32,
             view.viewport.physical_y as f32,

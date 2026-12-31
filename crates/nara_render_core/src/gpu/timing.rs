@@ -1,4 +1,11 @@
-use std::{collections::VecDeque, sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::Duration,
+};
 
 use nara_app::profiling::{ChromeTraceRecorder, GpuTraceSpan, TraceInstant};
 #[cfg(test)]
@@ -16,15 +23,20 @@ use super::{
 const SLOT_COUNT: usize = 3;
 const COMPLETED_TIMING_LIMIT: usize = 32;
 pub const MAX_PROFILED_SCOPES: usize = 128;
-const QUERY_COUNT: u32 = 2 * MAX_PROFILED_SCOPES as u32;
+const ENCODER_QUERY_COUNT: u32 = 2 * MAX_PROFILED_SCOPES as u32;
+const MAX_PASS_BOUNDARY_PASSES: usize = 1024;
+const PASS_BOUNDARY_QUERY_COUNT: u32 = 2 * MAX_PASS_BOUNDARY_PASSES as u32;
 const QUERY_SIZE: u64 = wgpu::QUERY_SIZE as u64;
 const _: () = {
-    assert!(QUERY_COUNT <= wgpu::QUERY_SET_MAX_QUERIES);
+    assert!(PASS_BOUNDARY_QUERY_COUNT <= wgpu::QUERY_SET_MAX_QUERIES);
+    assert!(ENCODER_QUERY_COUNT <= wgpu::QUERY_SET_MAX_QUERIES);
     assert!(MAX_PROFILED_SCOPES <= u8::MAX as usize + 1);
 };
 
-/// GPU execution time between the endpoints of a render submission. Presentation is outside
-/// this interval. The result arrives asynchronously and carries its original frame identity.
+/// GPU time between the first and last timestamps of a render submission.
+/// On pass-only adapters this spans measured render and compute passes, including
+/// gaps between them. A submission without passes reports zero. Presentation is
+/// excluded. The asynchronous result carries its original frame identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GpuFrameTiming {
     pub source: RenderFrameSourceGeneration,
@@ -109,7 +121,7 @@ impl GpuPassTimings {
 /// One interval in submission order. The CPU interval measures command encoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GpuTimingScope {
-    /// Direct children omitted when the query set filled up.
+    /// Direct child scopes or pass samples omitted when a profiling budget filled up.
     pub dropped_children: u32,
     pub index: u16,
     pub parent: Option<u16>,
@@ -119,6 +131,7 @@ pub struct GpuTimingScope {
     pub target: Option<RenderTarget>,
     pub cpu_start: TraceInstant,
     pub cpu_duration: Duration,
+    /// Absent when this scope and its descendants have no valid GPU samples.
     pub gpu_start_offset: Option<Duration>,
     pub gpu_duration: Option<Duration>,
 }
@@ -255,107 +268,35 @@ pub struct GpuTimestampProfiler {
     overflow: VecDeque<(SubmissionTicket, u32)>,
 }
 
-#[derive(Clone)]
-struct TimestampMarker {
-    pipeline: wgpu::ComputePipeline,
-    bind_group: Option<wgpu::BindGroup>,
-}
-
-#[derive(Clone)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum TimestampWriteMode {
     Encoder,
-    ComputePass(TimestampMarker),
+    PassBoundary,
 }
 
-impl TimestampMarker {
-    fn new(context: &GpuContext) -> Self {
-        let device = context.device();
-        let has_storage = device.limits().max_storage_buffers_per_shader_stage > 0;
-        if has_storage {
-            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("nara_gpu_timestamp_marker"),
-                source: wgpu::ShaderSource::Wgsl(
-                    "@group(0) @binding(0) var<storage, read_write> marker: u32;\n\
-                     @compute @workgroup_size(1) fn mark() { marker = marker + 1u; }\n"
-                        .into(),
-                ),
-            });
-            let bind_group_layout =
-                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some("nara_gpu_timestamp_marker"),
-                    entries: &[wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: false },
-                            has_dynamic_offset: false,
-                            min_binding_size: std::num::NonZeroU64::new(4),
-                        },
-                        count: None,
-                    }],
-                });
-            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("nara_gpu_timestamp_marker"),
-                bind_group_layouts: &[Some(&bind_group_layout)],
-                immediate_size: 0,
-            });
-            let pipeline = super::work::create_compute_pipeline(
-                device,
-                &wgpu::ComputePipelineDescriptor {
-                    label: Some("nara_gpu_timestamp_marker"),
-                    layout: Some(&pipeline_layout),
-                    module: &shader,
-                    entry_point: Some("mark"),
-                    compilation_options: Default::default(),
-                    cache: context.pipeline_cache(),
-                },
-            );
-            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("nara_gpu_timestamp_marker"),
-                size: 4,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            });
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("nara_gpu_timestamp_marker"),
-                layout: &bind_group_layout,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: buffer.as_entire_binding(),
-                }],
-            });
-            Self {
-                pipeline,
-                bind_group: Some(bind_group),
-            }
-        } else {
-            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("nara_gpu_timestamp_marker"),
-                source: wgpu::ShaderSource::Wgsl(
-                    "@compute @workgroup_size(1) fn mark() {}\n".into(),
-                ),
-            });
-            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("nara_gpu_timestamp_marker"),
-                bind_group_layouts: &[],
-                immediate_size: 0,
-            });
-            let pipeline = super::work::create_compute_pipeline(
-                device,
-                &wgpu::ComputePipelineDescriptor {
-                    label: Some("nara_gpu_timestamp_marker"),
-                    layout: Some(&pipeline_layout),
-                    module: &shader,
-                    entry_point: Some("mark"),
-                    compilation_options: Default::default(),
-                    cache: context.pipeline_cache(),
-                },
-            );
-            Self {
-                pipeline,
-                bind_group: None,
-            }
-        }
+#[derive(Clone)]
+struct PassQueryAllocator {
+    queries: wgpu::QuerySet,
+    next_pass: Arc<AtomicU32>,
+    max_passes: u32,
+}
+
+struct PassSample {
+    scope: Option<u16>,
+    pass_index: u32,
+}
+
+impl PassQueryAllocator {
+    fn claim(&self, samples: &mut Vec<PassSample>, scope: Option<u16>) -> Option<u32> {
+        // wgpu-core resets a contiguous query range for each compute pass.
+        let pass_index = self
+            .next_pass
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |p| {
+                (p < self.max_passes).then_some(p + 1)
+            })
+            .ok()?;
+        samples.push(PassSample { scope, pass_index });
+        Some(2 * pass_index)
     }
 }
 
@@ -425,41 +366,11 @@ impl CompletedTimings {
     }
 }
 
-fn write_timestamp(
-    encoder: &mut wgpu::CommandEncoder,
-    query_set: &wgpu::QuerySet,
-    index: u32,
-    write_mode: &TimestampWriteMode,
-) {
-    match write_mode {
-        TimestampWriteMode::Encoder => {
-            encoder.write_timestamp(query_set, index);
-        }
-        TimestampWriteMode::ComputePass(marker) => {
-            // A 1x1x1 compute marker marks the bounds of nodes that can encode several passes
-            // and copies. Empty compute encoders with zero dispatches are elided by Apple
-            // Silicon Metal drivers, leaving counter sample slots at zero. Sampling at
-            // beginning_of_pass ensures the counter sample is committed before the marker
-            // shader writes the dependency buffer.
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("nara_gpu_timestamp"),
-                timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
-                    query_set,
-                    beginning_of_pass_write_index: Some(index),
-                    end_of_pass_write_index: None,
-                }),
-            });
-            pass.set_pipeline(&marker.pipeline);
-            if let Some(bind_group) = &marker.bind_group {
-                pass.set_bind_group(0, bind_group, &[]);
-            }
-            pass.dispatch_workgroups(1, 1, 1);
-        }
-    }
-}
-
 struct Slot {
     queries: wgpu::QuerySet,
+    next_pass: Arc<AtomicU32>,
+    last_max_tick: u64,
+    pass_samples: Vec<PassSample>,
     resolved: wgpu::Buffer,
     readback: GpuMapBuffer,
     pending: Option<PendingSlot>,
@@ -498,38 +409,70 @@ struct PendingTiming {
 pub(super) struct TimestampRecording {
     index: usize,
     write_mode: TimestampWriteMode,
-    queries: wgpu::QuerySet,
+    allocator: PassQueryAllocator,
+    pass_samples: Vec<PassSample>,
     scopes: Vec<GpuTimingScope>,
     active: Option<u16>,
     dropped: u32,
     profile_subpasses: bool,
 }
 
-/// One worker owns both endpoints. The owner reserves the preorder index before
-/// dispatch, so completion order never changes the tree or the resolve size.
+pub(super) struct TimestampCheckpoint {
+    scopes: usize,
+    pass_samples: usize,
+    next_pass: u32,
+    dropped: u32,
+    active: Option<u16>,
+    dropped_children: u32,
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(super) struct CompletedParallelTiming {
+    scope: Option<GpuTimingScope>,
+    pass_samples: Vec<PassSample>,
+    dropped_passes: u32,
+    owner_scope: Option<u16>,
+}
+
+/// Reserve preorder before dispatch. Workers claim query pairs as passes open.
 #[cfg(not(target_family = "wasm"))]
 pub(super) struct ParallelTimestampRange {
-    scope: GpuTimingScope,
-    queries: wgpu::QuerySet,
+    recording: CompletedParallelTiming,
+    allocator: PassQueryAllocator,
     mode: TimestampWriteMode,
 }
 
 #[cfg(not(target_family = "wasm"))]
 impl ParallelTimestampRange {
-    fn begin_index(&self) -> u32 {
-        2 * u32::from(self.scope.index)
-    }
-
     pub(super) fn begin(&mut self, encoder: &mut wgpu::CommandEncoder) {
-        self.scope.cpu_start = TraceInstant::now();
-        write_timestamp(encoder, &self.queries, self.begin_index(), &self.mode);
+        if let Some(scope) = &mut self.recording.scope {
+            scope.cpu_start = TraceInstant::now();
+            if self.mode == TimestampWriteMode::Encoder {
+                encoder.write_timestamp(&self.allocator.queries, 2 * u32::from(scope.index));
+            }
+        }
     }
 
-    pub(super) fn finish(mut self, encoder: &mut wgpu::CommandEncoder) -> GpuTimingScope {
-        write_timestamp(encoder, &self.queries, self.begin_index() + 1, &self.mode);
-        self.scope.cpu_duration =
-            TraceInstant::now().saturating_duration_since(self.scope.cpu_start);
-        self.scope
+    pub(super) fn allocate_pass_timestamps(&mut self) -> Option<(&wgpu::QuerySet, u32, u32)> {
+        if self.mode == TimestampWriteMode::Encoder {
+            return None;
+        }
+        let r = &mut self.recording;
+        let Some(start) = self.allocator.claim(&mut r.pass_samples, r.owner_scope) else {
+            r.dropped_passes = r.dropped_passes.saturating_add(1);
+            return None;
+        };
+        Some((&self.allocator.queries, start, start + 1))
+    }
+
+    pub(super) fn finish(mut self, encoder: &mut wgpu::CommandEncoder) -> CompletedParallelTiming {
+        if let Some(scope) = &mut self.recording.scope {
+            if self.mode == TimestampWriteMode::Encoder {
+                encoder.write_timestamp(&self.allocator.queries, 2 * u32::from(scope.index) + 1);
+            }
+            scope.cpu_duration = TraceInstant::now().saturating_duration_since(scope.cpu_start);
+        }
+        self.recording
     }
 }
 
@@ -538,15 +481,40 @@ impl TimestampRecording {
         self.profile_subpasses && self.active.is_some()
     }
 
+    pub(super) fn writes_encoder_timestamps(&self) -> bool {
+        self.write_mode == TimestampWriteMode::Encoder
+    }
+
+    fn used_queries(&self) -> u32 {
+        if self.writes_encoder_timestamps() {
+            2 * self.scopes.len().max(1) as u32
+        } else {
+            2 * self.allocator.next_pass.load(Ordering::Relaxed)
+        }
+    }
+
+    fn record_dropped(&mut self, owner: Option<u16>, count: u32) {
+        self.dropped = self.dropped.saturating_add(count);
+        if let Some(index) = owner {
+            let parent = &mut self.scopes[usize::from(index)];
+            parent.dropped_children = parent.dropped_children.saturating_add(count);
+        }
+    }
+
+    pub(super) fn allocate_pass_timestamps(&mut self) -> Option<(&wgpu::QuerySet, u32, u32)> {
+        if self.writes_encoder_timestamps() {
+            return None;
+        }
+        let Some(start) = self.allocator.claim(&mut self.pass_samples, self.active) else {
+            self.record_dropped(self.active, 1);
+            return None;
+        };
+        Some((&self.allocator.queries, start, start + 1))
+    }
+
     fn allocate_scope(&mut self, kind: GpuScopeKind) -> Option<u16> {
         if self.scopes.len() == MAX_PROFILED_SCOPES {
-            self.dropped = self.dropped.saturating_add(1);
-            if let Some(parent) = self
-                .active
-                .and_then(|index| self.scopes.get_mut(usize::from(index)))
-            {
-                parent.dropped_children = parent.dropped_children.saturating_add(1);
-            }
+            self.record_dropped(self.active, 1);
             return None;
         }
         let parent = self.active;
@@ -576,22 +544,33 @@ impl TimestampRecording {
         &mut self,
         label: &'static str,
     ) -> Option<ParallelTimestampRange> {
-        if !self.profiles_subpasses() {
+        let index = if self.profiles_subpasses() {
+            self.allocate_scope(GpuScopeKind::Subpass(label))
+        } else {
+            None
+        };
+        if index.is_none() && self.writes_encoder_timestamps() {
             return None;
         }
-        let index = self.allocate_scope(GpuScopeKind::Subpass(label))?;
         Some(ParallelTimestampRange {
-            scope: self.scopes[usize::from(index)],
-            queries: self.queries.clone(),
-            mode: self.write_mode.clone(),
+            recording: CompletedParallelTiming {
+                scope: index.map(|i| self.scopes[usize::from(i)]),
+                owner_scope: index.or(self.active),
+                pass_samples: Vec::new(),
+                dropped_passes: 0,
+            },
+            allocator: self.allocator.clone(),
+            mode: self.write_mode,
         })
     }
 
     #[cfg(not(target_family = "wasm"))]
-    pub(super) fn merge_parallel_scope(&mut self, scope: GpuTimingScope) {
-        let slot = &mut self.scopes[usize::from(scope.index)];
-        debug_assert_eq!(slot.kind, scope.kind);
-        *slot = scope;
+    pub(super) fn merge_parallel_scope(&mut self, timing: CompletedParallelTiming) {
+        if let Some(scope) = timing.scope {
+            self.scopes[usize::from(scope.index)] = scope;
+        }
+        self.pass_samples.extend(timing.pass_samples);
+        self.record_dropped(timing.owner_scope, timing.dropped_passes);
     }
 
     pub(super) fn begin_nested_scope(
@@ -628,7 +607,9 @@ impl TimestampRecording {
     }
 
     fn write_timestamp(&self, encoder: &mut wgpu::CommandEncoder, index: u32) {
-        write_timestamp(encoder, &self.queries, index, &self.write_mode);
+        if self.writes_encoder_timestamps() {
+            encoder.write_timestamp(&self.allocator.queries, index);
+        }
     }
 
     pub(super) fn end_frame(&mut self, encoder: &mut wgpu::CommandEncoder) {
@@ -640,12 +621,31 @@ impl TimestampRecording {
     }
 
     /// Isolated target encoders can be discarded while the frame remains open.
-    pub(super) fn checkpoint(&self) -> usize {
-        self.scopes.len()
+    pub(super) fn checkpoint(&self) -> TimestampCheckpoint {
+        TimestampCheckpoint {
+            scopes: self.scopes.len(),
+            pass_samples: self.pass_samples.len(),
+            next_pass: self.allocator.next_pass.load(Ordering::Relaxed),
+            dropped: self.dropped,
+            active: self.active,
+            dropped_children: self
+                .active
+                .map_or(0, |i| self.scopes[usize::from(i)].dropped_children),
+        }
     }
 
-    pub(super) fn discard_target(&mut self, checkpoint: usize) {
-        self.scopes.truncate(checkpoint);
+    pub(super) fn discard_target(&mut self, checkpoint: TimestampCheckpoint) {
+        // All target jobs have joined before the encoder and query reservations are discarded.
+        self.scopes.truncate(checkpoint.scopes);
+        self.pass_samples.truncate(checkpoint.pass_samples);
+        self.allocator
+            .next_pass
+            .store(checkpoint.next_pass, Ordering::Relaxed);
+        self.dropped = checkpoint.dropped;
+        self.active = checkpoint.active;
+        if let Some(i) = self.active {
+            self.scopes[usize::from(i)].dropped_children = checkpoint.dropped_children;
+        }
     }
 }
 
@@ -720,14 +720,21 @@ impl GpuTimestampProfiler {
         let write_mode = if features.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS) {
             TimestampWriteMode::Encoder
         } else {
-            TimestampWriteMode::ComputePass(TimestampMarker::new(context))
+            TimestampWriteMode::PassBoundary
         };
-        let size = QUERY_SIZE * u64::from(QUERY_COUNT);
+        let count = match write_mode {
+            TimestampWriteMode::Encoder => ENCODER_QUERY_COUNT,
+            TimestampWriteMode::PassBoundary => PASS_BOUNDARY_QUERY_COUNT,
+        };
+        let size = QUERY_SIZE * u64::from(count);
         let slots = std::array::from_fn(|_| Slot {
+            next_pass: Arc::new(AtomicU32::new(0)),
+            last_max_tick: 0,
+            pass_samples: Vec::new(),
             queries: device.create_query_set(&wgpu::QuerySetDescriptor {
                 label: Some("nara_gpu_frame_time"),
                 ty: wgpu::QueryType::Timestamp,
-                count: QUERY_COUNT,
+                count,
             }),
             resolved: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("nara_gpu_time_resolved"),
@@ -755,16 +762,24 @@ impl GpuTimestampProfiler {
     }
 
     pub(super) fn begin_recording(
-        &self,
+        &mut self,
         encoder: &mut wgpu::CommandEncoder,
         profile_passes: bool,
         profile_subpasses: bool,
     ) -> Option<TimestampRecording> {
         let index = self.slots.iter().position(|slot| slot.pending.is_none())?;
+        let slot = &mut self.slots[index];
+        slot.next_pass.store(0, Ordering::Relaxed);
+        slot.pass_samples.clear();
         let mut recording = TimestampRecording {
             index,
-            write_mode: self.write_mode.clone(),
-            queries: self.slots[index].queries.clone(),
+            write_mode: self.write_mode,
+            allocator: PassQueryAllocator {
+                queries: slot.queries.clone(),
+                next_pass: Arc::clone(&slot.next_pass),
+                max_passes: MAX_PASS_BOUNDARY_PASSES as u32,
+            },
+            pass_samples: std::mem::take(&mut slot.pass_samples),
             scopes: Vec::new(),
             active: None,
             dropped: 0,
@@ -783,7 +798,7 @@ impl GpuTimestampProfiler {
     /// within the same submission. Deferring resolve until the sampling submission's
     /// completion callback has fired guarantees all counter samples are flushed.
     pub(super) fn defers_resolve(&self) -> bool {
-        matches!(self.write_mode, TimestampWriteMode::ComputePass(_))
+        matches!(self.write_mode, TimestampWriteMode::PassBoundary)
     }
 
     pub(super) fn resolve_recording(
@@ -792,7 +807,7 @@ impl GpuTimestampProfiler {
         encoder: &mut wgpu::CommandEncoder,
     ) {
         let slot = &self.slots[recording.index];
-        let count = 2 * recording.scopes.len().max(1) as u32;
+        let count = recording.used_queries();
         Self::encode_resolve(slot, count, encoder);
     }
 
@@ -831,7 +846,8 @@ impl GpuTimestampProfiler {
         let defers_resolve = self.defers_resolve();
         let slot = &mut self.slots[recording.index];
         if defers_resolve {
-            let count = 2 * recording.scopes.len().max(1) as u32;
+            let count = recording.used_queries();
+            slot.pass_samples = recording.pass_samples;
             slot.pending = Some(PendingSlot::AwaitingFrame {
                 submission: ticket.clone(),
                 count,
@@ -912,13 +928,29 @@ impl GpuTimestampProfiler {
                 source,
                 frame_index,
                 submitted_at,
-                scopes,
+                mut scopes,
             }) = slot.pending.take()
             else {
                 continue;
             };
             if status != GpuWorkStatus::Complete {
                 failed_tickets.push(submission.ticket());
+                continue;
+            }
+            if count == 0 {
+                if let Some(root) = scopes.first_mut() {
+                    root.gpu_start_offset = Some(Duration::ZERO);
+                    root.gpu_duration = Some(Duration::ZERO);
+                }
+                let frame = GpuFrameTiming {
+                    source,
+                    frame_index,
+                    duration: Duration::ZERO,
+                };
+                self.completed.publish(
+                    submission.ticket(),
+                    complete_timing(frame, submitted_at, scopes),
+                );
                 continue;
             }
             let mut encoder = context.create_command_encoder("nara_gpu_timestamp_resolve");
@@ -957,7 +989,7 @@ impl GpuTimestampProfiler {
             self.record_failure(ticket);
         }
         // When the caller already drained the queue (e.g. offscreen step or test wait),
-        // finish the tiny 2 KB resolve blit immediately so timings are visible right away
+        // finish the resolve blit immediately so timings are visible right away
         // without blocking async streaming frames when the queue is busy.
         #[cfg(not(target_family = "wasm"))]
         if queue_idle && let Some(index) = last_resolve_index {
@@ -989,50 +1021,32 @@ impl GpuTimestampProfiler {
             };
             let period = self.sample_period_ns;
             let sample = read_mapped(&slot.readback, &pending.map, epoch, |data| {
-                let start = timestamp(data, 0)?;
-                let duration = elapsed(start, timestamp(data, 1)?, period)?;
+                let duration = match self.write_mode {
+                    TimestampWriteMode::PassBoundary => roll_up_passes(
+                        data,
+                        &slot.pass_samples,
+                        &mut pending.scopes,
+                        &mut slot.last_max_tick,
+                        period,
+                    )?,
+                    TimestampWriteMode::Encoder => {
+                        let origin = timestamp(data, 0)?;
+                        let duration = elapsed(origin, timestamp(data, 1)?, period)?;
+                        for scope in &mut pending.scopes {
+                            let i = 2 * usize::from(scope.index);
+                            if let Some(pair) = timestamp(data, i).zip(timestamp(data, i + 1)) {
+                                set_interval(scope, origin, pair, period);
+                            }
+                        }
+                        duration
+                    }
+                };
                 let frame = GpuFrameTiming {
                     source: pending.source,
                     frame_index: pending.frame_index,
                     duration,
                 };
-                for scope in &mut pending.scopes {
-                    let index = 2 * usize::from(scope.index);
-                    let scope_start = timestamp(data, index);
-                    scope.gpu_start_offset =
-                        scope_start.and_then(|tick| elapsed(start, tick, period));
-                    scope.gpu_duration = scope_start
-                        .zip(timestamp(data, index + 1))
-                        .and_then(|(start, end)| elapsed(start, end, period));
-                }
-                let passes = (!pending.scopes.is_empty()).then(|| {
-                    let scopes = std::mem::take(&mut pending.scopes);
-                    let passes = scopes
-                        .iter()
-                        .filter_map(|scope| {
-                            let GpuScopeKind::Pass(id) = scope.kind else {
-                                return None;
-                            };
-                            Some(GpuPassTiming {
-                                target: scope.target?,
-                                id,
-                                start_offset: scope.gpu_start_offset,
-                                duration: scope.gpu_duration,
-                            })
-                        })
-                        .collect();
-                    GpuPassTimings {
-                        frame,
-                        passes,
-                        submitted_at: pending.submitted_at,
-                        scopes: GpuScopeTimings {
-                            scopes: scopes.into(),
-                            frame_index: frame.frame_index,
-                            submitted_at: pending.submitted_at,
-                        },
-                    }
-                });
-                Some(CompletedTiming { frame, passes })
+                Some(complete_timing(frame, pending.submitted_at, pending.scopes))
             });
             if let Some(sample) = sample {
                 self.completed.publish(pending.ticket, sample);
@@ -1074,6 +1088,99 @@ impl GpuTimestampProfiler {
             None => None,
         }
     }
+}
+
+fn complete_timing(
+    frame: GpuFrameTiming,
+    submitted_at: TraceInstant,
+    scopes: Vec<GpuTimingScope>,
+) -> CompletedTiming {
+    let passes = (!scopes.is_empty()).then(|| {
+        let passes = scopes
+            .iter()
+            .filter_map(|scope| {
+                let GpuScopeKind::Pass(id) = scope.kind else {
+                    return None;
+                };
+                Some(GpuPassTiming {
+                    target: scope.target?,
+                    id,
+                    start_offset: scope.gpu_start_offset,
+                    duration: scope.gpu_duration,
+                })
+            })
+            .collect();
+        GpuPassTimings {
+            frame,
+            passes,
+            submitted_at,
+            scopes: GpuScopeTimings {
+                scopes: scopes.into(),
+                frame_index: frame.frame_index,
+                submitted_at,
+            },
+        }
+    });
+    CompletedTiming { frame, passes }
+}
+
+fn set_interval(scope: &mut GpuTimingScope, origin: u64, (start, end): (u64, u64), period: f64) {
+    // Round shared endpoints once relative to the frame, including on 24 MHz clocks.
+    scope.gpu_start_offset = elapsed(origin, start, period);
+    scope.gpu_duration = scope
+        .gpu_start_offset
+        .and_then(|offset| elapsed(origin, end, period)?.checked_sub(offset));
+}
+
+fn include(bounds: &mut Option<(u64, u64)>, (start, end): (u64, u64)) {
+    let (min, max) = bounds.get_or_insert((start, end));
+    *min = (*min).min(start);
+    *max = (*max).max(end);
+}
+
+fn roll_up_passes(
+    data: &[u8],
+    samples: &[PassSample],
+    scopes: &mut [GpuTimingScope],
+    last_max_tick: &mut u64,
+    period: f64,
+) -> Option<Duration> {
+    // Metal does not reset counter samples. An elided pass may return the
+    // previous use of this slot. Keep equal ticks on all-zero software devices.
+    let floor = *last_max_tick;
+    let valid = samples.iter().filter_map(|sample| {
+        let i = 2 * sample.pass_index as usize;
+        let start = timestamp(data, i)?;
+        let end = timestamp(data, i + 1)?;
+        if end < start || (start < floor && floor.wrapping_sub(start) < (1u64 << 63)) {
+            return None;
+        }
+        Some((sample.scope, (start, end)))
+    });
+    let has_fresh = valid.clone().any(|(_, (start, _))| start > floor);
+    let mut frame_bounds = None;
+    let mut bounds = [None; MAX_PROFILED_SCOPES];
+    for (scope, pair) in valid {
+        if has_fresh && pair.0 <= floor {
+            continue;
+        }
+        include(&mut frame_bounds, pair);
+        if let Some(i) = scope {
+            include(&mut bounds[usize::from(i)], pair);
+        }
+    }
+    let (origin, end) = frame_bounds?;
+    *last_max_tick = end;
+    for idx in (0..scopes.len()).rev() {
+        let Some(pair) = bounds[idx] else {
+            continue;
+        };
+        set_interval(&mut scopes[idx], origin, pair, period);
+        if let Some(parent) = scopes[idx].parent {
+            include(&mut bounds[usize::from(parent)], pair);
+        }
+    }
+    elapsed(origin, end, period)
 }
 
 fn timestamp(bytes: &[u8], index: usize) -> Option<u64> {
@@ -1298,50 +1405,3 @@ impl GpuCounterPool {
 #[cfg(test)]
 #[path = "../../tests/unit/gpu/timing.rs"]
 mod tests;
-
-#[cfg(all(test, not(target_family = "wasm")))]
-#[test]
-fn parallel_ranges_are_disjoint_and_merge_by_index() {
-    let (device, _queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor {
-        label: Some("nara_test_timing"),
-        required_features: wgpu::Features::TIMESTAMP_QUERY
-            | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS,
-        ..Default::default()
-    });
-    let queries = device.create_query_set(&wgpu::QuerySetDescriptor {
-        label: Some("nara_test_scopes"),
-        ty: wgpu::QueryType::Timestamp,
-        count: QUERY_COUNT,
-    });
-    let mut frame = TimestampRecording {
-        index: 0,
-        write_mode: TimestampWriteMode::Encoder,
-        queries,
-        scopes: Vec::new(),
-        active: None,
-        dropped: 0,
-        profile_subpasses: true,
-    };
-    frame.active = frame.allocate_scope(GpuScopeKind::Frame);
-    let a = frame.reserve_parallel_range("test.first").unwrap();
-    let b = frame.reserve_parallel_range("test.second").unwrap();
-    assert_eq!((a.begin_index(), b.begin_index()), (2, 4));
-    for mut range in [b, a] {
-        let mut encoder = super::debug::create_command_encoder(&device, "nara_test_timing");
-        range.begin(&mut encoder);
-        let scope = range.finish(&mut encoder);
-        frame.merge_parallel_scope(scope);
-        drop(encoder.finish());
-    }
-    assert_eq!(frame.active, Some(0));
-    assert_eq!(frame.scopes[1].label, "test.first");
-    assert_eq!(frame.scopes[2].parent, Some(0));
-    frame.discard_target(1);
-    assert_eq!(
-        frame
-            .reserve_parallel_range("test.retry")
-            .unwrap()
-            .begin_index(),
-        2
-    );
-}

@@ -349,12 +349,10 @@ impl BakePass {
                 entries,
             },
         );
-        let mut pass = context
-            .encoder
-            .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some(self.label),
-                ..Default::default()
-            });
+        let mut pass = context.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some(self.label),
+            ..Default::default()
+        });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &bindings, &[]);
         let [x, y, z] = dispatch::dispatch_workgroups_3d(

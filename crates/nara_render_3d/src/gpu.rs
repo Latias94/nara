@@ -924,7 +924,7 @@ fn color_load(load: ViewLoadOp) -> wgpu::LoadOp<wgpu::Color> {
 }
 
 fn begin_depth_pass<'a>(
-    encoder: &'a mut wgpu::CommandEncoder,
+    encoder: &'a mut (impl nara_render_core::gpu::PassEncoder + ?Sized),
     label: &str,
     depth: &wgpu::TextureView,
 ) -> wgpu::RenderPass<'a> {

@@ -99,6 +99,11 @@ mod native {
         } else {
             request_shared_gpu(instance_descriptor(None), Some(features))?.context()
         };
+        let info = gpu.adapter().get_info();
+        eprintln!(
+            "timing adapter {} ({:?}), features {features:?}",
+            info.name, info.backend
+        );
         assert_eq!(gpu.device().features(), features);
         Some(gpu)
     }
@@ -163,7 +168,99 @@ mod native {
         }
     }
 
+    #[test]
+    #[ignore = "requires a native WGPU timestamp-query adapter"]
+    fn pass_boundary_empty_submission_completes_without_resolve() {
+        let context = gpu(wgpu::Features::TIMESTAMP_QUERY);
+        let mut profiler = GpuTimestampProfiler::try_new(&context, true).unwrap();
+        let views = ExtractedViews::default();
+        let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+        let mut builder = RenderFrameBuilder::new(source, 1, &views);
+        builder.add_image(image());
+        let packets = builder.build().unwrap();
+        let owner = context.owner().unwrap();
+        let mut encoder = context.create_command_encoder("test.empty");
+        let mut recording = profiler.begin_recording(&mut encoder, true, true).unwrap();
+        let child = recording
+            .begin_nested_scope(&mut encoder, GpuScopeKind::Subpass("empty"))
+            .unwrap();
+        recording.end_scope(&mut encoder, child);
+        recording.end_frame(&mut encoder);
+        assert_eq!(recording.used_queries(), 0);
+        let (submission, _) = context
+            .submit_owned(&owner, [encoder.finish()], Vec::new())
+            .unwrap();
+        profiler.submit_recording(
+            recording,
+            (&packets.packets()[0], TraceInstant::now()),
+            &context,
+            &owner,
+            &submission,
+        );
+        drop(owner);
+        wait_for_submission(&context, &submission, Duration::from_secs(5));
+        let owner = context.owner().unwrap();
+        profiler.collect_with_context(&context, &owner, false);
+        let (frame, passes) = profiler.for_submission(submission.ticket()).unwrap();
+        assert_eq!(frame.duration, Duration::ZERO);
+        let scopes = passes.unwrap().scopes().flat();
+        assert_eq!(scopes[0].gpu_duration, Some(Duration::ZERO));
+        assert_eq!(scopes[1].gpu_duration, None);
+    }
+
+    struct TestDispatch(wgpu::ComputePipeline, wgpu::BindGroup);
+
+    impl TestDispatch {
+        fn new(device: &wgpu::Device) -> Self {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("timing test"),
+                source: wgpu::ShaderSource::Wgsl(
+                    r"
+                    @group(0) @binding(0) var<storage, read_write> values: array<u32>;
+                    @compute @workgroup_size(64) fn run(@builtin(local_invocation_index) i: u32) {
+                        values[i] = values[i] + i;
+                    }"
+                    .into(),
+                ),
+            });
+            let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: None,
+                layout: None,
+                module: &shader,
+                entry_point: Some("run"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 64 * 4,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: buffer.as_entire_binding(),
+                }],
+            });
+            Self(pipeline, group)
+        }
+
+        fn run(&self, context: &mut RenderPassContext<'_>) {
+            crate::gpu::dispatch_compute(
+                context,
+                Some("test.dispatch"),
+                &self.0,
+                &self.1,
+                [1, 1, 1],
+            );
+        }
+    }
+
     struct TimedView {
+        dispatch: TestDispatch,
         reject: RenderTarget,
         executed: Rc<Cell<usize>>,
     }
@@ -200,7 +297,7 @@ mod native {
             context.record_scope("feature", |scope| {
                 let result: Result<(), WgpuRenderError> =
                     scope.record_scope("early error", |inner| {
-                        inner.clear(Color::BLACK);
+                        self.dispatch.run(inner);
                         Err(WgpuRenderError::TargetsBusy)
                     });
                 assert!(matches!(result, Err(WgpuRenderError::TargetsBusy)));
@@ -222,6 +319,7 @@ mod native {
         } else {
             gpu(features)
         };
+        let dispatch = TestDispatch::new(gpu.device());
         let mut renderer = Renderer::new(gpu);
         let mut world = World::new();
         let mut config = GpuProfilerConfig::default();
@@ -264,6 +362,7 @@ mod native {
             .register_view_pass(
                 crate::ViewPipelineId::RENDER_2D,
                 TimedView {
+                    dispatch,
                     reject: rejected_view.target,
                     executed: Rc::clone(&executed),
                 },
@@ -310,12 +409,40 @@ mod native {
             output.report.pass_ids(RenderFrameTarget::Image(accepted))
         );
         let spans = scopes.to_trace_spans(&recorder);
-        assert_eq!(spans.len(), MAX_PROFILED_SCOPES);
-        let event = &spans[usize::from(early.index)];
+        if features.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS) {
+            assert_eq!(spans.len(), MAX_PROFILED_SCOPES);
+        } else {
+            assert!(
+                scopes
+                    .children(feature.index)
+                    .skip(1)
+                    .all(|s| s.gpu_start_offset.is_none() && s.gpu_duration.is_none())
+            );
+            assert_eq!(
+                spans.len(),
+                scopes
+                    .flat()
+                    .iter()
+                    .filter(|s| s.gpu_duration.is_some())
+                    .count()
+            );
+        }
+        for child in [image, view, pass, feature, early] {
+            let parent = &scopes.flat()[usize::from(child.parent.unwrap())];
+            let start = child.gpu_start_offset.unwrap();
+            let end = start + child.gpu_duration.unwrap();
+            assert!(start >= parent.gpu_start_offset.unwrap());
+            assert!(end <= parent.gpu_start_offset.unwrap() + parent.gpu_duration.unwrap());
+            assert!(end <= timings.frame.duration);
+        }
+        let event = spans.iter().find(|e| e.scope_index == early.index).unwrap();
         assert_eq!(event.parent, Some(feature.index));
         assert_eq!(event.depth, early.depth);
         assert_eq!(event.cpu_start_us, recorder.timestamp_us(early.cpu_start));
-        let parent = &spans[usize::from(feature.index)];
+        let parent = spans
+            .iter()
+            .find(|e| e.scope_index == feature.index)
+            .unwrap();
         assert!(event.start_us >= parent.start_us);
         assert!(event.start_us + event.duration_us <= parent.start_us + parent.duration_us);
         assert!(early.cpu_start >= feature.cpu_start);
@@ -332,15 +459,16 @@ mod native {
 
     #[test]
     #[ignore = "requires a native WGPU timestamp-query adapter"]
-    fn nested_scopes_resolve_with_compute_pass_timestamps_only() {
+    fn nested_scopes_resolve_with_pass_boundary_timestamps_only() {
         nested_timing(wgpu::Features::TIMESTAMP_QUERY);
     }
 
     #[test]
     #[ignore = "requires a native WGPU timestamp-query adapter"]
-    fn compute_pass_timestamps_report_nonzero_gpu_duration_on_hardware() {
+    fn pass_boundary_timestamps_report_nonzero_gpu_duration_on_hardware() {
         let gpu = gpu(wgpu::Features::TIMESTAMP_QUERY);
         let is_cpu = gpu.adapter().get_info().device_type == wgpu::DeviceType::Cpu;
+        let dispatch = TestDispatch::new(gpu.device());
         let mut renderer = Renderer::new(gpu);
         let mut world = World::new();
         let mut config = GpuProfilerConfig::default();
@@ -376,6 +504,7 @@ mod native {
             .register_view_pass(
                 crate::ViewPipelineId::RENDER_2D,
                 TimedView {
+                    dispatch,
                     reject: RenderTarget::PrimaryWindow,
                     executed: Rc::new(Cell::new(0)),
                 },
@@ -405,9 +534,10 @@ mod native {
 
     #[test]
     #[ignore = "requires a native WGPU timestamp-query adapter"]
-    fn compute_pass_timestamps_stay_monotonic_across_repeated_frames() {
+    fn pass_boundary_timestamps_stay_monotonic_across_repeated_frames() {
         let gpu = gpu(wgpu::Features::TIMESTAMP_QUERY);
         let is_cpu = gpu.adapter().get_info().device_type == wgpu::DeviceType::Cpu;
+        let dispatch = TestDispatch::new(gpu.device());
         let mut renderer = Renderer::new(gpu);
         let mut world = World::new();
         let mut config = GpuProfilerConfig::default();
@@ -435,7 +565,7 @@ mod native {
             camera_entity: nara_ecs::Entity::PLACEHOLDER,
             order: 0,
         });
-        struct HeavyScopes;
+        struct HeavyScopes(TestDispatch);
         impl RenderViewPass for HeavyScopes {
             fn plan(
                 &self,
@@ -462,7 +592,7 @@ mod native {
             ) -> Result<(), WgpuRenderError> {
                 for _ in 0..64 {
                     context.record_scope("subpass", |inner| {
-                        inner.clear(Color::BLACK);
+                        self.0.run(inner);
                     });
                 }
                 Ok(())
@@ -470,7 +600,7 @@ mod native {
         }
         renderer
             .passes_mut()
-            .register_view_pass(crate::ViewPipelineId::RENDER_2D, HeavyScopes)
+            .register_view_pass(crate::ViewPipelineId::RENDER_2D, HeavyScopes(dispatch))
             .unwrap();
         for frame_index in 1..=32 {
             let mut frame = RenderFrameBuilder::new(source, frame_index, &views);
@@ -482,6 +612,28 @@ mod native {
                 .gpu_timings_for_submission(output.report.ticket.ticket())
                 .unwrap_or_else(|| panic!("frame {frame_index}: missing GPU timing"));
             let passes = passes.expect("missing pass timings");
+            let scopes = passes.scopes().flat();
+            assert_eq!(scopes[0].gpu_duration, Some(frame_timing.duration));
+            assert_eq!(
+                scopes
+                    .iter()
+                    .filter(|s| s.label == "subpass" && s.gpu_duration.is_some())
+                    .count(),
+                64
+            );
+            for scope in scopes {
+                if let Some((start, duration)) = scope.gpu_start_offset.zip(scope.gpu_duration) {
+                    assert!(start + duration <= frame_timing.duration);
+                    if let Some(parent) = scope.parent {
+                        let parent = &scopes[usize::from(parent)];
+                        let offset = parent.gpu_start_offset.unwrap();
+                        assert!(
+                            offset <= start
+                                && start + duration <= offset + parent.gpu_duration.unwrap()
+                        );
+                    }
+                }
+            }
             if !is_cpu {
                 assert!(
                     !frame_timing.duration.is_zero(),
@@ -529,7 +681,7 @@ mod native {
                 &self.groups.last().unwrap().1
             };
             let count = context.frame.frame_index() as u32;
-            let mut compute = context.encoder.begin_compute_pass(&Default::default());
+            let mut compute = context.begin_compute_pass(&Default::default());
             compute.set_pipeline(&self.pipeline);
             compute.set_bind_group(0, group, &[]);
             compute.dispatch_workgroups(count, 1, 1);
@@ -809,4 +961,342 @@ fn dropped_and_invalid_children_only_invalidate_their_own_parent() {
     assert_eq!(tree.exclusive_ns(1), None);
     assert_eq!(tree.exclusive_ns(2), None);
     assert_eq!(tree.exclusive_ns(0), Some(75));
+}
+
+fn scope_tree(parents: &[Option<u16>]) -> Vec<GpuTimingScope> {
+    let mut scopes: Vec<GpuTimingScope> = Vec::new();
+    for &parent in parents {
+        scopes.push(GpuTimingScope {
+            index: scopes.len() as u16,
+            parent,
+            dropped_children: 0,
+            depth: parent.map_or(0, |i| scopes[usize::from(i)].depth + 1),
+            kind: if parent.is_none() {
+                GpuScopeKind::Frame
+            } else {
+                GpuScopeKind::Subpass("test")
+            },
+            label: "test",
+            target: None,
+            cpu_start: TraceInstant::now(),
+            cpu_duration: Duration::ZERO,
+            gpu_start_offset: None,
+            gpu_duration: None,
+        });
+    }
+    scopes
+}
+
+fn ticks(pairs: &[(u64, u64)]) -> Vec<u8> {
+    pairs
+        .iter()
+        .flat_map(|&(a, b)| [a, b])
+        .flat_map(u64::to_ne_bytes)
+        .collect()
+}
+
+fn samples(owners: &[u16]) -> Vec<PassSample> {
+    owners
+        .iter()
+        .enumerate()
+        .map(|(i, &scope)| PassSample {
+            scope: Some(scope),
+            pass_index: i as u32,
+        })
+        .collect()
+}
+
+#[test]
+fn pass_boundary_rollup_includes_gaps_direct_passes_and_grandchildren() {
+    let mut scopes = scope_tree(&[None, Some(0), Some(1), Some(2), Some(1), Some(0)]);
+    let mut floor = 0;
+    let duration = roll_up_passes(
+        &ticks(&[(20, 24), (10, 12), (40, 55), (80, 90)]),
+        &samples(&[2, 1, 3, 5]),
+        &mut scopes,
+        &mut floor,
+        1.0,
+    );
+    assert_eq!(floor, 90);
+    assert_eq!(duration, Some(Duration::from_nanos(80)));
+    for (i, start, len) in [
+        (0, 0, 80),
+        (1, 0, 45),
+        (2, 10, 35),
+        (3, 30, 15),
+        (5, 70, 10),
+    ] {
+        assert_eq!(
+            scopes[i].gpu_start_offset,
+            Some(Duration::from_nanos(start))
+        );
+        assert_eq!(scopes[i].gpu_duration, Some(Duration::from_nanos(len)));
+    }
+    assert_eq!(
+        (scopes[4].gpu_start_offset, scopes[4].gpu_duration),
+        (None, None)
+    );
+}
+
+#[test]
+fn pass_boundary_rounds_shared_endpoints_at_24_mhz() {
+    let mut scopes = scope_tree(&[None, Some(0), Some(1)]);
+    let period = 1e9 / 24e6;
+    let duration = roll_up_passes(
+        &ticks(&[(100, 101), (101, 102)]),
+        &samples(&[1, 2]),
+        &mut scopes,
+        &mut 0,
+        period,
+    )
+    .unwrap();
+    assert_eq!(duration, Duration::from_nanos(83));
+    assert_eq!(scopes[2].gpu_start_offset, Some(Duration::from_nanos(42)));
+    assert_eq!(scopes[2].gpu_duration, Some(Duration::from_nanos(41)));
+    for scope in &scopes {
+        assert_eq!(
+            scope.gpu_start_offset.unwrap() + scope.gpu_duration.unwrap(),
+            duration
+        );
+    }
+}
+
+#[test]
+fn pass_boundary_filters_invalid_pairs_and_preserves_the_floor_on_total_failure() {
+    let mut floor = 0;
+    let mut scopes = scope_tree(&[None, Some(0), Some(0)]);
+    let invalid = [
+        (u64::MAX, 33),
+        (12, u64::MAX),
+        (12, 11),
+        (u64::MAX, u64::MAX),
+    ];
+    let mut data = ticks(&invalid);
+    data.extend(ticks(&[(10, 13)]));
+    assert_eq!(
+        roll_up_passes(
+            &data,
+            &samples(&[1, 1, 1, 1, 2]),
+            &mut scopes,
+            &mut floor,
+            1.0
+        ),
+        Some(Duration::from_nanos(3))
+    );
+    assert_eq!(scopes[1].gpu_duration, None);
+    assert_eq!(scopes[2].gpu_duration, Some(Duration::from_nanos(3)));
+    assert_eq!(
+        roll_up_passes(
+            &ticks(&invalid),
+            &samples(&[1; 4]),
+            &mut scopes,
+            &mut floor,
+            1.0
+        ),
+        None
+    );
+    assert_eq!(floor, 13);
+}
+
+#[test]
+fn pass_boundary_rejects_stale_slot_samples_but_keeps_zero_ticks_and_wraps() {
+    let mut floor = 0;
+    let owners = samples(&[1, 2, 3]);
+    for (pairs, expected) in [
+        ([(0, 0); 3], [Some(0), Some(0), Some(0)]),
+        ([(2, 7), (7, 7), (0, 0)], [Some(5), Some(0), None]),
+        ([(2, 7), (7, 7), (9, 10)], [None, None, Some(1)]),
+        ([(2, 7), (7, 7), (9, 10)], [None, None, None]),
+    ] {
+        let mut scopes = scope_tree(&[None, Some(0), Some(0), Some(0)]);
+        let duration = roll_up_passes(&ticks(&pairs), &owners, &mut scopes, &mut floor, 1.0);
+        assert_eq!(
+            duration,
+            expected
+                .iter()
+                .copied()
+                .flatten()
+                .max()
+                .map(Duration::from_nanos)
+        );
+        for (s, len) in scopes[1..].iter().zip(expected) {
+            assert_eq!(s.gpu_duration, len.map(Duration::from_nanos));
+        }
+    }
+    floor = u64::MAX - 3;
+    let unscoped = PassSample {
+        scope: None,
+        pass_index: 0,
+    };
+    assert_eq!(
+        roll_up_passes(&ticks(&[(2, 6)]), &[unscoped], &mut [], &mut floor, 1.0),
+        Some(Duration::from_nanos(4))
+    );
+    assert_eq!(floor, 6);
+}
+
+#[cfg(not(target_family = "wasm"))]
+mod recording {
+    use super::*;
+
+    fn frame(
+        mode: TimestampWriteMode,
+        profile_subpasses: bool,
+    ) -> (wgpu::Device, wgpu::Queue, TimestampRecording) {
+        let (features, count) = match mode {
+            TimestampWriteMode::Encoder => (
+                wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS,
+                ENCODER_QUERY_COUNT,
+            ),
+            TimestampWriteMode::PassBoundary => {
+                (wgpu::Features::empty(), PASS_BOUNDARY_QUERY_COUNT)
+            }
+        };
+        let (device, queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor {
+            required_features: wgpu::Features::TIMESTAMP_QUERY | features,
+            ..Default::default()
+        });
+        let queries = device.create_query_set(&wgpu::QuerySetDescriptor {
+            label: None,
+            ty: wgpu::QueryType::Timestamp,
+            count,
+        });
+        let mut recording = TimestampRecording {
+            index: 0,
+            write_mode: mode,
+            allocator: PassQueryAllocator {
+                queries,
+                next_pass: Arc::default(),
+                max_passes: MAX_PASS_BOUNDARY_PASSES as u32,
+            },
+            pass_samples: Vec::new(),
+            scopes: Vec::new(),
+            active: None,
+            dropped: 0,
+            profile_subpasses,
+        };
+        recording.active = recording.allocate_scope(GpuScopeKind::Frame);
+        (device, queue, recording)
+    }
+
+    #[test]
+    fn parallel_ranges_are_disjoint_and_merge_by_index() {
+        let (device, _queue, mut frame) = frame(TimestampWriteMode::Encoder, true);
+        let checkpoint = frame.checkpoint();
+        let a = frame.reserve_parallel_range("test.first").unwrap();
+        let b = frame.reserve_parallel_range("test.second").unwrap();
+        assert_eq!(
+            (
+                a.recording.scope.unwrap().index,
+                b.recording.scope.unwrap().index
+            ),
+            (1, 2)
+        );
+        for mut range in [b, a] {
+            let mut encoder = crate::gpu::create_command_encoder(&device, "test");
+            range.begin(&mut encoder);
+            assert!(range.allocate_pass_timestamps().is_none());
+            frame.merge_parallel_scope(range.finish(&mut encoder));
+            drop(encoder.finish());
+        }
+        assert_eq!(frame.used_queries(), 6);
+        assert_eq!(frame.active, Some(0));
+        assert_eq!(frame.scopes[1].label, "test.first");
+        assert_eq!(frame.scopes[2].parent, Some(0));
+        frame.discard_target(checkpoint);
+        assert_eq!(
+            frame
+                .reserve_parallel_range("test.retry")
+                .unwrap()
+                .recording
+                .scope
+                .unwrap()
+                .index,
+            1
+        );
+    }
+
+    #[test]
+    fn pass_boundary_overflow_and_discard_restore_owner_and_query_cursor() {
+        let (device, _queue, mut frame) = frame(TimestampWriteMode::PassBoundary, false);
+        let (_, start, end) = frame.allocate_pass_timestamps().unwrap();
+        assert_eq!((start, end), (0, 1));
+        let checkpoint = frame.checkpoint();
+        for i in 1..MAX_PASS_BOUNDARY_PASSES as u32 {
+            let (_, start, end) = frame.allocate_pass_timestamps().unwrap();
+            assert_eq!((start, end), (2 * i, 2 * i + 1));
+        }
+        assert!(frame.allocate_pass_timestamps().is_none());
+        let mut range = frame.reserve_parallel_range("test").unwrap();
+        assert!(range.allocate_pass_timestamps().is_none());
+        let mut encoder = crate::gpu::create_command_encoder(&device, "test");
+        frame.merge_parallel_scope(range.finish(&mut encoder));
+        assert_eq!(frame.used_queries(), PASS_BOUNDARY_QUERY_COUNT);
+        assert_eq!((frame.dropped, frame.scopes[0].dropped_children), (2, 2));
+        frame.active = frame.allocate_scope(GpuScopeKind::Subpass("discarded"));
+        frame.discard_target(checkpoint);
+        assert_eq!(
+            (frame.active, frame.scopes.len(), frame.pass_samples.len()),
+            (Some(0), 1, 1)
+        );
+        assert_eq!((frame.dropped, frame.scopes[0].dropped_children), (0, 0));
+        assert_eq!(frame.allocate_pass_timestamps().unwrap().1, 2);
+    }
+
+    #[test]
+    fn pass_boundary_parallel_workers_keep_their_owner_when_merged_out_of_order() {
+        for profile_subpasses in [false, true] {
+            let (device, _queue, mut frame) =
+                frame(TimestampWriteMode::PassBoundary, profile_subpasses);
+            frame.active = frame.allocate_scope(GpuScopeKind::Pass(PassId("test")));
+            let checkpoint = frame.checkpoint();
+            let jobs =
+                ["first", "second"].map(|label| frame.reserve_parallel_range(label).unwrap());
+            frame.active = Some(0);
+            let completed = std::thread::scope(|threads| {
+                let device = &device;
+                let workers = jobs.map(|mut range| {
+                    threads.spawn(move || {
+                        let mut encoder = crate::gpu::create_command_encoder(device, "test");
+                        range.begin(&mut encoder);
+                        let (_, start, end) = range.allocate_pass_timestamps().unwrap();
+                        assert_eq!(end, start + 1);
+                        range.finish(&mut encoder)
+                    })
+                });
+                workers.map(|worker| worker.join().unwrap())
+            });
+            for job in completed.into_iter().rev() {
+                assert_eq!(job.scope.is_some(), profile_subpasses);
+                frame.merge_parallel_scope(job);
+            }
+            assert_eq!(frame.used_queries(), 4);
+            assert_ne!(
+                frame.pass_samples[0].pass_index,
+                frame.pass_samples[1].pass_index
+            );
+            let duration = roll_up_passes(
+                &ticks(&[(5, 8), (12, 18)]),
+                &frame.pass_samples,
+                &mut frame.scopes,
+                &mut 0,
+                1.0,
+            );
+            assert_eq!(duration, Some(Duration::from_nanos(13)));
+            assert_eq!(frame.scopes[0].gpu_duration, duration);
+            assert_eq!(frame.scopes[1].gpu_duration, duration);
+            if profile_subpasses {
+                assert_eq!(frame.scopes[2].label, "first");
+                assert_eq!(frame.scopes[3].label, "second");
+                assert_eq!(frame.pass_samples[0].scope, Some(3));
+            } else {
+                assert_eq!(frame.scopes.len(), 2);
+            }
+            frame.discard_target(checkpoint);
+            assert_eq!(frame.active, Some(1));
+            assert_eq!(frame.scopes.len(), 2);
+            assert!(frame.pass_samples.is_empty());
+            assert_eq!(frame.used_queries(), 0);
+        }
+    }
 }

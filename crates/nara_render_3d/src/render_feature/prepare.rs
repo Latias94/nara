@@ -37,7 +37,7 @@ impl<'a, 'frame> RenderFeature3dPrepare<'a, 'frame> {
         self.context.queue
     }
 
-    /// Active command encoder for recording compute passes or GPU buffer/texture copies before the
+    /// Active command encoder for recording buffer and texture copies before the
     /// raster pass starts.
     pub fn encoder(&mut self) -> &mut wgpu::CommandEncoder {
         self.context.encoder
@@ -48,7 +48,14 @@ impl<'a, 'frame> RenderFeature3dPrepare<'a, 'frame> {
         &'pass mut self,
         descriptor: &wgpu::ComputePassDescriptor<'_>,
     ) -> wgpu::ComputePass<'pass> {
-        self.context.encoder.begin_compute_pass(descriptor)
+        self.context.begin_compute_pass(descriptor)
+    }
+
+    pub fn begin_render_pass<'pass>(
+        &'pass mut self,
+        descriptor: &wgpu::RenderPassDescriptor<'_>,
+    ) -> wgpu::RenderPass<'pass> {
+        self.context.begin_render_pass(descriptor)
     }
 
     /// Records a named scope on the frame encoder. Enable scope profiling to sample it.
@@ -83,5 +90,20 @@ impl<'frame> std::ops::Deref for RenderFeature3dPrepare<'_, 'frame> {
 impl std::ops::DerefMut for RenderFeature3dPrepare<'_, '_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.context
+    }
+}
+
+impl nara_render_core::gpu::PassEncoder for RenderFeature3dPrepare<'_, '_> {
+    fn begin_render_pass<'a>(
+        &'a mut self,
+        descriptor: &wgpu::RenderPassDescriptor<'_>,
+    ) -> wgpu::RenderPass<'a> {
+        self.begin_render_pass(descriptor)
+    }
+    fn begin_compute_pass<'a>(
+        &'a mut self,
+        descriptor: &wgpu::ComputePassDescriptor<'_>,
+    ) -> wgpu::ComputePass<'a> {
+        self.begin_compute_pass(descriptor)
     }
 }

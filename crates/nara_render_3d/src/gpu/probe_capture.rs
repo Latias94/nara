@@ -403,7 +403,7 @@ impl DeviceData {
             })?;
             context.insert_debug_marker("3d.ibl.probe_capture");
             let mut pass = begin_raster_pass(
-                context.encoder,
+                context,
                 "nara_3d_probe_face",
                 &[color_attachment(
                     &work.targets.color[face.index as usize],

@@ -155,10 +155,11 @@ impl DepthPyramid {
         };
         self.seeds.push(entry);
         let group = &self.seeds.last().expect("seed binding inserted").group;
+        let device = context.device;
         let mut record = |pipeline, group, extent: Extent2d, workgroup| {
             let groups = dispatch::dispatch_workgroups_2d([extent.width, extent.height], workgroup);
             dispatch_compute(
-                context.encoder,
+                context,
                 Some("nara_3d_hiz_compute"),
                 pipeline,
                 group,
@@ -166,7 +167,7 @@ impl DepthPyramid {
             );
         };
         record(
-            pipelines.pipeline(context.device, usize::from(msaa)),
+            pipelines.pipeline(device, usize::from(msaa)),
             group,
             self.extent,
             if msaa {
@@ -177,7 +178,7 @@ impl DepthPyramid {
         );
         for level in &self.levels {
             record(
-                pipelines.pipeline(context.device, 2),
+                pipelines.pipeline(device, 2),
                 &level.group,
                 level.extent,
                 DEPTH_PYRAMID_REDUCE_WORKGROUP_SIZE,

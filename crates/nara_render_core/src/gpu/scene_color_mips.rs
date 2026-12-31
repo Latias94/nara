@@ -115,7 +115,7 @@ impl SceneColorMips {
         let levels = &chain.levels[..chain.levels.len().min(last_level as usize)];
         for (view, group) in levels {
             let mut pass = begin_color_pass(
-                context.encoder,
+                context,
                 view,
                 "nara_scene_color_mips",
                 wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),

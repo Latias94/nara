@@ -1,3 +1,95 @@
+/// Opens GPU passes while preserving the recording context's profiling policy.
+pub trait PassEncoder {
+    fn begin_render_pass<'a>(
+        &'a mut self,
+        descriptor: &wgpu::RenderPassDescriptor<'_>,
+    ) -> wgpu::RenderPass<'a>;
+    fn begin_compute_pass<'a>(
+        &'a mut self,
+        descriptor: &wgpu::ComputePassDescriptor<'_>,
+    ) -> wgpu::ComputePass<'a>;
+}
+
+impl PassEncoder for wgpu::CommandEncoder {
+    fn begin_render_pass<'a>(
+        &'a mut self,
+        descriptor: &wgpu::RenderPassDescriptor<'_>,
+    ) -> wgpu::RenderPass<'a> {
+        self.begin_render_pass(descriptor)
+    }
+    fn begin_compute_pass<'a>(
+        &'a mut self,
+        descriptor: &wgpu::ComputePassDescriptor<'_>,
+    ) -> wgpu::ComputePass<'a> {
+        self.begin_compute_pass(descriptor)
+    }
+}
+
+// All renderer-owned contexts attach the same pair of queries. Explicit caller
+// timestamps take precedence, and shipping builds forward descriptors unchanged.
+macro_rules! impl_pass_encoder {
+    ($context:ty $(, $param:ident)?) => {
+        impl $(<$param>)? $context {
+            pub fn begin_render_pass<'a>(
+                &'a mut self,
+                descriptor: &wgpu::RenderPassDescriptor<'_>,
+            ) -> wgpu::RenderPass<'a> {
+                #[cfg(feature = "timestamp-support")]
+                if descriptor.timestamp_writes.is_none()
+                    && let Some(timing) = self.timing.as_mut()
+                    && let Some((query_set, start, end)) = timing.allocate_pass_timestamps()
+                {
+                    return self.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        timestamp_writes: Some(wgpu::RenderPassTimestampWrites {
+                            query_set,
+                            beginning_of_pass_write_index: Some(start),
+                            end_of_pass_write_index: Some(end),
+                        }),
+                        ..descriptor.clone()
+                    });
+                }
+                self.encoder.begin_render_pass(descriptor)
+            }
+
+            pub fn begin_compute_pass<'a>(
+                &'a mut self,
+                descriptor: &wgpu::ComputePassDescriptor<'_>,
+            ) -> wgpu::ComputePass<'a> {
+                #[cfg(feature = "timestamp-support")]
+                if descriptor.timestamp_writes.is_none()
+                    && let Some(timing) = self.timing.as_mut()
+                    && let Some((query_set, start, end)) = timing.allocate_pass_timestamps()
+                {
+                    return self.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
+                            query_set,
+                            beginning_of_pass_write_index: Some(start),
+                            end_of_pass_write_index: Some(end),
+                        }),
+                        ..descriptor.clone()
+                    });
+                }
+                self.encoder.begin_compute_pass(descriptor)
+            }
+        }
+        impl $(<$param>)? $crate::gpu::PassEncoder for $context {
+            fn begin_render_pass<'a>(
+                &'a mut self,
+                descriptor: &wgpu::RenderPassDescriptor<'_>,
+            ) -> wgpu::RenderPass<'a> {
+                self.begin_render_pass(descriptor)
+            }
+            fn begin_compute_pass<'a>(
+                &'a mut self,
+                descriptor: &wgpu::ComputePassDescriptor<'_>,
+            ) -> wgpu::ComputePass<'a> {
+                self.begin_compute_pass(descriptor)
+            }
+        }
+    };
+}
+pub(super) use impl_pass_encoder;
+
 /// A raster pipeline with explicit shader entry points and attachment state.
 pub struct RasterPipeline<'a> {
     pub label: &'a str,
@@ -174,7 +266,7 @@ pub fn depth_attachment(
 }
 
 pub fn begin_raster_pass<'a>(
-    encoder: &'a mut wgpu::CommandEncoder,
+    encoder: &'a mut (impl PassEncoder + ?Sized),
     label: &str,
     colors: &[Option<wgpu::RenderPassColorAttachment<'_>>],
     depth: Option<wgpu::RenderPassDepthStencilAttachment<'_>>,
@@ -219,7 +311,7 @@ pub fn depth_state(
 }
 
 pub fn begin_depth_pass_with_load<'a>(
-    encoder: &'a mut wgpu::CommandEncoder,
+    encoder: &'a mut (impl PassEncoder + ?Sized),
     label: &str,
     depth: &wgpu::TextureView,
     load: wgpu::LoadOp<f32>,
@@ -275,7 +367,7 @@ pub fn compute_pipeline(
 }
 
 pub fn dispatch_compute(
-    encoder: &mut wgpu::CommandEncoder,
+    encoder: &mut (impl PassEncoder + ?Sized),
     label: Option<&str>,
     pipeline: &wgpu::ComputePipeline,
     group: &wgpu::BindGroup,

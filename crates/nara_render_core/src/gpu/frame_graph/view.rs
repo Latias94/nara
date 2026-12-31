@@ -341,24 +341,59 @@ impl crate::gpu::RenderPassContext<'_> {
 
 #[cfg(not(target_family = "wasm"))]
 pub(in crate::gpu) use parallel::ParallelCommandBatch;
+#[cfg(not(target_family = "wasm"))]
+pub use parallel::ParallelCommandEncoder;
 
 #[cfg(not(target_family = "wasm"))]
 mod parallel {
     use super::*;
+    #[cfg(feature = "timestamp-support")]
+    use crate::gpu::timing::{CompletedParallelTiming, ParallelTimestampRange, TimestampRecording};
     use crate::gpu::{
         RenderPassContext, WgpuNativeWorkStats, debug,
+        debug::ScopeContext,
         work::{merge_work_stats, record_with_work_scope},
     };
+
+    /// Pass encoder shared by worker jobs and their serial fallback.
+    pub struct ParallelCommandEncoder<'a> {
+        encoder: &'a mut wgpu::CommandEncoder,
+        #[cfg(feature = "timestamp-support")]
+        timing: Option<ParallelTiming<'a>>,
+    }
+
     #[cfg(feature = "timestamp-support")]
-    use crate::gpu::{
-        debug::ScopeContext,
-        timing::{GpuTimingScope, ParallelTimestampRange},
-    };
+    enum ParallelTiming<'a> {
+        Worker(&'a mut ParallelTimestampRange),
+        Serial(&'a mut TimestampRecording),
+    }
+
+    #[cfg(feature = "timestamp-support")]
+    impl ParallelTiming<'_> {
+        fn allocate_pass_timestamps(&mut self) -> Option<(&wgpu::QuerySet, u32, u32)> {
+            match self {
+                Self::Worker(range) => range.allocate_pass_timestamps(),
+                Self::Serial(recording) => recording.allocate_pass_timestamps(),
+            }
+        }
+    }
+
+    crate::gpu::descriptor::impl_pass_encoder!(ParallelCommandEncoder<'_>);
+
+    impl ParallelCommandEncoder<'_> {
+        /// Access non-pass commands such as texture copies.
+        pub fn encoder(&mut self) -> &mut wgpu::CommandEncoder {
+            self.encoder
+        }
+        pub fn insert_debug_marker(&mut self, label: &str) {
+            self.encoder.insert_debug_marker(label);
+        }
+    }
 
     // Only renderers with the tasks feature provide a scoped compute pool.
     type Dispatch = for<'a> fn(Vec<Box<dyn FnOnce() + Send + 'a>>);
     type Record<'a, T> =
-        Box<dyn FnOnce(&mut wgpu::CommandEncoder) -> Result<T, WgpuRenderError> + Send + 'a>;
+        Box<dyn FnOnce(&mut ParallelCommandEncoder<'_>) -> Result<T, WgpuRenderError> + Send + 'a>;
     const MIN_COMMANDS: usize = 32;
 
     struct Job<'a, T> {
@@ -373,7 +408,7 @@ mod parallel {
         value: T,
         stats: WgpuNativeWorkStats,
         #[cfg(feature = "timestamp-support")]
-        timing: Option<GpuTimingScope>,
+        timing: Option<CompletedParallelTiming>,
     }
 
     impl<'a, T> Job<'a, T> {
@@ -402,7 +437,13 @@ mod parallel {
                 if let Some(range) = &mut range {
                     range.begin(&mut encoder);
                 }
-                let value = debug::encoder_group(&mut encoder, self.label, self.record)?;
+                let value = debug::encoder_group(&mut encoder, self.label, |encoder| {
+                    (self.record)(&mut ParallelCommandEncoder {
+                        encoder,
+                        #[cfg(feature = "timestamp-support")]
+                        timing: range.as_mut().map(ParallelTiming::Worker),
+                    })
+                })?;
                 #[cfg(feature = "timestamp-support")]
                 let timing = range.map(|range| range.finish(&mut encoder));
                 Ok::<_, WgpuRenderError>((
@@ -526,7 +567,7 @@ mod parallel {
             labels: &[&'static str],
             commands: usize,
             dispatch: Dispatch,
-            record: impl Fn(usize, &mut wgpu::CommandEncoder) -> Result<T, WgpuRenderError> + Sync,
+            record: impl Fn(usize, &mut ParallelCommandEncoder<'_>) -> Result<T, WgpuRenderError> + Sync,
         ) -> Result<Option<Vec<T>>, WgpuRenderError> {
             let Some(batch) = self
                 .commands
@@ -565,7 +606,7 @@ mod parallel {
             eligible_views: usize,
             commands: usize,
             dispatch: Dispatch,
-            record: impl FnOnce(&mut wgpu::CommandEncoder) -> Result<usize, WgpuRenderError>
+            record: impl FnOnce(&mut ParallelCommandEncoder<'_>) -> Result<usize, WgpuRenderError>
             + Send
             + 'static,
         ) -> Result<(), WgpuRenderError> {
@@ -573,7 +614,14 @@ mod parallel {
                 .commands
                 .filter(|_| eligible_views >= 2 && commands >= MIN_COMMANDS / 2)
             else {
-                let draws = context.record_scope(label, |context| record(context.encoder))?;
+                let draws = context.record_scope(label, |context| {
+                    let parts = context.scope_parts();
+                    record(&mut ParallelCommandEncoder {
+                        encoder: parts.encoder,
+                        #[cfg(feature = "timestamp-support")]
+                        timing: parts.timing.map(ParallelTiming::Serial),
+                    })
+                })?;
                 context.record_draw_calls(draws);
                 return Ok(());
             };

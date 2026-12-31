@@ -536,12 +536,10 @@ impl ComputeKernel {
             .groups
             .get(ctx.device, &self.layout, residency, entries);
         ctx.insert_debug_marker("2d.lighting.compute");
-        let mut pass = ctx
-            .encoder
-            .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some(self.label),
-                timestamp_writes: None,
-            });
+        let mut pass = ctx.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some(self.label),
+            timestamp_writes: None,
+        });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &group, &[]);
         pass.dispatch_workgroups(x, y, z);

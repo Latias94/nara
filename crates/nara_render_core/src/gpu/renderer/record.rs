@@ -56,6 +56,8 @@ impl RecordingInputs for &World {
             image: context.image,
             gpu: context.gpu,
             encoder: context.encoder,
+            #[cfg(feature = "timestamp-support")]
+            timing: context.timing.as_deref_mut(),
             work: context.work,
             resources: context.resources,
             remaining: context.remaining,
@@ -116,6 +118,8 @@ impl Renderer {
                     image,
                     gpu: &self.context,
                     encoder: recording.encoder,
+                    #[cfg(feature = "timestamp-support")]
+                    timing: recording.timing.as_deref_mut(),
                     work: recording.work,
                     resources: &mut self.resources,
                     remaining: *plan,
@@ -154,7 +158,7 @@ impl Renderer {
                         } else {
                             let output = WgpuImageOutput::new(context.acquire_output(false)?)?;
                             drop(begin_color_pass(
-                                context.encoder,
+                                &mut context,
                                 output.native_view().ok_or(WgpuRenderError::DeviceLost)?,
                                 "nara_pending_image",
                                 wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
@@ -588,7 +592,7 @@ fn parallel_threshold_and_mode_are_sampled_per_submission() {
                     let _group =
                         crate::gpu::bind_group(&device, "nara_test_worker_group", &layout, &[]);
                     for _ in 0..count {
-                        crate::gpu::insert_encoder_marker(encoder, "test.command");
+                        encoder.insert_debug_marker("test.command");
                     }
                     Ok(0)
                 },

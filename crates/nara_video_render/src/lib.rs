@@ -261,7 +261,7 @@ impl Upload {
     }
     fn record(
         &self,
-        encoder: &mut wgpu::CommandEncoder,
+        context: &mut ImageProducerContext<'_>,
         pipe: &wgpu::RenderPipeline,
         view: &wgpu::TextureView,
         f: &DecodedVideoFrame,
@@ -306,13 +306,19 @@ impl Upload {
         drop(mapped);
         self.status.set(UploadState::Mapping);
         self.staging.unmap();
-        encoder.copy_buffer_to_buffer(&self.staging, 0, &self.uniform, 0, VIDEO_UNIFORM_BYTES);
+        context.encoder.copy_buffer_to_buffer(
+            &self.staging,
+            0,
+            &self.uniform,
+            0,
+            VIDEO_UNIFORM_BYTES,
+        );
         let mut offset = u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         for (p, t) in planes.0.iter().zip(&self.planes) {
             let pitch = p
                 .row_bytes
                 .next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
-            encoder.copy_buffer_to_texture(
+            context.encoder.copy_buffer_to_texture(
                 wgpu::TexelCopyBufferInfo {
                     buffer: &self.staging,
                     layout: wgpu::TexelCopyBufferLayout {
@@ -327,7 +333,7 @@ impl Upload {
             offset += (pitch * p.rows) as u64;
         }
         let mut pass = begin_color_pass(
-            encoder,
+            context,
             view,
             "video conversion",
             wgpu::LoadOp::Clear(wgpu::Color::BLACK),
@@ -664,7 +670,7 @@ impl State {
         };
         let blank = c.writable_output(&slot)?;
         drop(begin_color_pass(
-            c.encoder,
+            c,
             blank.native_view().unwrap(),
             "clear previous video generation",
             wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
@@ -833,12 +839,7 @@ impl PersistentImageProducer for VideoTexture {
             match input {
                 Input::Cpu(f) => {
                     let upload = slot.upload.as_ref().unwrap();
-                    upload.record(
-                        c.encoder,
-                        p.pipe.as_ref().unwrap(),
-                        out.native_view().unwrap(),
-                        f,
-                    )?
+                    upload.record(c, p.pipe.as_ref().unwrap(), out.native_view().unwrap(), f)?
                 }
                 Input::External(_) => {
                     let Some(Input::External(frame)) = s.input.take() else {

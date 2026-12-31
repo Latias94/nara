@@ -1182,7 +1182,7 @@ fn begin_motion<'a>(
         wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
     };
     begin_raster_pass(
-        context.encoder,
+        context,
         "nara_3d_motion_vectors",
         &[color_attachment(velocity, load, None)],
         depth.map(|view| depth_attachment(view, None, wgpu::StoreOp::Store)),
