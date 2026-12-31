@@ -114,7 +114,7 @@ pub(crate) struct FoliageEnvelope {
     pub(crate) has_non_grass_species: bool,
 }
 
-#[cfg(any(feature = "render", test))]
+#[cfg(feature = "render")]
 pub(crate) fn species_kind_discriminant(kind: FoliageSpeciesKind3d) -> u32 {
     match kind {
         FoliageSpeciesKind3d::Grass => 0,
@@ -265,6 +265,7 @@ fn effective_spacing(settings: &FoliageSettings3d, distance: f32, limits: Foliag
 /// supplies the rendered surface in views that draw it. This field still supplies the splat mask.
 #[derive(Clone, Debug, PartialEq, Component)]
 #[require(Transform)]
+#[component(on_discard=crate::authored::release_target::<crate::FoliageField3dSource,FoliageField3d>)]
 pub struct FoliageField3d {
     pub heightfield: Arc<Heightfield3dAsset>,
     /// A separate terrain entity. A visible, valid terrain also supplies the field's transform.
@@ -366,6 +367,20 @@ impl FoliageField3d {
             terrain: None,
             settings: source.settings,
         }
+    }
+}
+
+#[cfg(feature = "render")]
+impl FoliageEnvelope {
+    fn reach(self, settings: &FoliageSettings3d, floor: f32) -> f32 {
+        let minimum = finite(settings.blade_height_min, 0.38).clamp(0.01, 64.0);
+        let height =
+            finite(settings.blade_height_max, 0.85).clamp(minimum, 64.0) * self.max_height_mul;
+        let width = finite(settings.blade_width, 0.07).clamp(0.002, 16.0) * self.max_width_mul;
+        let bend =
+            (finite(settings.wind_strength, 0.30).clamp(0.0, 1.5) + 0.31 + self.max_clump_lean)
+                * self.max_bend_mul;
+        height * (1.0 + bend.max(floor)) + 1.27 * width
     }
 }
 

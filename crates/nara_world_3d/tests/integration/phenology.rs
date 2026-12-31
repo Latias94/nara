@@ -545,14 +545,8 @@ fn tree_lod2_keeps_primary_limbs_across_the_full_height_of_a_tall_oak() {
 }
 
 #[test]
-fn spawn_grove_attaches_valid_bark_and_canopy_shadow_proxies() {
-    use nara_asset::AssetServer;
-    use nara_ecs::World;
-    use nara_render_data_3d::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
-    use std::sync::Arc;
-
-    let mut world = World::new();
-    world.init_resource::<AssetServer>();
+fn generated_tree_shadow_proxies_partition_the_triangle_budget() {
+    use nara_render_data_3d::MultiMesh3d;
     let params = TreeParams::from_species(TreeSpecies3d::Yamazakura, 1717);
     let tree = ProceduralTree3d::new(&params).unwrap();
     let lods = tree.lods();
@@ -569,7 +563,21 @@ fn spawn_grove_attaches_valid_bark_and_canopy_shadow_proxies() {
     let canopy_tris = lods.canopy_shadow_proxy().indices().len() / 3;
     assert_eq!(bark_tris + canopy_tris, combined_tris);
     assert!(combined_tris <= 256);
+}
 
+#[cfg(feature = "render")]
+#[test]
+fn spawn_grove_attaches_valid_bark_and_canopy_shadow_proxies() {
+    use nara_asset::AssetServer;
+    use nara_ecs::World;
+    use nara_render_data_3d::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
+    use std::sync::Arc;
+
+    let mut world = World::new();
+    world.init_resource::<AssetServer>();
+    let params = TreeParams::from_species(TreeSpecies3d::Yamazakura, 1717);
+    let tree = ProceduralTree3d::new(&params).unwrap();
+    let lods = tree.lods();
     let instances = MultiMesh3dInstances::new(vec![MultiMesh3dInstance::default()]).unwrap();
     let grove = tree
         .prepare(&mut world)

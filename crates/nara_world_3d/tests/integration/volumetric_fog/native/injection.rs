@@ -119,7 +119,14 @@ fn inject(gpu: &GpuContext, clip: Mat4, exponent: f32, source: &str, tiled: bool
         })
         .collect();
     let mut masks = vec![tiles::TileMask::default(); tiles::tile_count(GRID)];
-    tiles::build_masks(&mut masks, GRID, clip, params[13], boxes.into_iter());
+    tiles::build_masks(
+        &mut masks,
+        GRID,
+        clip,
+        nara_core::Vec3::NEG_Z,
+        params[13],
+        boxes.into_iter(),
+    );
     let buffer = |contents: &[u8], usage| {
         device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,

@@ -96,8 +96,8 @@ fn hydrology_publishes_rebased_water_and_exclusions_inside_the_origin_barrier() 
     struct ObservedGenerations(Vec<u64>);
 
     fn assert_field(field: &HydrologyField3d, origin: WorldOriginOffset3d) {
-        let exempt_wet = origin.local_to_world_f64(Vec3::new(4.0, -0.5, 0.0));
-        let exempt_dry = origin.local_to_world_f64(Vec3::new(0.0, -0.5, 0.0));
+        let exempt_wet = [4.0, -0.5, 0.0];
+        let exempt_dry = [0.0, -0.5, 0.0];
         assert_eq!(field.sample_mean_water(exempt_wet).unwrap().surface_y, 0.0);
         assert!(field.sample(exempt_wet).unwrap().submerged);
         assert!(field.is_excluded(exempt_dry));
@@ -109,16 +109,19 @@ fn hydrology_publishes_rebased_water_and_exclusions_inside_the_origin_barrier() 
         assert!(field.sample([78.0, 1.5, 0.0]).is_none());
         assert!(field.sample_river([-24.0, -0.5, 4.0]).unwrap().submerged);
         if origin.generation != 0 {
-            assert!(!field.is_excluded([0.0, -0.5, 0.0]));
-            assert!(field.sample_mean_water([4.0, -0.5, 0.0]).is_none());
+            assert!(!field.is_excluded(origin.local_to_world_f64(Vec3::new(0., -0.5, 0.))));
+            assert!(
+                field
+                    .sample_mean_water(origin.local_to_world_f64(Vec3::new(4., -0.5, 0.)))
+                    .is_none()
+            );
         }
     }
 
     fn wave_at_exempt_body(world: &World) -> (nara_world_3d::HydrologySample3d, f32) {
-        let origin = world.resource::<WorldOriginOffset3d>();
         world
             .resource::<HydrologyField3d>()
-            .sample_with_vertical_speed(origin.local_to_world_f64(Vec3::new(4.0, -0.5, 0.0)))
+            .sample_with_vertical_speed([4., -0.5, 0.])
             .unwrap()
     }
 

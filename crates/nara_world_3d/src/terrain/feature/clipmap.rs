@@ -53,7 +53,7 @@ pub(super) fn terrain_bounds(surface: &crate::gpu::Surface<Arc<Terrain3d>>) -> O
     let half = field.size() * 0.5;
     let (low, high) = field.height_range();
     let snow = 0.04 / surface.world_from_local.matrix3.y_axis.length().max(0.0001);
-    let skirt = finite(terrain.settings.skirt_depth, 1.0).max(0.0);
+    let skirt = terrain.settings.skirt_depth;
     Aabb3d::new(
         Vec3::new(-half.x, low - skirt, -half.y),
         Vec3::new(half.x, high + snow, half.y),

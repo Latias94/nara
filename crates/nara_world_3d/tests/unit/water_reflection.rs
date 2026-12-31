@@ -475,8 +475,7 @@ fn replacement_retires_both_producers_and_preserves_the_manual_camera() {
         extract(&mut world);
         let replacement = create(&mut world);
         if in_place {
-            *world.get_mut::<WaterPlanarReflectionRig3d>(owner).unwrap() =
-                replacement.clone().into_descriptor();
+            *world.get_mut::<WaterPlanarReflectionRig3d>(owner).unwrap() = replacement.clone();
         } else {
             world.entity_mut(owner).insert(replacement.clone());
         }
@@ -527,8 +526,8 @@ fn consecutive_in_place_writes_retire_even_the_unobserved_middle_camera() {
     let owner = world.spawn(a).id();
     extract_planar_reflections(&mut world);
     let mut rig = world.get_mut::<WaterPlanarReflectionRig3d>(owner).unwrap();
-    *rig = b.into_descriptor();
-    *rig = c.into_descriptor();
+    *rig = b;
+    *rig = c;
     world.despawn(owner);
     extract_planar_reflections(&mut world);
     for camera in cameras {
@@ -590,7 +589,6 @@ fn rebuilt_policy_keeps_unspawned_camera_alive() {
     let mut world = World::new();
     let rig = WaterPlanarReflectionRig3d::create(&mut world, Vec3::ZERO, Vec3::Y, extent())
         .unwrap()
-        .into_descriptor()
         .with_refresh_policy(PlanarReflectionRefreshPolicy::EveryNFrames(3));
     extract_planar_reflections(&mut world);
     assert!(world.get::<Camera>(rig.camera_entity).is_some());
@@ -910,6 +908,25 @@ fn every_n_frames_forces_immediate_refresh_on_plane_resize_camera_jump_cut_and_h
         1
     );
 
+    let excluded = world.spawn_empty().id();
+    world
+        .entity_mut(camera)
+        .insert(CameraEntityExclusions3d([excluded].into_iter().collect()));
+    assert_eq!(
+        extract_with_mock_publish(&mut world, main, image, Some(extent())),
+        2
+    );
+    assert_eq!(
+        extract_with_mock_publish(&mut world, main, image, Some(extent())),
+        1
+    );
+    world
+        .entity_mut(camera)
+        .remove::<CameraEntityExclusions3d>();
+    assert_eq!(
+        extract_with_mock_publish(&mut world, main, image, Some(extent())),
+        2
+    );
     // 1) Reflection plane height shift forces immediate refresh.
     world
         .get_mut::<WaterPlanarReflectionRig3d>(owner)
@@ -972,12 +989,9 @@ fn every_n_frames_forces_immediate_refresh_on_plane_resize_camera_jump_cut_and_h
     );
 
     // 5) Missing/cleared history (e.g. device reset) forces immediate refresh.
-    world
-        .resource::<WaterPlanarReflections>()
-        .history_handle()
-        .lock()
-        .unwrap()
-        .clear();
+    let cache = world.resource::<WaterPlanarReflections>().history_handle();
+    let retired = std::mem::take(&mut *crate::gpu::cache_lock(&cache));
+    drop(retired);
     assert_eq!(
         extract_with_mock_publish(&mut world, jumped, image, Some(resized)),
         2
@@ -1202,22 +1216,29 @@ fn standalone_reflection_fog_override_can_suppress_the_scene_baseline() {
 }
 
 #[test]
-fn cloned_rig_owns_policy_until_last_drop() {
+fn cloned_rig_preserves_its_independent_policy() {
     let mut world = World::new();
     let policy = PlanarReflectionRefreshPolicy::EveryNFrames(4);
     let rig = WaterPlanarReflectionRig3d::create(&mut world, Vec3::ZERO, Vec3::Y, extent())
         .unwrap()
         .with_refresh_policy(policy);
-    let descriptor = rig.clone().into_descriptor();
-    let other = rig.clone();
-    drop(rig);
-    assert_eq!(descriptor.refresh_policy(), policy);
-    drop(other);
+    let descriptor = rig.clone();
+    let mut other = rig.clone();
+    other.set_refresh_policy(PlanarReflectionRefreshPolicy::EveryFrame);
     assert_eq!(
-        descriptor.refresh_policy(),
+        other.refresh_policy(),
         PlanarReflectionRefreshPolicy::EveryFrame
     );
-    assert!(!POLICIES.lock().unwrap().contains_key(&descriptor.key()));
+    assert_eq!(rig.refresh_policy(), policy);
+    drop(rig);
+    drop(other);
+    assert_eq!(descriptor.refresh_policy(), policy);
+    extract_planar_reflections(&mut world);
+    assert!(world.get::<Camera>(descriptor.camera_entity).is_some());
+    let camera = descriptor.camera_entity;
+    drop(descriptor);
+    extract_planar_reflections(&mut world);
+    assert!(world.get_entity(camera).is_err());
 }
 
 #[test]

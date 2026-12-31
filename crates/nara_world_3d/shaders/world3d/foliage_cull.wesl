@@ -505,7 +505,7 @@ fn candidate(priority: u32, skip_verified: bool) -> Candidate {
     let normal = unit(grass.normal_from_local * ground.normal, vec3f(0.0));
     let height_from_eye = dot(grass.height_from_eye, vec4f(local.x, ground.height, local.y, 1.0));
     let root = grass.grid_axes * vec3f(from_eye.x, height_from_eye, from_eye.y);
-    if !skip_verified && !(root.y + grass.camera_spacing.y >= grass.terrain.w && normal.y >= grass.limits.x && dot(normal, normal) > 0.0) {
+    if !skip_verified && !(root.y >= grass.terrain.w && normal.y >= grass.limits.x && dot(normal, normal) > 0.0) {
         return Candidate();
     }
     let distance_to_eye = length(root);

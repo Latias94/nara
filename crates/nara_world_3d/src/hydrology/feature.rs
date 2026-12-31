@@ -76,6 +76,8 @@ pub struct HydrologyFeature3d {
     world: Option<WorldId>,
     rivers: Option<QueryState<(Entity, &'static River3d)>>,
     waters: Option<QueryState<Bodies>>,
+    dormant: crate::gpu::retention::DormantScopes<HydrologyScope>,
+    pipelines: Option<DevicePipelines>,
     scopes: BTreeMap<WorldFieldScope, HydrologyScope>,
 }
 
@@ -120,16 +122,18 @@ impl RenderFeature3d for HydrologyFeature3d {
 
     fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
         if self.compute_unavailable {
+            self.dormant = Default::default();
             self.scopes.clear();
             return;
         }
         if self.world != Some(world.id()) {
             self.rivers = None;
             self.waters = None;
+            self.dormant = Default::default();
             self.scopes.clear();
             self.world = Some(world.id());
         }
-        let mut previous = std::mem::take(&mut self.scopes);
+        self.dormant.begin(&mut self.scopes);
         let cameras: Vec<_> = frames
             .iter()
             .flat_map(|frame| frame.views().iter().map(|view| (*frame, view)))
@@ -174,9 +178,12 @@ impl RenderFeature3d for HydrologyFeature3d {
             .iter()
             .flat_map(|query| query.iter_manual(world))
             .filter(|(entity, river)| {
-                cameras
-                    .iter()
-                    .any(|view| view.visibility.sees(*entity, river.render_layers))
+                world
+                    .get::<nara_scene::spatial::InheritedVisibility>(*entity)
+                    .is_none_or(|v| v.get())
+                    && cameras
+                        .iter()
+                        .any(|view| view.visibility.sees(*entity, river.render_layers))
             })
             .collect();
         rivers.sort_unstable_by_key(|(entity, _)| *entity);
@@ -208,7 +215,7 @@ impl RenderFeature3d for HydrologyFeature3d {
                 );
             let scope = WorldFieldScope::new(sources, RenderLayers::NONE);
             let field = self.scopes.entry(scope).or_insert_with(|| {
-                let mut field = previous.remove(&scope).unwrap_or_default();
+                let mut field = self.dormant.activate(scope);
                 field.scope = scope;
                 field.consumers.clear();
                 field
@@ -230,7 +237,12 @@ impl RenderFeature3d for HydrologyFeature3d {
                     let pose = world
                         .get_resource::<nara_render_data::CameraPresentationPoses>()
                         .map_or_else(|| global.affine(), |poses| poses.resolve(entity, global));
-                    (entity, water, GlobalTransform::from_affine(pose))
+                    (
+                        entity,
+                        water,
+                        GlobalTransform::from_affine(pose),
+                        nara_scene::spatial::is_origin_exempt(world, entity),
+                    )
                 })
                 .collect();
             field.rebuild(rivers, waters, environment, origin);
@@ -265,14 +277,17 @@ impl RenderFeature3d for HydrologyFeature3d {
     ) -> Result<(), WgpuRenderError> {
         self.scopes
             .values_mut()
-            .try_for_each(|field| field.record(pass))
+            .try_for_each(|field| field.record(pass, &mut self.pipelines))
     }
     fn finish_frame_extraction(&mut self, submitted: bool) {
+        self.dormant.finish(submitted);
         for field in self.scopes.values_mut() {
             field.finish(submitted);
         }
     }
     fn clear_caches(&mut self) {
+        self.pipelines = None;
+        self.dormant = Default::default();
         self.scopes.clear();
     }
 }
@@ -281,13 +296,13 @@ impl HydrologyScope {
     fn rebuild(
         &mut self,
         rivers: Vec<(Entity, &River3d)>,
-        waters: Vec<(Entity, &Water3d, GlobalTransform)>,
+        waters: Vec<(Entity, &Water3d, GlobalTransform, bool)>,
         environment: EnvironmentFrame3d,
         origin: WorldOriginOffset3d,
     ) {
         let last_content = self.content.take();
         let mut hash = DefaultHasher::new();
-        hash_environment(&mut hash, environment, origin);
+        hash_environment(&mut hash, environment);
         rivers.len().hash(&mut hash);
         for (_, river) in &rivers {
             river.render_layers.bits().hash(&mut hash);
@@ -313,7 +328,10 @@ impl HydrologyScope {
         let mut contributing_layers = RenderLayers::NONE;
         let mut ocean_height = f64::INFINITY;
         let mut bodies = Vec::with_capacity(waters.len());
-        for (_, water, transform) in waters {
+        for (_, water, transform, exempt) in waters {
+            let origin =
+                crate::coordinates::WorldCoordResolver::new(origin.accumulated_offset, exempt)
+                    .origin();
             let affine = transform.affine();
             let determinant = affine.matrix3.determinant();
             let x = affine.matrix3.x_axis;
@@ -334,15 +352,21 @@ impl HydrologyScope {
             } else {
                 let half = water.size * 0.5;
                 for [x, z] in [[-1.0, -1.0], [-1.0, 1.0], [1.0, -1.0], [1.0, 1.0]] {
-                    bounds.include(origin.local_to_world_f64(affine.transform_point3(Vec3::new(
-                        x * half.x,
-                        0.0,
-                        z * half.y,
-                    ))));
+                    let center = origin.local_to_world_f64(transform.translation());
+                    let corner = affine.transform_vector3(Vec3::new(x * half.x, 0., z * half.y));
+                    bounds.include(std::array::from_fn(|i| center[i] + f64::from(corner[i])));
                 }
             }
             contributing_layers = contributing_layers.union(water.render_layers);
-            affine.to_cols_array().map(f32::to_bits).hash(&mut hash);
+            affine
+                .matrix3
+                .to_cols_array()
+                .map(f32::to_bits)
+                .hash(&mut hash);
+            origin
+                .local_to_world_f64(transform.translation())
+                .map(f64::to_bits)
+                .hash(&mut hash);
             water.size.to_array().map(f32::to_bits).hash(&mut hash);
             water.infinite_ocean.hash(&mut hash);
             water.render_layers.bits().hash(&mut hash);
@@ -436,7 +460,11 @@ impl HydrologyScope {
         Ok(())
     }
 
-    fn record(&mut self, pass: &mut SubmissionPassContext<'_>) -> Result<(), WgpuRenderError> {
+    fn record(
+        &mut self,
+        pass: &mut SubmissionPassContext<'_>,
+        pipelines: &mut Option<DevicePipelines>,
+    ) -> Result<(), WgpuRenderError> {
         let Some(content) = self.content else {
             return Ok(());
         };
@@ -468,7 +496,7 @@ impl HydrologyScope {
                 destination.size(),
             );
         } else {
-            self.update_texture(pass, content)?;
+            self.update_texture(pass, content, pipelines)?;
         }
         pass.publish_write(self.scope.key(KEY), &[0])?;
         self.recorded = Some(FieldVersion {
@@ -509,6 +537,7 @@ impl HydrologyScope {
         &mut self,
         pass: &mut SubmissionPassContext<'_>,
         content: FieldContent,
+        pipelines: &mut Option<DevicePipelines>,
     ) -> Result<(), WgpuRenderError> {
         self.texels.clear();
         match content.fingerprint {
@@ -529,11 +558,7 @@ impl HydrologyScope {
             }
         }
         let epoch = pass.gpu_context().epoch();
-        if self
-            .gpu
-            .as_ref()
-            .is_none_or(|producer| producer.epoch != epoch)
-        {
+        if pipelines.as_ref().is_none_or(|p| p.epoch != epoch) {
             nara_render_core::gpu::PipelineTarget::admit_compute(
                 pass.gpu_context(),
                 "hydrology",
@@ -541,6 +566,10 @@ impl HydrologyScope {
                 crate::shader::builtin::HYDROLOGY_CS_MAIN_WORKGROUP_SIZE,
                 0,
             )?;
+            *pipelines = Some(DevicePipelines::new(pass, epoch));
+        }
+        let pipelines = pipelines.as_ref().unwrap();
+        if self.gpu.as_ref().is_none_or(|p| p.epoch != epoch) {
             self.gpu = Some(Producer::new(pass, epoch)?);
         }
         let state = self.gpu.as_mut().unwrap();
@@ -560,7 +589,7 @@ impl HydrologyScope {
                 bind_group(
                     pass.device(),
                     LABEL,
-                    &state.layout,
+                    &pipelines.layout,
                     &[
                         binding(0, state.data.as_entire_binding()),
                         texture_binding(1, dst.target.view),
@@ -573,7 +602,7 @@ impl HydrologyScope {
                 label: Some("nara_world_hydrology"),
                 timestamp_writes: None,
             });
-            compute.set_pipeline(&state.pipeline);
+            compute.set_pipeline(&pipelines.pipeline);
             compute.set_bind_group(0, &*group, &[]);
             let [x, y, z] = crate::shader::builtin::dispatch::dispatch_workgroups_2d(
                 [SIDE, SIDE],
@@ -630,16 +659,10 @@ impl FieldBounds {
     }
 }
 
-fn hash_environment(
-    hash: &mut DefaultHasher,
-    frame: EnvironmentFrame3d,
-    origin: WorldOriginOffset3d,
-) {
+fn hash_environment(hash: &mut DefaultHasher, frame: EnvironmentFrame3d) {
     let freeze = nara_render_data_3d::freeze_potential(frame);
     // Canonicalize signed zero across the freezing point.
     (freeze + 0.0).to_bits().hash(hash);
-    origin.accumulated_offset.map(f64::to_bits).hash(hash);
-    origin.generation.hash(hash);
 }
 
 fn ocean_bounds(cameras: impl IntoIterator<Item = [f64; 3]>) -> [[f64; 2]; 2] {
@@ -666,9 +689,12 @@ fn ocean_bounds(cameras: impl IntoIterator<Item = [f64; 3]>) -> [[f64; 2]; 2] {
 struct Producer {
     epoch: GpuEpoch,
     data: wgpu::Buffer,
+    groups: HashMap<GpuAllocationId, wgpu::BindGroup>,
+}
+struct DevicePipelines {
+    epoch: GpuEpoch,
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
-    groups: HashMap<GpuAllocationId, wgpu::BindGroup>,
 }
 
 fn hydrology_layout_entries() -> [wgpu::BindGroupLayoutEntry; 2] {
@@ -697,8 +723,8 @@ fn hydrology_layout_entries() -> [wgpu::BindGroupLayoutEntry; 2] {
     ]
 }
 
-impl Producer {
-    fn new(pass: &mut SubmissionPassContext<'_>, epoch: GpuEpoch) -> Result<Self, WgpuRenderError> {
+impl DevicePipelines {
+    fn new(pass: &mut SubmissionPassContext<'_>, epoch: GpuEpoch) -> Self {
         let device = pass.device();
         let cache = pass.pipeline_cache();
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -722,6 +748,15 @@ impl Producer {
                 cache,
             },
         );
+        Self {
+            epoch,
+            layout,
+            pipeline,
+        }
+    }
+}
+impl Producer {
+    fn new(pass: &mut SubmissionPassContext<'_>, epoch: GpuEpoch) -> Result<Self, WgpuRenderError> {
         let data = pass
             .uploads()
             .create_buffer(
@@ -738,8 +773,7 @@ impl Producer {
         Ok(Self {
             epoch,
             data,
-            layout,
-            pipeline,
+
             groups: HashMap::new(),
         })
     }

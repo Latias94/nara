@@ -161,7 +161,12 @@ fn hydrology_fingerprint_tracks_effective_freeze_only() {
     let mut rebuild = |frame| {
         scope.rebuild(
             vec![],
-            vec![(Entity::PLACEHOLDER, &water, GlobalTransform::IDENTITY)],
+            vec![(
+                Entity::PLACEHOLDER,
+                &water,
+                GlobalTransform::IDENTITY,
+                false,
+            )],
             frame,
             WorldOriginOffset3d::default(),
         );
@@ -197,9 +202,14 @@ fn ocean_tide_changes_metadata_but_not_relative_texels() {
     let mut scope = HydrologyScope::default();
     let mut rebuild = |water: &Water3d, pose: Transform, second: bool| {
         let transform = GlobalTransform::from_transform(pose);
-        let mut bodies = vec![(Entity::PLACEHOLDER, water, transform)];
+        let mut bodies = vec![(Entity::PLACEHOLDER, water, transform, false)];
         if second {
-            bodies.push((Entity::PLACEHOLDER, &ocean, GlobalTransform::IDENTITY));
+            bodies.push((
+                Entity::PLACEHOLDER,
+                &ocean,
+                GlobalTransform::IDENTITY,
+                false,
+            ));
         }
         scope.rebuild(
             vec![],
@@ -313,4 +323,37 @@ fn ocean_field_tracks_water_sampling_for_rebased_and_inherited_cameras() {
             }
         }
     }
+}
+
+#[test]
+fn rotated_water_keeps_its_sampling_fingerprint_on_rebase() {
+    let mut scope = HydrologyScope::default();
+    let water = Water3d {
+        size: Vec2::new(3., 7.),
+        ..Default::default()
+    };
+    let mut fingerprint = |shift: f32, generation| {
+        let pose = nara_core::Affine3A::from_rotation_translation(
+            nara_core::Quat::from_rotation_y(0.43),
+            Vec3::new(17. - shift, 1., 3.),
+        );
+        scope.rebuild(
+            vec![],
+            vec![(
+                Entity::PLACEHOLDER,
+                &water,
+                GlobalTransform::from_affine(pose),
+                false,
+            )],
+            EnvironmentFrame3d::default(),
+            WorldOriginOffset3d {
+                accumulated_offset: [f64::from(shift), 0., 0.],
+                generation,
+                ..Default::default()
+            },
+        );
+        let content = scope.content.unwrap();
+        (content.sources, content.fingerprint)
+    };
+    assert_eq!(fingerprint(0., 0), fingerprint(8192., 1));
 }

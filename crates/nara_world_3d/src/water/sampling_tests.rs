@@ -98,6 +98,7 @@ fn subpixel_child_edits_invalidate_foam_even_if_the_global_is_unchanged() {
     let surface = |world: &World| {
         let world_from_local = world.get::<GlobalTransform>(water).unwrap().affine();
         Surface {
+            origin_exempt: false,
             entity: water,
             component: Water3d::default(),
             world_from_local,

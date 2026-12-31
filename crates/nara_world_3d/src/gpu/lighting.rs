@@ -115,6 +115,30 @@ fn cascade_uniform_preserves_pcss() {
     assert_eq!(uniform.inverse_depth_spans[3], csm.pcss[1]);
 }
 
+impl CascadeUniform {
+    pub(crate) fn relative(mut self, origin: Vec3) -> Self {
+        for matrix in &mut self.matrices {
+            matrix[3] = (nara_core::Mat4::from_cols_array_2d(matrix).as_dmat4()
+                * origin.as_dvec3().extend(1.))
+            .as_vec4()
+            .to_array();
+        }
+        self.depth_axis[3] = (f64::from(self.depth_axis[3])
+            + Vec3::from_slice(&self.depth_axis)
+                .as_dvec3()
+                .dot(origin.as_dvec3())) as f32;
+        self
+    }
+}
+pub(super) fn relative_fog(view: &RenderFeature3dView<'_>) -> [[f32; 4]; 5] {
+    let mut fog = view.fog_uniform;
+    let origin = view.raster_origin();
+    fog[1][0] -= origin.y;
+    for (v, offset) in fog[4].iter_mut().zip(origin.to_array()) {
+        *v -= offset;
+    }
+    fog
+}
 impl ViewUniform {
     pub(crate) fn new(
         view: &RenderFeature3dView<'_>,
@@ -130,7 +154,7 @@ impl ViewUniform {
             ),
             |csm| {
                 (
-                    csm.into(),
+                    CascadeUniform::from(csm).relative(view.raster_origin()),
                     (-csm.light_direction)
                         .extend(if csm.is_dominant { 2.0 } else { 1.0 })
                         .to_array(),
@@ -140,18 +164,23 @@ impl ViewUniform {
         );
         Self {
             view_proj: projection.to_cols_array_2d(),
-            eye: view.eye.to_array(),
+            eye: (view.eye - view.raster_origin().extend(0.) * view.eye.w).to_array(),
             forward: view.forward.extend(0.0).to_array(),
             sun_direction: (-lighting.sun_direction).extend(0.0).to_array(),
             sun_radiance: lighting.sun_radiance.to_vec3().extend(0.0).to_array(),
             ambient: lighting.ambient_color.to_vec3().extend(0.0).to_array(),
             sky_horizon: lighting.sky_horizon.to_vec3().extend(0.0).to_array(),
             sky_zenith: lighting.sky_zenith.to_vec3().extend(0.0).to_array(),
-            fog: view.fog_uniform,
+            fog: relative_fog(view),
             csm,
             caster_direction,
             caster_radiance,
-            cloud_shadow_bounds: light_mask.map_or([0.0; 4], ProjectedLightMask::uniform),
+            cloud_shadow_bounds: light_mask.map_or([0.0; 4], |mask| {
+                let mut bounds = mask.uniform();
+                bounds[0] -= view.raster_origin().x;
+                bounds[1] -= view.raster_origin().z;
+                bounds
+            }),
             // PBR light data stores light travel, while WorldView stores directions toward lights.
             cloud_shadow_direction: light_mask.map_or([0.0; 4], |projection| {
                 (-projection.light_direction).extend(0.0).to_array()

@@ -38,6 +38,7 @@ pub(super) struct RiverRibbon {
 
 #[derive(Clone)]
 pub(super) struct RiverBuffers {
+    epoch: nara_render_core::gpu::GpuEpoch,
     pub vertices: wgpu::Buffer,
     pub indices: wgpu::Buffer,
     pub count: u32,
@@ -132,14 +133,22 @@ impl RiverRibbon {
         }
     }
 
+    pub(super) fn clear_gpu(&mut self) {
+        self.gpu = None;
+    }
     pub fn buffers(
         &mut self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
     ) -> Result<RiverBuffers, WgpuRenderError> {
-        if let Some(buffers) = &self.gpu {
+        let epoch = gpu.gpu_context().epoch();
+        if let Some(buffers) = &self.gpu
+            && buffers.epoch == epoch
+        {
             return Ok(buffers.clone());
         }
+        self.clear_gpu();
         let buffers = RiverBuffers {
+            epoch,
             vertices: immutable_buffer(
                 gpu,
                 "nara_river_vertices",
