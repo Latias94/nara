@@ -1240,9 +1240,9 @@ fn retiring_an_instance_discards_only_its_field_versions() {
     let second = fixture.atomic(2, vec![fixture.write(3.0, None)]);
     assert_eq!(fixture.receipt(second).committed_prefix, 1);
     let world = fixture.app.world_mut().unwrap();
-    assert_eq!(world.resource::<FieldVersions>().0.len(), 2);
+    assert_eq!(world.resource::<FieldVersions>().by_target.len(), 2);
     switch_scene_asset_sync(world, other, &empty_scene()).unwrap();
-    assert_eq!(world.resource::<FieldVersions>().0.len(), 1);
+    assert_eq!(world.resource::<FieldVersions>().by_target.len(), 1);
     assert_eq!(fixture.field("translation.x").1, 1);
 }
 
@@ -1861,4 +1861,37 @@ fn write_only_journal_charges_real_inverse_storage_and_reports_unavailable() {
                 .all(|v| v == if size == 1 { "z" } else { "n" })
         );
     }
+}
+
+#[test]
+fn direct_despawn_discards_the_live_address_version_history() {
+    let mut fixture = Fixture::new(LiveReceiptLimits::default());
+    let first = fixture.batch(1, fixture.stamp.into(), vec![fixture.write(2.0, None)]);
+    assert_eq!(fixture.receipt(first).committed_prefix, 1);
+    let world = fixture.app.world_mut().unwrap();
+    let entity = resolve(world, fixture.target).unwrap();
+    assert_eq!(world.resource::<FieldVersions>().by_target.len(), 1);
+    world.despawn(entity);
+    assert!(world.resource::<FieldVersions>().by_target.is_empty());
+}
+
+#[test]
+fn field_version_exhaustion_never_reopens_a_zero_version_fence() {
+    let mut fixture = Fixture::new(LiveReceiptLimits::default());
+    let world = fixture.app.world_mut().unwrap();
+    world.resource_mut::<FieldVersions>().count = JOURNAL_CAPACITY * wire::MAX_WIRE_OPERATIONS;
+    let key = FieldVersionKey {
+        target: fixture.target,
+        component: ComponentTypeId::new(Transform::COMPONENT_ID),
+        path: "translation.x".parse().unwrap(),
+    };
+    record_field_write(world, key.target, key.component.clone(), key.path.clone());
+    assert_eq!(key.version(world), u64::MAX);
+    for expected in [0, 1, u64::MAX] {
+        assert!(matches!(
+            key.check(world, Some(expected), None),
+            Err(LiveWriteError::StaleFieldVersion)
+        ));
+    }
+    assert!(world.resource::<FieldVersions>().by_target.is_empty());
 }

@@ -73,6 +73,7 @@ impl Default for PointLight {
 #[schema(
     crate = "nara_reflect",
     id = "nara.SpotLight",
+    validate = Self::validate,
     version = 1,
     default,
     alias = "Spot Light 3D"
@@ -91,6 +92,18 @@ pub struct SpotLight {
     pub outer_angle: f32,
     /// Enables a tile in the local-light atlas for outer half-angles below `π/2`.
     pub shadows_enabled: bool,
+}
+
+impl SpotLight {
+    fn validate(&self) -> Result<(), nara_reflect::ComponentCodecError> {
+        if self.inner_angle > self.outer_angle || self.outer_angle > std::f32::consts::FRAC_PI_2 {
+            return Err(nara_reflect::ComponentCodecError::invalid_field(
+                "outer_angle",
+                "an outer angle from the inner angle to π/2",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Default for SpotLight {
@@ -180,6 +193,7 @@ pub struct EnvironmentMapSource {
 #[schema(
     crate = "nara_reflect",
     id = "nara.Fog3dSource",
+    validate = Self::validate,
     version = 1,
     default,
     alias = "Fog 3D"
@@ -198,6 +212,18 @@ pub struct Fog3dSource {
     #[schema(range(min_inclusive = 0.0))]
     pub height_falloff: f32,
     pub sun_scattering: Color,
+}
+
+impl Fog3dSource {
+    fn validate(&self) -> Result<(), nara_reflect::ComponentCodecError> {
+        if self.mode == "linear" && self.end <= self.start {
+            return Err(nara_reflect::ComponentCodecError::invalid_field(
+                "end",
+                "a distance greater than fog start",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Default for Fog3dSource {
@@ -221,6 +247,7 @@ impl Default for Fog3dSource {
 #[schema(
     crate = "nara_reflect",
     id = "nara.ReflectionProbe3dSource",
+    validate = Self::validate,
     version = 1,
     alias = "Reflection Probe 3D"
 )]
@@ -235,12 +262,25 @@ pub struct ReflectionProbe3dSource {
     pub priority: i32,
 }
 
+impl ReflectionProbe3dSource {
+    fn validate(&self) -> Result<(), nara_reflect::ComponentCodecError> {
+        if !self.half_extents.is_finite() || self.half_extents.min_element() <= 0.0 {
+            return Err(nara_reflect::ComponentCodecError::invalid_field(
+                "half_extents",
+                "positive box half extents",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Instantiates a model and its linked products beneath this entity.
 #[derive(Component, Schema, Debug, Clone, PartialEq, Eq)]
 #[require(Transform)]
 #[schema(
     crate = "nara_reflect",
     id = "nara.ModelScene3dSource",
+    validate = Self::validate,
     version = 1,
     alias = "Model Scene 3D"
 )]
@@ -257,6 +297,14 @@ pub struct ModelScene3dSource {
     /// logical meshes' cooked convex hulls. The convex hulls require `geometry.vhacd` in Cook.
     #[schema(default = "none".to_owned(), choices("none", "bounds", "trimesh", "convex_hull_set"))]
     pub collider: String,
+}
+
+impl ModelScene3dSource {
+    fn validate(&self) -> Result<(), nara_reflect::ComponentCodecError> {
+        self.animation_root()?;
+        self.collider_mode()?;
+        Ok(())
+    }
 }
 
 impl ModelScene3dSource {

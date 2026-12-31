@@ -19,16 +19,27 @@ use layout::{Layout, Node};
 type Assets = BTreeMap<String, SceneAssetRecord>;
 
 pub(super) struct Schemas<'a> {
-    builtin: Vec<ComponentSchema>,
+    builtin: &'static BTreeMap<ComponentTypeId, ComponentSchema>,
     project: BTreeMap<&'a ComponentTypeId, &'a ComponentSchema>,
 }
 
 impl<'a> Schemas<'a> {
     pub(super) fn new(schemas: &'a [ComponentSchema]) -> Result<Self, SceneDocumentError> {
-        let builtin = builtin_component_schemas().map_err(SceneDocumentError::BuiltinSchemas)?;
+        static BUILTIN: std::sync::OnceLock<
+            Result<BTreeMap<ComponentTypeId, ComponentSchema>, ComponentCodecError>,
+        > = std::sync::OnceLock::new();
+        let builtin = BUILTIN
+            .get_or_init(|| {
+                Ok(builtin_component_schemas()?
+                    .into_iter()
+                    .map(|s| (s.id().clone(), s))
+                    .collect())
+            })
+            .as_ref()
+            .map_err(|error| SceneDocumentError::BuiltinSchemas(error.clone()))?;
         let mut project = BTreeMap::new();
         for schema in schemas {
-            if builtin.iter().any(|builtin| builtin.id() == schema.id()) {
+            if builtin.contains_key(schema.id()) {
                 continue;
             }
             if project.insert(schema.id(), schema).is_some() {
@@ -46,8 +57,7 @@ impl<'a> Schemas<'a> {
         version: ComponentSchemaVersion,
     ) -> Option<&ComponentSchema> {
         self.builtin
-            .iter()
-            .find(|schema| schema.id() == id)
+            .get(id)
             .or_else(|| self.project.get(id).copied())
             .filter(|schema| schema.version() == version)
     }

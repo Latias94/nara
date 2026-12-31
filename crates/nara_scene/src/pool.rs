@@ -140,7 +140,11 @@ fn idle_limit(level: MemoryPressureLevel, configured: usize, live: usize) -> usi
 fn evict(world: &mut World, entity: Entity) -> bool {
     if let Some(children) = world.get::<Children>(entity) {
         let mut pending = children.to_vec();
+        let mut visited = std::collections::HashSet::from([entity]);
         while let Some(child) = pending.pop() {
+            if !visited.insert(child) {
+                continue;
+            }
             if world.get::<PooledEntity>(child).is_some() {
                 world.entity_mut(child).remove::<ChildOf>();
             } else if let Some(children) = world.get::<Children>(child) {

@@ -36,6 +36,8 @@ pub enum SkinnedMultiMeshError {
     },
     #[error("palette matrix at index {0} contains non-finite values")]
     NonFiniteMatrix(usize),
+    #[error("palette matrix at index {0} is not affine")]
+    NonAffineMatrix(usize),
     #[error("instance bounds length {bounds} does not match instance slot count {instances}")]
     BoundsLengthMismatch { bounds: usize, instances: usize },
     #[error("instance bounds at index {0} is invalid")]
@@ -62,10 +64,10 @@ pub struct SkinnedPaletteBuffer3d {
 impl PartialEq for SkinnedPaletteBuffer3d {
     fn eq(&self, other: &Self) -> bool {
         self.revision == other.revision
-            && self.joints_per_instance == other.joints_per_instance
-            && self.instance_palette_slots == other.instance_palette_slots
-            && self.instance_bounds == other.instance_bounds
-            && self.matrices == other.matrices
+            || (self.joints_per_instance == other.joints_per_instance
+                && self.instance_palette_slots == other.instance_palette_slots
+                && self.instance_bounds == other.instance_bounds
+                && self.matrices == other.matrices)
     }
 }
 
@@ -175,6 +177,9 @@ impl SkinnedPaletteBuffer3d {
         for (index, matrix) in matrices.iter().enumerate() {
             if !matrix.is_finite() {
                 return Err(SkinnedMultiMeshError::NonFiniteMatrix(index));
+            }
+            if matrix.row(3) != nara_core::Vec4::W {
+                return Err(SkinnedMultiMeshError::NonAffineMatrix(index));
             }
         }
         for (instance, &slot) in instance_palette_slots.iter().enumerate() {
@@ -320,6 +325,33 @@ fn next_palette_revision() -> Result<u64, SkinnedMultiMeshError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equal_palettes_ignore_revision_and_skip_runtime_state_on_round_trip() {
+        let mut a = SkinnedMultiMesh3d::new(1).unwrap();
+        let mut b = a.clone();
+        for value in [&mut a, &mut b] {
+            value
+                .palettes
+                .set_shared_palettes(1, vec![Mat4::IDENTITY], vec![0], vec![])
+                .unwrap();
+        }
+        assert_ne!(a.palettes.revision(), b.palettes.revision());
+        assert_eq!(a, b);
+        let mut invalid = Mat4::IDENTITY;
+        invalid.x_axis.w = 0.5;
+        assert_eq!(
+            a.palettes
+                .set_shared_palettes(1, vec![invalid], vec![0], vec![]),
+            Err(SkinnedMultiMeshError::NonAffineMatrix(0))
+        );
+        assert_eq!(a, b);
+        let encoded = a.encode_component().unwrap();
+        let decoded = SkinnedMultiMesh3d::decode_component((&encoded).into()).unwrap();
+        assert_eq!(decoded, SkinnedMultiMesh3d::new(1).unwrap());
+        assert_eq!(decoded.encode_component().unwrap(), encoded);
+        assert_ne!(decoded, a);
+    }
 
     #[test]
     fn shared_palettes_validate_alignment_slots_and_track_revisions() {

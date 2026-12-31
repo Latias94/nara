@@ -216,3 +216,77 @@ fn winter_wave_thickness_matches_the_calm_gpu_field_and_attenuates_buoyancy() {
         assert_eq!(vertical_speed, wave.velocity.y * transmission);
     }
 }
+
+#[test]
+fn prepared_ocean_reuses_one_spectrum_for_a_thousand_field_probes() {
+    use nara_render_data_3d::{OceanSpectrumConfig, WaterWaveModel};
+    let body = HydrologyWaterBody3d {
+        water: Water3d::default()
+            .with_infinite_ocean(true)
+            .with_wave_model(WaterWaveModel::FftSpectrum(OceanSpectrumConfig::default())),
+        world_from_local: Affine3A::IDENTITY,
+        origin_offset: [0.0; 3],
+        seconds: 12.5,
+        wind: None,
+    };
+    let positive = HydrologyWaterBody3d {
+        water: Water3d::default(),
+        ..body
+    };
+    let mirrored = HydrologyWaterBody3d {
+        water: Water3d::default().with_size(-positive.water.size),
+        ..body
+    };
+    let point = [1.25, 0.0, 2.0];
+    assert_eq!(
+        positive.evaluate(point).unwrap(),
+        mirrored.evaluate(point).unwrap()
+    );
+    let mut field = HydrologyField3d::default();
+    field.rebuild([], [body], EnvironmentFrame3d::default());
+    let expected = body.evaluate([0.0; 3]).unwrap().0;
+    assert_eq!(field.sample([0.0; 3]), Some(expected));
+    let allocations = super::DECODE_ALLOCATIONS.with(|count| {
+        count.set(Some(0));
+        for i in 0..1000 {
+            let sample = field.sample([i as f64 * 0.02, 0.0, 0.5]).unwrap();
+            assert!(sample.surface_y.is_finite());
+        }
+        count.take().unwrap()
+    });
+    assert_eq!(allocations, 0);
+    for scale in [Vec3::new(0., 1., 1.), Vec3::new(1., 1., 0.)] {
+        let singular = HydrologyWaterBody3d {
+            world_from_local: Affine3A::from_scale(scale),
+            ..body
+        };
+        assert!(singular.evaluate([0.0; 3]).is_none());
+    }
+}
+
+#[test]
+fn frozen_river_includes_freeboard_only_in_surface_queries() {
+    let mut river = River3d::default();
+    for p in &mut river.points {
+        p.flow_speed = 0.0;
+        p.bed_depth = 0.4;
+    }
+    let mut frame = EnvironmentFrame3d {
+        temperature_c: -16.0,
+        ..Default::default()
+    };
+    frame.surface_targets.frost = 1.;
+    let mut field = HydrologyField3d::default();
+    field.rebuild([&river], [], frame);
+    let at = [0., 0.001, 4.];
+    let mean = field.sample_mean_water(at).unwrap();
+    let frozen = field.sample_river(at).unwrap();
+    assert!(frozen.submerged && !mean.submerged);
+    assert_eq!(
+        frozen.surface_y,
+        mean.surface_y
+            + f64::from(mean.ice_thickness) * f64::from(HydrologySample3d::ICE_FREEBOARD_RATIO)
+    );
+    assert_eq!(Some(frozen), field.sample(at));
+    assert_eq!(field.sample_river([0., f64::NAN, 4.]), None);
+}

@@ -293,6 +293,7 @@ pub struct LodGroup3d {
 
 impl LodGroup3d {
     fn validate_schema(&self) -> Result<(), ComponentCodecError> {
+        crate::validation::nonnegative_field("hysteresis", self.hysteresis)?;
         for (index, level) in self.levels.iter().enumerate() {
             if level
                 .max_distance

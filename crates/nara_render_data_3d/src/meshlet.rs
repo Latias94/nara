@@ -115,7 +115,7 @@ fn build_indexed(
         faces.push((ids, ((a + b + c) / 3.).as_vec3()));
     }
     let limit = max_triangles.min(124);
-    spatial_sort(&mut faces, limit);
+    spatial_sort(&mut faces, limit)?;
     let mut indices = buffer(count)?;
     for (ids, _) in faces {
         indices.extend_from_slice(&ids);
@@ -144,12 +144,12 @@ fn build_indexed(
     table.validate(positions.len())?;
     Ok(table)
 }
-fn spatial_sort(faces: &mut [([u32; 3], Vec3)], limit: usize) {
+fn spatial_sort(faces: &mut [([u32; 3], Vec3)], limit: usize) -> Result<(), MeshletError> {
     if faces.len() <= limit {
-        return;
+        return Ok(());
     }
     let span = Aabb3d::from_points(faces.iter().map(|f| f.1))
-        .expect("validated centroids")
+        .ok_or(MeshletError::InvalidMesh)?
         .half_extents();
     let axis = span.max_position();
     let pivot = faces.len().div_ceil(limit) / 2 * limit;
@@ -157,8 +157,8 @@ fn spatial_sort(faces: &mut [([u32; 3], Vec3)], limit: usize) {
         a.1[axis].total_cmp(&b.1[axis]).then(a.0.cmp(&b.0))
     });
     let (a, b) = faces.split_at_mut(pivot);
-    spatial_sort(a, limit);
-    spatial_sort(b, limit);
+    spatial_sort(a, limit)?;
+    spatial_sort(b, limit)
 }
 fn normal_cone(points: &[Vec3]) -> (Vec3, f32) {
     let normals = points.as_chunks::<3>().0.iter().filter_map(|p| {
@@ -214,7 +214,7 @@ fn minimum_sphere(points: &mut [Vec3]) -> (Vec3, f32) {
                 }
                 let v = p(k) - a;
                 let n = u.cross(v);
-                if n.length_squared() == 0. {
+                if n.length_squared() <= f64::EPSILON * u.length_squared() * v.length_squared() {
                     continue;
                 }
                 center = a
@@ -227,7 +227,7 @@ fn minimum_sphere(points: &mut [Vec3]) -> (Vec3, f32) {
                     }
                     let w = p(l) - a;
                     let det = n.dot(w);
-                    if det == 0. {
+                    if det * det <= f64::EPSILON * n.length_squared() * w.length_squared() {
                         continue;
                     }
                     center = a
@@ -275,7 +275,12 @@ pub fn cull_meshlets(
     view_proj: Mat4,
     viewport_height: f32,
 ) -> MeshletCullResult {
-    let aspect = view_proj.row(1).truncate().length() / view_proj.row(0).truncate().length();
+    let width_scale = view_proj.row(0).truncate().length();
+    let aspect = if width_scale > 0.0 {
+        view_proj.row(1).truncate().length() / width_scale
+    } else {
+        0.0
+    };
     let view = MeshletView {
         clip: view_proj,
         eye: camera_eye,
@@ -432,7 +437,11 @@ pub fn too_small_projected(
     viewport: [f32; 2],
     min_pixels: f32,
 ) -> bool {
-    if min_pixels <= 0.0 {
+    if !min_pixels.is_finite()
+        || min_pixels <= 0.0
+        || !clip.is_finite()
+        || viewport.iter().any(|v| !v.is_finite() || *v <= 0.0)
+    {
         return false;
     }
     let row3 = clip.row(3);
@@ -708,7 +717,7 @@ impl CameraPathTelemetry {
     pub fn min_net_frame_gain_ms(&self) -> f32 {
         self.samples
             .iter()
-            .map(|s| s.net_frame_gain_ms())
+            .map(|s| crate::sanitize::finite_or(s.net_frame_gain_ms(), 0.0))
             .reduce(f32::min)
             .unwrap_or(0.0)
     }

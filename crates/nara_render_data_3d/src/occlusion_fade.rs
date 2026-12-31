@@ -80,12 +80,7 @@ impl CameraOcclusionFade3d {
                 "a finite opacity in 0.0..=1.0",
             ));
         }
-        if !self.fade_speed.is_finite() || self.fade_speed < 0.0 {
-            return Err(ComponentCodecError::invalid_field(
-                "fade_speed",
-                "a finite nonnegative fade speed",
-            ));
-        }
+        crate::validation::positive("fade_speed", self.fade_speed)?;
         if !self.probe_radius.is_finite() || self.probe_radius < 0.0 {
             return Err(ComponentCodecError::invalid_field(
                 "probe_radius",

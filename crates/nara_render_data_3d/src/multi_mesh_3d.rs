@@ -18,7 +18,7 @@ use nara_reflect::{
 };
 use nara_scene::spatial::Transform;
 
-use nara_render_data::dirty_revision::{DirtyRevisionHistory, apply_edits, plan_edits};
+use nara_render_data::dirty_revision::DirtyRevisionHistory;
 
 /// A sparse, scoped write set for 3D mesh instances. Repeated writes to one ordinal compose in call order.
 pub struct MultiMesh3dBatch<'a>(nara_render_data::MultiMeshBatch<'a, MultiMesh3dInstance>);
@@ -65,9 +65,23 @@ pub struct MultiMesh3dInstance {
 
 impl PartialEq for MultiMesh3dInstance {
     fn eq(&self, other: &Self) -> bool {
-        self.transform == other.transform
-            && self.color.to_array().map(f32::to_bits) == other.color.to_array().map(f32::to_bits)
-            && self.bounds == other.bounds
+        let bounds_bits =
+            |bounds: Aabb3d| [bounds.min(), bounds.max()].map(|p| p.to_array().map(f32::to_bits));
+        self.transform.to_cols_array().map(f32::to_bits)
+            == other.transform.to_cols_array().map(f32::to_bits)
+            && self.bounds.map(bounds_bits) == other.bounds.map(bounds_bits)
+            && self.same_lanes(other)
+    }
+}
+
+impl MultiMesh3dInstance {
+    // Geometry uses numerical equality to preserve clean rows across signed-zero edits.
+    // Shader inputs are raw lanes, so a sign-bit change there must reach the GPU.
+    fn same_upload(&self, other: &Self) -> bool {
+        self.transform == other.transform && self.bounds == other.bounds && self.same_lanes(other)
+    }
+    fn same_lanes(&self, other: &Self) -> bool {
+        self.color.to_array().map(f32::to_bits) == other.color.to_array().map(f32::to_bits)
             && self.custom.to_array().map(f32::to_bits) == other.custom.to_array().map(f32::to_bits)
     }
 }
@@ -176,7 +190,7 @@ impl MultiMesh3dInstances {
         instance: MultiMesh3dInstance,
     ) -> Result<bool, MultiMesh3dInstancesError> {
         let old = self.slot(index)?;
-        if old == instance {
+        if old.same_upload(&instance) {
             return Ok(false);
         }
         validate(index, Some(&old), &instance)?;
@@ -236,7 +250,7 @@ impl MultiMesh3dInstances {
         let mut pending = std::mem::take(&mut self.pending);
         for (index, instance) in (start..).zip(instances) {
             let old = self.slot(index)?;
-            if old != instance {
+            if !old.same_upload(&instance) {
                 validate(index, Some(&old), &instance)?;
                 pending.push((index, instance));
             }
@@ -284,23 +298,53 @@ impl MultiMesh3dInstances {
         &mut self,
         edits: &[(usize, &[MultiMesh3dInstance])],
     ) -> Result<(), MultiMesh3dInstancesError> {
+        let mut end = 0;
+        let mut ordered = true;
+        for &(first, values) in edits {
+            ordered &= first >= end;
+            end = first
+                .checked_add(values.len())
+                .filter(|&i| i <= self.records.len())
+                .ok_or(MultiMesh3dInstancesError::OutOfRange)?;
+            for (index, value) in (first..).zip(values) {
+                validate(index, Some(&self.records[index]), value)?;
+            }
+        }
+        let values = edits
+            .iter()
+            .flat_map(|&(first, values)| (first..).zip(values.iter().copied()));
+        if ordered {
+            return self.apply_records(values);
+        }
+        let final_values: std::collections::BTreeMap<_, _> = values.collect();
+        self.apply_records(final_values.iter().map(|(&i, &v)| (i, v)))
+    }
+
+    fn apply_records(
+        &mut self,
+        changes: impl Iterator<Item = (usize, MultiMesh3dInstance)> + Clone,
+    ) -> Result<(), MultiMesh3dInstancesError> {
         let mut geometry = Vec::new();
-        let spans = plan_edits(
-            &self.records,
-            edits,
-            MultiMesh3dInstancesError::OutOfRange,
-            |index, old, record| validate(index, Some(old), record),
-            |index, old, new| {
-                if old.transform != new.transform || old.bounds != new.bounds {
-                    extend_span(&mut geometry, index);
-                }
-            },
-        )?;
+        let mut spans = Vec::new();
+        for (index, new) in changes.clone() {
+            let old = &self.records[index];
+            if !old.same_upload(&new) {
+                extend_span(&mut spans, index);
+            }
+            if old.transform != new.transform || old.bounds != new.bounds {
+                extend_span(&mut geometry, index);
+            }
+        }
         if spans.is_empty() {
             return Ok(());
         }
         let revision = next_revision()?;
-        apply_edits(&mut self.records, edits, &spans);
+        let records = Arc::make_mut(&mut self.records);
+        for (index, new) in changes {
+            if !records[index].same_upload(&new) {
+                records[index] = new;
+            }
+        }
         if !geometry.is_empty() {
             self.geometry_history
                 .record(self.geometry_revision, geometry);

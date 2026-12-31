@@ -19,6 +19,17 @@ pub fn fit_cascade(
     margin: f32,
     absolute_origin: [f64; 3],
 ) -> Option<CascadeFit> {
+    if !(0.0..resolution as f32 * 0.5).contains(&margin)
+        || !light_from_world.is_finite()
+        || light_from_world.row(3) != Vec4::W
+        || !absolute_origin.into_iter().all(f64::is_finite)
+        || corners.iter().any(|p| !p.is_finite())
+        || caster_bounds
+            .iter()
+            .any(|b| !b.min().is_finite() || !b.max().is_finite())
+    {
+        return None;
+    }
     let center: Vec3 = corners.iter().map(|&corner| corner * 0.125).sum();
     let radius = corners
         .iter()
@@ -31,6 +42,9 @@ pub fn fit_cascade(
     let radius = (radius * 16.0).ceil() / 16.0;
     let radius = radius / (1.0 - 2.0 * margin / resolution as f32);
     let texel = 2.0 * radius / resolution as f32;
+    if !texel.is_finite() || texel <= 0.0 {
+        return None;
+    }
     let center = light_from_world.transform_point3(center);
     // Keep the grid anchored in world space even as the camera-relative origin moves.
     let [x, y, z] = absolute_origin;
@@ -80,6 +94,9 @@ pub fn fit_cascade(
         ),
     );
     let matrix = clip_from_light * light_from_world;
+    if !matrix.is_finite() || inverse_depth <= 0.0 {
+        return None;
+    }
     Frustum::from_clip_matrix(matrix)?;
     Some(CascadeFit {
         matrix,

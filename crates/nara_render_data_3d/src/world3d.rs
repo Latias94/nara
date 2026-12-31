@@ -1,6 +1,7 @@
 //! Shared world authoring data and CPU surface evaluation.
 use nara_render_data::{RenderLayers, RenderQualityTier};
 
+use crate::sanitize::finite_or as finite;
 use crate::{GpuParticleEmitter3d, GpuParticleSpawnShape3d};
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Affine3A, Color, Vec2, Vec3};
@@ -16,9 +17,6 @@ use std::{
     f32::consts::{PI, TAU},
     ops::Range,
 };
-fn finite(value: f32, fallback: f32) -> f32 {
-    if value.is_finite() { value } else { fallback }
-}
 fn sanitized_tint(color: Color) -> Color {
     Color::rgba(
         finite(color.r, 0.0).clamp(0.0, nara_core::MAX_HALF_FLOAT),
@@ -107,15 +105,19 @@ impl VolumetricClouds3d {
         with_resolution_scale(resolution_scale: f32),
     );
 
-    /// Scales the current High-quality baseline once, within the renderer's sampling limits.
+    pub fn for_quality_tier(tier: RenderQualityTier) -> Self {
+        Self::default().with_quality_tier(tier)
+    }
+
+    /// Applies the stock tier budget. Apply explicit sampling overrides afterwards.
     #[must_use]
     pub fn with_quality_tier(mut self, tier: RenderQualityTier) -> Self {
+        let baseline = Self::default();
         let scale = tier.cloud_step_scale();
-        self.ray_steps = ((self.ray_steps as f32 * scale).round() as u32).clamp(8, 64);
-        self.light_steps = ((self.light_steps as f32 * scale).round() as u32).clamp(2, 12);
-        self.resolution_scale = (finite(self.resolution_scale, Self::default().resolution_scale)
-            * tier.cloud_resolution_scale())
-        .clamp(0.25, 1.0);
+        self.ray_steps = ((baseline.ray_steps as f32 * scale).round() as u32).clamp(8, 64);
+        self.light_steps = ((baseline.light_steps as f32 * scale).round() as u32).clamp(2, 12);
+        self.resolution_scale =
+            (baseline.resolution_scale * tier.cloud_resolution_scale()).clamp(0.25, 1.0);
         self
     }
 
@@ -366,7 +368,9 @@ pub struct GpuWorldInteractor3d {
     pub params: [f32; 4],
 }
 
-#[derive(Default, Resource)]
+const _: () = assert!(size_of::<GpuWorldInteractor3d>() == 64);
+
+#[derive(Clone, Default, Resource)]
 pub struct WorldInteractorState3d {
     previous: HashMap<Entity, (Vec3, u64)>,
     entities: Vec<Entity>,
@@ -375,6 +379,49 @@ pub struct WorldInteractorState3d {
     origin: [f64; 3],
     origin_generation: u64,
     layers: Option<HashMap<Entity, RenderLayers>>,
+}
+
+#[cfg(feature = "runtime")]
+impl nara_app::FixedResourceCheckpoint for WorldInteractorState3d {
+    const KEY: &'static str = "nara.WorldInteractorState3d";
+    fn optional() -> bool {
+        true
+    }
+    fn capture(
+        &self,
+        _: &nara_ecs::World,
+    ) -> Result<nara_app::FixedCapturedResource, nara_app::FixedCheckpointError> {
+        Ok(crate::capture_resource(self.clone()))
+    }
+    fn related(&self, _: &nara_ecs::World, entities: &mut Vec<Entity>) {
+        entities.extend_from_slice(&self.entities);
+    }
+    fn encode(&self, _: &nara_ecs::World, out: &mut nara_app::FixedBytes<'_>) {
+        out.u64(self.generation);
+        out.u64(self.origin_generation);
+        for axis in self.origin {
+            out.f64(axis);
+        }
+        out.flag(self.layers.is_some());
+        // History and layer maps contain only entities from the current sample.
+        let mut samples: Vec<_> = self.samples().collect();
+        samples.sort_unstable_by_key(|(entity, _)| out.order(*entity));
+        out.len_prefix(samples.len());
+        for (entity, row) in samples {
+            out.entity(entity);
+            out.floats(row.position_radius);
+            out.floats(row.axis_half_height);
+            out.floats(row.velocity_strength);
+            out.floats(row.params);
+            out.option(self.previous.get(&entity), |out, (position, generation)| {
+                out.floats(position.to_array());
+                out.u64(*generation);
+            });
+            out.option(self.sample_layers(entity, || None), |out, layers| {
+                out.u64(layers.bits())
+            });
+        }
+    }
 }
 
 impl WorldInteractorState3d {
@@ -554,13 +601,7 @@ fn pack(
     }
 }
 
-fn positive(value: f32) -> f32 {
-    if value.is_finite() {
-        value.max(0.0)
-    } else {
-        0.0
-    }
-}
+use crate::sanitize::nonneg_finite as positive;
 
 pub const CASCADE_COUNT: u32 = 3;
 const CASCADE_RATIOS: [f32; CASCADE_COUNT as usize] = [1.0, 0.27, 0.073];
@@ -930,13 +971,16 @@ impl Gerstner {
     }
 }
 
+#[derive(Clone, Debug)]
 struct SwellMode {
     wave_vector: Vec2,
     angle: f32,
     amplitude: f32,
-    angular_speed: f32,
+    omega: f32,
+    cell: (i32, i32),
 }
 
+#[derive(Clone, Debug)]
 struct Swell {
     modes: Vec<SwellMode>,
     choppiness: f32,
@@ -947,14 +991,13 @@ impl Swell {
     // Reconstruct the most energetic GPU swell modes analytically. Sample both the lowest
     // frequency lattice around DC and a window around the JONSWAP peak so large patches
     // (e.g. patch_size = 4096) never miss the dominant swell energy.
-    fn new(config: OceanSpectrumConfig, speed: f32, seconds: f64) -> Self {
+    fn new(config: OceanSpectrumConfig) -> Self {
         const RADIUS: i32 = 6;
         const MAX_MODES: usize = 64;
         let config = config.sanitized();
         let [patch, _, cutoff, _] = config.bands()[0];
         let spacing = TAU / patch;
         let (peak, alpha) = ocean_peak(config.wind_speed, spacing);
-        let time = ocean_time(speed, seconds);
         let mut modes = Vec::new();
         if config.wind_speed > 0.0 && config.amplitude_scale > 0.0 {
             let n = config.resolution as i32;
@@ -968,13 +1011,16 @@ impl Swell {
                     (peak_cell.y as i32).clamp(-(half - 1), half - 1),
                 ),
             ];
-            let mut visited = std::collections::HashSet::new();
-            for (cx, cz) in centers {
+            for (window, (cx, cz)) in centers.into_iter().enumerate() {
                 for dz in -RADIUS..=RADIUS {
                     for dx in -RADIUS..=RADIUS {
                         let x = cx + dx;
                         let z = cz + dz;
-                        if x.abs() >= half || z.abs() >= half || !visited.insert((x, z)) {
+                        // The first square already covered the overlap with the peak window.
+                        if x.abs() >= half
+                            || z.abs() >= half
+                            || (window == 1 && x.abs() <= RADIUS && z.abs() <= RADIUS)
+                        {
                             continue;
                         }
                         let wave_vector = Vec2::new(x as f32, z as f32) * spacing;
@@ -995,7 +1041,7 @@ impl Swell {
                         }
                         let index = (z.rem_euclid(n) * n + x.rem_euclid(n)) as u32;
                         let seed = index ^ ocean_hash(config.seed); // Cascade 0 has no seed offset.
-                        let angle = random_open(seed ^ 0x68bc21eb) * TAU - omega * time;
+                        let angle = random_open(seed ^ 0x68bc21eb) * TAU;
                         let gaussian = (-2.0 * random_open(seed ^ 0x02e5be93).ln()).sqrt();
                         // Each traveling wave appears twice in the Hermitian IFFT.
                         let amplitude =
@@ -1004,17 +1050,19 @@ impl Swell {
                             wave_vector,
                             angle,
                             amplitude,
-                            angular_speed: omega * speed,
+                            omega,
+                            cell: (x, z),
                         });
                     }
                 }
             }
-            if modes.len() > MAX_MODES {
-                modes.select_nth_unstable_by(MAX_MODES, |a, b| {
-                    b.amplitude.abs().total_cmp(&a.amplitude.abs())
-                });
-                modes.truncate(MAX_MODES);
-            }
+            modes.sort_unstable_by(|a, b| {
+                b.amplitude
+                    .abs()
+                    .total_cmp(&a.amplitude.abs())
+                    .then(a.cell.cmp(&b.cell))
+            });
+            modes.truncate(MAX_MODES);
         }
         Self {
             modes,
@@ -1023,20 +1071,23 @@ impl Swell {
         }
     }
 
-    fn evaluate(&self, xz: Vec2) -> (Vec3, Vec3, Vec3, Vec3) {
+    fn evaluate(&self, xz: Vec2, time: f32, speed: f32) -> (Vec3, Vec3, Vec3, Vec3) {
         let phase_position = xz % self.patch;
-        let mut position = xz_vector(xz);
+        // Accumulate small displacements before adding the base coordinate. Rounding
+        // the base once per mode can prevent the inverse solve from converging.
+        let mut displacement = Vec3::ZERO;
         let (mut dx, mut dz, mut velocity) = (Vec3::X, Vec3::Z, Vec3::ZERO);
         for mode in &self.modes {
             let direction = xz_vector(mode.wave_vector.normalize()) * self.choppiness;
-            let (sin, cos) = (mode.wave_vector.dot(phase_position) + mode.angle).sin_cos();
-            position += (Vec3::Y * cos - direction * sin) * mode.amplitude;
+            let (sin, cos) =
+                (mode.wave_vector.dot(phase_position) + (mode.angle - mode.omega * time)).sin_cos();
+            displacement += (Vec3::Y * cos - direction * sin) * mode.amplitude;
             let derivative = (-Vec3::Y * sin - direction * cos) * mode.amplitude;
             dx += derivative * mode.wave_vector.x;
             dz += derivative * mode.wave_vector.y;
-            velocity -= derivative * mode.angular_speed;
+            velocity -= derivative * (mode.omega * speed);
         }
-        (position, dx, dz, velocity)
+        (xz_vector(xz) + displacement, dx, dz, velocity)
     }
 }
 
@@ -1105,12 +1156,17 @@ impl Water3d {
         with_render_layers(render_layers: RenderLayers),
     );
 
-    /// Scales the water grid's linear resolution. The reflection target belongs to the camera
+    pub fn for_quality_tier(tier: RenderQualityTier) -> Self {
+        Self::default().with_quality_tier(tier)
+    }
+
+    /// Sets the water grid's linear resolution from the stock baseline. The reflection target belongs to the camera
     /// and must be sized separately using the same reflection resolution scale.
     #[must_use]
     pub fn with_quality_tier(mut self, tier: RenderQualityTier) -> Self {
-        let scaled = (f64::from(self.subdivisions) * f64::from(tier.reflection_resolution_scale()))
-            .round() as u32;
+        let scaled = (f64::from(Self::default().subdivisions)
+            * f64::from(tier.reflection_resolution_scale()))
+        .round() as u32;
         self.subdivisions = resolve_water_subdivisions(scaled, self.infinite_ocean);
         self
     }
@@ -1173,6 +1229,10 @@ impl Water3d {
         interactors: &WorldInteractorState3d,
         emitter: &mut GpuParticleEmitter3d,
     ) -> f32 {
+        if !transform.affine().is_finite() || !transform.rotation().is_normalized() {
+            emitter.spawn_rate = 0.0;
+            return 0.0;
+        }
         let air_speed = finite(wind.speed, 0.0).clamp(0.0, 80.0);
         let (crest, breaking) = match self.wave_model {
             WaterWaveModel::Gerstner => {
@@ -1252,7 +1312,11 @@ impl Water3d {
             WaterWaveModel::FftSpectrum(config) => {
                 let config = config.sanitized();
                 Some(match wind {
-                    Some(wind) if self.use_world_wind => {
+                    Some(wind)
+                        if self.use_world_wind
+                            && transform.is_finite()
+                            && transform.matrix3.determinant().abs() > 1e-7 =>
+                    {
                         let local_from_world = transform.inverse();
                         if local_from_world.is_finite() {
                             config.with_world_wind(wind, local_from_world)
@@ -1312,12 +1376,40 @@ impl Water3d {
         seconds: f64,
         wind: Option<WorldWind3d>,
     ) -> Option<(Vec2, WaterSurfaceSample)> {
-        if !transform.is_finite() || !world_xz.is_finite() || !seconds.is_finite() {
+        self.prepare_surface(transform, wind)?
+            .evaluate(world_xz, seconds)
+    }
+
+    /// Prepare the static spectrum once for all probes sharing this placement and wind.
+    pub fn prepare_surface(
+        &self,
+        transform: Affine3A,
+        wind: Option<WorldWind3d>,
+    ) -> Option<WaterSurfaceEvaluator> {
+        let determinant = transform.matrix3.determinant();
+        if !transform.is_finite() || !determinant.is_finite() || determinant.abs() <= 1e-7 {
             return None;
         }
-        // Match render extraction: reject singular full-affine transforms (including flattened Y scale).
-        let det3 = transform.matrix3.determinant();
-        if !det3.is_finite() || det3.abs() <= 1e-7 {
+        Some(WaterSurfaceEvaluator {
+            water: *self,
+            transform,
+            swell: self.effective_spectrum(transform, wind).map(Swell::new),
+        })
+    }
+}
+
+/// A reusable water surface. Static modes are independent of probe position and time.
+#[derive(Clone, Debug)]
+pub struct WaterSurfaceEvaluator {
+    water: Water3d,
+    transform: Affine3A,
+    swell: Option<Swell>,
+}
+
+impl WaterSurfaceEvaluator {
+    pub fn evaluate(&self, world_xz: Vec2, seconds: f64) -> Option<(Vec2, WaterSurfaceSample)> {
+        let transform = self.transform;
+        if !world_xz.is_finite() || !seconds.is_finite() {
             return None;
         }
         let x = transform.transform_vector3(Vec3::X);
@@ -1335,15 +1427,18 @@ impl Water3d {
             horizontal(z),
             world_xz - horizontal(transform.translation.into()),
         )?;
-        let gerstner = Gerstner::new(self, seconds);
-        let swell = self
-            .effective_spectrum(transform, wind)
-            .map(|config| Swell::new(config, wave_speed(self), seconds));
+        let gerstner = Gerstner::new(&self.water, seconds);
+        let swell = &self.swell;
+        let time = ocean_time(gerstner.speed, seconds);
         if swell.is_none() && gerstner.amplitude == 0.0 {
             let position = transform.transform_point3(xz_vector(xz));
             let normal = z.cross(x).normalize_or(Vec3::Y);
             return position.is_finite().then_some((
-                if self.infinite_ocean { Vec2::ZERO } else { xz },
+                if self.water.infinite_ocean {
+                    Vec2::ZERO
+                } else {
+                    xz
+                },
                 WaterSurfaceSample {
                     height: position.y,
                     normal: if normal.dot(y) < 0.0 { -normal } else { normal },
@@ -1353,9 +1448,10 @@ impl Water3d {
         }
         // Reverse horizontal wave displacement so a hull probe samples at its own world XZ.
         for _ in 0..16 {
-            let (position, dx, dz, velocity) = swell
-                .as_ref()
-                .map_or_else(|| gerstner.evaluate(xz), |swell| swell.evaluate(xz));
+            let (position, dx, dz, velocity) = swell.as_ref().map_or_else(
+                || gerstner.evaluate(xz),
+                |swell| swell.evaluate(xz, time, gerstner.speed),
+            );
             let position = transform.transform_point3(position);
             let dx = transform.transform_vector3(dx);
             let dz = transform.transform_vector3(dz);
@@ -1371,7 +1467,11 @@ impl Water3d {
                 }
                 return Some((
                     // The buoyancy query uses this coordinate for its finite footprint check.
-                    if self.infinite_ocean { Vec2::ZERO } else { xz },
+                    if self.water.infinite_ocean {
+                        Vec2::ZERO
+                    } else {
+                        xz
+                    },
                     WaterSurfaceSample {
                         height: position.y,
                         normal: if normal.dot(y) < 0.0 { -normal } else { normal },
@@ -1388,6 +1488,83 @@ impl Water3d {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "runtime")]
+    #[test]
+    fn restored_interactors_replay_the_same_velocity_and_digest() {
+        use nara_app::{FixedBytes, FixedResourceCheckpoint, FixedRestorePhase};
+        let mut world = nara_ecs::World::new();
+        let entity = world.spawn_empty().id();
+        let actor = WorldInteractor3d::default();
+        let mut state = WorldInteractorState3d::default();
+        state.extract(
+            1.,
+            Default::default(),
+            [(entity, &actor, &GlobalTransform::IDENTITY)].into_iter(),
+        );
+        let saved = state.capture(&world).unwrap();
+        let moved = GlobalTransform::from_transform(Transform::from_translation(Vec3::X));
+        let step = |state: &mut WorldInteractorState3d| {
+            state.extract(
+                0.5,
+                Default::default(),
+                [(entity, &actor, &moved)].into_iter(),
+            );
+            assert_eq!(state.rows()[0].velocity_strength[0], 2.0);
+            let mut bytes = FixedBytes::new(&|_| Some(0));
+            state.encode(&nara_ecs::World::new(), &mut bytes);
+            bytes.try_finish().unwrap()
+        };
+        let expected = step(&mut state);
+        world.insert_resource(state);
+        (saved.restore)(&mut world, FixedRestorePhase::Write).unwrap();
+        assert_eq!(
+            expected,
+            step(&mut world.resource_mut::<WorldInteractorState3d>())
+        );
+    }
+
+    #[test]
+    fn repeated_quality_tiers_are_idempotent() {
+        for tier in RenderQualityTier::ALL {
+            let water = Water3d::for_quality_tier(tier);
+            let clouds = VolumetricClouds3d::for_quality_tier(tier);
+            assert_eq!(water.with_quality_tier(tier), water);
+            assert_eq!(clouds.with_quality_tier(tier), clouds);
+        }
+    }
+
+    #[test]
+    fn prepared_swell_is_ordered_and_reusable_across_probes_and_times() {
+        let water = Water3d::default()
+            .with_wave_model(WaterWaveModel::FftSpectrum(OceanSpectrumConfig::default()));
+        let evaluator = water.prepare_surface(Affine3A::IDENTITY, None).unwrap();
+        let modes = &evaluator.swell.as_ref().unwrap().modes;
+        assert_eq!(modes.len(), 64);
+        assert!(
+            evaluator
+                .evaluate(Vec2::new(302.0 * 0.1 - 2.0, 48.0 * 0.1 - 12.0), 12.5)
+                .is_some()
+        );
+        assert!(
+            modes
+                .windows(2)
+                .all(|pair| pair[0].amplitude > pair[1].amplitude
+                    || (pair[0].amplitude == pair[1].amplitude && pair[0].cell < pair[1].cell))
+        );
+        for i in 0..1000 {
+            let xz = Vec2::new(i as f32 * 0.01, 1.0);
+            let t = i as f64 * 0.1;
+            let result = evaluator.evaluate(xz, t);
+            if i % 100 == 0 {
+                assert!(result.is_some());
+                assert_eq!(
+                    result,
+                    water.evaluate_surface(Affine3A::IDENTITY, xz, t, None)
+                );
+            }
+        }
+    }
 
     #[test]
     fn tracks_velocity_and_packs_scaled_capsules_and_spheres() {

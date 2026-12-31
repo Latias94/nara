@@ -42,7 +42,7 @@ pub use ledger::{
     PersistedEntityState, PersistentPlacement, PersistentWorldMember, ReconcileChunkReport,
     WorldPoint3d,
 };
-pub(crate) use ledger::{PlacementRestore, extract_local_origin_pose};
+pub(crate) use ledger::{LedgerStamp, PlacementRestore, extract_local_origin_pose};
 
 /// Streams additive scenes using the scene manager and absolute 3D world distances.
 #[derive(Default)]
@@ -182,6 +182,7 @@ struct PartitionCache {
 /// Runtime residency requests owned by the partition. Instances remain owned by `SceneManager`.
 #[derive(Default, Resource)]
 pub struct WorldPartitionState {
+    migration_failures: Vec<(Entity, String)>,
     accounting: accounting::Accounting,
     chunks: BTreeMap<RegionId, Chunk>,
     cache: PartitionCache,
@@ -199,6 +200,10 @@ pub struct WorldPartitionState {
 }
 
 impl WorldPartitionState {
+    /// Automatic migration failures in the most recent partition update.
+    pub fn migration_failures(&self) -> &[(Entity, String)] {
+        &self.migration_failures
+    }
     #[must_use]
     pub fn residency_stats(&self) -> PartitionResidencyStats {
         let stats = self.cache.tracker.stats();
@@ -317,7 +322,15 @@ impl Demand {
 type GridInputs<'w, 's> = (
     WorldId,
     Res<'w, WorldPartitionGrid>,
-    Query<'w, 's, (Entity, Ref<'static, WorldPartitionGridSource>)>,
+    Query<
+        'w,
+        's,
+        (
+            Entity,
+            Ref<'static, WorldPartitionGridSource>,
+            Option<&'static crate::EntityIdentity>,
+        ),
+    >,
     Option<Res<'w, WorldPartitionBudget>>,
     Option<Res<'w, nara_asset::MemoryLedgerResource>>,
 );
@@ -583,24 +596,26 @@ fn stream_chunks(
     } = state;
     *frame = frame.saturating_add(1);
     let frame = *frame;
-    let (grid, grid_changed) =
-        if let Some((entity, source)) = authored.iter().min_by_key(|(id, _)| id.to_bits()) {
-            let tick = source.last_changed();
-            let changed = last_authored
-                .as_ref()
-                .is_none_or(|(last, revision, _)| *last != entity || *revision != tick);
-            if changed {
-                *last_authored = None;
-            }
-            let (_, _, cached) = last_authored
-                .get_or_insert_with(|| (entity, tick, WorldPartitionGrid::from(&*source)));
-            (&*cached, changed)
-        } else {
-            let authored_removed = last_authored.take().is_some();
-            let tick = grid.last_changed();
-            let changed = last_grid_tick.replace(tick) != Some(tick);
-            (&*grid, authored_removed || changed)
-        };
+    let (grid, grid_changed) = if let Some((entity, source, _)) = authored
+        .iter()
+        .min_by_key(|(id, _, identity)| (crate::EntityOrderKey::new(*id, *identity), *id))
+    {
+        let tick = source.last_changed();
+        let changed = last_authored
+            .as_ref()
+            .is_none_or(|(last, revision, _)| *last != entity || *revision != tick);
+        if changed {
+            *last_authored = None;
+        }
+        let (_, _, cached) =
+            last_authored.get_or_insert_with(|| (entity, tick, WorldPartitionGrid::from(&*source)));
+        (&*cached, changed)
+    } else {
+        let authored_removed = last_authored.take().is_some();
+        let tick = grid.last_changed();
+        let changed = last_grid_tick.replace(tick) != Some(tick);
+        (&*grid, authored_removed || changed)
+    };
     let geometry_changed = grid_changed
         && index.update(
             grid,
@@ -738,9 +753,19 @@ fn stream_chunks(
     accounting.dirty |= demand.residency_changed;
 }
 
+type TrackedQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static PartitionTrackedEntity,
+        &'static GlobalTransform,
+        Option<&'static crate::EntityIdentity>,
+    ),
+>;
 fn auto_migrate_tracked_entities(
     world: &mut World,
-    roots: &mut nara_ecs::bevy_ecs::system::SystemState<SpatialRoots>,
+    state: &mut nara_ecs::bevy_ecs::system::SystemState<(SpatialRoots, TrackedQuery)>,
 ) {
     if !world.contains_resource::<SceneManager>()
         || !world.contains_resource::<WorldPartitionState>()
@@ -752,39 +777,41 @@ fn auto_migrate_tracked_entities(
         .get_resource::<WorldOriginOffset3d>()
         .copied()
         .unwrap_or_default();
-    let tracked: Vec<(
-        Entity,
-        PartitionTrackedEntity,
-        [f64; 3],
-        Option<SceneInstanceId>,
-    )> = {
-        let mut query = world.query::<(
-            Entity,
-            &PartitionTrackedEntity,
-            &GlobalTransform,
-            Option<&SceneMember>,
-        )>();
-        let Ok(mut roots) = roots.get(world) else {
+    world
+        .resource_mut::<WorldPartitionState>()
+        .migration_failures
+        .clear();
+    let mut tracked: Vec<_> = {
+        let Ok((mut roots, query)) = state.get(world) else {
             return;
         };
         query
-            .iter(world)
-            .filter_map(|(entity, tracked, pose, member)| {
+            .iter()
+            .filter_map(|(entity, tracked, pose, identity)| {
                 let pos = streaming_position(origin, pose.translation(), roots.is_exempt(entity));
                 pos.into_iter().all(f64::is_finite).then_some((
+                    crate::EntityOrderKey::new(entity, identity),
                     entity,
                     *tracked,
                     pos,
-                    member.map(|m| m.0),
                 ))
             })
             .collect()
     };
-    if tracked.is_empty() {
-        return;
-    }
-
-    for (entity, policy, pos, current_instance) in tracked {
+    tracked.sort_unstable_by_key(|row| (row.0, row.1));
+    let migrate = |world: &mut World, entity, target| {
+        if let Err(error) = SceneManager::migrate_entity_ownership(world, entity, target) {
+            world
+                .resource_mut::<WorldPartitionState>()
+                .migration_failures
+                .push((entity, error.to_string()));
+        }
+    };
+    for (_, entity, policy, pos) in tracked {
+        if world.get_entity(entity).is_err() {
+            continue;
+        }
+        let current_instance = world.get::<SceneMember>(entity).map(|member| member.0);
         if let Some(inst) = current_instance
             && world.resource::<SceneManager>().state(inst) != Some(&SceneLoadState::Ready)
         {
@@ -805,21 +832,13 @@ fn auto_migrate_tracked_entities(
                 });
             if let Some(dest) = dest_instance {
                 if current_instance != Some(dest) {
-                    let _ = SceneManager::migrate_entity_ownership(
-                        world,
-                        entity,
-                        MigrationTarget::Scene(dest),
-                    );
+                    migrate(world, entity, MigrationTarget::Scene(dest));
                 }
                 continue;
             }
         }
         if policy.fallback_to_persistent_world && current_instance.is_some() {
-            let _ = SceneManager::migrate_entity_ownership(
-                world,
-                entity,
-                MigrationTarget::PersistentWorld,
-            );
+            migrate(world, entity, MigrationTarget::PersistentWorld);
         }
     }
 }

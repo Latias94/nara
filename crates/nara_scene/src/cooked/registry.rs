@@ -105,6 +105,18 @@ impl CookedRegistry {
     }
 
     #[cfg(feature = "runtime")]
+    pub(super) fn empty_column(
+        &self,
+        ty: std::any::TypeId,
+    ) -> Result<Option<Box<dyn ReadyColumn>>, CookedSceneError> {
+        self.entries
+            .values()
+            .find(|entry| entry.native_type == ty)
+            .map(|entry| entry.create_builder(0).map(|b| b.finish()))
+            .transpose()
+    }
+
+    #[cfg(feature = "runtime")]
     pub(crate) fn contains_registration(&self, registration: &ComponentRegistration) -> bool {
         self.entries
             .get(&wire::type_hash(registration.component))
@@ -127,7 +139,7 @@ impl CookedRegistry {
         native: &ComponentRegistration,
     ) -> Result<&mut Self, CookedSceneError> {
         let registration = self.prepare_registration(native)?;
-        self.insert_registration(registration);
+        self.insert_registration(registration)?;
         Ok(self)
     }
 
@@ -175,8 +187,14 @@ impl CookedRegistry {
         ))
     }
 
-    pub(crate) fn insert_registration(&mut self, (type_hash, entry): (u64, Entry)) {
+    pub(crate) fn insert_registration(
+        &mut self,
+        (type_hash, entry): (u64, Entry),
+    ) -> Result<(), CookedSceneError> {
+        // Schema callbacks can publish another registration after preparation.
+        self.check_available(type_hash, entry.component)?;
         self.entries.insert(type_hash, entry);
+        Ok(())
     }
 
     /// Registers the engine's native scene components.
@@ -423,6 +441,12 @@ impl Entry {
 
 pub(super) trait ReadyColumn: Any + Send + Sync {
     fn insert(self: Box<Self>, world: &mut World, spawned: &[Entity]);
+    #[cfg(feature = "runtime")]
+    fn collect_products(
+        &self,
+        registry: &CookedRegistry,
+        products: &mut std::collections::BTreeSet<nara_asset::AssetProductRef>,
+    ) -> Result<(), CookedSceneError>;
 
     fn register_component(&self, world: &mut World) -> nara_ecs::bevy_ecs::component::ComponentId;
 
@@ -502,6 +526,37 @@ impl<T: Component + Schema> ReadyColumn for TypedColumn<T> {
 
     fn register_component(&self, world: &mut World) -> nara_ecs::bevy_ecs::component::ComponentId {
         world.register_component::<T>()
+    }
+
+    #[cfg(feature = "runtime")]
+    fn collect_products(
+        &self,
+        registry: &CookedRegistry,
+        products: &mut std::collections::BTreeSet<nara_asset::AssetProductRef>,
+    ) -> Result<(), CookedSceneError> {
+        if registry
+            .entries
+            .get(&wire::type_hash(T::COMPONENT_ID))
+            .is_some_and(|entry| entry.has_references)
+        {
+            for (_, component) in &self.0 {
+                component
+                    .visit_postcard_references(&mut |reference| {
+                        if let PostcardReference::Asset {
+                            reference,
+                            demand: AssetReferenceDemand::Immediate,
+                        } = reference
+                        {
+                            products.insert(reference);
+                        }
+                    })
+                    .map_err(|source| CookedSceneError::Schema {
+                        component: T::COMPONENT_ID,
+                        source,
+                    })?;
+            }
+        }
+        Ok(())
     }
 
     fn visit_components(&self, visit: &mut dyn FnMut(usize, std::any::TypeId)) {

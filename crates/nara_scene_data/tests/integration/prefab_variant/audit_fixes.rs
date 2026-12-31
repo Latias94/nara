@@ -1316,4 +1316,5 @@ fn a_p2_5_reconcile_edge_cases_set_value_removed_baseline_applicability_and_orph
     ));
 }
 
+mod scene_data;
 mod wave117;

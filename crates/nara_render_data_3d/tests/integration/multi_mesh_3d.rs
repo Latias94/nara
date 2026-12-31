@@ -99,3 +99,31 @@ fn schema_preserves_bounds_tints_and_layer_masks() {
         multi
     );
 }
+
+#[test]
+fn instance_equality_preserves_float_bits_while_schema_omits_motion_history() {
+    let instance = MultiMesh3dInstance {
+        color: Vec4::ZERO,
+        ..Default::default()
+    };
+    let mut changed = instance;
+    changed.transform.translation.x = -0.0;
+    assert_ne!(instance, changed);
+    changed = instance;
+    changed.color.x = -0.0;
+    assert_ne!(instance, changed);
+    changed = instance;
+    changed.custom.x = -0.0;
+    assert_ne!(instance, changed);
+    let mut batch = MultiMesh3d::new(
+        nara_asset::AssetProductRef::from_bytes([3; 32]).unwrap(),
+        MultiMesh3dInstances::new([changed]).unwrap(),
+    );
+    let authored = batch.encode_component().unwrap();
+    batch.reset_motion_history();
+    assert_eq!(authored, batch.encode_component().unwrap());
+    let decoded = MultiMesh3d::decode_component((&authored).into()).unwrap();
+    assert_ne!(batch.motion_revision(), decoded.motion_revision());
+    assert_eq!(batch.instances, decoded.instances);
+    assert_eq!(authored, decoded.encode_component().unwrap());
+}

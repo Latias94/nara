@@ -1,5 +1,5 @@
 //! World-space effect snapshots and headless authoring contracts.
-use crate::lightmap3d::positive_half;
+use crate::lightmap3d::{channel_table, pixel_rows, positive_half};
 use nara_asset::image::{ImageAsset, ImageColorSpace, ImageFlags, ImageFormat, ImageMipLoadError};
 use nara_core::{Affine3A, BoundingSphere, Color, Vec3, Vec4};
 use nara_ecs::{Component, Entity};
@@ -86,12 +86,19 @@ impl DecalPixels {
         let bc5 = image.format() == ImageFormat::Bc5;
         let rg =
             role == DecalTextureRole3d::NormalRg || (bc5 && role == DecalTextureRole3d::Normal);
+        let linear = &channel_table(ImageColorSpace::Linear).linear;
+        let rgb = if srgb {
+            &channel_table(ImageColorSpace::Srgb).linear
+        } else {
+            linear
+        };
         let convert = |[r, g, b, a]: [u8; 4]| {
-            let mut rgba = [r, g, b, a].map(|v| v as f32 / 255.);
-            if srgb {
-                let c = Color::from_srgb_u8(r, g, b, a);
-                rgba = [c.r, c.g, c.b, c.a];
-            }
+            let mut rgba = [
+                rgb[r as usize],
+                rgb[g as usize],
+                rgb[b as usize],
+                linear[a as usize],
+            ];
             if premultiplied {
                 let alpha = rgba[3];
                 for channel in &mut rgba[..3] {
@@ -122,9 +129,7 @@ impl DecalPixels {
         })
     }
     pub fn rows(&self, range: std::ops::Range<u32>) -> impl Iterator<Item = [u16; 4]> + '_ {
-        let start = range.start.min(self.height);
-        let end = range.end.clamp(start, self.height);
-        self.pixels[start as usize * self.width as usize..end as usize * self.width as usize]
+        pixel_rows(&self.pixels, self.width, self.height, range)
             .iter()
             .copied()
     }

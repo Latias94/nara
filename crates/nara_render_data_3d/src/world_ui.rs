@@ -35,9 +35,9 @@ pub enum WorldUiBillboard {
 /// The panel raster size in pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, SchemaValue)]
 pub struct WorldUiResolution {
-    #[schema(range(min_inclusive = 1))]
+    #[schema(range(min_inclusive = 1, max_inclusive = 8192))]
     pub width: u32,
-    #[schema(range(min_inclusive = 1))]
+    #[schema(range(min_inclusive = 1, max_inclusive = 8192))]
     pub height: u32,
 }
 
@@ -66,6 +66,14 @@ pub struct WorldUi3d {
 
 impl WorldUi3d {
     fn validate_schema(&self) -> Result<(), ComponentCodecError> {
+        // WebGPU's baseline maximum 2D texture dimension.
+        crate::validation::require(
+            "resolution",
+            [self.resolution.width, self.resolution.height]
+                .into_iter()
+                .all(|v| (1..=8192).contains(&v)),
+            "dimensions in 1..=8192",
+        )?;
         if !self.size_meters.is_finite() || self.size_meters.x <= 0.0 || self.size_meters.y <= 0.0 {
             return Err(ComponentCodecError::invalid_field(
                 "size_meters",

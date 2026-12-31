@@ -60,8 +60,6 @@ pub(super) fn commit_instance(
         kind,
         preload,
         retain_on_failure,
-        suppressed_despawned,
-        suppressed_migrated,
         mut inbound_spawns,
         apply_live_origin,
         authored_world_space,
@@ -115,10 +113,26 @@ pub(super) fn commit_instance(
     if apply_live_origin {
         kind.prepare_origin(world, &mut prepared, parent, authored_world_space)?;
     }
+    let live_origin = world
+        .get_resource::<WorldOriginOffset3d>()
+        .copied()
+        .unwrap_or_default();
     for inbound in &mut inbound_spawns {
         inbound
             .prepared
             .validate_origin_domains(world, parent, None)?;
+        let slot = inbound
+            .prepared
+            .rows()
+            .position(|row| row.id() == inbound.record.template_entity)
+            .ok_or_else(cancelled)?;
+        let (spatial, exempt) = inbound.prepared.slot_origin_flags(world, slot);
+        if spatial {
+            let pose = inbound
+                .record
+                .checked_local_transform(live_origin, exempt)?;
+            inbound.prepared.set_transform_rows(vec![(slot, pose)]);
+        }
     }
 
     let expected_ledger_revision = region.and_then(|_| {
@@ -127,7 +141,7 @@ pub(super) fn commit_instance(
             .map(PartitionChunkLedger::stamp)
     });
     let key = region.map(|region| SceneActivationKey::new(region, instance, generation));
-    let gated = world.resource::<SceneManager>().instances[&instance].gated;
+    let attempt = world.resource::<SceneManager>().instances[&instance].publish_attempt;
     let source_generation = world.resource::<AssetServer>().runtime_source_generation();
     let lease = dependencies.take_lease(world);
     let mut parents: Vec<_> = prepared
@@ -152,38 +166,24 @@ pub(super) fn commit_instance(
 
     // Spawn durable inbound migrated entities (and their authored subtrees) positioned against
     // the exact live WorldOriginOffset3d strictly before Ready!
-    let live_origin = world
-        .get_resource::<WorldOriginOffset3d>()
-        .copied()
-        .unwrap_or_default();
-    let mut inbound_leases: Vec<(MigratedLeaseKey, SceneLease)> =
-        Vec::with_capacity(inbound_spawns.len());
-    for mut inbound in inbound_spawns {
-        let root_uuid = inbound.record.template_entity;
-        let root_slot = inbound
-            .prepared
-            .rows()
-            .position(|row| row.id() == root_uuid)
-            .expect("validated template root");
-        let (is_spatial, exempt) = inbound.prepared.slot_origin_flags(world, root_slot);
-        if is_spatial {
-            let local_transform = inbound.record.local_transform(live_origin, exempt);
-            inbound
-                .prepared
-                .set_transform_rows(vec![(root_slot, local_transform)]);
-        }
+    let inbound_count = inbound_spawns.len();
+    let mut versions = BTreeMap::new();
+    let mut inbound_leases = migrate::PlacementLeases::new();
+    for inbound in inbound_spawns {
+        versions.insert(inbound.record.template_scene, inbound.version);
         let spawned_inbound = inbound.prepared.spawn_with(
             world,
             parent,
             |uuid| membership(instance, uuid),
             |_, _| {},
         );
+        let start = placements.rows.len();
         placements.add_subtree(&inbound.record, &spawned_inbound);
         entities.extend(spawned_inbound);
-        inbound_leases.push((
-            MigratedLeaseKey::Placement(inbound.record.placement),
-            inbound.lease,
-        ));
+        let lease = Arc::new(inbound.lease);
+        for &(p, _) in &placements.rows[start..] {
+            inbound_leases.insert(MigratedLeaseKey::Placement(p), lease.clone());
+        }
     }
 
     {
@@ -242,7 +242,11 @@ pub(super) fn commit_instance(
         || key.is_some_and(|k| {
             world
                 .get_resource::<SceneActivationGate>()
-                .is_none_or(|gate| gate.is_aborted(k) || (gated && !gate.is_publish_acked(k)))
+                .is_none_or(|gate| {
+                    gate.is_aborted(k)
+                        || gate.publish_attempt(k) != attempt
+                        || (attempt.is_some() && !gate.is_publish_acked(k))
+                })
         })
         || !placements.valid(world)
         || promotion.is_some_and(|previous| manager.main != previous)
@@ -264,7 +268,9 @@ pub(super) fn commit_instance(
     } else {
         (|| {
             crate::cooked::validate_live_origin_domains(world, &entry.entities, parent)?;
-            if world.resource::<AssetServer>().runtime_source_generation() != source_generation {
+            if world.resource::<AssetServer>().runtime_source_generation() != source_generation
+                || versions.values().any(|version| !version.current(world))
+            {
                 return Err(SceneError::PreloadStale { scene_id });
             }
             if let Some(preload) = preload {
@@ -293,8 +299,30 @@ pub(super) fn commit_instance(
             .transpose()
             .map_err(SceneError::from)
     });
-    let plan = match result {
-        Ok(plan) => plan,
+    let result = result.and_then(|plan| {
+        if let Some(plan) = plan {
+            let (_, suppressed_despawned, suppressed_migrated) = region
+                .map(|r| {
+                    world
+                        .resource::<PartitionChunkLedger>()
+                        .suppressed_authored_for_region(r)
+                })
+                .unwrap_or_default();
+            world
+                .resource_mut::<PartitionChunkLedger>()
+                .commit_region_publish(
+                    plan,
+                    &placements,
+                    inbound_count,
+                    suppressed_despawned,
+                    suppressed_migrated,
+                    restored_mutated,
+                )?;
+        }
+        Ok(())
+    });
+    match result {
+        Ok(()) => (),
         Err(error) => {
             if region.is_none() && !retain_on_failure && kind != ActivationKind::Transition {
                 rollback_sync_staging(world, instance);
@@ -307,26 +335,14 @@ pub(super) fn commit_instance(
         }
     };
     // No callbacks between final validation and publication.
-    if gated && let Some(key) = key {
-        assert!(
-            world
-                .resource_mut::<SceneActivationGate>()
-                .commit_publish(key)
-        );
+    if let (Some(attempt), Some(key)) = (attempt, key)
+        && !world
+            .resource_mut::<SceneActivationGate>()
+            .commit_publish_attempt(key, attempt)
+    {
+        rollback_staging(world, instance, retain_on_failure);
+        return Err(cancelled());
     }
-    if let Some(plan) = plan {
-        world
-            .resource_mut::<PartitionChunkLedger>()
-            .commit_region_publish(
-                plan,
-                &placements,
-                inbound_leases.len(),
-                suppressed_despawned,
-                suppressed_migrated,
-                restored_mutated,
-            );
-    }
-
     // Publish the incoming instance before any retirement hook can run.
     if kind == ActivationKind::Transition {
         transition::mark_published(world);
@@ -338,9 +354,7 @@ pub(super) fn commit_instance(
         .expect("validated instance");
     entry.state = SceneLoadState::Ready;
     entry.lease = Some(lease);
-    for (key, inbound_lease) in inbound_leases {
-        entry.migrated_leases.insert(key, vec![inbound_lease]);
-    }
+    entry.migrated_leases = inbound_leases;
     #[cfg(all(feature = "hot-reload", any(unix, windows)))]
     {
         entry.reload = reload;

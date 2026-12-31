@@ -135,7 +135,16 @@ fn local_lights_with_unrepresentable_shadows_keep_their_radiance() {
     )
     .unwrap();
     assert_eq!(shadows.matrices.len(), POINT_FACE_COUNT as usize);
-    assert_eq!(shadows.light_tiles, [(1, 1)]);
+    // Entity bits, including generation, determine the upload order across light kinds.
+    assert!(
+        lights
+            .local_shadow_candidates
+            .windows(2)
+            .all(|pair| pair[0].1.to_bits() < pair[1].1.to_bits())
+    );
+    assert_eq!(shadows.light_tiles, [(0, 1)]);
+    assert_eq!(lights.data[0].kind, LightData::POINT);
+    assert_eq!(lights.data[0].position_range[3], 10.0);
 }
 
 #[test]
@@ -367,4 +376,27 @@ fn cookie_callbacks_can_reenter_capture_without_holding_warning_lock() {
         },
     );
     assert_eq!((keys.get(), reports.get()), (1, 1));
+}
+
+#[test]
+fn cookie_updates_skip_missing_upload_rows() {
+    let mut world = World::new();
+    let image = ImageAsset::new(
+        ImageExtent::new(1, 1),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Linear,
+        vec![255; 4],
+    )
+    .unwrap();
+    world.spawn((
+        DirectionalLight::default(),
+        LightCookie3d::from_image(image),
+    ));
+    let mut lights = SceneLights::default();
+    lights.capture(&world, ShadowConfig3d::default(), |_| {}, |_, _| [0; 4]);
+    let view = lights.for_layers(RenderLayers::DEFAULT);
+    assert_eq!(view.cookies.len(), 1);
+    view.apply_cookies(&mut [], |_| {
+        panic!("out-of-range rows must skip atlas lookup")
+    });
 }

@@ -110,198 +110,202 @@ pub(super) fn apply_reconcile_to_sparse_layer(
             return Err(report);
         };
         let list_shape = eval.list_shape.as_ref();
-        let key_member = list_shape.and_then(extract_key_member);
+        let descriptor = list_shape.and_then(KeyedListDescriptor::new);
+        let key_member = descriptor.as_ref().map(|d| d.key.name.as_str());
         let current_list = view
-            .resolve(path.child_path())
-            .and_then(|target| target.components.get(path.component()))
-            .and_then(|rec| match rec {
-                SceneComponent::Known { value, .. } => Some(value),
-                SceneComponent::Unknown(_) => None,
-            })
-            .zip(find_schema(schemas, path.component()))
+            .resolve_component_target(path, schemas)
+            .ok()
             .and_then(|(value, schema)| value.read_path_with_schema(path.field(), schema).ok());
         let new_by_key = current_list
             .as_ref()
             .zip(key_member)
             .and_then(|(list, member)| index_keyed_list(list, member));
 
-        let mut replaced_with_whole_override = false;
+        // Apply structural decisions before relative fields, independently of report order.
+        // The authored operation path retains index/key aliases that share a display path.
+        let mut decisions = BTreeMap::new();
         for outcome in &report.outcomes[eval.outcomes] {
             if let PrefabOverrideOutcome::Conflict(conflict) = outcome {
                 let key = conflict.resolution_key();
-                let resolution = resolutions.get(&key).expect("verified conflict resolution");
-                // The display path can be canonicalized. Modify the exact authored operation.
-                let Some(full_path) = key.operation_path.as_ref().or(conflict.path.as_ref()) else {
-                    match resolution {
-                        PrefabConflictResolution::TakeIncoming => {
-                            merged = KeyedListPatch::default();
-                        }
-                        PrefabConflictResolution::KeepLocal => {}
-                        PrefabConflictResolution::SetValue(_) => return Err(report),
+                let tail = key
+                    .operation_path
+                    .as_ref()
+                    .or(conflict.path.as_ref())
+                    .and_then(|p| p.segments().strip_prefix(path.field().segments()));
+                let (item, relative) = match tail.and_then(|t| t.split_first()) {
+                    Some((ComponentFieldPathSegment::Key(k), rest)) => {
+                        (Some(k.clone()), rest.to_vec())
                     }
-                    continue;
+                    _ => (None, Vec::new()),
                 };
-                let Some(tail) = full_path.segments().strip_prefix(path.field().segments()) else {
-                    match resolution {
-                        PrefabConflictResolution::TakeIncoming => {
-                            merged = KeyedListPatch::default();
-                        }
-                        PrefabConflictResolution::KeepLocal => {}
-                        PrefabConflictResolution::SetValue(_) => return Err(report),
+                decisions.insert((item, conflict.kind, relative), (key, conflict.kind));
+            }
+        }
+        let mut replaced_with_whole_override = false;
+        let mut relative_edits = std::mem::take(&mut merged.patch);
+        for (key, kind) in decisions.into_values() {
+            let resolution = resolutions.get(&key).expect("verified conflict resolution");
+            // The display path can be canonicalized. Modify the exact authored operation.
+            let Some(full_path) = key.operation_path.as_ref().or(key.field.as_ref()) else {
+                match resolution {
+                    PrefabConflictResolution::TakeIncoming => {
+                        merged = KeyedListPatch::default();
+                        relative_edits.clear();
                     }
-                    continue;
-                };
-                if tail.is_empty() {
-                    // List-level conflict (e.g. IncompatibleValueShape or list-wide UnknownBase).
-                    match resolution {
-                        PrefabConflictResolution::TakeIncoming => {
-                            merged = KeyedListPatch::default();
+                    PrefabConflictResolution::KeepLocal => {}
+                    PrefabConflictResolution::SetValue(_) => return Err(report),
+                }
+                continue;
+            };
+            let Some(tail) = full_path.segments().strip_prefix(path.field().segments()) else {
+                match resolution {
+                    PrefabConflictResolution::TakeIncoming => {
+                        merged = KeyedListPatch::default();
+                        relative_edits.clear();
+                    }
+                    PrefabConflictResolution::KeepLocal => {}
+                    PrefabConflictResolution::SetValue(_) => return Err(report),
+                }
+                continue;
+            };
+            if tail.is_empty() {
+                // List-level conflict (e.g. IncompatibleValueShape or list-wide UnknownBase).
+                match resolution {
+                    PrefabConflictResolution::TakeIncoming => {
+                        merged = KeyedListPatch::default();
+                        relative_edits.clear();
+                    }
+                    PrefabConflictResolution::KeepLocal => {}
+                    PrefabConflictResolution::SetValue(val) => {
+                        let Ok(raw) = encode_override_value(path, val, schemas, declaring_assets)
+                        else {
+                            return Err(report);
+                        };
+                        merged = KeyedListPatch::default();
+                        relative_edits.clear();
+                        next_patches.remove(&eval.address);
+                        next_overrides.insert(eval.address.clone(), raw);
+                        if let Some(baseline) = eval.new_baseline.clone() {
+                            next_baselines.insert(eval.address.clone(), baseline);
                         }
-                        PrefabConflictResolution::KeepLocal => {}
-                        PrefabConflictResolution::SetValue(val) => {
-                            let Ok(raw) =
-                                encode_override_value(path, val, schemas, declaring_assets)
-                            else {
+                        replaced_with_whole_override = true;
+                    }
+                }
+                continue;
+            }
+            if let Some((ComponentFieldPathSegment::Key(item_key), field_tail)) = tail.split_first()
+            {
+                match resolution {
+                    PrefabConflictResolution::TakeIncoming => {
+                        if field_tail.is_empty() {
+                            if kind == EditKind::Remove {
+                                merged.remove.remove(item_key);
+                            }
+                            if kind == EditKind::Insert
+                                && let Some(member) = key_member
+                            {
+                                merged.insert.retain(|ins| {
+                                    ins.value
+                                        .get(member)
+                                        .and_then(|v| ComponentPropertyKey::from_value(v.into()))
+                                        .as_ref()
+                                        != Some(item_key)
+                                });
+                            }
+                            if kind == EditKind::Reorder {
+                                merged.reorder.retain(|r| &r.key != item_key);
+                            }
+                        } else {
+                            let rel = ComponentFieldPath::new(field_tail.iter().cloned());
+                            if let Some(fields) = relative_edits.get_mut(item_key) {
+                                fields.remove(&rel);
+                                if fields.is_empty() {
+                                    relative_edits.remove(item_key);
+                                }
+                            }
+                            if let Some(fields) = merged.patch.get_mut(item_key) {
+                                fields.remove(&rel);
+                                if fields.is_empty() {
+                                    merged.patch.remove(item_key);
+                                }
+                            }
+                        }
+                    }
+                    PrefabConflictResolution::KeepLocal => {}
+                    PrefabConflictResolution::SetValue(val) => {
+                        if field_tail.is_empty() {
+                            let Some(ref descriptor) = descriptor else {
                                 return Err(report);
                             };
-                            merged = KeyedListPatch::default();
-                            next_patches.remove(&eval.address);
-                            next_overrides.insert(eval.address.clone(), raw);
-                            if let Some(baseline) = eval.new_baseline.clone() {
-                                next_baselines.insert(eval.address.clone(), baseline);
+                            let item = descriptor.item;
+                            let member = descriptor.key.name.as_str();
+                            if item.validate_value(val).is_err() {
+                                return Err(report);
                             }
-                            replaced_with_whole_override = true;
-                        }
-                    }
-                    continue;
-                }
-                if let Some((ComponentFieldPathSegment::Key(item_key), field_tail)) =
-                    tail.split_first()
-                {
-                    match resolution {
-                        PrefabConflictResolution::TakeIncoming => {
-                            if field_tail.is_empty() {
-                                if conflict.kind == EditKind::Remove {
-                                    merged.remove.remove(item_key);
-                                }
-                                if conflict.kind == EditKind::Insert
-                                    && let Some(member) = key_member
-                                {
-                                    merged.insert.retain(|ins| {
-                                        ins.value
-                                            .get(member)
-                                            .and_then(|v| {
-                                                ComponentPropertyKey::from_value(v.into())
-                                            })
-                                            .as_ref()
-                                            != Some(item_key)
-                                    });
-                                }
-                                if conflict.kind == EditKind::Reorder {
-                                    merged.reorder.retain(|r| &r.key != item_key);
-                                }
-                            } else {
-                                let rel = ComponentFieldPath::new(field_tail.iter().cloned());
-                                if let Some(fields) = merged.patch.get_mut(item_key) {
-                                    fields.remove(&rel);
-                                    if fields.is_empty() {
-                                        merged.patch.remove(item_key);
-                                    }
-                                }
+                            let val_key = val
+                                .get(member)
+                                .and_then(|v| ComponentPropertyKey::from_value(v.into()));
+                            if val_key.as_ref() != Some(item_key) {
+                                return Err(report);
                             }
-                        }
-                        PrefabConflictResolution::KeepLocal => {}
-                        PrefabConflictResolution::SetValue(val) => {
-                            if field_tail.is_empty() {
-                                let Some(shape) = list_shape else {
-                                    return Err(report);
-                                };
-                                let Some(member) = key_member else {
-                                    return Err(report);
-                                };
-                                let mut unwrapped = shape;
-                                while let ComponentValueShape::Optional { value } = unwrapped {
-                                    unwrapped = value;
-                                }
-                                let ComponentValueShape::KeyedList { item, .. } = unwrapped else {
-                                    return Err(report);
-                                };
-                                if item.validate_value(val).is_err() {
-                                    return Err(report);
-                                }
-                                let val_key = val
-                                    .get(member)
-                                    .and_then(|v| ComponentPropertyKey::from_value(v.into()));
-                                if val_key.as_ref() != Some(item_key) {
-                                    return Err(report);
-                                }
-                                merged.remove.remove(item_key);
-                                let exists_in_base = new_by_key
-                                    .as_ref()
-                                    .is_some_and(|map| map.contains_key(item_key));
-                                if exists_in_base {
-                                    merged.insert.retain(|ins| {
-                                        ins.value
-                                            .get(member)
-                                            .and_then(|v| {
-                                                ComponentPropertyKey::from_value(v.into())
-                                            })
-                                            .as_ref()
-                                            != Some(item_key)
-                                    });
-                                    let ComponentValueShape::Record { members } = item.as_ref()
-                                    else {
-                                        return Err(report);
-                                    };
-                                    let fields = merged.patch.entry(item_key.clone()).or_default();
-                                    fields.clear();
-                                    for field_member in members {
-                                        if field_member.name == member {
-                                            continue;
-                                        }
-                                        let fp = ComponentFieldPath::from_fields([field_member
-                                            .name
-                                            .as_str()]);
-                                        if let Some(v) = val.get(&field_member.name) {
-                                            fields.insert(fp, v.clone());
-                                        } else if matches!(
-                                            field_member.shape,
-                                            ComponentValueShape::Optional { .. }
-                                        ) {
-                                            fields.insert(fp, ComponentValue::Null);
-                                        }
+                            merged.remove.remove(item_key);
+                            let exists_in_base = new_by_key
+                                .as_ref()
+                                .is_some_and(|map| map.contains_key(item_key));
+                            if exists_in_base {
+                                merged.insert.retain(|ins| {
+                                    ins.value
+                                        .get(member)
+                                        .and_then(|v| ComponentPropertyKey::from_value(v.into()))
+                                        .as_ref()
+                                        != Some(item_key)
+                                });
+                                let members = descriptor.members;
+                                let fields = merged.patch.entry(item_key.clone()).or_default();
+                                fields.clear();
+                                for field_member in members {
+                                    if field_member.name == member {
+                                        continue;
                                     }
-                                    if fields.is_empty() {
-                                        merged.patch.remove(item_key);
+                                    let fp = ComponentFieldPath::from_fields([field_member
+                                        .name
+                                        .as_str()]);
+                                    if let Some(v) = val.get(&field_member.name) {
+                                        fields.insert(fp, v.clone());
+                                    } else if matches!(
+                                        field_member.shape,
+                                        ComponentValueShape::Optional { .. }
+                                    ) {
+                                        fields.insert(fp, ComponentValue::Null);
                                     }
-                                } else {
-                                    let existing_ins = merged.insert.iter_mut().find(|ins| {
-                                        ins.value
-                                            .get(member)
-                                            .and_then(|v| {
-                                                ComponentPropertyKey::from_value(v.into())
-                                            })
-                                            .as_ref()
-                                            == Some(item_key)
-                                    });
-                                    if let Some(ins) = existing_ins {
-                                        ins.value = val.clone();
-                                    } else {
-                                        merged.insert.push(KeyedListInsert {
-                                            anchor: InsertAnchor::End,
-                                            value: val.clone(),
-                                        });
-                                    }
+                                }
+                                if fields.is_empty() {
                                     merged.patch.remove(item_key);
                                 }
                             } else {
-                                let rel = ComponentFieldPath::new(field_tail.iter().cloned());
-                                merged
-                                    .patch
-                                    .entry(item_key.clone())
-                                    .or_default()
-                                    .insert(rel, val.clone());
+                                let existing_ins = merged.insert.iter_mut().find(|ins| {
+                                    ins.value
+                                        .get(member)
+                                        .and_then(|v| ComponentPropertyKey::from_value(v.into()))
+                                        .as_ref()
+                                        == Some(item_key)
+                                });
+                                if let Some(ins) = existing_ins {
+                                    ins.value = val.clone();
+                                } else {
+                                    merged.insert.push(KeyedListInsert {
+                                        anchor: InsertAnchor::End,
+                                        value: val.clone(),
+                                    });
+                                }
+                                merged.patch.remove(item_key);
                             }
+                        } else {
+                            let rel = ComponentFieldPath::new(field_tail.iter().cloned());
+                            relative_edits
+                                .entry(item_key.clone())
+                                .or_default()
+                                .insert(rel, val.clone());
                         }
                     }
                 }
@@ -310,6 +314,9 @@ pub(super) fn apply_reconcile_to_sparse_layer(
 
         if replaced_with_whole_override {
             continue;
+        }
+        for (item, fields) in relative_edits {
+            merged.patch.entry(item).or_default().extend(fields);
         }
         if merged.is_empty() {
             next_patches.remove(&eval.address);
@@ -352,6 +359,7 @@ fn validate_layer(
     schemas: &ComponentSchemaCatalog,
     assets: &BTreeMap<String, SceneAssetRecord>,
 ) -> Result<(), PrefabOverrideError> {
+    let budget = crate::authoring::prefab::budget::Budget::default();
     let mut targets = BTreeMap::new();
     let groups = layer.group(|address, _| {
         let (ids, tail) = split_target(address)?;
@@ -374,6 +382,7 @@ fn validate_layer(
             ReconcileView::ExpandedVariantBase { scene, .. } => scene.provenance.contains_key(&id),
         };
         let context = LayerContext {
+            budget: &budget,
             schemas,
             assets,
             asset: None,

@@ -17,6 +17,7 @@ macro_rules! render_setters {
 }
 
 pub mod assembly;
+mod asset_links;
 pub mod atmosphere3d;
 mod auto_exposure3d;
 #[cfg(feature = "runtime")]
@@ -53,6 +54,7 @@ mod post_process3d;
 mod reflection_capture3d;
 #[cfg(feature = "runtime")]
 pub mod render_assets3d;
+mod sanitize;
 mod skinned_multi_mesh;
 pub mod skinning;
 pub mod software_occluder;
@@ -60,6 +62,7 @@ mod sprite3d_pick;
 mod surface_accumulation;
 #[cfg(feature = "runtime")]
 pub mod surface_packing;
+mod validation;
 pub mod view_geometry;
 pub mod visibility;
 pub mod visibility_scene;
@@ -97,8 +100,9 @@ pub use heightfield_sources::{
     TerrainMaterialSplat3d, TerrainSettings3d, TerrainSplatTexel3d,
 };
 pub use hydrology3d::{
-    HydrologyField3d, HydrologySample3d, HydrologyWaterBody3d, River3d, RiverControlPoint3d,
-    WaterPhase3d, WaterSurfaceQuery, WorldBudgetCount3d, freeze_potential,
+    HydrologyField3d, HydrologySample3d, HydrologyWaterBody3d, PreparedHydrologyWaterBody3d,
+    River3d, RiverControlPoint3d, WaterPhase3d, WaterSurfaceQuery, WorldBudgetCount3d,
+    freeze_potential,
 };
 pub use lighting3d::{
     AreaLight3d, AreaLightRect3d, CameraLightingCut3d, CookieAtlasLayout, CookieAtlasLimits,
@@ -158,7 +162,7 @@ pub use visibility::register_visibility_schemas;
 pub use visibility::{
     InvalidPortal, PortalLink3d, PortalRoom3d, PortalRoomId, PortalScissorRect,
     PortalVisibilityCamera3d, PortalVisibilityConfig, PortalVisibilityGraph,
-    PortalVisibilityResult,
+    PortalVisibilityResult, portal_visibility_3d_schemas,
 };
 pub use visibility_scene::{VisibilityScene3d, VisibilityScratch3d, VisibilityView3d};
 pub use volumes3d::*;
@@ -169,8 +173,9 @@ pub use volumetric_fog3d::{
 pub use world_ui::{WorldUi3d, WorldUiBillboard, WorldUiResolution, WorldUiSource};
 pub use world3d::{
     InteractorShape3d, OceanSpectrumConfig, VolumetricClouds3d, VolumetricGodrays3d, Water3d,
-    WaterExclusion3d, WaterExclusionShape3d, WaterFloater3d, WaterSurfaceSample, WaterWaveModel,
-    WorldInteractor3d, resolve_water_subdivisions,
+    WaterExclusion3d, WaterExclusionShape3d, WaterFloater3d, WaterSurfaceEvaluator,
+    WaterSurfaceSample, WaterWaveModel, WorldInteractor3d, WorldInteractorState3d,
+    resolve_water_subdivisions,
 };
 
 pub mod prelude {
@@ -230,6 +235,7 @@ macro_rules! render_components_3d {
             ParticleInteractions3d,
             GpuParticleTrail3d,
             Water3d,
+            WaterExclusion3d,
             River3d,
             VolumetricClouds3d,
             CloudWeatherMap3d,
@@ -335,6 +341,19 @@ pub fn builtin_render_data_3d_schemas()
     render_components_3d!(schemas)
 }
 
+#[cfg(feature = "runtime")]
+fn capture_resource<R: nara_ecs::Resource + Clone>(saved: R) -> nara_app::FixedCapturedResource {
+    nara_app::FixedCapturedResource {
+        preflight: None,
+        restore: Box::new(move |world, phase| {
+            if phase == nara_app::FixedRestorePhase::Write {
+                world.insert_resource(saved.clone());
+            }
+            Ok(())
+        }),
+    }
+}
+
 /// Registers the 3D built-in schemas with reflection and native scene loading when installed.
 #[cfg(feature = "runtime")]
 pub fn register_render_data_3d_schemas(
@@ -346,18 +365,24 @@ pub fn register_render_data_3d_schemas(
         ($($component:ty,)*) => {{ $(register_builtin_scene_component::<$component>(app)?;)* }};
     }
     render_components_3d!(register);
-    nara_scene::register_scene_dependency_kinds(app, DetailLayer3d::visit_asset_links)
-        .map_err(nara_scene::SceneError::from)?;
-    nara_scene::register_scene_dependency_kinds(app, |map: &CloudWeatherMap3d, visit| {
-        if let Some(image) = map
-            .image
-            .as_ref()
-            .and_then(nara_asset::AssetSlot::product_ref)
-        {
-            visit("image", image, nara_asset::NpakEntryKind::Image);
-        }
-    })
-    .map_err(nara_scene::SceneError::from)?;
+    macro_rules! dependencies {
+        ($($component:ty),+ $(,)?) => {$(
+            nara_scene::register_scene_dependency_kinds(app, <$component>::visit_asset_links)
+                .map_err(nara_scene::SceneError::from)?;
+        )+};
+    }
+    dependencies!(
+        DetailLayer3d,
+        CloudWeatherMap3d,
+        LightCookie3d,
+        LodGroup3d,
+        MultiMesh3d,
+        Terrain3dSource,
+        FoliageField3dSource,
+        WorldUi3d,
+        GpuParticleEmitter3d
+    );
+    asset_links::register_optional(app).map_err(nara_scene::SceneError::from)?;
     Ok(())
 }
 
@@ -382,6 +407,9 @@ impl nara_app::Plugin for RenderData3dPlugin {
     }
 
     fn build(&self, app: &mut nara_app::App) -> Result<(), nara_app::PluginError> {
+        app.register_fixed_checkpoint::<DayNightClock>()?
+            .register_resource_checkpoint::<WaterPhase3d>()?
+            .register_resource_checkpoint::<WorldInteractorState3d>()?;
         register_render_data_3d_schemas(app).map_err(|error| nara_app::PluginError::SetupFailed {
             plugin: RENDER_DATA_3D_PLUGIN_ID,
             message: error.to_string(),
@@ -399,13 +427,83 @@ impl nara_app::Plugin for RenderData3dPlugin {
 #[cfg(test)]
 mod catalog_tests {
     #[test]
-    fn builtin_render_data_3d_schemas_contain_exact_59_components_disjoint_from_shared_2d() {
+    fn builtin_schema_ids_are_complete_unique_and_disjoint_from_shared_2d() {
         let schemas_3d = super::builtin_render_data_3d_schemas().unwrap();
         let schemas_2d = nara_render_data::builtin_render_data_schemas().unwrap();
-        assert_eq!(schemas_3d.len(), 59);
-        for id in ["nara.GpuParticleTrail3d", "nara.ParticleInteractions3d"] {
-            assert!(schemas_3d.iter().any(|s| s.id().as_str() == id));
-        }
+        let expected = [
+            "nara.AmbientCubeGrid3d",
+            "nara.AreaLight3d",
+            "nara.AtmosphericSky3d",
+            "nara.AutoExposure3d",
+            "nara.CameraOcclusionFade3d",
+            "nara.CloudWeatherMap3d",
+            "nara.DayNightCycle3d",
+            "nara.DdgiVolume3d",
+            "nara.DepthOfFieldSettings",
+            "nara.DetailLayer3d",
+            "nara.EnvironmentSettings3d",
+            "nara.FogVolume3d",
+            "nara.FoliageField3dSource",
+            "nara.GiDirtyRegion3d",
+            "nara.GiEmissiveProxy3d",
+            "nara.GpuParticleEmitter3d",
+            "nara.GpuParticleTrail3d",
+            "nara.GtaoSettings",
+            "nara.HeroCloudVolume3d",
+            "nara.InkCreaseSettings3d",
+            "nara.IrradianceProbe3d",
+            "nara.LightCookie3d",
+            "nara.Lightmap3dSource",
+            "nara.LightmapAtlas3d",
+            "nara.LodGroup3d",
+            "nara.LodSettings3d",
+            "nara.MaterialInstanceData3d",
+            "nara.MotionBlurSettings",
+            "nara.MotionVectors3d",
+            "nara.MultiMesh3d",
+            "nara.NotShadowCaster",
+            "nara.NotShadowReceiver",
+            "nara.Outline3d",
+            "nara.OutlineSettings3d",
+            "nara.PainterlySettings3d",
+            "nara.ParticleInteractions3d",
+            "nara.Pickable3d",
+            "nara.ProceduralSky",
+            "nara.ReflectionCapture3d",
+            "nara.River3d",
+            "nara.ShadowMobility3d",
+            "nara.SkinnedMultiMesh3d",
+            "nara.SscsSettings",
+            "nara.SsilSettings",
+            "nara.SsrSettings",
+            "nara.SurfaceAccumulation3d",
+            "nara.SurfaceAccumulationOverrides3d",
+            "nara.SurfaceAccumulationShelter3d",
+            "nara.SurfaceAccumulationWarmSource3d",
+            "nara.TaaSettings",
+            "nara.TemporalJitter3d",
+            "nara.Terrain3dSource",
+            "nara.VolumetricClouds3d",
+            "nara.VolumetricFog3d",
+            "nara.VolumetricGodrays3d",
+            "nara.Water3d",
+            "nara.WaterExclusion3d",
+            "nara.WaterFloater3d",
+            "nara.WorldInteractor3d",
+            "nara.WorldUi3d",
+        ];
+        let mut actual: Vec<_> = schemas_3d.iter().map(|s| s.id().as_str()).collect();
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
+        let portals = super::portal_visibility_3d_schemas().unwrap();
+        assert_eq!(
+            portals.iter().map(|s| s.id().as_str()).collect::<Vec<_>>(),
+            [
+                "nara.PortalRoomId",
+                "nara.PortalRoom3d",
+                "nara.PortalLink3d"
+            ]
+        );
         assert_eq!(schemas_2d.len(), 44);
         for schema in &schemas_3d {
             assert!(
