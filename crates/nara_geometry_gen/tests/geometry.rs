@@ -463,3 +463,62 @@ fn split_sweep_corner_still_shares_the_last_column_v_seam() {
     let ts = built.attributes().tangents.as_ref().unwrap();
     assert_eq!(ts[4], ts[84]);
 }
+
+#[test]
+fn scatter_matches_mirrored_tangent_when_uv_differences_round_together() {
+    let mut mesh = MeshBuilder3d::new();
+    let h = (1_u64 << 60) as f32;
+    for (p, uv) in [
+        (Vec3::ZERO, Vec2::splat(h)),
+        (Vec3::X, Vec2::ZERO),
+        (Vec3::Y, Vec2::Y),
+    ] {
+        mesh.push_vertex(p, Vec3::Z, uv, None).unwrap();
+    }
+    mesh.push_triangle(0, 1, 2).unwrap();
+    mesh.recompute_tangents().unwrap();
+    let sample = scatter_on_surface(&mesh, 1, 0., 42, ScatterFilter::default()).unwrap()[0];
+    let built = mesh.build().unwrap();
+    for tangent in built.attributes().tangents.as_ref().unwrap() {
+        assert_eq!(tangent.w, -1.);
+        assert_eq!(sample.tangent, tangent.truncate());
+    }
+}
+
+#[test]
+fn periodic_square_one_ulp_wide_keeps_both_rings() {
+    let h = (1_u32 << 23) as f32;
+    let mesh = parametric_grid(4, 1, true, false, |u, v| {
+        let (x, z) = [(0., 0.), (1., 0.), (1., 1.), (0., 1.)][(u * 4.) as usize];
+        Vec3::new(h + x, v, h + z)
+    })
+    .unwrap();
+    assert_eq!(mesh.vertices().len(), 10);
+    assert_eq!(mesh.indices().len(), 24);
+    assert_seams(&mesh, 5, 2, true, false);
+}
+
+#[test]
+fn periodic_grid_recognizes_rounded_sine_poles() {
+    for steps in [8, 48] {
+        let mesh = parametric_grid(8, steps, true, false, |u, v| {
+            let (s, c) = (TAU * u).sin_cos();
+            let (r, y) = (PI * v).sin_cos();
+            Vec3::new(c * r, y, s * r)
+        })
+        .unwrap();
+        assert_eq!(mesh.vertices().len(), (steps as usize + 1) * 9 - 2);
+        assert_eq!(mesh.indices().len(), (steps as usize - 1) * 48);
+    }
+    for residual in [PI.sin(), std::f64::consts::PI.sin() as f32] {
+        let cone = parametric_grid(8, 1, true, false, |u, v| {
+            let (s, c) = (TAU * u).sin_cos();
+            let radius = if v == 1. { residual } else { 1. };
+            Vec3::new(c * radius, v, s * radius)
+        })
+        .unwrap();
+        assert_eq!(cone.vertices().len(), 17);
+        assert_eq!(cone.indices().len(), 24);
+    }
+    assert_eq!(sphere(1., 8, 8).unwrap().positions().len(), 79);
+}

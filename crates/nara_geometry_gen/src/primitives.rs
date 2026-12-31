@@ -63,15 +63,39 @@ pub fn parametric_grid(
     let index = |x: u32, y: u32| (y * (w + 1) + x) as usize;
     let mut poles = [false; 2];
     if periodic && !looped {
-        // Only treat variation within one local rounding step as a collapsed
-        // coordinate. Neither height nor the opposite ring sets this scale.
+        // Compare local geometry in f64. A single ULP at a translated
+        // coordinate can cover an entire resolvable ring.
+        let span = |samples: &[Vec3]| {
+            let first = samples[0];
+            let (lo, hi) = samples
+                .iter()
+                .fold((first, first), |(lo, hi), &p| (lo.min(p), hi.max(p)));
+            hi.as_dvec3().distance(lo.as_dvec3())
+        };
+        let ring_span = |y| span(&points[index(0, y)..index(w, y)]);
         poles = [0, h].map(|y| {
-            let first = points[index(0, y)];
-            let (lo, hi) = (1..w).fold((first, first), |(lo, hi), x| {
-                let p = points[index(x, y)];
-                (lo.min(p), hi.max(p))
-            });
-            (0..3).all(|k| lo[k].next_up() >= hi[k])
+            let diameter = ring_span(y);
+            if diameter == 0. {
+                return true;
+            }
+            if diameter >= 1. {
+                return false;
+            }
+            let next = if y == 0 { 1 } else { h - 1 };
+            let point = |x, y| points[index(x, y)].as_dvec3();
+            let step = point(0, y).distance(point(0, next));
+            // sin(f32::PI) overshoots zero, reversing the tiny end ring.
+            // A narrow open frustum still runs in the same direction. Allow
+            // only double-precision residue there (e.g. sin(f64::PI)).
+            let chord = |row| point(w / 2, row) - point(0, row);
+            let eps = if chord(y).dot(chord(next)) < 0. {
+                f64::from(f32::EPSILON)
+            } else {
+                f64::EPSILON
+            };
+            // A finer meridian divides the local step, not the angle error.
+            diameter <= 4. * eps * f64::from(h) * step.min(ring_span(next))
+                && diameter <= 4. * eps * span(&points)
         });
         for (pole, y) in [(poles[0], 0), (poles[1], h)] {
             if pole {

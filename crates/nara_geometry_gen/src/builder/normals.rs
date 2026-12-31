@@ -143,10 +143,6 @@ impl MeshBuilder3d {
         if proxies.len() > MAX_PROXIES {
             return Err(GeometryGenError::Capacity("normal proxy count"));
         }
-        if blend != 0. && self.vertices.len().saturating_mul(proxies.len()) > MAX_VISITS {
-            return Err(GeometryGenError::Capacity("normal proxy visits"));
-        }
-        self.check_transfer_storage(0, MAX_TEMP_BYTES)?;
         if proxies.is_empty()
             || proxies.iter().any(|proxy| {
                 !proxy.center.is_finite()
@@ -159,8 +155,12 @@ impl MeshBuilder3d {
             ));
         }
         if blend == 0.0 {
-            return self.restore_geometric_normals();
+            return self.restore_geometric_normals(MAX_TEMP_BYTES);
         }
+        if self.vertices.len().saturating_mul(proxies.len()) > MAX_VISITS {
+            return Err(GeometryGenError::Capacity("normal proxy visits"));
+        }
+        self.check_transfer_storage(0, MAX_TEMP_BYTES)?;
         self.transfer(blend, |point| {
             Ok(proxies
                 .iter()
@@ -197,8 +197,7 @@ impl MeshBuilder3d {
             return Err(GeometryGenError::UnsupportedMesh);
         }
         if blend == 0.0 {
-            self.check_transfer_storage(0, bytes)?;
-            return self.restore_geometric_normals();
+            return self.restore_geometric_normals(bytes);
         }
         let count = proxy.draw_index_ranges().try_fold(0usize, |count, range| {
             count
@@ -237,26 +236,55 @@ impl MeshBuilder3d {
         })
     }
 
-    fn restore_geometric_normals(&mut self) -> crate::Result<&mut Self> {
+    fn restore_geometric_normals(&mut self, bytes: usize) -> crate::Result<&mut Self> {
+        let Some(raw) = &self.aux else {
+            return Ok(self);
+        };
+        if std::mem::size_of_val(raw.as_slice()) > bytes {
+            return Err(GeometryGenError::Capacity("normal proxy temporary bytes"));
+        }
         let Some(rows) = self.normalized_aux()? else {
             return Ok(self);
         };
-        if self
-            .vertices
-            .iter()
-            .zip(&rows)
-            .any(|(v, row)| row.is_some_and(|r| r.geo_normal != v.normal.to_array()))
-        {
-            let mut staged = self.try_clone()?;
-            for (v, row) in staged.vertices.iter_mut().zip(&rows) {
+        // Normalizing a matching pair can change its bits without changing
+        // the tangent frame. Compare both representations before rebuilding.
+        let changed = |i: usize| {
+            let normal = self.vertices[i].normal.to_array();
+            raw[i].is_some_and(|row| row.geo_normal != normal)
+                && rows[i].is_some_and(|row| {
+                    row.geo_normal != normal
+                        && Vec3::from_array(row.geo_normal)
+                            != self.vertices[i]
+                                .normal
+                                .as_dvec3()
+                                .normalize_or_zero()
+                                .as_vec3()
+                })
+        };
+        let restore = |vertices: &mut [super::Vertex3d]| {
+            for (v, row) in vertices.iter_mut().zip(&rows) {
                 if let Some(row) = row {
                     v.normal = Vec3::from_array(row.geo_normal);
                 }
             }
+        };
+        if (0..rows.len()).any(changed) {
+            self.check_transfer_storage(0, bytes)?;
+            let mut staged = self.try_clone()?;
+            let mut preserved = staged.tangents.take();
+            if let Some(tangents) = &mut preserved {
+                for (i, tangent) in tangents.iter_mut().enumerate() {
+                    if changed(i) {
+                        *tangent = None;
+                    }
+                }
+            }
+            restore(&mut staged.vertices);
             staged.aux = Some(rows);
-            staged.recompute_tangents()?;
+            staged.recompute_tangents_inner(preserved)?;
             *self = staged;
         } else {
+            restore(&mut self.vertices);
             self.aux = Some(rows);
         }
         Ok(self)
@@ -336,6 +364,73 @@ mod tests {
         assert_eq!(m.uv1, before.uv1);
         assert_eq!(m.tangents, before.tangents);
         assert_eq!(m.seams, before.seams);
+    }
+
+    #[test]
+    fn zero_blend_without_aux_needs_no_storage() {
+        let proxy = crate::plane(Vec2::ONE).unwrap();
+        let mut m = MeshBuilder3d::from_mesh(&proxy).unwrap();
+        let before = m.clone();
+        m.transfer_proxy(&proxy, 0., 0, 0).unwrap();
+        assert_unchanged(&m, &before);
+        assert!(m.transfer_normals_from_ellipsoids(&[], 0.).is_err());
+        let ellipsoid = EllipsoidNormalProxy3d {
+            center: Vec3::ZERO,
+            radii: Vec3::ONE,
+        };
+        m.vertices.resize(crate::MAX_VERTICES, m.vertices[0]);
+        m.tangents = None;
+        assert!(m.check_transfer_storage(0, MAX_TEMP_BYTES).is_err());
+        m.transfer_normals_from_ellipsoids(&[ellipsoid], 0.)
+            .unwrap();
+        m.transfer_normals_from_proxy_mesh(&proxy, 0.).unwrap();
+        assert!(m.aux.is_none());
+        assert!(m.tangents.is_none());
+    }
+
+    #[test]
+    fn zero_blend_only_charges_for_rows_until_tangents_change() {
+        let proxy = crate::quad(Vec2::ONE).unwrap();
+        let mut m = MeshBuilder3d::from_mesh(&proxy).unwrap();
+        m.set_auxiliary(|_, _, _, _, row| row);
+        let bytes = std::mem::size_of_val(m.aux.as_deref().unwrap());
+        let before = m.clone();
+        assert!(matches!(
+            m.transfer_proxy(&proxy, 0., 0, bytes - 1),
+            Err(GeometryGenError::Capacity(_))
+        ));
+        assert_unchanged(&m, &before);
+        m.transfer_proxy(&proxy, 0., 0, bytes).unwrap();
+        assert_unchanged(&m, &before);
+        m.vertices[0].normal = Vec3::X;
+        let before = m.clone();
+        assert!(matches!(
+            m.transfer_proxy(&proxy, 0., 0, bytes),
+            Err(GeometryGenError::Capacity(_))
+        ));
+        assert_unchanged(&m, &before);
+    }
+
+    #[test]
+    fn zero_blend_preserves_custom_tangent_for_matching_raw_normals() {
+        let proxy = crate::quad(Vec2::ONE).unwrap();
+        let mut m = MeshBuilder3d::from_mesh(&proxy).unwrap();
+        for v in &mut m.vertices {
+            v.normal = Vec3::new(0., 0., 0.99999);
+        }
+        m.set_auxiliary(|_, _, n, _, mut row| {
+            row.geo_normal = n.to_array();
+            row
+        });
+        let custom = nara_core::Vec4::new(-0., 1., 0., -1.);
+        m.tangents.as_mut().unwrap().fill(Some(custom));
+        m.transfer_normals_from_proxy_mesh(&proxy, 0.).unwrap();
+        for t in m.tangents.unwrap() {
+            assert_eq!(
+                t.unwrap().to_array().map(f32::to_bits),
+                custom.to_array().map(f32::to_bits)
+            );
+        }
     }
 
     #[test]

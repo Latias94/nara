@@ -686,3 +686,22 @@ fn compact_before_transform_and_roll_back_late_overflow() {
         assert!(base.sockets().is_empty());
     }
 }
+
+#[test]
+fn singular_affine_with_roundoff_residual_is_rejected_by_both_entry_points() {
+    let tiny = 2_f32.powi(-60);
+    let c = Vec3::ONE.extend(0.);
+    let matrix = nara_core::Mat4::from_cols(c, c, Vec4::new(0., tiny, 1., 0.), Vec4::W);
+    let mut assembly = MeshAssembly3d::new();
+    let socket = AssemblySocket3d::new("singular", Affine3A::from_mat4(matrix));
+    assert!(matches!(
+        assembly.add_socket(socket),
+        Err(GeometryGenError::InvalidParameter(_))
+    ));
+    assert!(assembly.sockets().is_empty());
+    let mut builder = MeshBuilder3d::new();
+    assert!(matches!(
+        builder.transform(matrix),
+        Err(GeometryGenError::InvalidParameter(_))
+    ));
+}
