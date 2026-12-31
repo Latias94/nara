@@ -30,17 +30,38 @@ pub(super) struct StreamInfo {
 
 // Count actual compressed packets (including empty trims and overlapping
 // packets) rather than requested PCM frames. Each slice is independently bounded.
-const PACKET_BUDGET: usize = 64;
+pub(super) const PACKET_BUDGET: usize = 64;
 const BYTE_BUDGET: usize = 512 * 1024;
 #[derive(Default)]
-struct Work {
-    packets: usize,
+pub(crate) struct Work {
+    pub(super) packets: usize,
     bytes: usize,
     #[cfg(target_family = "wasm")]
     started: Option<nara_app::Instant>,
 }
+impl Work {
+    #[cfg(test)]
+    pub(super) fn spent() -> Self {
+        Self {
+            packets: PACKET_BUDGET,
+            ..Default::default()
+        }
+    }
+    pub(super) fn exhausted(&mut self) -> bool {
+        #[cfg(target_family = "wasm")]
+        if self
+            .started
+            .get_or_insert_with(nara_app::Instant::now)
+            .elapsed()
+            >= std::time::Duration::from_millis(2)
+        {
+            return true;
+        }
+        self.packets >= PACKET_BUDGET || self.bytes >= BYTE_BUDGET
+    }
+}
 pub(super) struct StreamDecoder {
-    work: Option<Work>,
+    pub(super) work: Option<Work>,
     // Requested pre-roll and whether a fallback to the first packet was needed.
     seeking: Option<(usize, bool)>,
     deferred: Option<symphonia::core::packet::Packet>,
@@ -144,15 +165,7 @@ impl StreamDecoder {
         let channels = self.info.channels;
         loop {
             if let Some(w) = &mut self.work {
-                #[cfg(target_family = "wasm")]
-                if w.started
-                    .get_or_insert_with(nara_app::Instant::now)
-                    .elapsed()
-                    >= std::time::Duration::from_millis(2)
-                {
-                    return Err(AudioStreamError::DecodeYield);
-                }
-                if w.packets >= PACKET_BUDGET || w.bytes >= BYTE_BUDGET {
+                if w.exhausted() {
                     return Err(AudioStreamError::DecodeYield);
                 }
                 w.packets += 1;

@@ -46,7 +46,8 @@ pub struct VideoPlayer<D: VideoDecoder> {
     input_blocked: bool,
     suspended: bool,
     pressure: Option<usize>,
-    deadline: Option<MediaTime>,
+    deadline: Option<i128>,
+    recovering: bool,
     poster: bool,
     position: MediaTime,
     preroll: Option<MediaTime>,
@@ -75,6 +76,7 @@ impl<D: VideoDecoder> VideoPlayer<D> {
             suspended: false,
             pressure: None,
             deadline: None,
+            recovering: false,
             poster: false,
             position: MediaTime(0),
             preroll: None,
@@ -123,6 +125,7 @@ impl<D: VideoDecoder> VideoPlayer<D> {
         self.eos = false;
         self.drained = false;
         self.deadline = None;
+        self.recovering = false;
         self.input_blocked = false;
         self.stalled_polls = 0;
         self.generation = self.generation.next()?;
@@ -256,6 +259,10 @@ impl<D: VideoDecoder> VideoPlayer<D> {
         self.suspended = suspended;
         self.apply_pressure()
     }
+    /// A sequential source may reopen and preroll from zero for this generation.
+    pub fn recovering_from_pressure(&self) -> bool {
+        self.recovering
+    }
     fn apply_pressure(&mut self) -> Result<(), VideoError> {
         self.poster = self
             .pressure
@@ -265,6 +272,7 @@ impl<D: VideoDecoder> VideoPlayer<D> {
             self.state = VideoState::Paused;
         } else {
             self.seek(self.position)?;
+            self.recovering = true;
         }
         Ok(())
     }
@@ -348,7 +356,8 @@ impl<D: VideoDecoder> VideoPlayer<D> {
                 }
                 if self.preroll.is_some_and(|t| {
                     f.pts < t
-                        && i128::from(f.pts.0) + f.duration.as_micros() as i128 <= i128::from(t.0)
+                        && i128::from(f.pts.0) * 1000 + f.duration.as_nanos() as i128
+                            <= i128::from(t.0) * 1000
                 }) {
                     continue;
                 }
@@ -426,7 +435,7 @@ impl<D: VideoDecoder> VideoPlayer<D> {
         if self.drained
             && self.frames.is_empty()
             && let Some(t) = self.loop_start
-            && self.deadline.is_some_and(|end| clock.position >= end)
+            && self.deadline.is_some_and(|end| clock.position_ns() >= end)
         {
             self.seek(t)?;
             return Ok(None);
@@ -449,10 +458,13 @@ impl<D: VideoDecoder> VideoPlayer<D> {
                     }
                     self.position = clock.position;
                     self.preroll = None;
-                    let mut frame = self.frames.pop_front().expect("selected frame");
-                    frame.pts = clock.presentation_pts(frame.pts);
-                    clock.displayed(frame.pts, frame.duration);
-                    self.deadline = clock.deadline();
+                    self.recovering = false;
+                    let frame = self.frames.pop_front().expect("selected frame");
+                    self.deadline = Some(clock.displayed(
+                        frame.pts,
+                        frame.duration,
+                        self.frames.front().map(|f| f.pts),
+                    ));
                     return Ok(Some(frame));
                 }
             }

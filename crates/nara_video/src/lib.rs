@@ -186,6 +186,10 @@ impl PixelFormat {
         })
     }
 }
+fn expanded_bytes(layout: &[(usize, usize)]) -> usize {
+    // Dimensions are capped at 16K by PixelFormat::layout, even on wasm32.
+    layout.iter().map(|(w, h)| w * h).sum()
+}
 impl<L> DecodedVideoFrame<L> {
     pub fn validate(&self) -> Result<usize, VideoError> {
         let layout = self.pixel_format.layout(self.coded_size)?;
@@ -223,7 +227,7 @@ impl<L> DecodedVideoFrame<L> {
             }
             Ok(bytes)
         } else {
-            Ok(layout.iter().map(|(w, h)| w * h).sum())
+            Ok(expanded_bytes(&layout))
         }
     }
 }

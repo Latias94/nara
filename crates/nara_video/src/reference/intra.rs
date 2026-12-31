@@ -8,7 +8,10 @@ pub struct IntraVideoDecoder {
 }
 impl IntraVideoDecoder {
     pub fn encode(f: &DecodedVideoFrame) -> Result<Vec<u8>, VideoError> {
-        if f.validate()? > MAX || f.pixel_format == PixelFormat::P010 {
+        if f.validate()? > MAX
+            || expanded_bytes(&f.pixel_format.layout(f.coded_size)?) > MAX
+            || f.pixel_format == PixelFormat::P010
+        {
             return Err(VideoError::Budget);
         }
         let FrameStorage::Cpu(p) = &f.storage else {
@@ -78,7 +81,7 @@ impl IntraVideoDecoder {
             || b[7] as usize != layout.len()
             || b[8..12] != c.coded_size[0].to_le_bytes()
             || b[12..16] != c.coded_size[1].to_le_bytes()
-            || layout.iter().map(|(w, h)| w * h).sum::<usize>() > MAX
+            || expanded_bytes(&layout) > MAX
         {
             return Err(err());
         }
@@ -198,7 +201,7 @@ impl VideoDecoder for IntraVideoDecoder {
 /// Color bars, stepped gray, continuous ramp, moving marker and asymmetric corners.
 pub fn test_pattern(c: &VideoStreamConfig, index: u32) -> Result<DecodedVideoFrame, VideoError> {
     let layout = c.format.layout(c.coded_size)?;
-    if c.format == PixelFormat::P010 || layout.iter().map(|(w, h)| w * h).sum::<usize>() > MAX {
+    if c.format == PixelFormat::P010 || expanded_bytes(&layout) > MAX {
         return Err(VideoError::Budget);
     }
     let [width, height] = c.coded_size.map(|x| x as usize);

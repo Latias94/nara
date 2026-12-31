@@ -203,12 +203,20 @@ pub struct AudioStreamPlayback {
     #[cfg(not(target_family = "wasm"))]
     terminal_file: Option<std::path::PathBuf>,
     opening: Option<Opening>,
+    preparing: Option<Preparing>,
     voice: Option<PlayerVoice>,
     request: Option<Request>,
     state: PlaybackState,
     error: Option<AudioError>,
+    control_error: Option<AudioError>,
 }
 
+struct Preparing {
+    output: OutputIdentity,
+    epoch: crate::AudioEpoch,
+    generation: u64,
+    stream: std::sync::Mutex<PreparedStream>,
+}
 struct Opening {
     task: super::cooperative::OpenTask<PreparedStream>,
     output: OutputIdentity,
@@ -219,6 +227,7 @@ struct Opening {
 impl AudioStreamPlayback {
     pub(crate) fn cancel_open(&mut self) {
         self.opening = None;
+        self.preparing = None;
         self.asset = None;
     }
     /// Starts from the beginning using the player's current settings.
@@ -287,8 +296,15 @@ impl AudioStreamPlayback {
         self.error.as_ref()
     }
 
+    /// A rejected active-voice parameter, independent of candidate loading.
+    pub fn control_error(&self) -> Option<&AudioError> {
+        self.control_error.as_ref()
+    }
+
     fn reset(&mut self, state: PlaybackState) {
+        self.control_error = None;
         self.opening = None;
+        self.preparing = None;
         self.voice = None;
         self.state = state;
         self.error = None;
@@ -315,12 +331,14 @@ impl AudioStreamPlayback {
 
     fn begin_candidate(&mut self, state: PlaybackState) {
         self.opening = None;
+        self.preparing = None;
         self.error = None;
         self.state = state;
     }
     fn candidate_failed(&mut self, error: AudioError) {
         self.release_backing(PlaybackState::Failed);
         self.opening = None;
+        self.preparing = None;
         self.state = PlaybackState::Failed;
         self.error = Some(error);
     }
@@ -338,6 +356,9 @@ impl AudioStreamPlayback {
     ) {
         self.update_candidate(player, mixer, assets);
         self.update_active(player);
+        if self.voice.is_none() {
+            self.control_error = None;
+        }
     }
     fn update_candidate(
         &mut self,
@@ -426,6 +447,11 @@ impl AudioStreamPlayback {
             open.generation != self.generation
                 || !open.output.matches(&mixer.output_identity(), open.epoch)
         });
+        let stale = stale
+            || self.preparing.as_ref().is_some_and(|p| {
+                !p.output.matches(&mixer.output_identity(), p.epoch)
+                    || self.generation != p.generation
+            });
         let request = self.request.take();
         if request == Some(Request::Stop) {
             if self.source.is_none() {
@@ -472,6 +498,8 @@ impl AudioStreamPlayback {
         {
             let opening = self.opening.take().expect("completed open");
             self.start(player, mixer, opening.task.finish());
+        } else if let Some(p) = self.preparing.take() {
+            self.start(player, mixer, Ok(p.stream.into_inner().unwrap()));
         }
     }
     fn update_active(&mut self, player: &AudioStreamPlayer) {
@@ -487,11 +515,7 @@ impl AudioStreamPlayback {
                     self.fail(error.into());
                 }
             } else if matches!(state, PlaybackState::Playing | PlaybackState::Paused) {
-                if let Err(error) = voice.update(Controls::from(player))
-                    && !independent
-                {
-                    self.fail(error);
-                }
+                self.control_error = voice.update(Controls::from(player)).err();
             } else if independent {
                 self.voice = None;
             } else {
@@ -539,11 +563,28 @@ impl AudioStreamPlayback {
         mixer: &mut AudioMixer,
         decoder: Result<PreparedStream, AudioError>,
     ) {
-        match decoder
+        let prepared = decoder.and_then(|mut p| {
+            if p.input.ready()? {
+                return Ok(Some(p));
+            }
+            self.preparing = Some(Preparing {
+                generation: self.generation,
+                output: mixer.output_identity(),
+                epoch: mixer.audio_epoch(),
+                stream: std::sync::Mutex::new(p),
+            });
+            self.state = PlaybackState::WaitingForClip;
+            Ok(None)
+        });
+        match prepared
             .inspect_err(|e| mixer.rejected(&player.bus, rejection(e)))
-            .and_then(|decoder| PlayerVoice::start(player, decoder, mixer))
-        {
-            Ok(voice) => {
+            .and_then(|candidate| {
+                candidate
+                    .map(|p| PlayerVoice::start(player, p, mixer))
+                    .transpose()
+            }) {
+            Ok(None) => (),
+            Ok(Some(voice)) => {
                 self.active_generation = self.generation;
                 self.voice = Some(voice);
             }
@@ -837,13 +878,18 @@ impl PlayerVoice {
         })
     }
 
-    fn update(&mut self, controls: Controls) -> Result<(), AudioError> {
+    fn update(&mut self, mut controls: Controls) -> Result<(), AudioError> {
         if controls == self.controls {
             return Ok(());
         }
-        validate_volume(controls.volume)?;
-        validate_pitch(controls.pitch)?;
-
+        let volume = validate_volume(controls.volume);
+        let pitch = validate_pitch(controls.pitch);
+        if volume.is_err() {
+            controls.volume = self.controls.volume;
+        }
+        if pitch.is_err() {
+            controls.pitch = self.controls.pitch;
+        }
         let duration = Tween::default().duration;
         if controls.volume != self.controls.volume {
             self.playback.set_volume(controls.volume, duration)?;
@@ -865,7 +911,7 @@ impl PlayerVoice {
             self.playback.voice.set_clock_mode(controls.clock_mode);
         }
         self.controls = controls;
-        Ok(())
+        volume.and(pitch)
     }
 }
 
@@ -1247,12 +1293,24 @@ fn corrupt_music_candidate_leaves_previous_generation_running() {
     assert!(now > before);
     player.paused = true;
     player.volume = 0.;
-    player.pitch = 1.25;
+    let candidate = playback.error().unwrap().to_string();
+    player.pitch = f32::NAN;
     player.looping = false;
     playback.update(&player, &mut mixer, None);
     mixer.advance_mock(Duration::from_millis(10));
     assert_eq!(playback.state(), PlaybackState::Paused);
+    let active = &playback.voice.as_ref().unwrap().controls;
+    assert_eq!(active.pitch, 1.);
+    assert_eq!(active.volume, 0.);
+    assert!(!active.looping);
+    assert!(playback.control_error().is_some());
+    assert_eq!(playback.error().unwrap().to_string(), candidate);
+    player.pitch = 1.25;
+    playback.update(&player, &mut mixer, None);
+    mixer.advance_mock(Duration::from_millis(10));
+    assert_eq!(playback.state(), PlaybackState::Paused);
     assert!(playback.voice.as_ref().unwrap().controls == Controls::from(&player));
+    assert!(playback.control_error().is_none());
     assert!(playback.error().is_some());
     player.stream = None;
     playback.update(&player, &mut mixer, None);
@@ -1320,4 +1378,45 @@ fn custom_disabled_undelivered_open_is_cancelled_by_output_close() {
         outside.opening.take().unwrap().task.finish(),
         Err(AudioError::OutputChanged)
     ));
+}
+
+#[test]
+fn delayed_candidate_validates_before_replacement_and_stop_cancels() {
+    for (corrupt, stop) in [(false, false), (true, false), (false, true)] {
+        let mut m = AudioMixer::mock().unwrap();
+        let valid = || AudioStream::from_bytes(super::test_ogg::fixture()).unwrap();
+        let mut p = AudioStreamPlayer::music(valid());
+        let mut playback = AudioStreamPlayback::default();
+        playback.update(&p, &mut m, None);
+        m.advance_mock(Duration::from_millis(5));
+        let before = playback.clock_sample().unwrap();
+        m.pump.defer_start();
+        p.stream = Some(if corrupt {
+            super::cooperative::tests::bad_packet()
+        } else {
+            valid()
+        });
+        playback.update(&p, &mut m, None);
+        assert!(playback.preparing.is_some());
+        assert_eq!(playback.clock_sample(), Some(before));
+        if stop {
+            playback.stop();
+            playback.update(&p, &mut m, None);
+        }
+        m.advance_mock(Duration::from_millis(5));
+        playback.update(&p, &mut m, None);
+        assert!(playback.preparing.is_none());
+        if stop {
+            assert_eq!(playback.state(), PlaybackState::Stopped);
+            assert!(playback.voice.is_none());
+        } else if corrupt {
+            assert!(playback.error().is_some());
+            let after = playback.clock_sample().unwrap();
+            assert_eq!(after.0, before.0);
+            assert!(after.1 > before.1);
+        } else {
+            assert!(playback.active_generation > before.0);
+            assert!(playback.error().is_none());
+        }
+    }
 }

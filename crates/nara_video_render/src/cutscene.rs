@@ -24,12 +24,18 @@ impl VideoFit {
         ]
     }
 }
+struct Binding {
+    allocation: GpuAllocationId,
+    group: wgpu::BindGroup,
+    uniform: wgpu::Buffer,
+    rect: Option<[f32; 4]>,
+}
 struct Presentation {
     epoch: GpuEpoch,
     format: wgpu::TextureFormat,
 
     pipe: wgpu::RenderPipeline,
-    groups: Vec<(GpuAllocationId, wgpu::BindGroup, wgpu::Buffer)>,
+    groups: Vec<Binding>,
 }
 #[derive(Clone, Default)]
 pub struct CutsceneStats(Rc<std::cell::Cell<VideoStats>>);
@@ -123,8 +129,8 @@ impl RenderPass for VideoCutscenePass {
         };
         let p = &mut self.cache[idx];
         let key = out.allocation_id();
-        p.groups.retain(|(k, ..)| k.is_live());
-        let index = if let Some(i) = p.groups.iter().position(|(k, ..)| *k == key) {
+        p.groups.retain(|b| b.allocation.is_live());
+        let index = if let Some(i) = p.groups.iter().position(|b| b.allocation == key) {
             i
         } else {
             if p.groups.len() >= 3 {
@@ -151,12 +157,22 @@ impl RenderPass for VideoCutscenePass {
                     binding(1, u.as_entire_binding()),
                 ],
             );
-            p.groups.push((key, group, u));
+            p.groups.push(Binding {
+                allocation: key,
+                group,
+                uniform: u,
+                rect: None,
+            });
             p.groups.len() - 1
         };
+        let binding = &mut p.groups[index];
+        if binding.rect != Some(rect) {
+            c.queue
+                .write_buffer(&binding.uniform, 0, bytemuck::cast_slice(&rect));
+            binding.rect = Some(rect);
+            stats.cutscene_rect_uploads += 1;
+        }
         self.stats.0.set(stats);
-        c.queue
-            .write_buffer(&p.groups[index].2, 0, bytemuck::cast_slice(&rect));
         let mut pass = begin_color_pass(
             c.encoder,
             c.target.view,
@@ -168,7 +184,7 @@ impl RenderPass for VideoCutscenePass {
             },
         );
         pass.set_pipeline(&p.pipe);
-        pass.set_bind_group(0, &p.groups[index].1, &[]);
+        pass.set_bind_group(0, &binding.group, &[]);
         pass.draw(0..3, 0..1);
         Ok(())
     }

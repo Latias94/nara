@@ -53,7 +53,9 @@ export function credit(s,n){
   if(!s.started)s.outputLimit=n;
 }
 export function waiting(s){
-  if(s.issued.size && s.frames.length+s.issued.size+s.reorder>=s.outputLimit)return 1;
+  // Reorder reservations can still be settled by output or keyframe flush.
+  if(!s.boundary && !s.draining && !s.reorder && !s.inFlight.length &&
+     s.issued.size && s.issued.size>=s.outputLimit)return 1;
   if(!s.draining && !s.reorder && !s.inFlight.length)return 0;
   return performance.now()-s.lastProgress<progressTimeoutMs ? 2 : 0;
 }
@@ -71,7 +73,7 @@ export function send(s,key,pts,duration,bytes,invisible=false){
   if((s.awaitKey && s.reorder) || (!invisible && full)){
     // If output count was unknown, flush only before an independently decodable key.
     // Retrying a dependent chunk after flush would violate the WebCodecs contract.
-    if(s.reorder && !s.inFlight.length && !s.frames.length && !s.issued.size){
+    if(s.reorder && !s.inFlight.length && !s.frames.length){
       if(!key){
         if(performance.now()-s.lastProgress<progressTimeoutMs)return false;
         s.awaitKey=true;

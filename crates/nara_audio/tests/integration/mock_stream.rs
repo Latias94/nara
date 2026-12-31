@@ -465,6 +465,36 @@ fn ecs_stream_reports_typed_errors_and_retries_on_manual_play() {
         .pitch = f32::NAN;
     app.step_fixed(millis(1)).unwrap();
     let playback = app.world().get::<AudioStreamPlayback>(entity).unwrap();
+    assert_eq!(playback.state(), PlaybackState::Playing);
+    assert!(matches!(
+        playback.control_error(),
+        Some(AudioError::InvalidPitch)
+    ));
+    assert!(playback.error().is_none());
+    let phase = playback.position().unwrap();
+    app.step_fixed(millis(5)).unwrap();
+    assert!(
+        app.world()
+            .get::<AudioStreamPlayback>(entity)
+            .unwrap()
+            .position()
+            .unwrap()
+            > phase
+    );
+    let world = app.world_mut().unwrap();
+    world.get_mut::<AudioStreamPlayer>(entity).unwrap().pitch = 1.;
+    let invalid = world
+        .spawn(AudioStreamPlayer::from_stream(opus()).with_pitch(f32::NAN))
+        .id();
+    app.step_fixed(millis(1)).unwrap();
+    assert!(
+        app.world()
+            .get::<AudioStreamPlayback>(entity)
+            .unwrap()
+            .control_error()
+            .is_none()
+    );
+    let playback = app.world().get::<AudioStreamPlayback>(invalid).unwrap();
     assert_eq!(playback.state(), PlaybackState::Failed);
     assert!(matches!(playback.error(), Some(AudioError::InvalidPitch)));
 }

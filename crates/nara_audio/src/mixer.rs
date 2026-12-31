@@ -189,12 +189,16 @@ pub struct AudioBusMeter {
 
 #[derive(Debug, thiserror::Error)]
 pub enum AudioError {
+    #[error(transparent)]
+    Music(#[from] crate::MusicError),
     #[error("audio output epoch is quarantined")]
     OutputQuarantined,
     #[error("audio output changed during preparation")]
     OutputChanged,
     #[error("audio output generation capacity reached")]
     OutputCapacity,
+    #[error("audio output reclaimer could not start")]
+    ReclaimerUnavailable,
     #[error("audio graph release timed out")]
     GraphReleaseTimeout,
     #[error("browser audio is waiting for a trusted gesture")]
@@ -373,6 +377,8 @@ pub struct AudioMixer {
     clock: Arc<ClockGate>,
     pub(super) random: AudioRandom,
     pub(super) bgm: Option<crate::StreamPlayback>,
+    pub(super) preparing_bgm: Option<std::sync::Mutex<crate::stream::PreparingBgm>>,
+    pub(super) bgm_error: Option<AudioError>,
     device_error: Option<String>,
     dsp_error: Option<String>,
     // Last so the backend requests shutdown before retirement starts.
@@ -536,6 +542,8 @@ impl AudioMixer {
             cue_time: Duration::ZERO,
             random: AudioRandom::default(),
             bgm: None,
+            preparing_bgm: None,
+            bgm_error: None,
             device_error: None,
             dsp_error: None,
         };
@@ -601,8 +609,9 @@ impl AudioMixer {
         let _ = self.sync_dsp();
         let renderer = self.backend.mock_renderer();
         renderer.on_start_processing();
+        let mut work = crate::stream::DecodeBudget::default();
         for chunk in out.chunks_mut(crate::backend::BLOCK_FRAMES * 2) {
-            self.pump.fill();
+            self.pump.fill_with(&mut work);
             renderer.process(chunk, 2);
         }
         renderer.on_start_processing();
@@ -941,7 +950,12 @@ impl AudioMixer {
         self.set_paused(false);
     }
 
-    /// Returns whether playback on this bus is paused by either mixer control.
+    pub(crate) fn media_paused(&self, id: &AudioBusId) -> bool {
+        self.bus(id)
+            .is_some_and(|bus| bus.voices.pause_gate.media_paused())
+    }
+
+    /// Returns whether playback is paused by mixer, bus or media policy.
     #[must_use]
     pub fn bus_paused(&self, id: &AudioBusId) -> Option<bool> {
         if *id == AudioBusId::MASTER {
@@ -1193,6 +1207,14 @@ impl AudioBus {
         data: D,
         gain: f32,
     ) -> Result<RoutedVoice<D::Handle>, VoiceError<D::Error>> {
+        self.play_reserved_stream(data, gain, None)
+    }
+    pub(super) fn play_reserved_stream<D: SoundData<Error = crate::AudioStreamError>>(
+        &mut self,
+        data: D,
+        gain: f32,
+        lease: Option<Arc<()>>,
+    ) -> Result<RoutedVoice<D::Handle>, VoiceError<D::Error>> {
         self.voices.play_classified(
             || data,
             VoiceConfig {
@@ -1201,7 +1223,7 @@ impl AudioBus {
                 ..Default::default()
             },
             Arc::default(),
-            None,
+            lease,
             crate::AudioStreamError::rejection,
         )
     }

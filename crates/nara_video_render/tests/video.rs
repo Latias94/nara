@@ -690,6 +690,13 @@ fn resizing_changes_only_the_cutscene_uniform() {
         let frame = runner.step(Duration::ZERO).unwrap();
         runner.readback_target(&frame, primary).unwrap();
     }
+    assert_eq!(stats.snapshot().cutscene_rect_uploads, 32);
+    let steady = stats.snapshot();
+    for _ in 0..16 {
+        let frame = runner.step(Duration::ZERO).unwrap();
+        runner.readback_target(&frame, primary).unwrap();
+        assert_eq!(stats.snapshot(), steady);
+    }
     assert_eq!(stats.snapshot().cutscene_pipeline_creations, 1);
     assert_eq!(stats.snapshot().cutscene_buffer_creations, 1);
 }

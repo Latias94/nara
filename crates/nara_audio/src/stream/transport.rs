@@ -33,6 +33,7 @@ kira::command_writers_and_readers! {
 }
 
 pub(super) struct StreamSoundHandle {
+    startup: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub(super) lease: std::sync::Weak<()>,
     commands: CommandWriters,
     shared: Arc<Shared>,
@@ -42,6 +43,20 @@ pub(super) struct StreamSoundHandle {
 }
 
 impl StreamSoundHandle {
+    pub(super) fn ready(&mut self) -> Result<bool, AudioStreamError> {
+        if self
+            .startup
+            .as_ref()
+            .is_none_or(|ready| ready.load(Ordering::Acquire))
+        {
+            return Ok(true);
+        }
+        self.collect_errors();
+        if let Some(error) = self.last_error.take() {
+            return Err(error);
+        }
+        Ok(false)
+    }
     pub(super) fn position(&self) -> f64 {
         f64::from_bits(self.shared.position.load(Ordering::Relaxed))
     }
@@ -204,6 +219,9 @@ pub(super) trait SampleWindow: Send + 'static {
     /// Returns `None` while waiting for samples from the native decoder.
     fn sample(&mut self, offset: u64, fraction: f32) -> Result<Option<Frame>, DecodeFailure>;
 
+    fn startup(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        None
+    }
     fn decoder_lease(&self) -> std::sync::Weak<()> {
         Default::default()
     }
@@ -274,6 +292,7 @@ impl<W: SampleWindow> StreamSoundData<W> {
                 },
             );
         }
+        let startup = window.startup();
         let lease = window.decoder_lease();
         let sound = StreamSound {
             window,
@@ -292,6 +311,7 @@ impl<W: SampleWindow> StreamSoundData<W> {
         Ok((
             sound,
             StreamSoundHandle {
+                startup,
                 lease,
                 commands,
                 shared,

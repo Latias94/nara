@@ -37,6 +37,7 @@ struct DecoderThreads {
 }
 
 struct DecoderThread {
+    _output_lease: Arc<()>,
     handle: JoinHandle<()>,
     state: Arc<DecoderState>,
 }
@@ -44,7 +45,7 @@ struct DecoderThread {
 #[derive(Default)]
 struct DecoderState {
     lease: Arc<()>,
-    _output_lease: Arc<()>,
+    worker: std::sync::OnceLock<Thread>,
     stopping: AtomicBool,
     panicked: AtomicBool,
     exited: AtomicBool,
@@ -62,7 +63,18 @@ impl Drop for DecoderExit<'_> {
     }
 }
 
+impl super::cooperative::CancelTask for DecoderState {
+    fn cancel(&self) {
+        self.stopping.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.get() {
+            worker.unpark();
+        }
+    }
+}
+
 fn spawn_decoder(
+    pump: &super::PcmPump,
+    output_lease: Arc<()>,
     state: &Arc<DecoderState>,
     run: impl FnOnce(&DecoderState) + Send + 'static,
 ) -> Result<Thread, AudioStreamError> {
@@ -108,6 +120,11 @@ fn spawn_decoder(
         })
         .map_err(AudioStreamError::DecoderThread)?;
     let thread = handle.thread().clone();
+    state
+        .worker
+        .set(thread.clone())
+        .expect("one worker per decoder");
+    pump.register_cancel(state.clone());
     // A worker can exit before registration. Publish its join handle before
     // notifying the supervisor again, including during teardown after poison.
     let mut threads = DECODER_THREADS
@@ -115,6 +132,7 @@ fn spawn_decoder(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     drop(reservation);
     threads.workers.push(DecoderThread {
+        _output_lease: output_lease,
         handle,
         state: Arc::clone(state),
     });
@@ -254,8 +272,10 @@ impl SampleWindow for NativeWindow {
     ) -> Result<Self, AudioStreamError> {
         // Register before preparation. DecoderThread holds state through join,
         // even when a changed output rejects publication and drops the window.
+        let output_lease = pump
+            .task_lease()
+            .map_err(|_| AudioStreamError::SourceChanged)?;
         let state = Arc::new(DecoderState {
-            _output_lease: pump.worker_lease(),
             lease: pump.reservation.clone().unwrap_or_default(),
             ..Default::default()
         });
@@ -263,7 +283,7 @@ impl SampleWindow for NativeWindow {
         let window = DecodedWindow::new(decoder, range)?;
         let (send, batches) = pcm_queue();
         let (requests, read_requests) = command_writer_and_reader();
-        let worker = spawn_decoder(&state, move |state| {
+        let worker = spawn_decoder(pump, output_lease, &state, move |state| {
             if let Err(_panic) = catch_unwind(AssertUnwindSafe(|| {
                 prefetch(window, send, read_requests, &state.stopping, &mut errors);
             })) {
@@ -340,8 +360,10 @@ impl MusicWorker {
         pump: &super::PcmPump,
         lease: Arc<()>,
     ) -> Result<Self, AudioStreamError> {
+        let output_lease = pump
+            .task_lease()
+            .map_err(|_| AudioStreamError::SourceChanged)?;
         let state = Arc::new(DecoderState {
-            _output_lease: pump.worker_lease(),
             lease,
             ..Default::default()
         });
@@ -349,7 +371,7 @@ impl MusicWorker {
         let (requests, read_requests) = command_writer_and_reader();
         let (tx, errors) = rtrb::RingBuffer::new(8);
         let mut failures = DecodeErrors(tx);
-        let worker = spawn_decoder(&state, move |state| {
+        let worker = spawn_decoder(pump, output_lease, &state, move |state| {
             let result = catch_unwind(AssertUnwindSafe(|| {
                 let decoder = super::open_decoder(&stream)?;
                 let window = DecodedWindow::new(decoder, range)?;
@@ -395,6 +417,9 @@ impl MusicWorker {
         }
     }
     pub(super) fn frame(&mut self, phase: u64) -> Result<Option<Frame>, AudioStreamError> {
+        if self.window.state.stopping.load(Ordering::Acquire) {
+            return Err(AudioStreamError::SourceChanged);
+        }
         if let Ok(e) = self.errors.pop() {
             return Err(e);
         }

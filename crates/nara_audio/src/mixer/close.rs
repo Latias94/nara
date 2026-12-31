@@ -62,7 +62,7 @@ impl OutputPermit {
     pub(super) fn reserve() -> Result<Self, super::AudioError> {
         retry_late_reclaim(true);
         #[cfg(not(target_family = "wasm"))]
-        prepare_worker();
+        WORKER.ensure(spawn_reclaimer)?;
         Self::claim(&LATE)
     }
     fn claim(slots: &'static [Slot]) -> Result<Self, super::AudioError> {
@@ -102,27 +102,65 @@ fn reap_late() -> bool {
     empty
 }
 #[cfg(not(target_family = "wasm"))]
-static WORKER: std::sync::OnceLock<Option<std::thread::Thread>> = std::sync::OnceLock::new();
+static WORKER: Reclaimer = Reclaimer::new();
 #[cfg(not(target_family = "wasm"))]
-fn prepare_worker() {
-    WORKER.get_or_init(|| {
-        std::thread::Builder::new()
-            .name("nara-audio-output-reaper".into())
-            .spawn(|| {
-                loop {
-                    std::thread::park();
-                    while !reap_late() {
-                        std::thread::park_timeout(Duration::from_millis(10));
-                    }
+struct Reclaimer {
+    thread: std::sync::OnceLock<std::thread::Thread>,
+    startup: Mutex<()>,
+}
+#[cfg(not(target_family = "wasm"))]
+impl Reclaimer {
+    const fn new() -> Self {
+        Self {
+            thread: std::sync::OnceLock::new(),
+            startup: Mutex::new(()),
+        }
+    }
+    // Reserve only after the last output has a guaranteed asynchronous return
+    // path. Never spawn, wait or retry from an unmanaged destructor.
+    fn ensure(
+        &self,
+        mut spawn: impl FnMut() -> std::io::Result<std::thread::Thread>,
+    ) -> Result<(), super::AudioError> {
+        if self.thread.get().is_some() {
+            return Ok(());
+        }
+        let _startup = self
+            .startup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.thread.get().is_none() {
+            for delay in [0, 1, 4] {
+                if delay > 0 {
+                    std::thread::sleep(Duration::from_millis(delay));
                 }
-            })
-            .ok()
-            .map(|h| h.thread().clone())
-    });
+                if let Ok(worker) = spawn() {
+                    self.thread.set(worker).expect("serialized startup");
+                    return Ok(());
+                }
+            }
+            return Err(super::AudioError::ReclaimerUnavailable);
+        }
+        Ok(())
+    }
+}
+#[cfg(not(target_family = "wasm"))]
+fn spawn_reclaimer() -> std::io::Result<std::thread::Thread> {
+    std::thread::Builder::new()
+        .name("nara-audio-output-reaper".into())
+        .spawn(|| {
+            loop {
+                std::thread::park();
+                while !reap_late() {
+                    std::thread::park_timeout(Duration::from_millis(10));
+                }
+            }
+        })
+        .map(|h| h.thread().clone())
 }
 #[cfg(not(target_family = "wasm"))]
 fn start_late_worker() -> bool {
-    if let Some(Some(worker)) = WORKER.get() {
+    if let Some(worker) = WORKER.thread.get() {
         worker.unpark();
         true
     } else {
@@ -277,6 +315,58 @@ mod tests {
     use crate::{AudioPlugin, backend::OutputBackend};
     use nara_app::{App, RuntimeCandidateRetirementState, RuntimeClosePolicy, RuntimeInstance};
     use std::sync::Arc;
+    #[test]
+    fn reclaimer_retries_transient_failures_and_only_caches_success() {
+        let worker = Reclaimer::new();
+        assert!(
+            worker
+                .ensure(|| Err(std::io::ErrorKind::WouldBlock.into()))
+                .is_err()
+        );
+        assert!(worker.thread.get().is_none());
+        let mut attempts = 0;
+        let mut handle = None;
+        worker
+            .ensure(|| {
+                attempts += 1;
+                if attempts == 1 {
+                    return Err(std::io::ErrorKind::WouldBlock.into());
+                }
+                let spawned = std::thread::Builder::new().spawn(std::thread::park)?;
+                let thread = spawned.thread().clone();
+                handle = Some(spawned);
+                Ok(thread)
+            })
+            .unwrap();
+        assert_eq!(attempts, 2);
+        worker.ensure(|| unreachable!()).unwrap();
+        worker.thread.get().unwrap().unpark();
+        handle.unwrap().join().unwrap();
+    }
+    #[test]
+    fn standalone_music_prefetch_does_not_hold_runtime_open() {
+        let path = std::env::temp_dir().join(format!("music-close-{}.ogg", std::process::id()));
+        std::fs::write(&path, crate::stream::test_ogg::fixture()).unwrap();
+        let mut app = App::new();
+        app.add_plugin(AudioPlugin::mock()).unwrap();
+        let mixer = app.world().resource::<AudioMixer>();
+        let pump = mixer.pump.clone();
+        let stream = crate::AudioStream::from_file(&path).unwrap();
+        let n = stream.frame_count();
+        let mut standalone = crate::MusicPrefetch::from_stream(stream);
+        standalone.prime(mixer, 0..n).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while standalone.state() == crate::MusicPrefetchState::Priming {
+            assert!(Instant::now() < deadline);
+            standalone.fill().unwrap();
+            std::thread::yield_now();
+        }
+        assert!(pump.workers_pending());
+        assert!(RuntimeInstance::start(app).unwrap().finish().is_ok());
+        assert!(!pump.workers_pending());
+        assert!(standalone.fill().is_err());
+        std::fs::remove_file(path).unwrap();
+    }
     #[test]
     fn reserve_before_open_bounds_late_generations() {
         static SLOTS: [Slot; 2] = [const {

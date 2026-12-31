@@ -19,12 +19,12 @@ pub use cutscene::*;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const VIDEO: &str = include_str!(concat!(env!("OUT_DIR"), "/VIDEO.wgsl"));
 type Result<T> = std::result::Result<T, WgpuRenderError>;
-/// Every staging slot failed to remap. The current input is retained for retry.
+/// No staging slot can replace the committed image. The current input is retained for retry.
 #[derive(Debug)]
 pub struct VideoUploadExhausted;
 impl std::fmt::Display for VideoUploadExhausted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("all video upload slots failed to remap")
+        f.write_str("video upload pool exhausted")
     }
 }
 impl std::error::Error for VideoUploadExhausted {}
@@ -37,6 +37,7 @@ pub struct VideoStats {
     pub video_bind_group_creations: u64,
     pub cutscene_pipeline_creations: u64,
     pub cutscene_buffer_creations: u64,
+    pub cutscene_rect_uploads: u64,
     pub remap_failures: u64,
     pub upload_rebuilds: u64,
     pub commits: u64,
@@ -423,6 +424,27 @@ impl VideoTexture {
     pub fn stats(&self) -> VideoStats {
         self.state.borrow().stats
     }
+    /// Start another bounded remap repair cycle after the device recovers.
+    /// The current image, pending CPU frame and stream generation stay intact.
+    pub fn recover_upload_pool(&self) -> std::result::Result<(), VideoError> {
+        let mut s = self.state.borrow_mut();
+        if s.external || s.recording || s.recorded.is_some() || s.clear_recorded {
+            return Err(VideoError::InvalidState);
+        }
+        if let Some(pool) = &mut s.pool {
+            for slot in &mut pool.slots {
+                if let Some(u) = &mut slot.upload
+                    && matches!(
+                        u.status.state(),
+                        UploadState::Failed | UploadState::Retiring
+                    )
+                {
+                    u.retries = 0;
+                }
+            }
+        }
+        Ok(())
+    }
     pub fn reset(&self, g: StreamGeneration) -> std::result::Result<(), VideoError> {
         if g <= self.state.borrow().generation {
             return Err(VideoError::StaleGeneration);
@@ -624,28 +646,43 @@ impl PersistentImageProducer for VideoTexture {
         let p = s.pool.as_mut().unwrap();
         // Isolate failures before selecting a slot. Rebuild at most one staging buffer
         // per record boundary, leaving the immutable textures and bindings intact.
-        let mut failed = 0;
+        let mut healthy = false;
+        let mut can_replace = false;
         let mut newly_failed = false;
         let mut repair = None;
         for (i, slot) in p.slots.iter_mut().enumerate() {
+            // Other consumers and in-flight submissions can release a slot.
+            // The committed output is pinned until another slot replaces it.
+            let committed = c
+                .committed
+                .and_then(WgpuImageOutput::native_texture)
+                .zip(slot.output.texture())
+                .is_some_and(|(a, b)| std::ptr::eq(a, b));
             let Some(u) = slot.upload.as_mut() else {
+                can_replace |= !committed;
+                healthy = true;
                 continue;
             };
             match u.status.state() {
                 UploadState::Ready => {
+                    healthy = true;
+                    can_replace |= !committed;
                     if !u.repaired {
                         u.retries = 0
                     }
                 }
-                UploadState::Mapping => {}
+                UploadState::Mapping => {
+                    healthy = true;
+                    can_replace |= !committed;
+                }
                 UploadState::Failed => {
                     newly_failed = true;
                     s.stats.remap_failures += 1;
                     u.status.set(UploadState::Retiring);
-                    failed += 1;
+                    can_replace |= !committed && u.retries < 2;
                 }
                 UploadState::Retiring => {
-                    failed += 1;
+                    can_replace |= !committed && u.retries < 2;
                     if u.retries < 2 && Arc::strong_count(&slot.output) == 1 {
                         repair = Some(i);
                     }
@@ -654,7 +691,7 @@ impl PersistentImageProducer for VideoTexture {
         }
         // Report exhaustion once on the failing boundary. A subsequent retry may
         // repair one retired slot without resetting the device or the video clock.
-        if failed == s.count && (newly_failed || repair.is_none()) {
+        if !can_replace || (newly_failed && !healthy) {
             return Err(WgpuRenderError::Pass(Arc::new(VideoUploadExhausted)));
         }
         if let Some(i) = repair {
@@ -818,9 +855,13 @@ fn single_remap_failure_does_not_hide_healthy_slots() {
 mod gpu_tests {
     use super::*;
 
-    #[test]
-    #[ignore = "requires a native WGPU adapter"]
-    fn failed_remap_is_skipped_then_repaired_without_rebuilding_the_pool() {
+    fn setup(
+        count: usize,
+    ) -> (
+        nara_render_host::OffscreenRunner,
+        VideoTexture,
+        VideoStreamConfig,
+    ) {
         use nara_render_core::{Extent2d, RenderImagePacket, RenderImageTargets, RenderPlugin};
         use nara_render_host::OffscreenRunner;
         let gpu = GpuContext::request(
@@ -838,7 +879,7 @@ mod gpu_tests {
             codec_private: vec![],
         };
         let texture =
-            VideoTexture::new(c.clone(), c.coded_size, StreamGeneration(1), 3, false).unwrap();
+            VideoTexture::new(c.clone(), c.coded_size, StreamGeneration(1), count, false).unwrap();
         let extent = Extent2d::new(32, 32).unwrap();
         let mut builder =
             OffscreenRunner::builder(gpu, Default::default(), extent, Default::default()).unwrap();
@@ -855,7 +896,96 @@ mod gpu_tests {
             .register_image_producer(texture.image(), texture.clone())
             .unwrap();
         world.insert_non_send(passes);
-        let mut runner = builder.start().unwrap();
+        (builder.start().unwrap(), texture, c)
+    }
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn double_buffer_exhaustion_recovers_the_pending_frame_exactly_once() {
+        let (mut runner, texture, c) = setup(2);
+        let step = std::time::Duration::ZERO;
+        // Alternate A and B. Fail A's original map and both repaired maps.
+        for i in 0..6 {
+            texture.submit(test_pattern(&c, i).unwrap()).unwrap();
+            let frame = runner.step(step).unwrap();
+            runner.readback_target(&frame, texture.image()).unwrap();
+            assert_eq!(texture.stats().commits, u64::from(i) + 1);
+            if i % 2 == 0 {
+                let state = texture.state.borrow();
+                let a = state.pool.as_ref().unwrap().slots[0]
+                    .upload
+                    .as_ref()
+                    .unwrap();
+                a.status.set(UploadState::Mapping);
+                a.status.complete(false);
+            }
+        }
+        assert_eq!(texture.stats().upload_rebuilds, 2);
+        let pending = test_pattern(&c, 6).unwrap();
+        let pts = pending.pts;
+        texture.submit(pending).unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                runner.step(step).err().unwrap().to_string(),
+                VideoUploadExhausted.to_string()
+            );
+            assert_eq!(texture.stats().commits, 6);
+        }
+        texture.recover_upload_pool().unwrap();
+        assert_eq!(texture.state.borrow().generation, StreamGeneration(1));
+        assert!(matches!(&texture.state.borrow().input,Some(Input::Cpu(f)) if f.pts == pts));
+        for _ in 0..2 {
+            let out = runner.step(step).unwrap();
+            runner.readback_target(&out, texture.image()).unwrap();
+            assert_eq!(texture.stats().commits, 7);
+        }
+        assert_eq!(texture.stats().upload_rebuilds, 3);
+        assert!(texture.state.borrow().input.is_none());
+    }
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn all_remap_retries_exhausted_can_start_a_new_repair_cycle() {
+        let (mut runner, texture, c) = setup(2);
+        let step = std::time::Duration::ZERO;
+        for i in 0..6 {
+            texture.submit(test_pattern(&c, i).unwrap()).unwrap();
+            if i >= 2 {
+                assert_eq!(
+                    runner.step(step).err().unwrap().to_string(),
+                    VideoUploadExhausted.to_string()
+                );
+            }
+            let frame = runner.step(step).unwrap();
+            runner.readback_target(&frame, texture.image()).unwrap();
+            assert_eq!(texture.stats().commits, u64::from(i) + 1);
+            let state = texture.state.borrow();
+            let pool = state.pool.as_ref().unwrap();
+            let committed = &pool.slots[1 - pool.cursor];
+            let status = &committed.upload.as_ref().unwrap().status;
+            status.set(UploadState::Mapping);
+            status.complete(false);
+        }
+        assert_eq!(texture.stats().upload_rebuilds, 4);
+        texture.submit(test_pattern(&c, 6).unwrap()).unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                runner.step(step).err().unwrap().to_string(),
+                VideoUploadExhausted.to_string()
+            );
+            assert_eq!(texture.stats().commits, 6);
+        }
+        texture.recover_upload_pool().unwrap();
+        for _ in 0..2 {
+            let frame = runner.step(step).unwrap();
+            runner.readback_target(&frame, texture.image()).unwrap();
+            assert_eq!(texture.stats().commits, 7);
+        }
+        assert_eq!(texture.stats().upload_rebuilds, 5);
+        assert_eq!(texture.stats().video_pipeline_creations, 1);
+    }
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn failed_remap_is_skipped_then_repaired_without_rebuilding_the_pool() {
+        let (mut runner, texture, c) = setup(3);
         for i in 0..4 {
             if i == 1 {
                 let state = texture.state.borrow();

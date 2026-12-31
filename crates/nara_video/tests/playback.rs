@@ -317,7 +317,7 @@ fn lossless_and_truncated() {
     for format in [PixelFormat::Rgba8, PixelFormat::I420, PixelFormat::Nv12] {
         let c = VideoStreamConfig { format, ..config() };
         let f = test_pattern(&c, 2).unwrap();
-        let mut b = IntraVideoDecoder::encode(&f).unwrap();
+        let b = IntraVideoDecoder::encode(&f).unwrap();
         let decode = |b: &[u8]| IntraVideoDecoder::decode(&c, StreamGeneration(1), b);
         let d = decode(&b).unwrap();
         let (FrameStorage::Cpu(a), FrameStorage::Cpu(z)) = (f.storage, d.storage) else {
@@ -326,10 +326,12 @@ fn lossless_and_truncated() {
         for (x, y) in a.0.iter().zip(z.0) {
             assert_eq!(x.bytes, y.bytes)
         }
-        b.pop();
-        assert!(decode(&b).is_err());
-        b[28..30].fill(255);
-        assert!(decode(&b).is_err());
+        assert!(decode(&b[..b.len() - 1]).is_err());
+        for field in [56..58, 28..32, 52..56] {
+            let mut damaged = b.clone();
+            damaged[field.clone()].fill(255);
+            assert!(decode(&damaged).is_err(), "field {field:?}");
+        }
     }
 }
 
@@ -756,20 +758,88 @@ fn intra_preserves_presentation_geometry() {
 
 #[test]
 fn fractional_frame_spans_keep_the_exact_adjacent_boundary() {
-    let mut p = VideoPlayer::new(MockVideoDecoder::default(), Default::default());
-    let g = p.open(config()).unwrap();
-    p.play().unwrap();
-    let mut clock = MediaClock::new(MediaClockMode::Monotonic, g, 0, MediaTime(0));
     let step = Duration::from_nanos(16_666_667);
-    for i in 1..=120 {
-        let time = clock.advance(step, step, None).unwrap();
-        for j in p.buffered()..2 {
-            let mut f = packet(g, time.0 + j as i64 * step.as_micros() as i64);
-            f.duration = step;
-            p.enqueue(f).unwrap();
+    for truncated in [false, true] {
+        let mut p = VideoPlayer::new(MockVideoDecoder::default(), Default::default());
+        let g = p.open(config()).unwrap();
+        p.play().unwrap();
+        let mut clock = MediaClock::new(MediaClockMode::Monotonic, g, 0, MediaTime(0));
+        for i in 1..=120 {
+            let time = clock.advance(step, step, None).unwrap();
+            for j in p.buffered()..2 {
+                let pts = if truncated {
+                    time.0 + j as i64 * step.as_micros() as i64
+                } else {
+                    (step * (i + j as u32)).as_micros() as i64
+                };
+                let mut f = packet(g, pts);
+                f.duration = step;
+                p.enqueue(f).unwrap();
+            }
+            p.pump().unwrap();
+            let f = p.present(&mut clock, Duration::ZERO).unwrap().unwrap();
+            if truncated {
+                assert_eq!(f.pts, MediaTime((step.as_micros() * u128::from(i)) as i64));
+            } else {
+                assert_eq!(f.pts, MediaTime((step * i).as_micros() as i64));
+            }
+            assert_eq!(f.pts, time);
+            assert_eq!(clock.position, MediaTime((step * i).as_micros() as i64));
         }
-        p.pump().unwrap();
-        let f = p.present(&mut clock, Duration::ZERO).unwrap().unwrap();
-        assert_eq!(f.pts, MediaTime((step * i).as_micros() as i64));
     }
+}
+
+#[test]
+fn fractional_loop_deadlines_are_exact_to_one_nanosecond() {
+    for step in [
+        Duration::from_nanos(16_666_667),
+        Duration::from_nanos(8_333_333),
+    ] {
+        for count in [1, 3] {
+            let mut p = VideoPlayer::new(MockVideoDecoder::default(), Default::default());
+            let g = p.open(config()).unwrap();
+            p.play().unwrap();
+            p.loop_start = Some(MediaTime(0));
+            let mut clock = MediaClock::new(MediaClockMode::Monotonic, g, 0, MediaTime(0));
+            for i in 0..count {
+                let mut f = packet(g, (step * i).as_micros() as i64);
+                f.duration = step;
+                assert!(matches!(p.enqueue(f), Ok(EnqueueResult::Accepted)));
+            }
+            p.end_of_stream(g).unwrap();
+            for i in 0..count {
+                p.pump().unwrap();
+                let frame = p.present(&mut clock, Duration::ZERO).unwrap().unwrap();
+                assert_eq!(frame.pts, MediaTime((step * i).as_micros() as i64));
+                if i + 1 < count {
+                    clock.advance(step, step, None);
+                }
+            }
+            p.pump().unwrap();
+            let ns = Duration::from_nanos(1);
+            for delta in [step - ns, ns] {
+                clock.advance(delta, delta, None);
+                assert!(p.present(&mut clock, Duration::ZERO).unwrap().is_none());
+                assert_eq!(p.generation() == g, delta != ns);
+            }
+        }
+    }
+}
+#[cfg(feature = "reference-codec")]
+#[test]
+fn intra_checks_expanded_planes_even_when_chroma_is_shared() {
+    let plane = |stride, rows| Plane {
+        bytes: vec![0; stride * rows].into(),
+        offset: 0,
+        stride,
+        row_bytes: stride,
+        rows,
+    };
+    let uv = plane(4096, 4608);
+    let mut f = test_pattern(&config(), 0).unwrap();
+    f.coded_size = [8192, 9216];
+    f.pixel_format = PixelFormat::I420;
+    f.storage = FrameStorage::Cpu(CpuPlanes(vec![plane(8192, 9216), uv.clone(), uv]));
+    assert_eq!(f.validate(), Ok(90 << 20));
+    assert_eq!(IntraVideoDecoder::encode(&f), Err(VideoError::Budget));
 }

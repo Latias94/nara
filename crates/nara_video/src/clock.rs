@@ -47,8 +47,9 @@ pub struct MediaClock {
     audio_epoch: u64,
     audio_ready: bool,
     remainder_ns: u32,
-    displayed_until: Option<MediaTime>,
-    next_boundary: Option<(MediaTime, MediaTime)>,
+    displayed_until: Option<i128>,
+    // Predicted host boundary and the actual queued media timestamp.
+    next_presentation: Option<(i128, MediaTime)>,
     large: Option<(Duration, Duration, u32, bool)>,
 }
 impl MediaClock {
@@ -69,10 +70,12 @@ impl MediaClock {
             audio_ready: false,
             remainder_ns: 0,
             displayed_until: None,
-            next_boundary: None,
+            next_presentation: None,
             large: None,
         }
     }
+    /// Advance the precise clock. At an exact frame boundary, return the queued
+    /// media timestamp for scheduling. The accumulated time stays in position.
     pub fn advance(
         &mut self,
         elapsed: Duration,
@@ -90,15 +93,11 @@ impl MediaClock {
                     self.large = None;
                     return None;
                 };
-                self.position = MediaTime(
-                    i64::try_from(
-                        s.source_position
-                            .saturating_sub(s.output_latency.unwrap_or_default())
-                            .as_micros(),
-                    )
-                    .ok()?,
-                );
-                self.remainder_ns = 0;
+                let audible = s
+                    .source_position
+                    .saturating_sub(s.output_latency.unwrap_or_default());
+                self.position = MediaTime(i64::try_from(audible.as_micros()).ok()?);
+                self.remainder_ns = audible.subsec_nanos() % 1000;
                 self.audio_ready = true;
                 return Some(self.position);
             }
@@ -111,40 +110,54 @@ impl MediaClock {
             .0
             .saturating_add(i64::try_from(nanos / 1000).ok()?);
         self.remainder_ns = (nanos % 1000) as u32;
+        if let Some((at, pts)) = self.next_presentation
+            && self.position_ns() == at
+        {
+            return Some(pts);
+        }
         Some(self.position)
     }
-    /// Adjacent packets can encode the next PTS by truncating a fractional
-    /// frame span. Restore its carry only at the exact predicted clock boundary.
-    pub(crate) fn presentation_pts(&self, pts: MediaTime) -> MediaTime {
-        match self.next_boundary {
-            Some((truncated, exact)) if pts == truncated && exact == self.position => exact,
-            _ => pts,
-        }
+    pub(crate) fn position_ns(&self) -> i128 {
+        i128::from(self.position.0) * 1000 + i128::from(self.remainder_ns)
     }
-    pub(crate) fn displayed(&mut self, pts: MediaTime, duration: Duration) {
-        self.next_boundary = None;
-        if pts == self.position && self.mode != MediaClockMode::AudioMaster {
-            let span = duration.as_nanos();
-            let end =
-                |us: u128| MediaTime(pts.0.saturating_add(i64::try_from(us).unwrap_or(i64::MAX)));
-            self.next_boundary = Some((
-                end(span / 1000),
-                end((span + u128::from(self.remainder_ns)) / 1000),
-            ));
-        }
-        let span = i64::try_from(duration.as_nanos().div_ceil(1000)).unwrap_or(i64::MAX);
-        self.displayed_until = Some(MediaTime(pts.0.saturating_add(span)));
+    pub(crate) fn displayed(
+        &mut self,
+        pts: MediaTime,
+        duration: Duration,
+        next: Option<MediaTime>,
+    ) -> i128 {
+        // Carry only the phase of contiguous spans. Preserve the original
+        // packet timestamp even when presentation straddles a microsecond.
+        let media_start = i128::from(pts.0) * 1000;
+        let span = duration.as_nanos() as i128;
+        let contiguous = self
+            .next_presentation
+            .is_some_and(|(_, expected)| expected == pts);
+        let start = self
+            .displayed_until
+            .filter(|end| contiguous || end.abs_diff(media_start) < 1000)
+            .unwrap_or(media_start);
+        let end = start + span;
+        self.next_presentation = next
+            .filter(|next| {
+                let delta = (i128::from(next.0) - i128::from(pts.0)) * 1000;
+                delta > 0 && delta.abs_diff(span) < 1000
+            })
+            .map(|next| (self.position_ns() + span, next));
+        self.displayed_until = Some(end);
         self.large = None;
-    }
-    pub(crate) fn deadline(&self) -> Option<MediaTime> {
-        self.displayed_until
+        end
     }
     pub fn decide(&mut self, pts: MediaTime, duration: Duration, now: Duration) -> SyncAction {
         if self.mode == MediaClockMode::AudioMaster && !self.audio_ready {
             return SyncAction::Hold;
         }
         let d = pts.0.saturating_sub(self.position.0);
-        if d > 20_000 && self.displayed_until.is_some_and(|end| self.position < end) {
+        if d > 20_000
+            && self
+                .displayed_until
+                .is_some_and(|end| self.position_ns() < end)
+        {
             self.large = None;
             return SyncAction::Hold;
         }

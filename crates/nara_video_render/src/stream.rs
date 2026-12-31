@@ -102,7 +102,10 @@ impl VideoStream {
                         pts_us: cue.pts_us,
                     })
                     .map_err(StreamError::Container)?;
-            } else if target.0 != 0 && !index.cues.iter().any(|c| c.track_number == self.track) {
+            } else if target.0 != 0
+                && !player.recovering_from_pressure()
+                && !index.cues.iter().any(|c| c.track_number == self.track)
+            {
                 return Err(StreamError::NonSeekable { track: self.track });
             }
             self.initialized = true;

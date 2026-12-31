@@ -31,6 +31,7 @@ impl Drop for Opening<'_> {
 const PCM_CAPACITY: usize = 16384;
 #[derive(Default)]
 struct Progress {
+    failed: std::sync::atomic::AtomicBool,
     phase: AtomicU64,
     missing: AtomicU64,
     resync: AtomicU64,
@@ -38,6 +39,8 @@ struct Progress {
 /// Control-side decoder. Each preparation has its own PCM channel so a cancelled
 /// seek cannot deliver stale samples into its replacement.
 pub struct MusicPrefetch {
+    order: u64,
+    failure: Option<Arc<AudioStreamError>>,
     state: State,
     prime_frames: usize,
     fill_frames: usize,
@@ -58,6 +61,8 @@ impl MusicPrefetch {
     pub fn with_profile(profile: crate::AudioRuntimeProfile) -> Self {
         let (tx, rx) = rtrb::RingBuffer::new(PCM_CAPACITY);
         Self {
+            order: 0,
+            failure: None,
             state: State::Requested,
             prime_frames: profile.music_prime_frames.clamp(1, PCM_CAPACITY),
             fill_frames: profile.music_fill_frames.clamp(1, PCM_CAPACITY),
@@ -115,6 +120,7 @@ impl MusicPrefetch {
             self.tx = Mutex::new(tx);
             self.rx = Some(Mutex::new(rx));
             self.progress = Default::default();
+            self.failure = None;
             self.stream = None;
             self.cursor = 0;
         }
@@ -192,12 +198,17 @@ impl MusicPrefetch {
         checked
     }
     pub fn fill(&mut self) -> Result<(), AudioStreamError> {
-        let result = self.fill_up_to(self.fill_frames);
-        if result.is_err() {
+        if let Some(error) = &self.failure {
+            return Err(AudioStreamError::PrefetchFailed(error.clone()));
+        }
+        self.fill_up_to(self.fill_frames).map_err(|error| {
+            let error = Arc::new(error);
+            self.failure = Some(error.clone());
+            self.progress.failed.store(true, Ordering::Release);
             self.retire();
             self.state = State::Failed;
-        }
-        result
+            AudioStreamError::PrefetchFailed(error)
+        })
     }
     fn fill_up_to(&mut self, limit: usize) -> Result<(), AudioStreamError> {
         let Some(decoder) = &mut self.decoder else {
@@ -226,6 +237,18 @@ impl MusicPrefetch {
         }
         Ok(())
     }
+    pub(super) fn order(&self) -> u64 {
+        self.order
+    }
+    pub(super) fn restart(self) -> Self {
+        Self {
+            state: State::Seeking,
+            stream: self.stream,
+            prime_frames: self.prime_frames,
+            fill_frames: self.fill_frames,
+            ..Self::default()
+        }
+    }
     pub(super) fn abandoned(&mut self) -> bool {
         self.tx.get_mut().map_or(true, |tx| tx.is_abandoned())
     }
@@ -244,6 +267,7 @@ impl MusicPrefetch {
             .is_some_and(|(_, owner, epoch)| owner.matches(output, *epoch))
     }
     pub(super) fn arm(&mut self, order: u64) -> Box<StreamStem> {
+        self.order = order;
         self.state = State::Armed;
         Box::new(StreamStem {
             order,
@@ -266,6 +290,9 @@ pub(super) struct StreamStem {
     missing: bool,
 }
 impl StreamStem {
+    pub(super) fn failed(&self) -> bool {
+        self.progress.failed.load(Ordering::Acquire)
+    }
     pub fn sample(&mut self, elapsed: u64, output_rate: u32) -> Frame {
         // Re-enter at the shared transport phase even after silence or a rate change.
         let source = |n: u64| ((n as u128 * self.rate as u128) / output_rate as u128) as u64;

@@ -36,7 +36,7 @@ pub(super) fn test_deck() -> MusicDeck {
     .unwrap()
 }
 
-fn clip(frames: &[Frame]) -> AudioClip {
+pub(super) fn clip(frames: &[Frame]) -> AudioClip {
     AudioClip::from_data(StaticSoundData {
         sample_rate: 48_000,
         frames: frames.into(),

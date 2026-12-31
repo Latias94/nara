@@ -86,10 +86,11 @@ impl PauseGate {
             nara_app::MediaPolicy::Keep as u8
         }
     }
+    pub(super) fn media_paused(&self) -> bool {
+        self.media_policy() == nara_app::MediaPolicy::Pause as u8
+    }
     pub(super) fn is_paused(&self) -> bool {
-        self.mixer.load(Ordering::Relaxed)
-            || self.path_paused()
-            || self.media_policy() == nara_app::MediaPolicy::Pause as u8
+        self.mixer.load(Ordering::Relaxed) || self.path_paused() || self.media_paused()
     }
 }
 

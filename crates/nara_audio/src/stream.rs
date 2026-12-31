@@ -88,6 +88,7 @@ impl AudioStream {
 }
 mod cooperative;
 pub(crate) use cooperative::PcmPump;
+pub(crate) use decode::Work as DecodeBudget;
 mod decode;
 #[cfg(not(target_arch = "wasm32"))]
 mod native;
@@ -526,12 +527,15 @@ pub enum AudioStreamError {
     DecoderPanicked,
     #[error("cooperative decoder yielded to the next service tick")]
     DecodeYield,
+    #[error(transparent)]
+    PrefetchFailed(Arc<AudioStreamError>),
 }
 
 impl AudioStreamError {
     pub(crate) fn rejection(&self) -> crate::VoiceDecisionReason {
         use crate::VoiceDecisionReason as R;
         match self {
+            Self::PrefetchFailed(cause) => cause.rejection(),
             Self::Io(_) => R::StreamOpenFailed,
             Self::SourceChanged => R::StreamSourceChanged,
             Self::Decode(_) | Self::DecodeYield => R::StreamDecodeFailed,
@@ -738,7 +742,9 @@ impl AudioMixer {
     }
 
     /// Starts a mixer-owned stream on the BGM bus and fades out the previous mixer-owned stream.
-    /// A zero duration switches immediately. A failure to start leaves the current music playing.
+    /// A zero duration switches as soon as PCM is verified. A yielded decoder
+    /// resumes on the host pump and commits on the next mixer control update.
+    /// A failure to start leaves the current music playing.
     pub fn crossfade_bgm(
         &mut self,
         stream: &AudioStream,
@@ -771,18 +777,66 @@ impl AudioMixer {
             return Ok(());
         }
         resolved.fade_in = duration;
-        let settings = resolved;
+        self.cancel_bgm_preparation();
+        self.bgm_error = None;
+        let id = &AudioBusId::BGM;
+        let (input, lease) =
+            if cfg!(not(target_arch = "wasm32")) && self.output() == AudioOutput::Device {
+                (StreamInput::Open(stream.clone()), None)
+            } else {
+                let lease = self.reserve_music_decoder()?;
+                let mut pump = self.pump.clone();
+                pump.reservation = Some(lease.clone());
+                let (sound, handle) = open_decoder(stream)
+                    .and_then(|decoder| {
+                        StreamSoundData::new(decoder, resolved.clone(), (self.output(), pump))
+                            .into_sound()
+                    })
+                    .inspect_err(|e| self.rejected(id, e.rejection()))?;
+                (StreamInput::Ready(stream.info, sound, handle), Some(lease))
+            };
+        self.start_bgm(PreparingBgm {
+            input,
+            settings: resolved,
+            lease,
+            epoch: self.audio_epoch(),
+        })
+    }
+    /// Cancel a yielded crossfade without stopping the active song.
+    pub fn cancel_bgm_preparation(&mut self) {
+        self.preparing_bgm = None;
+    }
+    /// Terminal error from a deferred crossfade, retained until the next request.
+    pub fn bgm_preparation_error(&self) -> Option<&AudioError> {
+        self.bgm_error.as_ref()
+    }
+    pub(crate) fn service_bgm(&mut self) {
+        if let Some(candidate) = self.preparing_bgm.take() {
+            self.bgm_error = self.start_bgm(candidate.into_inner().unwrap()).err();
+        }
+    }
+    fn start_bgm(&mut self, mut candidate: PreparingBgm) -> Result<(), AudioError> {
+        if candidate.epoch != self.audio_epoch() {
+            return Err(AudioError::OutputChanged);
+        }
+        if !candidate.input.ready()? {
+            self.preparing_bgm = Some(Mutex::new(candidate));
+            return Ok(());
+        }
+        let PreparingBgm {
+            input,
+            settings,
+            lease,
+            ..
+        } = candidate;
+        let duration = settings.fade_in;
         let id = &AudioBusId::BGM;
         let output = (self.output(), self.pump.clone());
         let gain = settings.volume * self.voice_route(id).map_or(0., |(_, g)| g);
         let route = self.sound_bus(id)?;
-        let incoming = start_stream(
-            StreamInput::Open(stream.clone()),
-            id,
-            settings,
-            output,
-            |data| route.play_stream(data, gain),
-        )?;
+        let incoming = start_stream(input, id, settings, output, |data| {
+            route.play_reserved_stream(data, gain, lease)
+        })?;
         if let Some(mut outgoing) = self.bgm.replace(incoming) {
             outgoing.stop_with(Tween {
                 easing: kira::Easing::InPowi(4),
@@ -803,6 +857,20 @@ impl AudioMixer {
     }
 }
 
+pub(crate) struct PreparingBgm {
+    epoch: crate::AudioEpoch,
+    input: StreamInput,
+    settings: StreamSettings,
+    lease: Option<Arc<()>>,
+}
+impl StreamInput {
+    fn ready(&mut self) -> Result<bool, AudioStreamError> {
+        match self {
+            Self::Open(_) => Ok(true),
+            Self::Ready(_, _, handle) => handle.ready(),
+        }
+    }
+}
 enum StreamInput {
     Open(AudioStream),
     Ready(StreamInfo, Box<dyn Sound>, StreamSoundHandle),
@@ -841,7 +909,12 @@ impl SoundData for StreamSoundData {
         match self {
             Self::Prepared(sound, handle) => Ok((sound, handle)),
             Self::Open(stream, settings, output) => {
-                Self::new(open_decoder(&stream)?, settings, output).into_sound()
+                let (sound, mut handle) =
+                    Self::new(open_decoder(&stream)?, settings, output).into_sound()?;
+                if !handle.ready()? {
+                    return Err(AudioStreamError::DecodeYield);
+                }
+                Ok((sound, handle))
             }
             Self::Cooperative(data) => data.into_sound(),
             #[cfg(not(target_arch = "wasm32"))]
