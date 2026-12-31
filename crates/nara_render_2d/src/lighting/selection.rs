@@ -52,6 +52,53 @@ type Bounds = (Vec2, Vec2);
 type LocalRank = (bool, f64, f32);
 type RankedLocal<'a> = (LocalRank, LocalLight, &'a SelectedLocalLight2d);
 
+// Directional priority is view-independent. Rank once at capture so every view
+// (including the smaller raster budget) selects a prefix of the same order.
+#[derive(Default)]
+pub(super) struct RankedDirectionals(Vec<super::LightSource<SelectedDirectionalLight2d>>);
+
+impl RankedDirectionals {
+    pub(super) fn new(mut sources: Vec<super::LightSource<SelectedDirectionalLight2d>>) -> Self {
+        sources.sort_unstable_by(|a, b| {
+            b.value
+                .light
+                .radiance
+                .max_element()
+                .total_cmp(&a.value.light.radiance.max_element())
+                .then_with(|| a.entity.to_bits().cmp(&b.entity.to_bits()))
+        });
+        Self(sources)
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(super) fn casts_shadows(&self) -> bool {
+        self.0.iter().any(|source| source.value.light.casts_shadows)
+    }
+
+    fn select(
+        &self,
+        layers: RenderLayers,
+        stats: &mut LightingBudgetCount2d,
+    ) -> Vec<SelectedDirectionalLight2d> {
+        let mut visible = self
+            .0
+            .iter()
+            .filter(|source| layers.intersects(source.layers));
+        let selected: Vec<_> = visible
+            .by_ref()
+            .take(MAX_DIRECTIONAL_LIGHTS_2D)
+            .map(|source| source.value)
+            .collect();
+        stats.applied = selected.len();
+        stats.submitted = stats.applied + visible.count();
+        selected
+    }
+}
+
 impl LightingSources {
     pub(super) fn select(
         &self,
@@ -100,18 +147,9 @@ impl LightingSources {
             });
             locals.push((rank, light, &source.value));
         }
-        let mut directionals = Vec::new();
-        for source in self
+        let directionals = self
             .directional
-            .iter()
-            .filter(|source| layers.intersects(source.layers))
-        {
-            stats.directional_lights.submitted += 1;
-            if directionals.len() < MAX_DIRECTIONAL_LIGHTS_2D {
-                directionals.push(source.value);
-            }
-        }
-        stats.directional_lights.applied = directionals.len();
+            .select(layers, &mut stats.directional_lights);
         if !gi.enabled
             && locals.is_empty()
             && directionals.is_empty()
@@ -280,6 +318,7 @@ impl LightingSources {
                     }
                 })
                 .collect();
+            let mut directionals = directionals;
             for (source, shadow) in directionals.iter_mut().zip(&shadows.directionals) {
                 source.uses_shadow_field = shadow.as_ref().is_some_and(|(mask, sweep)| {
                     can_use_field(

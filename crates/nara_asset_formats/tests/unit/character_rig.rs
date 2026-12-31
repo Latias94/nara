@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use nara_core::EntityUuid;
+use nara_core::{EntityUuid, wire::WireError};
 use uuid::Uuid;
 
 use super::*;

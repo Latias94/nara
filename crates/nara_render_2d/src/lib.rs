@@ -2,6 +2,22 @@
 //!
 //! The `runtime` feature enables camera extraction and plugins.
 
+/// Disposable renderer state has no valid partial result after a failed update.
+/// Detach it under the lock and release its allocations outside the critical section.
+#[cfg(feature = "sprite-render")]
+fn lock_or_reset<T: Default>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    loop {
+        let mut guard = match mutex.lock() {
+            Ok(guard) => return guard,
+            Err(error) => error.into_inner(),
+        };
+        let retired = std::mem::take(&mut *guard);
+        mutex.clear_poison();
+        drop(guard);
+        drop(retired);
+    }
+}
+
 // build.rs consumes the shared shader directory through Cargo links metadata.
 use nara_render_shaders as _;
 

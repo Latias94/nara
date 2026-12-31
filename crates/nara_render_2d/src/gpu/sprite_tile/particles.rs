@@ -1,4 +1,5 @@
 use std::{
+    cell::RefCell,
     collections::{HashMap, hash_map::Entry},
     future::Future,
     sync::{self, Arc, Mutex, MutexGuard, Weak as OwnerRef},
@@ -75,16 +76,16 @@ fn rebase_emitters(
     for owner in extraction
         .devices
         .get_mut()
-        .expect("particle owners poisoned")
         .iter()
         .filter_map(OwnerRef::upgrade)
     {
-        for (&entity, slot) in &mut owner.lock().expect("particle state poisoned").residents {
-            if !slot.local_space {
-                rebase(
-                    entity,
-                    &mut slot.value.playback.lock().expect("particle state poisoned"),
-                );
+        if let Ok(device) = owner.lock() {
+            for (&entity, slot) in &device.residents {
+                if !slot.local_space
+                    && let Ok(mut playback) = slot.value.playback.lock()
+                {
+                    rebase(entity, &mut playback);
+                }
             }
         }
     }
@@ -96,7 +97,7 @@ type EmitterSlots<T> = HashMap<Entity, EmitterSlot<T>>;
 
 #[derive(Default)]
 struct ParticleExtraction {
-    devices: Mutex<Vec<OwnerRef<Mutex<DeviceParticles>>>>,
+    devices: RefCell<Vec<OwnerRef<Mutex<DeviceParticles>>>>,
     startup: EmitterSlots<Playback>,
     last_frame: Option<u64>,
 }
@@ -112,7 +113,9 @@ impl ParticleDevice {
         };
         if self.0.as_ref().is_some_and(|(id, owner)| {
             *id == world.id()
-                && owner.lock().expect("particle state poisoned").gpu.epoch() == gpu.epoch()
+                && owner
+                    .lock()
+                    .is_ok_and(|device| device.gpu.epoch() == gpu.epoch())
         }) {
             return;
         }
@@ -130,18 +133,22 @@ impl ParticleDevice {
                 &gpu.device().limits(),
             ),
         }));
-        extraction
-            .devices
-            .lock()
-            .expect("particle state poisoned")
-            .push(Arc::downgrade(&owner));
+        // Only the non-send extraction resource owns the weak registry.
+        let Ok(mut devices) = extraction.devices.try_borrow_mut() else {
+            self.0 = None;
+            return;
+        };
+        devices.push(Arc::downgrade(&owner));
+        drop(devices);
         self.0 = Some((world.id(), owner));
     }
 
     pub(super) fn prepared(&self) -> Option<MutexGuard<'_, DeviceParticles>> {
         self.0
             .as_ref()
-            .map(|(_, owner)| owner.lock().expect("particle state poisoned"))
+            // An interrupted GPU job cannot be resumed. Attach replaces this owner
+            // at the next extraction boundary, leaving old packets isolated.
+            .and_then(|(_, owner)| owner.lock().ok())
     }
 }
 
@@ -200,6 +207,16 @@ impl<T: Default> EmitterSlot<T> {
 struct Resident {
     playback: EmitterPlayback,
     ready: Option<Job<Arc<EmitterGpu>>>,
+}
+
+impl Resident {
+    fn recover_playback(&mut self) {
+        // Retire the poisoned timeline together with its GPU buffers. Old frame
+        // completions still point to the discarded timeline.
+        if self.playback.is_poisoned() {
+            *self = Self::default();
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -269,17 +286,17 @@ fn prepare_emitters(
             }
         }
     }
-    let devices = devices.get_mut().expect("particle owners poisoned");
-    devices.retain(|owner| owner.strong_count() != 0);
+    let devices = devices.get_mut();
+    devices.retain(|weak| weak.upgrade().is_some_and(|owner| !owner.is_poisoned()));
     // Removing an emitter or its playback releases storage even when the entity is reused.
     for entity in removed_emitters.read().chain(removed_playbacks.read()) {
         startup.remove(&entity);
         for owner in devices.iter().filter_map(OwnerRef::upgrade) {
-            owner
+            let removed = owner
                 .lock()
-                .expect("particle state poisoned")
-                .residents
-                .remove(&entity);
+                .ok()
+                .and_then(|mut device| device.residents.remove(&entity));
+            drop(removed);
         }
     }
     startup.retain(|_, slot| slot.generation.strong_count() != 0);
@@ -301,14 +318,16 @@ fn prepare_emitters(
         }
     } else {
         for owner in devices.iter().filter_map(OwnerRef::upgrade) {
-            owner.lock().expect("particle state poisoned").prepare(
-                &emitters,
-                &assets,
-                &orders,
-                startup,
-                (step, origin),
-                &bursts,
-            );
+            if let Ok(mut device) = owner.lock() {
+                device.prepare(
+                    &emitters,
+                    &assets,
+                    &orders,
+                    startup,
+                    (step, origin),
+                    &bursts,
+                );
+            }
         }
         startup.clear();
     }
@@ -370,25 +389,24 @@ impl DeviceParticles {
                 settings,
                 state,
                 |resident| {
-                    resident
-                        .playback
-                        .lock()
-                        .expect("particle state poisoned")
-                        .restart()
+                    if let Ok(mut playback) = resident.playback.lock() {
+                        playback.restart();
+                    }
                 },
             );
+            slot.recover_playback();
             let projected = crate::finite_xy_affine(global);
             let spawn_pose = projected.filter(|&affine| crate::xy_has_area(affine));
             if let Some(time) = step.filter(|_| state.is_playing()) {
-                slot.playback
-                    .lock()
-                    .expect("particle state poisoned")
-                    .enqueue(
-                        (time, origin),
-                        settings,
-                        spawn_pose,
-                        bursts.get(&entity).copied().unwrap_or(0),
-                    );
+                let Ok(mut playback) = slot.playback.lock() else {
+                    continue;
+                };
+                playback.enqueue(
+                    (time, origin),
+                    settings,
+                    spawn_pose,
+                    bursts.get(&entity).copied().unwrap_or(0),
+                );
             }
             let Some(shaders) = shaders.get_or_init(|| {
                 let shaders = self
@@ -503,9 +521,9 @@ impl<T> Job<T> {
 }
 
 #[derive(Default)]
-pub(super) struct SimulationFrame<P = SharedPlayback> {
+pub(super) struct SimulationFrame {
     target: Option<(RenderTarget, RenderPresentationStamp)>,
-    advanced: Vec<(P, RecordedSteps)>,
+    advanced: Vec<(EmitterPlayback, RecordedSteps)>,
     uniforms: Vec<SimulationParams>,
 }
 
@@ -523,18 +541,19 @@ impl SimulationFrame {
         for emitter in emitters {
             let resident = &emitter.gpu;
             self.uniforms.clear();
-            let Some(recorded) = emitter
-                .playback
-                .lock()
-                .expect("particle state poisoned")
-                .plan(
+            let recorded = {
+                let Ok(playback) = emitter.playback.lock() else {
+                    return Err(WgpuRenderError::InvalidTarget(
+                        "invalid 2D particle playback",
+                    ));
+                };
+                playback.plan(
                     emitter.playing.then_some(time.frame),
                     emitter.origin,
                     &mut self.uniforms,
                 )
-            else {
-                continue;
             };
+            let Some(recorded) = recorded else { continue };
             // Claim the target before any fallible encoding so a discarded encoder rolls back
             // earlier emitters too.
             self.target = Some(super::pick_key(ctx.frame));
@@ -568,42 +587,11 @@ impl SimulationFrame {
                 }
             }
             self.advanced
-                .push((SharedPlayback(Arc::clone(&emitter.playback)), recorded));
+                .push((Arc::clone(&emitter.playback), recorded));
         }
         Ok(())
     }
-}
 
-#[derive(Default)]
-pub(super) struct SharedPlayback(EmitterPlayback);
-
-pub(super) trait CommitPlayback {
-    type Steps;
-    fn commit_steps(&self, steps: Self::Steps);
-}
-
-impl CommitPlayback for SharedPlayback {
-    type Steps = PlaybackUpdate;
-    fn commit_steps(&self, steps: PlaybackUpdate) {
-        self.0
-            .lock()
-            .expect("particle state poisoned")
-            .commit(steps.0);
-    }
-}
-
-pub(super) struct PlaybackUpdate(RecordedSteps);
-
-// The CPU-only rollback fixture uses a local playback owner.
-#[cfg(test)]
-impl<P: std::ops::Deref<Target = std::cell::RefCell<Playback>>> CommitPlayback for P {
-    type Steps = PlaybackUpdate;
-    fn commit_steps(&self, steps: PlaybackUpdate) {
-        self.borrow_mut().commit(steps.0);
-    }
-}
-
-impl<P: CommitPlayback<Steps = PlaybackUpdate>> SimulationFrame<P> {
     pub(super) fn discard_target(&mut self, frame: &RenderFramePacket) {
         if self.target == Some(super::pick_key(frame)) {
             self.finish(false);
@@ -613,7 +601,9 @@ impl<P: CommitPlayback<Steps = PlaybackUpdate>> SimulationFrame<P> {
     pub(super) fn finish(&mut self, submitted: bool) {
         if submitted {
             for (playback, recorded) in self.advanced.drain(..) {
-                playback.commit_steps(PlaybackUpdate(recorded));
+                if let Ok(mut timeline) = playback.lock() {
+                    timeline.commit(recorded);
+                }
             }
         } else {
             self.advanced.clear();

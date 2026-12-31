@@ -50,6 +50,14 @@ impl TileChunkCache {
         tileset: Option<&TileSet>,
         has_normal_map: bool,
     ) -> Arc<TilemapChunks> {
+        // Recovery can race the mutable extraction prepass. Never acknowledge
+        // or cache geometry from the previous epoch while awaiting a rebuild.
+        let mut state = map.mutation_log().snapshot();
+        let epoch = state.epoch();
+        if !map.visuals_current(epoch) {
+            self.maps.remove(&entity);
+            return Arc::default();
+        }
         let default = SpriteMaterial::default();
         let material = tileset.map_or(&default, TileSet::material);
         let atlas = tileset
@@ -78,7 +86,10 @@ impl TileChunkCache {
             has_normal_map,
             atlas: atlas.clone(),
         };
-        let previous = self.maps.get(&entity);
+        let previous = self
+            .maps
+            .get(&entity)
+            .filter(|cached| cached.epoch == epoch);
         let same_geometry = previous.is_some_and(|cached| {
             Arc::ptr_eq(&cached.instance, map.instance()) && cached.key == key
         });
@@ -86,7 +97,6 @@ impl TileChunkCache {
             && same_geometry
             && cached.cell_revision == map.cell_revision()
         {
-            let mut state = map.mutation_log().snapshot();
             if state
                 .pending(crate::tilemap::TilemapConsumer::Render)
                 .is_some()
@@ -96,6 +106,8 @@ impl TileChunkCache {
             return Arc::clone(&cached.chunks);
         }
 
+        // Recheck before publishing so expensive tessellation need not hold the log lock.
+        drop(state);
         let mut scanned = 0;
         let entries = map
             .chunk_revisions()
@@ -133,13 +145,17 @@ impl TileChunkCache {
             ..TilemapChunks::default()
         };
         chunks.reindex();
-        map.mutation_log()
-            .snapshot()
-            .commit(crate::tilemap::TilemapConsumer::Render, scanned);
+        let mut state = map.mutation_log().snapshot();
+        if state.epoch() != epoch {
+            self.maps.remove(&entity);
+            return Arc::default();
+        }
+        state.commit(crate::tilemap::TilemapConsumer::Render, scanned);
         let chunks = Arc::new(chunks);
         self.maps.insert(
             entity,
             CachedTilemap {
+                epoch,
                 instance: Arc::clone(map.instance()),
                 cell_revision: map.cell_revision(),
                 key,
@@ -152,6 +168,7 @@ impl TileChunkCache {
 
 #[derive(Debug)]
 struct CachedTilemap {
+    epoch: u64,
     instance: Arc<()>,
     cell_revision: u64,
     key: ChunkGeometryKey,

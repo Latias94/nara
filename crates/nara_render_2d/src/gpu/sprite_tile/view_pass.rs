@@ -441,22 +441,13 @@ impl RenderViewPass for SpriteTilePass {
     }
 
     fn needs_hdr(&self) -> bool {
-        self.active_target
-            .and_then(|target| self.captures.get(&target))
-            .is_some_and(|capture| {
-                capture
-                    .view_lighting
-                    .iter()
-                    .any(|lighting| lighting.hdr && lighting.snapshot.is_some())
-            })
+        self.active_capture()
+            .is_some_and(CapturedTarget2d::needs_hdr)
     }
 
     fn requires_linear_scene(&self) -> bool {
-        self.needs_hdr()
-            || self
-                .active_target
-                .and_then(|target| self.captures.get(&target))
-                .is_some_and(|capture| capture.canvas.needs_linear_scene())
+        self.active_capture()
+            .is_some_and(|capture| capture.needs_hdr() || capture.canvas.needs_linear_scene())
     }
 
     fn frame_image_reads(
@@ -503,7 +494,10 @@ impl RenderViewPass for SpriteTilePass {
     fn prepare_draw_pipelines(&mut self, gpu: &GpuContext) -> Result<(), WgpuRenderError> {
         let native = NativeScene::get(&mut self.native, gpu, self.frame);
         for (target, index, view, format) in self.planned_pipelines.get_mut().drain(..) {
-            self.captures[&target].stage_custom_pipelines(native, index, &view, format)?;
+            self.captures
+                .get(&target)
+                .ok_or(WgpuRenderError::InvalidTarget("missing 2D capture"))?
+                .stage_custom_pipelines(native, index, &view, format)?;
         }
         Ok(())
     }
@@ -558,7 +552,8 @@ impl RenderViewPass for SpriteTilePass {
             || capture.auxiliary.custom_meshes(index).next().is_some()
         {
             self.planned_pipelines
-                .borrow_mut()
+                .try_borrow_mut()
+                .map_err(|_| WgpuRenderError::InvalidTarget("reentrant 2D pipeline planning"))?
                 .push((target, index, *view, graph.format()));
         }
         let (draw_color, prior) =

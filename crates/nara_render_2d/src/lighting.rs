@@ -1,7 +1,7 @@
 //! World-space lighting for the composited 2D scene layer.
 
 #[cfg(feature = "wgpu")]
-use std::sync::{Mutex, PoisonError, Weak};
+use std::sync::{Mutex, Weak};
 use std::{cell::RefCell, sync::Arc};
 
 use nara_core::{Color, Vec2, Vec3};
@@ -146,7 +146,7 @@ struct RecordedLightingStats {
 impl LightingDiagnostics2d {
     #[must_use]
     pub fn views(&self) -> Vec<ViewLightingStats2d> {
-        let recorded = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let recorded = crate::lock_or_reset(&self.0);
         if let Some(_frame) = recorded.frame.upgrade() {
             recorded.views.clone()
         } else {
@@ -155,7 +155,7 @@ impl LightingDiagnostics2d {
     }
 
     pub(crate) fn record(&self, frame: &Arc<()>, stats: ViewLightingStats2d) {
-        let mut recorded = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut recorded = crate::lock_or_reset(&self.0);
         let frame = Arc::downgrade(frame);
         if !recorded.frame.ptr_eq(&frame) {
             recorded.frame = frame;
@@ -559,7 +559,7 @@ pub(crate) struct LightingSources {
     gi_budget: Gi2dBudget,
     ambient: Vec3,
     lights: Vec<LightSource<SelectedLocalLight2d>>,
-    directional: Vec<LightSource<SelectedDirectionalLight2d>>,
+    directional: selection::RankedDirectionals,
     occluders: Vec<LightSource<ExtractedLightOccluder2d>>,
     anchors: nara_ecs::bevy_ecs::entity::EntityHashMap<parallax::ParallaxAnchor2d>,
     #[cfg(feature = "wgpu")]
@@ -575,7 +575,7 @@ impl Default for LightingSources {
             #[cfg(feature = "wgpu")]
             gi_budget: Gi2dBudget::default(),
             lights: Vec::new(),
-            directional: Vec::new(),
+            directional: Default::default(),
             occluders: Vec::new(),
             anchors: Default::default(),
             #[cfg(feature = "wgpu")]
@@ -788,7 +788,7 @@ impl LightingExtractor2d {
                 ))
             },
         ));
-        let mut directional = capture_with_layers(
+        let directional = capture_with_layers(
             &mut self.directional,
             world,
             |sun, layers| {
@@ -805,14 +805,7 @@ impl LightingExtractor2d {
                 })
             },
         );
-        directional.sort_unstable_by(|a, b| {
-            b.value
-                .light
-                .radiance
-                .max_element()
-                .total_cmp(&a.value.light.radiance.max_element())
-                .then_with(|| a.entity.to_bits().cmp(&b.entity.to_bits()))
-        });
+        let directional = selection::RankedDirectionals::new(directional);
         if self.cameras.is_none() {
             self.cameras = QueryState::try_new(world);
         }
@@ -829,9 +822,7 @@ impl LightingExtractor2d {
             Vec::new()
         };
         let occluders = if !gi
-            && !directional
-                .iter()
-                .any(|source| source.value.light.casts_shadows)
+            && !directional.casts_shadows()
             && !lights
                 .iter()
                 .any(|light| light.value.light.influence().shadow.casts_shadows)

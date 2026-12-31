@@ -233,6 +233,38 @@ pub(crate) struct GlyphFrame {
     pub(crate) pages: Vec<Arc<AtlasPage>>,
 }
 impl GlyphFrame {
+    #[cfg(all(test, feature = "wgpu", panic = "unwind"))]
+    pub(crate) fn dynamic_pages(budget: u64, sizes: &[u64]) -> Self {
+        let images = nara_asset::Assets::<ImageAsset>::default();
+        let pages = sizes
+            .iter()
+            .enumerate()
+            .map(|(index, &bytes)| {
+                let image = nara_asset::allocate_anonymous_handle().unwrap();
+                let key = GlyphCacheKey::new(
+                    GlyphFontInstanceKey([0; 32]),
+                    index as u32,
+                    GlyphRasterLane::PixelCrisp,
+                    16.,
+                    0,
+                )
+                .unwrap();
+                Arc::new(AtlasPage {
+                    keys: vec![key],
+                    retired: Default::default(),
+                    digest: None,
+                    bytes,
+                    revision: None,
+                    image,
+                    image_revision: images.slot_revision(image),
+                })
+            })
+            .collect();
+        Self {
+            cache: Some(GlyphResidencyCache::new(budget)),
+            pages,
+        }
+    }
     pub(in crate::sprite_render) fn clear(&mut self) {
         self.cache = None;
         self.pages.clear();

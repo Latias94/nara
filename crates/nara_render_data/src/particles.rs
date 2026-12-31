@@ -208,6 +208,7 @@ impl<T> From<Vec<(f32, T)>> for LifetimeRamp<T> {
         for (t, _) in &mut stops {
             *t = normalized(*t);
         }
+        // Normalization can collapse stops. Sampling uses the first equal stop.
         stops.sort_by(|a, b| a.0.total_cmp(&b.0));
         Self(stops.into_boxed_slice())
     }
