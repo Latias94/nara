@@ -6,7 +6,7 @@ export component EditorHeader() {
             if window_macos { spacer(78dp) }
             NamedIcon(name: "nara.brand", size: 22dp, color: $Studio.accent.primary, hit: .none, a11y: .decorative)
             if 100vw >= (window_macos ? 1360dp : 1200dp) {
-                text("nara", font_size: $Studio.font.size_lg, font_weight: 700, color: $Studio.text.primary, selectable: false)
+                text("nara", truncate: true, font_size: $Studio.font.size_lg, font_weight: 700, color: $Studio.text.primary, selectable: false)
             }
             Divider()
             button(key: "project-selector", skin: ToolSkin(), w: clamp(30dp, 1fr, 154dp), bg: $Studio.surface.section, a11y_label: "Open Project") {

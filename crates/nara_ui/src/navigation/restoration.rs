@@ -65,6 +65,19 @@ impl Bookmark {
 pub(super) fn initial(doc: &UiDocument, seat: SeatId, key: &FocusKey) -> Option<NodeId> {
     let tree = doc.tree();
     let root = doc.root();
-    tree.find_unique_by_key(root, &key.item)
-        .filter(|id| tree.sequential_focus_order(root, seat).contains(id))
+    let node = tree.find_unique_by_key(root, &key.item)?;
+    let order = tree.sequential_focus_order(root, seat);
+    if order.contains(&node) {
+        return Some(node);
+    }
+    // Composite controls may delegate focus to a keyboard stop (e.g. a tab's
+    // close affordance). Respect the controller's explicit owner and seat trap.
+    match tree.focus_on_pointer(node) {
+        fret_core::FocusOnPointer::Redirect(owner)
+            if tree.is_available(node) && order.contains(&owner) =>
+        {
+            Some(owner)
+        }
+        _ => None,
+    }
 }

@@ -629,3 +629,66 @@ fn focus_explanation_survives_stale_pointer_hits_and_menu_round_trip() {
         crate::UiWhyDecisionKind::FocusGranted
     );
 }
+
+#[cfg(all(feature = "fret-authoring", any(unix, windows)))]
+#[test]
+fn app_kit_item_keys_resolve_only_for_unambiguous_initial_focus()
+-> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"@fret(1)
+import { Accordion, AccordionItem } from "@fret_ui/app/components/accordion.fret"
+import { RadioGroup } from "@fret_ui/app/components/radio_group.fret"
+import { ChoiceItem } from "@fret_ui/app/components/select.fret"
+import { Tabs, TabItem } from "@fret_ui/app/components/tabs.fret"
+const sections: List<AccordionItem> = [{ id: 1, label: "A" }]
+const options: List<ChoiceItem> = [{ id: 1, label: "A" }]
+const tabs: List<TabItem> = [{ id: 1, label: "A", closable: true }]
+export component Menu() {
+    col {
+        Accordion::<RowKey?>(items: sections)
+        RadioGroup(items: options)
+        Tabs(items: tabs)
+    }
+}"#;
+    let multiple = source
+        .replace(" }]", r#" }, { id: 2, label: "B" }]"#)
+        .replace(
+            "closable: true }, { id: 2,",
+            "closable: true }, { id: 2, closable: true,",
+        );
+    for (source, unique) in [(source, true), (multiple.as_str(), false)] {
+        let blueprint = crate::compile_fret_project_blueprint("menu.fret", |path| {
+            Ok((path == "menu.fret").then(|| source.as_bytes().to_vec()))
+        })?;
+        let mut doc = UiDocument::new(blueprint, "Menu")?;
+        doc.prepare(
+            fret_core::layout::ViewportMetrics::new([700., 500.]),
+            1.,
+            0.,
+        )?;
+        for item in ["accordion_toggle", "radio_option", "tab", "tab_close"] {
+            let key = FocusKey {
+                scope: "menu".into(),
+                item: item.into(),
+            };
+            let tree = doc.tree();
+            let node = tree.find_by_key(doc.root(), item).unwrap();
+            assert_eq!(
+                tree.find_unique_by_key(doc.root(), item),
+                unique.then_some(node),
+                "{item}"
+            );
+            let initial = restoration::initial(&doc, SeatId::PRIMARY, &key);
+            let expected = if item == "tab_close" {
+                tree.find_by_key(doc.root(), "tab").unwrap()
+            } else {
+                node
+            };
+            assert_eq!(initial, unique.then_some(expected), "{item}");
+            if unique {
+                doc.set_focus(initial);
+                assert_eq!(doc.tree().focused(), initial);
+            }
+        }
+    }
+    Ok(())
+}

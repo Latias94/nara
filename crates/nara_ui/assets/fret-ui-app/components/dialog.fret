@@ -17,7 +17,7 @@ export enum DialogPresentation { Modal, Embedded }
 export enum DialogRole { Dialog, AlertDialog }
 
 export component Dialog(
-    inout open: Bool = false,
+    inout open: Bool = state(false),
     presentation: DialogPresentation = .Modal,
     modal: Bool = true,
     role: DialogRole = .Dialog,
@@ -145,7 +145,7 @@ export component Dialog(
 }
 
 component ModalDialog(
-    inout open: Bool = false,
+    inout open: Bool = state(false),
     modal: Bool,
     role: DialogRole,
     title: String,
@@ -179,7 +179,7 @@ component ModalDialog(
             skin: AppControl,
             display: attached ? .contents : .auto,
             a11y_label: trigger_label,
-        ) as export part trigger: Skin<Paint, Typography> {
+        ) @wire(headless::Dialog::Trigger) as export part trigger: Skin<Paint, Typography> {
             on click => {
                 if !open {
                     emit self::open()
@@ -195,7 +195,7 @@ component ModalDialog(
             h: clamp(0dp, .fit, max(0px, 100vh - 2 * $AppTokens.space.sm)),
             skin: [OverlaySurfaceSkin, ModalMotionSkin],
             anchor: .center,
-        ) as export part content = content {
+        ) @wire(headless::Dialog::Content) as export part content = content {
             export part close = close
             export part footer = footer
             export part title = title

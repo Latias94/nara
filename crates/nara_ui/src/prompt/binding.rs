@@ -24,7 +24,7 @@ impl UiDocument {
             return Err(UiTextError::InvalidTarget);
         }
         let mut sem = tree.authored_semantics(node).cloned().unwrap_or_default();
-        sem.label = Some(content.semantic.clone().into());
+        sem.label = Some(content.semantic.as_str().into());
         tree.set_rich_inline_text(node, content.rich, content.semantic, content.paints)
             .map_err(|_| UiTextError::InvalidTarget)?;
         tree.node_mut(node)

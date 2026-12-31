@@ -32,6 +32,90 @@ impl SubmissionLeases {
     }
 }
 
+// All overlays record synchronously on the submission's recording thread. Keep
+// this scope inside encoding so extraction can move to a different worker and
+// nested renderers restore their caller's remaining allowance on every exit.
+#[derive(Clone, Copy)]
+struct AttachmentBudget {
+    limit: u64,
+    used: u64,
+    history: u64,
+}
+
+impl AttachmentBudget {
+    fn remaining(self) -> u64 {
+        self.limit
+            .saturating_sub(self.used)
+            .saturating_sub(self.history)
+    }
+
+    fn charge(&mut self, bytes: u64) -> Result<(), WgpuRenderError> {
+        if bytes > self.remaining() {
+            return Err(WgpuRenderError::ByteBudget {
+                resource: "UI offscreen attachments",
+                requested: bytes,
+                used: self.used.saturating_add(self.history),
+                limit: self.limit,
+            });
+        }
+        self.used += bytes;
+        Ok(())
+    }
+}
+
+thread_local! {
+    static ATTACHMENTS: std::cell::Cell<Option<AttachmentBudget>> = const { std::cell::Cell::new(None) };
+}
+
+struct AttachmentScope(Option<AttachmentBudget>);
+impl Drop for AttachmentScope {
+    fn drop(&mut self) {
+        ATTACHMENTS.set(self.0);
+    }
+}
+
+impl RenderPassContext<'_> {
+    /// Bytes still available after graph planning and earlier offscreen passes.
+    pub fn remaining_attachment_bytes(&self) -> Option<u64> {
+        ATTACHMENTS.get().map(AttachmentBudget::remaining)
+    }
+
+    /// Charge retained pass attachments before the next pass can reserve them.
+    pub fn charge_attachment_bytes(&mut self, bytes: u64) -> Result<(), WgpuRenderError> {
+        if bytes > 0
+            && let Some(mut budget) = ATTACHMENTS.get()
+        {
+            budget.charge(bytes)?;
+            // Late history requests also see the new non-history total.
+            self.uploads()
+                .resources
+                .admit_submission_bytes(budget.used, Some(budget.limit))?;
+            ATTACHMENTS.set(Some(budget));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn graph_and_history_reservations_reduce_the_shared_attachment_budget() {
+    let mut budget = AttachmentBudget {
+        limit: 32 << 20,
+        used: 6 << 20,
+        history: 2 << 20,
+    };
+    let layer = 1280 * 1280 * 8;
+    assert!(2 * layer < budget.limit);
+    budget.charge(layer).unwrap();
+    let remaining = (24 << 20) - layer;
+    assert_eq!(budget.remaining(), remaining);
+    assert!(
+        matches!(budget.charge(layer), Err(WgpuRenderError::ByteBudget { requested, used, limit, .. }) if requested == layer && used == (8 << 20) + layer && limit == 32 << 20)
+    );
+    budget.charge(remaining).unwrap();
+    assert_eq!(budget.remaining(), 0);
+    assert!(budget.charge(1).is_err());
+}
+
 type OwnedAttachment = (wgpu::TextureView, wgpu::TextureFormat, Extent2d);
 
 /// All data and attachment views needed to encode one validated submission.
@@ -42,6 +126,7 @@ pub struct ExtractedPipelinedFrame {
     extraction: NonZeroU64,
     jobs: Vec<(RenderInput, Option<OwnedAttachment>)>,
     active_plans: Vec<TargetPlan>,
+    attachment_budget: Option<AttachmentBudget>,
     submission_plan: SubmissionPlan,
     prepare_overlays: bool,
     commit_empty: bool,
@@ -633,9 +718,28 @@ impl Renderer {
                     .filter_map(TargetPlan::graph)
                     .flat_map(|plan| &plan.declaration.history),
             )?;
-            Ok((submission, plans))
+            let attachments = budget.max_active_texture_bytes.map(|limit| {
+                // Reserve both sides of each unique declared history, even if
+                // an optional group later skips or reuses a resident pair.
+                let mut keys = HashSet::new();
+                let history = plans
+                    .iter()
+                    .filter_map(TargetPlan::graph)
+                    .flat_map(|plan| &plan.declaration.history)
+                    .flat_map(|group| &group.requests)
+                    .filter(|(key, _)| keys.insert(*key))
+                    .fold(0u64, |sum, (_, desc)| {
+                        sum.saturating_add(desc.backing_bytes(false).saturating_mul(2))
+                    });
+                AttachmentBudget {
+                    limit,
+                    used: leases.backing_bytes,
+                    history,
+                }
+            });
+            Ok((submission, plans, attachments))
         })();
-        let (submission_plan, plans) = match plans {
+        let (submission_plan, plans, attachment_budget) = match plans {
             Ok(plans) => plans,
             Err(error) => {
                 return Ok((Some(Err(self.abort_pre_record_error(error))), A::default()));
@@ -777,6 +881,7 @@ impl Renderer {
                 extraction: submission_id,
                 jobs,
                 active_plans,
+                attachment_budget,
                 submission_plan,
                 prepare_overlays,
                 commit_empty,
@@ -867,6 +972,7 @@ impl Renderer {
         let ExtractedPipelinedFrame {
             jobs,
             active_plans,
+            attachment_budget,
             submission_plan,
             prepare_overlays,
             commit_empty,
@@ -1003,6 +1109,7 @@ impl Renderer {
             debug_shadows,
         };
         let encoded = recording.record_frame(!isolate_targets, |recording| {
+            let _scope = AttachmentScope(ATTACHMENTS.replace(attachment_budget));
             submission_plan.prepare(&mut self.resources, context, recording.work)?;
             for pass in submission_plan.graph.passes() {
                 recording.record_pass(pass.id, |recording| {
@@ -1071,6 +1178,7 @@ impl Renderer {
                     #[cfg(feature = "debug-draw")]
                     debug_shadows: recording.debug_shadows,
                 };
+                let checkpoint = ATTACHMENTS.get();
                 let result = target_recording.record_frame(isolate_targets, |recording| {
                     self.record_target(
                         inputs,
@@ -1091,6 +1199,11 @@ impl Renderer {
                             entry.abort();
                         }
                         drop(target_encoder.take());
+                        ATTACHMENTS.set(checkpoint);
+                        if let Some(budget) = checkpoint {
+                            self.resources
+                                .admit_submission_bytes(budget.used, Some(budget.limit))?;
+                        }
                         self.resources.retained.truncate(retained_checkpoint);
                         self.resources.discard_target_history(frame.packet());
                         self.passes.finish_unpresented_target(frame.packet(), false);

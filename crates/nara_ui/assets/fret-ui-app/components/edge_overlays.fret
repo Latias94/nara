@@ -90,7 +90,18 @@ skin EdgeMotion(edge: OverlayEdge) {
     }
 }
 
-fn overlay_edge(side: String) -> OverlayEdge {
+fn physical_side(side: String, rtl: Bool) -> AnchorSide {
+    match overlay_edge(side) {
+        .Start => rtl ? .right : .left,
+        .End => rtl ? .left : .right,
+        .Left => .left,
+        .Right => .right,
+        .Top => .top,
+        .Bottom => .bottom,
+    }
+}
+
+ fn overlay_edge(side: String) -> OverlayEdge {
     match side {
         "left" => .Left,
         "right" => .Right,
@@ -157,7 +168,7 @@ component EdgePanel(
 }
 
 export component Sheet(
-    inout open: Bool,
+    inout? open: Bool,
     title: String = "Details",
     description: String = "",
     trigger_label: String = "Open sheet",
@@ -176,19 +187,19 @@ export component Sheet(
         ...root,
         open <=>? open,
         trigger_wrapper: attached,
-        side: side == "start" ? "left" : side == "end" ? "right" : side,
+        side: physical_side(side, false),
         swipe: swipe,
         scrim_color: $AppTokens.scrim.modal,
         scrim_blur: $env.prefers_high_contrast ? 0px : $AppTokens.overlay.blur,
     ) as export part root: Skin<Paint> {
         on open_change => emit self::open_change()
-        when .rtl { side: side == "start" ? "right" : side == "end" ? "left" : side }
+        when .rtl { side: physical_side(side, true) }
         row(
             w: .fit,
             skin: AppControl,
             display: attached ? .contents : .auto,
             a11y_label: trigger_label,
-        ) as export part trigger: Skin<Paint, Typography> {
+        ) @wire(headless::Sheet::Trigger) as export part trigger: Skin<Paint, Typography> {
             slot trigger {
                 if !attached {
                     text(trigger_label, selectable: false)
@@ -201,7 +212,7 @@ export component Sheet(
             close_label: close_label,
             swipe: swipe,
             side: side,
-        ) as export part content = content {
+        ) @wire(headless::Sheet::Content) as export part content = content {
             export part handle = handle
             export part close = close
             fill {
@@ -212,7 +223,7 @@ export component Sheet(
 }
 
 export component Drawer(
-    inout open: Bool,
+    inout? open: Bool,
     title: String = "Details",
     description: String = "",
     trigger_label: String = "Open drawer",
@@ -230,19 +241,19 @@ export component Drawer(
         ...root,
         open <=>? open,
         trigger_wrapper: attached,
-        side: side == "start" ? "left" : side == "end" ? "right" : side,
+        side: physical_side(side, false),
         swipe: true,
         scrim_color: $AppTokens.scrim.modal,
         scrim_blur: $env.prefers_high_contrast ? 0px : $AppTokens.overlay.blur,
     ) as export part root: Skin<Paint> {
         on open_change => emit self::open_change()
-        when .rtl { side: side == "start" ? "right" : side == "end" ? "left" : side }
+        when .rtl { side: physical_side(side, true) }
         row(
             w: .fit,
             skin: AppControl,
             display: attached ? .contents : .auto,
             a11y_label: trigger_label,
-        ) as export part trigger: Skin<Paint, Typography> {
+        ) @wire(headless::Drawer::Trigger) as export part trigger: Skin<Paint, Typography> {
             slot trigger {
                 if !attached {
                     text(trigger_label, selectable: false)
@@ -255,7 +266,7 @@ export component Drawer(
             close_label: close_label,
             swipe: true,
             side: side,
-        ) as export part content = content {
+        ) @wire(headless::Drawer::Content) as export part content = content {
             export part handle = handle
             export part close = close
             fill {

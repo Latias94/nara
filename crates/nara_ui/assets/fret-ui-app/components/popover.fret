@@ -11,7 +11,7 @@ import {
 } from "./overlay_motion.fret"
 
 export component Popover(
-    inout open: Bool = false,
+    inout open: Bool = state(false),
     title: String = "Details",
     description: String = "",
     trigger_label: String = "Show details",
@@ -41,7 +41,7 @@ export component Popover(
             skin: AppControl,
             display: attached ? .contents : .auto,
             a11y_label: trigger_label,
-        ) as export part trigger: Skin<Paint, Typography> {
+        ) @wire(headless::Popover::Trigger) as export part trigger: Skin<Paint, Typography> {
             on click => {
                 if !open {
                     emit self::open()
@@ -58,7 +58,7 @@ export component Popover(
             skin: [OverlaySurfaceSkin, PopupMotionSkin],
             labelled_by: &popover_title,
             described_by: &popover_description,
-        ) as export part content: Skin<Paint, Typography> {
+        ) @wire(headless::Popover::Content) as export part content: Skin<Paint, Typography> {
             on dismiss => emit self::dismiss()
             scroll_view(w: 100%, h: clamp(0dp, .fit, 320dp), axis: .y, overscroll: .contain) {
                 when 100vh < 440dp { h: clamp(0dp, .fit, max(0px, 100vh - 120dp)) }

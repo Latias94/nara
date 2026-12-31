@@ -35,14 +35,20 @@ impl PendingResources {
         mut staged: StagedResources,
         renderer: &WgpuUiRenderer,
         context: &RenderPassContext<'_>,
-        settings: crate::UiTextRenderSettings,
+        admission: RenderAdmission,
     ) -> Result<Self, WgpuRenderError> {
         // The async transaction borrows its renderer across WebGPU validation. Keep the live
         // renderer and its pass states available while validation owns a candidate renderer.
         if staged.textures.is_some() {
-            let mut candidate =
-                WgpuUiRenderer::new(context.device, context.adapter).map_err(validation)?;
-            apply_text_render_settings(&mut candidate, settings);
+            let mut candidate = admission
+                .budget
+                .create_renderer(context.device, context.adapter)?;
+            apply_renderer_policy(
+                context.device,
+                &mut candidate,
+                admission.settings,
+                admission.budget,
+            );
             staged.renderer = Some(candidate);
         }
         let snapshot = Arc::clone(&staged.snapshot);
@@ -122,7 +128,6 @@ fn pending_validation_completes_under_continuous_frame_rotation() {
         targets: HashSet::from([target]),
         pipelines: Vec::new(),
         textures: None,
-        #[cfg(target_family = "wasm")]
         renderer: None,
     });
     let mut polls = 0;
@@ -167,5 +172,49 @@ fn pending_validation_completes_under_continuous_frame_rotation() {
                 assert!(Arc::ptr_eq(&stage.snapshot, &current));
             }
         }
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+impl SurfaceGpu {
+    pub(in crate::overlay) fn publish_after_pending_validation(
+        &mut self,
+        candidate: WgpuUiRenderer,
+        target: PassTargetKey,
+        updated_budget: crate::overlay::FretBudget,
+    ) {
+        let snapshot = Arc::new(UiResources::default());
+        let mut staged = Some(StagedResources {
+            snapshot: snapshot.clone(),
+            targets: HashSet::from([target]),
+            pipelines: vec![],
+            textures: None,
+            renderer: Some(candidate),
+        });
+        let mut first = true;
+        let mut pending = PendingResources {
+            snapshot: snapshot.clone(),
+            targets: HashSet::from([target]),
+            future: Box::pin(std::future::poll_fn(move |_| {
+                if std::mem::take(&mut first) {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(Ok(staged.take().unwrap()))
+                }
+            })),
+        };
+        assert!(pending.poll(&snapshot, Waker::noop()).is_pending());
+        self.apply_settings(Default::default(), updated_budget);
+        assert!(self.resources.snapshot.is_none());
+        let Poll::Ready(stage) = pending.poll(&snapshot, Waker::noop()) else {
+            panic!("validation did not finish")
+        };
+        let mut doc = UiDocument::from_fretb(
+            include_bytes!("../../../tests/fixtures/overlay_text.fretb"),
+            "Hud",
+        )
+        .unwrap();
+        self.publish_resources(&mut doc, Some(stage.unwrap()), None)
+            .unwrap();
     }
 }

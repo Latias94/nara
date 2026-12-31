@@ -37,7 +37,7 @@ export component AnimationPane() {
             row(skin: SubBarSkin, pad_x: 0dp, gap: 0dp) {
                 studio::StudioScrollArea(w: .fill, h: .fill, orientation: .Horizontal, label: "Timeline tools") {
                     fill viewport {
-                        scroll_view(w: 100%, h: 100%, axis: .x, overscroll: .contain, a11y_label: "Timeline tools") {
+                        scroll_view(w: 100%, h: 100%, axis: .x, overscroll: .contain, a11y_label: "Timeline tools") @wire(headless::ScrollArea::Viewport) {
                             row(w: clamp(100%, .fit, .unbounded), h: .fill, align_y: .center, pad_x: 8dp, gap: 4dp) {
                                 TransportButton(command: "cancel", caption: "Stop", label: "End scene preview")
                                 if !anim_ready {
@@ -71,7 +71,7 @@ export component AnimationPane() {
             }
             studio::StudioScrollArea(w: .fill, h: 1fr, orientation: .Both, label: "Animation tracks") {
                 fill viewport {
-                    scroll_view(w: 100%, h: 100%, axis: .both, overscroll: .contain, a11y_label: "Animation tracks") {
+                    scroll_view(w: 100%, h: 100%, axis: .both, overscroll: .contain, a11y_label: "Animation tracks") @wire(headless::ScrollArea::Viewport) {
                         TimelineCanvas()
                     }
                 }
@@ -102,7 +102,8 @@ component TimelineCanvas() {
                         on click => emit timeline_command(lane.id)
                         text(lane.label, w: 1fr, max_lines: 1, truncate: true, selectable: false)
                     }
-                    stack(w: 1fr, h: .fill, hit: .opaque, drop_kinds: lane.active && anim_editable ? timeline_drag_kind : null) {
+                    let drop_types: List<Int> = lane.active && anim_editable ? [timeline_drag_kind] : []
+                    stack(w: 1fr, h: .fill, hit: .opaque, drop_kinds: drop_types) {
                         for mark in timeline_ticks key mark.id {
                             frame(w: 1px, h: .fill, anchor: .top_start, offset_x: mark.x * 1dp + 8dp, bg: $Studio.border.subtle, hit: .none)
                         }

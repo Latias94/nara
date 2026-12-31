@@ -44,7 +44,7 @@ export(package) skin ChoiceMarkSkin(invalid: Bool = false) {
 }
 
 export component Checkbox(
-    inout checked: Bool? = false,
+    inout checked: Bool? = state(false),
     label: String = "Show grid",
     aria_invalid: Bool = false,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
@@ -57,10 +57,10 @@ export component Checkbox(
         value <=>? checked,
         a11y_label: label,
         aria_invalid: aria_invalid,
-    ) as export part trigger: Skin<Paint, Typography> {
+    ) @wire(headless::Checkbox::Trigger) as export part trigger: Skin<Paint, Typography> {
         frame(w: 16px, h: max(16px, $AppTokens.font.size_md * 1.4), a11y: .decorative) {
             stack(key: "checkbox_mark", skin: ChoiceMarkSkin(invalid: aria_invalid))
-                as export part indicator: Skin<Paint>
+                @wire(headless::Checkbox::Indicator) as export part indicator: Skin<Paint>
                 @visual_from(
                     &trigger,
                     .checked,
@@ -78,7 +78,7 @@ export component Checkbox(
                     color: $AppTokens.text.on_selection,
                     opacity: 0.0,
                     a11y: .decorative,
-                ) as export part glyph: Skin<Paint> @visual_from(&trigger, .checked) {
+                ) @wire(headless::Checkbox::Glyph) as export part glyph: Skin<Paint> @visual_from(&trigger, .checked) {
                     when .checked { opacity: 1.0 }
                 }
                 icon(
@@ -88,7 +88,7 @@ export component Checkbox(
                     color: $AppTokens.text.on_selection,
                     opacity: 0.0,
                     a11y: .decorative,
-                ) as export part glyph: Skin<Paint> @visual_from(&trigger, .indeterminate) {
+                ) @wire(headless::Checkbox::Glyph) as export part glyph: Skin<Paint> @visual_from(&trigger, .indeterminate) {
                     when .indeterminate { opacity: 1.0 }
                 }
             }
