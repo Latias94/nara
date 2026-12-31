@@ -10,6 +10,9 @@ use nara_render_core::{
 
 use super::*;
 
+#[path = "desktop/mobile.rs"]
+mod mobile;
+
 #[cfg(feature = "timestamp-support")]
 #[test]
 fn present_pacing_reports_successive_primary_intervals_across_reporting_windows() {
@@ -1529,12 +1532,16 @@ fn disabled_profiler_ignores_render_stats_environment() {
     assert_eq!(device.get_internal_counters().hal.query_sets.read(), 0);
 }
 
-fn test_renderer() -> Renderer {
+fn noop_instance() -> wgpu::Instance {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = wgpu::Backends::NOOP;
     desc.backend_options.noop = wgpu::NoopBackendOptions::enabled();
     desc.backend_options.noop.features = Some(wgpu::Features::empty());
-    Renderer::new(GpuContext::request(wgpu::Instance::new(desc), None).unwrap())
+    wgpu::Instance::new(desc)
+}
+
+fn test_renderer() -> Renderer {
+    Renderer::new(GpuContext::request(noop_instance(), None).unwrap())
 }
 fn test_attachment(renderer: &Renderer) -> wgpu::TextureView {
     renderer

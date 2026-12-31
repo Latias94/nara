@@ -1,4 +1,12 @@
-//! Winit runners for desktop windows and browser canvases.
+//! Winit runners for native windows and browser canvases.
+//!
+//! On iOS the OS owns the main loop. Native callers can also select
+//! `WinitSession::run_app` on a fresh Android or desktop loop. This consumes the
+//! physical loop. Android callers pass `WinitEventLoop::new(app)` from `android_main`.
+//!
+//! NativeActivity uses the android-native-activity feature. GameActivity applications
+//! enable winit/android-game-activity on the same Winit dependency in their Android
+//! entry crate and enable nara_window/winit. Select one activity per Android binary.
 //!
 //! On the web, `WinitRunner::spawn_with_presentation` starts the browser event loop.
 //! On desktop, a process owner can move one `WinitEventLoop` through sequential native
@@ -30,6 +38,8 @@ mod monitors;
 mod native_tests;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod pointer_lock;
+#[cfg(any(test, target_os = "android", target_os = "ios"))]
+mod safe_area;
 #[cfg(not(target_arch = "wasm32"))]
 mod session;
 mod shutdown;
@@ -47,6 +57,8 @@ pub use keyboard::{
     validate_action_map_keyboard,
 };
 pub use maintenance_wake::WinitMaintenanceWake;
+#[cfg(target_os = "android")]
+pub use winit::platform::android::activity::AndroidApp;
 
 use std::{
     collections::{BTreeSet, HashMap},
@@ -134,6 +146,19 @@ pub trait WinitPresentationDriver {
         now: Instant,
     ) -> Result<WinitPresentationProgress, AppRunError>;
 
+    /// Synchronously reclaim all outstanding drawables and release all surface owners,
+    /// even on failure. The runner audits the original authority before returning to Winit.
+    /// Drivers without native surfaces have nothing to retire.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn suspend(
+        &mut self,
+        _runtime: &mut RuntimeInstance,
+        _handles: &BackendWindowHandles,
+        _now: Instant,
+    ) -> Result<(), AppRunError> {
+        Ok(())
+    }
+
     /// Returns `true` after graphics work and native surfaces have retired.
     fn retire(
         &mut self,
@@ -212,8 +237,11 @@ impl WinitShutdownState {
 #[cfg(not(target_arch = "wasm32"))]
 pub struct WinitEventLoop {
     event_loop: EventLoop<WinitUserEvent>,
+    #[cfg(not(target_os = "ios"))]
     resumed: bool,
+    #[cfg(not(target_os = "ios"))]
     needs_drain: bool,
+    #[cfg(not(target_os = "ios"))]
     handoff_deadline: Option<Instant>,
     next_wake_id: u64,
 }
@@ -237,7 +265,7 @@ pub enum WinitRunProgress {
 
 /// A thread-bound native aggregate retaining the original event pump and target authority.
 ///
-/// [`Self::poll`] services one native pump without closing a live application. [`Self::execute`]
+/// On pump-capable platforms `poll` services one native pump without closing a live application. [`Self::execute`]
 /// blocks until retirement or incomplete cleanup, and explicitly retries an incomplete close.
 /// Dropping an unfinished session makes one best-effort close attempt and releases its owners.
 #[must_use = "an incomplete native session must retain and retire its owners"]
@@ -256,7 +284,7 @@ pub struct WinitRetiredSession {
     pub result: Result<AppExit, AppRunError>,
     /// The original physical pump, released only after full retirement.
     ///
-    /// `None` means no pump was supplied and native loop construction was skipped or failed.
+    /// OS-owned runs consume the loop. Construction failure also leaves this empty.
     pub event_loop: Option<WinitEventLoop>,
 }
 
@@ -309,6 +337,8 @@ struct WinitApp {
     #[cfg(not(target_arch = "wasm32"))]
     boundary_serviced: bool,
     runtime_close_incomplete_observed: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    os_owned: bool,
     native_resumed: bool,
     input_windows: HashMap<WindowId, input_events::WindowInput>,
     event_proxy: Option<EventLoopProxy<WinitUserEvent>>,
@@ -373,6 +403,8 @@ impl WinitApp {
             #[cfg(not(target_arch = "wasm32"))]
             boundary_serviced: false,
             runtime_close_incomplete_observed: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            os_owned: false,
             native_resumed: false,
             input_windows: HashMap::new(),
             event_proxy: None,
@@ -586,7 +618,6 @@ impl WinitApp {
         self.maintain_targets(now)
     }
 
-    // Suspension fences acquisition first, then gives owners one retirement pass.
     fn maintain_targets(&mut self, now: Instant) -> bool {
         if let Some(machine) = self
             .runtime

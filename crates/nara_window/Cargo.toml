@@ -19,7 +19,7 @@ thiserror = { workspace = true, optional = true }
 [target.'cfg(any(unix, windows))'.dependencies]
 nara_dev_protocol = { workspace = true, optional = true }
 
-[target.'cfg(any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd", all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
+[target.'cfg(any(target_os = "android", target_os = "ios", target_os = "windows", target_os = "macos", target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd", all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 nara_input = { workspace = true, optional = true }
 winit = { workspace = true, optional = true }
 
@@ -57,6 +57,11 @@ windows-sys = { workspace = true, optional = true, features = [
 
 [features]
 default = []
+# Android entry points select exactly one activity implementation.
+# GameActivity requires winit/android-game-activity in the Android entry crate.
+# Forwarding it here also requires locking android-activity -> simd_cesu8.
+android-native-activity = ["winit", "winit/android-native-activity"]
+
 runtime = [
     "dep:nara_app",
     "dep:nara_ecs",

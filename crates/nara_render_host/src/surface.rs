@@ -29,6 +29,8 @@ pub enum SurfaceError {
 
 pub struct DesktopSurface {
     pub window: WindowId,
+    // WGPU drops its backend surface before the owned WindowSurfaceHandleSource.
+    // Keep this before the lease on implicit Drop (including cancelled worker replies).
     handle: wgpu::Surface<'static>,
     lease: WindowSurfaceLease,
     configured: Option<ConfiguredSurface>,
@@ -408,8 +410,9 @@ impl DesktopSurface {
     }
 
     pub fn release(self) -> Result<(), WindowTargetError> {
-        drop(self.handle);
-        self.lease.confirm_owner_dropped()
+        let Self { handle, lease, .. } = self;
+        drop(handle);
+        lease.confirm_owner_dropped()
     }
 }
 

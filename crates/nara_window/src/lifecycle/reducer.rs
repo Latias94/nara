@@ -211,6 +211,22 @@ impl Reducer {
         }
         Ok(outcome)
     }
+    // Keep the peak until every renderer has advanced its own cursor. A lifecycle
+    // transition can arrive and clear again before the next frame is serviced.
+    fn record_pressure(&mut self, level: MemoryPressureLevel) -> Result<(), LifecycleError> {
+        self.trim_serial = self
+            .trim_serial
+            .checked_add(1)
+            .ok_or(LifecycleError::SerialExhausted)?;
+        match level {
+            MemoryPressureLevel::Warning => self.last_warning = self.trim_serial,
+            MemoryPressureLevel::Critical => self.last_critical = self.trim_serial,
+            MemoryPressureLevel::Normal => {}
+        }
+        self.trim_level = Some(level);
+        Ok(())
+    }
+
     fn reduce(
         &mut self,
         event: LifecycleEvent,
@@ -221,6 +237,9 @@ impl Reducer {
                 if self.application == App::Active {
                     return Ok(DUPLICATE);
                 }
+                if matches!(self.application, App::Suspended | App::Background) {
+                    self.record_pressure(MemoryPressureLevel::Normal)?;
+                }
                 self.application = App::Active;
                 sink.emit(Effect::ResumeSimulation)?;
             }
@@ -229,6 +248,9 @@ impl Reducer {
                     return Ok(DUPLICATE);
                 }
                 let already = self.application == App::Background;
+                if !already {
+                    self.record_pressure(MemoryPressureLevel::Critical)?;
+                }
                 self.application = if event == ApplicationSuspended {
                     App::Suspended
                 } else {
@@ -448,18 +470,8 @@ impl Reducer {
                 }
             }
             MemoryPressure { level } => {
-                let serial = self
-                    .trim_serial
-                    .checked_add(1)
-                    .ok_or(LifecycleError::SerialExhausted)?;
+                self.record_pressure(level)?;
                 sink.emit(Effect::TrimCaches(level))?;
-                self.trim_serial = serial;
-                match level {
-                    MemoryPressureLevel::Warning => self.last_warning = serial,
-                    MemoryPressureLevel::Critical => self.last_critical = serial,
-                    MemoryPressureLevel::Normal => {}
-                }
-                self.trim_level = Some(level);
             }
             RetryDue { ticket } => return self.retry(ticket, sink),
             RecoveryFinished { ticket, result } => return self.complete(ticket, result, sink),

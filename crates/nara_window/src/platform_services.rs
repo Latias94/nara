@@ -57,6 +57,8 @@ impl Default for PlatformServiceState {
     }
 }
 
+#[cfg(all(feature = "winit", not(target_arch = "wasm32")))]
+pub(crate) use delivery::native_memory_warning;
 #[cfg(feature = "runtime")]
 pub(crate) use delivery::{consume, install};
 #[cfg(feature = "runtime")]
@@ -79,6 +81,9 @@ mod delivery {
     #[derive(Default, Resource)]
     struct Pending {
         memory: Vec<PlatformMemoryWarning>,
+        pressure: Option<MemoryPressureLevel>,
+        #[cfg(all(feature = "winit", not(target_arch = "wasm32")))]
+        last_warning: Option<bevy_platform::time::Instant>,
         audio: Vec<PlatformAudioFocusEvent>,
         lifecycle: Vec<PlatformLifecycleEvent>,
     }
@@ -270,6 +275,29 @@ mod delivery {
         Ok(())
     }
 
+    /// Winit provides an ungraded pulse. Consecutive warnings within five seconds
+    /// signal sustained pressure. Explicit levels remain absolute, including clear.
+    #[cfg(all(feature = "winit", not(target_arch = "wasm32")))]
+    pub(crate) fn native_memory_warning(
+        world: &mut World,
+        now: bevy_platform::time::Instant,
+    ) -> Result<(), WindowDriverEventError> {
+        let pending = world
+            .get_resource::<Pending>()
+            .ok_or_else(missing::<Pending>)?;
+        let repeated = pending.last_warning.is_some_and(|last| {
+            now.saturating_duration_since(last) <= std::time::Duration::from_secs(5)
+        });
+        let level = if repeated || !foreground(world) {
+            MemoryPressureLevel::Critical
+        } else {
+            MemoryPressureLevel::Warning
+        };
+        push_memory_warning(world, level)?;
+        world.resource_mut::<Pending>().last_warning = Some(now);
+        Ok(())
+    }
+
     /// Queue a pressure change for the next First stage. Normal clears a warning.
     pub fn push_memory_warning(
         world: &mut World,
@@ -284,7 +312,14 @@ mod delivery {
                 MemoryPressureLevel::Warning => 1,
                 MemoryPressureLevel::Critical => 2,
             })),
-        )
+        )?;
+        let mut pending = world.resource_mut::<Pending>();
+        pending.pressure = Some(level);
+        #[cfg(all(feature = "winit", not(target_arch = "wasm32")))]
+        if level == MemoryPressureLevel::Normal {
+            pending.last_warning = None;
+        }
+        Ok(())
     }
 
     /// Queue audio focus feedback for the next First stage.
@@ -306,11 +341,33 @@ mod delivery {
         )
     }
 
+    fn is_foreground(event: PlatformLifecycleEvent) -> bool {
+        matches!(
+            event,
+            PlatformLifecycleEvent::Resumed | PlatformLifecycleEvent::EnteringForeground
+        )
+    }
+
+    fn foreground(world: &World) -> bool {
+        world
+            .get_resource::<Pending>()
+            .and_then(|p| p.lifecycle.last().copied())
+            .map_or_else(
+                || {
+                    world
+                        .get_resource::<PlatformServiceState>()
+                        .is_none_or(|s| s.is_foreground)
+                },
+                is_foreground,
+            )
+    }
+
     /// Queue an application lifecycle change for the next First stage.
     pub fn push_platform_lifecycle_event(
         world: &mut World,
         event: PlatformLifecycleEvent,
     ) -> Result<(), WindowDriverEventError> {
+        let changed = foreground(world) != is_foreground(event);
         enqueue(
             world,
             |p| &mut p.lifecycle,
@@ -321,7 +378,20 @@ mod delivery {
                 PlatformLifecycleEvent::EnteringBackground => Kind::EnteringBackground,
                 PlatformLifecycleEvent::EnteringForeground => Kind::EnteringForeground,
             }),
-        )
+        )?;
+        if changed {
+            let mut pending = world.resource_mut::<Pending>();
+            pending.pressure = Some(if is_foreground(event) {
+                MemoryPressureLevel::Normal
+            } else {
+                MemoryPressureLevel::Critical
+            });
+            #[cfg(all(feature = "winit", not(target_arch = "wasm32")))]
+            {
+                pending.last_warning = None;
+            }
+        }
+        Ok(())
     }
 
     fn publish(
@@ -331,8 +401,10 @@ mod delivery {
         mut audio: ResMut<Messages<PlatformAudioFocusEvent>>,
         mut lifecycle: ResMut<Messages<PlatformLifecycleEvent>>,
     ) {
-        if let Some(event) = pending.memory.last() {
-            state.memory_pressure = event.level;
+        if let Some(level) = pending.pressure.take() {
+            state.memory_pressure = level;
+        }
+        if !pending.memory.is_empty() {
             memory.write_batch(pending.memory.drain(..));
         }
         if let Some(event) = pending.audio.last() {
@@ -340,10 +412,7 @@ mod delivery {
             audio.write_batch(pending.audio.drain(..));
         }
         if let Some(event) = pending.lifecycle.last() {
-            state.is_foreground = matches!(
-                event,
-                PlatformLifecycleEvent::Resumed | PlatformLifecycleEvent::EnteringForeground
-            );
+            state.is_foreground = is_foreground(*event);
             lifecycle.write_batch(pending.lifecycle.drain(..));
         }
     }

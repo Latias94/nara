@@ -67,7 +67,9 @@ fn sync_host_pressure(
     observed: &mut u64,
     resume: u64,
 ) {
-    // Suspension and resumption may both occur between maintenance ticks.
+    // Suspension and resumption may both occur between maintenance ticks. Only
+    // change the OS signal. Renderer combines it with the game's RenderMemoryPressure
+    // floor on every sync, including the first sync on a replacement device.
     if !suspended && *observed != resume {
         renderer.sync_memory_pressure(world, true);
     }
@@ -216,6 +218,8 @@ pub use startup::{StartupPhase, StartupProgress};
         all(
             feature = "winit",
             any(
+                target_os = "android",
+                target_os = "ios",
                 target_os = "windows",
                 target_os = "macos",
                 target_os = "linux",
@@ -251,6 +255,8 @@ pub(crate) fn default_pipeline_cache_config(
     feature = "winit",
     any(
         all(target_arch = "wasm32", target_os = "unknown"),
+        target_os = "android",
+        target_os = "ios",
         target_os = "windows",
         target_os = "macos",
         target_os = "linux",
@@ -314,6 +320,8 @@ mod test_support {
         all(
             feature = "winit",
             any(
+                target_os = "android",
+                target_os = "ios",
                 target_os = "windows",
                 target_os = "macos",
                 target_os = "linux",

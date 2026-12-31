@@ -234,8 +234,29 @@ mod dev_session;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn run(app: App) -> Result<AppExit, AppRunError> {
+    run_native(app, None)
+}
+
+/// Entry point for android_main after installing DesktopPresentationPlugin.
+#[cfg(target_os = "android")]
+pub fn run_android(
+    app: App,
+    activity: nara_window::winit::AndroidApp,
+) -> Result<AppExit, AppRunError> {
+    run_native(
+        app,
+        Some(nara_window::winit::WinitEventLoop::new(activity)?),
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_native(
+    app: App,
+    event_loop: Option<nara_window::winit::WinitEventLoop>,
+) -> Result<AppExit, AppRunError> {
     app.world()
-        .resource::<StartupTimeline>()
+        .get_resource::<StartupTimeline>()
+        .ok_or_else(|| AppRunError::runner("DesktopPresentationPlugin is missing"))?
         .enter(StartupPhase::SceneBuild);
     #[cfg(all(
         feature = "dev-runtime",
@@ -248,13 +269,12 @@ fn run(app: App) -> Result<AppExit, AppRunError> {
         return dev_session::run(app);
     }
     let runtime = RuntimeInstance::start(app)?;
-    let mut session = WinitRunner::default().start_with_presentation_on(
+    let session = WinitRunner::default().run_with_presentation_on(
         runtime,
         Box::new(DesktopPresentationDriver::default()),
         Duration::from_secs(5),
-        None,
+        event_loop,
     );
-    session.execute();
     session
         .into_retired()
         .map_err(|_| AppRunError::runner("could not finish retiring the desktop window"))?
@@ -757,7 +777,10 @@ impl DesktopPresentationDriver {
         for (target, extent, drawable) in reply.presentation {
             let mode = drawable.mode;
             let permit = drawable.permit;
-            let done = finish_drawable(&reply.output, target, |present| drawable.finish(present));
+            let done = finish_drawable(&reply.output, target, |present| {
+                drawable
+                    .finish(present && handles.is_surface_target_active(permit.surface().window))
+            });
             let id = done.surface.window;
             self.surfaces.entry(id).or_default().surface = Some(done.surface);
             wait += done.wait;
@@ -2005,6 +2028,7 @@ impl DesktopPresentationDriver {
         }
         self.startup.enter(StartupPhase::ResourceUpload);
         let mut renderer = self.transition.install(world, context);
+        renderer.sync_memory_pressure(world, false);
         // The driver receives the world only after RuntimeInstance::start runs Startup.
         renderer.adopt_passes(world).map_err(desktop_error)?;
         self.renderer = Some(renderer);
@@ -2421,6 +2445,86 @@ impl WinitPresentationDriver for DesktopPresentationDriver {
                 AppRunError::managed_runtime_fault(&fault),
             )),
         }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn suspend(
+        &mut self,
+        runtime: &mut RuntimeInstance,
+        handles: &BackendWindowHandles,
+        now: Instant,
+    ) -> Result<(), AppRunError> {
+        // Admission is already closed. Finish the original extraction while its World
+        // is available, discarding every drawable even on a successful submission.
+        let resume = runtime.resume_simulation_report().resume_serial;
+        let mut result = if runtime.state() == RuntimeState::Stopped {
+            Ok(())
+        } else {
+            runtime
+                .with_driver_scope(|scope| {
+                    scope.with_world_mut(|world| {
+                        let flushed = self.flush_and_sync(world, handles);
+                        if let Some(renderer) = self.renderer.as_mut() {
+                            crate::sync_host_pressure(
+                                renderer,
+                                world,
+                                true,
+                                &mut self.resume_serial,
+                                resume,
+                            );
+                        }
+                        self.detach_display(world, handles);
+                        if let Some(machine) = world.get_resource::<Lifecycle>() {
+                            machine.advance_clock(now);
+                            if self.renderer.as_ref().is_some_and(|r| {
+                                r.context().is_lost()
+                                    || machine.gpu().phase == Phase::WaitingForRetirement
+                            }) {
+                                return self.recover_device(world, handles);
+                            }
+                        }
+                        flushed
+                    })
+                })
+                .map_err(desktop_error)
+                .and_then(|outcome| {
+                    outcome.output?;
+                    outcome.post_operation_fault.map_or(Ok(()), |fault| {
+                        Err(AppRunError::managed_runtime_fault(&fault))
+                    })
+                })
+        };
+        // A faulted/closed scope may refuse the flush. Joining drops even an unread
+        // completion (including its borrowed surface frames) before the owner audit.
+        self.worker.take();
+        self.pending = None;
+        self.last_frame = None;
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        if let Some(receiver) = self.surface_retirement.take()
+            && !matches!(receiver.recv(), Ok(false))
+        {
+            result = result.and(Err(desktop_error("GPU surface retirement failed")));
+        }
+        for slot in self.surfaces.values_mut() {
+            if let Some(surface) = slot.surface.take() {
+                result = result.and(surface.release().map_err(desktop_error));
+            }
+            *slot = SurfaceSlot {
+                blocked: true,
+                ..Default::default()
+            };
+        }
+        if let Some(machine) = runtime.world().get_resource::<Lifecycle>()
+            && self.renderer.is_none()
+            && machine.gpu().phase == Phase::WaitingForRetirement
+        {
+            result = result.and(
+                machine
+                    .graphics_retired(self.surfaces.keys().copied())
+                    .map_err(desktop_error),
+            );
+        }
+        result
     }
 
     fn retire(

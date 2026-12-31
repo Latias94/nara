@@ -257,6 +257,12 @@ impl WinitApp {
                 // On Windows the last Arc Drop posts a destruction message. The Winit mapping
                 // deliberately survives this point until that message has actually been pumped.
                 self.platform_windows.remove(&window_id);
+                // Mobile Winit windows have no per-window Destroyed event on Drop.
+                // At this point the surface and the final provider have both retired.
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                if let Err(error) = self.backend_windows.mark_native_destroyed(window_id) {
+                    self.record_native_retirement_failure(AppRunError::runner(error.to_string()));
+                }
                 #[cfg(target_arch = "wasm32")]
                 self.retire_web_window(window_id);
             } else {
@@ -271,7 +277,7 @@ impl WinitApp {
         self.platform_windows
             .retain(|window_id, _| self.owned_window_ids.contains(window_id));
         self.providers_released = released;
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         self.nara_windows_by_winit
             .retain(|_, id| self.platform_windows.contains_key(id));
     }

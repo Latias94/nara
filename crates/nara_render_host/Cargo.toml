@@ -43,7 +43,7 @@ nara_core.workspace = true
 nara_ecs.workspace = true
 nara_render_core = { workspace = true, features = ["wgpu"] }
 nara_window = { workspace = true, features = ["runtime"] }
-wgpu = { workspace = true, features = ["counters"] }
+wgpu = { workspace = true, features = ["counters", "noop"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
 image.workspace = true

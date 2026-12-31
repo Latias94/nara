@@ -55,6 +55,13 @@ impl WinitApp {
     }
 
     pub(super) fn set_native_resumed(&mut self, resumed: bool) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if !resumed && self.native_resumed {
+            if let Err(error) = self.suspend_native(Instant::now()) {
+                self.record_primary_failure(error);
+            }
+            return;
+        }
         if let Err(error) = self.set_activity(resumed) {
             self.record_primary_failure(error);
         }
@@ -64,6 +71,12 @@ impl WinitApp {
         use crate::PlatformLifecycleEvent as Activity;
         if self.shutdown.is_started() || self.native_resumed == resumed {
             return Ok(());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if resumed {
+            self.backend_windows
+                .resume_surfaces()
+                .map_err(window_target_registration_error)?;
         }
         self.native_resumed = resumed;
         let now = Instant::now();
@@ -96,6 +109,7 @@ impl WinitApp {
             )?;
         }
         for &id in &self.owned_window_ids {
+            #[cfg(target_arch = "wasm32")]
             self.backend_windows.set_surface_available(id, resumed);
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(host) = self
@@ -141,6 +155,38 @@ impl WinitApp {
         self.paused_frame_complete = false;
         self.frame_requested = resumed;
         Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn suspend_native(&mut self, now: Instant) -> Result<(), AppRunError> {
+        if !self.native_resumed && self.backend_windows.verify_suspended().is_ok() {
+            return Ok(());
+        }
+        self.backend_windows
+            .suspend_surfaces(self.runtime.world().get_resource());
+        let input = self.update_suspended_input();
+        self.native_resumed = false;
+        self.frame_requested = false;
+        self.presentation_next_wake = None;
+        let result = self
+            .presentation
+            .suspend(&mut self.runtime, &self.backend_windows, now);
+        let audit = self.backend_windows.verify_suspended().map_err(|error| {
+            // A driver that returned with outstanding owners cannot be reused.
+            // Its RAII fallback must finish before we return control to the OS.
+            self.presentation = Box::new(super::event_loop::NoPresentationDriver);
+            let status = if self.backend_windows.verify_suspended().is_ok() {
+                "released on driver drop"
+            } else {
+                "still outstanding after driver drop"
+            };
+            AppRunError::runner(format!("suspend retirement failed ({status}): {error}"))
+        });
+        [input, result, audit]
+            .into_iter()
+            .filter_map(Result::err)
+            .reduce(AppRunError::runner_teardown)
+            .map_or(Ok(()), Err)
     }
 
     pub(super) fn update_suspended_input(&mut self) -> Result<(), AppRunError> {
@@ -263,7 +309,7 @@ impl WinitApp {
         }
         if matches!(&event, WinitWindowEvent::Destroyed) {
             let directive = self.handle_destroyed_window(winit_window_id, Instant::now())?;
-            apply_event_loop_directive(event_loop, directive);
+            apply_event_loop_directive(event_loop, directive, self.os_owned);
             return Ok(());
         }
         let Some(window_id) = self.nara_windows_by_winit.get(&winit_window_id).copied() else {
@@ -313,6 +359,14 @@ impl WinitApp {
                 })?;
             }
             WinitWindowEvent::Resized(size) => {
+                // UIKit resize callbacks may describe the entire view. Only inner_size
+                // has the safe-area contract used for rendering and pointer geometry.
+                #[cfg(target_os = "ios")]
+                let size = self
+                    .platform_windows
+                    .get(&window_id)
+                    .filter(|_| size.width != 0 && size.height != 0)
+                    .map_or(size, |window| window.inner_size());
                 self.handle_window_resize(window_id, size)?;
             }
             WinitWindowEvent::Moved(_) => self.refresh_monitors(window_id)?,
@@ -471,6 +525,39 @@ impl WinitApp {
         Ok(())
     }
 
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub(super) fn mobile_geometry(
+        &mut self,
+        id: WindowId,
+        resolution: WindowResolution,
+        requested: Option<crate::WindowSafeAreaInsets>,
+    ) -> WindowResolution {
+        let Some(controls) = self
+            .window_controls
+            .as_mut()
+            .filter(|controls| controls.id == id)
+        else {
+            return resolution;
+        };
+        if let Some(padding) = requested {
+            controls.padding = padding;
+        }
+        #[cfg(target_os = "android")]
+        let content = self.platform_windows.get(&id).map(|window| {
+            use winit::platform::android::WindowExtAndroid;
+            let rect = window.content_rect();
+            [rect.left, rect.top, rect.right, rect.bottom]
+        });
+        #[cfg(target_os = "ios")]
+        let content = None;
+        let previous = self
+            .backend_windows
+            .surface_lifecycle(id)
+            .map(|s| s.resolution.safe_area_insets)
+            .unwrap_or_default();
+        super::safe_area::mobile_resolution(resolution, content, previous, controls.padding)
+    }
+
     pub(super) fn handle_window_resize(
         &mut self,
         window_id: WindowId,
@@ -483,15 +570,19 @@ impl WinitApp {
         let resolution =
             WindowResolution::new(size.width, size.height).with_scale_factor(scale_factor);
         let world = self.runtime.world();
-        let window = world
-            .iter_entities()
-            .filter_map(|entity| entity.get::<Window>())
-            .find(|window| window.id == window_id);
+        let window = match self.window_controls.as_ref().filter(|c| c.id == window_id) {
+            Some(controls) => controls.window(world).map(|(_, window)| window),
+            None => world
+                .iter_entities()
+                .filter_map(|entity| entity.get::<Window>())
+                .find(|window| window.id == window_id),
+        };
         let requested = window.and_then(|window| {
             world
                 .get_resource::<WindowResizeSync>()?
                 .requested_insets(window)
         });
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let insets = requested
             .or_else(|| {
                 self.backend_windows
@@ -501,7 +592,18 @@ impl WinitApp {
             .or_else(|| window.map(|window| window.resolution.safe_area_insets))
             .filter(|insets| insets.is_valid())
             .unwrap_or_default();
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let resolution = resolution.with_safe_area_insets(insets);
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let resolution = self.mobile_geometry(window_id, resolution, requested);
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        if self
+            .backend_windows
+            .surface_lifecycle(window_id)
+            .is_some_and(|s| s.resolution == resolution)
+        {
+            return Ok(resolution);
+        }
         self.publish_window_resize(window_id, resolution)?;
         Ok(resolution)
     }
@@ -701,7 +803,7 @@ impl WinitApp {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn begin_shutdown(&mut self, event_loop: &ActiveEventLoop) {
         let directive = self.begin_shutdown_transition(Instant::now());
-        apply_event_loop_directive(event_loop, directive);
+        apply_event_loop_directive(event_loop, directive, self.os_owned);
     }
 }
 
@@ -721,8 +823,9 @@ impl ApplicationHandler<WinitUserEvent> for WinitApp {
         if self.shutdown.is_started() {
             return;
         }
-        if let Err(error) = self.set_activity(true) {
-            self.fail(event_loop, error);
+        self.set_native_resumed(true);
+        if self.primary_failure.is_some() {
+            self.begin_shutdown(event_loop);
             return;
         }
         let result = if let Some(window_id) = self.platform_windows.keys().next().copied() {
@@ -739,7 +842,7 @@ impl ApplicationHandler<WinitUserEvent> for WinitApp {
         if self.is_healthy_live()
             && let Err(error) = self.with_driver_scope(|scope| {
                 scope.with_world_mut(|world| {
-                    crate::push_memory_warning(world, crate::MemoryPressureLevel::Warning)
+                    crate::platform_services::native_memory_warning(world, Instant::now())
                 })
             })
         {
@@ -748,17 +851,8 @@ impl ApplicationHandler<WinitUserEvent> for WinitApp {
     }
 
     fn suspended(&mut self, event_loop: &ActiveEventLoop) {
-        if !self.native_resumed {
-            return;
-        }
-        let input_result = self.update_suspended_input();
-        let presentation_failed = self.maintain_targets(Instant::now());
-        if let Err(error) = input_result {
+        if let Err(error) = self.suspend_native(Instant::now()) {
             self.fail(event_loop, error);
-            return;
-        }
-        if presentation_failed {
-            self.begin_shutdown(event_loop);
         }
     }
 
@@ -813,8 +907,26 @@ impl ApplicationHandler<WinitUserEvent> for WinitApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let directive = self.service_boundary_transition(Instant::now());
-        apply_event_loop_directive(event_loop, directive);
+        // Android Winit consumes ContentRectChanged without a WindowEvent. Sample
+        // at the native boundary even in Wait mode, publishing only changed geometry.
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        if self.native_resumed
+            && self.is_healthy_live()
+            && let Some(id) = self.window_controls.as_ref().map(|controls| controls.id)
+            && let Some(native) = self.platform_windows.get(&id)
+            && let Err(error) = self.handle_window_resize(id, native.inner_size())
+        {
+            self.fail(event_loop, error);
+            return;
+        }
+        let now = Instant::now();
+        let directive = self.service_boundary_transition(now);
+        if self.os_owned && self.retirement_drive_incomplete(now) {
+            self.cleanup_incomplete = true;
+            apply_event_loop_directive(event_loop, super::EventLoopDirective::Exit, true);
+            return;
+        }
+        apply_event_loop_directive(event_loop, directive, self.os_owned);
     }
 }
 

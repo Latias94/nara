@@ -104,6 +104,50 @@ fn suspend_blocks_redraw_and_presentation_until_resume() {
     }
 }
 
+#[test]
+fn os_owned_and_retained_loops_share_frame_suspend_and_retirement_transitions() {
+    let exercise = |app: &mut WinitApp, os_owned| {
+        assert_eq!(app.os_owned, os_owned);
+        let now = Instant::now();
+        app.service_boundary_transition(now);
+        app.suspend_native(now).unwrap();
+        assert_eq!(
+            app.service_boundary_transition(now),
+            EventLoopDirective::Wait
+        );
+        app.set_native_resumed(true);
+        app.service_boundary_transition(Instant::now());
+        let mut directive = app.begin_shutdown_transition(Instant::now());
+        for _ in 0..8 {
+            if directive == EventLoopDirective::Exit {
+                break;
+            }
+            directive = app.service_boundary_transition(Instant::now());
+        }
+        assert_eq!(directive, EventLoopDirective::Exit);
+    };
+    for flow in [WinitControlFlow::Wait, WinitControlFlow::Poll] {
+        let mut owned = cpu_session(counted_app(false), flow);
+        let mut retained = cpu_session(counted_app(false), flow);
+        let progress = owned.run_owned_with(|app| {
+            exercise(app, true);
+            Ok(())
+        });
+        let pumped = retained.poll_with(|app, _, _| {
+            exercise(app, false);
+            false
+        });
+        assert_eq!(progress, WinitRunProgress::Retired);
+        assert_eq!(progress, pumped);
+        assert_eq!(counts(&owned).last, 2);
+        assert_eq!(counts(&owned), counts(&retained));
+        assert_eq!(
+            owned.into_retired().unwrap().result,
+            retained.into_retired().unwrap().result
+        );
+    }
+}
+
 fn poll_cpu(session: &mut WinitSession) -> WinitRunProgress {
     poll_cpu_at(session, Instant::now())
 }
