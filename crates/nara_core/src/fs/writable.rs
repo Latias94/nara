@@ -243,6 +243,11 @@ impl StagedFile<'_> {
         self.file.try_lock().map_err(Into::into)
     }
 
+    /// True once the atomic publication succeeded, even if subsequent verification failed.
+    pub fn is_published(&self) -> bool {
+        self.published
+    }
+
     /// Publishes the already-opened staging file with an atomic rename or creation.
     pub fn publish(&mut self, name: &str, replace: bool) -> io::Result<()> {
         self.verify()?;
