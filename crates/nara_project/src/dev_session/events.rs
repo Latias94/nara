@@ -16,15 +16,19 @@ use nara_core::{
 };
 
 use super::DevSession;
+mod storage;
 pub use nara_dev_protocol::events::{
     DEFAULT_EVENT_SPOOL_CAPACITY, EventChannel, EventLevel, EventRecord, EventSpoolPage,
     MAX_EVENT_ENTRY_BYTES,
 };
 
 /// Maximum on-disk spool size before rotation (`8 MiB`) to prevent runaway log growth.
-const MAX_SPOOL_FILE_BYTES: u64 = 8 * 1024 * 1024;
+pub(crate) const MAX_SPOOL_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// Bounded timeout for cross-process event spool OS file locks so stalled peers cannot hang calls.
 const SPOOL_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+
+// At most 128 MiB of serialized data per ring even with an oversized caller hint.
+const MAX_RING_ENTRIES: usize = 128 * 1024 * 1024 / MAX_EVENT_ENTRY_BYTES;
 
 #[derive(Debug, Clone, Default)]
 pub struct EventStamp {
@@ -66,7 +70,11 @@ impl EventSpool {
     /// Share the live source with workers that only have this session's event stream.
     /// The foreground owner remains responsible for process lifetime.
     pub fn bind_session(&self, host: &Arc<Mutex<DevSession>>) {
-        *self.supervisor.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(host);
+        let previous = std::mem::replace(
+            &mut *self.supervisor.lock().unwrap_or_else(|e| e.into_inner()),
+            Arc::downgrade(host),
+        );
+        drop(previous);
     }
 
     pub fn session(&self) -> Option<Arc<Mutex<DevSession>>> {
@@ -93,22 +101,21 @@ impl EventSpool {
         capacity: usize,
         timeout: Duration,
     ) -> io::Result<Self> {
-        let spool = Self::in_memory(capacity);
-        let mut state = spool.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let _lock = match reader_lock(path, timeout) {
-            Ok(lock) => lock,
+        let mut state = SpoolState::new(capacity);
+        match reader_lock(path, timeout) {
+            Ok(_lock) => {
+                reload_from_disk(&mut state, path)?;
+                state.history = std::mem::take(&mut state.ring);
+            }
             Err(e) if timeout.is_zero() && e.kind() == io::ErrorKind::TimedOut => {
-                state.pending_snapshot = Some(path.to_owned());
-                drop(state);
-                return Ok(spool);
+                state.pending_snapshot = Some(path.to_owned())
             }
             Err(e) => return Err(e),
-        };
-        reload_from_disk(&mut state, path)?;
-        // Retain the immutable crash snapshot independently of the bounded live ring.
-        state.history = std::mem::take(&mut state.ring);
-        drop(state);
-        Ok(spool)
+        }
+        Ok(Self {
+            supervisor: Default::default(),
+            inner: Arc::new(Mutex::new(state)),
+        })
     }
 
     /// Opens an existing spool file strictly read-only without creating directories,
@@ -212,12 +219,8 @@ impl EventSpool {
     /// Drain the bounded local diagnostic tail, without acknowledging any durable event.
     /// Each failed persistence is counted once even when this tail later overflows.
     pub fn take_uncommitted(&self) -> Vec<EventRecord> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .fallback
-            .drain(..)
-            .collect()
+        let fallback = std::mem::take(&mut self.state().fallback);
+        fallback.into()
     }
 
     pub fn record_external_drops(&self, count: u64) {
@@ -229,63 +232,70 @@ impl EventSpool {
             return;
         }
         let started = std::time::Instant::now();
-        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if state.pending_snapshot.is_some() {
-            refresh_reader(&mut state);
-            if state.pending_snapshot.is_some() {
-                // A cursor cannot be issued until the predecessor watermark is known.
-                state.dropped_count = state.dropped_count.saturating_add(drops);
-                for record in records {
-                    record.seq = 0;
-                    enforce_serialized_budget(record);
-                    if state.ring.len() == state.capacity {
-                        state.ring.pop_front();
-                        state.dropped_count = state.dropped_count.saturating_add(1);
-                    }
-                    state.ring.push_back(record.clone());
-                }
-                return;
-            }
+        if self.history_pending() {
+            self.refresh_reader();
         }
-        // One deadline and one writer lease for the entire drain, including upstream loss.
-        let writer = lock_writer(&mut state, started);
-        let mut writable = matches!(writer, Ok(Some(_))) || state.file_path.is_none();
-        let path = writer
-            .as_ref()
-            .ok()
-            .and_then(Option::as_ref)
-            .map(|(path, _lock)| path.as_path());
-        if drops != 0 {
-            let total = state.external_drops.saturating_add(drops);
-            let line = serde_json::json!({"external_drops": total}).to_string();
-            if writable && state.persist(path, line.as_bytes(), None, total).is_ok() {
-                state.external_drops = total;
-                state.dropped_count = state.dropped_count.saturating_add(drops);
-            } else {
-                writable = false;
-                state.persistence_drops = state.persistence_drops.saturating_add(drops);
-            }
+        let mut state = self.state();
+        if state.read_only {
+            drop(state);
+            self.fallback_batch(records, drops);
+            return;
         }
+        if let Some(path) = state.file_path.clone() {
+            drop(state);
+            self.append_file(&path, records, drops, started);
+            return;
+        }
+        if state.next_seq == u64::MAX {
+            drop(state);
+            self.fallback_batch(records, drops);
+            return;
+        }
+        state.dropped_count = state.dropped_count.saturating_add(drops);
+        drop(state);
         for record in records {
-            if writable && state.next_seq < u64::MAX {
-                record.seq = state.next_seq;
-                let bytes = enforce_serialized_budget(record);
-                let external = state.external_drops;
-                if !bytes.is_empty() && state.persist(path, &bytes, Some(record), external).is_ok()
-                {
-                    state.next_seq += 1;
-                    continue;
-                }
-                // Never append behind a potentially torn line. Reconcile on the next lease.
-                writable = false;
+            // Budget the widest possible cursor before taking the cache mutex.
+            // Pending snapshot cursors can grow when history is reconciled.
+            record.seq = u64::MAX;
+            let valid = enforce_serialized_budget(record).is_ok();
+            let mut state = self.state();
+            if !valid || state.next_seq == u64::MAX {
+                record.seq = 0;
+                state.persistence_drops = state.persistence_drops.saturating_add(1);
+                continue;
             }
+            record.seq = if state.pending_snapshot.is_some() {
+                0
+            } else {
+                state.next_seq
+            };
+            let evicted = state.commit(record);
+            drop(state);
+            drop(evicted);
+        }
+    }
+
+    fn fallback_batch(&self, records: &mut [EventRecord], drops: u64) {
+        let mut state = self.state();
+        state.persistence_drops = state
+            .persistence_drops
+            .saturating_add(drops)
+            .saturating_add(records.len() as u64);
+        drop(state);
+        for record in records {
             record.seq = 0;
-            enforce_serialized_budget(record);
-            state.persistence_drops = state.persistence_drops.saturating_add(1);
-            if state.fallback.len() == state.capacity.min(256) {
-                state.fallback.pop_front();
+            if enforce_serialized_budget(record).is_err() {
+                continue;
             }
+            let mut state = self.state();
+            let evicted = if state.fallback.len() == state.capacity.min(256) {
+                state.fallback.pop_front()
+            } else {
+                None
+            };
             state.fallback.push_back(record.clone());
+            drop(state);
+            drop(evicted);
         }
     }
 
@@ -297,8 +307,8 @@ impl EventSpool {
         channels: Option<&[EventChannel]>,
         min_level: Option<EventLevel>,
     ) -> EventSpoolPage {
-        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        refresh_reader(&mut state);
+        self.refresh_reader();
+        let state = self.state();
         let cap = limit.clamp(1, 256);
         let mut matched = state
             .history
@@ -338,8 +348,8 @@ impl EventSpool {
     }
 
     pub fn dropped_count(&self) -> u64 {
-        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        refresh_reader(&mut state);
+        self.refresh_reader();
+        let state = self.state();
         state.losses()
     }
 
@@ -370,7 +380,8 @@ pub fn read_spool_with_drops(path: &Path) -> io::Result<(Vec<EventRecord>, u64)>
     let (parent, name) = split_parent_and_name(path)?;
     let dir = SafeDir::open_canonical_root(parent)?;
     let file = dir.open_file(name)?;
-    let mut reader = BufReader::new(file);
+    ensure_spool_size(file.metadata()?.len())?;
+    let mut reader = BufReader::new(file.take(MAX_SPOOL_FILE_BYTES + 1));
     let mut drops = 0;
     let mut records = Vec::new();
     let mut line_buf = Vec::new();
@@ -394,6 +405,9 @@ pub fn read_spool_with_drops(path: &Path) -> io::Result<(Vec<EventRecord>, u64)>
         {
             drops = n;
         }
+    }
+    if reader.get_ref().limit() == 0 {
+        return Err(io::ErrorKind::FileTooLarge.into());
     }
     Ok((records, drops))
 }
@@ -535,7 +549,7 @@ fn spool_metadata_and_header(path: &Path) -> io::Result<(u64, Vec<u8>)> {
 impl SpoolState {
     fn new(capacity: usize) -> Self {
         SpoolState {
-            capacity: capacity.max(1),
+            capacity: capacity.clamp(1, MAX_RING_ENTRIES),
             next_seq: 1,
             dropped_count: 0,
             external_drops: 0,
@@ -558,103 +572,22 @@ impl SpoolState {
         self.dropped_count.saturating_add(self.persistence_drops)
     }
 
-    fn persist(
-        &mut self,
-        path: Option<&Path>,
-        bytes: &[u8],
-        record: Option<&EventRecord>,
-        external: u64,
-    ) -> io::Result<()> {
-        if let Some(path) = path {
-            let len = bytes.len() as u64 + 1;
-            if self.file_bytes.saturating_add(len) > MAX_SPOOL_FILE_BYTES {
-                // Publish the new in-memory ring only once the replacement is visible.
-                let mut ring = self.ring.clone();
-                if let Some(record) = record {
-                    ring.push_back(record.clone());
-                }
-                let before = ring.len();
-                if before > self.capacity {
-                    ring.pop_front();
-                }
-                trim_ring_to_byte_budget(&mut ring, MAX_SPOOL_FILE_BYTES - HEADER_BYTES);
-                let dir = rewrite_ring_file_atomic(path, &ring, external)?;
-                #[cfg(test)]
-                let synced = if self.fail_directory_sync {
-                    Err(io::Error::other("injected sync failure"))
-                } else {
-                    dir.sync_entries()
-                };
-                #[cfg(not(test))]
-                let synced = dir.sync_entries();
-                if synced.is_err() {
-                    self.durability_warnings = self.durability_warnings.saturating_add(1);
-                }
-                self.dropped_count = self
-                    .dropped_count
-                    .saturating_add((before - ring.len()) as u64);
-                self.ring = ring;
-                self.refresh_header(path);
-                return Ok(());
-            }
-            let mut file = open_spool_append(path, true)?;
-            file.write_all(bytes)?;
-            file.write_all(b"\n")?;
-            // File is unbuffered. The newline commits the record, even if a later flush fails.
-            if file.flush().is_err() {
-                self.durability_warnings = self.durability_warnings.saturating_add(1);
-            }
-            self.file_bytes += len;
-        }
-        if let Some(record) = record {
-            if self.ring.len() == self.capacity {
-                self.ring.pop_front();
-                self.dropped_count = self.dropped_count.saturating_add(1);
-            }
-            self.ring.push_back(record.clone());
-        }
-        Ok(())
-    }
-
-    fn changed(&self, path: &Path) -> io::Result<bool> {
-        let (bytes, hdr) = spool_metadata_and_header(path)?;
-        Ok(bytes != self.file_bytes || hdr != self.header)
-    }
-    fn refresh_header(&mut self, path: &Path) {
-        if let Ok((bytes, hdr)) = spool_metadata_and_header(path) {
-            self.file_bytes = bytes;
-            self.header = hdr;
+    fn commit(&mut self, record: &EventRecord) -> Option<EventRecord> {
+        let evicted = if self.ring.len() == self.capacity {
+            self.dropped_count = self.dropped_count.saturating_add(1);
+            self.ring.pop_front()
         } else {
-            self.file_bytes = 0;
-            self.header.clear();
+            None
+        };
+        if record.seq != 0 {
+            self.next_seq = record.seq.saturating_add(1);
         }
+        self.ring.push_back(record.clone());
+        evicted
     }
-}
-
-fn lock_writer(
-    state: &mut SpoolState,
-    started: std::time::Instant,
-) -> io::Result<Option<(PathBuf, File)>> {
-    let Some(path) = state.file_path.clone().filter(|_| !state.read_only) else {
-        return Ok(None);
-    };
-    let lock = open_lock_file(&path)?;
-    lock_file_exclusive_with_timeout(
-        &lock,
-        state.lock_timeout.saturating_sub(started.elapsed()),
-        || false,
-    )?;
-    // A reader fingerprint tracks cache freshness only. Validate the boundary on every lease.
-    match finish_torn_tail(&path) {
-        Ok(repaired) => {
-            if repaired || state.changed(&path)? {
-                reload_from_disk(state, &path)?;
-            }
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
+    fn warn(&mut self) {
+        self.durability_warnings = self.durability_warnings.saturating_add(1);
     }
-    Ok(Some((path, lock)))
 }
 
 fn reader_lock(path: &Path, timeout: Duration) -> io::Result<Option<File>> {
@@ -674,36 +607,18 @@ fn reader_lock(path: &Path, timeout: Duration) -> io::Result<Option<File>> {
     }
 }
 
-fn refresh_reader(state: &mut SpoolState) {
-    if let Some(path) = state.pending_snapshot.clone() {
-        let Ok(_lock) = reader_lock(&path, Duration::ZERO) else {
-            return;
-        };
-        let mut recovered = SpoolState::new(state.capacity);
-        if reload_from_disk(&mut recovered, &path).is_err() {
-            return;
-        }
-        state.history = recovered.ring;
-        state.dropped_count = state.dropped_count.saturating_add(recovered.dropped_count);
-        let mut next = recovered.next_seq;
-        for event in &mut state.ring {
-            event.seq = next;
-            next = next.saturating_add(1);
-        }
-        state.next_seq = next;
-        state.pending_snapshot = None;
-    }
-    if let Some(path) = state.file_path.clone()
-        && let Ok(_lock) = reader_lock(&path, state.lock_timeout)
-        && state.changed(&path).unwrap_or(false)
-    {
-        let _ = reload_from_disk(state, &path);
+fn ensure_spool_size(len: u64) -> io::Result<()> {
+    if len > MAX_SPOOL_FILE_BYTES {
+        Err(io::ErrorKind::FileTooLarge.into())
+    } else {
+        Ok(())
     }
 }
 
 fn finish_torn_tail(path: &Path) -> io::Result<bool> {
     let mut file = open_spool_append(path, false)?;
     let len = file.metadata()?.len();
+    ensure_spool_size(len)?;
     if len == 0 {
         return Ok(false);
     }
@@ -751,25 +666,25 @@ fn reload_from_disk(state: &mut SpoolState, path: &Path) -> io::Result<()> {
     }
     state.ring = ring;
     state.next_seq = next_seq;
-    state.refresh_header(path);
+    (state.file_bytes, state.header) = spool_metadata_and_header(path)?;
     state.dropped_count = rotated_drops
         .saturating_add(overflow_drops)
         .saturating_add(state.external_drops);
     Ok(())
 }
 
-fn enforce_serialized_budget(record: &mut EventRecord) -> Vec<u8> {
+fn enforce_serialized_budget(record: &mut EventRecord) -> io::Result<Vec<u8>> {
     record.clamp_to_budget();
     let max_json_bytes = MAX_EVENT_ENTRY_BYTES.saturating_sub(1);
-    let mut encoded = serde_json::to_vec(record).unwrap_or_default();
+    let mut encoded = serde_json::to_vec(record)?;
     if encoded.len() <= max_json_bytes {
-        return encoded;
+        return Ok(encoded);
     }
     record.truncated = true;
     if record.data_json.take().is_some() {
-        encoded = serde_json::to_vec(record).unwrap_or_default();
+        encoded = serde_json::to_vec(record)?;
         if encoded.len() <= max_json_bytes {
-            return encoded;
+            return Ok(encoded);
         }
     }
     // Binary-search UTF-8 character boundary on `message` so even 6x escaped control bytes fit.
@@ -788,7 +703,7 @@ fn enforce_serialized_budget(record: &mut EventRecord) -> Vec<u8> {
             candidate.push_str("...");
         }
         record.message = candidate.clone();
-        let bytes = serde_json::to_vec(record).unwrap_or_default();
+        let bytes = serde_json::to_vec(record)?;
         if bytes.len() <= max_json_bytes {
             best = candidate;
             encoded = bytes;
@@ -808,31 +723,24 @@ fn enforce_serialized_budget(record: &mut EventRecord) -> Vec<u8> {
         record.scene_revision = None;
         record.code = None;
         record.message.clear();
-        encoded = serde_json::to_vec(record).unwrap_or_default();
+        encoded = serde_json::to_vec(record)?;
     }
-    encoded
+    Ok(encoded)
 }
 
-fn trim_ring_to_byte_budget(ring: &mut VecDeque<EventRecord>, max_bytes: u64) -> u64 {
-    let mut total: u64 = ring
-        .iter()
-        .map(|entry| {
-            serde_json::to_vec(entry)
-                .map(|b| b.len() as u64 + 1)
-                .unwrap_or(0)
-        })
-        .sum();
-    let mut dropped = 0u64;
-    while total > max_bytes && ring.len() > 1 {
-        if let Some(removed) = ring.pop_front() {
-            let len = serde_json::to_vec(&removed)
-                .map(|b| b.len() as u64 + 1)
-                .unwrap_or(0);
-            total = total.saturating_sub(len);
-            dropped = dropped.saturating_add(1);
-        }
+fn trim_ring_to_byte_budget(ring: &mut VecDeque<EventRecord>, max_bytes: u64) -> io::Result<()> {
+    let mut remaining = max_bytes;
+    let mut retained = 0;
+    for entry in ring.iter().rev() {
+        let size = crate::bounded_json::BoundedJson::line(entry, 0)?.total_bytes as u64;
+        let Some(rest) = remaining.checked_sub(size) else {
+            break;
+        };
+        remaining = rest;
+        retained += 1;
     }
-    dropped
+    ring.drain(..ring.len() - retained);
+    Ok(())
 }
 
 fn rewrite_ring_file_atomic(

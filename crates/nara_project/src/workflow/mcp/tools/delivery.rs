@@ -1,3 +1,4 @@
+use super::project_path;
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -66,7 +67,7 @@ pub(super) fn bake_lighting(
         samples: args.samples,
         bounces: args.bounces,
         atlas_size: args.atlas_size,
-        output_dir: args.output_dir.map(|path| project.join(path)),
+        output_dir: args.output_dir.map(|path| project_path(project, path)),
         mode,
         directional_lightmaps: args.directional_lightmaps,
         pin_baked: args.pin_baked,
@@ -201,7 +202,7 @@ impl ShotArgs {
         };
         let archive = match (self.archive, self.cook) {
             (Some(_), true) => return Err("archive and cook are mutually exclusive".to_owned()),
-            (Some(archive), false) => ArchiveSelection::Explicit(project.join(archive)),
+            (Some(archive), false) => ArchiveSelection::Explicit(project_path(project, archive)),
             (None, true) => ArchiveSelection::Cook(ProjectTrust::Trusted),
             (None, false) => ArchiveSelection::Existing,
         };
@@ -209,7 +210,7 @@ impl ShotArgs {
         settings.default_light = self.default_light;
         settings.require_gi = self.require_gi;
         settings.strict = self.strict;
-        settings.compare = self.compare.map(|path| project.join(path));
+        settings.compare = self.compare.map(|path| project_path(project, path));
         for (flag, value) in [
             ("--width", text(self.width)),
             ("--height", text(self.height)),
@@ -243,9 +244,9 @@ impl ShotArgs {
             .map_err(|error| error.to_string())?;
         Ok(ShotOptions {
             scene: self.scene,
-            out: project.join(self.out),
+            out: project_path(project, self.out),
             archive,
-            helper: self.helper.map(|path| project.join(path)),
+            helper: self.helper.map(|path| project_path(project, path)),
             settings,
             timeout,
         })
@@ -285,8 +286,8 @@ pub(super) fn ui_preview(
         Ok(timeout) => timeout,
         Err(error) => return ToolOutput::invalid(error),
     };
-    args.out = project.join(args.out);
-    args.helper = args.helper.map(|path| project.join(path));
+    args.out = project_path(project, args.out);
+    args.helper = args.helper.map(|path| project_path(project, path));
     let control = control.with_timeout(timeout);
     let report = shot::preview(Some(project), &args, true, || control.stop(), log_output);
     let mut output = ToolOutput::report(&report, &report.diagnostics);

@@ -54,7 +54,6 @@ impl CandidateRebuildCoordinator {
         if cancel() {
             return Err(DevSessionError::Cancelled);
         }
-        let deadline = super::deadline_after(spec.startup_timeout)?;
         let (root, generation, slot) = staging::stage(&spec.working_dir, 1, &spec.executable)?;
         staging::prune(&root, generation);
         spec.executable = slot.path.clone();
@@ -62,6 +61,9 @@ impl CandidateRebuildCoordinator {
             if cancel() {
                 return Err(DevSessionError::Cancelled);
             }
+            // Match candidate launches. Staging and verifying the executable can
+            // take the entire handshake budget before a runtime even exists.
+            let deadline = super::deadline_after(spec.startup_timeout)?;
             #[cfg(windows)]
             staging::check_image(&spec.executable)?;
             let mut pending = DevSession::spawn_process(spec.clone())?;

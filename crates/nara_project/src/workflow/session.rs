@@ -1,6 +1,8 @@
+mod build;
+mod transport;
 use super::{
     CargoPackage, ProjectTrust,
-    diagnostics::{Diagnostic, FailureKind, collect_build_diagnostics},
+    diagnostics::{Diagnostic, FailureKind},
     operation::{Execution, Outcome, Report},
 };
 use crate::dev_session::rebuild::{CandidateRebuildCoordinator, CandidateRebuildRequest};
@@ -9,13 +11,15 @@ use crate::workflow::{
     DevLaunchMode, DevSession, DevSessionError, DevSessionSpec,
     events::{self, EventChannel, EventLevel, EventSpool, EventStamp},
 };
+pub use build::build_game;
 use nara_cook::cargo::{BuildEvent, BuildRequest, build_interruptible};
-use nara_core::{ProjectWorkspaceLayout, fs::SafeDir, vfs::open_and_read_bounded};
+use nara_core::{ProjectWorkspaceLayout, fs::SafeDir};
 use nara_dev_protocol::rebuild::{RebuildHandoverStatus, ReplayDriveMode, ReplayExecutionMode};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use std::{fs, io, path::Path, thread, time::Duration};
+use transport::{Inbox, ReplyReader, encode, publish_json, reply_limit};
 
 #[derive(Debug, Default)]
 pub struct SessionOptions {
@@ -82,21 +86,30 @@ pub fn control(project: &Path, options: SessionOptions) -> Outcome {
             None,
         ));
     }
-    let lock = match fs::File::open(layout.session_lock()) {
+    let dir = match SafeDir::open_canonical_root(project)?
+        .open_dir(ProjectWorkspaceLayout::STATE_DIR)
+        .and_then(|d| d.open_dir(ProjectWorkspaceLayout::RUN_DIR))
+        .and_then(|d| d.open_dir(ProjectWorkspaceLayout::SESSION_DIR))
+    {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(disconnected(action)),
+        Err(e) => return Err(e.into()),
+    };
+    let lock = match dir.open_file(ProjectWorkspaceLayout::SESSION_LOCK_FILE) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(disconnected(action)),
         Err(e) => return Err(e.into()),
     };
     // Acquire in the same order as startup. The owner cannot change until the reply is consumed.
-    let guard = client_lock(&layout)?;
+    let guard = dir.lock_file(ProjectWorkspaceLayout::SESSION_CLIENT_LOCK_FILE)?;
     guard.try_lock().map_err(io::Error::from)?;
     match lock.try_lock_shared() {
         Ok(()) => return Ok(disconnected(action)),
         Err(fs::TryLockError::WouldBlock) => {}
         Err(e) => return Err(e.into()),
     }
-    let state: Value = serde_json::from_slice(&open_and_read_bounded(
-        &layout.session_state(),
+    let state: Value = serde_json::from_slice(&nara_core::vfs::read_bounded(
+        &mut dir.open_file(ProjectWorkspaceLayout::SESSION_STATE_FILE)?,
         CONTROL_LIMIT,
     )?)?;
     if action == "status" {
@@ -126,7 +139,6 @@ pub fn control(project: &Path, options: SessionOptions) -> Outcome {
     }
     let id = std::process::id();
     let path = layout.session_request();
-    let response = layout.session_reply();
     let nonce = nara_core::identity::try_uuid_v7()?.to_string();
     let timeout = match action {
         "sync" => Duration::from_millis(options.arguments["timeout_ms"].as_u64().unwrap_or(5000))
@@ -143,27 +155,24 @@ pub fn control(project: &Path, options: SessionOptions) -> Outcome {
         "session_epoch":epoch, "pid":id, "nonce":nonce, "deadline_unix_ms":deadline,
         "action":action, "ticks":options.ticks.unwrap_or(1), "arguments":options.arguments
     });
-    let bytes = serde_json::to_vec(&request)?;
-    if bytes.len() > CONTROL_LIMIT {
-        return Err("session request too large".into());
-    }
+    let bytes = encode(&request, CONTROL_LIMIT)?;
     let mut stage = RequestStage::Unpublished;
     let mutating = is_mutation(action, &options.arguments);
-    let dir = SafeDir::open_canonical_root(&layout.session_dir())?;
     if let Err(e) = stage.publish(&dir, &bytes, || dir.sync_entries()) {
         return Ok(stage.failure(action, &nonce, mutating, "nara.session.publish", e));
     }
-    let limit = if action == "rebuild" {
-        64 * 1024 * 1024
-    } else {
-        REPLY_LIMIT
-    };
+    let limit = reply_limit(action);
+    let mut reader = ReplyReader::default();
     while start.elapsed() < timeout {
-        if !path.try_exists().unwrap_or(true) {
-            stage = RequestStage::Claimed;
+        match path.try_exists() {
+            Ok(false) => stage = RequestStage::Claimed,
+            Ok(true) => {}
+            Err(e) => {
+                return Ok(stage.failure(action, &nonce, mutating, "nara.session.transport", e));
+            }
         }
-        let data = match open_and_read_bounded(&response, limit) {
-            Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+        let data = match reader.read(&dir, limit, &nonce, epoch) {
+            Ok(Some(bytes)) => match serde_json::from_slice::<Value>(&bytes) {
                 Ok(data) => Some(data),
                 Err(e) => {
                     return Ok(stage.failure(
@@ -175,7 +184,7 @@ pub fn control(project: &Path, options: SessionOptions) -> Outcome {
                     ));
                 }
             },
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Ok(None) => None,
             Err(e) => {
                 return Ok(stage.failure(action, &nonce, mutating, "nara.session.transport", e));
             }
@@ -184,18 +193,18 @@ pub fn control(project: &Path, options: SessionOptions) -> Outcome {
             && data["nonce"] == nonce
             && data["session_epoch"] == epoch
         {
-            let mut report =
-                Report::new(data.get("result").cloned().unwrap_or_else(|| data.clone()));
             if action == "rebuild" && data.get("result").is_some() {
                 return Report::from_output(&data["result"])
                     .map(|r| {
-                        let ok = super::diagnostics::diagnostics_ok(&r.diagnostics);
-                        r.executed(Execution::known(ok))
+                        let switched = r.data["status"] == json!(RebuildHandoverStatus::Switched);
+                        r.executed(Execution::known(switched))
                     })
                     .or_else(|e| {
                         Ok(stage.failure(action, &nonce, mutating, "nara.session.reply_decode", e))
                     });
             }
+            let mut report =
+                Report::new(data.get("result").cloned().unwrap_or_else(|| data.clone()));
             if data["outcome_unknown"] != true {
                 stage = RequestStage::Replied;
             }
@@ -227,7 +236,18 @@ pub fn control(project: &Path, options: SessionOptions) -> Outcome {
                 report.execution = Some(if data["outcome_unknown"] == true {
                     Execution::unknown()
                 } else if let Some(value) = data.get("execution").filter(|v| !v.is_null()) {
-                    serde_json::from_value(value.clone()).unwrap_or_else(|_| Execution::unknown())
+                    match serde_json::from_value(value.clone()) {
+                        Ok(execution) => execution,
+                        Err(e) => {
+                            return Ok(RequestStage::Claimed.failure(
+                                action,
+                                &nonce,
+                                mutating,
+                                "nara.session.reply_decode",
+                                e,
+                            ));
+                        }
+                    }
                 } else {
                     Execution::known(report.failure.is_none())
                 });
@@ -307,14 +327,6 @@ fn timeout_report(path: &Path, action: &str, nonce: &str, mutating: bool) -> Rep
     stage.failure(action, nonce, mutating, "nara.session.timeout", message)
 }
 
-fn client_lock(layout: &ProjectWorkspaceLayout<'_>) -> io::Result<fs::File> {
-    fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(layout.session_client_lock())
-}
-
 fn dispatch_request(
     session: &mut DevSession,
     data: &Value,
@@ -364,51 +376,20 @@ fn dispatch_request(
     Ok(None)
 }
 
-// Consume bad files even when bounded reading or decoding fails. Only a parsed nonce
-// can identify a client to reply to. A stale epoch must never execute a command.
-fn publish_json(path: &Path, value: &Value) {
-    let bytes = match serde_json::to_vec(value) {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            eprintln!("cannot serialize {}: {e}", path.display());
-            return;
-        }
-    };
-    for attempt in 0..=5 {
-        match nara_core::vfs::write_atomic(path, &bytes) {
-            Ok(()) => return,
-            Err(e) if attempt == 5 => eprintln!("cannot publish {}: {e}", path.display()),
-            Err(_) => thread::sleep(Duration::from_millis(20)),
-        }
-    }
-}
 fn handle_request(
-    path: &Path,
+    inbox: &Inbox<'_>,
     epoch: &str,
     owner: &mut CandidateRebuildCoordinator,
-    rebuild: impl FnOnce(&mut CandidateRebuildCoordinator, Value, Instant) -> Result<Value, String>,
+    rebuild: impl FnOnce(
+        &mut CandidateRebuildCoordinator,
+        Value,
+        Instant,
+    ) -> Result<Value, RebuildError>,
     status: &mut &'static str,
-    publish: impl Fn(&str, &DevSession) -> Value,
+    publish: impl Fn(&str, &DevSession) -> io::Result<Value>,
     shutdown: impl Fn() -> bool,
 ) -> io::Result<Option<Value>> {
-    // Atomically compete with client withdrawal. Reading then unlinking the shared
-    // path could otherwise consume the next client's request after a timeout.
-    let claimed = path.with_extension("claimed");
-    match fs::rename(path, &claimed) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    }
-    let bytes = open_and_read_bounded(&claimed, CONTROL_LIMIT);
-    fs::remove_file(claimed)?;
-    let Ok(data) = bytes.and_then(|b| serde_json::from_slice::<Value>(&b).map_err(Into::into))
-    else {
-        return Ok(None);
-    };
-    let Some(nonce) = data["nonce"]
-        .as_str()
-        .filter(|s| !s.is_empty() && s.len() <= 128)
-    else {
+    let Some((data, nonce)) = inbox.claim()? else {
         return Ok(None);
     };
     let now = Instant::now();
@@ -428,17 +409,17 @@ fn handle_request(
             Ok(result) => {
                 if result["status"] == json!(RebuildHandoverStatus::Switched) {
                     *status = "paused";
-                    publish(status, owner.active());
+                    publish(status, owner.active())?;
                 }
                 json!({"result":result})
             }
-            Err(e) => json!({"error":e,"error_code":"nara.rebuild.invalid_request"}),
+            Err(e) => e.reply(),
         }
     } else {
         let session = owner.active();
         match dispatch_request(session, &data, status, deadline, shutdown) {
             Ok(Some(payload)) => payload,
-            Ok(None) => publish(status, session),
+            Ok(None) => publish(status, session)?,
             Err(DevSessionError::RuntimeRejected { code, message }) => {
                 json!({"error":message, "error_code":code})
             }
@@ -460,9 +441,12 @@ fn handle_request(
     reply["nonce"] = nonce.into();
     reply["session_epoch"] = epoch.into();
     publish_json(
-        &path.with_file_name(ProjectWorkspaceLayout::SESSION_REPLY_FILE),
+        &inbox
+            .path
+            .with_file_name(ProjectWorkspaceLayout::SESSION_REPLY_FILE),
         &reply,
-    );
+        reply_limit(data["action"].as_str().unwrap_or_default()),
+    )?;
     Ok(Some(reply))
 }
 
@@ -473,14 +457,11 @@ pub fn supervise(
     stop: impl Fn() -> bool,
 ) -> Outcome {
     let layout = ProjectWorkspaceLayout::new(project);
-    SafeDir::open_root(project)?.ensure_nested_dir(ProjectWorkspaceLayout::SESSION_COMPONENTS)?;
-    let guard = client_lock(&layout)?;
+    let dir = SafeDir::open_canonical_root(project)?
+        .ensure_nested_dir(ProjectWorkspaceLayout::SESSION_COMPONENTS)?;
+    let guard = dir.lock_file(ProjectWorkspaceLayout::SESSION_CLIENT_LOCK_FILE)?;
     nara_core::vfs::lock_file_exclusive_with_timeout(&guard, spec.startup_timeout, &stop)?;
-    let owner = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(layout.session_lock())?;
+    let owner = dir.lock_file(ProjectWorkspaceLayout::SESSION_LOCK_FILE)?;
     owner.try_lock().map_err(io::Error::from)?;
     let spool = EventSpool::with_file(
         layout.session_events(),
@@ -495,14 +476,14 @@ pub fn supervise(
     }
     let epoch = nara_core::identity::try_uuid_v7()?.to_string();
     let data = json!({"session_epoch":epoch,"session":std::process::id(),"status":"starting","attached":true});
-    nara_core::vfs::write_atomic(&state, &serde_json::to_vec(&data)?)?;
+    publish_json(&state, &data, CONTROL_LIMIT)?;
     drop(guard);
-    let publish = |status: &str, session: &DevSession| -> Value {
+    let publish = |status: &str, session: &DevSession| -> io::Result<Value> {
         let mut data = data.clone();
         data["status"] = status.into();
         data["attached"] = (status != "stopped").into();
         data["readiness"] = json!(session.last_readiness());
-        publish_json(&state, &data);
+        publish_json(&state, &data, CONTROL_LIMIT)?;
         spool.push(
             EventChannel::Lifecycle,
             EventLevel::Info,
@@ -511,61 +492,72 @@ pub fn supervise(
             status,
             None,
         );
-        data
+        Ok(data)
     };
     let mut coordinator =
         CandidateRebuildCoordinator::start_cancellable(spec, spool.clone(), &stop)?;
-    let mut status = "running";
-    publish(status, coordinator.active());
-    let mut last_poll = Instant::now();
-    while !stop() {
-        let session = coordinator.active();
-        if let Err(error) = session.drain_events(&spool) {
-            if let Some(exit) = session.poll_exit()?
-                && exit.success()
-            {
-                break;
+    let inbox = Inbox {
+        dir: &dir,
+        path: &request,
+        spool: &spool,
+    };
+    // Always retire the staged generation, including failed state/reply publication.
+    let result = (|| -> Outcome {
+        let mut status = "running";
+        publish(status, coordinator.active())?;
+        let mut last_poll = Instant::now();
+        while !stop() {
+            let session = coordinator.active();
+            if let Err(error) = session.drain_events(&spool) {
+                if let Some(exit) = session.poll_exit()?
+                    && exit.success()
+                {
+                    break;
+                }
+                return Err(error.into());
             }
-            return Err(error.into());
-        }
-        if request.is_file() {
-            let reply = handle_request(
-                &request,
-                &epoch,
-                &mut coordinator,
-                |owner, args, deadline| {
-                    rebuild_session(project, options, owner, args, &|| {
-                        stop() || Instant::now() >= deadline
-                    })
-                },
-                &mut status,
-                publish,
-                &stop,
-            )?;
-            let _ = coordinator.active().drain_events(&spool);
-            if status == "stopped" {
-                coordinator.stop_and_cleanup()?;
-                return Ok(Report::new(reply.unwrap_or_default()).executed(Execution::known(true)));
+            if request.try_exists()? {
+                let reply = handle_request(
+                    &inbox,
+                    &epoch,
+                    &mut coordinator,
+                    |owner, args, deadline| {
+                        rebuild_session(project, options, owner, args, &|| {
+                            stop() || Instant::now() >= deadline
+                        })
+                    },
+                    &mut status,
+                    publish,
+                    &stop,
+                )?;
+                if status == "stopped" {
+                    return Ok(
+                        Report::new(reply.unwrap_or_default()).executed(Execution::known(true))
+                    );
+                }
             }
-        }
-        if last_poll.elapsed() > Duration::from_secs(1) {
-            match coordinator
-                .active()
-                .readiness_until(Instant::now() + Duration::from_secs(5), &stop)
-            {
-                Err(DevSessionError::Cancelled) => break,
-                Ok(_) => {}
-                Err(DevSessionError::ExitedEarly(exit)) if exit.success() => break,
-                Err(e) => return Err(e.into()),
+            if last_poll.elapsed() > Duration::from_secs(1) {
+                match coordinator
+                    .active()
+                    .readiness_until(Instant::now() + Duration::from_secs(5), &stop)
+                {
+                    Err(DevSessionError::Cancelled) => break,
+                    Ok(_) => {}
+                    Err(DevSessionError::ExitedEarly(exit)) if exit.success() => break,
+                    Err(e) => return Err(e.into()),
+                }
+                last_poll = Instant::now();
             }
-            last_poll = Instant::now();
+            thread::sleep(Duration::from_millis(30));
         }
-        thread::sleep(Duration::from_millis(30));
-    }
-    coordinator.active().stop()?;
-    let state = publish("stopped", coordinator.active());
-    coordinator.stop_and_cleanup()?;
-    Ok(Report::new(state).executed(Execution::known(true)))
+        coordinator.active().stop()?;
+        let state = publish("stopped", coordinator.active())?;
+        Ok(Report::new(state).executed(Execution::known(true)))
+    })();
+    let cleanup = coordinator.stop_and_cleanup();
+    let report = result?;
+    cleanup?;
+    Ok(report)
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -579,19 +571,38 @@ struct RebuildArgs {
     release: bool,
 }
 
+#[derive(Debug, thiserror::Error)]
+enum RebuildError {
+    #[error("invalid rebuild arguments: {0}")]
+    Arguments(serde_json::Error),
+    #[error("cannot read replay: {0}")]
+    Replay(io::Error),
+    #[error("cannot encode handover: {0}")]
+    Encode(serde_json::Error),
+}
+impl RebuildError {
+    fn reply(self) -> Value {
+        let code = match self {
+            Self::Arguments(_) => "nara.rebuild.invalid_request",
+            Self::Replay(_) => "nara.rebuild.replay_read",
+            Self::Encode(_) => "nara.rebuild.encode_reply",
+        };
+        json!({"error":self.to_string(),"error_code":code,"tool":!matches!(self,Self::Arguments(_)),"outcome_unknown":matches!(self,Self::Encode(_))})
+    }
+}
 fn rebuild_session(
     project: &Path,
     initial: &RunOptions,
     owner: &mut CandidateRebuildCoordinator,
     args: Value,
     stop: &impl Fn() -> bool,
-) -> Result<Value, String> {
-    let args: RebuildArgs = serde_json::from_value(args).map_err(|e| e.to_string())?;
+) -> Result<Value, RebuildError> {
+    let args: RebuildArgs = serde_json::from_value(args).map_err(RebuildError::Arguments)?;
     let replay = args
         .replay
         .map(|p| read_recording(&project.join(p)))
         .transpose()
-        .map_err(|e| e.to_string())?
+        .map_err(RebuildError::Replay)?
         .unwrap_or_default();
 
     let request = CandidateRebuildRequest {
@@ -610,50 +621,8 @@ fn rebuild_session(
             ds,
         )
     });
-    serde_json::to_value(result).map_err(|e| e.to_string())
+    serde_json::to_value(result).map_err(RebuildError::Encode)
 }
-pub fn build_game(
-    project: &Path,
-    initial: &RunOptions,
-    binary: Option<&str>,
-    release: bool,
-    stop: impl Fn() -> bool,
-    ds: &mut Vec<Diagnostic>,
-) -> Result<PathBuf, String> {
-    let package = CargoPackage::read(project).map_err(|e| e.to_string())?;
-    let binary = binary
-        .or(initial.binary.as_deref())
-        .unwrap_or_else(|| package.default_binary());
-    let mut features = package.supervised_features(binary);
-    features.extend(initial.features.iter().map(String::as_str));
-    if matches!(initial.assets, AssetMode::Source) {
-        features.extend(
-            ["desktop", "source", "hot-reload"]
-                .into_iter()
-                .filter(|name| package.has_feature(name)),
-        );
-    }
-    features.sort_unstable();
-    features.dedup();
-    let request = BuildRequest {
-        features: &features,
-        release: initial.release || release,
-        no_default_features: matches!(initial.assets, AssetMode::Source),
-        ..BuildRequest::new(project, package.name(), binary)
-    };
-    let mut output = vec![];
-    let result = build_interruptible(&request, ProjectTrust::Trusted, stop, |event| match event {
-        BuildEvent::Diagnostic { diagnostic, .. } => collect_build_diagnostics(&diagnostic, ds),
-        BuildEvent::Output(line) => output.push(line.text),
-    });
-    result.map_err(|e| {
-        let mut d = Diagnostic::from(&e);
-        d.notes.extend(output);
-        ds.push(d);
-        e.to_string()
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -920,7 +889,10 @@ mod tests {
             };
             assert!(epoch.is_string());
             // Seeing the state file may precede release of the startup lock.
-            let startup = client_lock(&layout).unwrap();
+            let startup = SafeDir::open_canonical_root(&layout.session_dir())
+                .unwrap()
+                .lock_file(ProjectWorkspaceLayout::SESSION_CLIENT_LOCK_FILE)
+                .unwrap();
             startup.lock().unwrap();
             assert!(!request.exists() && !response.exists());
             drop(startup);

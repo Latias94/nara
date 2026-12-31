@@ -427,8 +427,9 @@ impl BackgroundOpManager {
         revision: String,
         from_op: bool,
     ) -> Option<(String, StoredReport)> {
-        let encoded = serde_json::to_vec(value).ok()?;
-        if encoded.len() > MAX_SINGLE_REPORT_BYTES {
+        let encoded =
+            crate::bounded_json::BoundedJson::encode(value, MAX_SINGLE_REPORT_BYTES).ok()?;
+        if !encoded.fits() {
             return None;
         }
         let id_num = self.seq.fetch_add(1, Ordering::Relaxed);
@@ -437,8 +438,8 @@ impl BackgroundOpManager {
             report_id,
             StoredReport {
                 revision,
-                total_bytes: encoded.len(),
-                payload: encoded.into(),
+                total_bytes: encoded.total_bytes,
+                payload: encoded.bytes.into(),
                 from_op,
             },
         ))
