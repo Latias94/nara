@@ -42,6 +42,8 @@ pub struct MusicPrefetch {
     order: u64,
     failure: Option<Arc<AudioStreamError>>,
     state: State,
+    pressure: Option<crate::profile::PcmPressure>,
+    divisor: usize,
     prime_frames: usize,
     fill_frames: usize,
     stream: Option<AudioStream>,
@@ -64,6 +66,8 @@ impl MusicPrefetch {
             order: 0,
             failure: None,
             state: State::Requested,
+            pressure: None,
+            divisor: 1,
             prime_frames: profile.music_prime_frames.clamp(1, PCM_CAPACITY),
             fill_frames: profile.music_fill_frames.clamp(1, PCM_CAPACITY),
             stream: None,
@@ -115,7 +119,7 @@ impl MusicPrefetch {
         ) {
             return Err(AudioStreamError::SourceChanged.into());
         }
-        if self.state == State::Failed && self.stream.is_some() {
+        if self.stream.is_some() {
             let (tx, rx) = rtrb::RingBuffer::new(PCM_CAPACITY);
             self.tx = Mutex::new(tx);
             self.rx = Some(Mutex::new(rx));
@@ -166,6 +170,12 @@ impl MusicPrefetch {
         if mixer.backend.waiting() {
             return Err(AudioError::PendingGesture);
         }
+        self.pressure = Some(mixer.pump.pressure.clone());
+        self.divisor = crate::profile::pressure_divisor(mixer.pcm_pressure());
+        if mixer.pcm_pressure() == nara_core::MemoryPressureLevel::Critical {
+            self.state = State::Cancelled;
+            return Err(AudioError::PrefetchCancelled);
+        }
         let stamp = mixer.render_control()?.stamp(0);
         let output = mixer.output_identity();
         let epoch = mixer.audio_epoch();
@@ -179,7 +189,7 @@ impl MusicPrefetch {
         )?));
         self.lease = Some((lease, output, epoch));
         self.state = State::Priming;
-        if let Err(error) = self.fill_up_to(self.prime_frames) {
+        if let Err(error) = self.fill_up_to((self.prime_frames / self.divisor).max(1)) {
             self.retire();
             self.state = State::Failed;
             return Err(error.into());
@@ -201,14 +211,30 @@ impl MusicPrefetch {
         if let Some(error) = &self.failure {
             return Err(AudioStreamError::PrefetchFailed(error.clone()));
         }
-        self.fill_up_to(self.fill_frames).map_err(|error| {
-            let error = Arc::new(error);
-            self.failure = Some(error.clone());
-            self.progress.failed.store(true, Ordering::Release);
-            self.retire();
-            self.state = State::Failed;
-            AudioStreamError::PrefetchFailed(error)
-        })
+        if let Some(pressure) = &self.pressure {
+            let level = pressure.get();
+            if level == nara_core::MemoryPressureLevel::Critical
+                && matches!(self.state, State::Priming | State::Ready)
+            {
+                self.retire();
+                self.state = State::Cancelled;
+                return Ok(());
+            }
+            self.divisor = if matches!(self.state, State::Playing | State::Armed) {
+                1
+            } else {
+                crate::profile::pressure_divisor(level)
+            };
+        }
+        self.fill_up_to((self.fill_frames / self.divisor).max(1))
+            .map_err(|error| {
+                let error = Arc::new(error);
+                self.failure = Some(error.clone());
+                self.progress.failed.store(true, Ordering::Release);
+                self.retire();
+                self.state = State::Failed;
+                AudioStreamError::PrefetchFailed(error)
+            })
     }
     fn fill_up_to(&mut self, limit: usize) -> Result<(), AudioStreamError> {
         let Some(decoder) = &mut self.decoder else {
@@ -232,7 +258,9 @@ impl MusicPrefetch {
             tx.push((self.cursor, sample)).expect("reserved slot");
             self.cursor += 1;
         }
-        if self.state == State::Priming && self.cursor >= self.prime_frames as u64 {
+        if self.state == State::Priming
+            && self.cursor >= (self.prime_frames / self.divisor).max(1) as u64
+        {
             self.state = State::Ready;
         }
         Ok(())
@@ -375,4 +403,37 @@ fn failed_and_cancelled_open_can_retry() {
     let source = RuntimeAssetSource::from_memory(nara_asset::RuntimeAssetMode::Source, files);
     nara_app::tasks::block_on(p.open(&source, product)).unwrap();
     assert_eq!(p.state(), State::Seeking);
+}
+
+#[test]
+fn a13_pressure_rejects_discardable_work() {
+    let mixer = AudioMixer::mock().unwrap();
+    let stream = AudioStream::from_bytes(crate::stream::test_ogg::fixture()).unwrap();
+    let n = stream.frame_count();
+    mixer
+        .pump
+        .pressure
+        .set(nara_core::MemoryPressureLevel::Elevated);
+    let mut current = MusicPrefetch::from_stream(stream.clone());
+    current.prime(&mixer, 0..n).unwrap();
+    assert_eq!(current.cursor, (current.prime_frames / 2) as u64);
+    let mut pending = MusicPrefetch::from_stream(stream.clone());
+    pending.prime(&mixer, 0..n).unwrap();
+    current.playing();
+    mixer
+        .pump
+        .pressure
+        .set(nara_core::MemoryPressureLevel::Critical);
+    pending.fill().unwrap();
+    assert_eq!(pending.state(), State::Cancelled);
+    assert!(pending.decoder.is_none() && pending.lease.is_none());
+    let mut extra = MusicPrefetch::from_stream(stream);
+    assert!(matches!(
+        extra.prime(&mixer, 0..n),
+        Err(AudioError::PrefetchCancelled)
+    ));
+    assert_eq!(extra.state(), State::Cancelled);
+    let before = current.cursor;
+    current.fill().unwrap();
+    assert!(current.cursor > before);
 }

@@ -26,7 +26,7 @@ mod backend;
 pub use backend::pending::*;
 mod profile;
 pub(crate) mod realtime;
-pub use profile::AudioRuntimeProfile;
+pub use profile::{AudioRuntimeProfile, PcmStreamBudget};
 mod telemetry;
 pub use nara_app::AudioEpoch;
 const FIRST_EPOCH: AudioEpoch = AudioEpoch::new(std::num::NonZeroU64::MIN);

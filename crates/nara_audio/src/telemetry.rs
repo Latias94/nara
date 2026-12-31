@@ -161,6 +161,9 @@ pub struct AudioRealtimeSnapshot {
     pub late_commands: u64,
     pub rejected_commands: u64,
     pub retirement_backlog: usize,
+    pub native_connected: Option<bool>,
+    pub reopens: Option<u64>,
+    pub reopen_failures: Option<u64>,
     pub underruns: Option<u64>,
     pub underrun_frames: Option<u64>,
     pub buffered_frames: Option<u32>,
@@ -206,6 +209,9 @@ impl Default for AudioRealtimeSnapshot {
             late_commands: 0,
             rejected_commands: 0,
             retirement_backlog: 0,
+            native_connected: None,
+            reopens: None,
+            reopen_failures: None,
             underruns: None,
             underrun_frames: None,
             buffered_frames: None,
@@ -243,6 +249,12 @@ impl AudioMixer {
         };
         let master = render.meter();
         let mut realtime = render.snapshot();
+        realtime.native_connected = device.native_connected;
+        realtime.reopens = device.reopens;
+        realtime.reopen_failures = device.reopen_failures;
+        if device.native_connected.is_some() {
+            realtime.underruns = Some(device.underrun_count);
+        }
         if device.context_state.is_some() {
             realtime.underruns = Some(device.underrun_count);
             realtime.underrun_frames = Some(device.underrun_frames);

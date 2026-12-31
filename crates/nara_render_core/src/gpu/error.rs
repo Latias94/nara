@@ -17,6 +17,8 @@ pub enum WgpuRenderError {
     StaleExtraction,
     #[error("WGPU device error: {0}")]
     Device(String),
+    #[error("GPU requirements cannot be satisfied: {0}")]
+    DeviceRequirements(String),
     #[error("invalid render target: {0}")]
     InvalidTarget(&'static str),
     #[error("render resource exceeds capacity: {0}")]

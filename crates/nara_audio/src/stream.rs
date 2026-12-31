@@ -54,7 +54,8 @@ impl MusicDecoder {
             loop_start: Some(start),
         };
         #[cfg(not(target_arch = "wasm32"))]
-        if mixer.output() == AudioOutput::Device || matches!(&*stream.source, StreamSource::File(_))
+        if mixer.backend.stream_output() == AudioOutput::Device
+            || matches!(&*stream.source, StreamSource::File(_))
         {
             return Ok(Self(MusicSource::Worker(Box::new(
                 native::MusicWorker::open(stream.clone(), range, &mixer.pump, lease.clone())?,
@@ -729,7 +730,7 @@ impl AudioMixer {
             self.rejected(bus, crate::VoiceDecisionReason::PendingGesture);
             return Err(AudioError::PendingGesture);
         }
-        let output = (self.output(), self.pump.clone());
+        let output = (self.backend.stream_output(), self.pump.clone());
         let gain = settings.volume * self.voice_route(bus).map_or(0., |(_, g)| g);
         let route = self.sound_bus(bus)?;
         start_stream(
@@ -751,6 +752,10 @@ impl AudioMixer {
         settings: AudioStreamSettings,
         duration: Duration,
     ) -> Result<(), AudioError> {
+        if self.pcm_pressure() == nara_core::MemoryPressureLevel::Critical && self.has_active_bgm()
+        {
+            return Err(AudioError::PrefetchCancelled);
+        }
         let mut resolved = settings.clone().resolve(stream.info).inspect_err(|_| {
             self.rejected(
                 &AudioBusId::BGM,
@@ -780,27 +785,43 @@ impl AudioMixer {
         self.cancel_bgm_preparation();
         self.bgm_error = None;
         let id = &AudioBusId::BGM;
-        let (input, lease) =
-            if cfg!(not(target_arch = "wasm32")) && self.output() == AudioOutput::Device {
-                (StreamInput::Open(stream.clone()), None)
-            } else {
-                let lease = self.reserve_music_decoder()?;
-                let mut pump = self.pump.clone();
-                pump.reservation = Some(lease.clone());
-                let (sound, handle) = open_decoder(stream)
-                    .and_then(|decoder| {
-                        StreamSoundData::new(decoder, resolved.clone(), (self.output(), pump))
-                            .into_sound()
-                    })
-                    .inspect_err(|e| self.rejected(id, e.rejection()))?;
-                (StreamInput::Ready(stream.info, sound, handle), Some(lease))
-            };
+        let (input, lease) = if cfg!(not(target_arch = "wasm32"))
+            && self.backend.stream_output() == AudioOutput::Device
+        {
+            (StreamInput::Open(stream.clone()), None)
+        } else {
+            let lease = self.reserve_music_decoder()?;
+            let mut pump = self.pump.clone();
+            pump.reservation = Some(lease.clone());
+            let (sound, handle) = open_decoder(stream)
+                .and_then(|decoder| {
+                    StreamSoundData::new(
+                        decoder,
+                        resolved.clone(),
+                        (self.backend.stream_output(), pump),
+                    )
+                    .into_sound()
+                })
+                .inspect_err(|e| self.rejected(id, e.rejection()))?;
+            (StreamInput::Ready(stream.info, sound, handle), Some(lease))
+        };
         self.start_bgm(PreparingBgm {
             input,
             settings: resolved,
             lease,
             epoch: self.audio_epoch(),
         })
+    }
+    pub(crate) fn has_active_bgm(&self) -> bool {
+        self.bgm
+            .as_ref()
+            // An audible stop fade remains active until the transport retires.
+            .is_some_and(|track| {
+                matches!(
+                    track.state(),
+                    PlaybackState::Playing | PlaybackState::Paused
+                )
+            })
     }
     /// Cancel a yielded crossfade without stopping the active song.
     pub fn cancel_bgm_preparation(&mut self) {
@@ -831,7 +852,7 @@ impl AudioMixer {
         } = candidate;
         let duration = settings.fade_in;
         let id = &AudioBusId::BGM;
-        let output = (self.output(), self.pump.clone());
+        let output = (self.backend.stream_output(), self.pump.clone());
         let gain = settings.volume * self.voice_route(id).map_or(0., |(_, g)| g);
         let route = self.sound_bus(id)?;
         let incoming = start_stream(input, id, settings, output, |data| {
@@ -1105,6 +1126,49 @@ fn renderer_audits_native_cooperative_starvation_and_recovery() {
             pump.fill();
             assert!(cycle());
             assert!(handle.position() > stalled);
+        }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn critical_crossfade_only_blocks_playing_or_paused_tracks() {
+    use PlaybackState::{Failed, Finished, Paused, Playing, Stopped};
+    let next = AudioStream::from_bytes(test_ogg::fixture()).unwrap();
+    for expected in [Finished, Failed, Stopped, Paused, Playing] {
+        let mut mixer = AudioMixer::mock().unwrap();
+        let prior = if expected == Failed {
+            AudioStream::from_bytes(test_ogg::corrupt_middle_page()).unwrap()
+        } else {
+            next.clone()
+        };
+        mixer
+            .crossfade_bgm(&prior, Default::default(), Duration::ZERO)
+            .unwrap();
+        match expected {
+            Finished | Failed => {
+                for _ in 0..400 {
+                    mixer.advance_mock(Duration::from_millis(10));
+                    if mixer.bgm_playback().unwrap().state() == expected {
+                        break;
+                    }
+                }
+            }
+            Stopped => mixer.bgm_playback_mut().unwrap().stop(Duration::ZERO),
+            Paused => mixer.bgm_playback_mut().unwrap().pause(),
+            _ => {}
+        }
+        assert_eq!(mixer.bgm_playback().unwrap().state(), expected);
+        mixer
+            .pump
+            .pressure
+            .set(nara_core::MemoryPressureLevel::Critical);
+        let result = mixer.crossfade_bgm(&next, Default::default(), Duration::ZERO);
+        if matches!(expected, Playing | Paused) {
+            assert!(matches!(result, Err(AudioError::PrefetchCancelled)));
+        } else {
+            result.unwrap();
+            assert_eq!(mixer.bgm_playback().unwrap().state(), Playing);
         }
     }
 }

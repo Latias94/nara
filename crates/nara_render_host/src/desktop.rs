@@ -8,6 +8,8 @@ use std::{
 };
 
 use bevy_platform::time::Instant;
+mod feedback;
+pub use feedback::DesktopGpuHealth;
 use nara_app::{
     App, AppExit, AppRunError, FrameExecutionStart, Plugin, PluginCategory, PluginDeclaration,
     PluginError, PluginId, RuntimeGeneration, RuntimeInstance, RuntimeState,
@@ -217,6 +219,18 @@ impl Plugin for DesktopPresentationPlugin {
         }
         app.insert_resource(WindowPresentationRequirement::new("wgpu"))?;
         app.init_resource::<DesktopPresentation>()?;
+        app.init_resource::<crate::GpuRecoveryStats>()?;
+        use nara_ecs::IntoScheduleConfigs;
+        use nara_render_core::{CameraCanvasInputs, CameraCanvasSet};
+        app.init_resource::<CameraCanvasInputs>()?
+            .init_resource::<feedback::Resolution>()?
+            .init_resource::<nara_render_settings::FramePacingConfig>()?
+            .add_systems(
+                nara_app::CoreStage::Extract,
+                feedback::collect
+                    .after(CameraCanvasSet::Collect)
+                    .before(CameraCanvasSet::Resolve),
+            )?;
         app.init_resource::<StartupTimeline>()?;
         app.world()
             .resource::<StartupTimeline>()
@@ -611,6 +625,7 @@ fn finish_drawable<T>(
 /// Owns the GPU epoch and per-window surface leases for a Winit session.
 #[derive(Default)]
 pub struct DesktopPresentationDriver {
+    feedback: feedback::Feedback,
     #[cfg(not(target_family = "wasm"))]
     worker: Option<crate::pipelined::PipelinedRenderWorker<SurfaceReplies>>,
     #[cfg(not(target_family = "wasm"))]
@@ -806,6 +821,10 @@ impl DesktopPresentationDriver {
         let mut wait = 0;
         let mut outcomes = Vec::new();
         self.renderer = Some(reply.renderer);
+        if let Ok(output) = &reply.output {
+            self.feedback.submitted(&output.report.ticket);
+        }
+        self.feedback.publish(world, false);
         if let Ok(output) = &mut reply.output
             && let Err(error) = self
                 .renderer
@@ -932,6 +951,9 @@ impl DesktopPresentationDriver {
                 .graphics_retired(self.surfaces.keys().copied())
                 .map_err(desktop_error)?;
         }
+        if let Some(fault) = self.transition.history.stats.fault {
+            return Err(desktop_error(fault));
+        }
         if machine.application() != nara_window::ApplicationPhase::Active {
             return Ok(Default::default());
         }
@@ -979,8 +1001,9 @@ impl DesktopPresentationDriver {
                 Err(error) => return Err(desktop_error(error)),
             }
             let callbacks = renderer.context().callbacks();
-            gpu_freed =
-                callbacks.completed_serial() != before_serial || !callbacks.has_pending_work();
+            gpu_freed = self.feedback.poll(world, renderer)
+                || callbacks.completed_serial() != before_serial
+                || !callbacks.has_pending_work();
             if self
                 .first_frame
                 .observe(None, GpuSubmission::status, &self.startup)
@@ -1014,6 +1037,11 @@ impl DesktopPresentationDriver {
         } else if let Some(renderer) = &self.renderer {
             renderer.publish_telemetry(world);
         }
+        #[cfg(not(target_family = "wasm"))]
+        let worker_in_flight = self.pending.is_some();
+        #[cfg(target_family = "wasm")]
+        let worker_in_flight = false;
+        self.feedback.publish(world, worker_in_flight);
         // An overdue but temporarily ineligible target must not hide a sibling timer.
         let next_wake = self.retry_deadlines().filter(|at| *at > now).min();
         #[cfg(not(target_arch = "wasm32"))]
@@ -1311,6 +1339,11 @@ impl DesktopPresentationDriver {
             self.defer_frame(&eligible, &images, &image_packets, Instant::now());
             return Ok(false);
         }
+        let pacing = feedback::pacing(world);
+        if self.feedback.full(pacing.effective_limit()) {
+            self.defer_frame(&eligible, &images, &image_packets, now);
+            return Ok(false);
+        }
         self.image_retries.retain(|id, _| !images.contains(id));
         let starting = self.first_frame.starting();
         let warming = starting
@@ -1318,6 +1351,7 @@ impl DesktopPresentationDriver {
                 .renderer
                 .as_ref()
                 .is_some_and(|renderer| renderer.passes().has_startup_prewarm());
+        self.feedback.extract(world, &frame, new_frame && !warming);
         let slice_start = warming.then(Instant::now);
         let mut expired =
             || slice_start.is_some_and(|start| start.elapsed() >= Duration::from_millis(40));
@@ -1355,7 +1389,7 @@ impl DesktopPresentationDriver {
                 continue;
             }
             let extent = packet.target().extent();
-            match surface.configure(&context, extent, target.present_mode) {
+            match surface.configure(&context, extent, target.present_mode, pacing) {
                 Ok(changed) => {
                     reconfigured |= changed;
                     if let Some(format) = surface.configured_format() {
@@ -1686,6 +1720,7 @@ impl DesktopPresentationDriver {
         let mut presented = Vec::new();
         match (rendered, acquired) {
             (Some(Ok(mut output)), acquired) => {
+                self.feedback.submitted(&output.report.ticket);
                 let deferred = &output.report.needs_fresh_extraction;
                 images.retain(|image| !deferred.contains(&RenderTarget::Image(*image)));
                 for (packet, _) in &output.images {
@@ -1797,6 +1832,15 @@ impl DesktopPresentationDriver {
                         .report
                         .presented_packet(input.target())
                         .expect("committed window");
+                    if output.report.world_instances(input.target()) > 0
+                        && !output
+                            .report
+                            .needs_fresh_extraction
+                            .contains(&RenderTarget::Window(id))
+                    {
+                        self.feedback
+                            .presented(world, &output.report.ticket, packet, id, extent);
+                    }
                     publish_ime(world, handles, stamp);
                     publish_managed_world_frame(
                         world,
@@ -1972,6 +2016,16 @@ impl DesktopPresentationDriver {
             .get_resource::<GpuDeviceRequirements>()
             .cloned()
             .unwrap_or_default();
+        let requirements = match self.transition.history.requirements(requirements) {
+            Ok(req) => req,
+            Err(fault) => {
+                self.transition
+                    .history
+                    .fail_request(world, ticket)
+                    .map_err(desktop_error)?;
+                return Err(desktop_error(fault));
+            }
+        };
         if let Some(startup) = world.get_resource::<StartupTimeline>() {
             self.startup = startup.clone();
         }
@@ -2065,6 +2119,13 @@ impl DesktopPresentationDriver {
         if let Some(epoch) = self.device.pending_request() {
             self.device.cancel_request(epoch);
         }
+        let history = &mut self.transition.history;
+        if history.stats.breaker == crate::GpuBreakerState::Degraded
+            && matches!(error, WgpuRenderError::DeviceRequirements(_))
+        {
+            history.incompatible();
+        }
+        history.fail_request(world, ticket).map_err(desktop_error)?;
         // A subsequent adapter request creates a fresh instance. Never carry its
         // predecessor's native surfaces into that request.
         for (&id, slot) in &mut self.surfaces {
@@ -2072,16 +2133,9 @@ impl DesktopPresentationDriver {
                 release_surface(world, id, surface)?;
             }
         }
-        let event = ticket.map_or(Event::DeviceRequestFailed, |ticket| {
-            Event::RecoveryFinished {
-                ticket,
-                result: RecoveryResult::Failed,
-            }
-        });
-        world
-            .resource::<Lifecycle>()
-            .record(event)
-            .map_err(desktop_error)?;
+        if let Some(fault) = history.stats.fault {
+            return Err(desktop_error(fault));
+        }
         Ok(false)
     }
 
@@ -2110,6 +2164,10 @@ impl DesktopPresentationDriver {
             });
         }
         self.startup.enter(StartupPhase::ResourceUpload);
+        self.transition
+            .history
+            .install(context.epoch().nonzero().get(), Instant::now());
+        world.insert_resource(self.transition.history.stats);
         let mut renderer = self.transition.install(world, context);
         renderer.sync_memory_pressure(world, false);
         // The driver receives the world only after RuntimeInstance::start runs Startup.
@@ -2321,7 +2379,14 @@ impl DesktopPresentationDriver {
                 epoch: epoch.nonzero(),
             })
             .map_err(desktop_error)?;
+        self.feedback = Default::default();
+        feedback::Resolution::retire(world);
+        self.feedback.publish(world, false);
         self.device.lose(epoch);
+        self.transition
+            .history
+            .lose(epoch.nonzero().get(), Instant::now());
+        world.insert_resource(self.transition.history.stats);
 
         record_wgpu_error(world, &WgpuRenderError::DeviceLost);
         let windows: Vec<_> = self.surfaces.keys().copied().collect();
@@ -2445,6 +2510,7 @@ impl WinitPresentationDriver for DesktopPresentationDriver {
                             return Err(error);
                         }
                     }
+                    let resumed = self.resume_serial != resume;
                     if let Some(renderer) = &mut self.renderer {
                         crate::sync_host_pressure(
                             renderer,
@@ -2453,6 +2519,30 @@ impl WinitPresentationDriver for DesktopPresentationDriver {
                             &mut self.resume_serial,
                             resume,
                         );
+                    }
+                    if !active || resumed {
+                        self.transition.history.interrupt();
+                        self.feedback.suspend();
+                        if let Some(mut state) = world.get_resource_mut::<feedback::Resolution>() {
+                            state.reset_timing();
+                        }
+                    }
+                    let before = self.transition.history.stats;
+                    self.transition.history.tick(
+                        now,
+                        active
+                            && self
+                                .renderer
+                                .as_ref()
+                                .is_some_and(|r| !r.context().is_lost()),
+                    );
+                    if before != self.transition.history.stats {
+                        world.insert_resource(self.transition.history.stats);
+                        if before.breaker != self.transition.history.stats.breaker
+                            && let Some(r) = &self.renderer
+                        {
+                            crate::install_render_config(world, r.context());
+                        }
                     }
                     let machine = world.get_resource_or_init::<Lifecycle>();
                     machine.advance_clock(now);
@@ -2540,6 +2630,8 @@ impl WinitPresentationDriver for DesktopPresentationDriver {
         // Admission is already closed. Finish the original extraction while its World
         // is available, discarding every drawable even on a successful submission.
         let resume = runtime.resume_simulation_report().resume_serial;
+        self.feedback.suspend();
+        self.transition.history.tick(now, false);
         let worker = self.shutdown_worker(runtime, handles);
         let cleanup = if runtime.state() == RuntimeState::Stopped {
             Ok(())
@@ -2557,6 +2649,9 @@ impl WinitPresentationDriver for DesktopPresentationDriver {
                             );
                         }
                         self.detach_display(world, handles);
+                        if let Some(mut state) = world.get_resource_mut::<feedback::Resolution>() {
+                            state.reset_timing();
+                        }
                         if let Some(machine) = world.get_resource::<Lifecycle>() {
                             machine.advance_clock(now);
                             if self.renderer.as_ref().is_some_and(|r| {
@@ -2662,6 +2757,7 @@ impl WinitPresentationDriver for DesktopPresentationDriver {
             }
         }
         self.renderer = None;
+        self.feedback = Default::default();
         self.transition = Default::default();
         self.device.close();
         completion.map(|()| true)
@@ -2954,4 +3050,39 @@ fn prewarm_bootstrap_publishes_only_validated_keys_and_waits_for_gpu_completion(
     assert_eq!(timeline.latest().unwrap().phase, StartupPhase::FirstFrame);
     first.observe(None, |_| GpuWorkStatus::Complete, &timeline);
     assert_eq!(timeline.latest().unwrap().phase, StartupPhase::Interactive);
+}
+
+#[test]
+fn degraded_desktop_requirements_settle_the_dispatched_ticket() {
+    let mut driver = DesktopPresentationDriver::default();
+    driver.transition.history.stats.breaker = crate::GpuBreakerState::Degraded;
+    let mut world = World::new();
+    let machine = Lifecycle::default();
+    machine.record(Event::ApplicationResumed).unwrap();
+    machine.record(Event::DeviceRequestFailed).unwrap();
+    let (deadline, ticket) = machine.next_retry().unwrap();
+    machine
+        .record_at(Event::RetryDue { ticket }, deadline)
+        .unwrap();
+    assert_eq!(machine.gpu().in_flight, Some(ticket));
+    world.insert_resource(machine);
+    world.insert_resource(GpuDeviceRequirements {
+        required_features: wgpu::Features::EXPERIMENTAL_RAY_QUERY,
+        ..Default::default()
+    });
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::NOOP;
+    desc.backend_options.noop = wgpu::NoopBackendOptions::enabled();
+    assert!(
+        driver
+            .ensure_renderer(&mut world, wgpu::Instance::new(desc), None)
+            .is_err()
+    );
+    assert!(world.resource::<Lifecycle>().gpu().in_flight.is_none());
+    let stats = world.resource::<crate::GpuRecoveryStats>();
+    assert_eq!(
+        stats.fault,
+        Some(crate::GpuRecoveryFault::IncompatibleRequirements)
+    );
+    assert_eq!(*stats, driver.transition.history.stats);
 }

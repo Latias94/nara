@@ -498,6 +498,15 @@ impl MusicDeck {
                 });
             }
         };
+        let stems = self.stems.iter().map(|stem| stem.clip);
+        let stingers = self
+            .director
+            .iter()
+            .flat_map(|d| d.def.stingers.iter().map(|s| s.clip));
+        mixer.track_static_pcm(
+            voice.activity(),
+            stems.chain(stingers).filter_map(|id| clips.get(id)),
+        );
         mixer.music = self
             .director
             .as_ref()

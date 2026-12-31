@@ -15,6 +15,9 @@ pub(crate) struct Lifecycle {
 }
 impl AudioMixer {
     fn output_phase(&self) -> Phase {
+        if self.backend_diagnostics().native_connected == Some(false) {
+            return Phase::Interrupted;
+        }
         if self.device_error().is_some() || self.render_control().is_err() {
             return Phase::Failed;
         }
@@ -45,8 +48,8 @@ impl AudioMixer {
                 && request.request_serial.get() > self.lifecycle.serial;
             if valid {
                 self.lifecycle.serial = request.request_serial.get();
-                if self.backend.waiting() {
-                    self.backend.recover_web();
+                if self.backend.waiting() || self.output_phase() == Phase::Interrupted {
+                    self.backend.recover_output();
                 }
                 // An already running sink needs no rebuild. Preserve the host's
                 // explicit emergency mute independently of device health.
@@ -109,4 +112,22 @@ pub(crate) fn update_output(
         director.as_deref_mut(),
     );
     mixer.intents = intents;
+}
+
+#[test]
+fn a08_old_recovery_is_rejected() {
+    let mut mixer = AudioMixer::mock().unwrap();
+    let mut b = Bridge::default();
+    let source = crate::next_epoch(mixer.audio_epoch()).unwrap();
+    b.request_recovery(nara_app::AudioRecoveryDirective {
+        sequence: 1,
+        request_serial: std::num::NonZeroU64::MIN,
+        source_epoch: source,
+    })
+    .unwrap();
+    mixer.service_audio_lifecycle(&mut b);
+    let receipt = b.pop_receipt().unwrap();
+    assert_eq!(receipt.phase, Phase::Failed);
+    assert_eq!(receipt.output_epoch, None);
+    assert_ne!(mixer.audio_epoch(), source);
 }

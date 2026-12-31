@@ -44,6 +44,21 @@ fn apply_render_config(world: &mut nara_ecs::World, facts: &AdapterFacts) {
     }
 
     let config = facts.resolve_config(world.get_resource());
+    #[cfg(any(
+        feature = "winit",
+        all(feature = "offscreen-runtime", not(target_family = "wasm"))
+    ))]
+    let config = if world
+        .get_resource::<GpuRecoveryStats>()
+        .is_some_and(|s| s.breaker == GpuBreakerState::Degraded)
+    {
+        ResolvedRenderConfig {
+            quality: nara_render_settings::RenderQualityTier::Low,
+            ..config
+        }
+    } else {
+        config
+    };
     let mut defaults = world
         .get_resource::<HostDefaults>()
         .copied()
@@ -81,6 +96,16 @@ fn sync_host_pressure(
     feature = "winit",
     all(feature = "offscreen-runtime", not(target_family = "wasm"))
 ))]
+mod recovery;
+#[cfg(any(
+    feature = "winit",
+    all(feature = "offscreen-runtime", not(target_family = "wasm"))
+))]
+pub use recovery::{GpuBreakerState, GpuRecoveryFault, GpuRecoveryStats};
+#[cfg(any(
+    feature = "winit",
+    all(feature = "offscreen-runtime", not(target_family = "wasm"))
+))]
 mod device {
     //! Shared device transition. Surface ownership and lifecycle tickets stay with each host.
     use nara_ecs::World;
@@ -91,6 +116,7 @@ mod device {
 
     #[derive(Default)]
     pub(crate) struct DeviceTransition {
+        pub history: super::recovery::DeviceLossHistory,
         recovery: Option<RendererRecovery>,
         #[cfg(not(target_family = "wasm"))]
         tracked: Option<GpuContext>,

@@ -34,7 +34,7 @@ impl Drop for ExitGuard {
         if !self.1 || returned(&self.0) {
             return;
         }
-        // Kira already signals its desktop stream manager asynchronously.
+        // The native backend signals its output worker asynchronously.
         // Keep ownership here until its detached renderer returns.
         sustain(self.0.clone());
     }
