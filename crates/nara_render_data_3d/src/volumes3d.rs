@@ -66,6 +66,7 @@ pub fn blend_atmosphere(
     diagnostics: &mut VolumeDiagnostics,
 ) -> ResolvedAtmosphere {
     let mut out = base.clone();
+    out.tilt_shift_weight = crate::sanitize::clamp_finite(out.tilt_shift_weight, 0.0, 1.0);
     let active = || {
         inputs
             .iter()
@@ -132,7 +133,7 @@ pub fn blend_atmosphere(
         let v = out.tilt_shift.get_or_insert(first_hook);
         mix!(v, tilt_shift, center_y, half_width, feather);
         out.tilt_shift_weight = blend_volume_scalar(
-            out.tilt_shift_weight.clamp(0.0, 1.0),
+            out.tilt_shift_weight,
             inputs
                 .iter()
                 .filter(|(_, s)| s.tilt_shift.is_some_and(TiltShiftHook::is_valid))

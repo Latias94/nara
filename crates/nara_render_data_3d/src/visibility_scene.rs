@@ -21,6 +21,8 @@ pub struct VisibilityScene3d {
     walls: CachedQuery<(Entity, &'static SoftwareOccluder3d)>,
     members: CachedQuery<(Entity, &'static PortalRoomId)>,
     clusters: CachedQuery<(Entity, &'static MeshletData3d)>,
+    room_inputs: Vec<(Entity, PortalRoom3d)>,
+    link_inputs: Vec<(Entity, PortalLink3d)>,
     baked_rooms: Vec<PortalRoom3d>,
     baked_links: Vec<PortalLink3d>,
     graph: Option<PortalVisibilityGraph>,
@@ -47,31 +49,49 @@ impl VisibilityScene3d {
                 .copied()
                 .unwrap_or_default();
             let local = |p: Vec3| origin.world_f64_to_local(p.as_dvec3().to_array());
-            let rooms = self
-                .rooms
-                .iter(world)
-                .filter(|(id, _)| active(*id))
-                .filter_map(|(_, r)| {
-                    Some(PortalRoom3d {
-                        id: r.id,
-                        bounds: Aabb3d::from_points([
-                            local(r.bounds.min()),
-                            local(r.bounds.max()),
-                        ])?,
-                    })
-                });
+            self.room_inputs.clear();
+            self.room_inputs.extend(
+                self.rooms
+                    .iter(world)
+                    .filter(|(id, _)| active(*id))
+                    .filter_map(|(entity, r)| {
+                        Some((
+                            entity,
+                            PortalRoom3d {
+                                id: r.id,
+                                bounds: Aabb3d::from_points([
+                                    local(r.bounds.min()),
+                                    local(r.bounds.max()),
+                                ])?,
+                            },
+                        ))
+                    }),
+            );
+            self.room_inputs
+                .sort_unstable_by_key(|(id, _)| id.to_bits());
+            let rooms = self.room_inputs.drain(..).map(|(_, r)| r);
             let changed = refresh(&mut self.baked_rooms, rooms, PartialEq::eq);
             if self.baked_rooms.is_empty() {
                 self.graph = None;
             } else {
-                let links = self
-                    .links
-                    .iter(world)
-                    .filter(|(id, l)| l.open && active(*id))
-                    .map(|(_, l)| PortalLink3d {
-                        corners: l.corners.map(local),
-                        ..*l
-                    });
+                self.link_inputs.clear();
+                self.link_inputs.extend(
+                    self.links
+                        .iter(world)
+                        .filter(|(id, l)| l.open && active(*id))
+                        .map(|(entity, l)| {
+                            (
+                                entity,
+                                PortalLink3d {
+                                    corners: l.corners.map(local),
+                                    ..*l
+                                },
+                            )
+                        }),
+                );
+                self.link_inputs
+                    .sort_unstable_by_key(|(id, _)| id.to_bits());
+                let links = self.link_inputs.drain(..).map(|(_, l)| l);
                 let links_changed = refresh(&mut self.baked_links, links, |a, b| {
                     a.from == b.from
                         && a.to == b.to
@@ -238,13 +258,16 @@ impl VisibilityScratch3d {
         config: SoftwareOccluderConfig,
     ) -> &mut SoftwareDepthBuffer {
         let SoftwareOccluderConfig { width, height } = config;
+        let [width, height] = SoftwareDepthBuffer::dimensions(width, height);
         if depth
             .as_ref()
-            .is_none_or(|(w, h, _)| (*w, *h) != (width, height))
+            .is_some_and(|(w, h, _)| (*w, *h) != (width, height))
         {
-            *depth = Some((width, height, SoftwareDepthBuffer::new(width, height)));
+            *depth = None;
         }
-        let buffer = &mut depth.as_mut().unwrap().2;
+        let buffer = &mut depth
+            .get_or_insert_with(|| (width, height, SoftwareDepthBuffer::new(width, height)))
+            .2;
         buffer.clear();
         buffer
     }

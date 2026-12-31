@@ -177,6 +177,12 @@ impl ModelBounds3d {
     /// Transforms these local bounds into world space using an ordinary [`Transform`].
     #[must_use]
     pub fn world_aabb(self, transform: &Transform) -> Option<Aabb3d> {
+        if !transform.rotation.is_normalized()
+            || !transform.translation.is_finite()
+            || !transform.scale.is_finite()
+        {
+            return None;
+        }
         transform_aabb(
             Affine3A::from_scale_rotation_translation(
                 transform.scale,
@@ -308,6 +314,9 @@ fn node_transforms(nodes: &[ModelNode]) -> Option<Vec<Affine3A>> {
             if *computed.get(i)? {
                 break;
             }
+            if path.len() >= nodes.len() {
+                return None;
+            }
             path.push(i);
             cursor = nodes[i].parent.map(|id| id as usize);
         }
@@ -354,8 +363,8 @@ fn posed_bounds(
             let skin = mesh.attributes().skin.as_ref()?[i];
             let mut sum = Vec3::ZERO;
             for (slot, weight) in skin.joints.into_iter().zip(skin.weights) {
-                let matrix = palette.get(usize::from(slot))?;
                 if weight > 0. {
+                    let matrix = palette.get(usize::from(slot))?;
                     sum += matrix.transform_point3(p) * weight;
                 }
             }
@@ -465,6 +474,22 @@ mod tests {
             })
             .is_none()
         );
+    }
+
+    #[test]
+    fn cyclic_nodes_and_non_unit_rotations_are_rejected() {
+        let mut nodes = [node(1, 0.0, None), node(2, 1.0, None)];
+        nodes[0].parent = Some(1);
+        nodes[1].parent = Some(0);
+        assert!(node_transforms(&nodes).is_none());
+        let bounds = ModelBounds3d {
+            local_aabb: Aabb3d::new(Vec3::ZERO, Vec3::ONE).unwrap(),
+        };
+        let transform = Transform {
+            rotation: nara_core::Quat::from_xyzw(0.0, 0.0, 0.0, 2.0),
+            ..Default::default()
+        };
+        assert!(bounds.world_aabb(&transform).is_none());
     }
 
     #[test]

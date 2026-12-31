@@ -58,6 +58,7 @@ pub fn pack_prioritized(
     texels: u64,
     physical: impl Fn(u32, u32, u32) -> u32,
 ) -> ([u32; 3], Vec<Placement>) {
+    let primary = primary.min(requests.len());
     let baseline = &requests[..primary];
     let mut candidates = shapes(baseline, dimension, layers, texels);
     let choose = |requests: &[Footprint], shapes: &[(u32, u32)], required: &[Placement]| {
@@ -215,7 +216,7 @@ impl Packer {
     fn place(&mut self, footprint: Footprint) -> Placement {
         let ImageExtent { width, height } = footprint.extent;
         let layers = footprint.layers;
-        if width == 0 || height == 0 || width > self.width || height > self.height {
+        if layers == 0 || width == 0 || height == 0 || width > self.width || height > self.height {
             return None;
         }
         let best = self

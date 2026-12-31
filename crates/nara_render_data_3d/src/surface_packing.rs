@@ -69,12 +69,13 @@ impl ScalarSource {
                     AddressMode::MirrorRepeat => 2,
                 }
             };
-            let (first_texel, packing) = layout.groups[map].map_or((0, 0), |group| {
-                let group = &layout.pages[group];
-                let component =
-                    (group.channels & ((1 << channels.trailing_zeros()) - 1)).count_ones();
-                (group.first_word, group.packing() | (component << 4))
-            });
+            let (first_texel, packing) = layout.groups[map]
+                .and_then(|index| layout.pages.get(index))
+                .map_or((0, 0), |group| {
+                    let component =
+                        (group.channels & ((1 << channels.trailing_zeros()) - 1)).count_ones();
+                    (group.first_word, group.packing() | (component << 4))
+                });
             Self {
                 width,
                 height,
@@ -442,6 +443,38 @@ pub fn mtoon_texture_slots(
     ]
 }
 
+impl SampledSlot {
+    /// Reconcile the complete binding, including an absent or disabled slot.
+    pub fn sync(&mut self, world: &World, binding: Option<&TextureBinding3d>) -> bool {
+        let mut next = Self::default();
+        let mut image = None;
+        if let Some(map) = binding {
+            if let TextureRef::Image(source) = &map.texture {
+                let resolved = AssetResolver::resolve(world, Some(source));
+                next.resolution = Some((resolved.handle, resolved.state));
+                image = resolved.value;
+            }
+            next.target = map.texture.target();
+            next.sampler = map.sampler;
+            next.uv1 = map.uv_set == TextureUvSet::Uv1;
+            next.transform = map.uv_transform;
+        }
+        if self.resolution == next.resolution
+            && self.target == next.target
+            && self.image.as_ref().map(ImageAsset::content_hash)
+                == image.map(ImageAsset::content_hash)
+            && self.sampler == next.sampler
+            && self.uv1 == next.uv1
+            && self.transform == next.transform
+        {
+            return false;
+        }
+        next.image = image.cloned();
+        *self = next;
+        true
+    }
+}
+
 impl MaterialImages {
     /// Unbound slots with default samplers can share the layout tier's solid Group 2.
     #[must_use]
@@ -467,28 +500,6 @@ impl MaterialImages {
         images
     }
 
-    fn refresh_slot(slot: &mut SampledSlot, world: &World, map: &TextureBinding3d) -> bool {
-        let mut changed = false;
-        if let TextureRef::Image(source) = &map.texture {
-            let r = AssetResolver::resolve(world, Some(source));
-            let key = Some((r.handle, r.state));
-            if slot.resolution == key
-                && slot.image.as_ref().map(ImageAsset::content_hash)
-                    == r.value.map(ImageAsset::content_hash)
-            {
-                return false;
-            }
-            slot.resolution = key;
-            slot.image = r.value.cloned();
-            changed = true;
-        }
-        slot.target = map.texture.target();
-        slot.sampler = map.sampler;
-        slot.uv1 = map.uv_set == TextureUvSet::Uv1;
-        slot.transform = map.uv_transform;
-        changed
-    }
-
     pub fn refresh(
         &mut self,
         world: &World,
@@ -497,18 +508,8 @@ impl MaterialImages {
     ) -> u16 {
         let mut changed = 0;
 
-        if material.shading_model == ShadingModel3d::MToon && !preserve_all_slots {
-            for (i, map) in mtoon_texture_slots(material).into_iter().enumerate() {
-                let Some(map) = map else {
-                    continue;
-                };
-                if Self::refresh_slot(&mut self.slots[i], world, map) {
-                    changed |= 1 << i;
-                }
-            }
-            return changed;
-        }
-
+        let mtoon = (material.shading_model == ShadingModel3d::MToon && !preserve_all_slots)
+            .then(|| mtoon_texture_slots(material));
         let active = |index| match index {
             5..=7 => material.clearcoat_factor > 0.0,
             8 | 9 => material.sheen_color.to_vec3().max_element() > 0.0,
@@ -520,10 +521,11 @@ impl MaterialImages {
             _ => true,
         };
         for (i, (_, map)) in material.texture_slots().into_iter().enumerate() {
-            let Some(map) = map.filter(|_| preserve_all_slots || active(i)) else {
-                continue;
+            let binding = match &mtoon {
+                Some(slots) => slots.get(i).copied().flatten(),
+                None => map.filter(|_| preserve_all_slots || active(i)),
             };
-            if Self::refresh_slot(&mut self.slots[i], world, map) {
+            if self.slots[i].sync(world, binding) {
                 changed |= 1 << i;
             }
         }
@@ -574,6 +576,15 @@ impl MaterialImages {
     }
 
     pub fn surface_data(&self, material: &Material3dDescriptor) -> SurfaceData {
+        self.surface_data_with_layout(material, &ScalarLayout::new(&self.slots))
+    }
+
+    /// Reuse a layout computed from the current slots during atlas packing.
+    pub fn surface_data_with_layout(
+        &self,
+        material: &Material3dDescriptor,
+        layout: &ScalarLayout,
+    ) -> SurfaceData {
         let mut flags = [0; 4];
         for (index, slot) in self.slots[..MATERIAL_MAPS].iter().enumerate() {
             let bit = 1 << index;
@@ -674,7 +685,7 @@ impl MaterialImages {
                 material.subsurface_radius,
             ],
             detail: self.detail,
-            layer_sources: ScalarSource::sources(&self.slots, &ScalarLayout::new(&self.slots)),
+            layer_sources: ScalarSource::sources(&self.slots, layout),
             uv_transform: std::array::from_fn(|index| {
                 let transform = self.slots[index].transform;
                 let (sin, cos) = transform.rotation.sin_cos();
@@ -1035,6 +1046,48 @@ mod tests {
             material.shading_model = ShadingModel3d::Unlit;
             assert_eq!(uses_tier2_layers(&material), material.height_scale > 0.0);
         }
+    }
+
+    #[test]
+    fn refresh_reconciles_binding_metadata_targets_and_inactive_slots() {
+        let world = World::new();
+        let mut map = TextureBinding3d::from(TextureRef::inline(pixel([42; 4])));
+        let mut material = Material3dDescriptor {
+            base_color_texture: Some(map.clone()),
+            ..Default::default()
+        };
+        let mut images = MaterialImages::capture(&world, &material, false);
+        assert_eq!(images.refresh(&world, &material, false), 0);
+        map.uv_set = TextureUvSet::Uv1;
+        map.uv_transform.rotation = 0.3;
+        map.sampler = DetailLayer3d::TILE_SAMPLER;
+        material.base_color_texture = Some(map.clone());
+        assert_eq!(images.refresh(&world, &material, false), 1);
+        assert!(images.slots[0].uv1);
+        assert_eq!(images.slots[0].transform, map.uv_transform);
+        assert_eq!(images.slots[0].sampler, map.sampler);
+        for _ in 0..2 {
+            let target = RenderImage2d::allocate_handle().unwrap();
+            material.base_color_texture =
+                Some(TextureBinding3d::from(TextureRef::render_target(target)));
+            assert_eq!(images.refresh(&world, &material, false), 1);
+            assert_eq!(images.slots[0].target, Some(target));
+            assert!(images.slots[0].image.is_none());
+        }
+        material.base_color_texture = Some(map.clone());
+        assert_eq!(images.refresh(&world, &material, false), 1);
+        assert!(images.slots[0].target.is_none());
+        material.base_color_texture = None;
+        material.height_texture = Some(map);
+        material.height_scale = 1.0;
+        assert_eq!(images.refresh(&world, &material, false), 1 | 1 << 14);
+        material.height_scale = 0.0;
+        assert_eq!(images.refresh(&world, &material, false), 1 << 14);
+        material.height_scale = 1.0;
+        assert_eq!(images.refresh(&world, &material, false), 1 << 14);
+        material.shading_model = ShadingModel3d::MToon;
+        assert_eq!(images.refresh(&world, &material, false), 1 << 14);
+        assert!(images.is_solid_default_samplers());
     }
 
     #[test]

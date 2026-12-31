@@ -9,7 +9,7 @@ use nara_scene::spatial::{GlobalTransform, Transform};
 
 use nara_render_data::RenderLayers;
 
-use crate::lightmap3d::positive_half;
+use crate::lightmap3d::{channel_table, pixel_rows, positive_half};
 
 /// Requests a lighting history reset on the next submitted frame for this camera.
 /// Insert a fresh component when lighting changes discontinuously.
@@ -128,15 +128,22 @@ impl LightCookie3d {
     #[cfg(feature = "runtime")]
     #[must_use]
     pub fn resolve<'a>(&'a self, world: &'a nara_ecs::World) -> Option<&'a ImageAsset> {
+        self.resolve_candidate(world)
+            .filter(|image| is_cookie_image(image))
+    }
+
+    #[cfg(feature = "runtime")]
+    pub(crate) fn resolve_candidate<'a>(
+        &'a self,
+        world: &'a nara_ecs::World,
+    ) -> Option<&'a ImageAsset> {
         if !(self.intensity > 0.0 && self.intensity <= 1.0)
             || !self.uv_scale.is_finite()
             || !self.uv_offset.is_finite()
         {
             return None;
         }
-        nara_asset::AssetResolver::resolve(world, self.texture.as_ref())
-            .value
-            .filter(|image| is_cookie_image(image))
+        nara_asset::AssetResolver::resolve(world, self.texture.as_ref()).value
     }
 
     /// Returns an orthonormal projection frame with the light's roll and local `-Z` forward.
@@ -214,13 +221,7 @@ pub struct AreaLightRect3d {
 
 impl AreaLight3d {
     fn validate_schema(&self) -> Result<(), ComponentCodecError> {
-        if !Vec3::new(self.color.r, self.color.g, self.color.b).is_finite() {
-            return Err(ComponentCodecError::invalid_field(
-                "color",
-                "finite RGB channels",
-            ));
-        }
-        Ok(())
+        crate::validation::color("color", self.color)
     }
 
     /// Resolves the emitter geometry and a conservative enclosing sphere for clustered lighting.
@@ -287,27 +288,18 @@ impl CookieAtlasRegion {
         if level > 0 {
             let offset: u32 = (1..level).map(|i| width.max(height) >> i).sum();
             if width >= height {
-                x += offset;
-                y += height;
+                x = x.checked_add(offset)?;
+                y = y.checked_add(height)?;
             } else {
-                x += width;
-                y += offset;
+                x = x.checked_add(width)?;
+                y = y.checked_add(offset)?;
             }
         }
         Some([x, y, extent.width, extent.height])
     }
 }
 
-fn cookie_footprint(extent: ImageExtent) -> ImageExtent {
-    let Some(mip) = extent.mip_extent(1) else {
-        return extent;
-    };
-    if extent.width >= extent.height {
-        ImageExtent::new(extent.width, extent.height.saturating_add(mip.height))
-    } else {
-        ImageExtent::new(extent.width.saturating_add(mip.width), extent.height)
-    }
-}
+use crate::lightmap3d::packing::cookie_footprint;
 
 /// Bounds for the entire array, including its lightmap layers.
 #[derive(Debug, Clone, Copy)]
@@ -322,7 +314,7 @@ pub struct CookieAtlasLayout {
     pub extent: ImageExtent,
     pub layers: u32,
     pub regions: Vec<(ImageContentHash, CookieAtlasRegion)>,
-    images: Vec<(ImageContentHash, ImageExtent)>,
+    images: Vec<(ImageContentHash, ImageExtent, ImageExtent, usize)>,
 }
 
 impl Default for CookieAtlasLayout {
@@ -357,7 +349,7 @@ impl CookieAtlasLayout {
         }
         let page_budget = limits.max_texels / (u64::from(lightmap_layers) + 1);
         let mut pixels = 0u64;
-        for (key, image) in images {
+        for (ordinal, (key, image)) in images.enumerate() {
             let footprint = cookie_footprint(image);
             let combined = encompass(base, footprint);
             if image.pixel_count() == 0
@@ -366,19 +358,22 @@ impl CookieAtlasLayout {
             {
                 continue;
             }
-            self.images.push((key, image));
+            self.images.push((key, image, footprint, ordinal));
             pixels = pixels.saturating_add(footprint.pixel_count());
         }
         if self.images.is_empty() {
             return;
         }
-        self.images.sort_by_key(|&(_, size)| {
-            let footprint = cookie_footprint(size);
-            std::cmp::Reverse((footprint.height, footprint.width))
-        });
+        self.images
+            .sort_unstable_by_key(|&(_, _, footprint, ordinal)| {
+                (
+                    std::cmp::Reverse((footprint.height, footprint.width)),
+                    ordinal,
+                )
+            });
         let mut extent = base;
-        for &(_, size) in &self.images {
-            let combined = encompass(extent, cookie_footprint(size));
+        for &(_, _, footprint, _) in &self.images {
+            let combined = encompass(extent, footprint);
             if combined.pixel_count() <= page_budget {
                 extent = combined;
             }
@@ -400,8 +395,7 @@ impl CookieAtlasLayout {
             as u32
             - lightmap_layers;
         let (mut x, mut y, mut height, mut layer) = (0u32, 0u32, 0u32, 0u32);
-        for &(key, image) in &self.images {
-            let size = cookie_footprint(image);
+        for &(key, image, size, _) in &self.images {
             if size.width > extent.width || size.height > extent.height {
                 continue;
             }
@@ -436,7 +430,7 @@ fn encompass(left: ImageExtent, right: ImageExtent) -> ImageExtent {
     ImageExtent::new(left.width.max(right.width), left.height.max(right.height))
 }
 
-fn is_cookie_image(image: &ImageAsset) -> bool {
+pub(crate) fn is_cookie_image(image: &ImageAsset) -> bool {
     image.format() == ImageFormat::Rgba8
         && !image.flags().contains(ImageFlags::NORMAL_MAP)
         && image.try_resident_base_pixels().is_some()
@@ -446,50 +440,43 @@ fn is_cookie_image(image: &ImageAsset) -> bool {
 pub struct CookiePixels<'a> {
     image: &'a ImageAsset,
     pixels: &'a [u8],
-    rgb: [u16; 256],
-    linear: [f32; 256],
+    rgb: &'static [u16; 256],
+    linear: &'static [f32; 256],
 }
 
 impl<'a> CookiePixels<'a> {
     #[must_use]
     pub fn new(image: &'a ImageAsset) -> Option<Self> {
-        use nara_asset::image::ImageColorSpace;
-
         if !is_cookie_image(image) {
             return None;
         }
         let pixels = image.try_resident_base_pixels()?;
-        let linear = std::array::from_fn(|index| {
-            if image.color_space() == ImageColorSpace::Srgb {
-                Color::from_srgb_u8(index as u8, 0, 0, 255).r
-            } else {
-                index as f32 / 255.0
-            }
-        });
+        let table = channel_table(image.color_space());
         Some(Self {
             image,
             pixels,
-            rgb: linear.map(positive_half),
-            linear,
+            rgb: &table.half,
+            linear: &table.linear,
         })
     }
 
     pub fn rows(&self, rows: std::ops::Range<u32>) -> impl Iterator<Item = [u16; 4]> + '_ {
-        let stride = self.image.extent().width as usize * 4;
-        let start = rows.start.min(self.image.extent().height) as usize * stride;
-        let end = rows.end.min(self.image.extent().height) as usize * stride;
-        self.pixels[start..end.max(start)]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&[r, g, b, _]| {
-                [
-                    self.rgb[r as usize],
-                    self.rgb[g as usize],
-                    self.rgb[b as usize],
-                    0x3c00,
-                ]
-            })
+        let extent = self.image.extent();
+        pixel_rows(
+            self.pixels.as_chunks::<4>().0,
+            extent.width,
+            extent.height,
+            rows,
+        )
+        .iter()
+        .map(|&[r, g, b, _]| {
+            [
+                self.rgb[r as usize],
+                self.rgb[g as usize],
+                self.rgb[b as usize],
+                0x3c00,
+            ]
+        })
     }
 
     /// Streams each mip in linear RGBA16F. Alpha does not affect the projected radiance.
@@ -503,7 +490,9 @@ impl<'a> CookiePixels<'a> {
         let mut pixels = Vec::with_capacity(first.pixel_count() as usize);
         let mut previous = base;
         for level in 1..base.mip_level_count() {
-            let extent = base.mip_extent(level).expect("valid cookie mip");
+            let Some(extent) = base.mip_extent(level) else {
+                break;
+            };
             for y in 0..extent.height {
                 for x in 0..extent.width {
                     let sample = |index: usize| {

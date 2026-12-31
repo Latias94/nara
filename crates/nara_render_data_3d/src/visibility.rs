@@ -115,6 +115,21 @@ macro_rules! record_codec {
 record_codec!(PortalRoom3d, RoomRecord);
 record_codec!(PortalLink3d, LinkRecord);
 
+macro_rules! portal_components {
+    ($visit:ident) => {
+        $visit!(PortalRoomId, PortalRoom3d, PortalLink3d)
+    };
+}
+
+/// Optional baked portal schemas paired with runtime portal registration.
+pub fn portal_visibility_3d_schemas()
+-> Result<Vec<nara_reflect::ComponentSchema>, ComponentCodecError> {
+    macro_rules! schemas {
+        ($($component:ty),*) => { Ok(vec![$(<$component>::type_schema()?),*]) };
+    }
+    portal_components!(schemas)
+}
+
 /// Registers the three optional baked scene components outside the built-in catalog.
 #[cfg(feature = "runtime")]
 pub fn register_visibility_schemas(
@@ -126,9 +141,10 @@ pub fn register_visibility_schemas(
             nara_reflect::SchemaRegistrationError::MissingRegistry,
         )));
     }
-    register_builtin_scene_component::<PortalRoomId>(app)?;
-    register_builtin_scene_component::<PortalRoom3d>(app)?;
-    register_builtin_scene_component::<PortalLink3d>(app)?;
+    macro_rules! register {
+        ($($component:ty),*) => {{ $(register_builtin_scene_component::<$component>(app)?;)* }};
+    }
+    portal_components!(register);
     Ok(())
 }
 

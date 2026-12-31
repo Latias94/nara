@@ -283,6 +283,9 @@ fn model_scene_loads_named_clips_and_shares_meshes_while_scoping_joints_to_each_
         assert_eq!(world.get::<MorphWeights3d>(draw).unwrap().weights, [0.75]);
         let clips = world.get::<ModelAnimations>(entity).unwrap();
         let fly = clips.named("Fly").unwrap();
+        let duplicate = ModelAnimations(Arc::from([clips.0[0], clips.0[0]]));
+        assert!(duplicate.named("Fly").is_none());
+        assert_eq!(duplicate.clips().collect::<Vec<_>>(), [fly, fly]);
         assert_eq!(clips.clips().collect::<Vec<_>>(), [fly]);
         assert!(clips.named("fly").is_none());
         assert!(

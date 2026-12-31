@@ -7,6 +7,14 @@ use nara_core::Vec2;
 use nara_ecs::Component;
 use nara_reflect::{Schema, SchemaValue};
 
+fn triplanar_sharpness(value: f32) -> f32 {
+    if value == 0.0 || !value.is_finite() {
+        4.0
+    } else {
+        value.clamp(1.0, 32.0)
+    }
+}
+
 impl DetailLayer3d {
     /// Canonical representation for material caching and surface packing.
     #[must_use]
@@ -27,12 +35,7 @@ impl DetailLayer3d {
         }
         if positive(self.triplanar_scale) > 0.0 {
             fields[4] = self.triplanar_scale;
-            let sharpness = positive(self.triplanar_sharpness);
-            fields[5] = if sharpness == 0.0 {
-                4.0
-            } else {
-                sharpness.clamp(1.0, 32.0)
-            };
+            fields[5] = triplanar_sharpness(self.triplanar_sharpness);
         }
         fields.map(f32::to_bits)
     }
@@ -232,11 +235,7 @@ impl DetailLayer3d {
             .uv_scale
             .map(|x| if x.is_finite() && x > 0.0 { x } else { 4.0 });
         if let SurfaceMapping3d::WorldTriplanar { sharpness } = &mut layer.mapping {
-            *sharpness = if *sharpness == 0.0 || !sharpness.is_finite() {
-                4.0
-            } else {
-                sharpness.clamp(1.0, 32.0)
-            };
+            *sharpness = triplanar_sharpness(*sharpness);
         }
         Some(layer)
     }

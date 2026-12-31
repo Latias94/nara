@@ -205,21 +205,26 @@ fn resolve(
     let model = model?;
     // This map belongs to the runtime instance. Rehydrating the same authored model
     // (for example after a uniform material edit) must not erase its panel choices.
-    let primitive_materials = world
+    let (primitive_materials, albedo_anisotropy) = world
         .get::<ModelScene3d>(root)
         .filter(|old| old.model == model)
-        .map(|old| old.overrides.primitive_materials.clone())
+        .map(|old| {
+            (
+                old.overrides.primitive_materials.clone(),
+                old.overrides.albedo_anisotropy,
+            )
+        })
         .unwrap_or_default();
     Ok(ModelScene3d {
         model,
         overrides: ModelSceneOverrides {
             material: material?,
             primitive_materials,
+            albedo_anisotropy,
             enable_cameras: source.enable_cameras,
             enable_shadows: source.enable_shadows,
             collider,
             animation_root,
-            ..Default::default()
         },
     })
 }

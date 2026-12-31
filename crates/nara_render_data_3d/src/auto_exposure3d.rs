@@ -9,7 +9,7 @@ use nara_reflect::Schema;
     version = 1,
     group = "Camera",
     default,
-    authoring_initial
+    authoring_initial, validate = Self::validate
 )]
 #[require(nara_render_data::HdrSettings)]
 #[cfg_attr(
@@ -38,6 +38,31 @@ pub struct AutoExposure3d {
     pub low_light_bias_ev: f32,
     pub low_percentile: f32,
     pub high_percentile: f32,
+}
+
+impl AutoExposure3d {
+    pub fn validate(&self) -> Result<(), nara_reflect::ComponentCodecError> {
+        use crate::validation::{positive, require, unit};
+        require(
+            "max_ev",
+            self.min_ev.is_finite() && self.max_ev.is_finite() && self.min_ev <= self.max_ev,
+            "ordered finite exposure limits",
+        )?;
+        require(
+            "exposure_compensation_ev",
+            self.exposure_compensation_ev.is_finite(),
+            "finite exposure compensation",
+        )?;
+        positive("adaptation_speed_up", self.adaptation_speed_up)?;
+        positive("adaptation_speed_down", self.adaptation_speed_down)?;
+        unit("low_percentile", self.low_percentile)?;
+        unit("high_percentile", self.high_percentile)?;
+        require(
+            "high_percentile",
+            self.low_percentile <= self.high_percentile,
+            "a percentile at or above low_percentile",
+        )
+    }
 }
 
 impl Default for AutoExposure3d {

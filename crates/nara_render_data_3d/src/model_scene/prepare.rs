@@ -408,8 +408,7 @@ impl PreparedModel {
 
     pub(super) fn patch(self, world: &mut World, root: Entity) -> Option<Arc<CompiledSkinLayout>> {
         let draws: Vec<_> = world
-            .get::<super::OwnedModelHierarchy>(root)
-            .unwrap()
+            .get::<super::OwnedModelHierarchy>(root)?
             .propagated
             .iter()
             .filter(|e| e.is_primitive)
@@ -444,7 +443,11 @@ impl PreparedModel {
         self.scene_pose_layout
     }
 
-    pub(super) fn spawn(self, world: &mut World, root: Entity) -> SpawnedModel {
+    pub(super) fn spawn(
+        self,
+        world: &mut World,
+        root: Entity,
+    ) -> Result<SpawnedModel, ModelSceneError> {
         let root_properties = RootRenderProperties::from_world(world, root);
         let propagated_layers =
             (root_properties.layers != RenderLayers::DEFAULT).then_some(root_properties.layers);
@@ -461,11 +464,46 @@ impl PreparedModel {
                     .id()
             })
             .collect();
+        // Bind all palettes before publishing any parent or primitive relationship.
+        let skins = self
+            .nodes
+            .iter()
+            .map(|node| {
+                node.skin
+                    .as_ref()
+                    .map(|prepared| {
+                        let joints = prepared
+                            .joints
+                            .iter()
+                            .map(|&index| {
+                                objects.get(index as usize).copied().ok_or_else(|| {
+                                    ModelSceneError::InvalidSource("joint node out of range".into())
+                                })
+                            })
+                            .collect::<Result<Vec<_>, _>>()?;
+                        let skin = MeshSkin3d::new(Arc::clone(&prepared.skeleton), joints)?;
+                        Ok::<_, ModelSceneError>(match &prepared.compiled_layout {
+                            Some(layout) => skin.with_compiled_layout(Arc::clone(layout))?,
+                            None => skin,
+                        })
+                    })
+                    .transpose()
+            })
+            .collect::<Result<Vec<_>, _>>();
+        let skins = match skins {
+            Ok(skins) => skins,
+            Err(error) => {
+                for entity in objects {
+                    world.despawn(entity);
+                }
+                return Err(error);
+            }
+        };
         let mut roots = Vec::new();
         let mut primitives = Vec::new();
         let mut propagated = Vec::new();
         let mut by_id = BTreeMap::new();
-        for (node, &entity) in self.nodes.into_iter().zip(&objects) {
+        for ((node, &entity), skin) in self.nodes.into_iter().zip(&objects).zip(skins) {
             let parent = node.parent.map_or(root, |parent| objects[parent]);
             if parent == root {
                 roots.push(entity);
@@ -476,21 +514,6 @@ impl PreparedModel {
             if let Some(weights) = node.weights {
                 object.insert(weights);
             }
-            let skin = node.skin.map(|prepared| {
-                let joints: Vec<_> = prepared
-                    .joints
-                    .into_iter()
-                    .map(|index| objects[index as usize])
-                    .collect();
-                let skin = MeshSkin3d::new(prepared.skeleton, joints)
-                    .expect("prepared skin matches the skeleton");
-                match prepared.compiled_layout {
-                    Some(layout) => skin
-                        .with_compiled_layout(layout)
-                        .expect("compiled model skin layout matches the skeleton palette"),
-                    None => skin,
-                }
-            });
             for (
                 slot,
                 Primitive {
@@ -568,7 +591,7 @@ impl PreparedModel {
             .and_then(|id| by_id.get(&id))
             .copied()
             .unwrap_or(root);
-        SpawnedModel {
+        Ok(SpawnedModel {
             instance: ModelInstance3d::new(roots, objects, primitives, by_id, animation_root),
             animations: self.animations,
             character_rig: self.character_rig,
@@ -576,7 +599,7 @@ impl PreparedModel {
             scene_pose_layout: self.scene_pose_layout,
             root_properties,
             propagated,
-        }
+        })
     }
 }
 
@@ -723,7 +746,9 @@ impl LocalAttachment {
                     .with_enabled(camera.enabled)
                     .with_render_layers(layers.unwrap_or_default());
                 physical.projection = camera.projection;
-                physical.pbr_mut().unwrap().aspect_ratio = camera.aspect_ratio;
+                if let Some(pbr) = physical.pbr_mut() {
+                    pbr.aspect_ratio = camera.aspect_ratio;
+                }
                 child.insert((camera, physical));
                 if let Some(install) = install_camera {
                     install(&mut child, camera);

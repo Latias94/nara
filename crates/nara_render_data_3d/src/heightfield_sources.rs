@@ -188,7 +188,7 @@ impl TerrainMaterialSet3d {
 
     pub fn validate(&self) -> Result<(), ComponentCodecError> {
         validate_materials(
-            self.layers.len(),
+            &self.layers,
             self.height_blend_sharpness,
             self.splat.as_ref(),
         )
@@ -196,11 +196,11 @@ impl TerrainMaterialSet3d {
 }
 
 fn validate_materials(
-    layers: usize,
+    layers: &[TerrainLayer3d],
     sharpness: f32,
     splat: Option<&TerrainMaterialSplat3d>,
 ) -> Result<(), ComponentCodecError> {
-    if !(1..=TerrainMaterialSet3d::MAX_LAYERS).contains(&layers) {
+    if !(1..=TerrainMaterialSet3d::MAX_LAYERS).contains(&layers.len()) {
         return Err(ComponentCodecError::invalid_field(
             "layers",
             "one through 16 layers",
@@ -212,8 +212,39 @@ fn validate_materials(
             "0 through 32",
         ));
     }
+    for layer in layers {
+        use crate::validation::{color, positive, require, unit};
+        color("layers.base_color", layer.base_color)?;
+        positive("layers.uv_scale", layer.uv_scale)?;
+        positive(
+            "layers.triplanar_blend_sharpness",
+            layer.triplanar_blend_sharpness,
+        )?;
+        require(
+            "layers.height_blend_bias",
+            layer.height_blend_bias.is_finite(),
+            "a finite bias",
+        )?;
+        for (name, value) in [
+            ("layers.roughness", layer.roughness),
+            ("layers.metallic", layer.metallic),
+            (
+                "layers.triplanar_slope_threshold",
+                layer.triplanar_slope_threshold,
+            ),
+            (
+                "layers.triplanar_cliff_weight",
+                layer.triplanar_cliff_weight,
+            ),
+            ("layers.snow_receptivity", layer.snow_receptivity),
+            ("layers.wetness_receptivity", layer.wetness_receptivity),
+            ("layers.litter_receptivity", layer.litter_receptivity),
+        ] {
+            unit(name, value)?;
+        }
+    }
     if let Some(splat) = splat {
-        splat.validate(layers)?;
+        splat.validate(layers.len())?;
     }
     Ok(())
 }
@@ -273,10 +304,18 @@ impl TerrainSettings3d {
 
     pub fn validate(&self) -> Result<(), ComponentCodecError> {
         validate_materials(
-            self.layers.len(),
+            &self.layers,
             self.height_blend_sharpness,
             self.material_splat.as_ref(),
         )?;
+        crate::validation::unit("slope_start", self.slope_start)?;
+        crate::validation::unit("slope_end", self.slope_end)?;
+        crate::validation::require(
+            "slope_end",
+            self.slope_start <= self.slope_end,
+            "a slope at or above slope_start",
+        )?;
+        crate::validation::nonnegative_field("skirt_depth", self.skirt_depth)?;
         if self
             .slope_layer
             .is_some_and(|layer| usize::from(layer) >= self.layers.len())
@@ -313,13 +352,25 @@ impl Default for TerrainSettings3d {
     version = 1,
     group = "World",
     default,
-    authoring_initial
+    authoring_initial, validate = Self::validate
 )]
 #[require(Transform)]
 pub struct FoliageField3dSource {
     pub heightfield: Option<AssetProductRef>,
     #[schema(default)]
     pub settings: FoliageSettings3d,
+}
+
+impl FoliageField3dSource {
+    pub fn validate(&self) -> Result<(), ComponentCodecError> {
+        crate::validation::require(
+            "settings.splat_channel",
+            self.settings
+                .splat_channel
+                .is_none_or(|channel| channel <= 3),
+            "an RGBA channel in 0..=3",
+        )
+    }
 }
 
 /// Procedural ground-cover species selected per blade in a [`FoliageField3dSource`] field.

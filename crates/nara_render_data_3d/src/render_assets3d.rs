@@ -92,7 +92,10 @@ impl<T: Asset> Links<T> {
     fn remove(&mut self, entity: Entity) {
         if let Some(keys) = self.owners.remove(&entity) {
             for key in keys {
-                let binding = self.slots.get_mut(&key).expect("indexed binding");
+                let Some(binding) = self.slots.get_mut(&key) else {
+                    self.pending.remove(&key);
+                    continue;
+                };
                 binding.users.remove(&entity);
                 if binding.users.is_empty() {
                     self.slots.remove(&key);

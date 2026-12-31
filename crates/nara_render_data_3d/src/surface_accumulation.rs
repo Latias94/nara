@@ -76,6 +76,27 @@ impl SurfaceAccumulation3d {
                 "positive finite seconds",
             ));
         }
+        use crate::validation::{nonnegative_field, require, unit};
+        nonnegative_field("slope_falloff", self.slope_falloff)?;
+        require(
+            "altitude_snowline_m",
+            self.altitude_snowline_m.is_finite(),
+            "a finite elevation",
+        )?;
+        unit("snow_roughness", self.snow_roughness)?;
+        unit("wet_darkening", self.wet_darkening)?;
+        unit("wet_roughness_scale", self.wet_roughness_scale)?;
+        for (field, rgb) in [
+            ("snow_albedo", self.snow_albedo),
+            ("litter_color", self.litter_color),
+            ("frost_tint", self.frost_tint),
+        ] {
+            require(
+                field,
+                rgb.is_finite() && rgb.to_vec3().min_element() >= 0.0,
+                "nonnegative finite RGB",
+            )?;
+        }
         Ok(())
     }
 }

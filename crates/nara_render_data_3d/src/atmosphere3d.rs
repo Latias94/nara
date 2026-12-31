@@ -62,6 +62,11 @@ impl Default for CloudWeatherMap3d {
 
 impl CloudWeatherMap3d {
     fn validate(&self) -> Result<(), ComponentCodecError> {
+        crate::validation::require(
+            "world_origin",
+            self.world_origin.is_finite(),
+            "a finite origin",
+        )?;
         if !self.world_extent.is_finite() || self.world_extent.min_element() < 0.01 {
             return Err(ComponentCodecError::invalid_field(
                 "world_extent",
@@ -479,17 +484,32 @@ impl DayNightCycle3d {
 }
 
 // Keep the fractional remainder separate from the publicly editable f32 clock.
-#[derive(Component, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Component, Default, PartialEq)]
 pub struct DayNightClock {
     hours: f64,
     published_hours: f32,
+}
+
+#[cfg(feature = "runtime")]
+impl nara_app::FixedCheckpoint for DayNightClock {
+    const KEY: &'static str = "nara.DayNightClock";
+    fn encode(&self, _: &nara_ecs::World, _: nara_ecs::Entity, out: &mut nara_app::FixedBytes<'_>) {
+        out.f64(self.hours);
+        out.f32(self.published_hours);
+    }
+    fn same_fixed_state(&self, saved: &Self) -> bool {
+        self == saved
+    }
 }
 
 impl DayNightClock {
     /// Advances the high-precision internal clock and returns `(next_clock, published_hours)`.
     #[must_use]
     pub fn step(&self, cycle: &DayNightCycle3d, delta_seconds: f64, is_added: bool) -> (Self, f32) {
-        let mut hours = if !is_added && cycle.time_of_day_hours == self.published_hours {
+        let mut hours = if !is_added
+            && self.hours.is_finite()
+            && cycle.time_of_day_hours == self.published_hours
+        {
             self.hours
         } else {
             f64::from(finite(
@@ -497,8 +517,15 @@ impl DayNightClock {
                 DayNightCycle3d::default().time_of_day_hours,
             ))
         };
-        if !cycle.paused && cycle.day_length_seconds.is_finite() && cycle.day_length_seconds > 0.0 {
-            hours += delta_seconds * 24.0 / f64::from(cycle.day_length_seconds);
+        if !cycle.paused
+            && delta_seconds.is_finite()
+            && cycle.day_length_seconds.is_finite()
+            && cycle.day_length_seconds > 0.0
+        {
+            let next = hours + delta_seconds * 24.0 / f64::from(cycle.day_length_seconds);
+            if next.is_finite() {
+                hours = next;
+            }
         }
         let hours = hours.rem_euclid(24.0);
         let published_hours = wrap_rounded(hours, 24.0);
@@ -591,6 +618,8 @@ impl From<&AtmosphericSky3d> for AtmosphereParams {
     }
 }
 
+const _: () = assert!(size_of::<AtmosphereParams>() == 160);
+
 impl AtmosphereParams {
     pub fn day_night_sample(self, environment_intensity: f32) -> DayNightSample {
         let sun = Vec3::from_slice(&self.sun);
@@ -671,7 +700,7 @@ impl AtmosphereParams {
             moon_illuminated(self.appearance[0]) * smoothstep(-0.055, 0.025, self.moon[1]),
         );
         let radiance = (sun + moon) * integral + Vec3::new(0.00009, 0.00016, 0.00035);
-        (radiance * self.appearance[3].exp2()).min(Vec3::splat(MAX_RADIANCE))
+        scale_atmosphere_radiance(radiance, self.appearance[3].exp2())
     }
 }
 
@@ -725,9 +754,7 @@ fn smoothstep(lo: f32, hi: f32, value: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-fn finite(value: f32, fallback: f32) -> f32 {
-    if value.is_finite() { value } else { fallback }
-}
+use crate::sanitize::finite_or as finite;
 
 fn wrapped(value: f64, period: f32) -> f32 {
     wrap_rounded(value.rem_euclid(f64::from(period)), period)
@@ -743,7 +770,9 @@ pub fn environment_intensity(settings: EnvironmentSettings3d) -> f32 {
 }
 
 pub fn scale_atmosphere_radiance(radiance: Vec3, intensity: f32) -> Vec3 {
-    (radiance * intensity.min(MAX_RADIANCE)).min(Vec3::splat(MAX_RADIANCE))
+    (crate::sanitize::finite_rgb(radiance)
+        * crate::sanitize::clamp_finite(intensity, 0.0, MAX_RADIANCE))
+    .min(Vec3::splat(MAX_RADIANCE))
 }
 
 pub fn unit(direction: Vec3, fallback: Vec3) -> Vec3 {
@@ -801,4 +830,24 @@ mod tests {
             "AtmosphericSky3d postcard_schema_hash must stay bit-exact across builds and targets"
         );
     }
+}
+
+#[test]
+fn invalid_delta_does_not_poison_the_next_day() {
+    let cycle = DayNightCycle3d {
+        paused: false,
+        time_of_day_hours: 6.0,
+        day_length_seconds: 24.0,
+        ..Default::default()
+    };
+    for delta in [f64::NAN, f64::INFINITY, f64::MAX] {
+        let (clock, hour) = DayNightClock::default().step(&cycle, delta, true);
+        assert_eq!(hour, 6.0);
+        assert_eq!(clock.step(&cycle, 1.0, false).1, 7.0);
+    }
+    assert_eq!(scale_atmosphere_radiance(Vec3::ONE, f32::NAN), Vec3::ZERO);
+    assert_eq!(
+        scale_atmosphere_radiance(Vec3::new(f32::NAN, -1.0, 2.0), 2.0),
+        Vec3::Z * 4.0
+    );
 }

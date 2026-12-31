@@ -135,6 +135,9 @@ impl Sprite3dPickQuad {
             v = 1.0 - v;
         }
         let uv = self.uv_min + (self.uv_max - self.uv_min) * Vec2::new(u, v);
+        if !uv.is_finite() || !self.uv_min.cmple(self.uv_max).all() {
+            return None;
+        }
         if self.alpha_cutoff.is_finite()
             && self.alpha_cutoff > 0.0
             && let Some(image) = self.image.as_deref()
@@ -392,9 +395,10 @@ impl<S: Send + Sync + Copy + Eq + 'static> PresentedSpriteQuads<S> {
                 None => {
                     // Retirement between lookup and merge wins over a late contributor.
                     let Some(visible) = visible else { return };
-                    if frames.iter().filter(|f| !f.displayed).count() >= MAX_PENDING {
-                        evicted =
-                            Some(frames.remove(frames.iter().position(|f| !f.displayed).unwrap()));
+                    if frames.iter().filter(|f| !f.displayed).count() >= MAX_PENDING
+                        && let Some(index) = frames.iter().position(|f| !f.displayed)
+                    {
+                        evicted = Some(frames.remove(index));
                     }
                     frames.push(Submission {
                         stamp,
@@ -637,6 +641,13 @@ mod hdr_pick_tests {
         let right_ray = Ray3d::new(Vec3::new(0.5, 0.0, 2.0), Vec3::NEG_Z).unwrap();
         assert!(quad.intersect_ray(left_ray, 10.0).is_none());
         assert!(quad.intersect_ray(right_ray, 10.0).is_some());
+        for uv_min in [Vec2::NAN, Vec2::splat(2.0)] {
+            let invalid = Sprite3dPickQuad {
+                uv_min,
+                ..quad.clone()
+            };
+            assert!(invalid.intersect_ray(right_ray, 10.0).is_none());
+        }
     }
 
     #[test]

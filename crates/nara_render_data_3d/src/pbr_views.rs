@@ -255,6 +255,8 @@ fn extract_views(mut scene: CameraExtraction) -> Result<(), BevyError> {
         .as_deref()
         .is_some_and(ResolvedViewExtents::canvas_failed)
     {
+        scene.poses.0.clear();
+        scene.filters.0.clear();
         return Ok(());
     }
     scene.scratch.clear();
