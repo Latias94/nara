@@ -347,6 +347,7 @@ impl Gpu3dPass {
             capture.scene.disable_ibl =
                 !self.view_support.storage_compute || self.view_support.ibl_unsupported;
             use nara_render_core::gpu::post_process::{MOTION_VECTORS_DEMAND, TEMPORAL_AA_DEMAND};
+            let render_config = nara_render_settings::ResolvedRenderConfig::for_world(world);
             // Visibility, raster uploads and temporal metadata must agree before batching.
             for view in frame.views() {
                 let Some(settings) = capture.scene.views.get_mut(&view.id) else {
@@ -359,11 +360,8 @@ impl Gpu3dPass {
                 settings.taa = settings.motion_vectors && has_consumer(view.id, TEMPORAL_AA_DEMAND);
                 settings.ssr = settings.shading == crate::CameraShading3d::Lit
                     && has_consumer(view.id, Render3dShared::SSR_SURFACE_LABEL);
-                if settings.ssr && capture.scene.quality == crate::RenderQualityTier::Low {
-                    skip("reflectance", super::pipeline::PipelineSkip3d::Quality);
-                    settings.ssr = false;
-                }
                 settings.resolve_device_settings(self.view_support, outlines, &mut skip);
+                settings.apply_render_policy(render_config, &mut skip);
             }
             if self.scene.instances.draws.is_empty()
                 && let Some(gpu) = &mut self.gpu

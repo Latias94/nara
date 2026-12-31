@@ -23,6 +23,7 @@ fn invalid_second_target_scratch_is_rejected_before_recording_the_first() {
     impl RenderPass for InvalidScratch {
         fn scratch_textures(
             &self,
+            _: &GpuContext,
             world: &World,
             frame: &RenderFramePacket,
             _: Extent2d,
@@ -112,6 +113,7 @@ fn overlay_scratch_declarations_distinguish_equal_size_targets_before_prepare() 
 
         fn scratch_textures(
             &self,
+            _: &GpuContext,
             world: &World,
             frame: &RenderFramePacket,
             extent: Extent2d,

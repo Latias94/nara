@@ -22,6 +22,8 @@ pub type NavStepMetrics3d = NavStepMetrics<3>;
 #[cfg(feature = "2d")]
 pub type NavStepMetrics2d = NavStepMetrics<2>;
 mod orca;
+#[cfg(feature = "2d")]
+pub use orca::{GridCrowd2d, grid_wall_to_avoid};
 #[cfg(feature = "3d")]
 mod origin;
 #[cfg(feature = "2d")]
@@ -87,10 +89,11 @@ pub use filter::{
 pub use gate::{OffMeshLinkController3d, OffMeshLinkGateTransition};
 #[cfg(feature = "2d")]
 pub use grid2d::{
-    FlowField2d, GlobalGridCell, GridCell, GridFlowField, GridNav2d, GridNavError, GridPath2d,
-    GridPathOptions, GridScratch, GridSnapshot2d, NavChunkCoord2d, PartitionedGridNav2d,
-    PartitionedGridNavError, PartitionedGridPath2d, PartitionedGridSnapshot2d,
-    TileGridProjectionExt, cell_to_hex_axial, hex_axial_to_cell,
+    FlowField2d, FovOptions, GlobalGridCell, GridCell, GridFlowField, GridNav2d, GridNavError,
+    GridPath2d, GridPathOptions, GridScratch, GridSnapshot2d, NavChunkCoord2d,
+    PartitionedGridNav2d, PartitionedGridNavError, PartitionedGridPath2d,
+    PartitionedGridSnapshot2d, RadiusMetric, TileGridProjectionExt, cell_to_hex_axial,
+    hex_axial_to_cell,
 };
 #[cfg(feature = "3d")]
 pub use query::{
@@ -133,10 +136,11 @@ pub use partition_bridge::{
 pub mod prelude {
     #[cfg(feature = "2d")]
     pub use crate::grid2d::{
-        FlowField2d, GlobalGridCell, GridCell, GridFlowField, GridNav2d, GridNavError, GridPath2d,
-        GridPathOptions, GridScratch, GridSnapshot2d, NavChunkCoord2d, PartitionedGridNav2d,
-        PartitionedGridNavError, PartitionedGridPath2d, PartitionedGridSnapshot2d,
-        TileGridProjectionExt, cell_to_hex_axial, hex_axial_to_cell,
+        FlowField2d, FovOptions, GlobalGridCell, GridCell, GridFlowField, GridNav2d, GridNavError,
+        GridPath2d, GridPathOptions, GridScratch, GridSnapshot2d, NavChunkCoord2d,
+        PartitionedGridNav2d, PartitionedGridNavError, PartitionedGridPath2d,
+        PartitionedGridSnapshot2d, RadiusMetric, TileGridProjectionExt, cell_to_hex_axial,
+        hex_axial_to_cell,
     };
     #[cfg(all(feature = "2d", feature = "scene-runtime"))]
     pub use crate::partition_bridge::{
@@ -148,10 +152,10 @@ pub mod prelude {
     };
     #[cfg(feature = "2d")]
     pub use crate::{
-        ActiveOffMeshLink2d, Nav2dPlugin, Nav2dUpdateSet, NavAgent2d, NavMesh2dAsset,
+        ActiveOffMeshLink2d, GridCrowd2d, Nav2dPlugin, Nav2dUpdateSet, NavAgent2d, NavMesh2dAsset,
         NavMesh2dQuery, NavObstacle2d, NavObstacleShape2d, NavPath2d, NavPath2dResult,
         NavPathLink2d, NavPolygon2d, NavRaycastHit2d, NavRaycastOutcome2d, NavStepMetrics2d,
-        OffMeshLink2d,
+        OffMeshLink2d, grid_wall_to_avoid,
     };
     #[cfg(feature = "3d")]
     pub use crate::{

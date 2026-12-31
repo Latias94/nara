@@ -97,11 +97,12 @@ fn validate(
     let mut changed = checked.0.len() != surfaces.len();
     for (&ui, surface) in surfaces.iter_mut() {
         let fields = bindings.as_ref().and_then(|b| b.documents.get(&ui));
+        let hud = bindings.as_ref().and_then(|b| b.hud.get(&ui));
         // Typed bindings are append-only until their UI is retired.
         let key = (
             surface.document.contract_revision(),
             surface.contract_revision,
-            fields.map_or(0, |fields| fields.len()),
+            fields.map_or(0, |fields| fields.len()) + hud.map_or(0, Vec::len),
         );
         if checked.0.get(&ui).is_some_and(|c| c.key == key) {
             continue;
@@ -119,6 +120,7 @@ fn validate(
         };
         for path in &declared.paths {
             if !source.paths.contains(path)
+                && !hud.is_some_and(|rows| rows.iter().any(|row| row.path == *path))
                 && !fields.is_some_and(|fields| fields.contains_key(path.as_str()))
             {
                 push(path, UiBindingIssue::MissingState);
@@ -130,8 +132,16 @@ fn validate(
         for name in declared.actions.difference(&source.actions) {
             push(name, UiBindingIssue::MissingAction);
         }
-        for path in fields.into_iter().flat_map(|fields| fields.keys()) {
-            if !declared.paths.contains(path.as_ref()) {
+        for path in fields
+            .into_iter()
+            .flat_map(|fields| fields.keys().map(AsRef::<str>::as_ref))
+            .chain(
+                hud.into_iter()
+                    .flatten()
+                    .map(|binding| binding.path.as_str()),
+            )
+        {
+            if !declared.paths.contains(path) {
                 push(path, UiBindingIssue::UndeclaredBinding);
             }
         }

@@ -148,6 +148,15 @@ impl DeviceData {
             false,
             super::OpaqueMrt::COLOR,
         )?;
+        debug_assert_eq!(
+            attachments
+                .color
+                .view
+                .texture()
+                .usage()
+                .contains(wgpu::TextureUsages::TRANSIENT_ATTACHMENT),
+            graph.attachment_eligible_for_memoryless(texture::COLOR),
+        );
         let scene_color = graph.read(super::texture::OPAQUE_COLOR).ok();
         let views = self.prepare_camera_replay(
             context,

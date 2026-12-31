@@ -79,7 +79,8 @@ mod world_hud;
 pub use document::{UiLanguageProfile, UiLocaleError, UiTextDirection};
 #[cfg(feature = "runtime")]
 pub use world_hud::{
-    FloatingText, ProjectedWorldHud, ProjectedWorldHudItem, WorldBar, WorldHudContent, WorldLabel,
+    FloatingText, ProjectedWorldHud, ProjectedWorldHudItem, WorldBar, WorldHudContent,
+    WorldHudOverlayConfig, WorldHudOverlayMode, WorldHudSyncSet, WorldLabel,
 };
 #[cfg(feature = "world-ui")]
 mod world_ui;
@@ -178,3 +179,20 @@ pub use {
     },
     surface::WorldUiPresentation,
 };
+
+/// Common runtime UI, data binding, and world HUD types.
+pub mod prelude {
+    #[cfg(feature = "runtime")]
+    pub use crate::{
+        FloatingText, FontFace, FretAction, FretHostBindings, ProjectedWorldHud,
+        ProjectedWorldHudItem, Ui, UiActionEvent, UiBinding, UiDocument, UiDocumentAsset, UiId,
+        UiMount, UiOverlay, UiOverlayError, UiOverlayStatus, UiPlugin, UiSafeAreaMode,
+        UiSurfaceMode, UiValue, WorldBar, WorldHudContent, WorldHudOverlayConfig,
+        WorldHudOverlayMode, WorldHudSyncSet, WorldLabel,
+        binding::{
+            UiBindable, UiBindingAppExt, UiBindingResult, UiCommitError, UiEditPhase,
+            UiLivePreviewMode, UiTransactionOutcome, cancel_all_live_edits,
+        },
+        mount_ui_asset,
+    };
+}

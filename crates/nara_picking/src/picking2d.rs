@@ -1,7 +1,7 @@
 //! Geometry-based picking for sprites and meshes using their painter order.
 
 use nara_asset::{
-    AssetServer, AssetSlot, Assets, TextureRef,
+    AssetServer, AssetSlot, Assets, TextureRef, TileGridProjection2d,
     image::{ImageAsset, ImageFormat, f16_to_f32},
 };
 use nara_core::{Affine2, Vec2};
@@ -23,8 +23,10 @@ use nara_render_frame::PresentedSpritePicks2d;
 use crate::pointer::{PickHit, PointerPick, PointerPickEvent};
 
 mod mesh;
+mod tilemap;
 pub use mesh::{pick_mesh_2d, pick_mesh_pointer_2d};
 pub use nara_render_data::Pickable2d;
+pub use tilemap::PickTilemapLayer2d;
 
 /// Marker preventing a 2D entity from intercepting picks when [`Pick2dPolicy::skip_locked`] is true.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Component)]
@@ -97,6 +99,7 @@ impl Pick2dPolicy {
 /// Cell `0` is empty; nonzero values denote occupied tiles.
 #[derive(Debug, Clone, PartialEq, Component)]
 pub struct PickTileLayer2d {
+    pub projection: TileGridProjection2d,
     pub tile_size: Vec2,
     pub origin_x: i32,
     pub origin_y: i32,
@@ -105,13 +108,16 @@ pub struct PickTileLayer2d {
     pub layer: i32,
     pub sort_key: i32,
     pub y_sort_anchor: Option<Vec2>,
+    /// Dense occupancy. Sparse and rule planes are queried directly in the shared log.
     pub cells: Vec<u16>,
+    source: Option<Box<tilemap::Source>>,
 }
 
 impl PickTileLayer2d {
     #[must_use]
     pub fn new(tile_size: Vec2, width: u32, height: u32, layer: i32, cells: Vec<u16>) -> Self {
         Self {
+            projection: TileGridProjection2d::Orthogonal,
             tile_size,
             origin_x: 0,
             origin_y: 0,
@@ -121,7 +127,14 @@ impl PickTileLayer2d {
             sort_key: 0,
             y_sort_anchor: None,
             cells,
+            source: None,
         }
+    }
+
+    #[must_use]
+    pub const fn with_projection(mut self, projection: TileGridProjection2d) -> Self {
+        self.projection = projection;
+        self
     }
 
     #[must_use]
@@ -164,29 +177,22 @@ impl PickTileLayer2d {
         if !local.is_finite() {
             return None;
         }
-        let cx = ((local.x / f64::from(self.tile_size.x)).floor() as i64)
-            .saturating_sub(i64::from(self.origin_x));
-        let cy = ((local.y / f64::from(self.tile_size.y)).floor() as i64)
-            .saturating_sub(i64::from(self.origin_y));
+        let offset = self.local_offset();
+        let local = local - offset.as_dvec2();
+        let cell = self
+            .projection
+            .world_to_cell_local_f64(local.to_array(), self.tile_size)?;
+        let cx = i64::from(cell.x) - i64::from(self.origin_x);
+        let cy = i64::from(cell.y) - i64::from(self.origin_y);
         if !(0..i64::from(self.width)).contains(&cx) || !(0..i64::from(self.height)).contains(&cy) {
             return None;
         }
-        if skip_empty_tiles {
-            let index = (cy as usize)
-                .checked_mul(self.width as usize)?
-                .checked_add(cx as usize)?;
-            if self.cells.get(index).copied().unwrap_or(0) == 0 {
-                return None;
-            }
+        if skip_empty_tiles && !self.occupied(cell, cx as usize, cy as usize) {
+            return None;
         }
-        let anchor = self.y_sort_anchor.map(|anchor| {
-            let cell_center = Vec2::new(
-                (self.origin_x as f32 + cx as f32 + 0.5) * self.tile_size.x,
-                (self.origin_y as f32 + cy as f32 + 0.5) * self.tile_size.y,
-            );
-            cell_center + anchor
-        });
-        resolve_order(
+        let center = self.projection.cell_center_local(cell, self.tile_size) + offset;
+        let anchor = self.y_sort_anchor.map(|anchor| center + anchor);
+        let mut painter = resolve_order(
             PainterOrder {
                 layer: self.layer,
                 sort_key: self.sort_key,
@@ -196,7 +202,15 @@ impl PickTileLayer2d {
             affine,
             anchor,
             shift_y,
-        )
+        )?;
+        // TileChunkGeometry uses untransformed local Y for unanchored projections.
+        if anchor.is_none()
+            && order.y_sort_offset.is_none()
+            && self.projection != TileGridProjection2d::Orthogonal
+        {
+            painter.sort_y = center.y;
+        }
+        painter.sort_y.is_finite().then_some(painter)
     }
 }
 
@@ -474,14 +488,18 @@ mod plugin {
                         capture_window_focus
                             .before(FrameIngress)
                             .before(InputSet::ProjectInput),
-                        dispatch_2d_picks.in_set(InputSet::PickWorld),
+                        (super::tilemap::sync_layers, dispatch_2d_picks)
+                            .chain()
+                            .in_set(InputSet::PickWorld),
                     ),
                 )?
                 .add_systems(
                     FrameIntent,
                     (
                         capture_window_focus.before(InputSet::ProjectInput),
-                        dispatch_2d_picks.in_set(InputSet::PickWorld),
+                        (super::tilemap::sync_layers, dispatch_2d_picks)
+                            .chain()
+                            .in_set(InputSet::PickWorld),
                     ),
                 )?;
             Ok(())

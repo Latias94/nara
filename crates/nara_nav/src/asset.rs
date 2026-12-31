@@ -99,6 +99,9 @@ pub enum NavMeshError {
     InvalidEdge([u32; 2]),
     #[error("navigation needs one area ID per triangle")]
     InvalidAreaCount,
+    #[cfg(feature = "2d")]
+    #[error("grid contains more than 64 distinct walkable area and cost pairs")]
+    TooManyGridAreas,
     #[error("navigation triangle {triangle} has invalid area {area:?}")]
     InvalidTriangleArea { triangle: usize, area: NavAreaId },
     #[error("navigation area {0:?} needs a finite, positive cost")]

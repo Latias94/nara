@@ -1,6 +1,6 @@
 //! A reverse-Z selection image for post-processing and offscreen inspection.
-use crate::gpu::GpuResult;
 use crate::gpu::bindings;
+use crate::gpu::{GpuResult, pipeline::DEPTH_FORMAT};
 use crate::{Camera, ViewVisibility};
 use nara_animation::MeshSkin3d;
 use nara_asset::model::Material3dAsset;
@@ -14,9 +14,9 @@ use nara_render_core::{
     Extent2d, ExtractedViews, FrozenFeatureFrame, RenderFramePacket, RenderImage2d, RenderTarget,
     ViewDimension, ViewMapping3d, ViewportRect,
     gpu::{
-        GpuEpoch, PooledTextureDescriptor, RasterPipeline, RenderPass, RenderPassContext,
-        begin_raster_pass, bind_group, binding, color_attachment, depth_attachment, mesh_asset,
-        post_process::BindingCache, sampler_binding, texture_binding,
+        GpuContext, GpuEpoch, PooledTextureDescriptor, RasterPipeline, RenderPass,
+        RenderPassContext, begin_raster_pass, bind_group, binding, color_attachment,
+        depth_attachment, mesh_asset, post_process::BindingCache, sampler_binding, texture_binding,
     },
     view::AdditionalViews,
 };
@@ -25,7 +25,6 @@ use nara_scene::spatial::{GlobalTransform, InheritedVisibility};
 use std::sync::Arc;
 
 const LABEL: &str = "3d.selection_mask";
-const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 fn selection_camera(
     world: &World,
@@ -252,7 +251,7 @@ impl Pipeline {
             vertex: (&shader, vertex),
             buffers: &[Some(mesh_asset::Vertex::LAYOUT)],
             depth: Some(nara_render_core::gpu::depth_state(
-                DEPTH,
+                DEPTH_FORMAT,
                 true,
                 wgpu::CompareFunction::GreaterEqual,
             )),
@@ -568,6 +567,7 @@ impl RenderPass for SelectionMask3dPass {
     }
     fn scratch_textures(
         &self,
+        gpu: &GpuContext,
         _: &World,
         frame: &RenderFramePacket,
         extent: Extent2d,
@@ -576,10 +576,10 @@ impl RenderPass for SelectionMask3dPass {
         if frame.logical_target() != RenderTarget::Image(self.image) {
             return vec![];
         }
-        vec![PooledTextureDescriptor {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            ..PooledTextureDescriptor::target(extent, DEPTH)
-        }]
+        vec![super::schedule::scratch_depth(
+            extent,
+            gpu.transient_saves_memory(),
+        )]
     }
     fn prepare(&mut self, world: &World, frame: &RenderFramePacket) {
         if frame.logical_target() != RenderTarget::Image(self.image) {
@@ -695,6 +695,59 @@ impl RenderPass for SelectionMask3dPass {
     fn clear_caches(&mut self) {
         self.masked = CutoutBindings::default();
         self.pipeline = None;
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+fn selection_scratch_uses_only_private_depth_for_the_matching_target() {
+    use nara_render_core::{RenderFrameBuilder, RenderFrameSourceGeneration, RenderImagePacket};
+    use wgpu::TextureUsages as Usage;
+
+    let extent = Extent2d::new(8, 8).unwrap();
+    for saves in [false, true] {
+        let desc = super::schedule::scratch_depth(extent, saves);
+        assert_eq!(desc.format, wgpu::TextureFormat::Depth32Float);
+        assert_eq!(desc.sample_count, 1);
+        let mut usage = Usage::RENDER_ATTACHMENT;
+        usage.set(Usage::TRANSIENT_ATTACHMENT, saves);
+        assert_eq!(desc.usage, usage);
+    }
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = wgpu::Backends::NOOP;
+    descriptor.backend_options.noop.enable = true;
+    let gpu = GpuContext::request(wgpu::Instance::new(descriptor), None).unwrap();
+    let mut world = World::new();
+    let image = RenderImage2d::allocate_handle().unwrap();
+    let pass = SelectionMask3dPass::new(image, world.spawn_empty().id(), |_, _| None);
+    let views = ExtractedViews::default();
+    let mut builder = RenderFrameBuilder::new(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        &views,
+    );
+    for target in [image, RenderImage2d::allocate_handle().unwrap()] {
+        builder.add_image(RenderImagePacket::new(target, extent).unwrap());
+    }
+    for packet in builder.build().unwrap().packets() {
+        let scratch = pass.scratch_textures(
+            &gpu,
+            &world,
+            packet,
+            extent,
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        if packet.logical_target() == RenderTarget::Image(image) {
+            assert_eq!(
+                scratch,
+                [super::schedule::scratch_depth(
+                    extent,
+                    gpu.transient_saves_memory()
+                )]
+            );
+        } else {
+            assert!(scratch.is_empty());
+        }
     }
 }
 

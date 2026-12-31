@@ -42,6 +42,24 @@ fn shortcuts_toggle_separate_overlays_and_inspect_presented_game_geometry() {
     });
 
     drop(surfaces);
+    // Even a decorative marker painted over the game must not become the inspector target.
+    let mut marker =
+        UiDocument::from_fretb(include_bytes!("../fixtures/simple.fretb"), "Marker").unwrap();
+    marker
+        .prepare(ViewportMetrics::new([640.0, 400.0]), 1.0, 0.0)
+        .unwrap();
+    let stock = ui.mount_world_hud(
+        marker,
+        UiSurfaceMode::ScreenOverlay {
+            target: RenderTarget::PrimaryWindow,
+        },
+    );
+    ui.set_overlay_z_order(stock, 10);
+    ui.surfaces.borrow_mut().get_mut(&stock).unwrap().presented = Some(UiPresentation {
+        window: WindowId::PRIMARY,
+        frame_index: 1,
+        work: UiFrameWork::default(),
+    });
     let press = |key| InputEdgeKind::Key {
         key,
         phase: ButtonTransitionPhase::Pressed,
@@ -66,6 +84,7 @@ fn shortcuts_toggle_separate_overlays_and_inspect_presented_game_geometry() {
     let world = app.world();
     assert!(world.resource::<RenderDiagnostics>().is_enabled());
     let hud = world.non_send::<DebugHud>();
+    assert_eq!(hud.observed, Some(game));
     let metrics = hud.metrics.mounted.unwrap();
     let inspector = hud.inspector.mounted.unwrap();
     let inspect_hit = read_value(world.non_send::<Ui>(), inspector, "node");

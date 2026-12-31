@@ -5,7 +5,10 @@ use nara_core::Mat4;
 use nara_ecs::World;
 use nara_render_3d::{Camera, MsaaSamples};
 use nara_render_core::ExtractedView;
-use nara_render_core::gpu::{RenderPassContext, begin_color_pass, wgpu};
+use nara_render_core::gpu::{
+    RenderPassContext, begin_color_pass, begin_raster_pass, color_attachment, depth_attachment,
+    set_viewport, wgpu,
+};
 
 use crate::shot::{
     scene_meshes::{self, SceneMesh, SceneMeshes},
@@ -156,42 +159,21 @@ impl SomCapture {
                     resource: wgpu::BindingResource::TextureView(scene_depth),
                 }],
             });
-        let mut pass = context.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("nara-shot entity_id"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: ids,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: depth,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(0.0),
-                    store: wgpu::StoreOp::Discard,
-                }),
-                stencil_ops: None,
-            }),
-            ..Default::default()
-        });
-        let viewport = input.view.viewport;
-        pass.set_viewport(
-            viewport.physical_x as f32,
-            viewport.physical_y as f32,
-            viewport.physical_width as f32,
-            viewport.physical_height as f32,
-            0.0,
-            1.0,
+        let mut pass = begin_raster_pass(
+            context,
+            "nara-shot entity_id",
+            &[color_attachment(
+                ids,
+                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                None,
+            )],
+            Some(depth_attachment(
+                depth,
+                Some(wgpu::LoadOp::Clear(0.0)),
+                wgpu::StoreOp::Discard,
+            )),
         );
-        pass.set_scissor_rect(
-            viewport.physical_x,
-            viewport.physical_y,
-            viewport.physical_width,
-            viewport.physical_height,
-        );
+        set_viewport(&mut pass, input.view.viewport);
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &binding, &[]);
         pass.set_vertex_buffer(0, vertices.slice(..));

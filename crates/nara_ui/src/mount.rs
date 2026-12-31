@@ -13,16 +13,36 @@ type Install = Box<dyn FnOnce(&mut App, UiId, &str, UiLivePreviewMode) -> Result
 /// A typed source whose target UI identity is supplied at installation.
 pub struct UiBinding {
     prefix: String,
-    fields: fn() -> Vec<std::borrow::Cow<'static, str>>,
+    fields: Option<fn() -> Vec<std::borrow::Cow<'static, str>>>,
     install: Install,
 }
 impl UiBinding {
+    /// Bind a list extern to all projected world markers on this surface's target.
+    pub fn world_hud(path: impl Into<String>) -> Self {
+        Self {
+            prefix: path.into(),
+            fields: None,
+            install: Box::new(|app, id, path, _| app.bind_world_hud(id, path).map(drop)),
+        }
+    }
+
+    /// Bind only the specified camera's views and claim the whole surface target.
+    pub fn world_hud_for_camera(path: impl Into<String>, camera: Entity) -> Self {
+        Self {
+            prefix: path.into(),
+            fields: None,
+            install: Box::new(move |app, id, path, _| {
+                app.bind_world_hud_for_camera(id, path, camera).map(drop)
+            }),
+        }
+    }
+
     pub fn resource<R: Resource<Mutability = Mutable> + UiBindable>(
         prefix: impl Into<String>,
     ) -> Self {
         Self {
             prefix: prefix.into(),
-            fields: R::ui_fields,
+            fields: Some(R::ui_fields),
             install: Box::new(move |app, id, prefix, mode| {
                 app.bind_ui_resource_with_mode::<R>(id, prefix, mode)
                     .map(drop)
@@ -35,7 +55,7 @@ impl UiBinding {
     ) -> Self {
         Self {
             prefix: prefix.into(),
-            fields: C::ui_fields,
+            fields: Some(C::ui_fields),
             install: Box::new(move |app, id, prefix, mode| {
                 app.bind_ui_component_with_mode::<C>(id, entity, prefix, mode)
                     .map(drop)
@@ -126,7 +146,7 @@ impl UiMount {
             &self.source,
             self.bindings
                 .iter()
-                .map(|b| (b.prefix.as_str(), (b.fields)())),
+                .map(|b| (b.prefix.as_str(), b.fields.map(|fields| fields()))),
         )?;
         for binding in self.bindings {
             (binding.install)(app, self.id, &binding.prefix, self.preview)?;

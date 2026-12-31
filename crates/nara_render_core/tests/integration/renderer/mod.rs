@@ -29,7 +29,7 @@ use nara_render_core::{
 };
 use nara_render_core::{
     ViewDimension,
-    gpu::{RenderPass, ViewGraph},
+    gpu::{GpuContext, RenderPass, ViewGraph},
 };
 use std::sync::Arc;
 
@@ -930,6 +930,7 @@ fn overlays_can_upload_to_distinct_scratch_textures_in_one_submission() {
     impl RenderPass for UploadScratch {
         fn scratch_textures(
             &self,
+            _: &GpuContext,
             _: &World,
             _: &RenderFramePacket,
             _: Extent2d,
@@ -1287,7 +1288,7 @@ fn read_pixels(
 #[ignore = "requires a native WGPU adapter"]
 fn persistent_pipeline_cache_round_trips_and_hits_on_vulkan() {
     use nara_render_core::gpu::{
-        GpuContext, GpuDeviceRequirements, PipelineCacheConfig, RasterPipeline,
+        GpuDeviceRequirements, PipelineCacheConfig, RasterPipeline,
         default_pipeline_cache_fingerprint, wgpu,
     };
     use std::time::{SystemTime, UNIX_EPOCH};

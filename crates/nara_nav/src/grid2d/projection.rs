@@ -175,3 +175,70 @@ impl TileGridProjectionExt for TileGridProjection2d {
         })
     }
 }
+
+pub(super) const fn origin(p: GridProjection) -> [f64; 2] {
+    let (GridProjection::Orthogonal { origin, .. }
+    | GridProjection::IsoDiamond { origin, .. }
+    | GridProjection::HexPointy { origin, .. }
+    | GridProjection::HexFlat { origin, .. }) = p;
+    [origin.x, origin.y]
+}
+pub(super) const fn scale(p: GridProjection) -> f32 {
+    match p {
+        GridProjection::Orthogonal { cell_size: s, .. }
+        | GridProjection::IsoDiamond { tile_size: s, .. } => s.x as f32,
+        GridProjection::HexPointy { radius, .. } | GridProjection::HexFlat { radius, .. } => {
+            radius as f32
+        }
+    }
+}
+pub(super) fn center(p: GridProjection, c: GridCell) -> Vec2 {
+    let v = p.cell_center(c);
+    Vec2::new(v.x as f32, v.y as f32)
+}
+pub(super) fn validate(
+    p: GridProjection,
+    t: GridTopology,
+    width: u32,
+    height: u32,
+) -> Result<(), super::GridNavError> {
+    let invalid = super::GridNavError::InvalidGeometry;
+    let size = match p {
+        GridProjection::Orthogonal { cell_size: s, .. }
+        | GridProjection::IsoDiamond { tile_size: s, .. } => Vec2::new(s.x as f32, s.y as f32),
+        _ => Vec2::splat(scale(p)),
+    };
+    if p.validate(t).is_err() || !size.is_finite() || size.min_element() <= 0. {
+        return Err(invalid);
+    }
+    // Check one cell at each extremum where narrowing loses the most precision.
+    for x in [0, width as i32 - 1] {
+        for y in [0, height as i32 - 1] {
+            let (v, n) = p.cell_corners(GridCell::new(x, y));
+            let mut lo = Vec2::splat(f32::INFINITY);
+            let mut hi = -lo;
+            for point in &v[..n] {
+                let point = Vec2::new(point.x as f32, point.y as f32);
+                if !point.is_finite() {
+                    return Err(invalid);
+                }
+                lo = lo.min(point);
+                hi = hi.max(point);
+            }
+            if !hi.cmpgt(lo).all() {
+                return Err(invalid);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn at_zero(mut p: GridProjection) -> GridProjection {
+    match &mut p {
+        GridProjection::Orthogonal { origin, .. }
+        | GridProjection::IsoDiamond { origin, .. }
+        | GridProjection::HexPointy { origin, .. }
+        | GridProjection::HexFlat { origin, .. } => *origin = DVec2::ZERO,
+    }
+    p
+}

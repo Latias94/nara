@@ -1,11 +1,15 @@
 //! Shared, screen-aligned game HUD. Offsets and velocities are in world units.
 //! A 2D view ignores Z. Anchors use window points or offscreen target pixels.
 //! Element sizes are physical pixels, independent of the world canvas scale.
+use fret_data::runtime::BundleError;
 use nara_window::{PrimaryWindowId, Window};
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
-use nara_app::{App, CoreStage, PluginError, VirtualTime};
-use nara_core::{Color, Vec2, Vec3};
+use nara_app::{App, CoreStage, FrameCleanup, FrameCleanupSet, PluginError, VirtualTime};
+use nara_core::{Color, Vec2, Vec3, WindowId};
 use nara_ecs::{
     Commands, Component, Entity, IntoScheduleConfigs, Local, ParamSet, Query, Res, ResMut,
     Resource, With, World, bevy_ecs::query::Or,
@@ -18,7 +22,11 @@ use nara_scene::spatial::{
     GlobalTransform, InheritedVisibility, SpatialConsumerSet, SpatialExtractSet,
 };
 
-use crate::{RenderLayers, UiValue, binding::UiBindingSet};
+use crate::{
+    FretBundle, RenderLayers, Ui, UiDocument, UiId, UiSafeAreaMode, UiSurfaceMode, UiValue,
+    binding::{self, UiBindingSet, project_world_hud},
+    surface::resolve_target,
+};
 
 #[derive(Component, Debug, Clone)]
 pub struct WorldLabel {
@@ -83,6 +91,8 @@ impl WorldBar {
 pub struct FloatingText {
     pub text: Arc<str>,
     pub color: Color,
+    /// Font size in physical pixels.
+    pub font_size: f32,
     pub velocity: Vec3,
     pub lifetime_secs: f32,
     pub elapsed_secs: f32,
@@ -94,6 +104,7 @@ impl FloatingText {
         Self {
             text: text.into(),
             color: Color::WHITE,
+            font_size: 16.0,
             velocity: Vec3::Y,
             lifetime_secs: 1.0,
             elapsed_secs: 0.0,
@@ -117,6 +128,7 @@ pub enum WorldHudContent {
     },
     FloatingText {
         text: Arc<str>,
+        font_size: f32,
         color: Color,
     },
 }
@@ -125,6 +137,8 @@ pub enum WorldHudContent {
 pub struct ProjectedWorldHudItem {
     pub entity: Entity,
     pub view: RenderViewId,
+    /// Camera captured with this view, including any subviews it owns.
+    pub camera: Entity,
     pub target: RenderTarget,
     /// Clamped center in logical window points (target pixels for offscreen views).
     pub position: Vec2,
@@ -135,11 +149,14 @@ pub struct ProjectedWorldHudItem {
 /// Candidate projections for binding and successful presentations for input consumers.
 #[derive(Resource, Debug, Default)]
 pub struct ProjectedWorldHud {
+    generation: u64,
     items: Vec<ProjectedWorldHudItem>,
-    ranges: std::collections::HashMap<RenderViewId, std::ops::Range<usize>>,
-    rows: Mutex<std::collections::HashMap<RenderViewId, CachedRows>>,
+    target_rows: Mutex<TargetRows>,
+    ranges: HashMap<RenderViewId, ViewRange>,
+    next_view_key: u64,
+    rows: Mutex<HashMap<RenderViewId, CachedRows>>,
     #[cfg(feature = "wgpu")]
-    presented: Mutex<std::collections::HashMap<RenderTarget, HudPresentation>>,
+    presented: Mutex<HashMap<RenderTarget, HudPresentation>>,
 }
 
 #[cfg(feature = "wgpu")]
@@ -150,7 +167,7 @@ use nara_render_core::{RenderFramePacket, RenderImageRegistration, RenderPresent
 pub(crate) struct HudPresentation {
     stamp: RenderPresentationStamp,
     registration: Option<RenderImageRegistration>,
-    views: std::collections::HashMap<RenderViewId, Arc<[ProjectedWorldHudItem]>>,
+    views: HashMap<RenderViewId, Arc<[ProjectedWorldHudItem]>>,
 }
 
 #[cfg(feature = "wgpu")]
@@ -240,6 +257,31 @@ impl ProjectedWorldHud {
     }
 }
 
+#[derive(Default, Debug)]
+struct TargetRows {
+    primary: Option<WindowId>,
+    lists: HashMap<(RenderTarget, Option<Entity>), UiValue>,
+}
+
+#[derive(Debug)]
+struct ViewRange {
+    range: std::ops::Range<usize>,
+    // RenderViewId is opaque. Intern the full identity (including subview) while visible.
+    key: u64,
+}
+
+fn matching_views(
+    items: &[ProjectedWorldHudItem],
+    target: RenderTarget,
+    primary: Option<WindowId>,
+    camera: Option<Entity>,
+) -> impl Iterator<Item = &[ProjectedWorldHudItem]> {
+    items.chunk_by(|a, b| a.view == b.view).filter(move |run| {
+        resolve_target(run[0].target, primary) == target
+            && camera.is_none_or(|id| run[0].camera == id)
+    })
+}
+
 #[derive(Debug)]
 struct CachedRows {
     scale: f32,
@@ -247,6 +289,11 @@ struct CachedRows {
 }
 
 impl ProjectedWorldHud {
+    /// Revision of the published projections. Cache reads never advance it.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
     /// Current extraction in view, entity, then component order. These candidates
     /// can still be discarded. Use presented_items to pair a read with world input.
     pub fn items(&self) -> &[ProjectedWorldHudItem] {
@@ -257,28 +304,42 @@ impl ProjectedWorldHud {
     pub fn items_for_view(&self, view: RenderViewId) -> &[ProjectedWorldHudItem] {
         self.ranges
             .get(&view)
-            .map_or(&[], |range| &self.items[range.clone()])
+            .map_or(&[], |view| &self.items[view.range.clone()])
     }
 
     fn publish(&mut self, next: &mut Vec<ProjectedWorldHudItem>) {
-        let cache = self
-            .rows
+        self.generation += 1;
+        let targets = self
+            .target_rows
             .get_mut()
-            .unwrap_or_else(|error| error.into_inner());
+            .unwrap_or_else(|e| e.into_inner());
+        // Compare ordered runs, including view additions, removals and retargeting.
+        let primary = targets.primary;
+        targets.lists.retain(|&(target, camera), _| {
+            matching_views(&self.items, target, primary, camera)
+                .eq(matching_views(next, target, primary, camera))
+        });
+        let cache = self.rows.get_mut().unwrap_or_else(|e| e.into_inner());
+        let mut start = 0;
         for run in next.chunk_by(|a, b| a.view == b.view) {
             let view = run[0].view;
-            if self
-                .ranges
-                .get(&view)
-                .is_none_or(|range| &self.items[range.clone()] != run)
-            {
+            let entry = self.ranges.entry(view).or_insert_with(|| {
+                self.next_view_key += 1;
+                ViewRange {
+                    range: 0..0,
+                    key: self.next_view_key,
+                }
+            });
+            if &self.items[entry.range.clone()] != run {
                 cache.remove(&view);
             }
+            entry.range = start..start + run.len();
+            start += run.len();
         }
-        self.ranges.clear();
-        for (index, item) in next.iter().enumerate() {
-            self.ranges.entry(item.view).or_insert(index..index).end = index + 1;
-        }
+        self.ranges.retain(|id, entry| {
+            next.get(entry.range.start)
+                .is_some_and(|item| item.view == *id)
+        });
         cache.retain(|view, _| self.ranges.contains_key(view));
         std::mem::swap(&mut self.items, next);
     }
@@ -298,71 +359,10 @@ impl ProjectedWorldHud {
         if let Some(row) = cache.get(&view).filter(|row| row.scale == scale) {
             return row.value.clone();
         }
-        let pixels = |value: f32| UiValue::F64(f64::from(value) / f64::from(scale));
-        let tint = |color: Color| {
-            UiValue::Color(fret_render::Color::from_linear(
-                color.r, color.g, color.b, color.a,
-            ))
-        };
         let rows = self
             .items_for_view(view)
             .iter()
-            .map(|item| {
-                let (kind, text, color, font_size, size, value, background) = match &item.content {
-                    WorldHudContent::Label {
-                        text,
-                        color,
-                        screen_size,
-                    } => (
-                        "label",
-                        text.as_ref(),
-                        *color,
-                        *screen_size,
-                        Vec2::ZERO,
-                        0.0,
-                        Color::TRANSPARENT,
-                    ),
-                    WorldHudContent::FloatingText { text, color } => (
-                        "floating",
-                        text.as_ref(),
-                        *color,
-                        16.0,
-                        Vec2::ZERO,
-                        0.0,
-                        Color::TRANSPARENT,
-                    ),
-                    WorldHudContent::Bar {
-                        value,
-                        size,
-                        fill_color,
-                        background_color,
-                    } => (
-                        "bar",
-                        "",
-                        *fill_color,
-                        0.0,
-                        *size,
-                        *value,
-                        *background_color,
-                    ),
-                };
-                UiValue::List(
-                    [
-                        UiValue::Str(format!("{}-{kind}", item.entity.to_bits()).into()),
-                        UiValue::Str(kind.into()),
-                        pixels(item.position.x * item.pixels_per_point),
-                        pixels(item.position.y * item.pixels_per_point),
-                        UiValue::Str(text.into()),
-                        tint(color),
-                        pixels(font_size),
-                        pixels(size.x),
-                        pixels(size.y),
-                        UiValue::F64(f64::from(value)),
-                        tint(background),
-                    ]
-                    .into(),
-                )
-            })
+            .map(|item| item.row(RowSpace::View { scale }))
             .collect();
         let value = UiValue::List(rows);
         if matches!(&value, UiValue::List(rows) if !rows.is_empty()) {
@@ -376,10 +376,267 @@ impl ProjectedWorldHud {
         }
         value
     }
+
+    /// A keyed list for all views of a target in extraction order, using the live
+    /// window scale. Positions already include viewport and world-canvas mapping.
+    /// The row schema is the same as [Self::overlay_rows].
+    pub fn overlay_rows_for_target(
+        &self,
+        target: RenderTarget,
+        primary: Option<WindowId>,
+    ) -> UiValue {
+        self.target_rows(target, primary, None)
+    }
+
+    pub(crate) fn target_rows(
+        &self,
+        target: RenderTarget,
+        primary: Option<WindowId>,
+        camera: Option<Entity>,
+    ) -> UiValue {
+        let target = resolve_target(target, primary);
+        let mut cache = self.target_rows.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.primary != primary {
+            let old = resolve_target(RenderTarget::PrimaryWindow, cache.primary);
+            let new = resolve_target(RenderTarget::PrimaryWindow, primary);
+            cache
+                .lists
+                .retain(|&(target, _), _| target != old && target != new);
+            cache.primary = primary;
+        }
+        if let Some(rows) = cache.lists.get(&(target, camera)) {
+            return rows.clone();
+        }
+        let rows: Arc<[_]> = matching_views(&self.items, target, primary, camera)
+            .flat_map(|run| {
+                let key = self.ranges[&run[0].view].key;
+                run.iter()
+                    .map(move |item| item.row(RowSpace::Target { key }))
+            })
+            .collect();
+        if !rows.is_empty() {
+            cache
+                .lists
+                .insert((target, camera), UiValue::List(rows.clone()));
+        }
+        UiValue::List(rows)
+    }
 }
+
+enum RowSpace {
+    View { scale: f32 },
+    Target { key: u64 },
+}
+
+impl ProjectedWorldHudItem {
+    fn row(&self, space: RowSpace) -> UiValue {
+        let scale = match space {
+            RowSpace::View { scale } => scale,
+            RowSpace::Target { .. } => self.pixels_per_point,
+        };
+        let pixels = |value: f32| UiValue::F64(f64::from(value) / f64::from(scale));
+        let position = |point: f32| match space {
+            RowSpace::View { .. } => pixels(point * self.pixels_per_point),
+            RowSpace::Target { .. } => UiValue::F64(f64::from(point)),
+        };
+        let tint = |color: Color| {
+            UiValue::Color(fret_render::Color::from_linear(
+                color.r, color.g, color.b, color.a,
+            ))
+        };
+        let (kind, text, color, font_size, size, value, background) = match &self.content {
+            WorldHudContent::Label {
+                text,
+                color,
+                screen_size,
+            } => (
+                "label",
+                text.as_ref(),
+                *color,
+                *screen_size,
+                Vec2::ZERO,
+                0.0,
+                Color::TRANSPARENT,
+            ),
+            WorldHudContent::FloatingText {
+                text,
+                color,
+                font_size,
+            } => (
+                "floating",
+                text.as_ref(),
+                *color,
+                *font_size,
+                Vec2::ZERO,
+                0.0,
+                Color::TRANSPARENT,
+            ),
+            WorldHudContent::Bar {
+                value,
+                size,
+                fill_color,
+                background_color,
+            } => (
+                "bar",
+                "",
+                *fill_color,
+                0.0,
+                *size,
+                *value,
+                *background_color,
+            ),
+        };
+        UiValue::List(
+            [
+                UiValue::Str(
+                    match space {
+                        RowSpace::Target { key } => {
+                            format!("{key:x}-{:x}-{kind}", self.entity.to_bits())
+                        }
+                        RowSpace::View { .. } => format!("{}-{kind}", self.entity.to_bits()),
+                    }
+                    .into(),
+                ),
+                UiValue::Str(kind.into()),
+                position(self.position.x),
+                position(self.position.y),
+                UiValue::Str(text.into()),
+                tint(color),
+                pixels(font_size),
+                pixels(size.x),
+                pixels(size.y),
+                UiValue::F64(f64::from(value)),
+                tint(background),
+            ]
+            .into(),
+        )
+    }
+}
+
+/// Controls the built-in world marker surface. Custom bindings work in either mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorldHudOverlayMode {
+    Auto,
+    Disabled,
+}
+
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorldHudOverlayConfig {
+    pub mode: WorldHudOverlayMode,
+    /// Screen paint order. Game overlays default to zero and paint above the markers.
+    pub order: i32,
+}
+
+impl Default for WorldHudOverlayConfig {
+    fn default() -> Self {
+        Self {
+            mode: WorldHudOverlayMode::Auto,
+            order: -10_000,
+        }
+    }
+}
+
+// Changes on another target can advance the generation without changing this list.
+// Fret reports an equal write as unchanged, which is not a projection rejection.
+pub(crate) fn set_rows(
+    store: &mut fret_data::DataStore,
+    path: fret_core::PathId,
+    rows: UiValue,
+) -> bool {
+    let current = store.get(path);
+    if let (Some(UiValue::List(old)), UiValue::List(new)) = (current, &rows)
+        && Arc::ptr_eq(old, new)
+    {
+        return true;
+    }
+    current == Some(&rows) || store.set(path, rows)
+}
+
+#[derive(Resource, Default)]
+pub(crate) struct StockWorldHudOverlays {
+    mounted: HashMap<RenderTarget, UiId>,
+    published: Option<(u64, Option<WindowId>)>,
+    bundle: Option<FretBundle>,
+}
+
+impl StockWorldHudOverlays {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.mounted.is_empty()
+    }
+
+    fn document(&mut self) -> Result<UiDocument, BundleError> {
+        let bundle = match &self.bundle {
+            Some(bundle) => bundle,
+            None => self.bundle.insert(FretBundle::from_fretb(
+                include_bytes!("world_hud.fretb"),
+                &Default::default(),
+            )?),
+        };
+        UiDocument::from_bundle(bundle, "WorldHud")
+    }
+
+    pub(crate) fn sync(
+        &mut self,
+        ui: &mut Ui,
+        targets: &[RenderTarget],
+        hud: &ProjectedWorldHud,
+        primary: Option<WindowId>,
+        order: i32,
+    ) -> Result<(), BundleError> {
+        self.mounted.retain(|target, id| {
+            if !targets.contains(target) {
+                ui.unmount(*id);
+                return false;
+            }
+            ui.surface_mode(*id).is_some()
+        });
+        let revision = (hud.generation(), primary);
+        for &target in targets {
+            let (id, changed) = if let Some(&id) = self.mounted.get(&target) {
+                (id, self.published != Some(revision))
+            } else {
+                let mode = match target {
+                    RenderTarget::Image(image) => UiSurfaceMode::Offscreen(image),
+                    _ => UiSurfaceMode::ScreenOverlay { target },
+                };
+                let id = ui.mount_world_hud(self.document()?, mode);
+                ui.set_safe_area_mode(id, UiSafeAreaMode::IgnoreInsets);
+                ui.set_data_source(id, crate::UiDataSource::default().with_path("items"));
+                self.mounted.insert(target, id);
+                (id, true)
+            };
+            if ui.overlay_z_order(id) != order {
+                ui.set_overlay_z_order(id, order);
+            }
+            if changed && let Some(mut document) = ui.document_mut(id) {
+                let store = document.data_mut();
+                let items = store.path("items");
+                if !set_rows(store, items, hud.overlay_rows_for_target(target, primary)) {
+                    tracing::warn!(?target, "Built-in world HUD rejected projected rows");
+                }
+            }
+        }
+        self.published = Some(revision);
+        Ok(())
+    }
+}
+
+/// Synchronizes world-marker surfaces after projection and before [UiBindingSet].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, nara_ecs::SystemSet)]
+pub struct WorldHudSyncSet;
 
 pub(crate) fn install(app: &mut App) -> Result<&mut App, PluginError> {
     app.init_resource::<ProjectedWorldHud>()?
+        .init_resource::<WorldHudOverlayConfig>()?
+        .init_resource::<StockWorldHudOverlays>()?
+        .configure_sets(
+            CoreStage::Extract,
+            WorldHudSyncSet.after(queue_world_hud).before(UiBindingSet),
+        )?
+        .configure_sets(
+            FrameCleanup,
+            WorldHudSyncSet.after(queue_world_hud).before(UiBindingSet),
+        )?
         .add_systems(
             CoreStage::PostUpdate,
             advance_floating_text.in_set(SpatialConsumerSet::FloatingText),
@@ -389,8 +646,21 @@ pub(crate) fn install(app: &mut App) -> Result<&mut App, PluginError> {
             queue_world_hud
                 .in_set(crate::UiExtractSet::SyncOverlays)
                 .in_set(SpatialExtractSet::PublishViews)
-                .after(RenderExtractSet::Views)
-                .before(UiBindingSet),
+                .after(RenderExtractSet::Views),
+        )?
+        .add_systems(
+            CoreStage::Extract,
+            project_world_hud.in_set(WorldHudSyncSet),
+        )?
+        .add_systems(
+            FrameCleanup,
+            (
+                queue_world_hud.run_if(binding::is_exact_step),
+                project_world_hud
+                    .in_set(WorldHudSyncSet)
+                    .run_if(binding::needs_cleanup_projection),
+            )
+                .in_set(FrameCleanupSet::Prepare),
         )
 }
 
@@ -576,6 +846,7 @@ fn collect_world_hud(
                     pixels_per_point,
                     entity,
                     view: view.id,
+                    camera: view.camera_entity,
                     target: view.target,
                     position,
                     content,
@@ -618,6 +889,8 @@ fn collect_world_hud(
             }
             if let Some(text) = floating
                 && !text.text.is_empty()
+                && text.font_size.is_finite()
+                && text.font_size > 0.0
                 && (0.0..text.lifetime_secs).contains(&text.elapsed_secs)
                 && let Some(position) =
                     projection.project(origin + text.velocity * text.elapsed_secs, f32::INFINITY)
@@ -631,6 +904,7 @@ fn collect_world_hud(
                     position,
                     WorldHudContent::FloatingText {
                         text: text.text.clone(),
+                        font_size: text.font_size,
                         color: text.color.with_alpha(text.color.a * alpha),
                     },
                 );

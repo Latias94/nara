@@ -90,6 +90,7 @@ impl Bindings {
         let mounted = |ui| host.surface_mode(ui).is_some();
         let owned: std::collections::HashSet<_> = overlays.iter().map(UiOverlay::id).collect();
         let live = |ui| mounted(ui) || owned.contains(&ui);
+        self.hud.retain(|&ui, _| live(ui));
         self.documents.retain(|&ui, _| live(ui));
         self.projected.retain(|_, projections| {
             projections.retain(|projection| live(projection.ui));

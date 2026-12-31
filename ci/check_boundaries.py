@@ -2807,8 +2807,8 @@ def check_gameplay_sources(root=Path(".")):
         if path.is_file():
             digest.update(path.relative_to(root).as_posix().encode() + b"\0")
             digest.update(path.read_bytes().replace(b"\r\n", b"\n") + b"\0")
-    # Freeze the root facade including the GridMap3d adapters and gameplay exports.
-    if digest.hexdigest() != "be01a633c021cdcdc1949acfbaf70e4fa7d233b02f1ab19c9d458d35426dcbb3":
+    # Freeze the root facade including the GridMap3d adapters, gameplay, and UI prelude exports.
+    if digest.hexdigest() != "380f2053afaf5af232bb37764349b094075a3b1ee8f4e68be1d7e31be43b5bd4":
         raise SystemExit("G6 frozen root src changed")
 
 

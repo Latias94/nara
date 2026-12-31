@@ -25,9 +25,9 @@ pub use pointer::{PickHit, PickPointer, PointerPick, PointerPickEvent};
 
 #[cfg(feature = "2d")]
 pub use picking2d::{
-    Pick2dPolicy, PickLocked2d, PickTileLayer2d, Pickable2d, PointerPick2d, PointerPickEvent2d,
-    RAY_PICK_2D_PLUGIN_ID, RayPick2d, RayPick2dPlugin, RayPickHit2d, RayPickQuery2d, pick_2d,
-    pick_2d_with_policy, pick_mesh_2d, pick_mesh_pointer_2d,
+    Pick2dPolicy, PickLocked2d, PickTileLayer2d, PickTilemapLayer2d, Pickable2d, PointerPick2d,
+    PointerPickEvent2d, RAY_PICK_2D_PLUGIN_ID, RayPick2d, RayPick2dPlugin, RayPickHit2d,
+    RayPickQuery2d, pick_2d, pick_2d_with_policy, pick_mesh_2d, pick_mesh_pointer_2d,
 };
 #[cfg(feature = "3d")]
 pub use picking3d::{
@@ -64,9 +64,10 @@ pub mod prelude {
     };
     #[cfg(feature = "2d")]
     pub use crate::{
-        Pick2dPolicy, PickLocked2d, PickTileLayer2d, Pickable2d, PointerPick2d, PointerPickEvent2d,
-        RAY_PICK_2D_PLUGIN_ID, RayPick2d, RayPick2dPlugin, RayPickHit2d, RayPickQuery2d, pick_2d,
-        pick_2d_with_policy, pick_mesh_2d, pick_mesh_pointer_2d,
+        Pick2dPolicy, PickLocked2d, PickTileLayer2d, PickTilemapLayer2d, Pickable2d, PointerPick2d,
+        PointerPickEvent2d, RAY_PICK_2D_PLUGIN_ID, RayPick2d, RayPick2dPlugin, RayPickHit2d,
+        RayPickQuery2d, pick_2d, pick_2d_with_policy, pick_mesh_2d, pick_mesh_pointer_2d,
+        pick_tilemap_layer,
     };
     #[cfg(any(feature = "2d", feature = "3d"))]
     pub use crate::{PickPointer, PickingPlugin, PointerPick, PointerPickEvent};

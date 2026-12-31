@@ -186,7 +186,7 @@ impl Plugin for UiDebugHudPlugin {
                 update_overlays
                     .after(nara_scene::spatial::SpatialExtractSet::PublishViews)
                     .after(crate::mounted_asset::patch_bundles)
-                    .before(crate::binding::UiBindingSet),
+                    .before(crate::WorldHudSyncSet),
             )?;
         app.world_mut()?.insert_non_send(DebugHud {
             metrics: Panel::new(metrics),
@@ -540,6 +540,7 @@ impl DebugHud {
             .filter_map(|(&id, surface)| {
                 if Some(id) == self.inspector.mounted
                     || Some(id) == self.metrics.mounted
+                    || surface.is_internal_world_hud()
                     || !matches!(surface.mode, UiSurfaceMode::ScreenOverlay { .. })
                     || surface.presented.is_none_or(|frame| frame.window != window)
                 {

@@ -85,7 +85,7 @@ pub trait RenderPass: Any {
     }
 
     /// Declares scratch textures used only by this overlay's node, in binding order.
-    /// During planning, derive the descriptors from the world, target packet, and attachment
+    /// During planning, derive the descriptors from the GPU, world, packet, and attachment
     /// geometry without side effects or relying on `begin_frame` or `prepare` for this target.
     /// View overlays receive the scene attachment's extent and format. Screen overlays receive
     /// the final output's extent and format.
@@ -94,6 +94,7 @@ pub trait RenderPass: Any {
     /// queue uploads cannot replace data before an earlier node consumes it.
     fn scratch_textures(
         &self,
+        _gpu: &GpuContext,
         _world: &World,
         _frame: &RenderFramePacket,
         _extent: Extent2d,

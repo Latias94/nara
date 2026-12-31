@@ -241,11 +241,49 @@ fn cold_overlay_prefetch_cancels_retries_and_projects_pending_bindings() {
     let mut app = create_app(&backend);
 
     let overlay = UiOverlay::from_asset(asset_id, "Hud");
-    let cancelled = app.world_mut().unwrap().spawn(overlay).id();
+    app.bind_world_hud(overlay.id(), "markers").unwrap();
+    let world = app.world_mut().unwrap();
+    let cancelled = world.spawn(overlay).id();
+    let mut views = nara_render_core::ExtractedViews::default();
+    views.push(nara_render_core::ExtractedView::from_camera(
+        nara_render_core::RenderViewId::try_acquire().unwrap(),
+        world.spawn_empty().id(),
+        nara_core::RenderLayerMask::DEFAULT,
+        nara_render_core::RenderTarget::PrimaryWindow,
+        nara_render_core::ViewportRect::new(0, 0, 320, 200).unwrap(),
+        nara_render_core::ViewMapping2d::from_orthographic_half_extents(
+            nara_core::Mat3::IDENTITY,
+            nara_core::Vec2::ONE,
+        )
+        .unwrap(),
+        0,
+        None,
+    ));
+    world.insert_resource(views);
+    world.spawn((
+        nara_scene::spatial::GlobalTransform::IDENTITY,
+        nara_ui::WorldLabel::new("Scout"),
+    ));
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(
+        app.world()
+            .resource::<nara_ui::ProjectedWorldHud>()
+            .items()
+            .len(),
+        1
+    );
+    assert!(app.world().non_send::<Ui>().surface_ids().is_empty());
     update_until(&mut app, || transport.0.lock().unwrap().len() == 1);
+    assert!(matches!(
+        app.world().get::<UiOverlay>(cancelled).unwrap().status(),
+        UiOverlayStatus::Pending
+    ));
+    assert!(app.world().non_send::<Ui>().surface_ids().is_empty());
     let (request, sink) = transport.0.lock().unwrap()[0].clone();
     assert_eq!(request.segment, SegmentId(1));
     app.world_mut().unwrap().despawn(cancelled);
+    app.update_with_delta(Duration::ZERO).unwrap();
+    assert_eq!(app.world().non_send::<Ui>().surface_ids().len(), 1);
     assert_eq!(
         sink.response(SegmentHttpResponse::Full),
         Err(SegmentError::Cancelled)

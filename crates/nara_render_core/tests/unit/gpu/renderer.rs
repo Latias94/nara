@@ -299,6 +299,7 @@ fn busy_two_image_batch_preserves_idle_textures_and_skips_uploads() {
 
         fn scratch_textures(
             &self,
+            _: &GpuContext,
             _: &World,
             _: &RenderFramePacket,
             _: Extent2d,

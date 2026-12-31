@@ -333,6 +333,23 @@ impl ViewSettings {
         }
     }
 
+    pub(super) fn apply_render_policy(
+        &mut self,
+        config: nara_render_settings::ResolvedRenderConfig,
+        mut skip: impl FnMut(&'static str, super::pipeline::PipelineSkip3d),
+    ) {
+        if !self.ssr {
+            return;
+        }
+        if config.quality == crate::RenderQualityTier::Low {
+            skip("reflectance", super::pipeline::PipelineSkip3d::Quality);
+            self.ssr = false;
+        } else if !config.allows_ssr(self.samples == MsaaSamples::X4) {
+            skip("reflectance", super::pipeline::PipelineSkip3d::Budget);
+            self.ssr = false;
+        }
+    }
+
     pub(super) fn effective_jitter(&self) -> Option<crate::TemporalJitter3d> {
         self.jitter.filter(|jitter| !jitter.taa_only || self.taa)
     }
@@ -648,15 +665,7 @@ impl SceneWorld {
             target.has_outlines =
                 !outlined.is_empty() && self.instances.set_outline_colors(outlined);
         }
-        target.quality = world
-            .get_resource()
-            .copied()
-            .or_else(|| {
-                world
-                    .get_resource::<nara_render_settings::ResolvedRenderConfig>()
-                    .map(|c| c.quality)
-            })
-            .unwrap_or_default();
+        target.quality = nara_render_settings::ResolvedRenderConfig::for_world(world).quality;
         target.shadow_filter = world.get_resource().copied().unwrap_or_default();
         target.transparency = world.get_resource().copied().unwrap_or_default();
         target.shadow_config = world

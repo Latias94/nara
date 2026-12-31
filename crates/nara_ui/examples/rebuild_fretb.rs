@@ -53,7 +53,7 @@ fn main() -> Result<()> {
 }
 
 fn bundle_paths(root: &Path) -> Result<BTreeSet<PathBuf>> {
-    // Fixture sources also name outputs so a new fixture can be generated before git add.
+    // Discover built-in and fixture outputs before their first build.
     let files = Command::new("git")
         .current_dir(root)
         .args([
@@ -64,6 +64,7 @@ fn bundle_paths(root: &Path) -> Result<BTreeSet<PathBuf>> {
             "-z",
             "--",
             "*.fretb",
+            "crates/nara_ui/src/*.fret",
             "crates/nara_ui/tests/fixtures/*.fret",
             "crates/nara_video_render/tests/fixtures/*.fret",
         ])
@@ -126,6 +127,15 @@ fn compile(root: &Path, output: &Path) -> Result<Vec<u8>> {
 fn video_fixture_is_discovered_and_current() -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let path = Path::new("crates/nara_video_render/tests/fixtures/warm_sprite.fretb");
+    assert!(bundle_paths(&root)?.contains(path));
+    assert_eq!(compile(&root, path)?, fs::read(root.join(path))?);
+    Ok(())
+}
+
+#[test]
+fn stock_world_hud_image_is_current() -> Result<()> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let path = Path::new("crates/nara_ui/src/world_hud.fretb");
     assert!(bundle_paths(&root)?.contains(path));
     assert_eq!(compile(&root, path)?, fs::read(root.join(path))?);
     Ok(())

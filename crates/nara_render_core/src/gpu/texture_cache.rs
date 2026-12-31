@@ -83,13 +83,22 @@ impl PooledTextureDescriptor {
         }
     }
 
+    /// Opt a single-pass clear/discard attachment into transient storage when supported.
+    #[must_use]
+    pub fn with_transient_attachment(mut self, transient_saves_memory: bool) -> Self {
+        self.usage = self.transient_attachment_usage(transient_saves_memory);
+        self
+    }
+
     pub(super) fn image_output(image: crate::RenderImagePacket) -> Self {
         Self::target(image.extent(), super::WgpuImageOutput::format_for(image))
     }
 
-    fn allocation(self) -> wgpu::TextureDescriptor<'static> {
+    /// Use the pool's allocation rules for a texture owned directly by a pass.
+    #[must_use]
+    pub fn allocation_descriptor(self, label: &str) -> wgpu::TextureDescriptor<'_> {
         wgpu::TextureDescriptor {
-            label: Some("nara_render_target"),
+            label: Some(label),
             size: self.size,
             mip_level_count: self.mip_level_count,
             sample_count: self.sample_count,
@@ -101,7 +110,10 @@ impl PooledTextureDescriptor {
     }
 
     pub(super) fn backing_bytes(self, memoryless_attachments: bool) -> u64 {
-        estimated_allocation_bytes(&self.allocation(), memoryless_attachments)
+        estimated_allocation_bytes(
+            &self.allocation_descriptor("nara_render_target"),
+            memoryless_attachments,
+        )
     }
 
     #[must_use]
@@ -561,7 +573,7 @@ impl TextureCache {
                 let frame = idle.frame;
                 (ActiveReservation::new(&self.0, &mut idle), frame)
             };
-            let allocation = descriptor.allocation();
+            let allocation = descriptor.allocation_descriptor("nara_render_target");
             let texture = device.create_texture(&allocation);
             #[cfg(feature = "gpu-resource-stats")]
             {

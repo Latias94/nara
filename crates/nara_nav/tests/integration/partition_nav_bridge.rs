@@ -1074,3 +1074,80 @@ fn immediate_retry_releases_previous_stage_and_reacks_both_bridges() {
         );
     }
 }
+
+#[test]
+fn grid_bridge_reconciles_only_open_edges_and_retires_fully_blocked_residents() {
+    use SceneChunkLifecyclePhase::*;
+    use nara_nav::hodox_grid::{CornerCutting, GridProjection, GridTopology, verim::DVec2};
+    use nara_nav::{GridCell, GridNav2d, PartitionNav2dProvider, hodox::identity::TileCoord};
+    for width in [2, 3] {
+        let mut app = bridge_app();
+        let origin = DVec2::splat(0.5 + 2f64.powi(-28));
+        let topology = GridTopology::Square8 {
+            corner_cutting: CornerCutting::Never,
+        };
+        app.insert_resource(
+            PartitionedGridNav2d::with_projection(
+                width,
+                2,
+                topology,
+                GridProjection::Orthogonal {
+                    origin,
+                    cell_size: DVec2::splat(1.),
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let left = visit(0, 1);
+        emit(&mut app, left, PrePublish);
+        app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        for generation in 1..=3 {
+            let k = visit(1, generation);
+            let mut grid = GridNav2d::new(width, 2, 1., Vec2::ZERO).unwrap();
+            if generation == 1 {
+                grid.set_blocked(GridCell::default(), true);
+            }
+            if generation == 2 {
+                grid.set_rect_blocked(GridCell::default(), GridCell::new(width - 1, 1), true);
+            }
+            app.world_mut()
+                .unwrap()
+                .resource_mut::<PartitionNav2dProvider>()
+                .register_chunk(k.region, grid);
+            emit(&mut app, k, PrePublish);
+            app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+            let view = app.world().resource::<PartitionNav2dBridgeState>().view();
+            assert_eq!(view.seams().len(), [1, 0, 2][generation as usize - 1]);
+            let tile = view.tile(TileCoord(1, 0));
+            assert_eq!(tile.is_none(), generation == 2);
+            if let Some(tile) = tile {
+                assert!(
+                    tile.vertices()
+                        .iter()
+                        .any(|v| v.x == origin.x + f64::from(width))
+                );
+                for t in tile.triangles() {
+                    let [a, b, c] = t.map(|i| tile.vertices()[i as usize]);
+                    let point = (a + b + c) / 3. - origin;
+                    assert!(point.x >= width as f64 && point.x < 2. * width as f64);
+                    assert!(generation != 1 || point.x >= width as f64 + 1. || point.y >= 1.);
+                }
+            }
+            assert!(
+                app.world()
+                    .resource::<PartitionedGridNav2d>()
+                    .is_chunk_resident(NavChunkCoord2d::new(1, 0))
+            );
+            if generation == 2 {
+                emit(&mut app, k, Retiring);
+                app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+                assert!(
+                    !app.world()
+                        .resource::<PartitionedGridNav2d>()
+                        .is_chunk_resident(NavChunkCoord2d::new(1, 0))
+                );
+            }
+        }
+    }
+}

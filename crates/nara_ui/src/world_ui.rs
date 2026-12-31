@@ -150,7 +150,7 @@ pub(crate) fn install(app: &mut App) -> Result<&mut App, PluginError> {
                 .chain()
                 .in_set(FrameCleanupSet::Prepare)
                 .after(sync_overlays)
-                .before(crate::binding::UiBindingSet)
+                .before(crate::WorldHudSyncSet)
                 .run_if(crate::binding::is_exact_step),
         )
 }
