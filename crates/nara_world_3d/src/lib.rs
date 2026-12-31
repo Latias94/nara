@@ -9,6 +9,7 @@ mod clipmap;
 mod clouds;
 #[cfg(feature = "physics")]
 mod collider;
+mod coordinates;
 mod foliage;
 #[cfg(feature = "render")]
 mod froxel_fog;
@@ -42,6 +43,8 @@ pub use foliage::FoliageField3d;
 pub use froxel_fog::{FroxelBindingStats, MAX_FOG_VOLUMES, VolumetricFogFeature3d};
 #[cfg(feature = "render")]
 pub use godrays::VolumetricGodraysFeature3d;
+#[cfg(feature = "render")]
+pub use gpu::retention::GpuRetentionPolicy;
 #[cfg(feature = "render")]
 pub use hydrology::HydrologyFeature3d;
 pub use hydrology::MAX_WATER_EXCLUSIONS;
@@ -86,9 +89,9 @@ pub use trees::{
 pub use water::{
     AlwaysRenderPlanarReflection, PlanarReflectionEnvironmentOverrides, PlanarReflectionError,
     PlanarReflectionGuard, PlanarReflectionRefreshPolicy, PlanarReflectionView3d, WaterFeature3d,
-    WaterPlanarReflection, WaterPlanarReflectionBundle, WaterPlanarReflectionRig3d,
-    WaterPlanarReflections, WaterPreset3d, WaterSurfaceError, WaterSurfaceHook,
-    WaterSurfaceParams3d, WaterSurfaceSample3d, WaterSurfaceSampler3d, plan_planar_reflection_view,
+    WaterPlanarReflection, WaterPlanarReflectionRig3d, WaterPlanarReflections, WaterPreset3d,
+    WaterSurfaceError, WaterSurfaceHook, WaterSurfaceHookError, WaterSurfaceParams3d,
+    WaterSurfaceSample3d, WaterSurfaceSampler3d, plan_planar_reflection_view,
 };
 #[cfg(not(feature = "render"))]
 pub use water_presets::{WaterPreset3d, WaterSurfaceSample3d, WaterSurfaceSampler3d};
@@ -102,8 +105,8 @@ pub mod prelude {
         AlwaysRenderPlanarReflection, PlanarReflectionEnvironmentOverrides, PlanarReflectionError,
         PlanarReflectionGuard, PlanarReflectionRefreshPolicy, PlanarReflectionView3d,
         PreparedTreeAssets, ProceduralTreeInstance3d, TreeSpawnError, TreeSpawnOptions,
-        WaterPlanarReflection, WaterPlanarReflectionBundle, WaterPlanarReflectionRig3d,
-        WaterPlanarReflections, WaterSurfaceError, WaterSurfaceHook, WaterSurfaceParams3d,
+        WaterPlanarReflection, WaterPlanarReflectionRig3d, WaterPlanarReflections,
+        WaterSurfaceError, WaterSurfaceHook, WaterSurfaceHookError, WaterSurfaceParams3d,
         World3dPlugin, World3dRenderPlugin, plan_planar_reflection_view, spawn_procedural_tree,
     };
     pub use crate::{

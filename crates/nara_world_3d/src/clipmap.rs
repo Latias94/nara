@@ -166,6 +166,7 @@ mod tests {
             let mut transform = Affine3A::from_scale(Vec3::new(2.7, 1.0, 1.0));
             transform.translation = translation.into();
             let surface = Surface {
+                origin_exempt: false,
                 entity: Entity::PLACEHOLDER,
                 component: (),
                 world_from_local: transform,

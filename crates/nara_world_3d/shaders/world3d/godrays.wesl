@@ -32,7 +32,7 @@ struct GodrayUniform {
 @group(0) @binding(13) var wind_sampler: sampler;
 
 fn sun_visibility(point: vec3f) -> f32 {
-    return directional_visibility(shadow_map, shadow_sampler, rays.csm, point + rays.view.origin.xyz, vec3f(0.0),
+    return directional_visibility(shadow_map, shadow_sampler, rays.csm, point, vec3f(0.0),
         rays.sun_direction.xyz, 0.0, vec3f(0.0), vec3f(0.0), 1u);
 }
 

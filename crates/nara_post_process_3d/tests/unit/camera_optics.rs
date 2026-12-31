@@ -21,6 +21,12 @@ fn perspective_dof_radius_uses_sensor_height_across_aspect_ratios() {
             .view_to_clip_matrix()
             .unwrap();
             let radius = coc_radius_scale(projection, viewport, focal_length, focus, f_stop);
+            let mut flipped = projection;
+            flipped.y_axis.y *= -1.;
+            assert_eq!(
+                coc_radius_scale(flipped, viewport, focal_length, focus, f_stop),
+                radius
+            );
             let expected = (height as f32 / sensor_height) * focal_length.powi(2)
                 / (2.0 * f_stop * (focus - focal_length));
             assert!((radius - expected).abs() < 1e-5, "{radius} vs {expected}");
@@ -48,17 +54,21 @@ fn orthographic_dof_radius_uses_the_fallback_sensor_width() {
 
 #[test]
 fn dof_graph_candidate_reports_missing_linear_color_or_resolved_depth_once() {
-    use super::{DOF_DIAGNOSTICS, DOF_WARNING_COUNT, DepthOfFieldPass, PostProcessPass};
-    let pass = DepthOfFieldPass::new([nara_render_3d::Render3dShared::DEPTH_LABEL]);
-    assert!(pass.view_demands().contains(&DOF_DIAGNOSTICS.demand));
-    assert!(DOF_DIAGNOSTICS.inputs_available(true, true));
-    assert!(!DOF_DIAGNOSTICS.inputs_available(true, false));
-    assert!(!DOF_DIAGNOSTICS.inputs_available(false, true));
-    assert!(!DOF_DIAGNOSTICS.inputs_available(false, false));
-    assert_eq!(
-        DOF_WARNING_COUNT.load(std::sync::atomic::Ordering::Relaxed),
-        1
-    );
+    use super::{DepthOfFieldPass, PostProcessPass};
+    let mut pass = DepthOfFieldPass::new([nara_render_3d::Render3dShared::DEPTH_LABEL]);
+    assert!(pass.view_demands().contains(&"nara.3d.dof.resolved_depth"));
+    assert!(pass.diagnostics().inputs_available(true, true));
+    assert_eq!(pass.diagnostics().warnings(), 0);
+    assert!(!pass.diagnostics().inputs_available(true, false));
+    assert!(!pass.diagnostics().inputs_available(false, true));
+    assert!(!pass.diagnostics().inputs_available(false, false));
+    assert!(!pass.diagnostics().warn());
+    assert_eq!(pass.diagnostics().warnings(), 1);
+    let other = DepthOfFieldPass::new(["depth"]);
+    assert!(other.diagnostics().warn());
+    pass.clear_caches();
+    assert!(pass.diagnostics().warn());
+    assert!(!pass.diagnostics().warn());
 }
 
 #[test]

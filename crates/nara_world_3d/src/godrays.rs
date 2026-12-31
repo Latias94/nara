@@ -95,6 +95,7 @@ impl GodrayGpu {
 /// Raymarches the active directional shadow cascades and adds light after transparent draws.
 #[derive(Default)]
 pub struct VolumetricGodraysFeature3d {
+    lights: nara_ecs::CachedQuery<(nara_ecs::Entity, &'static DirectionalLight)>,
     compute_unavailable: bool,
     configs: HashMap<nara_render_core::RenderViewId, VolumetricGodrays3d>,
     prepared: Option<nara_render_core::RenderViewId>,
@@ -157,7 +158,7 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
         }
         self.prepared = None;
         let mut global = None;
-        let lights = world.try_query::<(nara_ecs::Entity, &DirectionalLight)>();
+
         for frame in frames {
             for view in frame
                 .views()
@@ -184,22 +185,21 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
                 }) else {
                     continue;
                 };
-                let mask = nara_render_data::RenderLayers::from_mask(view.view_layers);
-                if !lights.as_ref().is_some_and(|lights| {
-                    lights.iter_manual(world).any(|(entity, light)| {
-                        light.shadows_enabled
-                            && light.intensity.is_finite()
-                            && light.intensity > 0.
-                            && world
-                                .get::<nara_scene::spatial::InheritedVisibility>(entity)
-                                .is_none_or(|visible| visible.get())
-                            && mask.intersects(
-                                world
-                                    .get::<nara_render_data::RenderLayers>(entity)
-                                    .copied()
-                                    .unwrap_or_default(),
-                            )
-                    })
+                let mask = nara_render_3d::ViewVisibility::capture(world, view);
+                if !self.lights.iter(world).any(|(entity, light)| {
+                    light.shadows_enabled
+                        && light.intensity.is_finite()
+                        && light.intensity > 0.
+                        && world
+                            .get::<nara_scene::spatial::InheritedVisibility>(entity)
+                            .is_none_or(|visible| visible.get())
+                        && mask.sees(
+                            entity,
+                            world
+                                .get::<nara_render_data::RenderLayers>(entity)
+                                .copied()
+                                .unwrap_or_default(),
+                        )
                 }) {
                     warn_unavailable();
                     continue;
@@ -279,7 +279,7 @@ impl RenderFeature3d for VolumetricGodraysFeature3d {
         .rem_euclid(256.0) as f32;
         let mut uniform = GodrayUniform {
             view: VolumeView::new(view, extent, rays.max_distance, rays.temporal_blend),
-            csm: cascades.into(),
+            csm: CascadeUniform::from(cascades).relative(view.raster_origin()),
             sun_direction: toward_caster.extend(0.0).to_array(),
             radiance: radiance.extend(0.0).to_array(),
             scattering: [

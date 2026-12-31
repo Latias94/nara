@@ -1,7 +1,7 @@
 use nara_render_core::gpu::mesh_asset::Vertex;
 use std::mem::size_of;
 
-use crate::shader::builtin::VFX;
+use crate::shader::builtin::{VFX, VFX_1X};
 use nara_render_core::gpu::{
     RasterPipeline, RenderPipelineCache, WgpuRenderError, bind_group, buffer_binding, depth_state,
     sampler_binding, sampler_layout_entry, texture_binding, texture_layout_entry,
@@ -68,7 +68,8 @@ impl PipelineKey {
 
 pub(super) struct Pipelines {
     shader: wgpu::ShaderModule,
-    variants: [Variant; 2],
+    single: Variant,
+    multisampled: Option<Variant>,
     image: wgpu::BindGroupLayout,
     pipeline_cache: Option<wgpu::PipelineCache>,
     pub(super) cache: RenderPipelineCache<PipelineKey>,
@@ -81,6 +82,14 @@ struct Variant {
 }
 
 impl Variant {
+    fn lit_group_layout(&self, device: &wgpu::Device, msaa: bool) -> &wgpu::BindGroupLayout {
+        self.lit.get_or_init(|| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("lit CPU effects"),
+                entries: &lit_layout(msaa),
+            })
+        })
+    }
     fn new(device: &wgpu::Device, image: &wgpu::BindGroupLayout, multisampled: bool) -> Self {
         let view = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nara_3d_vfx_view"),
@@ -100,7 +109,11 @@ impl Variant {
 }
 
 impl Pipelines {
-    pub(super) fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
+    pub(super) fn new(
+        device: &wgpu::Device,
+        per_sample: bool,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Self {
         let image = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nara_3d_vfx_image"),
             entries: &image_layout(),
@@ -108,9 +121,12 @@ impl Pipelines {
         Self {
             shader: device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("nara_3d_vfx"),
-                source: wgpu::ShaderSource::Wgsl(VFX().into()),
+                source: wgpu::ShaderSource::Wgsl(
+                    (if per_sample { VFX() } else { VFX_1X() }).into(),
+                ),
             }),
-            variants: [false, true].map(|msaa| Variant::new(device, &image, msaa)),
+            single: Variant::new(device, &image, false),
+            multisampled: per_sample.then(|| Variant::new(device, &image, true)),
             image,
             pipeline_cache: cache.cloned(),
             cache: RenderPipelineCache::new(device, 64),
@@ -124,7 +140,12 @@ impl Pipelines {
         frame: u64,
     ) -> Result<wgpu::RenderPipeline, WgpuRenderError> {
         let msaa = key.samples > 1;
-        let variant = &self.variants[usize::from(msaa)];
+        crate::gpu::common::admit_samples(key.samples, self.multisampled.is_some())?;
+        let variant = if msaa {
+            self.multisampled.as_ref().unwrap_or(&self.single)
+        } else {
+            &self.single
+        };
         let pipeline_cache = self.pipeline_cache.as_ref();
         self.cache
             .get_or_try_create(key, frame, |device| {
@@ -174,14 +195,7 @@ impl Pipelines {
                                 Some(lighting.ok_or(WgpuRenderError::InvalidTarget(
                                     "missing lighting layout",
                                 ))?),
-                                Some(variant.lit.get_or_init(|| {
-                                    device.create_bind_group_layout(
-                                        &wgpu::BindGroupLayoutDescriptor {
-                                            label: Some("lit CPU effects"),
-                                            entries: &lit_layout(msaa),
-                                        },
-                                    )
-                                })),
+                                Some(variant.lit_group_layout(device, msaa)),
                             ],
                             immediate_size: 0,
                         }),
@@ -232,6 +246,13 @@ impl Pipelines {
             .map(|(pipeline, ())| pipeline)
     }
 
+    fn variant(&self, depth: &wgpu::TextureView) -> &Variant {
+        if depth.texture().sample_count() > 1 {
+            self.multisampled.as_ref().unwrap_or(&self.single)
+        } else {
+            &self.single
+        }
+    }
     pub(super) fn view_group(
         &self,
         device: &wgpu::Device,
@@ -241,7 +262,7 @@ impl Pipelines {
         bind_group(
             device,
             "nara_3d_vfx_view",
-            &self.variants[usize::from(depth.texture().sample_count() > 1)].view,
+            &self.variant(depth).view,
             &[
                 buffer_binding(0, buffer, 0, uniform_size()),
                 texture_binding(1, depth),
@@ -260,10 +281,8 @@ impl Pipelines {
         bind_group(
             device,
             "lit CPU effects",
-            self.variants[usize::from(depth.texture().sample_count() > 1)]
-                .lit
-                .get()
-                .expect("admitted lit pipeline"),
+            self.variant(depth)
+                .lit_group_layout(device, depth.texture().sample_count() > 1),
             &[
                 texture_binding(0, texture),
                 sampler_binding(1, sampler),

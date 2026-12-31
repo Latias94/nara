@@ -11,6 +11,7 @@ use nara_render_core::{ExtractedView, RenderFramePacket, ViewDimension};
 use nara_scene::spatial::{Frustum, GlobalTransform, InheritedVisibility};
 
 pub(crate) struct Surface<T> {
+    pub(crate) origin_exempt: bool,
     pub(crate) entity: Entity,
     pub(crate) component: T,
     pub(crate) world_from_local: Affine3A,
@@ -25,6 +26,7 @@ impl<T> Surface<T> {
         }
         let local_from_world = world_from_local.inverse();
         local_from_world.is_finite().then_some(Self {
+            origin_exempt: false,
             entity,
             component,
             world_from_local,
@@ -108,7 +110,11 @@ impl<T: Component, S> SurfaceExtraction<T, S> {
                                     || transform.affine(),
                                     |poses| poses.resolve(entity, transform),
                                 );
-                            Surface::new(entity, snapshot(entity, component), pose)
+                            Surface::new(entity, snapshot(entity, component), pose).map(|mut s| {
+                                s.origin_exempt =
+                                    nara_scene::spatial::is_origin_exempt(world, entity);
+                                s
+                            })
                         })
                         .flatten()
                 },
@@ -117,34 +123,25 @@ impl<T: Component, S> SurfaceExtraction<T, S> {
     }
 }
 
-pub(crate) struct ComponentQuery<T: Component>(Option<(WorldId, QueryState<(Entity, &'static T)>)>);
-
+pub(crate) struct ComponentQuery<T: Component>(nara_ecs::CachedQuery<(Entity, &'static T)>);
 impl<T: Component> Default for ComponentQuery<T> {
     fn default() -> Self {
-        Self(None)
+        Self(Default::default())
     }
 }
-
 impl<T: Component + Copy> ComponentQuery<T> {
     pub(crate) fn first_enabled(
         &mut self,
         world: &World,
-        enabled: impl Fn(&T) -> bool,
+        enabled: impl Fn(Entity, &T) -> bool,
     ) -> Option<(Entity, T)> {
-        match &mut self.0 {
-            Some((id, query)) if *id == world.id() => query.update_archetypes(world),
-            slot => *slot = QueryState::try_new(world).map(|query| (world.id(), query)),
-        }
         self.0
-            .as_ref()?
-            .1
-            .iter_manual(world)
-            .filter(|(_, settings)| enabled(settings))
-            .min_by_key(|(entity, _)| entity.index())
-            .map(|(entity, settings)| (entity, *settings))
+            .iter(world)
+            .filter(|(e, t)| enabled(*e, t))
+            .min_by_key(|(e, _)| e.index())
+            .map(|(e, t)| (e, *t))
     }
 }
-
 pub(crate) fn virtual_elapsed(world: &World, frames: &[&RenderFramePacket]) -> f64 {
     frames
         .first()

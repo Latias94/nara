@@ -48,6 +48,7 @@ impl Default for TrailSettings3d {
 /// Samples the entity's world path after transform propagation and draws it as a ribbon.
 #[derive(Debug, Default, Component)]
 #[require(Transform)]
+#[component(on_discard = crate::authored::release::<nara_scene::components::Trail3dSource,()>)]
 pub struct Trail3d {
     pub settings: TrailSettings3d,
     points: VecDeque<TrailPoint>,
@@ -86,6 +87,9 @@ impl Trail3d {
     }
 
     pub(super) fn advance(&mut self, position: Vec3, delta: f32) {
+        if !delta.is_finite() || delta < 0. {
+            return;
+        }
         let lifetime = nonnegative(self.settings.lifetime);
         let limit = self.settings.max_points.min(MAX_POINTS_PER_TRAIL);
         if lifetime == 0.0 || limit == 0 {

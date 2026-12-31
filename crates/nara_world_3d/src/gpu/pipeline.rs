@@ -6,6 +6,8 @@ use nara_render_3d::RenderFeature3dView;
 pub(crate) struct PipelineKey {
     color: Option<wgpu::TextureFormat>,
     shadow: bool,
+    depth_coverage: bool,
+    has_scene_lighting: bool,
     depth: wgpu::TextureFormat,
     samples: u32,
 }
@@ -15,6 +17,8 @@ impl From<&RenderFeature3dView<'_>> for PipelineKey {
         Self {
             color: Some(view.color_format),
             shadow: false,
+            depth_coverage: false,
+            has_scene_lighting: false,
             depth: view.depth_format,
             samples: view.sample_count,
         }
@@ -22,6 +26,25 @@ impl From<&RenderFeature3dView<'_>> for PipelineKey {
 }
 
 impl PipelineKey {
+    pub(crate) fn with_lighting(mut self, enabled: bool) -> Self {
+        self.has_scene_lighting = self.color.is_some() && enabled;
+        self
+    }
+    pub(crate) fn foliage(
+        view: &RenderFeature3dView<'_>,
+        color: bool,
+        shadow: bool,
+        coverage: bool,
+    ) -> Self {
+        if color {
+            Self::from(view).with_lighting(true)
+        } else {
+            Self {
+                depth_coverage: coverage,
+                ..Self::depth(view, shadow)
+            }
+        }
+    }
     pub(crate) fn target(&self, vertex_buffers: u32) -> nara_render_core::gpu::PipelineTarget<'_> {
         nara_render_core::gpu::PipelineTarget::Raster {
             colors: self.color.as_slice(),
@@ -35,6 +58,8 @@ impl PipelineKey {
         Some(Self {
             color: Some(view.color_format),
             shadow: false,
+            depth_coverage: false,
+            has_scene_lighting: false,
             depth: view.depth_format?,
             samples: view.sample_count,
         })
@@ -199,6 +224,7 @@ impl SurfacePipeline {
         key: PipelineKey,
         scene_lighting: Option<&wgpu::BindGroupLayout>,
     ) -> wgpu::RenderPipeline {
+        let key = key.with_lighting(scene_lighting.is_some());
         if key.color.is_some()
             && let Some(scene_lighting) = scene_lighting
         {
@@ -294,4 +320,32 @@ pub(crate) fn compute_pipeline(
             cache,
         },
     )
+}
+
+#[test]
+fn layout_and_depth_variants_do_not_alias() {
+    let base = PipelineKey::effect(nara_render_3d::EffectPsoView3d {
+        color_format: wgpu::TextureFormat::Rgba16Float,
+        depth_format: Some(wgpu::TextureFormat::Depth32Float),
+        sample_count: 1,
+    })
+    .unwrap();
+    let depth = PipelineKey {
+        color: None,
+        ..base
+    };
+    let keys = std::collections::HashSet::from([
+        base,
+        base.with_lighting(true),
+        depth,
+        PipelineKey {
+            depth: wgpu::TextureFormat::Depth24Plus,
+            ..depth
+        },
+        PipelineKey {
+            depth_coverage: true,
+            ..depth
+        },
+    ]);
+    assert_eq!(keys.len(), 5);
 }

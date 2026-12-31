@@ -269,6 +269,7 @@ fn target_key(frame: &RenderFramePacket) -> (RenderTarget, RenderPresentationSta
 }
 
 pub(super) struct OceanMaps {
+    pub(super) allocation: nara_render_core::gpu::GpuAllocation,
     pub(super) resolution: u32,
     pub(super) displacement: wgpu::TextureView,
     pub(super) normal: wgpu::TextureView,
@@ -326,6 +327,7 @@ impl OceanMaps {
             },
         );
         Self {
+            allocation: Default::default(),
             resolution,
             displacement,
             normal,

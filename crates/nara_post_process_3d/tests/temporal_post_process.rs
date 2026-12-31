@@ -1,4 +1,4 @@
-#![cfg(not(target_arch = "wasm32"))]
+#![cfg(not(target_family = "wasm"))]
 
 use nara_app::{App, FixedTime};
 use nara_asset::{
@@ -358,6 +358,16 @@ fn taa_stabilizes_eight_jitter_samples_and_resets_history() {
             TemporalJitter3d::default(),
         ))
         .id();
+    // Keep the reference jitter sequence running while its history is absent.
+    let fresh = image(world, EXTENT);
+    let baseline = world
+        .spawn((
+            camera(fresh, ORTHOGRAPHIC),
+            TemporalJitter3d::default(),
+            taa,
+            HdrSettings::linear(),
+        ))
+        .id();
     let edge = world
         .spawn(cuboid(
             Vec3::new(2.2, 0.042, 0.02),
@@ -398,6 +408,20 @@ fn taa_stabilizes_eight_jitter_samples_and_resets_history() {
         );
         raw_frames.push(Pixels::read(&runner, &result, reference));
         taa_frames.push(Pixels::read(&runner, &result, primary));
+        if i == 0 {
+            assert_eq!(
+                taa_frames[0].rgb_difference(&Pixels::read(&runner, &result, fresh)),
+                0,
+                "first frame"
+            );
+            assert!(
+                taa_frames[0].rgb_difference(&raw_frames[0]) > 0,
+                "first frame must resolve jitter"
+            );
+            change(&mut runner, |world| {
+                world.entity_mut(baseline).remove::<TaaSettings>();
+            });
+        }
         if i >= 4 {
             assert_steady(&result);
         }
@@ -407,11 +431,6 @@ fn taa_stabilizes_eight_jitter_samples_and_resets_history() {
             .iter()
             .enumerate()
             .all(|(i, sample)| !samples[..i].contains(sample))
-    );
-    assert_eq!(
-        taa_frames[0].rgb_difference(&raw_frames[0]),
-        0,
-        "first frame"
     );
     let variation = |frames: &[Pixels]| {
         frames
@@ -441,6 +460,7 @@ fn taa_stabilizes_eight_jitter_samples_and_resets_history() {
         world
             .entity_mut(filtered)
             .insert(CameraLightingCut3d::default());
+        world.entity_mut(baseline).insert(taa);
         world
             .entity_mut(edge)
             .insert(StandardMaterial::unlit(Color::rgb(0.7, 0.3, 0.1)));
@@ -463,7 +483,7 @@ fn taa_stabilizes_eight_jitter_samples_and_resets_history() {
     let resolved = Pixels::read(&runner, &lighting_cut, primary);
     resolved.capture("taa-lighting-cut");
     assert_eq!(
-        resolved.rgb_difference(&Pixels::read(&runner, &lighting_cut, reference)),
+        resolved.rgb_difference(&Pixels::read(&runner, &lighting_cut, fresh)),
         0
     );
 
@@ -481,7 +501,12 @@ fn taa_stabilizes_eight_jitter_samples_and_resets_history() {
             .get_mut::<TaaSettings>(filtered)
             .unwrap()
             .sharpen_strength = 0.25;
-        for camera in [filtered, raw] {
+        world.entity_mut(baseline).insert(TaaSettings {
+            blend_factor: 0.,
+            sharpen_strength: 0.25,
+            ..taa
+        });
+        for camera in [filtered, raw, baseline] {
             world.get_mut::<Camera>(camera).unwrap().reset_history();
         }
     });
@@ -489,7 +514,7 @@ fn taa_stabilizes_eight_jitter_samples_and_resets_history() {
     let cut_pixels = Pixels::read(&runner, &cut, primary);
     cut_pixels.capture("taa-camera-cut");
     assert_eq!(
-        cut_pixels.rgb_difference(&Pixels::read(&runner, &cut, reference)),
+        cut_pixels.rgb_difference(&Pixels::read(&runner, &cut, fresh)),
         0,
         "camera cut"
     );
@@ -506,17 +531,19 @@ fn taa_stabilizes_eight_jitter_samples_and_resets_history() {
     };
     let primary = resized(primary);
     let reference = resized(reference);
+    let fresh = resized(fresh);
     change(&mut runner, |world| {
         let mut images = world.resource_mut::<RenderImageTargets>();
         images.insert(primary);
         images.insert(reference);
+        images.insert(fresh);
     });
     let size_change = frame(&mut runner);
     assert_eq!(
         Pixels::read(&runner, &size_change, primary).rgb_difference(&Pixels::read(
             &runner,
             &size_change,
-            reference
+            fresh
         )),
         0,
         "target resize"

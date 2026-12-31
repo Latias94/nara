@@ -6,12 +6,14 @@ mod river;
 mod surface;
 use crate::hydrology::{ExclusionQuery, Exclusions, MAX_WATER_EXCLUSIONS, exclusion_distance_sq};
 use nara_render_data_3d::WorldBudgetCount3d;
-pub use surface::{WaterSurfaceError, WaterSurfaceHook, WaterSurfaceParams3d};
+pub use surface::{
+    WaterSurfaceError, WaterSurfaceHook, WaterSurfaceHookError, WaterSurfaceParams3d,
+};
 #[cfg(test)]
 mod sampling_tests;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use bytemuck::{Pod, Zeroable};
 use nara_app::VirtualTime;
@@ -46,7 +48,7 @@ use self::{
         FoamPose, FoamPosePath, FoamUniform, WAKE_MARGIN, foam_region, relative_region,
         wake_affects_surface,
     },
-    gpu::{GridKey, WaterBindings, WaterGpu, WaterUploadLayout},
+    gpu::{GridKey, WaterBindingKey, WaterGpu, WaterUploadLayout},
     reflection::{CachedReflectionOutput, PlanarReflection, ReflectionHistoryCache},
 };
 
@@ -56,8 +58,8 @@ pub(crate) use reflection::install_planar_reflection_extraction;
 pub use reflection::{
     AlwaysRenderPlanarReflection, PlanarReflectionEnvironmentOverrides, PlanarReflectionError,
     PlanarReflectionGuard, PlanarReflectionRefreshPolicy, PlanarReflectionView3d,
-    WaterPlanarReflection, WaterPlanarReflectionBundle, WaterPlanarReflectionRig3d,
-    WaterPlanarReflections, plan_planar_reflection_view,
+    WaterPlanarReflection, WaterPlanarReflectionRig3d, WaterPlanarReflections,
+    plan_planar_reflection_view,
 };
 
 const CLIPMAP_RINGS: u32 = 10;
@@ -275,6 +277,7 @@ pub struct WaterFeature3d {
     compute_unavailable: bool,
     fft_unavailable: bool,
     prepared: Option<gpu::WaterPipelineCache>,
+    previous_budget: crate::gpu::retention::EpochBudget,
     recipe_hooks: Mutex<HashMap<u64, surface::Shader>>,
     backend: Option<wgpu::Backend>,
     extraction: SurfaceExtraction<Water3d>,
@@ -319,6 +322,24 @@ const FOAM: u64 = 0;
 const FFT_START: u64 = 1;
 
 impl WaterFeature3d {
+    fn reset_device_state(&mut self) {
+        for river in self.rivers.values_mut() {
+            river.clear_gpu();
+        }
+        if let Some(gpu) = self.gpu.take() {
+            self.previous_budget.park(gpu.epoch, gpu.ocean_budget);
+        }
+        self.prepared = None;
+        self.lighting = None;
+        self.draws.clear();
+        self.reflections.clear();
+        self.staged_reflections.clear();
+        if let Some(history) = &self.reflection_history {
+            let retired = std::mem::take(&mut *crate::gpu::cache_lock(history));
+            drop(retired);
+        }
+    }
+
     fn recipes(
         &self,
         view: &EffectPsoView3d,
@@ -334,10 +355,9 @@ impl WaterFeature3d {
         let mut variant = u64::from(river);
         if let Some(shader) = hook {
             variant |= (u64::from_le_bytes(shader.digest[..8].try_into().unwrap()) << 2) | 2;
-            self.recipe_hooks
-                .lock()
-                .unwrap()
-                .insert(variant, shader.clone());
+            let shader = shader.clone();
+            let old = crate::gpu::cache_lock(&self.recipe_hooks).insert(variant, shader);
+            drop(old);
         }
         let key = EffectPsoRecipeKey3d {
             owner: OWNER,
@@ -432,7 +452,9 @@ impl RenderFeature3d for WaterFeature3d {
                     return Unsupported;
                 };
                 if key.variant > 1 {
-                    hook = self.recipe_hooks.lock().unwrap().get(&key.variant).cloned();
+                    hook = crate::gpu::cache_lock(&self.recipe_hooks)
+                        .get(&key.variant)
+                        .cloned();
                     if hook.is_none() {
                         return Unsupported;
                     }
@@ -454,8 +476,7 @@ impl RenderFeature3d for WaterFeature3d {
             .or(self.prepared.as_ref());
         if let Some(cache) = current {
             if cache.device != *ctx.device {
-                self.gpu = None;
-                self.prepared = None;
+                self.reset_device_state();
             } else if match target {
                 Some(target) => cache.resident(target, river, hook.as_ref()),
                 None if key.variant == FOAM => live || cache.foam.is_some(),
@@ -578,10 +599,7 @@ impl RenderFeature3d for WaterFeature3d {
             if self.staged_reflections[index].target == target {
                 let staged = self.staged_reflections.swap_remove(index);
                 if submitted && let Some(history) = &self.reflection_history {
-                    history
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .store_gpu(staged.image, staged.output);
+                    ReflectionHistoryCache::store_gpu(history, staged.image, staged.output);
                 }
             } else {
                 index += 1;
@@ -634,7 +652,11 @@ impl RenderFeature3d for WaterFeature3d {
             self.rivers
                 .retain(|entity, _| query.get_manual(world, *entity).is_ok());
             for (entity, river) in query.iter_manual(world) {
-                if river.hydrology_only {
+                if river.hydrology_only
+                    || world
+                        .get::<nara_scene::spatial::InheritedVisibility>(entity)
+                        .is_some_and(|v| !v.get())
+                {
                     self.rivers.remove(&entity);
                     continue;
                 }
@@ -695,7 +717,7 @@ impl RenderFeature3d for WaterFeature3d {
         }
         // Keep queued custom recipes available across device resets, but release
         // shader sources when their last surface disappears or changes hooks.
-        self.recipe_hooks.get_mut().unwrap().retain(|_, shader| {
+        crate::gpu::cache_mut(&mut self.recipe_hooks).retain(|_, shader| {
             self.hooks
                 .values()
                 .any(|(live, _)| live.digest == shader.digest)
@@ -820,8 +842,10 @@ impl RenderFeature3d for WaterFeature3d {
         if let Some(phase) = world.get_resource::<WaterPhase3d>() {
             self.phase = *phase;
         } else {
-            self.phase
-                .advance_environment(elapsed - self.elapsed, self.environment.current(elapsed));
+            self.phase.advance_environment(
+                (elapsed - self.elapsed).max(0.0),
+                self.environment.current(elapsed),
+            );
         }
         self.elapsed = elapsed;
         if let Some(gpu) = &mut self.gpu {
@@ -857,6 +881,17 @@ impl RenderFeature3d for WaterFeature3d {
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         board: &mut nara_render_3d::ViewBlackboard<'_, '_>,
     ) -> Result<(), WgpuRenderError> {
+        if self
+            .gpu
+            .as_ref()
+            .is_some_and(|g| g.epoch != gpu.gpu_context().epoch())
+            || self
+                .prepared
+                .as_ref()
+                .is_some_and(|cache| cache.device != *gpu.device())
+        {
+            self.reset_device_state();
+        }
         let view = board.attachments();
         self.draws.clear();
         self.lighting = None;
@@ -1218,6 +1253,7 @@ impl RenderFeature3d for WaterFeature3d {
                         &scene_lighting,
                     )
                 }),
+                self.previous_budget.resume(gpu.gpu_context().epoch(), 0),
             )
         });
         for draw in &mut self.pending {
@@ -1257,13 +1293,7 @@ impl RenderFeature3d for WaterFeature3d {
         }
         let (source, parameters) = state.upload_parameters(gpu, &self.bytes)?;
         self.lighting = Some(state.cache.lighting.prepare(gpu, view, board)?);
-        state.bindings.retain(|entry| {
-            entry
-                .residency
-                .iter()
-                .flatten()
-                .all(|token| token.is_live())
-        });
+        state.begin_bindings();
         for (ordinal, draw) in self.pending.drain(..).enumerate() {
             let offset = ordinal * layout.stride;
             let (index, count, ring_start, vertices) = if draw.is_river {
@@ -1287,16 +1317,20 @@ impl RenderFeature3d for WaterFeature3d {
                 draw.is_river,
                 hook,
             );
-            let (displacement, normal) = if let Some(config) = draw.spectrum {
+            let (displacement, normal, ocean_id) = if let Some(config) = draw.spectrum {
                 let maps = state.ocean(
                     gpu,
                     draw.entity,
                     ocean::OceanUniform::new(config, draw.time),
                     (&source, (offset + layout.ocean) as u64),
                 );
-                (maps.displacement.clone(), maps.normal.clone())
+                (
+                    maps.displacement.clone(),
+                    maps.normal.clone(),
+                    Some(maps.allocation.id()),
+                )
             } else {
-                (state.flat_ocean.clone(), state.flat_ocean.clone())
+                (state.flat_ocean.clone(), state.flat_ocean.clone(), None)
             };
             let use_foam = targets.writable
                 && (draw.spectrum.is_some() || draw.wake_lifetime > 0.0)
@@ -1305,7 +1339,8 @@ impl RenderFeature3d for WaterFeature3d {
                 &targets.current
             } else {
                 &state.flat_ocean
-            };
+            }
+            .clone();
             let (reflection, reflection_residency) = draw
                 .reflection
                 .map_or_else(|| (color.clone(), None), |(view, id)| (view, Some(id)));
@@ -1326,35 +1361,30 @@ impl RenderFeature3d for WaterFeature3d {
                 view.opaque_scene_color_residency,
                 view.opaque_depth_residency,
                 reflection_residency,
+                ocean_id,
                 use_foam.then_some(targets.current_residency),
                 targets.previous_residency,
                 field.as_ref().and_then(|field| field.texture.allocation_id),
             ];
-            let binding = state
-                .bindings
-                .iter()
-                .position(|entry| entry.matches(&textures, &residency))
-                .and_then(|index| state.bindings.remove(index))
-                .unwrap_or_else(|| {
-                    WaterBindings::new(gpu.device(), state, &parameters, textures, residency)
-                });
+            let binding = state.bind(
+                gpu.device(),
+                &parameters,
+                WaterBindingKey {
+                    textures,
+                    residency,
+                },
+            );
             let wake_offset = (offset + layout.wakes) as u32;
             if use_foam {
-                state.foam.update(
-                    gpu,
-                    &binding.foam,
-                    [(offset + layout.foam) as u32, wake_offset],
-                );
+                state
+                    .foam_jobs
+                    .push((binding.foam, [(offset + layout.foam) as u32, wake_offset]));
             }
-            let bindings = binding.group.clone();
-            if state.bindings.len() == 256 {
-                state.bindings.pop_front();
-            }
-            state.bindings.push_back(binding);
+            let bindings = binding.group;
             self.draws.push(WaterDraw {
                 pipeline,
                 entity: draw.entity,
-                foam: foam.clone(),
+                foam,
                 foam_layer: use_foam.then_some(draw.uniform.control[1]),
                 bindings,
                 index,
@@ -1365,6 +1395,14 @@ impl RenderFeature3d for WaterFeature3d {
                 offsets: [offset as u32, wake_offset],
             });
         }
+        state.foam.update(gpu, &state.foam_jobs);
+        state.foam_jobs.clear();
+        gpu.record_draw_calls(
+            self.draws
+                .iter()
+                .map(|d| 1 + usize::from(d.ring_count > 1))
+                .sum(),
+        );
         if targets.writable {
             gpu.mark_history_written(view.view.id, foam::FOAM_LABEL);
         }
@@ -1411,20 +1449,9 @@ impl RenderFeature3d for WaterFeature3d {
     }
 
     fn clear_caches(&mut self) {
+        self.reset_device_state();
         self.rivers.clear();
-        self.draws.clear();
         self.pending.clear();
-        self.reflections.clear();
-        self.staged_reflections.clear();
-        if let Some(history) = &self.reflection_history {
-            history
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clear();
-        }
-        self.gpu = None;
-        self.prepared = None;
-        self.lighting = None;
     }
 }
 
@@ -1595,6 +1622,7 @@ mod culling_tests {
         let frustum = SurfaceFrustum::new(&view).unwrap();
         let transform = Affine3A::from_translation(Vec3::new(2.2, 0.0, -5.0));
         let mut surface = Surface {
+            origin_exempt: false,
             entity: Entity::PLACEHOLDER,
             component: Water3d {
                 size: Vec2::splat(2.0),

@@ -1,7 +1,7 @@
 import package::core::math::unit;
 import package::pbr::brdf::direct_brdf;
 import package::pbr::scene_lighting::{scene_lighting_surface, scene_local_light, scene_local_range};
-import package::world3d::light_cookies::{world_cookie_view, world_directional_radiance};
+import package::world3d::light_cookies::world_directional_radiance;
 import package::world3d::lighting::{
     WorldView, sky_radiance, to_eye, world_screen_indirect, world_cloud_visibility, world_fog,
     world_visibility,
@@ -466,7 +466,7 @@ fn sample_layer(
     let world_axes = mat3x3f(surface.world_from_local[0].xyz, surface.world_from_local[1].xyz,
         surface.world_from_local[2].xyz);
     let lifted = vec3f(xz.x, input.lifted_height, xz.y);
-    let relative = world_axes * lifted + (surface.world_from_local[3].xyz - world_cookie_view.camera_world_origin.xyz);
+    let relative = world_axes * lifted + surface.world_from_local[3].xyz;
     let radiance = world_directional_radiance(surface.view, relative, world_axes * dpdx(lifted), world_axes * dpdy(lifted));
     var direct = direct_brdf(base, f0, metal, roughness, n, v, surface.view.sun_direction.xyz)
         * (radiance.sun * world_cloud_visibility(surface.view, input.world, surface.view.sun_direction.xyz))

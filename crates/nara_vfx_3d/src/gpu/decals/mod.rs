@@ -1,3 +1,8 @@
+use super::common::{self, DeviceState, SyncCell};
+use nara_render_core::{
+    RenderTarget, RenderViewId,
+    gpu::{GpuAllocation, GpuByteBudget, GpuByteReservation, ResidencyBindGroupCache},
+};
 use std::ops::Range;
 
 use crate::shader::builtin::{DECALS, DECALS_1X};
@@ -184,6 +189,12 @@ impl Decal {
         if !decal.half_extents.is_finite()
             || decal.half_extents.min_element() <= 0.0
             || !feather.is_finite()
+            || decal
+                .angle_fade
+                .is_some_and(|f| !f.start_radians.is_finite() || !f.end_radians.is_finite())
+            || decal
+                .distance_fade
+                .is_some_and(|f| !f.start.is_finite() || !f.end.is_finite())
             || !color.iter().all(|channel| channel.is_finite())
             || color[3] <= 0.0
         {
@@ -289,14 +300,6 @@ struct DecalGroupKey {
     sampler: wgpu::Sampler,
 }
 
-type Residency = [Option<GpuAllocationId>; 3];
-type DecalGroups<K, V> =
-    super::active_groups::ActiveGroups<(K, Residency), V, { Decal3d::MAX_PER_FRAME }>;
-
-fn live(ids: &Residency) -> bool {
-    ids.iter().flatten().all(|id| id.is_live())
-}
-
 // The scratch allocation is reusable. Its references must never outlive recording,
 // even when a later image in the run list is still being uploaded.
 struct DrawGroups<'a, T>(&'a mut Vec<T>);
@@ -309,6 +312,8 @@ impl<T> Drop for DrawGroups<'_, T> {
 #[derive(Default, Clone, Copy, Debug)]
 pub struct DecalStats {
     pub visible: usize,
+    pub oversized_textures: usize,
+    pub texture_budget_fallbacks: usize,
     pub admitted: usize,
     pub dropped: usize,
     pub projected_draw_runs: usize,
@@ -316,59 +321,37 @@ pub struct DecalStats {
     pub lit_decal_count: usize,
 }
 #[derive(Default, Clone, nara_ecs::Resource)]
-pub struct DecalDiagnostics(std::sync::Arc<std::sync::Mutex<DecalStats>>);
+pub struct DecalDiagnostics(std::sync::Arc<SyncCell<DecalRecords>>);
+#[derive(Default)]
+struct DecalRecords {
+    latest: DecalStats,
+    views: std::collections::HashMap<(RenderTarget, RenderViewId), DecalStats>,
+}
 impl DecalDiagnostics {
     pub fn latest(&self) -> DecalStats {
-        *self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.0.lock().latest
     }
-    pub(super) fn publish(&self, s: DecalStats) {
-        *self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = s;
+    pub fn view(&self, target: RenderTarget, id: RenderViewId) -> Option<DecalStats> {
+        self.0.lock().views.get(&(target, id)).copied()
+    }
+    pub(super) fn publish(&self, target: RenderTarget, id: RenderViewId, s: DecalStats) {
+        let mut records = self.0.lock();
+        records.latest = s;
+        records.views.insert((target, id), s);
     }
 }
-struct Page {
-    extent: [u32; 2],
-    hashes: Vec<ImageContentHash>,
-    view: wgpu::TextureView,
-    last_used: u64,
-}
-fn page_layers(backend: wgpu::Backend, [width, height]: [u32; 2], count: usize) -> u32 {
-    nara_render_core::gpu::gl_safe_d2_array_layers(backend, width, height, count.max(1) as u32)
-}
-fn page_fits(
-    backend: wgpu::Backend,
-    extent: [u32; 2],
-    count: usize,
-    limits: &wgpu::Limits,
-) -> bool {
-    let layers = page_layers(backend, extent, count);
-    layers <= limits.max_texture_array_layers
-        && extent.iter().all(|&v| v <= limits.max_texture_dimension_2d)
-        && u64::from(extent[0]) * u64::from(extent[1]) <= (16 * 1024 * 1024) / u64::from(layers)
-}
-fn decal_pixels(image: &nara_asset::image::ImageAsset) -> nara_render_data_3d::DecalPixels {
-    use nara_render_data_3d::{DecalPixels, DecalTextureRole3d};
-    DecalPixels::new(image, DecalTextureRole3d::Albedo).unwrap_or_else(|_| {
-        // UVs are already packed for this layer. Fill its complete sampled rectangle.
-        let size = image.extent();
-        DecalPixels {
-            width: size.width,
-            height: size.height,
-            pixels: vec![[0x3c00; 4]; size.width as usize * size.height as usize],
-        }
-    })
-}
+mod pages;
+use pages::*;
+mod pipeline;
+use pipeline::*;
 pub(super) struct GpuDecals {
     pub(super) diagnostics: Option<DecalDiagnostics>,
-    pages: Vec<Page>,
+    pages: DecalPageCache,
+    stats: DecalStats,
+    visible: Vec<(usize, nara_render_3d::clusters::ClusterSpan)>,
     sources: Vec<usize>,
-    gpu: Option<DecalPipelines>,
-    groups: DecalGroups<DecalGroupKey, wgpu::BindGroup>,
+    gpu: Option<DeviceState<DecalPipelines>>,
+    groups: ResidencyBindGroupCache<DecalGroupKey>,
     data: Vec<DecalData>,
     clusters: ClusterLists,
     bytes: Vec<u8>,
@@ -382,9 +365,11 @@ impl Default for GpuDecals {
         Self {
             gpu: None,
             diagnostics: None,
-            pages: vec![],
+            pages: Default::default(),
+            stats: Default::default(),
+            visible: vec![],
             sources: vec![],
-            groups: DecalGroups::new(),
+            groups: common::group_cache(),
             data: Vec::new(),
             clusters: ClusterLists::default(),
             bytes: Vec::new(),
@@ -396,82 +381,16 @@ impl Default for GpuDecals {
 }
 
 impl GpuDecals {
-    pub(super) fn prewarm(
-        &mut self,
-        ctx: &nara_render_3d::EffectPsoContext3d<'_>,
-        view: nara_render_3d::EffectPsoView3d,
-    ) -> nara_render_3d::PsoPrewarmOutcome {
-        use nara_render_3d::PsoPrewarmOutcome::*;
-        match self.pipeline(
-            ctx,
-            ctx.device.into(),
-            (view.color_format, view.sample_count),
-            0,
-        ) {
-            Ok(Some((_, hit))) => Resident { cache_hit: hit },
-            Ok(None) => Pending,
-            Err(
-                WgpuRenderError::PipelineRequirements { .. }
-                | WgpuRenderError::Device(_)
-                | WgpuRenderError::InvalidTarget(_),
-            ) => Unsupported,
-            Err(_) => Failed,
-        }
-    }
-
-    fn pipeline(
-        &mut self,
-        ctx: &nara_render_3d::EffectPsoContext3d<'_>,
-        gpu: nara_render_core::gpu::PipelineDevice<'_>,
-        key: (wgpu::TextureFormat, u32),
-        frame: u64,
-    ) -> Result<Option<(DecalPipeline, bool)>, WgpuRenderError> {
-        let (format, count) = key;
-        if count > 1 && !ctx.per_sample_shading {
-            return Err(WgpuRenderError::InvalidTarget(
-                "multisampled decals require per-sample shading",
-            ));
-        }
-        if self
-            .gpu
-            .as_ref()
-            .is_some_and(|g| g.pipelines.check_device(ctx.device).is_err())
-        {
-            self.clear_caches();
-        }
-        if let Some(hit) = self
-            .gpu
-            .as_mut()
-            .and_then(|g| g.pipelines.resident(&key, frame))
-        {
-            return Ok(Some((hit, true)));
-        }
-        let entries = decal_entries(count == 4);
-        nara_render_core::gpu::PipelineTarget::Raster {
-            colors: &[format],
-            samples: count,
-            depth: None,
-            vertex_buffers: 0,
-        }
-        .admit(gpu, LABEL, &[&entries])?;
-        if !ctx.allow_dispatch {
-            return Ok(None);
-        }
-        let pipelines = self.gpu.get_or_insert_with(|| {
-            DecalPipelines::new(ctx.device, ctx.per_sample_shading, ctx.pipeline_cache)
-        });
-        Ok(Some((
-            pipelines.get(&entries, format, count, frame)?,
-            false,
-        )))
-    }
-
     pub(super) fn begin_frame(&mut self, frame: u64) {
         self.abort_frame();
-        self.pages
-            .retain(|p| frame.saturating_sub(p.last_used) <= IDLE_PAGE_FRAMES);
-        self.groups.entries.retain(|(_, ids), _| live(ids));
-        self.groups.begin_frame(frame);
+        self.pages.begin_frame(frame);
+        if let Some(d) = &self.diagnostics {
+            d.0.lock().views.clear();
+        }
+        self.groups.begin_frame();
+    }
+    pub(super) fn set_budget(&mut self, limit: u64) {
+        self.pages.set_limit(limit);
     }
 
     pub(super) fn abort_frame(&mut self) {
@@ -481,7 +400,7 @@ impl GpuDecals {
     pub(super) fn clear_caches(&mut self) {
         self.gpu = None;
         self.pages.clear();
-        self.groups.entries.clear();
+        self.groups.clear();
         self.draw_groups.clear();
     }
 
@@ -514,6 +433,16 @@ impl GpuDecals {
             preserve_color,
         } = targets;
         let backend = context.adapter.get_info().backend;
+        let epoch = context.gpu_context().epoch();
+        self.pages.bind_epoch(epoch);
+        if self
+            .gpu
+            .as_ref()
+            .is_some_and(|g| g.stale(context.device, Some(epoch)))
+        {
+            self.clear_caches();
+        }
+        let target = context.frame.target().logical_id();
         let layout = self.prepare(
             scene,
             (view, visibility, jitter),
@@ -522,6 +451,9 @@ impl GpuDecals {
             backend,
             &context.device.limits(),
         )?;
+        if let Some(d) = &self.diagnostics {
+            d.publish(target, view.id, self.stats);
+        }
         let Some(layout) = layout else {
             // A view can cull every projector and still be the final multisampled writer.
             if resolve.is_some() {
@@ -532,11 +464,7 @@ impl GpuDecals {
 
         let ctx = nara_render_3d::EffectPsoContext3d {
             device: context.device,
-            per_sample_shading: context
-                .adapter
-                .get_downlevel_capabilities()
-                .flags
-                .contains(wgpu::DownlevelFlags::MULTISAMPLED_SHADING),
+            per_sample_shading: common::per_sample_shading(context.adapter),
             pipeline_cache: context.pipeline_cache(),
             scene_lighting_layout: None,
             allow_dispatch: true,
@@ -549,6 +477,16 @@ impl GpuDecals {
                 frame,
             )?
             .ok_or(WgpuRenderError::InvalidTarget("decal dispatch disabled"))?;
+        if let Some(gpu) = &mut self.gpu {
+            gpu.epoch = Some(epoch);
+        }
+        self.resolve_pages(context, scene, frame, backend)?;
+        if self.stats.texture_budget_fallbacks > 0 {
+            self.bytes[layout.decals.clone()].copy_from_slice(bytemuck::cast_slice(&self.data));
+            if let Some(d) = &self.diagnostics {
+                d.publish(target, view.id, self.stats);
+            }
+        }
         let (buffer, buffer_alloc) = context.upload_buffer_with_allocation(
             "nara_3d_decal_frame",
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::STORAGE,
@@ -559,70 +497,15 @@ impl GpuDecals {
         let excluded_alloc = excluded_residency.or(depth_residency);
         let scratch = DrawGroups(&mut self.draw_groups);
         let groups = &mut *scratch.0;
-        let ids = [Some(buffer_alloc), depth_residency, excluded_alloc];
-        let cacheable = live(&ids);
         groups.try_reserve(self.runs.len()).map_err(|_| CAPACITY)?;
         for run in &self.runs {
-            let sources = &self.sources[run.sources.clone()];
-            let hashes = || sources.iter().filter_map(|&i| scene.items[i].image_hash());
-            let image = if let Some(page_index) = run.cached_page {
-                let page = &mut self.pages[page_index];
-                page.last_used = frame;
-                page.view.clone()
-            } else if let Some(page) = self
-                .pages
-                .iter_mut()
-                .find(|p| p.extent == run.extent && p.hashes.iter().copied().eq(hashes()))
-            {
-                page.last_used = frame;
-                page.view.clone()
-            } else {
-                let size = wgpu::Extent3d {
-                    width: run.extent[0],
-                    height: run.extent[1],
-                    depth_or_array_layers: page_layers(backend, run.extent, sources.len()),
-                };
-                let texture = context.create_texture(&wgpu::TextureDescriptor {
-                    label: Some(LABEL),
-                    size,
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba16Float,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                });
-                for (z, &index) in sources.iter().enumerate() {
-                    let pixels = decal_pixels(scene.items[index].image.as_ref().unwrap());
-                    let mut dest = texture.as_image_copy();
-                    dest.origin.z = z as u32;
-                    context.write_texture(
-                        dest,
-                        bytemuck::cast_slice(&pixels.pixels),
-                        wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(pixels.width * 8),
-                            rows_per_image: None,
-                        },
-                        wgpu::Extent3d {
-                            width: pixels.width,
-                            height: pixels.height,
-                            depth_or_array_layers: 1,
-                        },
-                    );
-                }
-                let view = texture.create_view(&wgpu::TextureViewDescriptor {
-                    dimension: Some(wgpu::TextureViewDimension::D2Array),
-                    ..Default::default()
-                });
-                self.pages.push(Page {
-                    extent: run.extent,
-                    hashes: hashes().collect(),
-                    view: view.clone(),
-                    last_used: frame,
-                });
-                view
-            };
+            let image = self.pages.binding(run.page)?;
+            let ids = [
+                Some(buffer_alloc),
+                depth_residency,
+                excluded_alloc,
+                run.page,
+            ];
             let key = DecalGroupKey {
                 layout: bind_group_layout.clone(),
                 buffer: buffer.clone(),
@@ -650,12 +533,7 @@ impl GpuDecals {
                     ],
                 )
             };
-            let group = if cacheable {
-                self.groups.get(&(key, ids), frame, create)
-            } else {
-                create()
-            };
-            groups.push(group);
+            groups.push(self.groups.optional(key, ids, create));
         }
         {
             context.insert_debug_marker("3d.decals");
@@ -697,12 +575,10 @@ impl GpuDecals {
         self.bytes.clear();
         self.runs.clear();
         self.sources.clear();
-        if let Some(d) = &self.diagnostics {
-            d.publish(DecalStats {
-                lit_decal_count: scene.lit.items.len(),
-                ..Default::default()
-            });
-        }
+        self.stats = DecalStats {
+            lit_decal_count: scene.lit.items.len(),
+            ..Default::default()
+        };
         if scene.items.is_empty() {
             return Ok(None);
         }
@@ -721,7 +597,7 @@ impl GpuDecals {
         let grid = ClusterGrid::new(camera, viewport, jitter);
         // Capture sorts by blend order and entity. Each view spends its budget only on
         // projectors that overlap its layers and frustum and can be assigned to its grid.
-        let mut visible = scene
+        let visible = scene
             .items
             .iter()
             .enumerate()
@@ -732,8 +608,17 @@ impl GpuDecals {
                 let span = grid.sphere(decal.bounds.center(), decal.bounds.radius())?;
                 Some((index, span))
             });
-        let count = visible.clone().count();
-        let mut visible = visible.by_ref().take(Decal3d::MAX_PER_FRAME).peekable();
+        self.visible.clear();
+        self.visible
+            .try_reserve(scene.items.len().min(Decal3d::MAX_PER_FRAME))
+            .map_err(|_| CAPACITY)?;
+        for pair in visible {
+            self.stats.visible += 1;
+            if self.visible.len() < Decal3d::MAX_PER_FRAME {
+                self.visible.push(pair);
+            }
+        }
+        let mut visible = self.visible.drain(..).peekable();
         if visible.peek().is_none() {
             return Ok(None);
         }
@@ -780,6 +665,9 @@ impl GpuDecals {
                 let &(i, _) = visible.peek()?;
                 let d = &scene.items[i];
                 let mut record = d.data;
+                let relative =
+                    (d.bounds.center().as_dvec3() - fog_camera.origin().as_dvec3()).as_vec3();
+                record.center = relative.extend(1.).to_array();
                 if let Some(img) = &d.image
                     && page_fits(
                         backend,
@@ -806,6 +694,8 @@ impl GpuDecals {
                     for (c, v) in record.uv_rect.iter_mut().enumerate() {
                         *v *= if c % 2 == 0 { size.width } else { size.height } as f32;
                     }
+                } else if d.image.is_some() {
+                    self.stats.oversized_textures += 1;
                 }
                 let (_, span) = visible.next()?;
                 boxes.push(d.aabb);
@@ -825,9 +715,10 @@ impl GpuDecals {
             // or leaving the frustum never thrash Texture2DArray allocations.
             let run_sources = &self.sources[page..];
             let cached_page = if run_sources.is_empty() {
-                self.pages.iter().position(|p| p.hashes.is_empty())
+                None
             } else {
                 self.pages
+                    .entries
                     .iter()
                     .enumerate()
                     .filter(|(_, p)| {
@@ -842,14 +733,15 @@ impl GpuDecals {
                     .min_by_key(|(_, p)| (p.extent != extent, p.hashes.len()))
                     .map(|(index, _)| index)
             };
-            let resolved_extent = cached_page.map_or(extent, |index| self.pages[index].extent);
+            let resolved_extent =
+                cached_page.map_or(extent, |index| self.pages.entries[index].extent);
             for record in &mut data[first..] {
                 if record.flags != 0 {
                     if let Some(page_index) = cached_page {
                         let hash = scene.items[run_sources[record.layer as usize]]
                             .image_hash()
                             .expect("textured decal source carries an image hash");
-                        let mapped = self.pages[page_index]
+                        let mapped = self.pages.entries[page_index]
                             .hashes
                             .iter()
                             .position(|&h| h == hash)
@@ -873,7 +765,8 @@ impl GpuDecals {
                 scissor,
                 sources: page..self.sources.len(),
                 extent: resolved_extent,
-                cached_page,
+                page: cached_page.map(|index| self.pages.entries[index].allocation.id()),
+                records: first..data.len(),
                 clusters,
             });
         }
@@ -881,16 +774,10 @@ impl GpuDecals {
             return Ok(None);
         }
         let decals = append_storage(&mut self.bytes, bytemuck::cast_slice(data), limits)?;
-        if let Some(d) = &self.diagnostics {
-            d.publish(DecalStats {
-                visible: count,
-                admitted: data.len(),
-                dropped: count - data.len(),
-                projected_draw_runs: self.runs.len(),
-                cluster_bytes: self.runs.iter().map(|r| r.clusters.len()).sum(),
-                lit_decal_count: scene.lit.items.len(),
-            });
-        }
+        self.stats.admitted = data.len();
+        self.stats.dropped = self.stats.visible - data.len();
+        self.stats.projected_draw_runs = self.runs.len();
+        self.stats.cluster_bytes = self.runs.iter().map(|r| r.clusters.len()).sum();
         Ok(Some(UploadLayout {
             view: 0..uniform.len(),
             decals,
@@ -907,7 +794,8 @@ struct DecalRun {
     scissor: nara_render_core::ViewportRect,
     sources: Range<usize>,
     extent: [u32; 2],
-    cached_page: Option<usize>,
+    page: Option<GpuAllocationId>,
+    records: Range<usize>,
     clusters: Range<usize>,
 }
 
@@ -1001,141 +889,6 @@ fn begin_pass<'a>(
     )
 }
 
-#[test]
-fn decal_adapter_matrix() {
-    for samples in [1, 4] {
-        nara_render_core::gpu::adapter_matrix::check(
-            nara_render_core::gpu::PipelineTarget::Raster {
-                colors: &[wgpu::TextureFormat::Rgba16Float],
-                depth: None,
-                samples,
-                vertex_buffers: 0,
-            },
-            &[&decal_entries(samples > 1)],
-            (2, 0),
-            "Restricted-2",
-        );
-    }
-}
-
-fn decal_entries(multisampled: bool) -> [wgpu::BindGroupLayoutEntry; 7] {
-    use wgpu::{BindingType as B, BufferBindingType as Buffer};
-    let buffer = |ty| B::Buffer {
-        ty,
-        has_dynamic_offset: false,
-        min_binding_size: None,
-    };
-    let depth = B::Texture {
-        sample_type: wgpu::TextureSampleType::Depth,
-        view_dimension: wgpu::TextureViewDimension::D2,
-        multisampled,
-    };
-    let storage = buffer(Buffer::Storage { read_only: true });
-    let types = [
-        buffer(Buffer::Uniform),
-        depth,
-        storage,
-        storage,
-        depth,
-        B::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-            view_dimension: wgpu::TextureViewDimension::D2Array,
-            multisampled: false,
-        },
-        B::Sampler(wgpu::SamplerBindingType::Filtering),
-    ];
-    std::array::from_fn(|i| wgpu::BindGroupLayoutEntry {
-        binding: i as u32,
-        visibility: wgpu::ShaderStages::FRAGMENT,
-        ty: types[i],
-        count: None,
-    })
-}
-
-type DecalPipeline = (wgpu::RenderPipeline, wgpu::BindGroupLayout);
-
-struct DecalPipelines {
-    shader: wgpu::ShaderModule,
-    pipeline_cache: Option<wgpu::PipelineCache>,
-    pipelines: RenderPipelineCache<(wgpu::TextureFormat, u32), wgpu::BindGroupLayout>,
-}
-
-impl DecalPipelines {
-    fn new(
-        device: &wgpu::Device,
-        sample_shading: bool,
-        cache: Option<&wgpu::PipelineCache>,
-    ) -> Self {
-        let source = if sample_shading {
-            DECALS()
-        } else {
-            DECALS_1X()
-        };
-        Self {
-            shader: device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(LABEL),
-                source: wgpu::ShaderSource::Wgsl(source.into()),
-            }),
-            pipeline_cache: cache.cloned(),
-            pipelines: RenderPipelineCache::new(device, 8),
-        }
-    }
-
-    fn get(
-        &mut self,
-        entries: &[wgpu::BindGroupLayoutEntry],
-        format: wgpu::TextureFormat,
-        count: u32,
-        frame: u64,
-    ) -> Result<(wgpu::RenderPipeline, wgpu::BindGroupLayout), WgpuRenderError> {
-        let multisampled = count == 4;
-        let shader = &self.shader;
-        let pipeline_cache = self.pipeline_cache.as_ref();
-        self.pipelines
-            .get_or_try_create((format, count), frame, |device| {
-                let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                    label: Some(LABEL),
-                    entries,
-                });
-                let pipeline_layout =
-                    device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                        label: Some(LABEL),
-                        bind_group_layouts: &[Some(&layout)],
-                        immediate_size: 0,
-                    });
-                let pipeline = RasterPipeline {
-                    layout: Some(&pipeline_layout),
-                    vertex: (
-                        shader,
-                        if multisampled {
-                            "vs_fullscreen_msaa"
-                        } else {
-                            "vs_fullscreen"
-                        },
-                    ),
-                    samples: count,
-                    cache: pipeline_cache,
-                    ..RasterPipeline::fullscreen(
-                        LABEL,
-                        shader,
-                        if multisampled {
-                            "fs_decals_msaa"
-                        } else {
-                            "fs_decals"
-                        },
-                        &[Some(wgpu::ColorTargetState {
-                            format,
-                            blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                    )
-                }
-                .create(device);
-                Ok((pipeline, layout))
-            })
-    }
-}
-
 #[cfg(test)]
-#[path = "../../tests/unit/gpu/decals/tests.rs"]
+#[path = "../../../tests/unit/gpu/decals/tests.rs"]
 mod tests;

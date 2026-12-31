@@ -82,6 +82,7 @@ pub fn install_gi_3d(pass: &mut Gpu3dPass) {
 mod ddgi;
 mod screen;
 mod sscs;
+mod tracing;
 
 mod shader {
     include!(concat!(env!("OUT_DIR"), "/builtins.rs"));
@@ -94,7 +95,11 @@ fn compute_pipeline(
     source: &str,
     entries: &[wgpu::BindGroupLayoutEntry],
 ) -> wgpu::ComputePipeline {
-    compute_pipeline_with_groups(device, cache, label, source, [entries])
+    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some(label),
+        entries,
+    });
+    compute_pipeline_with_groups(device, cache, label, source, [&layout])
 }
 
 fn compute_pipeline_with_groups<const N: usize>(
@@ -102,21 +107,15 @@ fn compute_pipeline_with_groups<const N: usize>(
     cache: Option<&wgpu::PipelineCache>,
     label: &str,
     source: &str,
-    groups: [&[wgpu::BindGroupLayoutEntry]; N],
+    groups: [&wgpu::BindGroupLayout; N],
 ) -> wgpu::ComputePipeline {
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
         source: wgpu::ShaderSource::Wgsl(source.into()),
     });
-    let layouts = groups.map(|entries| {
-        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some(label),
-            entries,
-        })
-    });
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some(label),
-        bind_group_layouts: &layouts.each_ref().map(Some),
+        bind_group_layouts: &groups.map(Some),
         immediate_size: 0,
     });
     nara_render_core::gpu::create_compute_pipeline(
@@ -190,20 +189,25 @@ fn webgpu_core_gi_binding_budget() {
         (&ddgi::UPDATE_ENTRIES[..], [5, 0, 1, 2, 1]),
         (&ddgi::RESOLVE_ENTRIES[..], [6, 1, 0, 1, 1]),
     ];
-    let mut builtins = shader::all_builtins();
-    // Acceleration structures have no WebGPU Core binding category. The build
-    // validates the native variant with Naga's RAY_QUERY capability.
-    let (name, rt) = builtins.pop().unwrap();
-    assert_eq!(name, "DDGI_UPDATE_RT");
-    assert!(rt.contains("wgpu_ray_query"));
-    assert_eq!(shader::DDGI_UPDATE_RT_MAIN_WORKGROUP_SIZE, [64, 1, 1]);
-    let (name, rt) = builtins.pop().unwrap();
-    assert_eq!(name, "SSCS_RT");
-    assert!(rt.contains("wgpu_ray_query"));
-    assert_eq!(
-        shader::SSCS_RT_MAIN_WORKGROUP_SIZE,
-        shader::SSCS_MAIN_WORKGROUP_SIZE
-    );
+    let builtins = shader::all_builtins();
+    #[cfg(not(target_family = "wasm"))]
+    let builtins = {
+        let mut builtins = builtins;
+        // Acceleration structures have no WebGPU Core binding category. The build
+        // validates the native variant with Naga's RAY_QUERY capability.
+        let (name, rt) = builtins.pop().unwrap();
+        assert_eq!(name, "DDGI_UPDATE_RT");
+        assert!(rt.contains("wgpu_ray_query"));
+        assert_eq!(shader::DDGI_UPDATE_RT_MAIN_WORKGROUP_SIZE, [64, 1, 1]);
+        let (name, rt) = builtins.pop().unwrap();
+        assert_eq!(name, "SSCS_RT");
+        assert!(rt.contains("wgpu_ray_query"));
+        assert_eq!(
+            shader::SSCS_RT_MAIN_WORKGROUP_SIZE,
+            shader::SSCS_MAIN_WORKGROUP_SIZE
+        );
+        builtins
+    };
     assert_eq!(layouts.len(), builtins.len());
     for ((name, wgsl), (entries, expected)) in builtins.into_iter().zip(layouts) {
         nara_render_3d::assert_webgpu_core_layout(name, &[entries]);

@@ -4,6 +4,7 @@ use nara_render_data_3d::{
     DecalAffectMask3d, DecalAngleFade3d, DecalDistanceFade3d, DecalFlipbook3d, DecalMode3d,
 };
 #[derive(Clone, Debug, Component)]
+#[component(on_discard = crate::authored::release::<nara_scene::components::Decal3dSource,crate::authored::DecalPbrMarker>)]
 pub struct DecalPbrMaterial3d {
     pub albedo_texture: Option<AssetSlot<ImageAsset>>,
     pub normal_texture: Option<AssetSlot<ImageAsset>>,
@@ -45,6 +46,7 @@ pub use nara_render_data_3d::DecalCoverage3d;
 /// with the receiver, and use a shallow Z extent to limit projection onto nearby geometry.
 #[derive(Clone, Copy, Debug, Component)]
 #[require(Transform)]
+#[component(on_discard = crate::authored::release::<nara_scene::components::Decal3dSource,()>)]
 pub struct Decal3d {
     /// Positive half extents of the projector in local units before applying the transform.
     pub half_extents: Vec3,

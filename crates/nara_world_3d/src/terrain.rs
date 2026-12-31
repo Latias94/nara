@@ -35,6 +35,7 @@ fn layer_texture_slots(layer: &TerrainLayer3d) -> [Option<&AssetSlot<ImageAsset>
 /// A finite heightfield rendered with camera-centered, nested levels of detail.
 #[derive(Clone, Debug, PartialEq, Component)]
 #[require(Transform)]
+#[component(on_discard=crate::authored::release_target::<crate::Terrain3dSource,Terrain3d>)]
 pub struct Terrain3d {
     pub heightfield: Arc<Heightfield3dAsset>,
     pub settings: TerrainSettings3d,

@@ -206,14 +206,13 @@ fn planar_reflection_inherits_camera_environment_and_respects_overrides() {
         .id();
     let producer = world.spawn_empty().id();
     let extent = Extent2d::new(64, 64).unwrap();
-    let rig = WaterPlanarReflectionRig3d {
-        plane_origin: Vec3::ZERO,
-        plane_normal: Vec3::Y,
-        reflection_layer_exclude: RenderLayers::NONE,
-        target: image(extent),
-        camera_entity: producer,
-        view_id: RenderViewId::try_acquire().unwrap(),
-    };
+    let rig = WaterPlanarReflectionRig3d::from_manual_camera(
+        Vec3::ZERO,
+        Vec3::Y,
+        image(extent),
+        producer,
+        RenderViewId::try_acquire().unwrap(),
+    );
     let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
     let main = view(
         camera,
@@ -283,14 +282,13 @@ fn planar_reflection_infinite_finite_and_orthographic_reverse_z() {
         .id();
     let producer = world.spawn_empty().id();
     let extent = Extent2d::new(400, 240).unwrap();
-    let mut rig = WaterPlanarReflectionRig3d {
-        plane_origin: Vec3::new(0.0, 1.0, 0.0),
-        plane_normal: Vec3::new(0.0, 1.0, 0.20),
-        reflection_layer_exclude: RenderLayers::NONE,
-        target: image(extent),
-        camera_entity: producer,
-        view_id: RenderViewId::try_acquire().unwrap(),
-    };
+    let mut rig = WaterPlanarReflectionRig3d::from_manual_camera(
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.20),
+        image(extent),
+        producer,
+        RenderViewId::try_acquire().unwrap(),
+    );
     let mut surface = Water3d {
         render_layers: RenderLayers::layer(5),
         ..Default::default()
@@ -530,14 +528,13 @@ fn planar_reflection_auto_renders_landmark_and_clips_submerged_object() {
         pose(Vec3::new(8.8, 6.3, 15.5), Vec3::new(0.0, 0.55, -5.0)),
         perspective(0.66),
     );
-    let mut rig = WaterPlanarReflectionRig3d {
-        plane_origin: Vec3::ZERO,
-        plane_normal: Vec3::Y,
-        reflection_layer_exclude: RenderLayers::NONE,
-        target: image(scene.destination.extent()),
-        camera_entity: producer,
-        view_id: RenderViewId::try_acquire().unwrap(),
-    };
+    let mut rig = WaterPlanarReflectionRig3d::from_manual_camera(
+        Vec3::ZERO,
+        Vec3::Y,
+        image(scene.destination.extent()),
+        producer,
+        RenderViewId::try_acquire().unwrap(),
+    );
     let mut water = Water3d {
         size: Vec2::splat(110.0),
         wave_amplitude: 0.006,

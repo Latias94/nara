@@ -96,12 +96,15 @@ impl ExtractedInfluences {
         if let Some(mut query) = world.try_query::<(
             Entity,
             &GlobalTransform,
-            &InheritedVisibility,
+            Option<&InheritedVisibility>,
             &GiDirtyRegion3d,
         )>() {
             self.dirty.extend(query.iter(world).filter_map(
                 |(entity, transform, visibility, dirty)| {
-                    if !dirty.enabled || !visibility.get() || dirty.validate().is_err() {
+                    if !dirty.enabled
+                        || visibility.is_some_and(|v| !v.get())
+                        || dirty.validate().is_err()
+                    {
                         return None;
                     }
                     let (extents, is_box) = match dirty.shape {
@@ -122,13 +125,13 @@ impl ExtractedInfluences {
         if let Some(mut query) = world.try_query::<(
             Entity,
             &GlobalTransform,
-            &InheritedVisibility,
+            Option<&InheritedVisibility>,
             &GiEmissiveProxy3d,
         )>() {
             self.proxies.extend(query.iter(world).filter_map(
                 |(entity, transform, visibility, proxy)| {
                     if !proxy.enabled
-                        || !visibility.get()
+                        || visibility.is_some_and(|v| !v.get())
                         || proxy.intensity == 0.0
                         || proxy.validate().is_err()
                     {
@@ -160,7 +163,7 @@ impl ExtractedInfluences {
     pub(super) fn pack(
         &mut self,
         settings: DdgiVolume3d,
-        layers: RenderLayers,
+        visibility: &nara_render_data_3d::ViewVisibility,
         origin: Vec3,
         eye: Vec3,
     ) -> Influences {
@@ -178,7 +181,7 @@ impl ExtractedInfluences {
         {
             self.selection.clear();
             for (index, candidate) in candidates.iter().enumerate() {
-                if !layers.intersects(candidate.layers) {
+                if !visibility.sees(candidate.entity, candidate.layers) {
                     continue;
                 }
                 let offset = candidate.center.as_dvec3() - eye.as_dvec3();
@@ -239,6 +242,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn camera_exclusions_filter_both_kinds_of_influence_without_visibility_components() {
+        use nara_render_data_3d::{CameraEntityExclusions3d, ViewVisibility};
+        let mut world = World::new();
+        let id = world
+            .spawn((
+                GlobalTransform::default(),
+                GiDirtyRegion3d::default(),
+                GiEmissiveProxy3d::default(),
+            ))
+            .id();
+        world.entity_mut(id).remove::<InheritedVisibility>();
+        let camera = world.spawn(CameraEntityExclusions3d([id].into())).id();
+        let mut extracted = ExtractedInfluences::default();
+        extracted.capture(&world, true);
+        let mut counts = |visibility| {
+            extracted
+                .pack(DdgiVolume3d::default(), &visibility, Vec3::ZERO, Vec3::ZERO)
+                .counts
+        };
+        assert_eq!(counts(ViewVisibility::default()), [1, 1, 0, 0]);
+        assert_eq!(
+            counts(ViewVisibility::with_layers(
+                &world,
+                camera,
+                RenderLayers::DEFAULT
+            )),
+            [0; 4]
+        );
+    }
+
+    #[test]
     fn influence_selection_is_bounded_and_stable_in_rebased_space() {
         let mut world = World::new();
         let origin = Vec3::new(-1024.0, 0.0, 0.0);
@@ -273,7 +307,7 @@ mod tests {
         let pack = |storage: &mut ExtractedInfluences| {
             storage.pack(
                 DdgiVolume3d::default(),
-                RenderLayers::DEFAULT,
+                &RenderLayers::DEFAULT.into(),
                 origin,
                 origin,
             )
@@ -301,7 +335,7 @@ mod tests {
         extracted.capture(&world, true);
         let rebased = extracted.pack(
             DdgiVolume3d::default(),
-            RenderLayers::DEFAULT,
+            &RenderLayers::DEFAULT.into(),
             Vec3::ZERO,
             Vec3::ZERO,
         );

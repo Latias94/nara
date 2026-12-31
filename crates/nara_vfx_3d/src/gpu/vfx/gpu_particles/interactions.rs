@@ -257,6 +257,7 @@ impl FieldsGpu {
         snapshot: &Snapshot,
         capture: u64,
         budget: &GpuByteBudget,
+        required: u64,
     ) -> Result<(), WgpuRenderError> {
         self.buffer.retain(ctx);
         for texture in &self.fallbacks {
@@ -296,10 +297,19 @@ impl FieldsGpu {
             if self.sdf().is_none_or(|r| r.dimensions != dims) {
                 // In-flight submissions retain their own charge. Drop the local lease on
                 // peak pressure so the next capture can retry against the released budget.
-                self.resident = match volume(ctx, dims, budget) {
-                    Ok(volume) => Some((s.clone(), volume)),
-                    Err(WgpuRenderError::Capacity(_) | WgpuRenderError::ByteBudget { .. }) => None,
-                    Err(error) => return Err(error),
+                self.resident = if !fits(
+                    budget,
+                    required.saturating_add((s.samples.len() as u64).saturating_mul(2)),
+                ) {
+                    None
+                } else {
+                    match volume(ctx, dims, budget) {
+                        Ok(volume) => Some((s.clone(), volume)),
+                        Err(WgpuRenderError::Capacity(_) | WgpuRenderError::ByteBudget { .. }) => {
+                            None
+                        }
+                        Err(error) => return Err(error),
+                    }
                 };
             }
             if let Some((field, (_, view))) = &mut self.resident {

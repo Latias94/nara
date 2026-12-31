@@ -62,6 +62,8 @@ pub struct VolumetricFogFeature3d {
     extraction: FogExtraction,
     binding_stats: Option<FroxelBindingStats>,
     gpu: Option<FogGpu>,
+    budget: crate::gpu::retention::EpochBudget,
+    limit: u64,
     world: Option<WorldId>,
 }
 
@@ -270,9 +272,12 @@ impl RenderFeature3d for VolumetricFogFeature3d {
             self.extraction.views.clear();
             return;
         }
+        self.limit = nara_render_core::gpu::RenderMemoryPressure::budget(world)
+            .max_active_texture_bytes
+            .unwrap_or(u64::MAX);
         self.binding_stats = world.get_resource::<FroxelBindingStats>().cloned();
         self.extraction.capture(world, frames);
-        debug_assert!(self.extraction.views.is_empty() || super::extraction::has_demand(world));
+        debug_assert!(self.extraction.views.is_empty() || self.extraction.has_demand(world));
         self.world = Some(world.id());
     }
     fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
@@ -357,6 +362,13 @@ impl RenderFeature3d for VolumetricFogFeature3d {
             ));
         };
         let device = gpu.device();
+        if self
+            .gpu
+            .as_ref()
+            .is_some_and(|state| state.device != *device)
+        {
+            self.gpu = None;
+        }
         for variant in [INJECT, LIGHT, INTEGRATE, COMPOSITE] {
             if self
                 .gpu
@@ -400,7 +412,10 @@ impl RenderFeature3d for VolumetricFogFeature3d {
         }
         let key = (view.temporal.target, view.view.id);
         let [width, height, slices] = fog.settings.grid_dimensions.0;
-        let resources = views.prepare(
+        let epoch = gpu.gpu_context().epoch();
+        views.bind_epoch(epoch);
+        let budget = self.budget.get(epoch, self.limit);
+        let resources = views.try_prepare(
             key,
             gpu.frame_packet().presentation_stamp(),
             |r| {
@@ -408,8 +423,9 @@ impl RenderFeature3d for VolumetricFogFeature3d {
                     && r.camera == view.view.camera_entity
                     && r.dimensions == fog.settings.grid_dimensions.0
             },
-            || FogTargets::new(gpu, fog, view, world),
-        );
+            || FogTargets::new(gpu, fog, view, world, budget),
+        )?;
+        gpu.retain_for_submission(resources.charge.clone());
         let cloud = board.optional_read(crate::CLOUD_LIGHT_MASK)?;
         let atlas = TextureBinding::new(atlas, gpu.scratch_residency());
         let integrated = TextureBinding::new(integrated, Some(residency));
@@ -651,15 +667,17 @@ impl FogParameters {
         if !clip_to_relative.is_finite() {
             return Err(WgpuRenderError::InvalidTarget("invalid froxel projection"));
         }
-        let depth_axis = (clip.row(3) - clip.row(2)).truncate().normalize_or_zero();
+        let depth_axis = VolumeView::axis(view);
         let previous_clip = view.prev_raster_relative_world_to_clip;
-        let prev_axis = (previous_clip.row(3) - previous_clip.row(2))
-            .truncate()
-            .normalize_or_zero();
+        let prev_axis = VolumeView::previous_axis(view);
         // Temporal cameras already share the current local basis after a world rebase.
         let origin_delta = origin.as_dvec3() - view.temporal.prev_origin.as_dvec3();
         let relative_to_prev_clip =
             rebase_previous_raster_clip(previous_clip, origin, view.temporal.prev_origin);
+        let previous = previous.filter(|_| {
+            VolumeView::usable_projection(relative_to_prev_clip)
+                && prev_axis != nara_core::Vec3::ZERO
+        });
         let viewport = view.viewport;
         let mut cloud_bounds = projection.map_or([0.0; 4], |cloud| cloud.uniform());
         cloud_bounds[0] -= origin.x;
@@ -778,6 +796,7 @@ impl FogTargets {
 }
 
 struct FogTargets {
+    charge: nara_render_core::gpu::GpuByteReservation,
     world: WorldId,
     camera: Entity,
     dimensions: [u32; 3],
@@ -806,9 +825,18 @@ impl FogTargets {
         fog: &FogView,
         view: &RenderFeature3dView<'_>,
         world: WorldId,
-    ) -> Self {
+        budget: &nara_render_core::gpu::GpuByteBudget,
+    ) -> Result<Self, WgpuRenderError> {
         let dimensions = fog.settings.grid_dimensions.0;
         let [width, height, slices] = dimensions;
+        // One double-depth medium and two RGBA16F history volumes.
+        let bytes = u64::from(width) * u64::from(height) * u64::from(slices) * 32;
+        let charge = budget.reserve(bytes).ok_or(WgpuRenderError::ByteBudget {
+            resource: "froxel volumes",
+            requested: bytes,
+            used: budget.used(),
+            limit: budget.limit(),
+        })?;
         let uniform = uniform_buffer::<FogParameters>(gpu, "froxel parameters");
         let mut storage = |label, size: usize| {
             gpu.create_buffer(&wgpu::BufferDescriptor {
@@ -828,7 +856,8 @@ impl FogTargets {
         let medium = make_volume(gpu, "froxel media", width, height, 2 * slices);
         let history =
             std::array::from_fn(|_| make_volume(gpu, "froxel history", width, height, slices));
-        Self {
+        Ok(Self {
+            charge,
             world,
             camera: view.view.camera_entity,
             dimensions,
@@ -847,7 +876,7 @@ impl FogTargets {
             composite: None,
             last_sample: None,
             pending_sample: None,
-        }
+        })
     }
 
     fn upload(
@@ -862,6 +891,7 @@ impl FogTargets {
             &mut self.masks,
             self.dimensions,
             view.raster_relative_world_to_clip,
+            nara_core::Vec3::from_slice(&parameters.view_depth_axis),
             parameters.distance,
             fog.volumes.iter().map(|c| c.bounds),
         );

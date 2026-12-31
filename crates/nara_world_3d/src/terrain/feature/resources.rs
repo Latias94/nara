@@ -165,6 +165,7 @@ impl TerrainGpu {
             bindings: HashMap::new(),
             submission,
             frame: 0,
+            demands: Default::default(),
         }
     }
 
@@ -172,10 +173,12 @@ impl TerrainGpu {
         // Graph planning has no submission ID. All recorded targets share one ID.
         if submission.is_some() && self.submission != submission {
             self.submission = submission;
-            self.frame += 1;
+
             // Both halves of the accumulation ping-pong recur every other submission.
             self.bindings.retain(|key, binding| {
-                self.frame - binding.last_used <= 2
+                self.frame - binding.last_used
+                    <= crate::GpuRetentionPolicy::TERRAIN.evict_idle_submissions
+                    && key.textures.ids.iter().flatten().all(|id| id.is_live())
                     && key.coverage_id.is_none_or(GpuAllocationId::is_live)
             });
         }
@@ -218,6 +221,7 @@ impl TerrainGpu {
         bytes: &[u8],
     ) -> Result<wgpu::Buffer, WgpuRenderError> {
         let size = bytes.len() as u64;
+        self.demands[0].observe(size);
         let (uniforms, grew) =
             Self::ensure_uniforms(gpu, &mut self.uniforms, "nara_terrain3d_uniforms", size)?;
         if grew {
@@ -237,6 +241,7 @@ impl TerrainGpu {
         bytes: &[u8],
         append_from: usize,
     ) -> Result<(wgpu::Buffer, bool), WgpuRenderError> {
+        self.demands[1].observe(bytes.len() as u64);
         let (uniforms, reallocated) = Self::ensure_uniforms(
             gpu,
             &mut self.local_shadow_uniforms,
@@ -267,7 +272,7 @@ impl TerrainGpu {
     ) -> wgpu::BindGroup {
         let last_used = self.frame;
         let group = self.bindings.entry(resources).or_insert_with_key(|key| {
-            let [albedo, normal, ao_roughness_height] = &key.textures;
+            let [albedo, normal, ao_roughness_height] = &key.textures.views;
             let group = bind_group(
                 device,
                 TERRAIN_LABEL,

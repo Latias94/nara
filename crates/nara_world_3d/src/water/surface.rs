@@ -40,6 +40,8 @@ pub struct WaterSurfaceHook(Result<Shader, WaterSurfaceError>);
 
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum WaterSurfaceError {
+    #[error(transparent)]
+    Hook(#[from] WaterSurfaceHookError),
     #[error("water surface source exceeds the shader size limit")]
     TooLarge,
     #[error("invalid cooked water shader or incompatible water shader base")]
@@ -61,7 +63,7 @@ impl WaterSurfaceHook {
     /// Store only the authored declarations and the digest of the complete shader.
     pub fn encode_cooked(&self) -> Result<Vec<u8>, WaterSurfaceError> {
         let shader = self.0.as_ref().map_err(Clone::clone)?;
-        let authored = &shader.source.as_bytes()[BASE.len()..];
+        let authored = &shader.source.as_bytes()[base()?.len()..];
         let mut bytes = Vec::with_capacity(36 + authored.len());
         bytes.extend_from_slice(b"NWS1");
         bytes.extend_from_slice(&shader.digest);
@@ -104,15 +106,127 @@ pub(super) struct Shader {
     source: Arc<str>,
 }
 
-// Water imports overlapping PBR modules. Keep WESL dead declaration stripping
-// enabled and remove the single identity stub from the lowered variant.
-static BASE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-    let (prefix, stub) = WATER_CUSTOM()
-        .split_once("fn water_surface(")
-        .expect("water hook");
-    let (_, suffix) = stub.split_once('}').expect("identity hook body");
-    format!("{prefix}{suffix}\n")
-});
+/// Failure to locate the identity function in the lowered water module.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum WaterSurfaceHookError {
+    #[error("missing water_surface function")]
+    Missing,
+    #[error("multiple water_surface functions")]
+    Duplicate,
+    #[error("malformed water shader base")]
+    Malformed,
+}
+
+// Lowered WGSL has no strings. Ignore line comments and nested block comments
+// before matching identifiers or balancing braces. Preserve the original bytes
+// outside the declaration because they participate in the cooked digest.
+fn remove_identity(source: &str) -> Result<String, WaterSurfaceHookError> {
+    use WaterSurfaceHookError::*;
+    let mut chars = source.char_indices().peekable();
+    let mut depth = 0usize;
+    let mut comments = 0usize;
+    let mut declaration = None;
+    let mut start = None;
+    let mut range = None;
+    while let Some((i, ch)) = chars.next() {
+        if ch == '/' && chars.next_if(|(_, c)| *c == '*').is_some() {
+            comments += 1;
+            continue;
+        }
+        if comments != 0 {
+            if ch == '*' && chars.next_if(|(_, c)| *c == '/').is_some() {
+                comments -= 1;
+            }
+            continue;
+        }
+        if ch == '/' && chars.next_if(|(_, c)| *c == '/').is_some() {
+            chars
+                .by_ref()
+                .take_while(|(_, c)| *c != '\n')
+                .for_each(drop);
+            continue;
+        }
+        if ch.is_whitespace() {
+            continue;
+        }
+        if ch == '{' {
+            depth += 1;
+            continue;
+        }
+        if ch == '}' {
+            depth = depth.checked_sub(1).ok_or(Malformed)?;
+            if depth == 0
+                && let Some(first) = start.take()
+            {
+                range = Some(first..i + 1);
+            }
+            continue;
+        }
+        if depth != 0 {
+            continue;
+        }
+        if ch == '_' || ch.is_alphabetic() {
+            while chars
+                .next_if(|(_, c)| *c == '_' || c.is_alphanumeric())
+                .is_some()
+            {}
+            let end = chars.peek().map_or(source.len(), |(offset, _)| *offset);
+            let token = &source[i..end];
+            if let Some(first) = declaration.take()
+                && token == "water_surface"
+            {
+                if range.is_some() || start.is_some() {
+                    return Err(Duplicate);
+                }
+                start = Some(first);
+            }
+            if token == "fn" {
+                if start.is_some() {
+                    return Err(Malformed);
+                }
+                declaration = Some(i);
+            }
+        } else {
+            declaration = None;
+        }
+    }
+    if depth != 0 || comments != 0 || start.is_some() {
+        return Err(Malformed);
+    }
+    let range = range.ok_or(Missing)?;
+    Ok(format!(
+        "{}{}\n",
+        &source[..range.start],
+        &source[range.end..]
+    ))
+}
+fn base() -> Result<&'static str, WaterSurfaceError> {
+    static BASE: std::sync::LazyLock<Result<String, WaterSurfaceHookError>> =
+        std::sync::LazyLock::new(|| remove_identity(WATER_CUSTOM()));
+    BASE.as_deref().map_err(|error| (*error).into())
+}
+#[test]
+fn identity_removal_handles_nested_blocks_and_fails_closed() {
+    use WaterSurfaceHookError::*;
+    assert_eq!(
+        remove_identity("fn  water_surface () { if true {return;} }fn next(){}").unwrap(),
+        "fn next(){}\n"
+    );
+    assert_eq!(
+        remove_identity("fn /* { /* } */ */ water_surface() { // }\n } ").unwrap(),
+        " \n"
+    );
+    for (bad, error) in [
+        ("", Missing),
+        ("fn water_surface() {", Malformed),
+        ("other_fn water_surface() {}", Missing),
+        ("fn water_surface(){}fn water_surface(){}", Duplicate),
+        ("// fn water_surface(){}", Missing),
+        ("/*", Malformed),
+    ] {
+        assert_eq!(remove_identity(bad), Err(error));
+    }
+}
 
 impl Shader {
     pub(super) fn source(&self) -> &str {
@@ -124,7 +238,7 @@ impl Shader {
             .strip_prefix(b"NWS1")
             .and_then(|bytes| bytes.split_first_chunk::<32>())
             .ok_or(WaterSurfaceError::Cooked)?;
-        if declarations.len() > MAX_SHADER_SOURCE_BYTES.saturating_sub(BASE.len()) {
+        if declarations.len() > MAX_SHADER_SOURCE_BYTES.saturating_sub(base()?.len()) {
             return Err(WaterSurfaceError::TooLarge);
         }
         let authored = std::str::from_utf8(declarations).map_err(|_| WaterSurfaceError::Cooked)?;
@@ -138,10 +252,10 @@ impl Shader {
     }
 
     fn assemble(authored: &str) -> Result<Self, WaterSurfaceError> {
-        if authored.len() > MAX_SHADER_SOURCE_BYTES.saturating_sub(BASE.len()) {
+        if authored.len() > MAX_SHADER_SOURCE_BYTES.saturating_sub(base()?.len()) {
             return Err(WaterSurfaceError::TooLarge);
         }
-        let source = format!("{}{authored}", BASE.as_str());
+        let source = format!("{}{authored}", base()?);
         Ok(Self {
             digest: content_digest(source.as_bytes()),
             source: source.into(),
@@ -164,7 +278,7 @@ impl Shader {
                 .filter(|s| !s.is_empty())
         }
         static RESERVED: std::sync::LazyLock<std::collections::HashSet<&str>> =
-            std::sync::LazyLock::new(|| words(BASE.as_str()).collect());
+            std::sync::LazyLock::new(|| words(base().unwrap_or_default()).collect());
         let declarations = wgsl::minify_wgsl(authored);
         let mut tokens = words(&declarations);
         while let Some(token) = tokens.next() {
@@ -178,6 +292,7 @@ impl Shader {
             }
         }
         let source = self.source();
+        let base_len = base()?.len();
         let module = wgsl::parse_wgsl(source).map_err(WaterSurfaceError::Invalid)?;
         if module.entry_points.len() != 2
             || !module.overrides.is_empty()
@@ -186,7 +301,7 @@ impl Shader {
                     .global_variables
                     .get_span(handle)
                     .to_range()
-                    .is_none_or(|range| range.start >= BASE.len())
+                    .is_none_or(|range| range.start >= base_len)
             })
         {
             return Err(WaterSurfaceError::Interface);

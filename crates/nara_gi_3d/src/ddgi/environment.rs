@@ -14,7 +14,7 @@ use crate::AmbientCubeGrid3d;
 // or lighting energy is copied into the screen pass.
 #[derive(Default)]
 pub(super) struct Environment {
-    boxes: Vec<(Vec3, Mat3, bool)>,
+    boxes: Vec<([f64; 3], Mat3, bool)>,
     camera_map: bool,
     baked: bool,
 }
@@ -36,7 +36,11 @@ fn indoor_fill(ambient: Vec3, static_diffuse: bool) -> f32 {
 }
 
 impl Environment {
-    pub(super) fn capture(world: &World, camera: Entity, layers: RenderLayers) -> Self {
+    pub(super) fn capture(
+        world: &World,
+        camera: Entity,
+        visibility: &nara_render_data_3d::ViewVisibility,
+    ) -> Self {
         let ibl_enabled = world
             .get::<EnvironmentSettings3d>(camera)
             .is_none_or(|settings| settings.intensity > 0.0);
@@ -60,7 +64,8 @@ impl Environment {
             world
                 .get::<InheritedVisibility>(entity)
                 .is_none_or(|v| v.get())
-                && layers.intersects(
+                && visibility.sees(
+                    entity,
                     world
                         .get::<RenderLayers>(entity)
                         .copied()
@@ -98,7 +103,11 @@ impl Environment {
                 if axes.determinant() != 0.0 && axes.is_finite() && pose.translation().is_finite() {
                     let inverse = axes.inverse();
                     if inverse.is_finite() {
-                        result.boxes.push((pose.translation(), inverse, false));
+                        result.boxes.push((
+                            pose.translation().as_dvec3().to_array(),
+                            inverse,
+                            false,
+                        ));
                     }
                 }
             }
@@ -106,9 +115,10 @@ impl Environment {
         if let Some(mut query) = world.try_query::<(Entity, &AmbientCubeGrid3d)>() {
             for (entity, grid) in query.iter(world) {
                 if grid.enabled && visible(entity) && grid.is_valid() {
-                    let center = (grid.min + grid.max) * 0.5;
+                    let center = ((grid.min.as_dvec3() + grid.max.as_dvec3()) * 0.5).to_array();
                     let inverse = Mat3::from_diagonal(Vec3::splat(2.) / (grid.max - grid.min));
-                    result.boxes.push((center, inverse, true));
+                    let absolute = !nara_render_3d::is_origin_exempt(world, entity);
+                    result.boxes.push((center, inverse, absolute));
                 }
             }
         }
@@ -123,16 +133,14 @@ impl Environment {
         // baked views and when the compact coverage list cannot represent all probes.
         coverage.info[2] = indoor_fill(ambient, self.camera_map || self.baked || overflow);
         for (&(center, inverse, absolute), slot) in self.boxes.iter().zip(&mut coverage.volumes) {
-            let mut relative = center.as_dvec3() - origin.as_dvec3();
-            if absolute {
-                for axis in 0..3 {
-                    relative[axis] -= offset[axis];
-                }
-            }
+            let basis = if absolute { offset } else { [0.; 3] };
+            let relative = Vec3::from_array(std::array::from_fn(|axis| {
+                (center[axis] - basis[axis] - f64::from(origin[axis])) as f32
+            }));
             let [x, y, z] = inverse
                 .to_cols_array_2d()
                 .map(|axis| Vec3::from_array(axis).extend(0.).to_array());
-            *slot = [x, y, z, relative.as_vec3().extend(0.).to_array()];
+            *slot = [x, y, z, relative.extend(0.).to_array()];
             coverage.info[0] += 1.;
         }
         coverage
@@ -147,4 +155,63 @@ fn low_tier_fills_only_the_missing_ambient_and_never_stacks_on_baked_light() {
         assert!((ambient + extra - ambient.max(0.04)).abs() < 1e-6);
         assert_eq!(indoor_fill(Vec3::splat(ambient), true), 0.0);
     }
+}
+
+#[test]
+fn grid_midpoint_is_rebased_before_narrowing_and_honors_camera_exclusions() {
+    use nara_render_data_3d::{CameraEntityExclusions3d, ViewVisibility};
+    let mut world = World::new();
+    let grid = world
+        .spawn(AmbientCubeGrid3d {
+            min: Vec3::splat(16_777_216.),
+            max: Vec3::splat(16_777_218.),
+            ..Default::default()
+        })
+        .id();
+    let camera = world.spawn_empty().id();
+    let coverage = |world: &World| {
+        Environment::capture(
+            world,
+            camera,
+            &ViewVisibility::with_layers(world, camera, RenderLayers::DEFAULT),
+        )
+        .pack(Vec3::ZERO, [16_777_216.; 3], Vec3::ZERO)
+    };
+    let packed = coverage(&world);
+    assert_eq!(packed.info[0], 1.);
+    assert_eq!(packed.volumes[0][3], [1., 1., 1., 0.]);
+    world
+        .entity_mut(camera)
+        .insert(CameraEntityExclusions3d([grid].into()));
+    assert_eq!(coverage(&world).info[0], 0.);
+}
+
+#[test]
+fn exempt_grids_inherit_the_scene_origin_policy() {
+    use nara_ecs::bevy_ecs::hierarchy::ChildOf;
+    use nara_scene::spatial::OriginExempt;
+    let mut world = World::new();
+    let camera = world.spawn_empty().id();
+    let parent = world.spawn_empty().id();
+    let grid = world
+        .spawn((
+            ChildOf(parent),
+            AmbientCubeGrid3d {
+                min: Vec3::ZERO,
+                max: Vec3::splat(4.),
+                ..Default::default()
+            },
+        ))
+        .id();
+    let center = |world: &World| {
+        Environment::capture(world, camera, &RenderLayers::DEFAULT.into())
+            .pack(Vec3::ONE, [100.; 3], Vec3::ZERO)
+            .volumes[0][3]
+    };
+    assert_eq!(center(&world), [-99., -99., -99., 0.]);
+    world.entity_mut(parent).insert(OriginExempt);
+    assert_eq!(center(&world), [1., 1., 1., 0.]);
+    world.entity_mut(parent).remove::<OriginExempt>();
+    world.entity_mut(grid).insert(OriginExempt);
+    assert_eq!(center(&world), [1., 1., 1., 0.]);
 }

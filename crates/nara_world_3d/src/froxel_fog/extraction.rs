@@ -5,7 +5,7 @@ use std::{
 
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Aabb3d, Affine3A, Mat4, Vec2, Vec3};
-use nara_ecs::{Entity, QueryState, World, bevy_ecs::world::WorldId};
+use nara_ecs::{Entity, World};
 use nara_render_3d::TemporalJitter3d;
 use nara_render_core::{ExtractedView, RenderFramePacket, RenderViewId, ViewMapping3d};
 use nara_render_data::RenderLayers;
@@ -16,11 +16,16 @@ use nara_render_data_3d::{FogNoiseSpace3d, FogVolumeNoise3d, WorldBudgetCount3d}
 use super::{FogVolume3d, FogVolumeBlend3d, MAX_FOG_VOLUMES, VolumetricFog3d};
 use crate::gpu::{Surface, SurfaceExtraction};
 
-type FogQuery = (Entity, &'static VolumetricFog3d);
-
 #[derive(Default)]
 pub(super) struct FogExtraction {
-    settings: Option<(WorldId, QueryState<FogQuery>)>,
+    settings: crate::gpu::ComponentQuery<VolumetricFog3d>,
+    global: nara_ecs::CachedQuery<(Entity, &'static VolumetricFog3d)>,
+    local: nara_ecs::CachedQuery<(
+        Entity,
+        &'static FogVolume3d,
+        &'static GlobalTransform,
+        &'static InheritedVisibility,
+    )>,
     surfaces: SurfaceExtraction<FogVolume3d>,
     pub views: HashMap<RenderViewId, FogView>,
     volume_candidates: Vec<Candidate>,
@@ -109,10 +114,10 @@ impl GpuNoise {
     }
 }
 
-pub(super) fn has_demand(world: &World) -> bool {
-    let has_layers = |entity| world.get::<RenderLayers>(entity) != Some(&RenderLayers::NONE);
-    let global = QueryState::<FogQuery>::try_new(world).is_some_and(|query| {
-        query.iter_manual(world).any(|(entity, fog)| {
+impl FogExtraction {
+    pub(super) fn has_demand(&mut self, world: &World) -> bool {
+        let has_layers = |entity| world.get::<RenderLayers>(entity) != Some(&RenderLayers::NONE);
+        let global = self.global.iter(world).any(|(entity, fog)| {
             let fog = fog.sanitized();
             fog.enabled
                 && has_layers(entity)
@@ -121,15 +126,11 @@ pub(super) fn has_demand(world: &World) -> bool {
                 && world
                     .get::<InheritedVisibility>(entity)
                     .is_none_or(|v| v.get())
-        })
-    });
-    global
-        || QueryState::<(Entity, &FogVolume3d, &GlobalTransform, &InheritedVisibility)>::try_new(
-            world,
-        )
-        .is_some_and(|query| {
-            query
-                .iter_manual(world)
+        });
+        global
+            || self
+                .local
+                .iter(world)
                 .any(|(entity, volume, transform, visible)| {
                     let volume = volume.sanitized();
                     visible.get()
@@ -138,17 +139,10 @@ pub(super) fn has_demand(world: &World) -> bool {
                         && volume.half_extents.min_element() > 0.0
                         && Surface::new(entity, (), transform.affine()).is_some()
                 })
-        })
-}
-
-impl FogExtraction {
+    }
     pub fn capture(&mut self, world: &World, frames: &[&RenderFramePacket]) {
         self.volume_stats = WorldBudgetCount3d::default();
         self.surfaces.capture(world, frames);
-        match &mut self.settings {
-            Some((id, query)) if *id == world.id() => query.update_archetypes(world),
-            slot => *slot = QueryState::try_new(world).map(|query| (world.id(), query)),
-        }
         self.views
             .retain(|id, _| self.surfaces.view_layers.contains_key(id));
 
@@ -157,24 +151,22 @@ impl FogExtraction {
                 continue;
             };
             let layers = visibility.layers();
-            let atmosphere = self.settings.as_ref().and_then(|(_, query)| {
-                query
-                    .iter_manual(world)
-                    .find(|(entity, fog)| {
-                        fog.enabled
-                            && visibility.sees(
-                                *entity,
-                                world
-                                    .get::<RenderLayers>(*entity)
-                                    .copied()
-                                    .unwrap_or(RenderLayers::ALL),
-                            )
-                            && world
-                                .get::<InheritedVisibility>(*entity)
-                                .is_none_or(|visibility| visibility.get())
-                    })
-                    .map(|(_, fog)| fog.sanitized())
-            });
+            let atmosphere = self
+                .settings
+                .first_enabled(world, |entity, fog| {
+                    fog.enabled
+                        && visibility.sees(
+                            entity,
+                            world
+                                .get::<RenderLayers>(entity)
+                                .copied()
+                                .unwrap_or(RenderLayers::ALL),
+                        )
+                        && world
+                            .get::<InheritedVisibility>(entity)
+                            .is_none_or(|visibility| visibility.get())
+                })
+                .map(|(_, fog)| fog.sanitized());
             let mut settings = atmosphere.unwrap_or_else(|| VolumetricFog3d {
                 base_density: 0.0,
                 ..Default::default()
@@ -303,18 +295,16 @@ impl ViewBounds {
             }
             clip
         });
-        // Use the same reverse-Z planes as the light clusters. Froxels share those
-        // clusters, so their sample centers must stay inside the camera depth range.
-        let near_plane = (clip.row(3) - clip.row(2)).as_dvec4();
-        let forward = near_plane.truncate().try_normalize()?;
-        let near = -near_plane.w / near_plane.truncate().dot(forward);
-        let far_plane = clip.row(2).as_dvec4();
-        let far_scale = -far_plane.truncate().dot(forward);
-        let far = if far_scale > 0.0 {
-            far_plane.w / far_scale
-        } else {
-            f64::INFINITY
-        };
+        // An oblique near plane describes visibility, not the camera basis.
+        let forward = mapping
+            .world_to_view_normal_matrix()
+            .map(|basis| -basis.transpose().z_axis)
+            .or_else(|| mapping.ray(Vec2::ZERO).map(|ray| ray.direction()))?
+            .try_normalize()?;
+        let range = world
+            .get::<crate::gpu::CameraDepthRange>(view.camera_entity)
+            .copied()
+            .unwrap_or_else(|| crate::gpu::CameraDepthRange::along(clip, forward));
         // Allow the extreme Halton offsets while culling from the stable view projection.
         let scale = jitter.map_or(0.0, |jitter| jitter.finite_scale().abs());
         let padded = Mat4::from_scale(Vec3::new(
@@ -324,10 +314,10 @@ impl ViewBounds {
         )) * clip;
         Some(Self {
             origin,
-            forward: forward.as_vec3(),
+            forward,
             clip: Frustum::from_clip_matrix(padded)?,
-            near: near as f32,
-            far: far as f32,
+            near: range.near,
+            far: range.far,
         })
     }
 
@@ -398,6 +388,76 @@ mod tests {
     use nara_render_core::{Extent2d, ViewportRect};
     use nara_render_data::CameraProjection;
 
+    #[test]
+    fn oblique_reflections_use_the_camera_axis_for_volume_depth() {
+        let mut world = World::new();
+        let camera = world.spawn_empty().id();
+        let extent = Extent2d::new(128, 128).unwrap();
+        let viewport = ViewportRect::from_extent(extent).unwrap();
+        let rig =
+            crate::WaterPlanarReflectionRig3d::create(&mut world, Vec3::ZERO, Vec3::Y, extent)
+                .unwrap();
+        let pose = Mat4::from_rotation_translation(
+            nara_core::Quat::from_rotation_x(-0.5_f32.atan()),
+            Vec3::new(0., 3., 6.),
+        );
+        for projection in [
+            CameraProjection::Perspective {
+                fov_y: 0.7,
+                near: 0.1,
+                far: None,
+            },
+            CameraProjection::Orthographic {
+                zoom: 1.,
+                height: 6.,
+                near: 0.1,
+                far: 100.,
+            },
+        ] {
+            let main = crate::gpu::test_frame(
+                &world,
+                [(camera, projection.view_mapping(pose, viewport).unwrap())],
+            );
+            let reflected = rig
+                .prepare_reflection_view(
+                    &mut world,
+                    &main.views()[0],
+                    nara_render_core::RenderFrameSourceGeneration::try_acquire().unwrap(),
+                    0,
+                )
+                .unwrap();
+            let view = &reflected.view;
+            let mapping = view.mapping_3d().unwrap();
+            let bounds = ViewBounds::new(&world, view, mapping, None).unwrap();
+            let forward = -reflected.world_from_camera.z_axis.truncate();
+            assert!(bounds.forward.abs_diff_eq(forward, 1e-5));
+            assert!((bounds.near - 0.1).abs() < 1e-4);
+            match projection {
+                CameraProjection::Orthographic { .. } => assert!((bounds.far - 100.).abs() < 1e-3),
+                _ => assert_eq!(bounds.far, f32::INFINITY),
+            }
+            let point = reflected.world_from_camera.w_axis.truncate() + forward * 20.;
+            assert!(((point - bounds.origin).dot(bounds.forward) - 20.).abs() < 1e-4);
+            let local = world
+                .spawn((
+                    FogVolume3d {
+                        density: 0.3,
+                        ..Default::default()
+                    },
+                    GlobalTransform::from(nara_scene::spatial::Transform::from_translation(point)),
+                    InheritedVisibility::VISIBLE,
+                ))
+                .id();
+            let frame = crate::gpu::test_frame(&world, [(view.camera_entity, mapping)]);
+            let mut extraction = FogExtraction::default();
+            extraction.capture(&world, &[&frame]);
+            assert_eq!(
+                extraction.views[&frame.views()[0].id].volumes[0].entity,
+                local
+            );
+            world.despawn(local);
+        }
+    }
     #[test]
     fn excluded_local_and_global_media_never_enter_selection() {
         use nara_render_data_3d::CameraEntityExclusions3d;

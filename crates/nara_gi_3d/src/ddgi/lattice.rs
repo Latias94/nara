@@ -55,6 +55,11 @@ pub(super) struct LatticeUniform {
 }
 
 impl LatticeUniform {
+    // Spare integer lanes preserve the stock/RT layout and exact frame bits.
+    pub(super) fn set_tracing(&mut self, mask: u8, frame: u32) {
+        self.scroll[3] = i32::from(mask);
+        self.shift[3] = frame as i32;
+    }
     pub(super) fn set_adaptive_strength(&mut self, strength: f32) {
         self.blending[2] = strength;
     }
@@ -77,6 +82,15 @@ impl State {
         previous: Option<Self>,
         hysteresis: f32,
     ) -> (Self, LatticeUniform) {
+        let (absolute_origin, anchor, eye, previous) =
+            if absolute_origin.into_iter().all(f64::is_finite)
+                && eye.is_finite()
+                && anchor.is_finite()
+            {
+                (absolute_origin, anchor, eye, previous)
+            } else {
+                ([0.; 3], Vec3::ZERO, Vec3::ZERO, None)
+            };
         let anchor = anchor.to_array();
         let eye = eye.to_array();
         let counts = layout.cascade.counts.to_array();
@@ -95,18 +109,10 @@ impl State {
                 first[i].saturating_sub(state.first[i]).clamp(-limit, limit) as i32
             })
         });
-        let warmup = if shift == [0; 3] {
-            previous.map_or(0, |state| (state.warmup + 1).min(WARMUP_FRAMES))
-        } else {
-            0
-        };
+        // Entering cells bypass history independently. Scrolling should not age retained cells backwards.
+        let warmup = previous.map_or(0, |state| (state.warmup + 1).min(WARMUP_FRAMES));
         let phase = previous.map_or(0, |state| (state.phase + 1) % 4);
-        let blend = if warmup < WARMUP_FRAMES {
-            // Every probe is refreshed at least three times before steady-state blending.
-            hysteresis.min(0.45 * warmup as f32 / (WARMUP_FRAMES - 1) as f32)
-        } else {
-            hysteresis
-        };
+        let blend = hysteresis * (warmup as f32 / WARMUP_FRAMES as f32);
         let uniform = LatticeUniform {
             first_probe_spacing: [
                 (first[0] as f64 * spacing_f64 - absolute_anchor[0]) as f32,
@@ -152,6 +158,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn invalid_coordinates_reset_history_and_keep_probe_positions_finite() {
+        let layout = Layout::pair(DdgiVolume3d::default())[0];
+        let previous = State::advance(layout, [0.; 3], Vec3::ZERO, Vec3::ZERO, None, 0.9).0;
+        for (origin, eye) in [
+            ([f64::NAN; 3], Vec3::ZERO),
+            ([0.; 3], Vec3::splat(f32::INFINITY)),
+        ] {
+            let (state, uniform) =
+                State::advance(layout, origin, Vec3::ZERO, eye, Some(previous), 0.9);
+            assert_eq!(state.warmup, 0);
+            assert_eq!(uniform.oct_phase_valid[3], 0);
+            assert!(uniform.first_probe_spacing.into_iter().all(f32::is_finite));
+        }
+    }
+    #[test]
     fn sanitized_lattices_strictly_enclose_the_eye() {
         for count in [0, 2, 3, 4, 5, 16] {
             let volume = DdgiVolume3d {
@@ -192,6 +213,7 @@ mod tests {
                 volume.hysteresis,
             );
             assert_eq!(initial.oct_phase_valid[3], 0);
+            let mut previous_blend = 0.;
             for frame in 1..=WARMUP_FRAMES {
                 let (next, uniform) = State::advance(
                     layout,
@@ -201,6 +223,14 @@ mod tests {
                     Some(state),
                     volume.hysteresis,
                 );
+                assert!(
+                    (uniform.blending[0]
+                        - previous_blend
+                        - volume.hysteresis / WARMUP_FRAMES as f32)
+                        .abs()
+                        < 1e-6
+                );
+                previous_blend = uniform.blending[0];
                 assert_eq!(next.warmup, frame);
                 assert_eq!(next.phase, frame % 4);
                 assert_eq!(
@@ -225,7 +255,10 @@ mod tests {
             let (shifted, uniform) =
                 State::advance(layout, rebased, moved, moved, Some(same), volume.hysteresis);
             assert_eq!(uniform.shift, [1, 0, 0, 0]);
-            assert_eq!(shifted.warmup, 0);
+            assert_eq!(shifted.warmup, WARMUP_FRAMES);
+            assert_eq!(uniform.blending[0], volume.hysteresis);
+            let (reset, _) = State::advance(layout, rebased, moved, moved, None, volume.hysteresis);
+            assert_eq!(reset.warmup, 0);
             assert_eq!(uniform.oct_phase_valid[3], 1);
         }
     }

@@ -1,4 +1,4 @@
-use super::super::{FoliageFeature3d, FoliageSettings3d, effective_distance};
+use super::super::super::{FoliageFeature3d, FoliageSettings3d, effective_distance};
 use super::*;
 use nara_core::camera::rh::proj::directx;
 use nara_render_3d::RenderFeature3d;
@@ -7,7 +7,7 @@ use nara_render_3d::RenderFeature3d;
 fn perspective_grid_covers_the_padded_frustum_with_half_the_threads_or_less() {
     let axes = [Vec3::X, Vec3::Z];
     let distance = 85.0;
-    let padding = super::super::blade_reach(&FoliageSettings3d::default()) + 0.6;
+    let padding = super::super::super::blade_reach(&FoliageSettings3d::default()) + 0.6;
     let axis =
         |range: [f32; 2]| GridAxis::new(0.0, 0.0, 200.0, 0.30, range.map(f64::from)).unwrap();
     let full = axis([-distance, distance]).count;
@@ -398,4 +398,67 @@ fn two_patches_share_validated_material_until_terrain_publication() {
         .settings
         .slope_start = 0.35;
     assert!(!Arc::ptr_eq(&first, &capture(&mut feature, &world)));
+}
+
+#[test]
+fn linked_terrain_resolves_transform_height_and_origin_per_camera() {
+    use nara_ecs::World;
+    use nara_render_3d::ViewVisibility;
+    use nara_render_data::RenderLayers;
+    use nara_render_data_3d::CameraEntityExclusions3d;
+    use nara_scene::spatial::{GlobalTransform, InheritedVisibility, OriginExempt, Transform};
+    let mut world = World::new();
+    let local = Arc::new(crate::Heightfield3dAsset::flat(3, 3, Vec2::ONE, 1.).unwrap());
+    let linked = Arc::new(crate::Heightfield3dAsset::flat(3, 3, Vec2::ONE, 3.).unwrap());
+    let mut terrain = crate::Terrain3d::new(linked.clone());
+    terrain.settings.render_layers = RenderLayers::layer(3);
+    let terrain = world
+        .spawn((
+            terrain,
+            GlobalTransform::from(Transform::from_xyz(10., 0., 0.)),
+            InheritedVisibility::VISIBLE,
+            OriginExempt,
+        ))
+        .id();
+    let mut field = FoliageField3d::new(local.clone());
+    field.terrain = Some(terrain);
+    world.spawn((
+        field,
+        GlobalTransform::IDENTITY,
+        InheritedVisibility::VISIBLE,
+    ));
+    let visible = world.spawn_empty().id();
+    let excluded = world
+        .spawn(CameraEntityExclusions3d([terrain].into_iter().collect()))
+        .id();
+    let frame = crate::gpu::test_frame(
+        &world,
+        [(
+            visible,
+            nara_core::ViewMapping3d::new(Mat4::IDENTITY).unwrap(),
+        )],
+    );
+    let mut feature = FoliageFeature3d::default();
+    feature.inspect_demand(&world, &[&frame]);
+    let field = &feature.fields[0];
+    let both = RenderLayers::DEFAULT.with(3);
+    for (camera, layers, expected) in [
+        (visible, both, true),
+        (visible, RenderLayers::DEFAULT, false),
+        (excluded, both, false),
+    ] {
+        let mask = ViewVisibility::with_layers(&world, camera, layers);
+        let resolved = field.resolve(&mask);
+        assert_eq!(resolved.surface.origin_exempt, expected);
+        assert_eq!(resolved.terrain.is_some(), expected);
+        let center = resolved.bounds().unwrap().center();
+        assert_eq!(
+            center,
+            if expected {
+                Vec3::new(10., 3., 0.)
+            } else {
+                Vec3::Y
+            }
+        );
+    }
 }

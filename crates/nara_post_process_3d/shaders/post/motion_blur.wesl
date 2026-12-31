@@ -1,7 +1,12 @@
 import package::post::camera_inputs::{aux_at, camera, depth_at, jittered_raster_pixel, linear_depth, scene_at, scratch};
+import package::post::finite::finite_pair;
+import package::post::sanitize::sanitize_post_color;
 
 fn screen_motion(pixel: vec2i) -> vec2f {
-    let velocity = aux_at(jittered_raster_pixel(pixel, camera.extra.yz)).xy * camera.viewport.zw * camera.parameters.x;
+    let motion = aux_at(jittered_raster_pixel(pixel, camera.extra.yz)).xy;
+    if !finite_pair(motion) { return vec2f(0.0); }
+    let velocity = motion * camera.viewport.zw * camera.parameters.x;
+    if !finite_pair(velocity) { return vec2f(0.0); }
     let speed = length(velocity);
     if !(speed >= max(camera.parameters.w, 1e-5)) {
         return vec2f(0.0);
@@ -34,6 +39,7 @@ fn neighborhood_motion(pixel: vec2i) -> vec2f {
     for (var y = max(0, tile.y - 1); y <= min(last.y, tile.y + 1); y++) {
         for (var x = max(0, tile.x - 1); x <= min(last.x, tile.x + 1); x++) {
             let velocity = textureLoad(scratch, vec2i(x, y), 0).xy;
+            if !finite_pair(velocity) { continue; }
             if dot(velocity, velocity) > dot(fastest, fastest) {
                 fastest = velocity;
             }
@@ -79,5 +85,7 @@ fn blur_motion(position: vec2f) -> vec4f {
     }
     // Moving foreground can spread onto a stationary surface behind it. Background
     // taps lack the velocity to cover a moving foreground pixel and are rejected.
-    return mix(center, color / max(weight, 1e-5), clamp(weight / f32(count), 0.0, 1.0));
+    // The weighted sum already includes coverage. Avoid dividing by tiny weights.
+    let coverage = saturate(weight / f32(count));
+    return sanitize_post_color(center * (1.0 - coverage) + color / f32(count), 0.0);
 }

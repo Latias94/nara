@@ -159,6 +159,8 @@ pub use nara_render_data_3d::{
 };
 #[cfg(feature = "wgpu")]
 pub use nara_scene::components::MeshColliderMode;
+#[cfg(feature = "runtime")]
+pub use nara_scene::spatial::is_origin_exempt;
 #[cfg(feature = "wgpu")]
 pub use plugin::{
     Render3dCorePlugin, Render3dPlugins, SELECTION_OUTLINE_3D_PASS_ID, selection_outline_3d,

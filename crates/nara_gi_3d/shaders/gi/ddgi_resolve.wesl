@@ -1,4 +1,5 @@
 import package::gi::lattice::{Lattice, oct_uv, tile_origin, wrap_index};
+import package::gi::numeric::{finite, radiance_rgb};
 import package::gi::screen::{ScreenCamera, depth_at, facing_normal, on_screen, unproject};
 
 struct Coverage {
@@ -90,13 +91,19 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
         textureStore(indirect, pixel, vec4f(0.0, 0.0, 0.0, 1.0));
         return;
     }
-    let screen = textureLoad(screen_indirect, min(pixel, vec2i(textureDimensions(screen_indirect)) - 1), 0);
+    let raw = textureLoad(screen_indirect, min(pixel, vec2i(textureDimensions(screen_indirect)) - 1), 0);
+    let screen = vec4f(radiance_rgb(raw.rgb), saturate(select(1.0, raw.a, finite(raw.a))));
     let point = unproject(view.camera, pixel, z);
     var probes = vec3f(0.0);
     if view.settings.z > 0.0 {
         let normal = facing_normal(view.camera, resolved_depth, pixel, z, point);
         if any(normal != vec3f(0.0)) {
-            let toward_eye = select(-view.camera.forward.xyz, normalize(view.camera.eye.xyz - point), view.camera.eye.w != 0.0);
+            let to_eye = view.camera.eye.xyz - point;
+            let eye_distance = length(to_eye);
+            var toward_eye = -view.camera.forward.xyz;
+            if view.camera.eye.w != 0.0 && finite(eye_distance) && eye_distance > 1e-6 {
+                toward_eye = to_eye / eye_distance;
+            }
             let biased = point + normal * view.settings.x + toward_eye * view.settings.y;
             let fine = cascade(view.near, near_irradiance, near_distance, biased, normal);
             if fine.a >= 0.9999 {
@@ -130,6 +137,5 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     } else if view.settings.z == 0.0 && !environment_at(point) {
         result = vec4f(max(screen.rgb, vec3f(view.environment.info.z)), screen.a);
     }
-    let rgb = clamp(select(vec3f(0.0), result.rgb, result.rgb == result.rgb), vec3f(0.0), vec3f(65504.0));
-    textureStore(indirect, pixel, vec4f(rgb, result.a));
+    textureStore(indirect, pixel, vec4f(radiance_rgb(result.rgb), result.a));
 }

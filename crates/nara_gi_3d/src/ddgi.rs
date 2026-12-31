@@ -1,6 +1,7 @@
 use nara_render_core::gpu::{ViewResourceMap, ViewTarget, ray_tracing::ActiveRtScene};
 use std::collections::HashMap;
 
+use crate::tracing::{TracePipeline, ray_mask};
 use bytemuck::{Pod, Zeroable};
 use nara_core::{Mat4, Vec3};
 use nara_ecs::{Entity, World};
@@ -13,7 +14,7 @@ use nara_render_core::{
     ExtractedView, RenderFramePacket, RenderPresentationStamp, RenderTarget, RenderViewId,
     gpu::{GpuAllocationId, GraphResourceKey, PooledTextureDescriptor, ViewGraph, WgpuRenderError},
 };
-use nara_render_data::RenderLayers;
+use nara_render_data_3d::ViewVisibility;
 
 use crate::{
     DdgiVolume3d, GiDebugViewMode, compute_entry, sampled,
@@ -81,6 +82,7 @@ type ViewKey = (RenderTarget, RenderViewId);
 #[derive(Default)]
 pub(super) struct DiffuseProbes {
     ambient_only: bool,
+    world: Option<nara_ecs::bevy_ecs::world::WorldId>,
     settings: HashMap<RenderViewId, ViewSettings>,
     scene: Option<ActiveRtScene>,
     status: Option<DdgiRuntimeStatus>,
@@ -101,7 +103,7 @@ impl DiffuseProbes {
 
 struct ViewSettings {
     volume: DdgiVolume3d,
-    layers: RenderLayers,
+    visibility: ViewVisibility,
     mode: GiDebugViewMode,
     environment: Environment,
 }
@@ -123,23 +125,27 @@ impl ViewSettings {
 }
 
 struct Committed {
-    hardware: bool,
+    backend: DdgiTracingBackend,
     mode: GiDebugViewMode,
     camera: Entity,
     stamp: RenderPresentationStamp,
     states: [State; 2],
 }
 
-struct ProbePipelines {
-    update_rt: Option<tracing::HardwareUpdate>,
-    update: wgpu::ComputePipeline,
+impl Committed {
+    fn hardware(&self) -> bool {
+        matches!(self.backend, DdgiTracingBackend::HardwareRayQuery { .. })
+    }
 }
 struct ResolveGpu {
     update_admitted: bool,
-    probes: Option<ProbePipelines>,
+    probes: Option<TracePipeline>,
     resolve: wgpu::ComputePipeline,
     sampler: wgpu::Sampler,
-    neutral: wgpu::TextureView,
+    neutral: (
+        nara_render_core::gpu::MeteredAllocation<wgpu::Texture>,
+        wgpu::TextureView,
+    ),
 }
 
 #[repr(C)]
@@ -165,6 +171,21 @@ struct Resolve {
     environment: Coverage,
 }
 
+impl DiffuseProbes {
+    fn bind_world(&mut self, world: &World) {
+        if self
+            .world
+            .replace(world.id())
+            .is_some_and(|id| id != world.id())
+        {
+            self.committed.clear();
+            self.gpu_views.clear();
+            if let Some(tracing) = self.gpu.as_mut().and_then(|gpu| gpu.probes.as_mut()) {
+                tracing.prune(None);
+            }
+        }
+    }
+}
 impl RenderFeature3d for DiffuseProbes {
     fn descriptor(&self) -> FeatureDescriptor {
         FeatureDescriptor {
@@ -184,7 +205,7 @@ impl RenderFeature3d for DiffuseProbes {
     }
 
     fn extract(&mut self, world: &World, frames: &[&RenderFramePacket]) {
-        self.scene = world.get_resource::<ActiveRtScene>().cloned();
+        self.bind_world(world);
         self.status = world.get_resource::<DdgiRuntimeStatus>().cloned();
         self.settings.clear();
         self.settings.extend(
@@ -215,22 +236,32 @@ impl RenderFeature3d for DiffuseProbes {
                     if (volume.enabled && volume.intensity > 0.) == self.ambient_only {
                         return None;
                     }
-                    let layers = RenderLayers::from_mask(view.view_layers);
+                    let visibility = ViewVisibility::capture(world, view);
                     Some((
                         view.id,
                         ViewSettings {
                             volume,
-                            layers,
                             mode,
-                            environment: Environment::capture(world, view.camera_entity, layers),
+                            environment: Environment::capture(
+                                world,
+                                view.camera_entity,
+                                &visibility,
+                            ),
+                            visibility,
                         },
                     ))
                 }),
         );
-        self.influences.capture(
-            world,
-            self.settings.values().any(ViewSettings::probes_active),
-        );
+        let active = self.settings.values().any(ViewSettings::probes_active);
+        self.scene = if active {
+            world.get_resource::<ActiveRtScene>().cloned()
+        } else {
+            None
+        };
+        if let Some(tracing) = self.gpu.as_mut().and_then(|gpu| gpu.probes.as_mut()) {
+            tracing.prune(self.scene.as_ref());
+        }
+        self.influences.capture(world, active);
     }
 
     fn begin_frame_extraction(
@@ -239,6 +270,7 @@ impl RenderFeature3d for DiffuseProbes {
         frames: &[&RenderFramePacket],
         complete: bool,
     ) {
+        self.bind_world(world);
         let targets = world.get_resource::<nara_render_core::RenderImageTargets>();
         let retained = |target| targets.is_some_and(|targets| targets.is_retained_target(target));
         self.gpu_views.begin_retaining(
@@ -276,8 +308,9 @@ impl RenderFeature3d for DiffuseProbes {
     }
 
     fn declare_history(&self, view: &ExtractedView, graph: &mut ViewGraph<'_>) {
-        let settings = &self.settings[&view.id];
-        if settings.probes_active() && self.gpu.as_ref().is_none_or(|gpu| gpu.update_admitted) {
+        if let Some(settings) = self.settings.get(&view.id).filter(|s| s.probes_active())
+            && self.gpu.as_ref().is_none_or(|gpu| gpu.update_admitted)
+        {
             graph.history_textures(textures(settings.volume), true);
         }
     }
@@ -290,11 +323,23 @@ impl RenderFeature3d for DiffuseProbes {
         let view = board.attachments().clone();
         let (output, output_id) = board.write(Render3dShared::SCREEN_INDIRECT)?;
         let output = (output, Some(output_id));
-        let settings = &self.settings[&view.view.id];
-        let (volume, layers, mode) = (settings.volume, settings.layers, settings.mode);
+        if self.gpu_views.bind_epoch(gpu.epoch) {
+            self.gpu = None;
+        }
+        self.committed.bind_epoch(gpu.epoch);
+        let settings = self
+            .settings
+            .get(&view.view.id)
+            .ok_or(WgpuRenderError::InvalidTarget("missing DDGI settings"))?;
+        let (volume, mode) = (settings.volume, settings.mode);
+        let offset = if view.camera_origin_exempt {
+            [0.; 3]
+        } else {
+            view.temporal.world_origin_offset
+        };
         let coverage = settings.environment.pack(
             view.raster_origin(),
-            view.temporal.world_origin_offset,
+            offset,
             view.lighting.ambient_color.to_vec3(),
         );
         let key = (view.temporal.target, view.view.id);
@@ -345,14 +390,15 @@ impl RenderFeature3d for DiffuseProbes {
                         },
                         None,
                     )?;
-                    let texture = texture.get(gpu.gpu_context().epoch())?;
+                    let handle = texture.get(gpu.epoch)?;
                     gpu.uploads().write_texture(
-                        texture.as_image_copy(),
+                        handle.as_image_copy(),
                         bytemuck::bytes_of(&[0u16, 0, 0, 0x3c00]),
                         Default::default(),
-                        texture.size(),
+                        handle.size(),
                     );
-                    texture.create_view(&Default::default())
+                    let view = handle.create_view(&Default::default());
+                    (texture, view)
                 },
             });
         }
@@ -370,7 +416,9 @@ impl RenderFeature3d for DiffuseProbes {
         )?;
         let requests = textures(volume)
             .map(|(slot, descriptor)| (slot, descriptor, view.temporal.reset_lighting));
-        let neutral = (&pipelines.neutral, None);
+        resources.recording_stamp = stamp;
+        pipelines.neutral.0.get(gpu.epoch)?;
+        let neutral = (&pipelines.neutral.1, Some(pipelines.neutral.0.id()));
         let fallback = (
             [LatticeUniform::zeroed(); 2],
             settings.resolve_settings(false),
@@ -409,15 +457,17 @@ impl RenderFeature3d for DiffuseProbes {
             }
             Err(error) => return Err(error),
         };
-        let updates = pipelines.probes.get_or_insert_with(|| ProbePipelines {
-            update_rt: None,
-            update: super::compute_pipeline(
-                gpu.device(),
-                gpu.pipeline_cache(),
-                UPDATE,
-                shader::DDGI_UPDATE(),
-                &UPDATE_ENTRIES,
-            ),
+        let updates = pipelines.probes.get_or_insert_with(|| {
+            TracePipeline::new(
+                super::compute_pipeline(
+                    gpu.device(),
+                    gpu.pipeline_cache(),
+                    UPDATE,
+                    shader::DDGI_UPDATE(),
+                    &UPDATE_ENTRIES,
+                ),
+                shader::DDGI_UPDATE_MAIN_WORKGROUP_SIZE,
+            )
         });
         if resources.probes.is_none() {
             resources.probes = Some(resources::ProbeUpdateGpu::new(gpu)?);
@@ -427,18 +477,32 @@ impl RenderFeature3d for DiffuseProbes {
             .as_mut()
             .ok_or(WgpuRenderError::Capacity("DDGI probe buffers"))?;
         let current = current.each_ref().map(|(view, id)| (view, *id));
-        let tracing = tracing::select(
+        let tracing = updates.select(
             gpu.gpu_context(),
             self.scene.as_ref(),
-            &updates.update,
-            &mut updates.update_rt,
+            #[cfg(not(target_family = "wasm"))]
+            crate::tracing::RayQuery {
+                label: "nara_3d_ddgi_update_rt",
+                source: shader::DDGI_UPDATE_RT,
+                inputs: &UPDATE_ENTRIES,
+                scene: &nara_render_core::gpu::ray_tracing::scene_layout_entries(),
+                workgroup: shader::DDGI_UPDATE_RT_MAIN_WORKGROUP_SIZE,
+                shared_bytes: UPDATE_SHARED_BYTES,
+            },
         );
+        let backend = match tracing.backend {
+            Ok((instance_count, blas_count)) => DdgiTracingBackend::HardwareRayQuery {
+                instance_count,
+                blas_count,
+            },
+            Err(reason) => DdgiTracingBackend::ScreenAndProxyFallback { reason },
+        };
         let hardware = tracing.scene.is_some();
         // Diagnostic colors must never enter the next lit frame's radiance history.
         let previous_mode = self
             .committed
             .get(&key)
-            .filter(|sample| sample.hardware == hardware)
+            .filter(|sample| sample.hardware() == hardware)
             .map(|sample| sample.mode);
         let history = if mode != GiDebugViewMode::Off || previous_mode != Some(mode) {
             Ok(None)
@@ -460,7 +524,11 @@ impl RenderFeature3d for DiffuseProbes {
         } else {
             view.eye.truncate()
         };
-        probes.write_influences(gpu, self.influences.pack(volume, layers, origin, eye));
+        probes.write_influences(
+            gpu,
+            self.influences
+                .pack(volume, &settings.visibility, origin, eye),
+        )?;
         // Each diagnostic representation starts with freshly seeded toroidal slots.
         let committed = self
             .committed
@@ -468,7 +536,7 @@ impl RenderFeature3d for DiffuseProbes {
             .filter(|sample| {
                 sample.camera == view.view.camera_entity
                     && sample.mode == mode
-                    && sample.hardware == hardware
+                    && sample.hardware() == hardware
             })
             .map(|sample| &sample.states);
         let pairs = std::array::from_fn::<_, 2, _>(|index| {
@@ -477,48 +545,52 @@ impl RenderFeature3d for DiffuseProbes {
                 .all(Option::is_some);
             State::advance(
                 layouts[index],
-                view.temporal.world_origin_offset,
+                offset,
                 origin,
                 eye,
-                committed.filter(|_| valid).map(|states| states[index]),
+                committed
+                    .filter(|_| valid && !view.temporal.reset_lighting)
+                    .map(|states| states[index]),
                 volume.hysteresis,
             )
         });
-        for (index, (_, mut lattice)) in pairs.into_iter().enumerate() {
+        let depth = view.opaque_depth.ok_or(WgpuRenderError::InvalidTarget(
+            "DDGI requires resolved depth",
+        ))?;
+        let [radiance, previous_depth] = scene_history
+            .as_ref()
+            .map(|textures| textures.each_ref().map(|(tex, id)| (tex, *id)))
+            .unwrap_or([neutral; 2]);
+        let cascades = std::array::from_fn(|index| {
+            let mut lattice = pairs[index].1;
             lattice.set_adaptive_strength(volume.adaptive_hysteresis_strength);
+            lattice.set_tracing(
+                ray_mask(settings.visibility.layers.bits()),
+                view.temporal.frame_index,
+            );
             let maps = index * 2;
-            let input = [
-                previous[maps]
+            let history = |i: usize| {
+                previous[i]
                     .as_ref()
-                    .map_or(neutral, |(view, id)| (view, Some(*id))),
-                previous[maps + 1]
-                    .as_ref()
-                    .map_or(neutral, |(view, id)| (view, Some(*id))),
-                current[maps],
-                current[maps + 1],
-            ];
-            update(
-                gpu,
-                &tracing,
-                &pipelines.neutral,
-                probes,
-                &view,
-                UpdateDispatch {
-                    cascade: index,
-                    mode,
-                    lattice,
-                    maps: input,
-                    scene: scene_history
-                        .as_ref()
-                        .map(|inputs| inputs.each_ref().map(|(view, id)| (view, *id))),
-                    counts: layouts[index].cascade.counts.to_array(),
-                },
-            )?;
-            gpu.mark_history_written(view.view.id, requests[maps].0);
-            gpu.mark_history_written(view.view.id, requests[maps + 1].0);
-        }
-        if let Some(status) = &self.status {
-            status.publish(tracing.backend);
+                    .map_or(neutral, |(tex, id)| (tex, Some(*id)))
+            };
+            resources::CascadeDispatch {
+                uniform: update_uniform(&view, lattice, mode, hardware, scene_history.is_some()),
+                textures: [
+                    history(maps),
+                    history(maps + 1),
+                    current[maps],
+                    current[maps + 1],
+                    (depth, view.opaque_depth_residency),
+                    radiance,
+                    previous_depth,
+                ],
+                counts: layouts[index].cascade.counts.to_array(),
+            }
+        });
+        probes.update(gpu, &tracing, cascades)?;
+        for (slot, ..) in requests {
+            gpu.mark_history_written(view.view.id, slot);
         }
         resolve(
             gpu,
@@ -538,7 +610,7 @@ impl RenderFeature3d for DiffuseProbes {
             stamp,
             |_| false,
             || Committed {
-                hardware,
+                backend,
                 mode,
                 camera,
                 stamp,
@@ -557,19 +629,33 @@ impl RenderFeature3d for DiffuseProbes {
         {
             let target = frame.temporal_target();
             let stamp = frame.presentation_stamp();
+            if let Some(status) = &self.status
+                && let Some(sample) = frame
+                    .views()
+                    .iter()
+                    .rev()
+                    .filter_map(|v| self.committed.get(&(target, v.id)))
+                    .find(|v| v.stamp == stamp)
+            {
+                status.publish(sample.backend);
+            }
             self.committed
                 .retain(|&(resident, _), sample| resident != target || sample.stamp == stamp);
             self.gpu_views.retain(|&(resident, id), view| {
                 if resident != target {
                     return true;
                 }
+                if view.recording_stamp != stamp || !self.settings.contains_key(&id) {
+                    return false;
+                }
                 view.stamp = stamp;
-                self.settings.contains_key(&id) && frame.views().iter().any(|v| v.id == id)
+                true
             });
         }
     }
 
     fn finish_frame_extraction(&mut self, submitted: bool) {
+        self.scene = None;
         self.gpu_views.finish_retirements(submitted);
         self.committed.finish_retirements(submitted);
     }
@@ -666,7 +752,7 @@ fn committed_probes_prune_destroyed_cameras_across_image_targets() {
             frame.presentation_stamp(),
             |_| false,
             || Committed {
-                hardware: false,
+                backend: DdgiTracingBackend::ScreenAndProxyFallback { reason: "test" },
                 mode: GiDebugViewMode::Off,
                 camera,
                 stamp: frame.presentation_stamp(),
@@ -683,7 +769,7 @@ fn committed_probes_prune_destroyed_cameras_across_image_targets() {
             frame.presentation_stamp(),
             |_| false,
             || Committed {
-                hardware: false,
+                backend: DdgiTracingBackend::ScreenAndProxyFallback { reason: "test" },
                 mode: GiDebugViewMode::Off,
                 camera,
                 stamp: frame.presentation_stamp(),
@@ -705,82 +791,55 @@ fn committed_probes_prune_destroyed_cameras_across_image_targets() {
     }
 }
 
-struct UpdateDispatch<'a> {
-    cascade: usize,
-    mode: GiDebugViewMode,
-    lattice: LatticeUniform,
-    maps: [TextureBinding<'a>; 4],
-    scene: Option<[TextureBinding<'a>; 2]>,
-    counts: [u32; 3],
+fn radiance(rgb: Vec3) -> Vec3 {
+    rgb.map(|v| {
+        if v.is_finite() {
+            v.clamp(0., nara_core::MAX_HALF_FLOAT)
+        } else {
+            0.
+        }
+    })
 }
 
-fn update(
-    gpu: &mut RenderFeature3dPrepare<'_, '_>,
-    tracing: &tracing::UpdatePipeline<'_>,
-    neutral: &wgpu::TextureView,
-    resources: &mut resources::ProbeUpdateGpu,
+fn update_uniform(
     view: &RenderFeature3dView<'_>,
-    UpdateDispatch {
-        cascade,
-        mode,
-        lattice,
-        maps,
-        scene,
-        counts,
-    }: UpdateDispatch<'_>,
-) -> Result<(), WgpuRenderError> {
-    let depth = view.opaque_depth.ok_or(WgpuRenderError::InvalidTarget(
-        "DDGI requires resolved depth",
-    ))?;
+    lattice: LatticeUniform,
+    mode: GiDebugViewMode,
+    hardware: bool,
+    history: bool,
+) -> Update {
     let delta = (view.raster_origin().as_dvec3() - view.temporal.prev_origin.as_dvec3()).as_vec3();
     let current_to_previous =
         view.prev_raster_relative_world_to_clip * Mat4::from_translation(delta);
     let lighting = view.lighting;
     // Reuse the three padding lanes of the shared lighting ABI for the RT ray origin.
-    let anchor = if tracing.scene.is_some() {
+    let anchor = if hardware {
         view.raster_origin()
     } else {
         Vec3::ZERO
     };
-    let uniform = Update {
+    Update {
         camera: ScreenCamera::new(view),
         lattice,
         current_to_previous: current_to_previous.to_cols_array_2d(),
         sun_direction_history: (-lighting.sun_direction)
-            .extend(f32::from(u8::from(scene.is_some())))
+            .normalize_or_zero()
+            .extend(f32::from(history))
             .to_array(),
-        sun_radiance: lighting
-            .sun_radiance
-            .to_vec3()
-            .min(Vec3::splat(16.0))
+        sun_radiance: radiance(lighting.sun_radiance.to_vec3())
+            .min(Vec3::splat(16.))
             .extend(anchor.x)
             .to_array(),
-        sky_horizon: lighting.sky_horizon.to_vec3().extend(anchor.y).to_array(),
-        sky_zenith: lighting.sky_zenith.to_vec3().extend(anchor.z).to_array(),
-        ambient: lighting
-            .ambient_color
-            .to_vec3()
+        sky_horizon: radiance(lighting.sky_horizon.to_vec3())
+            .extend(anchor.y)
+            .to_array(),
+        sky_zenith: radiance(lighting.sky_zenith.to_vec3())
+            .extend(anchor.z)
+            .to_array(),
+        ambient: radiance(lighting.ambient_color.to_vec3())
             .extend(mode.flag())
             .to_array(),
-    };
-    let [radiance, previous_depth] = scene.unwrap_or([(neutral, None); 2]);
-    resources.update(
-        gpu,
-        tracing,
-        cascade,
-        &uniform,
-        [
-            maps[0],
-            maps[1],
-            maps[2],
-            maps[3],
-            (depth, view.opaque_depth_residency),
-            radiance,
-            previous_depth,
-        ],
-        counts,
-    );
-    Ok(())
+    }
 }
 
 fn resolve(
@@ -812,7 +871,7 @@ fn resolve(
         [
             (depth, view.opaque_depth_residency),
             (
-                view.screen_indirect_ao.unwrap_or(&pipelines.neutral),
+                view.screen_indirect_ao.unwrap_or(&pipelines.neutral.1),
                 view.screen_indirect_ao_residency,
             ),
             maps[0],
@@ -825,9 +884,9 @@ fn resolve(
             [extent.width, extent.height],
             shader::DDGI_RESOLVE_MAIN_WORKGROUP_SIZE,
         ),
-    );
-    Ok(())
+    )
 }
 
 // Two 64-lane vec4 arrays, 256 scratch vectors and a 16-byte aligned dirty flag.
-const UPDATE_SHARED_BYTES: u32 = (2 * 64 + 256 + 1) * 16;
+const MAX_OCT_SIZE: u32 = 16;
+const UPDATE_SHARED_BYTES: u32 = (2 * 64 + MAX_OCT_SIZE * MAX_OCT_SIZE + 1) * 16;

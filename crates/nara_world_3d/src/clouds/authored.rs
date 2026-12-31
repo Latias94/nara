@@ -1,3 +1,5 @@
+#[cfg(test)]
+use nara_render_data::RenderLayers;
 use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
@@ -9,7 +11,7 @@ use nara_core::{Aabb3d, Affine3A, Mat4, Vec2, Vec3};
 use nara_ecs::{Entity, EntityRef, QueryState, World, bevy_ecs::world::WorldId};
 use nara_render_3d::{ProjectedLightMask, RenderFeature3dView};
 use nara_render_core::{RenderFramePacket, RenderViewId};
-use nara_render_data::RenderLayers;
+
 use nara_render_data_3d::{CloudWeatherMap3d, HeroCloudVolume3d};
 use nara_scene::spatial::{GlobalTransform, InheritedVisibility, WorldOriginOffset3d};
 
@@ -78,6 +80,7 @@ pub(super) struct HeroUniform {
 #[derive(Clone, Copy)]
 struct Hero {
     entity: Entity,
+    exempt: bool,
     center: Vec3,
     volume: HeroCloudVolume3d,
 }
@@ -91,13 +94,14 @@ impl Hero {
         volume.silver_lining_boost = finite(volume.silver_lining_boost, 0.0).clamp(0.0, 2.0);
         Self {
             entity,
+            exempt: false,
             center,
             volume,
         }
     }
 
-    fn uniform(self, origin: Vec3, altitude: f32) -> HeroUniform {
-        let center = self.center - origin + Vec3::Y * altitude;
+    fn uniform(self, origin: Vec3) -> HeroUniform {
+        let center = self.center - origin;
         let volume = self.volume;
         HeroUniform {
             center_density: center.extend(volume.density).to_array(),
@@ -109,7 +113,11 @@ impl Hero {
     fn identity(self, origin: WorldOriginOffset3d) -> HeroIdentity {
         HeroIdentity {
             entity: self.entity,
-            center: origin.local_to_world_f64(self.center),
+            center: crate::coordinates::WorldCoordResolver::new(
+                origin.accumulated_offset,
+                self.exempt,
+            )
+            .absolute(self.center),
             volume: self.volume,
         }
     }
@@ -218,7 +226,11 @@ impl AuthoredClouds {
                         && center.is_finite()
                         && volume.radii.is_finite()
                         && volume.radii.min_element() > 0.0)
-                        .then(|| Hero::new(entity.id(), center, *volume))
+                        .then(|| {
+                            let mut hero = Hero::new(entity.id(), center, *volume);
+                            hero.exempt = nara_scene::spatial::is_origin_exempt(world, entity.id());
+                            hero
+                        })
                 }),
         );
     }
@@ -247,7 +259,7 @@ impl AuthoredClouds {
             let Some(mapping) = view.mapping_3d() else {
                 continue;
             };
-            let layers = RenderLayers::from_mask(view.view_layers);
+            let visibility = nara_render_3d::ViewVisibility::capture(world, view);
             let frustum = SurfaceFrustum::new(view);
             let eye = camera_position(world, view).unwrap_or_default().as_dvec3();
             let (clip, clip_origin) = mapping
@@ -261,7 +273,7 @@ impl AuthoredClouds {
                 self.candidates
                     .iter()
                     .copied()
-                    .filter(|hero| layers.intersects(hero.volume.render_layers))
+                    .filter(|hero| visibility.sees(hero.entity, hero.volume.render_layers))
                     .map(|hero| {
                         let radii = hero.volume.radii;
                         let bounds = Aabb3d::new(-radii, radii).expect("sanitized cloud radii");
@@ -274,7 +286,15 @@ impl AuthoredClouds {
                             0.0
                         };
                         let shadow = shadow.map_or(0.0, |projection| {
-                            shadow_contribution(projection, origin.accumulated_offset[1], hero)
+                            shadow_contribution(
+                                projection,
+                                if hero.exempt {
+                                    0.
+                                } else {
+                                    origin.accumulated_offset[1]
+                                },
+                                hero,
+                            )
                         });
                         RankedHero {
                             hero,
@@ -342,14 +362,13 @@ impl AuthoredClouds {
         &self,
         view: RenderViewId,
         origin: Vec3,
-        altitude: f32,
     ) -> ([HeroUniform; MAX_HEROES], u32) {
         self.views
             .get(&view)
             .map_or(([HeroUniform::zeroed(); MAX_HEROES], 0), |selected| {
                 (
                     selected.heroes.map(|hero| {
-                        hero.map_or(HeroUniform::zeroed(), |hero| hero.uniform(origin, altitude))
+                        hero.map_or(HeroUniform::zeroed(), |hero| hero.uniform(origin))
                     }),
                     selected.count as u32,
                 )
@@ -426,6 +445,25 @@ mod tests {
     use nara_render_core::ViewportRect;
     use nara_scene::spatial::Transform;
 
+    #[test]
+    fn rebase_preserves_hero_identity_and_small_relative_offsets() {
+        let mut hero = Hero::new(
+            Entity::PLACEHOLDER,
+            Vec3::new(12., 0.25, 0.),
+            HeroCloudVolume3d::default(),
+        );
+        let mut origin = WorldOriginOffset3d {
+            accumulated_offset: [0., 67108864., 0.],
+            ..Default::default()
+        };
+        let original = hero.identity(origin);
+        assert_eq!(hero.uniform(Vec3::ZERO).center_density[1], 0.25);
+        origin.accumulated_offset[0] += 8.;
+        hero.center.x -= 8.;
+        assert!(hero.identity(origin) == original);
+        hero.exempt = true;
+        assert!(hero.identity(origin) == hero.identity(WorldOriginOffset3d::default()));
+    }
     #[test]
     fn view_and_shadow_contributions_choose_hero_slots_before_entity_tiebreaks() {
         let mut world = World::new();
@@ -506,5 +544,20 @@ mod tests {
         assert!(ids.contains(&caster));
         assert!(!ids.contains(&ranked_ties[MAX_HEROES - 1]));
         assert_eq!(authored.overflow(front), 2);
+        world.entity_mut(frame.views()[0].camera_entity).insert(
+            nara_render_data_3d::CameraEntityExclusions3d(
+                [caster, ranked_ties[0]].into_iter().collect(),
+            ),
+        );
+        authored.extract(&world);
+        authored.select_views(
+            &world,
+            &[&frame],
+            origin,
+            &HashMap::from([(front, projection)]),
+        );
+        assert_eq!(selected(&authored, front), ranked_ties[1..]);
+        assert_eq!(authored.overflow(front), 0);
+        assert!(selected(&authored, back).contains(&caster));
     }
 }

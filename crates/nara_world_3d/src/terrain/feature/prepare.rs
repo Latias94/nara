@@ -75,7 +75,10 @@ fn terrain_accumulation<'a>(
             metadata.cascade_count,
         )));
     }
-    Ok((Some(field), Some(metadata)))
+    let physical = board
+        .get::<crate::surface_accumulation::AccumulationDomain>()
+        .map_or(metadata, |value| &value.0);
+    Ok((Some(field), Some(physical)))
 }
 
 impl TerrainFeature3d {
@@ -131,7 +134,7 @@ impl TerrainFeature3d {
         if self
             .gpu
             .as_ref()
-            .is_none_or(|state| !state.pipeline.resident(key))
+            .is_none_or(|state| !state.pipeline.resident(key.with_lighting(shade)))
         {
             resources::admit(gpu, key, shade)?;
         }
@@ -152,7 +155,7 @@ impl TerrainFeature3d {
         let alignment = gpu.device().limits().min_uniform_buffer_offset_alignment as usize;
         let view_uniform = ViewUniform::new(
             view,
-            view.view_proj,
+            view.raster_relative_world_to_clip,
             board.get::<nara_render_3d::ProjectedLightMask>().copied(),
         );
         for (index, tiles) in surfaces {
@@ -207,45 +210,15 @@ impl TerrainFeature3d {
             scene_lighting,
         ));
         for draw in self.pending.drain(..) {
-            let surface = &self.extraction.surfaces[draw.surface_index];
-            let terrain = &surface.component;
-            let grid = state.grid(
+            let (draw, _) = state.prepare_draw(
                 gpu,
-                ring_resolution(terrain.settings.ring_grid_resolution),
-                terrain.settings.skirt_depth > 0.0,
+                &self.extraction.surfaces[draw.surface_index],
+                &self.heightfield_buffers,
+                draw,
+                &uniforms,
+                (&coverage_view, coverage_id),
             )?;
-            let index_buffer = grid.indices.clone();
-            let total_indices = grid.total_indices;
-            let center_indices = grid.center_indices;
-            let (heights, mut splats) = self.heightfield_buffers.get(gpu, &terrain.heightfield)?;
-            if let Some(source) = &terrain.settings.material_splat {
-                splats = state.material_splat(
-                    gpu,
-                    &self.heightfield_buffers,
-                    surface.entity,
-                    terrain,
-                    source,
-                )?;
-            }
-            let bindings = state.bind(
-                gpu.device(),
-                TerrainBindingKey {
-                    uniforms: uniforms.clone(),
-                    heights,
-                    splats,
-                    textures: draw.textures,
-                    coverage: coverage_view.clone(),
-                    coverage_id,
-                },
-            );
-            self.draws.push(TerrainDraw {
-                bindings,
-                uniform_offset: draw.uniform_offset,
-                index: index_buffer,
-                total_indices,
-                center_indices,
-                quadrants: draw.quadrants,
-            });
+            self.draws.push(draw);
         }
         gpu.record_draw_calls(self.draws.iter().map(|draw| draw.ranges(|_, _| {})).sum());
         Ok(())
@@ -310,7 +283,7 @@ impl TerrainFeature3d {
         let alignment = gpu.device().limits().min_uniform_buffer_offset_alignment as usize;
         let view_uniform = ViewUniform::new(
             view,
-            view.view_proj,
+            view.raster_relative_world_to_clip,
             board.get::<nara_render_3d::ProjectedLightMask>().copied(),
         );
         let append_from = self.local_shadow_bytes.len();
@@ -355,44 +328,16 @@ impl TerrainFeature3d {
         self.local_shadow_pipeline =
             Some(state.pipeline.pipeline(gpu.device(), TERRAIN_LABEL, key));
         for draw in self.pending.drain(..) {
-            let surface = &self.extraction.surfaces[draw.surface_index];
-            let terrain = &surface.component;
-            let grid = state.grid(
+            let (draw, key) = state.prepare_draw(
                 gpu,
-                ring_resolution(terrain.settings.ring_grid_resolution),
-                terrain.settings.skirt_depth > 0.0,
+                &self.extraction.surfaces[draw.surface_index],
+                &self.heightfield_buffers,
+                draw,
+                &uniforms,
+                (&coverage_view, coverage_id),
             )?;
-            let index_buffer = grid.indices.clone();
-            let total_indices = grid.total_indices;
-            let center_indices = grid.center_indices;
-            let (heights, mut splats) = self.heightfield_buffers.get(gpu, &terrain.heightfield)?;
-            if let Some(source) = &terrain.settings.material_splat {
-                splats = state.material_splat(
-                    gpu,
-                    &self.heightfield_buffers,
-                    surface.entity,
-                    terrain,
-                    source,
-                )?;
-            }
-            let binding_key = TerrainBindingKey {
-                uniforms: uniforms.clone(),
-                heights,
-                splats,
-                textures: draw.textures,
-                coverage: coverage_view.clone(),
-                coverage_id,
-            };
-            let bindings = state.bind(gpu.device(), binding_key.clone());
-            self.local_shadow_keys.push(binding_key);
-            self.local_shadow_draws.push(TerrainDraw {
-                bindings,
-                uniform_offset: draw.uniform_offset,
-                index: index_buffer,
-                total_indices,
-                center_indices,
-                quadrants: draw.quadrants,
-            });
+            self.local_shadow_keys.push(key);
+            self.local_shadow_draws.push(draw);
         }
         let draw_end = self.local_shadow_draws.len();
         gpu.record_draw_calls(
@@ -403,5 +348,52 @@ impl TerrainFeature3d {
         );
         self.local_shadow_tiles.push(draw_start..draw_end);
         Ok(())
+    }
+}
+
+impl TerrainGpu {
+    fn prepare_draw(
+        &mut self,
+        gpu: &mut RenderFeature3dPrepare<'_, '_>,
+        surface: &crate::gpu::Surface<Arc<Terrain3d>>,
+        heightfields: &SharedHeightfieldBuffers,
+        draw: PendingDraw,
+        uniforms: &wgpu::Buffer,
+        (coverage_view, coverage_id): (&wgpu::TextureView, Option<GpuAllocationId>),
+    ) -> Result<(TerrainDraw, TerrainBindingKey), WgpuRenderError> {
+        let terrain = &surface.component;
+        let grid = self.grid(
+            gpu,
+            ring_resolution(terrain.settings.ring_grid_resolution),
+            terrain.settings.skirt_depth > 0.0,
+        )?;
+        let index_buffer = grid.indices.clone();
+        let total_indices = grid.total_indices;
+        let center_indices = grid.center_indices;
+        let (heights, mut splats) = heightfields.get(gpu, &terrain.heightfield)?;
+        if let Some(source) = &terrain.settings.material_splat {
+            splats = self.material_splat(gpu, heightfields, surface.entity, terrain, source)?;
+        }
+        let binding_key = TerrainBindingKey {
+            uniforms: uniforms.clone(),
+            heights,
+            splats,
+            textures: draw.textures,
+            coverage: coverage_view.clone(),
+            coverage_id,
+        };
+        let bindings = self.bind(gpu.device(), binding_key.clone());
+
+        Ok((
+            TerrainDraw {
+                bindings,
+                uniform_offset: draw.uniform_offset,
+                index: index_buffer,
+                total_indices,
+                center_indices,
+                quadrants: draw.quadrants,
+            },
+            binding_key,
+        ))
     }
 }

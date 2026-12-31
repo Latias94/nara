@@ -5,6 +5,7 @@ import package::pbr::view_lighting::{
 import package::core::math::unit;
 import package::pbr::fog_profile::{ViewFog, apply_fog_with};
 
+// Positions, fog, cascade matrices and shadow bounds share the raster origin.
 struct WorldView {
     view_proj: mat4x4f,
     eye: vec4f,

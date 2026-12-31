@@ -1,0 +1,444 @@
+use super::*;
+struct FoliageLayoutEntries {
+    compute: [wgpu::BindGroupLayoutEntry; 6],
+    scratch: [wgpu::BindGroupLayoutEntry; 1],
+    render: [wgpu::BindGroupLayoutEntry; 2],
+    motion: [wgpu::BindGroupLayoutEntry; 5],
+}
+
+fn layout_entries() -> FoliageLayoutEntries {
+    use wgpu::BufferBindingType::{Storage, Uniform};
+    let read = Storage { read_only: true };
+    let write = Storage { read_only: false };
+    let vertex = wgpu::ShaderStages::VERTEX;
+    let compute_buffers = [Uniform, read, read, write, write, read];
+    let [trail_tex, trail_samp] = trail_motion_layout_entries();
+    FoliageLayoutEntries {
+        compute: std::array::from_fn(|binding| {
+            buffer_layout(
+                binding as u32,
+                wgpu::ShaderStages::COMPUTE,
+                compute_buffers[binding],
+            )
+        }),
+        scratch: [buffer_layout(0, wgpu::ShaderStages::COMPUTE, write)],
+        render: [
+            buffer_layout(0, wgpu::ShaderStages::VERTEX_FRAGMENT, Uniform),
+            buffer_layout(1, wgpu::ShaderStages::VERTEX, read),
+        ],
+        motion: [
+            texture_layout(
+                0,
+                vertex,
+                wgpu::TextureSampleType::Float { filterable: true },
+                wgpu::TextureViewDimension::D2,
+            ),
+            sampler_layout(1, vertex, wgpu::SamplerBindingType::Filtering),
+            buffer_layout(2, vertex, read),
+            trail_tex,
+            trail_samp,
+        ],
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn webgpu_core_foliage_layouts() {
+    use nara_render_core::gpu::PipelineTarget::Compute;
+    use nara_render_core::gpu::adapter_matrix::check;
+    let e = layout_entries();
+    crate::gpu::assert_visibility(FOLIAGE_3D(), 0, &e.render);
+    crate::gpu::assert_visibility(FOLIAGE_3D(), 2, &e.motion);
+    check(Compute, &[&e.compute, &e.scratch], (6, 0), "Native-6");
+    check(
+        Compute,
+        &[&trail_compute_layout_entries()],
+        (1, 1),
+        "Restricted-1",
+    );
+    check(
+        crate::gpu::raster_target(0),
+        &[
+            &e.render,
+            &crate::gpu::WorldLighting::layout_entries(true),
+            &e.motion,
+            &nara_render_3d::scene_lighting_layout_entries(),
+        ],
+        (6, 3),
+        "Portable-Core",
+    );
+    let entries = layout_entries();
+    nara_render_3d::assert_webgpu_core_layout(
+        "Foliage cull",
+        &[&entries.compute, &entries.scratch],
+    );
+    let trail_entries = trail_compute_layout_entries();
+    nara_render_3d::assert_webgpu_core_layout("Foliage trail", &[&trail_entries]);
+    nara_render_3d::assert_webgpu_core_layout(
+        "Foliage draw and motion",
+        &[
+            &entries.render,
+            &crate::gpu::WorldLighting::layout_entries(true),
+            &entries.motion,
+            &nara_render_3d::scene_lighting_layout_entries(),
+        ],
+    );
+    nara_render_3d::assert_webgpu_core_layout(
+        "Foliage depth and shadow coverage",
+        &[&entries.render, &entries.motion],
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn repacked_blade_matches_48_byte_stride_and_exact_field_offsets() {
+    use crate::shader::builtin::FOLIAGE_TRAIL_3D;
+
+    for (name, source, binding) in [
+        ("FOLIAGE_3D", FOLIAGE_3D(), 1u32),
+        ("FOLIAGE_CULL_3D", FOLIAGE_CULL_3D(), 3u32),
+    ] {
+        let module = naga::front::wgsl::parse_str(source).unwrap();
+        let (_, var) = module
+            .global_variables
+            .iter()
+            .find(|(_, var)| var.binding == Some(naga::ResourceBinding { group: 0, binding }))
+            .unwrap();
+        let naga::TypeInner::Array { base, stride, .. } = module.types[var.ty].inner else {
+            panic!("{name}: expected Blade storage array");
+        };
+        assert_eq!(
+            u64::from(stride),
+            BLADE_SIZE,
+            "{name}: Blade stride must stay 48 bytes"
+        );
+        let naga::TypeInner::Struct { members, span } = &module.types[base].inner else {
+            panic!("{name}: expected Blade struct");
+        };
+        assert_eq!(
+            u64::from(*span),
+            BLADE_SIZE,
+            "{name}: Blade span must stay 48 bytes"
+        );
+        let offsets: Vec<(&str, u32)> = members
+            .iter()
+            .map(|m| (m.name.as_deref().unwrap_or(""), m.offset))
+            .collect();
+        assert_eq!(
+            offsets,
+            vec![
+                ("position_from_eye", 0),
+                ("height", 12),
+                ("facing_sin_cos", 16),
+                ("width", 24),
+                ("lean", 28),
+                ("packed_normal", 32),
+                ("packed_ground_species", 36),
+                ("packed_variation", 40),
+                ("clump_bend_xy", 44),
+            ],
+            "{name}: Blade field layout drifted"
+        );
+    }
+
+    // Verify FOLIAGE_TRAIL_3D uniform and interactor buffer layouts match Rust POD structs.
+    let trail_module = naga::front::wgsl::parse_str(FOLIAGE_TRAIL_3D()).unwrap();
+    let (_, trail_uniform) = trail_module
+        .global_variables
+        .iter()
+        .find(|(_, var)| {
+            var.binding
+                == Some(naga::ResourceBinding {
+                    group: 0,
+                    binding: 0,
+                })
+        })
+        .unwrap();
+    let naga::TypeInner::Struct { span, .. } = &trail_module.types[trail_uniform.ty].inner else {
+        panic!("expected TrailUniform struct");
+    };
+    assert_eq!(
+        *span as usize,
+        size_of::<super::super::trail::TrailUniform>()
+    );
+
+    let (_, trail_interactors) = trail_module
+        .global_variables
+        .iter()
+        .find(|(_, var)| {
+            var.binding
+                == Some(naga::ResourceBinding {
+                    group: 0,
+                    binding: 1,
+                })
+        })
+        .unwrap();
+    let naga::TypeInner::Array { stride, .. } = trail_module.types[trail_interactors.ty].inner
+    else {
+        panic!("expected TrailInteractor array");
+    };
+    assert_eq!(
+        stride as usize,
+        size_of::<super::super::trail::TrailInteractor>()
+    );
+}
+
+impl FoliageGpu {
+    pub(in crate::foliage::feature) fn admit_draw(
+        &self,
+        gpu: &GpuContext,
+        view: &RenderFeature3dView<'_>,
+        color: bool,
+        shadow: bool,
+        coverage: bool,
+    ) -> Result<(), WgpuRenderError> {
+        if self
+            .pipelines
+            .contains_key(&PipelineKey::foliage(view, color, shadow, coverage))
+        {
+            return Ok(());
+        }
+        let entries = layout_entries();
+        if color {
+            crate::gpu::PipelineKey::from(view).target(0).admit(
+                gpu,
+                "nara_foliage3d_draw",
+                &[
+                    &entries.render,
+                    &crate::gpu::WorldLighting::layout_entries(true),
+                    &entries.motion,
+                    &nara_render_3d::scene_lighting_layout_entries(),
+                ],
+            )
+        } else {
+            crate::gpu::PipelineKey::depth(view, shadow)
+                .target(0)
+                .admit(
+                    gpu,
+                    "nara_foliage3d_depth",
+                    &[&entries.render, &[], &entries.motion],
+                )
+        }
+    }
+    pub(in crate::foliage::feature) fn new(
+        gpu: &GpuContext,
+        heightfield_buffers: SharedHeightfieldBuffers,
+        budget: &mut crate::gpu::retention::EpochBudget,
+        limit: u64,
+    ) -> Result<Self, WgpuRenderError> {
+        let device = gpu.device();
+        let entries = layout_entries();
+        use nara_render_core::gpu::PipelineTarget;
+        for (size, shared) in [
+            (FOLIAGE_CULL_3D_CS_COUNT_WORKGROUP_SIZE, 16),
+            (
+                FOLIAGE_CULL_3D_CS_SCAN_WORKGROUP_SIZE,
+                4 * FOLIAGE_CULL_3D_CS_SCAN_WORKGROUP_SIZE[0],
+            ),
+            (FOLIAGE_CULL_3D_CS_MAIN_WORKGROUP_SIZE, 16),
+        ] {
+            PipelineTarget::admit_compute(
+                gpu,
+                "nara_foliage3d_cull",
+                &[&entries.compute, &entries.scratch],
+                size,
+                shared,
+            )?;
+        }
+        PipelineTarget::Raster {
+            colors: &[],
+            depth: None,
+            samples: 1,
+            vertex_buffers: 0,
+        }
+        .admit(
+            gpu,
+            "nara_foliage3d_depth",
+            &[&entries.render, &[], &entries.motion],
+        )?;
+        let compute_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("nara_foliage3d_cull"),
+            entries: &entries.compute,
+        });
+        let scratch_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("nara_foliage3d_scan"),
+            entries: &entries.scratch,
+        });
+        let compute_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("nara_foliage3d_cull"),
+                bind_group_layouts: &[Some(&compute_layout), Some(&scratch_layout)],
+                immediate_size: 0,
+            });
+        let cull_shader = shader(device, "nara_foliage3d_cull", FOLIAGE_CULL_3D());
+        let pipeline_cache = gpu.pipeline_cache();
+        let compute = ["cs_count", "cs_scan", "cs_main"].map(|entry| {
+            nara_render_core::gpu::create_compute_pipeline(
+                device,
+                &wgpu::ComputePipelineDescriptor {
+                    label: Some(entry),
+                    layout: Some(&compute_pipeline_layout),
+                    module: &cull_shader,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    cache: pipeline_cache,
+                },
+            )
+        });
+        let render_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("nara_foliage3d_draw"),
+            entries: &entries.render,
+        });
+        let motion_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("nara_foliage3d_motion"),
+            entries: &entries.motion,
+        });
+        let wind_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("nara_foliage3d_wind_repeat"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let trail_sampler = trail_clamp_sampler(device);
+        let lighting = crate::gpu::WorldLighting::with_directional_cookies(device);
+        let depth_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("nara_foliage3d_depth"),
+            bind_group_layouts: &[Some(&render_layout), None, Some(&motion_layout)],
+            immediate_size: 0,
+        });
+        Ok(Self {
+            compute,
+            compute_layout,
+            scratch_layout,
+            scratch: None,
+            render_shader: shader(device, "nara_foliage3d", FOLIAGE_3D()),
+            pipeline_layout: None,
+            depth_layout,
+            lighting,
+            render_layout,
+            motion_layout,
+            wind_sampler,
+            trail_sampler,
+            motion: HashMap::new(),
+            pipeline_cache: pipeline_cache.cloned(),
+            pipelines: HashMap::new(),
+            heightfield_buffers,
+            fields: HashMap::new(),
+            indexed_splats: HashMap::new(),
+            slots: Vec::new(),
+            epoch: gpu.epoch(),
+            budget: budget.resume(gpu.epoch(), limit),
+        })
+    }
+
+    pub(in crate::foliage::feature) fn pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        view: &RenderFeature3dView<'_>,
+        scene_lighting: Option<&wgpu::BindGroupLayout>,
+        shadow: bool,
+        coverage_discard: bool,
+    ) -> wgpu::RenderPipeline {
+        let format = scene_lighting.map(|_| view.color_format);
+        let depth_coverage = format.is_none() && coverage_discard;
+        let layout = if let Some(scene_lighting) = scene_lighting {
+            self.pipeline_layout.get_or_insert_with(|| {
+                device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("nara_foliage3d_draw"),
+                    bind_group_layouts: &[
+                        Some(&self.render_layout),
+                        Some(&self.lighting.layout),
+                        Some(&self.motion_layout),
+                        Some(scene_lighting),
+                    ],
+                    immediate_size: 0,
+                })
+            })
+        } else {
+            &self.depth_layout
+        };
+        self.pipelines
+            .entry(PipelineKey::foliage(
+                view,
+                format.is_some(),
+                shadow,
+                depth_coverage,
+            ))
+            .or_insert_with(|| {
+                let targets = format.map(|format| wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                });
+                let fragment = if format.is_some() {
+                    Some(wgpu::FragmentState {
+                        module: &self.render_shader,
+                        entry_point: Some("fs_main"),
+                        compilation_options: Default::default(),
+                        targets: std::slice::from_ref(&targets),
+                    })
+                } else if depth_coverage {
+                    Some(wgpu::FragmentState {
+                        module: &self.render_shader,
+                        entry_point: Some("fs_depth_coverage"),
+                        compilation_options: Default::default(),
+                        targets: &[],
+                    })
+                } else {
+                    None
+                };
+                nara_render_core::gpu::GpuContext::create_render_pipeline(
+                    device,
+                    &wgpu::RenderPipelineDescriptor {
+                        label: Some(if depth_coverage {
+                            "nara_foliage3d_depth_coverage"
+                        } else {
+                            "nara_foliage3d"
+                        }),
+                        layout: Some(layout),
+                        vertex: wgpu::VertexState {
+                            module: &self.render_shader,
+                            entry_point: Some("vs_main"),
+                            compilation_options: Default::default(),
+                            buffers: &[],
+                        },
+                        primitive: wgpu::PrimitiveState {
+                            topology: wgpu::PrimitiveTopology::TriangleStrip,
+                            ..Default::default()
+                        },
+                        depth_stencil: Some(wgpu::DepthStencilState {
+                            format: view.depth_format,
+                            depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                            depth_write_enabled: Some(true),
+                            bias: if shadow {
+                                wgpu::DepthBiasState {
+                                    constant: -2,
+                                    slope_scale: -1.5,
+                                    clamp: 0.0,
+                                }
+                            } else {
+                                Default::default()
+                            },
+                            stencil: Default::default(),
+                        }),
+                        multisample: wgpu::MultisampleState {
+                            count: view.sample_count,
+                            ..Default::default()
+                        },
+                        fragment,
+                        multiview_mask: None,
+                        cache: self.pipeline_cache.as_ref(),
+                    },
+                )
+            })
+            .clone()
+    }
+}
+fn shader(device: &wgpu::Device, label: &str, source: &'static str) -> wgpu::ShaderModule {
+    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    })
+}

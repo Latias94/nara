@@ -244,7 +244,7 @@ fn accumulate(@builtin(global_invocation_id) id: vec3u) {
     let rate = select(field.decay, rise, target_value > old);
     let clearing = vec4f(snow_melt, dry, 0.0, snow_melt) + track * vec4f(12.0, 6.0, 9.0, 10.0);
     let total = rate + clearing;
-    let equilibrium = target_value * rate / total;
+    let equilibrium = select(vec4f(0.0), target_value * rate / max(total, vec4f(1e-12)), total > vec4f(0.0));
     let integrated = equilibrium + (old - equilibrium) * exp(-field.climate.w * total);
     let next = select(integrated, old, field.climate.w == 0.0);
     let seed = id.x + dimensions.x * (id.y + dimensions.y * id.z) + field.counts.z * 0x9e3779b9u;

@@ -127,22 +127,27 @@ impl FoamCompute {
     pub(super) fn update(
         &self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
-        bindings: &wgpu::BindGroup,
-        offsets: [u32; 2],
+        jobs: &[(wgpu::BindGroup, [u32; 2])],
     ) {
+        if jobs.is_empty() {
+            return;
+        }
         gpu.insert_debug_marker("world.water.foam");
         let mut pass = gpu.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some(FOAM_LABEL),
             timestamp_writes: None,
         });
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, bindings, &offsets);
+
         use crate::shader::builtin::{FFT_OCEAN_3D_UPDATE_FOAM_WORKGROUP_SIZE, dispatch};
         let [x, y, z] = dispatch::dispatch_workgroups_2d(
             [FOAM_SIZE; 2],
             FFT_OCEAN_3D_UPDATE_FOAM_WORKGROUP_SIZE,
         );
-        pass.dispatch_workgroups(x, y, z);
+        for (bindings, offsets) in jobs {
+            pass.set_bind_group(0, bindings, offsets);
+            pass.dispatch_workgroups(x, y, z);
+        }
     }
 }
 

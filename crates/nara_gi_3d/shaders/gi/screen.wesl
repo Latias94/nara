@@ -1,3 +1,5 @@
+import package::gi::numeric::{finite, finite_channels};
+
 struct ScreenCamera {
     relative_to_clip: mat4x4f,
     clip_to_relative: mat4x4f,
@@ -11,14 +13,18 @@ fn on_screen(camera: ScreenCamera, pixel: vec2i) -> bool {
     return all(local >= vec2i(0)) && all(local < vec2i(camera.viewport.zw));
 }
 
-fn project(camera: ScreenCamera, position: vec3f) -> vec3f {
-    let clip = camera.relative_to_clip * vec4f(position, 1.0);
-    if clip.w <= 0.0 {
+fn raster_position(camera: ScreenCamera, clip: vec4f) -> vec3f {
+    if !all(finite_channels(clip)) || !(clip.w > 0.0 && clip.z > 0.0 && clip.z <= clip.w)
+        || any(abs(clip.xy) > vec2f(clip.w)) {
         return vec3f(-1.0);
     }
     let ndc = clip.xyz / clip.w;
     let uv = ndc.xy * vec2f(0.5, -0.5) + 0.5;
     return vec3f(vec2f(camera.viewport.xy) + uv * vec2f(camera.viewport.zw), ndc.z);
+}
+
+fn project(camera: ScreenCamera, position: vec3f) -> vec3f {
+    return raster_position(camera, camera.relative_to_clip * vec4f(position, 1.0));
 }
 
 fn unproject(camera: ScreenCamera, pixel: vec2i, depth: f32) -> vec3f {
@@ -32,7 +38,8 @@ fn depth_at(camera: ScreenCamera, depth: texture_depth_2d, pixel: vec2i) -> f32 
     if !on_screen(camera, pixel) {
         return 0.0;
     }
-    return textureLoad(depth, pixel, 0);
+    let z = textureLoad(depth, pixel, 0);
+    return select(0.0, z, finite(z) && z > 0.0 && z <= 1.0);
 }
 
 fn surface_tangent(camera: ScreenCamera, depth: texture_depth_2d, pixel: vec2i, z: f32, center: vec3f, axis: vec2i) -> vec3f {
@@ -52,7 +59,7 @@ fn facing_normal(camera: ScreenCamera, depth: texture_depth_2d, pixel: vec2i, z:
     let y = surface_tangent(camera, depth, pixel, z, center, vec2i(0, 1));
     let area = cross(y, x);
     let length_squared = dot(area, area);
-    if !(length_squared > 1e-20) {
+    if !finite(length_squared) || !(length_squared > 1e-20) {
         return vec3f(0.0);
     }
     let normal = area * inverseSqrt(length_squared);

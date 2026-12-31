@@ -161,6 +161,7 @@ impl Default for ParticleSettings3d {
 /// at birth and keep it as they travel.
 #[derive(Debug, Clone, Default, Component)]
 #[require(Transform)]
+#[component(on_discard = crate::authored::release::<nara_scene::components::ParticleEmitter3dSource,crate::authored::MeshDependency>)]
 pub struct ParticleEmitter3d {
     pub settings: ParticleSettings3d,
     pub emission_shape: EmissionShape3d,
@@ -191,7 +192,8 @@ impl ParticleEmitter3d {
     }
 
     pub(crate) fn configure_births(&mut self, def: &nara_asset::vfx::VfxEmitterDef3d) {
-        self.min_lifetime = (def.lifetime[0] < def.lifetime[1]).then_some(def.lifetime[0]);
+        self.min_lifetime =
+            (def.lifetime[0] < def.lifetime[1]).then_some(nonnegative(def.lifetime[0]));
         self.schedule = (!def.bursts.is_empty()).then(|| def.bursts.clone().into());
     }
 
@@ -256,7 +258,7 @@ impl ParticleEmitter3d {
     }
 
     pub(super) fn advance(&mut self, transform: Affine3A, delta: f64) {
-        if self.paused {
+        if self.paused || !delta.is_finite() || delta < 0. {
             return;
         }
         let origin = Vec3::from(transform.translation).as_dvec3().to_array();
@@ -333,7 +335,7 @@ impl ParticleEmitter3d {
             };
             let lifetime = self.min_lifetime.map_or(lifetime, |min| {
                 let t = f64::from(0.5 + 0.5 * signed_sample(seed, sequence));
-                f64::from(min) * (1. - t) + lifetime * t
+                f64::from(nonnegative(min)) * (1. - t) + lifetime * t
             });
             Particle {
                 position,
@@ -676,34 +678,100 @@ impl nara_app::FixedCheckpoint for ParticleEmitter3d {
         use crate::ParticleInteractions3d;
         let clocks: Vec<_> = owners
             .iter()
-            .map(|&e| (e, world.get::<ParticleInteractions3d>(e).map(|o| o.clock)))
+            .filter_map(|&e| {
+                Some((
+                    e,
+                    world.get::<Self>(e)?.clock,
+                    world.get::<ParticleInteractions3d>(e).map(|o| o.clock),
+                ))
+            })
             .collect();
         Box::new(move |world| {
-            for &(e, saved) in &clocks {
+            for &(e, fallback, saved) in &clocks {
                 let Ok(mut owner) = world.get_entity_mut(e) else {
                     continue;
                 };
-                if let Some(clock) = saved {
-                    if let Some(mut options) = owner.get_mut::<ParticleInteractions3d>() {
-                        if options.clock != clock {
-                            options.clock = clock;
-                        }
-                    } else {
-                        owner.insert(ParticleInteractions3d {
-                            clock,
-                            ..Default::default()
-                        });
+                if let Some(mut options) = owner.get_mut::<ParticleInteractions3d>() {
+                    // Only a clock-only override can be removed with the checkpoint.
+                    if saved.is_none()
+                        && options.colliders.is_empty()
+                        && options.attractors.is_empty()
+                        && options.sub_emitters.is_empty()
+                        && options.collision_camera.is_none()
+                    {
+                        owner.remove::<ParticleInteractions3d>();
+                    } else if options.clock != saved.unwrap_or(fallback) {
+                        options.clock = saved.unwrap_or(fallback);
                     }
-                } else {
-                    owner.remove::<ParticleInteractions3d>();
+                } else if let Some(clock) = saved {
+                    owner.insert(ParticleInteractions3d {
+                        clock,
+                        ..Default::default()
+                    });
                 }
             }
         })
     }
     fn same_fixed_state(&self, saved: &Self) -> bool {
-        self.fixed_state() == saved.fixed_state()
+        // Live particles and simulation time are finite by construction. Authoring
+        // data may retain NaNs. Compare its bits while normalizing signed zero.
+        fn bits(value: f32) -> u32 {
+            if value == 0. { 0 } else { value.to_bits() }
+        }
+        fn shape(value: EmissionShape3d) -> [u32; 4] {
+            match value {
+                EmissionShape3d::Point => [0; 4],
+                EmissionShape3d::Sphere {
+                    radius,
+                    surface_only,
+                } => [1, bits(radius), u32::from(surface_only), 0],
+                EmissionShape3d::Cone { angle, radius } => [2, bits(angle), bits(radius), 0],
+                EmissionShape3d::Box { half_extents } => [
+                    3,
+                    bits(half_extents.x),
+                    bits(half_extents.y),
+                    bits(half_extents.z),
+                ],
+                EmissionShape3d::Ring {
+                    inner_radius,
+                    outer_radius,
+                } => [4, bits(inner_radius), bits(outer_radius), 0],
+            }
+        }
+        let settings = |s: &ParticleSettings3d| {
+            (
+                s.seed,
+                s.max_particles,
+                [s.rate, s.lifetime, s.drag].map(bits),
+                s.velocity.to_array().map(bits),
+                s.velocity_spread.to_array().map(bits),
+                s.gravity.to_array().map(bits),
+            )
+        };
+        let schedule = |b: &nara_asset::vfx::VfxBurst3d| (bits(b.time), b.count);
+        self.clock == saved.clock
+            && self.sequence == saved.sequence
+            && self.pending == saved.pending
+            && self.paused == saved.paused
+            && self.local_space == saved.local_space
+            && self.previous_origin == saved.previous_origin
+            && self.emission == saved.emission
+            && self.min_lifetime.map(bits) == saved.min_lifetime.map(bits)
+            && settings(&self.settings) == settings(&saved.settings)
+            && shape(self.emission_shape) == shape(saved.emission_shape)
+            && self
+                .schedule
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .map(schedule)
+                .eq(saved
+                    .schedule
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(schedule))
             && self.particles == saved.particles
-            && self.schedule == saved.schedule
     }
     fn restore(&mut self, saved: &Self) {
         // Leave renderer resources, lifetime curves and flipbook edits intact.

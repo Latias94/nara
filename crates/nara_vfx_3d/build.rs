@@ -8,7 +8,14 @@ use nara_shader_build::build::{
 #[cfg(feature = "wgpu")]
 const SHADERS: &[BuiltinShader] = &[
     BuiltinShader::stock("GPU_PARTICLES", "vfx3d::gpu_particles"),
-    BuiltinShader::stock("VFX", "vfx3d::vfx"),
+    BuiltinShader {
+        features: &[("MSAA", true)],
+        ..BuiltinShader::stock("VFX", "vfx3d::vfx")
+    },
+    BuiltinShader {
+        features: &[("MSAA", false)],
+        ..BuiltinShader::stock("VFX_1X", "vfx3d::vfx")
+    },
     BuiltinShader {
         features: &[("MSAA", true)],
         ..BuiltinShader::stock("DECALS", "vfx3d::decals")

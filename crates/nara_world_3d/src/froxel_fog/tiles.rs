@@ -52,6 +52,7 @@ pub(super) fn build_masks(
     masks: &mut [TileMask],
     grid: [u32; 3],
     clip: Mat4,
+    forward: Vec3,
     range: [f32; 4],
     volumes: impl Iterator<Item = Aabb3d>,
 ) {
@@ -59,7 +60,7 @@ pub(super) fn build_masks(
     let dims = dimensions(grid);
     let determinant = clip.determinant();
     let degenerate = !determinant.is_finite() || determinant == 0.0;
-    let forward = (clip.row(3) - clip.row(2)).truncate().normalize_or_zero();
+
     // At very small relative spans several slice depths round to the same f32.
     let narrow = range[1] - range[0] <= range[0] * f32::EPSILON * 8.0 * grid[2] as f32;
     let slice = |depth: f32| {
@@ -76,7 +77,8 @@ pub(super) fn build_masks(
         }
         .unwrap_or((Vec2::ZERO, Vec2::ONE));
         let (front, back) =
-            if narrow || forward == Vec3::ZERO || !(depth.abs() + radius).is_finite() {
+            if degenerate || narrow || forward == Vec3::ZERO || !(depth.abs() + radius).is_finite()
+            {
                 (0.0, 1.0)
             } else {
                 // Bound dot product cancellation and shader exp/log rounding in metres.

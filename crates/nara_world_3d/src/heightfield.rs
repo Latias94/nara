@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, PoisonError, Weak},
+    sync::{Arc, Weak},
 };
 
 use bytemuck::Pod;
@@ -13,7 +13,7 @@ use nara_asset::Heightfield3dAsset;
 
 /// Immutable sample buffers shared by terrain and foliage in one 3D pass.
 #[derive(Clone, Default)]
-pub(crate) struct SharedHeightfieldBuffers(Arc<Mutex<HeightfieldBuffers>>);
+pub(crate) struct SharedHeightfieldBuffers(Arc<crate::gpu::CacheSlot<HeightfieldBuffers>>);
 
 #[derive(Default)]
 struct HeightfieldBuffers {
@@ -56,8 +56,7 @@ type SampleBuffers<T> = HashMap<(usize, usize), (Weak<[T]>, wgpu::Buffer)>;
 
 impl SharedHeightfieldBuffers {
     pub(crate) fn clear(&self) {
-        let retired = std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner));
-        drop(retired);
+        self.0.clear();
     }
 
     pub(crate) fn heights(
@@ -65,7 +64,7 @@ impl SharedHeightfieldBuffers {
         gpu: &mut nara_render_core::gpu::SubmissionPassContext<'_>,
         source: &Arc<[f32]>,
     ) -> Result<wgpu::Buffer, WgpuRenderError> {
-        let mut cache = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut cache = self.0.checkout();
         let epoch = gpu.gpu_context().epoch();
         if cache.epoch != Some(epoch) {
             *cache = HeightfieldBuffers {
@@ -104,7 +103,7 @@ impl SharedHeightfieldBuffers {
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         asset: &Heightfield3dAsset,
     ) -> Result<(wgpu::Buffer, wgpu::Buffer), WgpuRenderError> {
-        let mut buffers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut buffers = self.0.checkout();
         let epoch = Some(gpu.gpu_context().epoch());
         if buffers.epoch != epoch {
             *buffers = HeightfieldBuffers {
@@ -150,7 +149,7 @@ impl SharedHeightfieldBuffers {
         entity: nara_ecs::Entity,
         source: &Arc<nara_render_data_3d::TerrainMaterialSplat3d>,
     ) -> Result<Arc<IndexedSplat>, WgpuRenderError> {
-        let mut cache = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut cache = self.0.checkout();
         if cache.epoch != Some(gpu.epoch) {
             *cache = HeightfieldBuffers {
                 epoch: Some(gpu.epoch),
@@ -167,7 +166,7 @@ impl SharedHeightfieldBuffers {
         })
     }
     pub(crate) fn prune(&self) {
-        let mut buffers = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut buffers = self.0.checkout();
         buffers
             .indexed
             .retain(|_, record| record.strong_count() > 0);
@@ -197,6 +196,6 @@ fn resident_samples<T: Pod>(
     Ok(buffer)
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, not(target_family = "wasm")))]
 #[path = "../tests/unit/heightfield_cache.rs"]
 mod gpu_tests;

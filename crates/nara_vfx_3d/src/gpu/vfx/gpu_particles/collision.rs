@@ -12,7 +12,7 @@ use nara_render_core::{
 use nara_render_data::{CameraBinding, RenderLayers};
 use nara_scene::spatial::InheritedVisibility;
 
-use crate::vfx::gpu_origin::ParticleOrigin;
+use crate::vfx::rebase::ParticleOrigin;
 
 use super::Emitter;
 
@@ -279,6 +279,12 @@ impl CollisionFrames {
 pub(super) struct CollisionDepths(HashMap<Entity, CollisionFrames>);
 
 impl CollisionDepths {
+    pub(super) fn release_idle(&mut self) {
+        for frames in self.0.values_mut() {
+            frames.spares.clear();
+            frames.committed = None;
+        }
+    }
     pub fn resident_bytes(&self) -> u64 {
         self.0
             .values()

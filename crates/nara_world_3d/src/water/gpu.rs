@@ -28,7 +28,7 @@ use super::{
 
 const WATER_LABEL: &str = "nara_water3d";
 const WATER_GRID_CACHE_BYTES: u64 = 8 * 1024 * 1024;
-const OCEAN_IDLE_FRAMES: u64 = 60;
+const OCEAN_IDLE_FRAMES: u64 = crate::GpuRetentionPolicy::TRANSIENT.evict_idle_submissions;
 pub(super) const FOAM_LAYERS_PER_VIEW: u32 = 16;
 pub(super) const FOAM_LAYERS_PER_SUBMISSION: u32 = 64;
 const WAKE_BYTES: usize = MAX_WORLD_INTERACTORS * size_of::<GpuWorldInteractor3d>();
@@ -423,17 +423,20 @@ impl WaterPipelineCache {
 }
 
 pub(super) struct WaterGpu {
+    pub(super) epoch: nara_render_core::gpu::GpuEpoch,
     pub(super) cache: WaterPipelineCache,
     parameters: Option<wgpu::Buffer>,
-    pub(super) bindings: VecDeque<WaterBindings>,
+    pub(super) bindings: HashMap<WaterBindingKey, WaterBindings>,
+    pub(super) foam_jobs: Vec<(wgpu::BindGroup, [u32; 2])>,
     sampler: wgpu::Sampler,
     ocean_sampler: wgpu::Sampler,
     pub(super) flat_ocean: wgpu::TextureView,
     pub(super) flat_hydrology: wgpu::TextureView,
     pub(super) grid_vertex_defaults: wgpu::Buffer,
     grids: WaterGridCache<WaterGrid>,
+    demand: crate::gpu::retention::BufferDemand,
     pub(super) oceans: HashMap<Entity, OceanMaps>,
-    ocean_budget: GpuByteBudget,
+    pub(super) ocean_budget: GpuByteBudget,
     frame: u64,
     pub(super) foam: FoamCompute,
     pub(super) foam_frames: Vec<FoamFrame>,
@@ -584,6 +587,7 @@ impl WaterGpu {
     pub(super) fn new(
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         mut cache: WaterPipelineCache,
+        ocean_budget: GpuByteBudget,
     ) -> Self {
         let device = gpu.device();
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -618,7 +622,8 @@ impl WaterGpu {
         Self {
             cache,
             parameters: None,
-            bindings: VecDeque::new(),
+            bindings: HashMap::new(),
+            foam_jobs: Vec::new(),
             sampler,
             ocean_sampler,
             flat_hydrology,
@@ -626,8 +631,10 @@ impl WaterGpu {
             grid_vertex_defaults,
             grids: WaterGridCache::new(WATER_GRID_CACHE_BYTES),
             oceans: HashMap::new(),
-            ocean_budget: GpuByteBudget::new(0),
+            epoch: gpu.gpu_context().epoch(),
+            ocean_budget,
             frame: 0,
+            demand: Default::default(),
             foam,
             foam_frames: Vec::new(),
         }
@@ -639,6 +646,10 @@ impl WaterGpu {
         bytes: &[u8],
     ) -> Result<(wgpu::Buffer, wgpu::Buffer), WgpuRenderError> {
         let size = bytes.len() as u64;
+        self.demand.observe(size);
+        let capacity = size
+            .next_power_of_two()
+            .min(gpu.device().limits().max_buffer_size);
         if self
             .parameters
             .as_ref()
@@ -650,7 +661,7 @@ impl WaterGpu {
         let destination = self.parameters.get_or_insert_with(|| {
             gpu.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("nara_water3d_parameters"),
-                size,
+                size: capacity,
                 usage: wgpu::BufferUsages::UNIFORM
                     | wgpu::BufferUsages::STORAGE
                     | wgpu::BufferUsages::COPY_DST,
@@ -667,20 +678,17 @@ impl WaterGpu {
     }
 
     pub(super) fn begin_frame(&mut self, world: &World) {
-        self.frame = self.frame.saturating_add(1);
         let limit = nara_render_core::gpu::RenderMemoryPressure::budget(world)
             .resolved_ocean_budget_bytes();
         self.ocean_budget.set_limit(limit);
-        let before = self.oceans.len();
+
         self.oceans.retain(|&entity, maps| {
             world.get_entity(entity).is_ok_and(|entity| {
                 entity.get::<Water3d>().is_some_and(Water3d::has_surface)
                     && self.frame.saturating_sub(maps.last_use) <= OCEAN_IDLE_FRAMES
             })
         });
-        if before != self.oceans.len() {
-            self.bindings.clear();
-        }
+        self.begin_bindings();
     }
 
     pub(super) fn finish_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
@@ -703,6 +711,17 @@ impl WaterGpu {
             && self.oceans.values().all(|map| map.last_use != self.frame)
         {
             self.plan_oceans(&[]);
+        }
+        if self.demand.release(
+            submitted,
+            self.parameters.as_ref().map_or(0, wgpu::Buffer::size),
+            crate::GpuRetentionPolicy::TRANSIENT,
+        ) {
+            self.parameters = None;
+            self.bindings.clear();
+        }
+        if submitted {
+            self.frame = self.frame.saturating_add(1);
         }
         self.grids.finish_frame();
         self.cache.lighting.finish_frame();
@@ -733,7 +752,6 @@ impl WaterGpu {
             .map(|(&entity, maps)| (entity, maps.last_use, &maps.reservation));
         let victims = ocean_evictions(&self.ocean_budget, self.frame, residents, demand);
         if !victims.is_empty() {
-            self.bindings.clear();
             for entity in victims {
                 self.oceans.remove(&entity);
             }
@@ -761,7 +779,6 @@ impl WaterGpu {
             .is_some_and(|maps| maps.resolution != config.resolution)
         {
             self.oceans.remove(&entity);
-            self.bindings.clear();
         }
         self.cache.ocean_compute.is_some() || super::ocean::admit(gpu.gpu_context().into()).is_ok()
     }
@@ -968,10 +985,44 @@ pub(super) fn foam_descriptor(
     descriptor
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct WaterBindingKey {
+    pub(super) textures: [wgpu::TextureView; 8],
+    pub(super) residency: [Option<GpuAllocationId>; 7],
+}
+impl WaterGpu {
+    pub(super) fn begin_bindings(&mut self) {
+        self.foam_jobs.clear();
+        self.bindings
+            .retain(|key, _| key.residency.iter().flatten().all(|id| id.is_live()));
+    }
+    pub(super) fn bind(
+        &mut self,
+        device: &wgpu::Device,
+        parameters: &wgpu::Buffer,
+        key: WaterBindingKey,
+    ) -> WaterBindings {
+        if let Some(hit) = self.bindings.get_mut(&key) {
+            hit.last_used = self.frame;
+            return hit.clone();
+        }
+        if self.bindings.len() >= 256
+            && let Some(old) = self
+                .bindings
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k.clone())
+        {
+            self.bindings.remove(&old);
+        }
+        let binding = WaterBindings::new(device, self, parameters, &key.textures);
+        self.bindings.insert(key, binding.clone());
+        binding
+    }
+}
+#[derive(Clone)]
 pub(super) struct WaterBindings {
-    // Color, depth, reflection, displacement, normal, current foam, previous foam and hydrology.
-    textures: [wgpu::TextureView; 8],
-    pub(super) residency: [Option<GpuAllocationId>; 6],
+    last_used: u64,
     pub(super) group: wgpu::BindGroup,
     pub(super) foam: wgpu::BindGroup,
 }
@@ -981,8 +1032,7 @@ impl WaterBindings {
         device: &wgpu::Device,
         state: &WaterGpu,
         parameters: &wgpu::Buffer,
-        textures: [wgpu::TextureView; 8],
-        residency: [Option<GpuAllocationId>; 6],
+        textures: &[wgpu::TextureView; 8],
     ) -> Self {
         let [
             color,
@@ -993,7 +1043,7 @@ impl WaterBindings {
             foam,
             previous,
             hydrology,
-        ] = &textures;
+        ] = textures;
         let entries = [
             uniform_entry::<WaterUniform>(parameters, 0),
             texture_entry(1, color),
@@ -1026,28 +1076,10 @@ impl WaterBindings {
             ],
         );
         Self {
-            textures,
-            residency,
+            last_used: state.frame,
             group,
             foam: compute,
         }
-    }
-
-    pub(super) fn matches(
-        &self,
-        textures: &[wgpu::TextureView; 8],
-        residency: &[Option<GpuAllocationId>; 6],
-    ) -> bool {
-        self.textures == *textures
-            && self
-                .residency
-                .iter()
-                .zip(residency)
-                .all(|(a, b)| match (a, b) {
-                    (Some(a), Some(b)) => a == b,
-                    (None, None) => true,
-                    _ => false,
-                })
     }
 }
 

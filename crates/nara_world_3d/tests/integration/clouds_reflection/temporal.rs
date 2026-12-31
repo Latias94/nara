@@ -74,14 +74,13 @@ pub(super) fn run(capture_name: &str, register_taa: impl FnOnce(&mut RenderPassR
         perspective(0.7),
     );
     main.view_layers = world.get::<Camera>(camera).unwrap().render_layers.mask();
-    let mut rig = WaterPlanarReflectionRig3d {
-        plane_origin: Vec3::ZERO,
-        plane_normal: Vec3::Y,
-        reflection_layer_exclude: RenderLayers::NONE,
-        target: image(scene.destination.extent()),
-        camera_entity: world.spawn_empty().id(),
-        view_id: RenderViewId::try_acquire().unwrap(),
-    };
+    let mut rig = WaterPlanarReflectionRig3d::from_manual_camera(
+        Vec3::ZERO,
+        Vec3::Y,
+        image(scene.destination.extent()),
+        world.spawn_empty().id(),
+        RenderViewId::try_acquire().unwrap(),
+    );
     let mut water = Water3d {
         render_layers: RenderLayers::layer(3),
         size: Vec2::splat(90.0),

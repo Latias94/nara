@@ -1,5 +1,6 @@
 import package::gi::lattice::{Lattice, oct_direction, tile_origin, wrap_index};
-import package::gi::screen::{ScreenCamera, depth_at, facing_normal, on_screen, project, unproject};
+import package::gi::numeric::{finite, finite_channels, radiance_rgb};
+import package::gi::screen::{ScreenCamera, depth_at, facing_normal, on_screen, project, raster_position, unproject};
 
 struct Update {
     camera: ScreenCamera,
@@ -37,32 +38,49 @@ struct Influences {
 
 const RAYS = 64u;
 const TRACE_STEPS = 12u;
+const MISS = vec4f(0.0, 0.0, 0.0, -1.0);
 // 2 KiB. One workgroup shares probe rays across every texel in both octahedra.
-var<workgroup> ray_directions: array<vec4f, 64>;
-var<workgroup> ray_results: array<vec4f, 64>;
+var<workgroup> ray_directions: array<vec4f, RAYS>;
+var<workgroup> ray_results: array<vec4f, RAYS>;
 
-fn scene_bounce(point: vec3f, normal: vec3f) -> vec3f {
+fn incident_light(normal: vec3f) -> vec3f {
     let sky = mix(view.sky_horizon.rgb, view.sky_zenith.rgb, max(normal.y, 0.0));
     let direct = view.sun_radiance.rgb * max(dot(view.sun_direction_history.xyz, normal), 0.0);
-    let analytic = clamp((view.ambient.rgb + sky + direct * (1.0 / 3.14159265)) * 0.35, vec3f(0.0), vec3f(8.0));
+    return radiance_rgb(view.ambient.rgb + sky + direct * (1.0 / 3.14159265));
+}
+
+fn depth_matches(projection: mat4x4f, clip: vec4f, depth: f32) -> bool {
+    if !finite(depth) || !(depth > 0.0 && depth <= 1.0) {
+        return false;
+    }
+    // A sample at depth d lies on the plane row_z - d * row_w. Dividing its
+    // residual by the normal length gives linear view-axis separation for both
+    // perspective and orthographic projections. Compare in world units (5 cm).
+    let rows = transpose(projection);
+    let scale = length(rows[2].xyz - depth * rows[3].xyz);
+    return finite(scale) && scale > 0.0 && abs(clip.z - depth * clip.w) <= 0.05 * scale;
+}
+
+fn scene_bounce(point: vec3f, analytic: vec3f) -> vec3f {
     if view.sun_direction_history.w == 0.0 {
         return analytic;
     }
     let clip = view.current_to_previous * vec4f(point, 1.0);
-    if clip.w <= 0.0 {
+    let raster = raster_position(view.camera, clip);
+    let pixel = vec2i(floor(raster.xy));
+    if raster.z <= 0.0 || !on_screen(view.camera, pixel) {
         return analytic;
     }
-    let ndc = clip.xyz / clip.w;
-    let uv = ndc.xy * vec2f(0.5, -0.5) + 0.5;
-    if any(uv < vec2f(0.0)) || any(uv >= vec2f(1.0)) || ndc.z <= 0.0 || ndc.z > 1.0 {
-        return analytic;
-    }
-    let pixel = vec2i(view.camera.viewport.xy) + vec2i(uv * vec2f(view.camera.viewport.zw));
     let depth = textureLoad(previous_scene_depth, pixel, 0).r;
-    if depth <= 0.0 || abs(depth - ndc.z) > max(0.004 * ndc.z, 0.00005) {
+    if !depth_matches(view.current_to_previous, clip, depth) {
         return analytic;
     }
-    return mix(analytic, min(textureLoad(previous_scene, pixel, 0).rgb, vec3f(8.0)), 0.65);
+    // Opaque history is outgoing radiance. Only the analytic term needs albedo.
+    let history = textureLoad(previous_scene, pixel, 0);
+    if !all(finite_channels(history).xyz) {
+        return analytic;
+    }
+    return mix(analytic, clamp(history.rgb, vec3f(0.0), vec3f(8.0)), 0.65);
 }
 
 fn trace_screen(origin: vec3f, direction: vec3f) -> vec4f {
@@ -87,13 +105,14 @@ fn trace_screen(origin: vec3f, direction: vec3f) -> vec4f {
         if gap >= 0.0 && gap <= thickness && previous_gap < 0.0 {
             let normal = facing_normal(view.camera, resolved_depth, pixel, z, hit);
             if dot(-direction, normal) > 0.03 {
-                return vec4f(scene_bounce(hit, normal), length(hit - origin));
+                let analytic = min(incident_light(normal) * 0.35, vec3f(8.0));
+                return vec4f(scene_bounce(hit, analytic), length(hit - origin));
             }
         }
         previous_gap = gap;
     }
     // Misses reserve the static diffuse environment for the material's GI fallback.
-    return vec4f(0.0, 0.0, 0.0, -1.0);
+    return MISS;
 }
 
 fn to_unit_shape(volume: Volume, vector: vec3f) -> vec3f {
@@ -153,14 +172,11 @@ fn sphere_hit(origin: vec3f, direction: vec3f) -> f32 {
     return select(nearest + offset, enter, enter > 0.0) / speed;
 }
 
-fn trace(origin: vec3f, direction: vec3f) -> vec4f {
-    return closest_hit(origin, direction, trace_screen(origin, direction));
-}
-
-fn closest_hit(origin: vec3f, direction: vec3f, screen: vec4f) -> vec4f {
+fn closest_hit(origin: vec3f, direction: vec3f, hit: vec4f) -> vec4f {
     let max_distance = view.lattice.blending.y;
-    var closest = screen.w;
-    var radiance = screen.rgb;
+    let valid_hit = finite(hit.w) && hit.w >= 0.0;
+    var closest = select(-1.0, hit.w, valid_hit);
+    var radiance = select(vec3f(0.0), hit.rgb, valid_hit);
     var proxy_hit = false;
     for (var i = 0u; i < influences.counts.y; i += 1u) {
         let proxy = influences.proxies[i];
@@ -182,10 +198,11 @@ fn closest_hit(origin: vec3f, direction: vec3f, screen: vec4f) -> vec4f {
     // In attribution modes the irradiance atlas carries cosine-weighted source
     // fractions. Preserve real hit distances for the normal visibility tests.
     if view.ambient.w == 1.0 || view.ambient.w == 3.0 {
-        radiance = select(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 1.0, 0.0), screen.w >= 0.0);
+        radiance = select(vec3f(0.0, 0.0, 1.0), vec3f(0.0, 1.0, 0.0), valid_hit);
         radiance = select(radiance, vec3f(1.0, 0.0, 0.0), proxy_hit);
     }
-    return vec4f(radiance, clamp(select(max_distance, closest, closest >= 0.0) / max_distance, 0.001, 1.0));
+    let fraction = select(max_distance, closest, closest >= 0.0) / max_distance;
+    return vec4f(radiance_rgb(radiance), clamp(select(1.0, fraction, finite(fraction)), 0.001, 1.0));
 }
 
 fn adaptive_hysteresis(sample: vec3f, history: vec3f, base: f32) -> f32 {
@@ -210,11 +227,13 @@ fn adaptive_hysteresis(sample: vec3f, history: vec3f, base: f32) -> f32 {
 fn irradiance(texel: vec2u, oct: u32) -> vec4f {
     let normal = oct_direction(texel, oct);
     var value = vec3f(0.0);
+    var total = 0.0;
     for (var ray = 0u; ray < RAYS; ray += 1u) {
         let weight = max(dot(normal, ray_directions[ray].xyz), 0.0);
         value += ray_results[ray].rgb * weight;
+        total += weight;
     }
-    return vec4f(min(value * (4.0 / f32(RAYS)), vec3f(65504.0)), 1.0);
+    return vec4f(radiance_rgb(value / max(total, 1e-6)), 1.0);
 }
 
 fn distance_moments(texel: vec2u, oct: u32) -> vec4f {
@@ -228,11 +247,16 @@ fn distance_moments(texel: vec2u, oct: u32) -> vec4f {
         value += weight * vec2f(distance, distance * distance);
         total += weight;
     }
-    return vec4f(value / max(total, 1e-6), 0.0, 1.0);
+    let moments = vec4f(value / max(total, 1e-6), 0.0, 1.0);
+    return saturate(select(vec4f(1.0, 1.0, 0.0, 1.0), moments, all(finite_channels(moments))));
 }
 
+// Matches the maximum sanitized DdgiVolume3d octahedron side on the host.
+const MAX_OCT_SIZE = 16u;
+const TILE_TEXELS = MAX_OCT_SIZE * MAX_OCT_SIZE;
+const_assert TILE_TEXELS == 256u;
 var<workgroup> probe_dirty: vec2f;
-var<workgroup> tile_scratch: array<vec4f, 256>;
+var<workgroup> tile_scratch: array<vec4f, TILE_TEXELS>;
 
 fn border_mapping(b: u32, oct: u32) -> vec3u {
     if b < oct {
@@ -263,8 +287,30 @@ fn border_mapping(b: u32, oct: u32) -> vec3u {
     return vec3u(oct + 1u, oct + 1u, 0u);
 }
 
-@compute @workgroup_size(64)
-fn main(@builtin(workgroup_id) slot: vec3u, @builtin(local_invocation_index) lane: u32) {
+struct ProbeRay {
+    origin: vec3f,
+    direction: vec3f,
+    hysteresis: f32,
+    retained: bool,
+    refresh: bool,
+}
+
+fn ray_direction(index: u32, lane: u32, frame: u32) -> vec3f {
+    // Accumulate two rotations in wrapping integer turns. The four-frame
+    // refresh stride still advances both phases, even past f32 frame precision.
+    let turns = (vec2u(0x9e3779b9u, 0x6a09e667u) * frame) >> vec2u(8u);
+    let rotation = vec2f(turns) * (6.2831853 / 16777216.0);
+    let y = 1.0 - 2.0 * (f32(lane) + 0.5) / f32(RAYS);
+    let phase = fract(f32(index) * 0.75487766) * 6.2831853;
+    let angle = f32(lane) * 2.39996323 + phase + rotation.x;
+    let r = sqrt(max(0.0, 1.0 - y * y));
+    let z = r * sin(angle);
+    let c = cos(rotation.y);
+    let s = sin(rotation.y);
+    return vec3f(r * cos(angle), c * y - s * z, s * y + c * z);
+}
+
+fn begin_probe(slot: vec3u, lane: u32) -> ProbeRay {
     let lattice = view.lattice;
     let counts = lattice.counts.xyz;
     let local = wrap_index(vec3i(slot) - lattice.scroll.xyz, counts);
@@ -279,16 +325,32 @@ fn main(@builtin(workgroup_id) slot: vec3u, @builtin(local_invocation_index) lan
     let dirty = probe_dirty;
     // A new toroidal slot must be valid before the resolve can interpolate across it.
     let refresh = !retained || dirty.y != 0.0 || index % 4u == lattice.oct_phase_valid.z;
+    var direction = vec3f(0.0);
     if refresh {
-        let y = 1.0 - 2.0 * (f32(lane) + 0.5) / f32(RAYS);
-        let phase = fract(f32(index) * 0.75487766) * 6.2831853;
-        let angle = f32(lane) * 2.39996323 + phase;
-        let r = sqrt(max(0.0, 1.0 - y * y));
-        let direction = vec3f(r * cos(angle), y, r * sin(angle));
-        ray_directions[lane] = vec4f(direction, 0.0);
-        ray_results[lane] = trace(origin, direction);
+        // Newly entered slots and camera cuts have a reproducible first sample.
+        let frame = select(0u, bitcast<u32>(lattice.shift.w), retained);
+        direction = ray_direction(index, lane, frame);
+    }
+    return ProbeRay(origin, direction, dirty.x, retained, refresh);
+}
+
+fn atlas_texel(value: vec4f, limit: f32) -> vec4f {
+    // Invalidate the whole texel, including its history weight. This also heals
+    // copied slots on frames where their rays are not scheduled for refresh.
+    if !all(finite_channels(value)) {
+        return vec4f(0.0);
+    }
+    return clamp(value, vec4f(0.0), vec4f(vec3f(limit), 1.0));
+}
+
+fn finish_probe(slot: vec3u, lane: u32, ray: ProbeRay, hit: vec4f) {
+    if ray.refresh {
+        ray_directions[lane] = vec4f(ray.direction, 0.0);
+        ray_results[lane] = closest_hit(ray.origin, ray.direction, hit);
     }
     workgroupBarrier();
+    let lattice = view.lattice;
+    let counts = lattice.counts.xyz;
     let ir_oct = lattice.oct_phase_valid.x;
     let distance_oct = lattice.oct_phase_valid.y;
     let ir_origin = tile_origin(slot, counts, ir_oct);
@@ -297,13 +359,13 @@ fn main(@builtin(workgroup_id) slot: vec3u, @builtin(local_invocation_index) lan
         let texel = vec2u(index_in_tile % ir_oct, index_in_tile / ir_oct);
         let pixel = vec2i(ir_origin + vec2u(1u) + texel);
         var value = vec4f(0.0);
-        if retained {
-            value = textureLoad(previous_irradiance, pixel, 0);
+        if ray.retained {
+            value = atlas_texel(textureLoad(previous_irradiance, pixel, 0), 65504.0);
         }
-        if refresh {
+        if ray.refresh {
             let sample = irradiance(texel, ir_oct);
             let adaptive = adaptive_hysteresis(sample.rgb, value.rgb, lattice.blending.x);
-            value = mix(sample, value, min(adaptive, dirty.x) * value.a);
+            value = atlas_texel(mix(sample, value, min(adaptive, ray.hysteresis) * value.a), 65504.0);
         }
         tile_scratch[index_in_tile] = value;
         textureStore(current_irradiance, pixel, value);
@@ -318,11 +380,12 @@ fn main(@builtin(workgroup_id) slot: vec3u, @builtin(local_invocation_index) lan
         let texel = vec2u(index_in_tile % distance_oct, index_in_tile / distance_oct);
         let pixel = vec2i(distance_origin + vec2u(1u) + texel);
         var value = vec4f(0.0);
-        if retained {
-            value = textureLoad(previous_distance, pixel, 0);
+        if ray.retained {
+            value = atlas_texel(textureLoad(previous_distance, pixel, 0), 1.0);
         }
-        if refresh {
-            value = mix(distance_moments(texel, distance_oct), value, dirty.x * value.a);
+        if ray.refresh {
+            let sample = distance_moments(texel, distance_oct);
+            value = atlas_texel(mix(sample, value, ray.hysteresis * value.a), 1.0);
         }
         tile_scratch[index_in_tile] = value;
         textureStore(current_distance, pixel, value);
@@ -332,4 +395,14 @@ fn main(@builtin(workgroup_id) slot: vec3u, @builtin(local_invocation_index) lan
         let map = border_mapping(b, distance_oct);
         textureStore(current_distance, vec2i(distance_origin + map.xy), tile_scratch[map.z]);
     }
+}
+
+@compute @workgroup_size(RAYS)
+fn main(@builtin(workgroup_id) slot: vec3u, @builtin(local_invocation_index) lane: u32) {
+    let ray = begin_probe(slot, lane);
+    var hit = MISS;
+    if ray.refresh {
+        hit = trace_screen(ray.origin, ray.direction);
+    }
+    finish_probe(slot, lane, ray, hit);
 }

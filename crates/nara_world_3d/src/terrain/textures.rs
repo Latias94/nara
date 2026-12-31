@@ -53,6 +53,7 @@ pub(crate) fn install_images(app: &mut App) -> Result<(), PluginError> {
 
 #[derive(Default)]
 struct ImageRequests {
+    terrains: nara_ecs::CachedQuery<&'static Terrain3d>,
     used: HashSet<AssetProductRef>,
     missing: HashMap<AssetProductRef, Option<ProductRequest>>,
 }
@@ -65,8 +66,12 @@ fn request_images(world: &mut World, mut requests: Local<ImageRequests>) {
     {
         return;
     }
-    let ImageRequests { used, missing } = &mut *requests;
-    let mut terrains = world.query::<&Terrain3d>();
+    let ImageRequests {
+        used,
+        missing,
+        terrains,
+    } = &mut *requests;
+
     let server = world.resource::<AssetServer>();
     used.clear();
     used.extend(
@@ -239,6 +244,11 @@ impl CachedArray {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct TerrainArrays {
+    pub(super) views: [wgpu::TextureView; 3],
+    pub(super) ids: [Option<GpuAllocationId>; 3],
+}
 impl TerrainTextureCache {
     pub(super) fn layout() -> [wgpu::BindGroupLayoutEntry; 4] {
         let array_layout = |binding| {
@@ -313,8 +323,11 @@ impl TerrainTextureCache {
         &mut self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         textures: Option<(&TerrainTextures, &[TerrainLayer3d], f32)>,
-    ) -> Result<([wgpu::TextureView; 3], [u32; MAX_LAYERS]), WgpuRenderError> {
-        let mut views = std::array::from_fn(|_| self.fallback.clone());
+    ) -> Result<(TerrainArrays, [u32; MAX_LAYERS]), WgpuRenderError> {
+        let mut views = TerrainArrays {
+            views: std::array::from_fn(|_| self.fallback.clone()),
+            ids: [None; 3],
+        };
         let mut masks = [0; MAX_LAYERS];
         let Some((textures, material_layers, px_per_local_unit)) = textures else {
             return Ok((views, masks));
@@ -357,7 +370,9 @@ impl TerrainTextureCache {
             }
             // Pending arrays keep their sampling bits clear so the shader uses neutral values.
             if let Some(view) = cached.view(gpu)? {
-                views[slot] = view;
+                views.views[slot] = view;
+                let id = cached.resident.as_ref().unwrap().1;
+                views.ids[slot] = (id != GpuAllocationId::UNTRACKED).then_some(id);
                 for (mask, layer) in masks.iter_mut().zip(array.key.layers) {
                     *mask |= u32::from(layer.is_some()) << slot;
                 }

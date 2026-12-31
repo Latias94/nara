@@ -110,6 +110,7 @@ struct TerrainGpu {
     bindings: HashMap<TerrainBindingKey, TerrainBinding>,
     submission: Option<NonZeroU64>,
     frame: u64,
+    demands: [crate::gpu::retention::BufferDemand; 2],
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -117,7 +118,7 @@ struct TerrainBindingKey {
     uniforms: wgpu::Buffer,
     heights: wgpu::Buffer,
     splats: wgpu::Buffer,
-    textures: [wgpu::TextureView; 3],
+    textures: super::textures::TerrainArrays,
     coverage: wgpu::TextureView,
     coverage_id: Option<GpuAllocationId>,
 }
@@ -140,9 +141,28 @@ struct PendingDraw {
     surface_index: usize,
     uniform_offset: u32,
     quadrants: [u8; MAX_RINGS],
-    textures: [wgpu::TextureView; 3],
+    textures: super::textures::TerrainArrays,
 }
 
+fn normalized_terrain(source: &Terrain3d) -> Terrain3d {
+    let mut terrain = source.clone();
+    let settings = &mut terrain.settings;
+    settings.skirt_depth = finite(settings.skirt_depth, 1.).max(0.);
+    settings.slope_start = finite(settings.slope_start, 0.15).clamp(0., 1.);
+    settings.slope_end = finite(settings.slope_end, 0.45).clamp(settings.slope_start, 1.);
+    settings.height_blend_sharpness = finite(settings.height_blend_sharpness, 0.).clamp(0., 32.);
+    terrain
+}
+#[test]
+fn skirt_topology_and_revision_share_the_extracted_depth() {
+    let mut terrain = Terrain3d::new(crate::Heightfield3dAsset::flat(3, 3, Vec2::ONE, 1.).unwrap());
+    for (raw, expected) in [(f32::NAN, 1.), (f32::INFINITY, 1.), (-1., 0.), (0.5, 0.5)] {
+        terrain.settings.skirt_depth = raw;
+        let snapshot = normalized_terrain(&terrain);
+        assert_eq!(snapshot.settings.skirt_depth, expected);
+        assert_eq!(terrain.settings.skirt_depth.to_bits(), raw.to_bits());
+    }
+}
 struct TerrainSnapshot {
     tick: Option<Tick>,
     terrain: Arc<Terrain3d>,
@@ -235,7 +255,7 @@ impl TerrainFeature3d {
                 snapshot.tick = revision;
                 return Arc::clone(&snapshot.terrain);
             }
-            let mut terrain = (*source).clone();
+            let mut terrain = normalized_terrain(&source);
             let layer_count = terrain.material_layers().len();
             let validation = terrain
                 .settings
@@ -302,11 +322,28 @@ impl RenderFeature3d for TerrainFeature3d {
             });
     }
 
-    fn finish_frame_extraction(&mut self, _submitted: bool) {
+    fn finish_frame_extraction(&mut self, submitted: bool) {
         self.clear_views();
         self.lighting = None;
         if let Some(gpu) = &mut self.gpu {
             gpu.lighting.finish_frame();
+            if gpu.submission.take().is_some() && submitted {
+                gpu.frame += 1;
+            }
+            for (demand, buffer) in gpu
+                .demands
+                .iter_mut()
+                .zip([&mut gpu.uniforms, &mut gpu.local_shadow_uniforms])
+            {
+                if demand.release(
+                    submitted,
+                    buffer.as_ref().map_or(0, |b| b.capacity_bytes()),
+                    crate::GpuRetentionPolicy::TERRAIN,
+                ) {
+                    *buffer = None;
+                    gpu.bindings.clear();
+                }
+            }
         }
     }
 
@@ -640,10 +677,7 @@ impl TerrainFeature3d {
                 .hash(&mut hash);
             terrain.heightfield.id().hash(&mut hash);
             ring_resolution(terrain.settings.ring_grid_resolution).hash(&mut hash);
-            finite(terrain.settings.skirt_depth, 1.0)
-                .max(0.0)
-                .to_bits()
-                .hash(&mut hash);
+            terrain.settings.skirt_depth.to_bits().hash(&mut hash);
             tiles.quadrants[..tiles.count].hash(&mut hash);
             for ring in &tiles.transforms[..tiles.count] {
                 ring.map(f32::to_bits).hash(&mut hash);
@@ -658,7 +692,13 @@ impl TerrainFeature3d {
                 }
                 snow.hash(&mut hash);
                 scale.to_bits().hash(&mut hash);
-                view.world_origin.map(f64::to_bits).hash(&mut hash);
+                crate::coordinates::WorldCoordResolver::new(
+                    view.world_origin,
+                    surface.origin_exempt,
+                )
+                .offset
+                .map(f64::to_bits)
+                .hash(&mut hash);
                 material.hash(&mut hash);
             }
         }

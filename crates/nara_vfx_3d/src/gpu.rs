@@ -16,7 +16,7 @@ use nara_scene::spatial::Frustum;
 
 use crate::vfx::{VfxQueries, VfxScene};
 
-mod active_groups;
+mod common;
 mod decals;
 pub use decals::{DecalDiagnostics, DecalStats};
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -31,7 +31,7 @@ const ID: PluginId = PluginId::new("nara.vfx.3d.render");
 
 /// Latest capture and view budgets. Custom hosts can install this resource before extraction.
 #[derive(Default, Clone, nara_ecs::Resource)]
-pub struct VfxBudgetDiagnostics(std::sync::Arc<std::sync::Mutex<BudgetRecords>>);
+pub struct VfxBudgetDiagnostics(std::sync::Arc<common::SyncCell<BudgetRecords>>);
 
 #[derive(Default)]
 struct BudgetRecords {
@@ -42,9 +42,7 @@ struct BudgetRecords {
 }
 impl VfxBudgetDiagnostics {
     fn records(&self) -> std::sync::MutexGuard<'_, BudgetRecords> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.0.lock()
     }
     /// Interactors admitted for the most recent shared simulation capture, counted once across views.
     #[must_use]
@@ -101,9 +99,11 @@ impl Plugin for Vfx3dRenderPlugin {
 /// Installs the 3D effects once on a custom or offscreen renderer's stock pass.
 pub fn install_vfx_3d(pass: &mut Gpu3dPass) {
     let effects = Effects::default();
-    pass.register_feature(effects.transparency.reactive.clone());
+    let replay = effects.transparency.reactive.clone();
+    let particles = vfx::gpu_particles::GpuParticles::with_replay(&replay);
+    pass.register_feature(replay);
     pass.set_effects(effects);
-    pass.register_feature(vfx::gpu_particles::GpuParticles::default());
+    pass.register_feature(particles);
 }
 
 #[derive(Default)]
@@ -128,7 +128,7 @@ const OWNER: nara_render_3d::EffectPsoOwnerId =
 impl RenderEffects3d for Effects {
     fn pso_shader_fingerprint(&self) -> [u8; 32] {
         use crate::shader::builtin::*;
-        OWNER.shader_fingerprint(&[VFX(), DECALS(), DECALS_1X()])
+        OWNER.shader_fingerprint(&[VFX(), VFX_1X(), DECALS(), DECALS_1X()])
     }
     fn collect_pso_recipes(
         &self,
@@ -202,7 +202,7 @@ impl RenderEffects3d for Effects {
                 .retain(|target, _| active.contains_key(target));
             records.views.clear();
         }
-        self.transparency.begin_frame(frame);
+        self.transparency.begin_frame();
         self.decals.begin_frame(frame);
     }
 
@@ -255,12 +255,22 @@ impl RenderEffects3d for Effects {
                 .insert(target, capture.transparency.stats);
         }
         capture.decals.capture(world, receivers);
+        self.decals.set_budget(
+            nara_render_core::gpu::RenderMemoryPressure::budget(world)
+                .resolved_vfx_gpu_budget_bytes(),
+        );
         self.decals.diagnostics = world.get_resource::<DecalDiagnostics>().cloned();
         if let Some(d) = &self.decals.diagnostics {
-            d.publish(DecalStats {
-                lit_decal_count: capture.decals.lit.items.len(),
-                ..Default::default()
-            });
+            for view in views.as_deref().unwrap_or_default() {
+                d.publish(
+                    target,
+                    view.id,
+                    DecalStats {
+                        lit_decal_count: capture.decals.lit.items.len(),
+                        ..Default::default()
+                    },
+                );
+            }
         }
         self.active = Some(target);
     }
@@ -292,6 +302,7 @@ impl RenderEffects3d for Effects {
                 view,
                 &mut VfxScene::default(),
                 &mut VfxQueries::default(),
+                |style| style.lit,
             )
     }
 
@@ -336,7 +347,7 @@ impl RenderEffects3d for Effects {
         {
             return views.as_slice().iter().any(|view| {
                 nara_render_core::frame::targets_match(view.target, target, None)
-                    && inspect_cpu_view(world, view, &mut scene, &mut queries)
+                    && inspect_cpu_view(world, view, &mut scene, &mut queries, |style| style.lit)
             });
         }
         // Headless callers can inspect before a render host publishes its views.
@@ -437,6 +448,7 @@ fn inspect_cpu_view(
     view: &nara_render_core::ExtractedView,
     scene: &mut VfxScene,
     queries: &mut VfxQueries,
+    matches: impl Fn(&crate::vfx::VfxStyle) -> bool,
 ) -> bool {
     let Some(mapping) = view.mapping_3d() else {
         return false;
@@ -450,5 +462,8 @@ fn inspect_cpu_view(
         crate::MAX_VFX_INSTANCES_PER_FRAME,
         &|e, layers, bounds| visibility.sees_sphere(e, layers, frustum.as_ref().zip(bounds)),
     );
-    scene.styles.iter().any(|style| style.lit)
+    scene
+        .items
+        .iter()
+        .any(|item| matches(&scene.styles[item.style]))
 }

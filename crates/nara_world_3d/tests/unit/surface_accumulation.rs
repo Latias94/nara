@@ -312,7 +312,7 @@ fn sources_respect_field_layers_with_and_without_interactor_snapshots() {
     spawn_sources(other_layers);
 
     let mut sources = Vec::new();
-    capture_sources(&world, [0.0; 3], field_layers, 1.0, &mut sources);
+    SourceQueries::default().capture_sources(&world, [0.0; 3], field_layers, 1.0, &mut sources);
     assert_eq!(
         sources
             .iter()
@@ -332,7 +332,7 @@ fn sources_respect_field_layers_with_and_without_interactor_snapshots() {
     world.insert_resource(state);
     world.entity_mut(included).insert(other_layers);
     sources.clear();
-    capture_sources(&world, [0.0; 3], field_layers, 1.0, &mut sources);
+    SourceQueries::default().capture_sources(&world, [0.0; 3], field_layers, 1.0, &mut sources);
     assert_eq!(sources.len(), 1);
     assert_eq!(sources[0].params[3], 2.0);
 }
@@ -354,7 +354,7 @@ fn directed_accumulation_anchors_shelters_and_heat_restore_canonical_together() 
     let mut sources = Vec::new();
     for expected in [20.0, 100.0] {
         sources.clear();
-        capture_sources(
+        SourceQueries::default().capture_sources(
             &world,
             [0.0; 3],
             RenderLayers::default(),
