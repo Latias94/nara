@@ -398,12 +398,15 @@ fn starter_3d_uses_the_checkout_winit_patch_and_a_code_first_manifest() {
             .map(|feature| toml::Value::String(feature.into()))
     );
     let schema = read("src/bin/nara_schema.rs");
+    assert!(schema.contains("game_component_schemas()?"));
+    assert!(schema.contains("catalog.to_json_string()"));
+    let library = read("src/lib.rs");
     for expected in [
         "MinimalPlugins",
         "register_game_components(&mut app)",
-        "schema_json",
+        "builtins.get(s.id().as_str()).is_none()",
     ] {
-        assert!(schema.contains(expected), "missing {expected}");
+        assert!(library.contains(expected), "missing {expected}");
     }
     let package = workflow::CargoPackage::read(&project).unwrap();
     assert!(package.has_feature("editor-play"));
