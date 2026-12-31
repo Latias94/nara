@@ -504,6 +504,13 @@ impl NativeScene {
                 for instance in 1..batch.instances.len() {
                     let next = previous(instance);
                     if !same_material(&active, &next) {
+                        if let Some(material) = active.as_ref() {
+                            self.pipelines.touch_custom(
+                                material.raster,
+                                material.capture.binding.generation(),
+                                self.frame,
+                            );
+                        }
                         if active.is_some() || !skip_stock {
                             selected.push(fallback_batch(
                                 view_index,
@@ -517,6 +524,13 @@ impl NativeScene {
                         active = next;
                     }
                 }
+            }
+            if let Some(material) = active.as_ref() {
+                self.pipelines.touch_custom(
+                    material.raster,
+                    material.capture.binding.generation(),
+                    self.frame,
+                );
             }
             if active.is_some() || !skip_stock {
                 selected.push(fallback_batch(

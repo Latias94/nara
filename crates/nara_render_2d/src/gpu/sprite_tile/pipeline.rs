@@ -590,6 +590,16 @@ impl Pipelines {
             .or_else(|| self.validated_overflow.get_mut(key, frame))
     }
 
+    pub(super) fn touch_custom(
+        &mut self,
+        draw: DrawPipelineKey,
+        material: &Material2dGeneration,
+        frame: u64,
+    ) {
+        let key = CustomPipelineKey::new(draw, material).physical();
+        let _ = self.custom_entry(&key, frame);
+    }
+
     pub(super) fn custom(
         &mut self,
         draw: DrawPipelineKey,

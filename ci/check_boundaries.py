@@ -2535,7 +2535,7 @@ FAULT_ACTIONS = {"test." + name for name in (
     "audio_interrupted", "audio_resume", "memory_pressure",
 )}
 FAULT_OWNERS = {
-    "crates/nara_dev_protocol/src/session_rpc.rs",
+    "crates/nara_dev_protocol/src/session_rpc/run.rs",
     "crates/nara_dev_runtime/src/bindings/faults.rs",
     "crates/nara_project/src/dev_session/catalog/actions.rs",
 }
