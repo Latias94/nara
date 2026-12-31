@@ -765,3 +765,161 @@ fn checkpoint_rejects_unowned_and_partially_covered_destinations() {
         Err(GridColliderError3d::Geometry(GridMap3dError::StalePatch))
     ));
 }
+
+#[test]
+fn same_tick_cross_branch_pair_is_inert() {
+    let (mut app, owner) = gate(Physics3dPlugin::default_backend());
+    let (a, solver_a) = GridMapColliderCheckpoint3d::capture_pair(app.world()).unwrap();
+    destroy(&mut app, owner);
+    settle(&mut app);
+    let (b, solver_b) = GridMapColliderCheckpoint3d::capture_pair(app.world()).unwrap();
+    a.restore_pair(app.world_mut().unwrap(), &solver_a).unwrap();
+    let (c, solver_c) = GridMapColliderCheckpoint3d::capture_pair(app.world()).unwrap();
+    assert_eq!(c.tick(), solver_b.tick());
+    b.restore_pair(app.world_mut().unwrap(), &solver_b).unwrap();
+    assert_gate_queries(&app, owner, false);
+    let world = app.world_mut().unwrap();
+    let epoch = world.get::<GridMap3d>(owner).unwrap().publication_epoch();
+    assert!(matches!(
+        c.restore_pair(world, &solver_b),
+        Err(GridColliderError3d::CheckpointCaptureMismatch)
+    ));
+    assert_eq!(
+        world.get::<GridMap3d>(owner).unwrap().publication_epoch(),
+        epoch
+    );
+    assert_gate_queries(&app, owner, false);
+    c.restore_pair(app.world_mut().unwrap(), &solver_c).unwrap();
+    assert_gate_queries(&app, owner, true);
+}
+
+fn reject_rebased_restore(delta: Vec3) {
+    let (mut app, owner) = gate(Physics3dPlugin::default_backend());
+    let (checkpoint, solver) = GridMapColliderCheckpoint3d::capture_pair(app.world()).unwrap();
+    let world = app.world_mut().unwrap();
+    world
+        .resource_mut::<FloatingOriginSettings3d>()
+        .rebase_threshold = 32.;
+    world.spawn((FloatingOrigin3d, Transform::from_translation(delta)));
+    settle(&mut app);
+    settle(&mut app);
+    let world = app.world_mut().unwrap();
+    assert_eq!(
+        world.resource::<WorldOriginOffset3d>().accumulated_offset,
+        delta.as_dvec3().to_array()
+    );
+    let epoch = world.get::<GridMap3d>(owner).unwrap().publication_epoch();
+    let bodies = world.resource::<PhysicsWorld3d>().committed_bodies();
+    let point = Vec3::new(16.5, 4., 2.5) - delta;
+    assert!(matches!(
+        checkpoint.restore_pair(world, &solver),
+        Err(GridColliderError3d::Navigation(
+            GridMapNavError::CheckpointOriginMismatch { .. }
+        ))
+    ));
+    assert_eq!(
+        world.get::<GridMap3d>(owner).unwrap().publication_epoch(),
+        epoch
+    );
+    assert_eq!(
+        world.resource::<PhysicsWorld3d>().committed_bodies(),
+        bodies
+    );
+    assert!(
+        world
+            .resource::<TiledNavMesh3d>()
+            .find_nearest_point(point, 0.05)
+            .is_some()
+    );
+    *world.resource_mut::<WorldOriginOffset3d>() = WorldOriginOffset3d::default();
+    checkpoint.restore_pair(world, &solver).unwrap();
+    assert_gate_queries(&app, owner, true);
+}
+
+#[test]
+fn checkpoint_rejects_horizontal_rebase() {
+    reject_rebased_restore(Vec3::X * 64.);
+}
+#[test]
+fn checkpoint_rejects_vertical_rebase() {
+    reject_rebased_restore(Vec3::Y * 64.);
+}
+
+#[test]
+fn incomplete_multi_owner_capture_is_rejected() {
+    let (mut app, first) = gate(Physics3dPlugin::default_backend());
+    let world = app.world_mut().unwrap();
+    let map = world.get::<GridMap3d>(first).unwrap().clone();
+    let config = GridMapNavBridgeConfig {
+        owner_id: 42,
+        ..*world.get::<GridMapNavBridgeConfig>(first).unwrap()
+    };
+    world.spawn((map, config, Transform::from_xyz(64., 0., 0.)));
+    settle(&mut app);
+    let world = app.world_mut().unwrap();
+    let mut grid = world.resource_mut::<TiledNavMesh3d>();
+    assert_eq!(grid.tile_count(), 4);
+    grid.remove_tile(nara_nav::NavTileCoord::new(4, 0)).unwrap();
+    assert!(matches!(
+        GridMapColliderCheckpoint3d::capture_pair(world),
+        Err(GridColliderError3d::Navigation(_))
+    ));
+    assert_eq!(world.resource::<TiledNavMesh3d>().tile_count(), 3);
+}
+
+#[test]
+fn cumulative_range_failure_keeps_committed_solver_and_pending_edit() {
+    let (mut app, owner) = gate(Physics3dPlugin::default_backend());
+    let world = app.world_mut().unwrap();
+    let chunk = C::default();
+    let before = *world
+        .get::<GridMapColliders3d>(owner)
+        .unwrap()
+        .committed(chunk)
+        .unwrap();
+    let original = world.get::<GridMap3d>(owner).unwrap().clone();
+    let mut sparse = GridMap3d::new(
+        Vec3::splat(800.),
+        GridTopology::Cube,
+        original.palette().clone(),
+    )
+    .unwrap();
+    GridMap3dPatch::new()
+        .place_piece(
+            &sparse,
+            P::new(15, 0, 2),
+            GridCellValue::new(PaletteId::new(1).unwrap()),
+            OverlapPolicy::Reject,
+        )
+        .unwrap()
+        .apply(&mut sparse)
+        .unwrap();
+    world.entity_mut(owner).insert(sparse);
+    settle(&mut app);
+    let state = app.world().get::<GridMapTacticalState>(owner).unwrap();
+    assert!(matches!(
+        state.last_error,
+        Some(GridMapNavError::Tile(nara_nav::NavTileError::TooLarge))
+    ));
+    assert_eq!(state.generation, 1);
+    let colliders = app.world().get::<GridMapColliders3d>(owner).unwrap();
+    assert_eq!(colliders.committed(chunk), Some(&before));
+    assert!(colliders.pending().contains(&chunk));
+    assert_gate_queries(&app, owner, true);
+    app.world_mut().unwrap().entity_mut(owner).insert(original);
+    settle(&mut app);
+    assert!(
+        app.world()
+            .get::<GridMapColliders3d>(owner)
+            .unwrap()
+            .pending()
+            .is_empty()
+    );
+    assert_eq!(
+        app.world()
+            .get::<GridMapTacticalState>(owner)
+            .unwrap()
+            .generation,
+        2
+    );
+}

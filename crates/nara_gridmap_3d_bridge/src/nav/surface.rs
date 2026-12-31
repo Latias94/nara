@@ -60,26 +60,77 @@ fn tile_range(
 ) -> Result<(NavTileCoord, NavTileCoord), NavTileError> {
     let first = config.coord_at(bounds.min).ok_or(NavTileError::TooLarge)?;
     let last = config.coord_at(bounds.max).ok_or(NavTileError::TooLarge)?;
-    let width = u64::from(last.x.abs_diff(first.x)) + 1;
-    let depth = u64::from(last.z.abs_diff(first.z)) + 1;
-    if width.saturating_mul(depth) > 1 << 20 {
-        return Err(NavTileError::TooLarge);
-    }
     Ok((first, last))
 }
 
-pub(super) fn affected_tiles(
-    config: NavTileConfig,
-    bounds: NavTileBounds,
-    tiles: &mut BTreeSet<NavTileCoord>,
-) -> Result<(), NavTileError> {
-    let (first, last) = tile_range(config, bounds.expanded(config.tile_border))?;
-    for x in first.x..=last.x {
-        for z in first.z..=last.z {
-            tiles.insert(NavTileCoord::new(x, z));
+// Charge the whole publication, including overlapping old and new extents.
+// Byte estimates include vector growth, weld nodes, source coordinates and
+// the indexed mesh. Per-chunk scratch is separately bounded by the baker.
+const VERTEX_BYTES: usize = 2 * size_of::<Vec3>() + 4 * size_of::<([u32; 3], u32)>() + 24;
+const TRIANGLE_BYTES: usize = 4 * size_of::<[u32; 3]>() + 128;
+const TILE_BYTES: usize = 4 * size_of::<(NavTileCoord, Surface, NavMeshTile3d)>();
+
+pub(super) struct BatchBudget {
+    visits: u64,
+    tiles: usize,
+    tile_visits: usize,
+    vertices: usize,
+    triangles: usize,
+    bytes: usize,
+}
+impl Default for BatchBudget {
+    fn default() -> Self {
+        Self {
+            visits: 1 << 20,
+            tiles: 1 << 16,
+            tile_visits: 1 << 24,
+            vertices: 1 << 21,
+            triangles: 1 << 20,
+            bytes: 256 << 20,
         }
     }
+}
+fn charge(remaining: &mut usize, count: usize) -> Result<(), NavTileError> {
+    *remaining = remaining.checked_sub(count).ok_or(NavTileError::TooLarge)?;
     Ok(())
+}
+impl BatchBudget {
+    fn range(&mut self, (first, last): (NavTileCoord, NavTileCoord)) -> Result<(), NavTileError> {
+        let width = u64::from(last.x.abs_diff(first.x)) + 1;
+        let depth = u64::from(last.z.abs_diff(first.z)) + 1;
+        self.visits = width
+            .checked_mul(depth)
+            .and_then(|n| self.visits.checked_sub(n))
+            .ok_or(NavTileError::TooLarge)?;
+        Ok(())
+    }
+
+    pub(super) fn affected_tiles(
+        &mut self,
+        config: NavTileConfig,
+        bounds: impl Iterator<Item = NavTileBounds> + Clone,
+    ) -> Result<BTreeSet<NavTileCoord>, NavTileError> {
+        let ranges = bounds.map(|b| tile_range(config, b.expanded(config.tile_border)));
+        // First pass allocates nothing, even for many widely separated chunks.
+        for range in ranges.clone() {
+            self.range(range?)?;
+        }
+        let mut affected = BTreeSet::new();
+        for range in ranges {
+            let (first, last) = range?;
+            for x in first.x..=last.x {
+                for z in first.z..=last.z {
+                    let coord = NavTileCoord::new(x, z);
+                    if !affected.contains(&coord) {
+                        charge(&mut self.tiles, 1)?;
+                        charge(&mut self.bytes, TILE_BYTES)?;
+                        affected.insert(coord);
+                    }
+                }
+            }
+        }
+        Ok(affected)
+    }
 }
 
 #[derive(Default)]
@@ -89,21 +140,29 @@ struct Surface {
     weld: BTreeMap<[u32; 3], u32>,
 }
 impl Surface {
-    fn push(&mut self, points: [Vec3; 3]) -> Result<(), NavTileError> {
+    fn push(&mut self, points: [Vec3; 3], budget: &mut BatchBudget) -> Result<(), NavTileError> {
         let [a, b, c] = points.map(Vec3::as_dvec3);
         if (b - a).cross(c - a).y.abs() <= f64::from(f32::MIN_POSITIVE) {
             return Ok(());
         }
+        charge(&mut budget.triangles, 1)?;
+        charge(&mut budget.bytes, TRIANGLE_BYTES)?;
         let mut triangle = [0; 3];
         for (index, point) in triangle.iter_mut().zip(points) {
             let key = point
                 .to_array()
                 .map(|v| if v == 0. { 0 } else { v.to_bits() });
-            let next = u32::try_from(self.vertices.len()).map_err(|_| NavTileError::TooLarge)?;
-            *index = *self.weld.entry(key).or_insert_with(|| {
-                self.vertices.push(point);
-                next
-            });
+            *index = match self.weld.entry(key) {
+                std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    charge(&mut budget.vertices, 1)?;
+                    charge(&mut budget.bytes, VERTEX_BYTES)?;
+                    let next =
+                        u32::try_from(self.vertices.len()).map_err(|_| NavTileError::TooLarge)?;
+                    self.vertices.push(point);
+                    *entry.insert(next)
+                }
+            };
         }
         self.triangles.push(triangle);
         Ok(())
@@ -116,6 +175,7 @@ pub(super) fn build_tiles(
     config: NavTileConfig,
     affected: &BTreeSet<NavTileCoord>,
     origin: WorldOriginOffset3d,
+    mut budget: BatchBudget,
 ) -> Result<Vec<(NavTileCoord, NavMeshTile3d)>, GridMapNavError> {
     let frame = next.frame.unwrap();
     let profile = next.config.agent_profile;
@@ -127,10 +187,15 @@ pub(super) fn build_tiles(
     for (&chunk, token) in &next.tokens {
         // Include all Y layers and every contributor to a partially replaced tile.
         let (first, last) = tile_range(config, frame.bounds(chunk))?;
-        if !affected
-            .range(first..=last)
-            .any(|c| (first.z..=last.z).contains(&c.z))
-        {
+        let mut intersects = false;
+        for coord in affected.range(first..=last) {
+            charge(&mut budget.tile_visits, 1)?;
+            if (first.z..=last.z).contains(&coord.z) {
+                intersects = true;
+                break;
+            }
+        }
+        if !intersects {
             continue;
         }
         let snapshot = map.snapshot(chunk)?;
@@ -172,6 +237,7 @@ pub(super) fn build_tiles(
             }
             let points = local.map(|v| frame.point(base, v).into());
             config.visit_triangle_tiles(points, |coord| {
+                charge(&mut budget.tile_visits, 1)?;
                 if !affected.contains(&coord) {
                     return Ok(());
                 }
@@ -184,7 +250,7 @@ pub(super) fn build_tiles(
                     surfaces
                         .entry(coord)
                         .or_default()
-                        .push([local(0), local(i - 1), local(i)])?;
+                        .push([local(0), local(i - 1), local(i)], &mut budget)?;
                 }
                 Ok(())
             })?;
@@ -212,4 +278,50 @@ pub(super) fn build_tiles(
         }
     }
     Ok(tiles)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_old_and_new_ranges_share_one_visit_limit() {
+        let range = (NavTileCoord::default(), NavTileCoord::new(999, 999));
+        let mut budget = BatchBudget::default();
+        budget.range(range).unwrap();
+        assert!(matches!(budget.range(range), Err(NavTileError::TooLarge)));
+        let extremes = (
+            NavTileCoord::new(i32::MIN, i32::MIN),
+            NavTileCoord::new(i32::MAX, i32::MAX),
+        );
+        assert!(matches!(
+            BatchBudget::default().range(extremes),
+            Err(NavTileError::TooLarge)
+        ));
+    }
+
+    #[test]
+    fn independent_surfaces_share_vertex_triangle_and_byte_limits() {
+        for mut budget in [
+            BatchBudget {
+                vertices: 5,
+                ..Default::default()
+            },
+            BatchBudget {
+                triangles: 1,
+                ..Default::default()
+            },
+            BatchBudget {
+                bytes: VERTEX_BYTES * 3 + TRIANGLE_BYTES,
+                ..Default::default()
+            },
+        ] {
+            let triangle = [Vec3::ZERO, Vec3::Z, Vec3::X];
+            Surface::default().push(triangle, &mut budget).unwrap();
+            assert!(matches!(
+                Surface::default().push(triangle, &mut budget),
+                Err(NavTileError::TooLarge)
+            ));
+        }
+    }
 }

@@ -165,7 +165,10 @@ impl Regions {
         transforms: &Transforms,
         proxies: &mut Proxies,
     ) {
-        let edge = edge.max(1);
+        // Reserve eight fractional bits for pivots and two bits for the
+        // combined axial basis and rounding at a region boundary.
+        const MAX_EDGE: u32 = (1 << (f32::MANTISSA_DIGITS - 8 - 2)) / CHUNK_SIZE;
+        let edge = edge.clamp(1, MAX_EDGE);
         if self.chunks.is_empty() && self.proxies.is_empty() {
             self.edge = edge;
             self.dirty.clear();

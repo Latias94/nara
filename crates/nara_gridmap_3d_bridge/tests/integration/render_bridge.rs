@@ -586,3 +586,97 @@ fn changing_only_the_floor_slice_republishes_terrain_and_kits() {
         );
     }
 }
+
+#[test]
+fn oversized_kit_region_preserves_negative_pivot() {
+    for edge in [0, u32::MAX] {
+        let mut app = app();
+        let mut grid = map();
+        put(&mut grid, -1, 3, false);
+        app.world_mut().unwrap().spawn((
+            grid,
+            GridMapRenderConfig {
+                region_chunks: edge,
+                ..Default::default()
+            },
+        ));
+        let w = frame(&mut app);
+        let (multi, global) = w
+            .query::<(&MultiMesh3d, &GlobalTransform)>()
+            .single(w)
+            .unwrap();
+        assert_eq!(
+            (global.affine() * multi.instances.as_slice()[0].transform)
+                .translation
+                .x,
+            -0.375
+        );
+    }
+}
+
+#[test]
+fn failed_chunk_does_not_starve_frame_budget() {
+    let mut app = app();
+    let mut grid = map();
+    grid.insert_palette_entry(GridPaletteEntry::new(
+        id(5),
+        "stairs",
+        GridBlockShape::Stairs { steps: 255 },
+    ))
+    .unwrap();
+    GridMap3dPatch::new()
+        .fill_box(
+            &grid,
+            P::default(),
+            P::new(15, 2, 15),
+            GridCellValue::new(id(5)),
+        )
+        .unwrap()
+        .apply(&mut grid)
+        .unwrap();
+    put(&mut grid, 48, 1, false);
+    let owner = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            grid,
+            GridMapRenderConfig {
+                max_chunks_per_frame: 1,
+                ..Default::default()
+            },
+        ))
+        .id();
+    let w = frame(&mut app);
+    assert!(matches!(
+        w.resource::<GridMapRenderHydrator>()
+            .error(owner, C::default()),
+        Some(GridMap3dError::BakeBudgetExceeded(_))
+    ));
+    assert!(proxies(w).is_empty());
+    // An unrelated edit refreshes the queue without changing the failed token.
+    put(&mut w.get_mut::<GridMap3d>(owner).unwrap(), 96, 1, false);
+    let w = frame(&mut app);
+    assert_eq!(proxies(w).len(), 1);
+    assert!(
+        w.resource::<GridMapRenderHydrator>()
+            .error(owner, C::default())
+            .is_some()
+    );
+    GridMap3dPatch::new()
+        .clear_box(
+            w.get::<GridMap3d>(owner).unwrap(),
+            P::default(),
+            P::new(15, 2, 15),
+        )
+        .unwrap()
+        .apply(&mut w.get_mut::<GridMap3d>(owner).unwrap())
+        .unwrap();
+    put(&mut w.get_mut::<GridMap3d>(owner).unwrap(), 0, 1, false);
+    let w = frame(&mut app);
+    assert!(
+        w.resource::<GridMapRenderHydrator>()
+            .error(owner, C::default())
+            .is_none()
+    );
+    assert_eq!(proxies(w).len(), 2);
+}

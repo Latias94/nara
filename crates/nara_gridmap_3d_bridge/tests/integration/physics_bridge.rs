@@ -787,3 +787,59 @@ fn prune_only_reclaims_retired_children() {
     step(&mut app);
     assert_eq!(slot(&app, owner, 0), live);
 }
+
+#[test]
+fn tick_zero_restore_preserves_absence_and_first_sweep() {
+    first_restored_sweep(false);
+}
+
+#[test]
+fn built_recipes_without_solver_commit_still_need_initial_sweep() {
+    first_restored_sweep(true);
+}
+
+fn first_restored_sweep(built: bool) {
+    let mut map = grid(Vec3::ONE, &[Solid]);
+    GridMap3dPatch::new()
+        .fill_box(&map, P::default(), P::new(2, 0, 2), value(1))
+        .unwrap()
+        .apply(&mut map)
+        .unwrap();
+    let (mut app, owner) = setup(map);
+    let world = app.world_mut().unwrap();
+    world.spawn((GridMap3d::default(), GridMapColliders3d::default()));
+    let actor = world
+        .spawn((
+            CharacterMotor3d {
+                velocity: Vec3::NEG_Y * 300.,
+                ..Default::default()
+            },
+            Collider3d::sphere(0.5),
+            Transform::from_xyz(1.5, 3., 1.5),
+        ))
+        .id();
+    if built {
+        sync_gridmap_colliders(world);
+    }
+    let (cp, solver) = GridMapColliderCheckpoint3d::capture_pair(world).unwrap();
+    assert_eq!(cp.tick(), 0);
+    sync_gridmap_colliders(world);
+    let extra = world
+        .get::<GridMapColliders3d>(owner)
+        .unwrap()
+        .entity(key(0))
+        .unwrap();
+    cp.restore_pair(world, &solver).unwrap();
+    assert_eq!(world.get::<GridMapColliders3d>(owner).is_some(), built);
+    assert_eq!(world.get::<Disabled>(extra).is_some(), !built);
+    step(&mut app);
+    assert_eq!(slot(&app, owner, 0), extra);
+    assert_eq!(
+        app.world()
+            .get::<CharacterState3d>(actor)
+            .unwrap()
+            .ground_entity(),
+        Some(extra)
+    );
+    assert!((1.5..1.54).contains(&app.world().get::<Transform>(actor).unwrap().translation.y));
+}
