@@ -202,7 +202,7 @@ fn large_origin_perspective_eye_matches_camera_world_position_exactly() {
     off_axis.z_axis.x = 0.125;
     for pos in [
         Vec3::new(100_000.0, 0.0, 100_000.0),
-        Vec3::new(100_000.0078125, -250.25, 100_000.0),
+        Vec3::new(100_000.0 + 0.0078125, -250.25, 100_000.0),
     ] {
         let mapping = ViewMapping3d::from_camera(Mat4::from_translation(pos), off_axis).unwrap();
         let geometry = CameraGeometry3d::new(mapping).unwrap();
