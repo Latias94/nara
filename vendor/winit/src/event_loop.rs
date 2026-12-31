@@ -42,6 +42,9 @@ use crate::window::{CustomCursor, CustomCursorSource, Theme, Window, WindowAttri
 /// [`Window`]: crate::window::Window
 pub struct EventLoop<T: 'static> {
     pub(crate) event_loop: platform_impl::EventLoop<T>,
+    // Release only after the platform loop has been dropped.
+    #[cfg(android_platform)]
+    _registration: LoopRegistration<'static>,
     pub(crate) _marker: PhantomData<*mut ()>, // Not Send nor Sync
 }
 
@@ -67,6 +70,62 @@ pub struct EventLoopBuilder<T: 'static> {
 }
 
 static EVENT_LOOP_CREATED: AtomicBool = AtomicBool::new(false);
+
+struct LoopRegistration<'a> {
+    created: &'a AtomicBool,
+    release_on_drop: bool,
+}
+
+impl<'a> LoopRegistration<'a> {
+    fn build<T>(
+        created: &'a AtomicBool,
+        activity_scoped: bool,
+        init: impl FnOnce() -> Result<T, EventLoopError>,
+    ) -> Result<(T, Self), EventLoopError> {
+        if created.swap(true, Ordering::Acquire) {
+            return Err(EventLoopError::RecreationAttempt);
+        }
+        let mut registration = Self { created, release_on_drop: true };
+        let platform = init()?;
+        registration.release_on_drop = activity_scoped;
+        Ok((platform, registration))
+    }
+}
+
+impl Drop for LoopRegistration<'_> {
+    fn drop(&mut self) {
+        if self.release_on_drop {
+            self.created.store(false, Ordering::Release);
+        }
+    }
+}
+
+#[cfg(any(android_platform, all(test, not(web_platform))))]
+#[path = "platform_impl/android/lifecycle.rs"]
+pub(crate) mod android_lifecycle;
+
+#[cfg(test)]
+mod registration_tests {
+    use super::*;
+
+    #[test]
+    fn failed_build_releases_only_its_own_reservation() {
+        let created = AtomicBool::new(false);
+        let failed = LoopRegistration::build(&created, false, || {
+            Err::<(), _>(EventLoopError::ExitFailure(1))
+        });
+        assert!(matches!(failed, Err(EventLoopError::ExitFailure(1))));
+        let build = || LoopRegistration::build(&created, true, || Ok(()));
+        let first = build().unwrap();
+        for _ in 0..2 {
+            assert!(matches!(build(), Err(EventLoopError::RecreationAttempt)));
+        }
+        drop(first);
+        drop(build().unwrap());
+        drop(LoopRegistration::build(&created, false, || Ok(())).unwrap());
+        assert!(matches!(build(), Err(EventLoopError::RecreationAttempt)));
+    }
+}
 
 impl EventLoopBuilder<()> {
     /// Start building a new event loop.
@@ -115,14 +174,15 @@ impl<T> EventLoopBuilder<T> {
     pub fn build(&mut self) -> Result<EventLoop<T>, EventLoopError> {
         let _span = tracing::debug_span!("winit::EventLoopBuilder::build").entered();
 
-        if EVENT_LOOP_CREATED.swap(true, Ordering::Relaxed) {
-            return Err(EventLoopError::RecreationAttempt);
-        }
-
-        // Certain platforms accept a mutable reference in their API.
-        #[allow(clippy::unnecessary_mut_passed)]
+        let attributes = &mut self.platform_specific;
+        let (event_loop, _registration) =
+            LoopRegistration::build(&EVENT_LOOP_CREATED, cfg!(android_platform), || {
+                platform_impl::EventLoop::new(attributes)
+            })?;
         Ok(EventLoop {
-            event_loop: platform_impl::EventLoop::new(&mut self.platform_specific)?,
+            event_loop,
+            #[cfg(android_platform)]
+            _registration,
             _marker: PhantomData,
         })
     }

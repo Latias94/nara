@@ -21,6 +21,7 @@ pub struct PipelineRequirements {
     pub max_vertex_location: Option<u32>,
     pub vertex_stride: u64,
     pub requires_vertex_return: bool,
+    pub requires_shader_f16: bool,
     pub vertex: StageRequirements,
     pub fragment: StageRequirements,
     pub compute: StageRequirements,
@@ -46,6 +47,7 @@ pub struct DeviceCapabilityLimits {
     pub vertex_attributes: u32,
     pub vertex_stride: u32,
     pub vertex_return: bool,
+    pub shader_f16: bool,
     pub per_stage: StageRequirements,
     /// Some native backends also limit the sum of uniform and storage buffers.
     pub combined_buffers: Option<u32>,
@@ -117,6 +119,7 @@ pub enum PipelineRequirementViolation {
         available: u32,
     },
     VertexReturn,
+    ShaderF16,
     Stage(PipelineStage, StageLimitViolation),
     BindGroups {
         required: u32,
@@ -155,6 +158,90 @@ pub enum PipelineRequirementViolation {
     VertexStorage,
     FragmentStorage,
     Compute,
+}
+
+impl std::fmt::Display for PipelineRequirementViolation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ShaderF16 => f.write_str("shader requires SHADER_F16 on the device"),
+            other => write!(f, "{other:?}"),
+        }
+    }
+}
+
+/// Scan the directive list without pulling a shader compiler into cooked runtimes.
+/// A comment separates tokens, including inside a comma-separated extension list.
+fn enables_f16(source: &str) -> bool {
+    let mut chars = source.char_indices().peekable();
+    let mut tokens = std::iter::from_fn(|| {
+        while let Some((start, ch)) = chars.next() {
+            match ch {
+                c if c.is_whitespace() || c == '\u{feff}' => continue,
+                '/' if chars.next_if(|&(_, c)| c == '/').is_some() => {
+                    chars.find(|&(_, c)| {
+                        matches!(
+                            c,
+                            '\r' | '\n' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+                        )
+                    });
+                }
+                '/' if chars.next_if(|&(_, c)| c == '*').is_some() => {
+                    let mut depth = 1usize;
+                    while depth > 0 {
+                        match chars.next()?.1 {
+                            '/' if chars.next_if(|&(_, c)| c == '*').is_some() => depth += 1,
+                            '*' if chars.next_if(|&(_, c)| c == '/').is_some() => depth -= 1,
+                            _ => {}
+                        }
+                    }
+                }
+                '"' | '\'' => loop {
+                    match chars.next()?.1 {
+                        '\\' => {
+                            chars.next()?;
+                        }
+                        c if c == ch => break,
+                        _ => {}
+                    }
+                },
+                _ => {
+                    if ch == '_' || ch.is_alphanumeric() {
+                        while chars
+                            .next_if(|&(_, c)| c == '_' || c.is_alphanumeric())
+                            .is_some()
+                        {}
+                    }
+                    let end = chars.peek().map_or(source.len(), |&(i, _)| i);
+                    return Some(&source[start..end]);
+                }
+            }
+        }
+        None
+    });
+    while let Some(directive) = tokens.next() {
+        match directive {
+            "enable" => {
+                let mut found = false;
+                loop {
+                    match tokens.next() {
+                        Some(";") => break,
+                        Some("f16") => found = true,
+                        Some(_) => {}
+                        None => return false,
+                    }
+                }
+                if found {
+                    return true;
+                }
+            }
+            "requires" | "diagnostic" => {
+                tokens.by_ref().find(|&t| t == ";");
+            }
+            ";" => {}
+            _ => break,
+        }
+    }
+    false
 }
 
 impl StageRequirements {
@@ -207,6 +294,47 @@ impl StageRequirements {
 }
 
 impl PipelineRequirements {
+    /// Accumulate module-wide requirements across all stages of a pipeline.
+    #[must_use]
+    pub fn with_wgsl(mut self, source: &str) -> Self {
+        self.requires_shader_f16 |= enables_f16(source);
+        self
+    }
+
+    /// Include lowered types even if the original extension directive is unavailable.
+    #[cfg(feature = "shader-reflect")]
+    #[must_use]
+    pub fn with_module(mut self, module: &naga::Module) -> Self {
+        self.requires_shader_f16 |= module
+            .types
+            .iter()
+            .any(|(_, ty)| ty.inner.scalar() == Some(naga::Scalar::F16));
+        self
+    }
+
+    /// Validate authored modules with exactly the extensions covered by admission.
+    #[cfg(feature = "shader-reflect")]
+    pub fn validate_module(
+        &self,
+        module: &naga::Module,
+        source: &str,
+    ) -> Result<naga::valid::ModuleInfo, String> {
+        use naga::valid::{Capabilities, ValidationFlags, Validator};
+        use nara_shader_build::{uniformity, wgsl};
+        if !self.requires_shader_f16 {
+            return wgsl::validate_wgsl(module, source);
+        }
+        let caps = Capabilities::default()
+            | Capabilities::SHADER_FLOAT16_IN_FLOAT32
+            | Capabilities::SHADER_FLOAT16;
+        let info = Validator::new(ValidationFlags::all(), caps)
+            .validate(module)
+            .map_err(|error| wgsl::bounded_diagnostic(format!("{error:#?}")))?;
+        uniformity::validate(module, &info)
+            .map_err(|error| wgsl::bounded_diagnostic(error.to_string()))?;
+        Ok(info)
+    }
+
     pub fn check(
         &self,
         limits: &DeviceCapabilityLimits,
@@ -232,6 +360,9 @@ impl PipelineRequirements {
             && !limits.compute
         {
             return Err(Compute);
+        }
+        if self.requires_shader_f16 && !limits.shader_f16 {
+            return Err(ShaderF16);
         }
         if self.requires_vertex_return && !limits.vertex_return {
             return Err(VertexReturn);
@@ -349,6 +480,64 @@ impl PipelineRequirements {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_only_enabled_half_precision_extensions() {
+        for source in [
+            "enable f16;",
+            "enable/* outer /* inner */ */f16;",
+            "diagnostic(off, derivative_uniformity); enable other, // line\nf16,;",
+            "enable other; enable f16, other;",
+            "// disabled\renable f16;",
+        ] {
+            let req = PipelineRequirements::default()
+                .with_wgsl(source)
+                .with_wgsl("fn main() {}");
+            assert_eq!(
+                req.check(&DeviceCapabilityLimits::default()),
+                Err(PipelineRequirementViolation::ShaderF16),
+                "{source}"
+            );
+        }
+        for source in [
+            "// enable f16;",
+            "/* /* */ enable f16; */",
+            r#""escaped \" enable f16;""#,
+            "enable /* f16 */ other;",
+            "enable f16_extra;",
+            "enable f/* token boundary */16;",
+            "enable other; const f16_value = 1.0;",
+            "enablef16;",
+        ] {
+            assert!(
+                !PipelineRequirements::default()
+                    .with_wgsl(source)
+                    .requires_shader_f16,
+                "{source}"
+            );
+        }
+        assert!(
+            PipelineRequirementViolation::ShaderF16
+                .to_string()
+                .contains("SHADER_F16")
+        );
+    }
+
+    #[cfg(feature = "shader-reflect")]
+    #[test]
+    fn lowered_module_types_require_f16_independently_of_source() {
+        for ty in ["f16", "vec3h", "mat2x2h", "array<vec2h, 4>", "f32"] {
+            let source = format!("enable f16; var<private> v: {ty};");
+            let module = naga::front::wgsl::parse_str(&source).unwrap();
+            assert_eq!(
+                PipelineRequirements::default()
+                    .with_module(&module)
+                    .requires_shader_f16,
+                ty != "f32",
+                "{ty}"
+            );
+        }
+    }
 
     #[test]
     fn independent_stages_share_limits_and_report_the_exact_violation() {

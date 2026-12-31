@@ -40,9 +40,10 @@ pub fn check(
         peak
     );
     let mut expected = false;
-    for (name, buffers, storage, sampled, mrt, _) in ADAPTERS {
+    for (name, buffers, storage, sampled, mrt, contract) in ADAPTERS {
         expected |= name == first;
         let limits = wgpu::Limits {
+            max_bind_groups: if contract == Native { 8 } else { 4 },
             max_storage_buffers_per_shader_stage: buffers,
             max_storage_textures_per_shader_stage: storage,
             max_sampled_textures_per_shader_stage: sampled,
@@ -59,4 +60,89 @@ pub fn check(
         assert_eq!(result.is_ok(), expected, "{name}: {result:?} for {req:?}");
     }
     assert!(expected, "unknown adapter {first}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::{
+        PipelineRequirementViolation as Violation, resolve_device_limits_for_contract,
+    };
+    use wgpu::{Backend, DownlevelFlags as Flags, Features, Limits};
+
+    #[test]
+    fn wide_layouts_need_negotiated_group_slots_and_combined_capacity() {
+        let flags = Flags::all();
+        let adapter = Limits {
+            max_bind_groups: 12,
+            max_bind_groups_plus_vertex_buffers: 32,
+            ..Default::default()
+        };
+        let resolve = |limits: &Limits, contract| {
+            resolve_device_limits_for_contract(limits, flags, Backend::Vulkan, contract, false)
+                .unwrap()
+        };
+        let native = resolve(&adapter, Native);
+        let core = resolve(&adapter, PortableWebGpu);
+        assert_eq!(native.max_bind_groups, 8);
+        assert_eq!(native.max_bind_groups_plus_vertex_buffers, 24);
+        assert_eq!(core.max_bind_groups, 4);
+        let smaller = resolve(
+            &Limits {
+                max_bind_groups: 6,
+                max_bind_groups_plus_vertex_buffers: 9,
+                ..adapter
+            },
+            Native,
+        );
+        assert_eq!(smaller.max_bind_groups, 6);
+        assert_eq!(smaller.max_bind_groups_plus_vertex_buffers, 9);
+        for count in 5..=8 {
+            let groups = vec![&[][..]; count];
+            check(PipelineTarget::Compute, &groups, (0, 0), "Native-High");
+            let req = PipelineTarget::Compute.requirements(&groups);
+            assert_eq!(
+                req.check_against_device(&core, flags, Features::empty()),
+                Err(Violation::BindGroups {
+                    required: count as u32,
+                    available: 4
+                })
+            );
+            req.check_against_device(&native, flags, Features::empty())
+                .unwrap();
+        }
+        let raster = PipelineTarget::Raster {
+            colors: &[],
+            depth: None,
+            samples: 1,
+            vertex_buffers: 5,
+        }
+        .requirements(&[&[][..]; 5]);
+        assert_eq!(
+            raster.check_against_device(&smaller, flags, Features::empty()),
+            Err(Violation::BindGroupsPlusVertexBuffers {
+                required: 10,
+                available: 9
+            })
+        );
+    }
+
+    #[test]
+    fn shader_half_is_independent_of_layout_width() {
+        for groups in [4, 8] {
+            let limits = Limits {
+                max_bind_groups: groups,
+                ..Default::default()
+            };
+            let req = PipelineTarget::Compute
+                .requirements(&[])
+                .with_wgsl("enable f16;");
+            assert_eq!(
+                req.check_against_device(&limits, Flags::all(), Features::empty()),
+                Err(Violation::ShaderF16)
+            );
+            req.check_against_device(&limits, Flags::all(), Features::SHADER_F16)
+                .unwrap();
+        }
+    }
 }

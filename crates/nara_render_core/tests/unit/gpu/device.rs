@@ -794,6 +794,37 @@ fn budget_recommendation_and_customization_use_opened_device_facts() {
 }
 
 #[test]
+fn native_shader_f16_is_explicit_and_requires_adapter_support() {
+    use wgpu::{Backend, DeviceType, Features as F, Limits};
+    let info = adapter(Backend::Vulkan, DeviceType::DiscreteGpu, "", "");
+    let limits = Limits::default();
+    let mut req = GpuDeviceRequirements::default();
+    assert!(
+        !req.supported_optional_features(F::SHADER_F16)
+            .contains(F::SHADER_F16)
+    );
+    req.optional_features.insert(F::SHADER_F16);
+    assert_eq!(
+        req.supported_optional_features(F::SHADER_F16),
+        F::SHADER_F16
+    );
+    assert!(req.supported_optional_features(F::empty()).is_empty());
+    req.required_features = F::SHADER_F16;
+    assert!(validate_native_request(&info, req.required_features, F::empty(), &limits).is_err());
+    validate_native_request(&info, req.required_features, F::SHADER_F16, &limits).unwrap();
+    for groups in 5..=8 {
+        let wide = Limits {
+            max_bind_groups: groups,
+            ..Default::default()
+        };
+        assert_eq!(
+            effective_contract(&wide, wgpu::DownlevelFlags::all()),
+            GpuShaderContract::Native
+        );
+    }
+}
+
+#[test]
 fn mandatory_features_survive_disabled_native_submission_or_fail_explicitly() {
     use wgpu::{Backend, DeviceType, Features as F, Limits};
     let info = adapter(Backend::Vulkan, DeviceType::DiscreteGpu, "", "");

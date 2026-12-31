@@ -199,6 +199,158 @@ fn rejects_reflected_buffers_that_cannot_fit_a_binding() {
     }
 }
 
+const FIVE_GROUPS: &str = r"
+    @group(0) @binding(0) var<storage, read> a: u32;
+    @group(1) @binding(0) var<storage, read> b: u32;
+    @group(2) @binding(0) var<storage, read> c: u32;
+    @group(3) @binding(0) var<storage, read> d: u32;
+    @group(4) @binding(0) var<storage, read_write> total: u32;
+    @compute @workgroup_size(1) fn main() { total = a + b + c + d + total; }
+";
+const HALF: &str = r"
+    enable f16;
+    @group(0) @binding(0) var<storage, read_write> value: u32;
+    @compute @workgroup_size(1) fn main() {
+        let x = f16(value);
+        value = u32(x * 1.5h + 0.5h);
+    }
+";
+
+#[test]
+fn compute_reflection_counts_sparse_slots_and_checks_enabled_f16_before_creation() {
+    use nara_render_core::gpu::{PipelineRequirementViolation, PipelineTarget};
+    let wide = wgpu::Limits {
+        max_bind_groups: 8,
+        ..Default::default()
+    };
+    let sparse = FIVE_GROUPS.replace("@group(4)", "@group(7)");
+    for source in [FIVE_GROUPS, &sparse] {
+        assert!(pipeline(source).validate(&wgpu::Limits::default()).is_err());
+        assert_eq!(pipeline(source).validate(&wide).unwrap(), [1; 3]);
+    }
+    assert!(
+        pipeline(&sparse)
+            .validate(&wgpu::Limits {
+                max_bind_groups_plus_vertex_buffers: 7,
+                ..wide
+            })
+            .is_err()
+    );
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = wgpu::Backends::NOOP;
+    descriptor.backend_options.noop.enable = true;
+    let gpu = GpuContext::request(wgpu::Instance::new(descriptor), None).unwrap();
+    assert!(!gpu.device().features().contains(wgpu::Features::SHADER_F16));
+    for error in [
+        PipelineTarget::Compute
+            .admit_wgsl(&gpu, "half", &[], HALF)
+            .unwrap_err(),
+        pipeline(HALF).compile(&gpu).unwrap_err(),
+    ] {
+        assert!(
+            matches!(
+                error,
+                WgpuRenderError::PipelineRequirements {
+                    violation: PipelineRequirementViolation::ShaderF16,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn native_five_bind_groups_and_f16_shader_gpu() {
+    use nara_render_core::gpu::{GpuDeviceRequirements, GpuShaderContract};
+    let gpu = GpuContext::request_with_requirements(
+        wgpu::Instance::new(crate::gpu::instance_descriptor(Some(
+            wgpu::Backends::VULKAN,
+        ))),
+        None,
+        GpuDeviceRequirements {
+            contract: GpuShaderContract::Native,
+            optional_features: wgpu::Features::SHADER_F16,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let adapter = gpu.adapter();
+    let info = adapter.get_info();
+    assert_eq!(info.backend, wgpu::Backend::Vulkan);
+    let groups = gpu.device().limits().max_bind_groups;
+    let half = gpu.device().features().contains(wgpu::Features::SHADER_F16);
+    assert_eq!(groups, adapter.limits().max_bind_groups.min(8));
+    assert_eq!(
+        half,
+        adapter.features().contains(wgpu::Features::SHADER_F16)
+    );
+    eprintln!(
+        "{} Vulkan, max_bind_groups={groups}, SHADER_F16={half}",
+        info.name
+    );
+
+    let dispatch = |source: &str, inputs: &[u32], expected: u32| {
+        let shader = pipeline(source).compile(&gpu).unwrap();
+        let buffers: Vec<_> = inputs
+            .iter()
+            .map(|&word| {
+                let buffer = storage(&gpu, 4);
+                buffer.write_pod(&gpu, 0, &[word]).unwrap();
+                buffer
+            })
+            .collect();
+        let bindings: Vec<_> = buffers
+            .iter()
+            .enumerate()
+            .map(|(i, buffer)| [storage_binding(0, buffer, i + 1 < inputs.len())])
+            .collect();
+        let bind_groups: Vec<_> = bindings
+            .iter()
+            .enumerate()
+            .map(|(group, bindings)| ComputeBindGroup {
+                group: group as u32,
+                bindings,
+            })
+            .collect();
+        let mut graph = GpuComputeGraph::new();
+        graph
+            .add_pass(
+                &gpu,
+                ComputePassSpec {
+                    label: "native shader qualification",
+                    pipeline: &shader,
+                    bind_groups: &bind_groups,
+                    workgroups: [1; 3],
+                },
+            )
+            .unwrap();
+        graph.submit(&gpu).unwrap();
+        assert_words(&gpu, buffers.last().unwrap(), &[expected]);
+        eprintln!("Verified {inputs:?} -> {expected}");
+    };
+    if groups >= 5 {
+        dispatch(FIVE_GROUPS, &[1, 2, 4, 8, 16], 31);
+    }
+    if groups >= 8 {
+        let eight = FIVE_GROUPS
+            .replace("@group(4)", "@group(7)")
+            .replace(
+                "@compute",
+                "@group(4) @binding(0) var<storage, read> e: u32;
+                @group(5) @binding(0) var<storage, read> f: u32;
+                @group(6) @binding(0) var<storage, read> g: u32;
+                @compute",
+            )
+            .replace("+ total;", "+ e + f + g + total;");
+        dispatch(&eight, &[1, 2, 4, 8, 16, 32, 64, 128], 255);
+    }
+    if half {
+        dispatch(HALF, &[7], 11);
+    }
+}
+
 #[test]
 #[ignore = "requires a native Vulkan adapter"]
 fn vulkan_doubles_storage_in_a_standalone_submission() {
