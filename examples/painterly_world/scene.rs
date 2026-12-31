@@ -100,6 +100,7 @@ pub fn setup_world(
         },
     ));
     world.insert_resource(ShadowConfig3d {
+        static_cascade_cache: true,
         cascade_resolution: 1536,
         shadow_distance: 123.0,
         softness: 1.7,
@@ -403,7 +404,11 @@ fn spawn_landscape(world: &mut World, field: &Arc<Heightfield3dAsset>) -> DemoRe
     terrain.settings.lod_rings = 5;
     terrain.settings.ring_grid_resolution = 96;
     let terrain = world
-        .spawn((Name::new("Terraced heightfield"), terrain))
+        .spawn((
+            Name::new("Terraced heightfield"),
+            terrain,
+            ShadowMobility3d::Static,
+        ))
         .id();
 
     let mut grass = FoliageField3d::new(field.clone()).with_terrain(terrain);
@@ -645,6 +650,7 @@ struct Group<'a> {
     world: &'a mut World,
     shapes: &'a Shapes,
     parent: Entity,
+    mobility: ShadowMobility3d,
 }
 
 impl<'a> Group<'a> {
@@ -659,6 +665,7 @@ impl<'a> Group<'a> {
             world,
             shapes,
             parent,
+            mobility: ShadowMobility3d::Static,
         }
     }
 
@@ -672,6 +679,7 @@ impl<'a> Group<'a> {
             .spawn((
                 ChildOf(self.parent),
                 Mesh3d::from_mesh(mesh),
+                self.mobility,
                 material.clone(),
                 transform,
             ))
@@ -1425,6 +1433,7 @@ fn build_cyclist(
         "Cyclist on a vintage bicycle",
         transform.translation,
     );
+    bike.mobility = ShadowMobility3d::Dynamic;
     bike.world
         .entity_mut(bike.parent)
         .insert((cyclist, transform));
@@ -1456,6 +1465,7 @@ fn build_cyclist(
             world: bike.world,
             shapes,
             parent: root,
+            mobility: bike.mobility,
         };
         let wheel_axis = Quat::from_rotation_x(FRAC_PI_2);
         wheel.mesh(

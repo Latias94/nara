@@ -80,8 +80,11 @@ fn crown_alpha(world_pos: vec3f, uv0: vec2f, uv1: vec2f, tree: vec4f, base_alpha
     let cluster = floor(uv1.x) / 4096.0;
     let density = select(1.0 - w.w - select(0.0, w.x * 0.84, tree.z < 0.5), 1.0, evergreen);
     let coverage = select(density, w.x, flower);
-    let shape_alpha = select(base_alpha, blossom_coverage(uv0, cluster), flower);
     if coverage <= 0.0 { return 0.0; }
+    var shape_alpha = base_alpha;
+    if flower {
+        shape_alpha = blossom_coverage(uv0, cluster);
+    }
     if coverage >= 1.0 { return shape_alpha; }
     // Distance-adaptive UV + IGN micro-erosion keeps depth, color, and shadow coverage identical
     // while preventing limb-sized LOD2 cards from popping on season transitions.

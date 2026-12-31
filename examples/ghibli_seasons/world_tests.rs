@@ -159,6 +159,7 @@ fn world_portraits() -> DemoResult<()> {
         .spawn((
             Camera {
                 target,
+                render_layers: RenderLayers::DEFAULT.union(crate::MEADOW_LAYER),
                 clear_color: Some(Color::rgb(0.48, 0.72, 0.94)),
                 ..Camera::pbr_3d()
             },
@@ -272,6 +273,18 @@ fn fixed_climate_keeps_static_components_clean_and_wind_live() -> DemoResult<()>
     let climate = ctrl.climate();
     atmosphere::spawn_atmosphere_and_gi(&mut world, &climate)?;
     let camera = cameras::spawn_cameras(&mut world, RenderTarget::PrimaryWindow, &ctrl);
+    let main = world.get::<Camera>(camera).unwrap().render_layers;
+    let excluded = world
+        .query::<&WaterPlanarReflectionRig3d>()
+        .single(&world)?
+        .reflection_layer_exclude;
+    assert_eq!(main, RenderLayers::DEFAULT.union(excluded));
+    assert!(!excluded.is_empty() && !excluded.intersects(RenderLayers::DEFAULT));
+    let mut meadows = world.query_filtered::<&RenderLayers, nara::ecs::With<FoliageField3d>>();
+    assert_eq!(
+        meadows.iter(&world).copied().collect::<Vec<_>>(),
+        [excluded; 3]
+    );
     atmosphere::install_camera_effects(&mut world, camera);
     world.insert_resource(ctrl);
     sync_world_now(&mut world);
@@ -486,10 +499,16 @@ fn bark_and_canopy_wind_sway_parameters_and_curves_stay_locked() -> DemoResult<(
     let bark_digest = ProceduralTree3d::wind_sway_shader()?.compiled().digest();
     let mut by_root: std::collections::HashMap<Entity, (Option<MultiMesh3d>, Option<MultiMesh3d>)> =
         std::collections::HashMap::new();
-    for (parent, multi, shader) in world
-        .query::<(&ChildOf, &MultiMesh3d, &ShaderMaterial3d)>()
+    for (parent, multi, shader, mobility) in world
+        .query::<(
+            &ChildOf,
+            &MultiMesh3d,
+            &ShaderMaterial3d,
+            Option<&ShadowMobility3d>,
+        )>()
         .iter(&world)
     {
+        assert_ne!(mobility, Some(&ShadowMobility3d::Static));
         let slot = by_root.entry(parent.parent()).or_default();
         if shader.digest() == bark_digest {
             slot.0 = Some(multi.clone());
