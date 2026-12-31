@@ -322,3 +322,111 @@ fn duplicate_ids_and_invalid_requests_are_rejected() {
     ));
     assert!(scene.cast_ray(Vec2::ZERO, Vec2::ZERO, 1.0, filter).is_err());
 }
+
+const BACKENDS: &[nara_physics2d::PhysicsBackend] = &[
+    #[cfg(feature = "rapier")]
+    nara_physics2d::PhysicsBackend::Rapier,
+    #[cfg(feature = "baryx")]
+    nara_physics2d::PhysicsBackend::Baryx,
+];
+
+#[test]
+fn oblique_motion_keeps_normal_clearance_and_zero_duration_is_legal() {
+    let character = StatelessTopDownCharacter::new(&Collider2d::circle(0.25), 0.1).unwrap();
+    let wall = shape_collider(
+        &Collider2d::rect(Vec2::new(1.0, 30.0)),
+        PhysicsPose2d::new(Vec2::X * 3.0, 0.0),
+    )
+    .unwrap();
+    for &backend in BACKENDS {
+        let scene = StaticCollisionScene::with_backend(backend, [wall.clone()]).unwrap();
+        let pose = PhysicsPose2d::IDENTITY;
+        let moved = character
+            .move_shape(&scene, pose, Vec2::new(3.0, 8.0), Duration::ZERO)
+            .unwrap();
+        assert!(
+            moved.translation.abs_diff_eq(Vec2::new(2.15, 8.0), 0.005),
+            "{backend:?} {moved:?}"
+        );
+        assert!(moved.collision_count > 0);
+        assert_eq!(
+            character.move_shape(&scene, pose, Vec2::splat(1.0e20), Duration::ZERO),
+            Err(CollisionError::InvalidMovement)
+        );
+    }
+}
+
+#[test]
+fn surface_rays_ignore_large_convex_hull_partition_edges() {
+    let vertices = (0..12)
+        .map(|i| Vec2::from_angle(std::f32::consts::TAU * i as f32 / 12.0) * 2.0)
+        .collect::<Vec<_>>();
+    let center = Vec2::new(2.0, 3.0);
+    let angle = 0.37;
+    let polygon = shape_collider(
+        &Collider2d::convex_polygon(vertices),
+        PhysicsPose2d::new(center, angle),
+    )
+    .unwrap();
+    let filter = StaticQueryFilter::default();
+    let direction =
+        Vec2::from_angle(angle + std::f32::consts::FRAC_PI_2 + std::f32::consts::PI / 12.0);
+    let origin = center - direction * 0.4;
+    let expected = 0.4 + 2.0 * (std::f32::consts::PI / 12.0).cos();
+    for &backend in BACKENDS {
+        let scene =
+            StaticCollisionScene::with_ids_and_backend(backend, [(42, polygon.clone())]).unwrap();
+        assert_eq!(
+            scene.cast_ray(origin, direction, 1.0, filter).unwrap(),
+            None,
+            "{backend:?}"
+        );
+        let hits = scene.cast_ray_all(origin, direction, 4.0, filter).unwrap();
+        assert_eq!(hits.len(), 1);
+        let hit = hits[0];
+        assert_eq!(hit.id, 42);
+        assert!(
+            (hit.distance - expected).abs() < 1.0e-4,
+            "{backend:?} {hit:?}"
+        );
+        assert!(hit.normal.dot(direction) > 0.9999, "{backend:?} {hit:?}");
+    }
+}
+
+#[test]
+fn static_overlap_skips_excluded_and_disabled_candidates() {
+    let ball = shape_collider(&Collider2d::circle(1.0), PhysicsPose2d::IDENTITY).unwrap();
+    let probe = StaticShape2d::new(&Collider2d::circle(0.25)).unwrap();
+    for &backend in BACKENDS {
+        let scene = StaticCollisionScene::with_ids_and_backend(
+            backend,
+            [
+                (1, ball.clone()),
+                (2, ball.clone().with_enabled(false)),
+                (3, ball.clone().with_sensor(true)),
+            ],
+        )
+        .unwrap();
+        let filter = StaticQueryFilter {
+            exclude: &[1],
+            include_sensors: false,
+        };
+        assert!(
+            !scene
+                .overlaps_shape(&probe, PhysicsPose2d::IDENTITY, filter)
+                .unwrap()
+        );
+        assert!(
+            scene
+                .overlaps_shape(
+                    &probe,
+                    PhysicsPose2d::IDENTITY,
+                    StaticQueryFilter {
+                        include_sensors: true,
+                        ..filter
+                    }
+                )
+                .unwrap()
+        );
+    }
+}

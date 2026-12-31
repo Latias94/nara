@@ -5,7 +5,6 @@ use std::{
     sync::{Mutex, PoisonError},
 };
 
-#[cfg(all(test, feature = "rapier"))]
 use nara_core::Vec2;
 #[cfg(feature = "rapier")]
 use nara_ecs::bevy_ecs::entity::Entities;
@@ -18,11 +17,9 @@ use rapier2d::{
     prelude::{Collider, ColliderHandle, RigidBodyType, Shape},
 };
 
+use crate::{OneWayCollider2d, PhysicsError2d, nonnegative_finite};
 #[cfg(feature = "rapier")]
-use crate::{
-    OneWayCollider2d, PhysicsError2d, backend::rapier::RapierWorld2d, native_vector,
-    nonnegative_finite,
-};
+use crate::{backend::rapier::RapierWorld2d, native_vector};
 
 #[cfg(feature = "rapier")]
 mod solver;
@@ -32,15 +29,20 @@ pub(crate) use solver::OneWayPhysicsHooks;
 #[cfg(feature = "rapier")]
 use solver::{ColliderSweep, cast_motion, intersects_parts, with_part};
 
-#[cfg(feature = "rapier")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct NormalizedOneWaySurface {
+    pub(crate) normal: Vec2,
+    pub(crate) tolerance: f32,
+}
+
 impl OneWayCollider2d {
-    pub(crate) fn surface(self) -> Result<OneWaySurface, PhysicsError2d> {
-        let scale = self.normal.abs().max_element();
-        if !self.normal.is_finite() || scale == 0.0 || !nonnegative_finite(self.surface_tolerance) {
+    pub(crate) fn surface(self) -> Result<NormalizedOneWaySurface, PhysicsError2d> {
+        if !nonnegative_finite(self.surface_tolerance) {
             return Err(PhysicsError2d::InvalidOneWayCollider);
         }
-        Ok(OneWaySurface {
-            normal: native_vector((self.normal / scale).normalize()),
+        Ok(NormalizedOneWaySurface {
+            normal: crate::character::normalized_direction(self.normal)
+                .ok_or(PhysicsError2d::InvalidOneWayCollider)?,
             tolerance: self.surface_tolerance,
         })
     }
@@ -71,15 +73,9 @@ impl OneWayPassThrough2d {
 mod rapier_impl {
     use super::*;
 
-    #[derive(Clone, Copy, PartialEq)]
-    pub(crate) struct OneWaySurface {
-        pub(super) normal: Vector,
-        pub(crate) tolerance: f32,
-    }
-
-    impl OneWaySurface {
+    impl NormalizedOneWaySurface {
         pub(crate) fn normal(self, pose: &Pose) -> Vector {
-            pose.rotation * self.normal
+            pose.rotation * native_vector(self.normal)
         }
 
         pub(crate) fn faces(normal: Vector, outward: Vector) -> bool {
@@ -119,7 +115,7 @@ mod rapier_impl {
 
     #[derive(Default)]
     pub(crate) struct OneWayState {
-        surfaces: BTreeMap<ColliderKey, OneWaySurface>,
+        surfaces: BTreeMap<ColliderKey, NormalizedOneWaySurface>,
         pub(super) solver: Mutex<SolverPassages>,
         pub(crate) sweep_pairs: BTreeMap<Entity, BTreeMap<ColliderKey, CharacterPassage>>,
         sweep_exits: BTreeSet<(Entity, Entity)>,
@@ -130,10 +126,11 @@ mod rapier_impl {
             let solver = self
                 .solver
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
             Self {
                 surfaces: self.surfaces.clone(),
-                solver: Mutex::new(solver.clone()),
+                solver: Mutex::new(solver),
                 sweep_pairs: self.sweep_pairs.clone(),
                 sweep_exits: self.sweep_exits.clone(),
             }
@@ -151,8 +148,8 @@ mod rapier_impl {
                 .solver
                 .get_mut()
                 .unwrap_or_else(PoisonError::into_inner);
-            for (&(first, second), (platform, body)) in &mut solver.swept_explicit {
-                for (key, sweep) in [(first, platform), (second, body)] {
+            for (&(body_key, platform_key), (platform, body)) in &mut solver.swept_explicit {
+                for (key, sweep) in [(platform_key, platform), (body_key, body)] {
                     if let Some(collider) = colliders.get(handle(key)) {
                         let shift = poses
                             .translate_position(owner(collider), nara_core::Vec3::ZERO, delta)
@@ -167,14 +164,14 @@ mod rapier_impl {
             !self.surfaces.is_empty()
         }
 
-        pub(crate) fn surface(&self, collider: ColliderHandle) -> Option<OneWaySurface> {
+        pub(crate) fn surface(&self, collider: ColliderHandle) -> Option<NormalizedOneWaySurface> {
             self.surfaces.get(&collider.into_raw_parts()).copied()
         }
 
         pub(crate) fn set_surface(
             &mut self,
             collider: ColliderHandle,
-            surface: Option<OneWaySurface>,
+            surface: Option<NormalizedOneWaySurface>,
         ) {
             let key = collider.into_raw_parts();
             if let Some(surface) = surface {
@@ -395,7 +392,7 @@ mod rapier_impl {
             &mut self,
             shape: &dyn Shape,
             path: &CharacterPath,
-            filter: crate::query::SweepFilter,
+            filter: crate::query::QueryPolicy,
             pass: Option<&OneWayPassThrough2d>,
         ) {
             let (Some(entity), Some(start), Some(end)) =
@@ -433,7 +430,7 @@ mod rapier_impl {
                                 .ok()
                                 .flatten()
                                 .is_some_and(|hit| {
-                                    OneWaySurface::faces(hit.normal1, normal)
+                                    NormalizedOneWaySurface::faces(hit.normal1, normal)
                                         && hit.dist >= -surface.tolerance
                                 });
                         if latched || !started_supported {
@@ -545,16 +542,17 @@ mod rapier_impl {
             colliders: &rapier2d::prelude::ColliderSet,
             out: &mut nara_app::FixedBytes<'_>,
         ) {
-            let id = |key| {
-                colliders
-                    .get(handle(key))
-                    .map(owner)
-                    .unwrap_or(Entity::PLACEHOLDER)
+            let ordinal = |out: &nara_app::FixedBytes<'_>, entity| {
+                let order = out.order(entity);
+                (order != u64::MAX).then_some(order)
+            };
+            let id = |out: &nara_app::FixedBytes<'_>, key| {
+                ordinal(out, owner(colliders.get(handle(key))?))
             };
             let mut surfaces: Vec<_> = self
                 .surfaces
                 .iter()
-                .map(|(&key, v)| (out.order(id(key)), v))
+                .filter_map(|(&key, v)| Some((id(out, key)?, v)))
                 .collect();
             surfaces.sort_unstable_by_key(|p| p.0);
             out.len_prefix(surfaces.len());
@@ -563,20 +561,29 @@ mod rapier_impl {
                 out.floats(s.normal.to_array());
                 out.f32(s.tolerance);
             }
-            let solver = self
-                .solver
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for set in [&solver.natural, &solver.pending_natural] {
+            // Snapshot only the rows encoded below. Entity lookup, ordering and writing
+            // the digest must not hold the lock used by solver callbacks.
+            let (natural, explicit) = {
+                let solver = self.solver.lock().unwrap_or_else(PoisonError::into_inner);
+                let natural = [&solver.natural, &solver.pending_natural]
+                    .map(|set| set.iter().copied().collect::<Vec<_>>());
+                let explicit = [
+                    solver.explicit.values().copied().collect::<Vec<_>>(),
+                    solver.pending_explicit.values().copied().collect(),
+                    solver.exits.iter().copied().collect(),
+                ];
+                (natural, explicit)
+            };
+            for set in natural {
                 let mut pairs: Vec<_> = set
                     .iter()
-                    .map(|s| {
-                        (
-                            out.order(id(s.colliders.0)),
-                            out.order(id(s.colliders.1)),
+                    .filter_map(|s| {
+                        Some((
+                            id(out, s.colliders.0)?,
+                            id(out, s.colliders.1)?,
                             s.body,
                             s.platform,
-                        )
+                        ))
                     })
                     .collect();
                 pairs.sort_unstable();
@@ -591,7 +598,7 @@ mod rapier_impl {
             let mut pairs = |entries: Vec<EntityPair>| {
                 let mut rows: Vec<_> = entries
                     .into_iter()
-                    .map(|(a, b)| (out.order(a), out.order(b)))
+                    .filter_map(|(a, b)| Some((ordinal(out, a)?, ordinal(out, b)?)))
                     .collect();
                 rows.sort_unstable();
                 out.len_prefix(rows.len());
@@ -600,14 +607,19 @@ mod rapier_impl {
                     out.u64(b);
                 }
             };
-            pairs(solver.explicit.values().copied().collect());
-            pairs(solver.pending_explicit.values().copied().collect());
-            pairs(solver.exits.iter().copied().collect());
+            for entries in explicit {
+                pairs(entries);
+            }
             pairs(self.sweep_exits.iter().copied().collect());
             let mut passages = Vec::new();
             for (&e, map) in &self.sweep_pairs {
+                let Some(body) = ordinal(out, e) else {
+                    continue;
+                };
                 for p in map.values() {
-                    passages.push((out.order(e), out.order(p.platform), p.explicit, &p.natural));
+                    if let Some(platform) = ordinal(out, p.platform) {
+                        passages.push((body, platform, p.explicit, &p.natural));
+                    }
                 }
             }
             passages.sort_unstable();
@@ -628,7 +640,7 @@ mod rapier_impl {
 #[cfg(feature = "rapier")]
 pub(crate) use rapier_impl::*;
 
-#[cfg(all(test, feature = "rapier"))]
+#[cfg(test)]
 mod tests {
     use std::time::Duration;
 
@@ -637,6 +649,7 @@ mod tests {
     use super::*;
     use crate::{Collider2d, Physics2dPlugin, PhysicsPose2d, PhysicsWorld2d, TopDownCharacter};
 
+    #[cfg(feature = "rapier")]
     #[test]
     fn stale_polyline_indices_do_not_reach_parry() {
         let collider =
@@ -652,52 +665,167 @@ mod tests {
     }
 
     #[test]
+    fn extreme_normals_preserve_the_front_and_back_of_a_surface() {
+        for &backend in crate::simulation::TEST_BACKENDS {
+            for scale in [1.0e-30, 1.0e30] {
+                let mut app = App::new();
+                app.add_plugin(Physics2dPlugin::with_backend(backend))
+                    .unwrap();
+                let surface = OneWayCollider2d {
+                    normal: Vec2::Y * scale,
+                    ..Default::default()
+                };
+                assert_eq!(surface.surface().unwrap().normal, Vec2::Y);
+                app.world_mut().unwrap().spawn((
+                    Collider2d::Box {
+                        half_extents: Vec2::new(2., 0.1),
+                    },
+                    surface,
+                ));
+                let dt = Duration::from_millis(10);
+                app.step_fixed(dt).unwrap();
+                let controller =
+                    TopDownCharacter::new(Collider2d::Circle { radius: 0.25 }, 0.01).unwrap();
+                let sweep = |start: Vec2| {
+                    app.world()
+                        .resource::<PhysicsWorld2d>()
+                        .move_top_down_character(
+                            &controller,
+                            PhysicsPose2d::new(start, 0.),
+                            -2. * start,
+                            dt,
+                            None,
+                        )
+                        .unwrap()
+                };
+                let landing = sweep(Vec2::Y);
+                assert!(
+                    landing.translation.y > -0.7 && landing.translation.y < -0.6,
+                    "{backend:?} {scale} {landing:?}"
+                );
+                assert_eq!(sweep(Vec2::NEG_Y).translation, Vec2::Y * 2.);
+            }
+        }
+    }
+
+    #[test]
+    fn only_an_included_start_overlap_completes_a_named_drop() {
+        for &backend in crate::simulation::TEST_BACKENDS {
+            for (exclude, mismatched) in [(true, false), (false, true), (false, false)] {
+                let mut app = App::new();
+                app.add_plugin(Physics2dPlugin::with_backend(backend))
+                    .unwrap();
+                let world = app.world_mut().unwrap();
+                let platform = world
+                    .spawn((
+                        Collider2d::Box {
+                            half_extents: Vec2::new(2., 0.1),
+                        },
+                        OneWayCollider2d::default(),
+                        crate::CollisionGroups2d::new(1, 1),
+                    ))
+                    .id();
+                let pass = OneWayPassThrough2d {
+                    ignored_platforms: vec![platform],
+                    ..Default::default()
+                };
+                let owner = world.spawn(pass.clone()).id();
+                let dt = Duration::from_millis(10);
+                app.step_fixed(dt).unwrap();
+                let filter = crate::PhysicsQueryFilter2d {
+                    exclude: Some(owner),
+                    exclude_entities: [exclude.then_some(platform), None, None, None],
+                    groups: mismatched.then_some(crate::CollisionGroups2d::new(2, 2)),
+                    ..Default::default()
+                };
+                let controller =
+                    TopDownCharacter::new(Collider2d::Circle { radius: 0.25 }, 0.01).unwrap();
+                let result = app
+                    .world_mut()
+                    .unwrap()
+                    .resource_mut::<PhysicsWorld2d>()
+                    .move_top_down_character_with_pass(
+                        &controller,
+                        PhysicsPose2d::IDENTITY,
+                        Vec2::NEG_Y,
+                        dt,
+                        filter,
+                        Some(&pass),
+                    )
+                    .unwrap();
+                assert_eq!(result.translation, Vec2::NEG_Y);
+                app.step_fixed(dt).unwrap();
+                let after = app.world().get::<OneWayPassThrough2d>(owner).unwrap();
+                if exclude || mismatched {
+                    assert_eq!(after, &pass);
+                } else {
+                    assert!(after.ignored_platforms.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn despawning_a_query_only_character_reclaims_its_passage() {
-        let mut app = App::new();
-        app.add_plugin(Physics2dPlugin).unwrap();
-        let world = app.world_mut().unwrap();
-        let platform = world
-            .spawn((
-                Collider2d::Box {
-                    half_extents: Vec2::new(2.0, 0.1),
-                },
-                OneWayCollider2d::default(),
-            ))
-            .id();
-        let character = world.spawn_empty().id();
-        let step = Duration::from_millis(10);
-        app.step_fixed(step).unwrap();
+        for &backend in crate::simulation::TEST_BACKENDS {
+            let mut app = App::new();
+            app.add_plugin(Physics2dPlugin::with_backend(backend))
+                .unwrap();
+            let world = app.world_mut().unwrap();
+            let platform = world
+                .spawn((
+                    Collider2d::Box {
+                        half_extents: Vec2::new(2.0, 0.1),
+                    },
+                    OneWayCollider2d::default(),
+                ))
+                .id();
+            let character = world.spawn_empty().id();
+            let step = Duration::from_millis(10);
+            app.step_fixed(step).unwrap();
 
-        let controller = TopDownCharacter::new(Collider2d::Circle { radius: 0.25 }, 0.01).unwrap();
-        let filter = crate::PhysicsQueryFilter2d {
-            exclude: Some(character),
-            ..Default::default()
-        };
-        let pass = OneWayPassThrough2d {
-            ignored_platforms: vec![platform],
-            ..Default::default()
-        };
-        let world = app.world_mut().unwrap();
-        world
-            .resource_mut::<PhysicsWorld2d>()
-            .move_top_down_character_with_pass(
-                &controller,
-                PhysicsPose2d::new(Vec2::ZERO, 0.0),
-                Vec2::ZERO,
-                step,
-                filter,
-                Some(&pass),
-            )
-            .unwrap();
-        app.step_fixed(step).unwrap();
-        let physics = app.world().resource::<PhysicsWorld2d>().as_rapier();
-        assert!(physics.body_handle(character).is_none());
-        assert!(physics.one_way.sweep_pairs.contains_key(&character));
+            let controller =
+                TopDownCharacter::new(Collider2d::Circle { radius: 0.25 }, 0.01).unwrap();
+            let filter = crate::PhysicsQueryFilter2d {
+                exclude: Some(character),
+                ..Default::default()
+            };
+            let pass = OneWayPassThrough2d {
+                ignored_platforms: vec![platform],
+                ..Default::default()
+            };
+            let world = app.world_mut().unwrap();
+            world
+                .resource_mut::<PhysicsWorld2d>()
+                .move_top_down_character_with_pass(
+                    &controller,
+                    PhysicsPose2d::new(Vec2::ZERO, 0.0),
+                    Vec2::ZERO,
+                    step,
+                    filter,
+                    Some(&pass),
+                )
+                .unwrap();
+            app.step_fixed(step).unwrap();
+            let has_passage = |physics: &PhysicsWorld2d| match &physics.inner {
+                #[cfg(feature = "rapier")]
+                crate::backend::WorldInner2d::Rapier(world) => {
+                    world.one_way.sweep_pairs.contains_key(&character)
+                }
+                #[cfg(feature = "baryx")]
+                crate::backend::WorldInner2d::Baryx(world) => {
+                    world.has_character_passage(character)
+                }
+            };
+            let physics = app.world().resource::<PhysicsWorld2d>();
+            assert!(!physics.contains_body(character));
+            assert!(has_passage(physics));
 
-        app.world_mut().unwrap().entity_mut(character).despawn();
-        app.step_fixed(step).unwrap();
-        let physics = app.world().resource::<PhysicsWorld2d>().as_rapier();
-        assert!(physics.body_handle(platform).is_some());
-        assert!(!physics.one_way.sweep_pairs.contains_key(&character));
+            app.world_mut().unwrap().entity_mut(character).despawn();
+            app.step_fixed(step).unwrap();
+            let physics = app.world().resource::<PhysicsWorld2d>();
+            assert!(physics.contains_body(platform));
+            assert!(!has_passage(physics));
+        }
     }
 }

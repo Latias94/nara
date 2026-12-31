@@ -59,9 +59,59 @@ struct ManifoldSample {
     awake: bool,
 }
 
+impl ManifoldSample {
+    fn from_manifold(
+        pair: (Entity, Entity),
+        parts: (u32, u32),
+        manifold: &baryx_2d::geom::Manifold2d,
+        normal: Vec2,
+        ppm: f32,
+    ) -> Option<Self> {
+        let mut point = None;
+        let mut penetration = 0.0f32;
+        let mut normal_sum = 0.;
+        let mut tangent_sum = 0.;
+        let mut peak = 0.;
+        for p in manifold.points() {
+            penetration = penetration.max(-p.separation * ppm);
+            let impulse = p.normal_impulse * ppm;
+            normal_sum += impulse;
+            tangent_sum += p.tangent_impulse.abs() * ppm;
+            if point.is_none() || impulse >= peak {
+                peak = impulse;
+                point = Some(from_bx_vec2(p.point) * ppm);
+            }
+        }
+        Some(Self {
+            pair,
+            parts,
+            point: point?,
+            normal,
+            penetration,
+            normal_sum,
+            peak,
+            tangent_sum,
+            awake: false,
+        })
+    }
+
+    fn include_hit(&mut self, impulse: f32) {
+        self.awake = true;
+        if impulse > self.normal_sum {
+            self.peak = if self.normal_sum > 0. {
+                impulse * (self.peak / self.normal_sum)
+            } else {
+                impulse
+            };
+            self.normal_sum = impulse;
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ContactScratch {
     samples: Vec<ManifoldSample>,
+    sample_by_shape: HashMap<ShapePairKey2d, usize>,
     force_pairs: Vec<((Entity, Entity), PairForceAccum2d)>,
     manifold_geom: HashMap<(Entity, Entity), (Vec2, Vec2, f32)>,
     active_forces: HashMap<(Entity, Entity), PairForceAccum2d>,
@@ -77,7 +127,10 @@ impl BaryxWorld2d {
         first: Entity,
         second: Entity,
     ) -> Vec<ContactManifold<Vec2>> {
-        if self.is_sensor_entity(first) || self.is_sensor_entity(second) {
+        if self.is_sensor_entity(first)
+            || self.is_sensor_entity(second)
+            || self.state.joint_disables_contacts(first, second)
+        {
             return Vec::new();
         }
         let (a, b) = if self.body_order_key(first) <= self.body_order_key(second) {
@@ -234,7 +287,17 @@ impl BaryxWorld2d {
     pub(super) fn publish_events(&mut self, dt: f32, messages: &mut PhysicsMessages2d<'_>) {
         let world = self.storage.world();
         let scratch = &mut self.scratch.contacts;
-        self.state.collect_manifold_telemetry(world, scratch);
+        let hits = world
+            .events()
+            .contacts
+            .iter()
+            .filter_map(|event| match event.kind {
+                ContactEventKind::Hit { normal_impulse, .. } => {
+                    Some((event.shape_a, event.shape_b, normal_impulse))
+                }
+                _ => None,
+            });
+        self.state.collect_manifold_telemetry(world, scratch, hits);
         self.state.process_native_contact_events(world, scratch);
         self.state.process_native_sensor_events(world);
         self.state
@@ -256,14 +319,47 @@ impl BaryxWorldState2d {
         if forward { (a, b) } else { (b, a) }
     }
 
-    fn collect_manifold_telemetry(&self, world: &World2d, scratch: &mut ContactScratch) {
+    // Hit carries impulse and speed only. When no manifold survived the last
+    // substep, use closest surface witnesses instead of the two body origins.
+    fn separated_hit_geometry(
+        &self,
+        world: &World2d,
+        (a, b): (Entity, Entity),
+        (sa, sb): (ShapeId, ShapeId),
+    ) -> Option<(Vec2, Vec2)> {
+        let fixture = |entity, shape| {
+            let desc = world.shape(shape)?;
+            let tf = world.body_transform(self.bodies.get(&entity)?.body_id)?;
+            Some((desc.shape, compose_tf2(tf, desc.local_transform)))
+        };
+        let (first, ta) = fixture(a, sa)?;
+        let (second, tb) = fixture(b, sb)?;
+        let closest = baryx_2d::geom::closest_points_2d(&first, ta, &second, tb);
+        let (pa, pb) = closest.map_or((ta.p, tb.p), |p| (p.point_a, p.point_b));
+        let normal = from_bx_vec2(pb - pa)
+            .try_normalize()
+            .unwrap_or_else(|| from_bx_vec2(tb.p - ta.p).normalize_or_zero());
+        Some((
+            from_bx_vec2(pa * 0.5 + pb * 0.5) * self.pixels_per_meter,
+            normal,
+        ))
+    }
+
+    fn collect_manifold_telemetry(
+        &self,
+        world: &World2d,
+        scratch: &mut ContactScratch,
+        hits: impl Iterator<Item = (ShapeId, ShapeId, f32)>,
+    ) {
         let ContactScratch {
             samples,
+            sample_by_shape,
             manifold_geom,
             active_forces,
             ..
         } = scratch;
         samples.clear();
+        sample_by_shape.clear();
         manifold_geom.clear();
         active_forces.clear();
         let ppm = self.pixels_per_meter;
@@ -276,7 +372,10 @@ impl BaryxWorldState2d {
             else {
                 return;
             };
-            if self.is_sensor_entity(ea) || self.is_sensor_entity(eb) {
+            if self.is_sensor_entity(ea)
+                || self.is_sensor_entity(eb)
+                || self.joint_disables_contacts(ea, eb)
+            {
                 return;
             }
             let (a, b, sign) = if self.body_order_key(ea) <= self.body_order_key(eb) {
@@ -285,26 +384,15 @@ impl BaryxWorldState2d {
                 (eb, ea, -1.0)
             };
             let normal = from_bx_vec2(m.normal) * sign;
-            let mut manifold_n = 0.0f32;
-            let mut manifold_max_n = 0.0f32;
-            let mut manifold_t = 0.0f32;
-            let mut best_point = Vec2::ZERO;
-            let mut best_pen = 0.0f32;
-            for p in m.points() {
-                let pen = (-p.separation).max(0.0) * ppm;
-                let n_imp = p.normal_impulse * ppm;
-                let t_imp = p.tangent_impulse.abs() * ppm;
-                manifold_n += n_imp;
-                manifold_t += t_imp;
-                if n_imp >= manifold_max_n {
-                    manifold_max_n = n_imp;
-                    best_point = from_bx_vec2(p.point) * ppm;
-                    best_pen = best_pen.max(pen);
-                }
-            }
-            if !m.points().is_empty() && best_point == Vec2::ZERO {
-                best_point = from_bx_vec2(m.points()[0].point) * ppm;
-            }
+            let Some(mut sample) = ManifoldSample::from_manifold(
+                (a, b),
+                self.manifold_parts(sa, sb, a == ea),
+                m,
+                normal,
+                ppm,
+            ) else {
+                return;
+            };
             // Exclude sleeping / non-participating cached manifolds from current-step forces.
             let awake_a = self.bodies.get(&ea).is_some_and(|e| {
                 e.motion != RigidBodyMode::Static && world.is_body_awake(e.body_id).unwrap_or(false)
@@ -313,18 +401,56 @@ impl BaryxWorldState2d {
                 e.motion != RigidBodyMode::Static && world.is_body_awake(e.body_id).unwrap_or(false)
             });
 
+            sample.awake = awake_a || awake_b;
+            sample_by_shape.insert(canonical_shape_pair_2d(sa, sb), samples.len());
+            samples.push(sample);
+        });
+        // A hit spans all substeps. Merge it into its own fixture's final sample
+        // before reducing a compound, so unrelated impulses are never rescaled.
+        for (shape_a, shape_b, normal_impulse) in hits {
+            let impulse = normal_impulse * ppm;
+            if !positive_finite(impulse) {
+                continue;
+            }
+            let key = canonical_shape_pair_2d(shape_a, shape_b);
+            if let Some(&index) = sample_by_shape.get(&key) {
+                samples[index].include_hit(impulse);
+                continue;
+            }
+            let (Some(&ea), Some(&eb)) = (
+                self.shape_entities.get(&shape_a),
+                self.shape_entities.get(&shape_b),
+            ) else {
+                continue;
+            };
+            if ea == eb
+                || self.is_sensor_entity(ea)
+                || self.is_sensor_entity(eb)
+                || self.joint_disables_contacts(ea, eb)
+            {
+                continue;
+            }
+            let (a, b, sa, sb) = if self.body_order_key(ea) <= self.body_order_key(eb) {
+                (ea, eb, shape_a, shape_b)
+            } else {
+                (eb, ea, shape_b, shape_a)
+            };
+            let Some((point, normal)) = self.separated_hit_geometry(world, (a, b), (sa, sb)) else {
+                continue;
+            };
+            sample_by_shape.insert(key, samples.len());
             samples.push(ManifoldSample {
                 pair: (a, b),
-                parts: self.manifold_parts(sa, sb, a == ea),
-                point: best_point,
+                parts: self.manifold_parts(sa, sb, true),
+                point,
                 normal,
-                penetration: best_pen,
-                normal_sum: manifold_n,
-                peak: manifold_max_n,
-                tangent_sum: manifold_t,
-                awake: awake_a || awake_b,
+                penetration: 0.,
+                normal_sum: impulse,
+                peak: impulse,
+                tangent_sum: 0.,
+                awake: true,
             });
-        });
+        }
         // Stable part order resolves equal penetration and peak impulses, and fixes floating-point addition order.
         samples.sort_unstable_by_key(|s| (s.pair, s.parts));
         for &ManifoldSample {
@@ -372,14 +498,13 @@ impl BaryxWorldState2d {
         }
     }
 
-    fn process_native_contact_events(&mut self, world: &World2d, scratch: &mut ContactScratch) {
+    fn process_native_contact_events(&mut self, world: &World2d, scratch: &ContactScratch) {
         let ppm = self.pixels_per_meter;
-        let ContactScratch {
-            manifold_geom,
-            active_forces,
-            ..
-        } = scratch;
+        let manifold_geom = &scratch.manifold_geom;
         for ev in &world.events().contacts {
+            if matches!(ev.kind, ContactEventKind::Hit { .. }) {
+                continue;
+            }
             let (Some(&ea), Some(&eb)) = (
                 self.body_entities.get(&ev.body_a),
                 self.body_entities.get(&ev.body_b),
@@ -407,7 +532,10 @@ impl BaryxWorldState2d {
                 });
             match ev.kind {
                 ContactEventKind::Begin => {
-                    if self.is_sensor_entity(ea) || self.is_sensor_entity(eb) {
+                    if self.is_sensor_entity(ea)
+                        || self.is_sensor_entity(eb)
+                        || self.joint_disables_contacts(ea, eb)
+                    {
                         continue;
                     }
                     if self.active_shape_pairs.begin_pair(a, b, false, shape_pair) {
@@ -444,33 +572,7 @@ impl BaryxWorldState2d {
                             .extend(self.active_contacts.transition(pair, false));
                     }
                 }
-                ContactEventKind::Hit { normal_impulse, .. } => {
-                    if self.is_sensor_entity(ea) || self.is_sensor_entity(eb) {
-                        continue;
-                    }
-                    // `baryx-2d` reports `Hit.normal_impulse` as the peak substep-summed impact
-                    // impulse while `visit_contact_manifolds` retains the final substep's impulse;
-                    // promote the pair's vector impulse when a high-speed bounce exceeds it.
-                    let scaled_imp = normal_impulse * ppm;
-                    if scaled_imp > 0.0
-                        && let Some(entry) = active_forces.get_mut(&(a, b))
-                        && scaled_imp > entry.total_n
-                    {
-                        if entry.total_n > 0.0 {
-                            let ratio = scaled_imp / entry.total_n;
-                            entry.force_vec *= ratio;
-                            if (entry.total_n - entry.max_n).abs() > 1.0e-6 {
-                                entry.max_n *= ratio;
-                            } else {
-                                entry.max_n = scaled_imp;
-                            }
-                        } else {
-                            entry.force_vec = entry.strongest_normal * scaled_imp;
-                            entry.max_n = scaled_imp;
-                        }
-                        entry.total_n = scaled_imp;
-                    }
-                }
+                ContactEventKind::Hit { .. } => {} // Already reduced per fixture.
             }
         }
     }
@@ -581,7 +683,7 @@ impl BaryxWorldState2d {
             force_pairs.clear();
             force_pairs.extend(scratch.active_forces.drain());
             force_pairs.sort_unstable_by_key(|&((a, b), _)| {
-                (self.body_order_key(a), self.body_order_key(b))
+                (self.body_order_key(a), self.body_order_key(b), a, b)
             });
             for ((a, b), accum) in force_pairs.drain(..) {
                 if accum.max_n > 0.0 {
@@ -624,19 +726,12 @@ impl BaryxWorld2d {
         let (Some(ca), Some(cb)) = (ea.collider.as_ref(), eb.collider.as_ref()) else {
             return false;
         };
-        if (ca.groups.memberships.0 & cb.groups.filters.0) == 0
-            || (cb.groups.memberships.0 & ca.groups.filters.0) == 0
-        {
+        if !ca.groups.interacts_with(cb.groups) {
             return false;
         }
         let is_sensor = ca.sensor || cb.sensor;
         if !is_sensor {
-            let disabled_by_joint = self.state.joints.values().any(|j| {
-                !j.spec.contacts_enabled
-                    && ((j.spec.first == a && j.spec.second == b)
-                        || (j.spec.first == b && j.spec.second == a))
-            });
-            if disabled_by_joint {
+            if self.state.joint_disables_contacts(a, b) {
                 return false;
             }
             if self.state.solver_passages.contains(&(a, b))
@@ -722,7 +817,7 @@ impl BaryxWorld2d {
         a: Entity,
         b: Entity,
         is_sensor: bool,
-        ignored: &BTreeSet<(Entity, Entity)>,
+        ignored: &impl Fn(Entity, Entity) -> bool,
     ) -> Option<(ContactPair<Vec2>, Vec<ShapePairKey2d>)> {
         let slop = if is_sensor {
             0.0
@@ -795,5 +890,96 @@ impl BaryxWorld2d {
                 shape_pairs,
             )
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Physics2dPlugin, PhysicsWorld2d, RigidBody2d};
+
+    #[test]
+    fn manifold_peak_at_origin_and_deepest_penetration_are_independent() {
+        let mut manifold = baryx_2d::geom::Manifold2d {
+            point_count: 2,
+            ..Default::default()
+        };
+        manifold.points[0].point = BxVec2::X;
+        manifold.points[0].normal_impulse = 1.;
+        manifold.points[0].separation = -0.4;
+        manifold.points[1].point = BxVec2::ZERO;
+        manifold.points[1].normal_impulse = 3.;
+        manifold.points[1].separation = -0.1;
+        for _ in 0..2 {
+            let sample = ManifoldSample::from_manifold(
+                (Entity::PLACEHOLDER, Entity::PLACEHOLDER),
+                (0, 0),
+                &manifold,
+                Vec2::Y,
+                10.,
+            )
+            .unwrap();
+            assert_eq!(sample.point, Vec2::ZERO);
+            assert_eq!(sample.peak, 30.);
+            assert_eq!(sample.penetration, 4.);
+            assert_eq!(sample.normal_sum, 40.);
+            manifold.points.swap(0, 1);
+        }
+    }
+
+    #[test]
+    fn hit_without_a_final_manifold_still_produces_a_force_sample() {
+        let mut app = nara_app::App::new();
+        app.add_plugin(Physics2dPlugin::baryx()).unwrap();
+        let world = app.world_mut().unwrap();
+        world
+            .resource_mut::<PhysicsWorld2d>()
+            .set_gravity(Vec2::ZERO)
+            .unwrap();
+        let a = world
+            .spawn((
+                RigidBody2d::Static,
+                Collider2d::circle(0.5),
+                Transform::IDENTITY,
+            ))
+            .id();
+        let b = world
+            .spawn((
+                RigidBody2d::Dynamic,
+                Collider2d::circle(0.5),
+                Transform::from_xy(2., 0.),
+            ))
+            .id();
+        app.step_fixed(Duration::from_millis(16)).unwrap();
+        let physics = match &app.world().resource::<PhysicsWorld2d>().inner {
+            crate::backend::WorldInner2d::Baryx(world) => world,
+            #[cfg(feature = "rapier")]
+            crate::backend::WorldInner2d::Rapier(_) => panic!("expected Baryx"),
+        };
+        let state = &physics.state;
+        let shape = |e: Entity| state.bodies[&e].collider.as_ref().unwrap().shapes[0].id;
+        let world = physics.storage.world();
+        assert_eq!(world.manifold_count(shape(a), shape(b)), 0);
+        let mut scratch = ContactScratch::default();
+        state.collect_manifold_telemetry(
+            world,
+            &mut scratch,
+            std::iter::once((shape(b), shape(a), 7.)),
+        );
+        assert_eq!(scratch.active_forces.len(), 1);
+        let (&(first, second), force) = scratch.active_forces.iter().next().unwrap();
+        let normal = if first == a {
+            assert_eq!(second, b);
+            Vec2::X
+        } else {
+            assert_eq!((first, second), (b, a));
+            -Vec2::X
+        };
+        assert_eq!(force.total_n, 7.);
+        assert_eq!(force.max_n, 7.);
+        assert_eq!(force.strongest_normal, normal);
+        assert_eq!(force.force_vec, normal * 7.);
+        assert_eq!(force.point, Vec2::X);
+        assert!(state.active_contacts.values().next().is_none());
     }
 }

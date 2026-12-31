@@ -1,10 +1,28 @@
 use super::*;
 
+// Locks constrain dynamics only. A kinematic target remains an authored motion.
+fn native_locks(motion: RigidBodyMode, locks: LockedAxes2d) -> baryx_2d::LockedAxes2d {
+    use baryx_2d::LockedAxes2d as Axes;
+    let mut axes = Axes::NONE;
+    if motion == RigidBodyMode::Dynamic {
+        if locks.lock_translation_x {
+            axes |= Axes::LOCK_LIN_X;
+        }
+        if locks.lock_translation_y {
+            axes |= Axes::LOCK_LIN_Y;
+        }
+        if locks.lock_rotation {
+            axes |= Axes::LOCK_ROT;
+        }
+    }
+    axes
+}
+
 impl BaryxWorld2d {
     pub(super) fn apply_native_body_edit(
         &mut self,
         input: &BodyInputItem<'_, '_>,
-        plan: &mut BodySyncPlan,
+        plan: &mut BodyTransitionPlan,
     ) -> Result<NativeEdit, BodySyncError> {
         let entity = input.entity;
         let ValidatedBody {
@@ -15,7 +33,7 @@ impl BaryxWorld2d {
             mass,
             one_way,
         } = plan.body;
-        let BodySyncPlan {
+        let BodyTransitionPlan {
             edited,
             resumed,
             reposition,
@@ -26,44 +44,23 @@ impl BaryxWorld2d {
             order,
             world_target,
             initial_pose,
-            needs_recreate,
+            locks,
+            ccd,
             created,
-            has_collider,
-            shape_changed,
+            collider_change,
             type_changed,
-            edit,
+            transactional,
             resolved_mass,
             ..
         } = *plan;
         let new_collider_data = plan.new_collider_data.take();
         let inv_ppm = self.inv_ppm();
         let groups = input.groups.copied().unwrap_or_default();
-        let locks = input.dynamics.locked_axes_or_default();
-        let ccd_enabled = body_type == BodyType::Dynamic && input.ccd;
-
-        let recreated_awake = if needs_recreate {
-            self.state.bodies.get(&entity).map(|old| {
-                self.storage
-                    .world()
-                    .is_body_awake(old.body_id)
-                    .unwrap_or(true)
-            })
-        } else {
-            None
-        };
         #[cfg(feature = "reelback")]
         let networked = self.storage.host().is_some();
         #[cfg(feature = "reelback")]
         let user_data = if networked {
-            if needs_recreate {
-                return Err(BodySyncError::RolledBack(PhysicsError2d::NetworkRebuild));
-            }
-            self.network
-                .keys
-                .get(&entity)
-                .ok_or(PhysicsError2d::NetworkIdentity)?
-                .network_id
-                .get()
+            self.network.require_key(entity)?.network_id.get()
         } else {
             entity.to_bits()
         };
@@ -73,20 +70,19 @@ impl BaryxWorld2d {
         let (staged, retired_one_way_platform) = edit_body(
             self.storage.world_mut(),
             &mut self.edit_scratch,
-            edit,
+            transactional,
             |world| {
                 let mut staged = if created {
                     Some(Self::create_native_body(
                         world,
                         input,
                         plan,
-                        prior.as_deref(),
                         user_data,
                         inv_ppm,
                         #[cfg(feature = "reelback")]
                         networked,
                     )?)
-                } else if edit {
+                } else if transactional {
                     prior.as_deref().cloned()
                 } else {
                     None
@@ -98,29 +94,43 @@ impl BaryxWorld2d {
                     entry.cached_local_com,
                     entry.cached_inertia,
                 );
-                let removing_collider = !has_collider && entry.collider.is_some();
                 let body_id = entry.body_id;
-                // When changing body type AND changing/removing geometry in the same frame (e.g. Static+Segment
-                // -> Dynamic+Circle), detach old incompatible shapes BEFORE calling `set_body_type`.
-                let mut retired_one_way_platform = false;
-                let mut detached_for_type_change = false;
-                if !created
-                    && type_changed
-                    && (new_collider_data.is_some() || !has_collider)
+                let removing_collider = collider_change == ColliderChange::Remove;
+                let retired_one_way_platform =
+                    entry.collider.as_ref().is_some_and(|c| c.one_way.is_some())
+                        && (removing_collider || one_way.is_none());
+                // Detach exactly once, before the native mode check can reject a
+                // segment that is about to be replaced by its dynamic equivalent.
+                if collider_change != ColliderChange::Reuse
                     && let Some(old) = entry.collider.take()
                 {
-                    if old.one_way.is_some() && !has_collider {
-                        retired_one_way_platform = true;
-                    }
                     Self::detach_body_shapes(world, &old.shapes)?;
-                    detached_for_type_change = true;
                 }
 
                 if !created {
+                    // Only dynamic bodies accept bullet edits. Clear before leaving dynamic mode.
+                    if entry.ccd && !ccd {
+                        world
+                            .set_body_bullet(body_id, false)
+                            .map_err(|_| PhysicsError2d::InvalidPose)?;
+                    }
                     if type_changed {
                         world
                             .set_body_type(body_id, body_type)
                             .map_err(|_| PhysicsError2d::InvalidCollider)?;
+                    }
+                    if !entry.ccd && ccd {
+                        world
+                            .set_body_bullet(body_id, true)
+                            .map_err(|_| PhysicsError2d::InvalidPose)?;
+                    }
+                    entry.ccd = ccd;
+                    // Changing locks cancels a pending kinematic target, so do it first.
+                    let axes = native_locks(motion, locks);
+                    if native_locks(entry.motion, entry.locked_axes) != axes {
+                        world
+                            .set_body_locked_axes(body_id, axes)
+                            .map_err(|_| PhysicsError2d::InvalidPose)?;
                     }
                     if type_changed || reposition {
                         world
@@ -136,13 +146,6 @@ impl BaryxWorld2d {
                         world
                             .set_body_transform(body_id, pose_tf)
                             .map_err(|_| PhysicsError2d::InvalidPose)?;
-                    }
-                    let prev_ccd = entry.ccd;
-                    if prev_ccd != ccd_enabled && body_type == BodyType::Dynamic {
-                        world
-                            .set_body_bullet(body_id, ccd_enabled)
-                            .map_err(|_| PhysicsError2d::InvalidPose)?;
-                        entry.ccd = ccd_enabled;
                     }
                 }
 
@@ -189,19 +192,22 @@ impl BaryxWorld2d {
                     _ => 1.0,
                 };
 
-                let mut mass_changed = resumed
+                let mass_changed = resumed
                     || created
                     || type_changed
-                    || shape_changed
+                    || collider_change != ColliderChange::Reuse
                     || entry
                         .collider
                         .as_ref()
-                        .is_some_and(|c| !has_collider || c.mass != mass);
+                        .is_some_and(|c| c.mass != mass || c.sensor != input.sensor);
 
-                if let Some((spec, parts, unit_mass)) = new_collider_data {
-                    if !detached_for_type_change && let Some(old) = entry.collider.take() {
-                        Self::detach_body_shapes(world, &old.shapes)?;
-                    }
+                if let Some(NewColliderData2d {
+                    spec,
+                    primitive,
+                    parts,
+                    unit_mass,
+                }) = new_collider_data
+                {
                     let staged = Self::mount_collider(
                         world,
                         body_id,
@@ -226,6 +232,7 @@ impl BaryxWorld2d {
                         unit_com: unit_mass.1,
                         unit_inertia: unit_mass.2,
                         spec,
+                        primitive,
                         shapes: staged,
                         sensor: input.sensor,
                         groups,
@@ -233,15 +240,7 @@ impl BaryxWorld2d {
                         one_way,
                         mass,
                     });
-                    mass_changed = true;
-                } else if !has_collider && (detached_for_type_change || entry.collider.is_some()) {
-                    if !detached_for_type_change && let Some(old) = entry.collider.take() {
-                        if old.one_way.is_some() {
-                            retired_one_way_platform = true;
-                        }
-                        Self::detach_body_shapes(world, &old.shapes)?;
-                    }
-
+                } else if removing_collider {
                     entry.cached_mass = 0.0;
                     entry.cached_local_com = Vec2::ZERO;
                     entry.cached_inertia = 0.0;
@@ -252,7 +251,6 @@ impl BaryxWorld2d {
                                 .set_shape_sensor(mounted.id, input.sensor)
                                 .map_err(|_| PhysicsError2d::InvalidCollider)?;
                         }
-                        mass_changed = true;
                     }
                     if col.groups != groups {
                         for mounted in &col.shapes {
@@ -273,7 +271,7 @@ impl BaryxWorld2d {
                                 .map_err(|_| PhysicsError2d::InvalidMaterial)?;
                         }
                     }
-                    retired_one_way_platform = col.one_way.is_some() && one_way.is_none();
+
                     col.sensor = input.sensor;
                     col.groups = groups;
                     col.material = material;
@@ -317,7 +315,7 @@ impl BaryxWorld2d {
                 .as_ref()
                 .ok_or(PhysicsError2d::NetworkIdentity)?
                 .body_id;
-            let key = self.network.keys[&entity];
+            let key = self.network.require_key(entity)?;
             self.storage
                 .host_mut()?
                 .bind_existing_body(key, id)
@@ -326,21 +324,20 @@ impl BaryxWorld2d {
         Ok(NativeEdit {
             staged,
             retired_one_way_platform,
-            recreated_awake,
         })
     }
 
     fn create_native_body(
         world: &mut World2d,
         input: &BodyInputItem<'_, '_>,
-        plan: &BodySyncPlan,
-        prior: Option<&BaryxBodyEntry>,
+        plan: &BodyTransitionPlan,
         user_data: u64,
         inv_ppm: f32,
         #[cfg(feature = "reelback")] networked: bool,
     ) -> Result<BaryxBodyEntry, PhysicsError2d> {
-        let BodySyncPlan {
-            reposition,
+        let BodyTransitionPlan {
+            locks,
+            ccd,
             pose_tf,
             initial_pose,
             local_target,
@@ -355,35 +352,19 @@ impl BaryxWorld2d {
             motion,
             ..
         } = plan.body;
-        let locks = input.dynamics.locked_axes_or_default();
+
         let damping = input.dynamics.damping_or_default();
         let gravity_scale = input.dynamics.gravity_scale_or_default();
-        let ccd_enabled = body_type == BodyType::Dynamic && input.ccd;
-
-        // Read native velocity before retiring the old handle. The wrapper stays live until commit.
-        let previous_velocity = prior.and_then(|old| world.body_velocity(old.body_id));
-        if let Some(old) = prior {
-            world
-                .destroy_body(old.body_id)
-                .map_err(|_| PhysicsError2d::InvalidCollider)?;
-        }
-        let (init_active_damp, init_active_grav) = if let Some(old) = prior
-            && !reposition
-            && (damping.linear, damping.angular) == old.active_damping
-        {
-            (old.active_damping, old.active_gravity_scale)
-        } else {
-            ((damping.linear, damping.angular), gravity_scale)
-        };
+        let init_active_damp = (damping.linear, damping.angular);
         let mut desc = BodyDesc2d {
             body_type,
             position: pose_tf.p,
             rotation: pose_tf.q,
             linear_damping: init_active_damp.0,
             angular_damping: init_active_damp.1,
-            gravity_scale: init_active_grav,
-            fixed_rotation: locks.lock_rotation,
-            is_bullet: ccd_enabled,
+            gravity_scale,
+            locked_axes: native_locks(motion, locks),
+            is_bullet: ccd,
             user_data,
             ..BodyDesc2d::default()
         };
@@ -391,22 +372,6 @@ impl BaryxWorld2d {
             let vel = input.dynamics.velocity_or_default();
             desc.linear_velocity = to_bx_vec2(vel.linear * inv_ppm);
             desc.angular_velocity = vel.angular;
-        } else if let Some(vel) = previous_velocity
-            && body_type == BodyType::Dynamic
-            && !reposition
-        {
-            let (mut lin, mut ang) = vel;
-            if locks.lock_translation_x {
-                lin.x = 0.0;
-            }
-            if locks.lock_translation_y {
-                lin.y = 0.0;
-            }
-            if locks.lock_rotation {
-                ang = 0.0;
-            }
-            desc.linear_velocity = lin;
-            desc.angular_velocity = ang;
         }
         let body_id = world.create_body(desc).map_err(|_e| {
             #[cfg(feature = "reelback")]
@@ -416,23 +381,6 @@ impl BaryxWorld2d {
             PhysicsError2d::InvalidPose
         })?;
 
-        let (init_pose, init_last_vel, init_kin_vel, init_mass_ver) = if let Some(old) = prior {
-            let mut pose = old.pose.clone();
-            pose.snap = true;
-            (
-                pose,
-                old.last_velocity,
-                old.kinematic_vel,
-                old.mass_version.wrapping_add(1),
-            )
-        } else {
-            (
-                PreviousPhysicsPose2d::new(initial_pose),
-                None,
-                (Vec2::ZERO, 0.),
-                0,
-            )
-        };
         Ok(BaryxBodyEntry {
             body_id,
             motion,
@@ -440,7 +388,7 @@ impl BaryxWorld2d {
             sync_rolled_back: false,
             explicit_body: input.kind.is_some(),
             collider: None,
-            pose: init_pose,
+            pose: PreviousPhysicsPose2d::new(initial_pose),
             accepted: *local,
             written: None,
             local_target,
@@ -448,19 +396,19 @@ impl BaryxWorld2d {
             parent_axes,
             order,
             locked_axes: locks,
-            ccd: ccd_enabled,
+            ccd,
             damping: (damping.linear, damping.angular),
             active_damping: init_active_damp,
             gravity_scale,
-            active_gravity_scale: init_active_grav,
+            active_gravity_scale: gravity_scale,
             user_force: Vec2::ZERO,
             user_torque: 0.0,
-            last_velocity: init_last_vel,
+            last_velocity: None,
             cached_mass: 0.0,
             cached_local_com: Vec2::ZERO,
             cached_inertia: 0.0,
-            mass_version: init_mass_ver,
-            kinematic_vel: init_kin_vel,
+            mass_version: 0,
+            kinematic_vel: (Vec2::ZERO, 0.),
         })
     }
 
@@ -494,7 +442,7 @@ impl BaryxWorld2d {
             })
             .collect();
         if body_type == BodyType::Dynamic {
-            indexed_parts.sort_by_key(|&(_, _, _, is_line)| is_line);
+            indexed_parts.sort_unstable_by_key(|&(part, _, _, is_line)| (is_line, part));
         }
         let mut staged: Vec<BaryxMountedShape> = Vec::with_capacity(indexed_parts.len());
         for (part_index, local_tf, shape, is_line) in indexed_parts {

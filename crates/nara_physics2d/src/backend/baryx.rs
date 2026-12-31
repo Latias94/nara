@@ -19,25 +19,23 @@ use baryx_2d::{
         cast_shape_2d, collide_shapes_2d, point_in_shape_2d, project_point_2d, raycast_shape_2d,
     },
 };
-use nara_app::{FixedBytes, FixedTime, RenderTime};
+use nara_app::{FixedBytes, FixedTime};
 use nara_core::{Affine2, Vec2};
 use nara_ecs::{
-    Commands, DetectChanges, DetectChangesMut, Entity, MessageCursor, Messages, Query, World,
+    Commands, DetectChanges, DetectChangesMut, Entity, Messages, Query,
     bevy_ecs::{
         change_detection::Tick,
         entity::{EntityHashMap, EntityHashSet},
     },
 };
 use nara_physics::{
-    AreaOverlaps, AreaProperty, ContactManifold, ContactPair, ContactPoint, FluidEffects,
-    GRAVITY_METERS_PER_SECOND_SQUARED, GROUND_DOT, GROUND_PREDICTION, PhysicsBodySample,
-    PhysicsInterpolation, PhysicsInterpolationSettings, PhysicsMaterial, RigidBodyMode,
-    baryx_equivalent_damping, parented_collider_rotation_2d, point_acceleration,
-    submerged_fraction,
+    AreaOverlaps, ContactManifold, ContactPair, ContactPoint, GRAVITY_METERS_PER_SECOND_SQUARED,
+    GROUND_DOT, GROUND_PREDICTION, PhysicsBodySample, PhysicsInterpolation, PhysicsMaterial,
+    RigidBodyMode, baryx_equivalent_damping, parented_collider_rotation_2d,
 };
 use nara_scene::{
     EntityOrderKey,
-    spatial::{SpatialRoots, Transform, WorldOriginRebaseEvent, WorldOriginRebasePoses3d},
+    spatial::{SpatialRoots, Transform},
 };
 
 #[cfg(not(feature = "rapier"))]
@@ -47,16 +45,16 @@ use crate::{
     ContactEvent2d, ContactForceEvent2d, ExternalImpulse2d, ExternalImpulseAtPoint2d,
     ImpactEvent2d, Joint2d, JointKind2d, JointMotor2d, LockedAxes2d, MassProperties2d,
     OneWayCollider2d, OneWayPassThrough2d, Physics2dConfig, PhysicsArea2d, PhysicsAreaEvent2d,
-    PhysicsDisablePolicy2d, PhysicsError2d, PhysicsPose2d, PhysicsQueryFilter2d,
-    PlatformerCharacter, PlatformerConfig, PlatformerMovement, PointProjection2d, PreparedShape2d,
-    RayHit2d, ShapeHit2d, Teleport2d, TopDownCharacter, Velocity2d,
+    PhysicsError2d, PhysicsPose2d, PhysicsQueryFilter2d, PlatformerCharacter, PlatformerConfig,
+    PlatformerMovement, PointProjection2d, PreparedShape2d, RayHit2d, ShapeHit2d, Teleport2d,
+    TopDownCharacter, Velocity2d,
     events::PhysicsMessages2d,
     nonnegative_finite, positive_finite,
     simulation::{
         BodyFilter, BodyInput, BodyInputItem, BodyOrder, ColliderGeometry2d, ColliderSpec,
         CompoundColliderGeometry2d, DisabledBodies, DropThroughs, JointInputs, MotorTarget,
-        PreviousPhysicsPose2d, RebaseInputs, RejectionWarnings, TransformWrite, WorldConfigWatch,
-        reserves_pose_3d, same_planar_pose, same_rotation, warn_config,
+        PreviousPhysicsPose2d, RebaseContext, RebaseInputs, RejectionWarnings, TransformWrite,
+        WorldConfigWatch, reserves_pose_3d, same_planar_pose, same_rotation,
     },
     stateless::{
         CollisionError, StaticColliderId, StaticQueryFilter, StaticRayHit, StaticShapeContact,
@@ -64,9 +62,7 @@ use crate::{
     },
 };
 
-use crate::platformer::{
-    MAX_SWEEP_ITERS, NORMAL_NUDGE, ONE_WAY_EPSILON, SLOPE_EPSILON, SWEEP_MIN_STEP,
-};
+use crate::platformer::{MAX_SWEEP_ITERS, NORMAL_NUDGE, ONE_WAY_EPSILON, SWEEP_MIN_STEP};
 
 // Standalone integrations retain their best-effort edit policy. Networked
 // ticks keep the first error and roll back before consuming ECS commands.
@@ -103,6 +99,8 @@ mod step;
 mod sync;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+use crate::PhysicsDisablePolicy2d;
 
 use areas::BaryxAreaState;
 use character::BaryxGroundHit2d;
@@ -158,7 +156,13 @@ pub(super) struct BaryxWorldState2d {
     pixels_per_meter: f32,
     gravity: Vec2,
     areas: BaryxAreaState,
+    disabled_contact_joint_count: HashMap<(Entity, Entity), u32>,
     bodies: EntityHashMap<BaryxBodyEntry>,
+    compound_entities: EntityHashSet,
+    dynamic_bodies: EntityHashSet,
+    kinematic_bodies: EntityHashSet,
+    one_way_platforms: EntityHashSet,
+    sensor_bodies: EntityHashSet,
     retired_order: EntityHashMap<BodyOrder>,
     shape_entities: HashMap<ShapeId, Entity>,
     body_entities: HashMap<BodyId, Entity>,
@@ -180,6 +184,9 @@ pub(super) struct BaryxWorldState2d {
 /// Reusable workspace. Each phase resets its buffers before reading them after a restore.
 #[derive(Default)]
 pub(super) struct BaryxStepScratch2d {
+    areas: areas::AreaScratch,
+    refresh: rebase::RefreshScratch,
+    rebase: rebase::RebaseScratch,
     contacts: contacts::ContactScratch,
     hooks: BaryxOneWayHooks,
     poses: step::StepPoses,
@@ -192,12 +199,18 @@ pub(super) struct BaryxStepScratch2d {
 pub(crate) struct BaryxWorld2d {
     pub(crate) storage: BaryxStorage,
     #[cfg(feature = "reelback")]
-    network: network::Bindings,
+    network: network::NetworkBindings,
     #[cfg(feature = "reelback")]
     failure: Option<PhysicsError2d>,
     edit_scratch: baryx_2d::CoreCheckpoint2d,
     #[cfg(test)]
     fail_attach_at: Option<usize>,
+    #[cfg(test)]
+    pub(crate) writeback_candidates_last_tick: usize,
+    #[cfg(test)]
+    pub(crate) written_back_last_tick: usize,
+    #[cfg(test)]
+    pub(crate) synced_last_tick: usize,
     pub(super) state: BaryxWorldState2d,
     scratch: BaryxStepScratch2d,
 }
@@ -219,6 +232,12 @@ impl BaryxWorld2d {
             edit_scratch: Default::default(),
             #[cfg(test)]
             fail_attach_at: None,
+            #[cfg(test)]
+            writeback_candidates_last_tick: 0,
+            #[cfg(test)]
+            written_back_last_tick: 0,
+            #[cfg(test)]
+            synced_last_tick: 0,
             scratch: Default::default(),
             state: BaryxWorldState2d {
                 posture_residuals: EntityHashMap::default(),
@@ -230,6 +249,12 @@ impl BaryxWorld2d {
                 pixels_per_meter: 1.0,
                 gravity,
                 areas: BaryxAreaState::default(),
+                compound_entities: Default::default(),
+                dynamic_bodies: Default::default(),
+                kinematic_bodies: Default::default(),
+                one_way_platforms: Default::default(),
+                sensor_bodies: Default::default(),
+                disabled_contact_joint_count: Default::default(),
                 bodies: EntityHashMap::default(),
                 retired_order: EntityHashMap::default(),
                 shape_entities: HashMap::new(),
@@ -263,14 +288,21 @@ impl BaryxWorld2d {
         if !gravity.is_finite() {
             return Err(PhysicsError2d::InvalidGravity);
         }
-        self.state.custom_gravity = true;
+        let native = gravity * self.inv_ppm();
+        if !native.is_finite() {
+            return Err(PhysicsError2d::InvalidGravity);
+        }
         if self.state.gravity != gravity {
-            self.state.gravity = gravity;
             self.storage
                 .world_mut()
-                .set_gravity(to_bx_vec2(gravity * self.state.pixels_per_meter.recip()))
+                .set_gravity(to_bx_vec2(native))
                 .map_err(|_| PhysicsError2d::InvalidGravity)?;
-            for entity in self.body_entities() {
+            self.state.gravity = gravity;
+            let ordered = &mut self.scratch.ordered;
+            ordered.clear();
+            ordered.extend(self.state.dynamic_bodies.iter().copied());
+            ordered.sort_unstable_by_key(|&e| (self.state.body_order_key(e), e));
+            for entity in ordered.drain(..) {
                 let entry = &self.state.bodies[&entity];
                 if entry.parked {
                     continue;
@@ -279,6 +311,7 @@ impl BaryxWorld2d {
                 checked_native!(self, self.storage.world_mut().wake_body(id));
             }
         }
+        self.state.custom_gravity = true;
         Ok(())
     }
 
@@ -290,33 +323,12 @@ impl BaryxWorld2d {
     }
 
     pub(crate) fn configure(&mut self, config: Physics2dConfig, watch: &mut WorldConfigWatch) {
-        let same_world = std::ptr::eq(watch.world.as_ptr(), Arc::as_ptr(&self.state.identity));
-        if self.state.configured {
-            watch.active = Some(
-                Physics2dConfig::with_pixels_per_meter(self.state.pixels_per_meter)
-                    .unwrap_or_default(),
-            );
-        } else if same_world {
-            watch.active = None;
-        }
-        let running = watch.active.is_some();
-        let active = *watch.active.get_or_insert(config);
-        if active != config && !watch.warned_scale {
-            watch.warned_scale = true;
-            warn_config(
-                "physics2d.scale-changed",
-                "Ignored a 2D physics scale change after simulation started",
-            );
-        }
-        if !self.state.configured || !same_world {
-            if running && !same_world && !watch.warned_replacement {
-                watch.warned_replacement = true;
-                warn_config(
-                    "physics2d.world-replaced",
-                    "The 2D physics world was replaced after simulation started; live solver state was lost",
-                );
-            }
-            watch.world = Arc::downgrade(&self.state.identity);
+        if let Some(active) = watch.resolve(
+            &self.state.identity,
+            self.state.configured,
+            self.state.pixels_per_meter,
+            config,
+        ) {
             self.state.configured = true;
             let ppm = active.pixels_per_meter();
             let scale_changed = self.state.pixels_per_meter != ppm;
@@ -545,5 +557,28 @@ impl BaryxWorldState2d {
             .get(&entity)
             .and_then(|entry| entry.collider.as_ref())
             .is_some_and(|col| col.sensor)
+    }
+}
+
+impl crate::simulation::InterpolatedBody for BaryxBodyEntry {
+    fn interpolation(&mut self) -> crate::simulation::BodyPoseMut<'_> {
+        crate::simulation::BodyPoseMut {
+            local_target: &mut self.local_target,
+            parent_axes: &mut self.parent_axes,
+            pose: &mut self.pose,
+            accepted: &mut self.accepted,
+            written: &mut self.written,
+        }
+    }
+}
+impl BaryxWorld2d {
+    pub(crate) fn interpolation(
+        &mut self,
+    ) -> crate::simulation::InterpolationSet<'_, impl crate::simulation::InterpolatedBody> {
+        crate::simulation::InterpolationSet {
+            bodies: &mut self.state.bodies,
+            visual: &mut self.state.visual_bodies,
+            moving: &self.state.moving_bodies,
+        }
     }
 }

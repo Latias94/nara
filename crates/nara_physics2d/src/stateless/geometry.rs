@@ -13,7 +13,7 @@ use crate::PhysicsError2d;
 use crate::backend::baryx::BaryxShape2d;
 #[cfg(all(feature = "baryx", not(feature = "rapier")))]
 use crate::backend::baryx::{compute_static_aabb_2d, to_bx_tf2};
-use crate::{Collider2d, PhysicsPose2d};
+use crate::{Collider2d, PhysicsPose2d, backend::PreparedShape2dInner};
 #[cfg(feature = "rapier")]
 use crate::{scene_vector, validate_shape_pose};
 
@@ -32,61 +32,37 @@ pub struct StaticAabb2d {
 /// Opaque, backend-independent 2D collision shape for stateless queries and scenes.
 #[derive(Clone, Debug)]
 pub struct StaticShape2d {
-    source: Collider2d,
-    convex: bool,
+    inner: PreparedShape2dInner,
     convex_points: Option<Arc<[Vec2]>>,
-    #[cfg(feature = "rapier")]
-    rapier: SharedShape,
-    #[cfg(all(feature = "baryx", not(feature = "rapier")))]
-    baryx: BaryxShape2d,
-    #[cfg(all(feature = "baryx", feature = "rapier"))]
-    baryx: std::sync::OnceLock<Result<BaryxShape2d, PhysicsError2d>>,
 }
 
 impl StaticShape2d {
     /// Validates and builds a reusable static 2D collision shape from [`Collider2d`].
     pub fn new(shape: &Collider2d) -> Result<Self, CollisionError> {
-        let convex = matches!(
-            shape,
-            Collider2d::Box { .. }
-                | Collider2d::Circle { .. }
-                | Collider2d::CapsuleX { .. }
-                | Collider2d::CapsuleY { .. }
-                | Collider2d::ConvexPolygon { .. }
-        );
+        let inner = PreparedShape2dInner::new(shape.clone())?;
         #[cfg(feature = "rapier")]
-        let rapier = shape.native_shape()?;
-        #[cfg(feature = "rapier")]
-        let convex_points = rapier
+        let convex_points = inner
+            .rapier
             .as_convex_polygon()
             .map(|poly| poly.points().iter().copied().map(scene_vector).collect());
-        #[cfg(all(feature = "baryx", not(feature = "rapier")))]
-        let baryx = BaryxShape2d::from_collider(shape)?;
-        #[cfg(all(feature = "baryx", not(feature = "rapier")))]
-        let convex_points = baryx.hull_points.clone();
+        #[cfg(not(feature = "rapier"))]
+        let convex_points = inner.baryx.hull_points.clone();
         Ok(Self {
-            source: shape.clone(),
-            convex,
+            inner,
             convex_points,
-            #[cfg(feature = "rapier")]
-            rapier,
-            #[cfg(all(feature = "baryx", not(feature = "rapier")))]
-            baryx,
-            #[cfg(all(feature = "baryx", feature = "rapier"))]
-            baryx: std::sync::OnceLock::new(),
         })
     }
 
     /// Returns the authored [`Collider2d`] geometry.
     #[must_use]
     pub fn source(&self) -> &Collider2d {
-        &self.source
+        &self.inner.source
     }
 
     /// Whether this shape is a solid convex primitive or convex polygon.
     #[must_use]
     pub const fn is_convex(&self) -> bool {
-        self.convex
+        !self.inner.source.is_line()
     }
 
     /// Returns the convex polygon hull vertices in local space when this shape is a convex polygon.
@@ -97,22 +73,12 @@ impl StaticShape2d {
 
     #[cfg(feature = "rapier")]
     pub(crate) fn rapier_shape(&self) -> &SharedShape {
-        &self.rapier
+        &self.inner.rapier
     }
 
     #[cfg(feature = "baryx")]
     pub(crate) fn baryx_shape(&self) -> Result<&BaryxShape2d, PhysicsError2d> {
-        #[cfg(not(feature = "rapier"))]
-        {
-            Ok(&self.baryx)
-        }
-        #[cfg(feature = "rapier")]
-        {
-            self.baryx
-                .get_or_init(|| BaryxShape2d::from_collider(&self.source))
-                .as_ref()
-                .map_err(|&error| error)
-        }
+        self.inner.baryx_shape()
     }
 }
 
@@ -196,7 +162,7 @@ impl StaticCollider2d {
         #[cfg(feature = "rapier")]
         {
             let pose = self.pose.native().unwrap_or(rapier2d::math::Pose::IDENTITY);
-            let bounds = self.shape.rapier.compute_aabb(&pose);
+            let bounds = self.shape.inner.rapier.compute_aabb(&pose);
             StaticAabb2d {
                 mins: scene_vector(bounds.mins),
                 maxs: scene_vector(bounds.maxs),
@@ -204,15 +170,15 @@ impl StaticCollider2d {
         }
         #[cfg(all(not(feature = "rapier"), feature = "baryx"))]
         {
-            compute_static_aabb_2d(&self.shape.baryx, self.pose)
+            compute_static_aabb_2d(&self.shape.inner.baryx, self.pose)
         }
     }
 
     #[cfg(feature = "rapier")]
     pub(crate) fn to_rapier_collider(&self) -> Result<Collider, CollisionError> {
         let pose = self.pose.native()?;
-        validate_shape_pose(&self.shape.rapier, &pose)?;
-        Ok(ColliderBuilder::new(self.shape.rapier.clone())
+        validate_shape_pose(&self.shape.inner.rapier, &pose)?;
+        Ok(ColliderBuilder::new(self.shape.inner.rapier.clone())
             .position(pose)
             .sensor(self.sensor)
             .enabled(self.enabled)
@@ -234,12 +200,12 @@ pub fn shape_collider(
     #[cfg(feature = "rapier")]
     {
         let native_pose = pose.native()?;
-        validate_shape_pose(&static_shape.rapier, &native_pose)?;
+        validate_shape_pose(&static_shape.inner.rapier, &native_pose)?;
     }
     #[cfg(all(not(feature = "rapier"), feature = "baryx"))]
     {
         let tf = to_bx_tf2(pose)?;
-        static_shape.baryx.validate_pose(tf)?;
+        static_shape.inner.baryx.validate_pose(tf)?;
     }
     Ok(StaticCollider2d {
         shape: static_shape,
@@ -355,6 +321,7 @@ pub fn affine_box_collider(
                 "The convex hull cannot retain valid edge normals",
             ));
         }
+        crate::validate_local_shape(&builder.shape)?;
         (native_offsets, builder.shape)
     };
     #[cfg(all(not(feature = "rapier"), feature = "baryx"))]
@@ -374,10 +341,10 @@ pub fn affine_box_collider(
             std::array::from_fn(|i| crate::backend::baryx::from_bx_vec2(poly.vertices[i]));
         (
             native_offsets,
-            BaryxShape2d {
-                parts: vec![baryx_2d::Shape2d::Polygon(poly)],
-                hull_points: Some(Arc::from(native_offsets)),
-            },
+            BaryxShape2d::from_native_parts(
+                vec![baryx_2d::Shape2d::Polygon(poly)],
+                Some(Arc::from(native_offsets)),
+            )?,
         )
     };
 
@@ -397,19 +364,23 @@ pub fn affine_box_collider(
         points: Arc::clone(&points_arc),
     };
     let shape = StaticShape2d {
-        source,
-        convex: true,
+        inner: PreparedShape2dInner::from_native(
+            source,
+            #[cfg(feature = "rapier")]
+            rapier,
+            #[cfg(not(feature = "rapier"))]
+            baryx,
+        ),
         convex_points: Some(points_arc),
-        #[cfg(feature = "rapier")]
-        rapier,
-        #[cfg(all(feature = "baryx", not(feature = "rapier")))]
-        baryx,
-        #[cfg(all(feature = "baryx", feature = "rapier"))]
-        baryx: std::sync::OnceLock::new(),
     };
+    let pose = PhysicsPose2d::new(world_center, 0.0);
+    #[cfg(feature = "rapier")]
+    validate_shape_pose(shape.rapier_shape(), &pose.native()?)?;
+    #[cfg(not(feature = "rapier"))]
+    shape.inner.baryx.validate_pose(to_bx_tf2(pose)?)?;
     Ok(StaticCollider2d {
         shape,
-        pose: PhysicsPose2d::new(world_center, 0.0),
+        pose,
         sensor: false,
         enabled: true,
         user_data: 0,

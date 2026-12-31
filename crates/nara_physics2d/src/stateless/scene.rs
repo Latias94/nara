@@ -274,6 +274,8 @@ impl StaticCollisionScene {
         desired: Vec2,
         delta: Duration,
     ) -> Result<CharacterMovement, CollisionError> {
+        #[cfg(not(feature = "rapier"))]
+        let _ = delta;
         match &self.inner {
             #[cfg(feature = "rapier")]
             StaticSceneInner2d::Rapier(scene) => {
@@ -281,10 +283,6 @@ impl StaticCollisionScene {
             }
             #[cfg(feature = "baryx")]
             StaticSceneInner2d::Baryx(scene) => {
-                let seconds = delta.as_secs_f32();
-                if !desired.is_finite() || !seconds.is_finite() {
-                    return Err(CollisionError::InvalidMovement);
-                }
                 let bx_shape = character.shape_inner().baryx_shape()?;
                 scene.move_top_down(bx_shape, character.margin(), pose, desired)
             }
@@ -478,9 +476,6 @@ impl RapierStaticScene2d {
     ) -> Result<CharacterMovement, CollisionError> {
         let pose = pose.native().map_err(|_| CollisionError::InvalidPose)?;
         let seconds = delta.as_secs_f32();
-        if !desired.is_finite() || !seconds.is_finite() {
-            return Err(CollisionError::InvalidMovement);
-        }
         let queries = self.queries(QueryFilter::default().exclude_sensors());
         Ok(crate::character::sweep_character(
             character.rapier_controller(),
@@ -581,17 +576,15 @@ fn shape_contact(
         };
     };
     contact.transform_by_mut(collider.position(), pose);
-    if !contact.dist.is_finite() || !contact.point1.is_finite() || !contact.point2.is_finite() {
-        return Err(());
-    }
-    let normal = contact.normal1.try_normalize().ok_or(())?;
-    Ok(Some(StaticShapeContact::new(
+    super::checked_contact(
         id,
         scene_vector(contact.point1),
         scene_vector(contact.point2),
-        scene_vector(normal),
+        scene_vector(contact.normal1),
         contact.dist,
-    )))
+    )
+    .map(Some)
+    .ok_or(())
 }
 
 #[cfg(feature = "rapier")]

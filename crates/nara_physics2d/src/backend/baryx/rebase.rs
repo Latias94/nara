@@ -1,10 +1,28 @@
 use super::*;
 
+type Overlap = (ContactPair<Vec2>, Vec<ShapePairKey2d>);
+#[derive(Default)]
+pub(super) struct RefreshScratch {
+    adjusted: EntityHashSet,
+    probes: EntityHashSet,
+    stale: Vec<ContactPair<Vec2>>,
+    updated: Vec<Overlap>,
+    discovered: HashMap<(Entity, Entity, bool), Overlap>,
+    candidates: Vec<ShapeId>,
+    visited: EntityHashSet,
+}
+
+#[derive(Default)]
+pub(super) struct RebaseScratch {
+    corrections: Vec<(Entity, Transform2)>,
+    adjusted: Vec<Entity>,
+    sleepers: Vec<Entity>,
+}
+
 impl BaryxWorld2d {
     pub(crate) fn rebase_physics(
         &mut self,
-        event: &WorldOriginRebaseEvent,
-        poses: &WorldOriginRebasePoses3d,
+        context: &RebaseContext,
         roots: &mut SpatialRoots,
         inputs: &mut RebaseInputs,
         contacts: &mut Messages<ContactEvent2d>,
@@ -18,7 +36,36 @@ impl BaryxWorld2d {
                 return;
             }
         };
-        let pre_poses = self.capture_rebase_poses();
+        let event = context.event;
+        let mut scratch = std::mem::take(&mut self.scratch.rebase);
+        scratch.corrections.clear();
+        scratch.adjusted.clear();
+        scratch.sleepers.clear();
+        self.state
+            .one_way_passages
+            .retain(|&e, _| inputs.entities.contains_spawned(e));
+        let entries = self.state.bodies.iter();
+        #[cfg(feature = "reelback")]
+        let entries = entries.chain(&self.network.parked);
+        for (&entity, entry) in entries {
+            let Some(mut tf) = self.storage.world().body_transform(entry.body_id) else {
+                continue;
+            };
+            let scene = self.from_world_vec(tf.p);
+            let desired = context.translate(entity, scene);
+            // Keep the native uniform shift bit-exact, including its warm starts.
+            if desired != scene - event.delta.truncate() {
+                if desired != scene {
+                    tf.p = self.to_world_vec(desired);
+                }
+                scratch.corrections.push((entity, tf));
+            }
+            if self.state.dynamic_bodies.contains(&entity)
+                && self.storage.world().is_body_awake(entry.body_id) == Some(false)
+            {
+                scratch.sleepers.push(entity);
+            }
+        }
         let native_delta = self.to_world_vec(event.delta.truncate());
         match &mut self.storage {
             BaryxStorage::Standalone(w) => {
@@ -28,192 +75,101 @@ impl BaryxWorld2d {
             BaryxStorage::Networked(h) => {
                 if let Err(e) = h.shift_origin(native_delta) {
                     self.failure = Some(network::network_error(e));
-                    self.finish_rebase(backup);
+                    self.finish_step(backup);
                     return;
                 }
             }
         }
 
-        let entities = self.body_entities();
-        let adjusted =
-            self.translate_rebased_bodies(event, poses, roots, inputs, &entities, &pre_poses);
-        self.restore_rebase_sleep(&entities, &pre_poses);
-        let delta = -event.delta;
-        let translate = |entity, point: Vec2| {
-            poses
-                .translate_position(entity, point.extend(0.0), delta)
-                .truncate()
-        };
-        let translate_contact = |first_entity, second_entity, point: Vec2| {
-            let first = translate(first_entity, point);
-            let second = translate(second_entity, point);
-            if first == second {
-                first
-            } else {
-                first * 0.5 + second * 0.5
-            }
-        };
-
+        // Quarantined bodies share the native origin, never the active query index.
+        let bodies = self.state.bodies.iter_mut();
+        #[cfg(feature = "reelback")]
+        let bodies = bodies.chain(&mut self.network.parked);
+        for (&entity, entry) in bodies {
+            context.translate_body_entry(
+                entity,
+                entry,
+                roots,
+                inputs,
+                self.state.posture_residuals.get_mut(&entity),
+            );
+            entry.world_target.translation =
+                context.translate(entity, entry.world_target.translation);
+        }
+        scratch
+            .corrections
+            .sort_unstable_by_key(|&(e, _)| (self.body_order_key(e), e));
+        self.adjust_native_poses(&mut scratch);
+        scratch
+            .sleepers
+            .sort_unstable_by_key(|&e| (self.body_order_key(e), e));
+        self.restore_rebase_sleep(&scratch.sleepers);
         for pair in self.state.active_contacts.values_mut() {
-            pair.point = translate_contact(pair.a, pair.b, pair.point);
+            pair.point = context.translate_contact(pair.a, pair.b, pair.point);
         }
         for (pair, _) in &mut self.state.pending_rebase_contacts {
-            pair.point = translate_contact(pair.a, pair.b, pair.point);
+            pair.point = context.translate_contact(pair.a, pair.b, pair.point);
         }
         // Refresh can fail on a stale query epoch. Keep it inside the rollback boundary.
-        self.refresh_contacts(Some(&adjusted), &BTreeSet::new());
+        self.refresh_contacts(Some(&scratch.adjusted), |mover, platform| {
+            inputs
+                .passes
+                .get(mover)
+                .is_ok_and(|pass| pass.ignores(platform))
+        });
+        self.scratch.rebase = scratch;
         #[cfg(feature = "reelback")]
         {
-            self.finish_rebase(backup);
+            self.finish_step(backup);
             if self.failure.is_some() {
                 return;
             }
         }
-        Self::translate_rebase_outputs(inputs, contacts, impacts, translate, translate_contact);
+        context.translate_outputs(inputs, contacts, impacts);
     }
 
-    fn capture_rebase_poses(&self) -> EntityHashMap<(Transform2, bool)> {
-        // Save exact pre-rebase poses and sleep state BEFORE `shift_origin` so origin-exempt
-        // entities keep bit-exact positions and sleeping bodies stay asleep across rounding.
-        self.state
-            .bodies
-            .iter()
-            .filter_map(|(&entity, entry)| {
-                let tf = self.storage.world().body_transform(entry.body_id)?;
-                let awake = self
-                    .storage
-                    .world()
-                    .is_body_awake(entry.body_id)
-                    .unwrap_or(false);
-                Some((entity, (tf, awake)))
-            })
-            .collect()
-    }
-
-    fn translate_rebased_bodies(
-        &mut self,
-        event: &WorldOriginRebaseEvent,
-        poses: &WorldOriginRebasePoses3d,
-        roots: &mut SpatialRoots,
-        inputs: &RebaseInputs,
-        entities: &[Entity],
-        pre_poses: &EntityHashMap<(Transform2, bool)>,
-    ) -> Vec<Entity> {
-        let delta = -event.delta;
-        let translate = |entity, point: Vec2| {
-            poses
-                .translate_position(entity, point.extend(0.0), delta)
-                .truncate()
-        };
-        let translate_snapshot = |entity, snapshot: &mut Transform| {
-            snapshot.set_xy(translate(entity, snapshot.xy()));
-            snapshot.translation.z += delta.z;
-        };
-        let ppm = self.state.pixels_per_meter;
-        let inv_ppm = self.inv_ppm();
-        let mut adjusted = Vec::new();
-        for &entity in entities {
-            let Some(entry) = self.state.bodies.get_mut(&entity) else {
+    fn adjust_native_poses(&mut self, scratch: &mut RebaseScratch) {
+        for &(entity, target) in &scratch.corrections {
+            let entry = self.state.bodies.get(&entity);
+            if entry.is_some_and(|b| !b.parked) {
+                scratch.adjusted.push(entity);
+            }
+            #[cfg(feature = "reelback")]
+            let entry = entry.or_else(|| self.network.parked.get(&entity));
+            let Some(entry) = entry else {
                 continue;
             };
-            if roots.contains(entity) {
-                translate_snapshot(entity, &mut entry.accepted);
-                if let Some(write) = &mut entry.written {
-                    translate_snapshot(entity, &mut write.snapshot);
-                    if let Ok(local) = inputs.transforms.get(entity)
-                        && *local == write.snapshot
-                    {
-                        write.tick = local.last_changed();
-                    }
-                }
-                entry.pose.previous.translation =
-                    translate(entity, entry.pose.previous.translation);
-                entry.pose.current.translation = translate(entity, entry.pose.current.translation);
-                entry.local_target.translation = translate(entity, entry.local_target.translation);
-                if let Some(visual) = &mut entry.pose.visual {
-                    translate_snapshot(entity, visual);
-                }
-                if let Some(motor) = &mut entry.pose.character_target {
-                    translate_snapshot(entity, &mut motor.before);
-                    translate_snapshot(entity, &mut motor.written);
-                    motor.target.translation = translate(entity, motor.target.translation);
-                }
-                if let Some(residual) = self.state.posture_residuals.get_mut(&entity) {
-                    let rounding = poses.root_translation_rounding(entity, event.delta);
-                    for (axis, error) in residual.iter_mut().enumerate() {
-                        *error -= f64::from(rounding[axis]);
-                    }
-                }
+            let id = entry.body_id;
+            if self
+                .storage
+                .world()
+                .body_transform(id)
+                .is_none_or(|tf| tf.p == target.p)
+            {
+                continue;
             }
-            entry.world_target.translation = translate(entity, entry.world_target.translation);
-            if let Some(axes) = &mut entry.parent_axes {
-                axes.translation = translate(entity, axes.translation);
-            }
-            // Restore exact pre-rebase pose ONLY for bodies whose rebase differs from uniform
-            // `shift_origin` (origin-exempt or custom-translated bodies), avoiding 1-ULP `ppm`
-            // round-trip teleports on shifted bodies that would drop warm-starts and wake sleepers.
-            if let Some(&(old_tf, _was_awake)) = pre_poses.get(&entity) {
-                let old_scene = from_bx_vec2(old_tf.p) * ppm;
-                let desired_scene = translate(entity, old_scene);
-                let expected_shifted = old_scene - event.delta.truncate();
-                if desired_scene != expected_shifted {
-                    let target_p = if desired_scene == old_scene {
-                        old_tf.p
-                    } else {
-                        to_bx_vec2(desired_scene * inv_ppm)
-                    };
-                    if self
-                        .storage
-                        .world()
-                        .body_transform(entry.body_id)
-                        .is_some_and(|cur_tf| target_p != cur_tf.p)
-                    {
-                        adjusted.push(entity);
-                        checked_native!(
-                            self,
-                            self.storage.world_mut().set_body_transform(
-                                entry.body_id,
-                                Transform2 {
-                                    p: target_p,
-                                    q: old_tf.q,
-                                },
-                            )
-                        );
-                        if entry.motion == RigidBodyMode::KinematicPosition {
-                            let target_p_kin = to_bx_vec2(entry.world_target.translation * inv_ppm);
-                            let target_q_kin = to_bx_rot2(entry.world_target.rotation);
-                            if target_p_kin != target_p || target_q_kin != old_tf.q {
-                                checked_native!(
-                                    self,
-                                    self.storage.world_mut().set_kinematic_target(
-                                        entry.body_id,
-                                        target_p_kin,
-                                        target_q_kin,
-                                    )
-                                );
-                            }
-                        }
-                    }
+            checked_native!(
+                self,
+                self.storage.world_mut().set_body_transform(id, target)
+            );
+            if entry.motion == RigidBodyMode::KinematicPosition {
+                let p = self.to_world_vec(entry.world_target.translation);
+                let q = to_bx_rot2(entry.world_target.rotation);
+                if p != target.p || q != target.q {
+                    checked_native!(
+                        self,
+                        self.storage.world_mut().set_kinematic_target(id, p, q)
+                    );
                 }
             }
         }
-        adjusted
     }
 
-    fn restore_rebase_sleep(
-        &mut self,
-        entities: &[Entity],
-        pre_poses: &EntityHashMap<(Transform2, bool)>,
-    ) {
+    fn restore_rebase_sleep(&mut self, entities: &[Entity]) {
         // Restore pre-rebase sleep state AFTER all `set_body_transform` calls finish so later
         // adjustments cannot re-wake earlier sleeping neighbors.
         for &entity in entities {
-            let Some(&(_, was_awake)) = pre_poses.get(&entity) else {
-                continue;
-            };
-            if !was_awake
-                && let Some(entry) = self.state.bodies.get(&entity)
-                && entry.motion == RigidBodyMode::Dynamic
+            if let Some(entry) = self.state.bodies.get(&entity)
                 // Disabled bodies are already asleep and reject sleep edits.
                 && self.storage.world().is_body_awake(entry.body_id) == Some(true)
             {
@@ -226,33 +182,6 @@ impl BaryxWorld2d {
             }
         }
         checked_native!(self, self.storage.world_mut().sync_queries().map(|_| ()));
-    }
-
-    fn translate_rebase_outputs(
-        inputs: &mut RebaseInputs,
-        contacts: &mut Messages<ContactEvent2d>,
-        impacts: &mut Messages<ImpactEvent2d>,
-        translate: impl Fn(Entity, Vec2) -> Vec2,
-        translate_contact: impl Fn(Entity, Entity, Vec2) -> Vec2,
-    ) {
-        for contact in MessageCursor::default().read_mut(contacts) {
-            contact.point = translate_contact(contact.a, contact.b, contact.point);
-        }
-        for impact in MessageCursor::default().read_mut(impacts) {
-            impact.point = translate_contact(impact.a, impact.b, impact.point);
-        }
-        for (entity, mut force) in &mut inputs.forces {
-            let point = translate(entity, force.point);
-            if force.point != point {
-                force.point = point;
-            }
-        }
-        for (entity, mut impulse) in &mut inputs.impulses {
-            let point = translate(entity, impulse.point);
-            if impulse.point != point {
-                impulse.point = point;
-            }
-        }
     }
 
     pub(super) fn body_native_aabb(&self, entry: &BaryxBodyEntry) -> Option<Aabb2> {
@@ -291,41 +220,48 @@ impl BaryxWorld2d {
     pub(super) fn refresh_contacts(
         &mut self,
         rebase: Option<&[Entity]>,
-        ignored: &BTreeSet<(Entity, Entity)>,
+        ignored: impl Fn(Entity, Entity) -> bool,
     ) {
-        let adjusted = rebase.unwrap_or_default();
-        let adjusted_set: EntityHashSet = adjusted.iter().copied().collect();
-        // Probe for overlaps involving adjusted/exempt bodies, sensors, or kinematics.
-        let mut probe_entities: EntityHashSet = adjusted.iter().copied().collect();
-        for (&entity, entry) in &self.state.bodies {
-            if entry.parked
-                || (rebase.is_none() && entry.collider.as_ref().is_none_or(|c| c.sensor))
-            {
-                continue;
-            }
-            if (rebase.is_some() && entry.collider.as_ref().is_some_and(|c| c.sensor))
-                || matches!(
-                    entry.motion,
-                    RigidBodyMode::KinematicPosition | RigidBodyMode::KinematicVelocity
-                )
-            {
-                probe_entities.insert(entity);
-            }
-        }
-        if rebase.is_none() && probe_entities.is_empty() {
+        if rebase.is_none() && self.state.kinematic_bodies.is_empty() {
             return;
         }
-
+        let mut scratch = std::mem::take(&mut self.scratch.refresh);
+        let RefreshScratch {
+            adjusted: adjusted_set,
+            probes: probe_entities,
+            stale,
+            updated: updated_active,
+            discovered,
+            candidates,
+            visited,
+        } = &mut scratch;
+        adjusted_set.clear();
+        adjusted_set.extend(rebase.unwrap_or_default().iter().copied());
+        probe_entities.clear();
+        probe_entities.extend(
+            self.state
+                .kinematic_bodies
+                .iter()
+                .copied()
+                .filter(|e| rebase.is_some() || !self.is_sensor_entity(*e)),
+        );
+        if rebase.is_some() {
+            probe_entities.extend(adjusted_set.iter().copied());
+            probe_entities.extend(self.state.sensor_bodies.iter().copied());
+        }
         // Recheck kinematic solids each step. A rebase also invalidates sensor and
         // cross-domain contacts, but uniformly shifted solids retain their resting state.
-        let mut stale = Vec::new();
-        let mut updated_active = Vec::new();
+
         for &pair in self.state.active_contacts.values() {
             if rebase.is_none() {
                 if pair.is_sensor || !self.state.kinematic_solid_pair(pair.a, pair.b) {
                     continue;
                 }
             } else if !pair.is_sensor
+                && !self.state.solver_passages.contains(&(pair.a, pair.b))
+                && !self.state.solver_passages.contains(&(pair.b, pair.a))
+                && !(self.is_one_way_entity(pair.b) && ignored(pair.a, pair.b))
+                && !(self.is_one_way_entity(pair.a) && ignored(pair.b, pair.a))
                 && !adjusted_set.contains(&pair.a)
                 && !adjusted_set.contains(&pair.b)
             {
@@ -333,7 +269,7 @@ impl BaryxWorld2d {
             }
             let still_allowed = self.pair_groups_and_joints_allow(pair.a, pair.b);
             if let Some(contact) = still_allowed
-                .then(|| self.collide_entity_pair(pair.a, pair.b, pair.is_sensor, ignored))
+                .then(|| self.collide_entity_pair(pair.a, pair.b, pair.is_sensor, &ignored))
                 .flatten()
             {
                 updated_active.push(contact);
@@ -341,7 +277,7 @@ impl BaryxWorld2d {
                 stale.push(pair);
             }
         }
-        for (pair, shape_pairs) in updated_active {
+        for (pair, shape_pairs) in updated_active.drain(..) {
             self.state.active_shape_pairs.replace_pairs(
                 pair.a,
                 pair.b,
@@ -359,7 +295,7 @@ impl BaryxWorld2d {
                 pair.is_sensor,
             )
         });
-        for pair in stale {
+        for pair in stale.drain(..) {
             self.state.active_shape_pairs.replace_pairs(
                 pair.a,
                 pair.b,
@@ -371,10 +307,7 @@ impl BaryxWorld2d {
                 .extend(self.state.active_contacts.transition(pair, false));
         }
 
-        type RebaseOverlapMap =
-            HashMap<(Entity, Entity, bool), (ContactPair<Vec2>, Vec<ShapePairKey2d>)>;
-        let mut discovered: RebaseOverlapMap = HashMap::new();
-        for entity in probe_entities {
+        for entity in probe_entities.drain() {
             let Some(entry) = self.state.bodies.get(&entity) else {
                 continue;
             };
@@ -393,13 +326,13 @@ impl BaryxWorld2d {
                 sensor_mode: SensorMode::Include,
                 ..QueryFilter2d::ALL
             };
-            let mut candidates = Vec::new();
+            candidates.clear();
             checked_native!(
                 self,
-                self.storage.world().query_aabb(bounds, qf, &mut candidates)
+                self.storage.world().query_aabb(bounds, qf, candidates)
             );
-            let mut visited = EntityHashSet::default();
-            for sid in candidates {
+            visited.clear();
+            for &sid in candidates.iter() {
                 let Some(&other) = self.state.shape_entities.get(&sid) else {
                     continue;
                 };
@@ -443,12 +376,13 @@ impl BaryxWorld2d {
                 {
                     continue;
                 }
-                if let Some(contact) = self.collide_entity_pair(a, b, is_sensor, ignored) {
+                if let Some(contact) = self.collide_entity_pair(a, b, is_sensor, &ignored) {
                     discovered.insert((a, b, is_sensor), contact);
                 }
             }
         }
-        let mut ordered_new: Vec<_> = discovered.into_values().collect();
+        let ordered_new = updated_active;
+        ordered_new.extend(discovered.drain().map(|(_, v)| v));
         ordered_new.sort_unstable_by_key(|(pair, _)| {
             (
                 self.body_order_key(pair.a),
@@ -456,7 +390,7 @@ impl BaryxWorld2d {
                 pair.is_sensor,
             )
         });
-        for (pair, shape_pairs) in ordered_new {
+        for (pair, shape_pairs) in ordered_new.drain(..) {
             self.state.active_shape_pairs.replace_pairs(
                 pair.a,
                 pair.b,
@@ -467,6 +401,7 @@ impl BaryxWorld2d {
                 .pending_rebase_contacts
                 .extend(self.state.active_contacts.transition(pair, true));
         }
+        self.scratch.refresh = scratch;
         self.sort_pending_rebase_contacts();
     }
 }

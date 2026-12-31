@@ -566,7 +566,7 @@ fn baryx_2d_restore_checkpoint_panics_on_corrupted_checkpoint() {
 
 #[test]
 fn baryx_2d_encode_solver_state_is_deterministic_for_same_target_pushes_and_rebase_contacts() {
-    let mut world = World::new();
+    let mut world = nara_ecs::World::new();
     let e1 = world.spawn_empty().id();
     let e2 = world.spawn_empty().id();
     let untracked = world.spawn_empty().id();
@@ -828,7 +828,7 @@ fn character_sweep_ties_follow_body_order_even_when_the_later_slot_wins() {
     for [first, second] in [targets, [targets[1], targets[0]]] {
         world.state.bodies.get_mut(&first).unwrap().order = keys[0];
         world.state.bodies.get_mut(&second).unwrap().order = keys[1];
-        let filter = crate::query::SweepFilter {
+        let filter = crate::query::QueryPolicy {
             query: Default::default(),
             owner: None,
             push: Some(CharacterPush::default()),
@@ -1107,4 +1107,122 @@ fn zero_gain_motors_apply_no_effort_on_creation_or_refresh() {
             );
         }
     }
+}
+
+#[test]
+fn tied_warm_start_anchors_use_every_impulse_as_a_tiebreaker() {
+    let encode = |values: [[f32; 3]; 2]| {
+        let mut points = values.map(|scalars| ([1.; 2], [2.; 2], scalars, 7));
+        let mut bytes = FixedBytes::new(&|_| None);
+        encode_contact_points(&mut points, &mut bytes);
+        bytes.try_finish().unwrap()
+    };
+    for i in 0..3 {
+        let mut other = [0.; 3];
+        other[i] = 1.;
+        assert_eq!(encode([[0.; 3], other]), encode([other, [0.; 3]]));
+    }
+}
+#[test]
+fn overflowing_native_gravity_leaves_configuration_unchanged() {
+    let mut w = BaryxWorld2d::new();
+    w.state.pixels_per_meter = 0.5;
+    let before = w.gravity();
+    assert_eq!(
+        w.set_gravity(Vec2::splat(f32::MAX)),
+        Err(PhysicsError2d::InvalidGravity)
+    );
+    assert_eq!(w.gravity(), before);
+    assert!(!w.state.custom_gravity);
+}
+impl BaryxWorld2d {
+    pub(crate) fn test_apply_push(&mut self, e: Entity, spin: Option<f32>) {
+        assert_eq!(self.state.pending_pushes.len(), 1);
+        if let Some(spin) = spin {
+            let id = self.state.bodies[&e].body_id;
+            let w = self.storage.world_mut();
+            let mut tf = w.body_transform(id).unwrap();
+            tf.p.y += 2.;
+            w.set_body_transform(id, tf).unwrap();
+            w.set_body_velocity(id, BxVec2::ZERO, spin).unwrap();
+        }
+        self.apply_character_pushes();
+    }
+    pub(crate) fn test_motion(&self, e: Entity) -> (Vec2, f32, f32) {
+        let b = &self.state.bodies[&e];
+        let (lin, ang) = self.storage.world().body_velocity(b.body_id).unwrap();
+        (from_bx_vec2(lin), ang, b.cached_mass)
+    }
+}
+
+impl BaryxWorld2d {
+    pub(crate) fn test_body(&mut self, e: Entity) -> (bool, crate::simulation::BodyPoseMut<'_>) {
+        let entry = self.state.bodies.get_mut(&e).unwrap();
+        (
+            entry.parked,
+            crate::simulation::InterpolatedBody::interpolation(entry),
+        )
+    }
+    pub(crate) fn test_moving(&mut self, e: Entity) {
+        self.state.moving_bodies.push(e);
+    }
+    pub(crate) fn test_rehash(&mut self) {
+        let old = std::mem::take(&mut self.state.bodies);
+        self.state.bodies.reserve(128);
+        self.state.bodies.extend(old);
+    }
+    pub(crate) fn test_sleeping(&self, e: Entity) -> bool {
+        self.storage
+            .world()
+            .is_body_awake(self.state.bodies[&e].body_id)
+            == Some(false)
+    }
+}
+
+#[test]
+fn rebase_observes_a_new_drop_request_without_consuming_it() {
+    let mut app = App::new();
+    app.add_plugins((SpatialPlugin, Physics2dPlugin::baryx()))
+        .unwrap();
+    app.insert_resource(FixedTime::new(STEP).unwrap()).unwrap();
+    let ecs = app.world_mut().unwrap();
+    let floor = ecs
+        .spawn((
+            Collider2d::Box {
+                half_extents: Vec2::new(5., 0.25),
+            },
+            OneWayCollider2d::default(),
+        ))
+        .id();
+    let body = ecs
+        .spawn((
+            RigidBody2d::KinematicPosition,
+            Collider2d::circle(0.5),
+            Transform::from_xy(0., 0.74),
+        ))
+        .id();
+    app.step_fixed(STEP).unwrap();
+    let ecs = app.world_mut().unwrap();
+    assert_eq!(
+        ecs.resource::<PhysicsWorld2d>().contacts_with(floor).len(),
+        1
+    );
+    ecs.entity_mut(body).insert(OneWayPassThrough2d {
+        remaining_seconds: 1.,
+        ignored_platforms: vec![floor],
+    });
+    let mut settings = ecs.resource_mut::<FloatingOriginSettings3d>();
+    settings.rebase_threshold = 64.;
+    settings.grid_snap = 1.;
+    ecs.spawn((FloatingOrigin3d, Transform::from_xyz(128., 0., 0.)));
+    app.update_with_delta(STEP / 4).unwrap();
+    let ecs = app.world();
+    let pass = ecs.get::<OneWayPassThrough2d>(body).unwrap();
+    assert_eq!(pass.remaining_seconds, 1.);
+    assert_eq!(pass.ignored_platforms, [floor]);
+    assert!(
+        ecs.resource::<PhysicsWorld2d>()
+            .contacts_with(floor)
+            .is_empty()
+    );
 }

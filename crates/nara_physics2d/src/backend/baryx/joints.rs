@@ -44,7 +44,82 @@ impl BaryxJointEntry {
     }
 }
 
+fn endpoints(a: Entity, b: Entity) -> (Entity, Entity) {
+    (a.min(b), a.max(b))
+}
+
+fn count_veto(counts: &mut HashMap<(Entity, Entity), u32>, joint: Joint2d) {
+    if !joint.contacts_enabled {
+        *counts
+            .entry(endpoints(joint.first, joint.second))
+            .or_default() += 1;
+    }
+}
+
+impl BaryxWorldState2d {
+    pub(super) fn joint_disables_contacts(&self, a: Entity, b: Entity) -> bool {
+        self.disabled_contact_joint_count
+            .contains_key(&endpoints(a, b))
+    }
+
+    fn index_joint(&mut self, joint: Joint2d) {
+        count_veto(&mut self.disabled_contact_joint_count, joint);
+    }
+
+    fn unindex_joint(&mut self, joint: Joint2d) {
+        if joint.contacts_enabled {
+            return;
+        }
+        let key = endpoints(joint.first, joint.second);
+        if let Some(count) = self.disabled_contact_joint_count.get_mut(&key) {
+            *count -= 1;
+            if *count == 0 {
+                self.disabled_contact_joint_count.remove(&key);
+            }
+        }
+    }
+
+    #[cfg(feature = "reelback")]
+    pub(super) fn rebuild_joint_index(&mut self) {
+        self.disabled_contact_joint_count.clear();
+        for entry in self.joints.values() {
+            count_veto(&mut self.disabled_contact_joint_count, entry.spec);
+        }
+    }
+}
+
+fn native_drive(kind: BxJointKind2d) -> Option<JointDrive2d> {
+    match kind {
+        BxJointKind2d::Revolute {
+            enable_motor: true,
+            motor_speed,
+            max_motor_torque: max_effort,
+            ..
+        }
+        | BxJointKind2d::Prismatic {
+            enable_motor: true,
+            motor_speed,
+            max_motor_force: max_effort,
+            ..
+        } => Some(JointDrive2d {
+            speed: motor_speed,
+            max_effort,
+        }),
+        _ => None,
+    }
+}
+
 impl BaryxWorld2d {
+    fn remove_joint(&mut self, owner: Entity) {
+        if let Some(entry) = self.state.joints.remove(&owner) {
+            self.state.unindex_joint(entry.spec);
+            // Retiring a body may already have destroyed its native joints.
+            if self.storage.world().joint_desc(entry.joint_id).is_some() {
+                checked_native!(self, self.storage.world_mut().destroy_joint(entry.joint_id));
+            }
+        }
+    }
+
     pub(super) fn synchronize_joints(&mut self, joints: &JointInputs) {
         self.state.joint_errors.clear();
         if self.state.joints.is_empty() && joints.is_empty() {
@@ -57,11 +132,9 @@ impl BaryxWorld2d {
             .copied()
             .filter(|&owner| !joints.contains(owner))
             .collect();
-        to_remove.sort_unstable_by_key(|owner| self.state.joints[owner].order);
+        to_remove.sort_unstable_by_key(|owner| (self.state.joints[owner].order, *owner));
         for owner in to_remove {
-            if let Some(entry) = self.state.joints.remove(&owner) {
-                checked_native!(self, self.storage.world_mut().destroy_joint(entry.joint_id));
-            }
+            self.remove_joint(owner);
         }
 
         let mut ordered: Vec<Entity> = joints.iter().map(|(owner, ..)| owner).collect();
@@ -69,7 +142,7 @@ impl BaryxWorld2d {
             let order = EntityOrderKey::new(owner, joints.get(owner).ok().and_then(|(.., id)| id));
             #[cfg(feature = "reelback")]
             let order = self.network.order(owner, order);
-            order
+            (order, owner)
         });
 
         for owner in ordered {
@@ -83,7 +156,7 @@ impl BaryxWorld2d {
                 {
                     continue;
                 }
-                if !self.network.keys.contains_key(&owner) {
+                if self.network.require_key(owner).is_err() {
                     self.failure = Some(PhysicsError2d::NetworkIdentity);
                     return;
                 }
@@ -93,126 +166,18 @@ impl BaryxWorld2d {
             #[cfg(feature = "reelback")]
             let order = self.network.order(owner, order);
 
-            // Update live joints in place when endpoints and geometry match (preserving solver
-            // warm-start impulses across motor drive updates, spring mass changes, and contact toggles).
-            let mut update_collide: Option<(JointId, bool)> = None;
-            let mut update_spring: Option<(JointId, f32, f32, u64, u64)> = None;
-            let mut update_drive: Option<(JointId, JointDrive2d)> = None;
-            let needs_recreate = if let Some(entry) = self.state.joints.get(&owner) {
-                let live_a = self.state.bodies.get(&joint.first).filter(|b| !b.parked);
-                let live_b = self.state.bodies.get(&joint.second).filter(|b| !b.parked);
-                if let (Some(ba), Some(bb)) = (live_a, live_b)
-                    && entry.body_a == ba.body_id
-                    && entry.body_b == bb.body_id
-                    && entry.spec.first == joint.first
-                    && entry.spec.second == joint.second
-                    && entry.spec.first_frame == joint.first_frame
-                    && entry.spec.second_frame == joint.second_frame
-                    && entry.spec.kind == joint.kind
-                    && entry.motor == motor
-                {
-                    if entry.spec.contacts_enabled != joint.contacts_enabled {
-                        update_collide = Some((entry.joint_id, joint.contacts_enabled));
-                    }
-                    if let JointKind2d::Spring {
-                        stiffness, damping, ..
-                    } = joint.kind
-                        && (entry.mass_ver_a != ba.mass_version
-                            || entry.mass_ver_b != bb.mass_version)
-                    {
-                        let (hertz, damping_ratio) =
-                            self.compute_spring_softness(ba, bb, stiffness, damping);
-                        update_spring = Some((
-                            entry.joint_id,
-                            hertz,
-                            damping_ratio,
-                            ba.mass_version,
-                            bb.mass_version,
-                        ));
-                    }
-                    if let Some(m) = motor
-                        && matches!(
-                            joint.kind,
-                            JointKind2d::Revolute { .. } | JointKind2d::Prismatic { .. }
-                        )
-                        && let Some(desc) = self.storage.world().joint_desc(entry.joint_id).copied()
-                    {
-                        let drive =
-                            self.compute_axis_motor_drive(joint, desc.body_a, desc.body_b, m);
-                        if let Some(drive) = drive {
-                            let current = match desc.kind {
-                                BxJointKind2d::Revolute {
-                                    enable_motor: true,
-                                    motor_speed,
-                                    max_motor_torque,
-                                    ..
-                                } => Some(JointDrive2d {
-                                    speed: motor_speed,
-                                    max_effort: max_motor_torque,
-                                }),
-                                BxJointKind2d::Prismatic {
-                                    enable_motor: true,
-                                    motor_speed,
-                                    max_motor_force,
-                                    ..
-                                } => Some(JointDrive2d {
-                                    speed: motor_speed,
-                                    max_effort: max_motor_force,
-                                }),
-                                _ => None,
-                            };
-                            if current != Some(drive) {
-                                update_drive = Some((entry.joint_id, drive));
-                            }
-                        }
-                    }
-                    false
-                } else {
-                    true
+            match self.update_joint(owner, joint, motor, order) {
+                Ok(true) => continue,
+                Ok(false) => self.remove_joint(owner),
+                Err(error) => {
+                    self.remove_joint(owner);
+                    self.state.joint_errors.insert(owner, error);
+                    continue;
                 }
-            } else {
-                true
-            };
-            if !needs_recreate {
-                if let Some((jid, contacts_enabled)) = update_collide {
-                    checked_native!(
-                        self,
-                        self.storage
-                            .world_mut()
-                            .set_joint_collide_connected(jid, contacts_enabled)
-                    );
-                    if let Some(entry) = self.state.joints.get_mut(&owner) {
-                        entry.spec.contacts_enabled = contacts_enabled;
-                    }
-                }
-                if let Some((jid, hertz, damping_ratio, ver_a, ver_b)) = update_spring {
-                    checked_native!(
-                        self,
-                        self.storage
-                            .world_mut()
-                            .set_joint_softness(jid, hertz, damping_ratio)
-                    );
-                    if let Some(entry) = self.state.joints.get_mut(&owner) {
-                        entry.mass_ver_a = ver_a;
-                        entry.mass_ver_b = ver_b;
-                    }
-                }
-                if let Some((jid, drive)) = update_drive {
-                    checked_native!(
-                        self,
-                        self.storage.world_mut().set_joint_drive(jid, Some(drive))
-                    );
-                }
-                if let Some(entry) = self.state.joints.get_mut(&owner) {
-                    entry.order = order;
-                }
-                continue;
-            }
-            if let Some(old) = self.state.joints.remove(&owner) {
-                checked_native!(self, self.storage.world_mut().destroy_joint(old.joint_id));
             }
             match self.insert_joint(joint, motor, order) {
                 Ok(entry) => {
+                    self.state.index_joint(joint);
                     self.state.joints.insert(owner, entry);
                 }
                 Err(error) => {
@@ -220,6 +185,102 @@ impl BaryxWorld2d {
                 }
             }
         }
+    }
+
+    // Keep endpoint constraints and their warm-start state when only the drive,
+    // contact policy or effective spring mass changed.
+    fn update_joint(
+        &mut self,
+        owner: Entity,
+        joint: Joint2d,
+        motor: Option<JointMotor2d>,
+        order: EntityOrderKey,
+    ) -> Result<bool, PhysicsError2d> {
+        let Some(entry) = self.state.joints.get(&owner) else {
+            return Ok(false);
+        };
+        let old = entry.spec;
+        if old.with_contacts_enabled(joint.contacts_enabled) != joint {
+            return Ok(false);
+        }
+        let (Some(a), Some(b)) = (
+            self.state.bodies.get(&joint.first),
+            self.state.bodies.get(&joint.second),
+        ) else {
+            return Ok(false);
+        };
+        if a.parked || b.parked || a.body_id != entry.body_a || b.body_id != entry.body_b {
+            return Ok(false);
+        }
+        let id = entry.joint_id;
+        let versions = (a.mass_version, b.mass_version);
+        if motor.is_some() || entry.motor.is_some() {
+            let desired = self.validated_drive(joint, a.body_id, b.body_id, motor)?;
+            let desc = self
+                .storage
+                .world()
+                .joint_desc(id)
+                .ok_or(PhysicsError2d::InvalidJoint)?;
+            if native_drive(desc.kind) != desired {
+                self.storage
+                    .world_mut()
+                    .set_joint_drive(id, desired)
+                    .map_err(|_| PhysicsError2d::InvalidJoint)?;
+            }
+        }
+        if let JointKind2d::Spring {
+            stiffness, damping, ..
+        } = joint.kind
+            && versions != (entry.mass_ver_a, entry.mass_ver_b)
+        {
+            let (hertz, ratio) = self.compute_spring_softness(a, b, stiffness, damping);
+            self.storage
+                .world_mut()
+                .set_joint_softness(id, hertz, ratio)
+                .map_err(|_| PhysicsError2d::InvalidJoint)?;
+        }
+        if old.contacts_enabled != joint.contacts_enabled {
+            self.storage
+                .world_mut()
+                .set_joint_collide_connected(id, joint.contacts_enabled)
+                .map_err(|_| PhysicsError2d::InvalidJoint)?;
+            self.state.unindex_joint(old);
+            self.state.index_joint(joint);
+        }
+        let entry = self
+            .state
+            .joints
+            .get_mut(&owner)
+            .ok_or(PhysicsError2d::InvalidJoint)?;
+        entry.spec = joint;
+        entry.motor = motor;
+        entry.order = order;
+        (entry.mass_ver_a, entry.mass_ver_b) = versions;
+        Ok(true)
+    }
+
+    fn validated_drive(
+        &self,
+        joint: Joint2d,
+        body_a: BodyId,
+        body_b: BodyId,
+        motor: Option<JointMotor2d>,
+    ) -> Result<Option<JointDrive2d>, PhysicsError2d> {
+        let Some(m) = motor else {
+            return Ok(None);
+        };
+        if !m.target_pos.is_finite()
+            || !m.target_vel.is_finite()
+            || ![m.stiffness, m.damping, m.max_force]
+                .into_iter()
+                .all(nonnegative_finite)
+        {
+            return Err(PhysicsError2d::InvalidJoint);
+        }
+        self.compute_axis_motor_drive(joint, body_a, body_b, m)
+            .filter(|d| d.speed.is_finite() && nonnegative_finite(d.max_effort))
+            .map(Some)
+            .ok_or(PhysicsError2d::InvalidJoint)
     }
 
     fn compute_spring_softness(
@@ -379,33 +440,18 @@ impl BaryxWorld2d {
         // Align frames: `q_a * q_f1 == q_b * q_f2` => `angle_b - angle_a == f1.rot - f2.rot`.
         let ref_angle = joint.first_frame.rotation - joint.second_frame.rotation;
         let inv_ppm = self.inv_ppm();
-        if let Some(m) = motor
-            && (!m.target_pos.is_finite()
-                || !m.target_vel.is_finite()
-                || ![m.stiffness, m.damping, m.max_force]
-                    .into_iter()
-                    .all(nonnegative_finite))
-        {
-            return Err(PhysicsError2d::InvalidJoint);
-        }
-
         let mut hertz = 0.0;
         let mut damping_ratio = 1.0;
 
-        let (enable_motor, motor_speed, max_effort) = motor
-            .and_then(|m| self.compute_axis_motor_drive(joint, body_a, body_b, m))
+        let (enable_motor, motor_speed, max_effort) = self
+            .validated_drive(joint, body_a, body_b, motor)?
             .map_or((false, 0., 0.), |d| (true, d.speed, d.max_effort));
         let kind = match joint.kind {
-            JointKind2d::Fixed => {
-                if motor.is_some() {
-                    return Err(PhysicsError2d::InvalidJoint);
-                }
-                BxJointKind2d::Weld {
-                    local_anchor_a: f1.p,
-                    local_anchor_b: f2.p,
-                    reference_angle: ref_angle,
-                }
-            }
+            JointKind2d::Fixed => BxJointKind2d::Weld {
+                local_anchor_a: f1.p,
+                local_anchor_b: f2.p,
+                reference_angle: ref_angle,
+            },
             JointKind2d::Revolute { limits } => {
                 let (enable_limit, lower_angle, upper_angle) = match limits {
                     Some([min, max]) => {
@@ -457,8 +503,7 @@ impl BaryxWorld2d {
                 stiffness,
                 damping,
             } => {
-                if motor.is_some()
-                    || !positive_finite(rest_length)
+                if !positive_finite(rest_length)
                     || !positive_finite(stiffness)
                     || !nonnegative_finite(damping)
                 {

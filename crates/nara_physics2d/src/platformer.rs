@@ -26,7 +26,8 @@ use crate::{
     character::sweep_character,
     native_vector,
     one_way::{
-        CharacterPath, OneWayState, OneWaySurface, for_each_part_in_bounds, shapes_intersect,
+        CharacterPath, NormalizedOneWaySurface, OneWayState, for_each_part_in_bounds,
+        shapes_intersect,
     },
     query::validate_sweep,
     scene_vector, validate_shape_pose,
@@ -43,7 +44,7 @@ use nara_physics::{GROUND_DOT, GROUND_PREDICTION};
 pub(crate) const ONE_WAY_EPSILON: f32 = 1.0e-5;
 pub(crate) const NORMAL_NUDGE: f32 = 1.0e-4;
 pub(crate) const SWEEP_MIN_STEP: f32 = 1.0e-5;
-pub(crate) const SLOPE_EPSILON: f32 = 1.0e-5;
+const SLOPE_EPSILON: f32 = 1.0e-5;
 pub(crate) const MAX_SWEEP_ITERS: usize = 20;
 
 /// Optional automatic traversal of small steps.
@@ -81,6 +82,12 @@ impl Default for PlatformerConfig {
 }
 
 impl PlatformerConfig {
+    // Posture probes have zero target separation, but still need the same front-face
+    // tolerance as movement and support probes for this controller.
+    pub(crate) fn one_way_epsilon(self, length_unit: f32) -> f32 {
+        self.margin.min(ONE_WAY_EPSILON * length_unit)
+    }
+
     /// Expresses the default 1 cm separation margin in scene units. Angles are unchanged.
     #[must_use]
     pub const fn for_pixels_per_meter(pixels_per_meter: f32) -> Self {
@@ -126,8 +133,7 @@ impl PlatformerCharacter {
         if !positive_finite(config.margin) {
             return Err(PhysicsError2d::InvalidMargin);
         }
-        config.up = (config.up / config.up.abs().max_element())
-            .try_normalize()
+        config.up = crate::character::normalized_direction(config.up)
             .ok_or(PhysicsError2d::InvalidCharacterUp)?;
         if !(0.0..=FRAC_PI_2).contains(&config.max_slope_climb_angle)
             || !(0.0..=FRAC_PI_2).contains(&config.min_slope_slide_angle)
@@ -213,7 +219,7 @@ impl PhysicsWorld2d {
         filter: PhysicsQueryFilter2d,
         push: crate::CharacterPush,
     ) -> Result<PlatformerMovement, PhysicsError2d> {
-        let mut filter = crate::query::SweepFilter::from(filter);
+        let mut filter = crate::query::QueryPolicy::from(filter);
         filter.push = push.push_dynamic_bodies.then_some(push);
         self.sweep_platformer_with_pass(character, pose, displacement, delta, filter, None)
     }
@@ -237,7 +243,7 @@ impl PhysicsWorld2d {
         pose: PhysicsPose2d,
         displacement: Vec2,
         delta: Duration,
-        filter: crate::query::SweepFilter,
+        filter: crate::query::QueryPolicy,
         pass: Option<&OneWayPassThrough2d>,
     ) -> Result<PlatformerMovement, PhysicsError2d> {
         match &mut self.inner {
@@ -258,7 +264,7 @@ impl PhysicsWorld2d {
         origin: PhysicsPose2d,
         travel: Vec2,
         config: PlatformerConfig,
-        filter: crate::query::SweepFilter,
+        filter: crate::query::QueryPolicy,
         pass: Option<&OneWayPassThrough2d>,
     ) -> Result<bool, PhysicsError2d> {
         match &self.inner {
@@ -277,8 +283,7 @@ impl PhysicsWorld2d {
             }
             #[cfg(feature = "baryx")]
             WorldInner2d::Baryx(world) => {
-                let _ = config;
-                world.posture_blocked(collider, origin, travel, filter, pass)
+                world.posture_blocked(collider, origin, travel, config, filter, pass)
             }
         }
     }
@@ -322,7 +327,7 @@ mod rapier_platformer {
             pose: PhysicsPose2d,
             displacement: Vec2,
             delta: Duration,
-            filter: crate::query::SweepFilter,
+            filter: crate::query::QueryPolicy,
             pass: Option<&OneWayPassThrough2d>,
         ) -> Result<PlatformerMovement, PhysicsError2d> {
             let shape = &character.inner.shape.rapier;
@@ -361,7 +366,7 @@ mod rapier_platformer {
             pose: Pose,
             displacement: Vec2,
             seconds: f32,
-            filter: crate::query::SweepFilter,
+            filter: crate::query::QueryPolicy,
             pass: Option<&OneWayPassThrough2d>,
         ) -> (CharacterMovement, CharacterPath) {
             let config = PlatformerConfig {
@@ -431,11 +436,18 @@ mod rapier_platformer {
             pose: &Pose,
             travel: Vector,
             config: PlatformerConfig,
-            mut filter: crate::query::SweepFilter,
+            mut filter: crate::query::QueryPolicy,
             pass: Option<&OneWayPassThrough2d>,
         ) -> bool {
             filter.query.include_sensors = false;
             self.with_platformer_sweep(shape, config, pose, filter, pass, |sweep| {
+                if travel == Vector::ZERO {
+                    return sweep
+                        .solids
+                        .intersect_shape(*pose, shape.as_ref())
+                        .next()
+                        .is_some();
+                }
                 let options = cast_options(0.0, 1.0);
                 sweep
                     .solids
@@ -461,7 +473,7 @@ mod rapier_platformer {
             shape: &SharedShape,
             config: PlatformerConfig,
             pose: &Pose,
-            filter: crate::query::SweepFilter,
+            filter: crate::query::QueryPolicy,
             pass: Option<&OneWayPassThrough2d>,
             run: impl FnOnce(PlatformerSweep<'_>) -> R,
         ) -> R {
@@ -834,15 +846,15 @@ mod rapier_platformer {
                     point: hit.witness1,
                     velocity: dir * speed,
                 });
-                remaining = slide_along_surface(
-                    desired,
-                    remaining,
-                    normal,
-                    up,
+                remaining = native_vector(slide_along_surface(
+                    scene_vector(desired),
+                    scene_vector(remaining),
+                    scene_vector(normal),
+                    scene_vector(up),
                     is_wall,
                     is_nonslip_slope,
                     self.length_unit,
-                );
+                ));
             }
 
             if let Some(landing) = self.one_way_landing(
@@ -967,8 +979,10 @@ mod rapier_platformer {
             let hit_normal = hit.normal;
             let vertical_rem = up * remaining.dot(up);
             let horizontal_rem = *remaining - vertical_rem;
-            let slope_motion = project_tangent(horizontal_rem, hit_normal)
-                + project_tangent(vertical_rem, hit_normal);
+            let slope_motion = native_vector(
+                project_tangent(scene_vector(horizontal_rem), scene_vector(hit_normal))
+                    + project_tangent(scene_vector(vertical_rem), scene_vector(hit_normal)),
+            );
             let angle = hit_normal.dot(up).clamp(-1.0, 1.0).acos();
             if slope_motion.dot(up) >= 0.0 && angle > self.config.max_slope_climb_angle {
                 return false;
@@ -1126,7 +1140,7 @@ mod rapier_platformer {
             let up = native_vector(self.config.up);
             let motion_epsilon = direction.length() * ONE_WAY_EPSILON;
             let margin = self.config.margin;
-            let epsilon = margin.min(ONE_WAY_EPSILON * self.length_unit);
+            let epsilon = self.config.one_way_epsilon(self.length_unit);
             let end = Pose::from_translation(direction * options.max_time_of_impact) * *pose;
             let bounds = shape
                 .compute_aabb(pose)
@@ -1221,7 +1235,7 @@ mod rapier_platformer {
                     };
                     if let Some(hit) = hit
                         && (surface.is_none()
-                            || (OneWaySurface::faces(hit.normal, outward)
+                            || (NormalizedOneWaySurface::faces(hit.normal, outward)
                                 && hit.normal.dot(direction) < -motion_epsilon))
                         && (matches!(cast, SupportCast::OneWayMovement)
                             || hit.normal.dot(up) >= GROUND_DOT)
@@ -1253,50 +1267,6 @@ mod rapier_platformer {
         Some(*pose * *vertex)
     }
 
-    fn project_tangent(vector: Vector, normal: Vector) -> Vector {
-        let (vx, vy) = (f64::from(vector.x), f64::from(vector.y));
-        let (nx, ny) = (f64::from(normal.x), f64::from(normal.y));
-        let n2 = nx * nx + ny * ny;
-        if n2 <= f64::EPSILON {
-            return vector;
-        }
-        let dot = (vx * nx + vy * ny) / n2;
-        if dot < 0.0 {
-            Vector::new((vx - dot * nx) as f32, (vy - dot * ny) as f32)
-        } else {
-            vector
-        }
-    }
-
-    fn slide_along_surface(
-        desired: Vector,
-        remaining: Vector,
-        normal: Vector,
-        up: Vector,
-        is_wall: bool,
-        is_nonslip_slope: bool,
-        length_unit: f32,
-    ) -> Vector {
-        let slide = project_tangent(remaining, normal);
-        let horiz_input = desired - up * desired.dot(up);
-        let horiz_slide = project_tangent(horiz_input, normal);
-        let eps = SLOPE_EPSILON * remaining.length().max(length_unit);
-        let horiz_eps = SLOPE_EPSILON * horiz_input.length().max(length_unit);
-        let climbing = slide.dot(up) > eps;
-        let climbing_intent = desired.dot(up) > SLOPE_EPSILON * length_unit;
-        let slipping = slide.dot(up) < -eps;
-        let slipping_intent = horiz_slide.dot(up) < -horiz_eps;
-
-        let allowed = if (is_wall && climbing && !climbing_intent)
-            || (is_nonslip_slope && slipping && !slipping_intent)
-        {
-            normal * remaining.dot(normal).max(0.0)
-        } else {
-            slide
-        };
-        allowed + normal * (NORMAL_NUDGE * length_unit)
-    }
-
     fn cast_options(margin: f32, distance: f32) -> ShapeCastOptions {
         ShapeCastOptions {
             target_distance: margin,
@@ -1306,3 +1276,275 @@ mod rapier_platformer {
         }
     }
 } // mod rapier_platformer
+
+pub(crate) fn project_tangent(vector: Vec2, normal: Vec2) -> Vec2 {
+    let (vx, vy) = (f64::from(vector.x), f64::from(vector.y));
+    let (nx, ny) = (f64::from(normal.x), f64::from(normal.y));
+    let n2 = nx * nx + ny * ny;
+    if n2 <= f64::EPSILON {
+        return vector;
+    }
+    let dot = (vx * nx + vy * ny) / n2;
+    if dot < 0.0 {
+        Vec2::new((vx - dot * nx) as f32, (vy - dot * ny) as f32)
+    } else {
+        vector
+    }
+}
+
+pub(crate) fn slide_along_surface(
+    desired: Vec2,
+    remaining: Vec2,
+    normal: Vec2,
+    up: Vec2,
+    is_wall: bool,
+    is_nonslip_slope: bool,
+    length_unit: f32,
+) -> Vec2 {
+    let slide = project_tangent(remaining, normal);
+    let horiz_input = desired - up * desired.dot(up);
+    let horiz_slide = project_tangent(horiz_input, normal);
+    let eps = SLOPE_EPSILON * remaining.length().max(length_unit);
+    let horiz_eps = SLOPE_EPSILON * horiz_input.length().max(length_unit);
+    let climbing = slide.dot(up) > eps;
+    let climbing_intent = desired.dot(up) > SLOPE_EPSILON * length_unit;
+    let slipping = slide.dot(up) < -eps;
+    let slipping_intent = horiz_slide.dot(up) < -horiz_eps;
+
+    let allowed = if (is_wall && climbing && !climbing_intent)
+        || (is_nonslip_slope && slipping && !slipping_intent)
+    {
+        normal * remaining.dot(normal).max(0.0)
+    } else {
+        slide
+    };
+    allowed + normal * (NORMAL_NUDGE * length_unit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        CharacterPush, CollisionGroups2d, LockedAxes2d, OneWayCollider2d, Physics2dPlugin,
+        PhysicsBackend, RigidBody2d, Sensor2d, TopDownCharacter, Velocity2d,
+        simulation::TEST_BACKENDS,
+    };
+    use nara_app::App;
+    use nara_scene::spatial::Transform;
+
+    const STEP: Duration = Duration::from_millis(10);
+    const BALL: Collider2d = Collider2d::Circle { radius: 0.25 };
+    const FLOOR: Collider2d = Collider2d::Box {
+        half_extents: Vec2::new(2.0, 0.125),
+    };
+
+    fn scene(backend: PhysicsBackend) -> App {
+        let mut app = App::new();
+        app.add_plugin(Physics2dPlugin::with_backend(backend))
+            .unwrap();
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<PhysicsWorld2d>()
+            .set_gravity(Vec2::ZERO)
+            .unwrap();
+        app
+    }
+
+    #[test]
+    fn sweeps_obey_sensor_and_group_filters_even_for_zero_masks() {
+        let platformer = PlatformerCharacter::new(BALL, PlatformerConfig::default()).unwrap();
+        let top_down = TopDownCharacter::new(BALL, 0.01).unwrap();
+        let start = PhysicsPose2d::new(Vec2::Y, 0.);
+        let desired = Vec2::NEG_Y * 2.;
+        for &backend in TEST_BACKENDS {
+            for one_way in [false, true] {
+                for zero_mask in [false, true] {
+                    let mut app = scene(backend);
+                    let world = app.world_mut().unwrap();
+                    let mut floor = world.spawn((FLOOR, Sensor2d));
+                    if one_way {
+                        floor.insert(OneWayCollider2d::default());
+                    }
+                    if zero_mask {
+                        floor.insert(CollisionGroups2d::new(1, 0));
+                    }
+                    app.step_fixed(STEP).unwrap();
+                    let physics = app.world().resource::<PhysicsWorld2d>();
+                    for (include_sensors, groups, blocked) in [
+                        (false, None, false),
+                        (true, None, true),
+                        (true, Some(CollisionGroups2d::ALL), !zero_mask),
+                    ] {
+                        let filter = PhysicsQueryFilter2d {
+                            include_sensors,
+                            groups,
+                            ..Default::default()
+                        };
+                        let movement = physics
+                            .move_platformer(&platformer, start, desired, STEP, filter)
+                            .unwrap();
+                        let top = physics
+                            .move_top_down_character_with_filter(
+                                &top_down, start, desired, STEP, filter,
+                            )
+                            .unwrap();
+                        for translation in [movement.translation, top.translation] {
+                            assert_eq!(
+                                translation.y > -1.,
+                                blocked,
+                                "{backend:?} {one_way} {zero_mask} {filter:?} {translation:?}"
+                            );
+                            if !blocked {
+                                assert_eq!(translation, desired);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn zero_travel_checks_posture_but_does_not_move_an_overlapping_platformer() {
+        for &backend in TEST_BACKENDS {
+            let mut app = scene(backend);
+            let floor = app.world_mut().unwrap().spawn(FLOOR).id();
+            app.step_fixed(STEP).unwrap();
+            let physics = app.world().resource::<PhysicsWorld2d>();
+            let pose = PhysicsPose2d::new(Vec2::Y * 0.3, 0.);
+            let config = PlatformerConfig::default();
+            let check = |travel, exclude| {
+                physics.posture_blocked_collider(
+                    &BALL,
+                    pose,
+                    travel,
+                    config,
+                    PhysicsQueryFilter2d {
+                        exclude,
+                        ..Default::default()
+                    }
+                    .into(),
+                    None,
+                )
+            };
+            assert_eq!(check(Vec2::ZERO, None), Ok(true));
+            assert_eq!(check(Vec2::ZERO, Some(floor)), Ok(false));
+            assert_eq!(
+                check(Vec2::NAN, None),
+                Err(PhysicsError2d::InvalidDisplacement)
+            );
+            let platformer = PlatformerCharacter::new(BALL, config).unwrap();
+            let movement = physics
+                .move_platformer(&platformer, pose, Vec2::ZERO, STEP, Default::default())
+                .unwrap();
+            assert_eq!(movement.translation, Vec2::ZERO);
+            assert_eq!(movement.collision_count, 0);
+        }
+    }
+
+    #[test]
+    fn fixed_digest_only_tracks_character_interactions_with_registered_endpoints() {
+        for &backend in TEST_BACKENDS {
+            let mut app = scene(backend);
+            let world = app.world_mut().unwrap();
+            let platform = world.spawn((FLOOR, OneWayCollider2d::default())).id();
+            let owner = world.spawn_empty().id();
+            let target = world
+                .spawn((RigidBody2d::Dynamic, BALL, Transform::from_xy(1., 2.)))
+                .id();
+            app.step_fixed(STEP).unwrap();
+            let mut physics = app.world_mut().unwrap().resource_mut::<PhysicsWorld2d>();
+            let encode = |physics: &PhysicsWorld2d, tracked: &[nara_ecs::Entity]| {
+                let order = |e| tracked.iter().position(|&id| id == e).map(|i| i as u64);
+                let mut bytes = nara_app::FixedBytes::new(&order);
+                physics.encode_solver_state(tracked, &mut bytes);
+                bytes.try_finish().unwrap()
+            };
+            let tracked = [platform, owner, target];
+            let baseline = encode(&physics, &[platform]);
+            let before = encode(&physics, &tracked);
+            let character = PlatformerCharacter::new(BALL, Default::default()).unwrap();
+            physics
+                .move_platformer_with_pass(
+                    &character,
+                    PhysicsPose2d::IDENTITY,
+                    Vec2::ZERO,
+                    STEP,
+                    PhysicsQueryFilter2d {
+                        exclude: Some(owner),
+                        ..Default::default()
+                    },
+                    Some(&OneWayPassThrough2d {
+                        ignored_platforms: vec![platform],
+                        ..Default::default()
+                    }),
+                )
+                .unwrap();
+            let passage = encode(&physics, &tracked);
+            assert_ne!(before, passage, "{backend:?}");
+            assert_eq!(baseline, encode(&physics, &[platform]), "{backend:?}");
+            physics
+                .move_platformer_and_push(
+                    &character,
+                    PhysicsPose2d::new(Vec2::Y * 2., 0.),
+                    Vec2::X,
+                    STEP,
+                    Default::default(),
+                    CharacterPush::default(),
+                )
+                .unwrap();
+            assert_ne!(passage, encode(&physics, &tracked), "{backend:?}");
+            assert_eq!(baseline, encode(&physics, &[platform]), "{backend:?}");
+        }
+    }
+
+    #[test]
+    fn pending_push_rechecks_sensor_and_locked_translation_before_application() {
+        for &backend in TEST_BACKENDS {
+            for (sensor, locked) in [(false, false), (true, false), (false, true)] {
+                let mut app = scene(backend);
+                let target = app
+                    .world_mut()
+                    .unwrap()
+                    .spawn((
+                        RigidBody2d::Dynamic,
+                        BALL,
+                        Transform::from_xy(1., 0.),
+                        Velocity2d::default(),
+                    ))
+                    .id();
+                app.step_fixed(STEP).unwrap();
+                let controller = PlatformerCharacter::new(BALL, Default::default()).unwrap();
+                let world = app.world_mut().unwrap();
+                let movement = world
+                    .resource_mut::<PhysicsWorld2d>()
+                    .move_platformer_and_push(
+                        &controller,
+                        PhysicsPose2d::IDENTITY,
+                        Vec2::X,
+                        Duration::from_millis(100),
+                        Default::default(),
+                        CharacterPush::default(),
+                    )
+                    .unwrap();
+                assert!(movement.collision_count > 0);
+                if sensor {
+                    world.entity_mut(target).insert(Sensor2d);
+                }
+                if locked {
+                    world.entity_mut(target).insert(LockedAxes2d {
+                        lock_translation_x: true,
+                        ..Default::default()
+                    });
+                }
+                app.step_fixed(STEP).unwrap();
+                let velocity = app.world().get::<Velocity2d>(target).unwrap().linear;
+                if sensor || locked {
+                    assert_eq!(velocity, Vec2::ZERO);
+                } else {
+                    assert!(velocity.x > 0.);
+                }
+            }
+        }
+    }
+}

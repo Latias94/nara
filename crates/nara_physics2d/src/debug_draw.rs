@@ -1,8 +1,7 @@
-#[cfg(feature = "rapier")]
-use std::f32::consts::{PI, TAU};
+use std::f32::consts::PI;
 
 use nara_app::{App, CoreStage, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId};
-use nara_core::Color;
+use nara_core::{Color, Vec2};
 use nara_ecs::{IntoScheduleConfigs, Res, ResMut, Resource};
 use nara_render_frame::{
     DEBUG_DRAW_PLUGIN_ID, DebugDraw2d, DebugDrawDeveloperSet, DebugDrawLayers,
@@ -66,15 +65,21 @@ pub fn draw_physics_world_2d(
     config: &PhysicsDebugDraw2dConfig,
     draw: &mut DebugDraw2d,
 ) {
+    if draw.remaining_lines() == 0 {
+        return;
+    }
     match &physics.inner {
         #[cfg(feature = "rapier")]
         WorldInner2d::Rapier(world) => {
             let native = &world.native;
-            for (_, joint) in native.impulse_joints.iter() {
+            let mut joints: Vec<_> = world.joints.iter().collect();
+            joints.sort_unstable_by_key(|&(&entity, entry)| (entry.order, entity));
+            for (_, entry) in joints {
                 if draw.remaining_lines() == 0 {
                     return;
                 }
-                if joint.data.is_enabled()
+                if let Some(joint) = native.impulse_joints.get(entry.handle)
+                    && joint.data.is_enabled()
                     && let (Some(first), Some(second)) = (
                         native.bodies.get(joint.body1()),
                         native.bodies.get(joint.body2()),
@@ -82,16 +87,22 @@ pub fn draw_physics_world_2d(
                 {
                     let from = anchor(first, joint.data.local_anchor1());
                     let to = anchor(second, joint.data.local_anchor2());
-                    draw.line(scene_vector(first.translation()), from, config.joint_color);
-                    draw.line(from, to, config.joint_color);
-                    draw.line(to, scene_vector(second.translation()), config.joint_color);
+                    draw.polyline(
+                        [
+                            scene_vector(first.translation()),
+                            from,
+                            to,
+                            scene_vector(second.translation()),
+                        ],
+                        config.joint_color,
+                    );
                 }
             }
-            for (_, collider) in native.colliders.iter() {
+            for entity in world.rebase_order() {
                 if draw.remaining_lines() == 0 {
                     return;
                 }
-                if collider.is_enabled() {
+                if let Some(collider) = world.committed_collider(entity) {
                     draw_shape(
                         draw,
                         collider.position(),
@@ -118,7 +129,7 @@ pub fn merged_tiles_2d(draw: &mut DebugDraw2d, world: &nara_ecs::World, color: C
         .iter(world)
         .flat_map(|map| map.entities().iter().copied())
         .collect();
-    entities.sort_unstable();
+    entities.sort_unstable_by_key(|&entity| (physics.body_order_key(entity), entity));
     entities.dedup();
     for entity in entities {
         if draw.remaining_lines() == 0 {
@@ -127,8 +138,7 @@ pub fn merged_tiles_2d(draw: &mut DebugDraw2d, world: &nara_ecs::World, color: C
         match &physics.inner {
             #[cfg(feature = "rapier")]
             WorldInner2d::Rapier(rapier) => {
-                if let Some(collider) = rapier.committed_collider(entity).filter(|c| c.is_enabled())
-                {
+                if let Some(collider) = rapier.committed_collider(entity) {
                     draw_shape(draw, collider.position(), collider.shape(), color);
                 }
             }
@@ -145,38 +155,20 @@ fn anchor(body: &RigidBody, local: Vector) -> nara_core::Vec2 {
 
 #[cfg(feature = "rapier")]
 fn draw_shape(draw: &mut DebugDraw2d, pose: &Pose, shape: &dyn Shape, color: Color) {
-    const CIRCLE_SEGMENTS: usize = 24;
-    const CAP_SEGMENTS: usize = CIRCLE_SEGMENTS / 2;
-
+    let project = |point| world_point(pose, crate::native_vector(point));
     match shape.as_typed_shape() {
         TypedShape::Cuboid(shape) => {
-            let corners = [
-                Vector::NEG_ONE,
-                Vector::new(1.0, -1.0),
-                Vector::ONE,
-                Vector::new(-1.0, 1.0),
-            ];
-            draw.box_outline(
-                corners.map(|point| world_point(pose, point * shape.half_extents)),
-                color,
-            );
+            draw_box(draw, scene_vector(shape.half_extents), project, color)
         }
-        TypedShape::Ball(shape) => outline(
+        TypedShape::Ball(shape) => draw.circle(scene_vector(pose.translation), shape.radius, color),
+        TypedShape::Capsule(shape) => draw_capsule(
             draw,
-            pose,
-            (0..CIRCLE_SEGMENTS).map(|i| {
-                Vector::from_angle(TAU * i as f32 / CIRCLE_SEGMENTS as f32) * shape.radius
-            }),
+            scene_vector(shape.segment.a),
+            scene_vector(shape.segment.b),
+            shape.radius,
+            project,
             color,
         ),
-        TypedShape::Capsule(shape) => {
-            let pose = *pose * shape.canonical_transform();
-            let upper = (0..=CAP_SEGMENTS).map(|i| {
-                Vector::from_angle(PI * i as f32 / CAP_SEGMENTS as f32) * shape.radius
-                    + Vector::Y * shape.half_height()
-            });
-            outline(draw, &pose, upper.clone().chain(upper.map(|p| -p)), color);
-        }
         TypedShape::Segment(shape) => {
             draw.line(
                 world_point(pose, shape.a),
@@ -185,7 +177,11 @@ fn draw_shape(draw: &mut DebugDraw2d, pose: &Pose, shape: &dyn Shape, color: Col
             );
         }
         TypedShape::ConvexPolygon(shape) => {
-            outline(draw, pose, shape.points().iter().copied(), color);
+            outline(
+                draw,
+                shape.points().iter().map(|&p| world_point(pose, p)),
+                color,
+            );
         }
         TypedShape::Polyline(shape) => {
             for segment in shape.segments() {
@@ -216,23 +212,56 @@ fn world_point(pose: &Pose, point: Vector) -> nara_core::Vec2 {
     scene_vector(pose.translation + pose.rotation * point)
 }
 
-#[cfg(feature = "rapier")]
-fn outline(
+pub(crate) fn draw_box(
     draw: &mut DebugDraw2d,
-    pose: &Pose,
-    mut points: impl Iterator<Item = Vector>,
+    half_extents: Vec2,
+    project: impl Fn(Vec2) -> Vec2,
+    color: Color,
+) {
+    draw.box_outline(
+        [
+            Vec2::NEG_ONE,
+            Vec2::new(1.0, -1.0),
+            Vec2::ONE,
+            Vec2::new(-1.0, 1.0),
+        ]
+        .map(|p| project(p * half_extents)),
+        color,
+    );
+}
+
+pub(crate) fn draw_capsule(
+    draw: &mut DebugDraw2d,
+    a: Vec2,
+    b: Vec2,
+    radius: f32,
+    project: impl Fn(Vec2) -> Vec2,
+    color: Color,
+) {
+    const CAP_SEGMENTS: usize = 12;
+    let axis = (b.as_dvec2() - a.as_dvec2()).normalize_or_zero().as_vec2();
+    let right = -axis.perp();
+    let offsets = (0..=CAP_SEGMENTS).map(|i| {
+        let (sin, cos) = (PI * i as f32 / CAP_SEGMENTS as f32).sin_cos();
+        (right * cos + axis * sin) * radius
+    });
+    let points = offsets.clone().map(|v| b + v).chain(offsets.map(|v| a - v));
+    outline(draw, points.map(project), color);
+}
+
+pub(crate) fn outline(
+    draw: &mut DebugDraw2d,
+    mut points: impl Iterator<Item = Vec2>,
     color: Color,
 ) {
     let Some(first) = points.next() else {
         return;
     };
-    let first = world_point(pose, first);
     let mut previous = first;
-    for point in points {
+    for next in points {
         if draw.remaining_lines() == 0 {
             return;
         }
-        let next = world_point(pose, point);
         draw.line(previous, next, color);
         previous = next;
     }
@@ -275,5 +304,81 @@ fn populate(
         && let Some(physics) = physics
     {
         draw_physics_world_2d(&physics, &config, &mut geometry.two_d);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Collider2d, CompoundBox2d, CompoundCollider2d, Physics2dPlugin, simulation::TEST_BACKENDS,
+    };
+    use nara_scene::{EntityIdentity, spatial::Transform};
+    use std::time::Duration;
+
+    #[test]
+    fn collider_iteration_and_line_budget_follow_live_authored_order() {
+        for &backend in TEST_BACKENDS {
+            let mut app = App::new();
+            app.add_plugin(Physics2dPlugin::with_backend(backend))
+                .unwrap();
+            let world = app.world_mut().unwrap();
+            let primitives = [10.0, -10.0].map(|x| {
+                world
+                    .spawn((Transform::from_xy(x, 0.0), Collider2d::circle(1.0)))
+                    .id()
+            });
+            let compounds = [30.0, -30.0].map(|x| {
+                world
+                    .spawn((
+                        Transform::from_xy(x, 0.0),
+                        CompoundCollider2d::new([CompoundBox2d {
+                            center: Vec2::ZERO,
+                            half_extents: Vec2::ONE,
+                        }])
+                        .unwrap(),
+                    ))
+                    .id()
+            });
+            let dt = Duration::from_millis(10);
+            app.step_fixed(dt).unwrap();
+            for (entity, id) in [
+                (primitives[1], "0193a100-1111-7000-8000-000000000001"),
+                (compounds[1], "0193a100-1111-7000-8000-000000000002"),
+            ] {
+                app.world_mut()
+                    .unwrap()
+                    .entity_mut(entity)
+                    .insert(EntityIdentity(id.parse().unwrap()));
+            }
+            app.step_fixed(dt).unwrap();
+            let physics = app.world().resource::<PhysicsWorld2d>();
+            assert_eq!(
+                physics.colliders().map(|c| c.entity).collect::<Vec<_>>(),
+                [primitives[1], primitives[0]]
+            );
+            assert_eq!(
+                physics
+                    .compound_colliders()
+                    .map(|c| c.entity)
+                    .collect::<Vec<_>>(),
+                [compounds[1], compounds[0]]
+            );
+            let mut draw = DebugDraw2d::with_max_lines(25);
+            draw_physics_world_2d(physics, &PhysicsDebugDraw2dConfig::default(), &mut draw);
+            assert_eq!(draw.lines().len(), 25);
+            assert!(
+                draw.lines()[..24]
+                    .iter()
+                    .flat_map(|line| line.points)
+                    .all(|p| (p.x + 10.0).abs() <= 1.001)
+            );
+            assert!(
+                draw.lines()[24]
+                    .points
+                    .iter()
+                    .all(|p| (p.x + 30.0).abs() <= 1.001)
+            );
+        }
     }
 }

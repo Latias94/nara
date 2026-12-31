@@ -200,7 +200,7 @@ fn unregistered_edit_and_clock_fail_before_commit() {
 }
 
 #[test]
-fn rotation_rebuild_fails_without_losing_binding() {
+fn missing_wrapper_rebuild_fails_without_losing_binding() {
     let (mut app, ids) = fixture(1);
     let e = ids[0];
     let id = app
@@ -213,6 +213,15 @@ fn rotation_rebuild_fails_without_losing_binding() {
         .unwrap()
         .entity_mut(e)
         .insert(LockedAxes2d::ROTATION_LOCKED);
+    // A lock change no longer recreates a body. Force a real rebuild attempt by
+    // losing the local entry while the host still owns the original incarnation.
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<PhysicsWorld2d>()
+        .network_backend_mut()
+        .unwrap()
+        .retire_body_metadata(e)
+        .unwrap();
     assert!(app.step_fixed(DT).is_err());
     let p = app.world().resource::<PhysicsWorld2d>();
     assert_eq!(
@@ -842,5 +851,228 @@ fn portable_joint_cannot_change_endpoints_or_definition() {
         let before = p.networked_full_digest().unwrap();
         assert!(p.import_portable_networked(&bytes).is_err());
         assert_eq!(p.networked_full_digest().unwrap(), before);
+    }
+}
+
+#[test]
+fn portable_preserves_runtime_fields_and_rejects_negative_cached_mass() {
+    let (mut app, ids) = fixture(1);
+    let (mut peer, _) = fixture(1);
+    let mut source = app.world_mut().unwrap().resource_mut::<PhysicsWorld2d>();
+    let mut target = peer.world_mut().unwrap().resource_mut::<PhysicsWorld2d>();
+    let entry = source
+        .network_backend_mut()
+        .unwrap()
+        .state
+        .bodies
+        .get_mut(&ids[0])
+        .unwrap();
+    entry.parent_axes = Some(Affine2::from_translation(Vec2::new(14., -4.)));
+    entry.locked_axes.lock_translation_y = true;
+    entry.collider.as_mut().unwrap().groups = CollisionGroups2d::new(8, 16);
+    let bytes = source.export_portable_networked().unwrap();
+    target.import_portable_networked(&bytes).unwrap();
+    let digest = target.networked_full_digest().unwrap();
+    assert_eq!(digest, source.networked_full_digest().unwrap());
+    source
+        .network_backend_mut()
+        .unwrap()
+        .state
+        .bodies
+        .get_mut(&ids[0])
+        .unwrap()
+        .cached_mass = -1.;
+    let invalid = source.export_portable_networked().unwrap();
+    assert!(target.import_portable_networked(&invalid).is_err());
+    assert_eq!(digest, target.networked_full_digest().unwrap());
+}
+
+#[test]
+fn metadata_keys_are_unique_and_passages_hold_both_endpoints() {
+    let (mut app, _) = fixture(1);
+    let ecs = app.world_mut().unwrap();
+    let owner = ecs.spawn_empty().id();
+    let platform = ecs.spawn_empty().id();
+    let mut p = ecs.resource_mut::<PhysicsWorld2d>();
+    assert!(p.register_networked_entity(owner, key(0), 0).is_err());
+    p.register_networked_entity(owner, key(1), 0).unwrap();
+    p.register_networked_entity(platform, key(2), 0).unwrap();
+    p.network_backend_mut()
+        .unwrap()
+        .state
+        .one_way_passages
+        .entry(owner)
+        .or_default()
+        .insert(platform, Default::default());
+    assert!(p.unbind_networked_metadata(owner).is_err());
+    assert!(p.unbind_networked_metadata(platform).is_err());
+    p.network_backend_mut()
+        .unwrap()
+        .state
+        .one_way_passages
+        .clear();
+    assert_eq!(p.unbind_networked_metadata(owner).unwrap(), key(1));
+    assert!(
+        p.network_backend()
+            .unwrap()
+            .network
+            .resolve_key(key(1))
+            .is_err()
+    );
+    p.network_backend_mut()
+        .unwrap()
+        .network
+        .epochs
+        .remove(&platform);
+    assert_eq!(
+        p.networked_full_digest(),
+        Err(PhysicsError2d::NetworkIdentity)
+    );
+}
+
+#[test]
+fn rebase_never_probes_quarantined_sensors() {
+    use nara_scene::spatial::{FloatingOrigin3d, FloatingOriginSettings3d};
+    let (mut app, ids) = area_fixture(false);
+    let (mut peer, _) = area_fixture(true);
+    let world = app.world_mut().unwrap();
+    world
+        .resource_mut::<PhysicsWorld2d>()
+        .quarantine_entity(ids[0], CompletedTick(2))
+        .unwrap();
+    let mut settings = world.resource_mut::<FloatingOriginSettings3d>();
+    settings.rebase_threshold = 64.;
+    settings.grid_snap = 1.;
+    world.spawn((FloatingOrigin3d, Transform::from_xyz(128., 0., 36.)));
+    app.update_with_delta(DT / 4).unwrap();
+    let p = app.world().resource::<PhysicsWorld2d>();
+    let b = p.network_backend().unwrap();
+    assert!(
+        b.state
+            .active_contacts
+            .values()
+            .all(|pair| pair.a != ids[0] && pair.b != ids[0])
+    );
+    assert!(
+        b.state
+            .active_shape_pairs
+            .iter()
+            .all(|(&(a, c, _), _)| a != ids[0] && c != ids[0])
+    );
+    assert_eq!(b.network.parked[&ids[0]].accepted.translation.z, -36.);
+    let bytes = p.export_portable_networked().unwrap();
+    let mut target = peer.world_mut().unwrap().resource_mut::<PhysicsWorld2d>();
+    target.import_portable_networked(&bytes).unwrap();
+    assert_eq!(
+        p.networked_full_digest().unwrap(),
+        target.networked_full_digest().unwrap()
+    );
+}
+
+#[test]
+fn rotation_lock_is_an_in_place_network_edit_and_round_trips() {
+    let (mut app, ids) = fixture(1);
+    let (mut peer, _) = fixture(1);
+    let p = app.world().resource::<PhysicsWorld2d>();
+    let id = p.networked_host().unwrap().body_id(key(0)).unwrap();
+    app.world_mut().unwrap().entity_mut(ids[0]).insert((
+        LockedAxes2d::ROTATION_LOCKED,
+        crate::Ccd2d,
+        crate::Sensor2d,
+    ));
+    app.step_fixed(DT).unwrap();
+    let p = app.world().resource::<PhysicsWorld2d>();
+    p.networked_step_result().unwrap();
+    let host = p.networked_host().unwrap();
+    assert_eq!(host.body_id(key(0)), Some(id));
+    assert_eq!(
+        host.world().body_locked_axes(id),
+        Some(baryx_2d::LockedAxes2d::LOCK_ROT)
+    );
+    let bytes = p.export_portable_networked().unwrap();
+    let mut target = peer.world_mut().unwrap().resource_mut::<PhysicsWorld2d>();
+    target.import_portable_networked(&bytes).unwrap();
+    assert_eq!(
+        p.networked_full_digest().unwrap(),
+        target.networked_full_digest().unwrap()
+    );
+}
+
+#[test]
+fn portable_restores_parent_motion_after_a_rebase() {
+    use nara_scene::spatial::{FloatingOrigin3d, FloatingOriginSettings3d};
+    let (mut app, ids) = fixture(1);
+    let (mut peer, remote) = fixture(1);
+    let world = app.world_mut().unwrap();
+    let parent = world.spawn(Transform::from_xyz(10., 0., 0.)).id();
+    world
+        .entity_mut(ids[0])
+        .insert((RigidBody2d::KinematicPosition, ChildOf(parent)));
+    app.step_fixed(DT).unwrap();
+    app.world_mut()
+        .unwrap()
+        .entity_mut(parent)
+        .insert(Transform::from_xyz(22., 3., 0.));
+    app.step_fixed(DT).unwrap();
+    let world = app.world_mut().unwrap();
+    let mut settings = world.resource_mut::<FloatingOriginSettings3d>();
+    settings.rebase_threshold = 64.;
+    settings.grid_snap = 1.;
+    world.spawn((FloatingOrigin3d, Transform::from_xyz(128., 0., 36.)));
+    app.update_with_delta(DT / 4).unwrap();
+    let source = app.world().resource::<PhysicsWorld2d>();
+    let axes = source.network_backend().unwrap().state.bodies[&ids[0]]
+        .parent_axes
+        .unwrap();
+    assert_eq!(axes.translation, Vec2::new(-106., 3.));
+    let mut target = peer.world_mut().unwrap().resource_mut::<PhysicsWorld2d>();
+    target
+        .import_portable_networked(&source.export_portable_networked().unwrap())
+        .unwrap();
+    let state = &target.network_backend().unwrap().state;
+    assert_eq!(state.bodies[&remote[0]].parent_axes, Some(axes));
+    assert!(state.kinematic_bodies.contains(&remote[0]));
+    assert!(!state.dynamic_bodies.contains(&remote[0]));
+    assert_eq!(
+        target.networked_full_digest().unwrap(),
+        source.networked_full_digest().unwrap()
+    );
+}
+
+#[test]
+fn portable_deduplicates_movers_and_rejects_negative_inertia_or_damping_atomically() {
+    let (mut app, ids) = fixture(1);
+    let (mut peer, remote) = fixture(1);
+    let mut source = app.world_mut().unwrap().resource_mut::<PhysicsWorld2d>();
+    let mut target = peer.world_mut().unwrap().resource_mut::<PhysicsWorld2d>();
+    source.network_backend_mut().unwrap().state.moving_bodies = vec![ids[0], ids[0]];
+    target
+        .import_portable_networked(&source.export_portable_networked().unwrap())
+        .unwrap();
+    assert_eq!(
+        target.network_backend().unwrap().state.moving_bodies,
+        remote
+    );
+    let digest = target.networked_full_digest().unwrap();
+    let original = source.network_backend().unwrap().state.bodies[&ids[0]].clone();
+    for i in 0..5 {
+        let mut body = original.clone();
+        let fields = [
+            &mut body.cached_inertia,
+            &mut body.damping.0,
+            &mut body.damping.1,
+            &mut body.active_damping.0,
+            &mut body.active_damping.1,
+        ];
+        *fields[i] = -1.;
+        source
+            .network_backend_mut()
+            .unwrap()
+            .state
+            .bodies
+            .insert(ids[0], body);
+        let bytes = source.export_portable_networked().unwrap();
+        assert!(target.import_portable_networked(&bytes).is_err());
+        assert_eq!(digest, target.networked_full_digest().unwrap());
     }
 }

@@ -52,13 +52,13 @@ impl PhysicsQueryFilter2d {
 /// Keep the motor body separate from caller filtering so one-way passage bookkeeping
 /// always uses the moving entity and a support recast cannot replace the caller exclusion.
 #[derive(Clone, Copy)]
-pub(crate) struct SweepFilter {
+pub(crate) struct QueryPolicy {
     pub query: PhysicsQueryFilter2d,
     pub owner: Option<Entity>,
     pub push: Option<crate::CharacterPush>,
 }
 
-impl From<PhysicsQueryFilter2d> for SweepFilter {
+impl From<PhysicsQueryFilter2d> for QueryPolicy {
     fn from(query: PhysicsQueryFilter2d) -> Self {
         Self {
             owner: query.exclude,
@@ -69,7 +69,7 @@ impl From<PhysicsQueryFilter2d> for SweepFilter {
 }
 
 #[cfg(feature = "rapier")]
-impl SweepFilter {
+impl QueryPolicy {
     pub(crate) fn includes(&self, collider: &Collider) -> bool {
         let entity = Entity::from_bits(collider.user_data as u64);
         collider.is_enabled() && self.owner != Some(entity) && self.query.includes_entity(entity)
@@ -280,7 +280,7 @@ impl PhysicsWorld2d {
     }
 
     /// Sweeps a shape along a world displacement at a constant angle. An initial overlap hits at zero.
-    /// Ties use the same ordering as [`Self::cast_ray`].
+    /// Equal impact times prefer the more upward normal, then collider identity and part index.
     pub fn cast_shape(
         &self,
         shape: Collider2d,
@@ -452,7 +452,7 @@ impl PhysicsWorld2d {
         pose: PhysicsPose2d,
         displacement: Vec2,
         delta: Duration,
-        filter: SweepFilter,
+        filter: QueryPolicy,
         pass: Option<&OneWayPassThrough2d>,
     ) -> Result<CharacterMovement, PhysicsError2d> {
         match &mut self.inner {
@@ -520,7 +520,7 @@ impl RapierWorld2d {
             },
         );
         hits.sort_unstable_by(nara_physics::HitRank::by(|h: &RayHit2d| {
-            nara_physics::HitRank::query(h.distance, self.body_order_key(h.entity))
+            nara_physics::HitRank::query(h.distance, (self.body_order_key(h.entity), h.entity))
         }));
         Ok(hits)
     }
@@ -543,7 +543,7 @@ impl RapierWorld2d {
                     .collect()
             },
         );
-        hits.sort_unstable_by_key(|&e| self.body_order_key(e));
+        hits.sort_unstable_by_key(|&e| (self.body_order_key(e), e));
         Ok(hits)
     }
 
@@ -577,7 +577,7 @@ impl RapierWorld2d {
             .filter(|(_, _, hit)| hit.time_of_impact <= nearest.time_of_impact)
             .filter_map(|(handle, _, hit)| self.ray_hit(&ray, handle, hit))
             .min_by(nara_physics::HitRank::by(|h: &RayHit2d| {
-                nara_physics::HitRank::query(h.distance, self.body_order_key(h.entity))
+                nara_physics::HitRank::query(h.distance, (self.body_order_key(h.entity), h.entity))
             }))
     }
 
@@ -594,14 +594,17 @@ impl RapierWorld2d {
             Some(PointProjection2d {
                 entity: self.collider_entity(handle)?,
                 point: projected,
-                distance: point.distance(projected),
+                distance: query_distance(point, projected)?,
                 is_inside: projection.is_inside,
             })
         };
         let nearest = make_hit(handle, projection)?;
         let margin = Vector::splat(nearest.distance.next_up());
         let candidates = query
-            .intersect_aabb_conservative(Aabb::new(origin - margin, origin + margin))
+            .intersect_aabb_conservative(Aabb::new(
+                (origin - margin).max(Vector::splat(f32::MIN)),
+                (origin + margin).min(Vector::splat(f32::MAX)),
+            ))
             .filter(|(candidate, _)| *candidate != handle)
             .filter_map(|(candidate, collider)| {
                 make_hit(
@@ -612,7 +615,7 @@ impl RapierWorld2d {
                 )
             });
         Some(nara_physics::nearest_hit(nearest, candidates, |h| {
-            nara_physics::HitRank::query(h.distance, self.body_order_key(h.entity))
+            nara_physics::HitRank::query(h.distance, (self.body_order_key(h.entity), h.entity))
         }))
     }
 
@@ -789,7 +792,7 @@ impl RapierWorld2d {
                 );
             },
         );
-        hits.sort_unstable_by_key(|&entity| self.body_order_key(entity));
+        hits.sort_unstable_by_key(|&entity| (self.body_order_key(entity), entity));
         Ok(())
     }
 
@@ -820,7 +823,7 @@ impl RapierWorld2d {
         pose: PhysicsPose2d,
         displacement: Vec2,
         delta: Duration,
-        filter: SweepFilter,
+        filter: QueryPolicy,
         pass: Option<&OneWayPassThrough2d>,
     ) -> Result<CharacterMovement, PhysicsError2d> {
         let (movement, path) =
@@ -838,7 +841,7 @@ impl RapierWorld2d {
         pose: PhysicsPose2d,
         displacement: Vec2,
         delta: Duration,
-        filter: SweepFilter,
+        filter: QueryPolicy,
         pass: Option<&OneWayPassThrough2d>,
     ) -> Result<(CharacterMovement, CharacterPath), PhysicsError2d> {
         let pose = validate_sweep(&character.inner.shape.rapier, pose, displacement)?;
@@ -920,12 +923,16 @@ fn world_aabb(collider: &Collider) -> Aabb {
     Aabb::new(Vector::from_array(mins), Vector::from_array(maxs))
 }
 
-#[cfg(feature = "rapier")]
-pub(crate) fn validate_ray(
+pub(crate) fn query_distance(a: Vec2, b: Vec2) -> Option<f32> {
+    let distance = a.as_dvec2().distance(b.as_dvec2()) as f32;
+    distance.is_finite().then_some(distance)
+}
+
+pub(crate) fn ray_direction(
     origin: Vec2,
     direction: Vec2,
     max_distance: f32,
-) -> Result<Ray, PhysicsError2d> {
+) -> Result<Vec2, PhysicsError2d> {
     let direction = (direction / direction.abs().max_element())
         .try_normalize()
         .ok_or(PhysicsError2d::InvalidRay)?;
@@ -935,6 +942,16 @@ pub(crate) fn validate_ray(
     {
         return Err(PhysicsError2d::InvalidRay);
     }
+    Ok(direction)
+}
+
+#[cfg(feature = "rapier")]
+pub(crate) fn validate_ray(
+    origin: Vec2,
+    direction: Vec2,
+    max_distance: f32,
+) -> Result<Ray, PhysicsError2d> {
+    let direction = ray_direction(origin, direction, max_distance)?;
     Ok(Ray::new(native_vector(origin), native_vector(direction)))
 }
 
@@ -956,4 +973,116 @@ pub(crate) fn validate_sweep(
         &Pose::new(native_vector(destination), origin.rotation),
     )?;
     Ok(pose)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CompoundCollider2d, CompoundPart2d, Physics2dPlugin, simulation::TEST_BACKENDS};
+    use nara_app::App;
+    use nara_scene::spatial::Transform;
+
+    #[test]
+    fn compound_bounds_include_empty_space_without_creating_shape_hits() {
+        for &backend in TEST_BACKENDS {
+            let mut app = App::new();
+            app.add_plugin(Physics2dPlugin::with_backend(backend))
+                .unwrap();
+            let compound = CompoundCollider2d::from_parts([-5.0, 5.0].map(|x| CompoundPart2d {
+                pose: PhysicsPose2d::new(Vec2::X * x, 0.0),
+                shape: Collider2d::circle(0.5),
+            }))
+            .unwrap();
+            let entity = app
+                .world_mut()
+                .unwrap()
+                .spawn((compound, Transform::default(), CollisionGroups2d::new(2, 1)))
+                .id();
+            app.step_fixed(Duration::from_millis(16)).unwrap();
+            let physics = app.world().resource::<PhysicsWorld2d>();
+            let gap = |filter| {
+                physics
+                    .overlap_aabb(-Vec2::splat(0.1), Vec2::splat(0.1), filter)
+                    .unwrap()
+            };
+            let filter = PhysicsQueryFilter2d::default();
+            assert_eq!(gap(filter), [entity], "{backend:?}");
+            assert_eq!(
+                gap(PhysicsQueryFilter2d {
+                    groups: Some(CollisionGroups2d::new(1, 2)),
+                    ..filter
+                }),
+                [entity]
+            );
+            assert!(
+                gap(PhysicsQueryFilter2d {
+                    groups: Some(CollisionGroups2d::new(1, 1)),
+                    ..filter
+                })
+                .is_empty()
+            );
+            assert!(
+                gap(filter.with_excluded_entities([None, Some(entity), None, None])).is_empty()
+            );
+            assert!(
+                !physics
+                    .intersects_shape(Collider2d::circle(0.1), PhysicsPose2d::IDENTITY, filter)
+                    .unwrap()
+            );
+            assert!(
+                physics
+                    .intersects_shape(
+                        Collider2d::circle(0.1),
+                        PhysicsPose2d::new(Vec2::X * 5.0, 0.0),
+                        filter
+                    )
+                    .unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn zero_mask_compound_cast_ranks_all_parts_before_selecting_the_winner() {
+        for &backend in TEST_BACKENDS {
+            let mut app = App::new();
+            app.add_plugin(Physics2dPlugin::with_backend(backend))
+                .unwrap();
+            let shape = Collider2d::rect(Vec2::splat(2.0));
+            let compound = CompoundCollider2d::from_parts(
+                [Vec2::new(3.0, -1.0), Vec2::new(1.0, -3.0)].map(|center| CompoundPart2d {
+                    pose: PhysicsPose2d::new(center, 0.0),
+                    shape: shape.clone(),
+                }),
+            )
+            .unwrap();
+            let entity = app
+                .world_mut()
+                .unwrap()
+                .spawn((compound, Transform::default(), CollisionGroups2d::new(0, 0)))
+                .id();
+            app.step_fixed(Duration::from_millis(16)).unwrap();
+            let physics = app.world().resource::<PhysicsWorld2d>();
+            let hit = physics
+                .cast_shape(
+                    shape,
+                    PhysicsPose2d::IDENTITY,
+                    Vec2::new(2.0, -2.0),
+                    PhysicsQueryFilter2d::default(),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(hit.entity, entity);
+            assert!((hit.fraction - 0.5).abs() < 1.0e-5, "{backend:?} {hit:?}");
+            assert!(hit.normal.y > 0.99, "{backend:?} {hit:?}");
+        }
+    }
+
+    #[test]
+    fn projection_distance_avoids_intermediate_f32_overflow() {
+        assert_eq!(query_distance(Vec2::ZERO, Vec2::X * 1.0e20), Some(1.0e20));
+        assert_eq!(
+            query_distance(Vec2::X * f32::MAX, Vec2::NEG_X * f32::MAX),
+            None
+        );
+    }
 }

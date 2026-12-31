@@ -1,10 +1,8 @@
 use std::{cmp::Reverse, collections::BTreeMap};
 
-use nara_core::Vec2;
+use crate::area::effects::{AreaEffectResolver, AreaSample};
 use nara_ecs::{Entity, Messages};
-use nara_physics::{
-    AreaOverlaps, AreaProperty, FluidEffects, point_acceleration, submerged_fraction,
-};
+use nara_physics::AreaOverlaps;
 use rapier2d::{
     math::Pose,
     parry::query::intersection_test,
@@ -90,6 +88,7 @@ impl RapierWorld2d {
             (
                 Reverse(area.settings.priority),
                 self.body_order_key(area.entity),
+                area.entity,
             )
         });
     }
@@ -319,109 +318,44 @@ fn resolve_effects<'a>(
     areas: impl Iterator<Item = &'a ActiveArea>,
     authored: BodyForces,
 ) -> Option<BodyForces> {
-    let mut gravity = AreaProperty::default();
-    let mut linear = AreaProperty::default();
-    let mut angular = AreaProperty::default();
-    let mut wind = Vec2::ZERO.as_dvec2();
-    let mut fluid_effects = FluidEffects::default();
-    let center = scene_vector(body.center_of_mass()).as_dvec2();
-    for area in areas {
-        let settings = area.settings;
-        let collider = &native.colliders[area.collider];
-        if gravity.accepts(settings.gravity_mode)
-            && (settings.gravity.is_some() || settings.point_gravity.is_some())
-        {
-            let mut acceleration = settings.gravity.unwrap_or_default().as_dvec2();
-            if let Some(point) = settings.point_gravity {
-                let pose = collider_pose(&native.bodies, collider);
-                let right = scene_vector(pose.rotation * Vector::X).as_dvec2();
-                let offset = point.center_offset.as_dvec2();
-                let radial_center = scene_vector(pose.translation).as_dvec2()
-                    + right * offset.x
-                    + right.perp() * offset.y;
-                let direction = radial_center - center;
-                let distance = direction.length();
-                if distance > 0.0 {
-                    acceleration += direction / distance
-                        * point_acceleration(
-                            point.strength,
-                            point.unit_distance,
-                            point.min_distance,
-                            distance,
-                        );
-                }
-            }
-            gravity.contribute(settings.gravity_mode, acceleration);
-        }
-        if let Some(damping) = settings.linear_damping {
-            linear.contribute(settings.linear_damping_mode, f64::from(damping));
-        }
-        if let Some(damping) = settings.angular_damping {
-            angular.contribute(settings.angular_damping_mode, f64::from(damping));
-        }
-        wind += settings.wind_acceleration.as_dvec2();
-        if let Some(fluid) = settings.buoyancy {
-            let surface = fluid.surface_y.unwrap_or_else(|| {
-                collider
-                    .shape()
-                    .compute_aabb(&collider_pose(&native.bodies, collider))
-                    .maxs
-                    .y
-            });
-            let fraction = submerged_fraction(body_bounds.mins.y, body_bounds.maxs.y, surface);
-            fluid_effects.contribute(
-                fraction,
-                fluid.fluid_density,
-                fluid.linear_drag,
-                fluid.angular_drag,
-            );
-        }
-    }
-
-    let baseline = scene_vector(native.gravity).as_dvec2() * f64::from(authored.gravity_scale);
-    let resolved = gravity.resolve(baseline);
-    let body_mass = f64::from(body.mass());
-    let force =
-        scene_vector(authored.force).as_dvec2() + (resolved.unwrap_or_default() + wind) * body_mass;
-    // Unit-density mass measures displaced area or volume independently of body density.
-    let force = fluid_effects.apply_buoyancy(force, resolved.unwrap_or(baseline), || {
-        f64::from(body_collider.shape().mass_properties(1.0).mass())
-    });
-    let [linear_damping, angular_damping] = fluid_effects.resolve_damping(
-        linear,
-        angular,
-        [authored.linear_damping, authored.angular_damping],
-    );
-    let effect = BodyForces {
-        gravity_scale: if resolved.is_some() {
-            0.0
-        } else {
-            authored.gravity_scale
-        },
-        linear_damping,
-        angular_damping,
-        force: native_vector(force.as_vec2()),
+    let resolver = AreaEffectResolver {
+        center: scene_vector(body.center_of_mass()),
+        vertical_bounds: [body_bounds.mins.y, body_bounds.maxs.y],
+        mass: body.mass(),
+        gravity: scene_vector(native.gravity),
+        gravity_scale: authored.gravity_scale,
+        damping: [authored.linear_damping, authored.angular_damping],
+        authored_force: scene_vector(authored.force),
     };
-    (effect.force.is_finite()
-        && effect.linear_damping.is_finite()
-        && effect.angular_damping.is_finite())
-    .then_some(effect)
+    let samples = areas.map(|area| {
+        let collider = &native.colliders[area.collider];
+        let pose = collider_pose(&native.bodies, collider);
+        AreaSample::new(
+            &area.settings,
+            scene_vector(pose.translation),
+            scene_vector(pose.rotation * Vector::X),
+            || collider.shape().compute_aabb(&pose).maxs.y,
+        )
+    });
+    let effect = resolver.resolve(samples, || {
+        body_collider.shape().mass_properties(1.0).mass()
+    })?;
+    Some(BodyForces {
+        gravity_scale: effect.gravity_scale,
+        linear_damping: effect.damping[0],
+        angular_damping: effect.damping[1],
+        force: authored.force + native_vector(effect.extra_force),
+    })
 }
 
 impl AreaState {
     pub(crate) fn encode(&self, out: &mut nara_app::FixedBytes<'_>) {
-        let mut overlaps: Vec<_> = self
-            .overlaps
-            .pairs()
-            .map(|(a, b)| (out.order(a), out.order(b)))
+        self.overlaps.encode_tracked(out);
+        let mut applied: Vec<_> = self
+            .applied
+            .iter()
+            .filter(|entry| out.order(entry.0) != u64::MAX)
             .collect();
-        overlaps.sort_unstable();
-        out.len_prefix(overlaps.len());
-        for (a, b) in overlaps {
-            out.u64(a);
-            out.u64(b);
-        }
-        let mut applied: Vec<_> = self.applied.iter().collect();
         applied.sort_unstable_by_key(|entry| out.order(entry.0));
         out.len_prefix(applied.len());
         for &(e, v) in applied {

@@ -1,48 +1,6 @@
 use super::*;
 
-fn project_tangent_2d(vector: Vec2, normal: Vec2) -> Vec2 {
-    let (vx, vy) = (f64::from(vector.x), f64::from(vector.y));
-    let (nx, ny) = (f64::from(normal.x), f64::from(normal.y));
-    let n2 = nx * nx + ny * ny;
-    if n2 <= f64::EPSILON {
-        return vector;
-    }
-    let dot = (vx * nx + vy * ny) / n2;
-    if dot < 0.0 {
-        Vec2::new((vx - dot * nx) as f32, (vy - dot * ny) as f32)
-    } else {
-        vector
-    }
-}
-
-fn slide_along_surface_2d(
-    desired: Vec2,
-    remaining: Vec2,
-    normal: Vec2,
-    up: Vec2,
-    is_wall: bool,
-    is_nonslip_slope: bool,
-    length_unit: f32,
-) -> Vec2 {
-    let slide = project_tangent_2d(remaining, normal);
-    let horiz_input = desired - up * desired.dot(up);
-    let horiz_slide = project_tangent_2d(horiz_input, normal);
-    let eps = SLOPE_EPSILON * remaining.length().max(length_unit);
-    let horiz_eps = SLOPE_EPSILON * horiz_input.length().max(length_unit);
-    let climbing = slide.dot(up) > eps;
-    let climbing_intent = desired.dot(up) > SLOPE_EPSILON * length_unit;
-    let slipping = slide.dot(up) < -eps;
-    let slipping_intent = horiz_slide.dot(up) < -horiz_eps;
-
-    let allowed = if (is_wall && climbing && !climbing_intent)
-        || (is_nonslip_slope && slipping && !slipping_intent)
-    {
-        normal * remaining.dot(normal).max(0.0)
-    } else {
-        slide
-    };
-    allowed + normal * (NORMAL_NUDGE * length_unit)
-}
+use crate::platformer::{project_tangent, slide_along_surface};
 
 enum BaryxSweepResult2d {
     Complete {
@@ -73,28 +31,29 @@ impl BaryxWorld2d {
         dir: Vec2,
         distance: f32,
         margin: f32,
-    ) -> Result<Option<(WorldShapeCastHit2d<BxVec2>, f32, Vec2)>, PhysicsError2d> {
+    ) -> Result<Option<BaryxGroundHit2d>, PhysicsError2d> {
         if distance <= 0.0 {
             return Ok(None);
         }
         let disp = to_bx_vec2(dir * distance);
-        let mut best: Option<(WorldShapeCastHit2d<BxVec2>, f32, Vec2)> = None;
-
+        let mut best = None;
         let CharacterSweepCtx2d {
             shape,
             qf,
             filter,
-            exclude_body,
-            exclude_dynamic,
-            only_body,
+            up,
             ..
         } = ctx;
-        let mut best_rank = None;
         let mut contacts = Vec::new();
         let mut accepted: Vec<WorldShapeCastHit2d<BxVec2>> = Vec::new();
         let mut excluded_shapes: Vec<ShapeId> = Vec::new();
         let rank = |h: &WorldShapeCastHit2d<BxVec2>| {
-            self.character_hit_rank(self.state.body_entities[&h.body], h.shape, h.fraction)
+            self.shape_hit_rank(
+                self.state.body_entities[&h.body],
+                h.shape,
+                h.fraction,
+                from_bx_vec2(h.surface_normal).normalize_or_zero().dot(up),
+            )
         };
         for part in &shape.parts {
             let inflated = Self::inflated_shape_2d(part, margin);
@@ -113,23 +72,11 @@ impl BaryxWorld2d {
                     ) {
                         return false;
                     }
-                    if exclude_body == Some(h.body) {
-                        return false;
-                    }
-                    if only_body.is_some_and(|b| b != h.body) {
-                        return false;
-                    }
-                    let Some(&entity) = self.state.body_entities.get(&h.body) else {
-                        return false;
-                    };
-                    if filter.owner == Some(entity)
-                        || !filter.query.includes_entity(entity)
-                        || self.is_one_way_entity(entity)
-                    {
-                        return false;
-                    }
-                    if exclude_dynamic
-                        && self.storage.world().body_type(h.body) == Some(BodyType::Dynamic)
+                    if !self
+                        .state
+                        .body_entities
+                        .get(&h.body)
+                        .is_some_and(|&e| ctx.solid(self, e))
                     {
                         return false;
                     }
@@ -224,11 +171,73 @@ impl BaryxWorld2d {
                 if normal == Vec2::ZERO {
                     normal = -dir;
                 }
-                let candidate = rank(&h);
-                if best_rank.is_none_or(|old| candidate.compare(&old).is_lt()) {
-                    best_rank = Some(candidate);
-                    best = Some((h, toi, normal));
+                best = self.nearer_ground(
+                    up,
+                    best,
+                    Some(BaryxGroundHit2d {
+                        entity: self.state.body_entities[&h.body],
+                        body_id: h.body,
+                        shape_id: h.shape,
+                        toi,
+                        normal,
+                        point: from_bx_vec2(h.witness_target),
+                        outward: up,
+                        rise_to_top: 0.,
+                    }),
+                );
+            }
+            for (entity, sid, target, target_tf) in self.zero_mask_shapes(filter.query) {
+                if !ctx.solid(self, entity) {
+                    continue;
                 }
+                let Some(hit) =
+                    cast_shape_2d(&inflated, tf, disp, &target, target_tf, 1., SimdMode::Auto)
+                        .filter(|h| {
+                            matches!(
+                                h.status,
+                                ShapeCastStatus2d::Hit
+                                    | ShapeCastStatus2d::InitialOverlap
+                                    | ShapeCastStatus2d::ZeroMotion
+                            )
+                        })
+                else {
+                    continue;
+                };
+                let toi = hit.fraction * distance;
+                let mut normal = from_bx_vec2(hit.surface_normal)
+                    .try_normalize()
+                    .unwrap_or(-dir);
+                let at_hit = Transform2 {
+                    p: tf.p + to_bx_vec2(dir * toi),
+                    q: tf.q,
+                };
+                let (base, _) = castable_shape_2d(part);
+                let manifold =
+                    collide_shapes_2d(&base, at_hit, &target, target_tf, margin + 2.0e-3);
+                if !manifold.points().is_empty()
+                    && let Some(refined) = (-from_bx_vec2(manifold.normal)).try_normalize()
+                    && (hit.fraction <= 1.0e-6
+                        || (refined.dot(dir) < 0. && refined.dot(normal) >= 0.9))
+                {
+                    normal = refined;
+                }
+                if hit.fraction <= 1.0e-6 && dir.dot(normal) >= -1.0e-4 {
+                    continue;
+                }
+                best = self.nearer_ground(
+                    up,
+                    best,
+                    Some(BaryxGroundHit2d {
+                        entity,
+                        body_id: self.state.bodies[&entity].body_id,
+                        shape_id: sid,
+                        toi,
+                        normal,
+                        point: from_bx_vec2(hit.witness_target),
+                        outward: up,
+                        rise_to_top: 0.,
+                    }),
+                );
             }
         }
         Ok(best)
@@ -246,24 +255,9 @@ impl BaryxWorld2d {
             .cast_solid_2d(ctx, tf, -up, distance, margin)
             .ok()
             .flatten()
-            .and_then(|(h, toi, normal)| {
-                if normal.dot(up) < GROUND_DOT {
-                    return None;
-                }
-                let &entity = self.state.body_entities.get(&h.body)?;
-                Some(BaryxGroundHit2d {
-                    entity,
-                    body_id: h.body,
-                    shape_id: h.shape,
-                    toi,
-                    normal,
-                    point: from_bx_vec2(h.witness_target),
-                    rise_to_top: 0.0,
-                    outward: up,
-                })
-            });
+            .filter(|hit| hit.normal.dot(up) >= GROUND_DOT);
         let one_way = self.cast_one_way_2d(ctx, tf, -up, distance, margin, true);
-        self.nearer_ground(solid, one_way)
+        self.nearer_ground(up, solid, one_way)
     }
 
     pub(super) fn sweep_movement_2d(
@@ -416,13 +410,12 @@ impl BaryxWorld2d {
                 p: pose.p + to_bx_vec2(translation),
                 q: pose.q,
             };
-            let Some((hit, toi, normal)) =
-                self.cast_solid_2d(ctx, current_tf, dir, dist, margin)?
-            else {
+            let Some(hit) = self.cast_solid_2d(ctx, current_tf, dir, dist, margin)? else {
                 translation += remaining;
                 break;
             };
 
+            let BaryxGroundHit2d { toi, normal, .. } = hit;
             let allowed = dir * toi;
             translation += allowed;
             remaining -= allowed;
@@ -473,7 +466,7 @@ impl BaryxWorld2d {
                 && self.try_autostep_2d(
                     ctx,
                     step,
-                    hit.body,
+                    hit.body_id,
                     hit_tf,
                     (&mut translation, &mut remaining),
                     path,
@@ -483,36 +476,31 @@ impl BaryxWorld2d {
                 continue;
             }
 
-            // Record dynamic push if configured.
+            let push_dir = -normal;
+            let incoming = dir * speed;
             if let Some(push) = filter.push
                 && seconds > 0.0
-                && let Some(&target_entity) = self.state.body_entities.get(&hit.body)
-                && let Some(target_entry) = self.state.bodies.get(&target_entity)
-                && target_entry.motion == RigidBodyMode::Dynamic
-                && pushed_bodies.insert(target_entity)
+                && incoming.length_squared().is_finite()
+                && incoming.dot(push_dir) > 0.0
+                && self.state.dynamic_bodies.contains(&hit.entity)
+                && !self.state.is_sensor_entity(hit.entity)
+                && let Some(target_tf) = self.storage.world().body_transform(hit.body_id)
+                && hit.point.is_finite()
+                && pushed_bodies.insert(hit.entity)
             {
-                let push_dir = -normal;
-                let incoming = dir * speed;
-                if incoming.dot(push_dir) > 0.0 {
-                    let target_tf = self
-                        .storage
-                        .world()
-                        .body_transform(hit.body)
-                        .unwrap_or_default();
-                    let local_point =
-                        from_bx_vec2(target_tf.q.inv_rotate(hit.witness_target - target_tf.p));
-                    pushes.push(PendingCharacterPush {
-                        target_entity,
-                        local_point,
-                        direction: push_dir,
-                        velocity: incoming,
-                        push,
-                    });
-                }
+                let local_point =
+                    from_bx_vec2(target_tf.q.inv_rotate(to_bx_vec2(hit.point) - target_tf.p));
+                pushes.push(PendingCharacterPush {
+                    target_entity: hit.entity,
+                    local_point,
+                    direction: push_dir,
+                    velocity: incoming,
+                    push,
+                });
             }
 
             if is_platformer {
-                remaining = slide_along_surface_2d(
+                remaining = slide_along_surface(
                     desired,
                     remaining,
                     normal,
@@ -524,8 +512,8 @@ impl BaryxWorld2d {
             } else {
                 let into = remaining.dot(normal);
                 if into < 0.0 {
-                    remaining = project_tangent_2d(remaining, normal)
-                        + normal * (NORMAL_NUDGE * length_unit);
+                    remaining =
+                        project_tangent(remaining, normal) + normal * (NORMAL_NUDGE * length_unit);
                 } else {
                     break;
                 }
@@ -573,37 +561,17 @@ impl BaryxWorld2d {
             return false;
         };
         let cast_obs = |tf: Transform2, dir: Vec2, dist: f32| -> Option<(f32, Vec2)> {
+            let probe = CharacterSweepCtx2d {
+                exclude_dynamic: exclude_dyn,
+                ..ctx
+            };
             let solid = self
-                .cast_solid_2d(
-                    CharacterSweepCtx2d {
-                        exclude_dynamic: exclude_dyn,
-                        ..ctx
-                    },
-                    tf,
-                    dir,
-                    dist,
-                    margin,
-                )
+                .cast_solid_2d(probe, tf, dir, dist, margin)
                 .ok()
-                .flatten()
-                .map(|(_, toi, n)| (toi, n));
-            let ow = self
-                .cast_one_way_2d(
-                    CharacterSweepCtx2d {
-                        exclude_dynamic: exclude_dyn,
-                        ..ctx
-                    },
-                    tf,
-                    dir,
-                    dist,
-                    margin,
-                    false,
-                )
-                .map(|h| (h.toi, h.normal));
-            match (solid, ow) {
-                (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
-                (a, b) => a.or(b),
-            }
+                .flatten();
+            let one_way = self.cast_one_way_2d(probe, tf, dir, dist, margin, false);
+            self.nearer_ground(up, solid, one_way)
+                .map(|hit| (hit.toi, hit.normal))
         };
         if cast_obs(character_tf, up, max_height).is_some() {
             return false;
@@ -628,8 +596,8 @@ impl BaryxWorld2d {
         }
         let vertical_rem = up * remaining.dot(up);
         let horizontal_rem = *remaining - vertical_rem;
-        let slope_motion = project_tangent_2d(horizontal_rem, hit_normal)
-            + project_tangent_2d(vertical_rem, hit_normal);
+        let slope_motion =
+            project_tangent(horizontal_rem, hit_normal) + project_tangent(vertical_rem, hit_normal);
         let angle = hit_normal.dot(up).clamp(-1.0, 1.0).acos();
         if slope_motion.dot(up) >= 0.0 && angle > config.max_slope_climb_angle {
             return false;

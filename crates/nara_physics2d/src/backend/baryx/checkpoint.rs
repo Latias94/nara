@@ -18,6 +18,7 @@ pub(super) fn encode_contact_points(pts: &mut [CanonicalContactPoint2d], out: &m
         (
             p.0.map(nara_physics::canon_f32_bits),
             p.1.map(nara_physics::canon_f32_bits),
+            p.2.map(nara_physics::canon_f32_bits),
             p.3,
         )
     });

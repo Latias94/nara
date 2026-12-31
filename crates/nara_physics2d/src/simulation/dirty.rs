@@ -206,7 +206,7 @@ impl BodyEdits<'_, '_> {
         #[cfg(feature = "reelback")]
         if physics.is_networked_baryx() {
             ordered.sort_unstable_by_key(|&(present, _, e)| {
-                (present, physics.networked_entity_key(e))
+                (present, physics.networked_entity_key(e), e)
             });
         } else {
             ordered.sort_unstable();
@@ -219,55 +219,92 @@ impl BodyEdits<'_, '_> {
     }
 }
 
-#[cfg(all(test, feature = "rapier"))]
+#[cfg(test)]
 #[test]
 fn static_bodies_sync_only_on_edits_and_reconcile_after_restore() {
-    use std::time::Duration;
-    let mut app = nara_app::App::new();
-    app.add_plugin(crate::Physics2dPlugin).unwrap();
-    let world = app.world_mut().unwrap();
-    let parent = world.spawn(Transform::default()).id();
-    let child = world.spawn((Collider2d::circle(1.0), ChildOf(parent))).id();
-    for _ in 0..128 {
-        world.spawn(Collider2d::circle(1.0));
+    for &backend in crate::simulation::TEST_BACKENDS {
+        use std::time::Duration;
+        let mut app = nara_app::App::new();
+        app.add_plugin(crate::Physics2dPlugin::with_backend(backend))
+            .unwrap();
+        let world = app.world_mut().unwrap();
+        let parent = world.spawn(Transform::default()).id();
+        let child = world.spawn((Collider2d::circle(1.0), ChildOf(parent))).id();
+        for _ in 0..128 {
+            world.spawn(Collider2d::circle(1.0));
+        }
+        let step = |app: &mut nara_app::App| {
+            app.step_fixed(Duration::from_millis(16)).unwrap();
+            app.world().resource::<PhysicsWorld2d>().test_counts().0
+        };
+        assert_eq!(step(&mut app), 129);
+        assert_eq!(step(&mut app), 0);
+        app.world_mut()
+            .unwrap()
+            .get_mut::<Transform>(parent)
+            .unwrap()
+            .set_xy(Vec2::X);
+        assert_eq!(step(&mut app), 1);
+        let physics = app.world().resource::<PhysicsWorld2d>();
+        assert_eq!(physics.body_pose(child).unwrap().translation, Vec2::X);
+        let checkpoint = physics.capture_checkpoint();
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<PhysicsWorld2d>()
+            .restore_checkpoint(&checkpoint);
+        assert_eq!(step(&mut app), 129);
+        app.world_mut()
+            .unwrap()
+            .entity_mut(child)
+            .insert(nara_ecs::Disabled);
+        assert_eq!(step(&mut app), 0);
+        assert!(
+            app.world()
+                .resource::<PhysicsWorld2d>()
+                .body_pose(child)
+                .is_none()
+        );
+        app.world_mut()
+            .unwrap()
+            .entity_mut(child)
+            .remove::<nara_ecs::Disabled>();
+        assert_eq!(step(&mut app), 1);
     }
-    let step = |app: &mut nara_app::App| {
-        app.step_fixed(Duration::from_millis(16)).unwrap();
-        app.world()
-            .resource::<PhysicsWorld2d>()
-            .as_rapier()
-            .synced_last_tick
-    };
-    assert_eq!(step(&mut app), 129);
-    assert_eq!(step(&mut app), 0);
-    app.world_mut()
-        .unwrap()
-        .get_mut::<Transform>(parent)
-        .unwrap()
-        .set_xy(Vec2::X);
-    assert_eq!(step(&mut app), 1);
-    let physics = app.world().resource::<PhysicsWorld2d>();
-    assert_eq!(physics.body_pose(child).unwrap().translation, Vec2::X);
-    let checkpoint = physics.capture_checkpoint();
-    app.world_mut()
-        .unwrap()
-        .resource_mut::<PhysicsWorld2d>()
-        .restore_checkpoint(&checkpoint);
-    assert_eq!(step(&mut app), 129);
-    app.world_mut()
-        .unwrap()
-        .entity_mut(child)
-        .insert(nara_ecs::Disabled);
-    assert_eq!(step(&mut app), 0);
-    assert!(
-        app.world()
-            .resource::<PhysicsWorld2d>()
-            .body_pose(child)
-            .is_none()
-    );
-    app.world_mut()
-        .unwrap()
-        .entity_mut(child)
-        .remove::<nara_ecs::Disabled>();
-    assert_eq!(step(&mut app), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn custom_disabling_component_removes_sleep_policy_body_from_queries() {
+    #[derive(nara_ecs::Component)]
+    struct Suspended;
+    for &backend in TEST_BACKENDS {
+        let mut app = nara_app::App::new();
+        app.world_mut()
+            .unwrap()
+            .register_disabling_component::<Suspended>();
+        app.add_plugin(crate::Physics2dPlugin::with_backend(backend))
+            .unwrap();
+        let e = app
+            .world_mut()
+            .unwrap()
+            .spawn((Collider2d::circle(1.), PhysicsDisablePolicy2d::Sleep))
+            .id();
+        for disabled in [false, true, false] {
+            if disabled {
+                app.world_mut().unwrap().entity_mut(e).insert(Suspended);
+            } else {
+                app.world_mut().unwrap().entity_mut(e).remove::<Suspended>();
+            }
+            app.step_fixed(nara_app::FixedTime::DEFAULT_TIMESTEP)
+                .unwrap();
+            let p = app.world().resource::<PhysicsWorld2d>();
+            assert_eq!(p.contains_body(e), !disabled);
+            assert_eq!(
+                p.colliders_at_point(Vec2::ZERO, Default::default())
+                    .unwrap()
+                    .contains(&e),
+                !disabled
+            );
+        }
+    }
 }

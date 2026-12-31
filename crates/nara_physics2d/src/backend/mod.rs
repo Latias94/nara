@@ -7,7 +7,15 @@ pub(crate) mod rapier;
 
 use nara_physics::PhysicsBackend;
 
-use crate::{Collider2d, CompoundPart2d, PhysicsError2d};
+#[cfg(feature = "baryx")]
+use crate::CompoundPart2d;
+use crate::{Collider2d, PhysicsError2d};
+#[cfg(feature = "baryx")]
+use baryx::{BaryxCompound2d, BaryxShape2d};
+#[cfg(feature = "rapier")]
+use rapier2d::prelude::SharedShape;
+#[cfg(all(feature = "rapier", feature = "baryx"))]
+use std::sync::{Arc, OnceLock};
 
 /// Returns the default compiled 2D physics backend (`Rapier` when enabled, otherwise `Baryx`).
 pub(crate) const fn default_compiled_backend() -> PhysicsBackend {
@@ -71,98 +79,92 @@ impl WorldInner2d {
     }
 }
 
-/// Backend-encapsulated validated 2D shape.
+/// Prepare the default backend eagerly. Clones share the other backend's
+/// conversion, including any validation error.
 #[derive(Clone, Debug)]
-pub(crate) struct PreparedShape2dInner {
-    pub(crate) source: Collider2d,
+pub(crate) struct BackendPair<S, B = ()> {
+    pub(crate) source: S,
     #[cfg(feature = "rapier")]
-    pub(crate) rapier: rapier2d::prelude::SharedShape,
-    #[cfg(all(feature = "baryx", not(feature = "rapier")))]
-    pub(crate) baryx: baryx::BaryxShape2d,
-    #[cfg(all(feature = "baryx", feature = "rapier"))]
-    baryx: std::sync::OnceLock<Result<baryx::BaryxShape2d, PhysicsError2d>>,
+    pub(crate) rapier: SharedShape,
+    #[cfg(all(feature = "rapier", feature = "baryx"))]
+    baryx: Arc<OnceLock<Result<B, PhysicsError2d>>>,
+    #[cfg(not(feature = "rapier"))]
+    pub(crate) baryx: B,
+    #[cfg(not(feature = "baryx"))]
+    marker: std::marker::PhantomData<B>,
 }
+
+impl<S, B> BackendPair<S, B> {
+    pub(crate) fn from_native(
+        source: S,
+        #[cfg(feature = "rapier")] rapier: SharedShape,
+        #[cfg(not(feature = "rapier"))] baryx: B,
+    ) -> Self {
+        Self {
+            source,
+            #[cfg(feature = "rapier")]
+            rapier,
+            #[cfg(all(feature = "rapier", feature = "baryx"))]
+            baryx: Arc::default(),
+            #[cfg(not(feature = "rapier"))]
+            baryx,
+            #[cfg(not(feature = "baryx"))]
+            marker: std::marker::PhantomData,
+        }
+    }
+
+    #[cfg(feature = "baryx")]
+    fn baryx_or_init(
+        &self,
+        build: impl FnOnce() -> Result<B, PhysicsError2d>,
+    ) -> Result<&B, PhysicsError2d> {
+        #[cfg(feature = "rapier")]
+        {
+            self.baryx
+                .get_or_init(build)
+                .as_ref()
+                .map_err(|&error| error)
+        }
+        #[cfg(not(feature = "rapier"))]
+        {
+            let _ = build;
+            Ok(&self.baryx)
+        }
+    }
+}
+
+#[cfg(feature = "baryx")]
+pub(crate) type PreparedShape2dInner = BackendPair<Collider2d, BaryxShape2d>;
+#[cfg(not(feature = "baryx"))]
+pub(crate) type PreparedShape2dInner = BackendPair<Collider2d>;
 
 impl PreparedShape2dInner {
     pub(crate) fn new(source: Collider2d) -> Result<Self, PhysicsError2d> {
         #[cfg(feature = "rapier")]
-        let rapier = source.native_shape()?;
-        #[cfg(all(feature = "baryx", not(feature = "rapier")))]
-        let baryx = baryx::BaryxShape2d::from_collider(&source)?;
-        Ok(Self {
-            source,
-            #[cfg(feature = "rapier")]
-            rapier,
-            #[cfg(all(feature = "baryx", not(feature = "rapier")))]
-            baryx,
-            #[cfg(all(feature = "baryx", feature = "rapier"))]
-            baryx: std::sync::OnceLock::new(),
-        })
-    }
-
-    #[cfg(feature = "baryx")]
-    pub(crate) fn baryx_shape(&self) -> Result<&baryx::BaryxShape2d, PhysicsError2d> {
+        let native = source.native_shape()?;
         #[cfg(not(feature = "rapier"))]
-        {
-            Ok(&self.baryx)
-        }
-        #[cfg(feature = "rapier")]
-        {
-            self.baryx
-                .get_or_init(|| baryx::BaryxShape2d::from_collider(&self.source))
-                .as_ref()
-                .map_err(|&error| error)
-        }
-    }
-}
-
-/// Backend-encapsulated compound collider geometry.
-#[derive(Clone, Debug)]
-pub(crate) struct CompoundCollider2dInner {
-    #[cfg(feature = "rapier")]
-    pub(crate) rapier: rapier2d::prelude::SharedShape,
-    #[cfg(all(feature = "baryx", not(feature = "rapier")))]
-    pub(crate) baryx: baryx::BaryxCompound2d,
-    #[cfg(all(feature = "baryx", feature = "rapier"))]
-    baryx: std::sync::OnceLock<Result<baryx::BaryxCompound2d, PhysicsError2d>>,
-}
-
-impl CompoundCollider2dInner {
-    pub(crate) fn from_parts(
-        parts: &[CompoundPart2d],
-        #[cfg(feature = "rapier")] rapier: rapier2d::prelude::SharedShape,
-    ) -> Result<Self, PhysicsError2d> {
-        #[cfg(all(feature = "baryx", not(feature = "rapier")))]
-        let baryx = baryx::BaryxCompound2d::from_parts(parts)?;
-        #[cfg(feature = "rapier")]
-        let _ = parts;
-        Ok(Self {
-            #[cfg(feature = "rapier")]
-            rapier,
-            #[cfg(all(feature = "baryx", not(feature = "rapier")))]
-            baryx,
-            #[cfg(all(feature = "baryx", feature = "rapier"))]
-            baryx: std::sync::OnceLock::new(),
-        })
+        let native = BaryxShape2d::from_collider(&source)?;
+        Ok(Self::from_native(source, native))
     }
 
     #[cfg(feature = "baryx")]
+    pub(crate) fn baryx_shape(&self) -> Result<&BaryxShape2d, PhysicsError2d> {
+        self.baryx_or_init(|| BaryxShape2d::from_collider(&self.source))
+    }
+}
+
+#[cfg(feature = "baryx")]
+pub(crate) type CompoundCollider2dInner = BackendPair<(), BaryxCompound2d>;
+#[cfg(not(feature = "baryx"))]
+pub(crate) type CompoundCollider2dInner = BackendPair<()>;
+
+#[cfg(feature = "baryx")]
+impl CompoundCollider2dInner {
     pub(crate) fn baryx_compound(
         &self,
         parts: &[CompoundPart2d],
-    ) -> Result<&baryx::BaryxCompound2d, PhysicsError2d> {
-        #[cfg(not(feature = "rapier"))]
-        {
-            let _ = parts;
-            Ok(&self.baryx)
-        }
-        #[cfg(feature = "rapier")]
-        {
-            self.baryx
-                .get_or_init(|| baryx::BaryxCompound2d::from_parts(parts))
-                .as_ref()
-                .map_err(|&error| error)
-        }
+    ) -> Result<&BaryxCompound2d, PhysicsError2d> {
+        self.baryx_or_init(|| BaryxCompound2d::from_parts(parts))
     }
 }
 
@@ -200,4 +202,25 @@ impl PlatformerCharacterInner {
         let shape = PreparedShape2dInner::new(source)?;
         Ok(Self { shape })
     }
+}
+
+#[cfg(all(test, feature = "rapier", feature = "baryx"))]
+#[test]
+fn cloned_geometry_shares_the_lazy_backend_conversion() {
+    let shape = PreparedShape2dInner::new(Collider2d::circle(1.0)).unwrap();
+    let cloned = shape.clone();
+    assert!(std::ptr::eq(
+        shape.baryx_shape().unwrap(),
+        cloned.baryx_shape().unwrap()
+    ));
+    let compound = crate::CompoundCollider2d::from_parts([CompoundPart2d {
+        pose: crate::PhysicsPose2d::IDENTITY,
+        shape: Collider2d::circle(1.0),
+    }])
+    .unwrap();
+    let cloned = compound.clone();
+    assert!(std::ptr::eq(
+        compound.inner.baryx_compound(compound.parts()).unwrap(),
+        cloned.inner.baryx_compound(cloned.parts()).unwrap()
+    ));
 }
