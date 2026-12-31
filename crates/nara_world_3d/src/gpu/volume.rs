@@ -68,7 +68,7 @@ pub(crate) struct VolumeView {
     eye: [f32; 4],
     forward: [f32; 4],
     fog: [[f32; 4]; 5],
-    origin: [f32; 4],
+    previous_axis: [f32; 4],
     depth_axis: [f32; 4],
     reprojection: [f32; 4],
     temporal: [u32; 4],
@@ -91,7 +91,49 @@ pub(crate) fn rebase_previous_raster_clip(
     )
 }
 
+fn usable_projection(clip: Mat4) -> bool {
+    let scale = (clip.row(3) - clip.row(2)).truncate().length();
+    clip.is_finite() && scale.is_finite() && scale > 1e-6
+}
+#[test]
+fn degenerate_previous_plane_rejects_history() {
+    assert!(!usable_projection(Mat4::ZERO));
+    assert!(!usable_projection(Mat4::from_scale(Vec3::splat(1e-6))));
+    assert!(usable_projection(Mat4::IDENTITY));
+}
+/// The axial camera range before an oblique reflection replaces the depth row.
+#[derive(nara_ecs::Component, Clone, Copy, PartialEq)]
+pub(crate) struct CameraDepthRange {
+    pub near: f32,
+    pub far: f32,
+}
+impl CameraDepthRange {
+    pub(crate) fn along(clip: Mat4, axis: Vec3) -> Self {
+        let near = clip.row(3) - clip.row(2);
+        let far = clip.row(2);
+        let distance = |plane: nara_core::Vec4, sign: f64, fallback: f32| {
+            let slope = sign * plane.truncate().as_dvec3().dot(axis.as_dvec3());
+            if slope > 0. {
+                (-sign * f64::from(plane.w) / slope) as f32
+            } else {
+                fallback
+            }
+        };
+        Self {
+            near: distance(near, 1., 0.),
+            far: distance(far, -1., f32::INFINITY),
+        }
+    }
+}
 impl VolumeView {
+    pub(crate) fn axis(view: &RenderFeature3dView<'_>) -> Vec3 {
+        view.view
+            .mapping_3d()
+            .and_then(|m| m.world_to_view_normal_matrix())
+            .map_or(view.forward, |basis| -basis.transpose().z_axis)
+            .normalize_or_zero()
+    }
+
     pub(crate) fn origin(view: &RenderFeature3dView<'_>) -> Vec3 {
         view.raster_origin()
     }
@@ -111,7 +153,9 @@ impl VolumeView {
             origin,
             temporal.prev_origin,
         );
-        let near_normal = |clip: Mat4| (clip.row(3) - clip.row(2)).truncate();
+        let previous = temporal.prev_forward.normalize_or_zero();
+        let delta = origin.as_dvec3() - temporal.prev_origin.as_dvec3();
+        let valid = usable_projection(relative_to_prev_clip) && previous != Vec3::ZERO;
         Self {
             clip_to_relative: relative_to_clip.inverse().to_cols_array_2d(),
             relative_to_prev_clip: relative_to_prev_clip.to_cols_array_2d(),
@@ -123,26 +167,20 @@ impl VolumeView {
             ],
             scene_bounds: view.scene_color_bounds.to_array(),
             image_size: [extent.width, extent.height, 0, 0],
-            eye: view.eye.to_array(),
-            forward: view.forward.extend(0.0).to_array(),
-            fog: view.fog_uniform,
-            origin: origin.extend(0.0).to_array(),
-            depth_axis: near_normal(relative_to_clip)
-                .normalize_or_zero()
-                .extend(0.0)
+            eye: (view.eye - origin.extend(0.) * view.eye.w).to_array(),
+            forward: Self::axis(view).extend(0.).to_array(),
+            fog: super::lighting::relative_fog(view),
+            previous_axis: previous
+                .extend(previous.as_dvec3().dot(delta) as f32)
                 .to_array(),
-            reprojection: [
-                distance_cap,
-                temporal_blend,
-                near_normal(relative_to_prev_clip).length().recip(),
-                0.0,
-            ],
-            temporal: [temporal.frame_index, 0, 0, 0],
+            depth_axis: Self::axis(view).extend(0.).to_array(),
+            reprojection: [distance_cap, temporal_blend, 0., 0.],
+            temporal: [temporal.frame_index, 0, valid.into(), 0],
         }
     }
 
     pub(crate) fn with_history(mut self, valid: bool) -> Self {
-        self.temporal[1] = valid.into();
+        self.temporal[1] = u32::from(valid) & self.temporal[2];
         self
     }
 

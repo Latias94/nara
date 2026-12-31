@@ -42,9 +42,14 @@ fn apply_water_forces(
     field: Res<HydrologyField3d>,
     origin: Option<Res<WorldOriginOffset3d>>,
     mut hulls: Query<FloaterBody>,
+    mut roots: nara_scene::SpatialRoots,
 ) {
     let origin = origin.as_deref().copied().unwrap_or_default();
     for hull in &mut hulls {
+        let coords = crate::coordinates::WorldCoordResolver::new(
+            origin.accumulated_offset,
+            roots.is_exempt(hull.entity),
+        );
         let floater = hull.floater;
         let mut force = Vec3::ZERO;
         let mut torque = Vec3::ZERO;
@@ -64,7 +69,7 @@ fn apply_water_forces(
                 let weight = density / floater.sample_points.len() as f32;
                 for &local in &floater.sample_points {
                     let point = transform.transform_point3(local);
-                    let world_point = origin.local_to_world_f64(point);
+                    let world_point = coords.absolute(point);
                     let Some((surface, vertical_speed)) =
                         field.sample_with_vertical_speed(world_point)
                     else {

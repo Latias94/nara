@@ -1,25 +1,40 @@
+#[cfg(not(target_family = "wasm"))]
+use nara_render_core::gpu::{
+    PipelineTarget, ResidencyBindGroupCache, bind_group, binding, ray_tracing::scene_layout_entries,
+};
 use nara_render_core::{
     Extent2d,
-    gpu::{RenderPassContext, bind_group, binding, create_compute_pipeline, texture_layout_entry},
+    gpu::{
+        RenderPassContext, WgpuRenderError, create_compute_pipeline, ray_tracing::RtSceneSnapshot,
+    },
 };
 
-use super::{BindingCache, CameraDraw, UNIFORM_SIZE, input_layout};
-use nara_render_core::gpu::ray_tracing::{RtSceneSnapshot, scene_layout_entries};
+use super::{CameraDraw, CameraTexture, RASTER_LAYOUT, TextureBindings};
 
 pub(super) struct SsrKernel {
     pipeline: wgpu::ComputePipeline,
-    pipeline_rt: Option<wgpu::ComputePipeline>,
-    scenes: BindingCache<wgpu::Buffer, wgpu::BindGroup>,
     layout: wgpu::BindGroupLayout,
-    bindings: BindingCache<[wgpu::TextureView; 7], wgpu::BindGroup>,
+    bindings: TextureBindings,
+    #[cfg(not(target_family = "wasm"))]
+    hardware: Option<Hardware>,
 }
 
-pub(super) fn ssr_layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
-    let mut entries = input_layout(wgpu::ShaderStages::COMPUTE).to_vec();
-    let mut history = texture_layout_entry(7);
-    history.visibility = wgpu::ShaderStages::COMPUTE;
-    entries.push(history);
-    entries.push(wgpu::BindGroupLayoutEntry {
+#[cfg(not(target_family = "wasm"))]
+struct Hardware {
+    pipeline: wgpu::ComputePipeline,
+    layout: wgpu::BindGroupLayout,
+    scenes: ResidencyBindGroupCache<(wgpu::Buffer, Vec<()>)>,
+}
+
+pub(super) fn ssr_layout_entries() -> [wgpu::BindGroupLayoutEntry; 9] {
+    let mut entries = [RASTER_LAYOUT[0]; 9];
+    for (slot, entry) in entries.iter_mut().zip(RASTER_LAYOUT) {
+        *slot = wgpu::BindGroupLayoutEntry {
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ..entry
+        };
+    }
+    entries[8] = wgpu::BindGroupLayoutEntry {
         binding: 8,
         visibility: wgpu::ShaderStages::COMPUTE,
         ty: wgpu::BindingType::StorageTexture {
@@ -28,7 +43,7 @@ pub(super) fn ssr_layout_entries() -> Vec<wgpu::BindGroupLayoutEntry> {
             view_dimension: wgpu::TextureViewDimension::D2,
         },
         count: None,
-    });
+    };
     entries
 }
 
@@ -61,23 +76,51 @@ fn pipeline(
     )
 }
 
-fn hybrid(
-    context: &RenderPassContext<'_>,
-    inputs: &wgpu::BindGroupLayout,
-) -> wgpu::ComputePipeline {
-    let scene = context
-        .device
-        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("nara_ssr_rt_scene"),
-            entries: &scene_layout_entries(),
-        });
-    pipeline(
-        context.device,
-        context.pipeline_cache(),
-        "nara_ssr_rt",
-        crate::builtin::SSR_RT(),
-        &[Some(inputs), Some(&scene)],
-    )
+#[cfg(not(target_family = "wasm"))]
+impl Hardware {
+    fn new(context: &RenderPassContext<'_>, inputs: &wgpu::BindGroupLayout) -> Self {
+        let layout = context
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("nara_ssr_rt_scene"),
+                entries: &scene_layout_entries(),
+            });
+        let pipeline = pipeline(
+            context.device,
+            context.pipeline_cache(),
+            "nara_ssr_rt",
+            crate::builtin::SSR_RT(),
+            &[Some(inputs), Some(&layout)],
+        );
+        // TLAS slots expose no residency token. Only share a scene within this recording.
+        Self {
+            pipeline,
+            layout,
+            scenes: ResidencyBindGroupCache::new(1, 0),
+        }
+    }
+
+    fn group(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        scene: &RtSceneSnapshot,
+    ) -> wgpu::BindGroup {
+        // Each builder slot pairs its TLAS with a unique metadata buffer. Keep no Arc or Weak
+        // to the snapshot, so the builder can recover exclusive access after submission.
+        self.scenes
+            .get_or_create_borrowed(&scene.meta_buffer, &[], [], || {
+                context.record_post_process_bind_group_creation();
+                bind_group(
+                    context.device,
+                    "nara_ssr_rt_scene",
+                    &self.layout,
+                    &[
+                        binding(0, scene.tlas.as_binding()),
+                        binding(1, scene.meta_buffer.as_entire_binding()),
+                    ],
+                )
+            })
+    }
 }
 
 impl SsrKernel {
@@ -95,109 +138,106 @@ impl SsrKernel {
         );
         Self {
             pipeline,
-            pipeline_rt: None,
-            scenes: BindingCache::default(),
             layout,
-            bindings: BindingCache::default(),
+            bindings: TextureBindings::default(),
+            #[cfg(not(target_family = "wasm"))]
+            hardware: None,
         }
     }
 
-    pub(super) fn begin_frame(&mut self, frame: u64) {
-        self.bindings.prune(frame);
-        self.scenes.prune(frame);
+    pub(super) fn begin_frame(&mut self) {
+        self.bindings.begin_frame();
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(hardware) = &mut self.hardware {
+            hardware.scenes.begin_frame();
+        }
     }
-    pub(super) fn clear_bindings(&mut self) {
+
+    pub(super) fn abort_frame(&mut self) {
         self.bindings.clear();
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(hardware) = &mut self.hardware {
+            hardware.scenes.clear();
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn select(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        scene: Option<&RtSceneSnapshot>,
+    ) -> (&wgpu::ComputePipeline, Option<wgpu::BindGroup>) {
+        let Some(scene) = scene.filter(|scene| {
+            scene.epoch == context.epoch
+                && scene.instance_count > 0
+                && context.gpu_context().supports_inline_ray_query()
+        }) else {
+            if let Some(hardware) = &mut self.hardware {
+                hardware.scenes.clear();
+            }
+            return (&self.pipeline, None);
+        };
+        if self.hardware.is_none()
+            && PipelineTarget::admit_compute(
+                context.gpu_context(),
+                "nara_ssr_rt",
+                &[&ssr_layout_entries(), &scene_layout_entries()],
+                crate::builtin::SSR_RT_CS_SSR_WORKGROUP_SIZE,
+                16,
+            )
+            .is_err()
+        {
+            return (&self.pipeline, None);
+        }
+        let hardware = self
+            .hardware
+            .get_or_insert_with(|| Hardware::new(context, &self.layout));
+        let group = hardware.group(context, scene);
+        (&hardware.pipeline, Some(group))
     }
 }
 
 impl CameraDraw<'_> {
+    /// Returns whether this dispatch actually used inline ray queries.
     pub(in crate::camera) fn dispatch_ssr(
         &mut self,
         context: &mut RenderPassContext<'_>,
         extent: Extent2d,
         scene: Option<&RtSceneSnapshot>,
-        textures: [&wgpu::TextureView; 7],
-    ) -> Result<(), nara_render_core::gpu::WgpuRenderError> {
-        use wgpu::BindingResource::{Buffer, Sampler, TextureView};
+        textures: [CameraTexture<'_>; 7],
+    ) -> Result<bool, WgpuRenderError> {
         let device = &mut *self.device;
-        let ssr = device.ssr.as_mut().expect("SSR compute kernel");
-        let group =
-            ssr.bindings
-                .get_or_create(&textures.map(Clone::clone), self.frame, || {
-                    context.record_post_process_bind_group_creation();
-                    let mut entries = Vec::with_capacity(9);
-                    entries.extend([
-                        binding(
-                            0,
-                            Buffer(wgpu::BufferBinding {
-                                buffer: device.uniforms.buffer().expect("uploaded camera uniform"),
-                                offset: 0,
-                                size: UNIFORM_SIZE,
-                            }),
-                        ),
-                        binding(1, TextureView(textures[0])),
-                        binding(2, Sampler(&device.sampler)),
-                    ]);
-                    entries.extend(
-                        textures[1..].iter().enumerate().map(|(index, texture)| {
-                            binding(3 + index as u32, TextureView(texture))
-                        }),
-                    );
-                    bind_group(context.device, "nara_ssr", &ssr.layout, &entries)
-                });
-        let (pipeline, scene_group, [x, y, _]) = if let Some(scene) = scene {
-            if ssr.pipeline_rt.is_none() {
-                nara_render_core::gpu::PipelineTarget::admit_compute(
-                    context.gpu_context(),
-                    "nara_ssr_rt",
-                    &[&ssr_layout_entries(), &scene_layout_entries()],
-                    crate::builtin::SSR_RT_CS_SSR_WORKGROUP_SIZE,
-                    16,
-                )?;
-            }
-            let pipeline = ssr
-                .pipeline_rt
-                .get_or_insert_with(|| hybrid(context, &ssr.layout));
-            // Each builder slot pairs its TLAS with one metadata buffer.
-            let group = ssr
-                .scenes
-                .get_or_create(&scene.meta_buffer, self.frame, || {
-                    context.record_post_process_bind_group_creation();
-                    bind_group(
-                        context.device,
-                        "nara_ssr_rt_scene",
-                        &pipeline.get_bind_group_layout(1),
-                        &[
-                            binding(0, scene.tlas.as_binding()),
-                            binding(1, scene.meta_buffer.as_entire_binding()),
-                        ],
-                    )
-                });
-            (
-                &*pipeline,
-                Some(group),
-                crate::builtin::SSR_RT_CS_SSR_WORKGROUP_SIZE,
-            )
-        } else {
-            ssr.scenes.clear();
-            (
-                &ssr.pipeline,
-                None,
-                crate::builtin::SSR_CS_SSR_WORKGROUP_SIZE,
-            )
+        let ssr = device
+            .ssr
+            .as_mut()
+            .ok_or(WgpuRenderError::InvalidTarget("missing SSR compute kernel"))?;
+        let group = self.uniform.group(
+            context,
+            &mut ssr.bindings,
+            "nara_ssr",
+            &ssr.layout,
+            &device.sampler,
+            &textures,
+        );
+        #[cfg(not(target_family = "wasm"))]
+        let (pipeline, scene_group) = ssr.select(context, scene);
+        #[cfg(target_family = "wasm")]
+        let (pipeline, scene_group) = {
+            let _ = scene;
+            (&ssr.pipeline, None::<wgpu::BindGroup>)
         };
+        let [x, y, _] = crate::builtin::SSR_CS_SSR_WORKGROUP_SIZE;
         context.insert_debug_marker("3d.ssr.trace");
         let mut pass = context.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("nara_ssr"),
             timestamp_writes: None,
         });
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, group, &[self.dynamic_offset]);
-        if let Some(scene) = scene_group {
+        pass.set_bind_group(0, &group, &[self.uniform.dynamic_offset]);
+        if let Some(scene) = &scene_group {
             pass.set_bind_group(1, scene, &[]);
         }
         pass.dispatch_workgroups(extent.width.div_ceil(x), extent.height.div_ceil(y), 1);
-        Ok(())
+        Ok(scene_group.is_some())
     }
 }

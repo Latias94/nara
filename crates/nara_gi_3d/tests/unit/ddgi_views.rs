@@ -54,7 +54,7 @@ fn camera_debug_flags_use_aligned_existing_uniform_lanes() {
         let settings = ViewSettings {
             mode,
             volume: DdgiVolume3d::default(),
-            layers: RenderLayers::default(),
+            visibility: ViewVisibility::default(),
             environment: Environment::default(),
         };
         let active = settings.resolve_settings(true);
@@ -102,8 +102,12 @@ fn ddgi_retires_replaced_and_empty_view_sets_on_commit() {
     let states = Layout::pair(DdgiVolume3d::default())
         .map(|layout| State::advance(layout, [0.0; 3], Vec3::ZERO, Vec3::ZERO, None, 0.9).0);
     let mut feature = DiffuseProbes::default();
+    let status = DdgiRuntimeStatus::default();
+    world.insert_resource(status.clone());
+    let backend = DdgiTracingBackend::ScreenAndProxyFallback { reason: "test" };
     let mut settle = |frame: &RenderFramePacket, complete: bool, submitted: bool| {
         feature.begin_frame_extraction(&world, &[frame], complete);
+        feature.extract(&world, &[frame]);
         let stamp = frame.presentation_stamp();
         for view in frame.views() {
             feature.committed.prepare(
@@ -111,7 +115,14 @@ fn ddgi_retires_replaced_and_empty_view_sets_on_commit() {
                 stamp,
                 |_| false,
                 || Committed {
-                    hardware: false,
+                    backend: if submitted {
+                        backend
+                    } else {
+                        DdgiTracingBackend::HardwareRayQuery {
+                            instance_count: 1,
+                            blas_count: 1,
+                        }
+                    },
                     mode: GiDebugViewMode::Off,
                     camera,
                     stamp,
@@ -126,6 +137,7 @@ fn ddgi_retires_replaced_and_empty_view_sets_on_commit() {
             feature.finish_frame_extraction(submitted);
             feature.finish_target(frame, submitted);
         }
+        assert_eq!(status.backend(), Some(backend));
         feature.committed.keys().copied().collect::<Vec<_>>()
     };
     assert_eq!(
@@ -159,7 +171,7 @@ fn low_tier_fill_respects_visible_authored_lightmap_bindings() {
     let camera = world.spawn_empty().id();
     let receiver = world.spawn(Lightmap3dSource::default()).id();
     let fill = |world: &nara_ecs::World| {
-        super::Environment::capture(world, camera, RenderLayers::DEFAULT)
+        super::Environment::capture(world, camera, &RenderLayers::DEFAULT.into())
             .pack(nara_core::Vec3::ZERO, [0.; 3], nara_core::Vec3::ZERO)
             .info[2]
     };
@@ -215,5 +227,144 @@ fn offset_dispatch_preserves_global_lighting_coordinates() {
         include_str!("../../shaders/gi/sscs_rt.wesl"),
     ] {
         assert!(source.contains("viewport.xy + id.xy") && source.contains("id.xy >= viewport.zw"));
+    }
+}
+
+#[test]
+fn lighting_sanitizes_each_channel_before_upload() {
+    assert_eq!(radiance(Vec3::new(f32::NAN, 1., -1.)), Vec3::Y);
+    assert_eq!(
+        radiance(Vec3::new(f32::INFINITY, f32::NEG_INFINITY, f32::MAX)),
+        Vec3::Z * nara_core::MAX_HALF_FLOAT
+    );
+}
+
+#[test]
+fn probe_tile_scratch_matches_sanitized_oct_limit() {
+    use wgpu::naga::{self, AddressSpace, ArraySize, TypeInner};
+    let volume = DdgiVolume3d {
+        irradiance_oct_size: u32::MAX,
+        distance_oct_size: u32::MAX,
+        ..Default::default()
+    }
+    .sanitized();
+    assert_eq!(
+        [volume.irradiance_oct_size, volume.distance_oct_size],
+        [MAX_OCT_SIZE; 2]
+    );
+    for source in [
+        shader::DDGI_UPDATE(),
+        #[cfg(not(target_family = "wasm"))]
+        shader::DDGI_UPDATE_RT(),
+    ] {
+        let module = naga::front::wgsl::parse_str(source).unwrap();
+        let scratch = module
+            .global_variables
+            .iter()
+            .map(|(_, v)| v)
+            .find(|v| v.name.as_deref() == Some("tile_scratch"))
+            .unwrap();
+        assert_eq!(scratch.space, AddressSpace::WorkGroup);
+        let TypeInner::Array {
+            size: ArraySize::Constant(count),
+            stride,
+            ..
+        } = module.types[scratch.ty].inner
+        else {
+            panic!("expected fixed tile scratch")
+        };
+        assert_eq!(stride, 16);
+        assert_eq!(count.get(), MAX_OCT_SIZE.pow(2));
+    }
+}
+
+#[test]
+fn matching_entity_bits_in_another_world_cannot_reuse_probe_history() {
+    let mut a = World::new();
+    let mut b = World::new();
+    let camera = a.spawn(Camera::pbr_3d()).id();
+    assert_eq!(camera, b.spawn(Camera::pbr_3d()).id());
+    let mut feature = DiffuseProbes::default();
+    feature.begin_frame_extraction(&a, &[], false);
+    let stamp = RenderPresentationStamp {
+        source_generation: RenderFrameSourceGeneration::try_acquire().unwrap(),
+        frame_index: 1,
+        submission_id: None,
+    };
+    let key = (
+        RenderTarget::PrimaryWindow,
+        RenderViewId::try_acquire().unwrap(),
+    );
+    feature.committed.prepare(
+        key,
+        stamp,
+        |_| false,
+        || Committed {
+            backend: DdgiTracingBackend::ScreenAndProxyFallback { reason: "test" },
+            mode: GiDebugViewMode::Off,
+            camera,
+            stamp,
+            states: Layout::pair(DdgiVolume3d::default())
+                .map(|layout| State::advance(layout, [0.; 3], Vec3::ZERO, Vec3::ZERO, None, 0.9).0),
+        },
+    );
+    feature.committed.finish(key, stamp, true);
+    feature.finish_frame_extraction(true);
+    assert_eq!(feature.committed.len(), 1);
+    feature.begin_frame_extraction(&b, &[], false);
+    assert!(feature.committed.is_empty());
+}
+
+#[test]
+fn scene_bounce_rejects_ten_centimeters_in_both_projections() {
+    let viewport = ViewportRect::new(0, 0, 800, 600).unwrap();
+    for camera in [
+        CameraProjection::Perspective {
+            fov_y: 1.,
+            near: 0.1,
+            far: None,
+        },
+        CameraProjection::Orthographic {
+            zoom: 1.,
+            height: 8.,
+            near: 0.1,
+            far: 1000.,
+        },
+    ] {
+        let projection = camera
+            .view_mapping(Mat4::IDENTITY, viewport)
+            .unwrap()
+            .view_to_clip_matrix()
+            .unwrap();
+        let row_z = projection.row(2).truncate();
+        let row_w = projection.row(3).truncate();
+        for distance in [1., 10., 100.] {
+            let depth = projection.project_point3(-Vec3::Z * distance).z;
+            let scale = (row_z - depth * row_w).length();
+            for (gap, accepted) in [(0., true), (0.04, true), (0.1, false), (-0.1, false)] {
+                let clip = projection * (-Vec3::Z * (distance + gap)).extend(1.);
+                for shader in [
+                    shader::DDGI_UPDATE(),
+                    #[cfg(not(target_family = "wasm"))]
+                    shader::DDGI_UPDATE_RT(),
+                ] {
+                    let comparison = shader
+                        .split_once("fn depth_matches(")
+                        .unwrap()
+                        .1
+                        .split_once("scale > 0.0 && ")
+                        .unwrap()
+                        .1
+                        .split_once(';')
+                        .unwrap()
+                        .0;
+                    let check = format!(
+                        "const depth = {depth:?}f; const scale = {scale:?}f; const clip = vec4f(0.,0.,{:?},{:?}); const_assert (({comparison}) == {accepted});",
+                        clip.z, clip.w
+                    );
+                    wgpu::naga::front::wgsl::parse_str(&check).unwrap();
+                }
+            }
+        }
     }
 }

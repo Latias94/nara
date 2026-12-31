@@ -2585,6 +2585,17 @@ fn first_event_queue_aborts_but_published_shared_stream_survives() {
     assert!(queue.settle(Some(other), false));
     assert!(!queue.settle(Some(first), false));
     assert!(!fresh().settle(None, false));
+    let mut published = fresh();
+    assert!(published.settle(Some(first), true));
+    published.generation = 17;
+    let mut replacement = fresh();
+    replacement.previous = Some(Box::new(published));
+    assert!(replacement.settle(Some(other), false));
+    assert!(replacement.previous.is_some());
+    assert!(replacement.settle(Some(first), false));
+    assert_eq!(replacement.generation, 17);
+    assert!(replacement.previous.is_none());
+    assert!(replacement.writable_by(other));
     let mut shared = fresh();
     shared.owner = Some(first);
     shared.stepped = true;
@@ -2713,6 +2724,7 @@ fn additive_pipeline_runs_survive_camera_distance_reversal() {
             .into_iter()
             .enumerate()
             .map(|(extraction, x)| DrawOrder {
+                is_particle: true,
                 alpha: false,
                 extraction,
                 entity: extraction as u64,
@@ -2828,7 +2840,7 @@ fn gpu_particles_shrinking_pool_recovers_on_the_next_admission() {
     w.get_mut::<GpuParticleEmitter3d>(scene.bounce)
         .unwrap()
         .collision_camera = None;
-    for index in 0..3 {
+    for index in 0..4 {
         if index == 1 {
             scene
                 .app
@@ -2838,11 +2850,24 @@ fn gpu_particles_shrinking_pool_recovers_on_the_next_admission() {
                 .unwrap()
                 .max_particles = 8192;
         }
+        // Recovery must not replay the old one-shot. Only the explicit burst may draw again.
+        if index == 3 {
+            scene
+                .app
+                .world_mut()
+                .unwrap()
+                .get_mut::<GpuParticlePlayback>(scene.bounce)
+                .unwrap()
+                .burst(1);
+        }
         let frame = scene.frame(index, false);
         let out = renderer
             .render_frame(scene.app.world(), &frame, &[])
             .unwrap();
-        assert_eq!(red_particle_at(&gpu, &out, scene.images[0], 16), index != 1);
+        assert_eq!(
+            red_particle_at(&gpu, &out, scene.images[0], 16),
+            matches!(index, 0 | 3)
+        );
         drop(out);
         renderer.poll_gpu().unwrap();
     }
@@ -2889,10 +2914,30 @@ impl RenderFeature3d for Probe {
     }
 }
 
+fn noop_context(limits: wgpu::Limits) -> GpuContext {
+    use nara_render_core::gpu::{GpuDeviceRequirements, GpuShaderContract};
+    let mut instance = wgpu::InstanceDescriptor::new_without_display_handle();
+    instance.backends = wgpu::Backends::NOOP;
+    instance.backend_options.noop = wgpu::NoopBackendOptions {
+        enable: true,
+        limits: Some(limits.clone()),
+        features: Some(wgpu::Features::empty()),
+        ..Default::default()
+    };
+    GpuContext::request_with_requirements(
+        wgpu::Instance::new(instance),
+        None,
+        GpuDeviceRequirements {
+            contract: GpuShaderContract::Restricted,
+            required_limits: limits,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
 #[test]
 fn visible_set_rejection_leaves_base_fields_and_budget_untouched() {
-    use nara_render_core::gpu::{GpuDeviceRequirements, GpuShaderContract};
-
     for (max_bindings_per_bind_group, rejected) in
         [(26, "cs_trail_rank"), (28, "unlit GPU particles")]
     {
@@ -2900,24 +2945,7 @@ fn visible_set_rejection_leaves_base_fields_and_budget_untouched() {
             max_bindings_per_bind_group,
             ..Default::default()
         };
-        let mut instance = wgpu::InstanceDescriptor::new_without_display_handle();
-        instance.backends = wgpu::Backends::NOOP;
-        instance.backend_options.noop = wgpu::NoopBackendOptions {
-            enable: true,
-            limits: Some(limits.clone()),
-            features: Some(wgpu::Features::empty()),
-            ..Default::default()
-        };
-        let gpu = GpuContext::request_with_requirements(
-            wgpu::Instance::new(instance),
-            None,
-            GpuDeviceRequirements {
-                contract: GpuShaderContract::Restricted,
-                required_limits: limits,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let gpu = noop_context(limits);
         assert_eq!(
             gpu.device().limits().max_bindings_per_bind_group,
             max_bindings_per_bind_group
@@ -2985,73 +3013,285 @@ fn visible_set_rejection_leaves_base_fields_and_budget_untouched() {
     }
 }
 
-mod gpu_particles_budget {
+struct Harness {
+    gpu: GpuContext,
+    renderer: Renderer,
+    probe: Probe,
+    frame: u64,
+}
+impl Harness {
+    fn new() -> Self {
+        Self::with_device(vulkan_without_bc())
+    }
+    fn noop() -> Self {
+        let gpu = noop_context(wgpu::Limits::default());
+        Self::with_device(gpu)
+    }
+    fn with_device(gpu: GpuContext) -> Self {
+        let probe = Probe::default();
+        let mut pass = nara_render_3d::Gpu3dPass::default();
+        pass.register_feature(probe.clone());
+        let mut renderer = Renderer::new(gpu.clone());
+        renderer
+            .passes_mut()
+            .register_view_pass(nara_render_core::ViewPipelineId::RENDER_3D, pass)
+            .unwrap();
+        Self {
+            gpu,
+            renderer,
+            probe,
+            frame: 0,
+        }
+    }
+    fn draw(&mut self, scene: &mut BounceScene, limit: u64) -> usize {
+        scene
+            .app
+            .world_mut()
+            .unwrap()
+            .insert_resource(RenderMemoryBudget {
+                vfx_gpu_budget_bytes: Some(limit),
+                vfx_hidden_pool_budget_bytes: Some(4 << 20),
+                ..RenderMemoryBudget::desktop()
+            });
+        let frame = scene.frame(self.frame, false);
+        self.frame += 1;
+        self.renderer
+            .render_frame(scene.app.world(), &frame, &[])
+            .unwrap();
+        self.probe.0.lock().unwrap().draws.len()
+    }
+    fn drain(&mut self) {
+        self.gpu
+            .device()
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        self.renderer.poll_gpu().unwrap();
+    }
+    fn inspect<T>(&self, read: impl FnOnce(&DeviceParticles) -> T) -> T {
+        read(self.probe.0.lock().unwrap().gpu.as_ref().unwrap())
+    }
+}
+
+fn single() -> BounceScene {
+    let mut scene = BounceScene::new(MsaaSamples::Off, Vec3::ZERO);
+    let world = scene.app.world_mut().unwrap();
+    world.despawn(scene.wall);
+    world.despawn(scene.through);
+    world
+        .get_mut::<GpuParticleEmitter3d>(scene.bounce)
+        .unwrap()
+        .collision_camera = None;
+    scene
+}
+
+mod noop_budget {
     use super::*;
 
-    struct Harness {
-        gpu: GpuContext,
-        renderer: Renderer,
-        probe: Probe,
-        frame: u64,
+    fn small_scene() -> BounceScene {
+        let mut scene = single();
+        scene
+            .app
+            .world_mut()
+            .unwrap()
+            .get_mut::<GpuParticleEmitter3d>(scene.bounce)
+            .unwrap()
+            .max_particles = 32;
+        scene.images = scene
+            .images
+            .map(|image| image.with_post_process_mode(nara_render_core::PostProcessMode::Disabled));
+        scene
     }
-    impl Harness {
-        fn new() -> Self {
-            let gpu = vulkan_without_bc();
-            let probe = Probe::default();
-            let mut pass = nara_render_3d::Gpu3dPass::default();
-            pass.register_feature(probe.clone());
-            let mut renderer = Renderer::new(gpu.clone());
-            renderer
-                .passes_mut()
-                .register_view_pass(nara_render_core::ViewPipelineId::RENDER_3D, pass)
-                .unwrap();
-            Self {
-                gpu,
-                renderer,
-                probe,
-                frame: 0,
-            }
-        }
-        fn draw(&mut self, scene: &mut BounceScene, limit: u64) -> usize {
+    #[test]
+    fn particle_mask_demand_tracks_reactive_layers_without_suppressing_color() {
+        let mut scene = small_scene();
+        let mut replay = crate::gpu::vfx::ReactiveReplay::default();
+        let mut particles = GpuParticles::with_replay(&replay);
+        assert!(Arc::ptr_eq(&particles.masks, &replay.particles));
+        assert!(
+            !particles
+                .descriptor()
+                .flags
+                .contains(nara_render_3d::FeatureFlags::WRITE_REACTIVE_MASK)
+        );
+        for (frame, reactive) in [false, true, false].into_iter().enumerate() {
             scene
                 .app
                 .world_mut()
                 .unwrap()
-                .insert_resource(RenderMemoryBudget {
-                    vfx_gpu_budget_bytes: Some(limit),
-                    vfx_hidden_pool_budget_bytes: Some(4 << 20),
-                    ..RenderMemoryBudget::desktop()
-                });
-            let frame = scene.frame(self.frame, false);
-            self.frame += 1;
-            self.renderer
-                .render_frame(scene.app.world(), &frame, &[])
-                .unwrap();
-            self.probe.0.lock().unwrap().draws.len()
-        }
-        fn drain(&mut self) {
-            self.gpu
-                .device()
-                .poll(wgpu::PollType::wait_indefinitely())
-                .unwrap();
-            self.renderer.poll_gpu().unwrap();
-        }
-        fn inspect<T>(&self, read: impl FnOnce(&DeviceParticles) -> T) -> T {
-            read(self.probe.0.lock().unwrap().gpu.as_ref().unwrap())
+                .entity_mut(scene.bounce)
+                .insert((
+                    RenderLayers::layer(1),
+                    crate::VfxLighting3d {
+                        lit: false,
+                        reactive,
+                    },
+                ));
+            let batch = scene.frame(frame as u64, false);
+            let frames: Vec<_> = batch.packets().iter().collect();
+            replay.extract(scene.app.world(), &frames);
+            particles.extract(scene.app.world(), &frames);
+            let views = scene.views.as_slice();
+            assert!(particles.is_active_for_view(&views[0]));
+            assert_eq!(replay.is_active_for_view(&views[0]), reactive);
+            assert!(!replay.is_active_for_view(&views[1]));
         }
     }
 
-    fn single() -> BounceScene {
-        let mut scene = BounceScene::new(MsaaSamples::Off, Vec3::ZERO);
-        let world = scene.app.world_mut().unwrap();
-        world.despawn(scene.wall);
-        world.despawn(scene.through);
-        world
-            .get_mut::<GpuParticleEmitter3d>(scene.bounce)
-            .unwrap()
-            .collision_camera = None;
+    #[test]
+    fn degraded_pools_count_each_emitter_once_across_targets() {
+        let mut harness = Harness::noop();
+        let mut scene = small_scene();
+        let diagnostics = crate::VfxBudgetDiagnostics::default();
         scene
+            .app
+            .world_mut()
+            .unwrap()
+            .insert_resource(diagnostics.clone());
+        assert_eq!(harness.draw(&mut scene, 0), 0);
+        assert_eq!(diagnostics.degraded_particle_pools(), 1);
+        assert_eq!(harness.draw(&mut scene, 4 << 20), 1);
+        assert_eq!(diagnostics.degraded_particle_pools(), 0);
     }
+
+    #[test]
+    fn queue_growth_retries_after_peak_without_replaying_the_burst() {
+        let mut harness = Harness::noop();
+        let mut scene = small_scene();
+        assert_eq!(harness.draw(&mut scene, 4 << 20), 1);
+        harness.drain();
+        let cap = harness
+            .inspect(|gpu| gpu.budget.used() - EventQueue::bytes(0) + EventQueue::bytes(4096));
+        scene
+            .app
+            .world_mut()
+            .unwrap()
+            .entity_mut(scene.bounce)
+            .insert(crate::ParticleInteractions3d {
+                sub_emitters: vec![crate::SubEmitterRule3d {
+                    trigger: crate::SubEmitterTrigger3d::OnDeath,
+                    emitter: 0,
+                    spawn_count: 1,
+                    cooldown: 0.,
+                }],
+                ..Default::default()
+            });
+        harness.draw(&mut scene, cap);
+        harness.drain();
+        assert_eq!(harness.draw(&mut scene, cap), 1);
+        harness.inspect(|gpu| {
+            assert_eq!(gpu.events[&scene.bounce].capacity, 4096);
+            assert_eq!(gpu.budget.used(), cap);
+        });
+        harness.drain();
+        let mut state = harness.probe.0.lock().unwrap();
+        state.clear_caches();
+        let world = scene.app.world();
+        let generation = world
+            .get::<GpuParticlePlayback>(scene.bounce)
+            .unwrap()
+            .generation(GpuParticleDimension::ThreeD);
+        assert_eq!(
+            state.cursors.baseline(world.id(), scene.bounce, generation),
+            1
+        );
+    }
+    #[test]
+    fn removed_sdf_releases_samples_without_visible_emitters() {
+        let mut harness = Harness::noop();
+        let mut scene = small_scene();
+        let samples: Arc<[u16]> = vec![0; 8].into();
+        scene
+            .app
+            .world_mut()
+            .unwrap()
+            .insert_resource(StaticSdfVolume3d {
+                dimensions: [2; 3],
+                samples: samples.clone(),
+                world_to_uv: Mat4::IDENTITY,
+            });
+        assert_eq!(harness.draw(&mut scene, 4 << 20), 1);
+        harness.drain();
+        assert!(Arc::strong_count(&samples) > 1);
+        let world = scene.app.world_mut().unwrap();
+        world.despawn(scene.bounce);
+        world.remove_resource::<StaticSdfVolume3d>();
+        harness.draw(&mut scene, 4 << 20);
+        harness.drain();
+        assert_eq!(Arc::strong_count(&samples), 1);
+        harness.inspect(|gpu| assert!(gpu.fields.as_ref().is_none_or(|f| f.sdf().is_none())));
+    }
+    #[test]
+    fn optional_trails_leave_room_for_the_second_views_uniform() {
+        let mut harness = Harness::noop();
+        let mut scene = small_scene();
+        let world = scene.app.world_mut().unwrap();
+        world.entity_mut(scene.bounce).insert((
+            crate::GpuParticleTrail3d {
+                max_trails: 1,
+                samples_per_trail: 2,
+                ..Default::default()
+            },
+            crate::VfxLighting3d {
+                lit: false,
+                reactive: true,
+            },
+        ));
+        let cap = interactions::FieldsGpu::MIN_BYTES
+            + EmitterGpu::storage_bytes(32).unwrap()
+            + EventQueue::bytes(0)
+            + 2 * size_of::<Params>() as u64;
+        for _ in 0..2 {
+            assert_eq!(harness.draw(&mut scene, cap), 1);
+            harness.drain();
+            let state = harness.probe.0.lock().unwrap();
+            let gpu = state.gpu.as_ref().unwrap();
+            assert_eq!(gpu.budget.used(), cap);
+            assert!(gpu.emitters[&scene.bounce].trail.is_none());
+            assert_eq!(state.masks.len(), 2);
+            assert!(state.degraded.contains(&scene.bounce));
+        }
+    }
+
+    #[test]
+    fn tight_collision_budget_keeps_base_draws_and_distinct_mask_views() {
+        let mut harness = Harness::noop();
+        let mut scene = small_scene();
+        let w = scene.app.world_mut().unwrap();
+        w.get_mut::<GpuParticleEmitter3d>(scene.bounce)
+            .unwrap()
+            .collision_camera = Some(scene.views.as_slice()[0].camera_entity);
+        w.entity_mut(scene.bounce).insert(crate::VfxLighting3d {
+            lit: false,
+            reactive: true,
+        });
+        assert_eq!(harness.draw(&mut scene, 4 << 20), 1);
+        harness.drain();
+        let cap = harness.inspect(|gpu| {
+            assert!(gpu.collision.resident_bytes() > 0);
+            gpu.budget.used()
+        });
+        for _ in 0..2 {
+            assert_eq!(harness.draw(&mut scene, cap), 1);
+            harness.drain();
+            let state = harness.probe.0.lock().unwrap();
+            assert_eq!(state.masks.len(), 2);
+            for view in scene.views.as_slice() {
+                assert_eq!(state.masks.count(&view.id), 1);
+            }
+            let gpu = state.gpu.as_ref().unwrap();
+            assert!(gpu.budget.used() <= cap);
+            assert!(
+                gpu.emitters[&scene.bounce]
+                    .views
+                    .values()
+                    .all(|v| v.collision_uniform.is_none())
+            );
+        }
+    }
+}
+
+mod gpu_particles_budget {
+    use super::*;
 
     #[test]
     #[ignore = "requires a native Vulkan adapter"]
@@ -3244,12 +3484,18 @@ mod gpu_particles_budget {
             .insert(GpuParticleMesh3d(nara_asset::AssetSlot::inline(Arc::new(
                 mesh,
             ))));
-        assert_eq!(harness.draw(&mut scene, 1 << 20), 0);
+        assert_eq!(harness.draw(&mut scene, 1 << 20), 1);
+        {
+            let state = harness.probe.0.lock().unwrap();
+            assert!(state.draws[0].mesh.is_none());
+            assert!(state.degraded.contains(&scene.bounce));
+        }
         harness.inspect(|gpu| {
             assert!(gpu.compact_indices.is_empty());
             assert!(gpu.budget.used() <= 1 << 20);
         });
         assert_eq!(harness.draw(&mut scene, 2 << 20), 1);
+        assert!(harness.probe.0.lock().unwrap().draws[0].mesh.is_some());
         harness.inspect(|gpu| {
             assert_eq!(gpu.compact_indices.len(), 1);
             assert!((1_200_000..=2 << 20).contains(&gpu.budget.used()));
@@ -3356,4 +3602,79 @@ fn restricted_storage_rejects_large_emitter_before_allocation() {
         ));
         assert!(EmitterGpu::checked_storage_sizes(8192, &limits).is_ok());
     }
+}
+
+#[test]
+fn emission_consumption_survives_eviction_abort_and_cache_reset() {
+    let mut particles = GpuParticles::default();
+    let mut world = World::new();
+    let e = world.spawn_empty().id();
+    let id = world.id();
+    let generation = Arc::new(());
+    let births = |state: &GpuParticles, total: u32| {
+        total.wrapping_sub(state.cursors.baseline(id, e, &generation))
+    };
+    assert_eq!(births(&particles, 100), 100);
+    particles
+        .cursors
+        .commit(id, e, &generation, 100, SimulationCommit::Noop);
+    assert_eq!(births(&particles, 104), 104);
+    particles
+        .cursors
+        .commit(id, e, &generation, 104, SimulationCommit::Step);
+    particles.clear_caches();
+    assert_eq!(births(&particles, 104), 0);
+    assert_eq!(births(&particles, 113), 9);
+    assert_eq!(
+        particles
+            .cursors
+            .baseline(World::new().id(), e, &generation),
+        0
+    );
+    let restart = Arc::new(());
+    assert_eq!(particles.cursors.baseline(id, e, &restart), 0);
+    particles
+        .cursors
+        .commit(id, e, &restart, 100, SimulationCommit::ResetAndStep);
+    assert_eq!(particles.cursors.baseline(id, e, &restart), 100);
+}
+
+#[test]
+fn shared_queue_excludes_foreign_writers_and_retires_only_on_commit() {
+    let owner = RenderTarget::PrimaryWindow;
+    let other = RenderTarget::Image(RenderImage2d::allocate_handle().unwrap());
+    let buffers = std::array::from_fn(|_| {
+        PoolBuffer(ResidentBuffer::new(LABEL, wgpu::BufferUsages::STORAGE).unwrap())
+    });
+    let mut queue = EventQueue::unpublished(buffers, 0, owner);
+    assert!(!queue.writable_by(other));
+    assert!(queue.settle(Some(owner), true));
+    queue.owner = Some(owner);
+    assert!(!queue.writable_by(other));
+    assert!(queue.writable_by(owner));
+    assert!(queue.settle(Some(owner), true));
+    assert!(queue.writable_by(other));
+    let budget = GpuByteBudget::new(EventQueue::bytes(4096));
+    let old = budget.reserve(EventQueue::bytes(0)).unwrap();
+    assert!(!fits(&budget, EventQueue::bytes(4096)));
+    queue.lifetime.retire_for = Some(owner);
+    assert!(queue.settle(Some(owner), false));
+    queue.lifetime.retire_for = Some(owner);
+    assert!(queue.settle(Some(other), true));
+    assert!(!queue.settle(Some(owner), true));
+    drop(old);
+    assert!(fits(&budget, EventQueue::bytes(4096)));
+}
+
+#[test]
+fn optional_collision_uniform_cannot_consume_reserved_base_bytes() {
+    let base =
+        EmitterGpu::storage_bytes(32).unwrap() + EventQueue::bytes(0) + size_of::<Params>() as u64;
+    let depth = 64 * 64 * 4;
+    let budget = GpuByteBudget::new(base + depth);
+    let _history = budget.reserve(depth).unwrap();
+    assert!(!fits(&budget, base + size_of::<Params>() as u64));
+    assert!(fits(&budget, base));
+    let _simulation = budget.reserve(base).unwrap();
+    assert!(!fits(&budget, 1));
 }

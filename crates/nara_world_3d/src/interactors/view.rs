@@ -266,11 +266,18 @@ impl RankedSample<'_> {
 pub(crate) fn interactor_buffer(
     gpu: &mut RenderFeature3dPrepare<'_, '_>,
     label: &str,
-) -> wgpu::Buffer {
-    gpu.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(label),
-        size: (MAX_WORLD_INTERACTORS * size_of::<GpuWorldInteractor3d>()) as u64,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    })
+    budget: &nara_render_core::gpu::GpuByteBudget,
+) -> Result<
+    nara_render_core::gpu::MeteredAllocation<wgpu::Buffer>,
+    nara_render_core::gpu::WgpuRenderError,
+> {
+    gpu.uploads().create_buffer(
+        &wgpu::BufferDescriptor {
+            label: Some(label),
+            size: (MAX_WORLD_INTERACTORS * size_of::<GpuWorldInteractor3d>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        },
+        Some(budget),
+    )
 }

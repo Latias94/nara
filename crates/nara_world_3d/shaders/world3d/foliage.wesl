@@ -2,7 +2,7 @@ import package::pbr::scene_lighting::{scene_lighting_surface, scene_local_light,
 import package::core::scattering::henyey_greenstein;
 import package::core::global_shader_params::GlobalShaderParams;
 import package::core::math::{PI, unit};
-import package::world3d::light_cookies::{world_cookie_view, world_directional_radiance};
+import package::world3d::light_cookies::world_directional_radiance;
 import package::world3d::lighting::{
     WorldView, sky_radiance, to_eye, world_screen_indirect, world_cloud_visibility, world_fog,
     world_visibility,
@@ -18,7 +18,7 @@ struct Foliage {
     normal_from_local: mat3x3f,
     frustum: array<vec4f, 6>,
     local_from_grid: array<vec4f, 2>,
-    camera_spacing: vec4f, // World-space eye and grid cell size.
+    camera_spacing: vec4f, // Reserved xyz and grid cell size.
     grid_offsets: vec4f, // First grid cell relative to the eye and to the field origin.
     cell_origin: vec4u, // Low integer bits of the first absolute world cell.
     cells: vec4u, // Cell counts and ceil(log2(count)) on X and Z.
@@ -239,7 +239,7 @@ fn trample(blade: Blade, terrain_normal: vec3f, up: vec3f) -> vec4f {
     var total_weight = 0.0;
     for (var i = 0u; i < grass.interactor_count; i += 1u) {
         let row = interactors[i];
-        let delta = blade.position_from_eye - (row.position_radius.xyz - grass.camera_spacing.xyz);
+        let delta = blade.position_from_eye - row.position_radius.xyz;
         let half_height = row.axis_half_height.w;
         let falloff = max(row.params.x, 1.0e-4);
         let reach = row.position_radius.w + falloff + half_height + blade.height;
@@ -476,12 +476,11 @@ fn directional_light(base: vec3f, n: vec3f, facing: vec3f, terrain_normal: vec3f
     let ground_albedo = unpack_ground_albedo(input.packed_ground_species);
 
     // Evaluate all implicit screen-space derivatives in uniform control flow BEFORE any divergent discard.
-    let world = input.point_from_eye + grass.camera_spacing.xyz;
-    let relative = input.point_from_eye + (grass.camera_spacing.xyz - world_cookie_view.camera_world_origin.xyz);
+    let relative = input.point_from_eye;
     let dpdx_eye = dpdx(input.point_from_eye);
     let dpdy_eye = dpdy(input.point_from_eye);
     let radiance = world_directional_radiance(grass.view, relative, dpdx_eye, dpdy_eye);
-    let v = to_eye(grass.view, world);
+    let v = to_eye(grass.view, relative);
     let plane_normal = unit(input.normal, input.terrain_normal);
     let facing = select(-plane_normal, plane_normal, dot(plane_normal, v) >= 0.0);
     var side_tilt = input.blade_side * 0.38;
@@ -497,7 +496,7 @@ fn directional_light(base: vec3f, n: vec3f, facing: vec3f, terrain_normal: vec3f
     if grass.pixel_card_mode != 0u {
         n = unit(facing + input.terrain_normal * 0.65 + vec3f(0.0, 1.1, 0.0), input.terrain_normal);
     }
-    let visibility = world_visibility(grass.view, world, n, input.position.xy);
+    let visibility = world_visibility(grass.view, relative, n, input.position.xy);
     let receiver = scene_lighting_surface(input.position.xy, relative, input.terrain_normal);
 
     let shape = eval_species_shape(kind, input.blade_side, t, variant);
@@ -542,7 +541,7 @@ fn directional_light(base: vec3f, n: vec3f, facing: vec3f, terrain_normal: vec3f
 
     let ambient_occlusion = mix(0.43, 1.0, smoothstep(0.0, 0.72, t));
     var direct = directional_light(base, n, facing, input.terrain_normal, v, t, grass.view.sun_direction.xyz)
-        * (radiance.sun * world_cloud_visibility(grass.view, world, grass.view.sun_direction.xyz))
+        * (radiance.sun * world_cloud_visibility(grass.view, relative, grass.view.sun_direction.xyz))
         + directional_light(base, n, facing, input.terrain_normal, v, t, grass.view.caster_direction.xyz) * radiance.caster * visibility;
     let local_range = scene_local_range(input.position.xy, relative);
     for (var word = local_range.x; word < local_range.y; word += 1u) {
@@ -552,5 +551,5 @@ fn directional_light(base: vec3f, n: vec3f, facing: vec3f, terrain_normal: vec3f
     let hemisphere = sky_radiance(grass.view, n) * (0.22 + 0.23 * max(n.y, 0.0));
     let screen = world_screen_indirect(input.position.xy);
     let indirect = base * (grass.view.ambient.rgb + hemisphere + screen.rgb) * ambient_occlusion;
-    return vec4f(world_fog(grass.view, direct + indirect * screen.a, world), 1.0);
+    return vec4f(world_fog(grass.view, direct + indirect * screen.a, relative), 1.0);
 }

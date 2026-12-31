@@ -12,9 +12,9 @@ public struct VolumeView {
     eye: vec4f,
     forward: vec4f,
     fog: ViewFog,
-    origin: vec4f,
+    previous_axis: vec4f,
     depth_axis: vec4f,
-    reprojection: vec4f, // Distance cap, blend, previous clip-to-linear depth scale.
+    reprojection: vec4f, // Distance cap, blend, padding.
     temporal: vec4u, // Frame index, valid history.
 }
 
@@ -61,7 +61,7 @@ public fn volume_ray(view: VolumeView, texel: vec2i) -> VolumeRay {
 }
 
 public fn volume_fog_transmittance(view: VolumeView, point: vec3f) -> f32 {
-    return fog_path(point + view.origin.xyz, view.fog, view.eye, view.forward.xyz).w;
+    return fog_path(point, view.fog, view.eye, view.forward.xyz).w;
 }
 
 public fn volume_fog_transmission(view: VolumeView, point: vec3f) -> f32 {
@@ -86,9 +86,9 @@ public fn volume_jitter(view: VolumeView, pixel: vec2i) -> f32 {
 // Negative depths identify an empty volume or a ray without opaque geometry, respectively.
 public fn volume_geometry(view: VolumeView, ray: VolumeRay, hit: f32, end: f32, depth: f32) -> vec4f {
     let axial = dot(ray.direction, view.depth_axis.xyz);
-    let hit_depth = select(-1.0, log2(1.0 + max(hit, 0.0) * axial), hit >= 0.0);
+    let hit_depth = select(-1.0, log2(1.0 + max(dot(ray.origin, view.depth_axis.xyz) + hit * axial, 0.0)), hit >= 0.0);
     let opaque = depth > 0.0 && end < view.reprojection.x;
-    let opaque_depth = select(-1.0, log2(1.0 + end * axial), opaque);
+    let opaque_depth = select(-1.0, log2(1.0 + max(dot(ray.origin, view.depth_axis.xyz) + end * axial, 0.0)), opaque);
     return vec4f(hit_depth, opaque_depth, f32(view.temporal.x & 1023u), 0.0);
 }
 
@@ -139,17 +139,16 @@ fn blend_history(view: VolumeView, ray: VolumeRay, encoded: vec4f, current: vec4
     prev_color: texture_2d<f32>, prev_geometry: texture_2d<f32>) -> vec4f {
     let axial = max(dot(ray.direction, view.depth_axis.xyz), 1e-5);
     let depths = exp2(encoded.xy) - 1.0;
-    let point = ray.origin + ray.direction * (depths.x / axial);
+    let point = ray.origin + ray.direction * ((depths.x - dot(ray.origin, view.depth_axis.xyz)) / axial);
     let clip = view.relative_to_prev_clip * vec4f(point - vec3f(wind.x, 0.0, wind.y), 1.0);
     if clip.w <= 1e-5 || clip.z < 0.0 || clip.z > clip.w || any(abs(clip.xy) >= vec2f(clip.w)) {
         return current;
     }
-    let hit_depth = (clip.w - clip.z) * view.reprojection.z;
+    let hit_depth = dot(vec4f(point - vec3f(wind.x, 0.0, wind.y), 1.0), view.previous_axis);
     var surface_depth = -1.0;
     if depths.y >= 0.0 {
-        let surface = ray.origin + ray.direction * (depths.y / axial);
-        let surface_clip = view.relative_to_prev_clip * vec4f(surface, 1.0);
-        surface_depth = (surface_clip.w - surface_clip.z) * view.reprojection.z;
+        let surface = ray.origin + ray.direction * ((depths.y - dot(ray.origin, view.depth_axis.xyz)) / axial);
+        surface_depth = dot(vec4f(surface, 1.0), view.previous_axis);
         if surface_depth < 0.0 {
             return current;
         }
@@ -303,7 +302,7 @@ fn sphere_range(origin: vec3f, direction: vec3f, altitude: f32) -> vec2f {
 }
 
 fn ground_hit(origin: vec3f, direction: vec3f) -> f32 {
-    let ground = sphere_range(origin, direction, 0.0);
+    let ground = sphere_range(origin, direction, -bitcast<f32>(clouds.steps.z));
     if ground.y <= 0.0 {
         return -1.0;
     }
@@ -506,7 +505,7 @@ fn project_shadow(@builtin(global_invocation_id) id: vec3u) {
     if sun.y > 0.0 && any(clouds.sun_radiance.rgb > vec3f(0.0)) {
         let texel_size = clouds.shadow.z / f32(size.x);
         let xz = clouds.shadow.xy + (vec2f(id.xy) + 0.5) * texel_size;
-        let origin = vec3f(xz.x, 0.0, xz.y);
+        let origin = vec3f(xz.x, -bitcast<f32>(clouds.steps.z), xz.y);
         let segment = cloud_range(origin, sun, 1e20);
         let count = max(12u, 2u * clouds.steps.y);
         let depth = optical_depth(origin, sun, segment, count, texel_size)
@@ -533,15 +532,14 @@ fn raymarch(@builtin(global_invocation_id) id: vec3u) {
     let ray = volume_ray(clouds.view, texel);
     let depth = textureLoad(opaque_depth, texel, 0);
     let limit = volume_end(ray, depth, clouds.view.reprojection.x);
-    let sea_origin = ray.origin + vec3f(0.0, bitcast<f32>(clouds.steps.z), 0.0);
-    let segment = cloud_range(sea_origin, ray.direction, limit);
+    let segment = cloud_range(ray.origin, ray.direction, limit);
     let step_length = shell_length(segment) / f32(clouds.steps.x);
     // Partition the ray at volume boundaries. A small tower inside a deep deck still
     // receives its own sample budget, and overlapping volumes integrate in depth order.
     var spans: array<vec3f, 10>;
     spans[0] = vec3f(segment.xy, step_length);
     spans[1] = vec3f(segment.zw, step_length);
-    let ground = ground_hit(sea_origin, ray.direction);
+    let ground = ground_hit(ray.origin, ray.direction);
     let hero_limit = select(limit, min(limit, ground), ground >= 0.0);
     let tile = vec2u(uv * vec2f(16.0, 8.0));
     var candidates = clouds.tiles[tile.y * 4u + tile.x / 4u][tile.x % 4u];
@@ -549,7 +547,7 @@ fn raymarch(@builtin(global_invocation_id) id: vec3u) {
     while candidates != 0u {
         let i = firstTrailingBit(candidates);
         candidates &= candidates - 1u;
-        let range = hero_range(clouds.heroes[i], sea_origin, ray.direction, hero_limit);
+        let range = hero_range(clouds.heroes[i], ray.origin, ray.direction, hero_limit);
         let stride = (range.y - range.x) / f32(clamp(clouds.steps.x, 16u, 40u));
         spans[i + 2u] = vec3f(range, stride);
         if stride > 0.0 { span_mask |= 1u << (i + 2u); }
@@ -611,7 +609,7 @@ fn raymarch(@builtin(global_invocation_id) id: vec3u) {
                 if i >= clouds.steps.x { break; }
                 distance = shell_distance(segment, (f32(i) + jitter) * step_length);
             }
-            let point = sea_origin + ray.direction * distance;
+            let point = ray.origin + ray.direction * distance;
             let footprint = max(stride, distance * 0.018);
             var deck_sample = vec2f(0.0);
             if deck { deck_sample = cloud_density(point, footprint); }
@@ -692,7 +690,7 @@ fn skipped_cloud_history(pixel: vec2u, ray: VolumeRay, surface: f32, axial_limit
     if seed.z != last || seed.x < 0.0 { return empty; }
     let axial = max(dot(ray.direction, view.depth_axis.xyz), 1e-5);
     let wind = clouds.hero_noise_phase.zw * seed.w;
-    let point = ray.origin + ray.direction * ((exp2(seed.x) - 1.0) / axial);
+    let point = ray.origin + ray.direction * ((exp2(seed.x) - 1.0 - dot(ray.origin, view.depth_axis.xyz)) / axial);
     let clip = view.relative_to_prev_clip * vec4f(point - vec3f(wind.x, 0.0, wind.y), 1.0);
     if clip.w <= 1e-5 || clip.z < 0.0 || clip.z > clip.w || any(abs(clip.xy) >= vec2f(clip.w)) {
         return empty;
@@ -701,7 +699,7 @@ fn skipped_cloud_history(pixel: vec2u, ray: VolumeRay, surface: f32, axial_limit
     let tap = min(vec2u(uv * vec2f(view.image_size.xy)), view.image_size.xy - 1u);
     let previous = textureLoad(history_geometry, tap, 0);
     let depths = exp2(previous.xy) - 1.0;
-    let expected = (clip.w - clip.z) * view.reprojection.z;
+    let expected = dot(vec4f(point - vec3f(wind.x, 0.0, wind.y), 1.0), view.previous_axis);
     if previous.z != last || previous.x < 0.0 || depths.x > axial_limit * 1.01
         || !similar_volume_surface(depths.y, surface) || !similar_volume_surface(depths.x, expected) {
         return empty;
@@ -720,7 +718,7 @@ fn resolve_history(@builtin(global_invocation_id) id: vec3u) {
     let depth = textureLoad(opaque_depth, texel, 0);
     let limit = volume_end(ray, depth, view.reprojection.x);
     var encoded = volume_geometry(view, ray, -1.0, limit, depth);
-    let axial_limit = limit * dot(ray.direction, view.depth_axis.xyz);
+    let axial_limit = dot(ray.origin, view.depth_axis.xyz) + limit * dot(ray.direction, view.depth_axis.xyz);
     let surface = exp2(encoded.y) - 1.0;
     let compact = (size + 1u) / 2u;
     let phase = cloud_phase_xy();
@@ -798,8 +796,7 @@ fn resolve_history(@builtin(global_invocation_id) id: vec3u) {
     let texel = vec2i(pixel.xy);
     let ray = volume_ray(clouds.view, texel);
     let limit = volume_end(ray, textureLoad(opaque_depth, texel, 0), clouds.view.reprojection.x);
-    let sea_origin = ray.origin + vec3f(0.0, bitcast<f32>(clouds.steps.z), 0.0);
-    if clouds.steps.w == 0u && shell_length(cloud_range(sea_origin, ray.direction, limit)) <= 0.0 {
+    if clouds.steps.w == 0u && shell_length(cloud_range(ray.origin, ray.direction, limit)) <= 0.0 {
         return vec4f(0.0);
     }
     return upsample_volume(clouds.view, cloud_color, opaque_depth, pixel.xy, limit);

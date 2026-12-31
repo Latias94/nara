@@ -99,7 +99,8 @@ fn gpu_child(
     if world.get::<ChildOf>(e).is_none_or(|p| p.parent() != owner) {
         return Err(InvalidGpuChild::Parent);
     }
-    if world.get::<GpuParticleEmitter3d>(e).is_none()
+    if world.get::<BurstCursor>(e).is_none()
+        || world.get::<GpuParticleEmitter3d>(e).is_none()
         || world.get::<GpuParticlePlayback>(e).is_none()
         || world
             .get::<nara_render_data_3d::gpu_particles3d::GpuParticleSpawnClock>(e)
@@ -165,31 +166,50 @@ fn parameters(
 // Schedules are sorted once at hydration. Both clocks use the same half-open
 // interval, including the zero-time burst only on a fresh CPU stream.
 pub(crate) fn due(bursts: &[VfxBurst3d], from: f64, to: f64, initial: bool) -> u32 {
-    if to <= from {
+    if !from.is_finite() || !to.is_finite() || to <= from {
         return 0;
     }
     let start = if initial && from == 0. {
         0
     } else {
-        bursts.partition_point(|b| b.time <= from as f32)
+        bursts.partition_point(|b| f64::from(b.time) <= from)
     };
-    let end = bursts.partition_point(|b| b.time <= to as f32);
+    let end = bursts.partition_point(|b| f64::from(b.time) <= to);
     bursts[start..end]
         .iter()
         .fold(0u32, |sum, b| sum.saturating_add(b.count))
 }
 
+#[derive(Component, Default)]
+pub(crate) struct BurstCursor {
+    generation: std::sync::Weak<()>,
+    through: f64,
+}
+impl BurstCursor {
+    fn advance(&mut self, generation: &std::sync::Arc<()>, bursts: &[VfxBurst3d], end: f64) -> u32 {
+        if self.generation.as_ptr() != std::sync::Arc::as_ptr(generation) {
+            self.generation = std::sync::Arc::downgrade(generation);
+            self.through = 0.;
+        }
+        let count = due(bursts, self.through, end, false);
+        if end.is_finite() {
+            self.through = self.through.max(end);
+        }
+        count
+    }
+}
 pub(crate) fn gpu_bursts(
-    time: nara_ecs::Res<nara_app::VirtualTime>,
     instances: nara_ecs::Query<&VfxEffect3dInstance>,
     mut emitters: nara_ecs::Query<(
         Entity,
         &Family,
+        &GpuParticlePlayback,
+        &mut BurstCursor,
         &GpuParticleEmitter3d,
         &mut nara_render_data_3d::gpu_particles3d::GpuParticleSpawnClock,
     )>,
 ) {
-    for (entity, family, emitter, mut clock) in &mut emitters {
+    for (entity, family, playback, mut cursor, emitter, mut clock) in &mut emitters {
         if clock.delta_seconds <= 0. {
             continue;
         }
@@ -205,7 +225,12 @@ pub(crate) fn gpu_bursts(
         }
         let bursts = &def.bursts;
         let end = clock.elapsed_seconds;
-        let count = due(bursts, (end - time.delta.as_secs_f64()).max(0.), end, false)
+        let count = cursor
+            .advance(
+                playback.generation(nara_render_data::GpuParticleDimension::ThreeD),
+                bursts,
+                end,
+            )
             .min(emitter.capacity().saturating_sub(clock.current));
         clock.current += count;
         clock.total = clock.total.wrapping_add(count);
@@ -347,7 +372,8 @@ pub(crate) fn sync(
             } {
                 continue 'owner;
             }
-            def.bursts.sort_by(|a, b| a.time.total_cmp(&b.time));
+            def.bursts
+                .sort_unstable_by(|a, b| a.time.total_cmp(&b.time));
             if let Some(product) = def.texture {
                 let slot = AssetSlot::<nara_asset::image::ImageAsset>::product(product);
                 if AssetResolver::resolve(world, Some(&slot)).state != AssetResolutionState::Ready {
@@ -505,6 +531,7 @@ pub(crate) fn sync(
                     }
                 }
                 VfxSimulationPolicy3d::GpuVisual => {
+                    child.entry::<BurstCursor>().or_default();
                     let mut gpu = GpuParticleEmitter3d {
                         max_particles: def.capacity,
                         spawn_rate: rate,
@@ -641,4 +668,23 @@ fn corrupt_references_never_delete_the_owner_or_foreign_entities() {
     assert!(world.get_entity(owner).is_ok() && world.get_entity(foreign).is_ok());
     assert!(world.get_entity(orphan).is_err());
     assert!(world.get::<VfxEffect3dInstance>(owner).is_none());
+}
+
+#[test]
+fn burst_cursor_uses_exact_authored_time_and_resets_only_on_restart() {
+    let bursts = [
+        VfxBurst3d { time: 0., count: 9 },
+        VfxBurst3d {
+            time: 0.1,
+            count: 7,
+        },
+    ];
+    let t = f64::from(bursts[1].time);
+    let generation = std::sync::Arc::new(());
+    let mut cursor = BurstCursor::default();
+    assert_eq!(cursor.advance(&generation, &bursts, t.next_down()), 0);
+    assert_eq!(cursor.advance(&generation, &bursts, t), 7);
+    assert_eq!(cursor.advance(&generation, &bursts, t.next_down()), 0);
+    assert_eq!(cursor.advance(&generation, &bursts, t.next_up()), 0);
+    assert_eq!(cursor.advance(&std::sync::Arc::new(()), &bursts, t), 7);
 }

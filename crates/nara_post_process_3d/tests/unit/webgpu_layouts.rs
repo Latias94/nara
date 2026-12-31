@@ -1,7 +1,7 @@
 use nara_pbr_shader::binding_budget::{assert_webgpu_core, assert_webgpu_core_counts};
 use wgpu::{BindingType, BufferBindingType, ShaderStages};
 
-use super::{input_layout, ssr::ssr_layout_entries};
+use super::ssr::ssr_layout_entries;
 
 #[test]
 fn webgpu_core_post_process_layouts() {
@@ -29,7 +29,7 @@ fn webgpu_core_post_process_layouts() {
                     samples: 1,
                     vertex_buffers: 0,
                 },
-                &[&entries],
+                &[entries],
                 (0, 0),
                 first,
             );
@@ -42,9 +42,18 @@ fn webgpu_core_post_process_layouts() {
         (1, 1),
         "Restricted-1",
     );
-    for (name, source) in crate::builtin::all_builtins() {
+    let builtins = crate::builtin::all_builtins();
+    assert_eq!(
+        builtins
+            .iter()
+            .filter(|(name, _)| *name == "SSR_RT")
+            .count(),
+        usize::from(cfg!(not(target_family = "wasm")))
+    );
+    for (name, source) in builtins {
         if name == "SSR_RT" {
             assert!(source.contains("wgpu_ray_query"));
+            #[cfg(not(target_family = "wasm"))]
             assert_eq!(
                 crate::builtin::SSR_RT_CS_SSR_WORKGROUP_SIZE,
                 crate::builtin::SSR_CS_SSR_WORKGROUP_SIZE
@@ -86,7 +95,7 @@ fn webgpu_core_post_process_layouts() {
     let layouts = [
         (
             "TAA, motion blur and depth of field",
-            input_layout(ShaderStages::FRAGMENT).to_vec(),
+            raster_entries(Kernel::Taa).to_vec(),
         ),
         ("SSR", ssr_layout_entries().to_vec()),
     ];
@@ -133,6 +142,41 @@ fn webgpu_core_post_process_layouts() {
 }
 
 #[test]
+fn ssr_portable_layout_survives_rejected_ray_query_limits() {
+    use nara_render_core::gpu::{
+        PipelineRequirementsExt, PipelineTarget, ray_tracing::scene_layout_entries,
+    };
+    let inputs = ssr_layout_entries();
+    let portable = PipelineTarget::Compute.requirements(&[&inputs]);
+    let hybrid = PipelineTarget::Compute.requirements(&[&inputs, &scene_layout_entries()]);
+    let limits = wgpu::Limits {
+        max_acceleration_structures_per_shader_stage: 0,
+        ..Default::default()
+    };
+    let flags = wgpu::DownlevelFlags::all();
+    let features = wgpu::Features::EXPERIMENTAL_RAY_QUERY;
+    assert!(
+        portable
+            .check_against_device(&limits, flags, features)
+            .is_ok()
+    );
+    assert!(
+        hybrid
+            .check_against_device(&limits, flags, features)
+            .is_err()
+    );
+    let capable = wgpu::Limits {
+        max_acceleration_structures_per_shader_stage: 1,
+        ..limits
+    };
+    assert!(
+        hybrid
+            .check_against_device(&capable, flags, features)
+            .is_ok()
+    );
+}
+
+#[test]
 fn webgpu_core_multi_pass_rejects_excess_texture_bindings() {
     use crate::{MultiPassEffect, MultiPassInput, MultiPassStage};
 
@@ -142,6 +186,17 @@ fn webgpu_core_multi_pass_rejects_excess_texture_bindings() {
         output: None,
     }];
     assert!(MultiPassEffect::new("over_budget", "", 16, &[], OVER_BUDGET).is_err());
+    const AT_BUDGET: &[MultiPassStage] = &[MultiPassStage {
+        fragment_entry: "fs_main",
+        inputs: &[MultiPassInput::GraphRead(0, wgpu::TextureSampleType::Depth); 16],
+        output: None,
+    }];
+    let mut effect = MultiPassEffect::new("at_budget", "", 16, &[], AT_BUDGET).unwrap();
+    assert_eq!(AT_BUDGET[0].layout_entries(16).len(), 18);
+    effect.begin_frame();
+    effect.abort_frame();
+    effect.begin_frame();
+    effect.clear_caches();
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -229,7 +284,7 @@ fn ssr_pose_maps_the_mirror_patch_to_the_wall_behind_the_eye() {
         let matrix =
             Mat4::from_scale_rotation_translation(Vec3::new(parity, 1., 1.), pose.rotation, eye);
         let mut uniform = super::CameraUniform::zeroed();
-        uniform.set_ssr_pose(matrix, eye);
+        assert!(uniform.set_ssr_pose(matrix, eye));
         let p = Vec3::new(uniform.extra[2], uniform.extra[3], uniform.tilt[3]);
         let r2 = p.length_squared();
         let q = Quat::from_vec4((2.0 * p).extend(1. - r2) / (1. + r2));
@@ -253,8 +308,69 @@ fn ssr_pose_maps_the_mirror_patch_to_the_wall_behind_the_eye() {
 }
 
 #[test]
+fn rejected_ssr_pose_preserves_the_portable_uniform() {
+    use bytemuck::Zeroable;
+    use nara_core::{Mat4, Vec3, Vec4};
+
+    let mut uniform = super::CameraUniform::zeroed();
+    uniform.extra = [0.75, 1.0, 0.0, 0.0];
+    uniform.parameters[0] = 32.5;
+    let portable = uniform;
+    for (pose, eye) in [
+        (Mat4::ZERO, Vec3::ZERO),
+        (Mat4::from_scale(Vec3::new(1.0, 0.0, 1.0)), Vec3::ZERO),
+        (
+            Mat4::from_cols(Vec4::X, Vec4::X, Vec4::Z, Vec4::W),
+            Vec3::ZERO,
+        ),
+        (
+            Mat4::from_cols(Vec4::X, Vec4::Y, Vec4::Z, Vec4::ZERO),
+            Vec3::ZERO,
+        ),
+        (Mat4::from_scale(Vec3::splat(f32::MAX)), Vec3::ZERO),
+        (Mat4::from_scale(Vec3::splat(f32::MIN_POSITIVE)), Vec3::ZERO),
+        (Mat4::from_translation(Vec3::splat(f32::NAN)), Vec3::ZERO),
+        (Mat4::IDENTITY, Vec3::splat(f32::INFINITY)),
+        (Mat4::IDENTITY, Vec3::splat(f32::NAN)),
+    ] {
+        assert!(!uniform.set_ssr_pose(pose, eye), "{pose:?} {eye:?}");
+        assert_eq!(bytemuck::bytes_of(&uniform), bytemuck::bytes_of(&portable));
+    }
+    let mirror = Mat4::from_scale(Vec3::new(-2.0, 3.0, 4.0));
+    assert!(uniform.set_ssr_pose(mirror, Vec3::ONE));
+    assert_eq!(uniform.extra, [0.75, -1.0, 0.0, 0.0]);
+    assert_eq!(uniform.parameters, portable.parameters);
+}
+
+#[test]
+fn camera_uniform_growth_keeps_all_recorded_pages_until_reset() {
+    use nara_render_core::gpu::GpuAllocation;
+
+    let mut pages = super::UniformPages::<GpuAllocation>::EMPTY;
+    let ids = [(); 3].map(|()| {
+        let page = GpuAllocation::default();
+        let id = page.id();
+        pages.grow(page);
+        pages.offset += 512;
+        id
+    });
+    assert!(ids.iter().all(|id| id.is_live()));
+    pages.reset();
+    assert_eq!(pages.offset, 0);
+    assert_eq!(ids.map(|id| id.is_live()), [false, false, true]);
+    pages.reset();
+    assert!(ids[2].is_live());
+    drop(pages);
+    assert!(!ids[2].is_live());
+}
+
+#[test]
 fn rough_reflections_never_enter_glossy_history_on_either_backend() {
-    for (shader, calls) in [(crate::builtin::SSR(), 1), (crate::builtin::SSR_RT(), 2)] {
+    for (shader, calls) in [
+        (crate::builtin::SSR(), 1),
+        #[cfg(not(target_family = "wasm"))]
+        (crate::builtin::SSR_RT(), 2),
+    ] {
         // Evaluate the compiled confidence expression at and around the glossy boundary.
         assert_eq!(shader.matches("signed_confidence(").count(), calls + 1);
         let expression = shader
@@ -275,4 +391,29 @@ fn rough_reflections_never_enter_glossy_history_on_either_backend() {
         }
         assert!(shader.contains("select(vec4f(0.0), value, value.a > 0.0)"));
     }
+}
+
+#[test]
+fn bokeh_unpremultiplication_survives_independent_fp16_rounding() {
+    let shader = crate::builtin::CAMERA_POST();
+    let composite = shader.split_once("fn composite(").unwrap().1;
+    let (guard, normalization) = composite.split_once("var color = ").unwrap();
+    let expression = normalization.split_once(';').unwrap().0;
+    let (threshold, branch) = guard
+        .split_once("if layer.a <= ")
+        .unwrap()
+        .1
+        .split_once('{')
+        .unwrap();
+    assert_eq!(threshold.trim().parse::<f32>().unwrap(), 1e-4);
+    assert!(branch.trim_start().starts_with("return center;"));
+    let check = format!(
+        "
+        const POST_HALF_FLOAT_MAX = 65504.0f;
+        const layer = vec4f(53632.0, 0.0, 0.0, 0.818359375);
+        const_assert layer.r / layer.a == 65536.0;
+        const normalized = {expression};
+        const_assert normalized.r == POST_HALF_FLOAT_MAX;"
+    );
+    wgpu::naga::front::wgsl::parse_str(&check).unwrap();
 }

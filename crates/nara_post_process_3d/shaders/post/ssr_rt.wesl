@@ -22,36 +22,66 @@ fn to_world(v: vec3f) -> vec3f {
     return local + 2.0 * cross(q.xyz, cross(q.xyz, local) + q.w * local);
 }
 
+// Recover shaded radiance when a coarse screen march skipped a visible hit.
+// Away from the screen only emission is known. Leave the environment in place
+// when neither source supplies radiance instead of fabricating ambient light.
+fn hit_radiance(position: vec3f, emission: vec3f) -> vec4f {
+    let camera = package::post::camera_inputs::camera;
+    let clip = camera.projection * vec4f(position, 1.0);
+    if package::post::finite::finite_vector(clip) && clip.w > 1e-6 {
+        let uv = package::post::ssr::viewport_uv(clip.xy / clip.w);
+        if all(uv >= vec2f(0.0)) && all(uv < vec2f(1.0)) {
+            let raster = package::post::ssr::raster_pixel(uv);
+            let z = package::post::camera_inputs::depth_at(vec2i(floor(raster)));
+            let gap = abs(package::post::camera_inputs::linear_depth(z) + position.z);
+            if z > 0.0 && gap <= camera.parameters.y {
+                let scene = package::post::camera_inputs::scene_sample(raster);
+                return vec4f(scene.rgb, 1.0);
+            }
+        }
+    }
+    let color = package::post::sanitize::sanitize_post_color(vec4f(emission, 1.0), 0.0);
+    return select(vec4f(0.0), color, any(color.rgb > vec3f(0.0)));
+}
+
 fn hybrid(pixel: vec2f, z: f32, surface: vec4f) -> vec4f {
     // Reuse the entire portable march, anisotropic lobes and temporal filtering.
     let screen = package::post::ssr::reflect_scene(pixel, z, surface);
     let camera = package::post::camera_inputs::camera;
     let distance = camera.parameters.z;
-    if screen.a != 0.0 || distance <= 0.02 {
+    let layers = u32(fract(camera.parameters.x) * 256.0);
+    if abs(screen.a) > 0.0 || layers == 0u {
         return screen;
     }
     let uv = (pixel - camera.viewport.xy) / camera.viewport.zw;
-    let eye_pos = package::post::ssr::view_position(uv, z);
-    let incident = select(vec3f(0.0, 0.0, -1.0), normalize(eye_pos), camera.projection[2].w != 0.0);
-    let normal = normalize(surface.xyz);
-    let direction = normalize(to_world(reflect(incident, normal)));
+    let eye_pos = package::post::camera_inputs::view_position(uv, z);
+    let incident = package::post::camera_inputs::view_incident(eye_pos);
+    let normal = package::core::math::unit(surface.xyz, vec3f(0.0, 0.0, 1.0));
+    let ray = reflect(incident, normal);
+    let direction = package::core::math::unit(to_world(ray), vec3f(0.0));
     let bias = min(camera.parameters.y * 0.15, 0.025);
-    let origin = camera.tilt.xyz + to_world(eye_pos + normal * bias);
+    let start = eye_pos + normal * bias;
+    let origin = camera.tilt.xyz + to_world(start);
+    let magnitude = abs(origin);
+    let t_min = max(max(0.02, bias), max(magnitude.x, max(magnitude.y, magnitude.z)) * 1e-5);
+    let valid_ray = package::post::finite::finite_vector(vec4f(origin, t_min))
+        && package::post::finite::finite_vector(vec4f(direction, distance))
+        && t_min < distance && dot(direction, direction) > 0.0;
+    if !valid_ray {
+        return screen;
+    }
     var rq: ray_query;
-    rayQueryInitialize(&rq, rt_scene, RayDesc(0x01u, 0xffu, 0.02, distance, origin, direction));
+    rayQueryInitialize(&rq, rt_scene, RayDesc(0x01u, layers, t_min, distance, origin, direction));
     while rayQueryProceed(&rq) {}
     let hit = rayQueryGetCommittedIntersection(&rq);
-    if hit.kind == 1u {
+    if hit.kind == 1u && package::post::finite::finite_scalar(hit.t) {
         let material = rt_geo_meta[hit.instance_custom_data];
-        let diffuse = material.albedo_roughness.rgb * (1.0 - saturate(material.emissive_metallic.w));
-        var n = -direction;
-        let hint = material.normal_flags.xyz;
-        if dot(hint, hint) > 1e-12 {
-            n = normalize(select(-hint, hint, hit.front_face));
-        }
-        // Neutral hemispherical ambient for hits with no visible lighting sample.
-        let radiance = material.emissive_metallic.rgb + diffuse * (0.08 + 0.22 * saturate(n.y));
-        return vec4f(clamp(radiance, vec3f(0.0), vec3f(65504.0)), package::post::ssr::signed_confidence(1.0, surface.w));
+        // Stay in view space for reprojection to avoid subtracting large world coordinates.
+        let position = start + ray * hit.t;
+        let color = hit_radiance(position, material.emissive_metallic.rgb);
+        let sample = package::post::ssr::ReflectionHit(color, position);
+        let filtered = package::post::ssr::filter_reflection(sample, eye_pos, normal, color, surface.w);
+        return vec4f(filtered.rgb, package::post::ssr::signed_confidence(filtered.a, surface.w));
     }
     return vec4f(0.0);
 }

@@ -1,5 +1,6 @@
 import package::post::fullscreen::fullscreen_position;
-import package::post::sanitize::sanitize_post_color;
+import package::post::finite::{finite_pair, finite_vector, unit_interval};
+import package::post::sanitize::{POST_HALF_FLOAT_MAX, sanitize_post_color};
 
 struct Settings {
     viewport: vec4f,
@@ -38,7 +39,16 @@ fn geometry_pixel(pixel: vec2i) -> vec2i {
 }
 
 fn reactive_at(pixel: vec2i) -> f32 {
-    return textureLoad(reactive_mask, clamp_pixel(pixel), 0).r;
+    return unit_interval(textureLoad(reactive_mask, clamp_pixel(pixel), 0).r);
+}
+
+fn depth_at(pixel: vec2i) -> f32 {
+    return unit_interval(textureLoad(depth, pixel, 0));
+}
+
+fn normal_at(pixel: vec2i) -> vec4f {
+    let value = textureLoad(normals, pixel, 0);
+    return select(vec4f(0.0), value, finite_vector(value));
 }
 
 fn jittered_reactivity(pixel: vec2i) -> f32 {
@@ -103,7 +113,7 @@ fn fs_tensor_blur(@builtin(position) position: vec4f) -> @location(0) vec4f {
 }
 
 fn surface_weight(p: vec2i, z: f32, distance: f32, normal: vec4f) -> f32 {
-    let tap_depth = textureLoad(depth, p, 0);
+    let tap_depth = depth_at(p);
     if (tap_depth == 0.0) != (z == 0.0) {
         return 0.0;
     }
@@ -111,7 +121,7 @@ fn surface_weight(p: vec2i, z: f32, distance: f32, normal: vec4f) -> f32 {
         return 1.0;
     }
     let relative = abs(view_distance(tap_depth) - distance) / distance;
-    let other = textureLoad(normals, p, 0);
+    let other = normal_at(p);
     let crease = select(1.0, smoothstep(0.55, 0.9, dot(normal.xyz, other.xyz)), min(normal.w, other.w) > 0.0);
     return (1.0 - smoothstep(0.015, 0.055, relative)) * crease;
 }
@@ -127,9 +137,9 @@ fn fs_painterly(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let p = vec2i(position.xy);
     let center = scene_at(p);
     let geometry = geometry_pixel(p);
-    let z = textureLoad(depth, geometry, 0);
+    let z = depth_at(geometry);
     let distance = view_distance(z);
-    let normal = textureLoad(normals, geometry, 0);
+    let normal = normal_at(geometry);
     let reactive = jittered_reactivity(p);
     let highlight = highlight_mask(luminance(center.rgb), reactive);
     let fade = select(distance_fade(distance), 1.0, z == 0.0);
@@ -140,6 +150,7 @@ fn fs_painterly(@builtin(position) position: vec4f) -> @location(0) vec4f {
 
     let uv = (position.xy - settings.viewport.xy) * 0.5 / vec2f(textureDimensions(orientation));
     let direction = textureSampleLevel(orientation, linear_sampler, uv, 0.0).xy;
+    if !finite_pair(direction) { return center; }
     let coherence = min(1.0, length(direction));
     let unit_direction = select(vec2f(1.0, 0.0), direction, coherence > 0.0001);
     let angle = 0.5 * atan2(unit_direction.y, unit_direction.x);
@@ -163,9 +174,10 @@ fn fs_painterly(@builtin(position) position: vec4f) -> @location(0) vec4f {
             }
             let delta = radius * (tangent * (offset.x * stretch) + bitangent * (offset.y / stretch));
             let tap = clamp_pixel(vec2i(floor(position.xy + delta)));
-            let surface = surface_weight(geometry_pixel(tap), z, distance, normal);
-            if surface == 0.0 {
-                continue;
+            var surface = 1.0;
+            if x != 0 || y != 0 {
+                surface = surface_weight(geometry_pixel(tap), z, distance, normal);
+                if !(surface > 0.0) { continue; }
             }
             let sample_color = scene_at(tap);
             let sample_luma = luminance(sample_color.rgb);
@@ -181,12 +193,13 @@ fn fs_painterly(@builtin(position) position: vec4f) -> @location(0) vec4f {
             luma_sum += sector * log_luma;
             luma_squared += sector * log_luma * log_luma;
             // Work in straight color; the output keeps the center's coverage.
-            let straight = clamp(sample_color.rgb / max(sample_color.a, 0.0001), vec3f(0.0), vec3f(65504.0));
+            let straight = min(sample_color.rgb / max(sample_color.a, 0.0001), vec3f(POST_HALF_FLOAT_MAX));
             for (var i = 0u; i < 4u; i += 1u) {
                 sums[i] += straight * sector[i];
             }
         }
     }
+    if !finite_vector(weights) || !all(weights > vec4f(0.0)) { return center; }
     let mean = luma_sum / weights;
     let variance = max(luma_squared / weights - mean * mean, vec4f(0.0));
     let log_conf = -settings.parameters.w * log(1.0 + variance * 16.0);
@@ -212,7 +225,7 @@ fn depth_edge(tap_z: f32, opposite_z: f32, distance: f32) -> f32 {
 }
 
 fn normal_edge(center: vec4f, p: vec2i, z: f32) -> f32 {
-    let tap = textureLoad(normals, p, 0);
+    let tap = normal_at(p);
     if min(center.w, tap.w) <= 0.0 || z == 0.0 {
         return 0.0;
     }
@@ -227,8 +240,8 @@ fn ink_at(p: vec2i, distance: f32, normal: vec4f, radius: i32) -> f32 {
     for (var i = 0u; i < 4u; i += 1u) {
         let tap = clamp_pixel(p + axes[i] * radius);
         let opposite = clamp_pixel(p - axes[i] * radius);
-        let a = textureLoad(depth, tap, 0);
-        let b = textureLoad(depth, opposite, 0);
+        let a = depth_at(tap);
+        let b = depth_at(opposite);
         let coverage = select(1.0, 0.707, i >= 2u);
         depth_amount = max(depth_amount, coverage * max(depth_edge(a, b, distance), depth_edge(b, a, distance)));
         crease_amount = max(crease_amount, coverage * max(normal_edge(normal, tap, a), normal_edge(normal, opposite, b)));
@@ -238,7 +251,7 @@ fn ink_at(p: vec2i, distance: f32, normal: vec4f, radius: i32) -> f32 {
 }
 
 fn ink_coverage_at(geometry: vec2i) -> f32 {
-    let z = textureLoad(depth, geometry, 0);
+    let z = depth_at(geometry);
     if z == 0.0 {
         return 0.0;
     }
@@ -247,7 +260,7 @@ fn ink_coverage_at(geometry: vec2i) -> f32 {
     if fade <= 0.0 {
         return 0.0;
     }
-    let normal = textureLoad(normals, geometry, 0);
+    let normal = normal_at(geometry);
     let width = settings.parameters.x;
     let radius = i32(floor(max(1.0, width)));
     var coverage = ink_at(geometry, distance, normal, radius) * min(1.0, width);
@@ -262,12 +275,12 @@ fn fs_ink_crease(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let p = vec2i(position.xy);
     let scene = scene_at(p);
     let geometry = geometry_pixel(p);
-    if textureLoad(depth, geometry, 0) == 0.0 {
+    if depth_at(geometry) == 0.0 {
         return scene;
     }
     if all(abs(settings.jitter_and_fade.xy) < vec2f(1e-4)) {
         let alpha = ink_coverage_at(geometry) * settings.ink.a;
-        return vec4f(mix(scene.rgb, settings.ink.rgb * scene.a, alpha), scene.a);
+        return sanitize_post_color(vec4f(mix(scene.rgb, settings.ink.rgb * scene.a, alpha), scene.a), 0.0);
     }
     let raster = vec2f(p) + settings.jitter_and_fade.xy;
     let base = vec2i(floor(raster));
@@ -284,5 +297,6 @@ fn fs_ink_crease(@builtin(position) position: vec4f) -> @location(0) vec4f {
             }
         }
     }
-    return vec4f(mix(scene.rgb, settings.ink.rgb * scene.a, coverage * settings.ink.a), scene.a);
+    let color = mix(scene.rgb, settings.ink.rgb * scene.a, coverage * settings.ink.a);
+    return sanitize_post_color(vec4f(color, scene.a), 0.0);
 }

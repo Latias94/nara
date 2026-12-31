@@ -1,11 +1,5 @@
-use std::sync::{Arc, Mutex};
-
+#[cfg(all(test, not(target_family = "wasm")))]
 use super::{UPDATE_ENTRIES, shader};
-use nara_render_core::gpu::{
-    GpuContext, bind_group,
-    ray_tracing::{ActiveRtScene, RtSceneSnapshot, scene_layout_entries},
-};
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DdgiTracingBackend {
     HardwareRayQuery {
@@ -17,129 +11,19 @@ pub enum DdgiTracingBackend {
     },
 }
 
-/// Backend of the last recorded DDGI update across views. The renderer extracts
+/// Backend of the last submitted DDGI update across views. The renderer extracts
 /// through a shared World, so clones publish to the same world-local status.
 #[derive(Clone, Default, nara_ecs::Resource)]
-pub struct DdgiRuntimeStatus(Arc<Mutex<Option<DdgiTracingBackend>>>);
+pub struct DdgiRuntimeStatus(crate::tracing::Status<DdgiTracingBackend>);
 
 impl DdgiRuntimeStatus {
     /// None until a view has actually dispatched a probe update.
     pub fn backend(&self) -> Option<DdgiTracingBackend> {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+        *self.0.lock()
     }
 
     pub(super) fn publish(&self, backend: DdgiTracingBackend) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(backend);
-    }
-}
-
-pub(super) struct UpdatePipeline<'a> {
-    pub pipeline: &'a wgpu::ComputePipeline,
-    pub scene: Option<&'a wgpu::BindGroup>,
-    pub backend: DdgiTracingBackend,
-}
-
-pub(super) struct HardwareUpdate {
-    pipeline: wgpu::ComputePipeline,
-    // The builder pairs each table with one TLAS for its entire lifetime.
-    groups: Vec<(wgpu::Buffer, wgpu::BindGroup)>,
-}
-
-impl HardwareUpdate {
-    fn new(gpu: &GpuContext) -> Self {
-        let entries = scene_layout_entries();
-        let pipeline = crate::compute_pipeline_with_groups(
-            gpu.device(),
-            gpu.pipeline_cache(),
-            "nara_3d_ddgi_update_rt",
-            shader::DDGI_UPDATE_RT(),
-            [&UPDATE_ENTRIES, &entries],
-        );
-        Self {
-            pipeline,
-            groups: Vec::with_capacity(2),
-        }
-    }
-
-    fn bind(&mut self, gpu: &GpuContext, scene: &RtSceneSnapshot) -> UpdatePipeline<'_> {
-        let index = self
-            .groups
-            .iter()
-            .position(|(buffer, _)| buffer == &scene.meta_buffer)
-            .unwrap_or_else(|| {
-                let group = bind_group(
-                    gpu.device(),
-                    "nara_3d_ddgi_rt_scene",
-                    &self.pipeline.get_bind_group_layout(1),
-                    &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: scene.tlas.as_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: scene.meta_buffer.as_entire_binding(),
-                        },
-                    ],
-                );
-                if self.groups.len() == 2 {
-                    self.groups.remove(0);
-                }
-                self.groups.push((scene.meta_buffer.clone(), group));
-                self.groups.len() - 1
-            });
-        UpdatePipeline {
-            pipeline: &self.pipeline,
-            scene: Some(&self.groups[index].1),
-            backend: DdgiTracingBackend::HardwareRayQuery {
-                instance_count: scene.instance_count,
-                blas_count: scene.blas_count,
-            },
-        }
-    }
-}
-
-pub(super) fn select<'a>(
-    gpu: &GpuContext,
-    active: Option<&ActiveRtScene>,
-    update: &'a wgpu::ComputePipeline,
-    update_rt: &'a mut Option<HardwareUpdate>,
-) -> UpdatePipeline<'a> {
-    let reason = match active {
-        None => "no active ray tracing scene",
-        Some(_) if !gpu.supports_inline_ray_query() => {
-            "inline ray queries unavailable on this device"
-        }
-        Some(_)
-            if update_rt.is_none()
-                && nara_render_core::gpu::PipelineTarget::admit_compute(
-                    gpu,
-                    "nara_3d_ddgi_update_rt",
-                    &[&UPDATE_ENTRIES, &scene_layout_entries()],
-                    crate::shader::DDGI_UPDATE_RT_MAIN_WORKGROUP_SIZE,
-                    super::UPDATE_SHARED_BYTES,
-                )
-                .is_err() =>
-        {
-            "DDGI ray query layout exceeds the device contract"
-        }
-        Some(active) => {
-            if let Some(scene) = active.snapshot(gpu.epoch()) {
-                return update_rt
-                    .get_or_insert_with(|| HardwareUpdate::new(gpu))
-                    .bind(gpu, &scene);
-            } else {
-                "empty scene or mismatched GPU epoch"
-            }
-        }
-    };
-    if let Some(rt) = update_rt {
-        rt.groups.clear();
-    }
-    UpdatePipeline {
-        pipeline: update,
-        scene: None,
-        backend: DdgiTracingBackend::ScreenAndProxyFallback { reason },
+        *self.0.lock() = Some(backend);
     }
 }
 

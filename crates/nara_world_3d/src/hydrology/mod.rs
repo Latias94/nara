@@ -214,13 +214,24 @@ struct HydrologyInputs<'w, 's> {
     wind_phase: Option<Res<'w, WindPhase3d>>,
     origin: Option<Res<'w, WorldOriginOffset3d>>,
     field: ResMut<'w, HydrologyField3d>,
-    rivers: Query<'w, 's, (&'static Archetype, &'static River3d)>,
+    roots: nara_scene::SpatialRoots<'w, 's>,
+    rivers: Query<
+        'w,
+        's,
+        (
+            &'static Archetype,
+            &'static River3d,
+            Option<&'static InheritedVisibility>,
+        ),
+    >,
     waters: Query<
         'w,
         's,
         (
             &'static Archetype,
+            Entity,
             &'static Water3d,
+            Option<&'static InheritedVisibility>,
             &'static GlobalTransform,
         ),
     >,
@@ -260,12 +271,18 @@ impl HydrologyInputs<'_, '_> {
         self.field.rebuild(
             self.rivers
                 .iter()
-                .filter(|(archetype, _)| active(archetype))
-                .map(|(_, river)| river),
+                .filter(|(archetype, _, v)| active(archetype) && v.is_none_or(|v| v.get()))
+                .map(|(_, river, _)| river),
             self.waters
                 .iter()
-                .filter(|(archetype, ..)| active(archetype))
-                .map(|(_, water, transform)| {
+                .filter(|(archetype, _, _, v, _)| active(archetype) && v.is_none_or(|v| v.get()))
+                .map(|(_, entity, water, _, transform)| {
+                    let origin_offset = crate::coordinates::WorldCoordResolver::new(
+                        origin_offset,
+                        self.roots.is_exempt(entity),
+                    )
+                    .origin()
+                    .accumulated_offset;
                     let (seconds, wind) = water.environment_inputs(environment, seconds);
                     HydrologyWaterBody3d {
                         water: *water,
@@ -289,7 +306,21 @@ impl HydrologyInputs<'_, '_> {
             self.exclusions
                 .active
                 .iter()
-                .map(|&(_, volume, inverse, _)| (volume, inverse)),
+                .map(|&(entity, volume, mut inverse, _)| {
+                    // The field accepts one shared rebased basis. Convert absolute
+                    // exclusion inverses to that basis before publishing them.
+                    if self.roots.is_exempt(entity) {
+                        let mut offset = Vec3::ZERO.as_dvec3();
+                        for i in 0..3 {
+                            offset[i] = origin_offset[i];
+                        }
+                        inverse.translation = (inverse.matrix3.as_dmat3() * offset
+                            + inverse.translation.as_dvec3())
+                        .as_vec3()
+                        .into();
+                    }
+                    (volume, inverse)
+                }),
             self.exclusions.stats,
         );
         frame

@@ -1,6 +1,7 @@
-import package::post::camera_inputs::{aux_at, camera, clamp_pixel, depth_at, linear_sampler,
+import package::post::camera_inputs::{aux_at, camera, depth_at, linear_sampler,
     luma, reactive_at, reactive_footprint, scene, scene_at, scene_sample, scratch};
-import package::post::sanitize::sanitize_post_color;
+import package::post::finite::finite_pair;
+import package::post::sanitize::{POST_HALF_FLOAT_MAX, sanitize_post_color};
 
 fn to_ycocg(rgb: vec3f) -> vec3f {
     return vec3f(dot(rgb, vec3f(0.25, 0.5, 0.25)), 0.5 * (rgb.r - rgb.b),
@@ -16,7 +17,7 @@ fn from_ycocg(color: vec3f) -> vec3f {
 fn history_at(pixel: vec2f) -> vec4f {
     let size = camera.viewport.zw;
     let uv = clamp(pixel, vec2f(0.5), size - 0.5) / size;
-    return textureSampleLevel(scratch, linear_sampler, uv, 0.0);
+    return sanitize_post_color(textureSampleLevel(scratch, linear_sampler, uv, 0.0), 0.0);
 }
 
 fn catmull_rom(pixel: vec2f) -> vec4f {
@@ -45,8 +46,8 @@ fn resolve_taa(local: vec2f) -> vec4f {
     // Seed and accumulate history on the same unjittered grid. The raster sample is
     // displaced by the current jitter, while motion vectors exclude raster jitter.
     let raster = local + camera.viewport.xy + camera.extra.xy;
-    let pixel = vec2i(raster);
-    let current = sanitize_post_color(scene_sample(raster), 0.0);
+    let pixel = vec2i(floor(raster));
+    let current = scene_sample(raster);
     if camera.extra.z == 0.0 || camera.parameters.x == 0.0 {
         return current;
     }
@@ -59,8 +60,8 @@ fn resolve_taa(local: vec2f) -> vec4f {
     var nearest_depth = depth_at(pixel);
     var mean = vec3f(0.0);
     var squares = vec3f(0.0);
-    var low = vec3f(65504.0);
-    var high = vec3f(-65504.0);
+    var low = vec3f(POST_HALF_FLOAT_MAX);
+    var high = vec3f(-POST_HALF_FLOAT_MAX);
     var alpha_bounds = vec2f(current.a);
     for (var y = -1; y <= 1; y++) {
         for (var x = -1; x <= 1; x++) {
@@ -70,7 +71,7 @@ fn resolve_taa(local: vec2f) -> vec4f {
                 nearest_depth = tap_depth;
                 closest = tap;
             }
-            let color = sanitize_post_color(scene_at(tap), 0.0);
+            let color = scene_at(tap);
             let value = to_ycocg(color.rgb);
             mean += value;
             squares += value * value;
@@ -84,10 +85,11 @@ fn resolve_taa(local: vec2f) -> vec4f {
     if reactive >= 1.0 {
         return current;
     }
-    let motion = aux_at(closest).xy * camera.viewport.zw;
-    if any((bitcast<vec2u>(motion) & vec2u(0x7f800000u)) == vec2u(0x7f800000u)) {
+    let velocity = aux_at(closest).xy;
+    if !finite_pair(velocity) {
         return current;
     }
+    let motion = velocity * camera.viewport.zw;
     let previous = local - motion;
     if any(previous < vec2f(0.0)) || any(previous >= camera.viewport.zw) {
         return current;
@@ -114,13 +116,12 @@ fn resolve_taa(local: vec2f) -> vec4f {
 }
 
 fn resolved_at(pixel: vec2i) -> vec4f {
-    return textureLoad(scene, clamp(pixel, vec2i(0), vec2i(camera.viewport.zw) - 1), 0);
+    let value = textureLoad(scene, clamp(pixel, vec2i(0), vec2i(camera.viewport.zw) - 1), 0);
+    return sanitize_post_color(value, 0.0);
 }
 
 fn sharpen_taa(pixel: vec2f) -> vec4f {
-    if camera.extra.z == 0.0 || (camera.parameters.x == 0.0 && camera.parameters.z == 0.0) {
-        return textureLoad(scratch, clamp_pixel(vec2i(pixel)), 0);
-    }
+    // The resolve also seeds the unjittered current texture on a cut.
     let local = vec2i(pixel - camera.viewport.xy);
     let center = resolved_at(local);
     if camera.parameters.z == 0.0 || center.a <= 0.0 {

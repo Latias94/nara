@@ -3,6 +3,7 @@ use std::collections::VecDeque;
 #[derive(Debug, Clone, Component)]
 #[component(on_remove = clear_history)]
 #[require(BladeHistory)]
+#[component(on_discard = crate::authored::release::<nara_scene::components::BladeTrail3dSource,crate::authored::BladeSockets>)]
 pub struct BladeTrail3d {
     pub root_socket: Option<Entity>,
     pub tip_socket: Option<Entity>,
@@ -60,6 +61,9 @@ fn clear_history(
 }
 impl BladeHistory {
     fn record(&mut self, blade: &BladeTrail3d, pose: Option<(Vec3, Vec3)>, dt: f32) {
+        if !dt.is_finite() || dt < 0. {
+            return;
+        }
         if dt == 0. {
             self.binding = None;
             return;
@@ -99,7 +103,8 @@ impl BladeHistory {
                 .distance(last.center - last.axis)
                 .max(tip.distance(last.center + last.axis));
             if distance.is_finite()
-                && (blade.teleport_distance <= 0. || distance <= blade.teleport_distance)
+                && (nonnegative(blade.teleport_distance) == 0.
+                    || distance <= blade.teleport_distance)
             {
                 let rotation =
                     nara_core::Quat::from_rotation_arc(last.axis.normalize(), axis.normalize());
@@ -157,18 +162,22 @@ pub(super) fn record_blade_trails(
         history.record(blade, pair, time.delta_seconds());
     }
 }
-pub(super) fn rebase_blades(
-    event: Res<WorldOriginRebaseEvent>,
-    poses: Res<WorldOriginRebasePoses3d>,
-    mut trails: Query<(Entity, &BladeTrail3d, &mut BladeHistory)>,
-) {
-    for (owner, blade, mut history) in &mut trails {
-        for p in &mut history.points {
-            p.center = poses.translate_position(
-                blade.root_socket.unwrap_or(owner),
-                p.center,
-                -event.delta,
-            );
-        }
+
+#[test]
+fn invalid_time_is_not_a_pause_and_nan_teleport_disables_the_limit() {
+    let blade = BladeTrail3d {
+        root_socket: Some(Entity::PLACEHOLDER),
+        tip_socket: Some(Entity::PLACEHOLDER),
+        teleport_distance: f32::NAN,
+        ..Default::default()
+    };
+    let mut history = BladeHistory::default();
+    history.record(&blade, Some((Vec3::ZERO, Vec3::X)), 0.01);
+    for dt in [-1., f32::INFINITY, f32::NAN] {
+        history.record(&blade, None, dt);
     }
+    history.record(&blade, Some((Vec3::Y, Vec3::X + Vec3::Y)), 0.01);
+    assert_eq!(history.points.len(), 2);
+    assert!(!history.points[1].cut);
+    assert_eq!(history.points[0].age, 0.01);
 }

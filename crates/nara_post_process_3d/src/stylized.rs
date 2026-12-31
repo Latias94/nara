@@ -108,17 +108,18 @@ macro_rules! stylized_pass {
                 &self,
                 _: &World,
                 _: &RenderFramePacket,
-                _: PooledTextureDescriptor,
-                _: &GpuContext,
+                output: PooledTextureDescriptor,
+                gpu: &GpuContext,
                 invocation: PostProcessInvocation<'_>,
             ) -> Result<Option<Vec<PooledTextureDescriptor>>, WgpuRenderError> {
-                Ok(invocation.view.map(|view| self.effect.plan(view.viewport.extent())))
+                if !crate::supports_resolved_depth(gpu) || !self.effect.supports(output,gpu) {return Ok(None);}
+                Ok(invocation.view.filter(|view|view.mapping_3d().is_some()).map(|view| self.effect.plan(view.viewport.extent())))
             }
 
             fn prepare_view(&mut self, world: &World, frame: &RenderFramePacket, invocation: PostProcessInvocation<'_>) {
-                let settings = invocation.view.and_then(|view| world.get::<$settings>(view.camera_entity))
-                    .copied().unwrap_or_default();
-                self.settings.push(frame, invocation, settings);
+                if let Some(settings) = invocation.view.and_then(|view| world.get::<$settings>(view.camera_entity)) {
+                    self.settings.push(frame, invocation, *settings);
+                }
             }
 
             fn begin_frame(&mut self) {
@@ -127,9 +128,8 @@ macro_rules! stylized_pass {
             }
 
             fn record(&mut self, context: &mut RenderPassContext<'_>, graph: GraphPass<'_>) -> Result<(), WgpuRenderError> {
-                let Some(view) = context.active_view_id().and_then(|id| context.view_frame_context_3d(id)) else {
-                    return Ok(());
-                };
+                let (_,view) = crate::camera_view(context,graph)?;
+                graph.read(2)?;
                 let settings = self.settings.take(context)?;
                 let viewport = view.viewport;
                 let [dx, dy] = if context.scene_color_dejittered() { view.jitter_pixels.to_array() } else { [0.0; 2] };
@@ -147,7 +147,13 @@ macro_rules! stylized_pass {
                 self.effect.record(context, graph, bytemuck::bytes_of(&uniform))
             }
 
+            fn abort_frame(&mut self) {
+                self.settings.clear();
+                self.effect.abort_frame();
+            }
+
             fn clear_caches(&mut self) {
+                self.settings.clear();
                 self.effect.clear_caches();
             }
         }

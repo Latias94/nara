@@ -8,12 +8,14 @@ use std::mem::size_of;
 use bytemuck::{Pod, Zeroable};
 
 use nara_render_core::gpu::{
-    GpuEpoch, RasterPipeline, RenderPassContext, ViewFrameContext3d, WgpuRenderError,
-    begin_color_pass, begin_raster_pass, bind_group, binding, color_attachment,
-    sampler_layout_entry, texture_layout_entry,
+    GpuAllocationId, GpuContext, GpuEpoch, MeteredAllocation, PipelineTarget, RasterPipeline,
+    RenderPassContext, ViewFrameContext3d, WgpuRenderError, begin_color_pass, begin_raster_pass,
+    bind_group, binding, color_attachment, post_process::HDR_SCENE_FORMAT, sampler_layout_entry,
+    texture_layout_entry,
 };
 
-use nara_render_core::gpu::post_process::{BindingCache, HDR_SCENE_FORMAT};
+pub(super) use crate::multi_pass::TextureBinding as CameraTexture;
+use crate::multi_pass::{TextureBindings, texture_group};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -51,9 +53,31 @@ impl CameraUniform {
 
     // Keep the portable group 0 ABI. SSR leaves tilt and extra.zw unused. A
     // stereographic quaternion fits in three lanes without losing precision at 180°.
-    pub(super) fn set_ssr_pose(&mut self, pose: nara_core::Mat4, origin: nara_core::Vec3) {
-        let (scale, rotation, _) = pose.to_scale_rotation_translation();
-        let rotation = rotation.normalize();
+    #[must_use]
+    pub(super) fn set_ssr_pose(&mut self, pose: nara_core::Mat4, origin: nara_core::Vec3) -> bool {
+        // Decomposition asserts on projective, singular and degenerate inputs. Validate
+        // the normalized basis before converting it, including mirrored camera parity.
+        if !origin.is_finite()
+            || !pose.is_finite()
+            || !pose.row(3).abs_diff_eq(nara_core::Vec4::W, 1e-6)
+        {
+            return false;
+        }
+        let determinant = pose.determinant();
+        if !determinant.is_finite() || determinant == 0.0 {
+            return false;
+        }
+        let [x, y, z] =
+            [pose.x_axis, pose.y_axis, pose.z_axis].map(|axis| axis.truncate().normalize_or_zero());
+        let parity = x.cross(y).dot(z);
+        if !x.is_normalized()
+            || !y.is_normalized()
+            || !z.is_normalized()
+            || (parity.abs() - 1.0).abs() > 1e-5
+        {
+            return false;
+        }
+        let rotation = nara_core::Quat::from_rotation_axes(x * parity.signum(), y, z).normalize();
         let q = if rotation.w < 0.0 {
             -rotation
         } else {
@@ -63,7 +87,8 @@ impl CameraUniform {
         self.tilt = origin.extend(p.z).to_array();
         self.extra[2..].copy_from_slice(&[p.x, p.y]);
         // Both signs of zero disable virtual history in the portable march.
-        self.extra[1] = self.extra[1].copysign(scale.x);
+        self.extra[1] = self.extra[1].copysign(parity);
+        true
     }
 
     pub(super) fn scissor(&self) -> [u32; 4] {
@@ -96,8 +121,83 @@ impl Kernel {
 pub(super) struct NativeKernel {
     kind: Kernel,
     device: Option<DeviceKernel>,
-    frame: u64,
-    used: u64,
+    uniforms: UniformPages,
+}
+
+// Queue writes precede every encoded pass. Each invocation gets a distinct aligned
+// range, and growth keeps all earlier allocation owners alive until frame settlement.
+struct UniformPages<T = MeteredAllocation<wgpu::Buffer>> {
+    current: Option<T>,
+    earlier: Vec<T>,
+    offset: u64,
+}
+
+impl<T> UniformPages<T> {
+    const EMPTY: Self = Self {
+        current: None,
+        earlier: Vec::new(),
+        offset: 0,
+    };
+
+    fn grow(&mut self, page: T) {
+        if let Some(old) = self.current.replace(page) {
+            self.earlier.push(old);
+        }
+    }
+
+    fn reset(&mut self) {
+        self.earlier.clear();
+        self.offset = 0;
+    }
+}
+
+impl UniformPages {
+    fn upload(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        stride: u64,
+        uniform: &CameraUniform,
+    ) -> Result<UniformSlice<'_>, WgpuRenderError> {
+        let dynamic_offset = u32::try_from(self.offset)
+            .map_err(|_| WgpuRenderError::Capacity("camera post uniform offsets"))?;
+        let end = self.offset + stride;
+        let limit = context.device.limits().max_buffer_size;
+        if end > limit {
+            return Err(WgpuRenderError::Capacity("camera post uniform buffer"));
+        }
+        if self.current.as_ref().is_none_or(|page| page.bytes() < end) {
+            let page = context.uploads().create_buffer(
+                &wgpu::BufferDescriptor {
+                    label: Some("nara_camera_post_uniforms"),
+                    size: end.next_power_of_two().min(limit),
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                },
+                None,
+            )?;
+            self.grow(page);
+        }
+        let page = self
+            .current
+            .as_ref()
+            .ok_or(WgpuRenderError::Capacity("camera uniforms"))?;
+        let buffer = page.get(context.epoch)?;
+        context
+            .uploads()
+            .write_buffer(buffer, self.offset, bytemuck::bytes_of(uniform));
+        self.offset = end;
+        Ok(UniformSlice {
+            buffer,
+            id: page.id(),
+            dynamic_offset,
+        })
+    }
+}
+
+struct UniformSlice<'a> {
+    buffer: &'a wgpu::Buffer,
+    id: GpuAllocationId,
+    dynamic_offset: u32,
 }
 
 impl NativeKernel {
@@ -105,24 +205,33 @@ impl NativeKernel {
         Self {
             kind,
             device: None,
-            frame: 0,
-            used: 0,
+            uniforms: UniformPages::EMPTY,
         }
     }
 
     pub(super) fn begin_frame(&mut self) {
-        self.frame = self.frame.saturating_add(1);
-        self.used = 0;
+        self.uniforms.reset();
         if let Some(device) = &mut self.device {
-            device.bindings.prune(self.frame);
+            device.bindings.begin_frame();
             if let Some(ssr) = &mut device.ssr {
-                ssr.begin_frame(self.frame);
+                ssr.begin_frame();
+            }
+        }
+    }
+
+    pub(super) fn abort_frame(&mut self) {
+        self.uniforms.reset();
+        if let Some(device) = &mut self.device {
+            device.bindings.clear();
+            if let Some(ssr) = &mut device.ssr {
+                ssr.abort_frame();
             }
         }
     }
 
     pub(super) fn clear(&mut self) {
         self.device = None;
+        self.uniforms = UniformPages::EMPTY;
     }
 
     pub(super) fn upload(
@@ -137,98 +246,59 @@ impl NativeKernel {
         {
             self.clear();
         }
-        if self.device.is_none() {
-            self.device = Some(DeviceKernel::new(context, self.kind)?);
-        }
-        let device = self.device.as_mut().expect("initialized camera kernel");
-        // Queue writes precede every encoded pass. Give each invocation, including those on
-        // later image targets, its own aligned range until the renderer submits the frame.
-        let offset = self.used * device.stride;
-        let end = offset + device.stride;
-        let limits = context.device.limits();
-        let dynamic_offset = u32::try_from(offset)
-            .map_err(|_| WgpuRenderError::Capacity("camera post uniform offsets"))?;
-        if end > limits.max_buffer_size {
-            return Err(WgpuRenderError::Capacity("camera post uniform buffer"));
-        }
-        let stamp = context.frame.presentation_stamp();
-        if device
-            .uniforms
-            .stage_capacity(&mut context.uploads(), stamp, end, None)?
-        {
-            // Scratch offsets belong to this recording only. Recorded groups retain earlier pages.
-            device.uniforms.finish_staged(stamp, true, None, |_| {});
-            device.bindings.clear();
-            if let Some(ssr) = &mut device.ssr {
-                ssr.clear_bindings();
-            }
-        }
-        context.uploads().write_buffer(
-            device
-                .uniforms
-                .buffer()
-                .ok_or(WgpuRenderError::Capacity("camera uniforms"))?,
-            offset,
-            bytemuck::bytes_of(uniform),
-        );
-        self.used += 1;
-        Ok(CameraDraw {
-            device,
-            frame: self.frame,
-            dynamic_offset,
-        })
+        let device = match &mut self.device {
+            Some(device) => device,
+            slot @ None => slot.insert(DeviceKernel::new(context, self.kind)?),
+        };
+        let uniform = self.uniforms.upload(context, device.stride, uniform)?;
+        Ok(CameraDraw { device, uniform })
     }
 }
 
 struct DeviceKernel {
     epoch: GpuEpoch,
     stride: u64,
-    uniforms: nara_render_core::gpu::ResidentBuffer,
     sampler: wgpu::Sampler,
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::RenderPipeline,
     secondary: Option<wgpu::RenderPipeline>,
     dof: Option<[wgpu::RenderPipeline; 2]>,
-    bindings: BindingCache<[Option<wgpu::TextureView>; 6], wgpu::BindGroup>,
+    bindings: TextureBindings,
     ssr: Option<ssr::SsrKernel>,
 }
 
 const UNIFORM_SIZE: Option<wgpu::BufferSize> =
     wgpu::BufferSize::new(size_of::<CameraUniform>() as u64);
 
-fn input_layout(stages: wgpu::ShaderStages) -> [wgpu::BindGroupLayoutEntry; 7] {
-    [
-        wgpu::BindGroupLayoutEntry {
-            binding: 0,
-            visibility: stages,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: true,
-                min_binding_size: UNIFORM_SIZE,
-            },
-            count: None,
+// Group 0 has seven shared bindings. SSR adds the history or reflection texture at 7.
+const RASTER_LAYOUT: [wgpu::BindGroupLayoutEntry; 8] = [
+    wgpu::BindGroupLayoutEntry {
+        binding: 0,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: true,
+            min_binding_size: UNIFORM_SIZE,
         },
-        texture_layout_entry(1),
-        sampler_layout_entry(2),
-        wgpu::BindGroupLayoutEntry {
-            binding: 3,
-            visibility: stages,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Depth,
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
+        count: None,
+    },
+    texture_layout_entry(1),
+    sampler_layout_entry(2),
+    wgpu::BindGroupLayoutEntry {
+        binding: 3,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Depth,
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
         },
-        texture_layout_entry(4),
-        texture_layout_entry(5),
-        texture_layout_entry(6),
-    ]
-    .map(|mut entry| {
-        entry.visibility = stages;
-        entry
-    })
-}
+        count: None,
+    },
+    texture_layout_entry(4),
+    texture_layout_entry(5),
+    texture_layout_entry(6),
+    texture_layout_entry(7),
+];
 
 const DOF_FORMATS: [wgpu::TextureFormat; 3] = [
     HDR_SCENE_FORMAT,
@@ -236,55 +306,61 @@ const DOF_FORMATS: [wgpu::TextureFormat; 3] = [
     wgpu::TextureFormat::Rg16Float,
 ];
 
-fn raster_entries(kind: Kernel) -> Vec<wgpu::BindGroupLayoutEntry> {
-    let mut entries = input_layout(wgpu::ShaderStages::FRAGMENT).to_vec();
-    if matches!(kind, Kernel::Ssr) {
-        entries.push(texture_layout_entry(7));
+fn raster_entries(kind: Kernel) -> &'static [wgpu::BindGroupLayoutEntry] {
+    match kind {
+        Kernel::Ssr => &RASTER_LAYOUT,
+        _ => &RASTER_LAYOUT[..7],
     }
-    entries
 }
 
-impl DeviceKernel {
-    fn new(context: &mut RenderPassContext<'_>, kind: Kernel) -> Result<Self, WgpuRenderError> {
-        let device = context.device;
-        let stride = (size_of::<CameraUniform>() as u64).next_multiple_of(u64::from(
-            device.limits().min_uniform_buffer_offset_alignment,
-        ));
-        let uniforms = nara_render_core::gpu::ResidentBuffer::new(
-            "nara_camera_post_uniforms",
-            wgpu::BufferUsages::UNIFORM,
-        )?;
-        let entries = raster_entries(kind);
-        let (entry, secondary) = kind.entries();
+impl Kernel {
+    pub(super) fn supports(self, gpu: &GpuContext) -> bool {
+        self.admit(gpu).is_ok()
+    }
+
+    fn admit(self, gpu: &GpuContext) -> Result<(), WgpuRenderError> {
+        let (entry, secondary) = self.entries();
         let admit = |label, colors: &[wgpu::TextureFormat]| {
-            nara_render_core::gpu::PipelineTarget::Raster {
+            PipelineTarget::Raster {
                 colors,
                 samples: 1,
                 depth: None,
                 vertex_buffers: 0,
             }
-            .admit(context.gpu_context(), label, &[&entries])
+            .admit(gpu, label, &[raster_entries(self)])
         };
         admit(entry, &[HDR_SCENE_FORMAT])?;
         if let Some((label, format)) = secondary {
             admit(label, &[format])?;
         }
-        if matches!(kind, Kernel::DepthOfField) {
+        if matches!(self, Kernel::DepthOfField) {
             admit("fs_dof_prefilter", &DOF_FORMATS)?;
             admit("fs_dof_gather", &DOF_FORMATS[..2])?;
         }
-        if matches!(kind, Kernel::Ssr) {
-            nara_render_core::gpu::PipelineTarget::admit_compute(
-                context.gpu_context(),
+        if matches!(self, Kernel::Ssr) {
+            PipelineTarget::admit_compute(
+                gpu,
                 "nara_ssr",
                 &[&ssr::ssr_layout_entries()],
                 crate::builtin::SSR_CS_SSR_WORKGROUP_SIZE,
                 16,
             )?;
         }
+        Ok(())
+    }
+}
+
+impl DeviceKernel {
+    fn new(context: &mut RenderPassContext<'_>, kind: Kernel) -> Result<Self, WgpuRenderError> {
+        kind.admit(context.gpu_context())?;
+        let device = context.device;
+        let stride = (size_of::<CameraUniform>() as u64).next_multiple_of(u64::from(
+            device.limits().min_uniform_buffer_offset_alignment,
+        ));
+        let (entry, secondary) = kind.entries();
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("nara_camera_post"),
-            entries: &entries,
+            entries: raster_entries(kind),
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("nara_camera_post"),
@@ -308,7 +384,6 @@ impl DeviceKernel {
         Ok(Self {
             epoch: context.epoch,
             stride,
-            uniforms,
             sampler: device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("nara_camera_post_linear"),
                 min_filter: wgpu::FilterMode::Linear,
@@ -330,7 +405,7 @@ impl DeviceKernel {
                     .create(device)
                 })
             }),
-            bindings: BindingCache::default(),
+            bindings: TextureBindings::default(),
             ssr: matches!(kind, Kernel::Ssr).then(|| ssr::SsrKernel::new(device, pipeline_cache)),
         })
     }
@@ -338,54 +413,70 @@ impl DeviceKernel {
 
 pub(super) struct CameraDraw<'a> {
     device: &'a mut DeviceKernel,
-    frame: u64,
-    dynamic_offset: u32,
+    uniform: UniformSlice<'a>,
+}
+
+impl UniformSlice<'_> {
+    fn group(
+        &self,
+        context: &mut RenderPassContext<'_>,
+        cache: &mut TextureBindings,
+        label: &'static str,
+        layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        textures: &[CameraTexture<'_>],
+    ) -> wgpu::BindGroup {
+        texture_group(cache, self.id, textures, || {
+            use wgpu::BindingResource::{Buffer, Sampler, TextureView};
+            let entries = std::array::from_fn::<_, 9, _>(|i| {
+                binding(
+                    i as u32,
+                    match i {
+                        0 => Buffer(wgpu::BufferBinding {
+                            buffer: self.buffer,
+                            offset: 0,
+                            size: UNIFORM_SIZE,
+                        }),
+                        1 => TextureView(textures[0].view),
+                        2 => Sampler(sampler),
+                        _ => TextureView(textures.get(i - 2).unwrap_or(&textures[0]).view),
+                    },
+                )
+            });
+            context.record_post_process_bind_group_creation();
+            bind_group(
+                context.device,
+                label,
+                layout,
+                &entries[..textures.len() + 2],
+            )
+        })
+    }
 }
 
 impl CameraDraw<'_> {
     fn bindings<const N: usize>(
         &mut self,
         context: &mut RenderPassContext<'_>,
-        textures: [&wgpu::TextureView; N],
+        textures: [CameraTexture<'_>; N],
     ) -> wgpu::BindGroup {
         let device = &mut self.device;
         debug_assert_eq!(N, if device.ssr.is_some() { 6 } else { 5 });
-        let key = std::array::from_fn(|i| textures.get(i).copied().cloned());
-        device
-            .bindings
-            .get_or_create(&key, self.frame, || {
-                context.record_post_process_bind_group_creation();
-                bind_group(
-                    context.device,
-                    "nara_camera_post",
-                    &device.layout,
-                    &[
-                        binding(
-                            0,
-                            wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: device.uniforms.buffer().expect("uploaded camera uniform"),
-                                offset: 0,
-                                size: UNIFORM_SIZE,
-                            }),
-                        ),
-                        binding(1, wgpu::BindingResource::TextureView(textures[0])),
-                        binding(2, wgpu::BindingResource::Sampler(&device.sampler)),
-                        binding(3, wgpu::BindingResource::TextureView(textures[1])),
-                        binding(4, wgpu::BindingResource::TextureView(textures[2])),
-                        binding(5, wgpu::BindingResource::TextureView(textures[3])),
-                        binding(6, wgpu::BindingResource::TextureView(textures[4])),
-                        binding(7, wgpu::BindingResource::TextureView(textures[N - 1])),
-                    ][..N + 2],
-                )
-            })
-            .clone()
+        self.uniform.group(
+            context,
+            &mut device.bindings,
+            "nara_camera_post",
+            &device.layout,
+            &device.sampler,
+            &textures,
+        )
     }
 
     pub(super) fn draw_layers<const N: usize>(
         &mut self,
         context: &mut RenderPassContext<'_>,
         targets: [&wgpu::TextureView; N],
-        textures: [&wgpu::TextureView; 5],
+        textures: [CameraTexture<'_>; 5],
     ) {
         let group = self.bindings(context, textures);
         let attachments = targets.map(|target| {
@@ -393,7 +484,7 @@ impl CameraDraw<'_> {
         });
         let mut pass = begin_raster_pass(context, "nara_dof_layers", &attachments, None);
         pass.set_pipeline(&self.device.dof.as_ref().expect("DoF layers")[3 - N]);
-        pass.set_bind_group(0, &group, &[self.dynamic_offset]);
+        pass.set_bind_group(0, &group, &[self.uniform.dynamic_offset]);
         pass.draw(0..3, 0..1);
         drop(pass);
         context.record_draw_calls(1);
@@ -404,7 +495,7 @@ impl CameraDraw<'_> {
         context: &mut RenderPassContext<'_>,
         secondary: bool,
         (target, [x, y, width, height], coverage): (&wgpu::TextureView, [u32; 4], crate::Coverage),
-        textures: [&wgpu::TextureView; N],
+        textures: [CameraTexture<'_>; N],
     ) {
         let group = self.bindings(context, textures);
         let device = &self.device;
@@ -416,7 +507,7 @@ impl CameraDraw<'_> {
         let mut pass = begin_color_pass(context, target, "nara_camera_post", coverage.load());
         pass.set_scissor_rect(x, y, width, height);
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &group, &[self.dynamic_offset]);
+        pass.set_bind_group(0, &group, &[self.uniform.dynamic_offset]);
         pass.draw(0..3, 0..1);
         drop(pass);
         context.record_draw_calls(1);

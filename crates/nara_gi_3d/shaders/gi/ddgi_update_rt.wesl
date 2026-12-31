@@ -1,7 +1,11 @@
+import package::gi::ddgi_update::{
+    MISS, RAYS, begin_probe, depth_matches, finish_probe, incident_light, resolved_depth, scene_bounce, view,
+};
+import package::gi::numeric::{finite, finite_channels, radiance_rgb, ray_min_distance};
+import package::gi::screen::{depth_at, raster_position};
+
 enable wgpu_ray_query;
 
-// Qualified WESL references share the stock group 0, workgroup arrays, filtering,
-// hysteresis and border mapping without altering the portable entry point.
 struct RtGeometryMeta {
     albedo_roughness: vec4f,
     emissive_metallic: vec4f,
@@ -13,112 +17,54 @@ struct RtGeometryMeta {
 @group(1) @binding(1) var<storage, read> rt_geo_meta: array<RtGeometryMeta>;
 
 fn trace_rt(relative: vec3f, direction: vec3f) -> vec4f {
-    let view = package::gi::ddgi_update::view;
     let max_distance = view.lattice.blending.y;
     // Probe and screen coordinates are raster-relative. The TLAS is shared by all views.
     let anchor = vec3f(view.sun_radiance.w, view.sky_horizon.w, view.sky_zenith.w);
     let origin = relative + anchor;
+    let t_min = ray_min_distance(origin, 0.01);
+    if !(t_min < max_distance) || !all(finite_channels(vec4f(origin, t_min))) {
+        return MISS;
+    }
+    let layers = u32(view.lattice.scroll.w);
     var rq: ray_query;
-    rayQueryInitialize(&rq, rt_scene, RayDesc(0x01u, 0xffu, 0.01, max_distance, origin, direction));
+    rayQueryInitialize(&rq, rt_scene, RayDesc(0x01u, layers, t_min, max_distance, origin, direction));
     while rayQueryProceed(&rq) {}
     let intersection = rayQueryGetCommittedIntersection(&rq);
-    if intersection.kind == 1u {
-        let surface = rt_geo_meta[intersection.instance_custom_data];
-        let hit_pos = origin + direction * intersection.t;
-        var normal = -direction;
-        let hint = surface.normal_flags.xyz;
-        if dot(hint, hint) > 1e-12 {
-            normal = normalize(hint);
-            if !intersection.front_face {
-                normal = -normal;
-            }
-        }
-        let sky = mix(view.sky_horizon.rgb, view.sky_zenith.rgb, max(normal.y, 0.0));
-        let sun = view.sun_radiance.rgb * max(dot(view.sun_direction_history.xyz, normal), 0.0);
-        var bounce = view.ambient.rgb + sky + sun * (1.0 / 3.14159265);
-        // Only borrow depth-tested color history for a currently visible surface.
-        if view.sun_direction_history.w != 0.0 {
-            let raster = package::gi::screen::project(view.camera, hit_pos - anchor);
-            let pixel = vec2i(floor(raster.xy));
-            let z = package::gi::screen::depth_at(view.camera, package::gi::ddgi_update::resolved_depth, pixel);
-            if z > 0.0 && abs(z - raster.z) <= max(0.004 * z, 0.00005) {
-                bounce = package::gi::ddgi_update::scene_bounce(hit_pos - anchor, normal);
-            }
-        }
-        let diffuse = clamp(surface.albedo_roughness.rgb, vec3f(0.0), vec3f(1.0)) * (1.0 - saturate(surface.emissive_metallic.w));
-        let radiance = clamp(surface.emissive_metallic.rgb + diffuse * bounce, vec3f(0.0), vec3f(65504.0));
-        return package::gi::ddgi_update::closest_hit(relative, direction, vec4f(radiance, intersection.t));
+    if intersection.kind != 1u {
+        return MISS;
     }
-    return package::gi::ddgi_update::closest_hit(relative, direction, vec4f(0.0, 0.0, 0.0, -1.0));
+    let surface = rt_geo_meta[intersection.instance_custom_data];
+    var normal = -direction;
+    let hint = surface.normal_flags.xyz;
+    let norm_squared = dot(hint, hint);
+    if finite(norm_squared) && norm_squared > 1e-12 {
+        normal = select(-hint, hint, intersection.front_face) * inverseSqrt(norm_squared);
+    }
+    let metallic = surface.emissive_metallic.w;
+    let diffuse = saturate(radiance_rgb(surface.albedo_roughness.rgb))
+        * (1.0 - saturate(select(0.0, metallic, finite(metallic))));
+    let emission = radiance_rgb(surface.emissive_metallic.rgb);
+    var radiance = radiance_rgb(emission + diffuse * incident_light(normal));
+    // Test current visibility before borrowing outgoing radiance from the previous frame.
+    if view.sun_direction_history.w != 0.0 {
+        let rel_hit = relative + direction * intersection.t;
+        let clip = view.camera.relative_to_clip * vec4f(rel_hit, 1.0);
+        let raster = raster_position(view.camera, clip);
+        let pixel = vec2i(floor(raster.xy));
+        let z = depth_at(view.camera, resolved_depth, pixel);
+        if raster.z > 0.0 && depth_matches(view.camera.relative_to_clip, clip, z) {
+            radiance = scene_bounce(rel_hit, radiance);
+        }
+    }
+    return vec4f(radiance, intersection.t);
 }
 
-@compute @workgroup_size(64)
+@compute @workgroup_size(RAYS)
 fn main(@builtin(workgroup_id) slot: vec3u, @builtin(local_invocation_index) lane: u32) {
-    let lattice = package::gi::ddgi_update::view.lattice;
-    let counts = lattice.counts.xyz;
-    let local = package::gi::lattice::wrap_index(vec3i(slot) - lattice.scroll.xyz, counts);
-    let previous_local = vec3i(local) + lattice.shift.xyz;
-    let retained = lattice.oct_phase_valid.w != 0u && all(previous_local >= vec3i(0)) && all(previous_local < vec3i(counts));
-    let index = (slot.z * counts.y + slot.y) * counts.x + slot.x;
-    let origin = lattice.first_probe_spacing.xyz + vec3f(local) * lattice.first_probe_spacing.w;
-    if lane == 0u {
-        package::gi::ddgi_update::probe_dirty = package::gi::ddgi_update::dirty_override(origin, lattice.blending.x);
+    let ray = begin_probe(slot, lane);
+    var hit = MISS;
+    if ray.refresh {
+        hit = trace_rt(ray.origin, ray.direction);
     }
-    workgroupBarrier();
-    let dirty = package::gi::ddgi_update::probe_dirty;
-    // A new toroidal slot must be valid before the resolve can interpolate across it.
-    let refresh = !retained || dirty.y != 0.0 || index % 4u == lattice.oct_phase_valid.z;
-    if refresh {
-        let y = 1.0 - 2.0 * (f32(lane) + 0.5) / f32(package::gi::ddgi_update::RAYS);
-        let phase = fract(f32(index) * 0.75487766) * 6.2831853;
-        let angle = f32(lane) * 2.39996323 + phase;
-        let r = sqrt(max(0.0, 1.0 - y * y));
-        let direction = vec3f(r * cos(angle), y, r * sin(angle));
-        package::gi::ddgi_update::ray_directions[lane] = vec4f(direction, 0.0);
-        package::gi::ddgi_update::ray_results[lane] = trace_rt(origin, direction);
-    }
-    workgroupBarrier();
-    let ir_oct = lattice.oct_phase_valid.x;
-    let distance_oct = lattice.oct_phase_valid.y;
-    let ir_origin = package::gi::lattice::tile_origin(slot, counts, ir_oct);
-    let distance_origin = package::gi::lattice::tile_origin(slot, counts, distance_oct);
-    for (var index_in_tile = lane; index_in_tile < ir_oct * ir_oct; index_in_tile += package::gi::ddgi_update::RAYS) {
-        let texel = vec2u(index_in_tile % ir_oct, index_in_tile / ir_oct);
-        let pixel = vec2i(ir_origin + vec2u(1u) + texel);
-        var value = vec4f(0.0);
-        if retained {
-            value = textureLoad(package::gi::ddgi_update::previous_irradiance, pixel, 0);
-        }
-        if refresh {
-            let sample = package::gi::ddgi_update::irradiance(texel, ir_oct);
-            let adaptive = package::gi::ddgi_update::adaptive_hysteresis(sample.rgb, value.rgb, lattice.blending.x);
-            value = mix(sample, value, min(adaptive, dirty.x) * value.a);
-        }
-        package::gi::ddgi_update::tile_scratch[index_in_tile] = value;
-        textureStore(package::gi::ddgi_update::current_irradiance, pixel, value);
-    }
-    workgroupBarrier();
-    for (var b = lane; b < 4u * ir_oct + 4u; b += package::gi::ddgi_update::RAYS) {
-        let map = package::gi::ddgi_update::border_mapping(b, ir_oct);
-        textureStore(package::gi::ddgi_update::current_irradiance, vec2i(ir_origin + map.xy), package::gi::ddgi_update::tile_scratch[map.z]);
-    }
-    workgroupBarrier();
-    for (var index_in_tile = lane; index_in_tile < distance_oct * distance_oct; index_in_tile += package::gi::ddgi_update::RAYS) {
-        let texel = vec2u(index_in_tile % distance_oct, index_in_tile / distance_oct);
-        let pixel = vec2i(distance_origin + vec2u(1u) + texel);
-        var value = vec4f(0.0);
-        if retained {
-            value = textureLoad(package::gi::ddgi_update::previous_distance, pixel, 0);
-        }
-        if refresh {
-            value = mix(package::gi::ddgi_update::distance_moments(texel, distance_oct), value, dirty.x * value.a);
-        }
-        package::gi::ddgi_update::tile_scratch[index_in_tile] = value;
-        textureStore(package::gi::ddgi_update::current_distance, pixel, value);
-    }
-    workgroupBarrier();
-    for (var b = lane; b < 4u * distance_oct + 4u; b += package::gi::ddgi_update::RAYS) {
-        let map = package::gi::ddgi_update::border_mapping(b, distance_oct);
-        textureStore(package::gi::ddgi_update::current_distance, vec2i(distance_origin + map.xy), package::gi::ddgi_update::tile_scratch[map.z]);
-    }
+    finish_probe(slot, lane, ray, hit);
 }

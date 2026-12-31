@@ -9,7 +9,7 @@ use nara_render_core::gpu::{
 
 use crate::gpu::{finite, texture_layout};
 
-use super::{AccumulationFrame, FALLBACK_HEIGHT, HeightFrame};
+use super::{AccumulationFrame, FALLBACK_HEIGHT, HeightFrame, unit};
 
 use crate::shader::builtin::{self, SURFACE_ACCUMULATION as SHADER};
 const DIRTY_CASCADES: [u32; 3] = [0, 1, 2];
@@ -243,11 +243,9 @@ pub(super) struct AccumulationGpu {
     recorded: Option<HeightVersion>,
     scope: nara_render_3d::WorldFieldScope,
     pub epoch: GpuEpoch,
-    height: Compute,
-    accumulation: Compute,
-    empty_history: wgpu::TextureView,
-    empty_height: wgpu::TextureView,
-    source_buffer: nara_render_core::gpu::ResidentBuffer,
+    pipelines: Arc<DevicePipelines>,
+    source_buffer: Option<nara_render_core::gpu::ResidentBuffer>,
+    source_demand: crate::gpu::retention::BufferDemand,
     source_dirty: nara_render_core::gpu::DirtyRangePolicy,
     heightfields: crate::heightfield::SharedHeightfieldBuffers,
     height_buffer: Option<(Arc<[f32]>, wgpu::Buffer)>,
@@ -255,12 +253,15 @@ pub(super) struct AccumulationGpu {
     coverage_groups: HashMap<CoverageBinding, wgpu::BindGroup>,
 }
 
-impl AccumulationGpu {
-    pub fn new(
-        gpu: &mut SubmissionPassContext<'_>,
-        scope: nara_render_3d::WorldFieldScope,
-        heightfields: crate::heightfield::SharedHeightfieldBuffers,
-    ) -> Result<Self, WgpuRenderError> {
+pub(super) struct DevicePipelines {
+    pub epoch: GpuEpoch,
+    height: Compute,
+    accumulation: Compute,
+    empty_history: wgpu::TextureView,
+    empty_height: wgpu::TextureView,
+}
+impl DevicePipelines {
+    pub(super) fn new(gpu: &mut SubmissionPassContext<'_>) -> Result<Self, WgpuRenderError> {
         let device = gpu.device();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nara_world_surface_accumulation"),
@@ -296,17 +297,26 @@ impl AccumulationGpu {
             .get(epoch)?
             .create_view(&array.1);
         Ok(Self {
-            scope,
-            epoch: gpu.gpu_context().epoch(),
+            epoch,
             height,
             accumulation,
             empty_history,
             empty_height,
-            source_buffer: nara_render_core::gpu::ResidentBuffer::new(
-                "surface accumulation sources",
-                wgpu::BufferUsages::STORAGE,
-            )?
-            .with_growth(nara_render_core::gpu::BufferGrowth::Exact),
+        })
+    }
+}
+impl AccumulationGpu {
+    pub fn new(
+        pipelines: Arc<DevicePipelines>,
+        scope: nara_render_3d::WorldFieldScope,
+        heightfields: crate::heightfield::SharedHeightfieldBuffers,
+    ) -> Result<Self, WgpuRenderError> {
+        Ok(Self {
+            scope,
+            epoch: pipelines.epoch,
+            pipelines,
+            source_buffer: None,
+            source_demand: Default::default(),
             source_dirty: Default::default(),
             confirmed: None,
             submitted: None,
@@ -352,6 +362,17 @@ impl AccumulationGpu {
     }
 
     pub(super) fn finish_height(&mut self, submitted: bool) {
+        if self.source_demand.release(
+            submitted,
+            self.source_buffer
+                .as_ref()
+                .map_or(0, |b| b.capacity_bytes()),
+            crate::GpuRetentionPolicy::TRANSIENT,
+        ) {
+            self.source_buffer = None;
+            self.coverage_groups.clear();
+            self.source_dirty = Default::default();
+        }
         if let Some(version) = self.recorded.take().filter(|_| submitted) {
             self.submitted = Some(version);
         }
@@ -415,21 +436,26 @@ impl AccumulationGpu {
             self.height_buffer = Some((source.clone(), buffer));
             self.height_groups.clear();
         }
-        upload(gpu, &self.height.params, bytemuck::bytes_of(&height.params))?;
+        upload(
+            gpu,
+            &self.pipelines.height.params,
+            bytemuck::bytes_of(&height.params),
+        )?;
         let group = self.height_groups.entry(id).or_insert_with(|| {
             let samples = &self.height_buffer.as_ref().unwrap().1;
             bind_group(
                 device,
                 "terrain height export",
-                &self.height.layout,
+                &self.pipelines.height.layout,
                 &[
-                    binding(0, self.height.params.as_entire_binding()),
+                    binding(0, self.pipelines.height.params.as_entire_binding()),
                     binding(1, samples.as_entire_binding()),
                     texture_binding(2, view),
                 ],
             )
         });
-        self.height
+        self.pipelines
+            .height
             .dispatch(gpu, group, height.extent.width, height.extent.height, 1);
         Ok(())
     }
@@ -466,7 +492,19 @@ impl AccumulationGpu {
         let device = gpu.device();
         // Each scope publishes a single source snapshot per submission. Keep a
         // valid minimum binding even when the shader's source count is zero.
-        if !sources.is_empty() || self.source_buffer.buffer().is_none() {
+        self.source_demand
+            .observe((sources.len().max(1) * size_of::<Source>()) as u64);
+        let buffer = match &mut self.source_buffer {
+            Some(buffer) => buffer,
+            None => self.source_buffer.insert(
+                nara_render_core::gpu::ResidentBuffer::new(
+                    "surface accumulation sources",
+                    wgpu::BufferUsages::STORAGE,
+                )?
+                .with_growth(nara_render_core::gpu::BufferGrowth::PowerOfTwo),
+            ),
+        };
+        if !sources.is_empty() || buffer.buffer().is_none() {
             let empty = [Source::zeroed()];
             let rows = if sources.is_empty() {
                 &empty[..]
@@ -478,7 +516,7 @@ impl AccumulationGpu {
                 return Err(WgpuRenderError::Capacity("surface accumulation sources"));
             }
             self.source_dirty.mark_elements::<Source>(0..rows.len());
-            self.source_buffer.upload_metered(
+            buffer.upload_metered(
                 &mut gpu.uploads(),
                 rows,
                 &mut self.source_dirty,
@@ -486,11 +524,14 @@ impl AccumulationGpu {
                 |_| self.coverage_groups.clear(),
             )?;
         }
-        let source_buffer = self
-            .source_buffer
+        let source_buffer = buffer
             .buffer()
             .ok_or(WgpuRenderError::Capacity("surface accumulation sources"))?;
-        upload(gpu, &self.accumulation.params, bytemuck::bytes_of(&params))?;
+        upload(
+            gpu,
+            &self.pipelines.accumulation.params,
+            bytemuck::bytes_of(&params),
+        )?;
         let output = gpu.write(self.scope.key(WorldFieldShared::ACCUMULATION))?;
         let id = output
             .allocation_id
@@ -504,16 +545,16 @@ impl AccumulationGpu {
             bind_group(
                 device,
                 "surface accumulation",
-                &self.accumulation.layout,
+                &self.pipelines.accumulation.layout,
                 &[
-                    binding(0, self.accumulation.params.as_entire_binding()),
+                    binding(0, self.pipelines.accumulation.params.as_entire_binding()),
                     binding(1, source_buffer.as_entire_binding()),
-                    texture_binding(2, history.as_ref().unwrap_or(&self.empty_history)),
+                    texture_binding(2, history.as_ref().unwrap_or(&self.pipelines.empty_history)),
                     texture_binding(
                         3,
                         height
                             .as_ref()
-                            .map_or(&self.empty_height, |(_, (_, view))| view),
+                            .map_or(&self.pipelines.empty_height, |(_, (_, view))| view),
                     ),
                     texture_binding(4, output.target.view),
                 ],
@@ -521,7 +562,8 @@ impl AccumulationGpu {
         });
         let resolution = frame.settings.resolution;
         let layers = frame.metadata.cascade_count;
-        self.accumulation
+        self.pipelines
+            .accumulation
             .dispatch(gpu, group, resolution, resolution, layers);
         gpu.publish_write(
             self.scope.key(WorldFieldShared::ACCUMULATION),
@@ -615,18 +657,18 @@ impl AccumulationParams {
                 if seconds == 0.0 {
                     0.0
                 } else {
-                    seconds.max(0.001).recip()
+                    finite(seconds, 1.0).clamp(0.001, 1.0e9).recip()
                 }
             }),
             decay: settings
                 .melt_dry_seconds
                 .to_array()
-                .map(|seconds| seconds.max(0.001).recip()),
-            targets: [targets.snow, targets.wetness, targets.litter, targets.frost],
+                .map(|seconds| finite(seconds, 1.0).clamp(0.001, 1.0e9).recip()),
+            targets: [targets.snow, targets.wetness, targets.litter, targets.frost].map(unit),
             climate: [
-                env.temperature_c,
-                env.precipitation,
-                env.moisture,
+                finite(env.temperature_c, 0.0).clamp(-273.15, 1.0e4),
+                unit(env.precipitation),
+                unit(env.moisture),
                 finite(dt, 0.0).clamp(0.0, 3600.0),
             ],
             terrain: [
@@ -637,14 +679,15 @@ impl AccumulationParams {
                         .bounds
                         .camera_relative_height_offset(frame.basis)
                 }),
-                (f64::from(finite(settings.altitude_snowline_m, 0.0)) - frame.basis[1]) as f32,
+                (f64::from(finite(settings.altitude_snowline_m, 0.0).clamp(-1.0e12, 1.0e12))
+                    - frame.basis[1]) as f32,
                 (FALLBACK_HEIGHT - frame.basis[1]) as f32,
             ],
             wind: [
-                env.wind.direction.x,
-                env.wind.direction.y,
-                env.wind.speed,
-                (env.wind.speed / 12.0).clamp(0.0, 1.0),
+                finite(env.wind.direction.x, 0.).clamp(-1., 1.),
+                finite(env.wind.direction.y, 0.).clamp(-1., 1.),
+                finite(env.wind.speed, 0.).clamp(0., 1.0e4),
+                unit(env.wind.speed / 12.0),
             ],
             counts: [
                 previous.map_or(0, |old| old.metadata.cascade_count),
@@ -717,6 +760,21 @@ fn zero_rise_and_absolute_fallback_height_are_encoded_in_shader_parameters() {
     assert_eq!(params.rise, [0.0, 0.2, 0.0, 0.1]);
     assert_eq!(params.climate[3], 0.0);
     assert_eq!(params.terrain[3], -80.0);
+    let mut invalid = frame;
+    invalid.settings.melt_dry_seconds = Vec4::new(f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 0.);
+    invalid.settings.accumulation_seconds = Vec4::new(0., f32::INFINITY, f32::NAN, f32::MAX);
+    invalid.settings.altitude_snowline_m = f32::INFINITY;
+    invalid.environment.temperature_c = f32::NAN;
+    let safe = AccumulationParams::new(invalid, None, None, 0, 0);
+    assert_eq!(safe.rise[0], 0.);
+    assert!(safe.decay.iter().all(|v| v.is_finite() && *v > 0.));
+    assert!(
+        safe.rise
+            .into_iter()
+            .chain(safe.terrain)
+            .chain(safe.climate)
+            .all(f32::is_finite)
+    );
 }
 
 #[cfg(test)]

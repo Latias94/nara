@@ -1537,7 +1537,7 @@ mod gpu {
             .unwrap()
             .settings
             .max_blades = 32;
-        for _ in 0..60 {
+        for _ in 0..nara_world_3d::GpuRetentionPolicy::FOLIAGE.shrink_grace_submissions {
             assert_eq!(buffers(&world), 0);
         }
         assert_eq!(
@@ -1551,7 +1551,23 @@ mod gpu {
             .unwrap()
             .settings
             .enabled = false;
-        for _ in 0..61 {
+        let idle = nara_world_3d::GpuRetentionPolicy::FOLIAGE.evict_idle_submissions;
+        // Returning on the last grace submission must still reuse all slots.
+        for _ in 1..idle {
+            assert_eq!(buffers(&world), 0);
+        }
+        world
+            .get_mut::<FoliageField3d>(field)
+            .unwrap()
+            .settings
+            .enabled = true;
+        assert_eq!(buffers(&world), 0);
+        world
+            .get_mut::<FoliageField3d>(field)
+            .unwrap()
+            .settings
+            .enabled = false;
+        for _ in 0..idle {
             assert_eq!(buffers(&world), 0);
         }
         world
@@ -1607,11 +1623,17 @@ mod gpu {
         let (_, resumed) = capture.draw(&world, &[image], &[view]);
         let resume_buffers = resumed.work.created_buffer_calls;
 
-        draw_menu(&mut capture, 59);
+        draw_menu(
+            &mut capture,
+            nara_world_3d::GpuRetentionPolicy::FOLIAGE.evict_idle_submissions - 1,
+        );
         let (_, retained) = capture.draw(&world, &[image], &[view]);
         assert_eq!(retained.work.created_buffer_calls, resume_buffers);
 
-        draw_menu(&mut capture, 61);
+        draw_menu(
+            &mut capture,
+            nara_world_3d::GpuRetentionPolicy::FOLIAGE.evict_idle_submissions,
+        );
         let (restored, recreated) = capture.draw(&world, &[image], &[view]);
         assert_eq!(restored, initial);
         assert!(

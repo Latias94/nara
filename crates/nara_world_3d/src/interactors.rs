@@ -104,7 +104,7 @@ fn clear_velocity_resets(mut interactors: Query<(&mut WorldInteractor3d, &Global
     }
 }
 
-#[cfg(any(feature = "render", test))]
+#[cfg(feature = "render")]
 impl WorldInteractorSample {
     pub(crate) fn eligible(&self, mask: RenderLayers) -> bool {
         self.render_layers

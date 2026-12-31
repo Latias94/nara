@@ -10,8 +10,8 @@ use nara_asset::{
 };
 use nara_core::EntityUuid;
 use nara_ecs::{
-    Component, DetectChanges, Entity, IntoScheduleConfigs, Query, Ref, Res, ResMut, Resource, With,
-    Without, World, bevy_ecs::change_detection::Tick,
+    CachedQuery, Component, Entity, IntoScheduleConfigs, Query, Res, ResMut, Resource, With,
+    Without, World,
 };
 use nara_scene::{
     SceneUpdateSet, register_optional_scene_dependencies, register_scene_dependency_validator,
@@ -23,7 +23,7 @@ use std::{collections::HashMap, marker::PhantomData, sync::Arc};
 struct Hydrated<S: Component, T: Component> {
     generation: u64,
     source: S,
-    source_revision: Tick,
+
     owns_component: bool,
     target: PhantomData<T>,
 }
@@ -44,7 +44,34 @@ pub(crate) struct ProductRequest {
 }
 
 #[derive(Default, Resource)]
-struct Heightfields(HashMap<AssetProductRef, HeightfieldEntry>);
+struct Heightfields(
+    HashMap<AssetProductRef, HeightfieldEntry>,
+    HydrationQueries<Terrain3dSource, Terrain3d>,
+    HydrationQueries<FoliageField3dSource, FoliageField3d>,
+);
+type RemovedSource<S, T> = CachedQuery<Entity, (With<Hydrated<S, T>>, Without<S>)>;
+struct HydrationQueries<S: Component, T: Component> {
+    removed: RemovedSource<S, T>,
+    sources: CachedQuery<(Entity, &'static S)>,
+}
+impl<S: Component, T: Component> Default for HydrationQueries<S, T> {
+    fn default() -> Self {
+        Self {
+            removed: Default::default(),
+            sources: Default::default(),
+        }
+    }
+}
+// Replacement ends the generated component's lifetime even when removal and
+// reinsertion happen in a single tick. A new hydration installs its own marker.
+pub(crate) fn release_target<S: Component, T: Component>(
+    mut world: nara_ecs::bevy_ecs::world::DeferredWorld<'_>,
+    ctx: nara_ecs::bevy_ecs::lifecycle::HookContext,
+) {
+    if let Some(mut marker) = world.get_mut::<Hydrated<S, T>>(ctx.entity) {
+        marker.owns_component = false;
+    }
+}
 
 impl Heightfields {
     fn prune_unused(&mut self) {
@@ -141,9 +168,11 @@ pub(crate) fn hydrate(world: &mut World) {
             entry.used_by_foliage = false;
         }
         hydrate_terrains(world, &mut heightfields, true);
+        let Heightfields(entries, _, queries) = &mut *heightfields;
         hydrate_source(
             world,
-            &mut heightfields,
+            entries,
+            queries,
             true,
             |entry| entry.used_by_foliage = true,
             |source: &FoliageField3dSource| source.heightfield,
@@ -167,7 +196,8 @@ fn hydrate_resident_terrains(world: &mut World) {
 fn hydrate_terrains(world: &mut World, heightfields: &mut Heightfields, request_missing: bool) {
     hydrate_source(
         world,
-        heightfields,
+        &mut heightfields.0,
+        &mut heightfields.1,
         request_missing,
         |entry| entry.used_by_terrain = true,
         |source: &Terrain3dSource| source.validate().ok().and(source.heightfield),
@@ -185,29 +215,143 @@ fn clear_source<S: Component, T: Component>(world: &mut World, entity: Entity) {
     }
 }
 
-fn hydrate_source<S: Component + Clone + PartialEq, T: Component>(
+// The fixed schedule can be replayed with different ECS change ticks. Compare source
+// values instead, treating matching NaNs as stable without rewriting authored data.
+trait SourceSnapshot: Clone + PartialEq {
+    fn visit_floats(&mut self, visit: &mut dyn FnMut(&mut f32));
+    fn unchanged(&self, other: &Self) -> bool {
+        if self == other {
+            return true;
+        }
+        let canonical = |source: &Self| {
+            let mut value = source.clone();
+            let mut nan = Vec::new();
+            let mut index = 0;
+            value.visit_floats(&mut |v| {
+                if v.is_nan() {
+                    nan.push((index, v.to_bits()));
+                    *v = 0.;
+                }
+                index += 1;
+            });
+            (value, nan)
+        };
+        canonical(self) == canonical(other)
+    }
+}
+fn visit_color(c: &mut nara_core::Color, visit: &mut dyn FnMut(&mut f32)) {
+    visit(&mut c.r);
+    visit(&mut c.g);
+    visit(&mut c.b);
+    visit(&mut c.a);
+}
+impl SourceSnapshot for Terrain3dSource {
+    fn visit_floats(&mut self, visit: &mut dyn FnMut(&mut f32)) {
+        let s = &mut self.settings;
+        for v in [
+            &mut s.skirt_depth,
+            &mut s.slope_start,
+            &mut s.slope_end,
+            &mut s.height_blend_sharpness,
+        ] {
+            visit(v);
+        }
+        for l in &mut s.layers {
+            visit_color(&mut l.base_color, visit);
+            for v in [
+                &mut l.roughness,
+                &mut l.metallic,
+                &mut l.uv_scale,
+                &mut l.triplanar_blend_sharpness,
+                &mut l.triplanar_slope_threshold,
+                &mut l.triplanar_cliff_weight,
+                &mut l.height_blend_bias,
+                &mut l.snow_receptivity,
+                &mut l.wetness_receptivity,
+                &mut l.litter_receptivity,
+            ] {
+                visit(v);
+            }
+        }
+    }
+}
+impl SourceSnapshot for FoliageField3dSource {
+    fn visit_floats(&mut self, visit: &mut dyn FnMut(&mut f32)) {
+        let s = &mut self.settings;
+        for v in [
+            &mut s.view_distance,
+            &mut s.reflection_distance_scale,
+            &mut s.lod_distance,
+            &mut s.spacing,
+            &mut s.blade_width,
+            &mut s.blade_height_min,
+            &mut s.blade_height_max,
+            &mut s.min_elevation,
+            &mut s.max_slope_cos,
+            &mut s.splat_threshold,
+            &mut s.wind_direction.x,
+            &mut s.wind_direction.y,
+            &mut s.wind_strength,
+            &mut s.wind_speed,
+            &mut s.wind_gust_scale,
+            &mut s.sway_quantize_steps,
+            &mut s.clump_scale,
+            &mut s.clump_strength,
+            &mut s.clump_lean_coherence,
+            &mut s.terrain_root_blend,
+            &mut s.terrain_normal_blend,
+            &mut s.trail_extent_m,
+            &mut s.trail_recovery_seconds,
+        ] {
+            visit(v);
+        }
+        if let Some(v) = &mut s.shadow_distance {
+            visit(v);
+        }
+        for c in [
+            &mut s.root_color,
+            &mut s.tip_color,
+            &mut s.dry_tip_color,
+            &mut s.subsurface_color,
+        ] {
+            visit_color(c, visit);
+        }
+        let mix = &mut s.species_mix;
+        for slot in [
+            &mut mix.grass,
+            &mut mix.wildflower,
+            &mut mix.clover,
+            &mut mix.fern,
+            &mut mix.reed,
+        ] {
+            visit(&mut slot.weight);
+            visit(&mut slot.height_scale);
+            visit(&mut slot.width_scale);
+            visit_color(&mut slot.accent_color, visit);
+        }
+    }
+}
+fn hydrate_source<S: Component + SourceSnapshot, T: Component>(
     world: &mut World,
-    heightfields: &mut Heightfields,
+    heightfields: &mut HashMap<AssetProductRef, HeightfieldEntry>,
+    queries: &mut HydrationQueries<S, T>,
     request_missing: bool,
     mark_used: fn(&mut HeightfieldEntry),
     reference: impl Fn(&S) -> Option<AssetProductRef>,
     construct: impl Fn(Arc<Heightfield3dAsset>, &S, Option<&T>) -> T,
 ) {
-    let removed: Vec<_> = world
-        .query_filtered::<Entity, (With<Hydrated<S, T>>, Without<S>)>()
-        .iter(world)
-        .collect();
+    let removed: Vec<_> = queries.removed.iter(world).collect();
     for entity in removed {
         clear_source::<S, T>(world, entity);
     }
-    let sources: Vec<_> = world
-        .query::<(Entity, Ref<S>)>()
+    let sources: Vec<_> = queries
+        .sources
         .iter(world)
-        .map(|(entity, source)| (entity, reference(&source), source.last_changed()))
+        .map(|(e, s)| (e, reference(s)))
         .collect();
-    for (entity, reference, source_revision) in sources {
+    for (entity, reference) in sources {
         let asset = reference.and_then(|reference| {
-            let entry = heightfields.0.entry(reference).or_default();
+            let entry = heightfields.entry(reference).or_default();
             mark_used(entry);
             let asset = entry.resident(world, reference);
             if asset.is_none() && request_missing {
@@ -226,20 +370,19 @@ fn hydrate_source<S: Component + Clone + PartialEq, T: Component>(
             continue;
         };
         let current = world.get::<Hydrated<S, T>>(entity);
-        // Tick equality also covers unchanged NaN values. Equal reinsertions can have a
-        // different tick without changing the authored settings.
-        if current.is_some_and(|state| {
-            state.generation == generation
-                && (state.source_revision == source_revision || state.source == *source)
-        }) {
+        let live = world.get::<T>(entity);
+        if live.is_some()
+            && current.is_some_and(|state| {
+                state.generation == generation && state.source.unchanged(source)
+            })
+        {
             continue;
         }
-        let live = world.get::<T>(entity);
         let value = construct(asset, source, live);
         let state = Hydrated::<S, T> {
             generation,
             source: source.clone(),
-            source_revision,
+
             owns_component: live.is_none() || current.is_some_and(|state| state.owns_component),
             target: PhantomData,
         };
@@ -350,6 +493,7 @@ mod tests {
                 ..Default::default()
             },
         );
+        let replaced = world.spawn(sources.clone()).id();
         let owned = world.spawn(sources.clone()).id();
         let runtime = world
             .spawn((
@@ -359,6 +503,16 @@ mod tests {
             ))
             .id();
         hydrate(&mut world);
+        let manual = world.entity_mut(replaced).take::<Terrain3d>().unwrap();
+        world
+            .entity_mut(replaced)
+            .insert(manual)
+            .remove::<Terrain3dSource>();
+        world
+            .entity_mut(owned)
+            .remove::<(Terrain3d, FoliageField3d)>();
+        hydrate(&mut world);
+        assert!(world.get::<Terrain3d>(replaced).is_some());
         for entity in [owned, runtime] {
             world
                 .get_mut::<Terrain3d>(entity)

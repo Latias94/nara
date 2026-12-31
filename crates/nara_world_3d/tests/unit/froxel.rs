@@ -87,6 +87,7 @@ fn near_plane_eye_and_degenerate_projections_keep_all_xy_and_clear_unused_bits()
                 &mut masks,
                 grid,
                 projection,
+                Vec3::NEG_Z,
                 [0.1, 100.0, 1.0, 1000f32.ln()],
                 std::iter::repeat_n(bounds, count),
             );
@@ -141,7 +142,14 @@ fn jittered_reverse_z_and_non_linear_slices_cover_all_samples() {
                 );
                 let point = clip.inverse().project_point3(ndc);
                 let bounds = Aabb3d::from_center_half_extents(point, Vec3::splat(0.001)).unwrap();
-                build_masks(&mut masks, grid, clip, range, std::iter::once(bounds));
+                build_masks(
+                    &mut masks,
+                    grid,
+                    clip,
+                    Vec3::NEG_Z,
+                    range,
+                    std::iter::once(bounds),
+                );
                 let index = x / 8 + 5 * (y / 8 + 3 * (z / 4));
                 assert_eq!(bytemuck::cast::<_, [u32; 2]>(masks[index as usize]), [1, 0]);
                 assert!(
@@ -169,6 +177,7 @@ fn narrow_depth_range_includes_slice_eleven_before_tile_boundary() {
         &mut masks,
         grid,
         Mat4::IDENTITY,
+        Vec3::NEG_Z,
         [near, far, 1.0, log],
         std::iter::once(bounds),
     );

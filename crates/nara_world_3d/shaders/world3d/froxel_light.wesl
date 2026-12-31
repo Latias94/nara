@@ -1,6 +1,7 @@
 import package::core::scattering::henyey_greenstein;
-import package::pbr::bindings::{DIRECTIONAL, lights, view};
-import package::pbr::clusters::{cluster_lights, clustered_light_index};
+import package::pbr::bindings::{DIRECTIONAL, lights, view, cluster_words};
+import package::pbr::clusters::clustered_light_index;
+import package::pbr::cluster_grid::cluster_cell;
 import package::pbr::cookie_projection::cookie_modulation;
 import package::pbr::fragment::toward_light_relative;
 import package::pbr::gi::lightmap_array;
@@ -43,11 +44,17 @@ import package::world3d::froxel_grid::{
     let footprint = mat3x3f(froxel_position(fog, next_x, cell.z) - relative,
         froxel_position(fog, next_y, cell.z) - relative, ray.per_metre * span);
     let direction = normalize(ray.per_metre);
-    let world = relative + fog.origin_exposure.xyz;
+
     let pixel = fog.viewport.xy + uv * fog.viewport.zw;
     let sky = hemisphere_radiance(fog.sky_horizon.rgb, fog.sky_zenith.rgb, direction);
     var incoming = fog.ambient_sky.rgb + view.ambient.rgb + sky * fog.ambient_sky.w;
-    let local_range = cluster_lights(pixel, world);
+    var local_range = vec2u(0u);
+    if view.counts.x != view.counts.w {
+        var grid = view.cluster;
+        grid.near = vec4f(grid.near.xyz - fog.origin_exposure.xyz, grid.near.w);
+        let index = cluster_cell(pixel, relative, grid);
+        local_range = vec2u(cluster_words[index], cluster_words[index + 1u]);
+    }
     let count = view.counts.w + local_range.y - local_range.x;
     let cloud = cloud_shadow_visibility(cloud_map, cloud_sampler, fog.cloud_bounds, relative.xz);
     for (var visit = 0u; visit < count; visit += 1u) {

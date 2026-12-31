@@ -94,9 +94,12 @@ pub fn register_camera_post_process(
         ));
     }
     let mut effects = RenderPassRegistry::default();
+    let commits = camera::SsrCommits::default();
     let stage = PostProcessStage::AfterView;
     let depth = Render3dShared::DEPTH_LABEL;
     let velocity = Render3dShared::VELOCITY_LABEL;
+    let dof = DepthOfFieldPass::new([depth]);
+    let diagnostics = dof.diagnostics();
     effects
         .register_pipeline_post_process(
             pipeline,
@@ -107,7 +110,8 @@ pub fn register_camera_post_process(
                 Render3dShared::SSR_SURFACE_LABEL,
                 Render3dShared::SSR_F0_LABEL,
                 Render3dShared::SSR_ENVIRONMENT_LABEL,
-            ]),
+            ])
+            .with_commits(commits.clone()),
         )
         .map_err(WgpuRenderError::from)?;
     // Resolve temporal subpixel jitter before spatial depth-of-field and motion blur.
@@ -120,12 +124,7 @@ pub fn register_camera_post_process(
         )
         .map_err(WgpuRenderError::from)?;
     effects
-        .register_pipeline_post_process(
-            pipeline,
-            PassId("nara.3d.depth_of_field"),
-            stage,
-            DepthOfFieldPass::new([depth]),
-        )
+        .register_pipeline_post_process(pipeline, PassId("nara.3d.depth_of_field"), stage, dof)
         .map_err(WgpuRenderError::from)?;
     effects
         .register_pipeline_post_process(
@@ -152,10 +151,11 @@ pub fn register_camera_post_process(
         )
         .map_err(WgpuRenderError::from)?;
     registry.append(&mut effects)?;
-    registry
+    let pass = registry
         .view_pass_mut::<Gpu3dPass>(pipeline)
-        .expect("validated 3D pipeline")
-        .add_depth_effect_diagnostics(camera::DOF_DIAGNOSTICS);
+        .expect("validated 3D pipeline");
+    pass.register_feature(commits);
+    pass.register_feature(diagnostics);
     Ok(())
 }
 
@@ -164,6 +164,16 @@ enum Coverage {
     Viewport,
 }
 impl Coverage {
+    fn for_target(
+        viewport: nara_render_core::ViewportRect,
+        attachment: nara_render_core::Extent2d,
+    ) -> Self {
+        if Some(viewport) == nara_render_core::ViewportRect::from_extent(attachment) {
+            Self::Full
+        } else {
+            Self::Viewport
+        }
+    }
     fn load(self) -> wgpu::LoadOp<wgpu::Color> {
         match self {
             Self::Full => wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
@@ -178,4 +188,66 @@ fn intermediate_targets_discard_and_viewports_preserve_neighbors() {
         wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
     );
     assert_eq!(Coverage::Viewport.load(), wgpu::LoadOp::Load);
+}
+
+#[test]
+fn full_coverage_requires_matching_extent_and_origin() {
+    use nara_render_core::{Extent2d, ViewportRect};
+    let extent = Extent2d::new(80, 64).unwrap();
+    let load =
+        |x, y, w, h| Coverage::for_target(ViewportRect::new(x, y, w, h).unwrap(), extent).load();
+    assert_eq!(
+        load(0, 0, 80, 64),
+        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+    );
+    assert_eq!(load(0, 0, 79, 64), wgpu::LoadOp::Load);
+    assert_eq!(load(1, 0, 79, 64), wgpu::LoadOp::Load);
+    assert_eq!(load(0, 1, 80, 63), wgpu::LoadOp::Load);
+}
+
+fn supports_resolved_depth(gpu: &nara_render_core::gpu::GpuContext) -> bool {
+    gpu.format_features(wgpu::TextureFormat::Depth32Float)
+        .allowed_usages
+        .contains(wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT)
+}
+
+fn camera_view(
+    context: &nara_render_core::gpu::RenderPassContext<'_>,
+    graph: nara_render_core::gpu::GraphPass<'_>,
+) -> Result<
+    (
+        nara_render_core::RenderViewId,
+        nara_render_core::gpu::ViewFrameContext3d,
+    ),
+    WgpuRenderError,
+> {
+    use nara_render_core::gpu::{post_process::HDR_SCENE_FORMAT, validate_viewport};
+    let id = context
+        .active_view_id()
+        .ok_or(WgpuRenderError::InvalidTarget(
+            "missing post-process camera",
+        ))?;
+    let view = *context
+        .view_frame_context_3d(id)
+        .ok_or(WgpuRenderError::InvalidTarget("missing 3D camera context"))?;
+    let color = graph.read(0)?.target;
+    let depth = graph.read(1)?.target;
+    let output = graph.write(0)?.target;
+    if color.format != HDR_SCENE_FORMAT
+        || output.format != HDR_SCENE_FORMAT
+        || !depth.format.has_depth_aspect()
+        || view.viewport
+            != context
+                .active_viewport()
+                .ok_or(WgpuRenderError::InvalidTarget("missing camera viewport"))?
+        || output.extent != view.attachment_extent
+    {
+        return Err(WgpuRenderError::InvalidTarget(
+            "incompatible HDR color, depth or camera viewport",
+        ));
+    }
+    for extent in [color.extent, depth.extent, output.extent] {
+        validate_viewport(view.viewport, extent)?;
+    }
+    Ok((id, view))
 }

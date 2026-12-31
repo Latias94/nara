@@ -8,7 +8,7 @@ use nara_render_3d::{
     PsoPrewarmOutcome, RenderFeature3dPrepare,
 };
 use nara_render_core::gpu::GpuEpoch;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 const SIZE: u32 = 64;
 const LABEL: &str = "nara_world_volume_noise";
@@ -16,7 +16,7 @@ const OWNER: EffectPsoOwnerId = EffectPsoOwnerId("nara.world.volume_noise");
 const ENTRIES: [&str; 2] = ["generate_noise", "generate_weather"];
 
 #[derive(Clone)]
-pub(crate) struct WorldVolumeNoise(Arc<Mutex<Option<Epoch>>>, u64);
+pub(crate) struct WorldVolumeNoise(Arc<super::CacheSlot<Option<Epoch>>>, u64);
 
 impl Default for WorldVolumeNoise {
     fn default() -> Self {
@@ -107,7 +107,7 @@ impl WorldVolumeNoise {
             return PsoPrewarmOutcome::Unsupported;
         }
         let index = (key.variant & 1) as usize;
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.0.checkout();
         if state
             .as_ref()
             .is_some_and(|s| s.device == *ctx.device && s.pipelines[index].is_some())
@@ -159,24 +159,34 @@ impl WorldVolumeNoise {
     }
 
     pub fn clear(&self) {
-        *self.0.lock().unwrap() = None;
+        self.0.clear();
     }
 
-    pub fn weather_pipeline(&self, gpu: &RenderFeature3dPrepare<'_, '_>) -> wgpu::ComputePipeline {
-        Self::epoch(
-            &mut self.0.lock().unwrap(),
+    pub fn weather_pipeline(
+        &self,
+        gpu: &RenderFeature3dPrepare<'_, '_>,
+    ) -> Result<wgpu::ComputePipeline, nara_render_core::gpu::WgpuRenderError> {
+        nara_render_core::gpu::PipelineTarget::admit_compute(
+            gpu.gpu_context(),
+            ENTRIES[1],
+            &[&[noise_entry(1)]],
+            crate::shader::builtin::CLOUDS_NOISE_3D_GENERATE_WEATHER_WORKGROUP_SIZE,
+            0,
+        )?;
+        Ok(Self::epoch(
+            &mut self.0.checkout(),
             gpu.device(),
             Some(gpu.gpu_context().epoch()),
         )
         .pipeline(1, gpu.pipeline_cache())
-        .clone()
+        .clone())
     }
 
     pub fn read(
         &self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
     ) -> Result<wgpu::TextureView, nara_render_core::gpu::WgpuRenderError> {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.0.checkout();
         let epoch = Self::epoch(&mut state, gpu.device(), Some(gpu.gpu_context().epoch()));
         if epoch.pipelines[0].is_none() {
             nara_render_core::gpu::PipelineTarget::admit_compute(

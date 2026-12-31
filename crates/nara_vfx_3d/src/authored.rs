@@ -58,13 +58,15 @@ fn sync_effects(
 type Sources<S, R> = CachedQuery<Entity, Or<(With<S>, With<Applied<S, R>>)>>;
 #[derive(Component, Copy, Clone, PartialEq)]
 struct AuthoredCamera(Option<Entity>);
-type BladeSockets = (Option<Entity>, Option<Entity>);
+#[derive(PartialEq)]
+pub(crate) struct DecalPbrMarker;
+pub(crate) type BladeSockets = (Option<Entity>, Option<Entity>);
 #[derive(Default)]
 struct Scratch {
     identity_query: CachedQuery<(Entity, &'static nara_scene::EntityIdentity)>,
     families: CachedQuery<(Entity, &'static crate::effect::Family)>,
     blades: Option<Sources<BladeTrail3dSource, BladeSockets>>,
-    pbr: Option<Sources<Decal3dSource, bool>>,
+    pbr: Option<Sources<Decal3dSource, DecalPbrMarker>>,
     billboards: Option<Sources<Billboard3dSource, ()>>,
     decals: Option<Sources<Decal3dSource, ()>>,
     particles: Option<Sources<ParticleEmitter3dSource, MeshDependency>>,
@@ -198,7 +200,7 @@ fn hydrate_inner(world: &mut World, meshes: &mut AssetSnapshots<MeshAsset>, scra
         world,
         &mut scratch.entities,
         &mut scratch.pbr,
-        |_, _, _: Decal3dSource| Some(false),
+        |_, _, _: Decal3dSource| Some(DecalPbrMarker),
         |_, s, _| {
             Some(crate::DecalPbrMaterial3d {
                 albedo_texture: s.albedo_texture.map(Into::into),
@@ -416,7 +418,7 @@ fn no_dependency<S>(_: &mut World, _: Entity, _: S) -> Option<()> {
     Some(())
 }
 
-type MeshDependency = Option<(Handle<MeshAsset>, AssetSlotRevision)>;
+pub(crate) type MeshDependency = Option<(Handle<MeshAsset>, AssetSlotRevision)>;
 
 fn mesh_dependency(
     world: &mut World,
@@ -444,6 +446,17 @@ struct Applied<S: Component, R: Send + Sync + 'static> {
     source: S,
     revision: R,
     owns_component: bool,
+}
+
+// A source owns only the component instance it inserted. Discard runs before
+// removal or direct replacement, including a remove/reinsert within one tick.
+pub(crate) fn release<S: Component, R: Send + Sync + 'static>(
+    mut world: nara_ecs::bevy_ecs::world::DeferredWorld<'_>,
+    ctx: nara_ecs::bevy_ecs::lifecycle::HookContext,
+) {
+    if let Some(mut applied) = world.get_mut::<Applied<S, R>>(ctx.entity) {
+        applied.owns_component = false;
+    }
 }
 
 fn sync_effect<S, T, R>(

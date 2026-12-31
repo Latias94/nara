@@ -1,8 +1,8 @@
 struct Lattice {
     first_probe_spacing: vec4f,
     counts: vec4u,
-    scroll: vec4i,
-    shift: vec4i,
+    scroll: vec4i, // xyz: toroidal offset, w: 8-bit RT layer mask
+    shift: vec4i,  // xyz: cell delta, w: frame index as raw u32 bits
     oct_phase_valid: vec4u,
     blending: vec4f,
 }

@@ -50,6 +50,7 @@ mod extraction;
 mod lighting;
 mod pipeline;
 mod resources;
+pub(crate) mod retention;
 mod volume;
 pub(crate) mod volume_noise;
 
@@ -74,9 +75,9 @@ pub(crate) use resources::{
 #[cfg(test)]
 pub(crate) use volume::check_volume_layouts;
 pub(crate) use volume::{
-    VolumeAtmospheres, VolumeInputs, VolumePass, VolumePipelines, VolumeStage, VolumeView,
-    VolumeWind, compact_extent, rebase_previous_raster_clip, volume_descriptor, volume_extent,
-    volume_texture, volume_wind,
+    CameraDepthRange, VolumeAtmospheres, VolumeInputs, VolumePass, VolumePipelines, VolumeStage,
+    VolumeView, VolumeWind, compact_extent, rebase_previous_raster_clip, volume_descriptor,
+    volume_extent, volume_texture, volume_wind,
 };
 
 // A camera outside the rebased domain already reports absolute coordinates.
@@ -84,13 +85,12 @@ pub(crate) fn effective_temporal(
     view: &nara_render_3d::RenderFeature3dView<'_>,
 ) -> nara_render_core::gpu::ViewTemporalContext {
     let mut temporal = view.temporal;
-    temporal.world_origin_offset =
-        effective_origin_offset(temporal.world_origin_offset, view.camera_origin_exempt);
+    temporal.world_origin_offset = crate::coordinates::WorldCoordResolver::new(
+        temporal.world_origin_offset,
+        view.camera_origin_exempt,
+    )
+    .offset;
     temporal
-}
-
-fn effective_origin_offset(offset: [f64; 3], exempt: bool) -> [f64; 3] {
-    if exempt { [0.0; 3] } else { offset }
 }
 
 pub(crate) fn camera_origin(
@@ -101,10 +101,11 @@ pub(crate) fn camera_origin(
     let camera = world
         .get::<nara_render_3d::PbrViewInheritance>(view.camera_entity)
         .map_or(view.camera_entity, |parent| parent.camera);
-    origin.accumulated_offset = effective_origin_offset(
+    origin.accumulated_offset = crate::coordinates::WorldCoordResolver::new(
         origin.accumulated_offset,
         nara_scene::spatial::is_origin_exempt(world, camera),
-    );
+    )
+    .offset;
     origin
 }
 
@@ -261,4 +262,85 @@ fn scene_lighting_demand_is_available_before_world_feature_extraction() {
             }
         }
     }
+}
+
+/// Caches are disposable. Never expose partially updated entries after unwinding.
+pub(crate) fn cache_lock<T: Default>(cache: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    loop {
+        match cache.lock() {
+            Ok(guard) => return guard,
+            Err(poison) => {
+                let mut guard = poison.into_inner();
+                let retired = std::mem::take(&mut *guard);
+                cache.clear_poison();
+                drop(guard);
+                drop(retired);
+            }
+        }
+    }
+}
+pub(crate) fn cache_mut<T: Default>(cache: &mut std::sync::Mutex<T>) -> &mut T {
+    if cache.is_poisoned() {
+        cache.clear_poison();
+        *cache = std::sync::Mutex::default();
+    }
+    cache
+        .get_mut()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The renderer calls producers serially. Transfer their state for the duration of a
+/// callback so uploads, retirement callbacks and GPU destructors never run under a lock.
+/// A newer checkout (including a reentrant clear) supersedes the outstanding writer.
+#[derive(Default)]
+pub(crate) struct CacheSlot<T>(std::sync::Mutex<(u64, T)>);
+pub(crate) struct Checkout<'a, T: Default> {
+    owner: &'a CacheSlot<T>,
+    version: u64,
+    value: T,
+}
+impl<T: Default> CacheSlot<T> {
+    pub(crate) fn checkout(&self) -> Checkout<'_, T> {
+        let mut slot = cache_lock(&self.0);
+        slot.0 = slot.0.wrapping_add(1);
+        Checkout {
+            owner: self,
+            version: slot.0,
+            value: std::mem::take(&mut slot.1),
+        }
+    }
+    pub(crate) fn clear(&self) {
+        let mut old = self.checkout();
+        drop(std::mem::take(&mut old.value));
+    }
+}
+impl<T: Default> std::ops::Deref for Checkout<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.value
+    }
+}
+impl<T: Default> std::ops::DerefMut for Checkout<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.value
+    }
+}
+impl<T: Default> Drop for Checkout<'_, T> {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            let mut slot = cache_lock(&self.owner.0);
+            if self.version == slot.0 {
+                std::mem::swap(&mut slot.1, &mut self.value);
+            }
+        }
+    }
+}
+#[test]
+fn clear_invalidates_outstanding_checkout() {
+    let cache = CacheSlot::<Vec<u8>>::default();
+    let mut state = cache.checkout();
+    state.push(1);
+    cache.clear();
+    drop(state);
+    assert!(cache.checkout().is_empty());
 }

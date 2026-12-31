@@ -1,5 +1,8 @@
 import package::post::camera_inputs::{aux_at, camera, clamp_pixel, depth_at, interleaved_gradient_noise,
-    linear_depth, scene_sample, specular_environment_buffer};
+    linear_depth, scene_sample, specular_environment_buffer, view_incident, view_position};
+import package::post::finite::{finite_scalar, finite_vector};
+import package::post::sanitize::sanitize_post_color;
+import package::core::math::unit;
 import package::pbr::reflection_basis::nara_surface_reflection_basis;
 
 fn viewport_uv(ndc: vec2f) -> vec2f {
@@ -39,30 +42,28 @@ struct ReflectionHit {
 };
 
 fn eligible(z: f32, surface: vec4f) -> bool {
-    return z > 0.0 && dot(surface.xyz, surface.xyz) >= 0.5 && surface.w < camera.parameters.w;
-}
-
-fn view_position(uv: vec2f, z: f32) -> vec3f {
-    let pos = camera.inverse_projection * vec4f(uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), z, 1.0);
-    return pos.xyz / pos.w;
+    return z > 0.0 && finite_vector(surface) && dot(surface.xyz, surface.xyz) >= 0.5
+        && surface.w >= 0.0 && surface.w < camera.parameters.w;
 }
 
 // Reject rough hits before filtering. Mixing negative confidence across a
 // material boundary would otherwise tint a neighboring glossy history sample.
 fn glossy_at(pixel: vec2i) -> vec4f {
-    let value = textureLoad(reflection_history, clamp(pixel, vec2i(0), vec2i(camera.viewport.zw) - 1), 0);
+    let raw = textureLoad(reflection_history, clamp(pixel, vec2i(0), vec2i(camera.viewport.zw) - 1), 0);
+    if !finite_vector(raw) { return vec4f(0.0); }
+    let value = sanitize_post_color(raw, 0.0);
     return select(vec4f(0.0), value, value.a > 0.0);
 }
 
 fn virtual_history(hit: ReflectionHit, origin: vec3f, normal: vec3f, reflection: vec4f) -> vec4f {
-    if camera.extra.y == 0.0 || hit.color.a <= 0.0 {
+    if camera.extra.y == 0.0 || !(hit.color.a > 0.0) {
         return reflection;
     }
     // Mirror the hit across the receiver's plane. The virtual point remains behind the
     // reflector and projects to where the same reflected object appeared in the previous view.
     let image = hit.position - 2.0 * dot(hit.position - origin, normal) * normal;
     let clip = camera.view_to_prev_clip * vec4f(image, 1.0);
-    if clip.w <= 0.0 {
+    if !finite_vector(clip) || !(clip.w > 1e-6) {
         return reflection;
     }
     let uv = viewport_uv(clip.xy / clip.w);
@@ -75,7 +76,7 @@ fn virtual_history(hit: ReflectionHit, origin: vec3f, normal: vec3f, reflection:
     let t = fract(coord);
     let history = mix(mix(glossy_at(base), glossy_at(base + vec2i(1, 0)), t.x),
         mix(glossy_at(base + vec2i(0, 1)), glossy_at(base + vec2i(1, 1)), t.x), t.y);
-    if history.a <= 0.0 { return reflection; }
+    if !(history.a > 0.0) { return reflection; }
     let color = reflection.rgb / max(reflection.a, 1e-5);
     let old_color = history.rgb / max(history.a, 1e-5);
     let radius = max(color * 0.25, vec3f(0.015));
@@ -88,29 +89,35 @@ fn signed_confidence(weight: f32, roughness: f32) -> f32 {
     return select(-weight, weight, roughness <= 0.28);
 }
 
+// Filter both backends in view space before encoding the confidence sign.
+// Rough hits contribute to this frame only, including on the first frame after a cut.
+fn filter_reflection(hit: ReflectionHit, origin: vec3f, normal: vec3f, color: vec4f, roughness: f32) -> vec4f {
+    var reflection = color;
+    if roughness <= 0.28 {
+        reflection = virtual_history(hit, origin, normal, reflection);
+    }
+    return sanitize_post_color(reflection, 0.0);
+}
+
 fn reflect_scene(pixel: vec2f, z: f32, surface: vec4f) -> vec4f {
     let texel = clamp_pixel(vec2i(pixel));
 
     let uv = (pixel - camera.viewport.xy) / camera.viewport.zw;
     let origin = view_position(uv, z);
-    let normal = normalize(surface.xyz);
-    let incident = select(vec3f(0.0, 0.0, -1.0), normalize(origin), camera.projection[2].w != 0.0);
-    let environment = textureLoad(specular_environment_buffer, texel, 0);
+    let normal = unit(surface.xyz, vec3f(0.0, 0.0, 1.0));
+    let incident = view_incident(origin);
     let width = length(surface.xyz) - 1.0;
     let hit = trace_reflection(pixel, origin, incident, normal);
     var reflection = hit.color;
     if width > 0.001 {
-        let angle = environment.a;
+        let raw_angle = textureLoad(specular_environment_buffer, texel, 0).a;
+        let angle = select(0.0, raw_angle, finite_scalar(raw_angle));
         let spread = nara_surface_reflection_basis(normal) * vec2f(cos(angle), sin(angle)) * width;
-        let left = trace_reflection(pixel, origin, incident, normalize(normal - spread));
-        let right = trace_reflection(pixel, origin, incident, normalize(normal + spread));
+        let left = trace_reflection(pixel, origin, incident, unit(normal - spread, normal));
+        let right = trace_reflection(pixel, origin, incident, unit(normal + spread, normal));
         reflection = 0.5 * reflection + 0.25 * (left.color + right.color);
     }
-    if surface.w <= 0.28 {
-        reflection = virtual_history(hit, origin, normal, reflection);
-    }
-    // Rough hits are consumed by this frame only. Negative confidence marks
-    // them invalid for the next frame's glossy reprojection.
+    reflection = filter_reflection(hit, origin, normal, reflection, surface.w);
     return vec4f(reflection.rgb, signed_confidence(reflection.a, surface.w));
 }
 
@@ -126,13 +133,16 @@ fn trace_reflection(pixel: vec2f, origin: vec3f, incident: vec3f, normal: vec3f)
     } else if direction.z < 0.0 {
         travel = min(travel, (-far - start.z) / direction.z);
     }
-    if travel <= 0.0 {
+    if !(travel > 0.0) {
         return ReflectionHit(vec4f(0.0), vec3f(0.0));
     }
 
     let end = start + direction * travel;
     let a = camera.projection * vec4f(start, 1.0);
     let b = camera.projection * vec4f(end, 1.0);
+    if !finite_vector(a) || !finite_vector(b) || !(a.w > 1e-6 && b.w > 1e-6) {
+        return ReflectionHit(vec4f(0.0), vec3f(0.0));
+    }
     let inverse_w = 1.0 / vec2f(a.w, b.w);
     let ray = RaySegment(viewport_uv(a.xy * inverse_w.x), viewport_uv(b.xy * inverse_w.y),
         -vec2f(start.z, end.z) * inverse_w, inverse_w);
@@ -144,10 +154,13 @@ fn trace_reflection(pixel: vec2f, origin: vec3f, incident: vec3f, normal: vec3f)
     // Shorten the screen-space interval to the view before choosing a stride.
     let uv_delta = ray.uv_end - ray.uv_start;
     let edge = select(vec2f(0.0), vec2f(1.0), uv_delta >= vec2f(0.0));
-    let boundary = select(vec2f(1e8), (edge - ray.uv_start) / uv_delta, abs(uv_delta) > vec2f(1e-8));
+    let moving = abs(uv_delta) > vec2f(1e-8);
+    let boundary = select(vec2f(1e8), (edge - ray.uv_start) / select(vec2f(1.0), uv_delta, moving), moving);
     let limit = min(1.0, min(boundary.x, boundary.y));
     let start_t = 1.5 / pixel_length;
-    let count = min(u32(camera.parameters.x), u32(ceil(max(0.0, limit - start_t) * pixel_length)));
+    // The low eight fractional bits carry the RT instance mask.
+    let max_steps = u32(floor(camera.parameters.x));
+    let count = min(max_steps, u32(ceil(max(0.0, limit - start_t) * pixel_length)));
     if count == 0u {
         return ReflectionHit(vec4f(0.0), vec3f(0.0));
     }

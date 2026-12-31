@@ -187,6 +187,26 @@ impl VfxScene {
         admission.limit = self.items.len() + limit;
         self.capture_trails(world, layers, queries, &admission);
         admission.limit = self.items.len() + limit;
+        self.capture_blades(world, layers, queries, &admission);
+        self.stats.captured = self.items.len();
+        if self.items.len() > limit {
+            // Preserve authored particle and segment order within a source via capture_index.
+            self.ranks.clear();
+            self.ranks
+                .extend(self.styles.iter().map(|style| rank(world, style.entity)));
+            let ranks = &self.ranks;
+            self.items
+                .sort_unstable_by_key(|item| (ranks[item.style], item.capture_index));
+        }
+    }
+
+    fn capture_blades(
+        &mut self,
+        world: &World,
+        layers: RenderLayers,
+        queries: &mut VfxQueries,
+        admission: &Admission<'_>,
+    ) {
         queries.sources.clear();
         queries
             .sources
@@ -198,6 +218,10 @@ impl VfxScene {
                 continue;
             };
             let blade = entity.get::<super::BladeTrail3d>().unwrap();
+            let color = visible_color(blade.color);
+            if nonnegative(blade.lifetime) == 0. || color[3] == 0. {
+                continue;
+            }
             let points = &entity.get::<super::blade::BladeHistory>().unwrap().points;
             let first = self.items.len();
             let convert = |p: &super::blade::Sample| RibbonPoint {
@@ -205,8 +229,8 @@ impl VfxScene {
                 tangent: Vec3::ZERO,
                 axis: Some(p.axis),
                 half_width: p.axis.length(),
-                color: visible_color(blade.color),
-                v: p.age / blade.lifetime,
+                color,
+                v: (p.age / blade.lifetime).clamp(0., 1.),
             };
             for (a, b) in points.iter().zip(points.iter().skip(1)) {
                 if b.cut {
@@ -232,23 +256,12 @@ impl VfxScene {
             }
             if self.items.len() != first {
                 let mut style = style(world, blade.texture.as_ref(), None, entity, mask);
-                style.blend = blade.blend;
+                style.blend = entity.get::<VfxBlend3d>().map_or(blade.blend, |b| b.0);
                 style.lit |= blade.lit;
                 self.styles.push(style);
             }
         }
-        self.stats.captured = self.items.len();
-        if self.items.len() > limit {
-            // Preserve authored particle and segment order within a source via capture_index.
-            self.ranks.clear();
-            self.ranks
-                .extend(self.styles.iter().map(|style| rank(world, style.entity)));
-            let ranks = &self.ranks;
-            self.items
-                .sort_unstable_by_key(|item| (ranks[item.style], item.capture_index));
-        }
     }
-
     fn capture_billboards(
         &mut self,
         world: &World,

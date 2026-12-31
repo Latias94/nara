@@ -29,15 +29,16 @@ impl TerrainUniform {
             .slope_layer
             .filter(|&layer| usize::from(layer) < layers.len())
             .map_or(-1.0, f32::from);
-        let start = finite(terrain.settings.slope_start, 0.15).clamp(0.0, 1.0);
-        let end = finite(terrain.settings.slope_end, 0.45).clamp(start, 1.0);
+        let start = terrain.settings.slope_start;
+        let end = terrain.settings.slope_end;
         let world_from_local = Mat4::from(surface.world_from_local);
-        let absolute = std::array::from_fn(|i| origin[i] + f64::from(world_from_local.w_axis[i]));
+        let absolute = crate::coordinates::WorldCoordResolver::new(origin, surface.origin_exempt)
+            .absolute(world_from_local.w_axis.truncate());
         let mut relative = world_from_local;
         relative.w_axis -= view.raster_origin().extend(0.0);
         Self {
             view: view_uniform,
-            world_from_local: world_from_local.to_cols_array_2d(),
+            world_from_local: relative.to_cols_array_2d(),
             clip_from_local: (view.raster_relative_world_to_clip * relative).to_cols_array_2d(),
             normal_from_local: padded_mat3(
                 Mat3::from(surface.local_from_world.matrix3).transpose(),
@@ -52,7 +53,7 @@ impl TerrainUniform {
                 field.size().x,
                 field.size().y,
                 field.height_scale(),
-                finite(terrain.settings.skirt_depth, 1.0).max(0.0),
+                terrain.settings.skirt_depth,
             ],
             slope: [
                 slope,
@@ -71,12 +72,7 @@ impl TerrainUniform {
                 layers.len().max(1) as u32,
                 0,
             ],
-            blend: [
-                finite(terrain.settings.height_blend_sharpness, 0.0).clamp(0.0, 32.0),
-                0.0,
-                0.0,
-                0.0,
-            ],
+            blend: [terrain.settings.height_blend_sharpness, 0.0, 0.0, 0.0],
             accumulation: accumulation.map_or_else(AccumulationUniform::zeroed, |field| {
                 AccumulationUniform::new(field, settings, overrides, absolute)
             }),

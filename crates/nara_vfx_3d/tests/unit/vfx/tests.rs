@@ -1160,8 +1160,15 @@ fn fixed_bursts_replay_on_restart_and_do_not_repeat_at_boundaries() {
         ..Default::default()
     });
     for _ in 0..2 {
+        // Hit the authored f32 timestamp exactly, then repeat with the f64
+        // decimal just before it to catch premature rounding.
         for count in [1, 3, 3] {
-            p.advance(nara_core::Affine3A::IDENTITY, 0.05);
+            p.advance(nara_core::Affine3A::IDENTITY, f64::from(0.05_f32));
+            assert_eq!(p.live_count(), count);
+        }
+        p.restart_from_seed();
+        for count in [1, 1, 3, 3] {
+            p.advance(Affine3A::IDENTITY, 0.05);
             assert_eq!(p.live_count(), count);
         }
         p.restart_from_seed();
@@ -1490,6 +1497,7 @@ fn nvfx_switch_restarts_and_removed_instance_reaps_the_entire_old_family() {
             .spawn((
                 GpuParticleEmitter3d::default(),
                 crate::effect::Family { index, ..family },
+                crate::effect::BurstCursor::default(),
             ))
             .id();
         let mut clock = w.get_mut::<GpuParticleSpawnClock>(e).unwrap();
@@ -1655,4 +1663,209 @@ fn nvfx_waits_for_both_mesh_and_atlas_and_rejects_baked_overrides() {
             .spawn_rate,
         42.
     );
+}
+
+#[test]
+fn invalid_steps_preserve_particles_pending_bursts_and_trails() {
+    let mut p = emitter();
+    p.burst(1);
+    p.advance(Affine3A::IDENTITY, 0.);
+    p.burst(2);
+    let mut trail = Trail3d::default();
+    trail.advance(Vec3::ZERO, 0.);
+    let before = p.fixed_state();
+    for delta in [-1., f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        p.advance(Affine3A::from_translation(Vec3::Y), f64::from(delta));
+        trail.advance(Vec3::Y, delta);
+        assert_eq!(p.fixed_state(), before);
+        assert_eq!(trail.point_count(), 1);
+        assert_eq!(trail.points()[0].age, 0.);
+    }
+    p.advance(Affine3A::IDENTITY, 0.);
+    assert_eq!(p.live_count(), 3);
+}
+
+#[test]
+fn reinserted_manual_decal_survives_source_deletion() {
+    use nara_scene::components::Decal3dSource;
+    let mut w = World::new();
+    let e = w.spawn(Decal3dSource::default()).id();
+    let sync = |w: &mut World| crate::authored::hydrate(w, &mut Default::default());
+    sync(&mut w);
+    assert!(w.get::<Decal3d>(e).is_some());
+    assert!(w.get::<DecalPbrMaterial3d>(e).is_some());
+    w.entity_mut(e).remove::<Decal3d>().insert(Decal3d {
+        order: 73,
+        ..Default::default()
+    });
+    sync(&mut w);
+    w.entity_mut(e).remove::<Decal3dSource>();
+    sync(&mut w);
+    assert_eq!(w.get::<Decal3d>(e).unwrap().order, 73);
+    assert!(w.get::<DecalPbrMaterial3d>(e).is_none());
+}
+
+#[test]
+fn fixed_restore_preserves_new_interactions_and_compares_nan_bits() {
+    use crate::{
+        ParticleAttractor3d, ParticleClockPolicy3d, ParticleCollider3d, ParticleInteractions3d,
+        SubEmitterRule3d, SubEmitterTrigger3d,
+    };
+    use nara_app::FixedCheckpoint;
+    let mut p = emitter();
+    p.clock = ParticleClockPolicy3d::FixedDeterministic;
+    p.settings.rate = f32::NAN;
+    p.emission_shape = EmissionShape3d::Sphere {
+        radius: f32::NAN,
+        surface_only: true,
+    };
+    let saved = p.clone();
+    assert!(p.same_fixed_state(&saved));
+    p.settings.rate = 1.;
+    assert!(!p.same_fixed_state(&saved));
+    let mut world = World::new();
+    let id = world.spawn(p).id();
+    let payload = ParticleInteractions3d {
+        clock: ParticleClockPolicy3d::FixedDeterministic,
+        colliders: vec![ParticleCollider3d::Sphere {
+            center: Vec3::X,
+            radius: 1.,
+        }],
+        attractors: vec![ParticleAttractor3d::Directional {
+            direction: Vec3::Y,
+            strength: 2.,
+        }],
+        sub_emitters: vec![SubEmitterRule3d {
+            trigger: SubEmitterTrigger3d::OnDeath,
+            emitter: 0,
+            spawn_count: 7,
+            cooldown: 0.,
+        }],
+        collision_camera: Some(nara_core::EntityUuid::try_from_bytes([9; 16]).unwrap()),
+    };
+    for _ in 0..2 {
+        let restore = ParticleEmitter3d::capture_related(&world, &[id]);
+        world.entity_mut(id).insert(ParticleInteractions3d {
+            clock: ParticleClockPolicy3d::Presentation,
+            ..payload.clone()
+        });
+        restore(&mut world);
+        assert_eq!(world.get::<ParticleInteractions3d>(id), Some(&payload));
+    }
+}
+
+#[test]
+fn interaction_rebase_moves_positions_and_plane_but_preserves_exempt_domain() {
+    use crate::{ParticleAttractor3d as A, ParticleCollider3d as C, ParticleInteractions3d};
+    use nara_scene::{FloatingOrigin3d, spatial::OriginExempt};
+    let mut app = App::new();
+    app.add_plugin(SpatialPlugin).unwrap();
+    install(&mut app).unwrap();
+    let w = app.world_mut().unwrap();
+    let shift = Vec3::X * 4096.;
+    w.spawn((FloatingOrigin3d, Transform::from_translation(shift)));
+    let payload = |o: Vec3| ParticleInteractions3d {
+        colliders: vec![
+            C::Sphere {
+                center: o,
+                radius: 1.,
+            },
+            C::Plane {
+                normal: Vec3::X,
+                distance: o.x,
+            },
+            C::Box {
+                center: o,
+                half_extents: Vec3::ONE,
+            },
+            C::Capsule {
+                start: o,
+                end: o + Vec3::Y,
+                radius: 0.1,
+            },
+        ],
+        attractors: vec![
+            A::Point {
+                position: o,
+                radius: 5.,
+                strength: 1.,
+            },
+            A::Vortex {
+                center: o,
+                axis: Vec3::Z,
+                radius: 1.,
+                strength: 1.,
+            },
+            A::Directional {
+                direction: Vec3::X,
+                strength: 1.,
+            },
+        ],
+        ..Default::default()
+    };
+    let local = w.spawn((Transform::default(), payload(shift))).id();
+    let fixed = w.spawn((OriginExempt, payload(shift))).id();
+    #[cfg(feature = "wgpu")]
+    w.insert_resource(crate::StaticSdfVolume3d {
+        dimensions: [1; 3],
+        samples: vec![0].into(),
+        world_to_uv: nara_core::Mat4::from_translation(-shift),
+    });
+    app.update_with_delta(Duration::from_millis(10)).unwrap();
+    let w = app.world();
+    assert_eq!(
+        w.get::<ParticleInteractions3d>(local),
+        Some(&payload(Vec3::ZERO))
+    );
+    assert_eq!(
+        w.get::<ParticleInteractions3d>(fixed),
+        Some(&payload(shift))
+    );
+    #[cfg(feature = "wgpu")]
+    assert_eq!(
+        w.resource::<crate::StaticSdfVolume3d>().world_to_uv,
+        nara_core::Mat4::IDENTITY
+    );
+}
+
+#[test]
+fn blade_capture_filters_invisible_history_and_honors_blend_override() {
+    let mut world = World::new();
+    let id = world
+        .spawn((
+            BladeTrail3d {
+                blend: VfxBlendMode::Alpha,
+                ..Default::default()
+            },
+            VfxBlend3d(VfxBlendMode::Additive),
+        ))
+        .id();
+    for (center, age) in [(Vec3::ZERO, 2.), (Vec3::Y, 0.)] {
+        world
+            .get_mut::<blade::BladeHistory>(id)
+            .unwrap()
+            .points
+            .push_back(blade::Sample {
+                center,
+                age,
+                axis: Vec3::X,
+                cut: false,
+            });
+    }
+    let mut scene = VfxScene::default();
+    scene.capture(&world, RenderLayers::ALL);
+    assert_eq!(scene.styles[0].blend, VfxBlendMode::Additive);
+    let VfxGeometry::Ribbon { start, end } = scene.items[0].geometry else {
+        panic!("missing ribbon")
+    };
+    assert_eq!([start.v, end.v], [1., 0.]);
+    for (lifetime, alpha) in [(0., 1.), (f32::NAN, 1.), (1., 0.)] {
+        {
+            let mut blade = world.get_mut::<BladeTrail3d>(id).unwrap();
+            blade.lifetime = lifetime;
+            blade.color.a = alpha;
+        }
+        scene.capture(&world, RenderLayers::ALL);
+        assert!(scene.items.is_empty());
+    }
 }

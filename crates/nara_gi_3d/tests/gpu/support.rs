@@ -108,6 +108,9 @@ impl RenderTest {
             .register_view_pass(ViewPipelineId::RENDER_3D, pass)
             .unwrap();
         let mut world = World::new();
+        world.insert_resource(nara_gi_3d::GiOriginExemption(
+            nara_scene::spatial::is_origin_exempt,
+        ));
         let camera = world.spawn((Camera::pbr_3d(), HdrSettings::linear())).id();
         let image = RenderImagePacket::new(
             RenderImage2d::allocate_handle().unwrap(),

@@ -494,8 +494,10 @@ fn rectangle(min: Vec2, max: Vec2, z: f32) -> Arc<MeshAsset> {
 
 #[test]
 fn image_cache_protects_active_views_and_reclaims_idle_overflow() {
-    use super::{ImageGroups, MAX_IMAGES, RETAIN_IMAGES};
-    let mut lit = super::lit_cache();
+    use nara_render_core::gpu::{GpuAllocation, GpuAllocationId};
+    const MAX_IMAGES: usize = 8192;
+    const RETAIN_IMAGES: usize = 1024;
+    let mut lit = super::group_cache();
     for i in 0..128 {
         lit.get(i, &[], || i);
     }
@@ -503,23 +505,42 @@ fn image_cache_protects_active_views_and_reclaims_idle_overflow() {
     for i in 0..128 {
         assert_eq!(lit.get(i, &[], || panic!("rebuilt active lit group")), i);
     }
-    let mut cache = ImageGroups::new();
-    for i in 0..MAX_IMAGES {
-        cache.get(&i, 1, || i);
+    let mut cache = super::group_cache();
+    let mut images: Vec<_> = (0..MAX_IMAGES).map(|_| GpuAllocation::default()).collect();
+    for (i, image) in images.iter().enumerate() {
+        cache.get(i, &[image.id()], || i);
     }
-    cache.get(&MAX_IMAGES, 1, || 0);
-    assert_eq!(cache.entries.len(), MAX_IMAGES);
-    cache.begin_frame(2);
-    for i in 0..MAX_IMAGES {
-        assert_eq!(cache.get(&i, 2, || panic!("rebuilt active view")), i);
+    cache.get(MAX_IMAGES, &[GpuAllocationId::UNTRACKED], || 0);
+    assert_eq!(cache.len(), MAX_IMAGES);
+    cache.begin_frame();
+    for (i, image) in images.iter().enumerate() {
+        assert_eq!(
+            cache.get(i, &[image.id()], || panic!("rebuilt active view")),
+            i
+        );
     }
-    cache.begin_frame(3);
-    cache.get(&0, 3, || unreachable!());
-    cache.begin_frame(4);
-    assert_eq!(cache.entries.len(), RETAIN_IMAGES);
-    cache.get(&0, 4, || unreachable!());
-    cache.begin_frame(8);
-    assert!(cache.entries.is_empty());
+    cache.begin_frame();
+    // Refresh all but one slot. A live allocation must displace only the idle entry.
+    for (i, image) in images[..MAX_IMAGES - 1].iter().enumerate() {
+        cache.get(i, &[image.id()], || unreachable!());
+    }
+    let extra = GpuAllocation::default();
+    cache.get(MAX_IMAGES, &[extra.id()], || MAX_IMAGES);
+    assert_eq!(cache.len(), MAX_IMAGES);
+    assert!(cache.binds(extra.id()));
+    assert!(!cache.binds(images[MAX_IMAGES - 1].id()));
+    for (i, image) in images[..MAX_IMAGES - 1].iter().enumerate() {
+        assert_eq!(cache.get(i, &[image.id()], || unreachable!()), i);
+    }
+    drop(extra);
+    images.truncate(RETAIN_IMAGES);
+    cache.begin_frame();
+    assert_eq!(cache.len(), RETAIN_IMAGES);
+    cache.get(0, &[images[0].id()], || unreachable!());
+    for _ in 0..4 {
+        cache.begin_frame();
+    }
+    assert!(cache.is_empty());
 }
 
 #[test]
@@ -586,4 +607,109 @@ fn cpu_lighting_is_inspected_before_capture_and_frozen_per_target_in_either_orde
             1
         );
     }
+}
+
+#[test]
+fn downlevel_warmup_rejects_msaa_before_allocating_and_accepts_single_sample() {
+    use nara_render_3d::{
+        EffectPsoContext3d, EffectPsoPassKind, EffectPsoRecipeKey3d, EffectPsoView3d,
+        PsoPrewarmOutcome,
+    };
+    let (device, _) = wgpu::Device::noop(&Default::default());
+    let ctx = EffectPsoContext3d {
+        device: &device,
+        per_sample_shading: false,
+        pipeline_cache: None,
+        scene_lighting_layout: None,
+        allow_dispatch: true,
+    };
+    let recipe = |sample_count| EffectPsoRecipeKey3d {
+        owner: crate::gpu::OWNER,
+        view: EffectPsoView3d {
+            color_format: wgpu::TextureFormat::Rgba16Float,
+            depth_format: Some(wgpu::TextureFormat::Depth32Float),
+            sample_count,
+        },
+        pass: EffectPsoPassKind::SortedTransparency,
+        variant: 0,
+    };
+    let mut effects = super::GpuVfx::default();
+    assert!(matches!(
+        effects.prewarm(&ctx, &recipe(4)),
+        PsoPrewarmOutcome::Unsupported
+    ));
+    assert!(effects.gpu.is_none());
+    assert!(matches!(
+        effects.prewarm(&ctx, &recipe(1)),
+        PsoPrewarmOutcome::Resident { cache_hit: false }
+    ));
+    assert!(matches!(
+        effects.prewarm(&ctx, &recipe(4)),
+        PsoPrewarmOutcome::Unsupported
+    ));
+}
+
+#[test]
+fn reactive_replay_culls_offscreen_sources_and_clears_view_demand() {
+    use nara_render_3d::RenderFeature3d;
+    let mut app = App::new();
+    app.add_plugin(SpatialPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    let camera = world.spawn(Camera::pbr_3d()).id();
+    let billboard = world
+        .spawn((
+            Billboard3d::default(),
+            Transform::from_translation(-Vec3::Z),
+            crate::VfxLighting3d {
+                lit: false,
+                reactive: true,
+            },
+        ))
+        .id();
+    let extent = Extent2d::new(64, 64).unwrap();
+    let viewport = ViewportRect::from_extent(extent).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let mut views = ExtractedViews::default();
+    views.push(ExtractedView {
+        view_layers: RenderLayers::DEFAULT.mask(),
+        id: RenderViewId::try_acquire().unwrap(),
+        camera_entity: camera,
+        target: RenderTarget::Image(image.image()),
+        viewport,
+        mapping: CameraProjection::Orthographic {
+            zoom: 1.,
+            height: 2.,
+            near: 0.1,
+            far: 10.,
+        }
+        .view_mapping(Mat4::IDENTITY, viewport)
+        .unwrap()
+        .into(),
+        order: 0,
+        load: ViewLoadOp::Clear(Color::BLACK),
+    });
+    let packet = build_image_render_frame_packet(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        0,
+        &views,
+        image,
+    )
+    .unwrap()
+    .unwrap();
+    let view = &views.as_slice()[0];
+    let mut replay = super::ReactiveReplay::default();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    replay.extract(app.world(), &[&packet]);
+    assert!(replay.is_active_for_view(view));
+    replay.clear_caches();
+    assert!(!replay.is_active_for_view(view));
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Transform>(billboard)
+        .unwrap()
+        .translation
+        .x = 100.;
+    app.update_with_delta(Duration::ZERO).unwrap();
+    replay.extract(app.world(), &[&packet]);
+    assert!(!replay.is_active_for_view(view));
 }
