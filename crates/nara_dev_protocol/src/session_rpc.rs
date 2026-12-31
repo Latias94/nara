@@ -1725,15 +1725,22 @@ impl PerfObservation {
         })
     }
 }
-/// Preserve only typed, label-free profiler evidence through both trust boundaries.
+/// Preserve only typed, label-free profiler and health evidence through both trust boundaries.
 pub fn project_perf(value: &mut Value) {
     let perf = value
         .as_object_mut()
         .and_then(|o| o.remove("profiler"))
         .and_then(|v| serde_json::from_value::<PerfObservation>(v).ok());
+    let health = value
+        .as_object_mut()
+        .and_then(|o| o.remove("health"))
+        .and_then(|v| serde_json::from_value::<nara_telemetry::EngineHealthSnapshot>(v).ok());
     project_causal(value);
     if let Some(p) = perf {
         value["profiler"] = serde_json::json!(p);
+    }
+    if let Some(h) = health {
+        value["health"] = serde_json::json!(h);
     }
 }
 pub fn shrink_perf(data: &mut Value) -> bool {

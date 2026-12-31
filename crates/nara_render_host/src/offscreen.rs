@@ -1177,6 +1177,19 @@ impl OffscreenRunner {
         let observation = self.runtime.with_driver_scope(|scope| {
             scope.with_world_mut(|world| {
                 frame.finish(world, validated.is_ok());
+                #[cfg(any(
+                    feature = "render-diagnostics",
+                    all(
+                        feature = "dev-runtime",
+                        any(windows, target_os = "linux", target_os = "macos")
+                    )
+                ))]
+                crate::recovery::publish_health(
+                    world,
+                    Some(nara_render_core::gpu::RenderMemoryPressure(
+                        self.renderer.effective_memory_pressure(),
+                    )),
+                );
                 #[cfg(feature = "gpu-resource-stats")]
                 self.renderer
                     .publish_submission(world, &output.report, true);
@@ -1237,7 +1250,17 @@ impl OffscreenRunner {
         self.transition.history.lose(epoch.get(), now);
         if before != self.gpu_recovery() {
             let outcome = self.runtime.with_driver_scope(|scope| {
-                scope.with_world_mut(|world| world.insert_resource(self.transition.history.stats))
+                scope.with_world_mut(|world| {
+                    world.insert_resource(self.transition.history.stats);
+                    #[cfg(any(
+                        feature = "render-diagnostics",
+                        all(
+                            feature = "dev-runtime",
+                            any(windows, target_os = "linux", target_os = "macos")
+                        )
+                    ))]
+                    crate::recovery::publish_health(world, None);
+                })
             })?;
             if let Some(fault) = outcome.post_operation_fault {
                 return Err(nara_app::RuntimeScopeError::Faulted { fault }.into());

@@ -708,6 +708,78 @@ mod tests {
         }
     }
     #[test]
+    #[cfg(feature = "render-diagnostics")]
+    fn health_tracks_applied_resolution_queue_pressure_and_real_loss_window() {
+        use nara_render_core::gpu::RenderMemoryPressure;
+        let mut world = World::new();
+        let mut resolution = active();
+        sample(&mut resolution, 35);
+        resolution.apply(WindowId::PRIMARY, Extent2d::new(1920, 1080).unwrap());
+        world.insert_resource(resolution);
+        world.insert_resource(FramePacingConfig {
+            max_frames_in_flight: 8,
+        });
+        world.insert_resource(RenderMemoryPressure(
+            nara_core::MemoryPressureLevel::Critical,
+        ));
+        world.insert_resource(nara_window::PlatformServiceState {
+            memory_pressure: nara_window::MemoryPressureLevel::Warning,
+            ..Default::default()
+        });
+        Feedback::default().publish(&mut world, true);
+        let mut history = crate::recovery::DeviceLossHistory::default();
+        let now = Instant::now();
+        for (n, state) in ["Healthy", "Healthy", "Degraded", "Open"]
+            .into_iter()
+            .enumerate()
+        {
+            if n > 0 {
+                history.install(n as u64, now);
+                history.lose(n as u64, now);
+            }
+            world.insert_resource(history.stats);
+            crate::recovery::publish_health(&mut world, None);
+            let h = world.resource::<RenderDiagnostics>().health().unwrap();
+            assert_eq!(h.gpu_breaker.value().unwrap().to_string(), state);
+            assert_eq!(h.recent_device_losses.value(), Some(&(n as u32)));
+            assert_eq!(
+                h.device_recoveries.value(),
+                Some(&history.stats.device_recoveries)
+            );
+            assert_eq!(h.device_losses.value(), Some(&(n as u64)));
+            assert_eq!(h.frames_in_flight.value(), Some(&1));
+            assert_eq!(h.frame_limit.value(), Some(&3));
+            assert_eq!(h.drs_scale_bps.value(), Some(&9500));
+            assert_eq!(
+                h.drs_timing_source.value().unwrap().to_string(),
+                "GPU timestamp"
+            );
+            assert_eq!(h.gpu_pressure.value().unwrap().to_string(), "Critical");
+            assert_eq!(h.cpu_pressure.value().unwrap().to_string(), "Elevated");
+            assert_eq!(h.io_rejected, Default::default());
+            #[cfg(all(
+                feature = "dev-runtime",
+                any(windows, target_os = "linux", target_os = "macos")
+            ))]
+            assert_eq!(
+                h,
+                &world.resource::<nara_dev_runtime::ObservedEngineHealth>().0
+            );
+        }
+        world.insert_resource(nara_asset::AssetServer::new());
+        crate::recovery::publish_health(&mut world, None);
+        assert_eq!(
+            world
+                .resource::<RenderDiagnostics>()
+                .health()
+                .unwrap()
+                .io_queued
+                .value(),
+            Some(&0)
+        );
+    }
+
+    #[test]
     fn d18_d19_pacing_limits() {
         for (n, expected) in [(0, 1), (1, 1), (2, 2), (3, 3), (4, 3)] {
             assert_eq!(

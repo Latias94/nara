@@ -8,6 +8,7 @@ use super::{
 };
 use nara_core::AssetId;
 use nara_manifest::BudgetLimits;
+use nara_telemetry::{EngineHealthSnapshot, HealthBudget, evaluate_health_budget};
 
 use crate::workflow::{
     inspect::{InspectionContext, inspect_scene_with_context},
@@ -25,6 +26,8 @@ pub struct PerfBudgets {
     pub max_draw_calls: Option<u64>,
     pub max_frame_ns: Option<u64>,
     pub baseline_draw_calls: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub health: Option<HealthBudget>,
 }
 
 impl PerfBudgets {
@@ -42,6 +45,7 @@ impl PerfBudgets {
                     .map(|ms| (ms * 1_000_000.0).round() as u64)
             }),
             baseline_draw_calls: self.baseline_draw_calls.or(defaults.baseline_draw_calls),
+            health: self.health,
         }
     }
 
@@ -67,11 +71,39 @@ pub struct PerfReport {
     pub max_draw_calls: Option<u64>,
     pub max_frame_ns: Option<u64>,
     pub budgets: PerfBudgets,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub health_samples: Vec<EngineHealthSnapshot>,
+}
+
+pub(super) fn check_health(
+    samples: &[EngineHealthSnapshot],
+    budget: &HealthBudget,
+) -> Option<Diagnostic> {
+    if samples.is_empty() {
+        let mut diagnostic = Diagnostic::error(
+            "nara.verify.metric_unavailable",
+            "verify",
+            "Health verification requires a runtime report with health samples",
+        );
+        diagnostic.slot = Some("health".into());
+        return Some(diagnostic);
+    }
+    evaluate_health_budget(samples, budget)
+        .err()
+        .map(|failure| {
+            let mut diagnostic = Diagnostic::error(
+                "nara.verify.health_budget_failed",
+                "verify",
+                format!("Health budget failed for {failure}"),
+            );
+            diagnostic.slot = Some(failure.code().into());
+            diagnostic
+        })
 }
 
 pub(super) fn run(
     project: &Path,
-    (options, limits): (&VerifyOptions, &BudgetLimits),
+    (options, limits): (&VerifyOptions, &super::budget::ResolvedLimits),
     context: &InspectionContext,
     inventory: &ProjectInspection,
     scenes: &[String],
@@ -88,9 +120,10 @@ pub(super) fn run(
             .assets
             .iter()
             .fold(0_u64, |bytes, asset| bytes.saturating_add(asset.byte_size)),
-        budgets: options.budgets.with_defaults(limits),
+        budgets: options.budgets.with_defaults(&limits.metrics),
         ..PerfReport::default()
     };
+    metrics.budgets.health = options.budgets.health.or(limits.health);
     #[cfg(feature = "delivery")]
     match archive_metrics(project, Path::new(&inventory.assets_root), &mut *stop) {
         Ok(Some((bytes, products, digest))) => {
@@ -151,6 +184,13 @@ pub(super) fn run(
     }
     let capture_failed = !diagnostics_ok(&report.diagnostics[capture_diagnostics..]);
     check_budgets(&metrics, report, capture_failed);
+    // A combined run evaluates the runtime window once, after the probe completes.
+    if options.budget.is_none()
+        && let Some(budget) = &metrics.budgets.health
+        && let Some(diagnostic) = check_health(&metrics.health_samples, budget)
+    {
+        report.diagnostics.push(diagnostic);
+    }
     if let (Some(draws), Some(baseline)) =
         (metrics.max_draw_calls, metrics.budgets.baseline_draw_calls)
     {
@@ -316,6 +356,158 @@ mod tests {
     use crate::workflow::verify::{VerifySuite, verify_project};
 
     use super::*;
+
+    #[test]
+    fn health_budget_is_optional_and_strict_in_json_and_toml() {
+        let budgets = PerfBudgets::default();
+        assert_eq!(serde_json::from_str::<PerfBudgets>("{}").unwrap(), budgets);
+        assert!(!budgets.requires_capture());
+        assert!(
+            serde_json::to_value(&budgets)
+                .unwrap()
+                .get("health")
+                .is_none()
+        );
+        let previous = toml::from_str::<PerfBudgets>("max_entities = 42").unwrap();
+        assert_eq!(previous.max_entities, Some(42));
+        assert_eq!(previous.health, None);
+        let configured: PerfBudgets = toml::from_str("[health]\nmax_io_queued = 0").unwrap();
+        assert_eq!(configured.health.unwrap().max_io_queued, Some(0));
+        assert_eq!(configured.with_defaults(&Default::default()), configured);
+        assert!(serde_json::from_str::<PerfBudgets>(r#"{"health":{"max_io_queue":1}}"#).is_err());
+    }
+
+    fn verify_health(budget: serde_json::Value, samples: serde_json::Value) -> VerifyReport {
+        use crate::workflow::verify::BudgetOptions;
+        let fixture = tempfile::tempdir().unwrap();
+        let config = fixture.path().join("budget.json");
+        let report = fixture.path().join("report.json");
+        fs::write(&config, serde_json::json!({"health":budget}).to_string()).unwrap();
+        fs::write(
+            &report,
+            serde_json::json!({"snapshots":samples}).to_string(),
+        )
+        .unwrap();
+        let options = VerifyOptions {
+            suite: VerifySuite::Budget,
+            budget_file: Some(config),
+            budget: Some(BudgetOptions {
+                report_file: Some(report),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        verify_project(fixture.path(), &options, || false, |_| {}, |_| {})
+    }
+
+    #[test]
+    fn health_window_gates_deltas_and_preserves_gaps() {
+        use serde_json::json;
+        let first = json!({"health":{"io_rejected":{"measured":27}}});
+        let last = json!({"health":{"io_rejected":{"measured":29}}});
+        let pass = verify_health(json!({"max_io_rejected":2}), json!([first, last]));
+        assert!(pass.ok, "{:?}", pass.diagnostics);
+        assert_eq!(pass.budget.unwrap().health_sample_count, Some(2));
+        for (limit, samples) in [(1, json!([first, last])), (2, json!([first, {}, last]))] {
+            let failed = verify_health(json!({"max_io_rejected":limit}), samples);
+            assert!(!failed.ok);
+            assert!(!failed.budget.unwrap().ok);
+            assert!(
+                failed
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "nara.verify.health_budget_failed"
+                        && d.slot.as_deref() == Some("io_rejected")
+                        && d.message.contains("IoRejected"))
+            );
+        }
+    }
+
+    #[test]
+    fn health_breaker_preempts_limits_and_missing_providers_fail_closed() {
+        use serde_json::json;
+        let budget = json!({"max_audio_underruns":0});
+        let failed = verify_health(
+            budget.clone(),
+            json!([{"health":{"gpu_breaker":{"measured":"open"}}}]),
+        );
+        assert!(!failed.ok);
+        assert!(
+            failed
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("BreakerOpen"))
+        );
+        let absent = verify_health(budget.clone(), json!([{}, {}]));
+        assert!(!absent.ok);
+        assert!(
+            absent
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "nara.verify.metric_unavailable")
+        );
+        let missing = verify_health(
+            budget,
+            json!([{"health":{}},{"health":{"audio_underruns":{"unavailable":"missing_provider"}}}]),
+        );
+        assert!(!missing.ok);
+        assert!(
+            missing
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("AudioUnderruns"))
+        );
+    }
+
+    #[test]
+    fn combined_perf_budget_uses_the_same_window_as_trace_replay() {
+        use crate::workflow::verify::BudgetOptions;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        fs::create_dir(root.join("assets")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = 'health-fixture'\nversion = '1.0.0'\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("nara.toml"),
+            "[project]\nname = 'Health'\nversion = '1.0.0'\n",
+        )
+        .unwrap();
+        let source = root.join("samples.json");
+        let trace = root.join("trace.json");
+        let mut sample = EngineHealthSnapshot::default();
+        sample.set_pacing(2, 2);
+        sample.set_io(3, 2, 17);
+        let snapshots = serde_json::json!({"snapshots":[{"entity_count": 1, "health":sample}, {"entity_count": 2, "health":sample}]});
+        fs::write(&source, snapshots.to_string()).unwrap();
+        let verify = |path, trace_out| {
+            let options = VerifyOptions {
+                suite: VerifySuite::Perf,
+                budgets: PerfBudgets {
+                    health: Some(HealthBudget {
+                        max_io_rejected: Some(0),
+                        max_saturated_frames: Some(2),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                budget: Some(BudgetOptions {
+                    report_file: Some(path),
+                    trace_out,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            verify_project(root, &options, || false, |_| {}, |_| {})
+        };
+        for report in [verify(source, Some(trace.clone())), verify(trace, None)] {
+            assert!(report.ok, "{:?}", report.diagnostics);
+            assert_eq!(report.perf.unwrap().health_samples, [sample; 2]);
+            assert!(report.budget.unwrap().ok);
+        }
+    }
 
     #[test]
     fn archive_budgets_require_a_fresh_cook_receipt() {

@@ -610,6 +610,14 @@ impl DevRuntimeHost {
             }
         }
         if q.view == ObserveView::Perf {
+            // Keep only typed, label-free health evidence from observation providers.
+            let health = r
+                .data
+                .as_object_mut()
+                .and_then(|o| o.remove("health"))
+                .and_then(|v| {
+                    serde_json::from_value::<nara_telemetry::EngineHealthSnapshot>(v).ok()
+                });
             project_causal(&mut r.data);
             if let Some(t) = rt.world().get_resource::<nara_app::RuntimeTelemetry>() {
                 let query = q.filter.perf.clone().unwrap_or_default();
@@ -675,6 +683,17 @@ impl DevRuntimeHost {
                     }
                     r.data["profiler"] = json!(p);
                     project_perf(&mut r.data);
+                }
+            }
+            if let Some(health) = health {
+                r.data["health"] = json!(health);
+                // Network detail shares this envelope. Omitted fields round-trip as
+                // MissingProvider, while every other measurement state stays explicit.
+                if r.data["network"].is_object()
+                    && let Some(fields) = r.data["health"].as_object_mut()
+                {
+                    let missing = json!(nara_telemetry::Measurement::<u64>::default());
+                    fields.retain(|_, value| *value != missing);
                 }
             }
         } else if matches!(q.view, ObserveView::Ui | ObserveView::Audio) {

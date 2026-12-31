@@ -59,8 +59,78 @@ pub struct EngineHealthSnapshot {
     pub audio_reopens: Measurement<u64>,
     pub audio_reopen_failures: Measurement<u64>,
 }
+// Typed writers let a host translate its own enums without relying on ordinal values.
+macro_rules! health_states {
+    ($state:ident, $($method:ident => $variant:ident, $label:literal);+) => {
+        impl Measurement<$state> {
+            $(pub fn $method(&mut self) { *self = Measured($state::$variant); })+
+        }
+        impl std::fmt::Display for $state {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(match self { $(Self::$variant => $label,)+ })
+            }
+        }
+    };
+}
+health_states!(HealthPressureLevel, set_nominal => Nominal, "Nominal"; set_elevated => Elevated, "Elevated"; set_critical => Critical, "Critical");
+health_states!(HealthGpuBreakerState, set_healthy => Healthy, "Healthy"; set_degraded => Degraded, "Degraded"; set_open => Open, "Open");
+health_states!(HealthResolutionTimingSource, set_timestamp => GpuTimestamp, "GPU timestamp"; set_estimate => CompletionEstimate, "estimate"; set_unavailable => Unavailable, "no timing");
+
+impl EngineHealthSnapshot {
+    pub fn set_drs_scale(&mut self, scale: f32) {
+        self.drs_scale_bps = if scale > 0.0 && scale <= 1.0 {
+            Measured((scale * 10_000.0).round() as u16)
+        } else {
+            Measurement::Unavailable(crate::ReasonCode::InvalidSample)
+        };
+    }
+
+    pub fn set_io(&mut self, queued: usize, in_flight: usize, rejected: u64) {
+        let count = |n| {
+            u32::try_from(n)
+                .map(Measured)
+                .unwrap_or(Measurement::Overflowed(crate::ReasonCode::InvalidSample))
+        };
+        self.io_queued = count(queued);
+        self.io_in_flight = count(in_flight);
+        self.io_rejected = Measured(rejected);
+    }
+
+    pub fn set_audio(
+        &mut self,
+        underruns: Option<u64>,
+        reopens: Option<u64>,
+        failures: Option<u64>,
+    ) {
+        self.audio_underruns = underruns.map(Measured).unwrap_or_default();
+        self.audio_reopens = reopens.map(Measured).unwrap_or_default();
+        self.audio_reopen_failures = failures.map(Measured).unwrap_or_default();
+    }
+
+    pub fn set_storage(&mut self, free_bytes: Option<u64>, quota_failures: Option<u64>) {
+        self.storage_free_bytes = free_bytes.map(Measured).unwrap_or_default();
+        self.storage_quota_failures = quota_failures.map(Measured).unwrap_or_default();
+    }
+
+    pub fn set_pacing(&mut self, in_flight: u32, limit: u32) {
+        self.frames_in_flight = Measured(in_flight);
+        self.frame_limit = Measured(limit);
+    }
+
+    pub fn set_device_counts(&mut self, losses: u64, recoveries: u64, recent: u32) {
+        self.device_losses = Measured(losses);
+        self.device_recoveries = Measured(recoveries);
+        self.recent_device_losses = Measured(recent);
+    }
+}
+
 /// Limits are inclusive. A requested limit without any valid readings fails closed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default, deny_unknown_fields)
+)]
 pub struct HealthBudget {
     pub max_device_losses: Option<u64>,
     pub max_audio_underruns: Option<u64>,
@@ -83,6 +153,28 @@ pub enum HealthBudgetFailure {
     SaturatedFrames,
     DrsScale,
 }
+impl HealthBudgetFailure {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::BreakerOpen => "gpu_breaker",
+            Self::DeviceLosses => "device_losses",
+            Self::AudioUnderruns => "audio_underruns",
+            Self::AudioReopenFailures => "audio_reopen_failures",
+            Self::IoRejected => "io_rejected",
+            Self::QuotaFailures => "storage_quota_failures",
+            Self::IoQueued => "io_queued",
+            Self::SaturatedFrames => "saturated_frames",
+            Self::DrsScale => "drs_scale_bps",
+        }
+    }
+}
+
+impl std::fmt::Display for HealthBudgetFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?} ({})", self.code())
+    }
+}
+
 #[derive(Default)]
 struct Counter {
     previous: Option<u64>,

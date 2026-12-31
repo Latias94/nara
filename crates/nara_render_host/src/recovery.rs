@@ -32,6 +32,78 @@ pub struct GpuRecoveryStats {
     pub breaker: GpuBreakerState,
     pub fault: Option<GpuRecoveryFault>,
 }
+#[cfg(any(
+    feature = "render-diagnostics",
+    all(
+        feature = "dev-runtime",
+        any(windows, target_os = "linux", target_os = "macos")
+    )
+))]
+pub(crate) fn publish_health(
+    world: &mut nara_ecs::World,
+    effective: Option<nara_render_core::gpu::RenderMemoryPressure>,
+) {
+    #[cfg(feature = "render-diagnostics")]
+    use nara_render_core::gpu::RenderDiagnostics;
+    #[cfg(feature = "render-diagnostics")]
+    let mut health = RenderDiagnostics::sample_health(world, effective);
+    #[cfg(not(feature = "render-diagnostics"))]
+    let mut health = {
+        let cpu = world
+            .get_resource::<nara_asset::MemoryLedgerResource>()
+            .map(|l| l.pressure(nara_core::MemoryDomainClass::CpuLinear));
+        let gpu = effective.map(|p| p.0).max(
+            world
+                .get_resource::<nara_render_core::gpu::RenderMemoryPressure>()
+                .map(|p| p.0),
+        );
+        nara_dev_runtime::ObservedEngineHealth::from_pressure(world, cpu, gpu).0
+    };
+    if let Some(server) = world.get_resource::<nara_asset::AssetServer>() {
+        let io = server.io_scheduler_stats();
+        health.set_io(io.queued_requests, io.in_flight_reads, io.rejected_requests);
+    }
+    if let Some(stats) = world.get_resource::<GpuRecoveryStats>() {
+        health.set_device_counts(
+            stats.device_losses,
+            stats.device_recoveries,
+            stats.recent_device_losses,
+        );
+        match stats.breaker {
+            GpuBreakerState::Healthy => health.gpu_breaker.set_healthy(),
+            GpuBreakerState::Degraded => health.gpu_breaker.set_degraded(),
+            GpuBreakerState::Open => health.gpu_breaker.set_open(),
+        }
+    }
+    #[cfg(feature = "winit")]
+    if let Some(frame) = world.get_resource::<crate::desktop::DesktopGpuHealth>() {
+        use nara_render_settings::ResolutionTimingSource;
+        health.set_pacing(frame.frames_in_flight, frame.frame_limit);
+        if let Some(scale) = frame.drs_scale {
+            health.set_drs_scale(scale);
+            match frame.timing_source {
+                ResolutionTimingSource::GpuTimestamp => health.drs_timing_source.set_timestamp(),
+                ResolutionTimingSource::CompletionEstimate => {
+                    health.drs_timing_source.set_estimate()
+                }
+                ResolutionTimingSource::Unavailable => health.drs_timing_source.set_unavailable(),
+            }
+        }
+    }
+    #[cfg(all(
+        feature = "dev-runtime",
+        any(windows, target_os = "linux", target_os = "macos")
+    ))]
+    {
+        health = nara_dev_runtime::ObservedEngineHealth::sample(world, health).0;
+        world.insert_resource(nara_dev_runtime::ObservedEngineHealth(health));
+    }
+    #[cfg(feature = "render-diagnostics")]
+    world
+        .get_resource_or_init::<RenderDiagnostics>()
+        .set_health(health);
+}
+
 #[derive(Default)]
 pub(crate) struct DeviceLossHistory {
     ring: [Option<Instant>; 3],

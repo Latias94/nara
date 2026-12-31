@@ -8,6 +8,53 @@ use crate::{UiFrameWork, UiPlugin, UiPresentation};
 
 use super::*;
 
+fn populate_health(diagnostics: &mut RenderDiagnostics) {
+    let health = diagnostics.health_mut();
+    health.cpu_pressure.set_nominal();
+    health.gpu_pressure.set_elevated();
+    health.set_drs_scale(0.875);
+    health.drs_timing_source.set_estimate();
+    health.set_pacing(1, 2);
+    health.gpu_breaker.set_degraded();
+    health.set_device_counts(5, 4, 2);
+    health.set_io(3, 1, 0);
+    health.set_audio(Some(2), Some(1), None);
+    health.set_storage(None, Some(1));
+}
+
+#[test]
+fn health_distinguishes_missing_providers_and_measured_zero() {
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, InputPlugin, UiPlugin, UiDebugHudPlugin))
+        .unwrap();
+    send(&mut app, [metrics_key(ButtonTransitionPhase::Pressed)]);
+    let id = app.world().non_send::<DebugHud>().metrics.mounted.unwrap();
+    let read = |app: &App| read_value(app.world().non_send::<Ui>(), id, "health");
+    assert_eq!(read(&app), text("Unavailable"));
+    let mut diagnostics = app.world_mut().unwrap().resource_mut::<RenderDiagnostics>();
+    diagnostics.health_mut().set_audio(None, None, None);
+    assert_eq!(health_text(&diagnostics), "Unavailable");
+    populate_health(&mut diagnostics);
+    app.update_with_delta(UPDATE_INTERVAL).unwrap();
+    let value = read(&app);
+    let label = value.as_str().unwrap();
+    for field in [
+        "CPU Nominal",
+        "GPU Elevated",
+        "Frames 1/2",
+        "DRS 87.5% (estimate)",
+        "Breaker Degraded",
+        "Recent losses 2",
+        "3 queued",
+        "0 rejected",
+        "Audio underruns 2",
+        "Storage quota failures 1",
+    ] {
+        assert!(label.contains(field), "{label}");
+    }
+    assert!(!label.contains("reopen"));
+}
+
 #[test]
 fn shortcuts_toggle_separate_overlays_and_inspect_presented_game_geometry() {
     let mut app = App::new();
@@ -459,4 +506,74 @@ fn read_value(ui: &Ui, id: UiId, key: &str) -> UiValue {
     let document = ui.document(id).unwrap();
     let data = document.data();
     data.get(data.find_path(key).unwrap()).unwrap().clone()
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn render_health_panel() {
+    use nara_render_core::RenderPlugin;
+    use nara_window::{WindowPlugin, WindowResolution};
+    let window = Window::new("Health", WindowResolution::new(640, 540));
+    let mut app = App::new();
+    app.add_plugins((
+        AssetPlugin,
+        InputPlugin,
+        RenderPlugin::default(),
+        WindowPlugin {
+            primary_window: Some(window.clone()),
+        },
+        UiPlugin,
+        UiDebugHudPlugin,
+    ))
+    .unwrap();
+    populate_health(&mut app.world_mut().unwrap().resource_mut::<RenderDiagnostics>());
+    use nara_render_core::gpu::{GpuContext, GpuDeviceRequirements};
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = wgpu::Backends::VULKAN;
+    let gpu = GpuContext::request_with_requirements(
+        wgpu::Instance::new(descriptor),
+        None,
+        app.world().resource::<GpuDeviceRequirements>().clone(),
+    )
+    .unwrap();
+    use nara_render_core::{
+        Extent2d, ExtractedViews, RenderFrameBuilder, RenderFrameSourceGeneration, RenderImage2d,
+        RenderImagePacket,
+        gpu::{FrameReadback, Renderer},
+    };
+
+    let extent = Extent2d::new(
+        window.resolution.physical_width,
+        window.resolution.physical_height,
+    )
+    .unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    send(&mut app, [metrics_key(ButtonTransitionPhase::Pressed)]);
+    let mut renderer = Renderer::new(gpu);
+    renderer.adopt_passes(app.world_mut().unwrap()).unwrap();
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let mut builder =
+        RenderFrameBuilder::new(generation, 1, app.world().resource::<ExtractedViews>());
+    builder.primary_window(Some(window.id));
+    builder.add_window(&window, true);
+    let frame = builder
+        .build()
+        .unwrap()
+        .with_window_backing(window.id, image)
+        .unwrap();
+    let output = renderer.render_frame(app.world(), &frame, &[]).unwrap();
+    let pixels = FrameReadback::default()
+        .read_image_rgba8(
+            renderer.context(),
+            &output.images[0].1,
+            Duration::from_secs(10),
+        )
+        .unwrap();
+    renderer.poll_gpu().unwrap();
+
+    assert!(pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[1] > 180));
+    if let Some(path) = std::env::var_os("NARA_UI_HEALTH_PNG") {
+        nara_render_host::write_rgba8_png(path, extent.width, extent.height, &pixels).unwrap();
+    }
 }

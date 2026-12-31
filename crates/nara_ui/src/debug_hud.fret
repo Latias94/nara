@@ -16,6 +16,8 @@ extern readonly draws: String
 
 extern readonly textures: String
 
+extern readonly health: String
+
 extern readonly samples: List<FrameSample>
 
 extern readonly passes: List<PassSample>
@@ -114,8 +116,10 @@ export component Metrics() {
         }
         text(draws, skin: BodySkin)
         text(textures, skin: SecondarySkin)
+        text("Health", skin: TitleSkin)
+        text(health, skin: SecondarySkin)
         text("Render graph", skin: TitleSkin)
-        scroll_view(h: 132px, axis: .y, gap: 2px) {
+        scroll_view(h: 92px, axis: .y, gap: 2px) {
             for pass in passes key pass.id {
                 text(pass.label, skin: SecondarySkin, h: 17px)
             }
@@ -127,21 +131,25 @@ export component Metrics() {
                 label: colliders == true ? "Colliders: On" : "Colliders: Off",
             ) {
                 on click => emit toggle_colliders()
+                text(colliders == true ? "Colliders: On" : "Colliders: Off", font_size: 12px, hit: .none)
             }
             button(skin: ToggleSkin, label: skeletons == true ? "Skeletons: On" : "Skeletons: Off") {
                 on click => emit toggle_skeletons()
+                text(skeletons == true ? "Skeletons: On" : "Skeletons: Off", font_size: 12px, hit: .none)
             }
             button(
                 skin: ToggleSkin,
                 label: navigation == true ? "Navigation: On" : "Navigation: Off",
             ) {
                 on click => emit toggle_navigation()
+                text(navigation == true ? "Navigation: On" : "Navigation: Off", font_size: 12px, hit: .none)
             }
             button(
                 skin: ToggleSkin,
                 label: shadows == true ? "Shadow frustums: On" : "Shadow frustums: Off",
             ) {
                 on click => emit toggle_shadows()
+                text(shadows == true ? "Shadow frustums: On" : "Shadow frustums: Off", font_size: 12px, hit: .none)
             }
         }
         if (reload != "") {

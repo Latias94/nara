@@ -626,6 +626,14 @@ fn finish_drawable<T>(
 #[derive(Default)]
 pub struct DesktopPresentationDriver {
     feedback: feedback::Feedback,
+    #[cfg(any(
+        feature = "render-diagnostics",
+        all(
+            feature = "dev-runtime",
+            any(windows, target_os = "linux", target_os = "macos")
+        )
+    ))]
+    worker_pressure: Option<nara_render_core::gpu::RenderMemoryPressure>,
     #[cfg(not(target_family = "wasm"))]
     worker: Option<crate::pipelined::PipelinedRenderWorker<SurfaceReplies>>,
     #[cfg(not(target_family = "wasm"))]
@@ -790,6 +798,33 @@ impl DesktopPresentationDriver {
             .map(crate::pipelined::PipelinedRenderWorker::worker_thread_id)
     }
 
+    fn publish_health(&self, world: &mut World) {
+        #[cfg(not(target_family = "wasm"))]
+        let worker_in_flight = self.pending.is_some();
+        #[cfg(target_family = "wasm")]
+        let worker_in_flight = false;
+        self.feedback.publish(world, worker_in_flight);
+        #[cfg(any(
+            feature = "render-diagnostics",
+            all(
+                feature = "dev-runtime",
+                any(windows, target_os = "linux", target_os = "macos")
+            )
+        ))]
+        {
+            let effective = if worker_in_flight {
+                self.worker_pressure
+            } else {
+                self.renderer.as_ref().map(|renderer| {
+                    nara_render_core::gpu::RenderMemoryPressure(
+                        renderer.effective_memory_pressure(),
+                    )
+                })
+            };
+            crate::recovery::publish_health(world, effective);
+        }
+    }
+
     /// Drain presentation before inspecting a pick, capturing, or changing surface ownership.
     #[cfg(not(target_family = "wasm"))]
     pub fn flush_and_sync(
@@ -824,7 +859,7 @@ impl DesktopPresentationDriver {
         if let Ok(output) = &reply.output {
             self.feedback.submitted(&output.report.ticket);
         }
-        self.feedback.publish(world, false);
+        self.publish_health(world);
         if let Ok(output) = &mut reply.output
             && let Err(error) = self
                 .renderer
@@ -1037,11 +1072,6 @@ impl DesktopPresentationDriver {
         } else if let Some(renderer) = &self.renderer {
             renderer.publish_telemetry(world);
         }
-        #[cfg(not(target_family = "wasm"))]
-        let worker_in_flight = self.pending.is_some();
-        #[cfg(target_family = "wasm")]
-        let worker_in_flight = false;
-        self.feedback.publish(world, worker_in_flight);
         // An overdue but temporarily ineligible target must not hide a sibling timer.
         let next_wake = self.retry_deadlines().filter(|at| *at > now).min();
         #[cfg(not(target_arch = "wasm32"))]
@@ -1519,6 +1549,18 @@ impl DesktopPresentationDriver {
                 );
             };
             let renderer = self.renderer.take().expect("installed renderer");
+            #[cfg(any(
+                feature = "render-diagnostics",
+                all(
+                    feature = "dev-runtime",
+                    any(windows, target_os = "linux", target_os = "macos")
+                )
+            ))]
+            {
+                self.worker_pressure = Some(nara_render_core::gpu::RenderMemoryPressure(
+                    renderer.effective_memory_pressure(),
+                ));
+            }
             let render_targets: HashMap<_, _> = state
                 .frame
                 .packets()
@@ -2381,7 +2423,6 @@ impl DesktopPresentationDriver {
             .map_err(desktop_error)?;
         self.feedback = Default::default();
         feedback::Resolution::retire(world);
-        self.feedback.publish(world, false);
         self.device.lose(epoch);
         self.transition
             .history
@@ -2602,6 +2643,7 @@ impl WinitPresentationDriver for DesktopPresentationDriver {
                     } else if let Some(renderer) = &mut self.renderer {
                         renderer.passes_mut().sync_window_input(world);
                     }
+                    self.publish_health(world);
                     progress
                 })
             })

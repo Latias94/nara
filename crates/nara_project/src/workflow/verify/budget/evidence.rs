@@ -59,6 +59,16 @@ pub struct BudgetSnapshot {
     pub resident_asset_count: Option<u64>,
 }
 
+/// The health payload travels alongside the original numeric snapshot in reports and traces.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RuntimeSample {
+    #[serde(flatten)]
+    metrics: BudgetSnapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    health: Option<nara_telemetry::EngineHealthSnapshot>,
+}
+
 impl BudgetSnapshot {
     fn validate(&self) -> Result<(), String> {
         check_version(self.schema_version)?;
@@ -172,15 +182,24 @@ pub(super) struct Samples {
     pub(super) count: usize,
     pub(super) frame_times_ns: Vec<u64>,
     pub(super) frames: Vec<nara_telemetry::FrameSample>,
+    pub(super) health: Vec<nara_telemetry::EngineHealthSnapshot>,
+    pub(super) health_count: usize,
 }
 
 impl Samples {
-    fn push(&mut self, sample: BudgetSnapshot) -> io::Result<()> {
+    fn push(&mut self, sample: RuntimeSample) -> io::Result<()> {
         if self.count == MAX_SNAPSHOTS {
             return Err(invalid(format!(
                 "too many snapshots (limit {MAX_SNAPSHOTS})"
             )));
         }
+        // Preserve gaps so a cumulative delta never spans an unobserved interval.
+        self.health_count += usize::from(sample.health.is_some());
+        if self.health_count > 0 {
+            self.health.resize(self.count, Default::default());
+            self.health.push(sample.health.unwrap_or_default());
+        }
+        let sample = sample.metrics;
         let allocs = sample
             .gpu_created_buffers
             .zip(sample.gpu_created_textures)
@@ -465,9 +484,9 @@ fn parse_trace(bytes: &[u8], samples: &mut Samples) -> io::Result<EvidenceFormat
         );
         if event.ph == Phase::C && event.cat == BUDGET_CATEGORY && event.name == SAMPLE_NAME {
             let mut args = JsonCursor(field(source, "args").map_err(event_error)?);
-            let JsonObject(snapshot): JsonObject<BudgetSnapshot> =
+            let JsonObject(snapshot): JsonObject<RuntimeSample> =
                 args.next().map_err(event_error)?;
-            snapshot.validate().map_err(event_error)?;
+            snapshot.metrics.validate().map_err(event_error)?;
             samples
                 .push(snapshot)
                 .map_err(|error| event_error(error.to_string()))?;
@@ -496,10 +515,11 @@ fn parse_trace(bytes: &[u8], samples: &mut Samples) -> io::Result<EvidenceFormat
 fn for_snapshots(
     bytes: &[u8],
     start: Option<usize>,
-    mut visit: impl FnMut(usize, BudgetSnapshot) -> io::Result<()>,
+    mut visit: impl FnMut(usize, RuntimeSample) -> io::Result<()>,
 ) -> io::Result<()> {
-    let mut accept = |index, snapshot: BudgetSnapshot| {
+    let mut accept = |index, snapshot: RuntimeSample| {
         snapshot
+            .metrics
             .validate()
             .map_err(|error| invalid(format!("snapshot {index}: {error}")))?;
         visit(index, snapshot)
@@ -507,7 +527,7 @@ fn for_snapshots(
     if let Some(start) = start {
         let mut entries = Entries::new(&bytes[start..], MAX_SNAPSHOTS).map_err(invalid)?;
         while let Some((JsonObject(snapshot), _)) = entries
-            .next::<JsonObject<BudgetSnapshot>>()
+            .next::<JsonObject<RuntimeSample>>()
             .map_err(invalid)?
         {
             accept(entries.index - 1, snapshot)?;
@@ -526,7 +546,7 @@ fn write_snapshots(writer: &mut impl Write, bytes: &[u8], start: Option<usize>) 
         if index != 0 {
             writer.write_all(b",")?;
         }
-        if let Some(ms) = snapshot.cpu_frame_ms {
+        if let Some(ms) = snapshot.metrics.cpu_frame_ms {
             let duration =
                 Duration::try_from_secs_f64(ms / 1_000.0).map_err(|_| invalid_clock())?;
             let micros = u64::try_from(duration.as_micros()).map_err(|_| invalid_clock())?;
@@ -542,7 +562,7 @@ fn write_snapshots(writer: &mut impl Write, bytes: &[u8], start: Option<usize>) 
                     tid: 1,
                     args: Map::from_iter([(
                         "frame".into(),
-                        Value::from(snapshot.frame_index.unwrap_or(index as u64)),
+                        Value::from(snapshot.metrics.frame_index.unwrap_or(index as u64)),
                     )]),
                 },
             )?;
@@ -550,7 +570,7 @@ fn write_snapshots(writer: &mut impl Write, bytes: &[u8], start: Option<usize>) 
             timestamp = timestamp.checked_add(micros).ok_or_else(invalid_clock)?;
         }
         let mut args: Map<String, Value> = serde_json::from_value(serde_json::to_value(snapshot)?)?;
-        args.retain(|_, value| value.is_number());
+        args.retain(|key, value| value.is_number() || key == "health");
         serde_json::to_writer(
             &mut *writer,
             &TraceEvent::counter(SAMPLE_NAME, timestamp, args),
@@ -577,6 +597,9 @@ fn summary(
         ("passed".into(), Value::from(passed)),
         ("failed".into(), Value::from(report.checks.len() - passed)),
     ]);
+    if let Some(count) = report.health_sample_count {
+        args.insert("health_sample_count".into(), Value::from(count));
+    }
     for check in &report.checks {
         args.insert(
             format!("{}_limit", check.metric),

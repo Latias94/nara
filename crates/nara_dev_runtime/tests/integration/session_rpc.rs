@@ -15,6 +15,34 @@ use nara_dev_runtime::{
 use nara_ecs::{Entity, World};
 use std::time::{Duration, Instant};
 
+#[test]
+fn mcp_perf_health_survives_session_projection() {
+    use nara_dev_runtime::ObservedEngineHealth;
+    use nara_telemetry::{EngineHealthSnapshot, HealthGpuBreakerState, Measurement, ReasonCode};
+    let mut session = Session::start(App::new());
+    let observe = |s: &mut Session| {
+        let response = s.observe(ObserveView::Perf, Default::default());
+        serde_json::from_value::<EngineHealthSnapshot>(response.data["health"].clone()).unwrap()
+    };
+    assert_eq!(
+        observe(&mut session).io_queued,
+        Measurement::Unavailable(ReasonCode::MissingProvider)
+    );
+    let mut sample = EngineHealthSnapshot::default();
+    sample.gpu_breaker.set_degraded();
+    sample.set_device_counts(4, 3, 2);
+    sample.set_io(7, 1, 0);
+    sample.set_drs_scale(0.8);
+    sample.drs_timing_source.set_estimate();
+    session.mutate(|w| w.insert_resource(ObservedEngineHealth(sample)));
+    let result = observe(&mut session);
+    assert_eq!(
+        result.gpu_breaker,
+        Measurement::Measured(HealthGpuBreakerState::Degraded)
+    );
+    assert_eq!(result, sample);
+}
+
 struct Session {
     peer: DevChannelHost,
     host: DevRuntimeHost,

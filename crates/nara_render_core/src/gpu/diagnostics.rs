@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use nara_ecs::Resource;
+use nara_telemetry::EngineHealthSnapshot;
 
 use crate::{RenderFramePacket, RenderFrameSourceGeneration, RenderTarget, graph::PassId};
 
@@ -29,12 +30,90 @@ pub struct RenderFrameDiagnostics {
 #[derive(Debug, Default, Resource)]
 pub struct RenderDiagnostics {
     enabled: bool,
+    health: Option<EngineHealthSnapshot>,
+    health_providers: Vec<fn(&nara_ecs::World, &mut EngineHealthSnapshot)>,
     frames: Vec<RenderFrameDiagnostics>,
     presented_ticket: Option<SubmissionTicket>,
     gpu: Option<GpuPassTimings>,
 }
 
 impl RenderDiagnostics {
+    /// Sample the providers available to the renderer even when no surface was presented.
+    pub fn sample_health(
+        world: &nara_ecs::World,
+        effective: Option<super::RenderMemoryPressure>,
+    ) -> EngineHealthSnapshot {
+        use nara_core::{MemoryDomainClass, MemoryPressureLevel as Level};
+        use nara_telemetry::{HealthPressureLevel as Pressure, Measurement::Measured};
+        use nara_window::{
+            LifecycleStateMachine, MemoryPressureLevel as Platform, PlatformServiceState,
+        };
+
+        let pressure = |level| {
+            Measured(match level {
+                Level::Nominal => Pressure::Nominal,
+                Level::Elevated => Pressure::Elevated,
+                Level::Critical => Pressure::Critical,
+            })
+        };
+        let platform = world
+            .get_resource::<LifecycleStateMachine>()
+            .and_then(|m| m.cache_trims_since(0).1)
+            .or_else(|| {
+                world
+                    .get_resource::<PlatformServiceState>()
+                    .map(|s| s.memory_pressure)
+            })
+            .map(|p| match p {
+                Platform::Normal => Level::Nominal,
+                Platform::Warning => Level::Elevated,
+                Platform::Critical => Level::Critical,
+            });
+        let ledger = world.get_resource::<nara_asset::MemoryLedgerResource>();
+        let cpu = ledger
+            .map(|l| l.pressure(MemoryDomainClass::CpuLinear))
+            .max(platform);
+        let gpu = effective.map(|p| p.0).max(
+            world
+                .get_resource::<super::RenderMemoryPressure>()
+                .map(|p| p.0),
+        );
+        let mut sample = EngineHealthSnapshot {
+            cpu_pressure: cpu.map(pressure).unwrap_or_default(),
+            gpu_pressure: gpu.map(pressure).unwrap_or_default(),
+            ..Default::default()
+        };
+        if let Some(diagnostics) = world.get_resource::<Self>() {
+            for provide in &diagnostics.health_providers {
+                provide(world, &mut sample);
+            }
+        }
+        sample
+    }
+
+    /// Register a sampler for a subsystem such as storage. Providers should read only
+    /// their own live counters. Each host update starts with a fresh sample.
+    pub fn add_health_provider(
+        &mut self,
+        provider: fn(&nara_ecs::World, &mut EngineHealthSnapshot),
+    ) {
+        self.health_providers.push(provider);
+    }
+
+    /// Host health remains observable across surface retirement and F3 toggles.
+    pub const fn health(&self) -> Option<&EngineHealthSnapshot> {
+        self.health.as_ref()
+    }
+
+    pub fn set_health(&mut self, snapshot: EngineHealthSnapshot) {
+        self.health = Some(snapshot);
+    }
+
+    /// For optional providers contributing to the current host sample.
+    pub fn health_mut(&mut self) -> &mut EngineHealthSnapshot {
+        self.health.get_or_insert_default()
+    }
+
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
         if !enabled {
@@ -138,6 +217,41 @@ impl RenderDiagnostics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn providers_sample_fresh_values_without_carrying_data_across_frames() {
+        #[derive(Resource)]
+        struct Storage(u64);
+        let mut world = nara_ecs::World::new();
+        let mut diagnostics = RenderDiagnostics::default();
+        diagnostics.add_health_provider(|w, sample| {
+            if let Some(storage) = w.get_resource::<Storage>() {
+                sample.set_storage(Some(storage.0), None);
+            }
+        });
+        world.insert_resource(diagnostics);
+        world.insert_resource(Storage(123));
+        let sample = RenderDiagnostics::sample_health(&world, None);
+        assert_eq!(sample.storage_free_bytes.value(), Some(&123));
+        world.resource_mut::<RenderDiagnostics>().set_health(sample);
+        world.remove_resource::<Storage>();
+        assert_eq!(
+            RenderDiagnostics::sample_health(&world, None),
+            EngineHealthSnapshot::default()
+        );
+    }
+
+    #[test]
+    fn breaker_survives_frame_revocation_and_closed_hud() {
+        let mut d = RenderDiagnostics::default();
+        assert!(d.health().is_none());
+        let mut health = EngineHealthSnapshot::default();
+        health.gpu_breaker.set_open();
+        d.set_health(health);
+        d.revoke_target(RenderTarget::PrimaryWindow);
+        d.set_enabled(false);
+        assert_eq!(d.health(), Some(&health));
+    }
 
     #[test]
     fn frame_lookup_preserves_optional_device_residency() {

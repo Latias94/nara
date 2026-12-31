@@ -3,6 +3,7 @@
 #![cfg(any(target_os = "linux", target_os = "macos", windows))]
 
 mod bindings;
+pub use bindings::ObservedEngineHealth;
 pub use bindings::faults::LifecycleTestHost;
 mod launch;
 mod protocol;

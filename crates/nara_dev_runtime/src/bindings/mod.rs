@@ -21,6 +21,7 @@ mod audio;
 #[cfg(feature = "render-data")]
 mod camera_why;
 mod perf;
+pub use perf::ObservedEngineHealth;
 #[cfg(feature = "net")]
 pub use view::{ObservedNetworkTelemetry, publish_network_telemetry};
 pub(crate) mod faults;

@@ -58,6 +58,8 @@ pub struct BudgetReport {
     pub frame_sample_count: usize,
     pub checks: Vec<BudgetCheck>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub health_sample_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub capture: Option<BudgetProvenance>,
 }
 
@@ -214,7 +216,7 @@ pub(super) fn run(
     project: &Path,
     options: &VerifyOptions,
     inputs: BudgetInputs<'_>,
-    (manifest, limits): (Option<&ProjectManifest>, &BudgetLimits),
+    (manifest, resolved): (Option<&ProjectManifest>, &ResolvedLimits),
     report: &mut VerifyReport,
     stop: &mut impl FnMut() -> bool,
     output: &mut impl FnMut(OutputLine),
@@ -222,7 +224,9 @@ pub(super) fn run(
     let Some(budget) = &options.budget else {
         return;
     };
-    if let Err(error) = validate_runtime_limits(limits) {
+    let limits = &resolved.metrics;
+    let health = options.budgets.health.or(resolved.health);
+    if let Err(error) = validate_runtime_limits(limits, health.is_some()) {
         report
             .diagnostics
             .push(error.diagnostic(options.budget_file()));
@@ -322,7 +326,7 @@ pub(super) fn run(
                 .push(Diagnostic::error(code, "verify", message));
         }
     }
-    let result = evaluate(&mut evidence, limits);
+    let mut result = evaluate(&mut evidence, limits);
     if result.verdict != nara_telemetry::BudgetVerdict::Passed && result.checks.iter().all(|c| c.ok)
     {
         let (code, message) = if result.verdict == nara_telemetry::BudgetVerdict::Exceeded {
@@ -369,6 +373,22 @@ pub(super) fn run(
         diagnostic.slot = Some(check.metric.into());
         report.diagnostics.push(diagnostic);
     }
+    if let Some(budget) = health {
+        let samples = &mut evidence.samples.health;
+        result.health_sample_count = Some(evidence.samples.health_count);
+        if let Some(diagnostic) = super::perf::check_health(samples, &budget) {
+            result.ok = false;
+            if samples.is_empty() {
+                result.verdict = nara_telemetry::BudgetVerdict::InsufficientEvidence;
+            } else {
+                result.verdict = nara_telemetry::BudgetVerdict::Exceeded;
+            }
+            report.diagnostics.push(diagnostic);
+        }
+        if let Some(perf) = &mut report.perf {
+            perf.health_samples = std::mem::take(samples);
+        }
+    }
     if let Some(trace) = trace
         && let Err(error) = trace.write(|file| evidence.write_trace(file, &result), stop)
     {
@@ -382,11 +402,19 @@ pub(super) fn run(
     report.budget = Some(result);
 }
 
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ResolvedLimits {
+    #[serde(flatten)]
+    pub metrics: BudgetLimits,
+    pub health: Option<nara_telemetry::HealthBudget>,
+}
+
 pub(super) fn resolve_limits(
     manifest: Option<&ProjectManifest>,
     path: Option<&Path>,
     options: Option<&BudgetOptions>,
-) -> Result<BudgetLimits, BudgetError> {
+) -> Result<ResolvedLimits, BudgetError> {
     let defaults = manifest
         .and_then(|manifest| manifest.verify.as_ref())
         .and_then(|verify| verify.budget.clone())
@@ -394,17 +422,19 @@ pub(super) fn resolve_limits(
     defaults
         .validate()
         .map_err(|err| BudgetError::ConfigInvalid(err.to_string()))?;
-    let limits = match path {
-        Some(path) => defaults
-            .try_override_with(&read_limits(path)?)
-            .map_err(|err| BudgetError::ConfigInvalid(err.to_string()))?,
-        None => defaults,
-    };
-    Ok(match options {
+    let file = path.map(read_limits).transpose()?.unwrap_or_default();
+    let limits = defaults
+        .try_override_with(&file.metrics)
+        .map_err(|err| BudgetError::ConfigInvalid(err.to_string()))?;
+    let metrics = match options {
         Some(options) => limits
             .try_override_with(&options.limits)
             .map_err(|err| BudgetError::ConfigInvalid(err.to_string()))?,
         None => limits,
+    };
+    Ok(ResolvedLimits {
+        metrics,
+        health: file.health,
     })
 }
 
@@ -426,7 +456,7 @@ fn invalid_budget_layers_fail_even_if_a_later_override_is_valid() {
     ));
 }
 
-fn validate_runtime_limits(limits: &BudgetLimits) -> Result<(), BudgetError> {
+fn validate_runtime_limits(limits: &BudgetLimits, has_health: bool) -> Result<(), BudgetError> {
     for (name, value, scale) in [
         ("max_vram_mb", limits.max_vram_mb, 1048576.),
         ("max_frame_p95_ms", limits.max_frame_p95_ms, 1e6),
@@ -442,7 +472,8 @@ fn validate_runtime_limits(limits: &BudgetLimits) -> Result<(), BudgetError> {
             "min_gpu_coverage_bps must be at most 10000".into(),
         ));
     }
-    if limits.max_vram_mb.is_none()
+    if !has_health
+        && limits.max_vram_mb.is_none()
         && limits.max_steady_gpu_allocs.is_none()
         && limits.max_frame_p95_ms.is_none()
         && limits.max_entities.is_none()
@@ -455,7 +486,7 @@ fn validate_runtime_limits(limits: &BudgetLimits) -> Result<(), BudgetError> {
     Ok(())
 }
 
-fn read_limits(path: &Path) -> Result<BudgetLimits, BudgetError> {
+fn read_limits(path: &Path) -> Result<ResolvedLimits, BudgetError> {
     let source = read_limited(path, MAX_CONFIG_BYTES).map_err(BudgetError::ConfigRead)?;
     let invalid = BudgetError::ConfigInvalid;
     match path.extension().and_then(|extension| extension.to_str()) {
@@ -463,14 +494,25 @@ fn read_limits(path: &Path) -> Result<BudgetLimits, BudgetError> {
             let source =
                 std::str::from_utf8(&source).map_err(|error| invalid(error.to_string()))?;
             nara_asset::parse_authoring_ron(&format!("#![enable(implicit_some)]\n{source}"))
+                .map(|metrics| ResolvedLimits {
+                    metrics,
+                    health: None,
+                })
                 .map_err(|error| invalid(error.to_string()))
+        }
+        Some(extension) if extension.eq_ignore_ascii_case("toml") => {
+            let source =
+                std::str::from_utf8(&source).map_err(|error| invalid(error.to_string()))?;
+            toml::from_str(source).map_err(|error| invalid(error.to_string()))
         }
         Some(extension) if extension.eq_ignore_ascii_case("json") => {
             serde_json::from_slice::<JsonObject<_>>(&source)
                 .map(|object| object.0)
                 .map_err(|error| invalid(error.to_string()))
         }
-        _ => Err(invalid("expected a .ron or .json budget file".into())),
+        _ => Err(invalid(
+            "expected a .ron, .toml or .json budget file".into(),
+        )),
     }
 }
 
@@ -679,6 +721,7 @@ fn evaluate(evidence: &mut BudgetEvidence, limits: &BudgetLimits) -> BudgetRepor
         gpu_coverage_bps: canonical.gpu_coverage_bps,
         hitches: canonical.hitches,
         snapshot_count: samples.count,
+        health_sample_count: None,
         frame_sample_count,
         checks,
         capture: evidence.capture.take(),
