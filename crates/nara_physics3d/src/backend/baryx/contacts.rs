@@ -5,6 +5,7 @@ type Pair = (Entity, Entity);
 type PairGeometry = (Vec3, Vec3, f32, Vec<(ShapeId, ShapeId)>);
 #[derive(Default)]
 pub(super) struct ContactScratch {
+    pub(super) retiring: EntityHashSet,
     manifold_geom: Vec<ManifoldSample>,
     telemetry: HashMap<Pair, PairTelemetry3d>,
     active_forces: Vec<(Pair, PairTelemetry3d)>,
@@ -60,6 +61,16 @@ impl PairTelemetry3d {
 }
 
 impl BaryxWorld3d {
+    pub(super) fn flush_contact_retirements(&mut self) {
+        let retiring = &mut self.scratch.contacts.retiring;
+        self.state.active_contacts.retire_entities(
+            retiring,
+            &mut self.state.active_shape_pairs,
+            &mut self.state.pending_rebase_contacts,
+        );
+        retiring.clear();
+    }
+
     pub(crate) fn contact_manifolds(
         &self,
         first: Entity,
@@ -178,6 +189,7 @@ impl BaryxWorld3d {
             .values()
             .copied()
             .filter(|pair| pair.a == entity || pair.b == entity)
+            .map(|p| p.ordered_by(|e| self.entity_order(e)))
             .collect();
         contacts.sort_unstable_by_key(|pair| {
             (
@@ -223,7 +235,6 @@ impl BaryxWorld3d {
                 .pending_rebase_contacts
                 .extend(self.state.active_contacts.transition(pair, false));
         }
-        self.sort_pending_rebase_contacts();
     }
 
     fn pair_groups_and_joints_allow(&self, a: Entity, b: Entity) -> bool {
@@ -335,11 +346,7 @@ impl BaryxWorld3d {
                     {
                         continue;
                     }
-                    let (a, b) = if self.entity_order(entity) <= self.entity_order(other) {
-                        (entity, other)
-                    } else {
-                        (other, entity)
-                    };
+                    let (a, b) = canonical_entity_pair(entity, other);
                     if pairs.contains_key(&(a, b)) || !self.pair_groups_and_joints_allow(a, b) {
                         continue;
                     }
@@ -422,11 +429,7 @@ impl BaryxWorld3d {
                 {
                     continue;
                 }
-                let (a, b) = if self.entity_order(entity) <= self.entity_order(other) {
-                    (entity, other)
-                } else {
-                    (other, entity)
-                };
+                let (a, b) = canonical_entity_pair(entity, other);
                 if pairs.contains_key(&(a, b)) || !self.pair_groups_and_joints_allow(a, b) {
                     continue;
                 }
@@ -501,11 +504,8 @@ impl BaryxWorld3d {
                         .world()
                         .is_body_awake(entry_b.body_id)
                         .unwrap_or(false));
-            let (a, b, sign) = if self.entity_order(ea) <= self.entity_order(eb) {
-                (ea, eb, 1.0)
-            } else {
-                (eb, ea, -1.0)
-            };
+            let (a, b) = canonical_entity_pair(ea, eb);
+            let sign = if a == ea { 1.0 } else { -1.0 };
             let normal = from_bx_vec3(m.normal) * sign;
             let mut m_total_n = 0.0f32;
             let mut m_max_n = 0.0f32;
@@ -555,11 +555,17 @@ impl BaryxWorld3d {
             });
         });
         // Accumulate in part order so tied peaks and floating-point sums agree across native layouts.
-        scratch.manifold_geom.sort_unstable_by_key(|m| {
+        scratch.manifold_geom.sort_by_key(|m| {
+            let (a, b) = m.pair;
+            let (parts, normal) = if self.entity_order(a) <= self.entity_order(b) {
+                (m.parts, m.normal)
+            } else {
+                ((m.parts.1, m.parts.0), -m.normal)
+            };
             (
                 m.pair,
-                m.parts,
-                m.normal.to_array().map(nara_physics::canon_f32_bits),
+                parts,
+                normal.to_array().map(nara_physics::canon_f32_bits),
                 m.best_point.to_array().map(nara_physics::canon_f32_bits),
                 m.m_max_n.to_bits(),
                 m.m_total_n.to_bits(),
@@ -593,9 +599,16 @@ impl BaryxWorld3d {
         if dt > 0. {
             let force_pairs = &mut scratch.active_forces;
             force_pairs.clear();
-            force_pairs.extend(scratch.telemetry.drain());
-            force_pairs
-                .sort_unstable_by_key(|&((a, b), _)| (self.entity_order(a), self.entity_order(b)));
+            force_pairs.extend(scratch.telemetry.drain().map(|((a, b), mut sample)| {
+                if self.entity_order(a) > self.entity_order(b) {
+                    sample.best_normal = -sample.best_normal;
+                    sample.vec_n = -sample.vec_n;
+                    ((b, a), sample)
+                } else {
+                    ((a, b), sample)
+                }
+            }));
+            force_pairs.sort_by_key(|&((a, b), _)| (self.entity_order(a), self.entity_order(b)));
             for ((a, b), t) in force_pairs.drain(..) {
                 let (total_n, max_n, total_impulse_vec) = if t.hit_peak_n > t.total_n {
                     let vec_n = if t.total_n > 0.0 {
@@ -756,11 +769,7 @@ impl BaryxWorldState3d {
             if ea == eb {
                 continue;
             }
-            let (a, b) = if self.entity_order(ea) <= self.entity_order(eb) {
-                (ea, eb)
-            } else {
-                (eb, ea)
-            };
+            let (a, b) = canonical_entity_pair(ea, eb);
             let shape_pair = canonical_shape_pair(ev.shape_a, ev.shape_b);
             let (point, normal, penetration) = pair_telemetry
                 .get(&(a, b))
@@ -852,7 +861,7 @@ impl BaryxWorldState3d {
                         .get(e)
                         .is_none_or(|b| b.motion != RigidBodyMode::Dynamic)
                 })
-                && !kinematic_contacts.contains_key(&(pair.a, pair.b))
+                && !kinematic_contacts.contains_key(&canonical_entity_pair(pair.a, pair.b))
         }));
         ended_kinematic
             .sort_unstable_by_key(|pair| (self.entity_order(pair.a), self.entity_order(pair.b)));
@@ -875,11 +884,7 @@ impl BaryxWorldState3d {
             if ea == eb {
                 continue;
             }
-            let (a, b) = if self.entity_order(ea) <= self.entity_order(eb) {
-                (ea, eb)
-            } else {
-                (eb, ea)
-            };
+            let (a, b) = canonical_entity_pair(ea, eb);
             let shape_pair = canonical_shape_pair(ev.sensor_shape, ev.visitor_shape);
             if ev.entered {
                 if self.active_shape_pairs.begin_pair(a, b, true, shape_pair) {

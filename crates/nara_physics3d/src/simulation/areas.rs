@@ -452,17 +452,7 @@ impl AreaEffectResolver {
 #[cfg(feature = "rapier")]
 impl AreaState {
     pub(crate) fn encode(&self, out: &mut nara_app::FixedBytes<'_>) {
-        let mut overlaps: Vec<_> = self
-            .overlaps
-            .pairs()
-            .map(|(a, b)| (out.order(a), out.order(b)))
-            .collect();
-        overlaps.sort_unstable();
-        out.len_prefix(overlaps.len());
-        for (a, b) in overlaps {
-            out.u64(a);
-            out.u64(b);
-        }
+        self.overlaps.encode_tracked(out);
         self.effects.encode(out);
     }
 }
@@ -494,4 +484,35 @@ fn finite_authored_and_area_forces_must_also_have_a_finite_sum() {
             )
             .is_none()
     );
+}
+
+#[cfg(feature = "rapier")]
+#[test]
+fn rapier_checkpoint_ignores_untracked_area_endpoints() {
+    let mut ecs = nara_ecs::World::new();
+    let [area, body, other] = std::array::from_fn(|_| ecs.spawn_empty().id());
+    let mut physics = RapierWorld3d::default();
+    let encode = |world: &RapierWorld3d| {
+        let ordinal = |e| {
+            [area, body]
+                .iter()
+                .position(|&id| e == id)
+                .map(|i| i as u64)
+        };
+        let mut out = nara_app::FixedBytes::new(&ordinal);
+        world.encode_solver_state(&[area, body], &mut out);
+        out.try_finish().unwrap()
+    };
+    let empty = encode(&physics);
+    physics.areas.overlaps.update(
+        [(area, other), (other, body)].into(),
+        |a, b| (a, b),
+        |_, _, _| {},
+    );
+    assert_eq!(empty, encode(&physics));
+    physics
+        .areas
+        .overlaps
+        .update([(area, body)].into(), |a, b| (a, b), |_, _, _| {});
+    assert_ne!(empty, encode(&physics));
 }

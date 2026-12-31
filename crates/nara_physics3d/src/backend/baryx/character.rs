@@ -776,6 +776,15 @@ impl BaryxWorld3d {
     }
 
     pub(super) fn apply_character_pushes(&mut self) {
+        self.state.pending_pushes.sort_unstable_by_key(|p| {
+            p.sort_key(
+                self.state
+                    .bodies
+                    .get(&p.target_entity)
+                    .map(|body| body.order),
+                |v| v.to_array(),
+            )
+        });
         for push in self.state.pending_pushes.drain(..) {
             let Some(entry) = self.state.bodies.get_mut(&push.target_entity) else {
                 continue;

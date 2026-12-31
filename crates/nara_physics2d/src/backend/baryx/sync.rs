@@ -519,7 +519,7 @@ impl BaryxWorld2d {
         } = edit;
         // Publish contact transitions and handle changes only after the native commit.
         if collider_change != ColliderChange::Reuse && old_sensor.is_some() {
-            self.close_contacts_for(entity);
+            self.scratch.contacts.retiring.insert(entity);
         } else if let Some(sensor) = old_sensor
             && (type_changed || sensor != input.sensor)
         {
@@ -746,7 +746,7 @@ impl BaryxWorld2d {
     }
 
     pub(super) fn park_body(&mut self, entity: Entity) {
-        self.close_contacts_for(entity);
+        self.scratch.contacts.retiring.insert(entity);
         self.state.unindex_body(entity);
         self.state.one_way_passages.remove(&entity);
         self.state
@@ -811,7 +811,7 @@ impl BaryxWorld2d {
             .retain(|p| p.target_entity != entity);
         self.state.moving_bodies.retain(|&e| e != entity);
         self.state.visual_bodies.retain(|&e| e != entity);
-        self.close_contacts_for(entity);
+        self.scratch.contacts.retiring.insert(entity);
         self.state.unindex_body(entity);
         self.state.posture_residuals.remove(&entity);
         self.state.one_way_passages.remove(&entity);

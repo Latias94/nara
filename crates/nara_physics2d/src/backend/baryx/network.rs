@@ -502,6 +502,7 @@ impl PhysicsWorld2d {
     ) -> Result<(), PhysicsError2d> {
         let b = self.network_backend_mut()?;
         b.quarantine(e, tick)?;
+        b.flush_contact_retirements();
         b.network.ecs_parked.remove(&e);
         Ok(())
     }

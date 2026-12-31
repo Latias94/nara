@@ -74,17 +74,24 @@ impl RapierWorld3d {
         out.flag(self.initialized);
         out.floats(self.gravity().to_array());
         nara_physics::encode_active_contacts(&self.active_contacts, out, |v| v.to_array());
-        let transitions: Vec<_> = self
-            .pending_rebase_contacts
-            .iter()
-            .map(|&(pair, started)| (pair.ordered_by(|e| out.order(e)), started))
-            .collect();
-        nara_physics::encode_contact_transitions(&transitions, out, |v| v.to_array());
+        nara_physics::encode_contact_transitions(&self.pending_rebase_contacts, out, |v| {
+            v.to_array()
+        });
         for e in entities {
-            out.option(self.vehicle_supports.get(e), |o, s| s.encode(o));
+            if out.order(*e) == u64::MAX {
+                continue;
+            }
+            let support = self.vehicle_supports.get(e).filter(|s| {
+                out.order(s.chassis) != u64::MAX
+                    && s.ground.is_none_or(|g| out.order(g) != u64::MAX)
+            });
+            out.option(support, |o, s| s.encode(o));
         }
         self.areas.encode(out);
         for &e in entities {
+            if out.order(e) == u64::MAX {
+                continue;
+            }
             let joint = self.joints.handle(e);
             out.option(
                 joint.and_then(|h| self.native.impulse_joints.get(h)),
@@ -127,7 +134,10 @@ impl RapierWorld3d {
                 out.flag(entry.pose.snap);
                 out.u64(entry.pose.tick);
                 out.option(entry.parented_position.as_ref(), |o, p| {
-                    o.option(p.translation_root, |o, root| o.entity(root));
+                    o.option(
+                        p.translation_root.filter(|&root| o.order(root) != u64::MAX),
+                        |o, root| o.entity(root),
+                    );
                     o.flag(p.root_has_exact_override);
                     for x in p.translation {
                         o.f64(x);
@@ -158,28 +168,30 @@ impl RapierWorld3d {
                 });
             });
         }
-        let id = |handle| {
-            self.collider_entities
-                .get(&handle)
-                .map(|&e| out.order(e))
-                .unwrap_or(u64::MAX)
-        };
-        let mut pairs: Vec<_> = self
-            .native
-            .narrow_phase
-            .contact_pairs()
-            .filter_map(|p| {
-                let (a, b) = (id(p.collider1), id(p.collider2));
-                (a != u64::MAX && b != u64::MAX).then_some(((a.min(b), a.max(b)), a > b, p))
-            })
-            .collect();
-        pairs.sort_unstable_by_key(|p| p.0);
+        let pairs = nara_physics::tracked_contact_pairs(
+            out,
+            self.native.narrow_phase.contact_pairs().filter_map(|pair| {
+                Some((
+                    self.collider_entity(pair.collider1)?,
+                    self.collider_entity(pair.collider2)?,
+                    false,
+                    pair,
+                ))
+            }),
+        );
         out.len_prefix(pairs.len());
-        for ((a, b), flip, pair) in pairs {
+        for nara_physics::TrackedPair {
+            lo: a,
+            hi: b,
+            flipped,
+            value: pair,
+            ..
+        } in pairs
+        {
             out.u64(a);
             out.u64(b);
-            encode_manifolds(out, pair.manifolds(), flip);
-            encode_manifolds(out, pair.solver_manifolds(), flip);
+            encode_manifolds(out, pair.manifolds(), flipped);
+            encode_manifolds(out, pair.solver_manifolds(), flipped);
         }
     }
 }

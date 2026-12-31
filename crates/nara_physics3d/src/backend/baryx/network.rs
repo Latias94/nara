@@ -268,7 +268,7 @@ impl BaryxWorld3d {
             .host_mut()?
             .quarantine_entity(key, tick)
             .map_err(|_| PhysicsError3d::CheckpointFailed)?;
-        self.close_entity_contacts(e, None);
+        self.scratch.contacts.retiring.insert(e);
         self.state.pending_pushes.retain(|p| p.target_entity != e);
         self.state.zero_mask_entities.remove(&e);
         self.network.area_exits.extend(
@@ -551,6 +551,7 @@ impl PhysicsWorld3d {
     ) -> Result<(), PhysicsError3d> {
         let b = self.network_backend_mut()?;
         b.quarantine(e, tick)?;
+        b.flush_contact_retirements();
         b.network.ecs_parked.remove(&e);
         Ok(())
     }
@@ -869,7 +870,7 @@ impl BaryxWorld3d {
         for pair in self.state.active_contacts.values() {
             self.network.require_key(pair.a)?;
             self.network.require_key(pair.b)?;
-            contacts.push(pair.ordered_by(key));
+            contacts.push(pair.for_checkpoint(key, Vec3::ZERO));
         }
         contacts.sort_unstable_by_key(|p| (key(p.a), key(p.b), p.is_sensor));
         Ok(contacts)

@@ -45,7 +45,7 @@ pub fn collect_writeback_candidates<K: Ord>(
     awake.extend(active);
     dirty.extend(awake.iter().copied());
     dirty.extend(kinematics.iter().copied());
-    dirty.sort_unstable_by_key(|&entity| order(entity));
+    dirty.sort_unstable_by_key(|&entity| (order(entity), entity));
     dirty.dedup();
 }
 
@@ -86,4 +86,19 @@ fn writeback_coalesces_dirty_and_awake_bodies_and_expires_sleepers() {
         assert_eq!(dirty.as_slice(), expected);
         dirty.clear();
     }
+}
+
+#[test]
+fn tied_writeback_keys_coalesce_nonadjacent_duplicates() {
+    let mut world = nara_ecs::World::new();
+    let [a, b] = std::array::from_fn(|_| world.spawn_empty().id());
+    let mut dirty = vec![a, b, a];
+    collect_writeback_candidates(
+        &mut dirty,
+        &mut Vec::new(),
+        [b].into_iter(),
+        &EntityHashSet::default(),
+        |_| (),
+    );
+    assert_eq!(dirty, [a.min(b), a.max(b)]);
 }

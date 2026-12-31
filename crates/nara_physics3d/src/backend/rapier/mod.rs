@@ -293,7 +293,11 @@ impl RapierWorld3d {
     }
 
     pub(crate) fn committed_contacts(&self) -> Vec<ContactPair<Vec3>> {
-        let mut contacts: Vec<_> = self.active_contacts.values().copied().collect();
+        let mut contacts: Vec<_> = self
+            .active_contacts
+            .values()
+            .map(|p| p.ordered_by(|e| self.entity_order(e)))
+            .collect();
         contacts.sort_unstable_by_key(|pair| {
             (
                 self.entity_order(pair.a),
