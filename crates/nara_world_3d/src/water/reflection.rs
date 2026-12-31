@@ -401,6 +401,10 @@ impl WaterPlanarReflectionRig3d {
                     enabled: false,
                     ..Camera::pbr_3d()
                 },
+                nara_render_3d::CameraShadows3d::Reduced {
+                    max_cascade_resolution: 512,
+                    local_shadows: false,
+                },
                 PlanarReflectionGuard,
                 nara_render_data::InternalViewProducer,
                 OwnedPlanarReflectionCamera {

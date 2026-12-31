@@ -274,6 +274,22 @@ impl FretOverlay {
         budget
     }
 
+    fn targets_frame(surface: &Surface, frame: &RenderFramePacket) -> bool {
+        let normalize = |target| {
+            if target == RenderTarget::PrimaryWindow {
+                RenderTarget::Window(WindowId::PRIMARY)
+            } else {
+                target
+            }
+        };
+        let target = match surface.mode {
+            UiSurfaceMode::Offscreen(h) => RenderTarget::Image(h),
+            UiSurfaceMode::ScreenOverlay { target } => target,
+            UiSurfaceMode::WorldSpace3d { .. } => frame.logical_target(),
+        };
+        normalize(target) == normalize(frame.logical_target())
+    }
+
     pub(crate) fn new(ui: &Ui, kind: OverlayKind) -> Self {
         Self {
             surfaces: Arc::clone(&ui.surfaces),
@@ -311,6 +327,19 @@ impl RenderPass for FretOverlay {
         })
     }
 
+    fn is_active_for_view(
+        &self,
+        _: &World,
+        frame: &RenderFramePacket,
+        view: &ExtractedView,
+    ) -> bool {
+        // Projected HUD labels are presented by the screen overlay.
+        matches!(self.kind, OverlayKind::Screen)
+            || self.surfaces.borrow().values().any(|surface| {
+                self.kind.visible_in(surface, Some(view)) && Self::targets_frame(surface, frame)
+            })
+    }
+
     fn frame_image_reads(
         &self,
         _: &World,
@@ -320,13 +349,6 @@ impl RenderPass for FretOverlay {
         if matches!(self.kind, OverlayKind::World) {
             self.planned_views.borrow_mut().observe(frame);
         }
-        let normalize = |target| {
-            if target == RenderTarget::PrimaryWindow {
-                RenderTarget::Window(WindowId::PRIMARY)
-            } else {
-                target
-            }
-        };
         for surface in self.surfaces.borrow().values().filter(|s| match self.kind {
             OverlayKind::World => frame
                 .composited_views()
@@ -334,12 +356,7 @@ impl RenderPass for FretOverlay {
                 .any(|view| self.kind.visible_in(s, Some(view))),
             OverlayKind::Screen => self.kind.visible_in(s, None),
         }) {
-            let target = match surface.mode {
-                UiSurfaceMode::Offscreen(h) => RenderTarget::Image(h),
-                UiSurfaceMode::ScreenOverlay { target } => target,
-                UiSurfaceMode::WorldSpace3d { .. } => frame.logical_target(),
-            };
-            if normalize(target) != normalize(frame.logical_target()) {
+            if !Self::targets_frame(surface, frame) {
                 continue;
             }
             for resources in std::iter::once(surface.document.resources())

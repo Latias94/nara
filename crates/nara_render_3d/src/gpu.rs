@@ -235,7 +235,7 @@ pub struct Gpu3dPass {
     gi: gi_status::GiDiagnostics,
     startup_prewarm: Option<StartupPrewarm>,
     redraw_waker: Option<Waker>,
-    scalar_budget_bytes: Option<u64>,
+    memory_budget: Option<nara_render_core::gpu::RenderMemoryBudget>,
     features: [Vec<Box<dyn RenderFeature3d>>; 4],
     pre_visibility: Vec<Box<dyn RenderFeature3d>>,
 }
@@ -649,8 +649,8 @@ impl Gpu3dPass {
             .or_else(|| context.pipeline_cache())
             .cloned();
         let mut gpu = DeviceData::new(context, cache)?;
-        if let Some(bytes) = self.scalar_budget_bytes {
-            gpu.images.set_scalar_budget_bytes(bytes);
+        if let Some(budget) = self.memory_budget {
+            gpu.apply_memory_budget(budget);
         }
         gpu.pipelines.redraw_waker = self
             .redraw_waker
@@ -751,6 +751,13 @@ struct DeviceData {
 }
 
 impl DeviceData {
+    fn apply_memory_budget(&mut self, budget: nara_render_core::gpu::RenderMemoryBudget) {
+        self.images
+            .set_scalar_budget_bytes(budget.resolved_scalar_atlas_budget_bytes());
+        self.ibl
+            .set_capture_budget(budget.reflection_capture_budget_bytes);
+    }
+
     fn new(context: &GpuContext, pipeline_cache: Option<wgpu::PipelineCache>) -> GpuResult<Self> {
         let device = context.device();
         Ok(Self {

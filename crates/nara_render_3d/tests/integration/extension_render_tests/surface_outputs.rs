@@ -89,7 +89,9 @@ impl Feature {
 impl RenderFeature3d for Feature {
     fn descriptor(&self) -> FeatureDescriptor {
         FeatureDescriptor {
-            flags: FeatureFlags::WRITE_SURFACE_OUTPUTS,
+            flags: FeatureFlags::WRITE_SURFACE_NORMALS
+                | FeatureFlags::WRITE_SURFACE_VELOCITY
+                | FeatureFlags::WRITE_REACTIVE_MASK,
             ..FeatureDescriptor::new(RenderFeature3dStage::AfterOpaque)
         }
     }

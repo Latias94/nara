@@ -840,6 +840,7 @@ fn water_excluded(relative: vec3f) -> bool {
     let depth_tint = mix(shallow_radiance, deep_radiance, 1.0 - exp(-column));
     let transmitted = refracted * extinction + depth_tint * radiance_scale * (vec3f(1.0) - extinction);
     let reflected_ray = reflect(-v, n);
+    var planar_coverage = 0.0;
     var reflection = water_reflection(reflected_ray, surface.optical.z, pixel, input.relative);
     if surface.optical.w != 0.0 {
         var base_uv = view_uv(pixel);
@@ -848,12 +849,13 @@ fn water_excluded(relative: vec3f) -> bool {
         }
         let reflection_uv = clamp(base_uv + offset * 0.25, vec2f(0.0), vec2f(1.0));
         let planar = textureSampleLevel(planar_reflection, reflection_sampler, reflection_uv, 0.0);
+        planar_coverage = planar.a;
         reflection = planar.rgb / surface.reflection.y + reflection * (1.0 - planar.a);
     }
     let reflectance = fresnel(f0, clamp(dot(n, v), 0.0, 1.0));
-    if facing > 0.0 && surface.reflection.x > 0.0 {
+    if facing > 0.0 && surface.reflection.x > 0.0 && planar_coverage < 0.98 {
         let ssr = screen_reflection(input.relative, reflected_ray, up, n);
-        reflection = mix(reflection, ssr.rgb, ssr.a);
+        reflection = mix(reflection, ssr.rgb, ssr.a * (1.0 - planar_coverage));
     }
     var color = mix(transmitted, reflection * radiance_scale, reflectance)
         + (direct.specular + direct.subsurface) * radiance_scale;

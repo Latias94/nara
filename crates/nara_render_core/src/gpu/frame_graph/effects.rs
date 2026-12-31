@@ -17,9 +17,17 @@ impl EffectCandidate {
         mut resolve: impl FnMut(&str) -> Option<ResourceId>,
     ) -> Result<Option<PlannedEffect>, WgpuRenderError> {
         let scratch = self.scratch.clone()?;
-        let Some(view_reads) = self.labels.iter().map(|label| resolve(label)).collect() else {
+        let Some(mut view_reads) = self
+            .labels
+            .iter()
+            .map(|label| resolve(label))
+            .collect::<Option<Vec<_>>>()
+        else {
             return Ok(None);
         };
+        if let Some(label) = self.optional_label {
+            view_reads.extend(resolve(label));
+        }
         Ok(Some(PlannedEffect {
             seed: self.seed,
             index: self.index,
@@ -124,6 +132,7 @@ pub(super) fn plan_effects(
                         output,
                         view,
                         labels: pass.required_view_transients().to_vec(),
+                        optional_label: pass.optional_view_transient(),
                         view_demands: if scratch.is_ok() {
                             pass.view_demands()
                         } else {

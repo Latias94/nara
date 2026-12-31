@@ -204,7 +204,12 @@ impl DeviceData {
         let view = record.view;
         let cascades = record.data.cascades(view.id);
         let config = record.scene.shadow_config;
-        let side = shadows::resolution(config, context.device);
+        let side = record
+            .batches
+            .shadows
+            .cascades
+            .as_ref()
+            .map_or(0, |c| c.resolution);
         let (target, layout, cameras) = if graph.has_write(texture::ATLAS) {
             let (layout, cameras) = record
                 .data

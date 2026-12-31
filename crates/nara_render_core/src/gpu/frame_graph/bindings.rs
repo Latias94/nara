@@ -207,6 +207,10 @@ impl<'a> GraphPass<'a> {
         Some(self.bindings.slots.get(slot)?.allocation_id())
     }
 
+    pub fn has_read(self, index: usize) -> bool {
+        index < self.reads.len()
+    }
+
     pub fn read(self, index: usize) -> Result<GraphTexture<'a>, WgpuRenderError> {
         self.reads
             .get(index)

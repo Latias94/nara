@@ -203,6 +203,14 @@ mod tests {
                 RenderMemoryBudget::for_tier(tier),
             ] {
                 assert_eq!(memory.preset, preset);
+                assert_eq!(
+                    memory.reflection_capture_budget_bytes,
+                    match preset {
+                        Desktop => 64 * MIB,
+                        BalancedUma => 16 * MIB,
+                        CompactTbdr => 8 * MIB,
+                    }
+                );
                 assert_eq!(memory.ocean_budget_bytes, Some(ocean * MIB));
                 assert_eq!(memory.foliage_trail_budget_bytes, Some(trail * MIB));
                 assert_eq!(memory.vfx_gpu_budget_bytes, Some(gpu * MIB));
@@ -212,6 +220,7 @@ mod tests {
             }
         }
         let mut live = RenderMemoryBudget::effective(&world);
+        live.reflection_capture_budget_bytes = 1024;
         live.ocean_budget_bytes = Some(0);
         live.foliage_trail_budget_bytes = Some(1);
         live.vfx_gpu_budget_bytes = Some(2);
@@ -225,6 +234,7 @@ mod tests {
             .memory;
         assert_eq!(resolved, RenderMemoryBudget::effective(&world));
         assert_eq!(resolved.preset, CompactTbdr);
+        assert_eq!(resolved.reflection_capture_budget_bytes, 1024);
         assert_eq!(resolved.resolved_ocean_budget_bytes(), 0);
         assert_eq!(resolved.resolved_foliage_trail_budget_bytes(), 1);
         assert_eq!(resolved.resolved_vfx_gpu_budget_bytes(), 2);

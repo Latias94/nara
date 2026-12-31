@@ -825,6 +825,15 @@ impl FoliageFeature3d {
             .gpu
             .as_mut()
             .expect("prepared foliage has resident blades");
+        let plain = if color {
+            self.draws.len()
+        } else {
+            state.plain_count(self.draws.clone())
+        };
+        let count = if shadow { self.draws.len() } else { plain };
+        if count == 0 {
+            return Ok(());
+        }
         state.admit_draw(gpu.gpu_context(), view, color, shadow)?;
         let scene_lighting = if color {
             Some(
@@ -840,16 +849,15 @@ impl FoliageFeature3d {
             self.pipeline = Some(state.pipeline(gpu.device(), view, scene_lighting, shadow, false));
             self.lighting = Some(state.lighting.prepare(gpu, view, board)?);
         } else {
-            let (any_plain, any_coverage) = state.slot_coverage_flags(self.draws.clone());
-            if any_plain {
+            if plain > 0 {
                 self.pipeline = Some(state.pipeline(gpu.device(), view, None, shadow, false));
             }
-            if any_coverage {
+            if shadow && plain < self.draws.len() {
                 self.coverage_pipeline =
                     Some(state.pipeline(gpu.device(), view, None, shadow, true));
             }
         }
-        gpu.record_draw_calls(self.draws.len());
+        gpu.record_draw_calls(count);
         Ok(())
     }
 
@@ -866,6 +874,7 @@ impl FoliageFeature3d {
         state.draw(
             pass,
             self.draws.clone(),
+            self.lighting.is_some(),
             self.pipeline.as_ref(),
             self.coverage_pipeline.as_ref(),
         );

@@ -392,13 +392,35 @@ pub(super) fn resolve_limits(
         .and_then(|verify| verify.budget.clone())
         .unwrap_or_default();
     let limits = match path {
-        Some(path) => defaults.override_with(&read_limits(path)?),
+        Some(path) => defaults
+            .try_override_with(&read_limits(path)?)
+            .map_err(|err| BudgetError::ConfigInvalid(err.to_string()))?,
         None => defaults,
     };
     Ok(match options {
-        Some(options) => limits.override_with(&options.limits),
+        Some(options) => limits
+            .try_override_with(&options.limits)
+            .map_err(|err| BudgetError::ConfigInvalid(err.to_string()))?,
         None => limits,
     })
+}
+
+#[test]
+fn invalid_budget_layers_fail_even_if_a_later_override_is_valid() {
+    let mut options = BudgetOptions::default();
+    options.limits.min_gpu_coverage_bps = Some(10001);
+    assert!(matches!(
+        resolve_limits(None, None, Some(&options)),
+        Err(BudgetError::ConfigInvalid(_))
+    ));
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("budget.json");
+    std::fs::write(&file, r#"{"min_gpu_coverage_bps":10001}"#).unwrap();
+    options.limits.min_gpu_coverage_bps = Some(8000);
+    assert!(matches!(
+        resolve_limits(None, Some(&file), Some(&options)),
+        Err(BudgetError::ConfigInvalid(_))
+    ));
 }
 
 fn validate_runtime_limits(limits: &BudgetLimits) -> Result<(), BudgetError> {

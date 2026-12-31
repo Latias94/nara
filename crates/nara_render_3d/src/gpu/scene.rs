@@ -258,6 +258,7 @@ impl ViewSupport {
 }
 
 pub(super) struct ViewSettings {
+    pub(super) shadows: crate::CameraShadows3d,
     pub(super) portals: bool,
     pub(super) samples: MsaaSamples,
     pub(super) shading: CameraShading3d,
@@ -531,6 +532,10 @@ impl SceneWorld {
             target.views.insert(
                 view.id,
                 ViewSettings {
+                    shadows: world
+                        .get::<crate::CameraShadows3d>(view.camera_entity)
+                        .copied()
+                        .unwrap_or_default(),
                     portals: world
                         .get::<crate::PortalVisibilityCamera3d>(view.camera_entity)
                         .is_some(),

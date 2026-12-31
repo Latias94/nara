@@ -347,9 +347,9 @@ impl WorldLighting {
             }
             self.fallback.as_ref().expect("empty cascades initialized")
         };
-        let fallback = self.screen_fallbacks.get_or_insert_with(|| {
-            nara_render_3d::ScreenLightingFallbacks::new(gpu.device(), gpu.queue())
-        });
+        let fallback = self
+            .screen_fallbacks
+            .get_or_insert_with(|| nara_render_3d::ScreenLightingFallbacks::for_pass(gpu));
         let ao = view
             .screen_indirect_ao
             .unwrap_or(&fallback.indirect)

@@ -267,7 +267,15 @@ macro_rules! camera_pass {
             }
 
             fn required_view_transients(&self) -> &[&'static str] {
-                &self.0.labels
+                if matches!(Kernel::$kernel, Kernel::Taa) {
+                    &self.0.labels[..$count - 1]
+                } else {
+                    &self.0.labels
+                }
+            }
+
+            fn optional_view_transient(&self) -> Option<&'static str> {
+                matches!(Kernel::$kernel, Kernel::Taa).then_some(self.0.labels[$count - 1])
             }
 
             fn view_demands(&self) -> &'static [&'static str] {
@@ -376,7 +384,11 @@ impl TaaPass {
         let scene = graph.read(0)?.target.view;
         let depth = graph.read(1)?.target.view;
         let velocity = graph.read(2)?.target.view;
-        let reactive = graph.read(3)?.target.view;
+        let reactive = if graph.has_read(3) {
+            graph.read(3)?.target.view
+        } else {
+            scene
+        };
         let (current, previous, valid) = {
             // Lighting changes invalidate the sample, but the resident texture can stay bound.
             // The shader skips reprojection and writes the current scene as the new history.
@@ -401,7 +413,12 @@ impl TaaPass {
                 sharpen,
                 0.0,
             ],
-            [dx, dy, u8::from(valid).into(), 0.0],
+            [
+                dx,
+                dy,
+                u8::from(valid).into(),
+                u8::from(graph.has_read(3)).into(),
+            ],
         );
         let mut kernel = self.0.kernel.upload(context, &uniform)?;
         kernel.draw(

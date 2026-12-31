@@ -46,18 +46,41 @@ impl PageCapacity {
         }
     }
 
-    fn within_budget(self, bytes: u64) -> Self {
-        if self.bytes() <= bytes {
-            return self;
+    // The tier capacity is a ceiling. Grow both arenas together until the next
+    // slab can hold the request, then give each stream at least its live span.
+    fn slab(self, page_count: usize, required: Self, remaining: u64) -> Option<Self> {
+        if required.vertices > self.vertices
+            || required.indices > self.indices
+            || required.bytes() > remaining
+        {
+            return None;
         }
-        // Keep portable-sized pages for small pools, scaling down further if needed.
-        let index_bytes = PAGE_INDEX_BYTES.min(bytes / 3);
-        Self {
-            vertices: self
+        let max_scale = DESKTOP_PAGE_VERTEX_BYTES / PAGE_VERTEX_BYTES;
+        let mut scale = 1u64 << page_count.min(max_scale.ilog2() as usize);
+        let mut slab = loop {
+            let candidate = Self {
+                vertices: self
+                    .vertices
+                    .min((PAGE_VERTEX_BYTES * scale / VERTEX_STRIDE) as u32),
+                indices: self
+                    .indices
+                    .min((PAGE_INDEX_BYTES * scale / INDEX_STRIDE) as u32),
+            };
+            if candidate.vertices >= required.vertices && candidate.indices >= required.indices {
+                break candidate;
+            }
+            scale *= 2;
+        };
+        if slab.bytes() > remaining {
+            let vertex_min = u64::from(required.vertices) * VERTEX_STRIDE;
+            let index_min = u64::from(required.indices) * INDEX_STRIDE;
+            let index_bytes = (remaining / 3).clamp(index_min, remaining - vertex_min);
+            slab.vertices = slab
                 .vertices
-                .min((PAGE_VERTEX_BYTES.min(bytes - index_bytes) / VERTEX_STRIDE) as u32),
-            indices: self.indices.min((index_bytes / INDEX_STRIDE) as u32),
+                .min(((remaining - index_bytes) / VERTEX_STRIDE) as u32);
+            slab.indices = slab.indices.min((index_bytes / INDEX_STRIDE) as u32);
         }
+        Some(slab)
     }
 
     fn bytes(self) -> u64 {
@@ -65,6 +88,10 @@ impl PageCapacity {
     }
 
     fn page_budget(self, max_pages: usize, max_bytes: u64) -> usize {
+        // Desktop pages can be smaller than their ceiling. Charge exact bytes at reservation.
+        if self.bytes() > PAGE_VERTEX_BYTES + PAGE_INDEX_BYTES {
+            return if max_bytes == 0 { 0 } else { max_pages };
+        }
         max_bytes
             .checked_div(self.bytes())
             .unwrap_or(0)
@@ -128,6 +155,7 @@ struct Allocation {
 }
 
 struct Page {
+    capacity: PageCapacity,
     vertices: FreeList,
     indices: FreeList,
     live: usize,
@@ -138,6 +166,7 @@ struct Page {
 impl Page {
     fn new(capacity: PageCapacity) -> Self {
         Self {
+            capacity,
             vertices: FreeList::new(capacity.vertices),
             indices: FreeList::new(capacity.indices),
             live: 0,
@@ -364,6 +393,7 @@ pub struct MeshPool {
     retiring: Arc<AtomicU64>,
     pages: Vec<Option<Page>>,
     page_limit: Option<usize>,
+    byte_limit: Option<u64>,
     capacity: Option<PageCapacity>,
     meshes: HashMap<MeshKey, Resident>,
     indices: Vec<u32>,
@@ -507,7 +537,6 @@ impl MeshPool {
             DEFAULT_MAX_PAGES
         };
         let bytes = bytes.unwrap_or(DEFAULT_MAX_BYTES);
-        let capacity = capacity.within_budget(bytes);
         if self
             .capacity
             .replace(capacity)
@@ -516,20 +545,33 @@ impl MeshPool {
             // Existing free spans and GPU buffers belong to the previous page geometry.
             self.clear();
         }
-        let limit = capacity.page_budget(max_pages, bytes);
-        if self.page_limit.replace(limit) == Some(limit) {
+        let limit = capacity
+            .page_budget(max_pages, bytes)
+            .max(usize::from(bytes > 0 && capacity.bytes() > 0));
+        let same_pages = self.page_limit.replace(limit) == Some(limit);
+        if self.byte_limit.replace(bytes) == Some(bytes) && same_pages {
             return;
         }
         let mut excess = self.pages.iter().flatten().count().saturating_sub(limit);
-        if excess == 0 {
+        let mut reserved: u64 = self
+            .pages
+            .iter()
+            .flatten()
+            .map(|p| p.capacity.bytes())
+            .sum();
+        if excess == 0 && reserved <= bytes {
             return;
         }
         let mut retired = 0;
         for empty_only in [true, false] {
             for slot in self.pages.iter_mut().rev() {
-                if excess > 0 && slot.as_ref().is_some_and(|p| !empty_only || p.live == 0) {
+                if (excess > 0 || reserved > bytes)
+                    && let Some(page) = slot
+                    && (!empty_only || page.live == 0)
+                {
+                    reserved -= page.capacity.bytes();
                     retired += release_page(slot);
-                    excess -= 1;
+                    excess = excess.saturating_sub(1);
                 }
             }
         }
@@ -608,7 +650,14 @@ impl MeshPool {
         let limit = *self
             .page_limit
             .get_or_insert_with(|| capacity.page_budget(DEFAULT_MAX_PAGES, DEFAULT_MAX_BYTES));
-        let Some(allocation) = allocate_page(&mut self.pages, capacity, counts, limit)? else {
+        let Some(allocation) = allocate_page(
+            &mut self.pages,
+            capacity,
+            counts,
+            limit,
+            self.byte_limit.unwrap_or(DEFAULT_MAX_BYTES),
+        )?
+        else {
             return Ok(false);
         };
         self.meshes.insert(
@@ -677,7 +726,7 @@ impl MeshPool {
             let page = self.pages[allocation.page_id]
                 .as_mut()
                 .expect("reserved page");
-            let capacity = self.capacity.expect("reserved page capacity");
+            let capacity = page.capacity;
             let mesh = &key.0;
             let indices = match mesh.indices() {
                 Indices::U16(indices) => {
@@ -745,6 +794,7 @@ fn allocate_page(
     capacity: PageCapacity,
     (vertices, indices): (u32, u32),
     max_pages: usize,
+    max_bytes: u64,
 ) -> Result<Option<Allocation>, &'static str> {
     for (id, page) in pages.iter_mut().enumerate() {
         if let Some(page) = page
@@ -757,9 +807,18 @@ fn allocate_page(
         .iter()
         .position(Option::is_none)
         .unwrap_or(pages.len());
-    if pages.iter().flatten().count() >= max_pages {
+    let count = pages.iter().flatten().count();
+    if count >= max_pages {
         return Ok(None);
     }
+    let reserved: u64 = pages.iter().flatten().map(|p| p.capacity.bytes()).sum();
+    let Some(capacity) = capacity.slab(
+        count,
+        PageCapacity { vertices, indices },
+        max_bytes.saturating_sub(reserved),
+    ) else {
+        return Ok(None);
+    };
     if id == pages.len() {
         pages.try_reserve(1).map_err(|_| "3D mesh pool pages")?;
         pages.push(None);

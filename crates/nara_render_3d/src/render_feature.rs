@@ -214,7 +214,7 @@ pub struct ComputeOnlyFeatureError {
 bitflags::bitflags! {
     /// Scene attachments, auxiliary draws, and execution options for a feature.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub struct FeatureFlags: u16 {
+    pub struct FeatureFlags: u32 {
         const SCENE_COLOR = 1 << 0;
         const OPAQUE_DEPTH = 1 << 1;
         const SCENE_LIGHTING = 1 << 2;
@@ -235,7 +235,9 @@ bitflags::bitflags! {
         const OPAQUE_HISTORY = 1 << 12;
         /// Draw depth into each active local-light shadow tile.
         const CAST_LOCAL_SHADOWS = 1 << 13;
-        const WRITE_SURFACE_OUTPUTS = 1 << 14;
+        const WRITE_SURFACE_NORMALS = 1 << 14;
+        const WRITE_SURFACE_VELOCITY = 1 << 16;
+        const WRITE_REACTIVE_MASK = 1 << 17;
         /// Request all source scopes for a simulation shared by multiple cameras.
         const SHARED_SIMULATION = 1 << 15;
     }

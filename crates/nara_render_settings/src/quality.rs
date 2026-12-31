@@ -141,10 +141,10 @@ impl RenderQualityTier {
         [0.5, 0.75, 1., 1.25][self as usize]
     }
 
-    /// Use half-sized ambient occlusion buffers on Low and Medium.
+    /// Reserve full-resolution ambient occlusion for Ultra.
     #[must_use]
     pub const fn gtao_half_resolution(self) -> bool {
-        matches!(self, Self::Low | Self::Medium)
+        !matches!(self, Self::Ultra)
     }
 
     /// Enable indirect lighting on High and Ultra.
@@ -179,7 +179,10 @@ fn tier_round_trip() {
         assert_eq!(tier.to_string().parse(), Ok(tier));
     }
     assert_eq!(RenderQualityTier::parse(" MEDIUM "), Some(Medium));
-    assert!(Low.gtao_half_resolution() && !High.gtao_half_resolution());
+    assert_eq!(
+        [Low, Medium, High, Ultra].map(RenderQualityTier::gtao_half_resolution),
+        [true, true, true, false]
+    );
 }
 
 #[test]

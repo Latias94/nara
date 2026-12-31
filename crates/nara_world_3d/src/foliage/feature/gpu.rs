@@ -1540,17 +1540,11 @@ impl FoliageGpu {
         Ok(())
     }
 
-    pub(super) fn slot_coverage_flags(&self, draws: Range<usize>) -> (bool, bool) {
-        let mut any_plain = false;
-        let mut any_coverage = false;
-        for slot in &self.slots[draws] {
-            if slot.needs_coverage {
-                any_coverage = true;
-            } else {
-                any_plain = true;
-            }
-        }
-        (any_plain, any_coverage)
+    pub(super) fn plain_count(&self, draws: Range<usize>) -> usize {
+        self.slots[draws]
+            .iter()
+            .filter(|slot| !slot.needs_coverage)
+            .count()
     }
 
     pub(super) fn pipeline(
@@ -1655,6 +1649,7 @@ impl FoliageGpu {
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         draws: Range<usize>,
+        color: bool,
         plain_pipeline: Option<&wgpu::RenderPipeline>,
         coverage_pipeline: Option<&wgpu::RenderPipeline>,
     ) {
@@ -1664,7 +1659,11 @@ impl FoliageGpu {
         let mut active_coverage: Option<bool> = None;
         let mut active_motion: Option<(MotionGroupKey, usize)> = None;
         for slot in &self.slots[draws] {
-            let use_coverage = coverage_pipeline.is_some() && slot.needs_coverage;
+            // Only color and shadow maps rasterize cutouts. Discard defeats early Z on tile GPUs.
+            let use_coverage = !color && slot.needs_coverage;
+            if use_coverage && coverage_pipeline.is_none() {
+                continue;
+            }
             if active_coverage != Some(use_coverage) {
                 let pipeline = if use_coverage {
                     coverage_pipeline.expect("coverage pipeline prepared")

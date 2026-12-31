@@ -2,11 +2,11 @@ import package::core::scattering::henyey_greenstein;
 import package::pbr::bindings::{DIRECTIONAL, lights, view};
 import package::pbr::clusters::{cluster_lights, clustered_light_index};
 import package::pbr::cookie_projection::cookie_modulation;
-import package::pbr::fragment::{MaterialGradients, toward_light_relative};
+import package::pbr::fragment::toward_light_relative;
 import package::pbr::gi::lightmap_array;
 import package::pbr::reflections::ibl_sampler;
-import package::pbr::shadows::{directional_shadow, local_shadow};
-import package::pbr::view_lighting::{cloud_shadow_visibility, hemisphere_radiance, shadow_rotation};
+import package::pbr::shadows::{directional_shadow_single, local_shadow_single};
+import package::pbr::view_lighting::{cloud_shadow_visibility, hemisphere_radiance};
 import package::post::fullscreen::fullscreen_position;
 import package::world3d::froxel_grid::{
     FogParameters, HALF_FLOAT_MAX, fog_ray, froxel_from_atlas, froxel_position, froxel_uv, slice_depth,
@@ -47,10 +47,6 @@ import package::world3d::froxel_grid::{
     let pixel = fog.viewport.xy + uv * fog.viewport.zw;
     let sky = hemisphere_radiance(fog.sky_horizon.rgb, fog.sky_zenith.rgb, direction);
     var incoming = fog.ambient_sky.rgb + view.ambient.rgb + sky * fog.ambient_sky.w;
-    let rotation = shadow_rotation(pixel);
-    // Fog samples are points in a medium, so they have no receiver normal or tangent plane.
-    let point = vec3f(0.0);
-    let gradients = MaterialGradients(point, point, vec4f(0.0), vec4f(0.0), 0.0, 1.0);
     let local_range = cluster_lights(pixel, world);
     let count = view.counts.w + local_range.y - local_range.x;
     let cloud = cloud_shadow_visibility(cloud_map, cloud_sampler, fog.cloud_bounds, relative.xz);
@@ -63,10 +59,9 @@ import package::world3d::froxel_grid::{
         }
         var visibility = 1.0;
         if view.counts.z == index + 1u {
-            visibility = directional_shadow(relative, point, incident.xyz, rotation,
-                light.shadow_filter.xyz, gradients);
+            visibility = directional_shadow_single(relative, incident.xyz, light.shadow_filter.xyz);
         } else if light.shadow_base != 0u {
-            visibility = local_shadow(light, relative, point, incident.xyz, rotation, gradients);
+            visibility = local_shadow_single(light, relative);
         }
         if light.kind == DIRECTIONAL && all(abs(light.direction_outer.xyz - fog.cloud_direction.xyz) <= vec3f(1.0e-5)) {
             visibility *= cloud;

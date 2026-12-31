@@ -108,6 +108,7 @@ pub(super) struct StaticPlanHint {
 }
 
 pub(super) struct Cascades {
+    pub(super) resolution: u32,
     pub(super) matrices: [ShadowProjection; CASCADE_COUNT],
     pub(super) frozen: [Option<FrozenCascade>; CASCADE_COUNT],
     origin: Vec3,
@@ -375,6 +376,7 @@ impl Cascades {
             }
         }
         Some(Self {
+            resolution,
             matrices,
             frozen,
             origin: projection_origin,
@@ -586,12 +588,6 @@ fn fit_static_cascade(
         world_origin_offset,
         anchor_eye: origin,
     })
-}
-
-pub(super) fn resolution(config: ShadowConfig3d, device: &wgpu::Device) -> u32 {
-    config
-        .cascade_resolution
-        .min(device.limits().max_texture_dimension_2d)
 }
 
 pub(super) fn descriptor(resolution: u32) -> PooledTextureDescriptor {
@@ -895,7 +891,7 @@ impl Cache {
         let visibility = &record.batches.visibility;
         let cascades = plan.cascades.as_ref().expect("planned CSM");
         let cameras = record.data.cascades(record.view.id);
-        let side = resolution(scene.shadow_config, context.device);
+        let side = cascades.resolution;
         let use_static_cache = scene.shadow_config.static_cascade_cache
             && supports_static_depth_copy(context.gpu_context().adapter());
 

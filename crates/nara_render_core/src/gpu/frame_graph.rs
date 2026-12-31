@@ -165,14 +165,21 @@ impl FrameRequirements {
         let target_consumers: Vec<_> = candidates
             .iter()
             .filter(|effect| effect.view.is_none())
-            .flat_map(|effect| effect.labels.iter().copied())
+            .flat_map(|effect| effect.labels.iter().chain(&effect.optional_label).copied())
             .collect();
         let shared_consumers: Vec<Vec<_>> = (0..packet.views().len())
             .map(|view| {
                 let mut labels: Vec<_> = candidates
                     .iter()
                     .filter(|effect| effect.applies_to(view))
-                    .flat_map(|effect| effect.labels.iter().chain(effect.view_demands).copied())
+                    .flat_map(|effect| {
+                        effect
+                            .labels
+                            .iter()
+                            .chain(&effect.optional_label)
+                            .chain(effect.view_demands)
+                            .copied()
+                    })
                     .collect();
                 if frame.camera_post_process(view).bloom.is_some() {
                     labels.push(VELOCITY_LABEL);
@@ -404,6 +411,7 @@ pub(super) struct EffectCandidate {
     output: PooledTextureDescriptor,
     pub(super) view: Option<usize>,
     pub(super) labels: Vec<&'static str>,
+    optional_label: Option<&'static str>,
     view_demands: &'static [&'static str],
     history: Option<HistoryGroup>,
     scratch: Result<Vec<PooledTextureDescriptor>, WgpuRenderError>,

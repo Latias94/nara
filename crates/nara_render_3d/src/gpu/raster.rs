@@ -334,9 +334,9 @@ impl DeviceData {
             }
         };
         super::screen_lighting::check(context.gpu_context())?;
-        let fallback = self.screen_fallbacks.get_or_insert_with(|| {
-            crate::ScreenLightingFallbacks::new(context.device, context.queue)
-        });
+        let fallback = self
+            .screen_fallbacks
+            .get_or_insert_with(|| crate::ScreenLightingFallbacks::for_pass(context));
         let screen_indirect_ao = super::screen_lighting::indirect_key(graph)
             .map(|key| graph.read(key))
             .transpose()?;

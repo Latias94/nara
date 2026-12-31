@@ -82,9 +82,15 @@ fn reconstruction_uses_the_captured_projection_and_offset_viewport() {
             1,
             viewport,
         );
-        let uniform =
-            GtaoView::for_reconstruction(&view, settings.radius, settings.intensity, jitter)
-                .unwrap();
+        let prev_origin = translation + Vec3::new(0.125, 0.5, -0.25);
+        let uniform = GtaoView::for_reconstruction(
+            &view,
+            settings.radius,
+            settings.intensity,
+            jitter,
+            prev_origin,
+        )
+        .unwrap();
         assert_eq!(uniform.viewport, [36, 21, 156, 104]);
         assert_eq!(uniform.orthographic_view_intensity[3], settings.intensity);
         assert_eq!(uniform.radius, settings.radius);
@@ -106,7 +112,13 @@ fn reconstruction_uses_the_captured_projection_and_offset_viewport() {
                 camera_point + near * Vec3::Z
             }
         };
-        assert!((relative.truncate() / relative.w).abs_diff_eq(rotation * from_anchor, 1e-4));
+        let position = relative.truncate() / relative.w;
+        assert!(position.abs_diff_eq(rotation * from_anchor, 1e-4));
+        let history_position = position + Vec3::from_array(uniform.origin_delta);
+        assert!(history_position.abs_diff_eq(
+            world_from_camera.transform_point3(camera_point) - prev_origin,
+            1e-4
+        ));
     }
 }
 
@@ -134,7 +146,7 @@ fn shader_uniform_layout_matches_the_ring_upload() {
         std::mem::offset_of!(GtaoView, relative_to_prev),
         std::mem::offset_of!(GtaoView, prev_clip_to_relative),
         std::mem::offset_of!(GtaoView, ssil),
-        std::mem::offset_of!(GtaoView, origin),
+        std::mem::offset_of!(GtaoView, origin_delta),
         std::mem::offset_of!(GtaoView, bounce_limit),
     ]));
 

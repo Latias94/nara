@@ -36,8 +36,6 @@ use nara_render_core::gpu::dispatch_compute;
 pub(super) const TEXTURE_SLOTS: usize = 10;
 const MAX_MATERIAL_BINDINGS: usize = 1024;
 const SCALAR_ATLAS_BINDING: u32 = 10;
-const SCALAR_ATLAS_BYTES: u64 =
-    nara_render_core::gpu::RenderMemoryBudget::DEFAULT_DESKTOP_SCALAR_ATLAS_BUDGET_BYTES;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FallbackTexture {
@@ -236,7 +234,10 @@ impl ImageBindings {
             packer: None,
             packed: HashMap::new(),
             pending: HashMap::new(),
-            scalar_budget: GpuByteBudget::new(SCALAR_ATLAS_BYTES),
+            scalar_budget: GpuByteBudget::new(
+                nara_render_core::gpu::RenderMemoryBudget::for_target()
+                    .resolved_scalar_atlas_budget_bytes(),
+            ),
             #[cfg(test)]
             mtoon_buffers_created: 0,
             #[cfg(test)]

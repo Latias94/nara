@@ -250,6 +250,12 @@ pub trait PostProcessPass: Any {
         &[]
     }
 
+    /// An optional attachment appended after the required reads when a view produces it.
+    /// Check GraphPass::has_read before using its slot.
+    fn optional_view_transient(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Names renderer behaviors requested by a planned view effect, in addition to its textures.
     /// The view pass sees these alongside attachment labels during extraction.
     fn view_demands(&self) -> &'static [&'static str] {

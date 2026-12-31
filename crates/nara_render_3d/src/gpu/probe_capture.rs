@@ -359,9 +359,9 @@ impl DeviceData {
         };
         let (ibl, probes) = self.ibl.capture_bindings(context)?;
         crate::gpu::screen_lighting::check(context.gpu_context())?;
-        let fallback = self.screen_fallbacks.get_or_insert_with(|| {
-            crate::ScreenLightingFallbacks::new(context.device, context.queue)
-        });
+        let fallback = self
+            .screen_fallbacks
+            .get_or_insert_with(|| crate::ScreenLightingFallbacks::for_pass(context));
         let (lightmaps, lightmap_id) = self.lightmaps.view(context, true);
         let shadow = self
             .shadow_fallback

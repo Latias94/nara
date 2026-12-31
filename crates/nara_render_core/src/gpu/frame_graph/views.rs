@@ -291,6 +291,10 @@ fn declare_one_view(
     } = description;
     let pipeline = view.pipeline(world);
     let pipeline_view_index = pipeline_view_counts.entry(pipeline).or_insert(0);
+    let mut overlays = passes
+        .view_overlays(view.dimension())
+        .filter(|(_, _, pass)| pass.is_active_for_view(world, packet, view))
+        .peekable();
     let mut view_graph = ViewGraph {
         graph,
         shared_transients,
@@ -315,7 +319,7 @@ fn declare_one_view(
         replaced_scene: false,
         depth: None,
         last,
-        has_overlays: passes.view_overlays(view.dimension()).next().is_some(),
+        has_overlays: overlays.peek().is_some(),
         final_color_reads: Vec::new(),
     };
     *pipeline_view_index += 1;
@@ -336,7 +340,7 @@ fn declare_one_view(
             "view pass replaced scene color with an unrelated resource",
         ));
     }
-    for (overlay, id, pass) in passes.view_overlays(view.dimension()) {
+    for (overlay, id, pass) in overlays {
         let scratch = pass.scratch_textures(world, packet, extent, scene_format);
         view_graph.overlay(overlay, id, &scratch);
     }

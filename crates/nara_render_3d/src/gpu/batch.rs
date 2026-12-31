@@ -263,13 +263,15 @@ impl ViewDraws {
             batches.effect_lighting = false;
             batches.shadows = ShadowPlan::default();
             let lighting = scene.lighting(batches.visibility.layers);
+            let policy = settings.map(|s| s.shadows).unwrap_or_default();
             batches.projection = lighting
                 .sun_shadow()
+                .filter(|_| policy != crate::CameraShadows3d::Disabled)
                 .and_then(|_| CascadeProjection::new(camera, scene.shadow_config));
             let inputs = ViewInput {
                 stock_shadows: self.stock_shadows,
                 sample_shadows: batches.projection.is_some()
-                    || !lighting.local_shadow_candidates().is_empty(),
+                    || policy.local_enabled() && !lighting.local_shadow_candidates().is_empty(),
                 target: frame.target().logical_id(),
                 view,
                 camera,
@@ -460,7 +462,13 @@ impl ViewDraws {
                 continue;
             };
             let b = &mut self.batches[slot];
-            let resolution = scene.shadow_config.cascade_resolution.min(limit);
+            let policy = scene
+                .views
+                .get(&view.id)
+                .map(|s| s.shadows)
+                .unwrap_or_default();
+            let resolution =
+                policy.cascade_resolution(scene.shadow_config.cascade_resolution, limit);
             let projection = b
                 .projection
                 .as_ref()
@@ -544,8 +552,9 @@ impl ViewDraws {
                 });
             }
             let feature_lighting = flags.contains(F::SCENE_LIGHTING);
-            let feature_local = flags.contains(F::CAST_LOCAL_SHADOWS);
-            let local = if (feature_lighting || b.mesh_needs_lighting())
+            let feature_local = policy.local_enabled() && flags.contains(F::CAST_LOCAL_SHADOWS);
+            let local = if policy.local_enabled()
+                && (feature_lighting || b.mesh_needs_lighting())
                 && (b.shadow_casters || feature_local)
             {
                 LocalShadows::new(
