@@ -128,11 +128,28 @@ impl NavMesh2dAsset {
         )
     }
 
-    pub(super) fn from_points(
-        mut vertices: Vec<DVec2>,
+    /// Slice the validated surface on an XY grid. The origin is the lower
+    /// corner of tile (0, 0). Assign areas using the resulting triangle count.
+    pub fn new_tiled(
+        vertices: Vec<Vec2>,
         mut triangles: Vec<[u32; 3]>,
-        product: impl FnOnce(&[DVec2], &[[u32; 3]]) -> Result<cooked::Product<2>, NavMeshError>,
+        origin: Vec2,
+        tile_size: f32,
     ) -> Result<Self, NavMeshError> {
+        let mut vertices: Vec<_> = vertices.into_iter().map(Vec2::as_dvec2).collect();
+        Self::validate_surface(&mut vertices, &mut triangles)?;
+        Self::from_bundle(cooked::compile_tiled(
+            vertices.into_iter().map(|v| v.to_array()).collect(),
+            triangles,
+            origin,
+            tile_size,
+        )?)
+    }
+
+    fn validate_surface(
+        vertices: &mut [DVec2],
+        triangles: &mut [[u32; 3]],
+    ) -> Result<Topology, NavMeshError> {
         validate_counts(vertices.len(), triangles.len())?;
         for (index, vertex) in vertices.iter_mut().enumerate() {
             if !vertex.is_finite() || vertex.abs().max_element() > f64::from(MAX_COORDINATE) {
@@ -152,7 +169,15 @@ impl NavMesh2dAsset {
                 triangle.swap(1, 2);
             }
         }
-        let topology = Arc::new(Topology::new(&triangles)?);
+        Topology::new(triangles)
+    }
+
+    pub(super) fn from_points(
+        mut vertices: Vec<DVec2>,
+        mut triangles: Vec<[u32; 3]>,
+        product: impl FnOnce(&[DVec2], &[[u32; 3]]) -> Result<cooked::Product<2>, NavMeshError>,
+    ) -> Result<Self, NavMeshError> {
+        let topology = Arc::new(Self::validate_surface(&mut vertices, &mut triangles)?);
         let product = product(&vertices, &triangles)?;
         Ok(Self {
             product,

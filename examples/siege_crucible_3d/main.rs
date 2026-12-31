@@ -116,21 +116,12 @@ fn configure(app: &mut App, target: RenderTarget) -> DemoResult {
         .init_resource::<Orders>()?
         .bind_ui_resource::<Hud>(id, "hud")?
         .add_systems(FixedUpdate, tick.in_set(FixedUpdateSet::Simulate))?
-        .add_systems(
-            Update,
-            (
-                controls,
-                telemetry,
-                scene::draw,
-                sound::play,
-                sound::observe,
-            )
-                .chain(),
-        )?;
+        .add_systems(Update, (controls, telemetry, scene::draw).chain())?;
     Ok(())
 }
 fn controls(
     keys: Res<ButtonInput<KeyCode>>,
+    mut mixer: ResMut<AudioMixer>,
     mut view: ResMut<View>,
     mut duel: NonSendMut<Match>,
     mut orders: ResMut<Orders>,
@@ -140,8 +131,9 @@ fn controls(
         return Ok(());
     }
     if keys.just_pressed(KeyR) {
-        *duel = Match::new().map_err(|e| e.to_string())?;
-        duel.sound.generation = duel.sound.generation.wrapping_add(1);
+        let next = Match::new().map_err(|e| e.to_string())?;
+        duel.sound.ledger.reset(&mut mixer);
+        *duel = next;
         *view = View::default();
         *orders = Orders::default();
     }
@@ -168,8 +160,21 @@ fn controls(
     orders.strike |= keys.just_pressed(Space);
     Ok(())
 }
-fn tick(mut duel: NonSendMut<Match>, mut orders: ResMut<Orders>) -> SystemResult {
-    duel.advance(*orders)?;
+fn tick(
+    mut duel: NonSendMut<Match>,
+    mut orders: ResMut<Orders>,
+    mut mixer: ResMut<AudioMixer>,
+    assets: Res<Assets<AudioClip>>,
+    clips: Res<sound::Clips>,
+) -> SystemResult {
+    duel.advance(
+        *orders,
+        sound::Output {
+            mixer: &mut mixer,
+            assets: &assets,
+            clips: &clips,
+        },
+    )?;
     orders.fire = false;
     orders.strike = false;
     Ok(())
@@ -217,7 +222,10 @@ fn telemetry(
             duel.in_flight(),
             duel.offset
         ),
-        audio: format!("Duplicate Audio = {}", duel.sound.voices.duplicates),
+        audio: format!(
+            "Duplicate Audio = {}",
+            duel.sound.ledger.snapshot().duplicate_starts
+        ),
         mode: if view.map {
             "TACTICAL   /   NAV + FLOW + UNITS"
         } else if duel.lag_ms > 0 {
@@ -228,11 +236,11 @@ fn telemetry(
         .into(),
         debug,
         ticks: format!(
-            "Tick {}    Confirmed {}    Hodox route {}    Audio starts {}",
+            "Tick {}    Confirmed {}    Hodox route {}    Audio admissions {}",
             s.tick,
             duel.confirmed,
             s.route,
-            duel.sound.voices.starts.len()
+            duel.sound.ledger.snapshot().admissions
         ),
     };
 }

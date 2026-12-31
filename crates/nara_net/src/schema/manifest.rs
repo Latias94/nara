@@ -34,6 +34,13 @@ pub struct HostManifest {
     pub capacity_3d: CapacityParityDescriptor,
 }
 impl HostManifest {
+    /// Stable wire tags. Other values remain available for custom backends.
+    pub const PHYSICS_BACKEND_NONE: u32 = 0;
+    pub const PHYSICS_BACKEND_RAPIER_2D: u32 = 1;
+    pub const PHYSICS_BACKEND_BARYX_2D: u32 = 2;
+    pub const PHYSICS_BACKEND_BARYX_3D: u32 = 3;
+    pub const PHYSICS_BACKEND_RAPIER_3D: u32 = 4;
+
     fn validate(&self) -> Result<(), NetError> {
         if self.input_layout_version == 0
             || self.fixed_dt_nanos == 0
@@ -146,11 +153,31 @@ pub(crate) fn fixture() -> HostManifest {
         content_digest: [0; 32],
         ai_nav_digest: [0; 32],
         dictionary_digest: [0; 32],
-        physics_backend_tag: 0,
+        physics_backend_tag: HostManifest::PHYSICS_BACKEND_NONE,
         physics_ppm_2d: 0.,
         capacity_3d: Default::default(),
     }
 }
+#[test]
+fn backend_wire_tags_are_stable_and_allow_custom_values() {
+    for (wire, tag) in [
+        (0, HostManifest::PHYSICS_BACKEND_NONE),
+        (1, HostManifest::PHYSICS_BACKEND_RAPIER_2D),
+        (2, HostManifest::PHYSICS_BACKEND_BARYX_2D),
+        (3, HostManifest::PHYSICS_BACKEND_BARYX_3D),
+        (4, HostManifest::PHYSICS_BACKEND_RAPIER_3D),
+        (u32::MAX, u32::MAX),
+    ] {
+        let mut manifest = fixture();
+        manifest.physics_backend_tag = tag;
+        let bytes = manifest.encode().unwrap();
+        assert_eq!(
+            HostManifest::decode(&bytes).unwrap().physics_backend_tag,
+            wire
+        );
+    }
+}
+
 #[test]
 fn manifest_parity() {
     let a = fixture();

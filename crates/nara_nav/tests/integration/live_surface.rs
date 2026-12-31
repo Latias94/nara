@@ -41,6 +41,62 @@ fn xz(x: f32, z: f32) -> Vec3 {
 }
 
 #[test]
+fn tiled_surfaces_cross_seams_and_rebuild_only_the_carved_tile() {
+    let vertices = [xy(0., 0.), xy(16., 0.), xy(16., 4.), xy(0., 4.)];
+    // Mixed winding exercises the same normalization as a standalone asset.
+    let faces = vec![[0, 1, 2], [0, 3, 2]];
+    let mesh = NavMesh2dAsset::new_tiled(vertices.into(), faces.clone(), Vec2::ZERO, 4.).unwrap();
+    assert_eq!(mesh.bundle().tiles.len(), 4);
+    assert!(mesh.triangles().len() > faces.len());
+    let mut nav = NavMesh2dQuery::new(Arc::new(mesh)).unwrap();
+    let route = |q: &NavMesh2dQuery| q.find_path(xy(1., 2.), xy(15., 2.), q.filter()).unwrap();
+    assert_eq!(route(&nav).points().last(), Some(&xy(15., 2.)));
+    let before = nav.view();
+    let obstacle = NavObstacle2d::rectangle(Vec2::splat(0.5)).with_carve(true);
+    nav.update_obstacles([(&obstacle, Affine2::from_translation(xy(6., 2.)))]);
+    assert_eq!(nav.view().dirty_tile_count(), 0);
+    assert!(!nav.contains_point(xy(6., 2.), nav.filter()));
+    assert!(route(&nav).points().len() > 2);
+    let after = nav.view();
+    for (&key, tile) in before.tiles().iter() {
+        assert_eq!(
+            Arc::ptr_eq(tile, after.tiles().get(&key).unwrap()),
+            key.1 != TileCoord(1, 0)
+        );
+    }
+    let mesh =
+        NavMesh3dAsset::new_tiled(vertices.map(|v| xz(v.x, v.y)).into(), faces, Vec2::ZERO, 4.)
+            .unwrap();
+    assert_eq!(mesh.bundle().tiles.len(), 4);
+    let nav = NavMesh3dQuery::new(Arc::new(mesh)).unwrap();
+    assert!(nav.find_path(xz(1., 2.), xz(15., 2.), 0.).is_some());
+}
+
+#[test]
+fn tiled_grids_reject_invalid_parameters_and_source_geometry() {
+    use nara_nav::NavMeshError;
+    let points = vec![Vec2::ZERO, Vec2::X, Vec2::Y];
+    for (origin, size) in [
+        (Vec2::NAN, 1.),
+        (Vec2::ZERO, 0.),
+        (Vec2::ZERO, -1.),
+        (Vec2::ZERO, f32::INFINITY),
+        (Vec2::ZERO, f32::NAN),
+    ] {
+        assert_eq!(
+            NavMesh2dAsset::new_tiled(points.clone(), vec![[0, 1, 2]], origin, size).unwrap_err(),
+            NavMeshError::InvalidTileGrid
+        );
+    }
+    for face in [[0, 1, 3], [0, 1, 0]] {
+        assert_eq!(
+            NavMesh2dAsset::new_tiled(points.clone(), vec![face], Vec2::ZERO, 1.).unwrap_err(),
+            NavMesh2dAsset::new(points.clone(), vec![face]).unwrap_err()
+        );
+    }
+}
+
+#[test]
 fn local_queries_keep_sheet_radius_and_original_goal_indices() {
     let (planar, spatial) = grid(8, 5);
     macro_rules! check {

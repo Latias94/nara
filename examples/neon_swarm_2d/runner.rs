@@ -134,8 +134,8 @@ fn setup(bench: bool) -> DemoResult<(GpuContext, OffscreenRunnerConfig)> {
         info.name, info.backend, info.device_type
     );
     let config = OffscreenRunnerConfig {
-        warmup_frames: WARMUP,
-        assert_zero_steady_allocations: bench,
+        warmup_frames: if bench { WARMUP } else { 2 },
+        assert_zero_steady_allocations: true,
         collect_timings: bench,
         #[cfg(feature = "debug-hud")]
         diagnostics: bench,

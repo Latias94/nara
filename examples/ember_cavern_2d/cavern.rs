@@ -243,6 +243,7 @@ fn wall(world: &mut World, art: &Art) -> DemoResult {
     };
     let tileset = TileSet::from_asset(art.masonry.color, &rules)?
         .with_normal_map(art.masonry.normal)
+        .with_specular_roughness_map(art.masonry.specular_roughness)
         .with_mask_map(art.rune_mask);
     let mut map = Tilemap::new(Vec2::splat(TILE))
         .with_tileset(add_asset(world, tileset)?)
@@ -264,6 +265,11 @@ fn wall(world: &mut World, art: &Art) -> DemoResult {
     let entity = world
         .spawn((
             map,
+            LightSurface2d {
+                specular: Color::rgb(0.22, 0.21, 0.25),
+                roughness: 0.9,
+                ..Default::default()
+            },
             live,
             // Three local units expose four bevel texels on the 32-texel ashlar.
             // Cut back the rounded single-corner mask at the ends of each ledge.
@@ -320,7 +326,7 @@ pub fn skin_terrain(
                 commands.entity(child).insert(LightSurface2d {
                     normal_map: Some(surface.normal.into()),
                     normal_scale: 0.85,
-                    ..Default::default()
+                    ..stone_finish(surface)
                 });
             }
         }
@@ -500,9 +506,19 @@ fn architecture(world: &mut World, art: &Art) -> DemoResult {
     Ok(())
 }
 
+fn stone_finish(surface: Surface) -> LightSurface2d {
+    LightSurface2d {
+        specular: Color::rgb(0.26, 0.28, 0.32),
+        roughness: 0.86,
+        specular_roughness_map: Some(surface.specular_roughness.into()),
+        ..Default::default()
+    }
+}
+
 fn stone(world: &mut World, surface: Surface, position: Vec2, size: Vec2, layer: i32, tint: Color) {
     world.spawn((
         Transform::from_xy(position.x, position.y),
+        stone_finish(surface),
         Sprite::from_image(surface.color, size)
             .with_normal_map(surface.normal)
             .with_tint(tint)
@@ -513,6 +529,62 @@ fn stone(world: &mut World, surface: Surface, position: Vec2, size: Vec2, layer:
 fn shape_mesh(world: &mut World, points: &[Vec2], color: Color, layer: i32) -> DemoResult<Mesh2d> {
     let geometry = Mesh2dAsset::polygon(points, color)?;
     Ok(Mesh2d::new(add_asset(world, geometry)?).with_layer(layer))
+}
+
+fn spring_and_sparks(world: &mut World) {
+    // The generated water mesh has z_order 1. Keep the copy at z 0 on layer 0.
+    world.spawn(BackBufferCopy2d::default());
+    world.spawn((
+        Transform::from_xyz(541., -198., 1.),
+        WaterSurface2d {
+            clock: SimClock::Fixed,
+            shallow_color: Color::rgba(0.04, 0.84, 0.92, 0.42),
+            deep_color: Color::rgba(0.035, 0.06, 0.32, 0.88),
+            foam_color: Color::rgba(0.57, 1.35, 1.5, 0.94),
+            reflection_strength: 0.48,
+            refraction_strength: 0.004,
+            caustics_strength: 0.24,
+            foam_thickness: 0.055,
+            max_displacement: 7.,
+            ..WaterSurface2d::new(154., 25.)
+        },
+    ));
+    for (x, y, span, seed, speed, tint) in [
+        (
+            -430.,
+            LAVA_SURFACE,
+            81.,
+            0x1a7a,
+            76.,
+            Color::rgb(2.8, 0.61, 0.09),
+        ),
+        (531., -193., 66., 0x5a17, 32., Color::rgb(0.22, 1.37, 1.8)),
+    ] {
+        world.spawn((
+            Transform::from_xy(x, y),
+            GpuParticleEmitter2d {
+                max_particles: 128,
+                initial_burst: 18,
+                emission_rate: 27.,
+                seed,
+                shape: GpuParticleSpawnShape2d::Edge { half_length: span },
+                lifetime_min: 0.8,
+                lifetime_max: 2.4,
+                speed_min: speed * 0.55,
+                speed_max: speed,
+                spread_radians: 0.78,
+                gravity: Vec2::new(3., 9.),
+                drag: 0.32,
+                start_size: 2.6,
+                end_size: 0.6,
+                start_color: tint.with_alpha(0.84),
+                end_color: tint.with_alpha(0.),
+                alpha_mode: AlphaMode::Blend(BlendMode::Additive),
+                layer: 3,
+                ..Default::default()
+            },
+        ));
+    }
 }
 
 fn lava(world: &mut World, art: &Art) -> DemoResult {
@@ -1051,6 +1123,7 @@ pub fn build(world: &mut World, art: &Art) -> DemoResult {
     architecture(world, art)?;
     wall(world, art)?;
     lava(world, art)?;
+    spring_and_sparks(world);
     brazier(world, art, -417., -59., 236., 1.0)?;
     brazier(world, art, -92., -43., 286., 0.81)?;
     let relief = world

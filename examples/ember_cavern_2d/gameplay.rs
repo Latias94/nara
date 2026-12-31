@@ -91,7 +91,47 @@ impl Throw {
 }
 
 #[derive(Component)]
-pub struct Aim;
+pub struct Aim {
+    path: CachedPath2d,
+    texture: Image,
+}
+
+impl Aim {
+    // Reuse the streamed geometry buffers as the launch point follows the player.
+    fn draw(&mut self, game: &Game, mesh: &mut DynamicMesh2d) -> SystemResult {
+        if game.bomb.is_some()
+            || game.blast.is_some()
+            || game.restored
+            || game.preset == Preset::Relief
+        {
+            mesh.clear();
+            return Ok(());
+        }
+        let path = Throw::aimed(game).path()?;
+        if !mesh.draws.is_empty() && self.path.path() == &path {
+            return Ok(());
+        }
+        self.path.set_path(path);
+        let arc = self.path.mesh()?;
+        mesh.begin_write();
+        for v in arc.vertices() {
+            mesh.extend_vertices(&[DynamicVertex2d {
+                position: v.position.to_array(),
+                uv: v.uv.to_array(),
+                color: v.color,
+                dark_color: [0.; 4],
+            }]);
+        }
+        mesh.extend_indices(arc.indices());
+        mesh.push_draw(DynamicDraw2d::new(
+            self.texture,
+            0,
+            arc.indices().len() as u32,
+        ));
+        mesh.finish_write()?;
+        Ok(())
+    }
+}
 #[derive(Component)]
 pub enum Glow {
     Lantern,
@@ -131,24 +171,26 @@ pub fn build(world: &mut World, art: &Art) -> DemoResult {
             .with_normal_map(art.explorer.normal),
     ));
     world.spawn((
-        Aim,
-        Visibility::Inherited,
-        VectorShape2d::new(
-            Throw::aimed(&game).path()?,
-            PathStyle2d {
-                fill: None,
-                stroke: Some((
-                    StrokeStyle2d {
-                        width: 2.,
-                        cap: LineCap2d::Round,
-                        dash_pattern: vec![6., 8.],
-                        ..Default::default()
-                    },
-                    [1.5, 0.82, 0.29, 0.88],
-                )),
-                ..Default::default()
-            },
-        ),
+        DynamicMesh2d::default(),
+        Aim {
+            texture: art.white,
+            path: CachedPath2d::new(
+                Throw::aimed(&game).path()?,
+                PathStyle2d {
+                    fill: None,
+                    stroke: Some((
+                        StrokeStyle2d {
+                            width: 2.,
+                            cap: LineCap2d::Round,
+                            dash_pattern: vec![6., 8.],
+                            ..Default::default()
+                        },
+                        [1.5, 0.82, 0.29, 0.88],
+                    )),
+                    ..Default::default()
+                },
+            ),
+        },
         RenderOrder2d {
             layer: 8,
             ..Default::default()
@@ -350,6 +392,52 @@ pub fn move_explorer(
     Ok(())
 }
 
+pub fn splash_spring(
+    game: Res<Game>,
+    pool: Single<(
+        Entity,
+        &Transform,
+        &WaterSurface2d,
+        &mut WaterSurface2dState,
+    )>,
+    actions: Res<FixedActionState>,
+    mut last_step: Local<Option<f32>>,
+    mut events: MessageWriter<WaterSplash2d>,
+) {
+    let (entity, pose, surface, mut waves) = pool.into_inner();
+    if actions.just_pressed("rewind") {
+        waves.reset();
+        *last_step = None;
+        return;
+    }
+    let half = surface.width * 0.5;
+    let feet = game.player - Vec2::Y * 27. - pose.xy();
+    if game.grounded && feet.x.abs() <= half && feet.y.abs() <= surface.depth {
+        if last_step.is_none_or(|x| (x - feet.x).abs() >= 34.) {
+            events.write(WaterSplash2d {
+                entity,
+                local_x: feet.x,
+                velocity: if last_step.is_none() { -92. } else { -46. },
+                radius: 9.,
+            });
+            *last_step = Some(feet.x);
+        }
+    } else {
+        *last_step = None;
+    }
+    if let Some((impact, 0.)) = game.blast {
+        let local = impact - pose.xy();
+        if local.x.abs() <= half + 18. && local.y.abs() <= 36. {
+            events.write(WaterSplash2d {
+                entity,
+                local_x: local.x.clamp(-half, half),
+                velocity: -164.,
+                radius: 19.,
+            });
+        }
+    }
+}
+
 fn strip(mesh: &mut DynamicMesh2d, count: u32, section: impl Fn(f32) -> [(Vec2, Color); 2]) {
     mesh.begin_write();
     for i in 0..=count {
@@ -420,21 +508,12 @@ fn shockwave(mesh: &mut DynamicMesh2d, texture: Image, center: Vec2, age: f32) -
 pub fn draw(
     game: Res<Game>,
     wall: Res<Wall>,
-    mut aim: Single<(&mut VectorShape2d, &mut Visibility), With<Aim>>,
-    mut ribbons: Query<(&Ribbon, &mut DynamicMesh2d)>,
+    aim: Single<(&mut Aim, &mut DynamicMesh2d)>,
+    mut ribbons: Query<(&Ribbon, &mut DynamicMesh2d), Without<Aim>>,
     mut lights: Query<(&Glow, &mut Transform, &mut Visibility, &mut Emissive2d), Without<Aim>>,
 ) -> SystemResult {
-    let (shape, visible) = &mut *aim;
-    shape.0.set_path(Throw::aimed(&game).path()?);
-    **visible = if game.bomb.is_some()
-        || game.blast.is_some()
-        || game.restored
-        || game.preset == Preset::Relief
-    {
-        Visibility::Hidden
-    } else {
-        Visibility::Inherited
-    };
+    let (mut aim, mut mesh) = aim.into_inner();
+    aim.draw(&game, &mut mesh)?;
     for (kind, mut pose, mut visible, mut emission) in &mut lights {
         let state = match kind {
             Glow::Lantern => Some((
