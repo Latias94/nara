@@ -539,16 +539,7 @@ impl MaterialPass {
                     .as_ref()
                     .is_none_or(|(k, gpu)| *k != key || &gpu.device != device)
                 {
-                    state.candidate = Some((
-                        key,
-                        CustomGpu::new(
-                            device,
-                            shader
-                                .parameter_layout()
-                                .map(MaterialParameterLayout::byte_size),
-                            inputs,
-                        ),
-                    ));
+                    state.candidate = Some((key, CustomGpu::new(gpu, &shader, format)?));
                 }
                 let (_, mut candidate) = state.candidate.take().expect("candidate initialized");
                 if !candidate.plan_pipeline(
@@ -992,10 +983,14 @@ struct CustomGpu {
 
 impl CustomGpu {
     fn new(
-        device: &wgpu::Device,
-        parameter_size: Option<u32>,
-        scene_inputs: PostProcessSceneInputs,
-    ) -> Self {
+        gpu: &GpuContext,
+        shader: &PostProcessShaderAsset,
+        format: wgpu::TextureFormat,
+    ) -> Result<Self, WgpuRenderError> {
+        let device = gpu.device();
+        let parameter_size = shader
+            .parameter_layout()
+            .map(MaterialParameterLayout::byte_size);
         let mut entries = vec![texture_layout_entry(0), sampler_layout_entry(1)];
         if let Some(size) = parameter_size {
             entries.push(buffer_layout(
@@ -1004,7 +999,14 @@ impl CustomGpu {
                 wgpu::BufferSize::new(u64::from(size)),
             ));
         }
-        scene::append_layout(&mut entries, scene_inputs);
+        scene::append_layout(&mut entries, shader.scene_inputs());
+        nara_render_core::gpu::PipelineTarget::Raster {
+            colors: &[format],
+            depth: None,
+            samples: 1,
+            vertex_buffers: 0,
+        }
+        .admit_wgsl(gpu, LABEL, &[&entries], shader.wgsl())?;
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some(LABEL),
             entries: &entries,
@@ -1014,7 +1016,7 @@ impl CustomGpu {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        Self {
+        Ok(Self {
             device: device.clone(),
             pipeline: None,
             validation: None,
@@ -1024,7 +1026,7 @@ impl CustomGpu {
             parameter_size,
             bindings_frame: 0,
             bindings: Default::default(),
-        }
+        })
     }
 
     fn plan_pipeline(
@@ -1246,4 +1248,61 @@ fn create_pipeline(
         format.into(),
         cache,
     )
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+#[ignore = "requires a native Vulkan adapter with SHADER_F16"]
+fn custom_half_requires_enabled_device_feature_before_layout_creation() {
+    use nara_render_core::gpu::{
+        GpuDeviceRequirements, GpuShaderContract, PipelineRequirementViolation,
+    };
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = wgpu::Backends::VULKAN;
+    let instance = wgpu::Instance::new(descriptor);
+    let gpu = GpuContext::request(instance.clone(), None).unwrap();
+    let enabled = GpuContext::request_with_requirements(
+        instance,
+        None,
+        GpuDeviceRequirements {
+            contract: GpuShaderContract::Native,
+            required_features: wgpu::Features::SHADER_F16,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!gpu.device().features().contains(wgpu::Features::SHADER_F16));
+    let source = "enable f16;
+        @group(0) @binding(0) var source: texture_2d<f32>;
+        @group(0) @binding(1) var linear_sampler: sampler;
+        @fragment fn fs_main(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
+            return textureLoad(source, vec2i(pixel.xy), 0) * f32(f16(pixel.x));
+        }";
+    let cooked = PostProcessShaderAsset::cook_wgsl(source).unwrap();
+    for shader in [
+        PostProcessShaderAsset::from_wgsl(source).unwrap(),
+        PostProcessShaderAsset::from_prereflected(source, false, Default::default(), None).unwrap(),
+        PostProcessShaderAsset::from_cooked(&cooked).unwrap(),
+    ] {
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        assert!(matches!(
+            CustomGpu::new(&gpu, &shader, format),
+            Err(WgpuRenderError::PipelineRequirements {
+                label: LABEL,
+                violation: PipelineRequirementViolation::ShaderF16
+            })
+        ));
+        let mut state = CustomGpu::new(&enabled, &shader, format).unwrap();
+        validate_custom_pipeline(enabled.device(), || {
+            create_pipeline(
+                enabled.device(),
+                None,
+                &shader,
+                &state.pipeline_layout,
+                &mut state.stock_vertex,
+                format,
+            )
+        })
+        .unwrap();
+    }
 }

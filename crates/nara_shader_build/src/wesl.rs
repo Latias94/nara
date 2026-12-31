@@ -128,7 +128,7 @@ impl LoweredWesl {
         source: &str,
         hook_offset: usize,
     ) -> Result<naga::valid::ModuleInfo, String> {
-        wgsl::validate(module, source, |offset| self.location(offset, hook_offset))
+        wgsl::validate_authored(module, source, |offset| self.location(offset, hook_offset))
     }
 
     /// Maps an assembled WGSL byte offset to its authoring source.
@@ -262,7 +262,7 @@ pub fn validate_shader_wgsl(source: &str) -> Result<(), WeslError> {
     }
     let module = wgsl::parse(source, |_| None).map_err(WeslError::Wgsl)?;
     require_entry_point(&module)?;
-    wgsl::validate(&module, source, |_| None).map_err(WeslError::Wgsl)?;
+    wgsl::validate_authored(&module, source, |_| None).map_err(WeslError::Wgsl)?;
     Ok(())
 }
 

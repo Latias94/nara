@@ -71,61 +71,13 @@ pub struct EventLoopBuilder<T: 'static> {
 
 static EVENT_LOOP_CREATED: AtomicBool = AtomicBool::new(false);
 
-struct LoopRegistration<'a> {
-    created: &'a AtomicBool,
-    release_on_drop: bool,
-}
-
-impl<'a> LoopRegistration<'a> {
-    fn build<T>(
-        created: &'a AtomicBool,
-        activity_scoped: bool,
-        init: impl FnOnce() -> Result<T, EventLoopError>,
-    ) -> Result<(T, Self), EventLoopError> {
-        if created.swap(true, Ordering::Acquire) {
-            return Err(EventLoopError::RecreationAttempt);
-        }
-        let mut registration = Self { created, release_on_drop: true };
-        let platform = init()?;
-        registration.release_on_drop = activity_scoped;
-        Ok((platform, registration))
-    }
-}
-
-impl Drop for LoopRegistration<'_> {
-    fn drop(&mut self) {
-        if self.release_on_drop {
-            self.created.store(false, Ordering::Release);
-        }
-    }
-}
+#[path = "platform_impl/android/registration.rs"]
+mod registration;
+use registration::LoopRegistration;
 
 #[cfg(any(android_platform, all(test, not(web_platform))))]
 #[path = "platform_impl/android/lifecycle.rs"]
 pub(crate) mod android_lifecycle;
-
-#[cfg(test)]
-mod registration_tests {
-    use super::*;
-
-    #[test]
-    fn failed_build_releases_only_its_own_reservation() {
-        let created = AtomicBool::new(false);
-        let failed = LoopRegistration::build(&created, false, || {
-            Err::<(), _>(EventLoopError::ExitFailure(1))
-        });
-        assert!(matches!(failed, Err(EventLoopError::ExitFailure(1))));
-        let build = || LoopRegistration::build(&created, true, || Ok(()));
-        let first = build().unwrap();
-        for _ in 0..2 {
-            assert!(matches!(build(), Err(EventLoopError::RecreationAttempt)));
-        }
-        drop(first);
-        drop(build().unwrap());
-        drop(LoopRegistration::build(&created, false, || Ok(())).unwrap());
-        assert!(matches!(build(), Err(EventLoopError::RecreationAttempt)));
-    }
-}
 
 impl EventLoopBuilder<()> {
     /// Start building a new event loop.
@@ -266,6 +218,19 @@ impl EventLoop<()> {
     #[inline]
     pub fn builder() -> EventLoopBuilder<()> {
         Self::with_user_event()
+    }
+}
+
+#[cfg(android_platform)]
+impl<T> EventLoop<T> {
+    /// Whether the Activity is resumed and has a native window for frame scheduling.
+    pub fn android_frames_active(&self) -> bool {
+        self.event_loop.lifecycle.drives_frames()
+    }
+
+    /// True only after Android delivered Destroy, independent of application exit requests.
+    pub fn android_destroyed(&self) -> bool {
+        self.event_loop.lifecycle.destroyed()
     }
 }
 

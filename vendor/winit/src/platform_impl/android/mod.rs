@@ -17,7 +17,9 @@ use crate::dpi::{PhysicalPosition, PhysicalSize, Position, Size};
 use crate::error;
 use crate::error::EventLoopError;
 use crate::event::{self, Force, InnerSizeWriter, StartCause};
-use crate::event_loop::android_lifecycle::{Action, Change, Lifecycle};
+use crate::event_loop::android_lifecycle::{
+    Action, ActivityFocus, Change, Lifecycle, PeekableReceiver, PumpStart,
+};
 use crate::event_loop::{self, ActiveEventLoop as RootAEL, ControlFlow, DeviceEvents};
 use crate::platform::pump_events::PumpStatus;
 use crate::platform_impl::Fullscreen;
@@ -32,43 +34,6 @@ pub(crate) use crate::cursor::{
     NoCustomCursor as PlatformCustomCursor, NoCustomCursor as PlatformCustomCursorSource,
 };
 pub(crate) use crate::icon::NoIcon as PlatformIcon;
-
-static HAS_FOCUS: AtomicBool = AtomicBool::new(true);
-
-struct PeekableReceiver<T> {
-    recv: mpsc::Receiver<T>,
-    first: Option<T>,
-}
-
-impl<T> PeekableReceiver<T> {
-    pub fn from_recv(recv: mpsc::Receiver<T>) -> Self {
-        Self { recv, first: None }
-    }
-
-    pub fn has_incoming(&mut self) -> bool {
-        if self.first.is_some() {
-            return true;
-        }
-        match self.recv.try_recv() {
-            Ok(v) => {
-                self.first = Some(v);
-                true
-            },
-            Err(mpsc::TryRecvError::Empty) => false,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                warn!("Channel was disconnected when checking incoming");
-                false
-            },
-        }
-    }
-
-    pub fn try_recv(&mut self) -> Result<T, mpsc::TryRecvError> {
-        if let Some(first) = self.first.take() {
-            return Ok(first);
-        }
-        self.recv.try_recv()
-    }
-}
 
 #[derive(Clone)]
 struct SharedFlagSetter {
@@ -131,8 +96,7 @@ pub struct EventLoop<T: 'static> {
     redraw_flag: SharedFlag,
     user_events_sender: mpsc::Sender<T>,
     user_events_receiver: PeekableReceiver<T>, // must wake looper whenever something gets sent
-    loop_running: bool,                        // Dispatched `NewEvents<Init>`
-    lifecycle: Lifecycle,
+    pub(crate) lifecycle: Lifecycle,
     pending_redraw: bool,
     cause: StartCause,
     ignore_volume_keys: bool,
@@ -170,6 +134,7 @@ impl<T: 'static> EventLoop<T> {
                     app: android_app.clone(),
                     control_flow: Cell::new(ControlFlow::default()),
                     exit: Cell::new(false),
+                    focus: ActivityFocus::default(),
                     redraw_requester: RedrawRequester::new(
                         &redraw_flag,
                         android_app.create_waker(),
@@ -180,7 +145,6 @@ impl<T: 'static> EventLoop<T> {
             redraw_flag,
             user_events_sender,
             user_events_receiver: PeekableReceiver::from_recv(user_events_receiver),
-            loop_running: false,
             lifecycle: Lifecycle::default(),
             pending_redraw: false,
             cause: StartCause::Init,
@@ -218,7 +182,7 @@ impl<T: 'static> EventLoop<T> {
                     warn!("TODO: find a way to notify application of content rect change");
                 },
                 MainEvent::GainedFocus => {
-                    HAS_FOCUS.store(true, Ordering::Relaxed);
+                    self.window_target.p.focus.set(true);
                     callback(
                         event::Event::WindowEvent {
                             window_id: window::WindowId(WindowId),
@@ -228,7 +192,7 @@ impl<T: 'static> EventLoop<T> {
                     );
                 },
                 MainEvent::LostFocus => {
-                    HAS_FOCUS.store(false, Ordering::Relaxed);
+                    self.window_target.p.focus.set(false);
                     callback(
                         event::Event::WindowEvent {
                             window_id: window::WindowId(WindowId),
@@ -501,17 +465,15 @@ impl<T: 'static> EventLoop<T> {
     where
         F: FnMut(event::Event<T>, &RootAEL),
     {
-        if !self.loop_running {
-            self.loop_running = true;
-
-            // Reset the internal state for the loop as we start running to
-            // ensure consistent behaviour in case the loop runs and exits more
-            // than once
-            self.pending_redraw = false;
-            self.cause = StartCause::Init;
-
-            // run the initial loop iteration
-            self.single_iteration(None, &mut callback);
+        // run_on_demand can clear an application exit, but cannot revive an Activity.
+        match self.lifecycle.begin_pump() {
+            PumpStart::Exited => return PumpStatus::Exit(0),
+            PumpStart::Init => {
+                self.pending_redraw = false;
+                self.cause = StartCause::Init;
+                self.single_iteration(None, &mut callback);
+            },
+            PumpStart::Continue => {},
         }
 
         // Consider the possibility that the `StartCause::Init` iteration could
@@ -520,7 +482,7 @@ impl<T: 'static> EventLoop<T> {
             self.poll_events_with_timeout(timeout, &mut callback);
         }
         if self.exiting() {
-            self.loop_running = false;
+            self.lifecycle.end_run();
 
             callback(event::Event::LoopExiting, self.window_target());
 
@@ -542,7 +504,8 @@ impl<T: 'static> EventLoop<T> {
             timeout,
             self.control_flow(),
             start,
-            self.pending_redraw || self.user_events_receiver.has_incoming(),
+            self.pending_redraw,
+            self.user_events_receiver.has_incoming(),
         );
 
         let app = self.android_app.clone(); // Don't borrow self as part of poll expression
@@ -551,17 +514,11 @@ impl<T: 'static> EventLoop<T> {
 
             match poll_event {
                 android_activity::PollEvent::Wake => {
-                    // In the X11 backend it's noted that too many false-positive wake ups
-                    // would cause the event loop to run continuously. They handle this by
-                    // re-checking for pending events (assuming they cover all
-                    // valid reasons for a wake up).
-                    //
-                    // For now, user_events and redraw_requests are the only reasons to expect
-                    // a wake up here so we can ignore the wake up if there are no events/requests.
-                    // We also ignore wake ups while suspended.
+                    // Proxy events remain deliverable while frame work is parked.
                     self.pending_redraw |= self.redraw_flag.get_and_reset();
-                    if !self.lifecycle.drives_frames()
-                        || (!self.pending_redraw && !self.user_events_receiver.has_incoming())
+                    if !self
+                        .lifecycle
+                        .has_work(self.pending_redraw, self.user_events_receiver.has_incoming())
                     {
                         return;
                     }
@@ -638,6 +595,7 @@ pub struct ActiveEventLoop {
     control_flow: Cell<ControlFlow>,
     exit: Cell<bool>,
     redraw_requester: RedrawRequester,
+    focus: ActivityFocus,
 }
 
 impl ActiveEventLoop {
@@ -758,6 +716,7 @@ pub struct PlatformSpecificWindowAttributes;
 pub(crate) struct Window {
     app: AndroidApp,
     redraw_requester: RedrawRequester,
+    focus: ActivityFocus,
 }
 
 impl Window {
@@ -767,7 +726,11 @@ impl Window {
     ) -> Result<Self, error::OsError> {
         // FIXME this ignores requested window attributes
 
-        Ok(Self { app: el.app.clone(), redraw_requester: el.redraw_requester.clone() })
+        Ok(Self {
+            app: el.app.clone(),
+            focus: el.focus.clone(),
+            redraw_requester: el.redraw_requester.clone(),
+        })
     }
 
     pub(crate) fn maybe_queue_on_main(&self, f: impl FnOnce(&Self) + Send + 'static) {
@@ -1017,7 +980,7 @@ impl Window {
     pub fn set_content_protected(&self, _protected: bool) {}
 
     pub fn has_focus(&self) -> bool {
-        HAS_FOCUS.load(Ordering::Relaxed)
+        self.focus.get()
     }
 
     pub fn title(&self) -> String {

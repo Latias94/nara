@@ -1,4 +1,4 @@
-//! NCSP v1 (little-endian). Magic, u16 version, u32 entry count, WGSL, entries,
+//! NCSP v3 (little-endian). Magic, u16 version, u32 entry count, u32 module group slots, WGSL, entries,
 //! then BLAKE3 over all preceding bytes. Strings and binding lists have u32 lengths.
 //! Binding tags are stable wire values independent of Rust enum order.
 
@@ -7,19 +7,19 @@ use nara_core::wire::{ByteReader, WireError};
 use super::{
     ComputeShaderBinding, ComputeShaderBindingKind as Kind, ComputeShaderEntry,
     ComputeShaderError::{self, Cooked},
-    ComputeShaderStorageAccess as Access,
+    ComputeShaderStorageAccess as Access, Format, Sample, View,
 };
 use crate::shader::MAX_SHADER_SOURCE_BYTES;
 
 const MAGIC: &[u8; 4] = b"NCSP";
-const VERSION: u16 = 1;
+const VERSION: u16 = 3;
 pub(super) const MAX_ENTRIES: usize = 1024;
 const MAX_BINDINGS: usize = 1024;
 const MAX_BYTES: usize = 4 * MAX_SHADER_SOURCE_BYTES;
 // A nonempty name (length + byte), three dimensions, storage and binding count.
 const MIN_ENTRY_BYTES: usize = 4 + 1 + 3 * 4 + 4 + 4;
-// Group, binding and kind. Only buffer kinds append a minimum size.
-const MIN_BINDING_BYTES: usize = 4 + 4 + 1;
+// Group, binding and kind. Every kind appends at least one byte of resource metadata.
+const MIN_BINDING_BYTES: usize = 4 + 4 + 1 + 1;
 
 impl From<WireError> for ComputeShaderError {
     fn from(error: WireError) -> Self {
@@ -51,6 +51,14 @@ pub(super) fn validate(
     }
     let mut name_budget = wgsl.len();
     for entry in entries {
+        if entry.module_bind_groups != entries[0].module_bind_groups
+            || entry
+                .bindings
+                .iter()
+                .any(|b| b.group >= entry.module_bind_groups)
+        {
+            return Err(Cooked("inconsistent module binding range"));
+        }
         let name = &entry.entry_point;
         if name.is_empty() || name.chars().any(|c| c.is_control() || c.is_whitespace()) {
             return Err(Cooked("invalid entry name"));
@@ -89,6 +97,7 @@ pub(super) fn encode(
     writer.put_bytes(MAGIC)?;
     writer.put_u16(VERSION)?;
     writer.put_len_u32(entries.len())?;
+    writer.put_u32(entries[0].module_bind_groups)?;
     writer.put_str_u32(wgsl, MAX_SHADER_SOURCE_BYTES)?;
     for entry in entries {
         writer.put_str_u32(&entry.entry_point, wgsl.len())?;
@@ -112,11 +121,33 @@ pub(super) fn encode(
                     writer.put_u8(if read_only { 1 } else { 2 })?;
                     writer.put_u32(min_size)?;
                 }
-                Kind::SampledTexture => writer.put_u8(3)?,
-                Kind::StorageTexture(Access::ReadOnly) => writer.put_u8(4)?,
-                Kind::StorageTexture(Access::WriteOnly) => writer.put_u8(5)?,
-                Kind::StorageTexture(Access::ReadWrite) => writer.put_u8(6)?,
-                Kind::Sampler => writer.put_u8(7)?,
+                Kind::SampledTexture {
+                    view,
+                    sample,
+                    multisampled,
+                } => {
+                    writer.put_u8(3)?;
+                    writer.put_u8(view as u8)?;
+                    writer.put_u8(sample as u8)?;
+                    writer.put_bool(multisampled)?;
+                }
+                Kind::StorageTexture {
+                    access,
+                    view,
+                    format,
+                } => {
+                    writer.put_u8(match access {
+                        Access::ReadOnly => 4,
+                        Access::WriteOnly => 5,
+                        Access::ReadWrite => 6,
+                    })?;
+                    writer.put_u8(view as u8)?;
+                    writer.put_u8(format as u8)?;
+                }
+                Kind::Sampler { comparison } => {
+                    writer.put_u8(7)?;
+                    writer.put_bool(comparison)?;
+                }
             }
         }
     }
@@ -138,6 +169,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<(&str, Vec<ComputeShaderEntry>), Co
         return Err(Cooked("content digest mismatch"));
     }
     let count = reader.u32()? as usize;
+    let module_bind_groups = reader.u32()?;
     let wgsl = reader.str_u32(MAX_SHADER_SOURCE_BYTES)?;
     let mut entries = reader.reserve_vec(count, MAX_ENTRIES, MIN_ENTRY_BYTES)?;
     for _ in 0..count {
@@ -157,11 +189,23 @@ pub(super) fn decode(bytes: &[u8]) -> Result<(&str, Vec<ComputeShaderEntry>), Co
                     read_only: tag == 1,
                     min_size: reader.u32()?,
                 },
-                3 => Kind::SampledTexture,
-                4 => Kind::StorageTexture(Access::ReadOnly),
-                5 => Kind::StorageTexture(Access::WriteOnly),
-                6 => Kind::StorageTexture(Access::ReadWrite),
-                7 => Kind::Sampler,
+                3 => Kind::SampledTexture {
+                    view: View::decode(reader.u8()?)?,
+                    sample: Sample::decode(reader.u8()?)?,
+                    multisampled: reader.bool()?,
+                },
+                tag @ 4..=6 => Kind::StorageTexture {
+                    access: match tag {
+                        4 => Access::ReadOnly,
+                        5 => Access::WriteOnly,
+                        _ => Access::ReadWrite,
+                    },
+                    view: View::decode(reader.u8()?)?,
+                    format: Format::decode(reader.u8()?)?,
+                },
+                7 => Kind::Sampler {
+                    comparison: reader.bool()?,
+                },
                 _ => return Err(Cooked("unknown binding kind")),
             };
             bindings.push(ComputeShaderBinding {
@@ -171,6 +215,7 @@ pub(super) fn decode(bytes: &[u8]) -> Result<(&str, Vec<ComputeShaderEntry>), Co
             });
         }
         entries.push(ComputeShaderEntry {
+            module_bind_groups,
             entry_point,
             workgroup_size,
             workgroup_storage_bytes,

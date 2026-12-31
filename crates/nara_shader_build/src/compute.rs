@@ -71,6 +71,8 @@ pub struct ReflectedBinding {
 #[derive(Debug)]
 pub struct ReflectedComputeEntry<'a> {
     pub entry_point: &'a str,
+    /// Shader module creation checks every global, including unused bindings.
+    pub module_bind_groups: u32,
     pub workgroup_size: [u32; 3],
     pub workgroup_storage_bytes: u32,
     pub bindings: Vec<ReflectedBinding>,
@@ -91,8 +93,17 @@ pub fn reflect<'a>(
     let workgroup_storage_bytes = crate::wgsl::core_workgroup_bytes(module, info, index)?;
     let usage = info.get_entry_point(index);
     let mut bindings = Vec::new();
+    let mut module_bind_groups = 0;
 
     for (handle, global) in module.global_variables.iter() {
+        if let Some(binding) = global.binding {
+            module_bind_groups = module_bind_groups.max(
+                binding
+                    .group
+                    .checked_add(1)
+                    .ok_or("compute group index overflow")?,
+            );
+        }
         if usage[handle].is_empty() {
             continue;
         }
@@ -162,6 +173,7 @@ pub fn reflect<'a>(
     }
     Ok(ReflectedComputeEntry {
         entry_point: &entry.name,
+        module_bind_groups,
         workgroup_size: entry.workgroup_size,
         workgroup_storage_bytes,
         bindings,

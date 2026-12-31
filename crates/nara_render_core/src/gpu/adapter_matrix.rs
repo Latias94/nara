@@ -128,6 +128,35 @@ mod tests {
     }
 
     #[test]
+    fn native_group_promotion_stops_at_each_adapter_limit() {
+        let flags = Flags::all();
+        for available in 4..=8 {
+            let adapter = Limits {
+                max_bind_groups: available,
+                ..Default::default()
+            };
+            let limits =
+                resolve_device_limits_for_contract(&adapter, flags, Backend::Vulkan, Native, false)
+                    .unwrap();
+            assert_eq!(limits.max_bind_groups, available);
+            let groups = [&[][..]; 9];
+            let check = |count: u32| {
+                PipelineTarget::Compute
+                    .requirements(&groups[..count as usize])
+                    .check_against_device(&limits, flags, Features::empty())
+            };
+            check(available).unwrap();
+            assert_eq!(
+                check(available + 1),
+                Err(Violation::BindGroups {
+                    required: available + 1,
+                    available
+                })
+            );
+        }
+    }
+
+    #[test]
     fn shader_half_is_independent_of_layout_width() {
         for groups in [4, 8] {
             let limits = Limits {

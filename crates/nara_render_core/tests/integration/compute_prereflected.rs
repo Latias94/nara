@@ -6,7 +6,7 @@ use nara_render_core::{
 
 const SPEC: ComputePipelineSpec<'static> = ComputePipelineSpec {
     label: "nara_test_prereflected",
-    // The static CPU path must never inspect this source.
+    // Static CPU checks must work without parsing a module.
     source: "deliberately invalid WGSL",
     entry_point: "main",
 };
@@ -31,7 +31,7 @@ const ENTRY: Entry = Entry {
 };
 
 #[test]
-fn static_validation_skips_wgsl_and_rejects_mismatched_or_duplicate_bindings() {
+fn static_validation_skips_parsing_and_rejects_mismatched_or_duplicate_bindings() {
     let limits = Limits::default();
     #[cfg(feature = "shader-reflect")]
     assert!(SPEC.validate(&limits).is_err());
@@ -146,6 +146,7 @@ fn checks_binding_indices_buffer_sizes_and_all_stage_counts() {
                 kind: K::Sampler { comparison: false },
             },
         ],
+        2,
     );
     assert!(SPEC.validate_prereflected(&Limits::default(), &ALL).is_ok());
     for limits in [
@@ -294,6 +295,7 @@ fn compute_handle_abi_agrees_across_static_dynamic_and_cooked_entries() {
                 },
             ),
         ],
+        1,
     );
     let spec = ComputePipelineSpec {
         source: SOURCE,
@@ -362,7 +364,7 @@ fn compute_handle_abi_agrees_across_static_dynamic_and_cooked_entries() {
     ];
     for &resources in BAD {
         assert!(
-            spec.check_static(&limits, &TypedComputeEntry::new(*TYPED, resources))
+            spec.check_static(&limits, &TypedComputeEntry::new(*TYPED, resources, 1))
                 .is_err()
         );
     }

@@ -216,6 +216,88 @@ const HALF: &str = r"
     }
 ";
 
+fn cooked_half() -> nara_render_core::shader::ComputeShaderAsset {
+    use nara_render_core::shader::ComputeShaderAsset;
+    let bytes = ComputeShaderAsset::cook_wgsl(HALF).unwrap();
+    ComputeShaderAsset::from_cooked(&bytes).unwrap()
+}
+
+#[cfg(feature = "shader-wesl")]
+#[test]
+fn authored_half_survives_wesl_lowering_and_cook() {
+    use nara_render_core::shader::{ComputeShaderAsset, WeslSource};
+    let bytes = ComputeShaderAsset::cook_wesl(WeslSource::new("half.compute.wesl", HALF)).unwrap();
+    let asset = ComputeShaderAsset::from_cooked(&bytes).unwrap();
+    assert_eq!(asset.entries(), cooked_half().entries());
+    assert!(
+        nara_render_core::gpu::PipelineRequirements::default()
+            .with_wgsl(asset.wgsl())
+            .requires_shader_f16
+    );
+}
+
+#[test]
+fn module_group_limit_includes_other_entries_and_unused_globals() {
+    use nara_render_core::{
+        ComputeEntryReflection, gpu::compute::TypedComputeEntry, shader::ComputeShaderAsset,
+    };
+    let limits = wgpu::Limits {
+        max_bind_groups: 5,
+        ..Default::default()
+    };
+    for other in ["", "@compute @workgroup_size(1) fn other() { _ = extra; }"] {
+        let source =
+            format!("{FIVE_GROUPS}\n@group(7) @binding(0) var<storage,read> extra: u32;\n{other}");
+        let spec = pipeline(&source);
+        let asset =
+            ComputeShaderAsset::from_cooked(&ComputeShaderAsset::cook_wgsl(&source).unwrap())
+                .unwrap();
+        let main = asset.entry("main").unwrap();
+        assert_eq!(main.bindings.len(), 5);
+        assert_eq!(main.module_bind_groups, 8);
+        const fn binding(group: u32) -> nara_render_core::ComputeBindingReflection {
+            nara_render_core::ComputeBindingReflection {
+                group,
+                binding: 0,
+                kind: nara_render_core::ComputeBindingKind::StorageBuffer {
+                    read_only: group != 4,
+                    min_size: 4,
+                },
+            }
+        }
+        const ENTRY: ComputeEntryReflection = ComputeEntryReflection {
+            entry_point: "main",
+            workgroup_size: [1; 3],
+            workgroup_storage_bytes: 0,
+            bindings: &[binding(0), binding(1), binding(2), binding(3), binding(4)],
+        };
+        let typed = TypedComputeEntry::new(ENTRY, &[], main.module_bind_groups);
+        for result in [
+            spec.reflect(&limits),
+            spec.check_asset_entry(&limits, main),
+            spec.check_static(&limits, &typed),
+            spec.check_static(&limits, &ENTRY),
+        ] {
+            assert!(
+                matches!(
+                    result,
+                    Err(WgpuRenderError::Capacity("compute module bind groups"))
+                ),
+                "{result:?}"
+            );
+        }
+        let wider = wgpu::Limits {
+            max_bind_groups: 8,
+            ..limits.clone()
+        };
+        assert_eq!(spec.reflect(&wider).unwrap().groups.len(), 5);
+        assert_eq!(
+            spec.check_asset_entry(&wider, main).unwrap().groups.len(),
+            5
+        );
+    }
+}
+
 #[test]
 fn compute_reflection_counts_sparse_slots_and_checks_enabled_f16_before_creation() {
     use nara_render_core::gpu::{PipelineRequirementViolation, PipelineTarget};
@@ -246,6 +328,12 @@ fn compute_reflection_counts_sparse_slots_and_checks_enabled_f16_before_creation
             .admit_wgsl(&gpu, "half", &[], HALF)
             .unwrap_err(),
         pipeline(HALF).compile(&gpu).unwrap_err(),
+        pollster::block_on(nara_render_core::gpu::ComputeShader::from_asset_async(
+            &gpu,
+            &cooked_half(),
+            None,
+        ))
+        .unwrap_err(),
     ] {
         assert!(
             matches!(
@@ -291,8 +379,7 @@ fn native_five_bind_groups_and_f16_shader_gpu() {
         info.name
     );
 
-    let dispatch = |source: &str, inputs: &[u32], expected: u32| {
-        let shader = pipeline(source).compile(&gpu).unwrap();
+    let dispatch = |shader: nara_render_core::gpu::ComputeShader, inputs: &[u32], expected: u32| {
         let buffers: Vec<_> = inputs
             .iter()
             .map(|&word| {
@@ -330,25 +417,50 @@ fn native_five_bind_groups_and_f16_shader_gpu() {
         assert_words(&gpu, buffers.last().unwrap(), &[expected]);
         eprintln!("Verified {inputs:?} -> {expected}");
     };
-    if groups >= 5 {
-        dispatch(FIVE_GROUPS, &[1, 2, 4, 8, 16], 31);
-    }
-    if groups >= 8 {
-        let eight = FIVE_GROUPS
-            .replace("@group(4)", "@group(7)")
-            .replace(
-                "@compute",
-                "@group(4) @binding(0) var<storage, read> e: u32;
-                @group(5) @binding(0) var<storage, read> f: u32;
-                @group(6) @binding(0) var<storage, read> g: u32;
-                @compute",
+    assert!(
+        groups >= 5,
+        "wide-layout qualification requires at least five groups"
+    );
+    for count in 5..=groups {
+        let mut source = String::new();
+        let mut terms = Vec::new();
+        let mut inputs = Vec::new();
+        for group in 0..count {
+            let access = if group + 1 == count {
+                "read_write"
+            } else {
+                "read"
+            };
+            writeln!(
+                source,
+                "@group({group}) @binding(0) var<storage, {access}> v{group}: u32;"
             )
-            .replace("+ total;", "+ e + f + g + total;");
-        dispatch(&eight, &[1, 2, 4, 8, 16, 32, 64, 128], 255);
+            .unwrap();
+            terms.push(format!("v{group}"));
+            inputs.push(1u32 << group);
+        }
+        writeln!(
+            source,
+            "@compute @workgroup_size(1) fn main() {{ v{} = {}; }}",
+            count - 1,
+            terms.join(" + ")
+        )
+        .unwrap();
+        dispatch(
+            pipeline(&source).compile(&gpu).unwrap(),
+            &inputs,
+            (1 << count) - 1,
+        );
     }
-    if half {
-        dispatch(HALF, &[7], 11);
-    }
+    assert!(half, "half-precision qualification requires SHADER_F16");
+    dispatch(pipeline(HALF).compile(&gpu).unwrap(), &[7], 11);
+    let cooked = pollster::block_on(nara_render_core::gpu::ComputeShader::from_asset_async(
+        &gpu,
+        &cooked_half(),
+        None,
+    ))
+    .unwrap();
+    dispatch(cooked, &[9], 14);
 }
 
 #[test]
@@ -1102,6 +1214,7 @@ fn noop_compute_rejects_incompatible_sampler_on_all_three_paths() {
             binding: 0,
             kind: ComputeShaderBindingKind::Sampler { comparison: true },
         }],
+        1,
     );
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
     descriptor.backends = wgpu::Backends::NOOP;

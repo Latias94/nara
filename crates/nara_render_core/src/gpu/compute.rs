@@ -23,7 +23,7 @@ use super::{
     device::{capture_gpu_errors, scoped_gpu_error},
 };
 #[cfg(feature = "shader-reflect")]
-use crate::shader::wgsl::parse_wgsl;
+use crate::shader::wgsl::{parse_wgsl, validate_authored};
 use crate::{
     ComputeBindingKind, ComputeBindingReflection, ComputeEntryReflection, ComputeStorageAccess,
 };
@@ -239,6 +239,7 @@ pub struct ReflectedComputeEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TypedComputeEntry {
     entry: ComputeEntryReflection,
+    pub module_bind_groups: u32,
     // Const consumers cannot use Deref in a constant expression.
     pub workgroup_storage_bytes: u32,
     pub resources: &'static [ComputeShaderBinding],
@@ -247,8 +248,10 @@ impl TypedComputeEntry {
     pub const fn new(
         entry: ComputeEntryReflection,
         resources: &'static [ComputeShaderBinding],
+        module_bind_groups: u32,
     ) -> Self {
         Self {
+            module_bind_groups,
             workgroup_storage_bytes: entry.workgroup_storage_bytes,
             entry,
             resources,
@@ -264,10 +267,14 @@ impl std::ops::Deref for TypedComputeEntry {
 }
 
 pub trait StaticComputeEntry {
+    fn module_bind_groups(&self, source: &str) -> Result<u32, WgpuRenderError>;
     fn entry(&self) -> &ComputeEntryReflection;
     fn resources(&self) -> &[ComputeShaderBinding];
 }
 impl StaticComputeEntry for TypedComputeEntry {
+    fn module_bind_groups(&self, _: &str) -> Result<u32, WgpuRenderError> {
+        Ok(self.module_bind_groups)
+    }
     fn entry(&self) -> &ComputeEntryReflection {
         &self.entry
     }
@@ -276,6 +283,10 @@ impl StaticComputeEntry for TypedComputeEntry {
     }
 }
 impl StaticComputeEntry for ComputeEntryReflection {
+    fn module_bind_groups(&self, source: &str) -> Result<u32, WgpuRenderError> {
+        nara_render_frame::literal_bind_group_count(source)
+            .ok_or_else(|| invalid("nonliteral group requires typed module reflection"))
+    }
     fn entry(&self) -> &ComputeEntryReflection {
         self
     }
@@ -570,11 +581,11 @@ impl ComputePipelineSpec<'_> {
     ) -> Result<(ReflectedComputeEntry, super::PipelineRequirements), WgpuRenderError> {
         let module = parse_wgsl(self.source).map_err(WgpuRenderError::Validation)?;
         let requirements = self.shader_requirements().with_module(&module);
-        let info = requirements
-            .validate_module(&module, self.source)
+        let info = validate_authored(&module, self.source, |_| None)
             .map_err(WgpuRenderError::Validation)?;
         let entry = compute::reflect(&module, &info, self.entry_point)
             .map_err(WgpuRenderError::Validation)?;
+        check_module_groups(limits, entry.module_bind_groups)?;
         let bindings = entry
             .bindings
             .into_iter()
@@ -597,6 +608,7 @@ impl ComputePipelineSpec<'_> {
         limits: &wgpu::Limits,
         reflection: &impl StaticComputeEntry,
     ) -> Result<ReflectedComputeEntry, WgpuRenderError> {
+        check_module_groups(limits, reflection.module_bind_groups(self.source)?)?;
         let entry = reflection.entry();
         self.check_entry(
             limits,
@@ -613,6 +625,7 @@ impl ComputePipelineSpec<'_> {
         limits: &wgpu::Limits,
         entry: &crate::shader::ComputeShaderEntry,
     ) -> Result<ReflectedComputeEntry, WgpuRenderError> {
+        check_module_groups(limits, entry.module_bind_groups)?;
         self.check_entry(
             limits,
             &entry.entry_point,
@@ -1562,6 +1575,13 @@ async fn validated_creation<T>(
     }
     gpu.callbacks().check_live()?;
     Ok(value)
+}
+
+fn check_module_groups(limits: &wgpu::Limits, groups: u32) -> Result<(), WgpuRenderError> {
+    if groups > limits.max_bind_groups {
+        return Err(WgpuRenderError::Capacity("compute module bind groups"));
+    }
+    Ok(())
 }
 
 fn core_limits(limits: &wgpu::Limits) -> wgpu::Limits {

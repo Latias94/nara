@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+mod cooked;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComputeShaderStorageAccess {
     ReadOnly,
@@ -119,6 +121,8 @@ pub struct ComputeShaderBinding {
 /// Resources statically used by this entry, sorted by group and binding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ComputeShaderEntry {
+    /// Module-wide group slots, independent of this entry's pipeline layout.
+    pub module_bind_groups: u32,
     pub entry_point: String,
     pub workgroup_size: [u32; 3],
     pub workgroup_storage_bytes: u32,
@@ -137,7 +141,7 @@ struct ComputeShaderData {
 
 impl ComputeShaderAsset {
     fn new(wgsl: String, entries: Vec<ComputeShaderEntry>) -> Result<Self, ComputeShaderError> {
-        wire::validate(&wgsl, &entries)?;
+        cooked::validate(&wgsl, &entries)?;
         let hash = *blake3::hash(wgsl.as_bytes()).as_bytes();
         Ok(Self(Arc::new(ComputeShaderData {
             wgsl,
@@ -175,19 +179,19 @@ impl ComputeShaderAsset {
 
     /// Loads a trusted NCSP product without invoking a shader compiler in any profile.
     pub fn from_cooked(bytes: &[u8]) -> Result<Self, ComputeShaderError> {
-        let (wgsl, entries) = wire::decode(bytes)?;
+        let (wgsl, entries) = cooked::decode(bytes)?;
         Self::new(wgsl.to_owned(), entries)
     }
 
     #[cfg(feature = "shader-reflect")]
     pub fn from_wgsl(wgsl: impl Into<String>) -> Result<Self, ComputeShaderError> {
-        use super::wgsl::{parse_wgsl, validate_wgsl};
+        use super::wgsl::{parse_wgsl, validate_authored};
         let wgsl = wgsl.into();
         if wgsl.len() > super::MAX_SHADER_SOURCE_BYTES {
             return Err(ComputeShaderError::SourceLimit);
         }
         let module = parse_wgsl(&wgsl).map_err(ComputeShaderError::Wgsl)?;
-        let info = validate_wgsl(&module, &wgsl).map_err(ComputeShaderError::Wgsl)?;
+        let info = validate_authored(&module, &wgsl, |_| None).map_err(ComputeShaderError::Wgsl)?;
         Self::from_module(wgsl, &module, &info)
     }
 
@@ -203,7 +207,7 @@ impl ComputeShaderAsset {
             .iter()
             .filter(|e| e.stage == naga::ShaderStage::Compute)
             .count()
-            > wire::MAX_ENTRIES
+            > cooked::MAX_ENTRIES
         {
             return Err(ComputeShaderError::Reflection(
                 "too many compute entry points".into(),
@@ -214,6 +218,7 @@ impl ComputeShaderAsset {
             .into_iter()
             .map(|entry| {
                 Ok(ComputeShaderEntry {
+                    module_bind_groups: entry.module_bind_groups,
                     entry_point: entry.entry_point.to_owned(),
                     workgroup_size: entry.workgroup_size,
                     workgroup_storage_bytes: entry.workgroup_storage_bytes,
@@ -235,7 +240,7 @@ impl ComputeShaderAsset {
 
     #[cfg(feature = "shader-reflect")]
     pub(super) fn encode(&self) -> Result<Vec<u8>, ComputeShaderError> {
-        wire::encode(self.wgsl(), self.entries())
+        cooked::encode(self.wgsl(), self.entries())
     }
 
     #[cfg(feature = "shader-wesl")]
@@ -375,206 +380,4 @@ pub enum ComputeShaderError {
     Cooked(&'static str),
     #[error("load compute shaders from a cooked archive or a project import mount")]
     SourceUnsupported,
-}
-
-// NCSP keeps the bounded base directory and adds a checked, slot-ordered
-// resource stream for modules with handles. Buffer-only directories are complete.
-#[path = "compute"]
-mod wire {
-    use super::{
-        ComputeShaderBindingKind as Abi, ComputeShaderError, ComputeShaderStorageAccess, Format,
-        Sample, View,
-    };
-    use ComputeShaderError::Cooked;
-    use nara_core::wire::ByteReader;
-    mod cooked;
-    #[cfg(feature = "shader-reflect")]
-    pub(super) const MAX_ENTRIES: usize = cooked::MAX_ENTRIES;
-    const MAX: usize = 4 * crate::shader::MAX_SHADER_SOURCE_BYTES;
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum ComputeShaderBindingKind {
-        UniformBuffer { min_size: u32 },
-        StorageBuffer { read_only: bool, min_size: u32 },
-        SampledTexture,
-        StorageTexture(ComputeShaderStorageAccess),
-        Sampler,
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct ComputeShaderBinding {
-        pub group: u32,
-        pub binding: u32,
-        pub kind: ComputeShaderBindingKind,
-    }
-
-    /// Resources statically used by this entry, sorted by group and binding.
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct ComputeShaderEntry {
-        pub entry_point: String,
-        pub workgroup_size: [u32; 3],
-        pub workgroup_storage_bytes: u32,
-        pub bindings: Vec<ComputeShaderBinding>,
-    }
-
-    fn directory(entries: &[super::ComputeShaderEntry]) -> Vec<ComputeShaderEntry> {
-        use ComputeShaderBindingKind as K;
-        entries
-            .iter()
-            .map(|e| ComputeShaderEntry {
-                entry_point: e.entry_point.clone(),
-                workgroup_size: e.workgroup_size,
-                workgroup_storage_bytes: e.workgroup_storage_bytes,
-                bindings: e
-                    .bindings
-                    .iter()
-                    .map(|b| ComputeShaderBinding {
-                        group: b.group,
-                        binding: b.binding,
-                        kind: match b.kind {
-                            Abi::UniformBuffer { min_size } => K::UniformBuffer { min_size },
-                            Abi::StorageBuffer {
-                                min_size,
-                                read_only,
-                            } => K::StorageBuffer {
-                                min_size,
-                                read_only,
-                            },
-                            Abi::SampledTexture { .. } => K::SampledTexture,
-                            Abi::StorageTexture { access, .. } => K::StorageTexture(access),
-                            Abi::Sampler { .. } => K::Sampler,
-                        },
-                    })
-                    .collect(),
-            })
-            .collect()
-    }
-    pub(super) fn validate(
-        source: &str,
-        entries: &[super::ComputeShaderEntry],
-    ) -> Result<(), ComputeShaderError> {
-        cooked::validate(source, &directory(entries))
-    }
-    #[cfg(feature = "shader-reflect")]
-    pub(super) fn encode(
-        source: &str,
-        entries: &[super::ComputeShaderEntry],
-    ) -> Result<Vec<u8>, ComputeShaderError> {
-        let base = cooked::encode(source, &directory(entries))?;
-        let mut handles = entries
-            .iter()
-            .flat_map(|e| &e.bindings)
-            .filter(|b| {
-                !matches!(
-                    b.kind,
-                    Abi::UniformBuffer { .. } | Abi::StorageBuffer { .. }
-                )
-            })
-            .peekable();
-        if handles.peek().is_none() {
-            return Ok(base);
-        }
-        let mut out = nara_core::wire::BoundedByteWriter::new(MAX);
-        out.put_bytes(b"NCSP")?;
-        out.put_u16(2)?;
-        out.put_bytes_u32(&base, MAX)?;
-        for b in handles {
-            out.put_u32(b.group)?;
-            out.put_u32(b.binding)?;
-            match b.kind {
-                Abi::SampledTexture {
-                    view,
-                    sample,
-                    multisampled,
-                } => {
-                    out.put_u8(view as u8)?;
-                    out.put_u8(sample as u8)?;
-                    out.put_bool(multisampled)?;
-                }
-                Abi::StorageTexture { view, format, .. } => {
-                    out.put_u8(view as u8)?;
-                    out.put_u8(format as u8)?;
-                }
-                Abi::Sampler { comparison } => out.put_bool(comparison)?,
-                _ => unreachable!(),
-            }
-        }
-        let digest = blake3::hash(out.as_slice());
-        out.put_bytes(digest.as_bytes())?;
-        Ok(out.into_bytes())
-    }
-    pub(super) fn decode(
-        bytes: &[u8],
-    ) -> Result<(&str, Vec<super::ComputeShaderEntry>), ComputeShaderError> {
-        use ComputeShaderBindingKind as K;
-        if bytes.len() > MAX {
-            return Err(Cooked("oversized envelope"));
-        }
-        let typed = bytes.starts_with(b"NCSP\x02\x00");
-        let (base, mut fields) = if typed {
-            let (body, digest) = bytes
-                .split_last_chunk::<32>()
-                .ok_or(Cooked("missing ABI digest"))?;
-            if blake3::hash(body).as_bytes() != digest {
-                return Err(Cooked("ABI digest mismatch"));
-            }
-            let mut r = ByteReader::new(body);
-            r.expect_header(b"NCSP", 2)?;
-            (r.bytes_u32(MAX)?, r)
-        } else {
-            (bytes, ByteReader::new(&[]))
-        };
-        let (source, entries) = cooked::decode(base)?;
-        let mut result = Vec::with_capacity(entries.len());
-        let mut has_handles = false;
-        for entry in entries {
-            let mut bindings = Vec::with_capacity(entry.bindings.len());
-            for b in entry.bindings {
-                if !matches!(b.kind, K::UniformBuffer { .. } | K::StorageBuffer { .. }) {
-                    has_handles = true;
-                    if (fields.u32()?, fields.u32()?) != (b.group, b.binding) {
-                        return Err(Cooked("resource slot mismatch"));
-                    }
-                }
-                let kind = match b.kind {
-                    K::UniformBuffer { min_size } => Abi::UniformBuffer { min_size },
-                    K::StorageBuffer {
-                        min_size,
-                        read_only,
-                    } => Abi::StorageBuffer {
-                        min_size,
-                        read_only,
-                    },
-                    K::SampledTexture => Abi::SampledTexture {
-                        view: View::decode(fields.u8()?)?,
-                        sample: Sample::decode(fields.u8()?)?,
-                        multisampled: fields.bool()?,
-                    },
-                    K::StorageTexture(access) => Abi::StorageTexture {
-                        view: View::decode(fields.u8()?)?,
-                        format: Format::decode(fields.u8()?)?,
-                        access,
-                    },
-                    K::Sampler => Abi::Sampler {
-                        comparison: fields.bool()?,
-                    },
-                };
-                bindings.push(super::ComputeShaderBinding {
-                    group: b.group,
-                    binding: b.binding,
-                    kind,
-                });
-            }
-            result.push(super::ComputeShaderEntry {
-                entry_point: entry.entry_point,
-                workgroup_size: entry.workgroup_size,
-                workgroup_storage_bytes: entry.workgroup_storage_bytes,
-                bindings,
-            });
-        }
-        fields.finish()?;
-        if typed != has_handles {
-            return Err(Cooked("unexpected resource stream"));
-        }
-        Ok((source, result))
-    }
 }

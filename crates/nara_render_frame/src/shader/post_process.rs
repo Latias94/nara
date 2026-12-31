@@ -298,7 +298,8 @@ fn check_reflection_bounds(
 fn inspect(source: &str) -> Result<ShaderInterface, PostProcessShaderError> {
     check_source_size(source.len())?;
     let module = wgsl::parse_wgsl(source).map_err(PostProcessShaderError::Wgsl)?;
-    let info = wgsl::validate_wgsl(&module, source).map_err(PostProcessShaderError::Wgsl)?;
+    let info =
+        wgsl::validate_authored(&module, source, |_| None).map_err(PostProcessShaderError::Wgsl)?;
     let interface = validate_abi(&module, &info)
         .map_err(|error| PostProcessShaderError::Abi(error.diagnostic(source, |_| None)))?;
     Ok(ShaderInterface {

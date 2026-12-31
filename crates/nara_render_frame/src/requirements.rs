@@ -169,21 +169,24 @@ impl std::fmt::Display for PipelineRequirementViolation {
     }
 }
 
-/// Scan the directive list without pulling a shader compiler into cooked runtimes.
-/// A comment separates tokens, including inside a comma-separated extension list.
-fn enables_f16(source: &str) -> bool {
+fn wgsl_line_break(c: char) -> bool {
+    matches!(
+        c,
+        '\r' | '\n' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
+/// Comments separate tokens, including inside comma-separated extension lists.
+fn wgsl_tokens(source: &str) -> impl Iterator<Item = &str> {
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let mut chars = source.char_indices().peekable();
-    let mut tokens = std::iter::from_fn(|| {
+    std::iter::from_fn(move || {
         while let Some((start, ch)) = chars.next() {
             match ch {
-                c if c.is_whitespace() || c == '\u{feff}' => continue,
+                ' ' | '\t' | '\u{200e}' | '\u{200f}' => continue,
+                c if wgsl_line_break(c) => continue,
                 '/' if chars.next_if(|&(_, c)| c == '/').is_some() => {
-                    chars.find(|&(_, c)| {
-                        matches!(
-                            c,
-                            '\r' | '\n' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}'
-                        )
-                    });
+                    chars.find(|&(_, c)| wgsl_line_break(c));
                 }
                 '/' if chars.next_if(|&(_, c)| c == '*').is_some() => {
                     let mut depth = 1usize;
@@ -217,7 +220,40 @@ fn enables_f16(source: &str) -> bool {
             }
         }
         None
-    });
+    })
+}
+
+/// Buffer-only entry descriptors can lack module metadata. Accept literal groups
+/// directly and require compiler reflection for constant expressions.
+pub fn literal_bind_group_count(source: &str) -> Option<u32> {
+    let mut tokens = wgsl_tokens(source);
+    let mut count = 0;
+    while let Some(token) = tokens.next() {
+        if token != "@" || tokens.next()? != "group" {
+            continue;
+        }
+        if tokens.next()? != "(" {
+            return None;
+        }
+        let literal = tokens.next()?.trim_end_matches(['u', 'i']);
+        let group: u32 = match literal
+            .strip_prefix("0x")
+            .or_else(|| literal.strip_prefix("0X"))
+        {
+            Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+            None => literal.parse().ok()?,
+        };
+        let end = tokens.next()?;
+        if end != ")" && (end != "," || tokens.next()? != ")") {
+            return None;
+        }
+        count = count.max(group.checked_add(1)?);
+    }
+    Some(count)
+}
+
+fn enables_f16(source: &str) -> bool {
+    let mut tokens = wgsl_tokens(source);
     while let Some(directive) = tokens.next() {
         match directive {
             "enable" => {
@@ -301,38 +337,39 @@ impl PipelineRequirements {
         self
     }
 
-    /// Include lowered types even if the original extension directive is unavailable.
+    /// Include lowered types and expressions even when the directive is unavailable.
     #[cfg(feature = "shader-reflect")]
     #[must_use]
     pub fn with_module(mut self, module: &naga::Module) -> Self {
-        self.requires_shader_f16 |= module
-            .types
-            .iter()
-            .any(|(_, ty)| ty.inner.scalar() == Some(naga::Scalar::F16));
+        use naga::{Expression, Literal, Scalar, ScalarKind, TypeInner};
+        let uses_half = |expressions: &naga::Arena<Expression>| {
+            expressions.iter().any(|(_, expr)| {
+                matches!(
+                    expr,
+                    Expression::Literal(Literal::F16(_))
+                        | Expression::As {
+                            kind: ScalarKind::Float,
+                            convert: Some(2),
+                            ..
+                        }
+                )
+            })
+        };
+        self.requires_shader_f16 |= module.types.iter().any(|(_, ty)| match ty.inner {
+            TypeInner::ValuePointer { scalar, .. } | TypeInner::Atomic(scalar) => {
+                scalar == Scalar::F16
+            }
+            _ => ty.inner.scalar() == Some(Scalar::F16),
+        }) || uses_half(&module.global_expressions)
+            || module
+                .functions
+                .iter()
+                .any(|(_, f)| uses_half(&f.expressions))
+            || module
+                .entry_points
+                .iter()
+                .any(|ep| uses_half(&ep.function.expressions));
         self
-    }
-
-    /// Validate authored modules with exactly the extensions covered by admission.
-    #[cfg(feature = "shader-reflect")]
-    pub fn validate_module(
-        &self,
-        module: &naga::Module,
-        source: &str,
-    ) -> Result<naga::valid::ModuleInfo, String> {
-        use naga::valid::{Capabilities, ValidationFlags, Validator};
-        use nara_shader_build::{uniformity, wgsl};
-        if !self.requires_shader_f16 {
-            return wgsl::validate_wgsl(module, source);
-        }
-        let caps = Capabilities::default()
-            | Capabilities::SHADER_FLOAT16_IN_FLOAT32
-            | Capabilities::SHADER_FLOAT16;
-        let info = Validator::new(ValidationFlags::all(), caps)
-            .validate(module)
-            .map_err(|error| wgsl::bounded_diagnostic(format!("{error:#?}")))?;
-        uniformity::validate(module, &info)
-            .map_err(|error| wgsl::bounded_diagnostic(error.to_string()))?;
-        Ok(info)
     }
 
     pub fn check(
@@ -537,6 +574,86 @@ mod tests {
                 "{ty}"
             );
         }
+    }
+
+    #[test]
+    fn pattern_whitespace_separates_directives_but_direction_marks_do_not_end_comments() {
+        for space in [
+            '\t', '\n', '\u{b}', '\u{c}', '\r', ' ', '\u{85}', '\u{200e}', '\u{200f}', '\u{2028}',
+            '\u{2029}',
+        ] {
+            let source = format!("{space}enable{space}f16; var<private> x: f16;");
+            assert!(enables_f16(&source), "{space:?}");
+            #[cfg(feature = "shader-reflect")]
+            naga::front::wgsl::parse_str(&source).unwrap();
+        }
+        for mark in ['\u{200e}', '\u{200f}'] {
+            assert!(!enables_f16(&format!("// hidden{mark}enable f16;")));
+        }
+    }
+
+    #[cfg(feature = "shader-reflect")]
+    #[test]
+    fn half_expressions_are_detected_without_source_or_named_types() {
+        for body in [
+            "fn convert_half(i:u32) -> f32 { let x = f32(f16(i)); return x; }",
+            "@compute @workgroup_size(1) fn run(@builtin(local_invocation_index) i:u32) { let x = f32(f16(i)); }",
+            "struct Inner { x: f16 } struct Outer { y: Inner } var<private> v: Outer;",
+            "fn init() { var a = 1.5h; }",
+            "const x = 1.0h;",
+        ] {
+            let module = naga::front::wgsl::parse_str(&format!("enable f16; {body}")).unwrap();
+            assert!(
+                PipelineRequirements::default()
+                    .with_module(&module)
+                    .requires_shader_f16,
+                "{body}"
+            );
+        }
+    }
+
+    #[cfg(feature = "shader-reflect")]
+    #[test]
+    fn half_pointer_atomic_and_global_literal_do_not_need_a_scalar_type_entry() {
+        use naga::{AddressSpace, Module, Scalar, Span, Type, TypeInner};
+        for inner in [
+            TypeInner::Atomic(Scalar::F16),
+            TypeInner::ValuePointer {
+                size: None,
+                scalar: Scalar::F16,
+                space: AddressSpace::Function,
+            },
+        ] {
+            let mut module = Module::default();
+            module
+                .types
+                .insert(Type { name: None, inner }, Span::UNDEFINED);
+            assert!(
+                PipelineRequirements::default()
+                    .with_module(&module)
+                    .requires_shader_f16
+            );
+        }
+        let parsed = naga::front::wgsl::parse_str("enable f16; const HALF = 1.0h;").unwrap();
+        let module = Module {
+            global_expressions: parsed.global_expressions,
+            ..Default::default()
+        };
+        assert!(
+            PipelineRequirements::default()
+                .with_module(&module)
+                .requires_shader_f16
+        );
+    }
+
+    #[test]
+    fn literal_groups_ignore_comments_and_require_metadata_for_expressions() {
+        assert_eq!(
+            literal_bind_group_count("/* @group(9) */ @group(0x7u) @binding(1)"),
+            Some(8)
+        );
+        assert_eq!(literal_bind_group_count("@group(BASE + 1)"), None);
+        assert_eq!(literal_bind_group_count("@group(4294967295u)"), None);
     }
 
     #[test]

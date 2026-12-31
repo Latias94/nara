@@ -459,15 +459,26 @@ impl WinitSession {
                     app.record_primary_failure(error);
                     app.begin_shutdown_transition(Instant::now());
                 }
+                if event_loop.activity_destroyed() {
+                    return app.handle_pump_exit(0, true);
+                }
                 return false;
             }
-            let timeout = app.prepare_native_pump(event_loop.resumed, first_native_pump, max_wait);
+            let timeout = app.prepare_native_pump(
+                event_loop.resumed,
+                first_native_pump,
+                max_wait,
+                event_loop.frames_active(),
+            );
             if let Err(error) = app.replay_memory_warnings(&mut event_loop.handoff_warnings) {
                 app.record_primary_failure(error);
                 app.begin_shutdown_transition(Instant::now());
                 return false;
             }
             let status = event_loop.pump(timeout, app);
+            if let PumpStatus::Exit(code) = status {
+                return app.handle_pump_exit(code, event_loop.activity_destroyed());
+            }
             if !app.boundary_serviced {
                 let now = Instant::now();
                 let directive = if app.shutdown.is_started() {
@@ -487,15 +498,6 @@ impl WinitSession {
                         .set_control_flow(ControlFlow::WaitUntil(wake)),
                     EventLoopDirective::None | EventLoopDirective::Exit => {}
                 }
-            }
-            if let PumpStatus::Exit(code) = status
-                && app.shutdown != WinitShutdownState::Complete
-            {
-                app.record_primary_failure(AppRunError::runner(format!(
-                    "winit event pump exited before controlled retirement (code {code})"
-                )));
-                app.begin_shutdown_transition(Instant::now());
-                return true;
             }
             return false;
         }
@@ -523,6 +525,14 @@ impl WinitSession {
             return Err(Box::new(self));
         };
         let result = app.failure().map_or(Ok(app.exit), Err);
+        #[cfg(not(target_os = "ios"))]
+        if self
+            .event_loop
+            .as_ref()
+            .is_some_and(WinitEventLoop::activity_destroyed)
+        {
+            self.event_loop = None;
+        }
         #[cfg(not(target_os = "ios"))]
         if let Some(event_loop) = self.event_loop.as_mut() {
             event_loop.needs_drain = true;
@@ -567,11 +577,30 @@ impl WinitApp {
     }
 
     #[cfg(any(test, not(target_os = "ios")))]
+    pub(super) fn handle_pump_exit(&mut self, code: i32, activity_destroyed: bool) -> bool {
+        if code != 0 || (!activity_destroyed && self.shutdown != WinitShutdownState::Complete) {
+            self.record_primary_failure(AppRunError::runner(format!(
+                "winit event pump exited before controlled retirement (code {code})"
+            )));
+        }
+        if activity_destroyed {
+            // No further callback can service asynchronous retirement on a destroyed Activity.
+            self.event_proxy = None;
+            self.destroy_on_release = true;
+            self.finish_os_shutdown();
+        } else {
+            self.begin_shutdown_transition(Instant::now());
+        }
+        self.shutdown != WinitShutdownState::Complete
+    }
+
+    #[cfg(any(test, not(target_os = "ios")))]
     pub(super) fn prepare_native_pump(
         &mut self,
         resumed: bool,
         first_native_pump: bool,
         max_wait: Option<Duration>,
+        frames_active: bool,
     ) -> Option<Duration> {
         // Draining a reused loop can consume the first poll. Request a frame when the
         // new session attaches to the resumed loop so its first native pump can run.
@@ -579,7 +608,11 @@ impl WinitApp {
             self.set_native_resumed(resumed);
         }
         self.boundary_serviced = false;
-        if first_native_pump {
+        // The Android window can outlive onPause. Only a caller's explicit bound or
+        // retirement work may wake a parked Activity, never frame demand or Poll.
+        if !frames_active && !self.shutdown.is_started() {
+            max_wait
+        } else if first_native_pump {
             Some(Duration::ZERO)
         } else {
             bounded_pump_timeout(self.pump_timeout(Instant::now()), max_wait)
