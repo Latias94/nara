@@ -496,6 +496,8 @@ impl RenderFeature3d for GpuParticles {
                 ));
             }
         }
+        self.demand
+            .sort_unstable_by_key(|(entity, _, _)| (entity.index(), entity.to_bits()));
     }
     fn extract_inspected(&mut self, world: &World, frames: &[&RenderFramePacket]) {
         self.extract(world, frames);
@@ -568,6 +570,8 @@ impl RenderFeature3d for GpuParticles {
                 })
             },
         ));
+        self.emitters
+            .sort_unstable_by_key(|emitter| (emitter.entity.index(), emitter.entity.to_bits()));
         self.demand.clear();
         self.demand.extend(
             self.emitters
