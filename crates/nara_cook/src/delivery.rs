@@ -34,6 +34,8 @@ pub use freshness::import_bake_model;
 pub use inspection::{PackInspectionError, inspect_manifest_metadata, inspect_pack_metadata};
 pub use nara_asset::cook::{ImportCacheStats, SharedDdcConfig, SharedDdcMode};
 pub use segments::with_cook_snapshot;
+#[cfg(feature = "web-export")]
+pub use segments::{WebSegmentBudgetError, WebSegmentLimit};
 
 pub use archive_io::{
     BakeArchive, open_bake_archive, open_project_archive, open_project_archive_interruptible,

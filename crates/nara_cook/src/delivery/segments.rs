@@ -42,8 +42,8 @@ mod cleanup;
 use cleanup::{PendingPacks, prune_packs};
 #[cfg(feature = "web-export")]
 mod web_budget;
-#[cfg(all(test, feature = "web-export"))]
-use web_budget::WebSegmentLimit;
+#[cfg(feature = "web-export")]
+pub use web_budget::{WebSegmentBudgetError, WebSegmentLimit};
 #[cfg(feature = "web-export")]
 use web_budget::{validate_web_input, validate_web_segments};
 

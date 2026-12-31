@@ -180,13 +180,23 @@ impl MapImportSemanticConfig {
     /// Layer-scoped rules take precedence over global rules.
     #[must_use]
     pub fn match_rule(&self, layer_name: &str, item_type: &str) -> Option<&MapSemanticRule> {
-        self.rules
+        self.match_rule_in_layers(&[layer_name], item_type)
+    }
+
+    pub(super) fn match_rule_in_layers(
+        &self,
+        layers: &[&str],
+        item_type: &str,
+    ) -> Option<&MapSemanticRule> {
+        layers
             .iter()
-            .find(|rule| rule.layer.as_deref() == Some(layer_name) && rule.match_type == item_type)
-            .or_else(|| {
+            .copied()
+            .map(Some)
+            .chain([None])
+            .find_map(|layer| {
                 self.rules
                     .iter()
-                    .find(|rule| rule.layer.is_none() && rule.match_type == item_type)
+                    .find(|rule| rule.layer.as_deref() == layer && rule.match_type == item_type)
             })
     }
 }
