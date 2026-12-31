@@ -1401,3 +1401,282 @@ fn alpha_picking_samples_streamable_sprite_tail_quadrants_with_zero_provider_cal
     );
     assert_eq!(provider.0.load(Ordering::Relaxed), 0);
 }
+
+#[test]
+fn projected_tile_picks_use_signed_storage_and_projected_sort_centers() {
+    use nara_asset::{TileCoord, TileGridProjection2d as P, TileStaggerIndex};
+    for projection in [
+        P::Orthogonal,
+        P::IsometricDiamond,
+        P::HexPointy {
+            stagger_index: TileStaggerIndex::Odd,
+            hex_side_length: 5.,
+        },
+        P::HexFlat {
+            stagger_index: TileStaggerIndex::Even,
+            hex_side_length: 8.,
+        },
+    ] {
+        let size = Vec2::new(16., 10.);
+        let layer = PickTileLayer2d::new(size, 3, 2, 1, vec![0, 1, 0, 1, 0, 1])
+            .with_origin(-2, -1)
+            .with_projection(projection)
+            .with_y_sort_anchor(Vec2::Y);
+        for y in -1..=0 {
+            for x in -2..=0 {
+                let center = projection.cell_center_local(TileCoord::new(x, y), size);
+                let hit = |skip| {
+                    layer.hit_order(
+                        &GlobalTransform::default(),
+                        center + Vec2::splat(0.25),
+                        None,
+                        skip,
+                        (Default::default(), 0.),
+                    )
+                };
+                assert_eq!(hit(true).is_some(), (x + y) % 2 == 0);
+                assert_eq!(hit(false).unwrap().sort_y, center.y + 1.);
+            }
+        }
+        let outside = projection.cell_center_local(TileCoord::new(1, -1), size);
+        assert!(
+            layer
+                .hit_order(
+                    &GlobalTransform::default(),
+                    outside,
+                    None,
+                    false,
+                    (Default::default(), 0.)
+                )
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn projected_default_order_uses_local_y_until_explicitly_overridden() {
+    use TileGridProjection2d as P;
+    use nara_asset::{TileCoord, TileStaggerAxis, TileStaggerIndex};
+    let stagger_index = TileStaggerIndex::Odd;
+    let translation = Vec2::new(5., 30.);
+    let global = GlobalTransform::from(Transform::from_xyz(5., 30., 0.));
+    for projection in [
+        P::Orthogonal,
+        P::IsometricDiamond,
+        P::IsometricStaggered {
+            axis: TileStaggerAxis::Y,
+            index: stagger_index,
+        },
+        P::HexPointy {
+            stagger_index,
+            hex_side_length: 5.,
+        },
+        P::HexFlat {
+            stagger_index,
+            hex_side_length: 8.,
+        },
+    ] {
+        let size = Vec2::new(16., 10.);
+        let layer = PickTileLayer2d::new(size, 3, 3, 1, vec![1; 9]).with_projection(projection);
+        let center = projection.cell_center_local(TileCoord::new(1, 2), size);
+        let hit = |layer: &PickTileLayer2d, y_sort_offset| {
+            layer
+                .hit_order(
+                    &global,
+                    center + translation,
+                    None,
+                    true,
+                    (
+                        GlobalRenderOrder2d {
+                            y_sort_offset,
+                            ..Default::default()
+                        },
+                        7.,
+                    ),
+                )
+                .unwrap()
+                .sort_y
+        };
+        assert_eq!(
+            hit(&layer, None),
+            if projection == P::Orthogonal {
+                0.
+            } else {
+                center.y
+            }
+        );
+        assert_eq!(hit(&layer, Some(3.)), 40.);
+        let anchored = layer.with_y_sort_anchor(Vec2::Y);
+        assert_eq!(hit(&anchored, None), center.y + 38.);
+        assert_eq!(hit(&anchored, Some(3.)), 40.);
+    }
+}
+
+#[test]
+fn tilemap_log_sync_handles_idle_edits_rewind_replacement_and_detachment() {
+    use nara_asset::tilemap::{LogicalTile, TileIndex, TilemapMutationLog};
+    use nara_ecs::DetectChanges;
+    let paint = |log: &TilemapMutationLog, x, occupied: bool| {
+        log.snapshot().set_logical_cell(
+            (x, 0),
+            occupied.then_some(LogicalTile::Manual {
+                tile: TileIndex(0),
+                transform: Default::default(),
+                color: nara_core::Color::WHITE,
+            }),
+            Default::default(),
+        );
+    };
+    let log = TilemapMutationLog::new(Vec2::ONE);
+    paint(&log, -2, true);
+    let saved = log.checkpoint();
+    assert!(PickTileLayer2d::from_tilemap_layer(&log, 1).is_none());
+    let mut app = App::new();
+    app.add_plugins((SpatialPlugin, InputPlugin, RayPick2dPlugin))
+        .unwrap();
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            Transform::IDENTITY,
+            log.clone(),
+            PickTilemapLayer2d::default(),
+        ))
+        .id();
+    let tick = Duration::from_millis(16);
+    let changed = |app: &App| {
+        app.world()
+            .entity(entity)
+            .get_ref::<PickTileLayer2d>()
+            .unwrap()
+            .last_changed()
+    };
+    let pick =
+        |app: &App, x: f32| pick_2d(app.world(), Vec2::new(x + 0.5, 0.5), RenderLayers::DEFAULT);
+    app.step_fixed(tick).unwrap();
+    assert_eq!(pick(&app, -2.), Some(entity));
+    let before = changed(&app);
+    app.step_fixed(tick).unwrap();
+    assert_eq!(changed(&app), before);
+    paint(&log, 0, true);
+    app.step_fixed(tick).unwrap();
+    assert_eq!(
+        app.world().get::<PickTileLayer2d>(entity).unwrap().cells,
+        [1, 0, 1]
+    );
+    assert_eq!(pick(&app, -1.), None);
+    assert_eq!(pick(&app, 0.), Some(entity));
+    log.restore(&saved);
+    paint(&log, -2, false);
+    app.step_fixed(tick).unwrap();
+    assert_eq!(pick(&app, -2.), None);
+    assert_eq!(pick(&app, 0.), None);
+    let replacement = TilemapMutationLog::new(Vec2::ONE);
+    paint(&replacement, 2, true);
+    paint(&replacement, -2_000_000, true);
+    app.world_mut()
+        .unwrap()
+        .entity_mut(entity)
+        .insert(replacement);
+    app.step_fixed(tick).unwrap();
+    assert!(
+        app.world()
+            .get::<PickTileLayer2d>(entity)
+            .unwrap()
+            .cells
+            .is_empty()
+    );
+    assert_eq!(pick(&app, 2.), Some(entity));
+    assert_eq!(pick(&app, 1.), None);
+    app.world_mut()
+        .unwrap()
+        .entity_mut(entity)
+        .remove::<TilemapMutationLog>();
+    app.step_fixed(tick).unwrap();
+    assert!(app.world().get::<PickTileLayer2d>(entity).is_none());
+}
+
+#[test]
+fn tilemap_plane_indices_include_negative_z_and_dual_grid_offsets() {
+    use nara_asset::tilemap::{
+        LogicalTile, TileAtlasLayout, TileAutoLayerDef, TileAutotileRule, TileGridTopology,
+        TileIndex, TileRuleCandidate, TileSetAsset, TileTerrain, TileTerrainId, TilemapMutationLog,
+        TilemapTerrainConfig,
+    };
+    use std::sync::Arc;
+    let tileset = TileSetAsset {
+        image: "0193a100-1111-7000-8000-000000000001".parse().unwrap(),
+        maps: Default::default(),
+        layout: TileAtlasLayout::grid(Vec2::ONE, 1, 1),
+        sampler: Default::default(),
+        tiles: vec![Default::default()],
+        animations: vec![],
+        terrains: vec![TileTerrain {
+            name: "land".into(),
+            default_tile: TileIndex(0),
+            group_mask: Default::default(),
+            collision: Default::default(),
+        }],
+        auto_layers: vec![
+            TileAutoLayerDef {
+                id: 0,
+                name: "floor".into(),
+                topology: TileGridTopology::Standard,
+                z_order_offset: -1,
+            },
+            TileAutoLayerDef {
+                id: 1,
+                name: "corners".into(),
+                topology: TileGridTopology::DualGrid,
+                z_order_offset: 1,
+            },
+        ],
+        rules: vec![TileAutotileRule {
+            layer: 1,
+            chance: 10_000,
+            symmetry: Default::default(),
+            extra_neighbors: vec![],
+            dual_corners: Some([Default::default(); 4]),
+            terrain: TileTerrainId(0),
+            priority: 0,
+            neighbors: Default::default(),
+            candidates: vec![TileRuleCandidate {
+                transform: Default::default(),
+                tile: TileIndex(0),
+                weight: 1,
+            }],
+        }],
+    };
+    let log = TilemapMutationLog::new(Vec2::ONE);
+    log.snapshot().terrain = Some(Arc::new(TilemapTerrainConfig {
+        lookup: Arc::new(tileset.rule_lookup().unwrap().into_owned()),
+        layers: tileset.auto_layers.into(),
+        seed: 0,
+        bounds: None,
+    }));
+    log.snapshot().set_logical_cell(
+        (0, 0),
+        Some(LogicalTile::Terrain {
+            id: TileTerrainId(0),
+            group_mask: Default::default(),
+            color: nara_core::Color::WHITE,
+        }),
+        Default::default(),
+    );
+    let hit = |index, position| {
+        PickTileLayer2d::from_tilemap_layer(&log, index)
+            .unwrap()
+            .hit_order(
+                &GlobalTransform::default(),
+                Vec2::splat(position),
+                None,
+                true,
+                (Default::default(), 0.),
+            )
+            .is_some()
+    };
+    assert!(hit(0, 0.5));
+    assert!(!hit(1, 0.5));
+    assert!(hit(2, 1.25));
+    assert!(!hit(2, -0.75));
+}

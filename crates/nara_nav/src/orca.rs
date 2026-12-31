@@ -1,3 +1,8 @@
+#[cfg(feature = "2d")]
+mod grid;
+#[cfg(feature = "2d")]
+pub use grid::{GridCrowd2d, grid_wall_to_avoid};
+
 #[cfg(feature = "3d")]
 use std::ops::ControlFlow;
 

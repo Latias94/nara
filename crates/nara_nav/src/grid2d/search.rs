@@ -1,12 +1,16 @@
 use super::{GlobalGridCell, GridCell, GridNav2d, PartitionedGridPath2d};
 use hodox_grid::{
-    AreaMaskRule, ChunkedGrid, GridError, GridFilter, GridScratch, GridTopology, PathStats,
+    CellAccess, ChunkedGrid, GridError, GridFilter, GridRule, GridScratch, GridTopology, PathStats,
     SearchOptions,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GridPathOptions {
+    /// Disable diagonals on Square8 with a shared Square4 view. After a write
+    /// the first such query builds a page directory, even with caller buffers.
     pub diagonal: bool,
+    /// Square side in cells (1..=8). Zero means one. Hexes support one cell.
+    pub footprint: u8,
     pub area_mask: u32,
     /// Maximum number of non-goal nodes taken from the frontier for expansion.
     pub max_expansions: usize,
@@ -18,6 +22,7 @@ impl Default for GridPathOptions {
     fn default() -> Self {
         Self {
             diagonal: true,
+            footprint: 1,
             area_mask: u32::MAX,
             max_expansions: usize::MAX,
             smooth: false,
@@ -33,6 +38,18 @@ pub struct GridPath2d {
     pub expansions: usize,
 }
 
+// A surcharge cannot reproduce Square4's Manhattan heuristic and expansion budget.
+// Build the shared-page directory on the first cardinal query after a write.
+pub(super) fn search_grid<'a>(
+    grid: &'a ChunkedGrid,
+    cache: &'a std::sync::OnceLock<ChunkedGrid>,
+    options: GridPathOptions,
+) -> &'a ChunkedGrid {
+    if options.diagonal || !matches!(grid.topology(), GridTopology::Square8 { .. }) {
+        return grid;
+    }
+    cache.get_or_init(|| cardinal_view(grid))
+}
 pub(super) fn cardinal_view(grid: &ChunkedGrid) -> ChunkedGrid {
     let mut view = ChunkedGrid::new(GridTopology::Square4, grid.chunk_size()).expect("valid side");
     for (&key, page) in grid.resident_chunks() {
@@ -60,9 +77,38 @@ impl GridPathOptions {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Search {
+pub(super) enum Search<'a> {
     Astar,
+    Rule(&'a dyn GridRule),
     Jps,
+}
+
+struct PathRule<'a>(GridPathOptions, Search<'a>);
+impl GridRule for PathRule<'_> {
+    fn filter(&self) -> GridFilter {
+        let mut f = match self.1 {
+            Search::Rule(rule) => rule.filter(),
+            _ => GridFilter::default(),
+        };
+        f.area_mask &= self.0.area_mask;
+        f.footprint = f.footprint.max(self.0.footprint).max(1);
+        f
+    }
+    fn access(&self, grid: &ChunkedGrid, c: GlobalGridCell) -> CellAccess {
+        match self.1 {
+            Search::Rule(rule) => rule.access(grid, c),
+            _ => CellAccess::Passable,
+        }
+    }
+    fn extra_cost(&self, grid: &ChunkedGrid, a: GlobalGridCell, b: GlobalGridCell) -> u64 {
+        match self.1 {
+            Search::Rule(rule) => rule.extra_cost(grid, a, b),
+            _ => 0,
+        }
+    }
+    fn is_uniform_default(&self) -> bool {
+        !matches!(self.1, Search::Rule(_))
+    }
 }
 
 const RETAINED_NODES: usize = 4096;
@@ -70,7 +116,7 @@ thread_local! {
     static WORK: std::cell::RefCell<(usize, GridScratch)> = std::cell::RefCell::new((256, GridScratch::with_capacity(256)));
 }
 
-impl Search {
+impl Search<'_> {
     pub(super) fn path(
         self,
         grid: &ChunkedGrid,
@@ -78,22 +124,16 @@ impl Search {
         goal: GlobalGridCell,
         options: GridPathOptions,
     ) -> Option<PartitionedGridPath2d> {
-        if options.max_expansions == 0 {
-            return (start == goal && grid.get_cell(start)?.is_passable(options.area_mask)).then(
-                || PartitionedGridPath2d {
-                    cells: vec![start],
-                    total_cost: 0,
-                    expansions: 0,
-                },
-            );
+        if options.max_expansions == 0 && start != goal {
+            return None;
         }
         let find = match self {
-            Self::Astar => ChunkedGrid::find_path_astar,
+            Self::Astar | Self::Rule(_) => ChunkedGrid::find_path_astar,
             Self::Jps => ChunkedGrid::find_path_jps,
         };
         // Size for short local paths first. A distant resident region must not
         // force the allocation of its entire search space on every query.
-        let rule = AreaMaskRule(filter(options.area_mask));
+        let rule = PathRule(options, self);
         let path = WORK.with_borrow_mut(|(capacity, scratch)| {
             let mut temporary;
             let mut active = &mut *scratch;
@@ -125,13 +165,29 @@ impl Search {
 
 impl GridNav2d {
     fn search_grid(&self, options: GridPathOptions) -> &ChunkedGrid {
-        if options.diagonal {
-            &self.grid
-        } else {
-            &self.cardinal
-        }
+        search_grid(&self.grid, &self.cardinal, options)
     }
-
+    /// Intersect area masks and use the larger of the two footprints.
+    pub fn find_path_astar_with_rule(
+        &self,
+        start: GridCell,
+        goal: GridCell,
+        options: GridPathOptions,
+        rule: &dyn GridRule,
+    ) -> Option<GridPath2d> {
+        self.path(start, goal, options, Search::Rule(rule))
+    }
+    pub fn find_path_astar_with_rule_into(
+        &self,
+        start: GridCell,
+        goal: GridCell,
+        options: GridPathOptions,
+        rule: &dyn GridRule,
+        scratch: &mut GridScratch,
+        out: &mut Vec<GridCell>,
+    ) -> Result<Option<PathStats>, GridError> {
+        self.path_into(start, goal, options, scratch, out, Search::Rule(rule))
+    }
     pub fn find_path_astar(
         &self,
         start: GridCell,
@@ -153,7 +209,7 @@ impl GridNav2d {
         start: GridCell,
         goal: GridCell,
         options: GridPathOptions,
-        search: Search,
+        search: Search<'_>,
     ) -> Option<GridPath2d> {
         if !self.layout.contains(start) || !self.layout.contains(goal) {
             return None;
@@ -201,7 +257,7 @@ impl GridNav2d {
         options: GridPathOptions,
         scratch: &mut GridScratch,
         out: &mut Vec<GridCell>,
-        search: Search,
+        search: Search<'_>,
     ) -> Result<Option<PathStats>, GridError> {
         out.clear();
         if !self.layout.contains(start) || !self.layout.contains(goal) {
@@ -228,7 +284,7 @@ impl GridNav2d {
         result
     }
 }
-impl Search {
+impl Search<'_> {
     pub(super) fn path_into(
         self,
         grid: &ChunkedGrid,
@@ -239,33 +295,25 @@ impl Search {
         out: &mut Vec<GlobalGridCell>,
     ) -> Result<Option<PathStats>, GridError> {
         out.clear();
-        if options.max_expansions == 0 {
-            if start != goal
-                || !grid
-                    .get_cell(start)
-                    .is_some_and(|v| v.is_passable(options.area_mask))
-            {
-                return Err(GridError::InvalidBudget);
-            }
-            if out.capacity() == 0 {
-                return Err(GridError::ScratchTooSmall);
-            }
-            out.push(start);
-            return Ok(Some(PathStats::default()));
+        if options.max_expansions == 0 && start != goal {
+            return Err(GridError::InvalidBudget);
         }
         let find = match self {
-            Self::Astar => ChunkedGrid::find_path_astar_into,
+            Self::Astar | Self::Rule(_) => ChunkedGrid::find_path_astar_into,
             Self::Jps => ChunkedGrid::find_path_jps_into,
         };
         let result = find(
             grid,
             start,
             goal,
-            &AreaMaskRule(filter(options.area_mask)),
+            &PathRule(options, self),
             options.options(),
             scratch,
             out,
         );
+        if options.max_expansions == 0 && matches!(result, Ok(None)) {
+            return Err(GridError::InvalidBudget);
+        }
         if result.is_err() {
             out.clear();
         }

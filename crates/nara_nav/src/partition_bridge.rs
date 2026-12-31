@@ -370,39 +370,89 @@ fn drive<B: Bridge>(world: &mut World) {
 }
 
 #[cfg(feature = "2d")]
-fn chunk_product(grid: &GridNav2d, origin: glam::Vec2) -> Result<hodox::NavTile2d, String> {
-    use hodox::{
-        identity::{AgentProfile, WallClearanceConvention},
-        verim::DVec2,
+fn chunk_product(
+    grid: &GridNav2d,
+    coord: hodox::identity::TileCoord,
+    origin: hodox::verim::DVec2,
+) -> Result<hodox_cook::TileBakeResult2d, String> {
+    use hodox::identity::{AgentProfile, WallClearanceConvention};
+    use hodox_cook::{TileGridSpec, TilemapMeshMode};
+    let profile = AgentProfile::humanoid_default();
+    let clearance = WallClearanceConvention::ErodedAgentCenter;
+    let mode = TilemapMeshMode::GreedyRectMerged;
+    let hodox_grid::GridProjection::Orthogonal { cell_size, .. } = grid.projection() else {
+        return Err("partition tiles require orthogonal cells".into());
     };
-    let width = grid.width();
-    let height = grid.height();
-    let mut vertices = Vec::new();
-    let mut triangles = Vec::new();
-    let mut areas = Vec::new();
-    for y in 0..=height {
-        for x in 0..=width {
-            vertices.push(
-                DVec2::new(origin.x.into(), origin.y.into())
-                    + DVec2::new(x.into(), y.into()) * f64::from(grid.cell_size()),
-            );
-            if x < width && y < height {
-                let a = y * (width + 1) + x;
-                let b = a + width + 1;
-                triangles.extend([[a, a + 1, b + 1], [a, b + 1, b]]);
-                let blocked = !grid.is_walkable(crate::GridCell::new(x, y), u32::MAX);
-                areas.extend([hodox::filter::NavAreaId::new(u8::from(blocked)).unwrap(); 2]);
-            }
-        }
+    let w = f64::from(grid.width());
+    let h = f64::from(grid.height());
+    if w * cell_size.x == h * cell_size.y {
+        let spec = TileGridSpec::new(origin.to_array(), w * cell_size.x);
+        return grid
+            .compile_nav_tile(u32::MAX, coord, spec, mode, profile, clearance)
+            .map_err(|e| e.to_string());
     }
-    hodox::NavTile2d::new(
+    // Hodox tiles are square. For rectangular chunks cook on an integer
+    // lattice with the same cell slots. Reconcile witnesses in that lattice
+    // and apply the same affine transform to both runtime seam endpoints.
+    let map = grid
+        .area_map(u32::MAX, profile, clearance)
+        .map_err(|e| e.to_string())?;
+    let chunk = hodox_cook::TilemapChunk2d {
+        coord,
+        width: map.width,
+        height: map.height,
+        cell_size: [h, w],
+        layer_id: 0,
+        cells: map.cells,
+        area_costs: map.area_costs,
+        profile,
+        wall_clearance: clearance,
+    };
+    hodox_cook::compile_tilemap_2d_tile(&chunk, TileGridSpec::origin_zero(w * h), mode)
+        .map_err(|e| format!("{e:?}"))
+}
+
+#[cfg(feature = "2d")]
+fn owned_tile(
+    product: &hodox_cook::TileBakeResult2d,
+    grid: &GridNav2d,
+    origin: hodox::verim::DVec2,
+    owner: hodox::TileOwner,
+) -> Result<Option<hodox::TilePackage2d>, String> {
+    let Some(tile) = &product.tile else {
+        return Ok(None);
+    };
+    let hodox_grid::GridProjection::Orthogonal { cell_size, .. } = grid.projection() else {
+        return Err("partition tiles require orthogonal cells".into());
+    };
+    let w = f64::from(grid.width());
+    let h = f64::from(grid.height());
+    let vertices: Vec<_> = tile
+        .vertices
+        .iter()
+        .map(|&[x, y]| {
+            if w * cell_size.x == h * cell_size.y {
+                hodox::verim::DVec2::new(x, y)
+            } else {
+                hodox::verim::DVec2::new(
+                    origin.x + (x / h) * cell_size.x,
+                    origin.y + (y / w) * cell_size.y,
+                )
+            }
+        })
+        .collect();
+    let nav = hodox::NavTile2d::new_with_costs(
         vertices,
-        triangles,
-        areas,
-        AgentProfile::humanoid_default(),
-        WallClearanceConvention::ErodedAgentCenter,
+        tile.triangles.clone(),
+        tile.areas.clone(),
+        tile.area_costs,
+        product.profile,
+        product.wall_clearance,
     )
-    .map_err(|e| format!("{e:?}"))
+    .map_err(|e| format!("{e:?}"))?
+    .with_surface_ids(Some(tile.sheets.clone()), Some(tile.logical_faces.clone()))
+    .map_err(|e| format!("{e:?}"))?;
+    Ok(Some(hodox::TilePackage2d::from(nav).with_owner(owner)))
 }
 
 // ---------------------------------------------------------------------------
@@ -475,6 +525,8 @@ impl PartitionNav2dProvider {
 #[derive(Default, Resource)]
 pub struct PartitionNav2dBridgeState {
     activations: Activations<NavChunkCoord2d>,
+    products: BTreeMap<NavChunkCoord2d, hodox_cook::TileBakeResult2d>,
+    pending_product: Option<hodox_cook::TileBakeResult2d>,
     runtime: crate::runtime::Runtime<hodox::verim::DVec2>,
 }
 
@@ -483,7 +535,7 @@ impl PartitionNav2dBridgeState {
     pub fn publications(&self) -> &std::collections::VecDeque<crate::NavPublication> {
         &self.runtime.history.log
     }
-    /// The committed grid products. Area zero denotes an open cell.
+    /// Committed walkable products. Fully blocked residents have no surface.
     pub fn view(&self) -> hodox::NavView2d {
         self.runtime.world.view()
     }
@@ -601,45 +653,87 @@ impl Bridge for PartitionNav2dBridgeState {
                     None
                 };
                 let nav = world.resource::<PartitionedGridNav2d>();
-                let origin = nav.chunk_origin_world(coord);
+
                 let grid = match grid {
                     Some(grid) => grid,
-                    None if provider.auto_mount_open_chunks => GridNav2d::new(
+                    None if provider.auto_mount_open_chunks => GridNav2d::with_projection(
                         nav.chunk_width(),
                         nav.chunk_height(),
-                        nav.cell_size(),
-                        origin,
+                        nav.topology(),
+                        nav.chunk_projection(coord),
                     )
                     .map_err(|e| e.to_string())?,
                     None => return Ok(None),
                 };
                 nav.validate_mount(coord, &grid)
                     .map_err(|e| e.to_string())?;
-                let tile = chunk_product(&grid, origin)?;
                 let id = hodox::identity::TileCoord(coord.x, coord.y);
-                Ok(Some((coord, grid, id, tile)))
+                let hodox_grid::GridProjection::Orthogonal { origin, .. } = nav.projection() else {
+                    return Err("partition tiles require orthogonal cells".into());
+                };
+                let product = chunk_product(&grid, id, origin)?;
+                let package = owned_tile(&product, &grid, origin, owner)?;
+                Ok(Some((coord, grid, product, package)))
             },
         )?;
         let mut tx = self.runtime.tx();
+        let mut retiring = BTreeSet::new();
         for (coord, previous) in old {
             if prepared.as_ref().is_none_or(|p| p.0 != coord) {
-                tx.retire_tile(hodox::identity::TileCoord(coord.x, coord.y), previous);
+                retiring.insert(coord);
+                if self.products.get(&coord).is_some_and(|p| p.tile.is_some()) {
+                    tx.retire_tile(hodox::identity::TileCoord(coord.x, coord.y), previous);
+                }
             }
         }
         let mut coords = BTreeSet::new();
         let mut staged = None;
-        if let Some((coord, grid, id, tile)) = prepared {
+        let mut mounted = None;
+        let mut pending = None;
+        if let Some((coord, grid, product, package)) = prepared {
             coords.insert(coord);
-            tx.mount_tile(id, hodox::TilePackage2d::from(tile).with_owner(owner));
+            let id = product.coord;
+            if let Some(package) = package {
+                tx.mount_tile(id, package);
+                mounted = Some(id);
+                // Reconciliation accepts a contiguous slice of owned bakes.
+                // Lend it the neighbors without cloning their geometry, then
+                // restore the directory before propagating any seam error.
+                let mut neighborhood = Vec::with_capacity(5);
+                neighborhood.push(product);
+                for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                    let (Some(x), Some(y)) = (coord.x.checked_add(dx), coord.y.checked_add(dy))
+                    else {
+                        continue;
+                    };
+                    let neighbor = NavChunkCoord2d::new(x, y);
+                    if !retiring.contains(&neighbor)
+                        && let Some(p) = self.products.remove(&neighbor)
+                    {
+                        neighborhood.push(p);
+                    }
+                }
+                let seams = hodox_cook::reconcile_tilemap_seams_2d(&neighborhood);
+                for neighbor in neighborhood.drain(1..) {
+                    self.products.insert(
+                        NavChunkCoord2d::new(neighbor.coord.0, neighbor.coord.1),
+                        neighbor,
+                    );
+                }
+                for seam in seams.map_err(|e| format!("{e:?}"))?.values() {
+                    tx.register_seam(seam.to_binding());
+                }
+                pending = neighborhood.pop();
+            } else {
+                tx.unmount_tile(id);
+                pending = Some(product);
+            }
             staged = Some((coord, grid));
         }
         self.runtime
-            .stage(
-                tx,
-                coords.iter().map(|c| hodox::identity::TileCoord(c.x, c.y)),
-                owner,
-            )
+            .stage(tx, mounted.into_iter(), owner)
             .map_err(|e| format!("{e:?}"))?;
+        self.pending_product = pending;
         world.resource_mut::<PartitionedGridNav2d>().staged = staged;
         Ok(coords)
     }
@@ -661,13 +755,17 @@ impl Bridge for PartitionNav2dBridgeState {
             return false;
         }
         let staged = nav.staged.take();
+        let product = self.pending_product.take();
         if accept {
             if let Some((prior, old)) = self.activations.ledger.regions.get(&k.region) {
                 for &coord in old.difference(coords) {
+                    self.products.remove(&coord);
                     nav.unmount_owned(coord, *prior);
                 }
             }
             if let Some((coord, grid)) = staged {
+                self.products
+                    .insert(coord, product.expect("paired staged product"));
                 nav.mount_owned(coord, grid, *k);
             }
             nav.clear_dirty_chunks();
@@ -678,10 +776,14 @@ impl Bridge for PartitionNav2dBridgeState {
         let Some(mut nav) = world.get_resource_mut::<PartitionedGridNav2d>() else {
             return Retirement::Failed;
         };
-        let result = self
-            .runtime
-            .retire(hodox::identity::TileCoord(c.x, c.y), owner);
+        let result = if self.products.get(&c).is_some_and(|p| p.tile.is_none()) {
+            Retirement::Retired
+        } else {
+            self.runtime
+                .retire(hodox::identity::TileCoord(c.x, c.y), owner)
+        };
         if result == Retirement::Retired {
+            self.products.remove(&c);
             let key = self.activations.ledger.coords[&c];
             if !nav.unmount_owned(c, key) {
                 return Retirement::StaleOwner;
