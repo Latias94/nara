@@ -583,7 +583,8 @@ fn pbr_dispatch_freezes_layers_and_ignores_flat_or_disabled_entities() {
 
 #[test]
 fn camera_shadow_policy_respects_scene_and_device_limits() {
-    use crate::{CameraShadows3d, ShadowConfig3d};
+    use crate::CameraShadows3d;
+    use nara_render_data_3d::ShadowConfig3d;
     let inherited = CameraShadows3d::default();
     assert_eq!(inherited, CameraShadows3d::Inherit);
     assert!(inherited.local_enabled());

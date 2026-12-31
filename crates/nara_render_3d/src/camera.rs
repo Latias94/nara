@@ -26,6 +26,7 @@ pub enum CameraShadows3d {
     },
 }
 
+#[cfg(any(feature = "wgpu", test))]
 impl CameraShadows3d {
     pub(crate) fn local_enabled(self) -> bool {
         matches!(
@@ -45,7 +46,8 @@ impl CameraShadows3d {
             Self::Reduced {
                 max_cascade_resolution,
                 ..
-            } => max_cascade_resolution.max(crate::ShadowConfig3d::MIN_CASCADE_RESOLUTION),
+            } => max_cascade_resolution
+                .max(nara_render_data_3d::ShadowConfig3d::MIN_CASCADE_RESOLUTION),
         };
         scene.min(device_limit).min(cap)
     }
