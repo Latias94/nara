@@ -1009,6 +1009,55 @@ pub(crate) mod test_ogg {
         hex_bytes(include_str!("../tests/fixtures/long-tone.ogg.hex"))
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) struct OggFile(pub(crate) std::path::PathBuf);
+
+    #[cfg(not(target_family = "wasm"))]
+    impl OggFile {
+        pub(crate) fn new() -> Self {
+            use std::hash::{BuildHasher, RandomState};
+            use std::io::Write;
+            let root = std::env::temp_dir();
+            for _ in 0..16 {
+                let nonce = RandomState::new().hash_one(());
+                let path = root.join(format!("nara-fixture-{nonce:016x}.ogg"));
+                match std::fs::File::create_new(&path) {
+                    Ok(file) => {
+                        let guard = Self(path);
+                        let mut file = file;
+                        file.write_all(&fixture()).unwrap();
+                        return guard;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("create audio fixture: {e}"),
+                }
+            }
+            panic!("no free audio fixture path");
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    impl Drop for OggFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[cfg(all(not(target_family = "wasm"), panic = "unwind"))]
+    #[test]
+    fn fixture_cleanup_survives_unwind_without_removing_other_files() {
+        let first = OggFile::new();
+        let mut retired = None;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let second = OggFile::new();
+            retired = Some(second.0.clone());
+            panic!("simulated test failure");
+        }));
+        assert!(result.is_err());
+        assert!(!retired.unwrap().try_exists().unwrap());
+        assert_eq!(std::fs::read(&first.0).unwrap(), fixture());
+    }
+
     pub(crate) fn opus_fixture() -> Vec<u8> {
         hex_bytes(include_str!("../tests/fixtures/stereo.opus.hex"))
     }

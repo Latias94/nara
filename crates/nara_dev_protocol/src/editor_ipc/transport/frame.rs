@@ -11,6 +11,9 @@ use super::{EditorIpcError, FRAME_TIMEOUT, IDLE_TIMEOUT, MAX_FRAME_TIME, Stream,
 use crate::local_ipc::{IO_CHUNK_BYTES, zeroize_bytes};
 
 const PREFIX_BYTES: usize = size_of::<u32>();
+// Leave enough calls for a full-size frame on a ready socket, while bounding
+// work per editor poll even when a peer transfers one byte per syscall.
+const MAX_IO_CALLS: usize = MAX_EDITOR_IPC_FRAME_BYTES.div_ceil(IO_CHUNK_BYTES) + PREFIX_BYTES;
 
 #[derive(Default)]
 pub(super) struct FrameReader {
@@ -46,20 +49,18 @@ impl FrameReader {
         input: &mut impl Read,
         limit: usize,
     ) -> Result<Option<T>, EditorIpcError> {
-        let mut drained = 0usize;
-        let max_drain = limit.saturating_add(PREFIX_BYTES);
-        loop {
+        for _ in 0..MAX_IO_CALLS {
             if self.prefix_read < PREFIX_BYTES {
                 let count = read_chunk(input, &mut self.prefix[self.prefix_read..])?;
                 if count == 0 {
                     return Ok(None);
                 }
                 self.prefix_read += count;
-                drained += count;
                 if self.prefix_read < PREFIX_BYTES {
                     continue;
                 }
                 check_length(u32::from_le_bytes(self.prefix) as usize, limit)?;
+                continue;
             }
 
             let length = u32::from_le_bytes(self.prefix) as usize;
@@ -80,7 +81,6 @@ impl FrameReader {
                 return Ok(None);
             }
             self.body_read += count;
-            drained += count;
             if self.body_read == length {
                 let result = decode_json(&self.body).map_err(|_| {
                     EditorIpcError::new(
@@ -91,10 +91,8 @@ impl FrameReader {
                 self.reset();
                 return result.map(Some);
             }
-            if drained >= max_drain {
-                return Ok(None);
-            }
         }
+        Ok(None)
     }
 }
 
@@ -215,7 +213,10 @@ impl FrameWriter {
 
     /// Writes ready chunks in a bounded loop until the frame completes or the stream would block.
     pub(super) fn advance(&mut self, output: &mut impl Write) -> Result<bool, EditorIpcError> {
-        while self.written < self.bytes.len() {
+        for _ in 0..MAX_IO_CALLS {
+            if self.written == self.bytes.len() {
+                break;
+            }
             let end = self.bytes.len().min(self.written + IO_CHUNK_BYTES);
             match output.write(&self.bytes[self.written..end]) {
                 Ok(0) => {
@@ -229,7 +230,7 @@ impl FrameWriter {
                 Err(error) => return Err(io_error("write control frame", error)),
             }
         }
-        Ok(true)
+        Ok(self.written == self.bytes.len())
     }
 }
 
@@ -434,6 +435,39 @@ mod tests {
         assert_eq!(
             reader.advance::<String>(&mut io, 1024).unwrap().as_deref(),
             Some("ok")
+        );
+    }
+
+    #[test]
+    fn single_byte_progress_yields_and_resumes_in_both_directions() {
+        #[derive(Default)]
+        struct Fragmented(std::collections::VecDeque<u8>);
+        impl Read for Fragmented {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.0.read(&mut buf[..1])
+            }
+        }
+        impl Write for Fragmented {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.push_back(buf[0]);
+                Ok(1)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut io = Fragmented::default();
+        let value = "a".repeat(MAX_IO_CALLS);
+        let mut writer = FrameWriter::encode(&value, 1024).unwrap();
+        assert!(!writer.advance(&mut io).unwrap());
+        assert_eq!(writer.bytes_written(), MAX_IO_CALLS);
+        assert!(writer.advance(&mut io).unwrap());
+        let mut reader = FrameReader::default();
+        assert_eq!(reader.advance::<String>(&mut io, 1024).unwrap(), None);
+        assert_eq!(reader.bytes_read(), MAX_IO_CALLS);
+        assert_eq!(
+            reader.advance::<String>(&mut io, 1024).unwrap(),
+            Some(value)
         );
     }
 }

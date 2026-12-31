@@ -289,6 +289,8 @@ impl<R: Read + Seek> WebmDemuxer<R> {
                         }
                         if !(1..=16384).contains(&t.width)
                             || !(1..=16384).contains(&t.height)
+                            || t.crop[0].saturating_add(t.crop[2]) >= t.width
+                            || t.crop[1].saturating_add(t.crop[3]) >= t.height
                             || !matches!(t.bit_depth, 8 | 10 | 12)
                         {
                             return Err(bad());
@@ -467,6 +469,8 @@ impl<R: Read + Seek> WebmDemuxer<R> {
             let size = end - start;
             let max = match id {
                 0x6d80 | 0x5035 => return Err(DemuxError::UnsupportedEncoding),
+                0xa1 if parent != 0xa0 || self.local.group.is_some() => return Err(bad()),
+                0xa3 if parent != CLUSTER => return Err(bad()),
                 0xa1 | 0xa3 => self.limits.packet,
                 0x63a2 => self.limits.private,
                 0x4282 | 0x86 | 0x22b59c | 0x22b59d => 4096,
@@ -534,6 +538,7 @@ impl<R: Read + Seek> WebmDemuxer<R> {
                     }
                     self.scale = n
                 }
+                0x4489 if parent != INFO => return Err(bad()),
                 0x4489 => {
                     let v = match size {
                         4 => f32::from_bits(n as u32) as f64,
@@ -582,13 +587,11 @@ impl<R: Read + Seek> WebmDemuxer<R> {
                 }
                 0xa1 | 0xa3 => {
                     let block = block::parse(b, at, self.limits.packet)?;
-                    if id == 0xa1 && parent == 0xa0 && self.local.group.is_none() {
+                    if id == 0xa1 {
                         self.local.group = Some(block)
-                    } else if id == 0xa3 && parent == CLUSTER {
+                    } else {
                         let key = block.key;
                         self.emit(block, key)?
-                    } else {
-                        return Err(bad());
                     }
                 }
                 0xb3 => self.cue.time = Some(n),

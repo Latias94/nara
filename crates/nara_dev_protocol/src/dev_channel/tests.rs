@@ -448,3 +448,110 @@ fn alternating_busy_requests_cannot_starve_peer_replies() {
     }
     assert!(host.send_frame(request()).is_ok());
 }
+
+fn connected_endpoint() -> (DevChannelClient, TcpStream) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (stream, _) = listener.accept().unwrap();
+    (DevChannelClient::from_stream(stream).unwrap(), peer)
+}
+
+#[test]
+fn shutdown_interrupts_partial_frames_and_pending_authentication() {
+    let (client, mut peer) = connected_endpoint();
+    peer.write_all(&[0, 0]).unwrap();
+    let host = DevChannelHost::bind().unwrap();
+    let mut pending = TcpStream::connect(host.address()).unwrap();
+    pending.write_all(MAGIC).unwrap();
+    let sender = client.sender().clone();
+    let (done, wait) = mpsc::channel();
+    let dropper = thread::spawn(move || {
+        drop(client);
+        drop(host);
+        done.send(()).unwrap();
+    });
+    wait.recv_timeout(Duration::from_secs(2)).unwrap();
+    dropper.join().unwrap();
+    assert_eq!(
+        sender
+            .send_frame(DevControlEvent::Ready.into_frame(0))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::BrokenPipe
+    );
+}
+
+#[test]
+fn stalled_worker_cannot_hold_endpoint_drop() {
+    let (mut client, _peer) = connected_endpoint();
+    let (unblock, blocked) = mpsc::channel();
+    let (released, finished) = mpsc::channel();
+    let stalled = Worker::spawn("stalled", move || {
+        let _ = blocked.recv();
+        released.send(()).unwrap();
+    })
+    .unwrap();
+    let reader = client.reader.replace(stalled);
+    let (done, wait) = mpsc::channel();
+    let dropper = thread::spawn(move || {
+        drop(client);
+        done.send(()).unwrap();
+    });
+    let result = wait.recv_timeout(Duration::from_secs(2));
+    unblock.send(()).unwrap();
+    finished.recv_timeout(TEST_TIMEOUT).unwrap();
+    Worker::stop([reader]);
+    dropper.join().unwrap();
+    result.unwrap();
+}
+
+#[cfg(panic = "unwind")]
+#[test]
+fn poisoned_queues_close_both_directions() {
+    fn poison<T>(state: &Mutex<T>) {
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = state.lock().unwrap();
+            panic!("injected queue poison");
+        });
+        assert!(state.is_poisoned());
+    }
+    for outgoing in [false, true] {
+        let (client, _peer) = connected_endpoint();
+        if outgoing {
+            poison(&client.sender.outgoing);
+            assert!(client.flush(TEST_TIMEOUT).is_err());
+        } else {
+            poison(&client.read_error);
+            assert!(client.try_recv_control().is_err());
+        }
+        assert!(client.link.closed.load(Ordering::Acquire));
+        assert!(client.try_recv().is_err());
+        assert!(client.try_recv_rpc().is_err());
+        assert_eq!(
+            client
+                .sender()
+                .send_frame(DevControlEvent::Ready.into_frame(0))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+}
+
+#[cfg(panic = "unwind")]
+#[test]
+fn worker_panic_closes_link_even_without_a_reader_error() {
+    let (client, _peer) = connected_endpoint();
+    let link = client.link.clone();
+    let worker = Worker::spawn("panicking", move || {
+        let _guard = CloseOnExit(&link);
+        panic!("injected worker failure");
+    })
+    .unwrap();
+    assert_eq!(
+        worker.finished.recv_timeout(TEST_TIMEOUT),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
+    assert!(client.link.closed.load(Ordering::Acquire));
+    assert!(client.try_recv().is_err());
+}

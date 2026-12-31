@@ -7,7 +7,8 @@ pub(super) fn read(r: &mut (impl Read + Seek), offset: u64, b: &mut [u8]) -> Res
     while n < b.len() {
         match r.read(&mut b[n..]) {
             Ok(0) => return Err(DemuxError::Malformed(offset + n as u64)),
-            Ok(count) => n += count,
+            Ok(count) if count <= b.len() - n => n += count,
+            Ok(_) => return Err(DemuxError::Io(ErrorKind::InvalidData)),
             Err(e) => match e.kind() {
                 ErrorKind::Interrupted => continue,
                 ErrorKind::WouldBlock => return Err(DemuxError::NeedSegment(offset + n as u64)),
@@ -78,6 +79,10 @@ impl PartialHeader {
         self.fill(r, width + n, end)?;
         let pos = at + (width + n) as u64;
         let id = uint(&self.bytes[..width]);
+        // All-one ID payloads are reserved. Only size VINTs permit an unknown value.
+        if id == (1 << (7 * width + 1)) - 1 {
+            return Err(DemuxError::Malformed(at));
+        }
         let v = uint(&self.bytes[width..width + n]);
         let mask = (1u64 << (7 * n)) - 1;
         let len = v & mask;

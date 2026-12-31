@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -155,40 +155,39 @@ pub(crate) struct PcmPump {
 #[derive(Default)]
 struct PumpState {
     #[cfg(test)]
-    initial_work: std::sync::Mutex<Option<Work>>,
-    cancellations: std::sync::Mutex<Vec<std::sync::Weak<dyn CancelTask>>>,
-    feeders: std::sync::Mutex<Vec<Feeder>>,
+    initial_work: Mutex<Option<Work>>,
+    cancellations: Mutex<Vec<std::sync::Weak<dyn CancelTask>>>,
+    feeders: Mutex<Vec<Feeder>>,
     // One baseline reference per output, independent of the number of pump
     // handles. Native join handles hold their lease through join.
     workers: Arc<()>,
     closing: std::sync::atomic::AtomicBool,
 }
+// These slots only transfer ownership. Never run cancellation or task destructors
+// under a slot lock, even when a previous owner unwound.
+fn lock_slot<T>(slot: &Mutex<T>) -> MutexGuard<'_, T> {
+    slot.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 type OpenResult<T> = Result<T, crate::AudioError>;
-type PendingTask<T> = std::sync::Mutex<Option<nara_app::tasks::Task<OpenResult<T>>>>;
+type PendingTask<T> = Mutex<Option<nara_app::tasks::Task<OpenResult<T>>>>;
 pub(super) trait CancelTask: Send + Sync {
     fn cancel(&self);
 }
 impl<T: Send + 'static> CancelTask for PendingTask<T> {
     fn cancel(&self) {
-        let task = self.lock().unwrap().take();
+        let task = lock_slot(self).take();
         drop(task);
     }
 }
 pub(super) struct OpenTask<T>(Arc<PendingTask<T>>);
 impl<T: Send + 'static> OpenTask<T> {
     pub(super) fn is_finished(&self) -> bool {
-        self.0
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_none_or(|t| t.is_finished())
+        lock_slot(&self.0).as_ref().is_none_or(|t| t.is_finished())
     }
     /// Runtime callers take only completed tasks. A close racing delivery wins by taking the handle.
     pub(super) fn finish(self) -> OpenResult<T> {
-        let task = self
-            .0
-            .lock()
-            .unwrap()
+        let task = lock_slot(&self.0)
             .take()
             .ok_or(crate::AudioError::OutputChanged)?;
         nara_app::tasks::block_on(task)
@@ -198,18 +197,18 @@ impl PcmPump {
     #[cfg(test)]
     pub(super) fn defer_start(&self) {
         let work = Work::spent();
-        *self.state.initial_work.lock().unwrap() = Some(work);
+        *lock_slot(&self.state.initial_work) = Some(work);
     }
     pub(super) fn register_open<T: Send + 'static>(
         &self,
         task: nara_app::tasks::Task<OpenResult<T>>,
     ) -> OpenTask<T> {
-        let handle = Arc::new(std::sync::Mutex::new(Some(task)));
+        let handle = Arc::new(Mutex::new(Some(task)));
         self.register_cancel(handle.clone());
         OpenTask(handle)
     }
     pub(super) fn register_cancel(&self, erased: Arc<dyn CancelTask>) {
-        let mut registrations = self.state.cancellations.lock().unwrap();
+        let mut registrations = lock_slot(&self.state.cancellations);
         if self
             .state
             .closing
@@ -230,7 +229,7 @@ impl PcmPump {
         self.state
             .closing
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        let registrations = std::mem::take(&mut *self.state.cancellations.lock().unwrap());
+        let registrations = std::mem::take(&mut *lock_slot(&self.state.cancellations));
         for task in registrations.into_iter().filter_map(|w| w.upgrade()) {
             task.cancel();
         }
@@ -258,10 +257,7 @@ impl PcmPump {
     fn service(&self, mut work: Option<&mut Work>) {
         let mut batch = FeederBatch {
             registry: &self.state.feeders,
-            feeders: match self.state.feeders.lock() {
-                Ok(mut registry) => std::mem::take(&mut *registry),
-                Err(_) => return,
-            },
+            feeders: std::mem::take(&mut *lock_slot(&self.state.feeders)),
         };
         let mut serviced = 0;
         batch.feeders.retain_mut(|feeder| {
@@ -293,15 +289,12 @@ impl PcmPump {
 // Move the whole batch out for decode and destruction. Reentrant registrations
 // and the unprocessed suffix both survive unwinding through retain_mut.
 struct FeederBatch<'a> {
-    registry: &'a std::sync::Mutex<Vec<Feeder>>,
+    registry: &'a Mutex<Vec<Feeder>>,
     feeders: Vec<Feeder>,
 }
 impl Drop for FeederBatch<'_> {
     fn drop(&mut self) {
-        let mut registry = self
-            .registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut registry = lock_slot(self.registry);
         self.feeders.append(&mut registry);
         std::mem::swap(&mut *registry, &mut self.feeders);
     }
@@ -422,7 +415,7 @@ impl SampleWindow for CooperativeWindow {
         catch_unwind(AssertUnwindSafe(|| {
             feeder.decoded.begin_tick(0);
             #[cfg(test)]
-            if let Some(work) = pump.state.initial_work.lock().unwrap().take() {
+            if let Some(work) = lock_slot(&pump.state.initial_work).take() {
                 feeder.decoded.packets.decoder.work = Some(work);
             }
             match feeder.decoded.frame(0) {
@@ -512,6 +505,67 @@ pub(super) mod tests {
     use super::*;
 
     type StreamSoundData = WindowSoundData<CooperativeWindow>;
+
+    #[cfg(panic = "unwind")]
+    fn poison<T>(slot: &Mutex<T>) {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = lock_slot(slot);
+            panic!("injected poison");
+        }));
+        assert!(slot.is_poisoned());
+    }
+
+    #[cfg(panic = "unwind")]
+    #[test]
+    fn poisoned_open_slot_still_delivers_or_cancels_once() {
+        let pump = PcmPump::default();
+        let open = || pump.register_open(nara_app::tasks::io_pool().spawn(async { Ok(42) }));
+        let ready = open();
+        poison(&ready.0);
+        let _ = ready.is_finished();
+        assert_eq!(ready.finish().unwrap(), 42);
+        let cancelled = open();
+        poison(&cancelled.0);
+        poison(&pump.state.cancellations);
+        poison(&pump.state.initial_work);
+        pump.defer_start();
+        pump.begin_close();
+        pump.begin_close();
+        for task in [cancelled, open()] {
+            assert!(task.is_finished());
+            assert!(matches!(
+                task.finish(),
+                Err(crate::AudioError::OutputChanged)
+            ));
+        }
+    }
+
+    #[cfg(all(panic = "unwind", not(target_family = "wasm")))]
+    #[test]
+    fn poisoned_close_allows_reentrant_task_destruction() {
+        struct Probe(PcmPump, std::sync::mpsc::Sender<()>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                self.0.begin_close();
+                let _ = self.1.send(());
+            }
+        }
+        let pump = PcmPump::default();
+        let (done, dropped) = std::sync::mpsc::channel();
+        let probe = Probe(pump.clone(), done);
+        let task = pump.register_open(nara_app::tasks::io_pool().spawn(async { Ok(probe) }));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !task.is_finished() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        poison(&task.0);
+        poison(&pump.state.cancellations);
+        let close = std::thread::spawn(move || pump.begin_close());
+        dropped.recv_timeout(Duration::from_secs(5)).unwrap();
+        close.join().unwrap();
+        assert!(lock_slot(&task.0).is_none());
+    }
 
     #[cfg(panic = "unwind")]
     #[test]
@@ -838,7 +892,7 @@ pub(super) mod tests {
             .with_pump(pump.clone())
             .into_stream()
             .unwrap();
-        let seeks = || pump.state.feeders.lock().unwrap()[0].decoded.packets.seeks;
+        let seeks = || lock_slot(&pump.state.feeders)[0].decoded.packets.seeks;
         let initial = seeks();
         let info = MockInfoBuilder::new().build();
         let dt = 0.5 / f64::from(stream.info.sample_rate);

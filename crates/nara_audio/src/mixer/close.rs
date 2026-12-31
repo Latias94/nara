@@ -345,13 +345,12 @@ mod tests {
     }
     #[test]
     fn standalone_music_prefetch_does_not_hold_runtime_open() {
-        let path = std::env::temp_dir().join(format!("music-close-{}.ogg", std::process::id()));
-        std::fs::write(&path, crate::stream::test_ogg::fixture()).unwrap();
+        let fixture = crate::stream::test_ogg::OggFile::new();
         let mut app = App::new();
         app.add_plugin(AudioPlugin::mock()).unwrap();
         let mixer = app.world().resource::<AudioMixer>();
         let pump = mixer.pump.clone();
-        let stream = crate::AudioStream::from_file(&path).unwrap();
+        let stream = crate::AudioStream::from_file(&fixture.0).unwrap();
         let n = stream.frame_count();
         let mut standalone = crate::MusicPrefetch::from_stream(stream);
         standalone.prime(mixer, 0..n).unwrap();
@@ -365,7 +364,6 @@ mod tests {
         assert!(RuntimeInstance::start(app).unwrap().finish().is_ok());
         assert!(!pump.workers_pending());
         assert!(standalone.fill().is_err());
-        std::fs::remove_file(path).unwrap();
     }
     #[test]
     fn reserve_before_open_bounds_late_generations() {
