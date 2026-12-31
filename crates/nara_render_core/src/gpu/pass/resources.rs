@@ -563,11 +563,8 @@ impl GpuFrameResources {
         limit: Option<u64>,
     ) -> Result<(), WgpuRenderError> {
         Self::check_backing(bytes, limit)?;
-        self.images.attachments = limit.map(|limit| crate::gpu::cache::AttachmentBudget {
-            limit,
-            used: bytes,
-            ..Default::default()
-        });
+        self.images.attachments =
+            limit.map(|limit| crate::gpu::cache::AttachmentBudget::new(limit, bytes));
         Ok(())
     }
 
@@ -671,11 +668,11 @@ impl GpuFrameResources {
             bytes = bytes.saturating_add(desc.backing_bytes(false).saturating_mul(2));
             needed += 2 * usize::from(!self.pending_persistent.contains_key(key));
         }
-        if let Some(budget) = self.images.attachments {
+        if let Some(budget) = &self.images.attachments {
             Self::check_backing(
                 bytes
                     .saturating_add(budget.used)
-                    .saturating_add(budget.decoded),
+                    .saturating_add(budget.decoded.used()),
                 Some(budget.limit),
             )?;
         }

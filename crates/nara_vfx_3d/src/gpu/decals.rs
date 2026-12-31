@@ -398,8 +398,35 @@ impl GpuDecals {
         view: nara_render_3d::EffectPsoView3d,
     ) -> nara_render_3d::PsoPrewarmOutcome {
         use nara_render_3d::PsoPrewarmOutcome::*;
-        if view.sample_count > 1 && !ctx.per_sample_shading {
-            return Unsupported;
+        match self.pipeline(
+            ctx,
+            ctx.device.into(),
+            (view.color_format, view.sample_count),
+            0,
+        ) {
+            Ok(Some((_, hit))) => Resident { cache_hit: hit },
+            Ok(None) => Pending,
+            Err(
+                WgpuRenderError::PipelineRequirements { .. }
+                | WgpuRenderError::Device(_)
+                | WgpuRenderError::InvalidTarget(_),
+            ) => Unsupported,
+            Err(_) => Failed,
+        }
+    }
+
+    fn pipeline(
+        &mut self,
+        ctx: &nara_render_3d::EffectPsoContext3d<'_>,
+        gpu: nara_render_core::gpu::PipelineDevice<'_>,
+        key: (wgpu::TextureFormat, u32),
+        frame: u64,
+    ) -> Result<Option<(DecalPipeline, bool)>, WgpuRenderError> {
+        let (format, count) = key;
+        if count > 1 && !ctx.per_sample_shading {
+            return Err(WgpuRenderError::InvalidTarget(
+                "multisampled decals require per-sample shading",
+            ));
         }
         if self
             .gpu
@@ -408,23 +435,31 @@ impl GpuDecals {
         {
             self.clear_caches();
         }
-        if self.gpu.as_mut().is_some_and(|g| {
-            g.pipelines
-                .resident(&(view.color_format, view.sample_count), 0)
-                .is_some()
-        }) {
-            return Resident { cache_hit: true };
+        if let Some(hit) = self
+            .gpu
+            .as_mut()
+            .and_then(|g| g.pipelines.resident(&key, frame))
+        {
+            return Ok(Some((hit, true)));
         }
+        let entries = decal_entries(count == 4);
+        nara_render_core::gpu::PipelineTarget::Raster {
+            colors: &[format],
+            samples: count,
+            depth: None,
+            vertex_buffers: 0,
+        }
+        .admit(gpu, LABEL, &[&entries])?;
         if !ctx.allow_dispatch {
-            return Pending;
+            return Ok(None);
         }
-        let gpu = self.gpu.get_or_insert_with(|| {
+        let pipelines = self.gpu.get_or_insert_with(|| {
             DecalPipelines::new(ctx.device, ctx.per_sample_shading, ctx.pipeline_cache)
         });
-        match gpu.get(ctx.device.into(), view.color_format, view.sample_count, 0) {
-            Ok(_) => Resident { cache_hit: false },
-            Err(_) => Failed,
-        }
+        Ok(Some((
+            pipelines.get(&entries, format, count, frame)?,
+            false,
+        )))
     }
 
     pub(super) fn begin_frame(&mut self, frame: u64) {
@@ -493,26 +528,25 @@ impl GpuDecals {
             return Ok(());
         };
 
-        if self
-            .gpu
-            .as_ref()
-            .is_some_and(|gpu| gpu.pipelines.check_device(context.device).is_err())
-        {
-            self.clear_caches();
-        }
-        let gpu = self.gpu.get_or_insert_with(|| {
-            DecalPipelines::new(
-                context.device,
-                context
-                    .adapter
-                    .get_downlevel_capabilities()
-                    .flags
-                    .contains(wgpu::DownlevelFlags::MULTISAMPLED_SHADING),
-                context.pipeline_cache(),
-            )
-        });
-        let (pipeline, bind_group_layout) =
-            gpu.get(context.gpu_context().into(), color.format, samples, frame)?;
+        let ctx = nara_render_3d::EffectPsoContext3d {
+            device: context.device,
+            per_sample_shading: context
+                .adapter
+                .get_downlevel_capabilities()
+                .flags
+                .contains(wgpu::DownlevelFlags::MULTISAMPLED_SHADING),
+            pipeline_cache: context.pipeline_cache(),
+            scene_lighting_layout: None,
+            allow_dispatch: true,
+        };
+        let ((pipeline, bind_group_layout), _) = self
+            .pipeline(
+                &ctx,
+                context.gpu_context().into(),
+                (color.format, samples),
+                frame,
+            )?
+            .ok_or(WgpuRenderError::InvalidTarget("decal dispatch disabled"))?;
         let (buffer, buffer_alloc) = context.upload_buffer_with_allocation(
             "nara_3d_decal_frame",
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::STORAGE,
@@ -975,8 +1009,9 @@ fn decal_entries(multisampled: bool) -> [wgpu::BindGroupLayoutEntry; 7] {
     })
 }
 
+type DecalPipeline = (wgpu::RenderPipeline, wgpu::BindGroupLayout);
+
 struct DecalPipelines {
-    sample_shading: bool,
     shader: wgpu::ShaderModule,
     pipeline_cache: Option<wgpu::PipelineCache>,
     pipelines: RenderPipelineCache<(wgpu::TextureFormat, u32), wgpu::BindGroupLayout>,
@@ -994,7 +1029,6 @@ impl DecalPipelines {
             DECALS_1X()
         };
         Self {
-            sample_shading,
             shader: device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some(LABEL),
                 source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -1006,32 +1040,19 @@ impl DecalPipelines {
 
     fn get(
         &mut self,
-        gpu: nara_render_core::gpu::PipelineDevice<'_>,
+        entries: &[wgpu::BindGroupLayoutEntry],
         format: wgpu::TextureFormat,
         count: u32,
         frame: u64,
     ) -> Result<(wgpu::RenderPipeline, wgpu::BindGroupLayout), WgpuRenderError> {
         let multisampled = count == 4;
-        if multisampled && !self.sample_shading {
-            return Err(WgpuRenderError::InvalidTarget(
-                "multisampled decals require per-sample shading",
-            ));
-        }
         let shader = &self.shader;
         let pipeline_cache = self.pipeline_cache.as_ref();
         self.pipelines
             .get_or_try_create((format, count), frame, |device| {
-                let entries = decal_entries(multisampled);
-                nara_render_core::gpu::PipelineTarget::Raster {
-                    colors: &[format],
-                    samples: count,
-                    depth: None,
-                    vertex_buffers: 0,
-                }
-                .admit(gpu, LABEL, &[&entries])?;
                 let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                     label: Some(LABEL),
-                    entries: &entries,
+                    entries,
                 });
                 let pipeline_layout =
                     device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {

@@ -98,7 +98,7 @@ pub(super) struct ResidentImage {
     pub(super) revision: PhysicalImageRevision,
     pub(super) asset: ImageAsset,
     pub(super) resident_base_mip: u32,
-    reservation: super::GpuByteReservation,
+    reservation: admission::ImageReservation,
     pub(super) streamable: bool,
     history: mip_streaming::ResidencyHistory,
 }
@@ -111,7 +111,7 @@ pub(super) struct ResidentArray {
     pub(super) revision: PhysicalImageRevision,
     pub(super) layers: Arc<[ImageAsset]>,
     pub(super) resident_base_mip: u32,
-    reservation: super::GpuByteReservation,
+    reservation: admission::ImageReservation,
     pub(super) streamable: bool,
     history: mip_streaming::ResidencyHistory,
 }
@@ -133,7 +133,7 @@ pub struct GpuImageCache {
     label: &'static str,
     images: CacheEntries<ImageContentHash, ResidentImage>,
     arrays: CacheEntries<array::ImageArrayKey, ResidentArray>,
-    white: Option<wgpu::TextureView>,
+    white: Option<(wgpu::TextureView, admission::ImageReservation)>,
     pending: HashMap<UploadKey, StagedImage>,
     sampled: super::GpuByteBudget,
     pub(super) attachments: Option<AttachmentBudget>,
@@ -165,7 +165,7 @@ struct StagedImage {
     layers: Arc<[ImageAsset]>,
     texture: wgpu::Texture,
     base_mip: u32,
-    reservation: super::GpuByteReservation,
+    reservation: admission::ImageReservation,
     cost: admission::ImageUploadCost,
     upload_end: u32,
     streamable: bool,
@@ -490,11 +490,6 @@ impl GpuImageCache {
             count,
             usage,
         )?;
-        if cost.decoded_fallback
-            && let Some(budget) = &mut self.attachments
-        {
-            budget.decoded += cost.resident_bytes;
-        }
         Ok(StagedImage {
             layers,
             texture,
@@ -781,9 +776,12 @@ impl GpuImageCache {
         _frame: u64,
     ) -> Result<wgpu::TextureView, WgpuRenderError> {
         self.check_upload_epoch(context)?;
-        if let Some(white) = &self.white {
+        if let Some((white, _)) = &self.white {
             return Ok(white.clone());
         }
+        let pixel = [255u8; 4];
+        let reservation = self.reserve_backing(pixel.len() as u64, true)?;
+        let _staging = reserve_upload(self.asset_source.as_ref(), pixel.len())?;
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let extent = ImageExtent::new(1, 1);
         let texture = create_image_texture_with_plan(
@@ -796,8 +794,6 @@ impl GpuImageCache {
             1,
             wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         )?;
-        let pixel = [255u8; 4];
-        let _staging = reserve_upload(self.asset_source.as_ref(), pixel.len())?;
         self.has_pending_queue_writes = true;
         self.queue.write_texture(
             texture.as_image_copy(),
@@ -818,7 +814,7 @@ impl GpuImageCache {
             work.record_upload(pixel.len());
         }
         let white = texture.create_view(&Default::default());
-        self.white = Some(white.clone());
+        self.white = Some((white.clone(), reservation));
         Ok(white)
     }
 
@@ -829,7 +825,7 @@ impl GpuImageCache {
         }
         match hash {
             Some(hash) => self.images.get(&hash).map(|entry| &entry.view),
-            None => self.white.as_ref(),
+            None => self.white.as_ref().map(|(view, _)| view),
         }
     }
 

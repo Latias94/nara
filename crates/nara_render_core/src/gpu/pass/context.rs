@@ -115,6 +115,7 @@ impl<'a> RenderPassContext<'a> {
         self.resources
             .images
             .attachments
+            .as_ref()
             .map(|budget| budget.remaining())
     }
 

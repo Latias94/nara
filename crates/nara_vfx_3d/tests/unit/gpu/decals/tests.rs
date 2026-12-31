@@ -888,3 +888,46 @@ fn projected_decal_missing_base_mip_uses_opaque_white() {
     assert!(image.materialize_base_rgba8().is_err());
     assert_eq!(decal_pixels(&image).pixels, [[0x3c00; 4]; 4]);
 }
+
+#[test]
+fn restricted_decal_prewarm_and_runtime_reject_before_shader_creation() {
+    use nara_render_3d::{EffectPsoContext3d, EffectPsoView3d, PsoPrewarmOutcome};
+    for (storage, bindings) in [(1, 32), (8, 6)] {
+        let (device, _) = wgpu::Device::noop(&wgpu::DeviceDescriptor {
+            required_limits: wgpu::Limits {
+                max_storage_buffers_per_shader_stage: storage,
+                max_bindings_per_bind_group: bindings,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let ctx = EffectPsoContext3d {
+            device: &device,
+            per_sample_shading: false,
+            pipeline_cache: None,
+            scene_lighting_layout: None,
+            allow_dispatch: true,
+        };
+        let view = EffectPsoView3d {
+            color_format: wgpu::TextureFormat::Rgba16Float,
+            depth_format: None,
+            sample_count: 1,
+        };
+        let mut decals = GpuDecals::default();
+        assert!(matches!(
+            decals.prewarm(&ctx, view),
+            PsoPrewarmOutcome::Unsupported
+        ));
+        assert!(decals.gpu.is_none());
+        assert!(matches!(
+            decals.pipeline(
+                &ctx,
+                (&device).into(),
+                (view.color_format, view.sample_count),
+                1
+            ),
+            Err(WgpuRenderError::PipelineRequirements { .. })
+        ));
+        assert!(decals.gpu.is_none());
+    }
+}

@@ -462,17 +462,29 @@ impl RenderPassRegistry {
         })
     }
 
-    fn owns_atlas(&self, pass: &dyn RenderPass) -> bool {
-        let Some(owner) = pass.atlas_owner() else {
-            return false;
-        };
+    fn atlas_owners(&self) -> impl Iterator<Item = ((usize, u64), PassId)> + '_ {
         self.overlays
             .iter()
-            .any(|(_, p)| p.atlas_owner() == Some(owner))
-            || self
-                .view_overlays
-                .iter()
-                .any(|(_, _, p)| p.atlas_owner() == Some(owner))
+            .map(|(id, pass)| (*id, pass))
+            .chain(self.view_overlays.iter().map(|(_, id, pass)| (*id, pass)))
+            .filter_map(|(id, pass)| Some((pass.atlas_owner()?, id)))
+    }
+
+    fn validate_atlas_owners(
+        &self,
+        incoming: impl IntoIterator<Item = ((usize, u64), PassId)>,
+    ) -> Result<(), GraphError> {
+        let mut owners = HashMap::new();
+        for (owner, incoming) in self.atlas_owners().chain(incoming) {
+            if let Some(existing) = owners.insert(owner, incoming) {
+                return Err(GraphError::AtlasOwnerConflict {
+                    owner,
+                    existing,
+                    incoming,
+                });
+            }
+        }
+        Ok(())
     }
 
     pub fn register_overlay(
@@ -480,9 +492,10 @@ impl RenderPassRegistry {
         id: PassId,
         pass: impl RenderPass + 'static,
     ) -> Result<(), GraphError> {
-        if self.overlay_ids().any(|previous| previous == id) || self.owns_atlas(&pass) {
+        if self.overlay_ids().any(|previous| previous == id) {
             return Err(GraphError::DuplicatePass(id));
         }
+        self.validate_atlas_owners(pass.atlas_owner().map(|owner| (owner, id)))?;
         self.overlays.push((id, Box::new(pass)));
         Ok(())
     }
@@ -504,10 +517,10 @@ impl RenderPassRegistry {
             .view_overlays
             .iter()
             .any(|(_, previous, _)| *previous == id)
-            || self.owns_atlas(&pass)
         {
             return Err(GraphError::DuplicatePass(id));
         }
+        self.validate_atlas_owners(pass.atlas_owner().map(|owner| (owner, id)))?;
         self.view_overlays.push((dimension, id, Box::new(pass)));
         Ok(())
     }
@@ -876,6 +889,7 @@ impl RenderPassRegistry {
         {
             return Err(WgpuRenderError::InvalidTarget("duplicate image producer"));
         }
+        self.validate_atlas_owners(pending.atlas_owners())?;
         self.producers.extend(pending.producers.drain());
         #[cfg(not(target_family = "wasm"))]
         self.view_transfers.extend(pending.view_transfers.drain());

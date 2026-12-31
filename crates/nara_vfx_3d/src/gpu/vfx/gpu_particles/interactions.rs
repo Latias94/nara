@@ -161,13 +161,14 @@ pub(super) struct FieldsGpu {
     resident: Option<(StaticSdfVolume3d, Volume)>,
     capture: u64,
     pub sampler: wgpu::Sampler,
+    pub wind_sampler: wgpu::Sampler,
 }
 type Volume = (
     nara_render_core::gpu::MeteredAllocation<wgpu::Texture>,
     wgpu::TextureView,
 );
 impl FieldsGpu {
-    const BUFFER_BYTES: u64 = 64 * MAX_PARTICLE_INTERACTORS as u64;
+    pub(super) const BUFFER_BYTES: u64 = 64 * MAX_PARTICLE_INTERACTORS as u64;
     // One RGBA8 texel, one RGBA16F texel and the neutral R16F SDF.
     pub const MIN_BYTES: u64 = Self::BUFFER_BYTES + 4 + 8 + 2;
 
@@ -236,6 +237,13 @@ impl FieldsGpu {
             dirty: Default::default(),
             neutral,
             resident: None,
+            wind_sampler: device.create_sampler(&wgpu::SamplerDescriptor {
+                address_mode_u: wgpu::AddressMode::Repeat,
+                address_mode_v: wgpu::AddressMode::Repeat,
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            }),
             sampler: device.create_sampler(&wgpu::SamplerDescriptor {
                 mag_filter: wgpu::FilterMode::Linear,
                 min_filter: wgpu::FilterMode::Linear,

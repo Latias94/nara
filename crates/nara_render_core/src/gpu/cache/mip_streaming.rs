@@ -179,6 +179,7 @@ pub(super) struct UnretiredTexture {
     pub(super) texture: wgpu::Texture,
     pub(super) view: wgpu::TextureView,
     pub(super) bytes: u64,
+    _backing: Option<nara_render_settings::GpuByteReservation>,
     pub(super) submission: Option<GpuSubmission>,
 }
 
@@ -517,7 +518,7 @@ impl GpuImageCache {
             });
         }
         if cost.decoded_fallback
-            && let Some(budget) = self.attachments
+            && let Some(budget) = &self.attachments
             && requested > budget.limit
         {
             return Err(WgpuRenderError::ByteBudget {
@@ -564,7 +565,9 @@ impl GpuImageCache {
             .values()
             .map(|entry| entry.reservation.bytes())
             .sum();
-        image_bytes.saturating_add(array_bytes)
+        image_bytes
+            .saturating_add(array_bytes)
+            .saturating_add(self.white.as_ref().map_or(0, |(_, r)| r.bytes()))
     }
 
     /// Returns telemetry counters describing sampled-image mip residency on the GPU.
@@ -581,7 +584,9 @@ impl GpuImageCache {
                     .map(|s| s.reservation.bytes())
                     .sum::<u64>(),
             unretired_bytes: self.streaming.unretired_bytes,
-            resident_images: self.images.len() + self.arrays.len(),
+            resident_images: self.images.len()
+                + self.arrays.len()
+                + usize::from(self.white.is_some()),
             promotions: self.streaming.promotions,
             demotions: self.streaming.demotions,
         };
@@ -980,12 +985,7 @@ impl GpuImageCache {
                     is_promotion,
                 } => {
                     if let Some(old) = self.images.replace_value(&hash, new_entry) {
-                        self.enqueue_retired(
-                            old.texture,
-                            old.view,
-                            old.reservation.bytes(),
-                            submission,
-                        );
+                        self.enqueue_retired(old.texture, old.view, old.reservation, submission);
                         if is_promotion {
                             self.streaming.promotions = self.streaming.promotions.saturating_add(1);
                         } else {
@@ -1000,12 +1000,7 @@ impl GpuImageCache {
                     is_promotion,
                 } => {
                     if let Some(old) = self.arrays.replace_value(&key, new_entry) {
-                        self.enqueue_retired(
-                            old.texture,
-                            old.view,
-                            old.reservation.bytes(),
-                            submission,
-                        );
+                        self.enqueue_retired(old.texture, old.view, old.reservation, submission);
                         if is_promotion {
                             self.streaming.promotions = self.streaming.promotions.saturating_add(1);
                         } else {
@@ -1037,16 +1032,18 @@ impl GpuImageCache {
         &mut self,
         texture: wgpu::Texture,
         view: wgpu::TextureView,
-        bytes: u64,
+        reservation: super::admission::ImageReservation,
         submission: Option<&GpuSubmission>,
     ) {
         let still_pending = submission.is_some_and(|s| s.status() == GpuWorkStatus::Pending);
         if still_pending {
+            let bytes = reservation.bytes();
             self.streaming.unretired_bytes = self.streaming.unretired_bytes.saturating_add(bytes);
             self.streaming.unretired.push(UnretiredTexture {
                 texture,
                 view,
                 bytes,
+                _backing: reservation.backing,
                 submission: submission.cloned(),
             });
         }

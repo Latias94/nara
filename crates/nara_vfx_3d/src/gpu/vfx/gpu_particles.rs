@@ -156,7 +156,7 @@ pub(crate) struct GpuParticles {
     interactions: interactions::Snapshot,
     query: CachedQuery<EmitterQuery>,
     emitters: Vec<Emitter>,
-    admission: Vec<usize>,
+    admission: Vec<EmitterPlan>,
     demand: Vec<(Entity, RenderLayers, bool)>,
     live_streams: std::collections::HashSet<Entity>,
     layers: HashMap<RenderViewId, nara_render_3d::ViewVisibility>,
@@ -413,7 +413,7 @@ impl RenderFeature3d for GpuParticles {
             mask: false,
         };
         if recipe.pass == Pass::ReactiveMask {
-            key = key.mask_key(1);
+            key = key.mask_key();
         }
         if gpu.draws.contains_key(&key) {
             return Result::Resident { cache_hit: true };
@@ -641,6 +641,49 @@ impl RenderFeature3d for GpuParticles {
         {
             self.gpu = None;
         }
+        let limits = device.limits();
+        let lit_layout = context.scene_lighting_layout().cloned();
+        let lighting = view.scene_lighting_group.zip(lit_layout.as_ref());
+        self.admission.clear();
+        for (index, emitter) in self.emitters.iter().enumerate() {
+            if !layers.sees(emitter.entity, emitter.layers) {
+                continue;
+            }
+            let geometry = match emitter.geometry {
+                ParticleGeometry::Billboard => DrawGeometry::Billboard,
+                ParticleGeometry::Atlas(_) => DrawGeometry::Atlas,
+                ParticleGeometry::Mesh(_) => DrawGeometry::Mesh,
+            };
+            let key = DrawKey {
+                format: view.color_format,
+                depth: view.depth_format,
+                samples: view.sample_count,
+                blend: emitter.settings.blend,
+                geometry,
+                lit: emitter.options.lit && lighting.is_some(),
+                mask: false,
+            };
+            self.admission
+                .push(EmitterPlan::checked(index, emitter, key, &limits)?);
+        }
+        if self.admission.is_empty() {
+            return Ok(());
+        }
+        check_storage_size(interactions::FieldsGpu::BUFFER_BYTES, &limits)?;
+        if size_of::<Params>() as u64
+            > limits
+                .max_uniform_buffer_binding_size
+                .min(limits.max_buffer_size)
+        {
+            return Err(WgpuRenderError::Capacity(
+                "particle uniform buffer exceeds device limit",
+            ));
+        }
+        // A later visible emitter can require a layout the first emitter never uses.
+        // Check the complete view before initializing any shared GPU resources.
+        let pipeline_device = context.gpu_context().into();
+        DeviceParticles::admit_visible(self.gpu.as_ref(), pipeline_device, &self.admission)?;
+
         let gpu = self.gpu.get_or_insert_with(|| {
             DeviceParticles::new(device, context.pipeline_cache(), self.gpu_limit)
         });
@@ -653,15 +696,11 @@ impl RenderFeature3d for GpuParticles {
         gpu.epoch = Some(epoch);
         if gpu.fields.is_none() && gpu.available() < interactions::FieldsGpu::MIN_BYTES {
             if let Some(d) = &self.diagnostics {
-                d.records().degraded_particle_pools += self
-                    .emitters
-                    .iter()
-                    .filter(|e| layers.sees(e.entity, e.layers))
-                    .count();
+                d.records().degraded_particle_pools += self.admission.len();
             }
             return Ok(());
         }
-        gpu.ensure_base(context.gpu_context().into())?;
+        gpu.ensure_base(pipeline_device)?;
         if gpu.fields.is_none() {
             gpu.fields = Some(interactions::FieldsGpu::new(context, &gpu.budget)?);
         }
@@ -693,10 +732,8 @@ impl RenderFeature3d for GpuParticles {
         }
         let mut draws = 0;
         // Give nearer visible pools first choice of any spare trail capacity.
-        self.admission.clear();
-        self.admission.extend(0..self.emitters.len());
-        self.admission.sort_unstable_by(|&a, &b| {
-            let (a, b) = (&self.emitters[a], &self.emitters[b]);
+        self.admission.sort_unstable_by(|a, b| {
+            let (a, b) = (&self.emitters[a.index], &self.emitters[b.index]);
             let distance = |e: &Emitter| {
                 e.transform
                     .translation()
@@ -706,21 +743,11 @@ impl RenderFeature3d for GpuParticles {
                 .total_cmp(&distance(b))
                 .then(a.entity.to_bits().cmp(&b.entity.to_bits()))
         });
-        for &index in &self.admission {
+        for plan in &self.admission {
+            let index = plan.index;
             let emitter = &self.emitters[index];
-            if !layers.sees(emitter.entity, emitter.layers) {
-                continue;
-            }
             let capacity = emitter.settings.capacity();
-            let groups = dispatch::dispatch_workgroups_1d(
-                capacity,
-                GPU_PARTICLES_CS_RANK_DEAD_WORKGROUP_SIZE,
-            )[0];
-            if groups > device.limits().max_compute_workgroups_per_dimension {
-                return Err(WgpuRenderError::Capacity(
-                    "GPU particle emitter capacity exceeds device max_compute_workgroups_per_dimension",
-                ));
-            }
+            let groups = plan.groups;
             let current = gpu.emitters.get(&emitter.entity);
             let replacement = current.is_none_or(|pool| pool.capacity != capacity);
             let base = if replacement {
@@ -731,16 +758,7 @@ impl RenderFeature3d for GpuParticles {
             };
             let family = emitter.options.family;
             let stream_id = family.map_or(emitter.entity, |f| f.stream);
-            let capacity_events = family
-                .map_or(
-                    if emitter.options.rule_count > 0 {
-                        4096
-                    } else {
-                        0
-                    },
-                    |f| f.budgets.events_per_tick,
-                )
-                .min(4096);
+            let capacity_events = plan.events;
             let events = if gpu
                 .events
                 .get(&stream_id)
@@ -781,11 +799,7 @@ impl RenderFeature3d for GpuParticles {
                 }
                 continue;
             }
-            let requested = emitter
-                .options
-                .trail
-                .map(|t| TrailSize::checked(t, capacity, &device.limits()))
-                .transpose()?;
+            let requested = plan.trail;
             let old = current
                 .filter(|_| !replacement)
                 .and_then(|pool| pool.trail.as_ref().map(|t| t.size));
@@ -1035,7 +1049,7 @@ impl RenderFeature3d for GpuParticles {
                                 .as_ref()
                                 .expect("admitted expansion layout"),
                         ],
-                        [&gpu.wind_sampler, &gpu.atlas_sampler],
+                        [&particle_fields.wind_sampler, &particle_fields.sampler],
                         (
                             &view_state.uniform,
                             uses_collision
@@ -1164,18 +1178,11 @@ impl RenderFeature3d for GpuParticles {
                     compute.dispatch_workgroups(count, 1, 1);
                 }
             }
-            let lit_layout = context.scene_lighting_layout().cloned();
-            let lighting = if emitter.options.lit {
-                view.scene_lighting_group.zip(lit_layout.as_ref())
-            } else {
-                None
-            };
-            let (scene_group, scene_layout) = lighting.unwrap_or((
+            let (scene_group, scene_layout) = lighting.filter(|_| plan.key.lit).unwrap_or((
                 &binding.fog,
                 gpu.fog_layout.as_ref().expect("admitted fog layout"),
             ));
-            let lit = lighting.is_some();
-            let reactive = emitter.options.reactive;
+            let reactive = plan.reactive;
             if let (Some(pool), Some((update, ribbon))) = (&state.trail, &binding.trail) {
                 if simulate {
                     let mut compute = context.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1188,18 +1195,7 @@ impl RenderFeature3d for GpuParticles {
                         compute.dispatch_workgroups(groups, 1, 1);
                     }
                 }
-                let key = DrawKey {
-                    format: view.color_format,
-                    depth: view.depth_format,
-                    samples: view.sample_count,
-                    blend: emitter.settings.blend,
-                    geometry: DrawGeometry::Ribbon,
-                    lit,
-                    mask: false,
-                };
-                if !gpu.draws.contains_key(&key) {
-                    key.admit(context.gpu_context().into())?;
-                }
+                let key = plan.ribbon_key();
                 let pipeline = gpu.draws.entry(key).or_insert_with(|| {
                     key.pipeline(
                         device,
@@ -1225,9 +1221,9 @@ impl RenderFeature3d for GpuParticles {
                     continue;
                 }
             }
-            let (geometry, draw_mesh, primitive_count) = match &emitter.geometry {
-                ParticleGeometry::Billboard => (DrawGeometry::Billboard, None, 6),
-                ParticleGeometry::Atlas(Some(_)) => (DrawGeometry::Atlas, None, 6),
+            let (draw_mesh, primitive_count) = match &emitter.geometry {
+                ParticleGeometry::Billboard => (None, 6),
+                ParticleGeometry::Atlas(Some(_)) => (None, 6),
                 ParticleGeometry::Mesh(Some(mesh)) => {
                     let buffers = context.mesh_buffers(mesh)?;
                     let mut indices = buffers.indices.ok_or(WgpuRenderError::InvalidTarget(
@@ -1260,7 +1256,6 @@ impl RenderFeature3d for GpuParticles {
                     }
                     let count = indices.count;
                     (
-                        DrawGeometry::Mesh,
                         Some(DrawMesh {
                             vertices: buffers.vertex_buffer,
                             indices,
@@ -1277,18 +1272,7 @@ impl RenderFeature3d for GpuParticles {
                 0,
                 bytemuck::bytes_of(&primitive_count),
             );
-            let key = DrawKey {
-                format: view.color_format,
-                depth: view.depth_format,
-                samples: view.sample_count,
-                blend: emitter.settings.blend,
-                geometry,
-                lit,
-                mask: false,
-            };
-            if !gpu.draws.contains_key(&key) {
-                key.admit(context.gpu_context().into())?;
-            }
+            let key = plan.key;
             let pipeline = gpu.draws.entry(key).or_insert_with(|| {
                 key.pipeline(
                     device,
@@ -1350,10 +1334,7 @@ impl RenderFeature3d for GpuParticles {
         {
             let mut count = 0;
             for draw in self.draws.iter().filter(|d| d.reactive) {
-                let key = draw.key.mask_key(view.sample_count);
-                if !gpu.draws.contains_key(&key) {
-                    key.admit(ctx.gpu_context().into())?;
-                }
+                let key = draw.key.mask_key();
                 gpu.draws.entry(key).or_insert_with(|| {
                     key.pipeline(
                         &gpu.device,
@@ -1384,7 +1365,7 @@ impl RenderFeature3d for GpuParticles {
             && let Some(gpu) = &self.gpu
         {
             for draw in self.draws.iter().filter(|d| d.reactive) {
-                if let Some(pipeline) = gpu.draws.get(&draw.key.mask_key(view.sample_count)) {
+                if let Some(pipeline) = gpu.draws.get(&draw.key.mask_key()) {
                     draw.record(pass, pipeline, &draw.fog);
                 }
             }
@@ -1531,6 +1512,87 @@ impl CompactIndices {
     }
 }
 
+fn check_storage_size(bytes: u64, limits: &wgpu::Limits) -> Result<(), WgpuRenderError> {
+    let bytes = bytes
+        .checked_next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT)
+        .ok_or(WgpuRenderError::Capacity("particle storage buffer size"))?;
+    if bytes > limits.max_storage_buffer_binding_size {
+        return Err(WgpuRenderError::Capacity(
+            "particle storage buffer exceeds device max_storage_buffer_binding_size",
+        ));
+    }
+    if bytes > limits.max_buffer_size {
+        return Err(WgpuRenderError::Capacity(
+            "particle storage buffer exceeds device max_buffer_size",
+        ));
+    }
+    Ok(())
+}
+
+struct EmitterPlan {
+    index: usize,
+    groups: u32,
+    events: u32,
+    trail: Option<TrailSize>,
+    key: DrawKey,
+    reactive: bool,
+    draw_particles: bool,
+}
+
+impl EmitterPlan {
+    fn checked(
+        index: usize,
+        emitter: &Emitter,
+        key: DrawKey,
+        limits: &wgpu::Limits,
+    ) -> Result<Self, WgpuRenderError> {
+        let capacity = emitter.settings.capacity();
+        let options = &emitter.options;
+        let groups =
+            dispatch::dispatch_workgroups_1d(capacity, GPU_PARTICLES_CS_RANK_DEAD_WORKGROUP_SIZE)
+                [0];
+        if groups > limits.max_compute_workgroups_per_dimension {
+            return Err(WgpuRenderError::Capacity(
+                "GPU particle emitter capacity exceeds device max_compute_workgroups_per_dimension",
+            ));
+        }
+        let events = options
+            .family
+            .map_or(if options.rule_count > 0 { 4096 } else { 0 }, |f| {
+                f.budgets.events_per_tick
+            })
+            .min(4096);
+        EmitterGpu::checked_storage_sizes(capacity, limits)?;
+        check_storage_size(EventQueue::buffer_bytes(events), limits)?;
+        let trail = options
+            .trail
+            .map(|t| TrailSize::checked(t, capacity, limits))
+            .transpose()?;
+        let ribbon_only = trail.is_some() && options.family.is_some_and(|f| f.ribbon_only);
+        let draw_particles = !ribbon_only
+            && !matches!(
+                emitter.geometry,
+                ParticleGeometry::Atlas(None) | ParticleGeometry::Mesh(None)
+            );
+        Ok(Self {
+            index,
+            groups,
+            events,
+            trail,
+            key,
+            reactive: options.reactive,
+            draw_particles,
+        })
+    }
+
+    fn ribbon_key(&self) -> DrawKey {
+        DrawKey {
+            geometry: DrawGeometry::Ribbon,
+            ..self.key
+        }
+    }
+}
+
 struct DeviceParticles {
     epoch: Option<GpuEpoch>,
     device: wgpu::Device,
@@ -1553,8 +1615,6 @@ struct DeviceParticles {
     compact_indices: HashMap<wgpu::Buffer, CompactIndices>,
     emitters: HashMap<Entity, EmitterGpu>,
     collision: CollisionDepths,
-    wind_sampler: wgpu::Sampler,
-    atlas_sampler: wgpu::Sampler,
 }
 
 const PARTICLE_WORKGROUPS: [[u32; 3]; 13] = [
@@ -1618,25 +1678,76 @@ impl DeviceParticles {
         )
     }
 
+    fn admit_visible(
+        state: Option<&Self>,
+        gpu: nara_render_core::gpu::PipelineDevice<'_>,
+        plans: &[EmitterPlan],
+    ) -> Result<(), WgpuRenderError> {
+        let needs_compute = |i: usize| state.is_none_or(|s| s.compute[i].is_none());
+        if (0..8).any(needs_compute) {
+            let (simulation, _) = particle_layout_entries();
+            let expansion = expansion_entries();
+            for i in (0..8).filter(|&i| needs_compute(i)) {
+                Self::admit_compute(i, gpu, if i == 1 { &expansion } else { &simulation })?;
+            }
+        }
+        if state.is_none_or(|s| s.draw_layout.is_none()) {
+            Self::admit_draw_group(gpu, &draw_entries(false))?;
+        }
+        let mut compute = [false; COMPUTE.len()];
+        let mut draws = std::collections::HashSet::new();
+        let mut ribbon_group_admitted = state.is_some_and(|s| s.ribbon_layout.is_some());
+        for plan in plans {
+            let mut check_draw = |key: DrawKey| -> Result<(), WgpuRenderError> {
+                for key in std::iter::once(key).chain(plan.reactive.then_some(key.mask_key())) {
+                    if state.is_none_or(|s| !s.draws.contains_key(&key)) && draws.insert(key) {
+                        key.admit(gpu)?;
+                    }
+                }
+                Ok(())
+            };
+            if plan.trail.is_some() {
+                for &i in trails::stages(plan.key.blend) {
+                    if needs_compute(i) && !compute[i] {
+                        Self::admit_compute(i, gpu, &trail_layout_entries())?;
+                        compute[i] = true;
+                    }
+                }
+                check_draw(plan.ribbon_key())?;
+                if !ribbon_group_admitted {
+                    Self::admit_draw_group(gpu, &draw_entries(true))?;
+                    ribbon_group_admitted = true;
+                }
+            }
+            if plan.draw_particles {
+                check_draw(plan.key)?;
+            }
+        }
+        Ok(())
+    }
+
     fn ensure_base(
         &mut self,
         gpu: nara_render_core::gpu::PipelineDevice<'_>,
     ) -> Result<(), WgpuRenderError> {
-        if self.compute[..8].iter().all(Option::is_some) && self.draw_layout.is_some() {
-            return Ok(());
-        }
-        // Preflight the complete simulation before creating any shared state. A
-        // draw-only prewarm can succeed even on devices without particle compute.
-        let (simulation, _) = particle_layout_entries();
-        let expansion = expansion_entries();
-        for i in 0..8 {
-            Self::admit_compute(i, gpu, if i == 1 { &expansion } else { &simulation })?;
-        }
         self.ensure_draw_group(gpu, false)?;
         for i in 0..8 {
             self.ensure_compute(i, gpu)?;
         }
         Ok(())
+    }
+
+    fn admit_draw_group(
+        gpu: nara_render_core::gpu::PipelineDevice<'_>,
+        entries: &[wgpu::BindGroupLayoutEntry],
+    ) -> Result<(), WgpuRenderError> {
+        nara_render_core::gpu::PipelineTarget::Raster {
+            colors: &[],
+            depth: None,
+            samples: 1,
+            vertex_buffers: 0,
+        }
+        .admit(gpu, LABEL, &[&[froxel_lut_layout(8)], entries])
     }
 
     fn ensure_compute(
@@ -1687,13 +1798,7 @@ impl DeviceParticles {
         };
         if slot.is_none() {
             let entries = draw_entries(ribbon);
-            nara_render_core::gpu::PipelineTarget::Raster {
-                colors: &[],
-                depth: None,
-                samples: 1,
-                vertex_buffers: 0,
-            }
-            .admit(gpu, LABEL, &[&[froxel_lut_layout(8)], &entries])?;
+            Self::admit_draw_group(gpu, &entries)?;
             self.fog_layout.get_or_insert_with(|| {
                 self.device
                     .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1717,16 +1822,6 @@ impl DeviceParticles {
         pipeline_cache: Option<&wgpu::PipelineCache>,
         limit: u64,
     ) -> Self {
-        let sampler = |address_mode| {
-            device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some(LABEL),
-                address_mode_u: address_mode,
-                address_mode_v: address_mode,
-                mag_filter: wgpu::FilterMode::Linear,
-                min_filter: wgpu::FilterMode::Linear,
-                ..Default::default()
-            })
-        };
         Self {
             epoch: None,
             device: device.clone(),
@@ -1749,8 +1844,6 @@ impl DeviceParticles {
             compact_indices: HashMap::new(),
             emitters: HashMap::new(),
             collision: CollisionDepths::default(),
-            wind_sampler: sampler(wgpu::AddressMode::Repeat),
-            atlas_sampler: sampler(wgpu::AddressMode::ClampToEdge),
         }
     }
 }
@@ -1890,12 +1983,13 @@ impl DrawKey {
         }
     }
 
-    fn mask_key(self, samples: u32) -> Self {
+    fn mask_key(self) -> Self {
         Self {
             lit: false,
             mask: true,
             format: wgpu::TextureFormat::R8Unorm,
-            samples,
+            // The reactive mask uses resolved depth even for an MSAA view.
+            samples: 1,
             blend: VfxBlendMode::Alpha,
             ..self
         }
@@ -2070,8 +2164,12 @@ struct EventQueue {
     capacity: u32,
 }
 impl EventQueue {
+    fn buffer_bytes(capacity: u32) -> u64 {
+        16 + u64::from(capacity.max(1)) * 64
+    }
+
     fn bytes(capacity: u32) -> u64 {
-        2 * (16 + u64::from(capacity.max(1)) * 64)
+        2 * Self::buffer_bytes(capacity)
     }
     fn new(
         ctx: &mut RenderFeature3dPrepare<'_, '_>,
@@ -2082,7 +2180,7 @@ impl EventQueue {
         let mut make = || {
             PoolBuffer::new(
                 ctx,
-                Self::bytes(capacity) / 2,
+                Self::buffer_bytes(capacity),
                 wgpu::BufferUsages::STORAGE,
                 budget,
             )
@@ -2237,6 +2335,9 @@ impl PoolBuffer {
         usage: wgpu::BufferUsages,
         budget: &GpuByteBudget,
     ) -> Result<Self, WgpuRenderError> {
+        if usage.contains(wgpu::BufferUsages::STORAGE) {
+            check_storage_size(size, &ctx.device().limits())?;
+        }
         let mut buffer = ResidentBuffer::new(LABEL, usage)?.with_growth(BufferGrowth::Exact);
         let stamp = ctx.frame_packet().presentation_stamp();
         buffer.stage_capacity(&mut ctx.uploads(), stamp, size, Some(budget))?;
@@ -2251,11 +2352,31 @@ impl PoolBuffer {
     }
 }
 impl EmitterGpu {
-    fn storage_bytes(capacity: u32) -> Option<u64> {
+    fn storage_sizes(capacity: u32) -> [u64; 4] {
         let n = u64::from(capacity);
         let groups = u64::from(capacity.div_ceil(GPU_PARTICLES_CS_RANK_DEAD_WORKGROUP_SIZE[0]));
-        n.checked_mul(PARTICLE_STRIDE + 8)?
-            .checked_add((groups + 4096) * 4 + INDIRECT_BYTES)
+        [
+            n * PARTICLE_STRIDE,
+            n * 4,
+            INDIRECT_BYTES,
+            (n + groups + 4096) * 4,
+        ]
+    }
+
+    fn checked_storage_sizes(
+        capacity: u32,
+        limits: &wgpu::Limits,
+    ) -> Result<[u64; 4], WgpuRenderError> {
+        let sizes = Self::storage_sizes(capacity);
+        for bytes in sizes {
+            check_storage_size(bytes, limits)?;
+        }
+        Ok(sizes)
+    }
+    fn storage_bytes(capacity: u32) -> Option<u64> {
+        Self::storage_sizes(capacity)
+            .into_iter()
+            .try_fold(0u64, u64::checked_add)
     }
     fn resident_bytes(&self) -> Option<u64> {
         let base = Self::storage_bytes(self.capacity)?
@@ -2277,11 +2398,8 @@ impl EmitterGpu {
         budget: &GpuByteBudget,
     ) -> Result<Self, WgpuRenderError> {
         let storage = wgpu::BufferUsages::STORAGE;
-        let slots = u64::from(capacity);
-        let groups = u64::from(
-            dispatch::dispatch_workgroups_1d(capacity, GPU_PARTICLES_CS_RANK_DEAD_WORKGROUP_SIZE)
-                [0],
-        );
+        let [particles, alive, indirect, ranks] =
+            Self::checked_storage_sizes(capacity, &context.device().limits())?;
         Ok(Self {
             capacity,
             identity,
@@ -2295,15 +2413,15 @@ impl EmitterGpu {
             trail: None,
             previous_trail: None,
             storage: Storage {
-                particles: PoolBuffer::new(context, slots * PARTICLE_STRIDE, storage, budget)?,
-                alive: PoolBuffer::new(context, slots * 4, storage, budget)?,
+                particles: PoolBuffer::new(context, particles, storage, budget)?,
+                alive: PoolBuffer::new(context, alive, storage, budget)?,
                 indirect: Arc::new(PoolBuffer::new(
                     context,
-                    INDIRECT_BYTES,
+                    indirect,
                     storage | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_SRC,
                     budget,
                 )?),
-                ranks: PoolBuffer::new(context, (slots + groups + 4096) * 4, storage, budget)?,
+                ranks: PoolBuffer::new(context, ranks, storage, budget)?,
             },
         })
     }

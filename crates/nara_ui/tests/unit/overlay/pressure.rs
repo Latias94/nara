@@ -2,7 +2,7 @@ use super::*;
 use nara_asset::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat};
 use nara_core::MemoryPressureLevel::{self, *};
 use nara_render_core::{
-    RenderFrameBuilder,
+    PostProcessMode, RenderFrameBuilder,
     gpu::{
         GpuSubmission, ImagePlanContext, ImageProducerContext, ImageProducerPlan, ImageProduction,
         PersistentImageProducer, PooledTextureDescriptor, RenderMemoryBudget, RenderMemoryPressure,
@@ -46,9 +46,9 @@ impl PersistentImageProducer for Producer {
     fn clear_caches(&mut self) {}
 }
 
-// Peak at a cold epoch: two 64x48 outputs with two history halves each,
-// a single 8x8 producer lease, and the decoded 8x8 R8 image.
-const ACTIVE: u64 = 2 * 64 * 48 * (4 + 8) + 8 * 8 * 4 + 64;
+// Fret admits attachments in whole megapixels. Leave one unit of headroom above
+// both outputs and history pairs, world depth, the producer lease, and decoded R8 backing.
+const ACTIVE: u64 = 8_000_000 + 2 * 64 * 48 * (4 + 8) + 64 * 48 * 4 + 8 * 8 * 4 + 64;
 
 struct History {
     view: RenderViewId,
@@ -86,7 +86,8 @@ impl RenderPass for History {
         // Both outputs are planned up front. Late histories and decoded backing
         // must be charged exactly once, including the first frame after recovery.
         let outputs = 2 * 4 * u64::from(desc.size.width) * u64::from(desc.size.height);
-        let leases = outputs + u64::from(cold) * 256;
+        let depth = 4 * u64::from(desc.size.width) * u64::from(desc.size.height);
+        let leases = outputs + depth + u64::from(cold) * 256;
         let histories = if first { added } else { 2 * added };
         assert_eq!(
             ACTIVE - after,
@@ -115,14 +116,19 @@ fn multi_surface_pressure_cycles_recover_the_same_working_set() {
     let mut world = World::new();
     let mut ui = Ui::default();
     let handles = [(); 3].map(|_| RenderImage2d::allocate_handle().unwrap());
-    let ids = [handles[0], handles[1]].map(|image| {
-        ui.mount(
-            UiDocument::from_fretb(include_bytes!("../../fixtures/overlay_text.fretb"), "Hud")
-                .unwrap(),
-            UiSurfaceMode::Offscreen(image),
-        )
-    });
+    let hud = || {
+        UiDocument::from_fretb(include_bytes!("../../fixtures/overlay_text.fretb"), "Hud").unwrap()
+    };
+    let ids =
+        [handles[0], handles[1]].map(|image| ui.mount(hud(), UiSurfaceMode::Offscreen(image)));
     ui.install_overlays(renderer.passes_mut()).unwrap();
+    renderer
+        .passes_mut()
+        .register_view_pass(
+            nara_render_core::ViewPipelineId::RENDER_3D,
+            super::depth_clear::DepthClear,
+        )
+        .unwrap();
     let writes = Rc::new(Cell::new(0));
     let leases = Rc::new(Cell::new(0));
     renderer
@@ -147,7 +153,7 @@ fn multi_surface_pressure_cycles_recover_the_same_working_set() {
             },
         )
         .unwrap();
-    const ATLAS: u64 = 8 << 20;
+    const ATLAS: u64 = 96 << 10;
     const IDLE: u64 = 128 << 10;
     let budget = RenderMemoryBudget {
         max_total_ui_atlas_bytes: Some(ATLAS),
@@ -160,7 +166,15 @@ fn multi_surface_pressure_cycles_recover_the_same_working_set() {
     };
     world.insert_resource(budget);
     let source = RenderFrameSourceGeneration::try_acquire().unwrap();
-    let views = ExtractedViews::default();
+    let mut camera = view(Mat4::IDENTITY);
+    camera.target = RenderTarget::Image(handles[0]);
+    let screen = UiSurfaceMode::ScreenOverlay {
+        target: camera.target,
+    };
+    let placed = panel(Mat4::from_translation(Vec3::Z * 0.5));
+    let mut extra = None;
+    let mut nominal_bytes = 0;
+    let mut critical_bytes = 0;
     for frame in 0..256 {
         if frame > 0 && frame % 64 == 0 {
             let old = renderer.context().epoch();
@@ -176,6 +190,21 @@ fn multi_surface_pressure_cycles_recover_the_same_working_set() {
             (Critical, 4, 32, 0),
             (Nominal, 1, 64, IDLE),
         ][phase];
+        let tick = frame % 16;
+        match tick {
+            1 => extra = Some(ui.mount(hud(), screen)),
+            3 => assert!(ui.set_surface(extra.unwrap(), placed)),
+            13 => assert!(ui.set_surface(extra.unwrap(), screen)),
+            15 => {
+                let id = extra.take().unwrap();
+                ui.unmount(id).unwrap();
+                assert!(ui.work(id).is_none());
+            }
+            _ => {}
+        }
+        camera.viewport = ViewportRect::new(0, 0, width, 48).unwrap();
+        let mut views = ExtractedViews::default();
+        views.push(camera);
         world.insert_resource(RenderMemoryPressure(pressure));
         let mut builder = RenderFrameBuilder::new(source, frame as u64 + 1, &views);
         for (i, handle) in handles.into_iter().enumerate() {
@@ -185,7 +214,12 @@ fn multi_surface_pressure_cycles_recover_the_same_working_set() {
                 Extent2d::new(width, 48)
             }
             .unwrap();
-            builder.add_image(RenderImagePacket::new(handle, extent).unwrap());
+            // The Noop adapter exercises view and overlay recording without an HDR composite.
+            builder.add_image(
+                RenderImagePacket::new(handle, extent)
+                    .unwrap()
+                    .with_post_process_mode(PostProcessMode::Disabled),
+            );
         }
         let output = renderer
             .render_frame(&world, &builder.build().unwrap(), &[])
@@ -203,7 +237,54 @@ fn multi_surface_pressure_cycles_recover_the_same_working_set() {
         assert_eq!(renderer.effective_memory_pressure(), pressure);
         assert!(renderer.estimated_idle_texture_bytes() <= idle);
         let shares = ids.map(|id| ui.effective_glyph_atlas_budget(id).unwrap().max_bytes);
-        assert_eq!(shares, [ATLAS / scale / 2; 2]);
+        let cap = ATLAS / scale;
+        if extra.is_none() {
+            assert_eq!(shares, [cap / 2; 2]);
+        }
+        let mut total = 0;
+        let mut rasterized = 0;
+        for id in ids.into_iter().chain(extra) {
+            let work = ui.work(id).unwrap();
+            let share = ui.effective_glyph_atlas_budget(id).unwrap().max_bytes;
+            assert!(work.atlas_bytes <= share, "frame {frame}, {id:?}: {work:?}");
+            if pressure == Nominal {
+                assert!(
+                    work.glyphs > 0
+                        && work.atlas_bytes > 0
+                        && work.draw_calls >= 2
+                        && !work.has_deferred_glyphs,
+                    "frame {frame}, {id:?}: {work:?}"
+                );
+            }
+            if extra == Some(id) && matches!(tick, 1 | 3 | 13) {
+                assert!(
+                    work.atlas_rasterizations > 0,
+                    "frame {frame}, {id:?}: {work:?}"
+                );
+            }
+            total += work.atlas_bytes;
+            rasterized += work.atlas_rasterizations;
+        }
+        assert!(
+            total <= cap,
+            "frame {frame}: {total} atlas bytes exceed {cap}"
+        );
+        if tick == 3 {
+            nominal_bytes = total;
+        }
+        if pressure == Critical {
+            assert!(
+                total < nominal_bytes,
+                "frame {frame}: atlas bytes {total} did not fall below {nominal_bytes}"
+            );
+            critical_bytes = total;
+        }
+        if tick == 12 {
+            assert!(
+                total > critical_bytes && rasterized > 0,
+                "frame {frame}: atlas did not repopulate from {critical_bytes} bytes (now {total})"
+            );
+        }
         let stats = renderer.mip_residency_stats();
         assert_eq!(
             stats.pending_upload_bytes + stats.pending_migration_bytes + stats.unretired_bytes,

@@ -42,6 +42,12 @@ pub enum WgpuRenderError {
     Frame(#[from] crate::RenderFramePacketError),
 }
 
+impl From<crate::graph::FrameGraphError> for WgpuRenderError {
+    fn from(error: crate::graph::FrameGraphError) -> Self {
+        Self::Graph(error.into())
+    }
+}
+
 impl From<crate::material::MaterialBindingError> for WgpuRenderError {
     fn from(error: crate::material::MaterialBindingError) -> Self {
         Self::Pass(std::sync::Arc::new(error))

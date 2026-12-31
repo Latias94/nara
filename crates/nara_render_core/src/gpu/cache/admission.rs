@@ -1,5 +1,19 @@
 use super::{GpuImageCache, ImageAsset, WgpuRenderError, bc, mip_streaming::ResolvedMipPlan};
-use nara_render_settings::GpuByteReservation;
+use nara_render_settings::{GpuByteBudget, GpuByteReservation};
+use std::sync::Arc;
+
+/// Sampled residency and the submission that paid for fallback backing have
+/// different lifetimes. Only the latter follows a replaced texture to retirement.
+#[derive(Clone)]
+pub(super) struct ImageReservation {
+    sampled: GpuByteReservation,
+    pub(super) backing: Option<GpuByteReservation>,
+}
+impl ImageReservation {
+    pub(super) fn bytes(&self) -> u64 {
+        self.sampled.bytes()
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ImageUploadCost {
@@ -80,23 +94,31 @@ impl ResolvedMipPlan {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone)]
 pub(in crate::gpu) struct AttachmentBudget {
     pub limit: u64,
     pub used: u64,
     pub history: u64,
-    pub decoded: u64,
+    pub decoded: Arc<GpuByteBudget>,
 }
 
 impl AttachmentBudget {
-    pub fn remaining(self) -> u64 {
+    pub fn new(limit: u64, used: u64) -> Self {
+        Self {
+            limit,
+            used,
+            history: 0,
+            decoded: Arc::new(GpuByteBudget::new(limit)),
+        }
+    }
+    pub fn remaining(&self) -> u64 {
         self.limit
             .saturating_sub(self.used)
             .saturating_sub(self.history)
-            .saturating_sub(self.decoded)
+            .saturating_sub(self.decoded.used())
     }
 
-    pub fn check(self, resource: &'static str, requested: u64) -> Result<(), WgpuRenderError> {
+    pub fn check(&self, resource: &'static str, requested: u64) -> Result<(), WgpuRenderError> {
         if requested > self.remaining() {
             return Err(WgpuRenderError::ByteBudget {
                 resource,
@@ -104,7 +126,7 @@ impl AttachmentBudget {
                 used: self
                     .used
                     .saturating_add(self.history)
-                    .saturating_add(self.decoded),
+                    .saturating_add(self.decoded.used()),
                 limit: self.limit,
             });
         }
@@ -135,7 +157,7 @@ impl GpuImageCache {
         &mut self,
         cost: ImageUploadCost,
         shrinking_copy: bool,
-    ) -> Result<GpuByteReservation, WgpuRenderError> {
+    ) -> Result<ImageReservation, WgpuRenderError> {
         let requested = cost.resident_bytes;
         let used = self.sampled.used();
         let limit = self.sampled.limit();
@@ -162,14 +184,39 @@ impl GpuImageCache {
             self.sampled.set_limit(used.saturating_add(requested));
             let reservation = self.sampled.reserve(requested);
             self.sampled.set_limit(limit);
-            return reservation.ok_or_else(exceeded);
+            return Ok(ImageReservation {
+                sampled: reservation.ok_or_else(exceeded)?,
+                backing: None,
+            });
         }
-        let reservation = self.sampled.reserve(requested).ok_or_else(exceeded)?;
-        if cost.decoded_fallback
-            && let Some(budget) = self.attachments
-        {
+        self.reserve_backing(requested, cost.decoded_fallback)
+    }
+
+    pub(super) fn reserve_backing(
+        &self,
+        requested: u64,
+        fallback: bool,
+    ) -> Result<ImageReservation, WgpuRenderError> {
+        let sampled = self
+            .sampled
+            .reserve(requested)
+            .ok_or(WgpuRenderError::ByteBudget {
+                resource: "sampled images",
+                requested,
+                used: self.sampled.used(),
+                limit: self.sampled.limit(),
+            })?;
+        let backing = if fallback && let Some(budget) = &self.attachments {
             budget.check("decoded image backing", requested)?;
-        }
-        Ok(reservation)
+            Some(
+                budget
+                    .decoded
+                    .reserve(requested)
+                    .ok_or(WgpuRenderError::Capacity("fallback backing"))?,
+            )
+        } else {
+            None
+        };
+        Ok(ImageReservation { sampled, backing })
     }
 }

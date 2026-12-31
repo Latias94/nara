@@ -36,12 +36,8 @@ use crate::gpu::cache::AttachmentBudget;
 
 #[test]
 fn graph_and_history_reservations_reduce_the_shared_attachment_budget() {
-    let mut budget = AttachmentBudget {
-        limit: 32 << 20,
-        used: 6 << 20,
-        history: 2 << 20,
-        decoded: 0,
-    };
+    let mut budget = AttachmentBudget::new(32 << 20, 6 << 20);
+    budget.history = 2 << 20;
     let layer = 1280 * 1280 * 8;
     assert!(2 * layer < budget.limit);
     budget.charge(layer).unwrap();
@@ -659,7 +655,7 @@ impl Renderer {
                     .filter_map(TargetPlan::graph)
                     .flat_map(|plan| &plan.declaration.history),
             )?;
-            let attachments = self.resources.images.attachments;
+            let attachments = self.resources.images.attachments.clone();
             Ok((submission, plans, attachments))
         })();
         let (submission_plan, plans, attachment_budget) = match plans {
@@ -1101,7 +1097,7 @@ impl Renderer {
                     #[cfg(feature = "debug-draw")]
                     debug_shadows: recording.debug_shadows,
                 };
-                let checkpoint = self.resources.images.attachments;
+                let checkpoint = self.resources.images.attachments.clone();
                 let result = target_recording.record_frame(isolate_targets, |recording| {
                     self.record_target(
                         inputs,
