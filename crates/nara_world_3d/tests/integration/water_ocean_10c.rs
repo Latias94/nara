@@ -1021,11 +1021,11 @@ mod native {
             world.insert_resource(budget);
             test.capture.lock().unwrap().check_residency = waters.to_vec();
             test.draw(&mut world, camera, shot, 0.0);
-            assert_eq!(
-                test.take_capture().resident_oceans.len(),
-                expected,
-                "{preset:?} {cap:?}"
-            );
+            let resident = test.take_capture().resident_oceans;
+            if expected == 1 {
+                assert_eq!(resident, [*waters.iter().max().unwrap()]);
+            }
+            assert_eq!(resident.len(), expected, "{preset:?} {cap:?}");
         }
     }
 

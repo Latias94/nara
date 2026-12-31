@@ -2394,6 +2394,34 @@ mod tests {
     }
 
     #[test]
+    fn unconfigured_trails_use_the_target_budget() {
+        let SplitViewFixture {
+            world,
+            frame,
+            fields,
+            views,
+            reflections,
+        } = split_view_fixture();
+        assert_eq!(
+            RenderMemoryBudget::effective(&world),
+            RenderMemoryBudget::for_target()
+        );
+        let mut shared = FoliageTrailShared::default();
+        shared.extract_submission(
+            &world,
+            &[&frame],
+            &fields,
+            &views,
+            &reflections,
+            Some(frame.presentation_stamp()),
+        );
+        assert_eq!(
+            shared.budget_limit,
+            RenderMemoryBudget::for_target().resolved_foliage_trail_budget_bytes()
+        );
+    }
+
+    #[test]
     fn split_views_share_one_budget_and_skip_distant_patches() {
         let SplitViewFixture {
             mut world,
@@ -2402,6 +2430,7 @@ mod tests {
             views,
             reflections,
         } = split_view_fixture();
+        world.insert_resource(RenderMemoryBudget::for_preset(Desktop));
         for i in 0..70 {
             let entity = world.spawn_empty().id();
             let component = fields[0].surface.component.clone();

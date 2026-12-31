@@ -6,7 +6,8 @@ use nara_render_3d::{Camera, CameraCut3d, RenderFeature3dPrepare, RenderFeature3
 use nara_render_core::view::CameraViewIdentity;
 use nara_render_core::{
     RenderFramePacket, RenderFrameSourceGeneration, RenderPresentationStamp, RenderTarget,
-    RenderViewId, ViewportRect, gpu::GpuAllocation,
+    RenderViewId, ViewportRect,
+    gpu::{GpuByteBudget, MeteredAllocation, WgpuRenderError},
 };
 use nara_render_data::{CameraBinding, RenderLayers};
 use nara_scene::spatial::InheritedVisibility;
@@ -175,7 +176,8 @@ impl CollisionCameras {
         view: &RenderFeature3dView<'_>,
         depth: &wgpu::TextureView,
         pose: ParticleCamera,
-    ) {
+        budget: &GpuByteBudget,
+    ) -> Result<(), WgpuRenderError> {
         let entity = view.view.camera_entity;
         let source = Source::new(context.frame_packet(), view.view.id);
         let Some(camera) = self
@@ -183,7 +185,7 @@ impl CollisionCameras {
             .get(&entity)
             .filter(|camera| camera.source == Some(source))
         else {
-            return;
+            return Ok(());
         };
         let frames = depths.0.entry(entity).or_default();
         let input = depth.texture();
@@ -198,23 +200,34 @@ impl CollisionCameras {
                 }
                 Some(_) => continue,
                 None => {
-                    let texture = context.create_texture(&wgpu::TextureDescriptor {
-                        label: Some("nara_particle_collision_depth"),
-                        size: extent,
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format: input.format(),
-                        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
-                        view_formats: &[],
-                    });
+                    let allocation = match context.uploads().create_texture(
+                        &wgpu::TextureDescriptor {
+                            label: Some("nara_particle_collision_depth"),
+                            size: extent,
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: input.format(),
+                            usage: wgpu::TextureUsages::COPY_DST
+                                | wgpu::TextureUsages::TEXTURE_BINDING,
+                            view_formats: &[],
+                        },
+                        Some(budget),
+                    ) {
+                        Ok(texture) => texture,
+                        Err(WgpuRenderError::ByteBudget { .. }) => return Ok(()),
+                        Err(error) => return Err(error),
+                    };
                     break CollisionTexture {
-                        view: texture.create_view(&Default::default()),
-                        allocation: GpuAllocation::default(),
+                        view: allocation
+                            .get(context.gpu_context().epoch())?
+                            .create_view(&Default::default()),
+                        allocation,
                     };
                 }
             }
         };
+        context.uploads().retain_charge(&texture.allocation);
         context.encoder().copy_texture_to_texture(
             input.as_image_copy(),
             texture.view.texture().as_image_copy(),
@@ -228,12 +241,13 @@ impl CollisionCameras {
             stamp: context.frame_packet().presentation_stamp(),
             identity: camera.identity,
         });
+        Ok(())
     }
 }
 
 pub(super) struct CollisionTexture {
     pub view: wgpu::TextureView,
-    pub allocation: GpuAllocation,
+    pub allocation: MeteredAllocation<wgpu::Texture>,
 }
 
 pub(super) struct CollisionSample {
@@ -265,6 +279,20 @@ impl CollisionFrames {
 pub(super) struct CollisionDepths(HashMap<Entity, CollisionFrames>);
 
 impl CollisionDepths {
+    pub fn resident_bytes(&self) -> u64 {
+        self.0
+            .values()
+            .flat_map(|frames| {
+                frames
+                    .committed
+                    .iter()
+                    .chain(&frames.pending)
+                    .chain(&frames.spares)
+            })
+            .map(|sample| sample.texture.allocation.bytes())
+            .sum()
+    }
+
     pub fn prune(&mut self, cameras: &CollisionCameras) {
         self.0.retain(|entity, frames| {
             let Some(camera) = cameras.0.get(entity) else {

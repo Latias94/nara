@@ -700,3 +700,69 @@ fn resizing_changes_only_the_cutscene_uniform() {
     assert_eq!(stats.snapshot().cutscene_pipeline_creations, 1);
     assert_eq!(stats.snapshot().cutscene_buffer_creations, 1);
 }
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn budgeted_upload_plan_includes_private_planes_and_buffers() {
+    use nara_render_core::{RenderFrameSourceGeneration, build_image_render_frame_packet};
+    let gpu = gpu();
+    let config = config(PixelFormat::Rgba8, [2048, 2048]);
+    let budget = RenderMemoryBudget {
+        video_upload_slots: Some(2),
+        ..RenderMemoryBudget::desktop()
+    };
+    let texture = VideoTexture::for_budget(
+        config.clone(),
+        config.coded_size,
+        StreamGeneration(1),
+        &budget,
+        false,
+    )
+    .unwrap();
+    let image =
+        RenderImagePacket::new(texture.image(), Extent2d::new(2048, 2048).unwrap()).unwrap();
+    use nara_render_core::{
+        ExtractedView, ExtractedViews, RenderViewId, ViewMapping2d, ViewportRect,
+    };
+    let mut builder = OffscreenRunner::builder(
+        gpu.clone(),
+        Default::default(),
+        image.extent(),
+        Default::default(),
+    )
+    .unwrap();
+    let world = builder.app_mut().world_mut().unwrap();
+    let viewport = ViewportRect::from_extent(image.extent()).unwrap();
+    let mut views = ExtractedViews::default();
+    views.push(ExtractedView::from_camera(
+        RenderViewId::try_acquire().unwrap(),
+        world.spawn_empty().id(),
+        Default::default(),
+        RenderTarget::Image(image.image()),
+        viewport,
+        ViewMapping2d::orthographic(nara_core::Mat3::IDENTITY, 2.0, viewport).unwrap(),
+        0,
+        Some(nara_core::Color::BLACK),
+    ));
+    let frame = build_image_render_frame_packet(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        0,
+        &views,
+        image,
+    )
+    .unwrap()
+    .unwrap();
+    let context = ImagePlanContext {
+        world,
+        image,
+        frame: &frame,
+        epoch: gpu.epoch(),
+        committed: None,
+    };
+    assert_eq!(texture.plan(&context).unwrap().new_lease_bytes, 16 << 20);
+    texture.submit(test_pattern(&config, 0).unwrap()).unwrap();
+    let plan = texture.plan(&context).unwrap();
+    assert_eq!(plan.new_leases, 2);
+    // Each slot owns output, RGBA plane, aligned staging (including header) and uniform.
+    assert_eq!(plan.new_lease_bytes, 2 * ((48 << 20) + 256 + 48));
+}

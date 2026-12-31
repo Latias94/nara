@@ -971,6 +971,15 @@ impl GpuByteBudget {
 pub struct GpuByteReservation(Arc<ReservedBytes>);
 
 impl GpuByteReservation {
+    /// Bytes that dropping this handle alone would release at the time of inspection.
+    pub fn releasable_bytes(&self) -> u64 {
+        if Arc::strong_count(&self.0) == 1 {
+            self.bytes()
+        } else {
+            0
+        }
+    }
+
     pub fn bytes(&self) -> u64 {
         self.0.bytes
     }

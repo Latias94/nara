@@ -151,6 +151,7 @@ impl Snapshot {
 }
 
 pub(super) struct FieldsGpu {
+    fallbacks: [MeteredAllocation<wgpu::Texture>; 2],
     pub empty_field: wgpu::TextureView,
     pub empty_accumulation: wgpu::TextureView,
     pub empty_froxel_lut: wgpu::TextureView,
@@ -166,6 +167,22 @@ type Volume = (
     wgpu::TextureView,
 );
 impl FieldsGpu {
+    const BUFFER_BYTES: u64 = 64 * MAX_PARTICLE_INTERACTORS as u64;
+    // One RGBA8 texel, one RGBA16F texel and the neutral R16F SDF.
+    pub const MIN_BYTES: u64 = Self::BUFFER_BYTES + 4 + 8 + 2;
+
+    pub fn resident_bytes(&self) -> u64 {
+        Self::MIN_BYTES
+            + self
+                .resident
+                .as_ref()
+                .map_or(0, |(_, volume)| volume.0.bytes())
+    }
+
+    pub fn discard_sdf(&mut self) {
+        self.resident = None;
+    }
+
     pub(super) fn volume(&self) -> &Volume {
         self.resident
             .as_ref()
@@ -193,18 +210,18 @@ impl FieldsGpu {
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         };
-        let empty = ctx.uploads().create_texture(&desc, None)?;
-        let empty = empty.get(ctx.gpu_context().epoch())?;
-        let lut = ctx.uploads().create_texture(
+        let field = ctx.uploads().create_texture(&desc, Some(budget))?;
+        let empty = field.get(ctx.gpu_context().epoch())?;
+        let froxel = ctx.uploads().create_texture(
             &wgpu::TextureDescriptor {
                 dimension: wgpu::TextureDimension::D3,
                 format: wgpu::TextureFormat::Rgba16Float,
                 usage: wgpu::TextureUsages::STORAGE_BINDING,
                 ..desc
             },
-            None,
+            Some(budget),
         )?;
-        let lut = lut.get(ctx.gpu_context().epoch())?;
+        let lut = froxel.get(ctx.gpu_context().epoch())?;
         let neutral = volume(ctx, [1; 3], budget)?;
         Ok(Self {
             capture: 0,
@@ -214,12 +231,8 @@ impl FieldsGpu {
                 ..Default::default()
             }),
             empty_froxel_lut: lut.create_view(&Default::default()),
-            buffer: PoolBuffer::new(
-                ctx,
-                64 * MAX_PARTICLE_INTERACTORS as u64,
-                wgpu::BufferUsages::STORAGE,
-                budget,
-            )?,
+            fallbacks: [field, froxel],
+            buffer: PoolBuffer::new(ctx, Self::BUFFER_BYTES, wgpu::BufferUsages::STORAGE, budget)?,
             dirty: Default::default(),
             neutral,
             resident: None,
@@ -237,7 +250,12 @@ impl FieldsGpu {
         capture: u64,
         budget: &GpuByteBudget,
     ) -> Result<(), WgpuRenderError> {
+        self.buffer.retain(ctx);
+        for texture in &self.fallbacks {
+            ctx.uploads().retain_charge(texture);
+        }
         if self.capture == capture {
+            ctx.uploads().retain_charge(&self.volume().0);
             return Ok(());
         }
         if !snapshot.records.is_empty() {
