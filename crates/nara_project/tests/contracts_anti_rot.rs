@@ -143,11 +143,18 @@ fn syn_extractor_parses_real_facade_and_matches_catalog() {
         "App",
         "Camera",
         "Transform",
-        "UiBindable",
+        "nara_ui::prelude::*",
         "nara_ecs::prelude::*",
     ] {
         assert!(exports.contains(&name.to_owned()), "{name}");
     }
+    let ui_lib = source("crates/nara_ui/src/lib.rs");
+    let ui_prelude_start = ui_lib.find("\npub mod prelude {").unwrap();
+    let ui_prelude_exports = extract_public_rust_items(&ui_lib[ui_prelude_start..]).unwrap();
+    assert!(
+        ui_prelude_exports.contains(&"UiBindable".to_owned()),
+        "nara_ui::prelude::UiBindable"
+    );
     let data = extract_public_rust_items(&source("crates/nara_render_data/src/lib.rs")).unwrap();
     assert!(data.contains(&"MultiMesh2d".into()));
     let data_3d =
