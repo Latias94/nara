@@ -87,7 +87,7 @@ pub(super) fn definition(tool: Tool, options: &McpOptions) -> Value {
             "Probe or cook assets.",
             "op",
             "probe plan apply sprite_slice aseprite_slices sprite_atlas shader_check cook bake_lighting schema_refresh",
-            "path scene options:o async:b",
+            "path scene preset options:o async:b",
             false,
         ),
         Tool::Verify => (

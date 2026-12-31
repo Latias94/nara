@@ -986,6 +986,8 @@ mod tests {
         let id = "0193a100-1111-7000-8000-000000000201".parse().unwrap();
         DeliveryReport {
             archive: nara_core::ProjectWorkspaceLayout::COOK_ARCHIVE_REL.into(),
+            archive_kind: nara_asset::image::TexturePackageKind::NpakArchive,
+            archive_digest: blake3::hash(&[]).to_hex().to_string(),
             pso_manifest: None,
             pso_manifest_cooked: None,
             segmented: None,

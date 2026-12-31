@@ -100,6 +100,7 @@ impl Cooker {
     pub(super) fn cook_asset(
         &self,
         asset: Source<'_>,
+        constraints: Option<&nara_asset::image::TextureConstraints>,
         mut inputs: Option<&mut CookInputs>,
         options: &mut ImportCacheOptions<'_>,
     ) -> Result<(ImportedBundle, bool), DeliveryError> {
@@ -148,6 +149,11 @@ impl Cooker {
                 .and_then(|p| p.texture_profile)
                 .unwrap_or_default(),
         );
+        let context = if let Some(constraints) = constraints {
+            context.with_texture_constraints(constraints)
+        } else {
+            context
+        };
         let context = if adapter.uses_source_path() {
             context.with_project_source(&source, self.scope.clone())
         } else {
@@ -239,6 +245,9 @@ impl Cooker {
             for product in bundle.products() {
                 crate::delivery::product_validation::ensure_available(product.kind)
                     .map_err(|reason| asset.error(reason))?;
+            }
+            if let Some(constraints) = constraints {
+                inputs.textures.insert(asset.id, constraints.clone());
             }
             inputs.record_dependencies(
                 asset.record.path(),

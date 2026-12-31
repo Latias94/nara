@@ -163,7 +163,7 @@ fn cook_targets_isolate_cache_and_validate_receipt_and_actual_device_requirement
         ),
         (
             "mobile_etc2",
-            ImageFormat::Etc2Rgb8UnormSrgb,
+            ImageFormat::Etc2Rgba8UnormSrgb,
             TextureCapabilities { etc2: true, ..none },
             0,
         ),
@@ -176,6 +176,7 @@ fn cook_targets_isolate_cache_and_validate_receipt_and_actual_device_requirement
     ] {
         let report = targeted(root, preset);
         assert_eq!(report.texture_package().required, required);
+        verify_segments(&report);
         assert_eq!((report.cache_hits, report.cache_misses), (hits, 1 - hits));
         let bytes = verify()
             .unwrap()
@@ -341,6 +342,9 @@ fn embedded_glb_images_keep_identity_and_exact_coverage_in_the_final_archive() {
         )
         .unwrap();
         let project = project_with_asset("model.glb", "nara.baozi", "()", &glb);
+        if mask {
+            verify_mask_override(&glb);
+        }
         let mut identity = None;
         let mut coverage = None;
         for (preset, expected) in [
@@ -350,6 +354,7 @@ fn embedded_glb_images_keep_identity_and_exact_coverage_in_the_final_archive() {
             ("plain", ImageFormat::Rgba8),
         ] {
             let report = targeted(project.path(), preset);
+            verify_segments(&report);
             let archive = NpakArchive::open(&report.archive).unwrap();
             let entry = archive
                 .entries()
@@ -370,4 +375,274 @@ fn embedded_glb_images_keep_identity_and_exact_coverage_in_the_final_archive() {
             }
         }
     }
+}
+
+#[test]
+fn overwritten_archive_cannot_mount_under_a_saved_bc_descriptor() {
+    use nara_scene::cooked::boot::{PackageOpenError, open_compatible_scene_archive};
+    let project = project_with_asset(
+        "sample.png",
+        "nara.image",
+        "()",
+        &encode_rgba8_png(4, 4, &[70; 64]).unwrap(),
+    );
+    let old = targeted(project.path(), "desktop");
+    let saved = old.texture_package();
+    let new = targeted(project.path(), "mobile_astc");
+    assert_eq!(saved.source, new.archive);
+    assert_ne!(saved.archive_digest, new.archive_digest);
+    assert!(matches!(
+        open_compatible_scene_archive(std::slice::from_ref(&saved), saved.required),
+        Err(PackageOpenError::Archive { index: 0, .. })
+    ));
+    assert_eq!(
+        open_compatible_scene_archive(&[new.texture_package()], new.required_textures)
+            .unwrap()
+            .0,
+        0
+    );
+}
+
+#[cfg(feature = "schema-3d")]
+#[test]
+fn document_consumers_override_cached_lossy_profiles_before_encoding() {
+    use nara_asset::{AssetProductRef, NpakEntryKind, image::ImageAsset};
+    use nara_render_data::{ColorGradingLut, ColorGradingSettings};
+    use nara_render_data_3d::{CloudWeatherMap3d, LightCookie3d, Terrain3dSource};
+    use nara_scene::authoring::{SceneDocument, SceneEntity};
+    let png = encode_rgba8_png(16, 4, &[128, 128, 255, 127].repeat(64)).unwrap();
+    let project = project_with_asset(
+        "sample.png",
+        "nara.image",
+        "(compression:Bc7,srgb:false)",
+        &png,
+    );
+    let root = project.path();
+    let assets = root.join("assets");
+    let manifest = root.join("nara.toml");
+    let base = fs::read_to_string(&manifest).unwrap();
+    let presets = ["desktop", "mobile_astc", "mobile_etc2"];
+    for preset in presets {
+        assert_ne!(targeted(root, preset).required_textures, Default::default());
+    }
+    let image = AssetProductRef::primary(SOURCE.parse().unwrap());
+    let id = "0193a100-1111-7000-8000-000000000099";
+    fs::write(
+        &manifest,
+        base.replace("[delivery]", &format!("[delivery]\nscenes=['{id}']")),
+    )
+    .unwrap();
+    fs::write(
+        assets.join("entry.scene.ron.meta"),
+        format!(r#"AssetMeta(id:"{id}",importer:"nara.scene",settings:())"#),
+    )
+    .unwrap();
+    let schemas = nara_cook::schema::scene_schemas(&Default::default()).unwrap();
+    for role in ["grading", "cookie", "terrain", "weather"] {
+        let mut scene = SceneDocument::new(id.parse().unwrap());
+        let mut row = SceneEntity::new(id.parse().unwrap(), role);
+        match role {
+            "grading" => row
+                .set(&ColorGradingSettings {
+                    secondary_lut: Some(ColorGradingLut::try_from_image(4, image).unwrap()),
+                    ..Default::default()
+                })
+                .unwrap(),
+            "cookie" => row
+                .set(&LightCookie3d {
+                    texture: Some(image.into()),
+                    ..Default::default()
+                })
+                .unwrap(),
+            "weather" => row
+                .set(&CloudWeatherMap3d {
+                    image: Some(image.into()),
+                    ..Default::default()
+                })
+                .unwrap(),
+            _ => {
+                let mut terrain = Terrain3dSource::default();
+                terrain.settings.layers[0].albedo_texture = Some(image.into());
+                row.set(&terrain).unwrap()
+            }
+        }
+        scene.entities.push(row);
+        scene
+            .write_with(assets.join("entry.scene.ron"), &schemas)
+            .unwrap();
+        for preset in presets {
+            let report = targeted(root, preset);
+            let bytes = NpakArchive::open(report.archive)
+                .unwrap()
+                .read_product_kind(image, NpakEntryKind::Image)
+                .unwrap();
+            let result = ImageAsset::from_cooked(&bytes).unwrap();
+            assert_eq!(result.format(), ImageFormat::Rgba8, "{role} {preset}");
+            assert_eq!(result.pixels(), [128, 128, 255, 127].repeat(64));
+            assert_eq!(report.required_textures, Default::default());
+        }
+    }
+}
+
+fn verify_segments(report: &nara_cook::delivery::DeliveryReport) {
+    use nara_asset::{
+        NpakEntryKind,
+        cooked::AssetBuildManifest,
+        image::{ImageAsset, TextureCapabilities, TexturePackageKind},
+    };
+    let package = report.texture_package();
+    assert_eq!(package.source, report.archive);
+    assert_eq!(package.kind, TexturePackageKind::NpakArchive);
+    assert_eq!(
+        package.archive_digest,
+        blake3::hash(&fs::read(package.source).unwrap())
+            .to_hex()
+            .as_str()
+    );
+    let archive = NpakArchive::open(package.source).unwrap();
+    let segmented = report.segmented.as_ref().unwrap();
+    let root = segmented.manifest.parent().unwrap();
+    let manifest = AssetBuildManifest::decode(&fs::read(&segmented.manifest).unwrap()).unwrap();
+    let mut required = TextureCapabilities::default();
+    let mut images = std::collections::BTreeSet::new();
+    for (i, segment) in std::iter::once(manifest.boot())
+        .chain(manifest.segments())
+        .enumerate()
+    {
+        let path = root.join(segment.relative_url());
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(blake3::hash(&bytes), segment.digest);
+        assert_eq!(bytes.len() as u64, segment.byte_len);
+        let pack = NpakArchive::open(path).unwrap();
+        for entry in pack
+            .entries()
+            .iter()
+            .filter(|e| e.kind == NpakEntryKind::Image)
+        {
+            let id = entry.reference();
+            assert!(images.insert(id));
+            assert_eq!(manifest.index()[&id].segment.0 as usize, i);
+            let bytes = pack.read_product(id).unwrap();
+            assert_eq!(bytes, archive.read_product(id).unwrap());
+            if let Some(family) = ImageAsset::from_cooked(&bytes)
+                .unwrap()
+                .format()
+                .texture_family()
+            {
+                assert_ne!(i, 0);
+                required.insert(family);
+            }
+        }
+    }
+    assert!(!images.is_empty());
+    assert_eq!(
+        images.len(),
+        archive
+            .entries()
+            .iter()
+            .filter(|e| e.kind == NpakEntryKind::Image)
+            .count()
+    );
+    assert_eq!(required, package.required);
+}
+
+#[cfg(feature = "baozi-importer")]
+fn verify_mask_override(glb: &[u8]) {
+    use nara_asset::{NpakEntryKind, image::ImageAsset};
+    let external = "0193a100-1111-7000-8000-000000000001";
+    let settings = format!(
+        r#"(texture_overrides:{{"image:srgb-mask-128:gltf:0":(source:"{external}",product:(kind:"primary"))}})"#
+    );
+    let remapped = project_with_asset("model.glb", "nara.baozi", &settings, glb);
+    let root = remapped.path();
+    let manifest = root.join("nara.toml");
+    fs::write(
+        &manifest,
+        fs::read_to_string(&manifest)
+            .unwrap()
+            .replace("assets=[", &format!("assets=['{external}',")),
+    )
+    .unwrap();
+    let sidecar = root.join("assets/mask.png.meta");
+    fs::write(
+        &sidecar,
+        format!(r#"AssetMeta(id:"{external}",importer:"nara.image",settings:(compression:Bc7,mipmaps:true))"#),
+    ).unwrap();
+    let pixels = (0..16)
+        .flat_map(|i| {
+            if i % 4 < 2 {
+                [20, 64, 127, 127]
+            } else {
+                [240, 22, 15, 128]
+            }
+        })
+        .collect::<Vec<_>>();
+    fs::write(
+        root.join("assets/mask.png"),
+        encode_rgba8_png(4, 4, &pixels).unwrap(),
+    )
+    .unwrap();
+    for preset in ["desktop", "mobile_astc", "mobile_etc2"] {
+        let report = targeted(root, preset);
+        let archive = nara_cook::delivery::verify_bake_archive(root, &root.join("assets")).unwrap();
+        let bytes = archive
+            .read_kind(external.parse().unwrap(), NpakEntryKind::Image)
+            .unwrap();
+        let image = ImageAsset::from_cooked(&bytes).unwrap();
+        assert_eq!(image.format(), ImageFormat::Rgba8);
+        assert_eq!(image.pixels(), pixels);
+        let expected = ImageAsset::new(
+            ImageExtent::new(4, 4),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Srgb,
+            pixels.clone(),
+        )
+        .unwrap()
+        .generate_alpha_coverage_mips(128. / 255.)
+        .unwrap();
+        assert_eq!(image.mip_level_count(), 3);
+        for (level, source) in image.mips().zip(expected.mips()) {
+            assert_eq!(level.bytes, source.bytes);
+        }
+        assert_eq!(report.required_textures, Default::default());
+    }
+    use nara_cook::delivery::{cook_project_with_importers, default_importers};
+    let mut registry = default_importers().unwrap();
+    registry
+        .register_path_independent_adapter("vendor.lossy", "1", |bytes, ctx| {
+            Ok(nara_asset::ImportedBundle::primary_only(
+                ctx.source_id(),
+                NpakEntryKind::Image,
+                bytes.to_vec(),
+                vec![],
+            ))
+        })
+        .unwrap();
+    fs::write(
+        &sidecar,
+        format!(r#"AssetMeta(id:"{external}",importer:"vendor.lossy",settings:())"#),
+    )
+    .unwrap();
+    let lossy = ImageAsset::new(
+        ImageExtent::new(4, 4),
+        ImageFormat::Rgba8,
+        ImageColorSpace::Srgb,
+        pixels.clone(),
+    )
+    .unwrap()
+    .compress(ImageFormat::Bc7)
+    .unwrap()
+    .encode_cooked()
+    .unwrap();
+    fs::write(root.join("assets/mask.png"), lossy).unwrap();
+    let error =
+        cook_project_with_importers(root, ProjectTrust::Untrusted, registry, || false, |_| {})
+            .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            nara_cook::delivery::DeliveryError::RequiresRgba8 { .. }
+        ),
+        "{error}"
+    );
 }

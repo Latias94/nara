@@ -74,7 +74,7 @@ pub(crate) fn image_plan<'a>(
     ctx: &ImportContext<'_>,
     settings: &BaoziImportSettings,
 ) -> Result<ImagePlan<'a>, ImportError> {
-    let mut images = images::Images::new(scene, format, ctx.texture_profile());
+    let mut images = images::Images::new(scene, format);
     let mut used_primitives = HashMap::<MaterialId, Vec<_>>::new();
     let used_meshes: HashSet<_> = scene
         .mesh_instances

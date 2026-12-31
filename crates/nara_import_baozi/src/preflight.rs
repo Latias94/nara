@@ -224,7 +224,7 @@ pub(crate) fn inspect_mode(
             .filter_map(|(id, m)| material_source_index(scene, id).and(m.name.as_deref())),
     );
     let mut checks = std::collections::HashMap::new();
-    let image_keys = images::Images::new(scene, report.format.id, ctx.texture_profile());
+    let image_keys = images::Images::new(scene, report.format.id);
     let mut meshes = std::collections::HashSet::new();
     let mut materials = std::collections::HashSet::new();
     let mut diagnostic_bytes = 0usize;

@@ -334,8 +334,18 @@ impl ImportCacheKey {
         hash.update(self.0.as_bytes());
         // Direct cache clients can reuse one platform string across texture targets.
         if context.texture_profile() != nara_asset_core::TextureProfile::Default {
-            hash_field(&mut hash, b"texture-profile");
+            hash_field(&mut hash, b"texture-profile-v2");
             hash_field(&mut hash, context.texture_profile().as_str().as_bytes());
+        }
+        if let Some(constraints) = context.texture_constraints() {
+            for product in &constraints.rgba8 {
+                hash_field(&mut hash, b"requires-rgba8");
+                hash_field(&mut hash, &product.to_bytes());
+            }
+            if let Some(cutoff) = constraints.alpha_cutoff() {
+                hash_field(&mut hash, b"alpha-coverage");
+                hash_field(&mut hash, &[cutoff]);
+            }
         }
         if identity.uses_source_path {
             let path = context.source_path().map_or("", AssetSourcePath::as_str);

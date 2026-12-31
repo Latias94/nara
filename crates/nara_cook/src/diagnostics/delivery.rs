@@ -87,6 +87,7 @@ impl From<&DeliveryError> for Diagnostic {
             }
             Delivery::MissingAsset(_) => ("missing_asset", "assets"),
             Delivery::StaleBakedScene { .. } => ("stale_baked_scene", "scene"),
+            Delivery::RequiresRgba8 { .. } => ("requires_rgba8", "cook"),
             Delivery::MissingProduct { .. } => ("missing_product", "cook"),
             Delivery::AssetImporter { .. } => ("asset_importer", "assets"),
             Delivery::WrongProductKind { .. } => ("wrong_product_kind", "cook"),
@@ -155,6 +156,10 @@ impl From<&DeliveryError> for Diagnostic {
             | Delivery::AssetIo { id, path, .. } => {
                 diagnostic.path = Some(path.clone());
                 diagnostic.asset_id = Some(*id);
+            }
+            Delivery::RequiresRgba8 { reference, .. } => {
+                diagnostic.asset_id = Some(reference.source_id());
+                diagnostic.product_ref = Some(*reference);
             }
             Delivery::MissingAsset(id) => diagnostic.asset_id = Some(*id),
             Delivery::StaleBakedScene {

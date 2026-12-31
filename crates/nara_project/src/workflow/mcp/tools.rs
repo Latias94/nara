@@ -281,11 +281,19 @@ impl Tool {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AssetArgs {
+    #[serde(default, deserialize_with = "preset_argument")]
+    preset: Option<String>,
     op: AssetOp,
     path: Option<String>,
     scene: Option<String>,
     #[serde(default)]
     options: serde_json::Map<String, Value>,
+}
+
+fn preset_argument<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -309,6 +317,9 @@ fn asset(
     args: AssetArgs,
     control: &ToolControl<'_>,
 ) -> ToolOutput {
+    if args.preset.is_some() && !matches!(args.op, AssetOp::Cook) {
+        return ToolOutput::invalid("Only cook accepts preset");
+    }
     if !args.options.is_empty()
         && !matches!(
             args.op,
@@ -395,7 +406,23 @@ fn asset(
             assets::sprite_atlas(project, options, control)
         }),
         #[cfg(feature = "delivery")]
-        AssetOp::Cook => delivery::cook(project, control),
+        AssetOp::Cook => {
+            if args.path.is_some()
+                || args.scene.is_some()
+                || args.preset.as_ref().is_some_and(|s| s.trim().is_empty())
+            {
+                return ToolOutput::invalid("Cook accepts only an optional nonempty preset");
+            }
+            delivery::cook_with_options(
+                project,
+                nara_cook::delivery::CookOptions {
+                    preset: args.preset,
+                    ..Default::default()
+                }
+                .with_env_shared_ddc(),
+                control,
+            )
+        }
         #[cfg(feature = "delivery")]
         AssetOp::BakeLighting => {
             let mut options = args.options;

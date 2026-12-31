@@ -56,6 +56,20 @@ pub fn select_format(
             Rgba8
         };
     }
+    // Tail mips cannot prove that absent levels are opaque or reconstructible.
+    let (profile, usage) =
+        if image.tail_base_mip() > 0 || image.mips().len() != image.mip_level_count() as usize {
+            (
+                if profile == TextureProfile::Bc {
+                    TextureProfile::Bc7
+                } else {
+                    profile
+                },
+                ImageUsage::Standard,
+            )
+        } else {
+            (profile, usage)
+        };
     select_rgba8(
         profile,
         image.extent(),
@@ -94,10 +108,9 @@ pub fn select_rgba8<'a>(
         TextureProfile::Astc if srgb => Astc4x4UnormSrgb,
         TextureProfile::Astc => Astc4x4Unorm,
         TextureProfile::Etc2 => {
-            // Linear data maps may read all four channels even when alpha is constant.
-            let rgb = (srgb || normal || usage == ImageUsage::Occlusion)
-                && !premultiplied
-                && pixels.all(|p| p[3] == 255);
+            // Array layers must agree even when their alpha contents differ.
+            let rgb =
+                usage == ImageUsage::Occlusion && !premultiplied && pixels.all(|p| p[3] == 255);
             match (srgb, rgb) {
                 (true, true) => Etc2Rgb8UnormSrgb,
                 (false, true) => Etc2Rgb8Unorm,
@@ -144,7 +157,7 @@ mod tests {
                 standard,
                 Bc7,
                 Astc4x4UnormSrgb,
-                Etc2Rgb8UnormSrgb,
+                Etc2Rgba8UnormSrgb,
             ),
             (
                 Srgb,
@@ -171,7 +184,7 @@ mod tests {
                 standard,
                 Bc5,
                 Astc4x4Unorm,
-                Etc2Rgb8Unorm,
+                Etc2Rgba8Unorm,
             ),
             (
                 Linear,

@@ -28,7 +28,6 @@ use super::ConversionError;
 use crate::settings::{MASK_IMAGE_PROFILE_PREFIX, is_slot_label};
 
 pub(crate) struct Images<'scene> {
-    target: TextureProfile,
     variants: BTreeMap<String, ImageVariants<'scene>>,
     slots: BTreeMap<String, AssetProductRef>,
     names: HashMap<&'scene str, usize>,
@@ -37,7 +36,7 @@ pub(crate) struct Images<'scene> {
 
 struct ImageVariants<'scene> {
     source: &'scene Image,
-    products: BTreeMap<ImageProfile, AssetProductRef>,
+    products: BTreeMap<ImageProfile, (AssetProductRef, TextureProfile)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -221,7 +220,7 @@ impl fmt::Display for ImageProfile {
 }
 
 impl<'scene> Images<'scene> {
-    pub(crate) fn new(scene: &'scene Scene, format: &str, target: TextureProfile) -> Self {
+    pub(crate) fn new(scene: &'scene Scene, format: &str) -> Self {
         let (names, uris) = if format == "gltf" {
             (
                 crate::name_counts(scene.images_iter().filter_map(|(id, image)| {
@@ -235,7 +234,6 @@ impl<'scene> Images<'scene> {
             (HashMap::new(), HashMap::new())
         };
         Self {
-            target,
             variants: BTreeMap::new(),
             slots: BTreeMap::new(),
             names,
@@ -309,7 +307,7 @@ impl<'scene> Images<'scene> {
                     products: BTreeMap::new(),
                 })
                 .products
-                .insert(profile, embedded);
+                .insert(profile, (embedded, ctx.product_texture_profile(embedded)));
             embedded
         };
         self.slots.insert(slot, reference);
@@ -344,13 +342,13 @@ impl<'scene> Images<'scene> {
                     source,
                 })
             })?;
-            for &profile in variants.products.keys() {
+            for (&profile, &(_, target)) in &variants.products {
                 let extent = ImageExtent::new(dimensions.0, dimensions.1);
                 budget.charge(
                     identity,
                     profile,
                     dimensions,
-                    profile.storage(self.target, extent, None),
+                    profile.storage(target, extent, None),
                 )?;
             }
         }
@@ -367,7 +365,7 @@ impl<'scene> Images<'scene> {
         let mut budget = ArtifactBudget::default();
         for (identity, variants) in self.variants {
             variants
-                .encode(format, products, self.target, &identity, &mut budget)
+                .encode(format, products, &identity, &mut budget)
                 .map_err(|source| {
                     ImportError::adapter(ImageConversionError { identity, source })
                 })?;
@@ -404,7 +402,6 @@ impl ImageVariants<'_> {
         self,
         format: &str,
         products: &mut Vec<ImportedProduct>,
-        target: TextureProfile,
         identity: &str,
         budget: &mut ArtifactBudget,
     ) -> Result<(), ImageError> {
@@ -424,7 +421,7 @@ impl ImageVariants<'_> {
         let extent = ImageExtent::new(rgba.width(), rgba.height());
         let mut pixels = rgba.into_raw();
         let mut variants = self.products.into_iter().peekable();
-        while let Some((profile, reference)) = variants.next() {
+        while let Some((profile, (reference, target))) = variants.next() {
             let pixels = if variants.peek().is_some() {
                 pixels.clone()
             } else {
@@ -698,7 +695,7 @@ mod tests {
             (Normal, TextureProfile::Bc, Bc5, 48),
             (Normal, TextureProfile::Bc7, Bc7, 48),
             (Normal, TextureProfile::Astc, Astc4x4Unorm, 48),
-            (Normal, TextureProfile::Etc2, Etc2Rgb8Unorm, 24),
+            (Normal, TextureProfile::Etc2, Etc2Rgba8Unorm, 48),
             (Normal, TextureProfile::Rgba8, Rgba8, 84),
             (Occlusion, TextureProfile::Bc, Bc4, 24),
             (Occlusion, TextureProfile::Etc2, Etc2Rgb8Unorm, 24),

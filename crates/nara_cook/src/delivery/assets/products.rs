@@ -212,7 +212,19 @@ impl Cooker {
                 let extent = image.extent();
                 let mut final_format = image.format();
                 let color_space = image.color_space();
-                if let Some(profile) = self.export_profile.as_ref().and_then(|p| p.texture_profile)
+                let exact = links
+                    .textures
+                    .get(&reference.source_id())
+                    .is_some_and(|c| c.rgba8.contains(&reference));
+                if exact && image.format() != ImageFormat::Rgba8 {
+                    return Err(DeliveryError::RequiresRgba8 {
+                        reference,
+                        actual: image.format(),
+                    });
+                }
+                if !exact
+                    && let Some(profile) =
+                        self.export_profile.as_ref().and_then(|p| p.texture_profile)
                 {
                     // The stock model importer owns material semantics. In particular, an
                     // aligned RGBA8 mask retains exact alpha codes across every target.
@@ -377,6 +389,18 @@ impl Cooker {
                 }
             }
             Decoded::Material(material) => {
+                // Embedded masks have already been filtered by Baozi. Inspect resolved
+                // external bindings on both fresh imports and NIC1 hits.
+                let descriptor = material.descriptor();
+                if let nara_asset::AlphaMode::Mask { cutoff } = descriptor.alpha_mode
+                    && let Some(image) = descriptor
+                        .base_color_texture
+                        .as_ref()
+                        .and_then(|binding| binding.texture.product_ref())
+                    && image.source_id() != reference.source_id()
+                {
+                    links.require_mask(image, descriptor.base_color.a, cutoff);
+                }
                 #[cfg(feature = "3d")]
                 links
                     .pso

@@ -171,10 +171,15 @@ pub(crate) fn inspect_delivery_closure(
 }
 
 pub(crate) fn portable_bake_importer(importer: &dyn nara_asset::AssetImporter) -> bool {
-    // Raster and model importers select target-specific texture payloads.
+    // Lighting consumes source geometry and shading inputs. Delivery block formats,
+    // feature tags and audio profiles do not change these stock adapters' semantics.
+    // Keep target equality mandatory for host overrides and external tools.
     matches!(
         importer.id(),
-        nara_asset::MATERIAL_3D_IMPORTER | nara_asset::HDR_IMAGE_IMPORTER
+        nara_asset::MATERIAL_3D_IMPORTER
+            | nara_asset::HDR_IMAGE_IMPORTER
+            | nara_asset::IMAGE_IMPORTER
+            | nara_asset::MODEL_IMPORTER
     ) && assets::importers::is_stock(importer).unwrap_or(false)
 }
 

@@ -202,6 +202,21 @@ fn directional_mixed_bake_is_delivered_by_cook() {
             .shadows_enabled
     );
 
+    let manifest = root.join("nara.toml");
+    let base = fs::read_to_string(&manifest).unwrap();
+    for (target, profile) in [("host", "bc"), ("web", "astc"), ("host", "etc2")] {
+        fs::write(&manifest,format!("{base}default_preset='targeted'\n[delivery.presets.targeted]\ntarget='{target}'\ntexture_profile='{profile}'\nfeature_tags=['mobile']\naudio_profile='pcm'\n")).unwrap();
+        for args in [
+            &["build", "--preset", "targeted", "--json"][..],
+            &["check", "--json"],
+        ] {
+            let result = command(args);
+            let json: Value = serde_json::from_slice(&result.stdout).unwrap();
+            assert!(result.status.success(), "{json}");
+            assert_eq!(json["delivery_scenes"][0]["freshness"], "fresh");
+        }
+        nara_cook::delivery::verify_bake_archive(root, &assets).unwrap();
+    }
     fs::write(assets.join("floor.mtl"), "newmtl Paint\nKd 0.8 0.5 0.2\n").unwrap();
     for args in [
         &["inspect", "project", "--json"][..],

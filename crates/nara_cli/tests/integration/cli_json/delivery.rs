@@ -133,12 +133,51 @@ pub(super) fn exercise_trusted_delivery() {
     const RAW: &str = "0193f300-657f-7000-8000-000000000104";
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
+    const PNG: &str = "0193f300-657f-7000-8000-000000000105";
+    const MODEL: &str = "0193f300-657f-7000-8000-000000000106";
+    let model = if cfg!(feature = "baozi-importer") {
+        format!(",'{MODEL}'")
+    } else {
+        String::new()
+    };
     project(
         root,
         &format!(
-            "[delivery]\nassets = ['{RAW}']\nfeatures = ['desktop']\nextra_files = ['deploy/runtime', 'guest.dll']\n[delivery.presets.release]\ntarget='host'\nfeatures=['publish']\nfeature_tags=['hd']\ntexture_profile='bc7'\naudio_profile='pcm'\n"
+            "[delivery]\nassets = ['{RAW}','{PNG}'{model}]\nfeatures = ['desktop']\nextra_files = ['deploy/runtime', 'guest.dll']\n[delivery.presets.release]\ntarget='host'\nfeatures=['publish']\nfeature_tags=['hd']\ntexture_profile='bc7'\naudio_profile='pcm'\n[delivery.presets.browser]\ntarget='web'\nfeatures=['publish']\ntexture_profile='etc2'\n"
         ),
     );
+    let png = nara_asset::image::encode_rgba8_png(8, 8, &[30, 40, 50, 255].repeat(64)).unwrap();
+    fs::write(root.join("assets/color.png"), png).unwrap();
+    fs::write(
+        root.join("assets/color.png.meta"),
+        format!(r#"AssetMeta(id:"{PNG}",importer:"nara.image",settings:())"#),
+    )
+    .unwrap();
+    #[cfg(feature = "baozi-importer")]
+    {
+        let mtl = "0193f300-657f-7000-8000-000000000107";
+        for (file, id, importer, contents) in [
+            (
+                "mesh.obj",
+                MODEL,
+                "nara.baozi",
+                "mtllib mesh.mtl\no Mesh\nv 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nusemtl Paint\nf 1/1 2/2 3/3\n",
+            ),
+            (
+                "mesh.mtl",
+                mtl,
+                "nara.raw",
+                "newmtl Paint\nKd 1 1 1\nmap_Kd color.png\n",
+            ),
+        ] {
+            fs::write(root.join("assets").join(file), contents).unwrap();
+            fs::write(
+                root.join(format!("assets/{file}.meta")),
+                format!(r#"AssetMeta(id:"{id}",importer:"{importer}",settings:())"#),
+            )
+            .unwrap();
+        }
+    }
     fs::create_dir_all(root.join("deploy/runtime/data")).unwrap();
     fs::write(
         root.join("deploy/runtime/data/settings.bin"),
@@ -186,10 +225,20 @@ pub(super) fn exercise_trusted_delivery() {
             .bounded_output()
     };
 
+    let shared = root.join(nara_cook::schema::SCHEMA_CACHE_PATH);
+    for preset in ["browser", "release"] {
+        let result = run(&["build", "--trusted", "--preset", preset, "--json"]);
+        payload(&result, true);
+        assert!(String::from_utf8_lossy(&result.stderr).contains("schema exporter log"));
+        assert!(!shared.exists(), "{preset} seeded authoring.json");
+        payload(&run(&["build", "--json"]), true);
+        assert!(!shared.exists());
+    }
     let cooked = run(&["build", "--trusted", "--json"]);
+    assert!(shared.exists());
     let report = payload(&cooked, true);
     assert_eq!(report["ok"], true);
-    assert_eq!(report["assets"], 1);
+    assert!(report["assets"].as_u64().unwrap() >= 2);
     assert!(String::from_utf8_lossy(&cooked.stderr).contains("schema exporter log"));
     let lockfile = fs::read(root.join("Cargo.lock")).unwrap();
 
@@ -209,6 +258,81 @@ pub(super) fn exercise_trusted_delivery() {
     let report = payload(&exported, true);
     assert_eq!(report["ok"], true);
     assert_eq!(targeted["export_profile"], report["export_profile"]);
+    for data in [&targeted, &report] {
+        use nara_asset::{
+            NpakEntryKind,
+            cooked::NpakArchive,
+            image::{ImageAsset, ImageFormat},
+        };
+        let descriptor = &data["texture_package"];
+        assert_eq!(descriptor["kind"], "NpakArchive");
+        assert_eq!(
+            descriptor["required"],
+            serde_json::json!({"bc":true,"astc":false,"etc2":false})
+        );
+        assert_eq!(descriptor["source"], data["archive"]);
+        let path = Path::new(descriptor["source"].as_str().unwrap());
+        assert_eq!(
+            descriptor["archive_digest"],
+            blake3::hash(&fs::read(path).unwrap()).to_hex().as_str()
+        );
+        let archive = NpakArchive::open(path).unwrap();
+        let images = archive
+            .entries()
+            .iter()
+            .filter(|e| e.kind == NpakEntryKind::Image)
+            .map(|e| e.reference())
+            .collect::<Vec<_>>();
+        assert!(
+            images
+                .iter()
+                .any(|r| r.is_primary() && r.source_id().to_string() == PNG)
+        );
+        #[cfg(feature = "baozi-importer")]
+        assert!(
+            images
+                .iter()
+                .any(|r| !r.is_primary() && r.source_id().to_string() == MODEL)
+        );
+        for &image in &images {
+            assert_eq!(
+                ImageAsset::from_cooked(&archive.read_product(image).unwrap())
+                    .unwrap()
+                    .format(),
+                ImageFormat::Bc7
+            );
+        }
+        if let Some(manifest_path) = data["asset_manifest"].as_str() {
+            let path = Path::new(manifest_path);
+            let manifest =
+                nara_asset::cooked::AssetBuildManifest::decode(&fs::read(path).unwrap()).unwrap();
+            let mut packed = std::collections::BTreeSet::new();
+            for (index, segment) in std::iter::once(manifest.boot())
+                .chain(manifest.segments())
+                .enumerate()
+            {
+                let file = path.parent().unwrap().join(segment.relative_url());
+                assert_eq!(segment.digest, blake3::hash(&fs::read(&file).unwrap()));
+                let part = NpakArchive::open(file).unwrap();
+                for entry in part
+                    .entries()
+                    .iter()
+                    .filter(|e| e.kind == NpakEntryKind::Image)
+                {
+                    assert_ne!(index, 0);
+                    let id = entry.reference();
+                    assert!(packed.insert(id));
+                    assert_eq!(
+                        archive.read_product(id).unwrap(),
+                        part.read_product(id).unwrap()
+                    );
+                }
+            }
+            assert_eq!(packed, images.into_iter().collect());
+        } else {
+            assert!(data["executable"].is_string());
+        }
+    }
     assert_eq!(
         targeted["texture_package"]["required"],
         report["texture_package"]["required"]

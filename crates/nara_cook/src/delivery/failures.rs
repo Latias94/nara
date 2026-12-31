@@ -24,6 +24,11 @@ use crate::{
 pub enum DeliveryError {
     #[error(transparent)]
     ExportProfile(#[from] ManifestError),
+    #[error("image {reference} requires RGBA8, found {actual:?}")]
+    RequiresRgba8 {
+        reference: AssetProductRef,
+        actual: nara_asset::image::ImageFormat,
+    },
     #[error("export profile exceeds the importer target limit of 256 bytes")]
     ImportTargetLimit,
     #[error(transparent)]

@@ -115,7 +115,7 @@ fn host_web_host_delivery_keeps_release_catalogs_and_cached_bundles_separate() {
         ExportTarget::Web,
         "fixture",
         "game",
-        &["lite", "runtime", "schema"],
+        &["lite", "runtime", "schema", "#tag:mobile", "#tag:gpu.astc"],
     );
     let mobile_catalog = marker_catalog(61);
     fs::create_dir_all(ProjectWorkspaceLayout::new(project).schema_dir()).unwrap();
@@ -145,6 +145,7 @@ fn host_web_host_delivery_keeps_release_catalogs_and_cached_bundles_separate() {
             load_schemas(
                 project,
                 &plan.profile.features,
+                &plan.profile.feature_tags,
                 target,
                 &trust.into(),
                 &mut || false,
@@ -170,7 +171,14 @@ fn host_web_host_delivery_keeps_release_catalogs_and_cached_bundles_separate() {
         let pack = cooker
             .build_pack(&roots.scenes, &roots.assets, &mut || false)
             .unwrap();
-        let report = cooker.report(PathBuf::new(), None, 0, pack.len());
+        let report = cooker.report(
+            PathBuf::new(),
+            nara_asset::image::TexturePackageKind::NpakArchive,
+            blake3::hash(&[]),
+            None,
+            0,
+            pack.len(),
+        );
         assert_eq!(
             (report.assets, report.cache_hits, report.cache_misses),
             (3, hits, 2 - hits)
@@ -244,6 +252,7 @@ fn host_web_host_delivery_keeps_release_catalogs_and_cached_bundles_separate() {
         load_schemas(
             project,
             profile.web_features.as_ref().unwrap(),
+            &[],
             ExportTarget::Web,
             &ProjectTrust::Untrusted.into(),
             &mut || false,
@@ -320,7 +329,14 @@ fn preset_drives_texture_encoding_and_rejects_incompatible_audio() {
         let roots = cooker.resolve_roots(delivery, &mut || false).unwrap();
         let pack = cooker.build_pack(&roots.scenes, &roots.assets, &mut || false)?;
         assert_eq!(pack.limits.max_pack_bytes, 7 << 20);
-        let report = cooker.report(PathBuf::new(), None, 0, pack.len());
+        let report = cooker.report(
+            PathBuf::new(),
+            nara_asset::image::TexturePackageKind::NpakArchive,
+            blake3::hash(&[]),
+            None,
+            0,
+            pack.len(),
+        );
         assert_eq!(report.export_profile.as_ref(), Some(&plan.profile));
         let image = &pack.products[&AssetProductRef::primary(PNG.parse().unwrap())];
         Ok::<_, DeliveryError>(ImageAsset::from_cooked(&image.bytes).unwrap().format())

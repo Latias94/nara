@@ -88,6 +88,7 @@ pub struct ImportContext<'a> {
     meta: &'a AssetMeta,
     target: &'a str,
     texture_profile: nara_asset_core::TextureProfile,
+    texture_constraints: Option<&'a nara_asset_core::TextureConstraints>,
     source: DependencySource<'a>,
     source_path: Option<&'a AssetSourcePath>,
     #[cfg(all(feature = "project-import", any(unix, windows)))]
@@ -110,6 +111,7 @@ impl<'a> ImportContext<'a> {
             meta,
             target,
             texture_profile: Default::default(),
+            texture_constraints: None,
             source: DependencySource::Unavailable,
             source_path: None,
             #[cfg(all(feature = "project-import", any(unix, windows)))]
@@ -123,8 +125,36 @@ impl<'a> ImportContext<'a> {
         self
     }
 
-    pub const fn texture_profile(&self) -> nara_asset_core::TextureProfile {
-        self.texture_profile
+    /// Consumer constraints for this source, including named image subproducts.
+    #[must_use]
+    pub fn with_texture_constraints(
+        mut self,
+        constraints: &'a nara_asset_core::TextureConstraints,
+    ) -> Self {
+        self.texture_constraints = Some(constraints);
+        self
+    }
+
+    pub const fn texture_constraints(&self) -> Option<&nara_asset_core::TextureConstraints> {
+        self.texture_constraints
+    }
+
+    pub fn product_texture_profile(
+        &self,
+        product: AssetProductRef,
+    ) -> nara_asset_core::TextureProfile {
+        if self
+            .texture_constraints
+            .is_some_and(|c| c.rgba8.contains(&product))
+        {
+            nara_asset_core::TextureProfile::Rgba8
+        } else {
+            self.texture_profile
+        }
+    }
+
+    pub fn texture_profile(&self) -> nara_asset_core::TextureProfile {
+        self.product_texture_profile(AssetProductRef::primary(self.source_id))
     }
 
     /// Gives uncached importers access to raw source bytes through the standard UUID paths.

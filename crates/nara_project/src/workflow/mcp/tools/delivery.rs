@@ -80,14 +80,6 @@ pub(super) fn bake_lighting(
     ))
 }
 
-pub(super) fn cook(project: &Path, control: &ToolControl<'_>) -> ToolOutput {
-    cook_with_options(
-        project,
-        CookOptions::default().with_env_shared_ddc(),
-        control,
-    )
-}
-
 pub(super) fn cook_with_options(
     project: &Path,
     options: CookOptions,
@@ -129,13 +121,13 @@ pub(super) fn cook_with_options(
             return ToolOutput::from_diagnostics(&diagnostics);
         }
     };
-    diagnostics.extend(report.diagnostics);
+    diagnostics.extend(report.diagnostics.iter().cloned());
     diagnostics.sort_unstable();
     let segmented = report.segmented.as_ref();
     ToolOutput::report(
         &json!({
             "archive": report.archive.to_string_lossy(),
-            "texture_package": {"required": report.required_textures, "source":report.archive.to_string_lossy()},
+            "texture_package": report.texture_package(),
             "export_profile":report.export_profile,
             "asset_manifest": segmented.map(|assets| assets.manifest.to_string_lossy()),
             "packs": segmented.map(|assets| assets.packs.to_string_lossy()),

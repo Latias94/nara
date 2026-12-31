@@ -27,6 +27,8 @@ use crate::{
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::delivery) struct CookInputs {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(in crate::delivery) textures: BTreeMap<AssetId, nara_asset::image::TextureConstraints>,
     files: BTreeMap<AssetSourcePath, ObservedFile>,
     imports: BTreeMap<AssetId, ObservedImport>,
     incomplete: Option<AssetSourcePath>,
@@ -416,6 +418,7 @@ pub fn import_bake_model(
         })?;
     let platform = nara_asset::cook::host_import_target();
     let context = ImportContext::new(asset.meta(), &platform)
+        .with_texture_profile(nara_manifest::TextureProfile::Rgba8)
         .with_project_source(&source, AssetPathScope::under(index.asset_root().clone()));
     let (bundle, dependencies) = importers
         .import_with_dependencies(&bytes, &context)

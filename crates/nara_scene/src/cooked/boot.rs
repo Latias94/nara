@@ -143,10 +143,25 @@ pub fn open_compatible_scene_archive<P: AsRef<std::path::Path>>(
     candidates: &[nara_asset::image::TexturePackage<P>],
     enabled: nara_asset::image::TextureCapabilities,
 ) -> Result<(usize, nara_asset::RuntimeAssetSource), PackageOpenError> {
-    let index = nara_asset::image::compatible_package_index(candidates, enabled)
+    use nara_asset::image::TexturePackageKind;
+    let index = candidates
+        .iter()
+        .position(|p| p.kind == TexturePackageKind::NpakArchive && enabled.supports(p.required))
         .ok_or(PackageOpenError::Incompatible { enabled })?;
-    let path = candidates[index].source.as_ref();
-    open_scene_archive(path)
+    let candidate = &candidates[index];
+    let path = candidate.source.as_ref();
+    // Hash and mount the same open file even if a later Cook replaces the path.
+    let mount = || -> Result<_, NpakError> {
+        let mut file = nara_core::vfs::open_regular(path)?;
+        let digest = blake3::Hasher::new().update_reader(&mut file)?.finalize();
+        if digest.to_hex().as_str() != candidate.archive_digest {
+            return Err(NpakError::InvalidHeader(
+                "texture package archive digest mismatch",
+            ));
+        }
+        open_archive(nara_asset::cooked::NpakArchive::from_file(file)?)
+    };
+    mount()
         .map(|source| (index, source))
         .map_err(|source| PackageOpenError::Archive {
             index,
@@ -295,7 +310,7 @@ mod tests {
     fn incompatible_paths_are_never_opened_and_fallback_mounts_the_entry_scene() {
         use nara_asset::{
             cooked::{NpakCompression, NpakInput, encode_npak},
-            image::{TextureCapabilities, TexturePackage},
+            image::{TextureCapabilities, TexturePackage, TexturePackageKind},
         };
         let tmp = tempfile::tempdir().unwrap();
         let entry =
@@ -312,7 +327,7 @@ mod tests {
         ])
         .unwrap();
         let fallback = tmp.path().join("fallback.npak");
-        std::fs::write(&fallback, bytes).unwrap();
+        std::fs::write(&fallback, &bytes).unwrap();
         let enabled = TextureCapabilities::default();
         let astc = TextureCapabilities {
             astc: true,
@@ -320,10 +335,20 @@ mod tests {
         };
         let packages = [
             TexturePackage {
+                kind: TexturePackageKind::NpakArchive,
+                archive_digest: String::new(),
                 required: astc,
                 source: tmp.path().join("missing.npak"),
             },
             TexturePackage {
+                kind: TexturePackageKind::WebManifest,
+                archive_digest: String::new(),
+                required: enabled,
+                source: tmp.path().join("assets.manifest"),
+            },
+            TexturePackage {
+                kind: TexturePackageKind::NpakArchive,
+                archive_digest: blake3::hash(&bytes).to_hex().to_string(),
                 required: enabled,
                 source: fallback,
             },
@@ -333,7 +358,7 @@ mod tests {
             Err(PackageOpenError::Incompatible { .. })
         ));
         let (index, source) = open_compatible_scene_archive(&packages, enabled).unwrap();
-        assert_eq!(index, 1);
+        assert_eq!(index, 2);
         assert_eq!(entry_scene(&source).unwrap(), entry);
         assert!(matches!(
             open_compatible_scene_archive(&packages, astc),

@@ -86,6 +86,13 @@ pub struct BakeArchive {
 }
 
 impl BakeArchive {
+    pub(crate) fn import_context<'a>(
+        &'a self,
+        meta: &'a nara_asset::AssetMeta,
+    ) -> nara_asset::ImportContext<'a> {
+        self.receipt.import_context(meta)
+    }
+
     pub fn archive(&self) -> &NpakArchive {
         &self.archive
     }

@@ -395,7 +395,7 @@ fn gltf_image_keys_keep_name_uri_and_index_namespaces_disjoint() {
 
     let meta = meta();
     let ctx = ImportContext::new(&meta, "pc");
-    let mut images = images::Images::new(&scene, "gltf", Default::default());
+    let mut images = images::Images::new(&scene, "gltf");
     for (id, (_, _, key)) in ids.into_iter().zip(names_and_uris) {
         assert_eq!(
             images

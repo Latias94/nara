@@ -1,5 +1,31 @@
 //! Target policy and enabled texture features, independent of any graphics API.
-use std::{fmt, str::FromStr};
+use crate::AssetProductRef;
+use std::{collections::BTreeSet, fmt, str::FromStr};
+
+/// Exact image requirements for a single source bundle. Multiple consumers
+/// contribute by union, independently of traversal order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
+pub struct TextureConstraints {
+    pub rgba8: BTreeSet<AssetProductRef>,
+    /// Passing alpha codes for an external primary raster used as a mask.
+    pub alpha_cutoffs: BTreeSet<u8>,
+}
+
+impl TextureConstraints {
+    /// Distinct thresholds cannot share a single coverage adjustment. In that
+    /// case retain the unscaled, lossless RGBA8 mip chain.
+    pub fn alpha_cutoff(&self) -> Option<u8> {
+        self.alpha_cutoffs
+            .first()
+            .copied()
+            .filter(|_| self.alpha_cutoffs.len() == 1)
+    }
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(
@@ -101,11 +127,21 @@ impl TextureCapabilities {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum TexturePackageKind {
+    NpakArchive,
+    WebManifest,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TexturePackage<T> {
     pub required: TextureCapabilities,
     pub source: T,
+    pub kind: TexturePackageKind,
+    /// Lowercase BLAKE3 hex of the published entry point.
+    pub archive_digest: String,
 }
 
 /// Entries are in host preference order. Supply uncompressed alternatives explicitly.
@@ -138,14 +174,20 @@ mod tests {
         let both = TextureCapabilities { etc2: true, ..bc };
         let packages = [
             TexturePackage {
+                kind: TexturePackageKind::NpakArchive,
+                archive_digest: String::new(),
                 required: both,
                 source: 1,
             },
             TexturePackage {
+                kind: TexturePackageKind::NpakArchive,
+                archive_digest: String::new(),
                 required: bc,
                 source: 2,
             },
             TexturePackage {
+                kind: TexturePackageKind::NpakArchive,
+                archive_digest: String::new(),
                 required: none,
                 source: 3,
             },

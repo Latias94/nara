@@ -220,9 +220,6 @@ pub(super) fn export_web_with_budget(
     stop: &mut dyn FnMut() -> bool,
 ) -> Result<PublishedPacks, DeliveryError> {
     let grouping = Grouping::boot(pack, scenes, boot_assets).complete(scenes);
-    validate_web_segments(&grouping, budget, |key| {
-        pack.products[&key].bytes.len() as u64
-    })?;
     // The export staging directory is owned by this invocation.
     fs::create_dir(output.join("packs"))?;
     let root = SourceDirectory::open_root(output)?;
@@ -248,9 +245,10 @@ pub(super) fn cook(
     scenes: &[AssetId],
     boot_assets: &[AssetId],
     project: &Path,
+    #[cfg(feature = "web-export")] web_budget: Option<SegmentBudgetConfig>,
     receipt: CookReceipt,
     stop: &mut dyn FnMut() -> bool,
-) -> Result<(PublishedPacks, u64), DeliveryError> {
+) -> Result<(PublishedPacks, u64, ContentHash), DeliveryError> {
     let project = SourceDirectory::open_root(project)?;
     let state = project.ensure_nested_dir(ProjectWorkspaceLayout::COOK_COMPONENTS)?;
     let lock = state.lock_file(COOK_LOCK)?;
@@ -278,10 +276,12 @@ pub(super) fn cook(
         directory: &directory,
         created: Vec::new(),
     };
-    let mut packs = publish_packs(
+    let mut packs = publish_packs_with_budget(
         Grouping::boot(pack, scenes, boot_assets).complete(scenes),
         &directory,
         false,
+        #[cfg(feature = "web-export")]
+        web_budget,
         Some(&mut pending),
         stop,
     )?;
@@ -307,7 +307,7 @@ pub(super) fn cook(
     // Publication is complete. Keep the Cook lock through collection so another writer
     // cannot publish packs between the manifest comparison and removal.
     packs.cleanup_warning = prune_packs(&mut directory, &packs.manifest).warning();
-    Ok((packs, bytes))
+    Ok((packs, bytes, archive_hash))
 }
 
 const COOK_LOCK: &str = ProjectWorkspaceLayout::COOK_LOCK_FILE;
@@ -397,24 +397,6 @@ fn recover(state: &SourceDirectory) -> io::Result<()> {
     JournaledDirCommit::new(state, COOK_JOURNAL).recover()
 }
 
-fn publish_packs(
-    grouping: Grouping<'_>,
-    directory: &SourceDirectory,
-    public: bool,
-    pending: Option<&mut PendingPacks<'_>>,
-    stop: &mut dyn FnMut() -> bool,
-) -> Result<PublishedPacks, DeliveryError> {
-    publish_packs_with_budget(
-        grouping,
-        directory,
-        public,
-        #[cfg(feature = "web-export")]
-        None,
-        pending,
-        stop,
-    )
-}
-
 fn publish_packs_with_budget(
     grouping: Grouping<'_>,
     directory: &SourceDirectory,
@@ -424,6 +406,16 @@ fn publish_packs_with_budget(
     stop: &mut dyn FnMut() -> bool,
 ) -> Result<PublishedPacks, DeliveryError> {
     let pack = grouping.pack;
+    #[cfg(feature = "web-export")]
+    if let Some(budget) = web_budget {
+        validate_web_segments(&grouping, budget, |key| {
+            pack.products[&key].bytes.len() as u64
+        })?;
+    }
+    #[cfg(feature = "web-export")]
+    let include_paths = web_budget.is_none();
+    #[cfg(not(feature = "web-export"))]
+    let include_paths = true;
     let entry_scene = grouping.entry_scene;
     let groups = &grouping.groups;
     let boot_index = (!groups[0].is_empty() || entry_scene.is_some())
@@ -461,7 +453,7 @@ fn publish_packs_with_budget(
         let paths = members
             .iter()
             // Web readers use the manifest directory and never retain the NPAK paths.
-            .filter(|_| !public)
+            .filter(|_| include_paths)
             .filter(|key| key.is_primary())
             .filter_map(|key| {
                 let id = key.source_id();
@@ -471,14 +463,14 @@ fn publish_packs_with_budget(
         write_npak_with_paths(file.file(), &entries, &paths)?;
         let byte_len = file.file().metadata()?.len();
         #[cfg(feature = "web-export")]
-        if public {
+        if let Some(budget) = web_budget {
             validate_web_input(
                 pack,
                 this,
                 file.file(),
                 byte_len,
                 entries.len() as u32,
-                web_budget.unwrap_or_else(SegmentBudgetConfig::wasm_standard),
+                budget,
             )?;
         }
         file.file().rewind()?;
@@ -635,7 +627,17 @@ fn cleanup_warns_about_linked_stale_packs_without_invalidating_the_commit() {
         Default::default(),
     )
     .unwrap();
-    let (published, _) = cook(&pack, &[], &[], root.path(), receipt, &mut || false).unwrap();
+    let (published, _, _) = cook(
+        &pack,
+        &[],
+        &[],
+        root.path(),
+        #[cfg(feature = "web-export")]
+        None,
+        receipt,
+        &mut || false,
+    )
+    .unwrap();
     let warning = published.cleanup_warning.unwrap();
     assert_eq!(warning.code, "nara.delivery.pack_cleanup");
     assert!(warning.message.contains(&"a".repeat(64)));

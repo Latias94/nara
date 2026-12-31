@@ -307,7 +307,7 @@ fn auto_cache_isolates_texture_targets_and_preserves_every_container_codec() {
         for (profile, expected, hit) in [
             (TextureProfile::Bc, ImageFormat::Bc5, false),
             (TextureProfile::Astc, ImageFormat::Astc4x4Unorm, false),
-            (TextureProfile::Etc2, ImageFormat::Etc2Rgb8Unorm, false),
+            (TextureProfile::Etc2, ImageFormat::Etc2Rgba8Unorm, false),
             (TextureProfile::Bc, ImageFormat::Bc5, true),
         ] {
             let ctx = ImportContext::new(&meta, "same-platform").with_texture_profile(profile);
@@ -342,4 +342,27 @@ fn auto_cache_isolates_texture_targets_and_preserves_every_container_codec() {
             hashes.push(asset.content_hash());
         }
     }
+}
+
+#[test]
+fn etc2_array_layers_keep_one_format_and_bc4_rejects_premultiplication() {
+    use nara_asset_core::TextureProfile;
+    let mut registry = ImporterRegistry::default();
+    register_image_importer(&mut registry).unwrap();
+    let meta = sidecar("(mipmaps:true)");
+    let ctx = ImportContext::new(&meta, "web").with_texture_profile(TextureProfile::Etc2);
+    for alpha in [255, 127] {
+        let bundle = registry
+            .import(&png(8, 8, &[50, 100, 150, alpha].repeat(64)), &ctx)
+            .unwrap();
+        let image = ImageAsset::from_cooked(&bundle.primary().bytes).unwrap();
+        assert_eq!(image.format(), ImageFormat::Etc2Rgba8UnormSrgb);
+    }
+    let bad = sidecar("(compression:Bc4, srgb:false, premultiplied_alpha:true)");
+    assert!(
+        nara_asset_formats::image::ImageImportSettings::from_meta(&bad)
+            .unwrap_err()
+            .to_string()
+            .contains("Bc4")
+    );
 }

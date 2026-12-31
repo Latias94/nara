@@ -131,10 +131,7 @@ impl Cooker {
         let scan = session.scan()?;
         // Only Cook admits new sources. Export packages the same indexed roots
         // without changing authoring files. Capture follows explicit roots only.
-        let scan = if matches!(
-            policy.schema_publication,
-            super::SchemaPublication::DeliveryAndAuthoring
-        ) {
+        let scan = if policy.discover_sources {
             discovery::admit(session, scan)?
         } else {
             scan
@@ -246,6 +243,12 @@ impl Cooker {
         mode: crate::source::InspectionMode,
         stop: &mut dyn FnMut() -> bool,
     ) -> Result<Vec<DeliveryScene>, DeliveryError> {
+        if let Some(delivery) = profile {
+            let plan = super::ExportPlan::resolve(delivery, None, None)?;
+            self.target = plan.target;
+            self.platform = plan.import_target;
+            self.export_profile = Some(plan.profile);
+        }
         let mut scenes = Vec::new();
         let mut assets = Vec::new();
         let mut freshness = Vec::new();
@@ -472,6 +475,8 @@ impl Cooker {
     pub(super) fn report(
         self,
         archive: PathBuf,
+        archive_kind: nara_asset::image::TexturePackageKind,
+        archive_digest: blake3::Hash,
         executable: Option<PathBuf>,
         bytes: u64,
         assets: usize,
@@ -482,6 +487,8 @@ impl Cooker {
             pso_manifest_cooked: cfg!(feature = "3d")
                 .then(|| archive.with_file_name(PSO_MANIFEST_COOKED)),
             archive,
+            archive_kind,
+            archive_digest: archive_digest.to_hex().to_string(),
             segmented: None,
             executable,
             web_wasm: None,

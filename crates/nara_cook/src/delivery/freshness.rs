@@ -35,7 +35,7 @@ type ExternalImporters = BTreeMap<String, crate::external_importer::ExternalImpo
 
 pub(super) const ARCHIVE_RECEIPT: &str = "game.npak.receipt.json";
 const RECEIPT_VERSION: u32 = 1;
-const COOK_ABI: &str = "nara.cook.texture-target.v3";
+const COOK_ABI: &str = "nara.cook.texture-target.v4";
 const MAX_RECEIPT_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -116,6 +116,18 @@ struct ArchiveReceipt {
 }
 
 impl CookReceipt {
+    pub(super) fn import_context<'a>(
+        &'a self,
+        meta: &'a nara_asset::AssetMeta,
+    ) -> nara_asset::ImportContext<'a> {
+        let context = nara_asset::ImportContext::new(meta, &self.import_target)
+            .with_texture_profile(self.texture_profile);
+        match self.inputs.textures.get(&meta.id()) {
+            Some(constraints) => context.with_texture_constraints(constraints),
+            None => context,
+        }
+    }
+
     pub(super) fn new(
         asset_root: &str,
         delivery: Option<&ProjectDelivery>,

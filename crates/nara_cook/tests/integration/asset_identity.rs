@@ -537,3 +537,34 @@ fn commented_settings_and_meta_share_a_guarded_apply_snapshot() {
         assert_eq!(fs::read(&target).unwrap(), b"user edit");
     }
 }
+
+#[test]
+fn rename_evidence_uses_the_verified_preset_even_without_a_host_cache() {
+    let project = project();
+    let root = project.path();
+    fs::write(root.join("assets/a/x.bin"), b"original").unwrap();
+    fs::write(root.join("assets/a/x.bin.meta"), META).unwrap();
+    fs::write(root.join("nara.toml"),format!("[project]\nname='Game'\nversion='0.1.0'\n[delivery]\nassets=['{ID}']\n[delivery.presets.phone]\ntarget='host'\ntexture_profile='astc'\n")).unwrap();
+    use nara_cook::delivery::{CookOptions, cook_project_with_options, default_importers};
+    cook_project_with_options(
+        root,
+        nara_cook::process::ProjectTrust::Untrusted,
+        CookOptions {
+            preset: Some("phone".into()),
+            ..Default::default()
+        },
+        default_importers().unwrap(),
+        || false,
+        |_| {},
+    )
+    .unwrap();
+    fs::rename(root.join("assets/a/x.bin"), root.join("assets/b/y.bin")).unwrap();
+    let diagnostics = check_project(root).unwrap();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.code == "nara.assets.rename_detected"
+                && d.asset_id == Some(ID.parse().unwrap())),
+        "{diagnostics:?}"
+    );
+}

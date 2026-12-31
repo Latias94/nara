@@ -30,8 +30,8 @@ pub use mobile::{
 #[cfg(all(feature = "authoring", feature = "image-import"))]
 pub use source_import::{
     ImageImportCompression, ImageImportError, ImageImportFilter, ImageImportSettings,
-    decode_image_for_profile, decode_image_source, decode_image_with_settings, decode_png_source,
-    decode_png_with_settings,
+    decode_image_for_profile, decode_image_source, decode_image_with_coverage,
+    decode_image_with_settings, decode_png_source, decode_png_with_settings,
 };
 
 #[cfg(feature = "cooked-portable")]

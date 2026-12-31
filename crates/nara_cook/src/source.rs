@@ -125,6 +125,8 @@ impl From<Cancelled> for InspectError {
 
 pub struct Inspection {
     #[cfg(feature = "delivery")]
+    import_target: String,
+    #[cfg(feature = "delivery")]
     pub(crate) metadata_only: bool,
     #[cfg(feature = "delivery")]
     pub(crate) contracts: Option<crate::ProductContractRegistry>,
@@ -184,6 +186,15 @@ impl Inspection {
             contracts: None,
             #[cfg(feature = "delivery")]
             metadata_only: session.is_metadata_only(),
+            #[cfg(feature = "delivery")]
+            import_target: session
+                .manifest()
+                .delivery
+                .as_ref()
+                .and_then(|d| crate::delivery::ExportPlan::resolve(d, None, None).ok())
+                .map_or_else(nara_asset::cook::host_import_target, |plan| {
+                    plan.import_target
+                }),
             directory: session.directory().clone(),
             asset_root: session.asset_root().clone(),
             #[cfg(feature = "delivery")]
@@ -351,12 +362,9 @@ impl Inspection {
     ) -> Result<DeliveryScene, InspectError> {
         #[cfg(feature = "delivery")]
         let live = {
-            use std::sync::OnceLock;
-
-            static TARGET: OnceLock<String> = OnceLock::new();
             crate::baked_scene::BakeValidation {
                 importers: &self.importers,
-                target: TARGET.get_or_init(nara_asset::cook::host_import_target),
+                target: &self.import_target,
                 inspecting: true,
             }
         };

@@ -71,10 +71,18 @@ impl ImageImportSettings {
             return Ok(Self::default());
         }
         let settings = meta.settings::<Self>()?;
-        if settings.srgb && settings.normal_map {
+        settings.validate()?;
+        Ok(settings)
+    }
+
+    fn validate(self) -> Result<(), ImageImportError> {
+        if self.premultiplied_alpha && self.compression == ImageImportCompression::Bc4 {
+            return Err(ImageImportError::PremultipliedBc4);
+        }
+        if self.srgb && self.normal_map {
             return Err(ImageImportError::SrgbNormalMap);
         }
-        Ok(settings)
+        Ok(())
     }
 
     #[must_use]
@@ -136,6 +144,8 @@ pub enum ImageImportError {
     Settings(#[from] ron::error::SpannedError),
     #[error("normal map import requires srgb: false")]
     SrgbNormalMap,
+    #[error("Bc4 discards alpha and cannot encode premultiplied alpha")]
+    PremultipliedBc4,
     #[cfg(not(feature = "mip-bake"))]
     #[error("PNG import to {0:?} requires the 'mip-bake' feature")]
     CompressionUnavailable(ImageFormat),
@@ -168,17 +178,36 @@ pub fn decode_image_for_profile(
     settings: ImageImportSettings,
     profile: TextureProfile,
 ) -> Result<ImageAsset, ImageImportError> {
+    decode_image_with_coverage(bytes, settings, profile, None)
+}
+
+/// Use the material's inclusive passing code when generating external mask mips.
+pub fn decode_image_with_coverage(
+    bytes: &[u8],
+    settings: ImageImportSettings,
+    profile: TextureProfile,
+    alpha_cutoff: Option<u8>,
+) -> Result<ImageAsset, ImageImportError> {
+    settings.validate()?;
     let mut image =
         ImageAsset::from_encoded(bytes, settings.color_space())?.with_flags(settings.flags());
     if settings.mipmaps {
-        let filter = if settings.normal_map {
+        let filter = if let Some(code) = alpha_cutoff {
+            ImageMipFilter::AlphaCoverage {
+                cutoff: f32::from(code) / 255.0,
+            }
+        } else if settings.normal_map {
             ImageMipFilter::Normal
         } else {
             ImageMipFilter::Color
         };
         image = image.generate_mips(filter)?;
     }
-    let format = settings.pixel_format(&image, profile);
+    let format = if alpha_cutoff.is_some() {
+        ImageFormat::Rgba8
+    } else {
+        settings.pixel_format(&image, profile)
+    };
     if format != ImageFormat::Rgba8 {
         #[cfg(feature = "mip-bake")]
         {

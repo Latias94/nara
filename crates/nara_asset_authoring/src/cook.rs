@@ -33,7 +33,7 @@ use crate::{
     ImportError, ImportedBundle, ImportedProduct, ImporterRegistry, NpakEntryKind,
     image::{
         ImageAsset, MAX_HDR_BYTES, MAX_PNG_BYTES, NimgEncodeOptions, TextureProfile,
-        decode_hdr_with_settings, decode_image_for_profile,
+        decode_hdr_with_settings, decode_image_with_coverage,
     },
 };
 
@@ -84,7 +84,13 @@ pub fn register_image_importer(importers: &mut ImporterRegistry) -> Result<(), I
                     "KTX2 image decoding is not supported by the built-in raster importer; register a custom KTX2 importer or convert to PNG/JPEG/WebP",
                 ));
             }
-            let cooked = cook_image_for_profile(bytes, context.meta(),context.texture_profile()).map_err(ImportError::adapter)?;
+            let cooked = cook_image_for_profile(
+                bytes,
+                context.meta(),
+                context.texture_profile(),
+                context.texture_constraints().and_then(|c| c.alpha_cutoff()),
+            )
+            .map_err(ImportError::adapter)?;
             let compression = ImageAsset::inspect_cooked(&cooked)
                 .map_err(ImportError::adapter)?
                 .recommended_product_compression();
@@ -134,7 +140,7 @@ pub fn register_hdr_image_importer(importers: &mut ImporterRegistry) -> Result<(
 /// Decodes source raster bytes (PNG/JPEG/WebP) and encodes base pixels and generated mips as NIMG.
 #[cfg(feature = "cook")]
 pub fn cook_image(source: &[u8], meta: &AssetMeta) -> Result<Vec<u8>, ImageImportError> {
-    cook_image_for_profile(source, meta, TextureProfile::Default)
+    cook_image_for_profile(source, meta, TextureProfile::Default, None)
 }
 
 #[cfg(feature = "cook")]
@@ -142,9 +148,10 @@ fn cook_image_for_profile(
     source: &[u8],
     meta: &AssetMeta,
     profile: TextureProfile,
+    alpha_cutoff: Option<u8>,
 ) -> Result<Vec<u8>, ImageImportError> {
     let settings = ImageImportSettings::from_meta(meta)?;
-    let image = decode_image_for_profile(source, settings, profile)?;
+    let image = decode_image_with_coverage(source, settings, profile, alpha_cutoff)?;
     Ok(image.encode_cooked_with(NimgEncodeOptions {
         compression: settings.container_compression.into(),
         ..NimgEncodeOptions::default()

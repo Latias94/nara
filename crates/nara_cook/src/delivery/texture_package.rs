@@ -1,6 +1,8 @@
 //! Package selection metadata travels alongside delivery reports, outside NPAK and NMAN.
 use nara_asset::image::ImageFormat;
-pub use nara_asset::image::{TextureCapabilities, TexturePackage, select_compatible_package};
+pub use nara_asset::image::{
+    TextureCapabilities, TexturePackage, TexturePackageKind, select_compatible_package,
+};
 use std::path::Path;
 
 pub(super) fn requirements(formats: impl Iterator<Item = ImageFormat>) -> TextureCapabilities {
@@ -17,6 +19,8 @@ impl super::DeliveryReport {
         TexturePackage {
             required: self.required_textures,
             source: &self.archive,
+            kind: self.archive_kind,
+            archive_digest: self.archive_digest.clone(),
         }
     }
 }

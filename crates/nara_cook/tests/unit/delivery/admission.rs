@@ -829,11 +829,11 @@ fn portable_bake_importer_accepts_stock_hdr_image_for_cross_target_baked_scenes(
         stock.get(nara_asset::HDR_IMAGE_IMPORTER).unwrap()
     ));
 
-    assert!(!portable_bake_importer(
+    assert!(portable_bake_importer(
         stock.get(nara_asset::IMAGE_IMPORTER).unwrap()
     ));
     #[cfg(feature = "baozi-importer")]
-    assert!(!portable_bake_importer(
+    assert!(portable_bake_importer(
         stock.get(nara_asset::MODEL_IMPORTER).unwrap()
     ));
 
