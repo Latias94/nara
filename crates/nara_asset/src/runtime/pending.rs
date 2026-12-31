@@ -522,14 +522,11 @@ pub(super) fn load_sync<T>(
     let completed = take_current(world, handle)
         .map(nara_app::tasks::block_on)
         .filter(|_outcome| {
-            if refresh {
-                return false;
-            }
             #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
-            if let Some(project) = &_outcome.project {
+            if !refresh && let Some(project) = &_outcome.project {
                 return project.check_current().is_ok() && !project.is_pending(world);
             }
-            true
+            !refresh
         });
     #[cfg(not(all(feature = "tasks", not(target_arch = "wasm32"))))]
     let completed = None;

@@ -237,7 +237,8 @@ impl Renderer {
                         "persistent image must be a source without scene views",
                     ));
                 }
-                if entry.state.registration.as_ref() != frame.image_registration()
+                if ((entry.state.registration.is_some() || entry.state.committed.is_some())
+                    && entry.state.registration.as_ref() != frame.image_registration())
                     || entry
                         .state
                         .committed

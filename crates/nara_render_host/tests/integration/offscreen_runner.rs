@@ -431,7 +431,7 @@ fn verify_incomplete_submissions(gpu: GpuContext) {
     let mut other = nara_ecs::World::new();
     other.init_resource::<ViewOverrides<u64>>();
     assert!(
-        matches!(frame.submit(runner.renderer_mut(),&mut other),Err(WgpuRenderError::IncompleteImage(image)) if image==secondary.image())
+        matches!(frame.submit(runner.renderer_mut(),&mut other),Err(WgpuRenderError::IncompleteImage(image)) if image==primary.image())
     );
     assert_eq!(other.resource::<ViewOverrides<u64>>().generation(), 0);
     assert!(
