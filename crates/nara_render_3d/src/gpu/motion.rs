@@ -1065,7 +1065,13 @@ impl DeviceData {
         motion: &mut MotionFrame,
         seed_mrt: bool,
     ) -> GpuResult {
-        let geometry = self.prepare_motion(context, record, inputs, motion)?;
+        let geometry = if let Some(cached) = record.recording.motion.borrow().clone() {
+            cached
+        } else {
+            let prepared = self.prepare_motion(context, record, inputs, motion)?;
+            *record.recording.motion.borrow_mut() = Some(prepared.clone());
+            prepared
+        };
         let upload = &geometry.upload;
         // MRT only needs the fullscreen sky/depth seed. Geometry consumes the same upload
         // in the color pass, including the reset variant with no previous palette.
@@ -1138,9 +1144,6 @@ impl DeviceData {
         }
         drop(pass);
         self.finish_replay(context, draws);
-        if seed_mrt {
-            *record.recording.motion.borrow_mut() = Some(geometry);
-        }
         Ok(())
     }
 }

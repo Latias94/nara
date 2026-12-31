@@ -371,16 +371,22 @@ impl RayPickQuery2d {
             .get_resource::<Pick2dPolicy>()
             .copied()
             .unwrap_or_default();
+        let filters =
+            world.get_resource::<nara_ecs::bevy_ecs::entity_disabling::DefaultQueryFilters>();
         let eligible = |entity: Entity| {
-            world
-                .get_entity(entity)
-                .is_ok_and(|e| !e.contains::<nara_ecs::Disabled>())
-                && (!policy.skip_locked || world.get::<PickLocked2d>(entity).is_none())
+            world.get_entity(entity).is_ok_and(|e| {
+                filters.map_or_else(
+                    || !e.contains::<nara_ecs::Disabled>(),
+                    |f| f.disabling_ids().all(|id| !e.contains_id(id)),
+                )
+            }) && (!policy.skip_locked || world.get::<PickLocked2d>(entity).is_none())
         };
         let position = nara_render_frame::SpritePickPosition2d::Target(screen_position);
         let sprite = world
-            .get_resource::<PresentedSpritePicks2d>()?
-            .pick_filtered(target, stamp, view, position, world.entities(), eligible);
+            .get_resource::<PresentedSpritePicks2d>()
+            .and_then(|picks| {
+                picks.pick_filtered(target, stamp, view, position, world.entities(), eligible)
+            });
         let Some((frame, canvas)) = world
             .get_resource::<crate::OriginHistory>()
             .and_then(|h| h.flat_frame(target, stamp, view))

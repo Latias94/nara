@@ -21,7 +21,7 @@ type GridQuery = (EntityRef<'static>, &'static AmbientCubeGrid3d);
 pub(in crate::gpu) struct AmbientExtractor {
     query: CachedQuery<GridQuery>,
     world: Option<WorldId>,
-    words: HashMap<Entity, (Tick, Arc<[u32]>)>,
+    words: HashMap<Entity, (Tick, bool, Arc<[u32]>)>,
 }
 
 pub(in crate::gpu) struct AmbientCube {
@@ -125,15 +125,21 @@ impl AmbientExtractor {
                     bounds,
                     resolution: grid.resolution.to_array(),
                     words: {
-                        let (last, words) = self
-                            .words
-                            .entry(id)
-                            .or_insert_with(|| (tick, Arc::from(grid.irradiance.0.as_slice())));
-                        if *last != tick
-                            || (tick == world.read_change_tick() && **words != grid.irradiance.0)
-                        {
+                        let current_tick = world.read_change_tick();
+                        let (last, captured_same_tick, words) =
+                            self.words.entry(id).or_insert_with(|| {
+                                (
+                                    tick,
+                                    tick == current_tick,
+                                    Arc::from(grid.irradiance.0.as_slice()),
+                                )
+                            });
+                        if *last != tick || *captured_same_tick {
+                            if **words != grid.irradiance.0 {
+                                *words = Arc::from(grid.irradiance.0.as_slice());
+                            }
                             *last = tick;
-                            *words = Arc::from(grid.irradiance.0.as_slice());
+                            *captured_same_tick = tick == current_tick;
                         }
                         Arc::clone(words)
                     },

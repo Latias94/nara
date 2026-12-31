@@ -382,7 +382,7 @@ pub(super) fn plan(
                 && graph.has_shared_transient_producer(Render3dShared::VELOCITY_LABEL))
         {
             renderer.plan_step(Auxiliary::Motion(Fullscreen::Sky));
-            plan_motion(graph, None, None, preserves_outside, Vec::new())?;
+            plan_motion(graph, MOTION, None, None, preserves_outside, Vec::new())?;
         }
         let opaque = graph.scene_color();
         let processed = graph.process_opaque_color(opaque, &reads)?;
@@ -831,18 +831,20 @@ pub(super) fn plan(
     let boundary_depth = raster_depth;
     let replay_velocity = steps.motion && !mrt.velocity;
     let replay_normal = publish_normal && !mrt.normal;
-    let velocity_pass = |graph: &mut ViewGraph<'_>, raster_depth| -> GpuResult {
-        plan_motion(
-            graph,
-            Some((raster_depth, samples)),
-            opaque_snapshot,
-            preserves_outside,
-            shared_plan.bindings(MOTION, &shared).0,
-        )?;
-        let wireframe = batches.shading == crate::CameraShading3d::Wireframe;
-        capture(DrawPass::Motion(samples, wireframe), false);
-        Ok(())
-    };
+    let velocity_pass =
+        |graph: &mut ViewGraph<'_>, step: ViewStepId, raster_depth, feature_reads| -> GpuResult {
+            plan_motion(
+                graph,
+                step,
+                Some((raster_depth, samples)),
+                opaque_snapshot,
+                preserves_outside,
+                feature_reads,
+            )?;
+            let wireframe = batches.shading == crate::CameraShading3d::Wireframe;
+            capture(DrawPass::Motion(samples, wireframe), false);
+            Ok(())
+        };
     let normal_pass = |graph: &mut ViewGraph<'_>, raster_depth, final_depth| -> GpuResult {
         let normals = plan_normals(renderer, graph, final_depth, preserves_outside)?;
         if steps.shading_normals {
@@ -891,7 +893,8 @@ pub(super) fn plan(
         ));
     }
     if replay_velocity {
-        velocity_pass(graph, raster_depth)?;
+        // FeatureHook::Motion reads execute strictly after AFTER_TRANSPARENT to avoid graph cycles.
+        velocity_pass(graph, MOTION_OPAQUE, raster_depth, Vec::new())?;
     }
     if replay_normal {
         normal_pass(graph, raster_depth, opaque_depth)?;
@@ -1190,12 +1193,17 @@ pub(super) fn plan(
     surfaces.finish_features(renderer, mrt, graph, raster_depth);
     graph.set_scene_color(scene_color);
 
-    if mrt.velocity && shared_plan.motion_inputs {
+    if replay_velocity && raster_depth != boundary_depth {
+        velocity_pass(
+            graph,
+            MOTION,
+            raster_depth,
+            shared_plan.bindings(MOTION, &shared).0,
+        )?;
+    } else if (mrt.velocity || replay_velocity) && shared_plan.motion_inputs {
         // Motion hooks may consume outputs produced after opaque rasterization.
         let (reads, _) = shared_plan.bindings(MOTION, &shared);
         graph.add_pass(PassId("3d.motion_inputs"), MOTION_INPUTS, &reads, &[]);
-    } else if replay_velocity && raster_depth != boundary_depth {
-        velocity_pass(graph, raster_depth)?;
     }
     let final_depth = if depth_chain.reuse_reflection_depth {
         let resolved = graph.next_version(center_depth.expect("planned SSR depth"));

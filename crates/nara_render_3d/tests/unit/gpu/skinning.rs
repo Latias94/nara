@@ -68,6 +68,10 @@ fn shared_mesh_survives_until_its_final_deformation_owner_releases() {
         palette_owner: 2,
         ..key.clone()
     };
+    let pending = DeformationKey {
+        palette_owner: 3,
+        ..key.clone()
+    };
     let epoch = DeviceLifecycle::default().begin_request().unwrap();
     let mut pass = PreSkinPass {
         shader: (),
@@ -76,11 +80,14 @@ fn shared_mesh_survives_until_its_final_deformation_owner_releases() {
             mesh.clone(),
             Source {
                 owners: HashSet::from([key.clone(), other.clone()]),
+                pending_owners: HashSet::from([pending]),
                 rest: (),
                 morph: (),
             },
         )]),
     };
+    pass.discard();
+    assert!(pass.sources[&mesh].pending_owners.is_empty());
     pass.release(&key).unwrap();
     pass.release(&key).unwrap();
     assert!(pass.sources[&mesh].owners.contains(&other));

@@ -40,7 +40,7 @@ impl PoseScratch {
                     pose.locals.len()
                 )));
             }
-            need_reference |= !pose.ref_scalars.is_empty();
+            need_reference |= !pose.ref_locals.is_empty() || !pose.ref_scalars.is_empty();
             single = false;
             total += w;
             scalar_count = scalar_count.max(pose.scalars.len());
@@ -89,7 +89,11 @@ impl PoseScratch {
                 convert(
                     &mut scratch.source,
                     if reference {
-                        &pose.ref_locals
+                        if pose.ref_locals.is_empty() {
+                            &pose.rest_locals
+                        } else {
+                            &pose.ref_locals
+                        }
                     } else {
                         &pose.locals
                     },

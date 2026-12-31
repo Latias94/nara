@@ -136,7 +136,7 @@ fn unique_match(mut matches: impl Iterator<Item = Entity>) -> Option<Entity> {
 
 #[derive(Default)]
 pub(super) struct SocketPoses {
-    owned: BTreeMap<Entity, (SpatialAffineOverride, Tick)>,
+    owned: BTreeMap<Entity, Option<(SpatialAffineOverride, Tick)>>,
 }
 
 impl SocketPoses {
@@ -151,7 +151,9 @@ impl SocketPoses {
     pub(super) fn reset(&mut self, world: &mut World) -> bool {
         let mut changed = false;
         for (entity, exact) in std::mem::take(&mut self.owned) {
-            changed |= remove_owned_override(world, entity, exact);
+            if let Some(exact) = exact {
+                changed |= remove_owned_override(world, entity, exact);
+            }
         }
         changed
     }
@@ -159,6 +161,7 @@ impl SocketPoses {
     pub(super) fn clear(&mut self, world: &mut World, entity: Entity) -> bool {
         self.owned
             .remove(&entity)
+            .flatten()
             .is_some_and(|exact| remove_owned_override(world, entity, exact))
     }
 }
@@ -292,13 +295,25 @@ pub(super) fn sync_socket(
         if world.get::<SpatialAffineOverride>(entity) != Some(&exact) {
             world.entity_mut(entity).insert(exact);
             changed = true;
-        }
-        if let Some(written) = world.entity(entity).get_ref::<SpatialAffineOverride>() {
-            state
-                .socket_poses
-                .owned
-                .insert(entity, (exact, written.last_changed()));
-            world.increment_change_tick();
+            if let Some(written) = world.entity(entity).get_ref::<SpatialAffineOverride>() {
+                state
+                    .socket_poses
+                    .owned
+                    .insert(entity, Some((exact, written.last_changed())));
+                world.increment_change_tick();
+            }
+        } else {
+            let current_tick = world
+                .entity(entity)
+                .get_ref::<SpatialAffineOverride>()
+                .map(|r| r.last_changed());
+            let next = match state.socket_poses.owned.get(&entity).copied().flatten() {
+                Some((_, written_at)) if current_tick == Some(written_at) => {
+                    Some((exact, written_at))
+                }
+                _ => None,
+            };
+            state.socket_poses.owned.insert(entity, next);
         }
     } else {
         changed |= state.socket_poses.clear(world, entity);

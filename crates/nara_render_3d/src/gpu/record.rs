@@ -872,6 +872,7 @@ impl Gpu3dPass {
                     | schedule::DEPTH_RECOVER
                     | schedule::OPAQUE
                     | schedule::MTOON_OUTLINE
+                    | schedule::MOTION_OPAQUE
                     | schedule::MOTION
                     | schedule::REFLECTANCE
                     | schedule::SHADING_NORMALS
@@ -904,8 +905,8 @@ impl Gpu3dPass {
             schedule::SHADING_NORMALS => {
                 gpu.record_surface_replay(context, record, pass, SurfaceReplay::Normals)
             }
-            schedule::MOTION_SEED | schedule::MOTION => {
-                context.record_scope("3d.motion", |context| {
+            schedule::MOTION_SEED | schedule::MOTION_OPAQUE | schedule::MOTION => context
+                .record_scope("3d.motion", |context| {
                     gpu.record_motion(
                         context,
                         record,
@@ -914,8 +915,7 @@ impl Gpu3dPass {
                         &mut self.motion,
                         step == schedule::MOTION_SEED,
                     )
-                })
-            }
+                }),
             schedule::CSM | schedule::ATLAS => unreachable!("shadow steps handled above"),
             schedule::DEPTH | schedule::DEPTH_LOAD => {
                 context.record_sampled_scope("3d.depth", |context| {

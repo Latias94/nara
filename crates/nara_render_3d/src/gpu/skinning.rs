@@ -21,6 +21,7 @@ use std::collections::HashMap;
 
 struct Source<B = ComputeBuffer> {
     owners: HashSet<DeformationKey>,
+    pending_owners: HashSet<DeformationKey>,
     rest: B,
     morph: B,
 }
@@ -70,6 +71,7 @@ impl Source {
         let (words, morph) = Self::pack(mesh)?;
         Ok(Self {
             owners: HashSet::new(),
+            pending_owners: HashSet::new(),
             rest: upload(gpu, "nara_skin_rest", &words).await?,
             morph: upload(gpu, "nara_skin_morph", &morph).await?,
         })
@@ -88,11 +90,27 @@ impl<P, B> PreSkinPass<P, B> {
         self.pool.release(key)?;
         if let Some(source) = self.sources.get_mut(&key.mesh) {
             source.owners.remove(key);
-            if source.owners.is_empty() {
+            source.pending_owners.remove(key);
+            if source.owners.is_empty() && source.pending_owners.is_empty() {
                 self.sources.remove(&key.mesh);
             }
         }
         Ok(())
+    }
+    pub fn commit(&mut self, ticket: SubmissionTicket) -> GpuResult {
+        self.pool.commit(ticket)?;
+        for source in self.sources.values_mut() {
+            source.owners.extend(source.pending_owners.drain());
+        }
+        self.sources.retain(|_, source| !source.owners.is_empty());
+        Ok(())
+    }
+    pub fn discard(&mut self) {
+        self.pool.discard();
+        for source in self.sources.values_mut() {
+            source.pending_owners.clear();
+        }
+        self.sources.retain(|_, source| !source.owners.is_empty());
     }
 }
 impl PreSkinPass {
@@ -115,12 +133,6 @@ impl PreSkinPass {
     }
     pub fn output(&self) -> &ComputeBuffer {
         self.pool.buffer().expect("initialized pre-skin pool")
-    }
-    pub fn commit(&mut self, ticket: SubmissionTicket) -> GpuResult {
-        self.pool.commit(ticket)
-    }
-    pub fn discard(&mut self) {
-        self.pool.discard();
     }
     /// Supply the palette for this slot only. Uniform reflections use the first
     /// referenced joint, exactly as in SkinnedMultiMesh3d instance extraction.
@@ -161,21 +173,27 @@ impl PreSkinPass {
                         .to_bits()
                 }),
         );
-        let source = match self.sources.entry(key.mesh.clone()) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(Source::new(gpu, &key.mesh).await?)
-            }
-        };
         let params = upload(gpu, "nara_skin_pose", &params).await?;
         let mut matrices: Vec<_> = palette.iter().map(Mat4::to_cols_array).collect();
         if matrices.is_empty() {
             matrices.push(Mat4::IDENTITY.to_cols_array());
         }
         let joints = upload(gpu, "nara_skin_joints", &matrices).await?;
+        let new_source = if self.sources.contains_key(&key.mesh) {
+            None
+        } else {
+            Some(Source::new(gpu, &key.mesh).await?)
+        };
         self.pool
             .retire_completed(gpu.callbacks().completed_serial());
         let allocation = self.pool.allocate(key.clone(), count)?;
+        if let Some(source) = new_source {
+            self.sources.insert(key.mesh.clone(), source);
+        }
+        let source = self
+            .sources
+            .get_mut(&key.mesh)
+            .expect("pre-skin source prepared");
         let range = &allocation.current;
         let result = ComputeJob::new(&self.shader, "nara_pre_skin")
             .bind_group(
@@ -220,9 +238,12 @@ impl PreSkinPass {
             .await;
         if let Err(error) = result {
             self.pool.cancel(key);
+            if source.owners.is_empty() && source.pending_owners.is_empty() {
+                self.sources.remove(&key.mesh);
+            }
             return Err(error);
         }
-        source.owners.insert(key.clone());
+        source.pending_owners.insert(key.clone());
         Ok(allocation)
     }
 }
@@ -324,6 +345,7 @@ impl RasterPass {
                 };
                 e.insert(Source {
                     owners: HashSet::new(),
+                    pending_owners: HashSet::new(),
                     rest: upload("nara_skin_rest", &rest),
                     morph: upload("nara_skin_morph", &morph),
                 })
