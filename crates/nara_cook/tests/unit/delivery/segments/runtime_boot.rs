@@ -1,6 +1,10 @@
 use super::*;
 
 #[cfg(feature = "web-export")]
+#[path = "font_delivery.rs"]
+mod font_delivery;
+
+#[cfg(feature = "web-export")]
 use nara_asset::{
     AssetLoadError, RuntimeAssetBackend, RuntimeAssetSource, SegmentCancellation, SegmentError,
     SegmentGet, SegmentHttpResponse, SegmentSink, SegmentTransport, SegmentedAssetBackend,

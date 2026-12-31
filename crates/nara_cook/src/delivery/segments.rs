@@ -623,12 +623,13 @@ fn publish_packs_with_budget(
         #[cfg(feature = "web-export")]
         if let Some(budget) = web_budget {
             validate_web_input(
-                pack,
+                Some(pack),
                 this,
                 file.file(),
                 byte_len,
                 entries.len() as u32,
                 budget,
+                |_| {},
             )?;
         }
         file.file().rewind()?;
@@ -652,6 +653,10 @@ fn publish_packs_with_budget(
             if existing.metadata()?.len() != descriptor.byte_len
                 || hash(&mut existing)? != descriptor.digest
             {
+                #[cfg(feature = "web-export")]
+                if web_budget.is_some() {
+                    return Err(web_budget::WebIntegrityError::Digest(this).into());
+                }
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "immutable pack does not match its content address",

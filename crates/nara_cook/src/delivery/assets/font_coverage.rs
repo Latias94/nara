@@ -15,7 +15,14 @@ pub struct FontCoverageReport {
 impl DeliveryImporters {
     /// Audits visible scalars before cook. Contextual shaping still needs a run-level check.
     pub fn audit_font_corpus_coverage(faces: &[FontFace], corpus: &str) -> FontCoverageReport {
-        let mut missing: BTreeSet<_> = corpus.chars().filter(|&ch| requires_glyph(ch)).collect();
+        Self::audit_font_scalars(faces, corpus.chars())
+    }
+
+    pub(crate) fn audit_font_scalars(
+        faces: &[FontFace],
+        scalars: impl Iterator<Item = char>,
+    ) -> FontCoverageReport {
+        let mut missing: BTreeSet<_> = scalars.filter(|&ch| requires_glyph(ch)).collect();
         let total_unique = missing.len();
         for face in faces {
             if missing.is_empty() {
