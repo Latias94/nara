@@ -12,7 +12,6 @@ use nara_render_core::{
 use nara_render_data::CanvasBlendMode2d;
 
 use crate::{
-    msaa_plan::STENCIL_FORMAT,
     shader::builtin::{CANVAS_COMPOSITE_2D, CLIP_MASK_2D},
     sprite_render::clip::Mask,
 };
@@ -174,7 +173,11 @@ impl CanvasComposite {
                         && recorder.mask != Some((clip.view.mask, clip.receiver))
                     {
                         let writer = self.stencil.get_or_insert_with(|| {
-                            StencilWriter::new(recorder.ctx.device, recorder.ctx.pipeline_cache())
+                            StencilWriter::new(
+                                recorder.ctx.device,
+                                recorder.ctx.pipeline_cache(),
+                                stencil.texture().format(),
+                            )
                         });
                         writer.write(
                             recorder,
@@ -338,7 +341,11 @@ struct StencilWriter {
 }
 
 impl StencilWriter {
-    fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
+    fn new(
+        device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
+        format: wgpu::TextureFormat,
+    ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("nara.2d.clip_mask"),
             source: wgpu::ShaderSource::Wgsl(CLIP_MASK_2D().into()),
@@ -369,7 +376,7 @@ impl StencilWriter {
                     compilation_options: Default::default(),
                     targets: &[],
                 }),
-                depth_stencil: Some(stencil_state(true)),
+                depth_stencil: Some(stencil_state(format, true)),
                 primitive: Default::default(),
                 multisample: Default::default(),
                 multiview_mask: None,
@@ -402,6 +409,7 @@ impl StencilWriter {
                     recorder.ctx.device,
                     recorder.ctx.pipeline_cache(),
                     textures,
+                    stencil.texture().format(),
                 )
             });
             sprites.prepare(
@@ -475,7 +483,10 @@ impl StencilWriter {
     }
 }
 
-pub(in super::super) fn stencil_state(write: bool) -> wgpu::DepthStencilState {
+pub(in super::super) fn stencil_state(
+    format: wgpu::TextureFormat,
+    write: bool,
+) -> wgpu::DepthStencilState {
     let face = if write {
         wgpu::StencilFaceState {
             pass_op: wgpu::StencilOperation::Zero,
@@ -488,8 +499,8 @@ pub(in super::super) fn stencil_state(write: bool) -> wgpu::DepthStencilState {
         }
     };
     wgpu::DepthStencilState {
-        format: STENCIL_FORMAT,
-        depth_write_enabled: None,
+        format,
+        depth_write_enabled: format.has_depth_aspect().then_some(false),
         depth_compare: None,
         stencil: wgpu::StencilState {
             front: face,

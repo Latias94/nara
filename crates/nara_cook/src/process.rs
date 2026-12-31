@@ -291,11 +291,14 @@ impl SupervisedProcess {
     ) -> io::Result<ExitStatus> {
         let mut output_error = None;
         loop {
-            let lifecycle = self.advance(stop() || output_error.is_some());
+            // Once draining fails, stop polling the caller's deadline. The shutdown
+            // state in advance owns the independent termination and kill deadlines.
+            if let Err(error) = self.advance(output_error.is_some() || stop()) {
+                return Err(output_error.unwrap_or(error));
+            }
             if let Err(error) = drain(self) {
                 output_error.get_or_insert(error);
             }
-            lifecycle?;
             if let Some(status) = self.finished() {
                 return output_error.map_or(Ok(status), Err);
             }
@@ -423,6 +426,26 @@ pub fn exchange_isolated(
     limits: &ProcessLimits,
     mut stop: impl FnMut() -> bool,
 ) -> io::Result<IsolatedRun> {
+    exchange_worker(
+        directory,
+        executable,
+        arguments,
+        environment,
+        input,
+        limits,
+        &mut stop,
+    )
+}
+
+fn exchange_worker(
+    directory: &Path,
+    executable: &Path,
+    arguments: &[OsString],
+    environment: &[(&str, &OsStr)],
+    input: &[u8],
+    limits: &ProcessLimits,
+    stop: &mut dyn FnMut() -> bool,
+) -> io::Result<IsolatedRun> {
     use std::io::Write;
     if stop() {
         return Ok(IsolatedRun {
@@ -459,11 +482,8 @@ pub fn exchange_isolated(
         };
         let writer = thread::Builder::new()
             .name("nara-isolated-stdin".into())
-            .spawn_scoped(scope, move || {
-                let _ = stdin_writer.write_all(input);
-            })?;
-        let mut stop_breach = None;
-        let mut output_capped = false;
+            .spawn_scoped(scope, move || stdin_writer.write_all(input))?;
+        let mut breach = None;
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let append = |output: &mut Vec<u8>, cap: usize, chunk: &[u8]| {
@@ -475,14 +495,14 @@ pub fn exchange_isolated(
         };
         let wait_result = process.wait_with(
             || {
-                if stop_breach.is_none() {
+                if breach.is_none() {
                     if stop() {
-                        stop_breach = Some(IsolatedBreach::Cancelled);
+                        breach = Some(IsolatedBreach::Cancelled);
                     } else if started.elapsed() >= limits.wall_time {
-                        stop_breach = Some(IsolatedBreach::WallTime);
+                        breach = Some(IsolatedBreach::WallTime);
                     }
                 }
-                stop_breach.is_some()
+                breach.is_some()
             },
             |run| {
                 run.sample_resource_usage();
@@ -492,33 +512,34 @@ pub fn exchange_isolated(
                 let err = run.stderr.drain_raw(run.exit, |chunk| {
                     append(&mut stderr, limits.max_stderr_bytes, chunk)
                 });
-                if out
-                    .as_ref()
-                    .is_err_and(|e| e.kind() == io::ErrorKind::FileTooLarge)
-                    || err
-                        .as_ref()
-                        .is_err_and(|e| e.kind() == io::ErrorKind::FileTooLarge)
-                {
-                    output_capped = true;
-                }
                 out.and(err)
             },
         );
-        let mut breach = stop_breach.or(output_capped.then_some(IsolatedBreach::OutputCap));
         process.sample_resource_usage();
         let usage = process.resource_usage();
         drop(process);
-        let _ = writer.join();
+        let written = writer
+            .join()
+            .map_err(|_| io::Error::other("isolated stdin writer panicked"))?;
         let status = match wait_result {
             Ok(status) => Some(status),
-            Err(error) if breach.is_some() || error.kind() == io::ErrorKind::FileTooLarge => None,
+            Err(_) if breach.is_some() => None,
+            Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
+                breach = Some(IsolatedBreach::OutputCap);
+                None
+            }
             Err(error) => return Err(error),
         };
         if breach.is_none()
             && let Some(status) = status
-            && !status.success()
         {
-            breach = classify_exit_breach(status, limits, usage);
+            if status.success() {
+                // A worker that exits early can otherwise appear to have accepted a
+                // truncated request. Preserve failure and cancellation diagnostics.
+                written?;
+            } else {
+                breach = classify_exit_breach(status, limits, usage);
+            }
         }
         Ok(IsolatedRun {
             status,
@@ -536,14 +557,21 @@ fn classify_exit_breach(
     limits: &ProcessLimits,
     usage: ProcessResourceUsage,
 ) -> Option<IsolatedBreach> {
+    let near_memory_cap = limits.memory_bytes.is_some_and(|cap| {
+        usage
+            .peak_memory_bytes
+            .is_some_and(|peak| peak >= cap - cap / 10)
+    });
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt as _;
         if status.signal() == Some(libc::SIGXCPU) {
             return Some(IsolatedBreach::CpuTime);
         }
-        if matches!(status.signal(), Some(libc::SIGKILL | libc::SIGABRT))
-            && limits.memory_bytes.is_some()
+        // SIGABRT also covers assertions and panics. Require supporting RSS
+        // evidence for aborts, retaining SIGKILL as the hard-limit fallback.
+        if (status.signal() == Some(libc::SIGKILL) && limits.memory_bytes.is_some())
+            || (status.signal() == Some(libc::SIGABRT) && near_memory_cap)
         {
             return Some(IsolatedBreach::Memory);
         }
@@ -560,11 +588,7 @@ fn classify_exit_breach(
         {
             return Some(IsolatedBreach::CpuTime);
         }
-        if limits.memory_bytes.is_some_and(|cap| {
-            usage
-                .peak_memory_bytes
-                .is_some_and(|peak_memory_bytes| peak_memory_bytes >= cap.saturating_mul(9) / 10)
-        }) {
+        if near_memory_cap {
             return Some(IsolatedBreach::Memory);
         }
         // STATUS_NO_MEMORY (0xC0000017) or Rust abort on alloc failure.
@@ -572,7 +596,6 @@ fn classify_exit_breach(
             return Some(IsolatedBreach::Memory);
         }
     }
-    let _ = (limits, usage);
     None
 }
 
@@ -659,6 +682,69 @@ pub(crate) fn exchange_tool_frame(
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    fn test_limits() -> ProcessLimits {
+        ProcessLimits {
+            memory_bytes: Some(512 << 20),
+            cpu_time_secs: None,
+            wall_time: Duration::from_millis(500),
+            max_active_processes: None,
+            read_only_fs: false,
+            max_stdout_bytes: 1,
+            max_stderr_bytes: 1024,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn abort_requires_memory_pressure() {
+        use std::os::unix::process::ExitStatusExt;
+        let limits = test_limits();
+        let classify = |peak_memory_bytes| {
+            classify_exit_breach(
+                ExitStatus::from_raw(libc::SIGABRT),
+                &limits,
+                ProcessResourceUsage {
+                    peak_memory_bytes,
+                    cpu_time_ms: None,
+                },
+            )
+        };
+        assert_eq!(classify(None), None);
+        assert_eq!(classify(Some(4 << 20)), None);
+        assert_eq!(classify(Some(500 << 20)), Some(IsolatedBreach::Memory));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_cap_survives_wall_deadline_during_termination_grace() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = Path::new("/bin/sh");
+        let args = [
+            "-c".into(),
+            "trap '' TERM; printf overflow; exec sleep 5".into(),
+        ];
+        let limits = test_limits();
+        let run = exchange_isolated(dir.path(), exe, &args, &[], b"", &limits, || false).unwrap();
+        assert_eq!(run.breach, Some(IsolatedBreach::OutputCap));
+
+        #[cfg(feature = "delivery")]
+        {
+            let result = exchange_tool_frame(
+                dir.path(),
+                exe,
+                &args,
+                b"",
+                [1, 1024],
+                limits.wall_time,
+                || false,
+            );
+            assert!(
+                matches!(result, Err(ToolWaitError::Io(error)) if error.kind() == io::ErrorKind::FileTooLarge)
+            );
+        }
+    }
+
     #[test]
     fn process_resource_usage_distinguishes_unavailable_from_measured_zero() {
         let mut usage = ProcessResourceUsage::default();
@@ -725,6 +811,35 @@ mod tests {
         }
         #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         assert_eq!(usage.peak_memory_bytes, None);
+    }
+
+    #[test]
+    fn successful_worker_cannot_discard_an_unwritten_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let limits = ProcessLimits {
+            memory_bytes: None,
+            cpu_time_secs: None,
+            wall_time: Duration::from_secs(10),
+            max_active_processes: None,
+            read_only_fs: false,
+            max_stdout_bytes: 256 * 1024,
+            max_stderr_bytes: 64 * 1024,
+        };
+        // The test harness exits successfully without reading stdin. Use a request
+        // larger than the pipe so the writer observes the closed reader.
+        let args = ["--list".into(), "--exact".into(), "__no_test__".into()];
+        let error = exchange_isolated(
+            dir.path(),
+            &exe,
+            &args,
+            &[],
+            &vec![0; 4 << 20],
+            &limits,
+            || false,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
     }
 
     #[test]

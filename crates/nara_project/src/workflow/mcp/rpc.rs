@@ -63,7 +63,7 @@ impl Call {
     }
 
     pub(super) fn parse(message: Value) -> Result<Self, RpcError> {
-        let invalid = || RpcError::new(-32600, "Invalid request");
+        let invalid = || RpcError::new(RpcCode::InvalidRequest, "Invalid request");
         let Value::Object(mut message) = message else {
             return Err(invalid());
         };
@@ -89,14 +89,28 @@ impl Call {
     }
 }
 
+#[repr(i32)]
+pub(super) enum RpcCode {
+    InvalidRequest = -32600,
+    MethodNotFound = -32601,
+    InvalidParams = -32602,
+    Parse = -32700,
+    Server = -32000,
+    QueueFull = -32001,
+    NotInitialized = -32002,
+}
+
 pub(super) struct RpcError {
     code: i32,
     message: &'static str,
 }
 
 impl RpcError {
-    pub(super) const fn new(code: i32, message: &'static str) -> Self {
-        Self { code, message }
+    pub(super) const fn new(code: RpcCode, message: &'static str) -> Self {
+        Self {
+            code: code as i32,
+            message,
+        }
     }
 }
 
@@ -136,7 +150,7 @@ pub(super) fn send_result(output: &mut impl Write, id: &Value, result: &Value) -
         return send_error(
             output,
             id,
-            RpcError::new(-32000, "Tool list exceeds the wire limit"),
+            RpcError::new(RpcCode::Server, "Tool list exceeds the wire limit"),
         );
     }
     if encoded.fits() {
@@ -225,15 +239,14 @@ pub(super) fn send_tool(
     ops: &BackgroundOpManager,
     cap: usize,
 ) -> io::Result<()> {
-    let payload = serde_json::to_string(&result.value)?;
-    let reply = encode_tool(id, result.ok, &payload)?;
-    if reply.total_bytes < cap {
+    let payload = Encoded::encode(&result.value, cap)?;
+    if let Some(reply) = fitting_reply(id, result.ok, &payload, cap)? {
         return reply.send(output);
     }
     let revision = ops.next_revision();
     let report_id = ops.store_report(&result.value, &revision);
     let mut summary = json!({
-        "ok": result.ok, "truncated": true, "total_bytes": payload.len(),
+        "ok": result.ok, "truncated": true, "total_bytes": payload.total_bytes,
         "report_id": report_id, "revision": revision, "next_cursor": 0,
         "summary": result.summary(tool), "diagnostics": result.preview(),
         "hint": "Use nara_read with report_id and cursor to paginate.",
@@ -251,9 +264,23 @@ pub(super) fn send_tool(
 }
 
 pub(super) fn fits_tool(id: &Value, result: &ToolOutput, cap: usize) -> bool {
-    serde_json::to_string(&result.value)
-        .and_then(|text| serde_json::to_vec(&tool_reply(id, result.ok, &text)))
-        .is_ok_and(|wire| wire.len() < cap)
+    Encoded::encode(&result.value, cap)
+        .and_then(|payload| fitting_reply(id, result.ok, &payload, cap))
+        .is_ok_and(|reply| reply.is_some())
+}
+
+fn fitting_reply(
+    id: &Value,
+    ok: bool,
+    payload: &Encoded,
+    cap: usize,
+) -> io::Result<Option<Encoded>> {
+    if !payload.fits() {
+        return Ok(None);
+    }
+    let text = std::str::from_utf8(&payload.bytes).map_err(io::Error::other)?;
+    let reply = encode_tool(id, ok, text)?;
+    Ok((reply.total_bytes < cap).then_some(reply))
 }
 
 pub(super) fn fit_report_page(id: &Value, result: &mut ToolOutput, cap: usize) {
@@ -265,7 +292,13 @@ pub(super) fn fit_report_page(id: &Value, result: &mut ToolOutput, cap: usize) {
             break;
         };
         let prefix = &chunk[..chunk.floor_char_boundary(chunk.len() / 2)];
-        let next_cursor = result.value["cursor"].as_u64().unwrap_or(0) + prefix.len() as u64;
+        let Ok(cursor) = super::arguments::optional_u64(&result.value, "cursor") else {
+            *result = ToolOutput::error("nara.mcp.encode_report", "Invalid report cursor");
+            return;
+        };
+        let next_cursor = cursor
+            .unwrap_or_default()
+            .saturating_add(prefix.len() as u64);
         result.value["chunk"] = json!(prefix);
         result.value["next_cursor"] = json!(next_cursor);
         result.value["has_more"] = json!(true);
@@ -303,21 +336,11 @@ fn tool_reply<'a>(id: &'a Value, ok: bool, text: &'a str) -> Reply<'a, impl Seri
     }
 }
 
-#[derive(Default)]
-struct Encoded {
-    bytes: Vec<u8>,
-    total_bytes: usize,
-}
+use crate::bounded_json::BoundedJson as Encoded;
 
 impl Encoded {
     fn json(value: &impl Serialize) -> io::Result<Self> {
-        let mut encoded = Self::default();
-        serde_json::to_writer(&mut encoded, value)?;
-        Ok(encoded)
-    }
-
-    fn fits(&self) -> bool {
-        self.total_bytes < MAX_RESPONSE_BYTES
+        Self::encode(value, MAX_RESPONSE_BYTES - 1)
     }
 
     fn send(self, output: &mut impl Write) -> io::Result<()> {
@@ -330,20 +353,6 @@ impl Encoded {
         output.write_all(&self.bytes)?;
         output.write_all(b"\n")?;
         output.flush()
-    }
-}
-
-impl Write for Encoded {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        self.total_bytes = self.total_bytes.saturating_add(buffer.len());
-        let remaining = (MAX_RESPONSE_BYTES - 1).saturating_sub(self.bytes.len());
-        self.bytes
-            .extend_from_slice(&buffer[..remaining.min(buffer.len())]);
-        Ok(buffer.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
     }
 }
 

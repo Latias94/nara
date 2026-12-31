@@ -1,4 +1,5 @@
 use super::*;
+use nara_asset::NpakEntryKind;
 use nara_asset::{ImportedProduct, ProductCompression, video::*};
 use nara_video::demux::{DemuxStep, WebmDemuxer};
 use std::io::Cursor;

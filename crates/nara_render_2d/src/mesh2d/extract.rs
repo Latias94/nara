@@ -135,7 +135,7 @@ fn extract(
             let affine = crate::projected_affine(global)?;
             let scene_order = orders.get(entity);
             let order = mesh.resolve_order(affine, scene_order)?;
-            let geometry = meshes.get(mesh.mesh)?.clone();
+            let geometry = images.published(&meshes, mesh.mesh)?.clone();
             let palette = geometry
                 .skin_weights()
                 .map(|_| skin_scene.palette(entity, affine, &geometry))

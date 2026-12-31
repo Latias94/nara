@@ -10,11 +10,14 @@ use nara_render_core::{
 pub(crate) const MSAA_SAMPLES: u32 = 4;
 pub(crate) const STENCIL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Stencil8;
 
-pub(crate) fn stencil_descriptor(extent: Extent2d) -> PooledTextureDescriptor {
+pub(crate) fn stencil_descriptor(
+    extent: Extent2d,
+    format: wgpu::TextureFormat,
+) -> PooledTextureDescriptor {
     // The mask writer stores stencil for subsequent draw passes.
     PooledTextureDescriptor {
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        ..PooledTextureDescriptor::target(extent, STENCIL_FORMAT)
+        ..PooledTextureDescriptor::target(extent, format)
     }
 }
 

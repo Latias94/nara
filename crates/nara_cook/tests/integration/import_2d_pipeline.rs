@@ -1503,3 +1503,41 @@ fn tiled_tile_object_alignment_precedes_rotation_and_layer_translation() {
         assert!((transform.z_angle() + (rotation as f32).to_radians()).abs() < 1e-5);
     }
 }
+
+#[test]
+fn previous_map_importer_caches_are_rebuilt_once() {
+    use nara_asset::{ImporterRegistry, cook::register_png_importer};
+    use nara_cook::delivery::cook_project_with_importers;
+
+    let dir = project();
+    let root = dir.path();
+    png(root, "world.png", 255);
+    write_json(root, "maps/map.tmj", &tiled("../world.png"));
+    write_json(root, "maps/world.ldtk", &ldtk());
+    let mut old = ImporterRegistry::new();
+    register_png_importer(&mut old).unwrap();
+    let current = default_importers().unwrap();
+    for id in [TILED_IMPORTER, LDTK_IMPORTER] {
+        let registry = current.clone();
+        let version = current.get(id).unwrap().version();
+        let fingerprint = version
+            .strip_prefix(&format!("{id}.ntls-nscn.v3."))
+            .unwrap();
+        old.register_adapter(
+            id,
+            format!("{id}.ntls-nscn.v2.{fingerprint}"),
+            move |bytes, ctx| registry.get(id).unwrap().import(bytes, ctx),
+        )
+        .unwrap();
+    }
+    let previous = || {
+        cook_project_with_importers(root, ProjectTrust::Untrusted, old.clone(), || false, |_| {})
+            .unwrap()
+    };
+    assert_eq!(previous().cache_misses, 3);
+    assert_eq!(previous().cache_hits, 3);
+    let rebuilt = cook(root);
+    assert_eq!((rebuilt.cache_hits, rebuilt.cache_misses), (1, 2));
+    let warm = cook(root);
+    assert_eq!((warm.cache_hits, warm.cache_misses), (3, 0));
+}

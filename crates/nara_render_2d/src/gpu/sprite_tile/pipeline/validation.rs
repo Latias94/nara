@@ -2,7 +2,12 @@ use crate::{material::Material2dDeclaration, sprite_render::batching::PreparedMa
 use nara_render_core::gpu::WgpuRenderError;
 
 use super::super::view_uniform::VIEW_UNIFORM_BYTES;
-use super::LightingTier;
+use super::{
+    CutoffMode, DrawPipelineKey, LightingTier, MULTI_MESH_UNIFORM_BYTES, ParticleViewUniform,
+    Projection, material_entries, uniform_layout_entry,
+};
+use crate::gpu::admission::{blendable, raster};
+use nara_render_core::gpu::{GpuContext, PipelineTarget};
 
 pub(in super::super) fn validate_capture(
     material: &PreparedMaterial2d,
@@ -36,111 +41,160 @@ pub(in super::super) fn validate_capture(
     }
 }
 
-// The dynamic vertex entry consumes two streams, ten attributes and at
-// most eight varyings. Its maps use the stock forward lighting group.
-pub(super) fn validate_dynamic(limits: &wgpu::Limits) -> Result<(), WgpuRenderError> {
-    if limits.max_vertex_attributes < 10
-        || limits.max_vertex_buffers < 2
-        || limits.max_inter_stage_shader_variables < 8
-        || limits.max_bind_groups_plus_vertex_buffers < 6
-    {
-        return Err(WgpuRenderError::Capacity(
-            "dynamic 2D vertex interface exceeds device limits",
-        ));
+impl Projection {
+    pub(in crate::gpu::sprite_tile) fn view_entries(
+        self,
+        custom: bool,
+    ) -> Vec<wgpu::BindGroupLayoutEntry> {
+        use wgpu::ShaderStages as S;
+        let entry = match self {
+            Self::SkinnedMesh => return super::super::skin::skin_entries(custom),
+            Self::Particles => {
+                uniform_layout_entry(size_of::<ParticleViewUniform>() as u64, S::VERTEX, true)
+            }
+            Self::MultiMesh => uniform_layout_entry(MULTI_MESH_UNIFORM_BYTES, S::VERTEX, true),
+            _ if self.needs_view_uniform(custom) => {
+                uniform_layout_entry(VIEW_UNIFORM_BYTES, S::VERTEX_FRAGMENT, false)
+            }
+            _ => return vec![],
+        };
+        vec![entry]
     }
-    Ok(())
 }
 
-pub(super) fn validate_device(
-    declaration: &Material2dDeclaration,
-    limits: &wgpu::Limits,
-    draw: super::DrawPipelineKey,
-) -> Result<(), WgpuRenderError> {
-    let (lighting_textures, lighting_storage): (u64, u64) = match draw.lighting_tier {
-        LightingTier::Tiled => (5, 3),
-        LightingTier::Raster => (6, 0),
-        LightingTier::Unlit => (0, 0),
-    };
-    let skinned = u64::from(draw.projection == super::Projection::SkinnedMesh);
-    let mesh = u64::from(draw.projection == super::Projection::Mesh) + skinned;
-    let uniform = u64::from(declaration.parameters().byte_size()).max(VIEW_UNIFORM_BYTES);
-    let max_binding = declaration
-        .textures()
-        .iter()
-        .map(|texture| texture.binding())
-        .max()
-        .unwrap_or(0)
-        .max(if lighting_textures > 0 { 12 } else { 1 });
-    let extra = u64::from(lighting_textures > 0);
-    for (limit, required, available) in [
-        (
-            "max_uniform_buffer_binding_size",
-            uniform,
-            limits.max_uniform_buffer_binding_size,
-        ),
-        ("max_buffer_size", uniform, limits.max_buffer_size),
-        (
-            "max_sampled_textures_per_shader_stage",
-            declaration.textures().len() as u64 + 1 + lighting_textures,
-            u64::from(limits.max_sampled_textures_per_shader_stage),
-        ),
-        (
-            "max_bindings_per_bind_group",
-            u64::from(max_binding) + 1,
-            u64::from(limits.max_bindings_per_bind_group),
-        ),
-        (
-            "max_bind_groups",
-            3 + extra,
-            u64::from(limits.max_bind_groups),
-        ),
-        (
-            "max_inter_stage_shader_variables",
-            8,
-            u64::from(limits.max_inter_stage_shader_variables),
-        ),
-        (
-            "max_vertex_attributes",
-            if mesh != 0 { 13 } else { 10 },
-            u64::from(limits.max_vertex_attributes),
-        ),
-        (
-            "max_vertex_buffers",
-            2 + mesh,
-            u64::from(limits.max_vertex_buffers),
-        ),
-        (
-            "max_bind_groups_plus_vertex_buffers",
-            5 + extra + mesh,
-            u64::from(limits.max_bind_groups_plus_vertex_buffers),
-        ),
-        (
-            "max_uniform_buffers_per_shader_stage",
-            2 + 2 * extra,
-            u64::from(limits.max_uniform_buffers_per_shader_stage),
-        ),
-        (
-            "max_dynamic_uniform_buffers_per_pipeline_layout",
-            extra,
-            u64::from(limits.max_dynamic_uniform_buffers_per_pipeline_layout),
-        ),
-        (
-            "max_samplers_per_shader_stage",
-            1,
-            u64::from(limits.max_samplers_per_shader_stage),
-        ),
-        (
-            "max_storage_buffers_per_shader_stage",
-            lighting_storage.max(skinned),
-            u64::from(limits.max_storage_buffers_per_shader_stage),
-        ),
-    ] {
-        if required > available {
-            return Err(WgpuRenderError::Validation(format!(
-                "material {:?} requires {limit} >= {required}, device enables {available}",
-                declaration.id(),
-            )));
-        }
+// Preserve holes in the group index space (e.g. a stock forward draw uses 0 and 3).
+pub(super) fn group_count(view: bool, surface: bool) -> usize {
+    if surface {
+        4
+    } else if view {
+        3
+    } else {
+        1
     }
-    Ok(())
+}
+
+// Derive the fixed layouts once, using the wider normal stream and GL cutoff stride.
+// Device limits still apply on every selection, including after device recovery.
+pub(in crate::gpu) fn forward_supported(
+    tier: LightingTier,
+    limits: &wgpu::Limits,
+    caps: &nara_render_core::gpu::DeviceCapabilityLimits,
+) -> bool {
+    use nara_render_core::gpu::{PipelineRequirements, PipelineRequirementsExt};
+    use std::sync::LazyLock;
+
+    type Layouts = [(DrawPipelineKey, PipelineRequirements); super::FORWARD_PROJECTIONS.len()];
+    fn layouts(tier: LightingTier) -> Layouts {
+        super::FORWARD_PROJECTIONS.map(|projection| {
+            let mut key = DrawPipelineKey::new(
+                (crate::gpu::lighting::SOURCE_FORMAT, false, false),
+                crate::material::AlphaMode::Opaque,
+                projection,
+                false,
+            );
+            key.normal_mapped = true;
+            key.lighting_tier = tier;
+            let requirements = key.with_inputs(None, CutoffMode::Gl, |target, groups, vertices| {
+                target.requirements(groups).with_vertex_layouts(vertices)
+            });
+            (key, requirements)
+        })
+    }
+    static TILED: LazyLock<Layouts> = LazyLock::new(|| layouts(LightingTier::Tiled));
+    static RASTER: LazyLock<Layouts> = LazyLock::new(|| layouts(LightingTier::Raster));
+    let layouts = match tier {
+        LightingTier::Tiled => &TILED,
+        LightingTier::Raster => &RASTER,
+        LightingTier::Unlit => return false,
+    };
+    layouts.iter().all(|(key, requirements)| {
+        key.validate_interface(None, limits).is_ok() && requirements.check(caps).is_ok()
+    })
+}
+
+impl DrawPipelineKey {
+    pub(super) fn with_inputs<R>(
+        self,
+        material: Option<&Material2dDeclaration>,
+        cutoff: CutoffMode,
+        check: impl FnOnce(
+            PipelineTarget<'_>,
+            &[&[wgpu::BindGroupLayoutEntry]],
+            &[wgpu::VertexBufferLayout<'_>],
+        ) -> R,
+    ) -> R {
+        let main = super::super::textures::sprite_entries();
+        let view = self.projection.view_entries(material.is_some());
+        let extra = match material {
+            Some(declaration) => material_entries(declaration, self.mesh_displacement),
+            None if self.projection == Projection::Particles => {
+                super::super::particles::draw_entries().to_vec()
+            }
+            None => vec![],
+        };
+        let surface = match self.lighting_tier {
+            LightingTier::Unlit => vec![],
+            tier => crate::gpu::lighting::normal_entries(tier),
+        };
+        let groups = [main.as_slice(), &extra, &view, &surface];
+        let count = group_count(!view.is_empty(), !surface.is_empty());
+        let vertices: Vec<_> = self
+            .key(self.targets().0)
+            .vertex_buffers(cutoff)
+            .into_iter()
+            .flatten()
+            .collect();
+        check(
+            raster(&[self.format], self.stencil, self.sample_count),
+            &groups[..count],
+            &vertices,
+        )
+    }
+
+    pub(super) fn validate_interface(
+        self,
+        material: Option<&Material2dDeclaration>,
+        limits: &wgpu::Limits,
+    ) -> Result<(), WgpuRenderError> {
+        crate::gpu::admission::inter_stage(limits)?;
+        let size = material.map_or(0, |m| u64::from(m.parameters().byte_size()).max(4));
+        let view = match self.projection {
+            Projection::Particles => size_of::<ParticleViewUniform>() as u64,
+            Projection::MultiMesh => MULTI_MESH_UNIFORM_BYTES,
+            _ if self.projection.needs_view_uniform(material.is_some()) => VIEW_UNIFORM_BYTES,
+            _ => 0,
+        };
+        if size.max(view)
+            > limits
+                .max_uniform_buffer_binding_size
+                .min(limits.max_buffer_size)
+        {
+            return Err(WgpuRenderError::Capacity("2D draw uniform"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn admit(
+        self,
+        gpu: &GpuContext,
+        material: Option<&Material2dDeclaration>,
+    ) -> Result<(), WgpuRenderError> {
+        self.validate_interface(material, &gpu.device().limits())?;
+        if self.mixed || matches!(self.alpha, crate::material::AlphaMode::Blend(_)) {
+            blendable(gpu, self.format)?;
+        }
+        let cutoff = CutoffMode::for_backend(gpu.device().adapter_info().backend);
+        self.with_inputs(material, cutoff, |target, groups, layouts| {
+            target.admit_with_vertices(
+                gpu,
+                if material.is_some() {
+                    "nara_material_2d"
+                } else {
+                    "nara_sprite_tile"
+                },
+                groups,
+                layouts,
+            )
+        })
+    }
 }

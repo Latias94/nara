@@ -35,11 +35,12 @@ fn check_layout_with_limit(
     groups: &[&[wgpu::BindGroupLayoutEntry]],
     fragment: [u32; 5],
 ) {
-    use wgpu::{BindingType, BufferBindingType, ShaderStages};
+    use nara_render_core::gpu::{PipelineRequirements, PipelineRequirementsExt};
     assert!(groups.len() <= 4, "{name} exceeds four bind groups");
     for group in groups {
         let mut slots = std::collections::BTreeSet::new();
         for entry in *group {
+            assert!(entry.count.is_none(), "{name} requires bindless admission");
             assert!(
                 slots.insert(entry.binding),
                 "{name} duplicate slot {}",
@@ -52,38 +53,29 @@ fn check_layout_with_limit(
             group.len()
         );
     }
-    for stage in [
-        ShaderStages::VERTEX,
-        ShaderStages::FRAGMENT,
-        ShaderStages::COMPUTE,
+    let req = PipelineRequirements::from_bind_group_layouts(groups);
+    req.check_against_device(
+        &wgpu::Limits::default(),
+        wgpu::DownlevelFlags::all(),
+        wgpu::Features::empty(),
+    )
+    .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+    for (stage, c, limit) in [
+        ("vertex", req.vertex, WEBGPU_CORE),
+        ("fragment", req.fragment, fragment),
+        ("compute", req.compute, WEBGPU_CORE),
     ] {
-        let mut counts = [0; 5];
-        for entry in groups
-            .iter()
-            .flat_map(|g| g.iter())
-            .filter(|e| e.visibility.contains(stage))
-        {
-            let category = match entry.ty {
-                BindingType::Texture { .. } => 0,
-                BindingType::Sampler(_) => 1,
-                BindingType::Buffer {
-                    ty: BufferBindingType::Storage { .. },
-                    ..
-                } => 2,
-                BindingType::StorageTexture { .. } => 3,
-                BindingType::Buffer {
-                    ty: BufferBindingType::Uniform,
-                    ..
-                } => 4,
-                _ => panic!("{name} unexpected layout entry {entry:?}"),
-            };
-            counts[category] += entry.count.map_or(1, |n| n.get());
-        }
-        if stage == ShaderStages::FRAGMENT {
-            check_limit(&format!("{name}/{stage:?}"), counts, fragment);
-        } else {
-            check_stage(&format!("{name}/{stage:?}"), counts);
-        }
+        check_limit(
+            &format!("{name}/{stage}"),
+            [
+                c.sampled_textures,
+                c.samplers,
+                c.storage_buffers + c.writable_storage_buffers,
+                c.storage_textures + c.writable_storage_textures,
+                c.uniform_buffers,
+            ],
+            limit,
+        );
     }
 }
 
@@ -337,4 +329,31 @@ fn webgpu_core_tiled_gi_reserves_one_sampled_array() {
     expected[0] += 1;
     assert_eq!(TILED_GI_FRAGMENT, expected);
     check_stage("tiled GI fragment", TILED_GI_FRAGMENT);
+}
+
+/// ADR-022 adapter matrix, including the two native extension rows.
+pub(super) fn adapters() -> impl Iterator<Item = (&'static str, wgpu::Limits)> {
+    [
+        ("Restricted-1", 1, 1, 8, 1),
+        ("Restricted-2", 2, 1, 16, 2),
+        ("Mali-like-3", 3, 2, 16, 3),
+        ("Mobile-4", 4, 2, 16, 4),
+        ("Native-6", 6, 2, 16, 4),
+        ("Native-7", 7, 2, 16, 4),
+        ("Portable-Core", 8, 4, 16, 8),
+        ("Native-High", 16, 8, 32, 8),
+    ]
+    .into_iter()
+    .map(|(name, buffers, storage, sampled, colors)| {
+        (
+            name,
+            wgpu::Limits {
+                max_storage_buffers_per_shader_stage: buffers,
+                max_storage_textures_per_shader_stage: storage,
+                max_sampled_textures_per_shader_stage: sampled,
+                max_color_attachments: colors,
+                ..Default::default()
+            },
+        )
+    })
 }

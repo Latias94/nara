@@ -1,5 +1,5 @@
 use nara_asset::{
-    ImportError, ImporterRegistry, MATERIAL_3D_EXTENSIONS, MATERIAL_3D_IMPORTER, NpakEntryKind,
+    ImportError, ImporterRegistry, MATERIAL_3D_EXTENSIONS, MATERIAL_3D_IMPORTER,
     model::{Material3dAsset, Material3dDescriptor},
 };
 
@@ -12,7 +12,6 @@ pub(super) fn register(importers: &mut ImporterRegistry) -> Result<(), ImportErr
         MATERIAL_3D_EXTENSIONS,
         "nara.material-3d.nmat.v2",
         64 * 1024,
-        NpakEntryKind::Material3d,
         |bytes, _| {
             let descriptor: Material3dDescriptor =
                 nara_asset::parse_authoring_ron(utf8(bytes)?).map_err(ImportError::adapter)?;
