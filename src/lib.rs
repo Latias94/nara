@@ -88,7 +88,12 @@ pub mod nav {
     }
 }
 #[cfg(feature = "gridmap-3d")]
-pub use nara_gridmap_3d as gridmap_3d;
+pub mod gridmap_3d {
+    pub use nara_gridmap_3d::*;
+    pub use nara_gridmap_3d_bridge::{self as bridge, prelude::*};
+}
+#[cfg(feature = "gameplay")]
+pub use nara_gameplay as gameplay;
 #[cfg(any(feature = "nav-bake-2d", feature = "nav-bake-3d"))]
 pub use nara_nav_bake as nav_bake;
 #[cfg(feature = "net")]
@@ -308,6 +313,8 @@ pub mod prelude {
     pub use nara_ecs::prelude::*;
     #[cfg(feature = "gridmap-3d")]
     pub use nara_gridmap_3d::prelude::*;
+    #[cfg(feature = "gridmap-3d")]
+    pub use nara_gridmap_3d_bridge::prelude::*;
     #[cfg(feature = "runtime-input")]
     pub use nara_input::prelude::*;
     #[cfg(feature = "replay")]

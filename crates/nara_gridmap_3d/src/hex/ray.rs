@@ -59,10 +59,17 @@ struct Cast<'a> {
     direction: Point,
     range: [f64; 2],
     los_only: bool,
+    floors: Option<ActiveFloorSlice>,
     best: Option<HexRayHit>,
 }
 impl Cast<'_> {
     fn refine(&mut self, p: Cell) -> Result<(), Error> {
+        if self
+            .floors
+            .is_some_and(|s| !s.contains_base(f64::from(p.y), self.map.cell_size.y))
+        {
+            return Ok(());
+        }
         let ResolvedCell::Occupied { anchor, local } = self.map.resolve_cell(p) else {
             return Ok(());
         };
@@ -217,7 +224,7 @@ pub fn raycast_hex_grid(
     max_distance: f64,
     slice: Option<ActiveFloorSlice>,
 ) -> Result<Option<HexRayHit>, Error> {
-    raycast_hex_grid_filtered(map, ray, max_distance, slice, false)
+    raycast_hex_grid_filtered(map, ray, max_distance, slice, false, None)
 }
 
 /// Cast a normalized map-local Hex line-of-sight ray, ignoring cells with `blocks_los == false`.
@@ -227,15 +234,16 @@ pub fn raycast_hex_grid_los(
     max_distance: f64,
     slice: Option<ActiveFloorSlice>,
 ) -> Result<Option<HexRayHit>, Error> {
-    raycast_hex_grid_filtered(map, ray, max_distance, slice, true)
+    raycast_hex_grid_filtered(map, ray, max_distance, slice, true, None)
 }
 
-fn raycast_hex_grid_filtered(
+pub(crate) fn raycast_hex_grid_filtered(
     map: &GridMap3d,
     ray: Ray3d,
     max_distance: f64,
     slice: Option<ActiveFloorSlice>,
     los_only: bool,
+    floors: Option<ActiveFloorSlice>,
 ) -> Result<Option<HexRayHit>, Error> {
     if !map.topology.is_hex() {
         return Err(Error::UnsupportedTopology);
@@ -265,6 +273,7 @@ fn raycast_hex_grid_filtered(
         direction,
         range,
         los_only,
+        floors,
         best: None,
     };
     let o = axial(map.topology, origin);

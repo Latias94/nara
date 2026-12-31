@@ -1,5 +1,5 @@
 use crate::{GridCellCoord as P, GridMap3dError as E, *};
-use nara_core::{Ray3d, Vec3};
+use nara_core::{Affine3A, Ray3d, Vec3};
 /// Closed interval in map-local world units.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ActiveFloorSlice {
@@ -13,6 +13,75 @@ pub struct GridRayHit {
     pub distance: f64,
     pub normal: Vec3,
 }
+impl ActiveFloorSlice {
+    pub(crate) fn contains_base(self, y: f64, height: f32) -> bool {
+        (self.min_y..=self.max_y).contains(&(y * f64::from(height)))
+    }
+}
+
+/// The shared hit fields for cube and hex maps.
+pub type GridRaycastHit = GridRayHit;
+
+impl GridMap3d {
+    /// Pick whole cells by base height, matching the visual floor slice. Distance and
+    /// normal are world-space. Invalid transforms and invalid rays return no hit.
+    pub fn raycast_world_ray(
+        &self,
+        world_from_map: Affine3A,
+        ray: Ray3d,
+        max_distance: f32,
+        slice: Option<ActiveFloorSlice>,
+    ) -> Option<GridRaycastHit> {
+        self.cast_world(world_from_map, ray, max_distance, slice, false)
+    }
+
+    /// Like raycast_world_ray, skipping entries that allow line of sight.
+    pub fn raycast_world_ray_los(
+        &self,
+        world_from_map: Affine3A,
+        ray: Ray3d,
+        max_distance: f32,
+        slice: Option<ActiveFloorSlice>,
+    ) -> Option<GridRaycastHit> {
+        self.cast_world(world_from_map, ray, max_distance, slice, true)
+    }
+
+    fn cast_world(
+        &self,
+        transform: Affine3A,
+        ray: Ray3d,
+        limit: f32,
+        floors: Option<ActiveFloorSlice>,
+        los_only: bool,
+    ) -> Option<GridRayHit> {
+        if !transform.is_finite() || transform.matrix3.determinant() == 0. {
+            return None;
+        }
+        let inverse = transform.inverse();
+        let direction = inverse.transform_vector3(ray.direction());
+        let scale = direction.as_dvec3().length();
+        let local = Ray3d::new(inverse.transform_point3(ray.origin()), direction)?;
+        let distance = f64::from(limit) * scale;
+        let mut hit = if self.topology.is_hex() {
+            let h = crate::hex::raycast_hex_grid_filtered(
+                self, local, distance, None, los_only, floors,
+            )
+            .ok()??;
+            GridRayHit {
+                coord: h.coord,
+                anchor: h.anchor,
+                distance: h.distance,
+                normal: h.normal,
+            }
+        } else {
+            raycast_grid_filtered(self, local, distance, None, los_only, floors).ok()??
+        };
+        hit.distance /= scale;
+        hit.normal = (inverse.matrix3.transpose() * hit.normal).try_normalize()?;
+        Some(hit)
+    }
+}
+
 struct GridRay {
     origin: [f64; 3],
     direction: [f64; 3],
@@ -154,7 +223,7 @@ pub fn raycast_grid(
     max_distance: f64,
     slice: Option<ActiveFloorSlice>,
 ) -> Result<Option<GridRayHit>, E> {
-    raycast_grid_filtered(map, ray, max_distance, slice, false)
+    raycast_grid_filtered(map, ray, max_distance, slice, false, None)
 }
 
 /// Cast a normalized map-local line-of-sight ray, ignoring cells with `blocks_los == false`.
@@ -164,7 +233,7 @@ pub fn raycast_grid_los(
     max_distance: f64,
     slice: Option<ActiveFloorSlice>,
 ) -> Result<Option<GridRayHit>, E> {
-    raycast_grid_filtered(map, ray, max_distance, slice, true)
+    raycast_grid_filtered(map, ray, max_distance, slice, true, None)
 }
 
 /// Topology-agnostic 3D line-of-sight visibility test between two map-local points.
@@ -222,6 +291,7 @@ fn raycast_grid_filtered(
     max_distance: f64,
     slice: Option<ActiveFloorSlice>,
     los_only: bool,
+    floors: Option<ActiveFloorSlice>,
 ) -> Result<Option<GridRayHit>, E> {
     if map.topology != GridTopology::Cube {
         return Err(E::UnsupportedTopology);
@@ -260,7 +330,10 @@ fn raycast_grid_filtered(
         }
         if let Some(hit) = ray.traverse(range, base, |[x, y, z], span| {
             let p = P::new(x, y, z);
-            if p.chunk_coord() == c && ch.occupied(p.index()) {
+            if p.chunk_coord() == c
+                && ch.occupied(p.index())
+                && floors.is_none_or(|s| s.contains_base(f64::from(y), map.cell_size.y))
+            {
                 ray.refine(map, p, span)
             } else {
                 Ok(None)

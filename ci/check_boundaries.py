@@ -2768,8 +2768,8 @@ def check_gameplay_sources(root=Path(".")):
         if path.is_file():
             digest.update(path.relative_to(root).as_posix().encode() + b"\0")
             digest.update(path.read_bytes().replace(b"\r\n", b"\n") + b"\0")
-    # Admits video/video_render re-exports and DefaultPlugins::with_baryx_3d and freezes root src again.
-    if digest.hexdigest() != "9b3adacfa72a63087520b6935e60b612c0eb00c495eb004e147d38a60eab2482":
+    # Freeze the root facade including the GridMap3d adapters and gameplay exports.
+    if digest.hexdigest() != "6fabaef7734bd9fe05489996b986ae3c49e1bee6175904f355653f615e44c227":
         raise SystemExit("G6 frozen root src changed")
 
 

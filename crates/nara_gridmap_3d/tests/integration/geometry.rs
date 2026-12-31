@@ -455,3 +455,94 @@ fn hollow_anchor_owns_one_instance_and_one_cooked_proxy() {
         }
     }
 }
+
+#[test]
+fn fractional_span_centers_and_scaled_world_picking() {
+    use nara_core::{Affine3A, Quat, Ray3d};
+    let size = Vec3::new(2., 1.5, 3.);
+    let span = TacticalSpanId {
+        column: ColumnCoord { a: -2, b: 1 },
+        floor_substeps: -4,
+    };
+    let k = 3f32.sqrt();
+    for (t, x, z) in [
+        (GridTopology::Cube, -3., 4.5),
+        (GridTopology::HexPointyPrism, -3. * k, 4.5),
+        (GridTopology::HexFlatPrism, -6., 0.),
+    ] {
+        let mut map = GridMap3d::new(size, t, GridCellPalette::new()).unwrap();
+        map.insert_palette_entry(GridPaletteEntry::new(pid(1), "stone", Solid))
+            .unwrap();
+        let expected = Vec3::new(x, -0.75, z);
+        assert!(map.span_local_center(span).abs_diff_eq(expected, 1e-5));
+        let rotation = Quat::from_rotation_x(0.7);
+        let pose = Affine3A::from_scale_rotation_translation(
+            Vec3::new(0.5, 2., 3.),
+            rotation,
+            Vec3::new(2., 4., 6.),
+        );
+        assert!(
+            map.span_world_center(pose, span)
+                .abs_diff_eq(pose.transform_point3(expected), 1e-5)
+        );
+        let p = P::new(-2, 0, 1);
+        let upper = P::new(-2, 1, 1);
+        put(&mut map, &[p, upper], 1);
+        let up = rotation * Vec3::Y;
+        let ray = Ray3d::new(pose.transform_point3(Vec3::new(x, 5., z)), -up).unwrap();
+        let slice = Some(ActiveFloorSlice {
+            min_y: 0.,
+            max_y: 0.,
+        });
+        assert_eq!(
+            map.raycast_world_ray(pose, ray, 8., None).unwrap().coord,
+            upper
+        );
+        assert!(map.raycast_world_ray(pose, ray, 6.9, slice).is_none());
+        let hit = map.raycast_world_ray(pose, ray, 8., slice).unwrap();
+        assert_eq!(hit.coord, p);
+        assert!((hit.distance - 7.).abs() < 1e-5);
+        assert!(hit.normal.abs_diff_eq(up, 1e-5));
+        assert_eq!(map.raycast_world_ray_los(pose, ray, 8., slice), Some(hit));
+        assert!(
+            map.raycast_world_ray(Affine3A::ZERO, ray, 8., None)
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn cutaway_matches_an_open_top_even_across_the_chunk_halo() {
+    for t in [
+        GridTopology::Cube,
+        GridTopology::HexPointyPrism,
+        GridTopology::HexFlatPrism,
+    ] {
+        for y in [0, 15] {
+            let mut map = GridMap3d::new(Vec3::splat(0.5), t, GridCellPalette::new()).unwrap();
+            map.insert_palette_entry(GridPaletteEntry::new(pid(1), "stone", Solid))
+                .unwrap();
+            put(&mut map, &[P::new(0, y, 0)], 1);
+            let open = bake_chunk(&map.snapshot(C::default()).unwrap()).unwrap();
+            put(&mut map, &[P::new(0, y + 1, 0)], 1);
+            let s = map.snapshot(C::default()).unwrap();
+            let full = bake_chunk(&s).unwrap();
+            let cut = bake_chunk_with_options(
+                &s,
+                BakeOptions {
+                    floor_slice: Some(ActiveFloorSlice {
+                        min_y: 0.,
+                        max_y: f64::from(y) * 0.5,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_ne!(full.mesh, open.mesh);
+            assert_eq!(cut.mesh, open.mesh);
+            assert_eq!(cut.collision, full.collision);
+            assert_eq!(cut.nav_source, full.nav_source);
+            assert_eq!(cut.walkable_surface, full.walkable_surface);
+        }
+    }
+}

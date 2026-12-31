@@ -9,6 +9,20 @@ pub mod physics;
 pub mod render;
 pub mod streaming;
 
+/// Adapters available in the host's feature graph.
+pub mod prelude {
+    #[cfg(feature = "nav")]
+    pub use crate::nav::{GridMapNavBridgeConfig, GridMapTacticalState};
+    #[cfg(feature = "physics")]
+    pub use crate::physics::{GridCollider3d, GridColliderDiagnostics3d, GridMapColliders3d};
+    #[cfg(feature = "render")]
+    pub use crate::render::{
+        GridKitPickMap, GridMapRenderConfig, GridMapRenderHydrator, GridMapRenderProxy,
+        GridMaterialPalette,
+    };
+    pub use crate::{GridMap3dPlugins, streaming::GridMapPartitionResidencyBridge};
+}
+
 #[cfg(any(feature = "render", feature = "physics", feature = "nav"))]
 use nara_app::{
     App, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId, RollbackCompatibility,

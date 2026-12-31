@@ -501,3 +501,34 @@ fn changed_halo_token_requeues_even_when_dirty_bits_are_clean() {
     ));
     assert_eq!(triangles(frame(&mut app)), 12);
 }
+
+#[test]
+fn changing_only_the_floor_slice_republishes_terrain_and_kits() {
+    let mut app = app();
+    let mut grid = map();
+    put(&mut grid, 0, 1, false);
+    put(&mut grid, 2, 3, false);
+    let owner = app
+        .world_mut()
+        .unwrap()
+        .spawn((grid, GridMapRenderConfig::default()))
+        .id();
+    for (slice, expected) in [
+        (None, 2),
+        (
+            Some(ActiveFloorSlice {
+                min_y: 0.5,
+                max_y: 1.,
+            }),
+            0,
+        ),
+        (None, 2),
+    ] {
+        app.world_mut()
+            .unwrap()
+            .get_mut::<GridMapRenderConfig>(owner)
+            .unwrap()
+            .floor_slice = slice;
+        assert_eq!(proxies(frame(&mut app)).len(), expected);
+    }
+}
