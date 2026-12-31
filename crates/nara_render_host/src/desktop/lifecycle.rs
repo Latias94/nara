@@ -7,7 +7,7 @@ impl DesktopPresentationDriver {
     pub(super) fn retirement_pending(&mut self) -> Result<bool, AppRunError> {
         use std::sync::mpsc::TryRecvError;
 
-        let Some(receiver) = &self.surface_retirement else {
+        let Some(receiver) = &self.surface_retirement.0 else {
             return Ok(false);
         };
         let failed = match receiver.try_recv() {
@@ -15,7 +15,7 @@ impl DesktopPresentationDriver {
             Err(TryRecvError::Disconnected) => true,
             Ok(panicked) => panicked,
         };
-        self.surface_retirement = None;
+        self.surface_retirement.0 = None;
         if failed {
             return Err(desktop_error("GPU surface retirement failed"));
         }
@@ -240,7 +240,7 @@ impl WinitPresentationDriver for DesktopPresentationDriver {
         };
         self.last_frame = None;
         #[cfg(any(target_os = "windows", target_os = "linux"))]
-        if let Some(receiver) = self.surface_retirement.take()
+        if let Some(receiver) = self.surface_retirement.0.take()
             && !matches!(receiver.recv(), Ok(false))
         {
             result = result.and(Err(desktop_error("GPU surface retirement failed")));
@@ -275,27 +275,34 @@ impl WinitPresentationDriver for DesktopPresentationDriver {
         _now: Instant,
     ) -> Result<bool, AppRunError> {
         #[cfg(not(target_family = "wasm"))]
-        let worker = self.shutdown_worker(runtime, handles);
-        #[cfg(target_family = "wasm")]
-        let worker = Ok(());
+        if let Err(error) = self.shutdown_worker(runtime, handles) {
+            self.retirement_error.get_or_insert(error);
+        }
+        // World access can fail independently of GPU teardown. Preserve the first
+        // failure across surface and GPU polls until all resources are released.
         if runtime.state() != RuntimeState::Stopped {
             let withdrawn = runtime
                 .with_driver_scope(|scope| {
                     scope.with_world_mut(|world| self.detach_display(world, handles))
                 })
-                .map_err(desktop_error)?;
-            if let Some(fault) = withdrawn.post_operation_fault {
-                return Err(AppRunError::managed_runtime_fault(&fault));
+                .map_err(desktop_error)
+                .and_then(|outcome| {
+                    outcome.post_operation_fault.map_or(Ok(()), |fault| {
+                        Err(AppRunError::managed_runtime_fault(&fault))
+                    })
+                });
+            if let Err(error) = withdrawn {
+                self.retirement_error.get_or_insert(error);
             }
         }
         #[cfg(any(target_os = "windows", target_os = "linux"))]
-        let mut completion = match self.retirement_pending() {
-            Ok(true) => return worker.map(|()| false),
-            Ok(false) => worker,
-            Err(error) => Err(error),
-        };
-        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-        let mut completion = worker;
+        match self.retirement_pending() {
+            Ok(true) => return Ok(false),
+            Ok(false) => {}
+            Err(error) => {
+                self.retirement_error.get_or_insert(error);
+            }
+        }
         #[cfg(target_arch = "wasm32")]
         self.web.cancel_device_request();
         if let Some(renderer) = &mut self.renderer {
@@ -305,21 +312,36 @@ impl WinitPresentationDriver for DesktopPresentationDriver {
                 Ok(_) if renderer.context().callbacks().has_pending_work() => return Ok(false),
                 Ok(_) | Err(WgpuRenderError::DeviceLost) => {}
                 Err(WgpuRenderError::GpuBoundaryBusy) => return Ok(false),
-                Err(error) => completion = completion.and(Err(desktop_error(error))),
+                Err(error) => {
+                    self.retirement_error
+                        .get_or_insert_with(|| desktop_error(error));
+                }
             }
             #[cfg(not(target_family = "wasm"))]
             self.transition.flush();
-            renderer.context().retire().map_err(desktop_error)?;
+            match renderer.context().retire() {
+                Ok(()) => {}
+                Err(WgpuRenderError::GpuBoundaryBusy) => return Ok(false),
+                Err(error) => {
+                    return Err(self
+                        .retirement_error
+                        .take()
+                        .unwrap_or_else(|| desktop_error(error)));
+                }
+            }
         }
         for slot in std::mem::take(&mut self.surfaces).into_values() {
-            if let Some(surface) = slot.surface {
-                completion = completion.and(surface.release().map_err(desktop_error));
+            if let Some(surface) = slot.surface
+                && let Err(error) = surface.release()
+            {
+                self.retirement_error
+                    .get_or_insert_with(|| desktop_error(error));
             }
         }
         self.renderer = None;
         self.feedback = Default::default();
         self.transition = Default::default();
         self.device.close();
-        completion.map(|()| true)
+        self.retirement_error.take().map_or(Ok(true), Err)
     }
 }

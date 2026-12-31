@@ -208,7 +208,16 @@ fn suspend_reclaims_the_in_flight_renderer_and_clears_pending_frame_state() {
     }
 }
 
-fn suspend_worker(case: WorkerCase) {
+struct WorkerFixture {
+    runtime: RuntimeInstance,
+    authority: nara_window::backend::NativeSurfaceAuthority,
+    driver: DesktopPresentationDriver,
+    gpu: GpuContext,
+    probe: std::sync::Weak<()>,
+    worker_alive: std::sync::Weak<()>,
+}
+
+fn worker_fixture(case: WorkerCase) -> WorkerFixture {
     let mut runtime = desktop_runtime(None, false);
     let mut authority = nara_window::backend::NativeSurfaceAuthority::default();
     let handles = authority.handles().clone();
@@ -268,6 +277,8 @@ fn suspend_worker(case: WorkerCase) {
         machine.record(Event::DeviceLost { epoch }).unwrap();
         assert_eq!(machine.gpu().phase, Phase::WaitingForRetirement);
     }
+    let gpu = renderer.context().clone();
+    let (finished, ready) = std::sync::mpsc::channel();
     let mut worker = crate::pipelined::PipelinedRenderWorker::new().unwrap();
     // A sent reply alone does not prove that the render thread has exited.
     thread_local! {
@@ -279,6 +290,7 @@ fn suspend_worker(case: WorkerCase) {
         worker
             .submit_with_present(renderer, job, move |_, _| {
                 THREAD_LIFETIME.with(|slot| slot.set(lifetime).unwrap());
+                finished.send(()).unwrap();
                 assert_ne!(case, WorkerCase::Panic, "injected worker failure");
                 vec![(window.id, target.extent(), drawable)]
             })
@@ -298,9 +310,12 @@ fn suspend_worker(case: WorkerCase) {
             detached: vec![],
             busy: vec![],
             acquire_called: true,
+            present_wait_ns: 0,
         }),
         ..Default::default()
     };
+    driver.transition.track(&gpu);
+    ready.recv_timeout(Duration::from_secs(10)).unwrap();
     assert_eq!(driver.in_flight_depth(), 1);
     authority.suspend_surfaces(runtime.world().get_resource());
     if case == WorkerCase::Stopped {
@@ -312,7 +327,28 @@ fn suspend_worker(case: WorkerCase) {
             runtime.drive(Duration::ZERO).unwrap();
         }
         assert_eq!(runtime.state(), RuntimeState::Stopped);
-    } else {
+    }
+    WorkerFixture {
+        runtime,
+        authority,
+        driver,
+        gpu,
+        probe,
+        worker_alive,
+    }
+}
+
+fn suspend_worker(case: WorkerCase) {
+    let WorkerFixture {
+        mut runtime,
+        authority,
+        mut driver,
+        gpu,
+        probe,
+        worker_alive,
+    } = worker_fixture(case);
+    let handles = authority.handles().clone();
+    if case != WorkerCase::Stopped {
         runtime.suspend_simulation().unwrap();
     }
     let result = driver.suspend(&mut runtime, &handles, Instant::now());
@@ -337,11 +373,15 @@ fn suspend_worker(case: WorkerCase) {
             Phase::Backoff
         );
     }
-    if matches!(
-        case,
-        WorkerCase::Panic | WorkerCase::Stopped | WorkerCase::DeviceLost
-    ) {
+    if matches!(case, WorkerCase::Panic | WorkerCase::DeviceLost) {
         assert!(driver.renderer.is_none());
+        return;
+    }
+    if case == WorkerCase::Stopped {
+        assert_eq!(
+            driver.renderer.as_ref().unwrap().context().epoch(),
+            gpu.epoch()
+        );
         return;
     }
     assert_eq!(
@@ -352,4 +392,92 @@ fn suspend_worker(case: WorkerCase) {
             .effective_memory_pressure(),
         Critical
     );
+}
+
+#[test]
+fn implicit_drop_joins_the_worker_and_releases_the_surface_owner_even_during_unwind() {
+    for unwind in [false, true] {
+        let WorkerFixture {
+            driver,
+            authority,
+            probe,
+            worker_alive,
+            ..
+        } = worker_fixture(WorkerCase::Healthy);
+        let handles = authority.handles();
+        assert!(handles.verify_suspended().is_err());
+        assert!(worker_alive.upgrade().is_some());
+        assert!(probe.upgrade().is_some());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _driver = driver;
+            if unwind {
+                panic!("host failed");
+            }
+        }));
+        assert_eq!(result.is_err(), unwind);
+        assert!(worker_alive.upgrade().is_none());
+        assert!(probe.upgrade().is_none());
+        handles.verify_suspended().unwrap();
+    }
+}
+
+#[test]
+fn stopped_runtime_retires_pending_gpu_work_before_acknowledging_shutdown() {
+    let WorkerFixture {
+        mut driver,
+        mut runtime,
+        authority,
+        gpu,
+        probe,
+        ..
+    } = worker_fixture(WorkerCase::Stopped);
+    let handles = authority.handles();
+    let now = Instant::now();
+    let ticket = gpu.submit([], &[]).unwrap();
+    assert!(gpu.callbacks().has_pending_work());
+    let owner = gpu.owner().unwrap();
+    assert!(!driver.retire(&mut runtime, handles, &[], now).unwrap());
+    owner.check_live().unwrap();
+    assert!(probe.upgrade().is_none());
+    handles.verify_suspended().unwrap();
+    drop(owner);
+    assert!(driver.retire(&mut runtime, handles, &[], now).unwrap());
+    assert_eq!(ticket.status(), GpuWorkStatus::Complete);
+    assert!(!gpu.callbacks().has_pending_work());
+    assert!(matches!(
+        gpu.poll(),
+        Err(WgpuRenderError::DeviceUnavailable)
+    ));
+    assert!(driver.renderer.is_none());
+}
+
+#[test]
+fn retirement_preserves_the_final_worker_error_across_busy_gpu_polls() {
+    let WorkerFixture {
+        mut driver,
+        mut runtime,
+        authority,
+        gpu,
+        ..
+    } = worker_fixture(WorkerCase::StaleExtraction);
+    let handles = authority.handles();
+    let now = Instant::now();
+    let owner = gpu.owner().unwrap();
+    for _ in 0..2 {
+        assert!(!driver.retire(&mut runtime, handles, &[], now).unwrap());
+        owner.check_live().unwrap();
+    }
+    drop(owner);
+    let error = driver.retire(&mut runtime, handles, &[], now).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        desktop_error(WgpuRenderError::StaleExtraction).to_string()
+    );
+    assert!(matches!(
+        gpu.poll(),
+        Err(WgpuRenderError::DeviceUnavailable)
+    ));
+    assert!(driver.renderer.is_none());
+    handles.verify_suspended().unwrap();
+    assert!(driver.retire(&mut runtime, handles, &[], now).unwrap());
 }

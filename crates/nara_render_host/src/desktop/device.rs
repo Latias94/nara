@@ -283,7 +283,7 @@ impl DesktopPresentationDriver {
                 .collect();
             // Device-only loss needs the same barrier as a surface cohort.
             let (finished, receiver) = std::sync::mpsc::channel();
-            self.surface_retirement = Some(receiver);
+            self.surface_retirement = SurfaceRetirementBarrier(Some(receiver));
             let completion = SurfaceRetirement {
                 finished,
                 wake: self.wake.clone(),

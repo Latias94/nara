@@ -22,7 +22,6 @@ impl DesktopPresentationDriver {
         state: DrawState,
         rendered: Option<Result<nara_render_core::gpu::RenderFrameOutput, WgpuRenderError>>,
         acquired: PresentationOutcomes,
-        present_wait_ns: u64,
     ) -> Result<bool, AppRunError> {
         let DrawState {
             frame,
@@ -35,6 +34,7 @@ impl DesktopPresentationDriver {
             detached,
             mut busy,
             acquire_called,
+            present_wait_ns,
         } = state;
         let packets: BTreeMap<_, _> = frame
             .packets()

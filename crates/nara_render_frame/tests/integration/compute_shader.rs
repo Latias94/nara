@@ -26,6 +26,25 @@ fn sign(mut body: Vec<u8>) -> Vec<u8> {
 }
 
 #[test]
+fn rejects_pre_reset_ncsp_v1_even_with_a_valid_digest() {
+    // 34a2587e9 wrote the WGSL length immediately after the entry count.
+    // These products must be recooked despite sharing the v1 header.
+    let mut body = b"NCSP\x01\x00".to_vec();
+    body.extend_from_slice(&1u32.to_le_bytes());
+    body.extend_from_slice(&(SIMPLE.len() as u32).to_le_bytes());
+    body.extend_from_slice(SIMPLE.as_bytes());
+    body.extend_from_slice(&3u32.to_le_bytes());
+    body.extend_from_slice(b"run");
+    for value in [1u32, 1, 1, 0, 0] {
+        body.extend_from_slice(&value.to_le_bytes());
+    }
+    assert!(matches!(
+        ComputeShaderAsset::from_cooked(&sign(body)),
+        Err(ComputeShaderError::Cooked("payload exceeds format limits"))
+    ));
+}
+
+#[test]
 fn rejects_unsupported_versions_even_with_a_valid_digest() {
     let mut body = product(&["run"]);
     body.truncate(body.len() - blake3::OUT_LEN);

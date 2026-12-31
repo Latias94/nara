@@ -437,6 +437,7 @@ struct DrawState {
     detached: Vec<WindowId>,
     busy: Vec<WindowId>,
     acquire_called: bool,
+    present_wait_ns: u64,
 }
 #[cfg(not(target_family = "wasm"))]
 type SurfaceReplies = Vec<(WindowId, Extent2d, drawable::Drawable)>;
@@ -454,6 +455,7 @@ pub struct DesktopPresentationDriver {
     ))]
     worker_pressure: Option<nara_render_core::gpu::RenderMemoryPressure>,
     #[cfg(not(target_family = "wasm"))]
+    // Join before dropping pending frame state, surfaces or the device transition.
     worker: Option<crate::pipelined::PipelinedRenderWorker<SurfaceReplies>>,
     #[cfg(not(target_family = "wasm"))]
     pending: Option<DrawState>,
@@ -468,7 +470,8 @@ pub struct DesktopPresentationDriver {
     device: DeviceLifecycle,
     transition: crate::device::DeviceTransition,
     #[cfg(any(target_os = "windows", target_os = "linux"))]
-    surface_retirement: Option<std::sync::mpsc::Receiver<bool>>,
+    surface_retirement: SurfaceRetirementBarrier,
+    retirement_error: Option<AppRunError>,
     wake: Option<WinitMaintenanceWake>,
     windows: Option<QueryState<&'static Window>>,
     last_frame: Option<u64>,
@@ -479,6 +482,20 @@ pub struct DesktopPresentationDriver {
 
     #[cfg(target_arch = "wasm32")]
     web: web::WebPresentation,
+}
+
+// A lost device can also have a cohort queued on the shared retirement thread.
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[derive(Default)]
+struct SurfaceRetirementBarrier(Option<std::sync::mpsc::Receiver<bool>>);
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+impl Drop for SurfaceRetirementBarrier {
+    fn drop(&mut self) {
+        if let Some(receiver) = self.0.take() {
+            let _ = receiver.recv();
+        }
+    }
 }
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]

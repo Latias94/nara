@@ -51,6 +51,8 @@ impl DesktopPresentationDriver {
                         stamp,
                         state.index,
                         extent,
+                        #[cfg(feature = "gpu-resource-stats")]
+                        &mut state.present_wait_ns,
                     ) {
                         Ok(drawable) => acquired.push((id, extent, drawable)),
                         Err(unavailable) => {
@@ -68,7 +70,7 @@ impl DesktopPresentationDriver {
                                 Unavailable::Error(SurfaceError::Gpu(error)) => {
                                     for (window, _, drawable) in acquired {
                                         self.surfaces.entry(window).or_default().surface =
-                                            Some(drawable.finish(false).surface);
+                                            Some(drawable.discard());
                                     }
                                     return Err(desktop_error(error));
                                 }
@@ -88,8 +90,7 @@ impl DesktopPresentationDriver {
         }
         let Some(Ok(job)) = submission.output else {
             for (window, _, drawable) in submission.acquired {
-                self.surfaces.entry(window).or_default().surface =
-                    Some(drawable.finish(false).surface);
+                self.surfaces.entry(window).or_default().surface = Some(drawable.discard());
             }
             return self.finish_draw(
                 world,
@@ -97,7 +98,6 @@ impl DesktopPresentationDriver {
                 state,
                 submission.output.and_then(Result::err).map(Err),
                 Vec::new(),
-                0,
             );
         };
         let renderer = self
@@ -119,8 +119,14 @@ impl DesktopPresentationDriver {
         let previous = worker
             .submit_with_present(renderer, job, move |_, _| submission.acquired)
             .map_err(desktop_error)?;
-        debug_assert!(previous.is_none());
         self.pending = Some(state);
+        // The desktop host drains before extracting, so an immediate reply is
+        // a rejected submission. Restore the renderer and discard its drawables.
+        if let Some(reply) = previous {
+            self.renderer = Some(reply.renderer);
+            self.finish_reply(world, handles, reply.output, reply.presentation, false)?;
+            return Ok(false);
+        }
         #[cfg(feature = "gpu-resource-stats")]
         crate::pipelined::publish_dispatch(world);
         Ok(true)
@@ -150,7 +156,8 @@ impl DesktopPresentationDriver {
         let Some(reply) = worker.flush_and_sync().map_err(desktop_error)? else {
             return Ok(());
         };
-        let result = self.finish_reply(world, handles, reply, true);
+        self.renderer = Some(reply.renderer);
+        let result = self.finish_reply(world, handles, reply.output, reply.presentation, true);
         self.sync_health(world, result.is_ok());
         result
     }
@@ -159,48 +166,54 @@ impl DesktopPresentationDriver {
         &mut self,
         world: &mut World,
         handles: &BackendWindowHandles,
-        mut reply: crate::pipelined::CompletedPipelinedFrame<SurfaceReplies>,
+        mut output: Result<nara_render_core::gpu::RenderFrameOutput, WgpuRenderError>,
+        presentation: SurfaceReplies,
         allow_present: bool,
     ) -> Result<(), AppRunError> {
         let state = self
             .pending
             .take()
             .ok_or_else(|| desktop_error("missing pending presentation"))?;
-        let mut wait = 0;
+        #[cfg(feature = "gpu-resource-stats")]
+        let mut state = state;
         let mut outcomes = Vec::new();
-        let renderer = self.renderer.insert(reply.renderer);
-        if let Ok(output) = &reply.output {
+        let renderer = self
+            .renderer
+            .as_mut()
+            .ok_or_else(|| desktop_error(WgpuRenderError::DeviceUnavailable))?;
+        if let Ok(output) = &output {
             self.feedback.submitted(&output.report.ticket);
         }
-        if let Ok(output) = &mut reply.output
-            && let Err(error) = renderer.finish_pipelined_output(world, output)
+        if let Ok(frame) = &mut output
+            && let Err(error) = renderer.finish_pipelined_output(world, frame)
         {
-            reply.output = Err(error);
+            output = Err(error);
         }
-        for (id, extent, drawable) in reply.presentation {
+        for (id, extent, drawable) in presentation {
             let mode = drawable.mode;
             let permit = drawable.permit;
             let done = drawable.finish(
                 allow_present
-                    && should_present(&reply.output, &state.frame, id)
+                    && should_present(&output, &state.frame, id)
                     && handles.is_surface_target_active(permit.surface().window),
+                #[cfg(feature = "gpu-resource-stats")]
+                &mut state.present_wait_ns,
             );
             debug_assert_eq!(id, done.surface.window);
             self.surfaces.entry(id).or_default().surface = Some(done.surface);
-            wait += done.wait;
             outcomes.push((id, extent, (mode, permit, done.result)));
         }
-        if !allow_present && let Err(error) = reply.output {
+        if !allow_present && let Err(error) = output {
             return Err(desktop_error(error));
         }
-        if !self.finish_draw(world, handles, state, Some(reply.output), outcomes, wait)? {
+        if !self.finish_draw(world, handles, state, Some(output), outcomes)? {
             self.last_frame = None;
         }
         Ok(())
     }
 
-    /// Join independently of World access. If the scope is closed, dropping the
-    /// unread reply discards its views, frames and surfaces before returning.
+    /// Reclaim the renderer before attempting ECS publication. If the scope is
+    /// closed, dropping the drawables discards their images and permits.
     pub(super) fn shutdown_worker(
         &mut self,
         runtime: &mut RuntimeInstance,
@@ -215,20 +228,32 @@ impl DesktopPresentationDriver {
         let result = match reply {
             Err(error) => Err(desktop_error(error)),
             Ok(None) => Ok(()),
-            Ok(Some(reply)) if runtime.state() == RuntimeState::Stopped => {
-                reply.output.map(drop).map_err(desktop_error)
+            Ok(Some(reply)) => {
+                self.renderer = Some(reply.renderer);
+                if runtime.state() == RuntimeState::Stopped {
+                    reply.output.map(drop).map_err(desktop_error)
+                } else {
+                    runtime
+                        .with_driver_scope(|scope| {
+                            scope.with_world_mut(|world| {
+                                self.finish_reply(
+                                    world,
+                                    handles,
+                                    reply.output,
+                                    reply.presentation,
+                                    false,
+                                )
+                            })
+                        })
+                        .map_err(desktop_error)
+                        .and_then(|outcome| {
+                            outcome.output?;
+                            outcome.post_operation_fault.map_or(Ok(()), |fault| {
+                                Err(AppRunError::managed_runtime_fault(&fault))
+                            })
+                        })
+                }
             }
-            Ok(Some(reply)) => runtime
-                .with_driver_scope(|scope| {
-                    scope.with_world_mut(|world| self.finish_reply(world, handles, reply, false))
-                })
-                .map_err(desktop_error)
-                .and_then(|outcome| {
-                    outcome.output?;
-                    outcome.post_operation_fault.map_or(Ok(()), |fault| {
-                        Err(AppRunError::managed_runtime_fault(&fault))
-                    })
-                }),
         };
         self.pending = None;
         result

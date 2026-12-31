@@ -12,7 +12,6 @@ pub(super) enum Unavailable {
 pub(super) struct Presented {
     pub surface: DesktopSurface,
     pub result: Result<Option<WindowPresentationStamp>, WgpuRenderError>,
-    pub wait: u64,
 }
 impl From<SurfaceError> for Unavailable {
     fn from(error: SurfaceError) -> Self {
@@ -33,7 +32,6 @@ pub(super) struct Drawable {
     surface: DesktopSurface,
     gpu: GpuContext,
     index: u64,
-    wait: u64,
     format: wgpu::TextureFormat,
     pub mode: wgpu::PresentMode,
     pub permit: nara_window::PresentationPermit,
@@ -60,11 +58,8 @@ impl Drawable {
         stamp: WindowSurfaceStamp,
         index: u64,
         extent: Extent2d,
+        #[cfg(feature = "gpu-resource-stats")] acquire_wait_ns: &mut u64,
     ) -> Result<Self, Box<(DesktopSurface, Unavailable)>> {
-        #[cfg(feature = "gpu-resource-stats")]
-        let mut wait = 0;
-        #[cfg(not(feature = "gpu-resource-stats"))]
-        let wait = 0;
         let mut acquire = || {
             let owner = gpu.owner().map_err(SurfaceError::Gpu)?;
             match surface.acquire_owned(
@@ -72,7 +67,7 @@ impl Drawable {
                 &owner,
                 stamp,
                 #[cfg(feature = "gpu-resource-stats")]
-                &mut wait,
+                acquire_wait_ns,
             )? {
                 SurfaceAcquisition::Ready(frame) if frame.extent() == extent => {
                     let view = frame.create_view().view().clone();
@@ -98,7 +93,6 @@ impl Drawable {
                 surface,
                 gpu,
                 index,
-                wait,
             }),
             Err(reason) => Err(Box::new((surface, reason))),
         }
@@ -120,18 +114,25 @@ impl Drawable {
             surface,
             gpu: gpu.clone(),
             index: 0,
-            wait: 0,
         }
     }
 
-    pub fn finish(mut self, present: bool) -> Presented {
+    pub fn discard(self) -> DesktopSurface {
+        self.surface
+    }
+
+    pub fn finish(
+        mut self,
+        present: bool,
+        #[cfg(feature = "gpu-resource-stats")] present_wait_ns: &mut u64,
+    ) -> Presented {
         drop(self.view);
         let result = match self.image {
             Image::Acquired(image) if present => self.surface.resume_frame(image).present_timed(
                 &self.gpu,
                 self.index,
                 #[cfg(feature = "gpu-resource-stats")]
-                &mut self.wait,
+                present_wait_ns,
             ),
             Image::Acquired(image) => {
                 drop(image);
@@ -147,7 +148,6 @@ impl Drawable {
         Presented {
             surface: self.surface,
             result,
-            wait: self.wait,
         }
     }
 }

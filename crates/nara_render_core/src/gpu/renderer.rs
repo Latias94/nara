@@ -55,13 +55,18 @@ use super::{
 
 /// A drawable surface target acquired by a presentation host during frame submission.
 pub trait SurfaceFrameTarget {
-    /// View tied to an immutable borrow of the acquired target.
+    /// Hosts may tie the view wrapper to the borrow of the acquired target.
     type View<'a>
     where
         Self: 'a;
 
     fn format(&self) -> wgpu::TextureFormat;
     fn create_view(&self) -> Self::View<'_>;
+    /// Borrow the raw view for recording this frame. The reference borrows the
+    /// wrapper, but an owned clone of the WGPU handle has no such lifetime.
+    /// Callers must release all clones before presenting or discarding the frame
+    /// and before reconfiguring or releasing its surface. Retaining a clone
+    /// beyond any of these events violates the presentation contract.
     fn texture_view<'a, 'b>(view: &'a Self::View<'b>) -> &'a wgpu::TextureView
     where
         Self: 'b;

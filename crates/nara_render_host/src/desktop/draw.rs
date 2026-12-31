@@ -240,6 +240,7 @@ impl DesktopPresentationDriver {
                     detached,
                     busy,
                     acquire_called: false,
+                    present_wait_ns: 0,
                 },
             );
         }
@@ -372,10 +373,10 @@ impl DesktopPresentationDriver {
                 detached,
                 busy,
                 acquire_called,
+                present_wait_ns,
             },
             rendered,
             outcomes,
-            present_wait_ns,
         )
     }
 }

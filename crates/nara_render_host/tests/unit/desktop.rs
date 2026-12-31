@@ -1947,9 +1947,10 @@ fn first_hook_error_still_settles_sibling_receipt_picking_and_ime() {
         detached: vec![],
         busy: vec![],
         acquire_called: true,
+        present_wait_ns: 0,
     };
     let err = driver
-        .finish_draw(&mut world, &handles, state, Some(Ok(output)), outcomes, 0)
+        .finish_draw(&mut world, &handles, state, Some(Ok(output)), outcomes)
         .unwrap_err();
     assert!(err.to_string().contains("first hook"));
     for log in logs {
@@ -2003,7 +2004,7 @@ fn surface_unwind_reports_failure_once_and_releases_the_retirement_gate() {
 
     let (finished, receiver) = std::sync::mpsc::channel();
     let mut driver = DesktopPresentationDriver {
-        surface_retirement: Some(receiver),
+        surface_retirement: SurfaceRetirementBarrier(Some(receiver)),
         ..Default::default()
     };
     assert!(driver.retirement_pending().unwrap());

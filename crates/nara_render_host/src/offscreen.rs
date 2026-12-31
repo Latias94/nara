@@ -360,6 +360,7 @@ impl OffscreenRunnerBuilder {
 
 /// Drives a native runtime and submits its image targets using one renderer and GPU context.
 pub struct OffscreenRunner {
+    // Join before the runtime, handoff renderer and device transition are released.
     worker: RefCell<Option<PipelinedRenderWorker>>,
     returned: std::cell::OnceCell<CompletedPipelinedFrame>,
     pending: Option<(OffscreenFrame, Option<Instant>)>,
