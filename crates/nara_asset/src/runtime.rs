@@ -20,6 +20,9 @@ use crate::{
     Assets, Handle, NpakEntryKind, RuntimeAssetMode, RuntimeAssetSource,
 };
 
+mod io_scheduler;
+pub(crate) use io_scheduler::IoScheduler;
+pub use io_scheduler::{IoLimits, IoPriority, IoSchedulerStats};
 mod loader;
 mod managed;
 mod pending;
@@ -51,6 +54,14 @@ const MAX_DEPENDENCY_DECODE_DEPTH: usize = 64;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum AssetLoadError {
+    #[error("cannot admit {reference}: estimated {estimated_bytes} bytes with limits {limits:?}")]
+    IoAdmission {
+        reference: AssetProductRef,
+        estimated_bytes: u64,
+        limits: IoLimits,
+    },
+    #[error("I/O capacity is currently occupied for {reference}")]
+    IoBusy { reference: AssetProductRef },
     #[error("install AssetPlugin before loading runtime assets")]
     MissingPlugin,
     #[error(transparent)]
@@ -258,10 +269,15 @@ impl<T: Asset> PreparedAsset<T> {
         if let Some(project) = &self.project {
             project.check_current()?;
         }
-        self.publish_current(world, handle)
+        self.publish_current(world, handle, None)
     }
 
-    fn publish_current(self, world: &mut World, handle: Handle<T>) -> Result<(), AssetLoadError> {
+    fn publish_current(
+        self,
+        world: &mut World,
+        handle: Handle<T>,
+        origin: Option<(Request, u64)>,
+    ) -> Result<(), AssetLoadError> {
         let ticket = publication_states(world)?.prepare_commit(handle)?;
         world.init_resource::<Assets<T>>();
         // Reinsertion can run a newer publication. Keep this insertion's slot identity.
@@ -302,17 +318,21 @@ impl<T: Asset> PreparedAsset<T> {
         {
             record_project_import_observations(world, handle.id(), self.project, false);
         }
+        if let Some((request, bytes)) = origin {
+            crate::residency::record(world, handle.id(), slot, request.source_generation, bytes);
+        }
         drop(previous);
         Ok(())
     }
 
-    fn into_publication(self, id: AssetHandleId) -> DecodedAsset {
+    fn into_publication(self, request: Request, bytes: u64) -> DecodedAsset {
+        let id = request.handle;
         Box::new(move |world| {
             let handle = world
                 .get_resource::<AssetServer>()
                 .and_then(|server| server.get_handle::<T>(id))
                 .ok_or(AssetError::UnknownAssetHandleId(id))?;
-            self.publish_current(world, handle)
+            self.publish_current(world, handle, Some((request, bytes)))
         })
     }
 }
@@ -386,6 +406,8 @@ struct Request {
     handle: AssetHandleId,
     asset_type: TypeId,
     requested_at: u64,
+    order: io_scheduler::Order,
+    charge: u64,
     source_generation: u64,
     mode: RequestMode,
 }
@@ -394,9 +416,11 @@ struct Request {
 pub(crate) struct RuntimeLoading {
     source: Option<RuntimeAssetSource>,
     source_generation: u64,
+    baseline: crate::AssetResidencyPolicy,
     registry: AssetLoaderRegistry,
     requests: BTreeMap<AssetHandleId, Request>,
     managed_only: BTreeMap<AssetHandleId, AssetProductRef>,
+    touched: std::collections::BTreeSet<AssetHandleId>,
     rejected_links: std::collections::HashMap<(TypeId, AssetProductRef, NpakEntryKind), AssetError>,
 }
 
@@ -495,6 +519,8 @@ pub fn set_runtime_asset_source(
     server.runtime.source = Some(source.clone());
     server.runtime.source_generation = server.runtime.source_generation.wrapping_add(1);
     let generation = server.runtime.source_generation;
+    #[cfg(feature = "cooked-portable")]
+    server.io.remount(generation);
     for request in server.runtime.requests.values_mut() {
         request.source_generation = generation;
     }
@@ -519,6 +545,11 @@ pub fn set_runtime_asset_source(
             if let (Some(reference), Some(asset_type)) =
                 (server.product(handle), server.claimed_type(handle))
             {
+                if let Some(request) = server.runtime.requests.get_mut(&handle) {
+                    request.mode = RequestMode::Refresh;
+                    continue;
+                }
+                let order = server.io.order(IoPriority::Normal);
                 server.runtime.requests.insert(
                     handle,
                     Request {
@@ -526,6 +557,8 @@ pub fn set_runtime_asset_source(
                         handle,
                         asset_type,
                         requested_at: AssetStates::removal_epoch(),
+                        order,
+                        charge: 0,
                         source_generation: generation,
                         mode: RequestMode::Refresh,
                     },
@@ -676,6 +709,7 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
     #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
     app.init_resource::<pending::PendingLoads>()?;
     app.init_resource::<AssetRequests>()?;
+    app.init_resource::<crate::residency::TypedResidency>()?;
     app.configure_sets(
         CoreStage::TaskUpdate,
         AssetLoadSet::Refresh.after(AssetLoadSet::Publish),
@@ -688,8 +722,69 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
 }
 
 fn update_loads(world: &mut World) {
+    world.resource::<AssetServer>().io.tick();
     publish_loads(world);
     managed::advance(world);
+    sweep(world);
+}
+
+impl AssetServer {
+    /// Baseline watermarks are never rewritten by pressure transitions.
+    pub fn set_residency_policy(&mut self, policy: crate::AssetResidencyPolicy) {
+        self.runtime.baseline = policy;
+    }
+    pub fn residency_policy(&self) -> crate::AssetResidencyPolicy {
+        self.runtime.baseline
+    }
+}
+
+fn sweep(world: &mut World) {
+    world.flush();
+    if !world.resource::<AssetServer>().runtime.touched.is_empty() {
+        let touches = std::mem::take(&mut world.resource_mut::<AssetServer>().runtime.touched);
+        for id in touches {
+            crate::residency::touch(world, id);
+        }
+    }
+    let server = world.resource::<AssetServer>();
+    let pressure = world
+        .get_resource::<crate::MemoryLedgerResource>()
+        .map(|ledger| ledger.pressure(nara_core::MemoryDomainClass::CpuLinear))
+        .unwrap_or_default();
+    let policy = crate::residency::effective(server.residency_policy(), pressure);
+    if let Some(source) = server.runtime_source() {
+        source.maintain_residency(policy);
+    }
+    crate::residency::sweep(world, policy);
+}
+
+pub(crate) fn evict_tracked(
+    world: &mut World,
+    id: AssetHandleId,
+    slot: AssetSlotRevision,
+    generation: u64,
+) -> Option<bool> {
+    world.flush();
+    let server = world.get_resource::<AssetServer>()?;
+    let loader = loader_for_handle(world, id)?.clone();
+    let state = world.get_resource::<AssetStates>()?.state(id)?;
+    if server.runtime_source_generation() != generation
+        || state.published_source_generation() != generation
+        || loader.0.slot_revision(world, id) != Some(slot)
+        || state.published_value(Some(slot)).is_none()
+    {
+        return None;
+    }
+    if server.runtime.requests.contains_key(&id)
+        || !matches!(state.load_state(), crate::LoadState::Loaded)
+    {
+        return Some(false);
+    }
+    #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
+    if pending::contains(world, id) {
+        return Some(false);
+    }
+    Some(loader.0.evict(world, id))
 }
 
 fn publish_loads(world: &mut World) {
@@ -708,7 +803,11 @@ fn publish_loads(world: &mut World) {
         let requests = std::mem::take(&mut world.resource_mut::<AssetServer>().runtime.requests);
         (source, requests, registry)
     };
-    for request in requests.into_values() {
+    let scheduler = world.resource::<AssetServer>().io.clone();
+    let epoch = scheduler.epoch();
+    let mut requests: Vec<_> = requests.into_values().collect();
+    requests.sort_unstable_by_key(|r| r.order.rank(epoch));
+    for mut request in requests {
         if !request.current_or_requeue(world) {
             continue;
         }
@@ -728,18 +827,45 @@ fn publish_loads(world: &mut World) {
             continue;
         };
         if !matches!(already_settled(world, request, &loader), Ok(false)) {
+            crate::residency::touch(world, request.handle);
             continue;
         }
         #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
         if pending::contains(world, request.handle) {
             continue;
         }
+        let admission = catch_asset_load(request.reference, || {
+            let bytes = io_scheduler::charge(&source, request.reference);
+            request.charge = bytes;
+            scheduler.admit(request.reference, bytes, Some(request.order))
+        });
+        let admission = match admission.transpose() {
+            Some(result) => result,
+            None => {
+                pending::requeue(world, request);
+                continue;
+            }
+        };
         let resident = is_runtime_asset_resident(world, request.handle);
         world
             .resource_mut::<AssetStates>()
             .set_loading(request.handle, resident);
+        let _permit = match admission {
+            Ok(permit) => permit,
+            Err(error) => {
+                finish_async(world, request, LoadOutcome::failed(error));
+                continue;
+            }
+        };
         #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
-        pending::spawn(world, request, source.clone(), loader, registry.clone());
+        pending::spawn(
+            world,
+            request,
+            source.clone(),
+            loader,
+            registry.clone(),
+            _permit,
+        );
         #[cfg(not(all(feature = "tasks", not(target_arch = "wasm32"))))]
         finish_async(world, request, loader.0.read(request, &source, &registry));
     }
@@ -751,6 +877,7 @@ impl Request {
             .resource::<AssetStates>()
             .request_is_current(self.handle, self.requested_at)
         {
+            world.resource::<AssetServer>().io.cancel();
             return false;
         }
         if self.source_generation != world.resource::<AssetServer>().runtime_source_generation() {

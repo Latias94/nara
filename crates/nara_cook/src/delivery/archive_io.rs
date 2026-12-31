@@ -166,3 +166,52 @@ pub(super) fn write_archive(
     file.sync_all()?;
     Ok(file.metadata()?.len())
 }
+
+// Keep public options independent of the host's filesystem probe.
+pub(super) fn check_output_space(
+    destination: &Path,
+    required_bytes: u64,
+    probe: impl FnOnce(&Path) -> io::Result<Option<u64>>,
+) -> Result<(), DeliveryError> {
+    if let Some(available_bytes) = probe(destination)?
+        && available_bytes < required_bytes
+    {
+        return Err(DeliveryError::InsufficientSpace {
+            path: destination.to_owned(),
+            required_bytes,
+            available_bytes,
+        });
+    }
+    Ok(())
+}
+
+pub(super) fn preflight(destination: &Path, required_bytes: u64) -> Result<(), DeliveryError> {
+    #[cfg(test)]
+    if let Some(limit) = SPACE_LIMIT.get() {
+        return check_output_space(destination, required_bytes, |_| Ok(Some(limit)));
+    }
+    check_output_space(destination, required_bytes, nara_core::fs::available_space)
+}
+
+#[cfg(test)]
+thread_local! { pub(super) static SPACE_LIMIT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) }; }
+
+#[test]
+fn probes_the_requested_volume_and_permits_unknown_capacity() {
+    let probe = |path: &Path| {
+        Ok(if path == Path::new("cook") {
+            Some(1024)
+        } else {
+            Some(511)
+        })
+    };
+    check_output_space(Path::new("cook"), 1024, probe).unwrap();
+    assert!(matches!(
+        check_output_space(Path::new("export"), 512, probe),
+        Err(DeliveryError::InsufficientSpace {
+            available_bytes: 511,
+            ..
+        })
+    ));
+    check_output_space(Path::new("unknown"), u64::MAX, |_| Ok(None)).unwrap();
+}

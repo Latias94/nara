@@ -167,3 +167,172 @@ fn mounting_segmented_source_attaches_world_memory_ledger_resource() {
     assert!(backend.evict_segment(fixtures::LATER));
     assert_eq!(ledger.domain_used(MemoryDomain::CpuSegmentCache), boot_used);
 }
+
+#[test]
+fn cold_prefetch_and_typed_requests_share_limits_and_release_on_group_drop() {
+    use crate::{AssetPrefetches, IoLimits};
+    let boot = pack(key(1), BOOT_BYTES);
+    let later = pack(key(2), LATER_BYTES);
+    let manual = Manual::default();
+    let backend = SegmentedAssetBackend::new(
+        manifest(&boot, &later),
+        manual.clone(),
+        SegmentBudgetConfig::default(),
+    );
+    assert_eq!(
+        backend.estimated_read_bytes(key(2)),
+        Some(later.len() as u64)
+    );
+    let mut app = App::new();
+    app.add_plugin(AssetPlugin)
+        .unwrap()
+        .set_asset_source(RuntimeAssetSource::new(backend))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    world.resource_mut::<AssetServer>().set_io_limits(IoLimits {
+        max_in_flight_reads: 1,
+        max_in_flight_bytes: later.len() as u64,
+    });
+    let mut first = AssetPrefetches::default();
+    let mut second = AssetPrefetches::default();
+    assert!(!first.advance(world, key(2)).unwrap());
+    assert!(!second.advance(world, key(1)).unwrap());
+    let stats = world.resource::<AssetServer>().io_scheduler_stats();
+    assert_eq!(
+        (
+            stats.in_flight_reads,
+            stats.queued_requests,
+            stats.in_flight_bytes
+        ),
+        (1, 1, later.len() as u64)
+    );
+    assert_eq!(manual.gets.lock().unwrap().len(), 1);
+    drop(first);
+    assert_eq!(
+        world
+            .resource::<AssetServer>()
+            .io_scheduler_stats()
+            .in_flight_bytes,
+        0
+    );
+    app.update().unwrap();
+    assert!(!second.advance(app.world(), key(1)).unwrap());
+    assert_eq!(manual.gets.lock().unwrap().len(), 2);
+    drop(second);
+    assert_eq!(
+        app.world()
+            .resource::<AssetServer>()
+            .io_scheduler_stats()
+            .in_flight_reads,
+        0
+    );
+}
+
+#[test]
+fn compressed_toc_and_overlay_overrides_charge_nonzero_lengths() {
+    use crate::cooked::{NpakCompression, NpakInput, encode_npak};
+    let bytes = vec![42; 4096];
+    let archive = encode_npak(&[NpakInput::for_product(
+        key(1),
+        NpakEntryKind::Raw,
+        &bytes,
+        NpakCompression::Lz4,
+    )])
+    .unwrap();
+    assert!(archive.len() < bytes.len());
+    let source = RuntimeAssetSource::from_npak_bytes(archive).unwrap();
+    assert_eq!(source.backend().estimated_read_bytes(key(1)), Some(4096));
+    let overlay = source.with_product_overrides([(key(1), NpakEntryKind::Raw, vec![0; 17])], None);
+    assert_eq!(overlay.backend().estimated_read_bytes(key(1)), Some(17));
+}
+
+#[test]
+fn automatic_pressure_through_overlay_keeps_boot_and_external_backing_accounted() {
+    use nara_core::{MemoryCeilingProfile, MemoryDomain, MemoryLedger};
+    let ledger = MemoryLedger::new(MemoryCeilingProfile::MinimalTest);
+    let boot = pack(key(1), BOOT_BYTES);
+    let later = pack(key(2), LATER_BYTES);
+    let manual = Manual::default();
+    let backend = SegmentedAssetBackend::new(
+        manifest(&boot, &later),
+        manual.clone(),
+        SegmentBudgetConfig::default(),
+    );
+    let mut app = App::new();
+    app.add_plugin(AssetPlugin).unwrap();
+    app.insert_resource(crate::MemoryLedgerResource::new(ledger.clone()))
+        .unwrap();
+    app.set_asset_source(RuntimeAssetSource::new(backend.clone()).with_product_overrides([], None))
+        .unwrap();
+    let cancel = SegmentCancellation::default();
+    for (id, bytes) in [(SegmentId::BOOT, &boot), (fixtures::LATER, &later)] {
+        let mut job = std::pin::pin!(backend.request_segment(id, &cancel));
+        assert!(poll(job.as_mut()).is_pending());
+        feed(&manual, bytes, SegmentHttpResponse::Full);
+        assert_eq!(poll(job), Poll::Ready(Ok(())));
+    }
+    let external = backend.read_product_shared(key(2), None).unwrap().unwrap();
+    let old = ledger.domain_used(MemoryDomain::CpuSegmentCache);
+    let _pressure = ledger
+        .try_reserve(MemoryDomain::CpuAudioPcm, 60 << 20)
+        .unwrap();
+    app.update().unwrap();
+    assert!(backend.is_resident(key(2), None));
+    app.update().unwrap();
+    assert!(!backend.is_resident(key(2), None));
+    assert!(backend.is_resident(key(1), None));
+    assert_eq!(external.as_slice(), LATER_BYTES);
+    assert_eq!(ledger.domain_used(MemoryDomain::CpuSegmentCache), old);
+    drop(external);
+    assert!(ledger.domain_used(MemoryDomain::CpuSegmentCache) < old);
+}
+
+#[test]
+fn remount_invalidates_queued_prefetch_and_releases_active_transfer() {
+    use crate::IoLimits;
+    let boot = pack(key(1), BOOT_BYTES);
+    let later = pack(key(2), LATER_BYTES);
+    let manual = Manual::default();
+    let source = || {
+        RuntimeAssetSource::new(SegmentedAssetBackend::new(
+            manifest(&boot, &later),
+            manual.clone(),
+            SegmentBudgetConfig::default(),
+        ))
+    };
+    let mut app = App::new();
+    app.add_plugin(AssetPlugin)
+        .unwrap()
+        .set_asset_source(source())
+        .unwrap();
+    let mut server = app.world_mut().unwrap().resource_mut::<AssetServer>();
+    server.set_io_limits(IoLimits {
+        max_in_flight_reads: 1,
+        max_in_flight_bytes: 1024,
+    });
+    let mut active =
+        std::pin::pin!(server.prefetch_product(key(1), SegmentCancellation::default()));
+    let mut queued =
+        std::pin::pin!(server.prefetch_product(key(2), SegmentCancellation::default()));
+    assert!(poll(active.as_mut()).is_pending());
+    assert!(poll(queued.as_mut()).is_pending());
+    app.set_asset_source(source()).unwrap();
+    let stats = app.world().resource::<AssetServer>().io_scheduler_stats();
+    assert_eq!(
+        (
+            stats.in_flight_reads,
+            stats.in_flight_bytes,
+            stats.queued_requests
+        ),
+        (0, 0, 0)
+    );
+    assert!(matches!(
+        poll(queued),
+        Poll::Ready(Err(AssetLoadError::Segment(SegmentError::Cancelled)))
+    ));
+    assert!(matches!(
+        poll(active),
+        Poll::Ready(Err(AssetLoadError::Segment(SegmentError::Cancelled)))
+    ));
+    assert_eq!(manual.gets.lock().unwrap().len(), 1);
+}

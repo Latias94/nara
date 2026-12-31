@@ -54,6 +54,8 @@ impl AssetLoadError {
                         | AssetError::RuntimeProductLookup { reference, .. }
                         | AssetError::UnknownRuntimeProductKind(reference),
                     )
+                    | Self::IoAdmission { reference, .. }
+                    | Self::IoBusy { reference }
                     | Self::ReadProduct { reference, .. }
                     | Self::NotFound { reference }
                     | Self::NotResident { reference }
@@ -741,6 +743,13 @@ pub(super) struct LoadOutcome<T> {
 }
 
 impl<T> LoadOutcome<T> {
+    pub(super) fn failed(error: AssetLoadError) -> Self {
+        Self {
+            result: Err(error),
+            #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+            project: None,
+        }
+    }
     fn map<U>(self, map: impl FnOnce(T) -> U) -> LoadOutcome<U> {
         LoadOutcome {
             result: self.result.map(map),
@@ -751,6 +760,7 @@ impl<T> LoadOutcome<T> {
 }
 
 pub(super) trait ErasedLoader: Send + Sync {
+    fn evict(&self, world: &mut World, id: AssetHandleId) -> bool;
     fn cooked_kind(&self) -> Option<NpakEntryKind>;
     fn request(
         &self,
@@ -808,6 +818,12 @@ pub(super) trait ErasedLoader: Send + Sync {
 }
 
 impl<L: AssetLoader> ErasedLoader for L {
+    fn evict(&self, world: &mut World, id: AssetHandleId) -> bool {
+        let Some(handle) = world.resource::<AssetServer>().get_handle::<L::Asset>(id) else {
+            return false;
+        };
+        crate::plugin::evict(world, handle).is_ok_and(|value| value.is_some())
+    }
     fn cooked_kind(&self) -> Option<NpakEntryKind> {
         AssetLoader::cooked_kind(self)
     }
@@ -834,7 +850,7 @@ impl<L: AssetLoader> ErasedLoader for L {
             #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
             None,
         )
-        .map(|prepared| prepared.into_publication(request.handle))
+        .map(|prepared| prepared.into_publication(request, request.charge))
     }
 
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]

@@ -286,6 +286,7 @@ impl StaticFiles {
         stop: &mut dyn FnMut() -> bool,
     ) -> Result<(), DeliveryError> {
         check_export_stop(stop)?;
+        super::archive_io::preflight(destination, source.metadata()?.len())?;
         let mut reader = io::BufReader::with_capacity(64 * 1024, source);
         let mut output =
             fs::File::create_new(destination).map_err(|error| self.io(input, error))?;

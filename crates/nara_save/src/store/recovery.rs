@@ -91,7 +91,7 @@ impl Recovery {
             SaveError::Io { source, .. } => SaveRecoveryCause::Io(source.kind()),
             SaveError::Backend { .. } => SaveRecoveryCause::Backend,
             SaveError::Aborted => SaveRecoveryCause::Aborted,
-            SaveError::QuotaExceeded => SaveRecoveryCause::QuotaExceeded,
+            SaveError::QuotaExceeded { .. } => SaveRecoveryCause::QuotaExceeded,
             SaveError::PermissionDenied => SaveRecoveryCause::PermissionDenied,
             SaveError::Conflict { current_revision } => SaveRecoveryCause::Conflict {
                 current_revision: *current_revision,
@@ -132,7 +132,7 @@ impl Recovery {
                 last_error,
                 ..
             } => match last_error {
-                SaveError::QuotaExceeded
+                SaveError::QuotaExceeded { .. }
                 | SaveError::PermissionDenied
                 | SaveError::Conflict { .. } => Err(SaveError::Indeterminate { operation_id }),
                 error => Err(error),

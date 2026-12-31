@@ -127,6 +127,15 @@ impl ProductOverlay {
 }
 
 impl RuntimeAssetBackend for ProductOverlay {
+    fn estimated_read_bytes(&self, product: AssetProductRef) -> Option<u64> {
+        if let Some((_, bytes)) = self.overrides.get(&product) {
+            return Some((bytes.len() as u64).max(1));
+        }
+        self.source_for_kind(product)
+            .ok()?
+            .estimated_read_bytes(product)
+    }
+
     fn mode(&self) -> RuntimeAssetMode {
         self.primary.backend().mode()
     }
@@ -547,6 +556,17 @@ mod distribution {
     }
 
     impl RuntimeAssetBackend for OverlayAssetBackend {
+        fn estimated_read_bytes(&self, product: AssetProductRef) -> Option<u64> {
+            self.lookup(product, |backend| {
+                if let AssetResidency::Missing(reference) = backend.residency(product, None) {
+                    return Err(AssetLoadError::NotFound { reference });
+                }
+                Ok(backend.estimated_read_bytes(product))
+            })
+            .ok()
+            .flatten()
+        }
+
         fn mode(&self) -> RuntimeAssetMode {
             self.base.backend().mode()
         }

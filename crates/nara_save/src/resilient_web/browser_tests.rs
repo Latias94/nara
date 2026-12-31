@@ -33,6 +33,17 @@ export function denyProbeWrite(name, error) {
     return () => { IDBObjectStore.prototype.put = write; };
 }
 
+export function denySlotWrite(name) {
+    const write = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (value, key) {
+        if (this.transaction.db.name === name && key !== "@probe") {
+            throw new DOMException("Injected live write failure", "QuotaExceededError");
+        }
+        return write.apply(this, arguments);
+    };
+    return () => { IDBObjectStore.prototype.put = write; };
+}
+
 export function reportBlockedOpen(name) {
     const open = IDBFactory.prototype.open;
     IDBFactory.prototype.open = function (database, version) {
@@ -58,6 +69,8 @@ export function deleteTestDatabase(name) {
 extern "C" {
     #[wasm_bindgen(js_name = denyProbeWrite)]
     fn deny_probe_write(database: &str, exception: &str) -> Function;
+    #[wasm_bindgen(js_name = denySlotWrite)]
+    fn deny_slot_write(database: &str) -> Function;
     #[wasm_bindgen(js_name = reportBlockedOpen)]
     fn report_blocked_open(database: &str) -> Function;
     #[wasm_bindgen(js_name = deleteTestDatabase)]
@@ -83,7 +96,7 @@ pub async fn run_indexed_db_browser_tests() {
     let indexed_db = IndexedDbSaveBackend::new(project, ROLE).unwrap();
     let key = SaveSlotKey::new("progress").unwrap();
     let backend = ResilientWebSaveBackend::open(project, ROLE).await.unwrap();
-    let receipt = backend
+    let mut receipt = backend
         .commit(
             SaveCommitRequest::put(
                 key.clone(),
@@ -193,15 +206,79 @@ pub async fn run_indexed_db_browser_tests() {
                     Some(SaveError::PermissionDenied)
                 ));
                 assert!(matches!(write, Err(SaveError::PermissionDenied)));
+                assert!(matches!(
+                    standard.retry_access().await,
+                    Err(SaveError::PermissionDenied)
+                ));
             }
             _ => {
                 assert!(matches!(
                     read_only.write_unavailable_reason(),
-                    Some(SaveError::QuotaExceeded)
+                    Some(SaveError::QuotaExceeded { .. })
                 ));
-                assert!(matches!(write, Err(SaveError::QuotaExceeded)));
+                assert!(matches!(write, Err(SaveError::QuotaExceeded { .. })));
+                for (slot, checkpoint) in [
+                    (manager.get_mut(key.as_str()).unwrap(), CHECKPOINT + 1),
+                    (&mut standard, CHECKPOINT),
+                ] {
+                    let identity = slot.storage_identity();
+                    assert!(matches!(
+                        slot.delete(),
+                        Err(SaveError::QuotaExceeded { .. })
+                    ));
+                    slot.retry_access().await.unwrap();
+                    assert_eq!(slot.status(), &crate::prelude::SaveSlotStatus::Ready);
+                    assert_eq!(slot.storage_identity(), identity);
+                    // The second slot must observe the first slot's new revision on retry.
+                    assert_ne!(slot.snapshot().unwrap().checkpoint, checkpoint);
+                    slot.checkpoint(Progress { checkpoint }).unwrap();
+                    settle_write(slot, &indexed_db, &key).await;
+                    let committed = slot.last_receipt().unwrap();
+                    assert_eq!(committed.revision.revision, receipt.revision.revision + 1);
+                    receipt = committed;
+                    assert_eq!(slot.snapshot().unwrap().checkpoint, checkpoint);
+                }
             }
         }
+    }
+    // A live transaction quota failure leaves the same backend writable for a fresh operation.
+    let mut live = crate::SaveManager::<Progress>::open_named_with_store(
+        crate::SaveStore::with_backend(backend.clone()),
+        key.as_str(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    let slot = live.get_mut(key.as_str()).unwrap();
+    let identity = slot.storage_identity();
+    let restore = deny_slot_write(&indexed_db.database);
+    let failed = backend
+        .commit(SaveCommitRequest::new(
+            key.clone(),
+            Some(receipt.revision),
+            backend.new_operation_id().unwrap(),
+            SaveMutation::Delete,
+        ))
+        .await;
+    slot.checkpoint(Progress { checkpoint: 99 }).unwrap();
+    settle_write(slot, &indexed_db, &key).await;
+    restore.call0(&JsValue::UNDEFINED).unwrap();
+    assert!(matches!(failed, Err(SaveError::QuotaExceeded { .. })));
+    assert!(matches!(
+        slot.request_state(),
+        crate::manager::SaveRequestState::Rejected(_)
+    ));
+    assert!(slot.drain_events().any(|event| matches!(event,
+        crate::SaveLifecycleEvent::Failed(_, failure) if failure.quota_exceeded)));
+    assert_progress(&backend.load_slot(&key).await.unwrap().unwrap(), receipt);
+    for checkpoint in [CHECKPOINT + 1, CHECKPOINT] {
+        slot.checkpoint(Progress { checkpoint }).unwrap();
+        settle_write(slot, &indexed_db, &key).await;
+        assert_eq!(slot.storage_identity(), identity);
+        assert_eq!(slot.status(), &crate::prelude::SaveSlotStatus::Ready);
+        let committed = slot.last_receipt().unwrap();
+        assert_eq!(committed.revision.revision, receipt.revision.revision + 1);
+        receipt = committed;
     }
     let reopened = ResilientWebSaveBackend::open(project, ROLE).await.unwrap();
     assert!(reopened.capabilities().writable);
@@ -259,6 +336,10 @@ pub async fn run_indexed_db_browser_tests() {
         }
         assert!(!slot.has_pending_write());
         assert!(!slot.write_wait_timed_out(std::time::Duration::ZERO));
+        assert!(matches!(
+            slot.retry_access().await,
+            Err(SaveError::UnsupportedDatabaseVersion)
+        ));
         assert_eq!(
             slot.request_state(),
             &crate::manager::SaveRequestState::Rejected(
@@ -337,6 +418,21 @@ async fn wait_for_pending_open(name: &str, version: u32) -> Option<Rc<Database>>
     } else {
         None
     }
+}
+
+async fn settle_write(
+    slot: &mut crate::manager::WebSaveSlot<Progress>,
+    database: &IndexedDbSaveBackend,
+    key: &SaveSlotKey,
+) {
+    for _ in 0..64 {
+        database.load_slot(key).await.unwrap();
+        slot.poll(std::time::Duration::ZERO);
+        if !slot.has_pending_write() {
+            return;
+        }
+    }
+    panic!("managed write did not settle");
 }
 
 fn assert_progress(loaded: &LoadedSaveSlot, receipt: SaveCommitReceipt) {

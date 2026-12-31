@@ -340,6 +340,12 @@ pub enum ProductSnapshotResolution {
 
 /// A shareable byte source indexed by persistent asset product references.
 pub trait RuntimeAssetBackend: Send + Sync + 'static {
+    /// Bytes charged for a whole read, including cold segment dependencies if applicable.
+    /// Unknown backends receive a conservative nonzero admission charge.
+    fn estimated_read_bytes(&self, _product: AssetProductRef) -> Option<u64> {
+        None
+    }
+
     fn mode(&self) -> RuntimeAssetMode;
 
     /// Reserves upload bytes. `Ok(None)` means this backend does not track staging.

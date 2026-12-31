@@ -112,6 +112,9 @@ pub mod journal;
 #[cfg_attr(windows, path = "fs/windows.rs")]
 mod native;
 
+mod space;
+pub use space::available_space;
+
 mod writable;
 pub use writable::{FileAccess, FileEntry, StagedFile, single_link};
 
@@ -215,6 +218,11 @@ impl SafeDir {
 pub struct FileIdentity(native::FileId);
 
 impl FileIdentity {
+    /// Compares the device or volume serial without comparing the individual file IDs.
+    pub fn same_volume(self, other: Self) -> bool {
+        self.0.0 == other.0.0
+    }
+
     #[cfg(windows)]
     pub(crate) fn case_sensitive(path: &Path) -> io::Result<bool> {
         native::case_sensitive(path)

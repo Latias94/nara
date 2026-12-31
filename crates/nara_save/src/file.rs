@@ -43,6 +43,19 @@ pub struct FileSaveBackend {
     pub(super) create_pause: Option<FilePause>,
     #[cfg(test)]
     pub(super) read_pause: Option<FilePause>,
+    #[cfg(test)]
+    pub(super) fault: Option<WriteFault>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WriteFault {
+    Space(Option<u64>),
+    Create,
+    Partial,
+    Sync,
+    Publish,
+    Directory,
 }
 
 #[cfg(all(test, unix))]
@@ -160,6 +173,8 @@ impl SaveStore<FileSaveBackend> {
             create_pause: None,
             #[cfg(test)]
             read_pause: None,
+            #[cfg(test)]
+            fault: None,
         })
     }
 
@@ -188,6 +203,8 @@ impl FileSaveBackend {
             create_pause: None,
             #[cfg(test)]
             read_pause: None,
+            #[cfg(test)]
+            fault: None,
         }
     }
 
@@ -350,8 +367,44 @@ impl FileSaveBackend {
         verify_opened(parent, directory)?;
         check_file_entry(path)?;
         let failure = |error| path_error(path, error);
+        let bytes = record.encode();
+        let required = bytes.len() as u64;
+        let probe = nara_core::fs::available_space;
+        #[cfg(test)]
+        let probe = |path: &Path| match self.fault {
+            Some(WriteFault::Space(available)) => Ok(available),
+            _ => probe(path),
+        };
+        if let Some(available) = probe(parent).map_err(failure)?
+            && available < required
+        {
+            return Err(SaveError::QuotaExceeded {
+                required_bytes: Some(required),
+                available_bytes: Some(available),
+            });
+        }
+        #[cfg(test)]
+        let fail_at = |point| {
+            if self.fault == Some(point) {
+                Err(failure(io::ErrorKind::StorageFull.into()))
+            } else {
+                Ok(())
+            }
+        };
+        #[cfg(test)]
+        fail_at(WriteFault::Create)?;
         let mut staged = directory.stage_file(false).map_err(failure)?;
-        staged.file().write_all(&record.encode()).map_err(failure)?;
+        #[cfg(test)]
+        if self.fault == Some(WriteFault::Partial) {
+            staged
+                .file()
+                .write_all(&bytes[..bytes.len() / 2])
+                .map_err(failure)?;
+            return Err(failure(io::ErrorKind::StorageFull.into()));
+        }
+        staged.file().write_all(&bytes).map_err(failure)?;
+        #[cfg(test)]
+        fail_at(WriteFault::Sync)?;
         staged.file().sync_all().map_err(failure)?;
         let indeterminate = |source| {
             let operation_id = receipt.operation_id;
@@ -361,6 +414,8 @@ impl FileSaveBackend {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((operation_id, source));
             SaveError::Indeterminate { operation_id }
         };
+        #[cfg(test)]
+        fail_at(WriteFault::Publish)?;
         staged.publish(entry_name(path)?, true).map_err(|error| {
             use nara_core::vfs::CommitPhase;
             if CommitPhase::from_error(&error) == CommitPhase::PublishedDurabilityUnconfirmed {
@@ -372,6 +427,8 @@ impl FileSaveBackend {
                 failure(error)
             }
         })?;
+        #[cfg(test)]
+        fail_at(WriteFault::Directory).map_err(indeterminate)?;
         verify_opened(parent, directory).map_err(indeterminate)?;
         #[cfg(unix)]
         self.sync_directory(parent, directory)
@@ -733,7 +790,10 @@ fn path_error(path: &Path, source: io::Error) -> SaveError {
         io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
             SaveError::PermissionDenied
         }
-        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => SaveError::QuotaExceeded,
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => SaveError::QuotaExceeded {
+            required_bytes: None,
+            available_bytes: None,
+        },
         _ => SaveError::Io {
             path: path.to_owned(),
             source,

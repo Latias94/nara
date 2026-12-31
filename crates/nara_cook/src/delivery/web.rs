@@ -91,6 +91,13 @@ pub(super) fn stage(
         return Err(DeliveryError::InvalidWasmArtifact(executable));
     }
     let optimizer = wasm::resolve_optimizer()?;
+    super::archive_io::preflight(
+        staging,
+        std::fs::metadata(&executable)?
+            .len()
+            .saturating_mul(2)
+            .saturating_add(65536),
+    )?;
     let arguments = wasm::bindgen_arguments(&executable, staging, optimizer.is_some());
     wait_for_tool("wasm-bindgen", stop, |stop| {
         let status = run_tool(project, bindgen, &arguments, stop, |line| {
@@ -196,6 +203,7 @@ pub(super) fn stage_page(
         ("style.css", include_str!("web/style.css")),
     ] {
         use std::io::Write as _;
+        super::archive_io::preflight(staging, contents.len() as u64)?;
         let mut staged = root.stage_file(true)?;
         staged.file().write_all(contents.as_bytes())?;
         staged.publish(name, false)?;

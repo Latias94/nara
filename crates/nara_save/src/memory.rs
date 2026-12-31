@@ -163,7 +163,12 @@ impl SaveBackend for MemorySaveBackend {
             let fault = state.fault.take();
             match fault {
                 Some(MemorySaveFault::Abort) => return Err(SaveError::Aborted),
-                Some(MemorySaveFault::QuotaExceeded) => return Err(SaveError::QuotaExceeded),
+                Some(MemorySaveFault::QuotaExceeded) => {
+                    return Err(SaveError::QuotaExceeded {
+                        required_bytes: None,
+                        available_bytes: None,
+                    });
+                }
                 Some(MemorySaveFault::PermissionDenied) => return Err(SaveError::PermissionDenied),
                 Some(MemorySaveFault::Blocked) => return Err(SaveError::Blocked),
                 Some(MemorySaveFault::VersionChange) => return Err(SaveError::VersionChange),

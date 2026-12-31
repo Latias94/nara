@@ -150,6 +150,27 @@ impl SegmentedAssetBackend {
     }
 }
 impl RuntimeAssetBackend for SegmentedAssetBackend {
+    fn estimated_read_bytes(&self, product: AssetProductRef) -> Option<u64> {
+        let id = self.segment_id(product)?;
+        let manifest = self.manifest();
+        let closure = SegmentBudgetConfig::dependency_closure(id, |segment| {
+            Some(&manifest.descriptor(segment)?.dependencies)
+        })
+        .ok()?;
+        let mut bytes = self
+            .0
+            .read_product_shared(product, None)
+            .ok()
+            .flatten()
+            .map_or(0, |value| value.len() as u64);
+        for segment in closure {
+            if !self.0.is_resident(segment) {
+                bytes = bytes.saturating_add(manifest.descriptor(segment)?.byte_len);
+            }
+        }
+        Some(bytes.max(1))
+    }
+
     fn mode(&self) -> RuntimeAssetMode {
         RuntimeAssetMode::Cooked
     }

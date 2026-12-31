@@ -17,6 +17,8 @@ pub struct AssetServer {
     #[cfg(feature = "runtime")]
     pub(crate) runtime: RuntimeLoading,
     #[cfg(feature = "runtime")]
+    pub(crate) io: crate::runtime::IoScheduler,
+    #[cfg(feature = "runtime")]
     pub(crate) mount_leases: Option<Arc<AssetLeaseRegistry>>,
 }
 impl AssetServer {

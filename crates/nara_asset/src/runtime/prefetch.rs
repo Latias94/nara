@@ -9,13 +9,18 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
+struct Job {
+    order: super::io_scheduler::Order,
+    future: RuntimeAssetRequest<'static>,
+}
+
 /// Frame-polled segment subscriptions and pins scoped to one mount and consumer.
 /// Drop the group to cancel outstanding fetches and release its pins.
 #[derive(Default)]
 pub struct AssetPrefetches {
     generation: u64,
     cancel: Option<SegmentCancellation>,
-    jobs: Mutex<BTreeMap<AssetProductRef, RuntimeAssetRequest<'static>>>,
+    jobs: Mutex<BTreeMap<AssetProductRef, Job>>,
     pins: BTreeMap<AssetProductRef, AssetLease>,
 }
 
@@ -45,6 +50,15 @@ impl AssetPrefetches {
         world: &World,
         reference: AssetProductRef,
     ) -> Result<bool, AssetLoadError> {
+        self.advance_with_priority(world, reference, super::IoPriority::Normal)
+    }
+
+    pub fn advance_with_priority(
+        &mut self,
+        world: &World,
+        reference: AssetProductRef,
+        priority: super::IoPriority,
+    ) -> Result<bool, AssetLoadError> {
         let server = world.resource::<AssetServer>();
         self.reset_if_remounted(server);
         let jobs = self.jobs.get_mut().unwrap_or_else(PoisonError::into_inner);
@@ -53,10 +67,24 @@ impl AssetPrefetches {
                 .entry(reference)
                 .or_insert_with(|| server.acquire_lease(reference));
             let cancel = self.cancel.get_or_insert_default();
-            Box::pin(server.prefetch_product(reference, cancel.clone()))
+            let order = server.io.order(priority);
+            Job {
+                order,
+                future: Box::pin(server.prefetch_prioritized(
+                    reference,
+                    cancel.clone(),
+                    order,
+                    true,
+                )),
+            }
         });
+        server.io.promote(job.order, priority);
         let result = super::catch_asset_load(reference, || {
-            match job.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            match job
+                .future
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+            {
                 Poll::Ready(result) => result.map(|()| true),
                 Poll::Pending => Ok(false),
             }

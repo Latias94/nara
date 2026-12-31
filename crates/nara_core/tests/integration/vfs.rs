@@ -579,3 +579,36 @@ mod native {
         );
     }
 }
+
+#[test]
+#[cfg(all(feature = "native-fs", any(unix, windows)))]
+fn destination_volume_handles_unicode_missing_suffix_and_files() {
+    use nara_core::fs::available_space;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("美術");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("slot.bin");
+    std::fs::write(&file, []).unwrap();
+    for path in [
+        &dir,
+        &file,
+        &dir.join("a/b/c"),
+        std::path::Path::new("foo.bin"),
+    ] {
+        assert!(available_space(path).unwrap().is_some());
+    }
+    assert!(available_space(&file.join("child")).is_err());
+    assert_eq!(
+        available_space(&dir.join("a\0b")).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+}
+
+#[test]
+#[cfg(not(all(feature = "native-fs", any(unix, windows))))]
+fn portable_volume_probe_is_unknown() {
+    assert_eq!(
+        nara_core::fs::available_space(std::path::Path::new("slot.bin")).unwrap(),
+        None
+    );
+}

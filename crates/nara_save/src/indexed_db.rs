@@ -92,6 +92,16 @@ impl IndexedDbSaveBackend {
         Ok(self)
     }
 
+    pub async fn retry_access(&mut self) -> Result<(), SaveError> {
+        if let Some(reason) = &self.write_unavailable
+            && !matches!(reason, SaveError::QuotaExceeded { .. })
+        {
+            return Err(reason.clone());
+        }
+        *self = self.clone().probe().await?;
+        self.write_unavailable.clone().map_or(Ok(()), Err)
+    }
+
     async fn probe_access(&self, location: SaveLocation) -> Result<Option<SaveError>, SaveError> {
         let database = open_database(&self.database, DB_VERSION, &location).await?;
         self.transact_open(
@@ -122,7 +132,7 @@ impl IndexedDbSaveBackend {
         .await;
         match write {
             Ok(()) => Ok(None),
-            Err(error @ (SaveError::PermissionDenied | SaveError::QuotaExceeded)) => {
+            Err(error @ (SaveError::PermissionDenied | SaveError::QuotaExceeded { .. })) => {
                 Ok(Some(error))
             }
             Err(error) => Err(error),
@@ -830,7 +840,10 @@ fn store_error(location: &SaveLocation, error: JsValue) -> SaveError {
 fn js_error(location: &SaveLocation, error: JsValue) -> SaveError {
     let exception = error.dyn_ref::<DomException>();
     match exception.map(DomException::name).as_deref() {
-        Some("QuotaExceededError") => SaveError::QuotaExceeded,
+        Some("QuotaExceededError") => SaveError::QuotaExceeded {
+            required_bytes: None,
+            available_bytes: None,
+        },
         Some("SecurityError" | "NotAllowedError" | "ReadOnlyError") => SaveError::PermissionDenied,
         Some("AbortError" | "InvalidStateError") => SaveError::Aborted,
         Some("VersionError") => SaveError::UnsupportedDatabaseVersion,

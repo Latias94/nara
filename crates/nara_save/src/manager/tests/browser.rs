@@ -205,7 +205,10 @@ pub async fn run_managed_save_browser_tests() {
 async fn wait_ready(slot: &mut ManagedSaveSlot<Progress>, revision: u64) {
     for _ in 0..1_000 {
         slot.poll(Duration::from_millis(5));
-        if slot.status() == &SaveSlotStatus::Ready
+        // Drain the change hint from our own commit before starting the next CAS.
+        // Otherwise all three following checkpoints can coalesce behind a read.
+        if !slot.has_active_task()
+            && slot.status() == &SaveSlotStatus::Ready
             && slot
                 .last_receipt()
                 .is_some_and(|receipt| receipt.revision.revision == revision)

@@ -378,7 +378,10 @@ pub enum SaveError {
     #[error("save transaction aborted")]
     Aborted,
     #[error("save storage quota exceeded")]
-    QuotaExceeded,
+    QuotaExceeded {
+        required_bytes: Option<u64>,
+        available_bytes: Option<u64>,
+    },
     #[error("save storage permission denied")]
     PermissionDenied,
     #[error("save database open blocked by another connection")]

@@ -266,7 +266,7 @@ mod native {
         assert_eq!(manager.readiness().pending_slots, 1);
         assert!(matches!(
             manager.get_mut("one").unwrap().flush_blocking(),
-            Err(SaveError::QuotaExceeded)
+            Err(SaveError::QuotaExceeded { .. })
         ));
         assert_eq!(manager.readiness().failed_slots, 1);
         assert!(manager.readiness().has_failures());
@@ -274,7 +274,13 @@ mod native {
         assert_eq!(manager.readiness().persistence, SavePersistence::ReadOnly);
         assert!(
             matches!(manager.drain_events().collect::<Vec<_>>().as_slice(),
-            [SaveLifecycleEvent::Failed(key, SaveFailure{status: SaveSlotStatus::ReadOnly(_), request_state: SaveRequestState::Rejected(_)})]
+            [SaveLifecycleEvent::Failed(key, SaveFailure {
+                quota_exceeded: true,
+                required_bytes: None,
+                available_bytes: None,
+                status: SaveSlotStatus::ReadOnly(_),
+                request_state: SaveRequestState::Rejected(_),
+            })]
             if key.as_str() == "one")
         );
         manager
@@ -812,7 +818,7 @@ mod native {
                         false
                     )
                     .await,
-                Err(SaveError::QuotaExceeded)
+                Err(SaveError::QuotaExceeded { .. })
             ));
             assert_eq!(session.view.snapshot.as_deref(), Some(&Progress::new(1, 9)));
 

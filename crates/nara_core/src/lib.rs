@@ -30,6 +30,11 @@ pub mod diagnostics;
 pub use diagnostics::*;
 #[cfg(all(feature = "native-fs", any(unix, windows)))]
 pub mod fs;
+#[cfg(not(all(feature = "native-fs", any(unix, windows))))]
+pub mod fs {
+    mod space;
+    pub use space::available_space;
+}
 pub mod geom2d;
 mod geometry;
 pub mod identity;

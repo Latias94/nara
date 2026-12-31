@@ -307,6 +307,7 @@ fn stage_executable(executable: &Path, staging: &Path) -> Result<OsString, Deliv
         .ok_or(DeliveryError::InvalidExecutableName)?;
     let mut source = open_regular_child(executable)?;
     let directory = SafeDir::open_root(staging)?;
+    super::archive_io::preflight(staging, source.metadata()?.len())?;
     let mut staged = directory.stage_file(true)?;
     io::copy(&mut source, staged.file())?;
     #[cfg(unix)]
@@ -328,14 +329,15 @@ fn stage_host_archive(
     roots: &assets::DeliveryRoots,
 ) -> Result<u64, DeliveryError> {
     let directory = SafeDir::open_root(staging)?;
+    let boot = segments::boot_products(pack, &roots.boot_assets);
+    let entry = segments::entry_scene(&roots.scenes);
+    super::archive_io::preflight(staging, pack.standalone_bytes(entry, &boot)?)?;
     let archive = directory.open_file_with(GAME_ARCHIVE, FileAccess::PublicStage)?;
     for (name, bytes) in pack.pso_files() {
         let mut file = directory.open_file_with(name, FileAccess::PublicStage)?;
         file.write_all(bytes)?;
         file.sync_all()?;
     }
-    let boot = segments::boot_products(pack, &roots.boot_assets);
-    let entry = segments::entry_scene(&roots.scenes);
     let bytes = write_archive(
         pack,
         entry,
@@ -467,4 +469,23 @@ fn export_rejects_linked_inputs_and_dangling_destinations() {
         export_destination(&lock),
         Err(DeliveryError::DestinationExists(_))
     ));
+}
+
+#[test]
+fn executable_quota_rejection_creates_no_partial_output() {
+    let root = tempfile::tempdir().unwrap();
+    let stage = tempfile::tempdir_in(root.path()).unwrap();
+    let source = root.path().join("game");
+    fs::write(&source, b"game").unwrap();
+    super::archive_io::SPACE_LIMIT.set(Some(3));
+    let result = stage_executable(&source, stage.path());
+    super::archive_io::SPACE_LIMIT.set(None);
+    assert!(matches!(
+        result,
+        Err(DeliveryError::InsufficientSpace {
+            required_bytes: 4,
+            ..
+        })
+    ));
+    assert_eq!(fs::read_dir(stage.path()).unwrap().count(), 0);
 }

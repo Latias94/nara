@@ -20,7 +20,8 @@ use nara_asset::{
 use nara_core::{
     AssetId, ProjectWorkspaceLayout,
     fs::journal::{
-        JournalSpec, JournaledDirCommit, hash_file as hash, optional_not_found as optional,
+        JournalSpec, JournaledDirCommit, directory_identity, hash_file as hash,
+        optional_not_found as optional,
     },
 };
 use nara_scene::cooked::boot::{BOOT_INDEX_PRODUCT, boot_index_entry, encode_boot_index};
@@ -47,6 +48,32 @@ pub use web_budget::{WebSegmentBudgetError, WebSegmentLimit};
 #[cfg(feature = "web-export")]
 use web_budget::{validate_web_input, validate_web_segments};
 
+struct PackPeak {
+    metadata: u64,
+    segments: u64,
+}
+
+impl PackPeak {
+    fn check(
+        &self,
+        destination: &Path,
+        fixed: u64,
+        separate_packs: bool,
+    ) -> Result<(), DeliveryError> {
+        use super::archive_io::preflight;
+        let root = fixed.saturating_add(self.metadata);
+        if separate_packs {
+            preflight(destination, root)?;
+            preflight(
+                &destination.join(ProjectWorkspaceLayout::PACKS_DIR),
+                self.segments,
+            )
+        } else {
+            preflight(destination, root.saturating_add(self.segments))
+        }
+    }
+}
+
 struct Grouping<'a> {
     pack: &'a Pack,
     entry_scene: Option<AssetProductRef>,
@@ -57,7 +84,100 @@ struct Grouping<'a> {
     groups: Vec<Vec<AssetProductRef>>,
 }
 
+#[cfg(test)]
+thread_local! { static FULL_SEGMENT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) }; }
+
+type SegmentInputs<'a> = (
+    Vec<NpakInput<'a>>,
+    Vec<(&'a nara_asset::AssetSourcePath, AssetId)>,
+);
+
 impl<'a> Grouping<'a> {
+    fn inputs<'b>(
+        &'b self,
+        position: usize,
+        boot_index: Option<&'b [u8]>,
+        include_paths: bool,
+    ) -> SegmentInputs<'b> {
+        let pack = self.pack;
+        let members = &self.groups[position];
+        let mut entries = members
+            .iter()
+            .map(|key| {
+                let payload = &pack.products[key];
+                NpakInput::for_product(*key, payload.kind, &payload.bytes, payload.compression)
+            })
+            .collect::<Vec<_>>();
+        if position == 0
+            && let Some(index) = boot_index
+        {
+            entries.push(boot_index_entry(index));
+        }
+
+        let paths = members
+            .iter()
+            // Web readers use the manifest directory and never retain the NPAK paths.
+            .filter(|_| include_paths)
+            .filter(|key| key.is_primary())
+            .filter_map(|key| {
+                let id = key.source_id();
+                Some((pack.paths.get(&id)?, id))
+            })
+            .collect::<Vec<_>>();
+
+        (entries, paths)
+    }
+
+    fn peak_bytes(
+        &self,
+        existing: Option<&SourceDirectory>,
+        include_paths: bool,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<PackPeak, DeliveryError> {
+        let index = (self.entry_scene.is_some() || !self.groups[0].is_empty())
+            .then(|| encode_boot_index(self.entry_scene, &self.groups[0]))
+            .transpose()?;
+        // Journal, ownership records, manifest header, directory rounding and per-pack headroom.
+        let mut metadata = 65536u64
+            .saturating_add(self.pack.pso_bytes())
+            .saturating_add((self.index.len() as u64).saturating_mul(64));
+        let mut retained = 0u64;
+        let mut peak = 0u64;
+        for (position, members) in self.groups.iter().enumerate() {
+            check_stop(stop)?;
+            let boot = index.as_deref().filter(|_| position == 0);
+            self.pack.check_segment(members.iter(), boot)?;
+            metadata = metadata.saturating_add(128).saturating_add(
+                (self.links(SegmentId(position as u32)).len() as u64).saturating_mul(8),
+            );
+            let mut bytes = self.pack.archive_bound(members.iter(), boot);
+            let mut duplicate = false;
+            // Larger segments must keep using the streaming writer's conservative bound.
+            if let Some(dir) = existing
+                && bytes <= 512 << 20
+            {
+                let (entries, paths) = self.inputs(position, boot, include_paths);
+                let encoded = nara_asset::cooked::encode_npak_with_paths(&entries, &paths)?;
+                bytes = encoded.len() as u64;
+                let digest = nara_asset::cook::hash::hash_bytes(&encoded);
+                if let Some(mut file) =
+                    optional(dir.open_file(&format!("{}.npak", digest.to_hex())))?
+                {
+                    duplicate = file.metadata()?.len() == bytes && hash(&mut file)? == digest;
+                }
+            }
+            // Even a duplicate must fit temporarily before publish discovers AlreadyExists.
+            peak = peak.max(retained.saturating_add(bytes));
+            if !duplicate {
+                retained = retained.saturating_add(bytes);
+            }
+        }
+        Ok(PackPeak {
+            metadata,
+            segments: peak.saturating_add((self.groups.len() as u64).saturating_mul(4096)),
+        })
+    }
+
     fn boot(pack: &'a Pack, scenes: &[AssetId], boot_assets: &[AssetId]) -> Self {
         let mut groups = Self {
             pack,
@@ -220,6 +340,9 @@ pub(super) fn export_web_with_budget(
     stop: &mut dyn FnMut() -> bool,
 ) -> Result<PublishedPacks, DeliveryError> {
     let grouping = Grouping::boot(pack, scenes, boot_assets).complete(scenes);
+    grouping
+        .peak_bytes(None, false, stop)?
+        .check(output, 0, false)?;
     // The export staging directory is owned by this invocation.
     fs::create_dir(output.join("packs"))?;
     let root = SourceDirectory::open_root(output)?;
@@ -249,6 +372,7 @@ pub(super) fn cook(
     receipt: CookReceipt,
     stop: &mut dyn FnMut() -> bool,
 ) -> Result<(PublishedPacks, u64, ContentHash), DeliveryError> {
+    let destination = ProjectWorkspaceLayout::new(project).cook_dir();
     let project = SourceDirectory::open_root(project)?;
     let state = project.ensure_nested_dir(ProjectWorkspaceLayout::COOK_COMPONENTS)?;
     let lock = state.lock_file(COOK_LOCK)?;
@@ -257,12 +381,51 @@ pub(super) fn cook(
     }
     check_stop(stop)?;
     recover(&state)?;
-    let mut directory = state.ensure_dir(ProjectWorkspaceLayout::PACKS_DIR)?;
+    let grouping = Grouping::boot(pack, scenes, boot_assets).complete(scenes);
+    let boot = boot_products(pack, boot_assets);
+    let mut fixed = pack
+        .standalone_bytes(entry_scene(scenes), &boot)?
+        .saturating_sub(pack.pso_bytes())
+        .saturating_add(receipt.estimated_bytes()?);
+    for (name, _) in ROLLBACK_FILES {
+        if let Some(file) = optional(state.open_file(name))? {
+            fixed = fixed.saturating_add(file.metadata()?.len());
+        }
+    }
+    // An existing packs directory may be a separate filesystem mount.
+    let existing = optional(state.open_dir(ProjectWorkspaceLayout::PACKS_DIR))?;
+    let separate_packs = match &existing {
+        Some(dir) => !directory_identity(&state)?.same_volume(directory_identity(dir)?),
+        None => false,
+    };
+    let peak = grouping.peak_bytes(None, true, stop)?;
+    match peak.check(&destination, fixed, separate_packs) {
+        Err(error @ DeliveryError::InsufficientSpace { .. }) => {
+            // Only pay the encoding cost of proving deduplication when space is tight.
+            let Some(existing) = &existing else {
+                return Err(error);
+            };
+            #[cfg(feature = "web-export")]
+            let paths = web_budget.is_none();
+            #[cfg(not(feature = "web-export"))]
+            let paths = true;
+            grouping.peak_bytes(Some(existing), paths, stop)?.check(
+                &destination,
+                fixed,
+                separate_packs,
+            )?;
+        }
+        result => result?,
+    }
+    let mut directory = match existing {
+        Some(directory) => directory,
+        None => state.ensure_dir(ProjectWorkspaceLayout::PACKS_DIR)?,
+    };
     let mut archive = state.stage_file(false)?;
     let bytes = write_archive(
         pack,
         entry_scene(scenes),
-        &boot_products(pack, boot_assets),
+        &boot,
         archive.file(),
         ArchiveKind::Project,
     )?;
@@ -277,7 +440,7 @@ pub(super) fn cook(
         created: Vec::new(),
     };
     let mut packs = publish_packs_with_budget(
-        Grouping::boot(pack, scenes, boot_assets).complete(scenes),
+        grouping,
         &directory,
         false,
         #[cfg(feature = "web-export")]
@@ -432,34 +595,17 @@ fn publish_packs_with_budget(
     }
     let mut descriptors = Vec::new();
     let mut bytes = 0;
-    for (position, members) in groups.iter().enumerate() {
+    for position in 0..groups.len() {
         check_stop(stop)?;
         let this = SegmentId(position as u32);
         let links = grouping.links(this);
-        let mut entries = members
-            .iter()
-            .map(|key| {
-                let payload = &pack.products[key];
-                NpakInput::for_product(*key, payload.kind, &payload.bytes, payload.compression)
-            })
-            .collect::<Vec<_>>();
-        if this == SegmentId::BOOT
-            && let Some(index) = &boot_index
-        {
-            entries.push(boot_index_entry(index));
-        }
-
+        let (entries, paths) = grouping.inputs(position, boot_index.as_deref(), include_paths);
         let mut file = directory.stage_file(public)?;
-        let paths = members
-            .iter()
-            // Web readers use the manifest directory and never retain the NPAK paths.
-            .filter(|_| include_paths)
-            .filter(|key| key.is_primary())
-            .filter_map(|key| {
-                let id = key.source_id();
-                Some((pack.paths.get(&id)?, id))
-            })
-            .collect::<Vec<_>>();
+        #[cfg(test)]
+        if FULL_SEGMENT.get() == Some(position) {
+            file.file().write_all(b"partial")?;
+            return Err(io::Error::from(io::ErrorKind::StorageFull).into());
+        }
         write_npak_with_paths(file.file(), &entries, &paths)?;
         let byte_len = file.file().metadata()?.len();
         #[cfg(feature = "web-export")]

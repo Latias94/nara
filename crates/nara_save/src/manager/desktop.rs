@@ -200,6 +200,8 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
                 (Err(error @ SaveError::Corrupt { .. }), Err(SaveError::Quarantined { .. })) => {
                     Err(error)
                 }
+                // A successful queued checkpoint cannot acknowledge the previous rejection.
+                (Err(error @ SaveError::QuotaExceeded { .. }), Ok(())) => Err(error),
                 (_, result) => result,
             };
         }

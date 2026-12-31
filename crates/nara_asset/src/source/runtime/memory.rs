@@ -105,6 +105,10 @@ impl MemoryBackend {
 }
 
 impl RuntimeAssetBackend for MemoryBackend {
+    fn estimated_read_bytes(&self, product: AssetProductRef) -> Option<u64> {
+        Some((self.entries.get(&product)?.as_ref().ok()?.len() as u64).max(1))
+    }
+
     fn mode(&self) -> RuntimeAssetMode {
         self.mode
     }

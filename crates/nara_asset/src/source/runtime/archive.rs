@@ -30,6 +30,12 @@ impl RuntimeAssetSource {
 struct ArchiveBackend(Arc<crate::cooked::NpakArchive>, u64);
 
 impl RuntimeAssetBackend for ArchiveBackend {
+    fn estimated_read_bytes(&self, product: AssetProductRef) -> Option<u64> {
+        self.0
+            .product_byte_len(product)
+            .map(|(bytes, _)| bytes.max(1))
+    }
+
     fn mode(&self) -> RuntimeAssetMode {
         RuntimeAssetMode::Cooked
     }
