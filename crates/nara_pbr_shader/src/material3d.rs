@@ -39,7 +39,9 @@ mod tokens;
 
 pub use bindings::{Material3dBinding, Material3dBindingKind, Material3dResourceLayout};
 pub use cooked::{Shader3dAsset, Shader3dAssetError};
-pub use layout::{CustomMaterialTextureBinding, resolve_custom_material_textures};
+pub use layout::{
+    CustomMaterialTextureBinding, TextureLayoutError, resolve_custom_material_textures,
+};
 
 /// ABI version for the exported hook functions and GPU bindings. The cooked loader
 /// separately requires the exact current shader base, including the hook input definitions.
@@ -181,6 +183,13 @@ pub struct Material3dOptions {
 }
 
 impl Material3dOptions {
+    fn canonical(mut self) -> Self {
+        if self.vertex_bounds_padding == 0.0 {
+            self.vertex_bounds_padding = 0.0;
+        }
+        self
+    }
+
     /// Whether the selected base shader already includes the transmission and surface view bindings.
     #[must_use]
     pub fn supports_transmission(self) -> bool {
@@ -291,7 +300,7 @@ impl BuiltinMaterial3d {
             resource_layout: Material3dResourceLayout::from_builtin(self.bindings),
             parameter_layout: Some(parameter_layout),
             generated_parameters: true,
-            options: self.options,
+            options: self.options.canonical(),
             hooks: self.hooks,
             view_resources: self.view_resources,
             previous_parameters_binding: None,
@@ -326,7 +335,9 @@ impl CompiledMaterial3d {
     /// Checks authored WGSL member accesses only, excluding the stock shader and default hooks.
     #[must_use]
     pub fn reads_mesh_uv0(&self) -> bool {
-        tokens::reads_uv0(&self.source[self.authored_offset..])
+        self.source
+            .get(self.authored_offset..)
+            .is_none_or(tokens::reads_uv0)
     }
 
     #[must_use]
@@ -394,7 +405,13 @@ impl CompiledMaterial3d {
             self.hooks.indirect_light_custom,
             self.hooks.shadow_coverage,
         ));
-        let suffix = &self.source[self.options.shader_base(self.hooks).len()..];
+        let Some(suffix) = self
+            .source
+            .strip_prefix(self.options.shader_base(self.hooks))
+        else {
+            // Reject malformed built-in data without splicing unrelated WGSL into the view.
+            return String::new();
+        };
         [base, suffix].concat()
     }
 }
@@ -421,6 +438,10 @@ pub enum ShaderCompileError {
     Invalid(String),
     #[error("vertex_bounds_padding must be finite and nonnegative")]
     InvalidVertexBoundsPadding,
+    #[error("cloud shadow bindings require a lit material tier")]
+    UnlitCloudShadow,
+    #[error(".3d.wgsl does not support WESL features")]
+    WgslFeatures,
     #[error("custom material resources must be in group 3, found group {group} binding {binding}")]
     BindingGroup { group: u32, binding: u32 },
     #[error("invalid material group 3 binding {binding}: {reason}")]
@@ -539,6 +560,7 @@ fn compile(
     options: Material3dOptions,
     origin: impl Fn(usize) -> Option<String>,
 ) -> Result<CompiledMaterial3d, ShaderCompileError> {
+    let options = options.canonical();
     if !options.vertex_bounds_padding.is_finite() || options.vertex_bounds_padding < 0.0 {
         return Err(ShaderCompileError::InvalidVertexBoundsPadding);
     }
@@ -675,8 +697,7 @@ fn compile(
             "direct_light_custom and indirect_light_custom require a lit material tier".to_owned(),
         ));
     }
-    let (resource_layout, parameter_layout) =
-        bindings::reflect(&module, base.len(), options, layout)?;
+    let (bindings, parameter_layout) = bindings::reflect(&module, base.len(), options, layout)?;
     // Diagnose discard in authored vertex and fragment helpers even if stage validation would
     // fail first, or if a helper has no callers in this material.
     for (_, function) in authored_functions() {
@@ -735,10 +756,11 @@ fn compile(
         *needed |= authored_functions().any(|(function, _)| !info[function][handle].is_empty());
     }
 
+    let (resource_layout, occupied) =
+        Material3dResourceLayout::validate_abi(bindings, options, view_resources.cloud_shadow)?;
+    view_resources.cloud_slot_occupied = occupied;
     let previous_parameters_binding =
         vertex_reads_parameters.then(|| resource_layout.previous_slot());
-    view_resources.cloud_slot_occupied =
-        resource_layout.cloud_slot_occupied(options.tier, view_resources.cloud_shadow)?;
     let digest = material_digest(&source, options, hooks);
     Ok(CompiledMaterial3d {
         source,

@@ -36,6 +36,8 @@ struct VertexDisplacement {
 };
 
 struct SurfaceOverrideInput {
+    // Displaced position relative to camera_world_origin, including in shadow passes.
+    camera_relative: vec3f,
     world_position: vec3f,
     world_normal: vec3f,
     geometric_normal: vec3f,
@@ -178,11 +180,11 @@ fn clamp_scene_color_uv(uv: vec2f) -> vec2f {
     @if(PBR_TRANSMISSION) {
         // The same custom shader can receive an attachment snapshot or viewport-local mips.
         let size = textureDimensions(scene_color_image);
-        let attachment_size = vec2u(round(1.0 / view.attachment_inverse_size.xy));
+        let attachment_size = vec2u(round(1.0 / max(view.attachment_inverse_size.xy, vec2f(1e-8))));
         if any(size != attachment_size) {
             let inset = 0.5 / vec2f(size);
             return clamp(uv, inset, 1.0 - inset);
         }
     }
-    return clamp(uv, view.scene_color_bounds.xy, view.scene_color_bounds.zw);
+    return clamp(uv, view.scene_color_bounds.xy, max(view.scene_color_bounds.xy, view.scene_color_bounds.zw));
 }

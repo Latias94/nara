@@ -72,6 +72,11 @@ impl AssetImporter for Shader3dImporter {
             uses_scene_color: settings.uses_scene_color,
         };
         let compiled = if is_wgsl(context) {
+            if !settings.features.is_empty() {
+                return Err(ImportError::adapter(
+                    crate::ShaderCompileError::WgslFeatures,
+                ));
+            }
             let text = str::from_utf8(bytes).map_err(ImportError::adapter)?;
             compile_material_3d(text, None, options)
         } else {

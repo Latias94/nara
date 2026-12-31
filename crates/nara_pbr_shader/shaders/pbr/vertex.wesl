@@ -6,6 +6,14 @@ import package::pbr::hooks::{VertexDisplaceInput, vertex_displace};
 import package::pbr::morph::morph_vertex;
 import package::pbr::skin::{skin};
 
+fn camera_eye_relative() -> vec4f {
+    return vec4f(view.eye.xyz - view.camera_world_origin.xyz, view.eye.w);
+}
+
+fn toward_camera(relative: vec3f) -> vec3f {
+    return select(-view.forward.xyz, camera_eye_relative().xyz - relative, view.eye.w != 0.0);
+}
+
 struct AuxVertex {
     @location(9) normal_thickness: vec4f,
     @location(10) motion_accumulation: vec4f,
@@ -20,7 +28,7 @@ struct Varyings {
     @location(3) uv: vec4<f32>,
     @location(4) color: vec4<f32>,
     @location(5) @interpolate(flat) draw_index: u32,
-    @location(6) relative: vec3f, // Relative to the projection origin.
+    @location(6) relative: vec3f, // Camera-relative for hooks, projection-relative otherwise.
     // A custom storage binding can fill the eighth fragment slot. Fetch both values in the vertex stage.
     @location(9) @interpolate(flat) instance_custom: vec4f,
     @location(10) @interpolate(flat) instance_color: vec4f,
@@ -68,8 +76,10 @@ fn mesh_varyings(base: Vertex, vertex_index: u32, draw_index: u32, projection: m
         aux.motion_accumulation, aux.cluster_flags,
     ));
     let displaced_relative = relative + displaced.world_offset;
+    @if(MATERIAL_HOOKS) let varying_relative = camera_relative + displaced.world_offset;
+    @if(!MATERIAL_HOOKS) let varying_relative = displaced_relative;
     return Varyings(
         projection * vec4f(displaced_relative, 1.0), world + displaced.world_offset, displaced.world_normal,
-        displaced.world_tangent, vec4f(vertex.uv0, vertex.uv1), vertex.color, draw_index, displaced_relative, appearance.custom, appearance.instance_color, 0.0,
+        displaced.world_tangent, vec4f(vertex.uv0, vertex.uv1), vertex.color, draw_index, varying_relative, appearance.custom, appearance.instance_color, 0.0,
     );
 }

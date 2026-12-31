@@ -72,7 +72,7 @@ fn scene_local_visibility(light: Light, relative: vec3f, geometric: vec3f, towar
         return 1.0;
     }
     let tile = tiles[index];
-    if tile.atlas_rect.z == 0u {
+    if any(tile.atlas_rect.zw == vec2u(0u)) {
         return 1.0;
     }
     let matrix = tile.world_to_clip;
@@ -82,7 +82,10 @@ fn scene_local_visibility(light: Light, relative: vec3f, geometric: vec3f, towar
     }
     let clip_x = vec3f(matrix[0].x, matrix[1].x, matrix[2].x);
     let size = vec2f(tile.atlas_rect.zw);
-    let world_texel = (receiver.w / size.x) * (2.0 / length(clip_x));
+    let scale = length(clip_x);
+    if !(scale > 1e-12) { return 1.0; }
+    let inset = min(vec2f(0.55), 0.5 * size);
+    let world_texel = (receiver.w / size.x) * (2.0 / scale);
     let no_l = clamp(dot(geometric, toward_light), -1.0, 1.0);
     let grazing = sqrt(max(0.0, 1.0 - no_l * no_l));
     var offset_normal = geometric;
@@ -92,7 +95,7 @@ fn scene_local_visibility(light: Light, relative: vec3f, geometric: vec3f, towar
     }
     let settings = light.shadow_filter.xyz;
     let clip = receiver + matrix * vec4f(offset_normal * (0.3 * settings.y * world_texel * grazing), 0.0);
-    if clip.w <= 0.0 || clip.z < 0.0 || clip.z > clip.w || any(abs(clip.xy) > vec2f(clip.w)) {
+    if clip.w <= 1e-12 || clip.z < 0.0 || clip.z > clip.w || any(abs(clip.xy) > vec2f(clip.w)) {
         return 1.0;
     }
     let ndc = clip.xyz / clip.w;
@@ -106,7 +109,7 @@ fn scene_local_visibility(light: Light, relative: vec3f, geometric: vec3f, towar
     var visibility = 0.0;
     for (var tap = 0u; tap < 9u; tap += 1u) {
         let offset = shadow_sample_offset(tap, 9u, rotation, settings.z);
-        let texel = clamp(sample_center + offset, vec2f(0.55), size - 0.55);
+        let texel = clamp(sample_center + offset, inset, size - inset);
         let depth = clamp(ndc.z + bias + dot(texel - sample_center, slope), 0.0, 1.0);
         visibility += textureSampleCompareLevel(local_atlas, shadow_sampler, (origin + texel) / atlas_size, depth);
     }

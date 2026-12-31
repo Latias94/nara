@@ -10,6 +10,8 @@ import package::pbr::bindings::{BASE_COLOR_PREMULTIPLIED, DIRECTIONAL, Light, SH
 @if(PBR_FULL) import package::pbr::bindings::{AUTHORED_DETAIL, ScalarSource};
 @if(PBR_FULL) import package::pbr::layer_scalars::{detail_channel, sample_layer_scalar, parallax_depth};
 import package::pbr::hooks::SurfaceOverrideOutput;
+import package::pbr::bindings::MATERIAL_UNLIT;
+import package::pbr::numeric::{finite_rgb, finite_scalar, surface_normal, surface_roughness};
 @if(MATERIAL_HOOKS) import package::pbr::hooks::{SurfaceOverrideInput, surface_override};
 import package::pbr::vertex::{Varyings};
 
@@ -22,8 +24,8 @@ const DETAIL: u32 = 16u;
 const TRIPLANAR: u32 = 32u;
 
 fn projection_weights(n: vec3f, sharpness: f32) -> vec3f {
-    let w = pow(abs(n), vec3f(sharpness));
-    return w / dot(w, vec3f(1.0));
+    let w = pow(abs(n), vec3f(clamp(sharpness, 0.001, 64.0)));
+    return w / max(dot(w, vec3f(1.0)), 1e-20);
 }
 
 // Cyclic bases project onto YZ, ZX and XY. Transform position and gradients
@@ -254,12 +256,24 @@ fn parallax_varyings(input: Varyings, surface_index: u32, g: MaterialGradients, 
 }
 
 fn coverage_value(value: f32, fallback: f32) -> f32 {
-    // NaN and both infinities have an all-ones exponent. Check the bits before
-    // using floating-point comparison or clamp, which may assume finite operands.
-    if (bitcast<u32>(value) & 0x7f800000u) == 0x7f800000u {
-        return fallback;
+    return saturate(finite_scalar(value, fallback));
+}
+
+// Both graph-generated and handwritten hooks feed this boundary before decals,
+// transmission coverage, blended shading and the Full/Lean lighting paths.
+fn sanitize_surface(raw: SurfaceOverrideOutput, facing: vec3f, lit: bool) -> SurfaceOverrideOutput {
+    var surface = raw;
+    surface.base_color.a = coverage_value(raw.base_color.a, 0.0);
+    surface.alpha_cutoff = coverage_value(raw.alpha_cutoff, 1.0);
+    if lit {
+        surface.roughness = surface_roughness(raw.roughness);
+        surface.metallic = coverage_value(raw.metallic, 0.0);
+        surface.ao = coverage_value(raw.ao, 1.0);
+        surface.world_normal = surface_normal(raw.world_normal, facing);
+        surface.base_color = vec4f(finite_rgb(raw.base_color.rgb, vec3f(0.0)), surface.base_color.a);
+        surface.emissive = finite_rgb(raw.emissive, vec3f(0.0));
     }
-    return clamp(value, 0.0, 1.0);
+    return surface;
 }
 
 @if(PBR_FULL)
@@ -420,14 +434,14 @@ fn material_surface(input: Varyings, raw_uv: vec4f, surface_index: u32, g: Mater
     let emissive = surfaces[surface_index].emissive_cutoff.rgb * emissive_sample;
     let cutoff = surfaces[surface_index].emissive_cutoff.w;
 
-    @if(MATERIAL_HOOKS) var surface = surface_override(SurfaceOverrideInput(
-        input.world, normal, geometric, raw_uv.xy, raw_uv.zw, input.color, base, metal, rough, ao, emissive, cutoff, front,
+    @if(MATERIAL_HOOKS) let surface = surface_override(SurfaceOverrideInput(
+        input.relative, input.world, normal, geometric, raw_uv.xy, raw_uv.zw, input.color, base, metal, rough, ao, emissive, cutoff, front,
         view.globals.wind_motion.z, input.instance_custom, input.instance_color,
     ));
-    @if(!MATERIAL_HOOKS) var surface = SurfaceOverrideOutput(base, normal, metal, rough, ao, emissive, cutoff);
-    surface.base_color.a = coverage_value(surface.base_color.a, 0.0);
-    surface.alpha_cutoff = coverage_value(surface.alpha_cutoff, 1.0);
-    return surface;
+    @if(!MATERIAL_HOOKS) let surface = SurfaceOverrideOutput(base, normal, metal, rough, ao, emissive, cutoff);
+    @if(PBR_LIT) let lit = (surfaces[surface_index].flags.w & MATERIAL_UNLIT) == 0u;
+    @if(!PBR_LIT) let lit = false;
+    return sanitize_surface(surface, facing, lit);
 }
 
 @if(PBR_LIT)
@@ -446,6 +460,7 @@ fn punctual_light_relative(light: Light, relative: vec3f) -> vec4f {
     let delta = light.position_range.xyz - relative;
     let distance = length(delta);
     let l = unit(delta, vec3(0.0));
+    if !(light.position_range.w > distance) { return vec4f(0.0); }
     let ratio = distance / light.position_range.w;
     let window = max(0.0, 1.0 - pow(ratio, 4.0));
     var attenuation = window * window / max(distance * distance, 0.01);

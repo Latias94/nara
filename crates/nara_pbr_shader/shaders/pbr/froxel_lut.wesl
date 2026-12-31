@@ -1,11 +1,11 @@
 // Each slice holds cumulative in-scattering and optical depth at its far boundary.
 fn nara_surface_slice_depth(range: vec4f, slices: f32, slice: f32) -> f32 {
-    return range.x * exp(pow(slice / slices, range.z) * range.w);
+    return range.x * exp(pow(saturate(slice / max(slices, 1.0)), max(range.z, 1e-6)) * range.w);
 }
 
 fn nara_surface_depth_slice(range: vec4f, slices: f32, depth: f32) -> f32 {
-    let normalized = clamp(log(depth / range.x) / range.w, 0.0, 1.0);
-    return slices * pow(normalized, 1.0 / range.z);
+    let normalized = clamp(log(max(depth, 1e-12) / max(range.x, 1e-12)) / max(range.w, 1e-6), 0.0, 1.0);
+    return slices * pow(normalized, 1.0 / max(range.z, 1e-6));
 }
 
 // Keep storage-texture sampling in the module declaring the global binding:
@@ -21,7 +21,7 @@ struct nara_surface_FroxelCoords {
 
 // Bypass sampling before computing logarithmic coordinates for a disabled volume.
 fn nara_surface_skip_froxel(range: vec4f, depth: f32) -> bool {
-    return range.w <= 0.0 || depth <= range.x;
+    return range.x <= 0.0 || range.y <= range.x || range.z <= 0.0 || range.w <= 0.0 || depth <= range.x;
 }
 
 fn nara_surface_froxel_coords(
@@ -30,13 +30,13 @@ fn nara_surface_froxel_coords(
     depth: f32,
     range: vec4f,
 ) -> nara_surface_FroxelCoords {
-    let size = vec2f(dimensions.xy);
+    let size = max(vec2f(dimensions.xy), vec2f(1.0));
     let xy = clamp(uv * size - 0.5, vec2f(0.0), size - 1.0);
     let low = vec2i(floor(xy));
-    let high = min(low + 1, vec2i(dimensions.xy) - 1);
-    let slices = f32(dimensions.z);
+    let high = min(low + 1, vec2i(size) - 1);
+    let slices = max(f32(dimensions.z), 1.0);
     let distance = min(depth, range.y);
-    let slice = min(i32(nara_surface_depth_slice(range, slices, distance)), i32(dimensions.z) - 1);
+    let slice = min(i32(nara_surface_depth_slice(range, slices, distance)), i32(slices) - 1);
     return nara_surface_FroxelCoords(low, high, fract(xy), slice, distance, slices);
 }
 

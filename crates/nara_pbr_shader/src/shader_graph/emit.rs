@@ -15,14 +15,16 @@ impl ShaderValueType {
 // Shortest round-trip decimal can exceed Tint's representable range at
 // f32::MAX. WESL also expands tiny literals into long decimal strings.
 fn float(value: f32) -> String {
-    if value != 0. && !(1e-4..1e38).contains(&value.abs()) {
+    if value == 0. {
+        "0.0f".into()
+    } else if !(1e-4..1e38).contains(&value.abs()) {
         format!("bitcast<f32>(0x{:08x}u)", value.to_bits())
     } else {
         format!("{value:?}f")
     }
 }
 fn vector<const N: usize>(values: [f32; N]) -> String {
-    let args = if values.iter().all(|v| v.to_bits() == values[0].to_bits()) {
+    let args = if values.iter().all(|v| *v == values[0]) {
         float(values[0])
     } else {
         values.map(float).join(", ")
@@ -63,6 +65,41 @@ fn {name}(input_value: {t}, fallback: {t}) -> {t} {{
         });
         name
     }
+    fn smoothstep(&mut self, ty: ShaderValueType) -> String {
+        let name = format!("graph_smooth{}", ty.width());
+        let t = ty.wesl();
+        self.0.entry(name.clone()).or_insert_with(|| {
+            format!(
+                r#"
+fn {name}(edge0: {t}, edge1: {t}, x: {t}) -> {t} {{
+    let span = edge1 - edge0;
+    let degenerate = abs(span) <= {t}(1e-6);
+    let safe_span = select(span, {t}(1.0), degenerate);
+    let t = saturate((x - edge0) / safe_span);
+    return select(t * t * ({t}(3.0) - 2.0 * t), step(edge0, x), degenerate);
+}}
+"#
+            )
+        });
+        name
+    }
+
+    fn fresnel(&mut self) -> &'static str {
+        self.0.entry("graph_fresnel".into()).or_insert_with(|| {
+            r#"
+fn graph_fresnel(cosine: f32, exponent: f32) -> f32 {
+    if (bitcast<u32>(cosine) & 0x7f800000u) == 0x7f800000u { return 0.0; }
+    let base = 1.0 - saturate(cosine);
+    if base == 0.0 { return 0.0; }
+    let invalid = (bitcast<u32>(exponent) & 0x7f800000u) == 0x7f800000u;
+    return pow(base, max(0.0, select(exponent, 5.0, invalid)));
+}
+"#
+            .into()
+        });
+        "graph_fresnel"
+    }
+
     fn power(&mut self, ty: ShaderValueType) -> String {
         let name = format!("graph_pow{}", ty.width());
         let t = ty.wesl();
@@ -227,7 +264,7 @@ impl ShaderNodeOp {
             ViewDir => format!(
                 concat!(
                     "{}(select(-view.forward.xyz, ",
-                    "view.camera_world_origin.xyz - input.world_position, view.eye.w != 0.0), -view.forward.xyz)"
+                    "(view.eye.xyz - view.camera_world_origin.xyz) - input.camera_relative, view.eye.w != 0.0), -view.forward.xyz)"
                 ),
                 helpers.normalize(ShaderValueType::Vec3)
             ),
@@ -248,9 +285,16 @@ impl ShaderNodeOp {
                 )
             }
             Mix(..) => call("mix"),
-            Clamp(..) => call("clamp"),
+            Clamp(x, lo, hi) => format!(
+                "clamp({}, min({1}, {2}), max({1}, {2}))",
+                n(x),
+                n(lo),
+                n(hi)
+            ),
             Saturate(_) => call("saturate"),
-            Smoothstep(..) => call("smoothstep"),
+            // Names already reflect common subexpression elimination in this stage.
+            Smoothstep(a, b, x) if n(a) == n(b) => format!("step({}, {})", n(a), n(x)),
+            Smoothstep(a, ..) => call(&helpers.smoothstep(ty(a))),
             Pow(a, _) => call(&helpers.power(ty(a))),
             Sin(_) => call("sin"),
             Cos(_) => call("cos"),
@@ -268,8 +312,8 @@ impl ShaderNodeOp {
                 view_dir,
                 power,
             } => format!(
-                "{}(1.0 - saturate(dot({}, {})), {})",
-                helpers.power(ShaderValueType::Float),
+                "{}(dot({}, {}), {})",
+                helpers.fresnel(),
                 n(normal),
                 n(view_dir),
                 n(power)
