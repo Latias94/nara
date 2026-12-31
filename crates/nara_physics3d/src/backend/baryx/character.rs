@@ -328,11 +328,17 @@ impl BaryxWorld3d {
                 if self.capture && incoming.dot(-normal) > 0.0 {
                     self.incident.entry(contact.shape).or_insert(incoming);
                 }
-                if normal.dot(self.up) >= self.slide_cos && incoming.dot(self.up) < 0.0 {
-                    // Cancel downhill drift induced solely by a vertical command.
-                    let tangent = incoming - self.up * incoming.dot(self.up);
-                    if tangent.length_squared() == 0.0 {
+                let facing = normal.dot(self.up);
+                if facing > GROUND_DOT
+                    && incoming.dot(self.up) < 0.0
+                    && (incoming - self.up * incoming.dot(self.up)).length_squared() == 0.0
+                {
+                    if facing >= self.slide_cos {
                         *next = BxVec3::ZERO;
+                    } else if *next == BxVec3::ZERO {
+                        // Walkable ground normally cancels a vertical landing. Restore
+                        // its tangent when the independent slide threshold allows it.
+                        *next = to_bx_vec3(incoming - normal * incoming.dot(normal));
                     }
                 }
             }
@@ -507,11 +513,17 @@ impl BaryxWorld3d {
                 part: entity.map_or(c.subshape, |e| self.shape_part_index(e, c.shape)),
             }
         }));
-        let is_sliding = virtual_char.ground_state() == GroundState::OnSteepGround
-            && contacts.iter().any(|c| {
-                let facing = from_bx_vec3(c.surface_normal).dot(up);
-                facing > GROUND_DOT && facing < config.min_slope_slide_angle.cos()
-            });
+        let is_sliding = matches!(
+            virtual_char.ground_state(),
+            GroundState::OnGround | GroundState::OnSteepGround
+        ) && contacts.iter().any(|c| {
+            let normal = from_bx_vec3(c.surface_normal).normalize_or_zero();
+            let facing = normal.dot(up);
+            let downhill = normal - up * facing;
+            facing > GROUND_DOT
+                && facing < config.min_slope_slide_angle.cos()
+                && (end_pos - seg_pose.translation).dot(downhill) > 1.0e-6
+        });
         for c in contacts {
             movement.collision_count += 1;
             let normal = from_bx_vec3(c.surface_normal).normalize_or_zero();

@@ -40,6 +40,9 @@ macro_rules! number {
         impl Wire for $t {
             const MIN_WIRE_BYTES: usize = size_of::<Self>();
             fn write(&self, w: &mut Writer) -> Result<()> {
+                if !(*self as f64).is_finite() {
+                    return Err(Invalid);
+                }
                 w.data.extend(self.to_le_bytes());
                 Ok(())
             }
@@ -486,6 +489,9 @@ impl BaryxWorld3d {
         self.state.pending_rebase_contacts = r.get()?;
         self.state.per_contact_friction = r.get()?;
         self.state.last_step_dt = r.get()?;
+        if !nonnegative_finite(self.state.last_step_dt) {
+            return Err(Invalid);
+        }
         self.state.initialized = r.get()?;
         self.state.writeback = r.get()?;
         self.state.visual_bodies.clear();
@@ -561,6 +567,20 @@ impl BaryxWorld3d {
                 b.cached_local_inertia.yz = r.get()?;
                 b.pending_kinematic_target = r.get()?;
                 b.vehicle_quiet_time = r.get()?;
+                if ![
+                    b.damping.0,
+                    b.damping.1,
+                    b.applied_damping.0,
+                    b.applied_damping.1,
+                    b.cached_mass,
+                    b.vehicle_quiet_time,
+                ]
+                .into_iter()
+                .all(nonnegative_finite)
+                    || (b.cached_mass > 0.0 && !b.cached_local_inertia.is_positive_definite_f64())
+                {
+                    return Err(Invalid);
+                }
                 b.pose.visual = None;
                 b.velocity_written = None;
                 b.transform_written = None;
@@ -597,6 +617,14 @@ impl BaryxWorld3d {
                     self.network.parked.insert(e, b);
                 } else {
                     self.state.body_entities.insert(b.body_id, e);
+                    if b.motion == RigidBodyMode::Dynamic
+                        && h.world().is_body_awake(b.body_id) == Some(true)
+                    {
+                        self.state.awake_dynamic.push(e);
+                    }
+                    if b.motion == RigidBodyMode::KinematicVelocity {
+                        self.state.velocity_kinematics.insert(e);
+                    }
                     if matches!(
                         b.motion,
                         RigidBodyMode::KinematicPosition | RigidBodyMode::KinematicVelocity
@@ -637,13 +665,16 @@ impl BaryxWorld3d {
             self.state.index_loads(e);
             self.state.index_compound(e)?;
             if let Some(effect) = r.get::<Option<BodyForces>>()? {
-                if !self.state.bodies.contains_key(&e) {
+                if !self.state.bodies.contains_key(&e)
+                    || !nonnegative_finite(effect.linear_damping)
+                    || !nonnegative_finite(effect.angular_damping)
+                {
                     return Err(Invalid);
                 }
                 self.state.areas.effects.applied.insert(e, effect);
             }
-            if r.get()? {
-                self.state.velocity_kinematics.insert(e);
+            if r.get::<bool>()? != self.state.velocity_kinematics.contains(&e) {
+                return Err(Invalid);
             }
         }
         if !owners.is_empty()
@@ -652,13 +683,19 @@ impl BaryxWorld3d {
             return Err(Invalid);
         }
         self.state.pending_wakes = r.get()?;
-        if !self
-            .state
-            .pending_wakes
-            .iter()
-            .all(|e| self.state.bodies.contains_key(e))
-        {
-            return Err(Invalid);
+        let mut seen = EntityHashSet::default();
+        for list in [
+            &self.state.moving_bodies,
+            &self.state.writeback,
+            &self.state.pending_wakes,
+        ] {
+            seen.clear();
+            if !list
+                .iter()
+                .all(|e| self.state.bodies.contains_key(e) && seen.insert(*e))
+            {
+                return Err(Invalid);
+            }
         }
         let mut authored = BTreeMap::new();
         for (&e, &uuid) in &self.network.wheel_ids {

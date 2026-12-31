@@ -515,11 +515,13 @@ fn slide_threshold_is_independent_of_climb_limit() {
             Transform::from_rotation(rotation),
         ));
         app.step_fixed(DT).unwrap();
-        for (min_slope_slide_angle, slides) in [(0.3, true), (0.8, false)] {
+        for (min_slope_slide_angle, max_slope_climb_angle, slides) in
+            [(0.3, 0.4, true), (0.8, 0.4, false), (0.3, 0.7, true)]
+        {
             let controller = CharacterController3d::new(
                 &BALL,
                 CharacterConfig3d {
-                    max_slope_climb_angle: 0.4,
+                    max_slope_climb_angle,
                     min_slope_slide_angle,
                     ..Default::default()
                 },
@@ -543,4 +545,192 @@ fn slide_threshold_is_independent_of_climb_limit() {
             );
         }
     }
+}
+
+#[test]
+fn solid_projection_keeps_deep_convex_interiors() {
+    for &backend in BACKENDS {
+        let mut app = fixture(backend);
+        let cube = Collider3d::cuboid_half(Vec3::ONE);
+        let hull = Collider3d::ConvexHull {
+            points: vec![Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z].into(),
+        };
+        let shapes = [cube, Collider3d::sphere(1.), hull.clone(), hull];
+        let mut queries = Vec::new();
+        for (i, shape) in shapes.into_iter().enumerate() {
+            let point = Vec3::X * (i as f32 * 4.);
+            let groups = if i == 3 {
+                CollisionGroups3d::new(0, 0)
+            } else {
+                CollisionGroups3d::ALL
+            };
+            let id = app
+                .world_mut()
+                .unwrap()
+                .spawn((shape, groups, Transform::from_translation(point)))
+                .id();
+            queries.push((id, point));
+        }
+        // A normal collider already offers distance zero, so the masked hull
+        // must win on identity even with a subnormal surface-search radius.
+        let (masked, point) = queries[3];
+        let w = app.world_mut().unwrap();
+        w.entity_mut(masked).insert(nara_scene::EntityIdentity(
+            "00000000-0000-0000-0000-000000000001".parse().unwrap(),
+        ));
+        w.spawn((BALL, Transform::from_translation(point)));
+        app.step_fixed(DT).unwrap();
+        for (id, point) in queries {
+            let hit = physics(&app)
+                .project_point(point, true, Default::default())
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (hit.entity, hit.is_inside, hit.point, hit.distance),
+                (id, true, point, 0.),
+                "{backend:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn dynamic_sensors_receive_area_gravity() {
+    for &backend in BACKENDS {
+        let mut app = fixture(backend);
+        let w = app.world_mut().unwrap();
+        w.spawn((
+            Collider3d::sphere(4.),
+            Sensor3d,
+            PhysicsArea3d {
+                gravity_mode: PhysicsAreaOverrideMode::Replace,
+                gravity: Some(Vec3::X * 10.),
+                ..Default::default()
+            },
+        ));
+        let e = w
+            .spawn((BALL, Sensor3d, RigidBody3d::Dynamic, Velocity3d::default()))
+            .id();
+        app.step_fixed(DT).unwrap();
+        assert!(
+            app.world().get::<Velocity3d>(e).unwrap().linear.x > 0.1,
+            "{backend:?}"
+        );
+    }
+}
+
+#[test]
+fn sphere_sweep_across_separate_coplanar_triangles_keeps_face_normal() {
+    for &backend in BACKENDS {
+        let mut app = fixture(backend);
+        let corners = [
+            Vec3::new(-5., 0., -5.),
+            Vec3::new(5., 0., -5.),
+            Vec3::new(5., 0., 5.),
+            Vec3::new(-5., 0., 5.),
+        ];
+        for tri in [[0, 2, 1], [0, 3, 2]] {
+            app.world_mut().unwrap().spawn((
+                RigidBody3d::Static,
+                Collider3d::TriMesh {
+                    vertices: tri.map(|i| corners[i]).into(),
+                    indices: vec![[0, 1, 2]].into(),
+                },
+            ));
+        }
+        app.step_fixed(DT).unwrap();
+        let hit = physics(&app)
+            .sphere_cast(
+                Vec3::new(-1., 0.6, 0.),
+                0.5,
+                Vec3::new(2., -0.2, 0.),
+                Default::default(),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            hit.normal.y > 0.999 && (hit.fraction - 0.5).abs() < 0.005,
+            "{backend:?} {hit:?}"
+        );
+    }
+}
+
+#[test]
+fn solver_bytes_ignore_allocation_order_with_active_and_pending_rebase_contacts() {
+    use nara_app::FixedBytes;
+    use nara_scene::spatial::FloatingOriginSettings3d;
+    for &backend in BACKENDS {
+        let run = |reverse: bool| {
+            let mut app = fixture(backend);
+            let w = app.world_mut().unwrap();
+            let mut entities = Vec::new();
+            for i in 0..3 {
+                let index = if reverse { 2 - i } else { i };
+                let id = match index {
+                    0 => w
+                        .spawn((RigidBody3d::Static, BALL, Transform::from_xyz(128., 0., 0.)))
+                        .id(),
+                    1 => w
+                        .spawn((
+                            RigidBody3d::Dynamic,
+                            BALL,
+                            Transform::from_xyz(128., 0.98, 0.),
+                        ))
+                        .id(),
+                    _ => w
+                        .spawn((
+                            RigidBody3d::Static,
+                            Sensor3d,
+                            BALL,
+                            Transform::from_xyz(0., 1., 0.),
+                            OriginExempt,
+                        ))
+                        .id(),
+                };
+                entities.push(id);
+            }
+            if reverse {
+                entities.reverse();
+            }
+            app.step_fixed(DT).unwrap();
+            assert!(!physics(&app).contacts_with(entities[0]).is_empty());
+            assert!(physics(&app).contacts_with(entities[2]).is_empty());
+            let w = app.world_mut().unwrap();
+            let mut settings = w.resource_mut::<FloatingOriginSettings3d>();
+            settings.rebase_threshold = 64.;
+            settings.grid_snap = 1.;
+            w.spawn((FloatingOrigin3d, Transform::from_xyz(128., 0., 0.)));
+            app.update_with_delta(DT / 4).unwrap();
+            let p = physics(&app);
+            assert!(!p.contacts_with(entities[2]).is_empty(), "{backend:?}");
+            let ordinal = |e| entities.iter().position(|&id| id == e).map(|i| i as u64);
+            let mut out = FixedBytes::new(&ordinal);
+            p.encode_solver_state(&entities, &mut out);
+            out.try_finish().unwrap()
+        };
+        let (a, b) = (run(false), run(true));
+        assert_eq!(a.len(), b.len(), "{backend:?}");
+        assert_eq!(
+            a.iter().zip(&b).position(|(x, y)| x != y),
+            None,
+            "{backend:?}"
+        );
+    }
+}
+
+#[cfg(feature = "rapier")]
+#[test]
+fn oblique_solid_ray_from_surface_uses_outward_normal() {
+    let shape = Collider3d::cuboid_half(Vec3::ONE);
+    let scene = StaticCollisionScene::with_backend(
+        PhysicsBackend::Rapier,
+        [shape_collider(&shape, pose(0.)).unwrap()],
+    )
+    .unwrap();
+    let hit = scene
+        .cast_ray_solid(Vec3::Y, Vec3::new(0.5, -1., 0.), 2., Default::default())
+        .unwrap()
+        .unwrap();
+    assert_eq!(hit.distance, 0.);
+    assert_eq!(hit.normal, Vec3::Y);
 }

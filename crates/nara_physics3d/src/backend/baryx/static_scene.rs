@@ -9,6 +9,38 @@ pub(crate) struct BaryxStaticScene3d {
     total_count: usize,
 }
 
+// None is sticky: one unsupported part invalidates the entire collider.
+#[derive(Default)]
+struct StaticContacts(BTreeMap<StaticColliderId, Option<StaticShapeContact<Vec3>>>);
+
+impl StaticContacts {
+    fn unsupported(&mut self, id: StaticColliderId) {
+        self.0.insert(id, None);
+    }
+    fn record(&mut self, candidate: StaticShapeContact<Vec3>) {
+        self.0
+            .entry(candidate.id)
+            .and_modify(|slot| {
+                if let Some(prior) = slot
+                    && prefer_contact(&candidate, prior)
+                {
+                    *prior = candidate;
+                }
+            })
+            .or_insert(Some(candidate));
+    }
+    fn finish(self) -> StaticShapeContacts<Vec3> {
+        let mut results = StaticShapeContacts::default();
+        for (id, slot) in self.0 {
+            match slot {
+                Some(contact) => results.contacts.push(contact),
+                None => results.unsupported_ids.push(id),
+            }
+        }
+        results
+    }
+}
+
 impl BaryxStaticScene3d {
     pub(crate) fn build(
         colliders: Vec<(StaticColliderId, StaticCollider3d)>,
@@ -169,7 +201,7 @@ impl BaryxStaticScene3d {
         }
         let tf = to_bx_tf3(pose)?;
         let parts = shape.baryx_parts()?;
-        let mut results = StaticShapeContacts::default();
+        let mut results = StaticContacts::default();
         let qf = QueryFilter3d {
             sensor_mode: if filter.include_sensors {
                 SensorMode::Include
@@ -178,7 +210,7 @@ impl BaryxStaticScene3d {
             },
             ..QueryFilter3d::ALL
         };
-        let mut per_id: HashMap<StaticColliderId, StaticShapeContact<Vec3>> = HashMap::new();
+
         for (local_tf, sh) in parts {
             let query_tf = compose_tf3(tf, *local_tf);
             let bounds = sh.world_aabb(query_tf);
@@ -217,7 +249,7 @@ impl BaryxStaticScene3d {
                         continue;
                     };
                     if desc.shape.is_concave() {
-                        results.unsupported_ids.push(id);
+                        results.unsupported(id);
                         continue;
                     }
                     let target_tf = compose_tf3(
@@ -236,7 +268,7 @@ impl BaryxStaticScene3d {
                         SimdMode::Auto,
                         |_, m, _, _| {
                             let Some(normal) = from_bx_vec3(m.normal).try_normalize() else {
-                                results.unsupported_ids.push(id);
+                                results.unsupported(id);
                                 return;
                             };
                             for p in m.points() {
@@ -249,8 +281,11 @@ impl BaryxStaticScene3d {
                                 if !sep.is_finite()
                                     || !witness_target.is_finite()
                                     || !witness_query.is_finite()
-                                    || sep > max_clearance
                                 {
+                                    results.unsupported(id);
+                                    return;
+                                }
+                                if sep > max_clearance {
                                     continue;
                                 }
                                 let candidate = StaticShapeContact::new(
@@ -260,14 +295,7 @@ impl BaryxStaticScene3d {
                                     normal,
                                     sep,
                                 );
-                                per_id
-                                    .entry(id)
-                                    .and_modify(|prior| {
-                                        if prefer_contact(&candidate, prior) {
-                                            *prior = candidate;
-                                        }
-                                    })
-                                    .or_insert(candidate);
+                                results.record(candidate);
                             }
                         },
                     );
@@ -289,7 +317,7 @@ impl BaryxStaticScene3d {
                     continue;
                 };
                 let is_sensor = self.body_sensors.get(&h.body).copied().unwrap_or(false);
-                if !filter.includes(id, is_sensor) || h.separation > max_clearance {
+                if !filter.includes(id, is_sensor) {
                     continue;
                 }
                 let Some(normal) = from_bx_vec3(h.contact_normal).try_normalize().filter(|_| {
@@ -297,9 +325,12 @@ impl BaryxStaticScene3d {
                         && h.witness_query.is_finite()
                         && h.witness_target.is_finite()
                 }) else {
-                    results.unsupported_ids.push(id);
+                    results.unsupported(id);
                     continue;
                 };
+                if h.separation > max_clearance {
+                    continue;
+                }
                 let candidate = StaticShapeContact::new(
                     id,
                     from_bx_vec3(h.witness_target),
@@ -307,21 +338,10 @@ impl BaryxStaticScene3d {
                     normal,
                     h.separation,
                 );
-                per_id
-                    .entry(id)
-                    .and_modify(|prior| {
-                        if prefer_contact(&candidate, prior) {
-                            *prior = candidate;
-                        }
-                    })
-                    .or_insert(candidate);
+                results.record(candidate);
             }
         }
-        results.contacts = per_id.into_values().collect();
-        results.contacts.sort_unstable_by_key(|c| c.id);
-        results.unsupported_ids.sort_unstable();
-        results.unsupported_ids.dedup();
-        Ok(results)
+        Ok(results.finish())
     }
 
     pub(crate) fn overlaps_shape(
@@ -415,4 +435,18 @@ fn prefer_contact(a: &StaticShapeContact<Vec3>, b: &StaticShapeContact<Vec3>) ->
         .total_cmp(&b.surface_clearance)
         .then_with(|| key(a).cmp(&key(b)))
         .is_lt()
+}
+
+#[test]
+fn unsupported_part_poisons_the_entire_static_collider_in_either_order() {
+    let mut contacts = StaticContacts::default();
+    let valid = |id| StaticShapeContact::new(id, Vec3::ZERO, Vec3::Y, Vec3::Y, 1.);
+    contacts.record(valid(1));
+    contacts.unsupported(1);
+    contacts.unsupported(2);
+    contacts.record(valid(2));
+    contacts.record(valid(3));
+    let result = contacts.finish();
+    assert_eq!(result.unsupported_ids, [1, 2]);
+    assert_eq!(result.contacts, [valid(3)]);
 }

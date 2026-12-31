@@ -74,9 +74,12 @@ impl RapierWorld3d {
         out.flag(self.initialized);
         out.floats(self.gravity().to_array());
         nara_physics::encode_active_contacts(&self.active_contacts, out, |v| v.to_array());
-        nara_physics::encode_contact_transitions(&self.pending_rebase_contacts, out, |v| {
-            v.to_array()
-        });
+        let transitions: Vec<_> = self
+            .pending_rebase_contacts
+            .iter()
+            .map(|&(pair, started)| (pair.ordered_by(|e| out.order(e)), started))
+            .collect();
+        nara_physics::encode_contact_transitions(&transitions, out, |v| v.to_array());
         for e in entities {
             out.option(self.vehicle_supports.get(e), |o, s| s.encode(o));
         }
@@ -165,34 +168,69 @@ impl RapierWorld3d {
             .native
             .narrow_phase
             .contact_pairs()
-            .map(|p| ((id(p.collider1), id(p.collider2)), p))
+            .filter_map(|p| {
+                let (a, b) = (id(p.collider1), id(p.collider2));
+                (a != u64::MAX && b != u64::MAX).then_some(((a.min(b), a.max(b)), a > b, p))
+            })
             .collect();
         pairs.sort_unstable_by_key(|p| p.0);
         out.len_prefix(pairs.len());
-        for ((a, b), pair) in pairs {
+        for ((a, b), flip, pair) in pairs {
             out.u64(a);
             out.u64(b);
-            for manifolds in [pair.manifolds(), pair.solver_manifolds()] {
-                out.len_prefix(manifolds.len());
-                for m in manifolds {
-                    out.u64(m.subshape1.into());
-                    out.u64(m.subshape2.into());
-                    out.floats(m.data.normal.to_array());
-                    out.len_prefix(m.points.len());
-                    for p in &m.points {
-                        out.floats(p.local_p1.to_array());
-                        out.floats(p.local_p2.to_array());
-                        out.floats([p.dist, p.data.impulse, p.data.warmstart_impulse]);
-                        out.floats(p.data.tangent_impulse.iter().copied());
-                        out.floats(p.data.warmstart_tangent_impulse.iter().copied());
-                        out.floats(p.data.solver_dp1.to_array());
-                        out.floats(p.data.solver_dp2.to_array());
-                        out.f32(p.data.warmstart_twist_impulse);
-                        out.floats(p.data.warmstart_tangent_world.to_array());
-                    }
-                }
-            }
+            encode_manifolds(out, pair.manifolds(), flip);
+            encode_manifolds(out, pair.solver_manifolds(), flip);
         }
+    }
+}
+
+fn encode_manifolds(
+    out: &mut FixedBytes<'_>,
+    manifolds: &[rapier3d::geometry::ContactManifold],
+    flip: bool,
+) {
+    // Include every field in the sort key, including warm starts for coincident points.
+    let mut encoded = Vec::with_capacity(manifolds.len());
+    let sign = if flip { -1.0 } else { 1.0 };
+    for m in manifolds {
+        encoded.push(out.entry_bytes(|out| {
+            let parts = if flip {
+                [m.subshape2, m.subshape1]
+            } else {
+                [m.subshape1, m.subshape2]
+            };
+            for part in parts {
+                out.u64(part.into());
+            }
+            out.floats((m.data.normal * sign).to_array());
+            let mut points = Vec::with_capacity(m.points.len());
+            for p in &m.points {
+                points.push(out.entry_bytes(|out| {
+                    let endpoints = |a: Vector, b: Vector| if flip { [b, a] } else { [a, b] };
+                    for v in endpoints(p.local_p1, p.local_p2) {
+                        out.floats(v.to_array());
+                    }
+                    out.floats([p.dist, p.data.impulse, p.data.warmstart_impulse]);
+                    out.floats(p.data.tangent_impulse.iter().copied());
+                    out.floats(p.data.warmstart_tangent_impulse.iter().copied());
+                    for v in endpoints(p.data.solver_dp1, p.data.solver_dp2) {
+                        out.floats(v.to_array());
+                    }
+                    out.f32(p.data.warmstart_twist_impulse);
+                    out.floats((p.data.warmstart_tangent_world * sign).to_array());
+                }));
+            }
+            points.sort_unstable();
+            out.len_prefix(points.len());
+            for point in points {
+                out.bytes(&point);
+            }
+        }));
+    }
+    encoded.sort_unstable();
+    out.len_prefix(encoded.len());
+    for manifold in encoded {
+        out.bytes(&manifold);
     }
 }
 pub(crate) fn encode_pose(out: &mut FixedBytes<'_>, value: PhysicsPose3d) {

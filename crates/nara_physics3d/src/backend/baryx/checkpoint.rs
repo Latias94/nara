@@ -174,9 +174,13 @@ impl BaryxWorld3d {
         out.f32(self.state.last_step_dt);
 
         nara_physics::encode_pending_pushes(&self.state.pending_pushes, out, |v| v.to_array());
-        nara_physics::encode_contact_transitions(&self.state.pending_rebase_contacts, out, |v| {
-            v.to_array()
-        });
+        let transitions: Vec<_> = self
+            .state
+            .pending_rebase_contacts
+            .iter()
+            .map(|&(pair, started)| (pair.ordered_by(|e| out.order(e)), started))
+            .collect();
+        nara_physics::encode_contact_transitions(&transitions, out, |v| v.to_array());
         // The network v1 envelope already writes contacts before the pending wakes.
         if include_native {
             nara_physics::encode_active_contacts(&self.state.active_contacts, out, |v| {
@@ -416,6 +420,14 @@ impl BaryxWorld3d {
                 let ka = (oa, self.shape_part_index(ea, pair.shapes[0]));
                 let kb = (ob, self.shape_part_index(eb, pair.shapes[1]));
                 let flip = ka > kb;
+                // Direct sphere/capsule pairs use symmetric sweep features. Baryx
+                // generates them in either order without a reference-face flip bit.
+                let symmetric_sweeps = flip
+                    && pair.shapes.iter().all(|&id| {
+                        self.storage.world().shape(id).is_some_and(|s| {
+                            matches!(s.shape, Shape3d::Sphere(_) | Shape3d::Capsule(_))
+                        })
+                    });
                 let key = if flip { (kb, ka) } else { (ka, kb) };
                 let point_key = |p: &([f32; 3], [f32; 3], u32, f32)| {
                     (
@@ -436,6 +448,9 @@ impl BaryxWorld3d {
                             for i in 0..w.count.min(4) {
                                 w.anchors[i].swap(0, 1);
                                 let fid = w.ids[i];
+                                if symmetric_sweeps {
+                                    continue;
+                                }
                                 if ((fid >> 16) & 0xff) == 2 {
                                     let a = ((fid >> 8) & 0xff) ^ 0x80;
                                     let b = (fid & 0xff) ^ 0x80;

@@ -85,7 +85,7 @@ impl BaryxWorld3d {
     ) {
         let dyn_filter = QueryFilter3d {
             body_types: 1 << (BodyType::Dynamic as u8),
-            sensor_mode: SensorMode::Exclude,
+            sensor_mode: SensorMode::Include,
             ..QueryFilter3d::ALL
         };
         let mut query = std::mem::take(&mut self.scratch.overlaps);

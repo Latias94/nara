@@ -447,13 +447,10 @@ impl RapierStaticScene3d {
     ) -> Result<StaticRayHit<Vec3>, CollisionError> {
         let id = self.ids[&handle];
         let point = ray.point_at(hit.time_of_impact);
-        let normal = if solid && hit.time_of_impact == 0.0 {
-            Some(-ray.dir)
-        } else {
-            surface_normal(collider, ray, hit)
-        }
-        .filter(|_| point.is_finite())
-        .ok_or(CollisionError::InvalidRayHit(id))?;
+        let normal = surface_normal(collider, ray, hit)
+            .or_else(|| (solid && hit.time_of_impact == 0.0).then_some(-ray.dir))
+            .filter(|_| point.is_finite())
+            .ok_or(CollisionError::InvalidRayHit(id))?;
         Ok(StaticRayHit {
             id,
             distance: hit.time_of_impact + 0.0,

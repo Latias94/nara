@@ -71,7 +71,7 @@ pub(crate) struct BackendPair<R, B> {
     #[cfg(feature = "rapier")]
     pub(crate) rapier: R,
     #[cfg(all(feature = "baryx", feature = "rapier"))]
-    baryx: std::sync::OnceLock<Result<B, PhysicsError3d>>,
+    baryx: std::sync::Arc<std::sync::OnceLock<Result<B, PhysicsError3d>>>,
     #[cfg(not(feature = "rapier"))]
     pub(crate) baryx: B,
     marker: std::marker::PhantomData<(R, B)>,
@@ -87,7 +87,7 @@ impl<R, B> BackendPair<R, B> {
             #[cfg(not(feature = "rapier"))]
             baryx,
             #[cfg(all(feature = "baryx", feature = "rapier"))]
-            baryx: std::sync::OnceLock::new(),
+            baryx: Default::default(),
             marker: std::marker::PhantomData,
         }
     }

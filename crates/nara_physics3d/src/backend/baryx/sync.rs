@@ -159,6 +159,7 @@ impl BaryxWorld3d {
     }
 
     pub(super) fn clear_body_activity(&mut self, e: Entity) {
+        self.state.awake_dynamic.retain(|&entity| entity != e);
         self.state.compound_bounds.remove(&e);
         self.state.persistent_loads.remove(&e);
         self.retire_vehicle_supports(e);

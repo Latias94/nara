@@ -376,6 +376,35 @@ impl BaryxWorld3d {
         let qf = self.query_filter(filter, &mut excluded);
         let bx_pt = to_bx_vec3(point);
         let mut best: Option<PointProjection3d> = None;
+        let mut consider = |entity, shape: &Shape3d, world_tf, radius: Option<f32>| {
+            // Convex projections bound distance to the surface, even inside.
+            let (projected, distance, is_inside) = if solid
+                && point_in_shape_3d(shape, world_tf, bx_pt)
+            {
+                (point, 0.0, true)
+            } else {
+                let search_r = radius.unwrap_or_else(|| {
+                    best.map_or(f32::MAX, |b| b.distance.next_up().min(f32::MAX))
+                });
+                let h = project_point_bounded_3d(shape, world_tf, bx_pt, search_r, SimdMode::Auto);
+                if !h.distance.is_finite() {
+                    return;
+                }
+                let p = from_bx_vec3(h.point);
+                (p, point.distance(p), h.inside)
+            };
+            if best.is_none_or(|prev| {
+                self.compare_hits(prev.distance, prev.entity, distance, entity)
+                    .is_gt()
+            }) {
+                best = Some(PointProjection3d {
+                    entity,
+                    point: projected,
+                    distance,
+                    is_inside,
+                });
+            }
+        };
         if let Some(first) = self
             .storage
             .world()
@@ -418,71 +447,14 @@ impl BaryxWorld3d {
                     q: body_pose.q,
                 };
                 let world_tf = compose_tf3(body_tf, desc.local_transform);
-                let h = project_point_bounded_3d(
-                    &desc.shape,
-                    world_tf,
-                    bx_pt,
-                    search_r,
-                    SimdMode::Auto,
-                );
-                if !h.distance.is_finite() {
-                    continue;
-                }
-                let (projected, distance) = if solid && h.inside {
-                    (point, 0.0)
-                } else {
-                    let p = from_bx_vec3(h.point);
-                    (p, point.distance(p))
-                };
-                let cand = PointProjection3d {
-                    entity,
-                    point: projected,
-                    distance,
-                    is_inside: h.inside,
-                };
-                best = Some(match best {
-                    Some(prev)
-                        if !self
-                            .compare_hits(prev.distance, prev.entity, cand.distance, cand.entity)
-                            .is_gt() =>
-                    {
-                        prev
-                    }
-                    _ => cand,
-                });
+                consider(entity, &desc.shape, world_tf, Some(search_r));
             }
         }
         self.visit_zero_mask_shapes(
             filter,
             |_| true,
             |entity, shape, world_tf, _| {
-                let search_r = best.map_or(f32::MAX, |b| b.distance.next_up().min(f32::MAX));
-                let h = project_point_bounded_3d(shape, world_tf, bx_pt, search_r, SimdMode::Auto);
-                if !h.distance.is_finite() {
-                    return;
-                }
-                let (projected, distance) = if solid && h.inside {
-                    (point, 0.0)
-                } else {
-                    let p = from_bx_vec3(h.point);
-                    (p, point.distance(p))
-                };
-                let cand = PointProjection3d {
-                    entity,
-                    point: projected,
-                    distance,
-                    is_inside: h.inside,
-                };
-                best = Some(match best {
-                    Some(prev)
-                        if !self
-                            .compare_hits(prev.distance, prev.entity, cand.distance, cand.entity)
-                            .is_gt() =>
-                    {
-                        prev
-                    }
-                    _ => cand,
-                });
+                consider(entity, shape, world_tf, None);
             },
         );
         Ok(best)
@@ -623,12 +595,11 @@ impl BaryxWorld3d {
                 }
             };
             accept_native(winner);
-            // Recheck tied parts through the native edge-removal pass before ranking.
-            for (sid, fraction) in raw_parts {
-                if sid == winner.shape || fraction > winner.fraction {
-                    continue;
-                }
-                if let Some(hit) = self
+            // Only peel off tied winners. Leave unrelated neighbours in the welder.
+            raw_parts.remove(&winner.shape);
+            raw_parts.retain(|_, fraction| *fraction >= winner.fraction);
+            while raw_parts.values().any(|&f| f == winner.fraction) {
+                let Some(hit) = self
                     .storage
                     .world()
                     .cast_shape_with_scratch(
@@ -637,12 +608,17 @@ impl BaryxWorld3d {
                         bx_disp,
                         qf,
                         &mut scratch,
-                        |h| h.shape == sid && accept(h.status, h.contact_normal),
+                        |h| raw_parts.contains_key(&h.shape) && accept(h.status, h.contact_normal),
                     )
                     .map_err(|_| PhysicsError3d::QueryUnavailable)?
-                {
-                    accept_native(hit);
+                else {
+                    break;
+                };
+                if hit.fraction != winner.fraction {
+                    break;
                 }
+                raw_parts.remove(&hit.shape);
+                accept_native(hit);
             }
         }
         self.visit_zero_mask_shapes(filter, include, |entity, target, world_tf, part| {

@@ -12,9 +12,9 @@ use crate::{
 };
 use crate::{ExternalImpulseAtPoint3d, Teleport3d};
 
-const STEP: Duration = Duration::from_nanos(16_666_667);
+pub(super) const STEP: Duration = Duration::from_nanos(16_666_667);
 
-fn baryx_app() -> App {
+pub(super) fn baryx_app() -> App {
     let mut app = App::new();
     app.add_plugins((SpatialPlugin, Physics3dPlugin::baryx()))
         .unwrap();
@@ -30,7 +30,7 @@ fn baryx_ref(physics: &PhysicsWorld3d) -> &BaryxWorld3d {
     }
 }
 
-fn baryx_mut(physics: &mut PhysicsWorld3d) -> &mut BaryxWorld3d {
+pub(super) fn baryx_mut(physics: &mut PhysicsWorld3d) -> &mut BaryxWorld3d {
     match &mut physics.inner {
         crate::backend::WorldInner3d::Baryx(baryx) => baryx,
         #[cfg(feature = "rapier")]
@@ -1246,4 +1246,93 @@ fn pending_contact_order_preserves_same_pair_chronology() {
     let before = solver_bytes(&backend, &[a, b]);
     backend.state.pending_wakes.push(b);
     assert_ne!(before, solver_bytes(&backend, &[a, b]));
+}
+
+#[test]
+fn retire_and_wake_in_one_tick_refreshes_same_size_awake_set() {
+    let mut app = baryx_app();
+    let w = app.world_mut().unwrap();
+    let [a, b] = [0., 4.].map(|x| {
+        w.spawn((
+            RigidBody3d::Dynamic,
+            Collider3d::sphere(0.5),
+            Transform::from_xyz(x, 0., 0.),
+            Velocity3d::default(),
+        ))
+        .id()
+    });
+    app.step_fixed(STEP).unwrap();
+    let w = app.world_mut().unwrap();
+    let mut physics = w.resource_mut::<PhysicsWorld3d>();
+    let world = baryx_mut(&mut physics);
+    let id = world.state.bodies[&b].body_id;
+    world
+        .storage
+        .world_mut()
+        .set_body_sleeping(id, true)
+        .unwrap();
+    app.step_fixed(STEP).unwrap();
+    let w = app.world_mut().unwrap();
+    w.despawn(a);
+    let mut physics = w.resource_mut::<PhysicsWorld3d>();
+    let world = baryx_mut(&mut physics);
+    assert_eq!(world.state.awake_dynamic, [a]);
+    world
+        .storage
+        .world_mut()
+        .set_body_sleeping(id, false)
+        .unwrap();
+    let entry = world.state.bodies.get_mut(&b).unwrap();
+    entry.applied_damping = (1., 1.);
+    entry.applied_gravity_scale = 0.;
+    app.step_fixed(STEP).unwrap();
+    let world = baryx_ref(app.world().resource());
+    assert_eq!(world.state.awake_dynamic, [b]);
+    assert!(world.scratch.pre_step_awake.contains(&id));
+    let entry = &world.state.bodies[&b];
+    assert_eq!(entry.applied_damping, (0., 0.));
+    assert_eq!(entry.applied_gravity_scale, entry.gravity_scale);
+    assert!(app.world().get::<Velocity3d>(b).unwrap().linear.y < 0.);
+}
+
+#[cfg(feature = "rapier")]
+#[test]
+fn clones_share_lazily_built_geometry() {
+    let shape = PreparedShape3d::new(&Collider3d::sphere(1.)).unwrap();
+    let copy = shape.clone();
+    assert!(std::ptr::eq(
+        shape.inner.baryx_shape().unwrap(),
+        copy.inner.baryx_shape().unwrap()
+    ));
+}
+
+#[test]
+fn finite_motor_parameters_cannot_overflow_native_drive() {
+    let mut app = baryx_app();
+    let w = app.world_mut().unwrap();
+    let a = w.spawn((RigidBody3d::Static, Transform::IDENTITY)).id();
+    let b = w
+        .spawn((
+            RigidBody3d::Dynamic,
+            Collider3d::sphere(0.5),
+            Transform::IDENTITY,
+        ))
+        .id();
+    let joint = w
+        .spawn((
+            Joint3d::new(a, b, JointKind3d::Prismatic { limits: None }),
+            JointMotor3d {
+                target_pos: f32::MAX,
+                target_vel: 0.,
+                stiffness: 2.,
+                damping: 1.,
+                max_force: 1.,
+            },
+        ))
+        .id();
+    app.step_fixed(STEP).unwrap();
+    assert_eq!(
+        app.world().resource::<PhysicsWorld3d>().joint_error(joint),
+        Some(PhysicsError3d::InvalidJoint)
+    );
 }

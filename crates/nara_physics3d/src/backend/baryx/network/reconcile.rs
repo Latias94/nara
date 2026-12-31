@@ -122,6 +122,12 @@ impl PhysicsWorld3d {
         pose.write_transform(&mut transform);
         entry.transform_written = Some(transform.last_changed());
         entry.was_awake = w.is_body_awake(id) == Some(true);
+        if entry.motion == RigidBodyMode::Dynamic {
+            b.state.awake_dynamic.retain(|&other| other != e);
+            if entry.was_awake {
+                b.state.awake_dynamic.push(e);
+            }
+        }
         if let Some(mut v) = ecs.get_mut::<Velocity3d>(e) {
             v.linear = from_bx_vec3(lin);
             v.angular = from_bx_vec3(ang);

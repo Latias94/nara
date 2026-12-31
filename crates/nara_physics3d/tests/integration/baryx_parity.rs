@@ -3001,3 +3001,50 @@ fn baryx_3d_debug_draw_honors_custom_colors_and_heightfield_budget() {
     let expected_rgba = [custom_sensor.r, custom_sensor.g, custom_sensor.b, 1.0];
     assert!(draw.lines().iter().all(|l| l.color == expected_rgba));
 }
+
+#[test]
+fn separated_high_speed_bounce_preserves_impact_and_force_direction() {
+    let mut app = baryx_app();
+    let w = app.world_mut().unwrap();
+    let elastic = PhysicsMaterial::new(0., 1.);
+    let floor = w
+        .spawn((
+            RigidBody3d::Static,
+            Collider3d::cuboid_half(Vec3::new(5., 0.5, 5.)),
+            Transform::from_xyz(0., -0.5, 0.),
+            elastic,
+        ))
+        .id();
+    let ball = w
+        .spawn((
+            RigidBody3d::Dynamic,
+            Collider3d::sphere(0.5),
+            Transform::from_xyz(2., 0.51, 0.),
+            elastic,
+            Velocity3d {
+                linear: Vec3::NEG_Y * 60.,
+                ..Default::default()
+            },
+        ))
+        .id();
+    app.step_fixed(STEP).unwrap();
+    let w = app.world_mut().unwrap();
+    let p = w.resource::<PhysicsWorld3d>();
+    assert!(p.body_pose(ball).unwrap().translation.y > 0.6);
+    assert!(w.get::<Velocity3d>(ball).unwrap().linear.y > 0.);
+    let impact = w
+        .resource_mut::<Messages<ImpactEvent3d>>()
+        .drain()
+        .next()
+        .unwrap();
+    let force = w
+        .resource_mut::<Messages<ContactForceEvent3d>>()
+        .drain()
+        .next()
+        .unwrap();
+    let direction = if impact.a == floor { Vec3::Y } else { -Vec3::Y };
+    assert!(impact.total_normal_impulse > 0. && impact.normal.dot(direction) > 0.99);
+    assert!(!impact.tangent_impulse_is_accumulated);
+    assert!(force.total_force_magnitude > 0. && force.total_force.dot(direction) > 0.);
+    assert!(force.max_force_direction.dot(direction) > 0.99);
+}

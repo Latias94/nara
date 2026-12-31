@@ -41,7 +41,7 @@ impl BaryxWorld3d {
         rot_b: BxQuat,
         m: JointMotor3d,
         angle: &mut f32,
-    ) -> JointDrive3d {
+    ) -> Result<JointDrive3d, PhysicsError3d> {
         let pa_tf = self
             .storage
             .world()
@@ -66,7 +66,7 @@ impl BaryxWorld3d {
         let qb = from_bx_quat(pb_tf.q) * from_bx_quat(rot_b);
         let axis = qa * Vec3::X;
 
-        match spec.kind {
+        let drive = match spec.kind {
             JointKind3d::Revolute { .. } => {
                 let current_vel = (from_bx_vec3(ang_b) - from_bx_vec3(ang_a)).dot(axis);
                 // Quaternions represent a principal angle. Unwrap the measurement
@@ -135,7 +135,11 @@ impl BaryxWorld3d {
                 speed: m.target_vel,
                 max_effort: m.max_force,
             },
+        };
+        if !drive.speed.is_finite() || !nonnegative_finite(drive.max_effort) {
+            return Err(PhysicsError3d::InvalidJoint);
         }
+        Ok(drive)
     }
 
     pub(super) fn synchronize_joints(&mut self, joints: &JointInputs) {
@@ -226,7 +230,7 @@ impl BaryxWorld3d {
                         )
                         && let Some(desc) = self.storage.world().joint_desc(entry.joint_id).copied()
                     {
-                        let drive = self.compute_axis_motor_drive(
+                        let Ok(drive) = self.compute_axis_motor_drive(
                             joint,
                             desc.body_a,
                             desc.body_b,
@@ -236,7 +240,12 @@ impl BaryxWorld3d {
                             desc.frame.local_rot_b,
                             m,
                             &mut angle,
-                        );
+                        ) else {
+                            self.state
+                                .joint_errors
+                                .insert(owner, PhysicsError3d::InvalidJoint);
+                            continue;
+                        };
                         let current_drive = match desc.kind {
                             BxJointKind3d::Revolute(_, d) | BxJointKind3d::Prismatic(_, d) => d,
                             _ => None,
@@ -406,11 +415,13 @@ impl BaryxWorld3d {
                     }
                     None => None,
                 };
-                let drive = motor.map(|m| {
-                    self.compute_axis_motor_drive(
-                        spec, body_a, body_b, anchor_a, rot_a, anchor_b, rot_b, m, &mut angle,
-                    )
-                });
+                let drive = motor
+                    .map(|m| {
+                        self.compute_axis_motor_drive(
+                            spec, body_a, body_b, anchor_a, rot_a, anchor_b, rot_b, m, &mut angle,
+                        )
+                    })
+                    .transpose()?;
                 BxJointKind3d::Revolute(lim, drive)
             }
             JointKind3d::Prismatic { limits } => {
@@ -423,11 +434,13 @@ impl BaryxWorld3d {
                     }
                     None => None,
                 };
-                let drive = motor.map(|m| {
-                    self.compute_axis_motor_drive(
-                        spec, body_a, body_b, anchor_a, rot_a, anchor_b, rot_b, m, &mut angle,
-                    )
-                });
+                let drive = motor
+                    .map(|m| {
+                        self.compute_axis_motor_drive(
+                            spec, body_a, body_b, anchor_a, rot_a, anchor_b, rot_b, m, &mut angle,
+                        )
+                    })
+                    .transpose()?;
                 BxJointKind3d::Prismatic(lim, drive)
             }
             JointKind3d::Spring {

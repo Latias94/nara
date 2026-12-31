@@ -148,7 +148,7 @@ impl BaryxWorld3d {
             if let Err(err) = result {
                 self.failure.get_or_insert(err);
             }
-            self.finish_rebase(backup);
+            self.finish_step(backup);
             if let Some(err) = self.failure {
                 return Err(err);
             }
@@ -202,21 +202,34 @@ impl BaryxWorld3d {
     ) {
         let order = self.rebase_order();
         let shift = crate::simulation::OriginShift { event, rebased };
-        for &entity in &order {
-            let Some(entry) = self.state.bodies.get_mut(&entity) else {
-                continue;
-            };
+        let residuals = &mut self.state.posture_residuals;
+        let mut translate_entry = |entity, entry: &mut BaryxBodyEntry| {
             let translate = shift.body(
                 entity,
                 roots,
                 inputs,
                 &mut entry.pose,
-                self.state.posture_residuals.get_mut(&entity),
+                residuals.get_mut(&entity),
                 entry.parented_position.as_mut(),
             );
             if let Some(target) = entry.pending_kinematic_target.as_mut() {
                 target.translation = translate(target.translation);
             }
+            translate
+        };
+        #[cfg(feature = "reelback")]
+        for (&entity, entry) in &mut self.network.parked {
+            let previous = entry.pose.current.translation;
+            let translate = translate_entry(entity, entry);
+            if entry.parented_position.is_none() {
+                entry.pose.current.translation = translate(previous);
+            }
+        }
+        for &entity in &order {
+            let Some(entry) = self.state.bodies.get_mut(&entity) else {
+                continue;
+            };
+            let translate = translate_entry(entity, entry);
             if let Some(&(old_pose, _)) = pre_poses.get(&entity) {
                 let desired_p = to_bx_vec3(translate(from_bx_vec3(old_pose.p)));
                 let current_pose = self.storage.world().body_transform(entry.body_id);

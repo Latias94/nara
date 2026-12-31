@@ -263,9 +263,24 @@ impl BaryxWorld3d {
             self.state.last_step_dt = dt;
             let ordered = &mut self.scratch.ordered_dynamic;
             let bodies = &self.state.bodies;
-            if dt_changed
-                || self.state.awake_dynamic.len() != self.storage.world().awake_dynamic_body_count()
+            // An external wake and sleep can cancel in the native count. Verify
+            // membership too, keeping the steady-state cost proportional to awake bodies.
+            let world = self.storage.world();
+            let awake = |e: &Entity| {
+                bodies.get(e).is_some_and(|b| {
+                    b.motion == RigidBodyMode::Dynamic
+                        && world.is_body_awake(b.body_id) == Some(true)
+                })
+            };
+            if self.state.awake_dynamic.len() != world.awake_dynamic_body_count()
+                || !self.state.awake_dynamic.iter().all(awake)
             {
+                self.state.writeback.append(&mut self.state.awake_dynamic);
+                self.state
+                    .awake_dynamic
+                    .extend(bodies.keys().copied().filter(awake));
+            }
+            if dt_changed {
                 ordered.extend(bodies.keys().copied());
             } else {
                 ordered.extend_from_slice(&self.state.awake_dynamic);
@@ -371,6 +386,20 @@ impl BaryxWorld3d {
                     .unwrap_or(false)
                     .then_some(id)
             }));
+        // Pending support wakes and vehicle wrenches may wake an entire island
+        // after damping sync. Every collected ID is live and awake, so equality
+        // of the set size now proves completeness.
+        let world = self.storage.world();
+        if self.scratch.pre_step_awake.len() != world.awake_dynamic_body_count() {
+            for (&e, b) in &self.state.bodies {
+                if b.motion == RigidBodyMode::Dynamic
+                    && world.is_body_awake(b.body_id) == Some(true)
+                    && self.scratch.pre_step_awake.insert(b.body_id)
+                {
+                    self.state.writeback.push(e);
+                }
+            }
+        }
         if dt > 0.0 && dt.is_finite() {
             match &mut self.storage {
                 BaryxStorage::Standalone(w) => {
