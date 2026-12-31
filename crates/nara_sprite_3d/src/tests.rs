@@ -297,3 +297,68 @@ fn simulation_shares_resident_atlas_across_entities_and_frames() {
         }
     }
 }
+
+#[test]
+fn sheared_parent_preserves_directional_facing_and_explicit_override() {
+    let parent = Transform::from_scale(Vec3::new(4., 1., 0.5));
+    let child = Transform::from_rotation_y(0.8);
+    let global = GlobalTransform::from_affine(parent.affine() * child.affine());
+    assert!(global.to_transform().is_none());
+    let mut directions = Sprite3dDirectionalSet::default();
+    assert_eq!(directions.resolve_for_view(&global, Vec3::X).index, 0);
+    directions.logical_facing = Vec3::Z;
+    assert_eq!(directions.resolve_for_view(&global, Vec3::X).index, 1);
+}
+
+#[test]
+fn local_pick_api_retains_subpixel_offset_and_mirrored_uv() {
+    let sprite = sprite().with_size(Vec2::new(1., 0.08));
+    let local = Transform::from_scale(Vec3::new(-1., 1., 1.));
+    let parent = Transform::from_rotation_y(0.6);
+    let mut affine = parent.affine() * local.affine();
+    affine.translation.y = 1048576.;
+    let global = GlobalTransform::from_affine(affine);
+    let pick = sprite
+        .pick_quad_with_local(
+            nara_ecs::Entity::PLACEHOLDER,
+            &global,
+            Some(&local),
+            sprite.render_layers,
+            None,
+        )
+        .unwrap();
+    assert!(pick.quad.flip_x);
+    assert_eq!(pick.pose.local_center_offset.y, 0.04);
+    let ray = nara_core::Ray3d::new(global.translation() + global.back(), -global.back()).unwrap();
+    let hit = pick.intersect_ray(ray, 2.).unwrap();
+    assert!(hit.uv.abs_diff_eq(Vec2::new(0.5, 1.), 1e-5));
+}
+
+#[test]
+fn simulation_without_asset_plugin_hydrates_and_releases_only_owned_sprites() {
+    let mut app = App::new();
+    app.add_plugins((SpatialPlugin, Sprite3dSimulationPlugin))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let [owned, replaced] = std::array::from_fn(|_| {
+        world
+            .spawn((Sprite3dSource::default(), Transform::IDENTITY))
+            .id()
+    });
+    app.update_with_delta(std::time::Duration::ZERO).unwrap();
+    let world = app.world_mut().unwrap();
+    assert!(!world.contains_resource::<nara_asset::AssetServer>());
+    assert!(world.get::<Sprite3d>(owned).is_some());
+    world
+        .entity_mut(replaced)
+        .insert(sprite().with_sort_order(42.));
+    for id in [owned, replaced] {
+        world.entity_mut(id).remove::<Sprite3dSource>();
+    }
+    app.update_with_delta(std::time::Duration::ZERO).unwrap();
+    assert!(app.world().get::<Sprite3d>(owned).is_none());
+    assert_eq!(
+        app.world().get::<Sprite3d>(replaced).unwrap().sort_order,
+        42.
+    );
+}

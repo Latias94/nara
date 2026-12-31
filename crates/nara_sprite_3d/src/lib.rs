@@ -29,6 +29,8 @@ mod shader {
 
 #[cfg(feature = "runtime")]
 mod authored;
+#[cfg(any(feature = "runtime", test))]
+mod basis;
 #[cfg(feature = "runtime")]
 mod components;
 #[cfg(feature = "runtime")]
@@ -42,7 +44,9 @@ mod simulation;
 #[cfg(feature = "runtime")]
 pub use components::*;
 #[cfg(feature = "runtime")]
-pub use simulation::{SPRITE_3D_SIMULATION_PLUGIN_ID, Sprite3dSimulationPlugin};
+pub use simulation::{
+    ResolvedSprite3dPick, SPRITE_3D_SIMULATION_PLUGIN_ID, Sprite3dSimulationPlugin,
+};
 #[cfg(feature = "wgpu")]
 mod gpu;
 #[cfg(feature = "wgpu")]

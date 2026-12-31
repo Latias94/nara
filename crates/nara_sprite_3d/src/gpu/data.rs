@@ -14,7 +14,6 @@ pub(super) struct Uniform {
     current: Matrix,
     previous: Matrix,
     normal_view: Matrix,
-    origin: V,
     eye: V,
     forward: V,
     prev_depth_axis: V,
@@ -48,7 +47,6 @@ impl Uniform {
                 .unwrap_or(view.raster_relative_world_to_clip)
                 .to_cols_array_2d(),
             previous: view.temporal.prev_relative_world_to_clip.to_cols_array_2d(),
-            origin: v(origin),
             eye: view.eye.to_array(),
             forward: v(view.forward),
             prev_depth_axis: v(view.temporal.prev_forward),
@@ -82,7 +80,26 @@ impl Uniform {
             u.cloud_bounds = mask.uniform();
             u.cloud_light = v(-mask.light_direction);
         }
+        u.rebase(origin);
         u
+    }
+    // Keep every lighting lookup in the same coordinates as the raster vertices.
+    fn rebase(&mut self, origin: Vec3) {
+        let origin = origin.as_dvec3();
+        for i in 0..3 {
+            self.eye[i] = (f64::from(self.eye[i]) - origin[i]) as f32;
+            self.fog[4][i] = (f64::from(self.fog[4][i]) - origin[i]) as f32;
+        }
+        self.fog[1][0] = (f64::from(self.fog[1][0]) - origin.y) as f32;
+        self.cloud_bounds[0] = (f64::from(self.cloud_bounds[0]) - origin.x) as f32;
+        self.cloud_bounds[1] = (f64::from(self.cloud_bounds[1]) - origin.z) as f32;
+        let point = origin.extend(1.);
+        let depth = nara_core::Vec4::from_array(self.depth_axis).as_dvec4();
+        self.depth_axis[3] = depth.dot(point) as f32;
+        for matrix in &mut self.matrices {
+            let projection = Mat4::from_cols_array_2d(matrix).as_dmat4();
+            matrix[3] = (projection * point).as_vec4().to_array();
+        }
     }
 }
 fn v(p: Vec3) -> V {
@@ -105,7 +122,7 @@ pub(super) struct SpriteInstanceGpu {
     old_right: V,
     old_up: V,
     region: V,
-    trim_flip: V,
+    logical_size_flip: V,
     tint: V,
     outline: V,
     rim: V,
@@ -114,6 +131,18 @@ pub(super) struct SpriteInstanceGpu {
     flags: V,
     silhouette: V,
     gap_width: V,
+}
+
+impl SpriteInstanceGpu {
+    pub fn silhouette_enabled(&self) -> bool {
+        self.silhouette[3] > 0. && self.gap_width[1] > 0.
+    }
+    fn checked(self) -> Option<Self> {
+        bytemuck::cast_slice::<_, f32>(std::slice::from_ref(&self))
+            .iter()
+            .all(|v| v.is_finite())
+            .then_some(self)
+    }
 }
 
 pub(super) struct Item {
@@ -139,39 +168,55 @@ impl Item {
     pub fn pose(&self) -> Pose {
         self.pose
     }
-    pub fn radius(&self) -> f32 {
-        let scale = self.scale.abs();
+    pub fn shadow_bounds(&self) -> Option<Aabb3d> {
+        // A rejected proxy must not expand the cascade fit for valid casters.
+        let center = self.transform.translation();
         let size = match self.sprite.shadow_policy {
+            Sprite3dShadowPolicy::None => return None,
             Sprite3dShadowPolicy::ShadowProxy { size, y_offset } => {
-                size.abs() + Vec2::Y * y_offset.abs()
+                self.shadow(center, Vec3::Z.extend(0.))?
+                    .checked_center(center)?;
+                size.as_dvec2().abs() + Vec2::Y.as_dvec2() * f64::from(y_offset).abs()
             }
-            _ => self.offset.abs() + self.extent.abs() * 0.5,
+            _ => self.offset.as_dvec2().abs() + self.extent.as_dvec2().abs() * 0.5,
         };
-        (scale * size).element_sum()
+        let radius = self.scale.as_dvec2().abs().dot(size) as f32;
+        Aabb3d::from_center_half_extents(center, Vec3::splat(radius))
     }
-    fn shadow(&self, toward: Vec3) -> Option<Pose> {
+    fn shadow(&self, origin: Vec3, light: nara_core::Vec4) -> Option<Pose> {
+        if !light.is_finite() {
+            return None;
+        }
+        let anchor = self.transform.translation();
+        let toward = light.truncate().as_dvec3()
+            - (anchor.as_dvec3() - origin.as_dvec3()) * f64::from(light.w);
         let scale = self.scale;
-        let right = Vec3::Y.cross(toward).try_normalize().unwrap_or(Vec3::X) * scale.x.abs();
+        let right = Vec3::Y
+            .as_dvec3()
+            .cross(toward)
+            .try_normalize()
+            .map_or(Vec3::X, |dir| dir.as_vec3())
+            * scale.x.abs();
         let up = Vec3::Y * scale.y.abs();
-        let (x, y, offset, extent) = match self.sprite.shadow_policy {
+        let offset = self.offset.as_dvec2().to_array();
+        let (axes, offset, extent) = match self.sprite.shadow_policy {
             Sprite3dShadowPolicy::None => return None,
             Sprite3dShadowPolicy::FollowTransform => (
-                self.transform.right() * scale.x,
-                self.transform.up() * scale.y,
-                self.offset,
+                [
+                    self.transform.right() * scale.x,
+                    self.transform.up() * scale.y,
+                ],
+                offset,
                 self.extent,
             ),
-            Sprite3dShadowPolicy::FaceLight => (right, up, self.offset, self.extent),
-            Sprite3dShadowPolicy::ShadowProxy { size, y_offset } => {
-                (right, up, Vec2::Y * (y_offset + size.y * 0.5), size)
-            }
+            Sprite3dShadowPolicy::FaceLight => ([right, up], offset, self.extent),
+            Sprite3dShadowPolicy::ShadowProxy { size, y_offset } => (
+                [right, up],
+                [0., f64::from(y_offset) + f64::from(size.y) * 0.5],
+                size,
+            ),
         };
-        Some(Pose {
-            anchor: self.transform.translation(),
-            local_center_offset: x * offset.x + y * offset.y,
-            right: x * (extent.x * 0.5),
-            up: y * (extent.y * 0.5),
-        })
+        Some(Pose::from_axes(anchor, axes, offset, extent))
     }
     pub fn instance(
         &self,
@@ -182,26 +227,28 @@ impl Item {
         let s = &self.sprite;
         let q = &self.quad;
         let p = match light {
-            Some(l) => self.shadow(l.truncate() - (self.transform.translation() - origin) * l.w)?,
+            Some(l) => self.shadow(origin, l)?,
             None => self.pose(),
         };
-        let old = previous.unwrap_or(p);
-        Some(SpriteInstanceGpu {
-            anchor: v(self.transform.translation() - origin),
-            center: v(p.relative_center(origin)),
+        let center = p.checked_center(origin)?;
+        let motion = previous.and_then(|old| Some((old, old.checked_center(Vec3::ZERO)?)));
+        let (old, old_center) = motion.unwrap_or((p, center));
+        let logical = q.image.as_ref().map_or(Vec2::ONE, |image| {
+            let size = image.extent();
+            Vec2::new(size.width as f32, size.height as f32)
+        });
+        SpriteInstanceGpu {
+            anchor: v((p.anchor.as_dvec3() - origin.as_dvec3()).as_vec3()),
+            center: v(center),
             right: v(p.right),
             up: v(p.up),
-            old_center: v(old.relative_center(if previous.is_some() {
-                Vec3::ZERO
-            } else {
-                origin
-            })),
+            old_center: v(old_center),
             old_right: v(old.right),
             old_up: v(old.up),
             region: [q.uv_min.x, q.uv_min.y, q.uv_max.x, q.uv_max.y],
-            trim_flip: [
-                self.offset.x,
-                self.offset.y,
+            logical_size_flip: [
+                logical.x,
+                logical.y,
                 1. - 2. * flag(q.flip_x),
                 1. - 2. * flag(q.flip_y),
             ],
@@ -211,10 +258,7 @@ impl Item {
             gap_width: s.occluded_silhouette.map_or([0.; 4], |rim| {
                 // Pad the companion quad by 1.5 outline widths per side. Keep the
                 // vertex stage independent of texture bindings, including on WebGPU.
-                let pixels = q.image.as_ref().map_or(Vec2::ONE, |image| {
-                    let size = image.extent();
-                    Vec2::new(size.width as f32, size.height as f32) * (q.uv_max - q.uv_min)
-                });
+                let pixels = logical * (q.uv_max - q.uv_min);
                 let padding =
                     (rim.outline_width_texels / pixels.max(Vec2::ONE)).min(Vec2::ONE) * 3.;
                 [
@@ -242,13 +286,14 @@ impl Item {
             flags: [
                 flag(s.sharp_bilinear),
                 flag(s.double_sided),
-                flag(previous.is_some()),
+                flag(motion.is_some()),
                 flag(matches!(
                     s.shadow_policy,
                     Sprite3dShadowPolicy::FaceLight | Sprite3dShadowPolicy::ShadowProxy { .. }
                 )),
             ],
-        })
+        }
+        .checked()
     }
 }
 
@@ -294,5 +339,108 @@ impl History {
         }));
         p.local_center_offset = Vec3::ZERO;
         Some(p)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn lighting_uses_relative_eye_height_cloud_and_cascade_coordinates() {
+        let large = 1048576.;
+        let origin = Vec3::splat(large);
+        let mut u = Uniform::zeroed();
+        u.eye = [large, large, large, 1.];
+        u.fog[4] = [large, large, large, 2.];
+        u.fog[1][0] = large;
+        u.cloud_bounds = [large, large, 0.25, 1.];
+        u.depth_axis = [1., 1. / 33554432., 0., -large];
+        let mut matrix = Mat4::from_translation(-origin);
+        matrix.y_axis.x = u.depth_axis[1];
+        u.matrices = [matrix.to_cols_array_2d(); 3];
+        u.rebase(origin);
+        assert_eq!(u.eye, [0., 0., 0., 1.]);
+        assert_eq!(u.fog[4], [0., 0., 0., 2.]);
+        assert_eq!(u.fog[1][0], 0.);
+        assert_eq!(u.cloud_bounds, [0., 0., 0.25, 1.]);
+        assert_eq!(u.depth_axis[3], 0.03125);
+        for matrix in u.matrices {
+            assert_eq!(matrix[3], [0.03125, 0., 0., 1.]);
+        }
+    }
+
+    #[test]
+    fn outline_and_silhouette_use_logical_texels_at_both_resident_levels() {
+        use nara_asset::image::{
+            ImageColorSpace, ImageContentHash, ImageExtent, ImageFlags, ImageFormat,
+            ImageMipLoadError, ImageMipProvider, StreamableImageDescriptor,
+        };
+        struct NoStreaming;
+        impl ImageMipProvider for NoStreaming {
+            fn load_mip(&self, _: u32) -> Result<Vec<u8>, ImageMipLoadError> {
+                panic!("picking must use the resident tail")
+            }
+        }
+        let extent = ImageExtent::new(256, 256);
+        let count = extent.mip_level_count();
+        let format = ImageFormat::Rgba8;
+        let space = ImageColorSpace::Linear;
+        let flags = ImageFlags::empty();
+        for base in [0, 2] {
+            let mut tail = Vec::new();
+            for level in base..count {
+                let mip = extent.mip_extent(level).unwrap();
+                for _ in 0..mip.height {
+                    for x in 0..mip.width {
+                        tail.extend_from_slice(&[
+                            255,
+                            255,
+                            255,
+                            if x < mip.width / 2 { 255 } else { 0 },
+                        ]);
+                    }
+                }
+            }
+            let hash = ImageContentHash::for_streamable(
+                extent, format, space, flags, count, [1; 32], b"outline",
+            );
+            let image = ImageAsset::from_streamable(
+                StreamableImageDescriptor::new(
+                    extent,
+                    format,
+                    space,
+                    flags,
+                    count,
+                    base,
+                    hash,
+                    tail,
+                    Arc::new(NoStreaming),
+                )
+                .unwrap(),
+            );
+            let sprite = Sprite3d::new(Arc::new(image))
+                .with_pivot(Vec2::ZERO)
+                .with_outline(Color::WHITE, 4.)
+                .with_occluded_silhouette(crate::Sprite3dOccludedSilhouette {
+                    outline_width_texels: 2.,
+                    ..Default::default()
+                });
+            let item = super::super::tests::extracted_items([sprite])
+                .pop()
+                .unwrap();
+            let packed = item.instance(Vec3::ZERO, None, None).unwrap();
+            assert_eq!(packed.surface[1] / packed.logical_size_flip[0], 4. / 256.);
+            assert_eq!(packed.gap_width[1] / packed.logical_size_flip[1], 2. / 256.);
+            assert_eq!(&packed.gap_width[2..], &[6. / 256., 6. / 256.]);
+            for (pixels, hit) in [(3., true), (5., false)] {
+                let ray =
+                    nara_core::Ray3d::new(Vec3::new(pixels / 256., 0., 1.), Vec3::NEG_Z).unwrap();
+                assert_eq!(
+                    item.quad.intersect_ray(ray, 2.).is_some(),
+                    hit,
+                    "mip {base}, offset {pixels}"
+                );
+            }
+        }
     }
 }

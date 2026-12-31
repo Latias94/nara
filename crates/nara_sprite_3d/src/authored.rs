@@ -43,8 +43,8 @@ fn validate_resident_flipbook(
         return Ok(());
     };
     let set = world
-        .resource::<AssetServer>()
-        .get_product_handle(AssetProductRef::primary(id))
+        .get_resource::<AssetServer>()
+        .and_then(|server| server.get_product_handle(AssetProductRef::primary(id)))
         .and_then(|handle| {
             world
                 .get_resource::<Assets<SpriteAnimationSet>>()?
@@ -142,7 +142,7 @@ impl From<&Sprite3dSource> for Sprite3d {
 #[derive(Component)]
 struct HydratedSprite3d {
     owns_sprite: bool,
-    generation: u64,
+    generation: Option<u64>,
 }
 
 // Replacing the component through ECS insertion transfers ownership to the caller.
@@ -170,11 +170,13 @@ type Sources<'w, 's> = Query<
 fn hydrate_sprite3d_sources(
     mut commands: Commands,
     mut sources: Sources,
-    mut server: ResMut<AssetServer>,
-    states: Res<AssetStates>,
+    mut server: Option<ResMut<AssetServer>>,
+    states: Option<Res<AssetStates>>,
     images: Option<Res<Assets<ImageAsset>>>,
 ) {
-    let generation = server.runtime_source_generation();
+    let generation = server
+        .as_deref()
+        .map(AssetServer::runtime_source_generation);
     for (entity, source, mut previous, sprite) in &mut sources {
         let Some(source) = source else {
             commands
@@ -192,17 +194,19 @@ fn hydrate_sprite3d_sources(
         };
         let owns_sprite = sprite.is_none() || previous.as_ref().is_some_and(|p| p.owns_sprite);
         if owns_sprite {
-            let remounted = previous
-                .as_ref()
-                .is_some_and(|p| p.generation != generation);
-            for reference in [source.image, source.normal_map].into_iter().flatten() {
-                let _ = nara_asset::AssetResolver::<ImageAsset>::request_from(
-                    &AssetSlot::Product(reference),
-                    &mut server,
-                    Some(&states),
-                    images.as_deref(),
-                    remounted,
-                );
+            if let Some(server) = server.as_deref_mut() {
+                let remounted = previous
+                    .as_ref()
+                    .is_some_and(|p| p.generation != generation);
+                for reference in [source.image, source.normal_map].into_iter().flatten() {
+                    let _ = nara_asset::AssetResolver::<ImageAsset>::request_from(
+                        &AssetSlot::Product(reference),
+                        server,
+                        states.as_deref(),
+                        images.as_deref(),
+                        remounted,
+                    );
+                }
             }
             if let Some(mut sprite) = sprite {
                 if source.is_changed() {
@@ -227,5 +231,20 @@ fn hydrate_sprite3d_sources(
                 generation,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn absent_asset_server_reports_unavailable_flipbook() {
+        let entity = "0193a100-1111-7000-8000-000000000003".parse().unwrap();
+        let source = Sprite3dSource {
+            flipbook: Some("0193a100-1111-7000-8000-000000000004".parse().unwrap()),
+            flipbook_clip: Some("idle".into()),
+            ..Default::default()
+        };
+        assert!(validate_resident_flipbook(&World::new(), entity, &source).is_err());
     }
 }

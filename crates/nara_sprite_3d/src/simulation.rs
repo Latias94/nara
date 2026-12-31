@@ -22,10 +22,7 @@ impl Plugin for Sprite3dSimulationPlugin {
         const D: PluginDeclaration =
             PluginDeclaration::new(SPRITE_3D_SIMULATION_PLUGIN_ID, PluginCategory::Runtime)
                 .with_rollback_compatibility(nara_app::RollbackCompatibility::PresentationOnly)
-                .requires_plugins(&[
-                    nara_asset::ASSET_PLUGIN_ID,
-                    nara_scene::spatial::SPATIAL_PLUGIN_ID,
-                ]);
+                .requires_plugins(&[nara_scene::spatial::SPATIAL_PLUGIN_ID]);
         &D
     }
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
@@ -65,7 +62,52 @@ fn color(value: Color, default: Color) -> Color {
         finite(value.a, default.a).clamp(0., 1.),
     )
 }
+/// Pick geometry with a split center for rays far from the world origin.
+pub struct ResolvedSprite3dPick {
+    pub quad: Sprite3dPickQuad,
+    pub pose: crate::Sprite3dCardPose,
+}
+impl ResolvedSprite3dPick {
+    pub fn intersect_ray(
+        &self,
+        ray: nara_core::Ray3d,
+        limit: f32,
+    ) -> Option<nara_render_data_3d::Sprite3dPickHit> {
+        self.quad
+            .intersect_split(ray, limit, self.pose.anchor, self.pose.local_center_offset)
+    }
+}
 impl Sprite3d {
+    /// Resolve the simulation fallback with authored mirror signs. For a particular
+    /// camera, directional slice or animation frame use [Self::resolve_card] and
+    /// [Card::intersect_ray] with the corresponding view inputs.
+    pub fn pick_quad_with_local(
+        &self,
+        entity: Entity,
+        global: &GlobalTransform,
+        local: Option<&Transform>,
+        layers: RenderLayers,
+        image: Option<Arc<ImageAsset>>,
+    ) -> Option<ResolvedSprite3dPick> {
+        let sprite = self.sanitized();
+        let card = sprite.simulation_card(global, local, None, None);
+        Some(ResolvedSprite3dPick {
+            quad: card.pick_quad(entity, &sprite, layers, image)?,
+            pose: card.pose,
+        })
+    }
+    fn simulation_card<'a>(
+        &self,
+        global: &GlobalTransform,
+        local: Option<&Transform>,
+        directions: Option<&'a Sprite3dDirectionalSet>,
+        frame: Option<&SpriteFrameState>,
+    ) -> Card<'a> {
+        let scale = card_scale(global, local);
+        let toward = (global.right() * scale.x).cross(global.up() * scale.y);
+        self.resolve(global, scale, toward, directions, frame)
+    }
+
     /// Resolves the same camera-facing card, atlas region and alpha threshold used for rendering.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
@@ -156,14 +198,7 @@ impl Card<'_> {
         image: Option<Arc<ImageAsset>>,
     ) -> Option<Sprite3dPickQuad> {
         let pose = self.pose;
-        if !self.region.is_valid_uv()
-            || !pose.relative_center(Vec3::ZERO).is_finite()
-            || !pose.right.is_finite()
-            || !pose.up.is_finite()
-            || pose.right.cross(pose.up).length_squared() <= 1e-16
-            || !sprite.tint.a.is_finite()
-            || sprite.tint.a <= 0.
-        {
+        if !self.region.is_valid_uv() || !sprite.tint.a.is_finite() || sprite.tint.a <= 0. {
             return None;
         }
         let sort_key = match sprite.sort_mode {
@@ -173,7 +208,7 @@ impl Card<'_> {
         Some(Sprite3dPickQuad {
             entity,
             render_layers,
-            center: pose.relative_center(Vec3::ZERO),
+            center: pose.checked_center(Vec3::ZERO)?,
             right_half: pose.right,
             up_half: pose.up,
             uv_min: self.region.min,
@@ -244,9 +279,7 @@ fn publish(
             Some(slot.1.clone())
         });
         let sprite = sprite.sanitized();
-        let scale = card_scale(&transform, local);
-        let toward = (transform.right() * scale.x).cross(transform.up() * scale.y);
-        let card = sprite.resolve(&transform, scale, toward, directions, frame);
+        let card = sprite.simulation_card(&transform, local, directions, frame);
         if let Some(q) = card.pick_quad(
             entity,
             &sprite,
