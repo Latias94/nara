@@ -96,9 +96,7 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
         let freeze = mark_pending
             .in_set(CameraCanvasSet::Freeze)
             .after(CameraCanvasSet::Merge)
-            .after(nara_scene::spatial::SpatialExtractSet::PublishViews);
-        #[cfg(feature = "2d")]
-        let freeze = freeze
+            .after(nara_scene::spatial::SpatialExtractSet::PublishViews)
             .after(nara_render_data::AtmosphereFreezeSet::Reset)
             .after(nara_render_data::AtmosphereFreezeSet::Capture);
         app.init_resource::<OriginHistory>()?
