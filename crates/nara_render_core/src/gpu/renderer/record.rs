@@ -388,7 +388,9 @@ impl Renderer {
         .and_then(|()| {
             #[cfg(not(target_family = "wasm"))]
             if let Some(batch) = &batch {
-                let batch = std::mem::take(&mut *batch.lock().expect("command batch poisoned"));
+                let batch = std::mem::take(
+                    &mut *crate::gpu::frame_graph::ParallelCommandBatch::lock(batch)?,
+                );
                 let (buffers, count, stats) = batch.finish(&mut context)?;
                 recording.extra = buffers;
                 recording.parallel_encoders = count;

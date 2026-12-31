@@ -12,6 +12,7 @@ use nara_window::{
         WindowTargetError,
     },
 };
+use std::sync::Arc;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SurfaceError {
@@ -32,8 +33,9 @@ pub struct DesktopSurface {
     // WGPU drops its backend surface before the owned WindowSurfaceHandleSource.
     // Keep this before the lease on implicit Drop (including cancelled worker replies).
     handle: wgpu::Surface<'static>,
-    lease: WindowSurfaceLease,
-    configured: Option<ConfiguredSurface>,
+    lease: Arc<WindowSurfaceLease>,
+    // Allocate once per configuration. Each frame moves just the pointer out and back.
+    configured: Option<Box<ConfiguredSurface>>,
     next_presentation_sequence: u64,
 }
 
@@ -71,29 +73,16 @@ impl ConfiguredSurface {
     }
 }
 
-// The frame exclusively borrows its surface's cached configuration. Even errors
-// before permit creation discard it, as Vulkan cannot return an unpresented slot.
-struct SwapchainSlot<'a, T>(Option<&'a mut Option<T>>);
+// A successful acquisition takes the cached configuration. Only queue.present
+// returns it, so cancellation and all failures force Vulkan to rebuild the slot.
+struct SwapchainSlot<T>(T);
 
-impl<'a, T> SwapchainSlot<'a, T> {
-    fn acquire(configured: &'a mut Option<T>) -> Self {
-        Self(Some(configured))
+impl<T> SwapchainSlot<T> {
+    fn acquire(configured: &mut Option<T>) -> Result<Self, SurfaceError> {
+        configured.take().map(Self).ok_or(SurfaceError::Validation)
     }
-    fn configuration(&self) -> &T {
-        self.0
-            .as_deref()
-            .and_then(Option::as_ref)
-            .expect("live swapchain slot")
-    }
-    fn presented(mut self) {
-        self.0 = None;
-    }
-}
-impl<T> Drop for SwapchainSlot<'_, T> {
-    fn drop(&mut self) {
-        if let Some(configured) = self.0.take() {
-            *configured = None;
-        }
+    fn presented(self, configured: &mut Option<T>) {
+        *configured = Some(self.0);
     }
 }
 
@@ -101,19 +90,21 @@ impl<T> Drop for SwapchainSlot<'_, T> {
 fn unpresented_slot_forces_same_configuration_to_be_rebuilt() {
     let mut configured = Some(42);
     {
-        let _frame = SwapchainSlot::acquire(&mut configured);
+        let _frame = SwapchainSlot::acquire(&mut configured).unwrap();
     }
     assert_eq!(configured, None);
     configured = Some(42);
-    SwapchainSlot::acquire(&mut configured).presented();
+    SwapchainSlot::acquire(&mut configured)
+        .unwrap()
+        .presented(&mut configured);
     assert_eq!(configured, Some(42));
 }
 
-struct Acquisition<'a> {
-    lease: &'a WindowSurfaceLease,
+struct Acquisition {
+    lease: Arc<WindowSurfaceLease>,
     permit: nara_window::PresentationPermit,
 }
-impl Drop for Acquisition<'_> {
+impl Drop for Acquisition {
     fn drop(&mut self) {
         self.lease.discard_permit(self.permit);
     }
@@ -130,14 +121,23 @@ pub enum SurfaceAcquisition<'surface> {
 
 /// A drawable frame that keeps its surface borrowed through presentation or discard.
 pub struct SurfaceFrame<'surface> {
+    configured: &'surface mut Option<Box<ConfiguredSurface>>,
+    image: AcquiredImage,
+}
+
+// The worker transfers this image together with its surface. No view borrows
+// the host stack, and dropping an unread reply still discards its permit.
+pub(crate) struct AcquiredImage {
     texture: wgpu::SurfaceTexture,
     presentation_sequence: u64,
-    acquisition: Acquisition<'surface>,
-    slot: SwapchainSlot<'surface, ConfiguredSurface>,
+    acquisition: Acquisition,
+    slot: SwapchainSlot<Box<ConfiguredSurface>>,
     _image: SurfaceImageLease,
 }
 
-/// A view tied to its acquired frame. Keep raw view borrows within this lease.
+/// The wrapper borrows the acquired frame. The raw view exposed through
+/// [SurfaceFrameTarget::texture_view] is cloneable. Callers must drop all clones
+/// before presentation, discard, surface reconfiguration or release.
 pub struct SurfaceFrameView<'frame> {
     view: wgpu::TextureView,
     _frame: std::marker::PhantomData<&'frame SurfaceFrame<'frame>>,
@@ -173,26 +173,28 @@ impl SurfaceFrameTarget for SurfaceFrame<'_> {
 
 impl SurfaceFrame<'_> {
     pub fn format(&self) -> wgpu::TextureFormat {
-        self.slot.configuration().format
+        self.image.slot.0.format
     }
 
     #[cfg(feature = "winit")]
     pub(crate) fn permit(&self) -> nara_window::PresentationPermit {
-        self.acquisition.permit
+        self.image.acquisition.permit
     }
 
     pub fn present_mode(&self) -> wgpu::PresentMode {
-        self.slot.configuration().present_mode
+        self.image.slot.0.present_mode
     }
 
     pub fn extent(&self) -> Extent2d {
-        let size = self.texture.texture.size();
+        let size = self.image.texture.texture.size();
         Extent2d {
             width: size.width,
             height: size.height,
         }
     }
 
+    /// The borrow checker prevents moving the frame while its wrapper is still used.
+    ///
     /// ```compile_fail
     /// use nara_render_core::gpu::GpuContext;
     /// use nara_render_host::{DesktopSurface, SurfaceAcquisition};
@@ -204,14 +206,37 @@ impl SurfaceFrame<'_> {
     ///     }
     /// }
     /// ```
+    ///
+    /// A raw borrow through the public trait cannot outlive the wrapper either.
+    ///
     /// ```compile_fail
+    /// use nara_render_core::gpu::SurfaceFrameTarget;
     /// use nara_render_host::SurfaceFrame;
-    /// fn leak_view(frame: &SurfaceFrame<'_>) -> wgpu::TextureView {
-    ///     frame.create_view().view().clone()
+    /// fn borrow_after_drop(frame: &SurfaceFrame<'_>) {
+    ///     let view = frame.create_view();
+    ///     let raw = SurfaceFrame::texture_view(&view);
+    ///     drop(view);
+    ///     let _copy = raw.clone();
+    /// }
+    /// ```
+    ///
+    /// Cloning the raw handle is legal Rust. Keeping that clone past presentation,
+    /// discard, reconfiguration or release violates the host contract.
+    ///
+    /// ```
+    /// use nara_render_core::gpu::SurfaceFrameTarget;
+    /// use nara_render_host::SurfaceFrame;
+    /// fn record(frame: &SurfaceFrame<'_>) {
+    ///     let view = frame.create_view();
+    ///     let copy: wgpu::TextureView = SurfaceFrame::texture_view(&view).clone();
+    ///     drop(view);
+    ///     // Finish recording and release the owned handle within this frame.
+    ///     drop(copy);
     /// }
     /// ```
     pub fn create_view(&self) -> SurfaceFrameView<'_> {
         let view = self
+            .image
             .texture
             .texture
             .create_view(&wgpu::TextureViewDescriptor {
@@ -222,6 +247,11 @@ impl SurfaceFrame<'_> {
             view,
             _frame: std::marker::PhantomData,
         }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn into_image(self) -> AcquiredImage {
+        self.image
     }
 
     pub fn present(
@@ -242,24 +272,24 @@ impl SurfaceFrame<'_> {
         frame_index: u64,
         #[cfg(feature = "gpu-resource-stats")] wait_ns: &mut u64,
     ) -> Result<Option<WindowPresentationStamp>, WgpuRenderError> {
-        let permit = self.acquisition.permit;
+        let Self { image, configured } = self;
+        let permit = image.acquisition.permit;
         let stamp = WindowPresentationStamp {
             surface: permit.surface(),
             gpu_epoch: permit.gpu_epoch(),
             frame_index,
-            presentation_sequence: self.presentation_sequence,
+            presentation_sequence: image.presentation_sequence,
             external_texture_revision: None,
         };
         context
-            .present_with(self.acquisition.lease, permit, stamp, |queue| {
+            .present_with(&image.acquisition.lease, permit, stamp, |queue| {
                 #[cfg(feature = "gpu-resource-stats")]
-                let start = bevy_platform::time::Instant::now();
-                queue.present(self.texture);
-                self.slot.presented();
-                #[cfg(feature = "gpu-resource-stats")]
-                {
-                    *wait_ns += start.elapsed().as_nanos() as u64;
-                }
+                measure_wait(wait_ns, bevy_platform::time::Instant::now, || {
+                    queue.present(image.texture)
+                });
+                #[cfg(not(feature = "gpu-resource-stats"))]
+                queue.present(image.texture);
+                image.slot.presented(configured);
             })
             .map(|confirmed| confirmed.then_some(stamp))
     }
@@ -276,7 +306,7 @@ impl DesktopSurface {
             window,
             handle: instance.create_surface(source)?,
             next_presentation_sequence: lease.next_presentation_sequence(),
-            lease,
+            lease: Arc::new(lease),
             configured: None,
         })
     }
@@ -286,7 +316,7 @@ impl DesktopSurface {
     }
 
     pub fn configured_format(&self) -> Option<wgpu::TextureFormat> {
-        self.configured.map(|config| config.format)
+        self.configured.as_ref().map(|config| config.format)
     }
 
     /// Forces swapchain reconfiguration on the next frame without clearing the last presented
@@ -321,6 +351,7 @@ impl DesktopSurface {
         }
         if self
             .configured
+            .as_ref()
             .is_some_and(|config| config.reusable(&current, context.epoch(), requested, latency))
         {
             return Ok(false);
@@ -339,7 +370,7 @@ impl DesktopSurface {
         context.check_device_health(&owner)?;
         config.desired_maximum_frame_latency = latency;
         self.handle.configure(context.device(), &config);
-        self.configured = Some(ConfiguredSurface {
+        self.configured = Some(Box::new(ConfiguredSurface {
             latency,
             binding: current.stamp.binding,
             epoch: context.epoch(),
@@ -347,7 +378,7 @@ impl DesktopSurface {
             requested,
             format: surface_view_format(&config),
             present_mode: config.present_mode,
-        });
+        }));
         Ok(true)
     }
 
@@ -378,8 +409,7 @@ impl DesktopSurface {
             &mut self.configured,
             &mut self.next_presentation_sequence,
             context,
-            current,
-            &owner,
+            (current, &owner),
             #[cfg(feature = "gpu-resource-stats")]
             &mut 0,
         )
@@ -403,11 +433,18 @@ impl DesktopSurface {
             &mut self.configured,
             &mut self.next_presentation_sequence,
             context,
-            current,
-            owner,
+            (current, owner),
             #[cfg(feature = "gpu-resource-stats")]
             wait_ns,
         )
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn resume_frame(&mut self, image: AcquiredImage) -> SurfaceFrame<'_> {
+        SurfaceFrame {
+            configured: &mut self.configured,
+            image,
+        }
     }
 
     pub fn invalidate(&mut self) {
@@ -427,35 +464,73 @@ impl DesktopSurface {
     pub fn release(self) -> Result<(), WindowTargetError> {
         let Self { handle, lease, .. } = self;
         drop(handle);
-        lease.confirm_owner_dropped()
+        Arc::try_unwrap(lease)
+            .map_err(|_| WindowTargetError::SurfaceOwnerStillActive {
+                window_id: self.window,
+            })?
+            .confirm_owner_dropped()
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[cfg(feature = "gpu-resource-stats")]
+fn measure_wait<T>(
+    wait_ns: &mut u64,
+    mut now: impl FnMut() -> bevy_platform::time::Instant,
+    operation: impl FnOnce() -> T,
+) -> T {
+    let start = now();
+    let result = operation();
+    *wait_ns += now().duration_since(start).as_nanos() as u64;
+    result
+}
+
+#[cfg(feature = "gpu-resource-stats")]
+#[test]
+fn multi_window_wait_counts_timeout_success_and_presentation_once() {
+    let start = bevy_platform::time::Instant::now();
+    let mut ticks = [0, 11, 20, 27, 30, 33].into_iter();
+    let mut now = || start + std::time::Duration::from_nanos(ticks.next().unwrap());
+    let mut frame_wait = 0;
+    let acquired: Vec<_> = [
+        Err(wgpu::CurrentSurfaceTexture::Timeout),
+        Ok(WindowId::new(2)),
+    ]
+    .into_iter()
+    .filter_map(|result| measure_wait(&mut frame_wait, &mut now, || result).ok())
+    .collect();
+    assert_eq!(acquired, [WindowId::new(2)]);
+    assert_eq!(frame_wait, 18);
+    for _ in acquired {
+        measure_wait(&mut frame_wait, &mut now, || ());
+    }
+    assert_eq!(frame_wait, 21);
+}
+
 fn acquire_with_boundary<'surface>(
     handle: &'surface wgpu::Surface<'static>,
-    lease: &'surface WindowSurfaceLease,
-    configured_slot: &'surface mut Option<ConfiguredSurface>,
+    lease: &Arc<WindowSurfaceLease>,
+    configured_slot: &'surface mut Option<Box<ConfiguredSurface>>,
     next_presentation_sequence: &mut u64,
     context: &GpuContext,
-    current: WindowSurfaceLifecycle,
-    owner: &GpuBoundary<'_>,
+    (current, owner): (WindowSurfaceLifecycle, &GpuBoundary<'_>),
     #[cfg(feature = "gpu-resource-stats")] wait_ns: &mut u64,
 ) -> Result<SurfaceAcquisition<'surface>, SurfaceError> {
     use wgpu::CurrentSurfaceTexture;
 
-    let Some(_) = (*configured_slot).filter(|config| config.matches(&current, context.epoch()))
+    let Some(_) = configured_slot
+        .as_ref()
+        .filter(|config| config.matches(&current, context.epoch()))
     else {
         return Ok(SurfaceAcquisition::Reconfigure);
     };
     context.check_device_health(owner)?;
+    // Charge the frame before classifying the result, including failed windows.
     #[cfg(feature = "gpu-resource-stats")]
-    let start = bevy_platform::time::Instant::now();
+    let acquired = measure_wait(wait_ns, bevy_platform::time::Instant::now, || {
+        handle.get_current_texture()
+    });
+    #[cfg(not(feature = "gpu-resource-stats"))]
     let acquired = handle.get_current_texture();
-    #[cfg(feature = "gpu-resource-stats")]
-    {
-        *wait_ns += start.elapsed().as_nanos() as u64;
-    }
     let texture = match acquired {
         CurrentSurfaceTexture::Success(texture) => texture,
         CurrentSurfaceTexture::Suboptimal(texture) => {
@@ -478,7 +553,7 @@ fn acquire_with_boundary<'surface>(
         }
         CurrentSurfaceTexture::Validation => return Err(SurfaceError::Validation),
     };
-    let slot = SwapchainSlot::acquire(configured_slot);
+    let slot = SwapchainSlot::acquire(configured_slot)?;
     let presentation_sequence = *next_presentation_sequence;
     *next_presentation_sequence = presentation_sequence
         .checked_add(1)
@@ -487,11 +562,17 @@ fn acquire_with_boundary<'surface>(
         .acquire_permit(current.stamp, context.epoch().nonzero())
         .ok_or(SurfaceError::Validation)?;
     Ok(SurfaceAcquisition::Ready(SurfaceFrame {
-        texture,
-        presentation_sequence,
-        slot,
-        acquisition: Acquisition { lease, permit },
-        _image: owner.track_surface_image(),
+        configured: configured_slot,
+        image: AcquiredImage {
+            texture,
+            presentation_sequence,
+            slot,
+            acquisition: Acquisition {
+                lease: lease.clone(),
+                permit,
+            },
+            _image: owner.track_surface_image(),
+        },
     }))
 }
 
@@ -500,7 +581,6 @@ pub(crate) fn transient_occlusion(lease: &WindowSurfaceLease) -> SurfaceAcquisit
     SurfaceAcquisition::Occluded
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn configuration_boundary<'hub>(
     hub: &'hub GpuCallbackHub,
     lease: &WindowSurfaceLease,
@@ -512,7 +592,6 @@ pub(crate) fn configuration_boundary<'hub>(
     Ok(Some((current, owner)))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn acquisition_boundary<'hub>(
     hub: &'hub GpuCallbackHub,
     lease: &WindowSurfaceLease,

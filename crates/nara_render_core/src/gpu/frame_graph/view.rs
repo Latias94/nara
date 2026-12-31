@@ -503,6 +503,15 @@ mod parallel {
     }
 
     impl ParallelCommandBatch {
+        // A panic can leave a split encoder without its prefix. Reject the entire recording.
+        pub(in crate::gpu) fn lock(
+            batch: &std::sync::Mutex<Self>,
+        ) -> Result<std::sync::MutexGuard<'_, Self>, WgpuRenderError> {
+            batch
+                .lock()
+                .map_err(|_| WgpuRenderError::Validation("parallel command batch poisoned".into()))
+        }
+
         fn split(&mut self, context: &mut RenderPassContext<'_>) {
             let next = debug::create_command_encoder(context.device, "nara_frame_continuation");
             self.buffers
@@ -584,7 +593,7 @@ mod parallel {
                 })
                 .collect();
             let completed = run(context.device, dispatch, jobs)?;
-            let mut batch = batch.lock().expect("command batch poisoned");
+            let mut batch = ParallelCommandBatch::lock(batch)?;
             batch.split(context);
             batch.encoders += completed.len() as u32;
             Ok(Some(
@@ -626,12 +635,25 @@ mod parallel {
                 return Ok(());
             };
             let job = Job::new(context, label, Box::new(record));
-            let mut batch = batch.lock().expect("command batch poisoned");
+            let mut batch = ParallelCommandBatch::lock(batch)?;
             batch.split(context);
             let position = batch.buffers.len();
             batch.views.push((position, job));
             batch.dispatch = Some(dispatch);
             Ok(())
         }
+    }
+
+    #[test]
+    fn poisoned_batch_cannot_publish_partial_commands() {
+        let batch = std::sync::Mutex::new(ParallelCommandBatch::default());
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = ParallelCommandBatch::lock(&batch).unwrap();
+            panic!("interrupted recording");
+        });
+        assert!(matches!(
+            ParallelCommandBatch::lock(&batch),
+            Err(WgpuRenderError::Validation(_))
+        ));
     }
 }
