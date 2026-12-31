@@ -173,6 +173,57 @@ impl TileGridProjection2d {
         Vec2::new(cx as f32, cy as f32)
     }
 
+    /// Counterclockwise footprint in local space. Only the first returned count of
+    /// vertices is populated. Invalid sizes or hex sides yield an empty footprint.
+    #[must_use]
+    pub fn cell_corners_local(self, coord: TileCoord, tile_size: Vec2) -> ([Vec2; 6], usize) {
+        let mut points = [Vec2::ZERO; 6];
+        if !tile_size.is_finite() || tile_size.min_element() <= 0.0 {
+            return (points, 0);
+        }
+        let center = self.cell_center_local(coord, tile_size);
+        if !center.is_finite() {
+            return (points, 0);
+        }
+        let half = tile_size * 0.5;
+        let x = Vec2::X * half.x;
+        let y = Vec2::Y * half.y;
+        let rect = [-half, x - y, half, y - x];
+        let corners = match self {
+            Self::Orthogonal => rect,
+            Self::IsometricDiamond | Self::IsometricStaggered { .. } => [-y, x, y, -x],
+            Self::HexPointy { .. } | Self::HexFlat { .. } => {
+                let (axis, _, side) = self.stagger(tile_size);
+                let span = if axis == TileStaggerAxis::Y {
+                    tile_size.y
+                } else {
+                    tile_size.x
+                };
+                if !side.is_finite() || side > f64::from(span) {
+                    return (points, 0);
+                }
+                // Full-length sides have no caps. Omit the two collinear tips.
+                if side < f64::from(span) {
+                    let side = (side * 0.5) as f32;
+                    let offsets = match axis {
+                        TileStaggerAxis::Y => {
+                            let s = Vec2::Y * side;
+                            [-y, x - s, x + s, y, s - x, -x - s]
+                        }
+                        TileStaggerAxis::X => {
+                            let s = Vec2::X * side;
+                            [-y - s, s - y, x, s + y, y - s, -x]
+                        }
+                    };
+                    return (offsets.map(|offset| center + offset), 6);
+                }
+                rect
+            }
+        };
+        points[..4].copy_from_slice(&corners.map(|offset| center + offset));
+        (points, 4)
+    }
+
     #[must_use]
     pub fn world_to_cell_local(self, local: Vec2, tile_size: Vec2) -> Option<TileCoord> {
         self.world_to_cell_local_f64(local.to_array().map(f64::from), tile_size)

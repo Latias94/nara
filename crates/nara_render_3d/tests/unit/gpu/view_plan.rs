@@ -244,6 +244,30 @@ fn memoryless_opaque_requires_a_single_clear_and_final_resolve() {
 }
 
 #[test]
+fn msaa_rejects_fusion_even_when_requested_with_after_opaque() {
+    let plan = ChainInputs {
+        samples: MsaaSamples::X4,
+        fuse_surfaces: true,
+        transient_saves_memory: true,
+        steps: RasterSteps {
+            after_opaque: true,
+            shading_normals: true,
+            motion: true,
+            ..Default::default()
+        },
+        ..inputs()
+    }
+    .plan();
+    assert_eq!(plan.mrt, crate::gpu::pipeline::OpaqueMrt::COLOR);
+    assert!(plan.color.surface_replay);
+    assert_eq!(
+        plan.color.raster.usage,
+        Usage::RENDER_ATTACHMENT | Usage::TRANSIENT_ATTACHMENT
+    );
+    assert_eq!(plan.opaque_resolve_store(), wgpu::StoreOp::Discard);
+}
+
+#[test]
 fn inline_opaque_resolve_discards_samples_with_features_and_ssr() {
     for (after_opaque, reflectance) in [(true, false), (false, true), (true, true)] {
         for (saves, seed_prior) in [(false, false), (true, false), (true, true)] {

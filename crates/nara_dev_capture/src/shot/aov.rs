@@ -61,6 +61,32 @@ impl CapturePass {
         })
     }
 
+    fn scratch(
+        &self,
+        extent: Extent2d,
+        transient_saves_memory: bool,
+    ) -> Vec<PooledTextureDescriptor> {
+        let descriptor = |format| PooledTextureDescriptor::target(extent, format);
+        let mut scratch = Vec::new();
+        if self.depth {
+            scratch.push(descriptor(wgpu::TextureFormat::R32Uint));
+        }
+        if self.normals {
+            scratch.push(descriptor(wgpu::TextureFormat::Rgba8Unorm));
+        }
+        if self.som.is_some() {
+            scratch.push(descriptor(wgpu::TextureFormat::R32Uint));
+            scratch.push(
+                PooledTextureDescriptor {
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    ..descriptor(wgpu::TextureFormat::Depth32Float)
+                }
+                .with_transient_attachment(transient_saves_memory),
+            );
+        }
+        scratch
+    }
+
     pub fn take(&mut self, target: RenderFrameTarget) -> Option<ViewReadbacks> {
         let index = self
             .outputs
@@ -109,25 +135,7 @@ impl PostProcessPass for CapturePass {
         {
             return Ok(None);
         }
-        let descriptor = |format| PooledTextureDescriptor::target(extent, format);
-        let mut scratch = Vec::new();
-        if self.depth {
-            scratch.push(descriptor(wgpu::TextureFormat::R32Uint));
-        }
-        if self.normals {
-            scratch.push(descriptor(wgpu::TextureFormat::Rgba8Unorm));
-        }
-        if self.som.is_some() {
-            scratch.push(descriptor(wgpu::TextureFormat::R32Uint));
-            scratch.push(
-                PooledTextureDescriptor {
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                    ..descriptor(wgpu::TextureFormat::Depth32Float)
-                }
-                .with_transient_attachment(gpu.transient_saves_memory()),
-            );
-        }
-        Ok(Some(scratch))
+        Ok(Some(self.scratch(extent, gpu.transient_saves_memory())))
     }
 
     fn begin_frame(&mut self) {
@@ -292,4 +300,96 @@ fn copy(
     pass.draw(0..3, 0..1);
     drop(pass);
     context.record_draw_calls(1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nara_render_core::{
+        ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
+        RenderImagePacket, RenderTarget, RenderViewId, ViewMapping3d, ViewportRect,
+        build_image_render_frame_packet,
+    };
+    use wgpu::{TextureFormat, TextureUsages as Usage};
+
+    fn entity_ids() -> CapturePass {
+        let mut settings = CaptureSettings::default();
+        settings.aovs.insert(Aov::EntityId);
+        CapturePass::new(&settings, Some(Arc::new(SceneMeshes::default()))).unwrap()
+    }
+
+    fn assert_som(scratch: &[PooledTextureDescriptor], extent: Extent2d, saves: bool) {
+        let [ids, depth] = scratch else {
+            panic!("expected IDs and private depth")
+        };
+        assert_eq!(
+            *ids,
+            PooledTextureDescriptor::target(extent, TextureFormat::R32Uint)
+        );
+        assert!(ids.usage.contains(Usage::COPY_SRC));
+        assert!(!ids.usage.contains(Usage::TRANSIENT_ATTACHMENT));
+        assert_eq!(depth.format, TextureFormat::Depth32Float);
+        assert_eq!(depth.size, ids.size);
+        let mut usage = Usage::RENDER_ATTACHMENT;
+        usage.set(Usage::TRANSIENT_ATTACHMENT, saves);
+        assert_eq!(depth.usage, usage);
+    }
+
+    #[test]
+    fn som_only_opts_private_depth_into_transient_storage() {
+        let extent = Extent2d::new(32, 16).unwrap();
+        let pass = entity_ids();
+        for saves in [false, true] {
+            assert_som(&pass.scratch(extent, saves), extent, saves);
+        }
+    }
+
+    fn check_plan(backend: wgpu::Backends, saves: bool) {
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = backend;
+        desc.backend_options.noop.enable = backend == wgpu::Backends::NOOP;
+        let gpu = GpuContext::request(wgpu::Instance::new(desc), None).unwrap();
+        assert_eq!(gpu.transient_saves_memory(), saves);
+        let extent = Extent2d::new(32, 16).unwrap();
+        let mut world = World::new();
+        let image = RenderImage2d::allocate_handle().unwrap();
+        let mut views = ExtractedViews::default();
+        views.push(ExtractedView::from_camera(
+            RenderViewId::try_acquire().unwrap(),
+            world.spawn_empty().id(),
+            Default::default(),
+            RenderTarget::Image(image),
+            ViewportRect::from_extent(extent).unwrap(),
+            ViewMapping3d::new(nara_core::Mat4::IDENTITY).unwrap(),
+            0,
+            Some(nara_render_core::Color::BLACK),
+        ));
+        let frame = build_image_render_frame_packet(
+            RenderFrameSourceGeneration::try_acquire().unwrap(),
+            1,
+            &views,
+            RenderImagePacket::new(image, extent).unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        let scratch = entity_ids()
+            .plan_with_gpu(&world, &frame, extent, &gpu)
+            .unwrap()
+            .unwrap();
+        assert_som(&scratch, extent, saves);
+    }
+
+    #[test]
+    fn som_plan_with_gpu_retains_backed_depth_on_noop() {
+        // Standalone capture builds do not enable wgpu's optional NOOP backend.
+        if wgpu::Instance::enabled_backend_features().contains(wgpu::Backends::NOOP) {
+            check_plan(wgpu::Backends::NOOP, false);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a Metal adapter with memoryless attachments"]
+    fn som_plan_with_gpu_uses_transient_depth_on_metal() {
+        check_plan(wgpu::Backends::METAL, true);
+    }
 }

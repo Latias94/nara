@@ -26,6 +26,38 @@ fn projections() -> Vec<TileGridProjection2d> {
 const SIZE: Vec2 = Vec2::new(32., 16.);
 
 #[test]
+fn cell_corners_bound_exactly_the_inverse_projection() {
+    for projection in projections() {
+        for coord in [TileCoord::new(-3, 2), TileCoord::new(2, -3)] {
+            let center = projection.cell_center_local(coord, SIZE);
+            let (points, count) = projection.cell_corners_local(coord, SIZE);
+            assert_eq!(
+                count,
+                if matches!(projection, HexFlat { .. } | HexPointy { .. }) {
+                    6
+                } else {
+                    4
+                }
+            );
+            for i in 0..count {
+                let a = points[i];
+                let b = points[(i + 1) % count];
+                assert!((b - a).perp_dot(center - a) > 0.0);
+                let midpoint = (a + b) * 0.5;
+                for (factor, inside) in [(0.999, true), (1.001, false)] {
+                    let probe = center.lerp(midpoint, factor);
+                    assert_eq!(
+                        projection.world_to_cell_local(probe, SIZE) == Some(coord),
+                        inside,
+                        "{projection:?}, {coord:?}, {i}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn centers_and_interior_points_round_trip_in_every_quadrant() {
     for p in projections() {
         for x in -20..=20 {

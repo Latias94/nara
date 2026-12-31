@@ -165,6 +165,28 @@ impl FrameGraph {
         id
     }
 
+    /// Scratch usage is an explicit opt-in by the overlay or effect that records the pass.
+    pub(super) fn scratch(
+        &mut self,
+        name: &'static str,
+        desc: PooledTextureDescriptor,
+    ) -> ResourceId {
+        let id = self.transient(name, desc.normalized());
+        if desc
+            .usage
+            .contains(wgpu::TextureUsages::TRANSIENT_ATTACHMENT)
+        {
+            let role = if desc.format.is_depth_stencil_format() {
+                AttachmentRole::Depth
+            } else {
+                AttachmentRole::Color
+            };
+            self.intents
+                .insert(id, AttachmentIntent::single_clear_discard(role));
+        }
+        id
+    }
+
     pub(in crate::gpu) fn next_version(&mut self, old: ResourceId) -> ResourceId {
         let id = self.graph.next_version(old);
         if let Some(&entry) = self.names.get(&old) {

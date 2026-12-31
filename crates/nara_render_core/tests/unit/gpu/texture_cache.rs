@@ -542,6 +542,28 @@ fn transient_opt_in_respects_descriptor_and_adapter_constraints() {
 }
 
 #[cfg(all(debug_assertions, panic = "unwind", not(target_family = "wasm")))]
+fn attachment_view(
+    device: &wgpu::Device,
+    format: TextureFormat,
+    sample_count: u32,
+    transient: bool,
+) -> wgpu::TextureView {
+    let desc = PooledTextureDescriptor {
+        format,
+        sample_count,
+        usage: TextureUsages::RENDER_ATTACHMENT,
+        ..target()
+    }
+    .with_transient_attachment(transient);
+    device
+        .create_texture(&desc.allocation_descriptor("nara_test_transient_attachment"))
+        .create_view(&wgpu::TextureViewDescriptor {
+            label: Some("nara_test_transient_view"),
+            ..Default::default()
+        })
+}
+
+#[cfg(all(debug_assertions, panic = "unwind", not(target_family = "wasm")))]
 #[test]
 fn noop_transient_attachments_reject_invalid_ops_before_encoding() {
     use crate::gpu::{color_attachment, depth_attachment};
@@ -551,21 +573,9 @@ fn noop_transient_attachments_reject_invalid_ops_before_encoding() {
         StoreOp::{Discard, Store},
     };
     let (device, _) = wgpu::Device::noop(&Default::default());
-    let view = |format, sample_count, transient| {
-        let desc = PooledTextureDescriptor {
-            format,
-            sample_count,
-            usage: TextureUsages::RENDER_ATTACHMENT,
-            ..target()
-        }
-        .with_transient_attachment(transient);
-        device
-            .create_texture(&desc.allocation())
-            .create_view(&Default::default())
-    };
-    let color = view(TextureFormat::Rgba8Unorm, 4, true);
-    let resolved = view(TextureFormat::Rgba8Unorm, 1, false);
-    let invalid_target = view(TextureFormat::Rgba8Unorm, 1, true);
+    let color = attachment_view(&device, TextureFormat::Rgba8Unorm, 4, true);
+    let resolved = attachment_view(&device, TextureFormat::Rgba8Unorm, 1, false);
+    let invalid_target = attachment_view(&device, TextureFormat::Rgba8Unorm, 1, true);
     let clear = Clear(wgpu::Color::BLACK);
     let resolve = Some((&resolved, Discard));
     color_attachment(&color, clear, resolve).unwrap();
@@ -578,11 +588,93 @@ fn noop_transient_attachments_reject_invalid_ops_before_encoding() {
     ] {
         assert!(catch_unwind(AssertUnwindSafe(|| color_attachment(&color, load, target))).is_err());
     }
-    let depth = view(TextureFormat::Depth32Float, 1, true);
+    let depth = attachment_view(&device, TextureFormat::Depth32Float, 1, true);
     let clear = Some(Clear(0.0));
     depth_attachment(&depth, clear, Discard);
     for (load, store) in [(None, Discard), (Some(Load), Discard), (clear, Store)] {
         assert!(catch_unwind(AssertUnwindSafe(|| depth_attachment(&depth, load, store))).is_err());
+    }
+}
+
+#[cfg(all(debug_assertions, panic = "unwind", not(target_family = "wasm")))]
+#[test]
+fn noop_pass_encoder_guards_raw_color_depth_and_stencil_descriptors() {
+    use crate::gpu::PassEncoder;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use wgpu::{
+        LoadOp::{Clear, Load},
+        Operations,
+        StoreOp::{Discard, Store},
+    };
+    let (device, _queue) = wgpu::Device::noop(&Default::default());
+    let color = attachment_view(&device, TextureFormat::Rgba8Unorm, 1, true);
+    let ordinary = attachment_view(&device, TextureFormat::Rgba8Unorm, 4, false);
+    let combined = attachment_view(&device, TextureFormat::Depth24PlusStencil8, 1, true);
+    let stencil = attachment_view(&device, TextureFormat::Stencil8, 1, true);
+    let rejected = |colors: &[_], depth_stencil_attachment| {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("nara_test_transient_encoder"),
+        });
+        catch_unwind(AssertUnwindSafe(|| {
+            drop(PassEncoder::begin_render_pass(
+                &mut encoder,
+                &wgpu::RenderPassDescriptor {
+                    label: Some("nara_test_transient_pass"),
+                    color_attachments: colors,
+                    depth_stencil_attachment,
+                    ..Default::default()
+                },
+            ));
+        }))
+        .is_err()
+    };
+    for (view, resolve_target, load, store) in [
+        (&color, None, Load, Discard),
+        (&color, None, Clear(wgpu::Color::BLACK), Store),
+        (&ordinary, Some(&color), Clear(wgpu::Color::BLACK), Store),
+    ] {
+        let raw = wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target,
+            ops: Operations { load, store },
+        };
+        assert!(rejected(&[None, Some(raw)], None));
+    }
+    let check = |view, depth_ops, stencil_ops| {
+        rejected(
+            &[],
+            Some(wgpu::RenderPassDepthStencilAttachment {
+                view,
+                depth_ops,
+                stencil_ops,
+            }),
+        )
+    };
+    let depth_clear = Some(Operations {
+        load: Clear(0.0),
+        store: Discard,
+    });
+    let stencil_clear = Some(Operations {
+        load: Clear(0),
+        store: Discard,
+    });
+    assert!(!check(&combined, depth_clear, stencil_clear));
+    assert!(!check(&stencil, None, stencil_clear));
+    assert!(check(&combined, None, stencil_clear));
+    for ops in [
+        None,
+        Some(Operations {
+            load: Load,
+            store: Discard,
+        }),
+        Some(Operations {
+            load: Clear(0),
+            store: Store,
+        }),
+    ] {
+        assert!(check(&combined, depth_clear, ops));
+        assert!(check(&stencil, None, ops));
     }
 }
 

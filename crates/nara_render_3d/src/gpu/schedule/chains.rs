@@ -150,6 +150,7 @@ impl ChainInputs {
                 later_transparent: false,
             };
         }
+        let fuse = self.fuse_surfaces && self.samples == MsaaSamples::Off;
         let first_transparent = [
             (steps.has_transparent_z_write, TRANSPARENT_Z_WRITE),
             (steps.has_pre_oit_transparent, TRANSPARENT_PRE_OIT),
@@ -163,8 +164,8 @@ impl ChainInputs {
             depth: DepthChain::build(self),
             steps,
             mrt: crate::gpu::pipeline::OpaqueMrt {
-                normal: self.fuse_surfaces && steps.shading_normals,
-                velocity: self.fuse_surfaces && steps.motion,
+                normal: fuse && steps.shading_normals,
+                velocity: fuse && steps.motion,
             },
             first_transparent,
             later_transparent: steps.has_pre_oit_transparent || steps.weighted || steps.sorted,

@@ -506,7 +506,7 @@ fn append_overlay_scratch(
     writes.extend(
         descriptors
             .iter()
-            .map(|descriptor| graph.transient("overlay.scratch", descriptor.normalized())),
+            .map(|descriptor| graph.scratch("overlay.scratch", *descriptor)),
     );
 }
 

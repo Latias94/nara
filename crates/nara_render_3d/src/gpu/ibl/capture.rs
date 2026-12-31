@@ -21,19 +21,14 @@ fn capture_depth_descriptor(
     transient_saves_memory: bool,
 ) -> wgpu::TextureDescriptor<'static> {
     // Each face clears its own depth and discards it before the next face starts.
-    let depth = crate::gpu::schedule::scratch_depth(
+    crate::gpu::schedule::scratch_depth(
         nara_render_core::Extent2d {
             width: resolution,
             height: resolution,
         },
         transient_saves_memory,
-    );
-    crate::gpu::bindings::texture(
-        "nara_3d_probe_capture_depth",
-        depth.size,
-        depth.format,
-        depth.usage,
     )
+    .allocation_descriptor("nara_3d_probe_capture_depth")
 }
 
 /// Estimated GPU byte footprint of one prefiltered specular capture cubemap.
@@ -494,14 +489,21 @@ mod tests {
     #[test]
     fn probe_face_depth_uses_transient_storage_only_with_tile_savings() {
         use wgpu::TextureUsages as Usage;
+        #[cfg(not(target_family = "wasm"))]
+        let (device, _) = wgpu::Device::noop(&Default::default());
         for saves in [false, true] {
             let depth = capture_depth_descriptor(128, saves);
             assert_eq!(depth.size, square(128, 1));
             assert_eq!(depth.format, wgpu::TextureFormat::Depth32Float);
             assert_eq!(depth.sample_count, 1);
+            assert_eq!(depth.dimension, wgpu::TextureDimension::D2);
+            assert_eq!(depth.mip_level_count, 1);
+            assert!(depth.view_formats.is_empty());
             let mut usage = Usage::RENDER_ATTACHMENT;
             usage.set(Usage::TRANSIENT_ATTACHMENT, saves);
             assert_eq!(depth.usage, usage);
+            #[cfg(not(target_family = "wasm"))]
+            assert_eq!(device.create_texture(&depth).usage(), usage);
         }
     }
 
