@@ -23,37 +23,37 @@ component AnimationTimeline() {
             row(w: .fill, gap: 4dp) {
                 button(key: "anim-mode", skin: ActionButtonSkin(), w: 1fr, pad_x: 4dp, a11y_label: "Animation Mode") {
                     on click => emit anim_change_mode()
-                    text("Mode", selectable: false)
+                    text("Mode", truncate: true, selectable: false)
                 }
                 button(key: "anim-key", skin: ActionButtonSkin(), w: 1fr, pad_x: 4dp, disabled: !anim_editable, a11y_label: "Animation + Key") {
                     on click => emit anim_key()
-                    text("+ Key", selectable: false)
+                    text("+ Key", truncate: true, selectable: false)
                 }
                 button(key: "anim-tangent", skin: ActionButtonSkin(), w: 1fr, pad_x: 4dp, disabled: !anim_can_cycle, a11y_label: "Animation Tangent") {
                     on click => emit anim_tangent()
-                    text("Tangent", selectable: false)
+                    text("Tangent", truncate: true, selectable: false)
                 }
                 button(key: "anim-marker", skin: ActionButtonSkin(), w: 1fr, pad_x: 4dp, a11y_label: "Animation + Marker") {
                     on click => emit anim_marker()
-                    text("+ Marker", selectable: false)
+                    text("+ Marker", truncate: true, selectable: false)
                 }
             }
             row(w: .fill, gap: 4dp) {
                 button(key: "anim-undo", skin: ActionButtonSkin(), w: 1fr, pad_x: 4dp, disabled: !anim_can_undo, a11y_label: "Animation Undo") {
                     on click => emit anim_undo()
-                    text("Undo", selectable: false)
+                    text("Undo", truncate: true, selectable: false)
                 }
                 button(key: "anim-redo", skin: ActionButtonSkin(), w: 1fr, pad_x: 4dp, disabled: !anim_can_redo, a11y_label: "Animation Redo") {
                     on click => emit anim_redo()
-                    text("Redo", selectable: false)
+                    text("Redo", truncate: true, selectable: false)
                 }
                 button(key: "anim-save", skin: ActionButtonSkin(accent: true), w: 1fr, pad_x: 4dp, disabled: !anim_dirty, a11y_label: "Animation Save") {
                     on click => emit anim_save()
-                    text("Save", selectable: false)
+                    text("Save", truncate: true, selectable: false)
                 }
                 button(key: "anim-revert", skin: ActionButtonSkin(), w: 1fr, pad_x: 4dp, disabled: !anim_dirty, a11y_label: "Animation Revert") {
                     on click => emit anim_revert()
-                    text("Revert", selectable: false)
+                    text("Revert", truncate: true, selectable: false)
                 }
             }
             text("Tracks", font_weight: 600, color: $Studio.text.secondary, selectable: false)

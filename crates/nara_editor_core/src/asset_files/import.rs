@@ -144,7 +144,7 @@ pub(super) fn default_meta(path: &str) -> Result<AssetMeta, AssetFileError> {
         _ => return Err(AssetFileError::InvalidPath(path.into())),
     };
     let id = AssetId::try_from_uuid(try_uuid_v7()?).map_err(io::Error::other)?;
-    AssetMeta::generated(id, importer).map_err(|e| AssetMetaError::Serialize(e).into())
+    Ok(AssetMeta::generated(id, importer)?)
 }
 
 #[derive(Debug)]

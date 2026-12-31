@@ -523,11 +523,12 @@ impl Output {
         let Some(renderer) = &mut self.renderer else {
             return;
         };
+        let mut work = crate::stream::DecodeBudget::default();
         while let Some(buffer) = node.free.pop() {
             let Some((sequence, offset, samples)) = self.credits.next(|samples| {
                 renderer.on_start_processing();
                 for block in samples.chunks_mut(super::BLOCK_FRAMES * CHANNELS) {
-                    self.silent_clock.pump.fill();
+                    self.silent_clock.pump.fill_with(&mut work);
                     renderer.process(block, CHANNELS as u16);
                 }
             }) else {

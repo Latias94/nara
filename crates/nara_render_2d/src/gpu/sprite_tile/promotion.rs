@@ -206,7 +206,13 @@ impl MaterialDrawDiagnostics2d {
 
     pub(super) fn push(&self, key: CustomPipelineKey, frame: u64, entry: MaterialDrawDiagnostic2d) {
         let mut queue = self.lock();
-        let rejection = if matches!(entry.error, WgpuRenderError::Capacity(_)) {
+        let rejection = if matches!(
+            entry.error,
+            WgpuRenderError::Capacity(_)
+                | WgpuRenderError::PipelineRequirements { .. }
+                | WgpuRenderError::Device(_)
+                | WgpuRenderError::InvalidTarget(_)
+        ) {
             let id = (entry.epoch, key, entry.stage);
             if let Some(used) = queue.rejected.get_mut(&id) {
                 *used = frame;

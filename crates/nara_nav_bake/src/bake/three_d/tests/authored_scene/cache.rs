@@ -29,7 +29,7 @@ impl Drop for CacheFixture {
 }
 
 #[test]
-fn legacy_cache_cannot_bypass_scene_or_prefab_migration() {
+fn legacy_cache_cannot_bypass_retired_transform_checks() {
     let fixture = CacheFixture::new();
     let assets = fixture.0.join("assets");
     fs::create_dir(&assets).unwrap();
@@ -132,7 +132,7 @@ fn legacy_cache_cannot_bypass_scene_or_prefab_migration() {
         let error = bake().unwrap_err();
         let message = error.to_string();
         assert!(matches!(error, ImportCacheError::Produce(_)), "{error}");
-        for expected in [document, retired, "nara migrate-spatial"] {
+        for expected in [document, retired, "use 'nara.Transform' and recook"] {
             assert!(message.contains(expected), "{message}");
         }
     };

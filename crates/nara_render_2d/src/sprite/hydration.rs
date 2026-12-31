@@ -380,7 +380,7 @@ fn ready_asset<'a, T: Asset>(
         .filter(|request| request.reference == reference);
     if let Some(cached) = &mut cached
         && let Some(handle) = cached.handle
-        && let Some(asset) = assets.get(handle)
+        && let Some(asset) = crate::published_asset(assets, Some(states), handle)
     {
         cached.source_generation = source_generation;
         return Some((handle, asset));
@@ -418,10 +418,9 @@ fn ready_asset<'a, T: Asset>(
         None
     };
 
-    handle
-        .into_iter()
-        .chain(previous)
-        .find_map(|handle| assets.get(handle).map(|asset| (handle, asset)))
+    handle.into_iter().chain(previous).find_map(|handle| {
+        crate::published_asset(assets, Some(states), handle).map(|asset| (handle, asset))
+    })
 }
 
 fn remove_if_unchanged<T: Component + PartialEq>(commands: &mut EntityCommands<'_>, applied: T) {

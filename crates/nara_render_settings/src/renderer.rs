@@ -638,6 +638,8 @@ impl PhysicalImageRevision {
 /// Idle texture retention is capped independently of surface size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Resource)]
 pub struct RenderMemoryBudget {
+    /// Base residency policy. Category overrides retain this preset for dependent renderers.
+    pub preset: crate::RenderBudgetPreset,
     /// Allow the three reflectance attachments alongside multisampled scene color.
     /// Independent of the active byte cap, which games may customize.
     pub allow_ssr_with_msaa: bool,
@@ -691,6 +693,7 @@ impl RenderMemoryBudget {
     #[must_use]
     pub const fn desktop() -> Self {
         Self {
+            preset: crate::RenderBudgetPreset::Desktop,
             idle_texture_budget_bytes: 1024 << 20,
             allow_ssr_with_msaa: true,
             max_active_texture_bytes: Some(768 << 20),
@@ -713,6 +716,7 @@ impl RenderMemoryBudget {
     pub const fn wasm_standard() -> Self {
         const MIB: u64 = 1024 * 1024;
         Self {
+            preset: crate::RenderBudgetPreset::BalancedUma,
             idle_texture_budget_bytes: 128 * MIB,
             allow_ssr_with_msaa: true,
             max_active_texture_bytes: Some(288 << 20),
@@ -735,6 +739,7 @@ impl RenderMemoryBudget {
     pub const fn wasm_constrained() -> Self {
         const MIB: u64 = 1024 * 1024;
         Self {
+            preset: crate::RenderBudgetPreset::CompactTbdr,
             idle_texture_budget_bytes: 64 * MIB,
             allow_ssr_with_msaa: false,
             max_active_texture_bytes: Some(96 << 20),
@@ -757,6 +762,7 @@ impl RenderMemoryBudget {
     pub const fn minimal_test() -> Self {
         const MIB: u64 = 1024 * 1024;
         Self {
+            preset: crate::RenderBudgetPreset::CompactTbdr,
             idle_texture_budget_bytes: 32 * MIB,
             allow_ssr_with_msaa: false,
             max_active_texture_bytes: Some(32 << 20),

@@ -1,6 +1,5 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::OsStr,
     fs, io,
     path::{Path, PathBuf},
 };
@@ -230,7 +229,7 @@ impl ProjectAssetDatabase {
             .map_err(|error| io_error("open project directory", project_root, error))?;
         let mut project = SourceDirectory::open_root(source.root())
             .map_err(|error| io_error("open project directory", project_root, error))?;
-        let (inventory, _ignore_rules) = inventory(&source, &project, roots, options, Err)?;
+        let (mut inventory, _ignore_rules) = inventory(&source, &mut project, roots, options, Err)?;
         let files = inventory.files;
         let mut report = AssetScanReport {
             #[cfg(feature = "hot-reload")]
@@ -243,7 +242,10 @@ impl ProjectAssetDatabase {
         for (path, &size) in files.iter().filter(|(path, _)| !is_sidecar(path.as_str())) {
             let sidecar = sidecar_path(path)?;
             if files.contains_key(sidecar.as_str()) {
-                let meta = read_sidecar(&source, &sidecar)?;
+                let meta = inventory
+                    .sidecars
+                    .remove(sidecar.as_str())
+                    .expect("enumerated sidecar")?;
                 report
                     .database
                     .insert(AssetRecord::from_meta(path.clone(), meta))?;
@@ -296,14 +298,15 @@ impl ProjectAssetDatabase {
         roots: &[AssetSourcePath],
         options: &AssetScanOptions,
     ) -> Result<AssetScanReport, AssetScanError> {
-        let project = SourceDirectory::open_root(source.root())
+        let mut project = SourceDirectory::open_root(source.root())
             .map_err(|error| io_error("open project directory", source.root(), error))?;
         let mut result = AssetScanReport::default();
         let mut report = |error| {
             result.errors.push(error);
             Ok(())
         };
-        let (inventory, _ignore_rules) = inventory(source, &project, roots, options, &mut report)?;
+        let (mut inventory, _ignore_rules) =
+            inventory(source, &mut project, roots, options, &mut report)?;
         report_orphans(&inventory.files, &mut report)?;
 
         let mut ids = BTreeMap::new();
@@ -313,7 +316,7 @@ impl ProjectAssetDatabase {
             if is_sidecar(path.as_str()) {
                 continue;
             }
-            let read = || {
+            let mut read = || {
                 let sidecar = sidecar_path(path)?;
                 if !inventory.files.contains_key(sidecar.as_str()) {
                     return Err(missing_sidecar(
@@ -321,7 +324,13 @@ impl ProjectAssetDatabase {
                         crate::classify_authoring_suffix(path),
                     ));
                 }
-                Ok((read_sidecar(source, &sidecar)?, sidecar))
+                Ok((
+                    inventory
+                        .sidecars
+                        .remove(sidecar.as_str())
+                        .expect("enumerated sidecar")?,
+                    sidecar,
+                ))
             };
             let (meta, sidecar) = match read() {
                 Ok(pair) => pair,
@@ -398,6 +407,7 @@ fn missing_policy_issue(
 #[derive(Default)]
 struct Inventory {
     files: BTreeMap<AssetSourcePath, u64>,
+    sidecars: BTreeMap<AssetSourcePath, Result<AssetMeta, AssetScanError>>,
     collisions: BTreeSet<AssetSourcePath>,
 }
 
@@ -431,21 +441,60 @@ fn report_orphans(
     Ok(())
 }
 
+// One open handle per ancestor. Siblings remain unopened until their turn.
+struct ScanFrame {
+    relative: AssetSourcePath,
+    parent: SourceDirectory,
+    entries: std::vec::IntoIter<crate::source::SourceDirectoryEntry>,
+    case_folded: BTreeMap<String, AssetSourcePath>,
+}
+
+impl ScanFrame {
+    fn open(
+        source: &DirAssetSource,
+        relative: AssetSourcePath,
+        mut parent: SourceDirectory,
+    ) -> Result<Self, AssetScanError> {
+        let mut entries = parent.read_dir().map_err(|error| {
+            io_error(
+                "list directory",
+                native_path(source, relative.as_str()),
+                error,
+            )
+        })?;
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(Self {
+            relative,
+            parent,
+            entries: entries.into_iter(),
+            case_folded: BTreeMap::new(),
+        })
+    }
+}
+
 fn inventory(
     source: &DirAssetSource,
-    project: &SourceDirectory,
+    project: &mut SourceDirectory,
     roots: &[AssetSourcePath],
     options: &AssetScanOptions,
     mut report: impl FnMut(AssetScanError) -> Result<(), AssetScanError>,
 ) -> Result<(Inventory, IgnoreRules), AssetScanError> {
     let mut ignores = IgnoreRules::new(options)?;
     ignores.read_file(project, source.root(), None)?;
-    let mut pending = BTreeSet::new();
+    let mut pending = BTreeMap::new();
     for root in roots.iter().collect::<BTreeSet<_>>() {
         match scan_root(source, project, root, &ignores) {
             Ok(Some(directory)) => {
                 ignores.read_file(&directory, &native_path(source, root.as_str()), Some(root))?;
-                pending.insert(root.clone());
+                let identity =
+                    nara_core::fs::journal::directory_identity(&directory).map_err(|e| {
+                        io_error(
+                            "verify root directory",
+                            native_path(source, root.as_str()),
+                            e,
+                        )
+                    })?;
+                pending.insert(root.clone(), identity);
             }
             Ok(None) => {}
             Err(error) => report(error)?,
@@ -454,42 +503,51 @@ fn inventory(
 
     let mut directories = BTreeSet::new();
     let mut inventory = Inventory::default();
-    while let Some(relative) = pending.pop_first() {
+    let mut stack = Vec::new();
+    for (relative, identity) in pending {
         if !directories.insert(relative.clone()) {
             continue;
         }
-        let directory = native_path(source, relative.as_str());
-        let entries = || {
-            read_dir(&directory)?
-                .collect::<io::Result<Vec<_>>>()
-                .map_err(|error| io_error("list directory", &directory, error))
+        let native = native_path(source, relative.as_str());
+        let changed = || {
+            io_error(
+                "verify root directory",
+                &native,
+                io::ErrorKind::Interrupted.into(),
+            )
         };
-        let mut entries = match entries() {
-            Ok(entries) => entries,
-            Err(error) => {
-                report(error)?;
+        let parent = scan_root(source, project, &relative, &ignores)?.ok_or_else(changed)?;
+        if nara_core::fs::journal::directory_identity(&parent)
+            .map_err(|e| io_error("verify root directory", &native, e))?
+            != identity
+        {
+            return Err(changed());
+        }
+        stack.push(ScanFrame::open(source, relative, parent)?);
+        while let Some(ScanFrame {
+            relative,
+            parent,
+            entries,
+            case_folded,
+        }) = stack.last_mut()
+        {
+            let Some(entry) = entries.next() else {
+                verify_directory(source, project, relative, parent)?;
+                stack.pop();
                 continue;
-            }
-        };
-        entries.sort_by_cached_key(fs::DirEntry::file_name);
-        let mut case_folded = BTreeMap::<String, AssetSourcePath>::new();
-        for entry in entries {
-            let name = entry.file_name();
+            };
+            let name = entry.name;
             if name.as_encoded_bytes().starts_with(b".") {
                 continue;
             }
             let Some(name) = name.to_str() else {
-                report(invalid_entry(entry.path(), "expected a UTF-8 filename"))?;
+                report(invalid_entry(
+                    native_path(source, relative.as_str()).join(name),
+                    "expected a UTF-8 filename",
+                ))?;
                 continue;
             };
-            let metadata = match entry.metadata() {
-                Ok(metadata) => metadata,
-                Err(error) => {
-                    report(io_error("inspect asset entry", entry.path(), error))?;
-                    continue;
-                }
-            };
-            let directory = metadata.is_dir() && !is_link(&metadata);
+            let directory = entry.is_dir;
             let sidecar = is_sidecar(name);
             let path = format!("{relative}/{name}");
             let source_path = if sidecar && !directory {
@@ -524,33 +582,67 @@ fn inventory(
             } else {
                 case_folded.insert(folded, path.clone());
             }
-            if sidecar {
-                if !name.ends_with(".meta") || !is_regular_file(&metadata) {
-                    report(invalid_entry(
-                        path.as_str(),
-                        "expected a regular file with the exact suffix '.meta'",
-                    ))?;
-                } else {
-                    inventory.files.insert(path, metadata.len());
-                }
-            } else if is_regular_file(&metadata) {
-                inventory.files.insert(path, metadata.len());
-            } else if directory {
-                pending.insert(path);
-            } else {
+            if sidecar && (!name.ends_with(".meta") || directory) {
                 report(invalid_entry(
                     path.as_str(),
-                    "expected a regular file or directory without links",
+                    "expected a regular file with the exact suffix '.meta'",
                 ))?;
+                continue;
             }
+            let failure = |error: io::Error| {
+                if error
+                    .get_ref()
+                    .is_some_and(|e| e.is::<crate::source::LinkedSourceEntry>())
+                    || error.kind() == io::ErrorKind::InvalidInput
+                {
+                    invalid_entry(
+                        path.as_str(),
+                        "expected a regular file or directory without links",
+                    )
+                } else {
+                    io_error(
+                        "inspect asset entry",
+                        native_path(source, path.as_str()),
+                        error,
+                    )
+                }
+            };
+            if directory {
+                match parent.open_dir(name) {
+                    Ok(child) => {
+                        if directories.insert(path.clone()) {
+                            stack.push(ScanFrame::open(source, path, child)?);
+                        }
+                    }
+                    Err(error) => report(failure(error))?,
+                }
+                continue;
+            }
+            let file = match parent.open_file(name) {
+                Ok(file) => file,
+                Err(error) => {
+                    report(failure(error))?;
+                    continue;
+                }
+            };
+            let size = file.metadata().map_err(failure)?.len();
+            if sidecar {
+                let sidecar = VfsPath::new(path.as_str()).map_err(failure)?;
+                let meta = read_sidecar_file(file, &sidecar, &native_path(source, path.as_str()));
+                inventory.sidecars.insert(path.clone(), meta);
+            }
+            inventory.files.insert(path, size);
         }
     }
+    let current = SourceDirectory::open_root(source.root())
+        .map_err(|e| io_error("reopen project directory", source.root(), e))?;
+    verify_identity(project, &current, source.root())?;
     Ok((inventory, ignores))
 }
 
 fn scan_root(
     source: &DirAssetSource,
-    project: &SourceDirectory,
+    project: &mut SourceDirectory,
     root: &AssetSourcePath,
     ignores: &IgnoreRules,
 ) -> Result<Option<SourceDirectory>, AssetScanError> {
@@ -564,31 +656,67 @@ fn scan_root(
     if ignores.matches(root.as_str(), true) && !ignores.has_exceptions() {
         return Ok(None);
     }
-    let mut parent = source.root().to_path_buf();
+    let mut path = source.root().to_path_buf();
     let mut directory = None;
     for name in root.as_str().split('/') {
-        let Some(entry) = find_exact_entry(&parent, OsStr::new(name))? else {
+        let parent = directory.as_mut().unwrap_or(project);
+        let Some(entry) = parent
+            .read_dir()
+            .map_err(|e| io_error("list directory", &path, e))?
+            .into_iter()
+            .find(|entry| entry.name == name)
+        else {
             return Ok(None);
         };
-        parent = entry.path();
-        let metadata = entry
-            .metadata()
-            .map_err(|error| io_error("inspect source directory", &parent, error))?;
-        if !metadata.is_dir() || is_link(&metadata) || is_sidecar(name) {
+        path.push(name);
+        if !entry.is_dir || is_sidecar(name) {
             return Err(invalid_entry(
-                parent,
+                path,
                 "expected a source directory without links or the reserved '.meta' suffix",
             ));
         }
         directory = Some(
-            directory
-                .as_ref()
-                .unwrap_or(project)
+            parent
                 .open_dir(name)
-                .map_err(|error| io_error("open source directory", &parent, error))?,
+                .map_err(|e| io_error("open source directory", &path, e))?,
         );
     }
     Ok(directory)
+}
+
+fn verify_directory(
+    source: &DirAssetSource,
+    root: &SourceDirectory,
+    path: &AssetSourcePath,
+    observed: &SourceDirectory,
+) -> Result<(), AssetScanError> {
+    let native = native_path(source, path.as_str());
+    let mut current = None;
+    for part in path.as_str().split('/') {
+        current = Some(
+            current
+                .as_ref()
+                .unwrap_or(root)
+                .open_dir(part)
+                .map_err(|e| io_error("reopen asset directory", &native, e))?,
+        );
+    }
+    verify_identity(observed, current.as_ref().unwrap_or(root), &native)
+}
+
+fn verify_identity(
+    observed: &SourceDirectory,
+    current: &SourceDirectory,
+    path: &Path,
+) -> Result<(), AssetScanError> {
+    let error = |e| io_error("verify directory identity", path, e);
+    if !observed.is_same_directory(current).map_err(error)? {
+        return Err(error(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "directory replaced during scan",
+        )));
+    }
+    Ok(())
 }
 
 fn discover_sidecar(
@@ -624,8 +752,11 @@ fn discover_sidecar(
     let id = try_uuid_v7()
         .and_then(|id| AssetId::try_from_uuid(id).map_err(io::Error::other))
         .map_err(|error| io_error("generate asset UUID", &target, error))?;
-    let meta = AssetMeta::generated(id, importer)
-        .map_err(|error| io_error("encode asset sidecar", &target, io::Error::other(error)))?;
+    let meta =
+        AssetMeta::generated(id, importer).map_err(|source| AssetScanError::InvalidSidecar {
+            path: sidecar.clone(),
+            source,
+        })?;
     let proposed = AssetRecord::from_meta(path.clone(), meta.clone());
     database.validate_insert(&proposed)?;
     match publish_sidecar(parent, sidecar_name, meta.as_ron().as_bytes(), gate) {
@@ -672,16 +803,6 @@ fn open_concurrent_sidecar(
         .any(|entry| entry.name == name)
         .then(|| parent.open_file(name))
         .transpose()
-}
-
-fn read_sidecar(source: &DirAssetSource, path: &VfsPath) -> Result<AssetMeta, AssetScanError> {
-    let native = native_path(source, path.as_str());
-    let io = |error| io_error("read asset sidecar", &native, error);
-    let metadata = fs::symlink_metadata(&native).map_err(io)?;
-    if !is_regular_file(&metadata) {
-        return Err(invalid_entry(native, "expected a regular asset sidecar"));
-    }
-    read_sidecar_file(source.open(path).map_err(io)?, path, &native)
 }
 
 fn read_sidecar_file(
@@ -734,23 +855,6 @@ fn native_path(source: &DirAssetSource, relative: &str) -> PathBuf {
     path
 }
 
-fn read_dir(path: &Path) -> Result<fs::ReadDir, AssetScanError> {
-    fs::read_dir(path).map_err(|error| io_error("list directory", path, error))
-}
-
-fn find_exact_entry(
-    directory: &Path,
-    name: &OsStr,
-) -> Result<Option<fs::DirEntry>, AssetScanError> {
-    for entry in read_dir(directory)? {
-        let entry = entry.map_err(|error| io_error("list directory", directory, error))?;
-        if entry.file_name() == name {
-            return Ok(Some(entry));
-        }
-    }
-    Ok(None)
-}
-
 fn io_error(
     operation: &'static str,
     path: impl Into<PathBuf>,
@@ -768,10 +872,6 @@ fn invalid_entry(path: impl Into<PathBuf>, reason: &'static str) -> AssetScanErr
         path: path.into(),
         reason,
     }
-}
-
-fn is_regular_file(metadata: &fs::Metadata) -> bool {
-    metadata.is_file() && !is_link(metadata)
 }
 
 pub fn is_link(metadata: &fs::Metadata) -> bool {

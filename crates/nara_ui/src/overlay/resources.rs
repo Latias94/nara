@@ -11,7 +11,7 @@ use fret_data::{
         material::{MaterialGeneration, MaterialLayoutDigest},
     },
 };
-use fret_render::{AlphaMode, ColorTransfer, MaterialId, TextureId, UiSurface, font_resolver};
+use fret_render::{AlphaMode, ColorTransfer, MaterialId, TextureId, UiSurface};
 use fret_wgpu::{
     ExternalTextureDesc, MaterialDesc, PassTargetKey, TextureSamplerDesc, TextureTransaction,
     UiPassState, WgpuUiRenderer,
@@ -21,7 +21,7 @@ use nara_render_core::RenderPresentationStamp;
 use nara_render_core::gpu::validate_custom_pipeline;
 use nara_render_core::gpu::{RenderPassContext, WgpuRenderError, wgpu};
 
-use super::{BackdropFallback, SurfaceGpu, apply_text_render_settings, validation};
+use super::{BackdropFallback, SurfaceGpu, apply_renderer_policy, validation};
 use crate::{
     UiDocument,
     document::{AtlasRegions, material_path},
@@ -35,6 +35,7 @@ mod browser;
 #[derive(Clone, Copy)]
 pub(super) struct RenderAdmission {
     pub(super) key: PassTargetKey,
+    pub(super) budget: super::FretBudget,
     pub(super) settings: crate::UiTextRenderSettings,
     pub(super) attachment_size: [u32; 2],
     pub(super) viewport: [f32; 6],
@@ -46,6 +47,34 @@ pub(super) struct RenderAdmission {
 }
 
 impl RenderAdmission {
+    // Warmup takes the run mode but has no PrepareConfig. World Auto runs
+    // always use the distance field selected for this prepare.
+    pub(super) fn prewarm_mode(
+        self,
+        mode: fret_render::TextRenderMode,
+    ) -> fret_render::TextRenderMode {
+        use fret_render::TextRenderMode;
+        if mode == TextRenderMode::Auto && matches!(self.surface, UiSurface::WorldSpace3D { .. }) {
+            match self.settings.distance_field {
+                crate::DistanceFieldMode::Mtsdf => TextRenderMode::Mtsdf,
+                _ => TextRenderMode::Sdf,
+            }
+        } else {
+            mode
+        }
+    }
+
+    pub(super) fn config(
+        self,
+        fonts: &dyn fret_render::FontResolver,
+    ) -> fret_wgpu::PrepareConfig<'_> {
+        fret_wgpu::PrepareConfig::new()
+            .with_fonts(fonts)
+            .with_budget_preset(self.budget.preset)
+            .with_distance_field_mode(self.settings.distance_field)
+            .with_attachment_extent(self.attachment_size)
+    }
+
     pub(super) fn allows_backdrop(self, renderer: &WgpuUiRenderer) -> bool {
         let backdrop = renderer.backdrop_capabilities();
         backdrop.supports_pass(self.key, self.attachment_size, self.viewport)
@@ -123,7 +152,7 @@ struct StagedResources {
     targets: HashSet<PassTargetKey>,
     pipelines: Vec<StagedMaterial>,
     textures: Option<StagedTextures>,
-    #[cfg(target_family = "wasm")]
+    #[cfg(any(test, target_family = "wasm"))]
     renderer: Option<WgpuUiRenderer>,
 }
 
@@ -437,9 +466,15 @@ impl SurfaceGpu {
             .as_deref()
             .filter(|staged| !staged.pipelines.is_empty())
         {
-            let mut renderer =
-                WgpuUiRenderer::new(context.device, context.adapter).map_err(validation)?;
-            apply_text_render_settings(&mut renderer, admission.settings);
+            let mut renderer = admission
+                .budget
+                .create_renderer(context.device, context.adapter)?;
+            apply_renderer_policy(
+                context.device,
+                &mut renderer,
+                admission.settings,
+                admission.budget,
+            );
             let pipelines = validate_custom_pipeline(context.device, || {
                 staged.create_pipelines(context.device, renderer.material_layout())
             })?;
@@ -459,7 +494,12 @@ impl SurfaceGpu {
         if let Some(staged) = staged
             && let Some(renderer) = &mut staged.renderer
         {
-            apply_text_render_settings(renderer, admission.settings);
+            apply_renderer_policy(
+                context.device,
+                renderer,
+                admission.settings,
+                admission.budget,
+            );
             for (name, id) in register_pipelines(renderer, &staged.pipelines) {
                 publish_material(candidate.data_mut(), name, id)?;
             }
@@ -505,12 +545,17 @@ impl SurfaceGpu {
         let Some(staged) = staged else {
             return patch_document(document);
         };
-        #[cfg(target_family = "wasm")]
+        #[cfg(any(test, target_family = "wasm"))]
         let mut staged = staged;
-        #[cfg(target_family = "wasm")]
+        #[cfg(any(test, target_family = "wasm"))]
         if let Some(mut renderer) = staged.renderer.take() {
             // Settings may have changed while browser validation was pending.
-            apply_text_render_settings(&mut renderer, self.applied_settings);
+            apply_renderer_policy(
+                &self.device,
+                &mut renderer,
+                self.applied_settings,
+                self.budget,
+            );
 
             patch_document(document)?;
             self.resources.frames.clear();
@@ -588,10 +633,7 @@ impl RenderResources {
         let materials_changed = (cfg!(target_family = "wasm") && textures_changed)
             || previous
                 .is_none_or(|old| !Arc::ptr_eq(&old.material_version, &current.material_version));
-        // Layer passes and backdrop replay may draw the same material with different attachments.
-        let prefix = PassTargetKey::new(target.color_format()).with_cull_mode(target.cull_mode());
-        let mut targets = HashSet::from([target, prefix]);
-        targets.extend(renderer.isolated_layer_target());
+        let mut targets = material_targets(renderer, target);
         if materials_changed {
             // A revision is shared by all views, including the targets already using these shaders.
             targets.extend(self.targets.iter().copied());
@@ -620,7 +662,7 @@ impl RenderResources {
             targets,
             pipelines: Vec::new(),
             textures,
-            #[cfg(target_family = "wasm")]
+            #[cfg(any(test, target_family = "wasm"))]
             renderer: None,
         };
         #[cfg(not(target_family = "wasm"))]
@@ -635,8 +677,7 @@ impl RenderResources {
         }
         #[cfg(target_family = "wasm")]
         {
-            let pending =
-                browser::PendingResources::new(staged, renderer, context, admission.settings)?;
+            let pending = browser::PendingResources::new(staged, renderer, context, admission)?;
             self.poll_validation(context, pending, current)
         }
     }
@@ -652,7 +693,7 @@ impl RenderResources {
             targets,
             pipelines,
             textures,
-            #[cfg(target_family = "wasm")]
+            #[cfg(any(test, target_family = "wasm"))]
                 renderer: _,
         } = staged;
         if self
@@ -703,17 +744,6 @@ impl StagedMaterial {
     }
 }
 
-struct ValidationQuota<'a> {
-    renderer: &'a mut WgpuUiRenderer,
-    restore: std::num::NonZeroU32,
-}
-
-impl Drop for ValidationQuota<'_> {
-    fn drop(&mut self) {
-        self.renderer.set_max_new_glyphs_per_frame(self.restore);
-    }
-}
-
 fn validate_prepared(
     renderer: &mut WgpuUiRenderer,
     queue: &wgpu::Queue,
@@ -723,13 +753,11 @@ fn validate_prepared(
     previous: u32,
 ) -> Result<(), WgpuRenderError> {
     use fret_wgpu::GlyphAtlasPressure;
-    let guard = ValidationQuota {
+    let guard = super::glyphs::GlyphQuota::override_for(
         renderer,
-        restore: admission.settings.max_new_glyphs_per_prepare,
-    };
-    guard
-        .renderer
-        .set_max_new_glyphs_per_frame(std::num::NonZeroU32::MAX);
+        admission.settings,
+        std::num::NonZeroU32::MAX,
+    );
     let mut transaction = guard.renderer.texture_transaction();
     if let Some(textures) = textures {
         textures.stage(&mut transaction, previous)?;
@@ -756,15 +784,18 @@ fn validate_prepared(
         deferred.without_text(list)
     };
     transaction
-        .prepare_with_resolver(
+        .prepare_with(
             &mut state,
             queue,
             list,
             admission.key,
             admission.surface,
-            &font_resolver(|id| candidate.font(id)),
+            admission.config(candidate.fonts()),
         )
         .map_err(validation)?;
+    if state.has_budget_dropped_glyphs() {
+        return Err(validation("Fret reload exceeded glyph atlas budget"));
+    }
     match state.glyph_atlas_pressure() {
         GlyphAtlasPressure::None => Ok(()),
         GlyphAtlasPressure::WorkQuota => {
@@ -773,7 +804,20 @@ fn validate_prepared(
         GlyphAtlasPressure::AwaitingSubmit | GlyphAtlasPressure::PinnedByPeer => {
             Err(WgpuRenderError::TargetsBusy)
         }
+        _ => Err(validation("Fret reload exceeded glyph atlas budget")),
     }
+}
+
+fn material_targets(renderer: &WgpuUiRenderer, target: PassTargetKey) -> HashSet<PassTargetKey> {
+    // Layer passes and backdrop replay may draw the same material with different attachments.
+    let prefix = PassTargetKey::new(target.color_format()).with_cull_mode(target.cull_mode());
+    let mut targets = HashSet::from([target, prefix]);
+    if let Some(layer) = renderer.isolated_layer_target() {
+        // Compact SDR can switch formats without a static resource revision.
+        targets.insert(layer);
+        targets.insert(PassTargetKey::new(wgpu::TextureFormat::Rgba8UnormSrgb));
+    }
+    targets
 }
 
 impl StagedResources {

@@ -7,7 +7,7 @@ use nara_ecs::{Entity, World};
 use nara_render_3d::{
     Camera, CameraShading3d, FeatureDescriptor, FeatureFlags, FeatureHook, FeatureTextureWrite,
     Render3dShared, RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dStage,
-    RenderFeature3dView, ScreenLightingFallbacks, ViewBlackboard,
+    RenderFeature3dView, ViewBlackboard,
 };
 use nara_render_core::{
     ExtractedView, RenderFramePacket, RenderPresentationStamp, RenderTarget, RenderViewId,
@@ -80,13 +80,23 @@ type ViewKey = (RenderTarget, RenderViewId);
 
 #[derive(Default)]
 pub(super) struct DiffuseProbes {
+    ambient_only: bool,
     settings: HashMap<RenderViewId, ViewSettings>,
     scene: Option<ActiveRtScene>,
     status: Option<DdgiRuntimeStatus>,
     influences: ExtractedInfluences,
     committed: ViewResourceMap<ViewKey, Committed>,
-    gpu: Option<Pipelines>,
+    gpu: Option<ResolveGpu>,
     gpu_views: ViewResourceMap<ViewKey, ViewGpu>,
+}
+
+impl DiffuseProbes {
+    pub(super) fn ambient() -> Self {
+        Self {
+            ambient_only: true,
+            ..Default::default()
+        }
+    }
 }
 
 struct ViewSettings {
@@ -120,12 +130,16 @@ struct Committed {
     states: [State; 2],
 }
 
-struct Pipelines {
+struct ProbePipelines {
     update_rt: Option<tracing::HardwareUpdate>,
     update: wgpu::ComputePipeline,
+}
+struct ResolveGpu {
+    update_admitted: bool,
+    probes: Option<ProbePipelines>,
     resolve: wgpu::ComputePipeline,
     sampler: wgpu::Sampler,
-    neutral: ScreenLightingFallbacks,
+    neutral: wgpu::TextureView,
 }
 
 #[repr(C)]
@@ -156,7 +170,11 @@ impl RenderFeature3d for DiffuseProbes {
         FeatureDescriptor {
             flags: FeatureFlags::SCREEN_DEPTH
                 | FeatureFlags::COMPUTE_ONLY
-                | FeatureFlags::OPAQUE_HISTORY,
+                | if self.ambient_only {
+                    FeatureFlags::empty()
+                } else {
+                    FeatureFlags::OPAQUE_HISTORY
+                },
             shared_writes: &[FeatureTextureWrite {
                 key: Render3dShared::SCREEN_INDIRECT,
                 hook: FeatureHook::Compute,
@@ -194,6 +212,9 @@ impl RenderFeature3d for DiffuseProbes {
                             ..Default::default()
                         },
                     };
+                    if (volume.enabled && volume.intensity > 0.) == self.ambient_only {
+                        return None;
+                    }
                     let layers = RenderLayers::from_mask(view.view_layers);
                     Some((
                         view.id,
@@ -256,7 +277,7 @@ impl RenderFeature3d for DiffuseProbes {
 
     fn declare_history(&self, view: &ExtractedView, graph: &mut ViewGraph<'_>) {
         let settings = &self.settings[&view.id];
-        if settings.probes_active() {
+        if settings.probes_active() && self.gpu.as_ref().is_none_or(|gpu| gpu.update_admitted) {
             graph.history_textures(textures(settings.volume), true);
         }
     }
@@ -280,60 +301,82 @@ impl RenderFeature3d for DiffuseProbes {
         if self.gpu.is_none() {
             nara_render_core::gpu::PipelineTarget::admit_compute(
                 gpu.gpu_context(),
-                UPDATE,
-                &[&UPDATE_ENTRIES],
-                crate::shader::DDGI_UPDATE_MAIN_WORKGROUP_SIZE,
-                UPDATE_SHARED_BYTES,
-            )?;
-            nara_render_core::gpu::PipelineTarget::admit_compute(
-                gpu.gpu_context(),
                 RESOLVE,
                 &[&RESOLVE_ENTRIES],
                 crate::shader::DDGI_RESOLVE_MAIN_WORKGROUP_SIZE,
                 0,
             )?;
+            self.gpu = Some(ResolveGpu {
+                update_admitted: !self.ambient_only
+                    && nara_render_core::gpu::PipelineTarget::admit_compute(
+                        gpu.gpu_context(),
+                        UPDATE,
+                        &[&UPDATE_ENTRIES],
+                        crate::shader::DDGI_UPDATE_MAIN_WORKGROUP_SIZE,
+                        UPDATE_SHARED_BYTES,
+                    )
+                    .is_ok(),
+                probes: None,
+                resolve: super::compute_pipeline(
+                    gpu.device(),
+                    gpu.pipeline_cache(),
+                    RESOLVE,
+                    shader::DDGI_RESOLVE(),
+                    &RESOLVE_ENTRIES,
+                ),
+                sampler: gpu.device().create_sampler(&wgpu::SamplerDescriptor {
+                    label: Some("nara_3d_ddgi_probe_sampler"),
+                    mag_filter: wgpu::FilterMode::Linear,
+                    min_filter: wgpu::FilterMode::Linear,
+                    ..Default::default()
+                }),
+                neutral: {
+                    let texture = gpu.uploads().create_texture(
+                        &wgpu::TextureDescriptor {
+                            label: Some("nara_ddgi_neutral"),
+                            size: wgpu::Extent3d::default(),
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: FORMAT,
+                            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                                | wgpu::TextureUsages::COPY_DST,
+                            view_formats: &[],
+                        },
+                        None,
+                    )?;
+                    let texture = texture.get(gpu.gpu_context().epoch())?;
+                    gpu.uploads().write_texture(
+                        texture.as_image_copy(),
+                        bytemuck::bytes_of(&[0u16, 0, 0, 0x3c00]),
+                        Default::default(),
+                        texture.size(),
+                    );
+                    texture.create_view(&Default::default())
+                },
+            });
         }
-        let pipelines = self.gpu.get_or_insert_with(|| Pipelines {
-            update_rt: None,
-            update: super::compute_pipeline(
-                gpu.device(),
-                gpu.pipeline_cache(),
-                UPDATE,
-                shader::DDGI_UPDATE(),
-                &UPDATE_ENTRIES,
-            ),
-            resolve: super::compute_pipeline(
-                gpu.device(),
-                gpu.pipeline_cache(),
-                RESOLVE,
-                shader::DDGI_RESOLVE(),
-                &RESOLVE_ENTRIES,
-            ),
-            sampler: gpu.device().create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("nara_3d_ddgi_probe_sampler"),
-                mag_filter: wgpu::FilterMode::Linear,
-                min_filter: wgpu::FilterMode::Linear,
-                ..Default::default()
-            }),
-            neutral: ScreenLightingFallbacks::new(gpu.device(), gpu.queue()),
-        });
+        let pipelines = self
+            .gpu
+            .as_mut()
+            .ok_or(WgpuRenderError::InvalidTarget("DDGI resolve pipeline"))?;
         let camera = view.view.camera_entity;
         let stamp = gpu.frame_packet().presentation_stamp();
-        let resources = self.gpu_views.prepare(
+        let resources = self.gpu_views.try_prepare(
             key,
             stamp,
             |v| v.camera == camera,
             || ViewGpu::new(gpu, camera, stamp),
-        );
+        )?;
         let requests = textures(volume)
             .map(|(slot, descriptor)| (slot, descriptor, view.temporal.reset_lighting));
-        let neutral = (&pipelines.neutral.indirect, None);
+        let neutral = (&pipelines.neutral, None);
         let fallback = (
             [LatticeUniform::zeroed(); 2],
             settings.resolve_settings(false),
             coverage,
         );
-        if !settings.probes_active() {
+        if !settings.probes_active() || !pipelines.update_admitted {
             board.report_ddgi_active(false);
             return resolve(
                 gpu,
@@ -366,12 +409,29 @@ impl RenderFeature3d for DiffuseProbes {
             }
             Err(error) => return Err(error),
         };
+        let updates = pipelines.probes.get_or_insert_with(|| ProbePipelines {
+            update_rt: None,
+            update: super::compute_pipeline(
+                gpu.device(),
+                gpu.pipeline_cache(),
+                UPDATE,
+                shader::DDGI_UPDATE(),
+                &UPDATE_ENTRIES,
+            ),
+        });
+        if resources.probes.is_none() {
+            resources.probes = Some(resources::ProbeUpdateGpu::new(gpu)?);
+        }
+        let probes = resources
+            .probes
+            .as_mut()
+            .ok_or(WgpuRenderError::Capacity("DDGI probe buffers"))?;
         let current = current.each_ref().map(|(view, id)| (view, *id));
         let tracing = tracing::select(
             gpu.gpu_context(),
             self.scene.as_ref(),
-            &pipelines.update,
-            &mut pipelines.update_rt,
+            &updates.update,
+            &mut updates.update_rt,
         );
         let hardware = tracing.scene.is_some();
         // Diagnostic colors must never enter the next lit frame's radiance history.
@@ -400,7 +460,7 @@ impl RenderFeature3d for DiffuseProbes {
         } else {
             view.eye.truncate()
         };
-        resources.write_influences(gpu, self.influences.pack(volume, layers, origin, eye));
+        probes.write_influences(gpu, self.influences.pack(volume, layers, origin, eye));
         // Each diagnostic representation starts with freshly seeded toroidal slots.
         let committed = self
             .committed
@@ -440,8 +500,8 @@ impl RenderFeature3d for DiffuseProbes {
             update(
                 gpu,
                 &tracing,
-                &pipelines.neutral.indirect,
-                resources,
+                &pipelines.neutral,
+                probes,
                 &view,
                 UpdateDispatch {
                     cascade: index,
@@ -658,7 +718,7 @@ fn update(
     gpu: &mut RenderFeature3dPrepare<'_, '_>,
     tracing: &tracing::UpdatePipeline<'_>,
     neutral: &wgpu::TextureView,
-    resources: &mut ViewGpu,
+    resources: &mut resources::ProbeUpdateGpu,
     view: &RenderFeature3dView<'_>,
     UpdateDispatch {
         cascade,
@@ -725,7 +785,7 @@ fn update(
 
 fn resolve(
     gpu: &mut RenderFeature3dPrepare<'_, '_>,
-    pipelines: &Pipelines,
+    pipelines: &ResolveGpu,
     resources: &mut ViewGpu,
     view: &RenderFeature3dView<'_>,
     output: TextureBinding<'_>,
@@ -742,7 +802,7 @@ fn resolve(
     let depth = view.opaque_depth.ok_or(WgpuRenderError::InvalidTarget(
         "DDGI requires resolved depth",
     ))?;
-    let extent = viewport_extent(view.view)
+    let extent = crate::screen::dispatch_extent(view.view)
         .ok_or(WgpuRenderError::InvalidTarget("invalid DDGI viewport"))?;
     resources.resolve(
         gpu,
@@ -752,8 +812,7 @@ fn resolve(
         [
             (depth, view.opaque_depth_residency),
             (
-                view.screen_indirect_ao
-                    .unwrap_or(&pipelines.neutral.indirect),
+                view.screen_indirect_ao.unwrap_or(&pipelines.neutral),
                 view.screen_indirect_ao_residency,
             ),
             maps[0],

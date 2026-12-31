@@ -22,7 +22,7 @@ LOCKFILES = (
     "reference-game/Cargo.lock",
     "reference-game-3d/Cargo.lock",
 )
-FRET_REVISION = "b1dae56a2f3bf29d32cec32c92f093e860487ab5"
+FRET_REVISION = "68f3d4d16816c269bf5b9c511238e32a8a75d3f3"
 FRET_SOURCE = f"git+https://github.com/fret-ui/fret?rev={FRET_REVISION}#{FRET_REVISION}"
 WORKSPACE_ADR = Path("docs/architecture/adr/ADR-001-workspace-and-dependency-law.md")
 SHIPPING_PROFILES = ("headless", "2d", "3d", "full-2d", "full-3d")
@@ -2009,20 +2009,14 @@ _RETIRED_SCHEMAS = (
     '#[schema(crate = "nara_reflect", id = "nara.Transform2d", version = 1)] struct RetiredPlanar',
     '#[schema(crate = "nara_reflect", id = "nara.Transform3d", version = 1)] struct RetiredVolume',
 )
-SPATIAL_MIGRATION_INPUTS = {
+RETIRED_SPATIAL_CONTEXTS = {
     "crates/nara_dev_protocol/src/editor_ipc.rs": (
         'for retired_tag in ["set_transform2d", "set_transform3d"] { '
         'value["op"] = json!(retired_tag); '
         'assert!(serde_json::from_value::<ProposalOpWire>(value.clone()).is_err()); }',
     ),
-    "crates/nara_scene_data/src/authoring/migration/camera/tests.rs": (
-        'assert!(camera_track_destination("nara.Transform2d", "rotation", Vec::new).is_err());',
-        'let id = ComponentTypeId::new("nara.Transform2d"); src.documents[0].entities[0].components.insert('
-        'id.clone(), SceneComponent::Unknown(crate::authoring::UnknownComponent { type_id: id,',
-    ),
-    "crates/nara_scene_data/src/authoring/migration/spatial.rs": (
-        '#[schema(crate = "nara_reflect", id = "nara.Transform2d", version = 1, default)] struct PlanarSource',
-        '#[schema(crate = "nara_reflect", id = "nara.Transform3d", version = 1, default)] struct VolumetricSource',
+    "crates/nara_cook/src/delivery/product_validation.rs": (
+        'const RETIRED_TRACK_COMPONENTS: [&str; 17] = [ "nara.Transform2d", "nara.Transform3d",',
     ),
     "crates/nara_scene/src/cooked/wire.rs": (
         'let retired = ["nara.Transform2d", "nara.Transform3d"].map(|id| (type_hash(id), id));',
@@ -2032,23 +2026,6 @@ SPATIAL_MIGRATION_INPUTS = {
     "tests/integration/builtin_schema_round_trip/retired_spatial.rs": (
         '#[schema(id = "nara.Transform2d", version = 1)] struct RetiredPlanar',
         '#[schema(id = "nara.Transform3d", version = 1)] struct RetiredVolume',
-    ),
-    "crates/nara_animation/src/graph/source.rs": (
-        'track.component.as_str() == "nara.Transform2d" && matches!(track.path.segments().first(),',
-    ),
-    "crates/nara_animation/tests/integration/property_animation_clip.rs": (
-        'let planar = |path: &str, keyframes| { PropertyTrack::new(None, ComponentTypeId::new("nara.Transform2d"),',
-        'let legacy = |target, path: &str, keys| { PropertyTrack::new(target, ComponentTypeId::new("nara.Transform2d"),',
-    ),
-    "crates/nara_animation/tests/integration/timeline.rs": (
-        'tracks: vec![TimelineTrack::Property { target: target.clone(), component_type: "nara.Transform2d".into(),',
-        'let input = |path: &str, key| TimelineTrack::Property { target: target.clone(), component_type: "nara.Transform2d".into(),',
-    ),
-    "crates/nara_animation/tests/integration/animation_graph/source_loading.rs": (
-        'let legacy = PropertyAnimationClip::from_ron(r#"PropertyAnimationClip(duration_ns: 30, tracks: [\n'
-        '        (component: "nara.Transform2d", path: "scale.x", keyframes: [\n'
-        '            (time_ns: 0, value: F32(2.0)), (time_ns: 30, value: F32(3.0)),\n'
-        '        ]),\n    ])"#',
     ),
     "crates/nara_nav_bake/src/bake/three_d/scene.rs": (
         'let retired = ["nara.Transform2d", "nara.Transform3d"].map(ComponentTypeId::new);',
@@ -2066,7 +2043,7 @@ SPATIAL_MIGRATION_INPUTS = {
 }
 
 
-def migration_input_spans(relative, source, inputs=SPATIAL_MIGRATION_INPUTS):
+def retired_literal_spans(relative, source, inputs=RETIRED_SPATIAL_CONTEXTS):
     if relative not in inputs:
         return []
     tokens = list(rust_tokens(source))
@@ -2105,7 +2082,7 @@ def check_retired_spatial_tokens(root=Path(".")):
         if not path.is_file():
             continue
         source = path.read_text(encoding="utf-8")
-        allowed_strings = migration_input_spans(relative, source)
+        allowed_strings = retired_literal_spans(relative, source)
         for match in RETIRED_SPATIAL_TOKENS.finditer(source):
             if any(start <= match.start() and match.end() <= end for start, end in allowed_strings):
                 continue
@@ -2166,41 +2143,13 @@ def retired_feature_uses(source):
 
 
 # Each context admits only its literal tokens, once, in the specified source.
-CAMERA_MIGRATION_INPUTS = {
-    'crates/nara_scene_data/src/authoring/migration/camera/catalog.rs': (
-        'descriptor!(Planar, "nara.Camera2dSource", {',
-        'descriptor!(Spatial, "nara.Camera3dSource", {',
-        'descriptor!(Projection, "nara.Projection3dSource", {',
-        'descriptor!(FlatBrain, "nara.CameraBrain2d", {',
-        'descriptor!(PbrBrain, "nara.CameraBrain3d", {',
-        'descriptor!(FlatShot, "nara.VirtualCamera2d", {',
-        'descriptor!(PbrShot, "nara.VirtualCamera3d", {',
-        'descriptor!(Follow, "nara.CameraRig2d", {',
-        'descriptor!(Framing, "nara.CameraFraming2d", {',
-        'descriptor!(Bounds, "nara.CameraBounds2d", {',
-        'descriptor!(FlatShake, "nara.CameraShake2d", {',
-        'descriptor!(PbrShake, "nara.CameraShake3d", {',
-        'descriptor!(Lens, "nara.CameraLens3d", {',
-        'pub(super) const IDS: [(&str, &str); 15] = [ ("nara.Camera2dSource", "nara.Camera"), '
-        '("nara.Camera3dSource", "nara.Camera"), ("nara.Projection3dSource", "nara.Camera"), '
-        '("nara.Camera2d", "nara.Camera"), ("nara.Camera3d", "nara.Camera"), ("nara.CameraBrain2d", '
-        '"nara.CameraBrain"), ("nara.CameraBrain3d", "nara.CameraBrain"), ("nara.VirtualCamera2d", '
-        '"nara.VirtualCamera"), ("nara.VirtualCamera3d", "nara.VirtualCamera"), ("nara.CameraRig2d", '
-        '"nara.CameraFollow"), ("nara.CameraFraming2d", "nara.CameraFraming"), '
-        '("nara.CameraBounds2d", "nara.CameraConfiner"), ("nara.CameraShake2d", "nara.CameraShake"), '
-        '("nara.CameraShake3d", "nara.CameraShake"), ("nara.CameraLens3d", "nara.CameraLens"), ];',
-    ),
-    'crates/nara_scene_data/src/authoring/migration/camera.rs': (
-        'if matches!(id.as_str(), "nara.Camera2d" | "nara.Camera3d") {',
-        '("nara.Camera2d" | "nara.Camera3d", _) => {',
-        '&& (*version != 1 || matches!(id.as_str(), "nara.Camera2d" | "nara.Camera3d"))',
-    ),
-    'crates/nara_scene_data/src/authoring/migration/spatial/requirements.rs': (
-        'const PLANAR: &[&str] = &[ "nara.Bone2d", "nara.Camera2dSource", "nara.CameraBrain2d", '
-        '"nara.CanvasGroup2d",',
-        '"nara.Trail2d", "nara.VirtualCamera2d", ];',
-        '"nara.BoneSocket", "nara.Camera3dSource", "nara.CameraBrain3d", "nara.Collider3dSource",',
-        '"nara.VehicleWheel3d", "nara.VirtualCamera3d", "nara.Water3d",',
+RETIRED_CAMERA_CONTEXTS = {
+    'crates/nara_cook/src/delivery/product_validation.rs': (
+        'const RETIRED_TRACK_COMPONENTS: [&str; 17] = [ "nara.Transform2d", "nara.Transform3d", '
+        '"nara.Camera2dSource", "nara.Camera3dSource", "nara.Projection3dSource", "nara.Camera2d", '
+        '"nara.Camera3d", "nara.CameraBrain2d", "nara.CameraBrain3d", "nara.VirtualCamera2d", '
+        '"nara.VirtualCamera3d", "nara.CameraRig2d", "nara.CameraFraming2d", "nara.CameraBounds2d", '
+        '"nara.CameraShake2d", "nara.CameraShake3d", "nara.CameraLens3d", ];',
     ),
     'crates/nara_scene/src/cooked/wire.rs': (
         'const RETIRED_CAMERAS: [&str; 15] = [ "nara.Camera2dSource", "nara.Camera3dSource", '
@@ -2227,19 +2176,6 @@ CAMERA_MIGRATION_INPUTS = {
         'retired!(camera_lens3d, "nara.CameraLens3d");',
         '#[schema(id = "nara.CameraBrain3d", version = 1)] struct Brain {',
     ),
-    'crates/nara_animation/src/clip.rs': (
-        'fn camera_translation(id: &str, path: &str) -> bool { id == "nara.CameraShake2d" && path == '
-        '"max_translation" }',
-    ),
-    'crates/nara_animation/tests/integration/timeline.rs': (
-        'tracks: vec![shake("nara.CameraShake2d", Value::Vec2), cut.clone()],',
-        'let id = nara_reflect::ComponentTypeId::new("nara.CameraShake2d");',
-    ),
-    'crates/nara_animation/tests/integration/animation_graph/reload_regressions.rs': (
-        'let flat = instance("nara.Camera2dSource"); let pbr = instance("nara.Camera3dSource");',
-        'let track = PropertyTrack::new( target, ComponentTypeId::new("nara.Camera2dSource"), '
-        '"active".parse().unwrap(),',
-    ),
 }
 
 
@@ -2248,7 +2184,7 @@ def camera_definition_spans(source):
     expected = {
         "RETIRED_CAMERA_SYMBOLS": RETIRED_CAMERA_SYMBOLS,
         "RETIRED_CAMERA_IDS": RETIRED_CAMERA_IDS,
-        "CAMERA_MIGRATION_INPUTS": CAMERA_MIGRATION_INPUTS,
+        "RETIRED_CAMERA_CONTEXTS": RETIRED_CAMERA_CONTEXTS,
     }
     try:
         tree = ast.parse(source)
@@ -2362,7 +2298,7 @@ def check_retired_camera_tokens(root=Path(".")):
         if not matches:
             continue
         spans = (camera_definition_spans(source) if relative == "ci/check_boundaries.py"
-                 else migration_input_spans(relative, source, CAMERA_MIGRATION_INPUTS))
+                 else retired_literal_spans(relative, source, RETIRED_CAMERA_CONTEXTS))
         for match in matches:
             if not any(a <= match.start() and match.end() <= b for a, b in spans):
                 line = source.count("\n", 0, match.start()) + 1
@@ -2679,10 +2615,10 @@ GAMEPLAY_BANS = re.compile(
 )
 # Audited external identities include Hodox 0.3, hodox-grid for 2D and allocation-counter for host tests.
 GAMEPLAY_LOCKS = {
-    "Cargo.lock": (814, "f3f10c20d2f0c4aee2a55ac6824bc3fb92f25a6d8811e3ee135cd20b5ad84c68"),
+    "Cargo.lock": (816, "fc5df9c14af1440015db382be4fcb5c2ac0389af56ab4b5e9c5a888d73894bef"),
     # 2D Cook uses quick-xml 0.43 for Tiled data. Wayland's scanner still requires 0.41.
-    "reference-game/Cargo.lock": (533, "70c8779ac313d995910adce5d245fad9d70e5fe10086486501af8b6dd8321c5b"),
-    "reference-game-3d/Cargo.lock": (552, "58ba289986af1ff8b098e07b384d06c1624429e47ad52fdc54200ece0bb76e91"),
+    "reference-game/Cargo.lock": (533, "c5d426db8fb5d4d77f157521e7afd7d8721bdb51c15a883f4a9bd14aba218ead"),
+    "reference-game-3d/Cargo.lock": (552, "4d133f3cb26e30d5f7f621ea305fe2b19a74c4e18ad2368a479235b5a7e8fe78"),
 }
 
 

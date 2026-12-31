@@ -21,6 +21,8 @@ impl MasteringProfile {
 }
 
 pub(super) struct Shared {
+    #[cfg(all(test, feature = "device"))]
+    pub exit_signal: std::sync::OnceLock<std::thread::Thread>,
     pub epoch: std::sync::Arc<AtomicU64>,
     pub plan: AtomicU64,
     pub prepared: AtomicU32,
@@ -42,6 +44,8 @@ pub(super) struct Shared {
 impl Default for Shared {
     fn default() -> Self {
         Self {
+            #[cfg(all(test, feature = "device"))]
+            exit_signal: Default::default(),
             epoch: AtomicU64::new(1).into(),
             plan: AtomicU64::new(1),
             prepared: AtomicU32::new(0),

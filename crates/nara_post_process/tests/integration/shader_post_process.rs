@@ -399,6 +399,37 @@ fn post_process_asset_replacements_keep_rendering_last_good_until_the_fixed_pso_
 
     let red = draw(&mut renderer, &runtime);
     assert_eq!(red[..4], [255, 0, 0, 255]);
+    let set_enabled = |runtime: &mut RuntimeInstance, enabled| {
+        runtime
+            .with_driver_scope(|scope| {
+                scope.with_world_mut(|world| {
+                    let mut effect = world.get_mut::<CustomPostProcess>(camera).unwrap();
+                    effect.enabled = enabled;
+                    if !enabled {
+                        effect.clear_parameters();
+                    }
+                })
+            })
+            .unwrap();
+    };
+    set_enabled(&mut runtime, false);
+    for _ in 0..5 {
+        assert_eq!(draw(&mut renderer, &runtime)[..4], [0, 0, 0, 255]);
+    }
+    assert!(reload(&mut runtime, "return vec4f(1.0;").is_err());
+    set_enabled(&mut runtime, true);
+    assert_eq!(draw(&mut renderer, &runtime), red);
+    runtime
+        .with_driver_scope(|scope| {
+            scope.with_world_mut(|world| {
+                world
+                    .get_mut::<CustomPostProcess>(camera)
+                    .unwrap()
+                    .set_parameters(&Gain { gain: 1.0 })
+                    .unwrap();
+            })
+        })
+        .unwrap();
     // The green PSO is in flight when the author makes an invalid edit.
     assert_eq!(
         reload(&mut runtime, "return vec4f(0.0, params.gain, 0.0, 1.0);").unwrap(),

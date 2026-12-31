@@ -370,9 +370,10 @@ impl SilentClock {
         if remaining_frames == 0 {
             return;
         }
+        let mut work = crate::stream::DecodeBudget::default();
         while remaining_frames != 0 {
             let count = remaining_frames.min(BLOCK_FRAMES as u128) as usize;
-            self.pump.fill();
+            self.pump.fill_with(&mut work);
             renderer.process(&mut samples[..count * 2], 2);
             remaining_frames -= count as u128;
         }

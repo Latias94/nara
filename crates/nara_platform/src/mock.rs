@@ -73,7 +73,7 @@ impl State {
 pub struct MockPlatformAdapter {
     provider: String,
     state: Rc<RefCell<State>>,
-    clock: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    clock: crate::AccountClock,
 }
 impl MockPlatformAdapter {
     pub fn new(provider: impl Into<String>) -> Self {
@@ -91,11 +91,11 @@ impl MockPlatformAdapter {
         s.now = s.now.saturating_add(ms)
     }
     pub fn switch_account(&self) {
-        let mut s = self.state.borrow_mut();
-        s.generation += 1;
-        self.clock
-            .store(s.generation, std::sync::atomic::Ordering::Release);
-        s.presence.clear()
+        self.clock.switch(|generation| {
+            let mut s = self.state.borrow_mut();
+            s.generation = generation;
+            s.presence.clear();
+        });
     }
     pub fn physical_attempts(&self) -> u64 {
         self.state.borrow().attempts
@@ -164,7 +164,7 @@ impl PlatformAdapter for MockPlatformAdapter {
     fn provider(&self) -> String {
         self.provider.clone()
     }
-    fn account_clock(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+    fn account_clock(&self) -> crate::AccountClock {
         self.clock.clone()
     }
     fn capabilities(&self) -> PlatformCapabilities {

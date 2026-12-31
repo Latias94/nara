@@ -13,7 +13,10 @@ use nara_core::{Mat3, Mat4, Vec2, Vec3, Vec4};
 use nara_ecs::{DetectChangesMut, World};
 use nara_render_core::{
     ExtractedView, RenderFramePacket, RenderPresentationStamp, RenderTarget, ViewportRect,
-    gpu::{RenderPass, RenderPassContext, RenderPresentationHook, WgpuRenderError, wgpu},
+    gpu::{
+        GpuContext, GpuEpoch, RenderPass, RenderPassContext, RenderPresentationHook,
+        WgpuRenderError, wgpu,
+    },
 };
 use nara_render_data::RenderLayers;
 
@@ -33,7 +36,7 @@ mod atlas;
 mod density;
 mod glyphs;
 mod presentation;
-use glyphs::{GlyphWakes, PrewarmCursor, apply_text_render_settings};
+use glyphs::{FretBudget, GlyphWakes, PrewarmCursor, apply_renderer_policy};
 mod resources;
 use resources::{RenderAdmission, RenderResources};
 
@@ -63,6 +66,8 @@ pub(crate) struct FretOverlay {
     surfaces: Arc<crate::surface::SurfaceStore>,
     kind: OverlayKind,
     gpu: HashMap<UiId, SurfaceGpu>,
+    host_budget: Option<FretBudget>,
+    adapter_budget: Option<(GpuEpoch, FretBudget)>,
     windows: BTreeSet<WindowId>,
     recorded: Vec<RecordedSurface>,
     pending: HashMap<(WindowId, RenderPresentationStamp), Vec<RecordedSurface>>,
@@ -86,8 +91,10 @@ struct RecordedSurface {
 }
 
 struct SurfaceGpu {
+    epoch: GpuEpoch,
     device: wgpu::Device,
     renderer: WgpuUiRenderer,
+    budget: FretBudget,
     applied_settings: UiTextRenderSettings,
     density: density::PanelDensity,
     wakes: GlyphWakes,
@@ -112,33 +119,41 @@ fn release_peer_pins(states: &mut Vec<UiPassState>, wakes: &mut GlyphWakes, slot
 impl SurfaceGpu {
     fn sync_renderer(
         &mut self,
-        device: &wgpu::Device,
-        adapter: &wgpu::Adapter,
+        context: &GpuContext,
+        budget: FretBudget,
         settings: UiTextRenderSettings,
     ) -> Result<(), WgpuRenderError> {
-        if self.device != *device {
-            *self = Self::new(device, adapter, settings)?;
+        // wgpu handles can have equal local IDs across independent instances.
+        if self.epoch != context.epoch() {
+            *self = Self::new(context, budget, settings)?;
         } else {
-            self.apply_settings(settings);
+            self.apply_settings(settings, budget);
         }
         Ok(())
     }
 
-    fn apply_settings(&mut self, settings: UiTextRenderSettings) {
+    fn apply_settings(&mut self, settings: UiTextRenderSettings, budget: FretBudget) {
+        let budget_changed = self.budget != budget;
+        if budget_changed {
+            self.budget = budget;
+        }
         if self.applied_settings.world_density != settings.world_density {
             self.density = Default::default();
         }
-        if self.applied_settings != settings {
-            let shrinking =
-                settings.atlas_budget.max_bytes < self.applied_settings.atlas_budget.max_bytes;
-            if shrinking {
-                // Drop prepared pins before trimming. Recorded draws own their own leases.
+        if budget_changed || self.applied_settings != settings {
+            let shrinking = settings.atlas_budget.max_bytes
+                < self.applied_settings.atlas_budget.max_bytes
+                || settings.atlas_budget.max_pages < self.applied_settings.atlas_budget.max_pages;
+            if shrinking || budget_changed {
+                // Re-admit cached draws after a policy change. Recorded draws keep
+                // their own leases when prepared pins are dropped before trimming.
                 for state in &mut self.states {
                     state.purge_vram();
                 }
             }
-            apply_text_render_settings(&mut self.renderer, settings);
-            if self.applied_settings.distance_field != settings.distance_field
+            apply_renderer_policy(&self.device, &mut self.renderer, settings, self.budget);
+            if budget_changed
+                || self.applied_settings.distance_field != settings.distance_field
                 || self.applied_settings.atlas_budget != settings.atlas_budget
             {
                 self.prewarm = None;
@@ -188,15 +203,17 @@ impl SurfaceGpu {
     }
 
     fn new(
-        device: &wgpu::Device,
-        adapter: &wgpu::Adapter,
+        context: &GpuContext,
+        budget: FretBudget,
         settings: UiTextRenderSettings,
     ) -> Result<Self, WgpuRenderError> {
-        let mut renderer = WgpuUiRenderer::new(device, adapter).map_err(validation)?;
-        apply_text_render_settings(&mut renderer, settings);
+        let mut renderer = budget.create_renderer(context.device(), context.adapter())?;
+        apply_renderer_policy(context.device(), &mut renderer, settings, budget);
         Ok(Self {
-            device: device.clone(),
+            epoch: context.epoch(),
+            device: context.device().clone(),
             renderer,
+            budget,
             applied_settings: settings,
             density: Default::default(),
             wakes: Default::default(),
@@ -243,11 +260,27 @@ impl BackdropFallback {
 }
 
 impl FretOverlay {
+    fn render_budget(&mut self, context: &GpuContext) -> FretBudget {
+        if let Some(budget) = self.host_budget {
+            return budget;
+        }
+        if let Some((cached, budget)) = self.adapter_budget
+            && cached == context.epoch()
+        {
+            return budget;
+        }
+        let budget = FretBudget::for_adapter(context.adapter());
+        self.adapter_budget = Some((context.epoch(), budget));
+        budget
+    }
+
     pub(crate) fn new(ui: &Ui, kind: OverlayKind) -> Self {
         Self {
             surfaces: Arc::clone(&ui.surfaces),
             kind,
             gpu: HashMap::new(),
+            host_budget: None,
+            adapter_budget: None,
             windows: BTreeSet::new(),
             recorded: Vec::new(),
             pending: HashMap::new(),
@@ -319,7 +352,8 @@ impl RenderPass for FretOverlay {
         }
         Ok(())
     }
-    fn prepare(&mut self, _: &World, frame: &RenderFramePacket) {
+    fn prepare(&mut self, world: &World, frame: &RenderFramePacket) {
+        self.host_budget = Some(FretBudget::from_world(world));
         if matches!(self.kind, OverlayKind::World) {
             if self.prepared_views.is_empty() {
                 self.planned_views
@@ -368,10 +402,13 @@ impl RenderPass for FretOverlay {
                 return false;
             };
             // Density changes must still be observed during panel projection.
-            gpu.apply_settings(UiTextRenderSettings {
-                atlas_budget: surface.effective_atlas_budget,
-                ..gpu.applied_settings
-            });
+            gpu.apply_settings(
+                UiTextRenderSettings {
+                    atlas_budget: surface.effective_atlas_budget,
+                    ..gpu.applied_settings
+                },
+                gpu.budget,
+            );
             true
         });
     }
@@ -425,6 +462,7 @@ impl RenderPass for FretOverlay {
             // A host may execute a later target without calling prepare for it.
             self.prepared_views.push(view);
         }
+        let budget = self.render_budget(context.gpu_context());
         let mut redraw = false;
         let mut surfaces = self.surfaces.borrow_mut();
         self.kind
@@ -438,7 +476,7 @@ impl RenderPass for FretOverlay {
                 .gpu
                 .get(&id)
                 .filter(|gpu| {
-                    gpu.device == *context.device
+                    gpu.epoch == context.epoch
                         && gpu.applied_settings.world_density == surface.text_settings.world_density
                 })
                 .map(|gpu| gpu.density)
@@ -476,10 +514,10 @@ impl RenderPass for FretOverlay {
             let gpu = match self.gpu.entry(id) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
-                    entry.insert(SurfaceGpu::new(context.device, context.adapter, settings)?)
+                    entry.insert(SurfaceGpu::new(context.gpu_context(), budget, settings)?)
                 }
             };
-            gpu.sync_renderer(context.device, context.adapter, settings)?;
+            gpu.sync_renderer(context.gpu_context(), budget, settings)?;
             gpu.density = density;
             if std::mem::take(&mut surface.reclaim_glyph_atlas) {
                 gpu.prewarm = None;
@@ -522,6 +560,7 @@ impl RenderPass for FretOverlay {
             let viewport = [x, y, width, height, 0.0, 1.0];
             let admission = RenderAdmission {
                 settings,
+                budget: gpu.budget,
                 key,
                 attachment_size,
                 viewport,
@@ -555,23 +594,42 @@ impl RenderPass for FretOverlay {
                 surface.document.draw_list(),
                 admission.allows_backdrop(&gpu.renderer),
             );
-            let fonts = fret_render::font_resolver(|id| surface.document.font(id));
-            let mut deferred = !atlas::drawable(settings);
+            let fonts = surface.document.fonts();
+            let deferred = !atlas::drawable(settings);
             if !deferred
                 && slot == 0
                 && let Some(batch) = surface.prewarm_batch
             {
                 let cursor = gpu.prewarm.get_or_insert_with(|| PrewarmCursor::new(list));
-                let result = cursor.visit(list, batch, |matrix, glyphs| {
-                    gpu.renderer
+                let quota = glyphs::GlyphQuota::override_for(&mut gpu.renderer, settings, batch);
+                let result = cursor.visit(list, batch, |matrix, mode, glyphs| {
+                    let progress = quota
+                        .renderer
                         .prewarm_glyphs(
                             context.queue,
-                            list.font_scope(),
-                            (draw.surface, matrix.to_cols_array_2d()),
-                            glyphs.iter().copied(),
-                            &fonts,
+                            fret_wgpu::GlyphPrewarmRequest::new(
+                                list.font_scope(),
+                                (draw.surface, matrix.to_cols_array_2d()),
+                                glyphs,
+                                fret_render::GlyphRunSource::Text {
+                                    start: 0,
+                                    count: glyphs.len() as u32,
+                                },
+                            )
+                            .with_render_mode(admission.prewarm_mode(mode))
+                            .with_budget({
+                                let mut budget = fret_wgpu::GlyphPrewarmBudget::default();
+                                budget.max_new_glyphs = batch.get();
+                                budget
+                            }),
+                            fonts,
                         )
                         .map_err(validation)?;
+                    if progress.pressure == GlyphAtlasPressure::BudgetExhausted {
+                        return Err(validation(
+                            "Glyph prewarm exhausted the surface atlas budget",
+                        ));
+                    }
                     Ok(())
                 });
                 match result {
@@ -587,31 +645,34 @@ impl RenderPass for FretOverlay {
             }
             let prepare =
                 |renderer: &mut WgpuUiRenderer, state: &mut UiPassState, list: &DrawList| {
-                    renderer.prepare_with_resolver(
+                    renderer.prepare_with(
                         state,
                         context.queue,
                         list,
                         key,
                         draw.surface,
-                        &fonts,
+                        admission.config(fonts),
                     )
                 };
-            let stats = if deferred {
-                prepare(&mut gpu.renderer, state, gpu.deferred.without_text(list))
-            } else {
-                match prepare(&mut gpu.renderer, state, list) {
-                    Err(fret_wgpu::RenderError::GlyphAtlasFull) => {
-                        deferred = true;
-                        state.purge_vram();
-                        admission.configure_state(state);
-                        prepare(&mut gpu.renderer, state, gpu.deferred.without_text(list))
-                    }
-                    result => result,
-                }
-            }
-            .map_err(validation)?;
+            // Overlay surfaces and views share the graph's remaining submission
+            // budget. Restore the host limits even on a rejected preparation.
+            let pass_budget = gpu.budget.for_pass(context.remaining_attachment_bytes());
+            gpu.renderer
+                .set_gpu_admission_limits(pass_budget.admission_limits(context.device));
+            let stats = prepare(
+                &mut gpu.renderer,
+                state,
+                if deferred {
+                    gpu.deferred.without_text(list)
+                } else {
+                    list
+                },
+            );
+            gpu.renderer
+                .set_gpu_admission_limits(gpu.budget.admission_limits(context.device));
+            let stats = stats.map_err(validation)?;
             let pressure = state.glyph_atlas_pressure();
-            let has_deferred = state.has_deferred_glyphs();
+            let has_deferred = state.has_deferred_glyphs() || state.has_budget_dropped_glyphs();
             if stats.draw_calls > 0 {
                 let texture = context.target.view.texture();
                 let backdrop = if state.backdrop_count() > 0
@@ -631,15 +692,15 @@ impl RenderPass for FretOverlay {
                     BackdropSource::Clear(wgpu::Color::TRANSPARENT)
                 };
                 gpu.renderer
-                    .prepare_layers_with_viewport(
+                    .prepare_layers_with(
                         state,
                         context.encoder,
-                        attachment_size,
-                        viewport,
-                        scissor,
-                        backdrop,
+                        fret_wgpu::LayerPrepassConfig::new(attachment_size, backdrop)
+                            .with_viewport_and_scissor(viewport, scissor),
                     )
                     .map_err(validation)?;
+                context
+                    .charge_attachment_bytes(state.last_stats().peak_offscreen_attachment_bytes)?;
                 let mut pass = if draw.depth {
                     context
                         .begin_color_pass_with_view_depth("fret.world", wgpu::LoadOp::Load)
@@ -704,8 +765,8 @@ impl RenderPass for FretOverlay {
                 draw_calls: final_stats.draw_calls,
                 glyphs: list.glyphs().len(),
                 atlas_rasterizations: final_stats.atlas_rasterizations,
-                atlas_pages: final_stats.atlas_pages,
-                atlas_bytes: final_stats.atlas_bytes,
+                atlas_pages: final_stats.atlas_pages + final_stats.private_atlas_pages,
+                atlas_bytes: final_stats.atlas_bytes + final_stats.private_atlas_bytes,
                 glyph_evictions: final_stats.glyph_evictions,
                 reclaimed_tiles: final_stats.reclaimed_tiles,
                 deferred_glyph_rasters: final_stats.deferred_glyph_rasters,
@@ -1147,8 +1208,10 @@ fn ime_state(
     {
         surface.ime_client = Some((tree, query.node, WindowImeClient::allocate()));
     }
-    let area = query.cursor_area;
-    let candidate_rect = if matches!(surface.mode, UiSurfaceMode::WorldSpace3d { .. }) {
+    let area = query.ime_anchor_rect();
+    let candidate_rect = if query.clipped {
+        None
+    } else if matches!(surface.mode, UiSurfaceMode::WorldSpace3d { .. }) {
         stamp
             .and_then(|stamp| surface.world_focus_presentation(window, stamp))
             .and_then(|presented| project_ime_rect(&presented.view, presented.mode, area, scale))

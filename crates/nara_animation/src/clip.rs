@@ -536,12 +536,6 @@ pub enum PropertyAnimationClipError {
     #[error("property animation source exceeds {MAX_PROPERTY_ANIMATION_SOURCE_BYTES} bytes")]
     SourceTooLarge,
     #[cfg(feature = "authoring")]
-    #[error("retired planar track '{0}' requires Vec2 keys and tangents")]
-    SpatialTrackValue(ComponentFieldPath),
-    #[cfg(feature = "authoring")]
-    #[error("invalid camera track: {0}")]
-    CameraTrack(String),
-    #[cfg(feature = "authoring")]
     #[error(transparent)]
     Ron(#[from] ron::error::SpannedError),
     #[cfg(feature = "authoring")]
@@ -553,14 +547,6 @@ pub enum PropertyAnimationClipError {
     #[cfg(feature = "cooked")]
     #[error("unsupported NPAN property animation version {0}")]
     UnsupportedVersion(u16),
-}
-
-#[cfg(feature = "authoring")]
-pub(crate) fn planar_key_channel(value: &KeyframeValue, axis: usize) -> Option<KeyframeValue> {
-    let KeyframeValue::Vec2(value) = value else {
-        return None;
-    };
-    Some(KeyframeValue::F32(value[axis]))
 }
 
 fn check_limit(
@@ -575,20 +561,5 @@ fn check_limit(
             maximum,
         });
     }
-    Ok(())
-}
-
-#[cfg(feature = "authoring")]
-pub(crate) fn camera_translation(id: &str, path: &str) -> bool {
-    id == "nara.CameraShake2d" && path == "max_translation"
-}
-#[cfg(feature = "authoring")]
-pub(crate) fn extend_camera_key(key: &mut KeyframeValue) -> Result<(), PropertyAnimationClipError> {
-    let KeyframeValue::Vec2(v) = key else {
-        return Err(PropertyAnimationClipError::CameraTrack(
-            "expected planar shake translation".into(),
-        ));
-    };
-    *key = KeyframeValue::Vec3(v.extend(0.));
     Ok(())
 }

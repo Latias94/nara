@@ -25,7 +25,9 @@ impl PlatformCommand {
         id: PlatformRequestId,
         adapter: &mut dyn PlatformAdapter,
     ) -> Result<(), PlatformError> {
+        let clock = adapter.account_clock();
         let c = adapter.capabilities();
+        let generation = id.account_generation;
         let status = match &self {
             Self::Refresh => c.identity,
             Self::Unlock(_) | Self::Query(_) => c.achievements,
@@ -34,16 +36,36 @@ impl PlatformCommand {
             Self::Cloud(_) => c.cloud,
         };
         if status != CapabilityStatus::Available {
-            return Err(PlatformError::Capability(status));
+            return clock.submit(generation, || Err(PlatformError::Capability(status)));
         }
         let invalid = PlatformError::InvalidAdapter;
         match self {
-            Self::Refresh => adapter.identity().ok_or(invalid)?.refresh(id),
-            Self::Unlock(key) => adapter.achievements().ok_or(invalid)?.unlock(id, key),
-            Self::Query(key) => adapter.achievements().ok_or(invalid)?.query(id, key),
-            Self::Presence(p) => adapter.presence().ok_or(invalid)?.update(id, p),
-            Self::Invite { lobby, user } => adapter.lobby().ok_or(invalid)?.invite(id, lobby, user),
-            Self::Cloud(request) => adapter.cloud().ok_or(invalid)?.submit(id, request),
+            Self::Refresh => {
+                let service = adapter.identity();
+                clock.submit(generation, || service.ok_or(invalid)?.refresh(id))
+            }
+            Self::Unlock(key) => {
+                let service = adapter.achievements();
+                clock.submit(generation, || service.ok_or(invalid)?.unlock(id, key))
+            }
+            Self::Query(key) => {
+                let service = adapter.achievements();
+                clock.submit(generation, || service.ok_or(invalid)?.query(id, key))
+            }
+            Self::Presence(p) => {
+                let service = adapter.presence();
+                clock.submit(generation, || service.ok_or(invalid)?.update(id, p))
+            }
+            Self::Invite { lobby, user } => {
+                let service = adapter.lobby();
+                clock.submit(generation, || {
+                    service.ok_or(invalid)?.invite(id, lobby, user)
+                })
+            }
+            Self::Cloud(request) => {
+                let service = adapter.cloud();
+                clock.submit(generation, || service.ok_or(invalid)?.submit(id, request))
+            }
         }
     }
 }

@@ -92,39 +92,8 @@ skin CommandPaletteModalSkin {
     ...ModalMotionSkin
 }
 
-component CommandPaletteSurface(
-    embedded: Bool,
-    title: String,
-    backdrop_blur: Length,
-    ...root: Props<Layout, Paint, Typography, Motion, A11y>,
-) {
-    event dismiss()
-    col(w: 100%, gap: $AppTokens.space.sm, skin: AppTextSkin, ...root, backdrop_blur: backdrop_blur)
-        as export part root: Skin<Paint> {
-        slot trigger
-        if embedded {
-            col(key: "command_palette_panel", w: 100%, skin: OverlaySurfaceSkin, a11y_label: title)
-                as export part content: Skin<Paint, Typography> {
-                on dismiss => emit self::dismiss()
-                slot panel
-            }
-        } else {
-            col(
-                key: "command_palette_panel",
-                w: clamp(0dp, 416dp, 100vw),
-                skin: CommandPaletteModalSkin,
-                a11y_label: title,
-                anchor: .center,
-            ) as export part content: Skin<Paint, Typography> {
-                on dismiss => emit self::dismiss()
-                slot panel
-            }
-        }
-    }
-}
-
 component CommandPalettePanel(
-    inout query: String = "",
+    inout query: String = state(""),
     title: String,
     close_label: String,
     search_label: String,
@@ -191,13 +160,13 @@ component CommandPalettePanel(
 }
 
 export component CommandPalette(
-    inout query: String = "",
+    inout query: String = state(""),
     items: List<CommandItem>? = null,
     // Supply the current query's matches when filling the results slot.
     matches: List<CommandItem>? = null,
     virtualized: Bool = false,
     adapter: VirtualAdapter<CommandItem>? = null,
-    inout open: Bool = false,
+    inout open: Bool = state(false),
     presentation: String = "modal",
     show_trigger: Bool = true,
     title: String = "Command palette",
@@ -217,36 +186,39 @@ export component CommandPalette(
     let empty_items: List<CommandItem> = []
     let rows = items ?? empty_items
     let result_matches = matches ?? (query == "" ? rows : empty_items)
-    CommandPaletteSurface(
-        embedded: presentation == "embedded",
-        title: title,
+    let embedded = presentation == "embedded"
+    col(
+        w: 100%, gap: $AppTokens.space.sm, skin: AppTextSkin,
         backdrop_blur: $env.prefers_high_contrast ? 0px : $AppTokens.overlay.blur,
         ...root,
         open <=>? open,
         query: query,
-        presentation: presentation,
+        presentation: embedded ? .embedded : .modal,
         authored_results: virtualized || items != null || matches != null,
         scrim_color: $AppTokens.scrim.modal,
-    ) as export part root = root: Skin<Paint> {
-        export part content = content
-        on dismiss => emit self::dismiss()
-        fill trigger {
-            row(
-                key: "command_palette_trigger",
-                skin: AppControl,
-                w: .fit,
-                align_y: .center,
-                a11y_label: trigger_label,
-                display: show_trigger ? .auto : .none,
-            ) as export part trigger: Skin<Paint, Typography> {
-                on click => emit self::open()
-                slot trigger {
-                    Icon(glyph: $Icons.search, color: $AppTokens.text.secondary, a11y: .decorative)
-                    text(trigger_label, selectable: false)
-                }
+    ) as export part root: Skin<Paint> {
+        row(
+            key: "command_palette_trigger",
+            skin: AppControl,
+            w: .fit,
+            align_y: .center,
+            a11y_label: trigger_label,
+            display: show_trigger ? .auto : .none,
+        ) @wire(headless::CommandPalette::Trigger) as export part trigger: Skin<Paint, Typography> {
+            on click => emit self::open()
+            slot trigger {
+                Icon(glyph: $Icons.search, color: $AppTokens.text.secondary, a11y: .decorative)
+                text(trigger_label, selectable: false)
             }
         }
-        fill panel {
+        col(
+            key: "command_palette_panel",
+            w: embedded ? 100% : clamp(0dp, 416dp, 100vw),
+            skin: embedded ? OverlaySurfaceSkin : CommandPaletteModalSkin,
+            a11y_label: title,
+        ) @wire(headless::CommandPalette::Content) as export part content: Skin<Paint, Typography> {
+            when !embedded { anchor: .center }
+            on dismiss => emit self::dismiss()
             CommandPalettePanel(
                 query <=>? query,
                 title: title,
@@ -269,7 +241,7 @@ export component CommandPalette(
                 fill results(relay: true) {
                     slot results(search_query: query, matches: result_matches) {
                         for item in matches ?? rows key item.id {
-                            CommandRow(item: item) as export part option = option {
+                            CommandRow(item: item) @wire(headless::CommandPalette::Option) as export part option = option {
                                 export part option_label = option_label
                                 export part shortcut = shortcut
                                 on select(key) => emit self::select(key)
@@ -277,7 +249,7 @@ export component CommandPalette(
                         }
                         if items == null && matches == null {
                             for index in [0, 1, 2, 3, 4, 5] key index {
-                                RegisteredCommandRow() as export part option = option {
+                                RegisteredCommandRow() @wire(headless::CommandPalette::Option) as export part option = option {
                                     export part option_label = option_label
                                     export part shortcut = shortcut
                                 }

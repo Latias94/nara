@@ -145,12 +145,13 @@ fn reaper_releases_exited_workers_while_another_decoder_is_live() {
 
     let (unblock, blocked) = mpsc::channel::<()>();
     let stalled = Arc::new(DecoderState::default());
-    spawn_decoder(&stalled, move |_| {
+    let pump = crate::stream::PcmPump::default();
+    spawn_decoder(&pump, pump.task_lease().unwrap(), &stalled, move |_| {
         let _ = blocked.recv();
     })
     .unwrap();
     let completed = Arc::new(DecoderState::default());
-    spawn_decoder(&completed, |_| {}).unwrap();
+    spawn_decoder(&pump, pump.task_lease().unwrap(), &completed, |_| {}).unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(3);
     while Arc::strong_count(&completed) != 1 {

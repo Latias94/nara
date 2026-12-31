@@ -417,6 +417,8 @@ pub(crate) fn start_music_deck(
     if let Some(d) = director.as_mut() {
         if let Err(e) = d.start(&mut mixer, &clips).and_then(|_| d.update()) {
             d.deck.error = Some(e);
+        } else {
+            d.deck.error = None;
         }
         return;
     }

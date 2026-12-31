@@ -8,7 +8,7 @@ use fret_core::{
     text::TextLayoutCache,
 };
 use fret_data::{
-    DataStore, frame::SurfaceFrameInput, patch::CompiledModule, patch::MountedBlueprint,
+    DataStore, frame::SurfaceFrameInput, patch::CompiledModule, runtime::MountedBundle,
 };
 use fret_dockspace::SolvedSurface;
 use fret_host::{
@@ -115,12 +115,12 @@ pub struct EditorApp {
     inspector_panel: InspectorPanel,
     assets_panel: AssetsPanel,
     console_panel: ConsolePanel,
-    header_mount: MountedBlueprint,
-    overlay_mount: MountedBlueprint,
+    header_mount: MountedBundle,
+    overlay_mount: MountedBundle,
     menu_x: f32,
     context_open: bool,
     blurred_pane: Option<SurfaceId>,
-    status_mount: MountedBlueprint,
+    status_mount: MountedBundle,
     services: fret_host::services::PlatformServices,
     pending_dialog: Option<files::PendingDialog>,
     native_menu: platform::EditorMenu,
@@ -631,8 +631,8 @@ impl EditorApp {
             }
         }
         anyhow::ensure!(
-            !pass_state.has_deferred_glyphs(),
-            "Workbench glyphs did not settle"
+            !pass_state.has_deferred_glyphs() && !pass_state.has_budget_dropped_glyphs(),
+            "Workbench glyphs did not settle within the atlas budget"
         );
         gpu.renderer.prepare_layers(
             &mut pass_state,
@@ -787,7 +787,7 @@ impl HostApp for EditorApp {
         Ok(())
     }
 
-    fn frame_mounts(&mut self, id: SurfaceId) -> impl Iterator<Item = &mut MountedBlueprint> {
+    fn frame_mounts(&mut self, id: SurfaceId) -> impl Iterator<Item = &mut MountedBundle> {
         let mount = match id {
             OVERLAY => Some(&mut self.overlay_mount),
             HEADER => Some(&mut self.header_mount),

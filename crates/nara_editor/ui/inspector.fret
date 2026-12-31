@@ -116,7 +116,7 @@ export component InspectorPane() {
         studio::StudioScrollArea(label: "Inspector", w: .fill, h: 1fr) {
             fill viewport {
                 scroll_view(key: "inspector-scroll", w: 100%, h: 100%, axis: .y, overscroll: .contain,
-                    focusable: false, a11y_label: "Inspector") {
+                    focusable: false, a11y_label: "Inspector") @wire(headless::ScrollArea::Viewport) {
                     InspectorContents()
                 }
             }
@@ -286,7 +286,7 @@ component InspectorContents() {
                                         }
                                     } else if item.kind == "slider" {
                                         FieldSlider(label: item.label, number <=> inspector_rows[index].number, lower: item.slider_min, upper: item.slider_max, increment: item.slider_step, locked: item.read_only)
-                                        text(item.mixed ? "Mixed" : f"{item.value_text}{item.slider_unit}", font_size: $Studio.font.size_sm, font_numeric: .tabular, selectable: false)
+                                        text(item.mixed ? "Mixed" : f"{item.value_text}{item.slider_unit}", truncate: true, font_size: $Studio.font.size_sm, font_numeric: .tabular, selectable: false)
                                     } else if item.kind == "number" {
                                         studio::ScrubNumber(
                                             value <=> inspector_rows[index].number,
@@ -307,9 +307,10 @@ component InspectorContents() {
                                     } else if item.kind == "enum" {
                                         EnumSelect(label: item.label, locked: item.read_only, options: item.options, choice <=> inspector_rows[index].choice)
                                     } else if item.kind == "asset" || item.kind == "entity" {
+                                        let drop_types: List<Int> = item.read_only ? [] : [item.kind == "entity" ? hierarchy_drag_kind : assets_drag_kind]
                                         row(key: "asset-slot", w: 1fr, h: $Density.size.row_height, pad_x: 4dp, gap: 2dp, radius: $Studio.radius.lg, bg: $Studio.surface.input,
                                             border: { width: 1px, color: $Studio.border.subtle }, align_y: .center, hit: .opaque,
-                                            drop_kinds: item.read_only ? null : (item.kind == "entity" ? hierarchy_drag_kind : assets_drag_kind), a11y_label: item.id) {
+                                            drop_kinds: drop_types, a11y_label: item.id) {
                                             on drop => emit inspector_asset_drop(item.id)
                                             when .drop_target { bg: $Studio.accent.subtle }
                                             Icon(glyph: item.kind == "entity" ? $Icons.layers : $Icons.file, size: $Density.size.icon_size, color: $Studio.text.secondary, a11y: .decorative)
@@ -395,7 +396,7 @@ component InspectorContents() {
                         }
                         studio::StudioScrollArea(w: .fill, h: 1fr, label: "Compatible assets") {
                             fill viewport {
-                                scroll_view(w: 100%, h: 100%, axis: .y, overscroll: .contain, a11y_label: "Compatible assets") {
+                                scroll_view(w: 100%, h: 100%, axis: .y, overscroll: .contain, a11y_label: "Compatible assets") @wire(headless::ScrollArea::Viewport) {
                                     AssetChoices()
                                 }
                             }

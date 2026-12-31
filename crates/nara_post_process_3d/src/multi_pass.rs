@@ -327,10 +327,11 @@ impl MultiPassEffect {
                 output.view,
                 label,
                 if stage.output.is_some() {
-                    wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                    crate::Coverage::Full
                 } else {
-                    wgpu::LoadOp::Load
-                },
+                    crate::Coverage::Viewport
+                }
+                .load(),
             );
             if stage.output.is_none() {
                 nara_render_core::gpu::set_viewport(&mut pass, viewport);

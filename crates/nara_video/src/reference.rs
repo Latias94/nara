@@ -87,6 +87,17 @@ impl VideoDecoder for MockVideoDecoder {
         self.pending.push_back(p);
         Ok(EnqueueResult::Accepted)
     }
+    fn enqueue_picture(
+        &mut self,
+        p: EncodedVideoPacket,
+        invisible: bool,
+    ) -> Result<EnqueueResult, VideoError> {
+        if invisible {
+            Ok(EnqueueResult::Accepted)
+        } else {
+            self.enqueue(p)
+        }
+    }
     fn poll_frame(&mut self) -> Result<Option<DecodedVideoFrame<MockLease>>, VideoError> {
         if self.fail_decode {
             return Err(VideoError::Decoder);

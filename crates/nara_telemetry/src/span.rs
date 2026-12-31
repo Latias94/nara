@@ -64,19 +64,33 @@ impl SpanRecorder {
     pub fn overflow_count(&self) -> u64 {
         self.dropped.load(Relaxed)
     }
-    pub fn begin(&self, mut record: SpanRecord, clock: fn() -> u64) -> Option<SpanGuard<'_>> {
-        let generation = self.generation.load(Acquire);
+    pub fn begin(&self, record: SpanRecord, clock: fn() -> u64) -> Option<SpanGuard<'_>> {
+        Self::start(RecorderRef::Borrowed(self), record, clock)
+    }
+    pub fn begin_owned(
+        self: std::sync::Arc<Self>,
+        record: SpanRecord,
+        clock: fn() -> u64,
+    ) -> Option<SpanGuard<'static>> {
+        Self::start(RecorderRef::Owned(self), record, clock)
+    }
+    fn start(
+        pool: RecorderRef<'_>,
+        mut record: SpanRecord,
+        clock: fn() -> u64,
+    ) -> Option<SpanGuard<'_>> {
+        let generation = pool.generation.load(Acquire);
         let i = WRITER.with(|w| {
             let (id, mut i, mut end) = w.get();
             if id != generation || i == end {
-                i = self.next.fetch_add(CHUNK, Relaxed);
+                i = pool.next.fetch_add(CHUNK, Relaxed);
                 end = i + CHUNK;
             }
             w.set((generation, i + 1, end));
             i
         });
-        if i >= self.slots.len() {
-            self.dropped.fetch_add(1, Relaxed);
+        if i >= pool.slots.len() {
+            pool.dropped.fetch_add(1, Relaxed);
             return None;
         }
         record.thread_id = THREAD.with(|t| *t);
@@ -87,7 +101,7 @@ impl SpanRecorder {
             record.parent_id = previous.1;
         }
         Some(SpanGuard {
-            pool: self,
+            pool,
             generation,
             clock,
             record,
@@ -120,9 +134,22 @@ impl SpanRecorder {
         self.generation.store(NEXT.fetch_add(1, Relaxed), Release);
     }
 }
+enum RecorderRef<'a> {
+    Borrowed(&'a SpanRecorder),
+    Owned(std::sync::Arc<SpanRecorder>),
+}
+impl std::ops::Deref for RecorderRef<'_> {
+    type Target = SpanRecorder;
+    fn deref(&self) -> &SpanRecorder {
+        match self {
+            Self::Borrowed(r) => r,
+            Self::Owned(r) => r,
+        }
+    }
+}
 #[must_use]
 pub struct SpanGuard<'a> {
-    pool: &'a SpanRecorder,
+    pool: RecorderRef<'a>,
     generation: u64,
     clock: fn() -> u64,
     record: SpanRecord,

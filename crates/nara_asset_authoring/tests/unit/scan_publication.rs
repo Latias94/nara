@@ -63,3 +63,92 @@ fn publication_uses_the_open_directory_after_a_rename() {
     assert_eq!(fs::read_dir(&moved).unwrap().count(), 1);
     assert_eq!(fs::read_dir(&scanned).unwrap().count(), 0);
 }
+
+#[test]
+fn replacing_a_pending_directory_invalidates_the_scan() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("assets");
+    fs::create_dir(&path).unwrap();
+    let source = DirAssetSource::new(root.path()).unwrap();
+    let project = SourceDirectory::open_root(source.root()).unwrap();
+    let mut pending = project.open_dir("assets").unwrap();
+    fs::rename(&path, root.path().join("old")).unwrap();
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("foreign.bin"), [1]).unwrap();
+    assert!(pending.read_dir().unwrap().is_empty());
+    assert!(
+        matches!(verify_directory(&source,&project,&AssetSourcePath::new("assets").unwrap(),&pending),Err(AssetScanError::Io{source,..}) if source.kind()==io::ErrorKind::Interrupted)
+    );
+}
+
+#[cfg(all(windows, feature = "hot-reload", feature = "runtime"))]
+#[test]
+fn sharing_violation_keeps_the_mounted_catalogue_until_a_complete_rescan() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("assets");
+    fs::create_dir(&path).unwrap();
+    let id = "0193a100-1111-7000-8000-000000000001".parse().unwrap();
+    let meta = AssetMeta::generated(id, "nara.raw").unwrap();
+    let sidecar = path.join("a.bin.meta");
+    fs::write(&sidecar, meta.as_ron()).unwrap();
+    fs::write(path.join("a.bin"), [1]).unwrap();
+    let mount = crate::source::ProjectMount::new(
+        DirAssetSource::new(root.path()).unwrap(),
+        AssetSourcePath::new("assets").unwrap(),
+        Default::default(),
+        None,
+    )
+    .unwrap();
+    let lock = fs::File::options()
+        .read(true)
+        .share_mode(0)
+        .open(&sidecar)
+        .unwrap();
+    assert!(matches!(
+        mount.read_project_catalogue(None),
+        Err(AssetScanError::Io { .. })
+    ));
+    assert_eq!(
+        mount
+            .database()
+            .record_for_stable_id(id)
+            .unwrap()
+            .path()
+            .as_str(),
+        "assets/a.bin"
+    );
+    drop(lock);
+    mount.publish_project_catalogue(mount.read_project_catalogue(None).unwrap().unwrap());
+    assert!(mount.database().record_for_stable_id(id).is_some());
+    fs::remove_file(sidecar).unwrap();
+    fs::remove_file(path.join("a.bin")).unwrap();
+    mount.publish_project_catalogue(mount.read_project_catalogue(None).unwrap().unwrap());
+    assert!(mount.database().record_for_stable_id(id).is_none());
+}
+
+#[test]
+fn wide_directory_visits_every_sibling_in_deterministic_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let assets = tmp.path().join("assets");
+    fs::create_dir(&assets).unwrap();
+    for i in (0..1024).rev() {
+        let child = assets.join(format!("d{i:04}"));
+        fs::create_dir(&child).unwrap();
+        fs::write(child.join("x.bin"), []).unwrap();
+    }
+    let source = DirAssetSource::new(tmp.path()).unwrap();
+    let mut root = SourceDirectory::open_root(source.root()).unwrap();
+    let (found, _) = inventory(
+        &source,
+        &mut root,
+        &[AssetSourcePath::new("assets").unwrap()],
+        &Default::default(),
+        Err,
+    )
+    .unwrap();
+    assert_eq!(found.files.len(), 1024);
+    for (i, path) in found.files.keys().enumerate() {
+        assert_eq!(path.as_str(), format!("assets/d{i:04}/x.bin"));
+    }
+}

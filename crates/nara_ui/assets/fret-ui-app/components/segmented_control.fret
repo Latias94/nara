@@ -43,7 +43,7 @@ skin SegmentSkin(invalid: Bool = false) {
 
 export component SegmentedControl(
     items: List<ChoiceItem>,
-    inout selected: RowKey? = null,
+    inout selected: RowKey? = state(null),
     label: String = "View",
     activation: String = "automatic",
     disabled: Bool = false,
@@ -58,8 +58,8 @@ export component SegmentedControl(
         bg: $AppTokens.surface.elevated,
         radius: $AppTokens.radius.md,
         ...root,
-        orientation: "horizontal",
-        activation: activation,
+        orientation: .horizontal,
+        activation: activation == "manual" ? .manual : .automatic,
         value <=>? selected,
         disabled: disabled,
         aria_invalid: aria_invalid,
@@ -77,7 +77,7 @@ export component SegmentedControl(
                 a11y_label: item.label,
                 disabled: item.disabled,
                 aria_invalid: aria_invalid,
-            ) as export part item: Skin<Paint, Typography> {
+            ) @wire(headless::RadioGroup::Item) as export part item: Skin<Paint, Typography> {
                 text(item.label, selectable: false)
             }
         }

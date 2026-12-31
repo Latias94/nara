@@ -573,7 +573,9 @@ fn publish_fields<T: UiBindable>(
 ) {
     for field in fields {
         let path = store.path(&field.path);
-        if store.origin(path) == Some(PathOrigin::Host) {
+        if store.origin(path) == Some(PathOrigin::Host)
+            && store.privacy(path) == Some(fret_data::PathPrivacy::Public)
+        {
             let value = source.and_then(|source| source.ui_field(&field.relative));
             if let Some(value_kind) = publish_value(store, path, value) {
                 tracing::warn!(

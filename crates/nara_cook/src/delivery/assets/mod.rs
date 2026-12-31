@@ -52,6 +52,7 @@ pub(super) struct Cooker {
     catalog: ComponentSchemaCatalog,
     catalog_fingerprint: nara_reflect::CatalogFingerprint,
     cache: Option<ImportCache>,
+    cache_warnings: Vec<Diagnostic>,
     importers: std::sync::Arc<ImporterRegistry>,
     platform: String,
     export_profile: Option<nara_manifest::ResolvedExportProfile>,
@@ -73,7 +74,34 @@ pub(super) struct DeliveryRoots {
     pub(super) boot_assets: Vec<AssetId>,
 }
 
+// ADR-005 keeps imported products usable under storage pressure. Surface the
+// failed operation in the delivery report without failing a valid build.
+fn cache_warning(operation: &str, error: std::io::Error) -> Diagnostic {
+    Diagnostic::warning(
+        "nara.delivery.cache_io",
+        "cook",
+        format!("Could not {operation}: {error}"),
+    )
+}
+
 impl Cooker {
+    fn prune_caches(&mut self) {
+        let Some(cache) = &self.cache else { return };
+        let stats = cache.stats();
+        if (self.cache_misses > 0 || stats.l2_promotions > 0)
+            && let Err(error) = cache.prune_configured()
+        {
+            self.cache_warnings
+                .push(cache_warning("prune import cache", error));
+        }
+        if stats.l2_writes > 0
+            && let Err(error) = cache.prune_shared_ddc()
+        {
+            self.cache_warnings
+                .push(cache_warning("prune shared cache", error));
+        }
+    }
+
     pub(super) fn catalog_fingerprint(&self) -> nara_reflect::CatalogFingerprint {
         self.catalog_fingerprint
     }
@@ -128,15 +156,22 @@ impl Cooker {
         // A selected bake can give a more specific diagnostic than the inventory scan.
         let scan_errors = scan.errors;
         let catalog = ComponentSchemaCatalog::from_components(scene_schemas(&project_schemas)?)?;
-        let cache = policy
-            .use_import_cache
-            .then(|| ImportCache::new(source.root()).ok())
-            .flatten()
-            .map(|cache| {
-                cache
-                    .best_effort()
-                    .with_optional_shared_ddc(policy.shared_ddc.clone())
-            });
+        let mut cache_warnings = Vec::new();
+        let cache = if policy.use_import_cache {
+            match ImportCache::new(source.root()) {
+                Ok(cache) => Some(
+                    cache
+                        .best_effort()
+                        .with_optional_shared_ddc(policy.shared_ddc.clone()),
+                ),
+                Err(error) => {
+                    cache_warnings.push(cache_warning("open import cache", error));
+                    None
+                }
+            }
+        } else {
+            None
+        };
         Ok(Self {
             contracts: None,
             target: export.map_or(super::ExportTarget::Host, |plan| plan.target),
@@ -149,6 +184,7 @@ impl Cooker {
             catalog_fingerprint: catalog.fingerprint(),
             catalog,
             cache,
+            cache_warnings,
             importers,
             platform: export.map_or_else(host_platform, |plan| plan.import_target.clone()),
             export_profile: export.map(|plan| plan.profile.clone()),
@@ -182,6 +218,7 @@ impl Cooker {
             catalog: catalog.clone(),
             catalog_fingerprint: catalog.fingerprint(),
             cache: None,
+            cache_warnings: vec![],
             importers: index.importers.clone(),
             platform: host_platform(),
             export_profile: None,
@@ -204,7 +241,7 @@ impl Cooker {
         additional: &[IndexedAsset<'_>],
         diagnostics: &mut Vec<Diagnostic>,
         mode: crate::source::InspectionMode,
-        stop: &mut impl FnMut() -> bool,
+        stop: &mut dyn FnMut() -> bool,
     ) -> Result<Vec<DeliveryScene>, DeliveryError> {
         let mut scenes = Vec::new();
         let mut assets = Vec::new();
@@ -422,7 +459,8 @@ impl Cooker {
             .delivery_scenes
             .iter()
             .filter_map(DeliveryScene::diagnostic)
-            .chain(self.tools.diagnostics());
+            .chain(self.tools.diagnostics())
+            .chain(self.cache_warnings.iter().cloned());
         #[cfg(feature = "ai")]
         let diagnostics = diagnostics.chain(self.ai_warnings.borrow().clone());
         diagnostics.collect()
@@ -454,4 +492,32 @@ impl Cooker {
             diagnostics,
         }
     }
+}
+
+#[test]
+fn unavailable_import_cache_is_reported_without_failing_cook() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("nara.toml"),
+        "[project]\nname='Test'\nversion='1.0.0'\n",
+    )
+    .unwrap();
+    std::fs::create_dir(root.path().join("assets")).unwrap();
+    let session = crate::project::AuthoringSession::open(root.path()).unwrap();
+    let cache = nara_core::ProjectWorkspaceLayout::new(root.path()).import_cache_dir();
+    std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    std::fs::write(cache, b"occupied").unwrap();
+    let cooker = Cooker::open(
+        &session,
+        None,
+        crate::process::ProjectTrust::Untrusted.into(),
+        ComponentSchemaCatalog::default(),
+    )
+    .unwrap();
+    assert!(cooker.cache.is_none());
+    assert!(
+        cooker.scene_diagnostics().iter().any(
+            |d| d.code == "nara.delivery.cache_io" && d.severity == DiagnosticSeverity::Warning
+        )
+    );
 }

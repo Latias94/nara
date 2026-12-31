@@ -40,3 +40,6 @@ pub(super) fn viewport_extent(view: &ExtractedView) -> Option<Extent2d> {
         viewport.physical_y.checked_add(viewport.physical_height)?,
     )
 }
+pub(super) fn dispatch_extent(view: &ExtractedView) -> Option<Extent2d> {
+    Extent2d::new(view.viewport.physical_width, view.viewport.physical_height)
+}

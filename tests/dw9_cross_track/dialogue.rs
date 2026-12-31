@@ -1,7 +1,10 @@
 use nara_content::loc::{LocEntry, LocaleId, Localization, LocalizationCatalog};
 use nara_core::source::AssetProductRef;
 use nara_narrative::*;
-use nara_ui::{core::text::VisibleCharsMode, *};
+use nara_ui::{
+    core::text::{RevealLimit, VisibleCharsMode},
+    *,
+};
 
 const LINE: &str = "启航👩🏽‍🚀家👨‍👩‍👧‍👦！";
 
@@ -148,8 +151,11 @@ fn reveal_and_choice_compose_with_localization_and_command_restore() {
         .unwrap();
         let style = doc.tree().text_style(node).unwrap();
         assert_eq!(style.visible_chars_mode, VisibleCharsMode::AfterShaping);
-        assert_eq!(style.visible_chars, Some(step as u32));
-        assert_eq!(style.visible_ratio, Some(step as f32 / 6.));
+        assert_eq!(style.reveal, RevealLimit::Chars(step as u32));
+        assert_eq!(
+            binding.visible_steps() as f32 / binding.steps() as f32,
+            step as f32 / 6.
+        );
         assert!(style.text_effect.is_some());
     }
     doc.set_reduced_motion(true);

@@ -1,12 +1,15 @@
 use std::{
     env,
     ffi::{OsStr, OsString},
-    fs::{self, File},
+    fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
 };
 
 use flate2::{Compression, read::GzEncoder};
+use nara_core::fs::SafeDir;
+#[cfg(test)]
+use std::fs::File;
 
 use crate::{
     cargo::{BuildEvent, program_path},
@@ -82,8 +85,8 @@ pub(super) fn stage(
     project: &Path,
     staging: &Path,
     optimizer: Option<&Path>,
-    stop: &mut impl FnMut() -> bool,
-    emit: &mut impl FnMut(BuildEvent),
+    stop: &mut dyn FnMut() -> bool,
+    emit: &mut dyn FnMut(BuildEvent),
 ) -> Result<StagedWasm, DeliveryError> {
     let wasm = staging.join(GAME_WASM);
     let optimizer_version = if let Some(executable) = optimizer {
@@ -135,7 +138,8 @@ pub(super) fn stage(
 fn record_wasm_size(staging: &Path, bytes: u64) -> io::Result<()> {
     let page = staging.join("index.html");
     let html = super::read_text(&page, super::MAX_HTML_BYTES)?;
-    fs::write(page, html.replacen("{wasm_bytes}", &bytes.to_string(), 1))
+    let html = html.replacen("{wasm_bytes}", &bytes.to_string(), 1);
+    SafeDir::open_root(staging)?.write_atomic("index.html", html.as_bytes(), true)
 }
 
 fn find_optimizer(override_path: Option<OsString>) -> Result<Option<PathBuf>, DeliveryError> {
@@ -156,8 +160,8 @@ fn optimize(
     project: &Path,
     wasm: &Path,
     executable: &Path,
-    stop: &mut impl FnMut() -> bool,
-    emit: &mut impl FnMut(BuildEvent),
+    stop: &mut dyn FnMut() -> bool,
+    emit: &mut dyn FnMut(BuildEvent),
 ) -> Result<(), DeliveryError> {
     let parent = wasm
         .parent()
@@ -196,39 +200,85 @@ pub(super) fn artifact_size(path: &Path) -> Result<u64, DeliveryError> {
     } else {
         super::MAX_WASM_BYTES
     };
-    let metadata = fs::symlink_metadata(path)
-        .ok()
-        .filter(|m| !nara_core::fs::is_link(m) && m.is_file() && m.len() > 0);
-    if metadata.as_ref().is_some_and(|m| m.len() > limit as u64) {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(DeliveryError::IncompleteWebBundle(path.to_owned()));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if nara_core::fs::is_link(&metadata) || !metadata.is_file() || metadata.len() == 0 {
+        return Err(DeliveryError::IncompleteWebBundle(path.to_owned()));
+    }
+    if metadata.len() > limit as u64 {
         return Err(io::Error::new(
             io::ErrorKind::FileTooLarge,
             format!("{} exceeds {limit} bytes", path.display()),
         )
         .into());
     }
-    metadata
-        .map(|metadata| metadata.len())
-        .ok_or_else(|| DeliveryError::IncompleteWebBundle(path.to_owned()))
+    Ok(metadata.len())
 }
 
 fn compress(
     mut encoder: impl Read,
     path: &Path,
-    stop: &mut impl FnMut() -> bool,
+    stop: &mut dyn FnMut() -> bool,
+) -> Result<u64, DeliveryError> {
+    compress_stream(&mut encoder, path, stop)
+}
+
+fn compress_stream(
+    encoder: &mut dyn Read,
+    path: &Path,
+    stop: &mut dyn FnMut() -> bool,
 ) -> Result<u64, DeliveryError> {
     check_export_stop(stop)?;
-    let mut output = File::create_new(path)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing compression directory"))?;
+    let name = path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .ok_or_else(|| io::Error::other("missing compression filename"))?;
+    let directory = SafeDir::open_root(parent)?;
+    let mut output = directory.stage_file(true)?;
     let mut buffer = vec![0; BUFFER_SIZE];
     let mut bytes = 0;
     loop {
         check_export_stop(stop)?;
         let count = encoder.read(&mut buffer)?;
         if count == 0 {
+            check_export_stop(stop)?;
+            output.publish(name, false)?;
             return Ok(bytes);
         }
-        output.write_all(&buffer[..count])?;
+        output.file().write_all(&buffer[..count])?;
         bytes += count as u64;
     }
+}
+
+#[test]
+fn cancelled_compression_leaves_no_partial_variant_or_staging_file() {
+    let root = tempfile::tempdir().unwrap();
+    let mut polls = 0;
+    let result = compress(&b"wasm"[..], &root.path().join(GZIP_WASM), &mut || {
+        polls += 1;
+        polls == 3
+    });
+    assert!(matches!(result, Err(DeliveryError::ExportInterrupted)));
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn size_rewrite_rejects_a_linked_page() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = root.path().join("outside");
+    fs::write(&outside, "{wasm_bytes}").unwrap();
+    std::os::unix::fs::symlink(&outside, root.path().join("index.html")).unwrap();
+    assert!(record_wasm_size(root.path(), 42).is_err());
+    assert_eq!(fs::read_to_string(outside).unwrap(), "{wasm_bytes}");
 }
 
 #[cfg(test)]

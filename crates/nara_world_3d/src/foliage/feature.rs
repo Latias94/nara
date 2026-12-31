@@ -11,7 +11,7 @@ use std::{
 use nara_app::VirtualTime;
 use nara_core::{Aabb3d, Vec3};
 use nara_ecs::{
-    Entity, World,
+    DetectChanges, Entity, World,
     bevy_ecs::{query::QueryState, world::WorldId},
 };
 use nara_render_3d::{
@@ -45,7 +45,7 @@ type FieldQuery = (
     &'static InheritedVisibility,
 );
 type TerrainQuery = (
-    &'static Terrain3d,
+    nara_ecs::Ref<'static, Terrain3d>,
     &'static GlobalTransform,
     &'static InheritedVisibility,
 );
@@ -97,11 +97,11 @@ pub(super) struct TerrainClipmap {
     pub(super) resolution: u32,
     pub(super) rings: usize,
     pub(super) layers: RenderLayers,
-    pub(super) material: TerrainMaterialInfo,
+    pub(super) material: Arc<TerrainMaterialInfo>,
 }
 
 impl TerrainClipmap {
-    fn from_terrain(entity: Entity, terrain: &Terrain3d) -> Self {
+    fn from_terrain(terrain: &Terrain3d, material: Arc<TerrainMaterialInfo>) -> Self {
         let resolution = ring_resolution(terrain.settings.ring_grid_resolution);
         Self {
             heightfield: Arc::clone(&terrain.heightfield),
@@ -112,7 +112,7 @@ impl TerrainClipmap {
                 terrain.settings.lod_rings,
             ),
             layers: terrain.settings.render_layers,
-            material: TerrainMaterialInfo::from_terrain(entity, terrain),
+            material,
         }
     }
 }
@@ -123,7 +123,25 @@ pub(super) struct ExtractedField {
     pub(super) terrain: Option<TerrainClipmap>,
 }
 
+fn interaction_layers(view: RenderLayers, field: RenderLayers) -> RenderLayers {
+    RenderLayers::from_bits(view.bits() & field.bits())
+}
 impl ExtractedField {
+    fn bounds(&self, layers: RenderLayers) -> Option<Aabb3d> {
+        let terrain = self
+            .clipmap(layers)
+            .map_or(&self.surface.component.heightfield, |clipmap| {
+                &clipmap.heightfield
+            });
+        let half = terrain.size() * 0.5;
+        let (low, high) = terrain.height_range();
+        Aabb3d::new(
+            Vec3::new(-half.x, low, -half.y),
+            Vec3::new(half.x, high, half.y),
+        )?
+        .transformed(self.surface.world_from_local)
+    }
+
     pub(super) fn clipmap(&self, mask: RenderLayers) -> Option<&TerrainClipmap> {
         self.terrain
             .as_ref()
@@ -138,6 +156,13 @@ pub struct FoliageFeature3d {
     query: Option<(WorldId, QueryState<FieldQuery>)>,
     terrains: Option<(WorldId, QueryState<TerrainQuery>)>,
     heightfield_buffers: SharedHeightfieldBuffers,
+    materials: HashMap<
+        Entity,
+        (
+            Option<nara_ecs::bevy_ecs::change_detection::Tick>,
+            Arc<TerrainMaterialInfo>,
+        ),
+    >,
     fields: Vec<ExtractedField>,
     uniforms: Vec<FoliageUniform>,
     upload_bytes: Vec<u8>,
@@ -272,6 +297,16 @@ impl RenderFeature3d for FoliageFeature3d {
             Some((id, query)) if *id == world.id() => query.update_archetypes(world),
             slot => *slot = QueryState::try_new(world).map(|query| (world.id(), query)),
         }
+        if self
+            .terrains
+            .as_ref()
+            .is_none_or(|(id, _)| *id != world.id())
+        {
+            self.materials.clear();
+        }
+        self.materials
+            .retain(|&entity, _| world.get::<Terrain3d>(entity).is_some());
+        let mut captured = HashSet::new();
         match &mut self.terrains {
             Some((id, query)) if *id == world.id() => query.update_archetypes(world),
             slot => *slot = QueryState::try_new(world).map(|query| (world.id(), query)),
@@ -299,10 +334,27 @@ impl RenderFeature3d for FoliageFeature3d {
                                 |poses| poses.resolve(terrain_entity, pose),
                             );
                         let surface = Surface::new(entity, field.clone(), pose)?;
-                        Some((
-                            surface,
-                            TerrainClipmap::from_terrain(terrain_entity, terrain),
-                        ))
+                        let changed = terrain.last_changed();
+                        if captured.insert(terrain_entity)
+                            && self
+                                .materials
+                                .get(&terrain_entity)
+                                .is_none_or(|(tick, _)| *tick != Some(changed))
+                        {
+                            let revision = (world.read_change_tick() != changed).then_some(changed);
+                            self.materials.insert(
+                                terrain_entity,
+                                (
+                                    revision,
+                                    Arc::new(TerrainMaterialInfo::from_terrain(
+                                        terrain_entity,
+                                        &terrain,
+                                    )),
+                                ),
+                            );
+                        }
+                        let material = Arc::clone(&self.materials.get(&terrain_entity)?.1);
+                        Some((surface, TerrainClipmap::from_terrain(&terrain, material)))
                     });
                     let (surface, terrain) = match terrain {
                         Some((surface, terrain)) => (surface, Some(terrain)),
@@ -364,7 +416,22 @@ impl RenderFeature3d for FoliageFeature3d {
             state.prune_bindings();
         }
         if !self.fields.is_empty() {
-            self.footprints.extract(world, time);
+            let supported = self
+                .trail
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .supports_gpu_trail();
+            if self.fields.iter().any(|f| {
+                (!supported || !f.surface.component.settings.trail_enabled)
+                    && self
+                        .views
+                        .values()
+                        .any(|mask| mask.sees(f.surface.entity, f.layers))
+            }) {
+                self.footprints.extract(world, time);
+            } else {
+                self.footprints.extract_live(world);
+            }
         }
         self.trail
             .lock()
@@ -405,19 +472,7 @@ impl RenderFeature3d for FoliageFeature3d {
             else {
                 continue;
             };
-            let terrain = field
-                .clipmap(mask.layers())
-                .map_or(&field.surface.component.heightfield, |clipmap| {
-                    &clipmap.heightfield
-                });
-            let half = terrain.size() * 0.5;
-            let (low, high) = terrain.height_range();
-            if let Some(bounds) = Aabb3d::new(
-                Vec3::new(-half.x, low, -half.y),
-                Vec3::new(half.x, high, half.y),
-            )
-            .and_then(|bounds| bounds.transformed(field.surface.world_from_local))
-            {
+            if let Some(bounds) = field.bounds(mask.layers()) {
                 let extent = Vec3::splat(distance + blade_reach(settings));
                 if let Some(bounds) = Aabb3d::new(bounds.min() - extent, bounds.max() + extent) {
                     visit(bounds);
@@ -624,11 +679,8 @@ impl FoliageFeature3d {
                 else {
                     continue;
                 };
-                let binding = trail.sample_binding_for_field(
-                    gpu.gpu_context(),
-                    view.view.id,
-                    field.surface.entity,
-                );
+                let binding =
+                    trail.sample_binding_for_field(gpu, view.view.id, field.surface.entity)?;
                 let use_live_only =
                     field.surface.component.settings.trail_enabled && supports_gpu_trail;
                 entries.push((index, distance, use_live_only, binding));
@@ -662,65 +714,46 @@ impl FoliageFeature3d {
         if self.uniforms.is_empty() {
             return Ok(());
         }
-        let mut margin_live = 0.0_f32;
-        let mut margin_fallback = 0.0_f32;
-        let mut any_live_only = false;
-        let mut any_fallback = false;
-        for (uniform, &(use_live_only, _)) in self.uniforms.iter().zip(&pending_trails) {
-            let margin = uniform.interactor_margin();
-            if use_live_only {
-                any_live_only = true;
-                margin_live = margin_live.max(margin);
-            } else {
-                any_fallback = true;
-                margin_fallback = margin_fallback.max(margin);
-            }
-        }
         let shadow_proj =
             shadow.then_some((view.raster_relative_world_to_clip, view.raster_origin()));
-        let live_selection = any_live_only.then(|| {
-            self.footprints
-                .select_live_only(view.view, mask.layers(), shadow_proj, margin_live)
-        });
-        let fallback_selection = any_fallback.then(|| {
-            self.footprints
-                .select(view.view, mask.layers(), shadow_proj, margin_fallback)
-        });
-        let live_count = live_selection
-            .as_ref()
-            .map_or(0, |sel| sel.rows().len() as u32);
-        let fallback_count = fallback_selection
-            .as_ref()
-            .map_or(0, |sel| sel.rows().len() as u32);
-        for (uniform, &(use_live_only, _)) in self.uniforms.iter_mut().zip(&pending_trails) {
-            uniform.set_interactor_count(if use_live_only {
-                live_count
-            } else {
-                fallback_count
+        let mut selections = HashMap::new();
+        let mut offsets = Vec::with_capacity(self.pending.len());
+        let uniform_len = std::mem::size_of_val(self.uniforms.as_slice());
+        self.upload_bytes.clear();
+        self.upload_bytes.resize(uniform_len, 0);
+        for ((uniform, &index), (live, _)) in self
+            .uniforms
+            .iter_mut()
+            .zip(&self.pending)
+            .zip(&pending_trails)
+        {
+            let layers = interaction_layers(mask.layers(), self.fields[index].layers);
+            let margin = uniform.interactor_margin();
+            let field = &self.fields[index];
+            let key = (*live, layers, margin.to_bits(), field.surface.entity);
+            let (count, _) = selections.entry(key).or_insert_with(|| {
+                let selection = self.footprints.select_mode(
+                    view.view,
+                    layers,
+                    shadow_proj,
+                    margin,
+                    !*live,
+                    field.bounds(mask.layers()),
+                );
+                let start = self.upload_bytes.len() as u64;
+                self.upload_bytes
+                    .extend_from_slice(bytemuck::cast_slice(selection.rows()));
+                (
+                    selection.rows().len() as u32,
+                    start..self.upload_bytes.len() as u64,
+                )
             });
+            uniform.set_interactor_count(*count);
+            offsets.push(key);
         }
         let uniforms = bytemuck::cast_slice(&self.uniforms);
-        let live_rows = live_selection
-            .as_ref()
-            .map_or(&[][..], |sel| bytemuck::cast_slice(sel.rows()));
-        let fallback_rows = fallback_selection
-            .as_ref()
-            .map_or(&[][..], |sel| bytemuck::cast_slice(sel.rows()));
-        // Keep each slab's capacity stable as contacts move between frusta.
-        self.upload_bytes.clear();
-        self.upload_bytes.extend_from_slice(uniforms);
-        let live_offset = self.upload_bytes.len();
-        self.upload_bytes.extend_from_slice(live_rows);
-        let live_range =
-            (!live_rows.is_empty()).then_some(live_offset as u64..self.upload_bytes.len() as u64);
-        let fallback_offset = self.upload_bytes.len();
-        self.upload_bytes.extend_from_slice(fallback_rows);
-        let fallback_range = (!fallback_rows.is_empty())
-            .then_some(fallback_offset as u64..self.upload_bytes.len() as u64);
-        let min_pad = uniforms.len()
-            + usize::from(any_live_only || any_fallback)
-                * MAX_WORLD_INTERACTORS
-                * size_of::<GpuWorldInteractor3d>();
+        self.upload_bytes[..uniform_len].copy_from_slice(uniforms);
+        let min_pad = uniforms.len() + MAX_WORLD_INTERACTORS * size_of::<GpuWorldInteractor3d>();
         if self.upload_bytes.len() < min_pad {
             self.upload_bytes.resize(min_pad, 0);
         }
@@ -736,14 +769,10 @@ impl FoliageFeature3d {
             )?);
         }
         let state = self.gpu.as_mut().expect("initialized foliage");
-        state.prepare_motion_buffers(
-            gpu,
-            view,
-            shadow,
-            live_range.map(|range| (&upload, range)),
-            fallback_range.map(|range| (&upload, range)),
-        );
-        for (ordinal, ((&index, uniform), (use_live_only, trail_binding))) in self
+        for (&key, (_, range)) in &selections {
+            state.prepare_motion_buffers(gpu, (view.view.id, shadow, key), &upload, range.clone());
+        }
+        for (ordinal, ((&index, uniform), (_, trail_binding))) in self
             .pending
             .iter()
             .zip(&self.uniforms)
@@ -754,14 +783,12 @@ impl FoliageFeature3d {
             let splats = &field.surface.component.heightfield;
             let clipmap = field.clipmap(mask.layers());
             let heights = clipmap.map_or(splats, |terrain| &terrain.heightfield);
-            let terrain_material = clipmap.map(|terrain| &terrain.material);
+            let terrain_material = clipmap.map(|terrain| terrain.material.as_ref());
             let needs_coverage = uniform.has_non_grass_species();
             let motion = state.prepare_motion_binding(
                 gpu,
-                view,
-                shadow,
+                (view.view.id, shadow, offsets[ordinal]),
                 wind,
-                *use_live_only,
                 trail_binding,
             );
             state.prepare_draw(

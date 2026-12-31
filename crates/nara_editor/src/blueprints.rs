@@ -8,7 +8,8 @@ use fret_core::{
 use fret_data::{
     DataStore,
     asset::{AssetProvider as _, AssetStatus},
-    patch::{CompiledModule, MountOptions, MountedBlueprint},
+    patch::{CompiledModule, MountOptions},
+    runtime::MountedBundle,
 };
 use fret_host::session::HostedSurface;
 use fret_ui_assets::BuiltinAssetProvider;
@@ -48,14 +49,14 @@ pub fn load_editor_module() -> anyhow::Result<Arc<CompiledModule>> {
 const INTER_FONT_URI: &str = "@fret_ui/app/fonts/InterVariable.ttf";
 const MONO_FONT_URI: &str = "@fret_ui/app/fonts/JetBrainsMonoVariable.ttf";
 
-/// Runs a workbench closure on a thread with an 8 MiB stack so debug builds of nested
-/// Studio templates and dockspace layouts never overflow the default stack.
+/// Nested Studio templates and multiple workbench lifetimes in one recovery
+/// workflow need extra stack space in unoptimized builds.
 pub fn with_workbench_stack<R: Send + 'static>(
     work: impl FnOnce() -> R + Send + 'static,
 ) -> anyhow::Result<R> {
     std::thread::Builder::new()
         .name("nara-editor-workbench".into())
-        .stack_size(8 * 1024 * 1024)
+        .stack_size(if cfg!(debug_assertions) { 16 } else { 8 } * 1024 * 1024)
         .spawn(work)?
         .join()
         .map_err(|_| anyhow::anyhow!("Editor workbench thread panicked"))
@@ -88,7 +89,7 @@ pub fn mount_pane_surface(
     template: &str,
     mut store: DataStore,
     text: &mut TextLayoutCache,
-) -> anyhow::Result<(HostedSurface, MountedBlueprint)> {
+) -> anyhow::Result<(HostedSurface, MountedBundle)> {
     crate::icons::publish(&mut store)?;
     let mut tree = UiTree::new();
     let mut mount = module
@@ -154,7 +155,7 @@ pub(crate) fn mount_panel_bundle(
     bytes: &[u8],
     store: DataStore,
     text: &mut TextLayoutCache,
-) -> anyhow::Result<(HostedSurface, MountedBlueprint)> {
+) -> anyhow::Result<(HostedSurface, MountedBundle)> {
     let bundle = fret_data::runtime::FretBundle::from_fretb(bytes, &Default::default())?;
     let module = fret_data::patch::CompiledModule::from_verified_bundle(bundle, CONTROL_TAGS)?;
     let names = module.entry_template_names();

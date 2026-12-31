@@ -171,9 +171,50 @@ fn ddgi_hardware_rt_captures_offscreen_emissive_wall_behind_camera() {
         red.x > control.x + 50. && red.x > 2. * red.y.max(red.z),
         "control={control:?}, lit={red:?}"
     );
+    use nara_scene::spatial::{GlobalTransform, Transform};
+    let active = scene.world.remove_resource::<ActiveRtScene>().unwrap();
+    let direct = floor_rgb(&fallback(&mut scene));
+    assert!(direct.x < red.x - 40., "stale RT history {direct:?}");
+    assert!(
+        (direct.x - control.x).abs() <= 2.,
+        "{direct:?} vs {control:?}"
+    );
+    scene.world.insert_resource(active);
+    let relit = floor_rgb(&scene.draw());
+    assert!(relit.x > control.x + 50.);
+    let pose = Transform::from_xyz(24., 3.5, 3.7);
+    let proxy = scene
+        .world
+        .spawn((
+            GiEmissiveProxy3d {
+                enabled: true,
+                shape: GiEmissiveProxyShape3d::Box {
+                    half_extents: Vec3::new(4., 3.5, 0.1),
+                },
+                color: Color::rgb(0., 1., 0.),
+                intensity: 24.,
+                range: 16.,
+                ..Default::default()
+            },
+            pose,
+            GlobalTransform::from_transform(pose),
+        ))
+        .id();
+    let mut occluded = scene.draw();
+    for _ in 0..16 {
+        occluded = scene.draw();
+    }
+    let green = floor_rgb(&occluded);
+    assert!(green.y > red.y && green.x < red.x, "{green:?} vs {red:?}");
+    lit.save_side_by_side(&occluded, "ddgi_closer_proxy");
+    scene.world.despawn(proxy);
     scene.world.remove_resource::<ActiveRtScene>();
     let removed = floor_rgb(&fallback(&mut scene));
     assert!(removed.x < red.x - 40., "stale RT history {removed:?}");
+    assert!(
+        (removed.x - control.x).abs() <= 2. && (removed.y - control.y).abs() <= 2.,
+        "stale red or green {removed:?} vs {control:?}"
+    );
 }
 
 #[test]
@@ -195,6 +236,8 @@ fn sscs_hardware_rt_casts_offscreen_contact_shadow() {
         scene.world.init_resource::<SscsRuntimeStatus>();
         scene.world.entity_mut(scene.camera).insert(SscsSettings {
             max_distance: 1.6,
+            // Start outside the fade interval, then move it across the same blocker.
+            fade_start: 0.9,
             ..Default::default()
         });
         let light = sun(&mut scene.world, Vec3::new(1., 1., 0.), Color::WHITE, true);
@@ -298,6 +341,18 @@ fn sscs_hardware_rt_casts_offscreen_contact_shadow() {
         blocked.at(center + Vec3::Z * 0.5)[0] > 230,
         "outside the shadow"
     );
+    scene
+        .world
+        .get_mut::<SscsSettings>(scene.camera)
+        .unwrap()
+        .fade_start = 0.5;
+    let faded = scene.draw();
+    let partial = brightness(&faded);
+    assert!(
+        shadow < partial && partial < lit,
+        "{shadow} < {partial} < {lit}"
+    );
+    blocked.save_side_by_side(&faded, "sscs_fade");
     scene.world.remove_resource::<ActiveRtScene>();
     assert!(brightness(&fallback(&mut scene)) > 0.9);
 }

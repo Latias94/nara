@@ -78,13 +78,13 @@ export component Field(
                 overflow_wrap: .anywhere,
                 selectable: false,
             )
-                as export part label: Skin<Paint, Typography>
+                @wire(headless::Field::Label) as export part label: Skin<Paint, Typography>
                 @visual_from(&field, .invalid, .disabled) {
                 when .invalid { color: $AppTokens.status.danger_ink }
                 when .disabled { color: $AppTokens.text.disabled }
             }
         }
-        col(w: 100%) as export part input: Skin<Paint> {
+        col(w: 100%) @wire(headless::Field::Input) as export part input: Skin<Paint> {
             slot(invalid: error != "")
         }
         if description != "" {
@@ -110,7 +110,7 @@ export component Field(
             font_size: $AppTokens.font.size_sm,
             line_height: 1.2x,
             role: .alert,
-        ) as export part error: Skin<Paint, Typography> {
+        ) @wire(headless::Field::Error) as export part error: Skin<Paint, Typography> {
             slot error {
                 // Reserve one line to keep adjacent actions steady when validation starts.
                 text &field_error_text(
@@ -121,7 +121,7 @@ export component Field(
                     line_height: 1.2x,
                     overflow_wrap: .anywhere,
                     selectable: true,
-                ) as export part error_text: Skin<Paint, Typography>
+                ) @wire(headless::Field::ErrorText) as export part error_text: Skin<Paint, Typography>
             }
         }
     }
@@ -168,7 +168,7 @@ export component Input(
     read_only: Bool = false,
     autofocus: Bool = false,
     numeric: Bool = false,
-    inout value: String = "",
+    inout value: String = state(""),
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) {
     Field(
@@ -215,7 +215,7 @@ export component Input(
 }
 
 component NumberEditor(
-    inout value: Number? = null,
+    inout value: Number? = state(null),
     min: Int,
     max: Int,
     step: Int,
@@ -248,7 +248,7 @@ component NumberEditor(
             key: "number_decrease",
             skin: NumberStepSkin,
             a11y_label: t("fret-ui-app-number-field-decrease", args: { label: label }),
-        ) as export part decrease: Skin<Paint> {
+        ) @wire(headless::DragNumber::Decrease) as export part decrease: Skin<Paint> {
             icon($Icons.minus, size: 16px, a11y: .decorative, color: $AppTokens.text.secondary)
                 @visual_from(&decrease, .disabled) {
                 when .disabled { color: $AppTokens.text.disabled }
@@ -265,14 +265,14 @@ component NumberEditor(
             a11y_label: label,
             selectable: false,
             hit: .opaque,
-        ) as export part input: Skin<Paint, Typography> {
+        ) @wire(headless::DragNumber::Input) as export part input: Skin<Paint, Typography> {
             when invalid { aria_invalid: true }
         }
         row &increase(
             key: "number_increase",
             skin: NumberStepSkin,
             a11y_label: t("fret-ui-app-number-field-increase", args: { label: label }),
-        ) as export part increase: Skin<Paint> {
+        ) @wire(headless::DragNumber::Increase) as export part increase: Skin<Paint> {
             icon($Icons.plus, size: 16px, a11y: .decorative, color: $AppTokens.text.secondary)
                 @visual_from(&increase, .disabled) {
                 when .disabled { color: $AppTokens.text.disabled }
@@ -304,7 +304,7 @@ export component NumberField(
     description: String = "",
     error: String = "",
     disabled: Bool = false,
-    inout value: Number? = null,
+    inout value: Number? = state(null),
     min: Int = 0,
     max: Int = 100,
     step: Int = 1,

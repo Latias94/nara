@@ -6,6 +6,9 @@ pub(super) fn token<'a>(
     map: &'a ActionMap,
     slot: usize,
 ) -> Option<&'a Arc<()>> {
+    if maps.policy_blocks(seat) {
+        return None;
+    }
     if maps.layered(seat) {
         maps.effective_token(seat, &map.bindings()[slot].context)
     } else {

@@ -172,8 +172,27 @@ counterpart use the Fret custom quad interface. Cook requires an existing Fret s
 `@material` and accepts empty parameter lists. Project documents can import the bundled App Kit
 from `@fret_ui/app` and its icons from `@fret_ui/icons`.
 
-Development reloads settle controller outputs with the live state and locale on a detached
-candidate. After resource admission, successful reloads retain compatible nodes and their input state.
+Cook checks both material languages against Fret's portable material policy and the standard
+frame bindings. Live frames and reload previews use the actual attachment extent and the
+current `RenderMemoryBudget`, then the installed `ResolvedRenderConfig.memory`, then the platform
+default. Nara's CompactTbdr, BalancedUma and Desktop map to Fret's Compact, Balanced and Desktop.
+Staged renderers apply the current GPU and text limits at publication. Custom materials cover
+both the default isolation target and Compact's RGBA8 sRGB layers.
+
+Graph allocations and declared history pairs reserve space before UI recording. Each pass
+converts the remaining submission budget to whole megapixels at eight bytes per sample for
+RGBA16F safety. Its peak offscreen attachment bytes reduce the next view or surface's allowance.
+The renderer divides the pressure-adjusted atlas cap across mounts. Public and private atlases
+share each mount's byte and page limits. The first page goes to public text. Public glyph
+prewarm uses the same world-space Auto distance field as the live draw.
+
+Source and cooked documents both use `MountedBundle`. A password editor binds a `String`.
+Nara rechecks physical write paths after conditional mounts, layout feedback, event publication
+and reload. A newly private path invalidates cached host contracts and stays private through
+hiding and recreation. Public projection and snapshots exclude those paths.
+Development reloads settle controller outputs on a detached candidate with the live locale,
+HUD scale, registered font faces, and private editor values. After resource admission, successful
+reloads retain compatible nodes and their input state.
 
 Check embedded examples, HUDs, and runtime fixtures with
 `cargo run --locked -p nara_ui --features fret-authoring --example rebuild_fretb -- --check`.
@@ -188,10 +207,10 @@ Pass `--write` to rebuild them after editing the matching `.fret` sources.
 Cargo identifies a package by its source as well as its name and version. The old WGPU Git
 pin also lacked the `TextureFormat::is_srgb()` method Fret calls. Nara, `nara_editor`, and Fret
 resolve the crates.io `wgpu 30.0.2` release. The active Fret v1 revision
-`b1dae56a2f3bf29d32cec32c92f093e860487ab5` pins the compiler, hostless runtime, atlas parser,
+`68f3d4d16816c269bf5b9c511238e32a8a75d3f3` pins the compiler, hostless runtime, atlas parser,
 and shared quad ABI used by Cook.
 [Dependency contract](adr/ADR-001-workspace-and-dependency-law.md)
-[Fret revision](https://github.com/fret-ui/fret/commit/b1dae56a2f3bf29d32cec32c92f093e860487ab5)
+[Fret revision](https://github.com/fret-ui/fret/commit/68f3d4d16816c269bf5b9c511238e32a8a75d3f3)
 
 Earlier Fret integrations uploaded instance data when preparing an unchanged nonempty draw
 list, so the host cached preparation. The current renderer tracks the draw-list identity and revision, render
@@ -227,13 +246,15 @@ force feedback disabled. On macOS the example uses the main-thread GameControlle
 opts into CoreHaptics when the controller exposes supported haptic localities.
 [Game UI example](../../examples/game_ui/main.rs)
 
-Fret receives CJK preedit and commit events. After layout and extraction, Nara reads
-`UiTree::ime_query()` and publishes its surface-local logical area when the corresponding
-swapchain frame presents. Fret reports the marked text area during composition and the caret
-area otherwise. Nara clears the window intent on surface invalidation and enables dictionary
+Fret receives CJK preedit and commit events. After layout and extraction, Nara queries
+`UiTree::ime_query_for_seat` for the primary seat. When the matching frame presents, the
+window publishes the single-line caret anchor and retains the IME owner even when clipping
+hides that anchor. Nara clears the window intent on surface invalidation and enables dictionary
 segmentation through `fret-core/complex-scripts`. The unified UI passed the CJK preedit and
 commit probes on DX12 and Vulkan. Earlier Apple M4 Metal evidence comes from the retired bridge.
-A test at 2× scale checks the logical bounds of the marked text and the post-commit caret.
+The 2× document test checks logical anchor coordinates during CJK preedit, after commit and
+after a safe-area offset. It also verifies a zero-size clipped anchor, retained editor ownership
+and recovery at the same coordinates when the clip opens.
 Keyboard shortcuts and control characters stay out of the text field. Windows AltGr remains
 available for text entry. Surface invalidation withdraws both the IME intent and the Fret cursor hint.
 [Document tests](../../crates/nara_ui/tests/integration/document.rs)

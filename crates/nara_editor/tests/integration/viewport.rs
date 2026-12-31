@@ -697,7 +697,7 @@ fn spatial_pointer_capture_rolls_back_on_focus_loss_and_commits_once_on_release(
 struct SpatialPane {
     viewport: EditorViewport,
     ui: fret_host::session::HostedSurface,
-    _mount: fret_data::patch::MountedBlueprint,
+    _mount: fret_data::runtime::MountedBundle,
     node: NodeId,
     center: Vec2,
 }

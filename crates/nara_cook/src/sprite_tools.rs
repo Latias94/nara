@@ -517,6 +517,14 @@ fn generated_pages(root: &SafeDir, stem: &str) -> Result<PriorAtlas, SpriteToolE
     })
 }
 
+// Filesystems enumerate in different orders. Stable traversal also fixes which
+// file is named in the first import diagnostic when several files are invalid.
+fn sprite_entries(dir: &mut SafeDir) -> io::Result<Vec<nara_core::fs::SafeDirEntry>> {
+    let mut entries = dir.read_dir()?;
+    entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    Ok(entries)
+}
+
 fn scan(
     root: &mut SafeDir,
     output: Option<&SafeDir>,
@@ -526,7 +534,7 @@ fn scan(
     let mut dirs = vec![(
         PathBuf::new(),
         None::<SafeDir>,
-        root.read_dir()?.into_iter(),
+        sprite_entries(root)?.into_iter(),
     )];
     let mut result = BTreeMap::<String, Sources>::new();
     while let Some((dir, handle, entries)) = dirs.last_mut() {
@@ -545,7 +553,7 @@ fn scan(
             {
                 continue;
             }
-            let children = child.read_dir()?;
+            let children = sprite_entries(&mut child)?;
             dirs.push((path, Some(child), children.into_iter()));
             continue;
         }
@@ -573,17 +581,23 @@ fn record_png(
     path: PathBuf,
 ) -> Result<(), SpriteToolError> {
     let relative = path.with_extension("");
-    let key = relative
-        .to_str()
-        .ok_or_else(|| invalid("sprite names must be UTF-8"))?
-        .replace('\\', "/");
+    let key = utf8(relative.as_os_str())?;
+    // A literal backslash in a Unix filename must not alias a nested sprite.
+    #[cfg(unix)]
+    if key.contains('\\') {
+        return Err(invalid("sprite names cannot contain backslashes"));
+    }
+    #[cfg(windows)]
+    let key = key.replace('\\', "/");
+    #[cfg(windows)]
+    let key = key.as_str();
     let (name, channel) = ["normal", "emissive", "orm", "roughness"]
         .into_iter()
         .find_map(|map| {
             key.strip_suffix(&format!("_{map}"))
                 .map(|base| (base, Some(map)))
         })
-        .unwrap_or((&key, None));
+        .unwrap_or((key, None));
     if result.len() == MAX_SPRITES && !result.contains_key(name) {
         return Err(oversized(name, "sprite_count", "too many sprites in atlas"));
     }
@@ -597,6 +611,15 @@ fn record_png(
         return Err(invalid("duplicate sprite or companion name"));
     }
     Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn literal_backslash_cannot_alias_a_nested_sprite() {
+    let mut sources = BTreeMap::new();
+    assert!(record_png(&mut sources, r"hero\idle.png".into()).is_err());
+    record_png(&mut sources, "hero/idle.png".into()).unwrap();
+    assert!(sources.contains_key("hero/idle"));
 }
 
 #[test]
@@ -731,6 +754,7 @@ pub fn sprite_atlas(request: &SpriteAtlasRequest) -> Result<SpriteAtlasReport, S
             "requested page exceeds 4096 pixels",
         ));
     }
+    nara_core::vfs::reject_link_components(&request.output_dir)?;
     let mut root = SafeDir::open_root(&request.source_dir)?;
     let mut output = optional_not_found(SafeDir::open_root(&request.output_dir))?;
     let same_dir = output

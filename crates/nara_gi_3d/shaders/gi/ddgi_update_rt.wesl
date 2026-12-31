@@ -12,35 +12,6 @@ struct RtGeometryMeta {
 @group(1) @binding(0) var rt_scene: acceleration_structure;
 @group(1) @binding(1) var<storage, read> rt_geo_meta: array<RtGeometryMeta>;
 
-// Reuse the portable proxy shapes, but never march the screen after a hardware miss.
-fn trace_miss(origin: vec3f, direction: vec3f, max_distance: f32) -> vec4f {
-    var closest = max_distance;
-    var radiance = vec3f(0.0);
-    var found = false;
-    for (var i = 0u; i < package::gi::ddgi_update::influences.counts.y; i += 1u) {
-        let proxy = package::gi::ddgi_update::influences.proxies[i];
-        let p = package::gi::ddgi_update::to_unit_shape(proxy, origin - proxy.center_box.xyz);
-        let d = package::gi::ddgi_update::to_unit_shape(proxy, direction);
-        let limit = min(closest, proxy.parameters.w);
-        var distance: f32;
-        if proxy.center_box.w == 0.0 {
-            distance = package::gi::ddgi_update::sphere_hit(p, d);
-        } else {
-            distance = package::gi::ddgi_update::box_hit(p, d, limit);
-        }
-        if distance > 0.0 && distance <= limit && (!found || distance < closest) {
-            closest = distance;
-            radiance = proxy.parameters.rgb;
-            found = true;
-        }
-    }
-    let mode = package::gi::ddgi_update::view.ambient.w;
-    if mode == 1.0 || mode == 3.0 {
-        radiance = select(vec3f(0.0, 0.0, 1.0), vec3f(1.0, 0.0, 0.0), found);
-    }
-    return vec4f(radiance, clamp(closest / max_distance, 0.001, 1.0));
-}
-
 fn trace_rt(relative: vec3f, direction: vec3f) -> vec4f {
     let view = package::gi::ddgi_update::view;
     let max_distance = view.lattice.blending.y;
@@ -75,13 +46,10 @@ fn trace_rt(relative: vec3f, direction: vec3f) -> vec4f {
             }
         }
         let diffuse = clamp(surface.albedo_roughness.rgb, vec3f(0.0), vec3f(1.0)) * (1.0 - saturate(surface.emissive_metallic.w));
-        var radiance = clamp(surface.emissive_metallic.rgb + diffuse * bounce, vec3f(0.0), vec3f(65504.0));
-        if view.ambient.w == 1.0 || view.ambient.w == 3.0 {
-            radiance = vec3f(0.0, 1.0, 0.0);
-        }
-        return vec4f(radiance, clamp(intersection.t / max_distance, 0.001, 1.0));
+        let radiance = clamp(surface.emissive_metallic.rgb + diffuse * bounce, vec3f(0.0), vec3f(65504.0));
+        return package::gi::ddgi_update::closest_hit(relative, direction, vec4f(radiance, intersection.t));
     }
-    return trace_miss(relative, direction, max_distance);
+    return package::gi::ddgi_update::closest_hit(relative, direction, vec4f(0.0, 0.0, 0.0, -1.0));
 }
 
 @compute @workgroup_size(64)

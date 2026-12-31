@@ -84,11 +84,12 @@ type Epoch = (u64, u64);
 pub struct GpuEpochs {
     live: std::collections::BTreeSet<Epoch>,
     retired: std::collections::BTreeMap<Epoch, Epoch>,
-    through: Option<Epoch>,
+    first_interval: Option<(Epoch, Epoch)>,
 }
 impl GpuEpochs {
     pub fn retired(&self, key: Epoch) -> bool {
-        self.through.is_some_and(|end| key <= end)
+        self.first_interval
+            .is_some_and(|(start, end)| start <= key && key <= end)
             || self
                 .retired
                 .range(..=key)
@@ -106,14 +107,14 @@ impl GpuEpochs {
     }
     /// Close one device, or all devices of a completed session.
     pub fn retire(&mut self, key: Epoch) {
+        if self.retired(key) || (key.1 != u64::MAX && !self.live.contains(&key)) {
+            return;
+        }
+        // MAX is an explicit session close, even before its first submission.
+        if let Some((start, end)) = self.first_interval.take() {
+            self.retired.insert(start, end);
+        }
         if key.1 == u64::MAX {
-            // Ignore duplicate or unknown session exits. They own no reservation.
-            let range = (key.0, 0)..=key;
-            if self.live.range(range.clone()).next().is_none()
-                && self.retired.range(range).next().is_none()
-            {
-                return;
-            }
             self.live.retain(|k| k.0 != key.0);
             self.retired.retain(|k, _| k.0 != key.0);
         } else if !self.live.remove(&key) {
@@ -122,8 +123,12 @@ impl GpuEpochs {
         let mut start = if key.1 == u64::MAX { (key.0, 0) } else { key };
         let mut end = key;
         if let Some((&a, &b)) = self.retired.range(..start).next_back()
-            && b.0 == start.0
-            && b.1.checked_add(1) == Some(start.1)
+            && ((b.0 == start.0 && b.1.checked_add(1) == Some(start.1))
+                || (start.1 == 0
+                    && end.1 == u64::MAX
+                    && a.1 == 0
+                    && b.1 == u64::MAX
+                    && b.0.checked_add(1) == Some(start.0)))
         {
             start = a;
             self.retired.remove(&a);
@@ -133,13 +138,23 @@ impl GpuEpochs {
         {
             end = b;
         }
+        if start.1 == 0
+            && end.1 == u64::MAX
+            && let Some(next) = end.0.checked_add(1)
+            && self
+                .retired
+                .get(&(next, 0))
+                .is_some_and(|last| last.1 == u64::MAX)
+        {
+            end = self.retired.remove(&(next, 0)).unwrap();
+        }
         self.retired.insert(start, end);
-        while let Some((&first, &last)) = self.retired.first_key_value() {
-            if self.live.first().is_some_and(|k| *k < first) {
-                break;
-            }
-            self.through = Some(self.through.map_or(last, |e| e.max(last)));
-            self.retired.pop_first();
+        // Keep one exact interval inline. A high water mark would close all
+        // lower device IDs, including devices that have never submitted.
+        if let Some((&first, _)) = self.retired.first_key_value()
+            && self.live.first().is_none_or(|k| *k > first)
+        {
+            self.first_interval = self.retired.pop_first();
         }
     }
 }
@@ -327,4 +342,31 @@ fn sparse_retirements_backpressure_new_devices_without_displacing_live_streams()
     );
     c.expire_epoch(0, 1);
     assert_eq!(c.register(key, ticket(6, 1), &[]), Measurement::Pending);
+}
+
+#[test]
+fn retirement_preserves_holes_and_complete_session_closure() {
+    let mut epochs = GpuEpochs::default();
+    assert!(epochs.admit((1, 7), 4));
+    epochs.retire((1, 7));
+    assert!(epochs.admit((1, 6), 4));
+    epochs.retire((1, 6));
+    epochs.retire((1, u64::MAX));
+    assert!(!epochs.admit((1, 8), 4));
+    assert!(epochs.admit((2, 1), 4));
+    assert!(epochs.admit((0, 7), 4));
+}
+
+#[test]
+fn empty_session_closure_is_permanent_but_device_gaps_remain_open() {
+    let mut epochs = GpuEpochs::default();
+    epochs.retire((3, 7));
+    assert!(epochs.admit((3, 7), 4));
+    for session in 4..4096 {
+        epochs.retire((session, u64::MAX));
+    }
+    assert!(!epochs.admit((4, 1), 4));
+    assert!(!epochs.admit((4095, 9), 4));
+    assert!(epochs.admit((3, 6), 4));
+    assert!(epochs.retired.len() <= 1);
 }

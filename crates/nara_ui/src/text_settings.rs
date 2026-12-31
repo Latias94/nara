@@ -45,6 +45,8 @@ mod gpu {
                 GlyphAtlasPressure::WorkQuota => Self::WorkQuota,
                 GlyphAtlasPressure::AwaitingSubmit => Self::AwaitingSubmit,
                 GlyphAtlasPressure::PinnedByPeer => Self::PinnedByPeer,
+                // Only the known transient states can request an automatic retry.
+                _ => Self::BudgetExhausted,
             }
         }
     }

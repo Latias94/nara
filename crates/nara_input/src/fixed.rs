@@ -655,7 +655,9 @@ pub(crate) fn publish_fixed_actions(params: FixedPublication<'_>) -> Result<(), 
         fixed.restore(&source.actions);
     } else {
         let live = live.bypass_change_detection();
-        live.advance_fixed(&maps, time.elapsed());
+        if live_tick {
+            live.advance_fixed(&maps, time.elapsed());
+        }
         #[cfg(feature = "replay")]
         let captured = match replay.as_deref_mut() {
             Some(replay) => replay.capture_tick(&time, live, &mut fixed),

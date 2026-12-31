@@ -470,3 +470,99 @@ fn full_routing_permutations_fit_the_original_reservation_on_each_seat() {
         );
     }
 }
+
+#[test]
+fn context_tokens_and_snapshots_are_owner_scoped() {
+    let mut a = fixture();
+    let mut b = fixture();
+    let old = push(&mut a, "menu", 1, PassThrough);
+    let current = push(&mut b, "dialog", 1, BlockLower);
+    let snapshot = maps(&mut a).context_stack().clone();
+    assert!(!maps(&mut b).pop_context(old));
+    assert!(!maps(&mut b).restore_context_stack(snapshot));
+    assert!(maps(&mut b).pop_context(current));
+}
+#[test]
+fn overlay_blocks_held_and_new_live_actions_but_not_recorded_input() {
+    use nara_app::{PauseOwnerId, PausePolicy, PauseReason, PauseReasonSet, SessionPauseMode};
+    let mut app = fixture();
+    key(&mut app, ONE, KeyCode::Space, Pressed);
+    let recorded = step(&mut app).snapshot();
+    let world = app.world_mut().unwrap();
+    world.resource_mut::<PausePolicy>().mode = SessionPauseMode::MultiplayerKeepSim;
+    world
+        .resource_mut::<PauseReasonSet>()
+        .acquire(PauseReason::PlatformOverlay, PauseOwnerId(1));
+    key(&mut app, ONE, KeyCode::Enter, Pressed);
+    key(&mut app, TWO, KeyCode::Space, Pressed);
+    let state = step(&mut app);
+    assert!(state.for_seat(TWO).just_pressed("jump"));
+    assert!(state.just_released("jump"));
+    assert!(!state.pressed("other"));
+    let live = app.world().resource::<ActionState>();
+    assert!(!live.pressed("other"));
+    assert!(!live.just_pressed("other"));
+    assert!(!live.pressed("jump"));
+    assert!(live.for_seat(TWO).pressed("jump"));
+    let state = step(&mut app);
+    assert!(!state.pressed("jump"));
+    assert!(state.for_seat(TWO).pressed("jump"));
+    app.world_mut()
+        .unwrap()
+        .insert_resource(crate::FixedInputOverride::new(4, recorded.clone()).unwrap());
+    assert_eq!(step(&mut app).snapshot(), recorded);
+}
+
+#[test]
+fn overlay_fences_unlayered_live_controls_until_neutral() {
+    use nara_app::{PauseOwnerId, PausePolicy, PauseReason, PauseReasonSet, SessionPauseMode};
+    let mut app = fixture();
+    let axis = |app: &mut App, v| {
+        app.world_mut()
+            .unwrap()
+            .write_message(InputEdge::primary(InputEdgeKind::Gamepad {
+                gamepad: 1,
+                kind: GamepadInputKind::Axis {
+                    axis: GamepadAxis::LeftStickY,
+                    value: AxisValue::new(v).unwrap(),
+                },
+            }))
+            .unwrap();
+    };
+    let world = app.world_mut().unwrap();
+    world.resource_mut::<PausePolicy>().mode = SessionPauseMode::MultiplayerKeepSim;
+    world
+        .resource_mut::<PauseReasonSet>()
+        .acquire(PauseReason::PlatformOverlay, PauseOwnerId(1));
+    world
+        .write_message(InputEdge::primary(InputEdgeKind::MouseMotion {
+            pointer: InputPointerId::PRIMARY,
+            delta: Vec2::new(0.5, 0.),
+        }))
+        .unwrap();
+    axis(&mut app, 1.);
+    key(&mut app, ONE, KeyCode::Enter, Pressed);
+    app.update_with_delta(std::time::Duration::ZERO).unwrap();
+    let live = app.world().resource::<ActionState>();
+    assert!(!live.pressed("other"));
+    assert_eq!(live.axis("look"), 0.);
+    assert_eq!(live.axis("pan"), 0.);
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<PauseReasonSet>()
+        .release(PauseReason::PlatformOverlay, PauseOwnerId(1));
+    axis(&mut app, 0.7);
+    step(&mut app);
+    let live = app.world().resource::<ActionState>();
+    assert!(!live.pressed("other"));
+    assert_eq!(live.axis("pan"), 0.);
+    axis(&mut app, 0.);
+    key(&mut app, ONE, KeyCode::Enter, Released);
+    step(&mut app);
+    axis(&mut app, 1.);
+    key(&mut app, ONE, KeyCode::Enter, Pressed);
+    step(&mut app);
+    let live = app.world().resource::<ActionState>();
+    assert!(live.pressed("other"));
+    assert!(live.axis("pan") > 0.);
+}

@@ -264,29 +264,51 @@ impl AchievementOutbox {
         OutboxCommit::Ready(PreparedWrite(batch))
     }
     /// Call only once the storage operation has failed or cancellation has settled.
-    pub fn cancel(&mut self, commit: OutboxCommit) -> Result<(), OutboxError> {
-        self.settle(commit).map(drop)
+    pub fn cancel(
+        &mut self,
+        commit: impl std::borrow::Borrow<OutboxCommit>,
+    ) -> Result<(), OutboxError> {
+        self.settle(commit.borrow()).map(drop)
     }
-    fn settle(&mut self, commit: OutboxCommit) -> Result<Arc<PersistenceBatch>, OutboxError> {
+    fn settle(&mut self, commit: &OutboxCommit) -> Result<Arc<PersistenceBatch>, OutboxError> {
         let OutboxCommit::Ready(PreparedWrite(batch)) = commit else {
             return Err(OutboxError::Busy);
         };
         if !self
             .active
             .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, &batch))
+            .is_some_and(|current| Arc::ptr_eq(current, batch))
         {
             return Err(OutboxError::StaleReceipt);
         }
-        self.active = None;
-        Ok(batch)
+        Ok(self.active.take().expect("verified active writer"))
     }
+    /// Recover a moved or dropped writer for the same operation without starting
+    /// another write. A retained handle always excludes a second writer.
+    pub fn recover_writer(&mut self, operation_id: u128) -> Result<OutboxCommit, OutboxError> {
+        let batch = self
+            .active
+            .as_mut()
+            .filter(|batch| batch.operation_id == operation_id)
+            .ok_or(OutboxError::StaleReceipt)?;
+        if Arc::get_mut(batch).is_none() {
+            return Err(OutboxError::Busy);
+        }
+        Ok(OutboxCommit::Ready(PreparedWrite(batch.clone())))
+    }
+    /// Borrow the handle to retry settlement after a mismatched receipt.
     pub fn committed(
         &mut self,
-        commit: OutboxCommit,
+        commit: impl std::borrow::Borrow<OutboxCommit>,
         receipt_id: u128,
         durability: StorageDurability,
     ) -> Result<Option<PlatformCommand>, OutboxError> {
+        let commit = commit.borrow();
+        if let OutboxCommit::Ready(write) = commit
+            && write.0.operation_id != receipt_id
+        {
+            return Err(OutboxError::StaleReceipt);
+        }
         if !durability.persistent() {
             if matches!(commit, OutboxCommit::Ready(_)) {
                 self.cancel(commit)?;
@@ -294,9 +316,6 @@ impl AchievementOutbox {
             return Err(OutboxError::NotDurable);
         }
         let batch = self.settle(commit)?;
-        if batch.operation_id != receipt_id {
-            return Err(OutboxError::StaleReceipt);
-        }
         // Apply only persistence transitions. Concurrent callbacks, counters and new
         // confirmations are live changes for the following batch.
 

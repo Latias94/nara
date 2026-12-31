@@ -14,7 +14,7 @@ else:
     import check_boundaries
 
 
-PIN = "b1dae56a2f3bf29d32cec32c92f093e860487ab5"
+PIN = "68f3d4d16816c269bf5b9c511238e32a8a75d3f3"
 GIT_SOURCE = "git+https://github.com/fret-ui/fret"
 PINNED_SOURCE = f"{GIT_SOURCE}?rev={PIN}#{PIN}"
 
@@ -226,7 +226,7 @@ class RetiredCameraTokenTests(unittest.TestCase):
             self.assertIn(f"uses retired camera token {name}", str(caught.exception))
 
     def test_only_audited_literal_spans_once(self):
-        for path, contexts in check_boundaries.CAMERA_MIGRATION_INPUTS.items():
+        for path, contexts in check_boundaries.RETIRED_CAMERA_CONTEXTS.items():
             with self.subTest(path=path):
                 source = "\n".join(contexts)
                 self.scan(path, source)
@@ -323,20 +323,17 @@ class RetiredSpatialTokenTests(unittest.TestCase):
                 self.check_source("docs/guides/bridge.md", name)
         self.check_source("src/lib.rs", "SpatialFixedSet::Propagate read_transforms_xy write_transforms")
 
-    def test_allows_only_audited_migration_contexts(self):
+    def test_allows_only_audited_rejection_contexts(self):
         path = "crates/nara_scene/src/cooked/wire.rs"
         rejection = 'let retired = ["nara.Transform2d", "nara.Transform3d"].map(|id| (type_hash(id), id));'
         self.check_source(path, rejection)
         for source in (rejection + rejection, f'let output = r#"{rejection}"#;'):
             with self.assertRaisesRegex(SystemExit, "retired spatial token"):
                 self.check_source(path, source)
-        self.check_source("crates/nara_scene_data/src/authoring/migration/spatial.rs",
-                          '#[schema(crate = "nara_reflect", id = "nara.Transform2d", version = 1, default)] '
-                          'struct PlanarSource {}')
 
-    def test_spatial_inputs_in_camera_migration_are_literal_only(self):
-        path = "crates/nara_scene_data/src/authoring/migration/camera/tests.rs"
-        for context in check_boundaries.SPATIAL_MIGRATION_INPUTS[path]:
+    def test_retired_track_ids_are_literal_only(self):
+        path = "crates/nara_cook/src/delivery/product_validation.rs"
+        for context in check_boundaries.RETIRED_SPATIAL_CONTEXTS[path]:
             self.check_source(path, context)
             with self.assertRaisesRegex(SystemExit, "retired spatial token"):
                 self.check_source(path, context + ' // nara.Transform2d')
@@ -353,8 +350,8 @@ class RetiredSpatialTokenTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "retired spatial token set_transform2d"):
             self.check_source(path, rejection + 'output.push_str("set_transform2d");')
 
-    def test_migration_files_cannot_register_or_emit_retired_ids(self):
-        for path in check_boundaries.SPATIAL_MIGRATION_INPUTS:
+    def test_audited_files_cannot_register_or_emit_retired_ids(self):
+        for path in check_boundaries.RETIRED_SPATIAL_CONTEXTS:
             for source in ('use scene::Transform2d;', 'let plugin = Spatial3dPlugin;',
                            'let name = "Transform3d";', '// Transform2d',
                            'let component = ComponentTypeId::new("nara.Transform2d");',

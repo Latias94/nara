@@ -74,14 +74,7 @@ impl ExternalImporterBridge {
                 return Err(invalid("product path must use '/' separators"));
             }
             let path = VfsPath::new(path_str)?;
-            let mut parts = path.as_str().rsplitn(2, '/');
-            let filename = parts.next().ok_or_else(|| invalid("missing filename"))?;
-            let mut parent = None;
-            if let Some(prefix) = parts.next() {
-                for part in prefix.split('/') {
-                    parent = Some(parent.as_ref().unwrap_or(&root).open_dir(part)?);
-                }
-            }
+            let (parent, filename) = relative_parent(&root, &path)?;
             let kind = resolve_product_kind(&product.kind)?;
             let mut file = parent.as_ref().unwrap_or(&root).open_file(filename)?;
             if !single_link(&file)? {
@@ -127,15 +120,7 @@ impl ExternalImporterBridge {
             ImportedBundle::new(primary.ok_or_else(|| invalid("missing primary"))?, others)?;
         validate_bundle_internal_graph(&bundle, &embedded_deps_by_product)?;
 
-        let mut diagnostics = self
-            .run
-            .diagnostics
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if diagnostics.len() + messages.len() > 4096 {
-            return Err(invalid("too many tool diagnostics in one session"));
-        }
-        diagnostics.extend(messages);
+        self.diagnostics.append(messages)?;
         Ok(bundle)
     }
 }
@@ -221,46 +206,11 @@ pub(crate) fn admit_payload(
     })
 }
 
-/// Rejects same-bundle product dependency cycles (including embedded payload links) before the
-/// bundle can enter NIC1.
+/// Reject cycles and mismatched same-bundle typed links before NIC1 publication.
 pub(super) fn validate_bundle_internal_graph(
     bundle: &ImportedBundle,
     embedded_deps: &BTreeMap<AssetProductRef, BundleEvidence>,
 ) -> Result<(), ExternalToolError> {
-    #[cfg(feature = "3d")]
-    for product in bundle.products() {
-        let invalid = |reason: String| ExternalToolError::InvalidProductPayload {
-            kind: product.kind,
-            product: product.reference,
-            reason,
-        };
-        let check = |target, expected| {
-            if let Some(dep) = bundle.get(target)
-                && dep.kind != expected
-            {
-                return Err(invalid(format!(
-                    "{target} requires {expected:?}, got {:?}",
-                    dep.kind
-                )));
-            }
-            Ok(())
-        };
-        if let Some(evidence) = embedded_deps.get(&product.reference)
-            && matches!(
-                product.kind,
-                NpakEntryKind::Material3d | NpakEntryKind::VfxEffect3d
-            )
-        {
-            for &(target, kind) in &evidence.refs.required_typed {
-                check(target, kind)?;
-            }
-            if let Some(mat) = &evidence.material
-                && let Some(shader) = mat.custom_shader().and_then(|r| bundle.get(r))
-            {
-                crate::delivery::prove_material_3d(mat, &shader.bytes).map_err(invalid)?;
-            }
-        }
-    }
     let graph: BTreeMap<AssetProductRef, Vec<AssetProductRef>> = bundle
         .products()
         .map(|product| {
@@ -278,6 +228,33 @@ pub(super) fn validate_bundle_internal_graph(
             "product dependency cycle: {}",
             crate::delivery::dependency_chain(&cycle)
         )));
+    }
+    for product in bundle.products() {
+        let invalid = |reason: String| ExternalToolError::InvalidProductPayload {
+            kind: product.kind,
+            product: product.reference,
+            reason,
+        };
+        let Some(evidence) = embedded_deps.get(&product.reference) else {
+            continue;
+        };
+        let refs = &evidence.refs;
+        for &(target, expected) in refs.required_typed.iter().chain(&refs.deferred_typed) {
+            if let Some(dep) = bundle.get(target)
+                && dep.kind != expected
+            {
+                return Err(invalid(format!(
+                    "{target} requires {expected:?}, got {:?}",
+                    dep.kind
+                )));
+            }
+        }
+        #[cfg(feature = "3d")]
+        if let Some(mat) = &evidence.material
+            && let Some(shader) = mat.custom_shader().and_then(|r| bundle.get(r))
+        {
+            crate::delivery::prove_material_3d(mat, &shader.bytes).map_err(invalid)?;
+        }
     }
     Ok(())
 }

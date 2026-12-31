@@ -20,7 +20,7 @@ impl AudioPlayback {
             }
         }
         if self.state == PlaybackState::Playing && self.transport.is_some() {
-            if self.clock_paused {
+            if self.clock_paused || self.media_paused {
                 return PlaybackState::Paused;
             }
             if self.is_virtual() {

@@ -99,7 +99,11 @@ impl Backend {
             })
     }
 
-    pub(super) fn next_event(&mut self) -> Option<BackendEvent> {
+    pub(super) fn collect(&mut self, pending: &mut super::dispatcher::Dispatcher, budget: usize) {
+        // Filtered native events consume raw work only, never a delivery slot.
+        pending.collect_from(budget.max(256), || self.next_event());
+    }
+    fn next_event(&mut self) -> Option<BackendEvent> {
         let raw = self.gilrs.next_event()?;
         // A native trigger axis is centered at zero and rests at -1 in Gilrs.
         // A button mapped to that axis already reports 0 on release.

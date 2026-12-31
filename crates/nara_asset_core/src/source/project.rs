@@ -63,9 +63,8 @@ impl<'a, M: Clone + Eq> IndexedAssetSource<'a, M> {
 
 impl<M: Clone + Eq + Send + Sync> AssetSource for IndexedAssetSource<'_, M> {
     fn read_bytes(&self, path: &VfsPath) -> io::Result<Vec<u8>> {
-        let record = lookup_id(path, |id| self.record(id))?;
-        self.directory
-            .read_bytes(&VfsPath::new(record.path().as_str())?)
+        let id = lookup_id(path, Some)?;
+        nara_core::vfs::read_bounded(&mut self.open_asset(id)?, super::DEFAULT_SOURCE_LIMIT)
     }
 
     fn exists(&self, path: &VfsPath) -> bool {

@@ -65,7 +65,7 @@ fn global_and_document_font_ids_survive_ten_remounts_and_snapshots() {
                 .inner
                 .registered_fonts
                 .iter()
-                .map(|(id, _)| *id)
+                .map(|(id, ..)| *id)
                 .collect();
             assert_eq!(ids, expected);
         }
@@ -190,7 +190,7 @@ fn test_collection() -> Arc<Vec<u8>> {
 }
 
 #[test]
-fn one_registration_per_container_populates_all_generic_stacks() {
+fn ttc_faces_are_selected_individually_and_deduplicated_across_generic_stacks() {
     use fret_core::text::GenericFamily::*;
     let mut doc =
         UiDocument::from_fretb(include_bytes!("../fixtures/panel.fretb"), "Panel").unwrap();
@@ -199,8 +199,16 @@ fn one_registration_per_container_populates_all_generic_stacks() {
     let second = FontFace::from_shared_bytes(bytes, 1).unwrap();
     doc.register_font_face(&second);
     let scope = doc.inner.text.font_scope();
-    doc.register_font_face(&first);
+    let mut fonts = doc.inner.text.font_collection().clone();
+    assert!(fonts.family_id(second.family_name()).is_some());
+    assert!(fonts.family_id(first.family_name()).is_none());
+    doc.register_font_face(&second);
     assert_eq!(scope, doc.inner.text.font_scope());
+    doc.register_font_face(&first);
+    assert_ne!(scope, doc.inner.text.font_scope());
+    let both = doc.inner.text.font_scope();
+    doc.register_font(Blob::new(first.shared_bytes()));
+    assert_eq!(both, doc.inner.text.font_scope());
     doc.replace_resources(Arc::new(UiResources {
         static_resources: Arc::new(crate::mounted_asset::StaticUiResources {
             fonts: [("pair.ttc".into(), first.clone())].into(),
