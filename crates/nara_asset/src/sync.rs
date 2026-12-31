@@ -62,7 +62,21 @@ pub struct ReloadConsumerProof {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CatalogueFailure {
+    RetryableIo {
+        kind: std::io::ErrorKind,
+        raw_os_error: Option<i32>,
+        detail: String,
+    },
+    InvalidCatalogue {
+        detail: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReloadSyncReceipt {
+    /// Scan evidence belongs to the request even when no product was identified.
+    pub catalogue_failure: Option<CatalogueFailure>,
     pub request_id: u64,
     pub target_stage: ReloadSyncStage,
     pub reached_stage: Option<ReloadSyncStage>,
@@ -288,6 +302,7 @@ impl ReloadSyncCoordinator {
         let request_id = self.next_request_id;
         self.active = Some(ActiveSyncRequest {
             receipt: ReloadSyncReceipt {
+                catalogue_failure: None,
                 request_id,
                 target_stage,
                 reached_stage: None,
@@ -401,6 +416,7 @@ impl ReloadSyncCoordinator {
                     .find(|receipt| receipt.request_id == request_id)
                     .cloned()
                     .unwrap_or(ReloadSyncReceipt {
+                        catalogue_failure: None,
                         request_id,
                         target_stage: ReloadSyncStage::Observed,
                         reached_stage: None,
@@ -655,9 +671,27 @@ impl ReloadSyncCoordinator {
         }
     }
 
-    pub(crate) fn fail_catalogue(&mut self, detail: String) {
-        self.fail_watch(ReloadSyncReason::ConsumerRejected);
+    pub(crate) fn fail_catalogue(&mut self, error: &crate::AssetScanError) {
+        let detail = error.to_string();
+        let (reason, failure) = match error {
+            crate::AssetScanError::Io { source, .. } => (
+                ReloadSyncReason::Deferred,
+                CatalogueFailure::RetryableIo {
+                    kind: source.kind(),
+                    raw_os_error: source.raw_os_error(),
+                    detail: detail.clone(),
+                },
+            ),
+            _ => (
+                ReloadSyncReason::ConsumerRejected,
+                CatalogueFailure::InvalidCatalogue {
+                    detail: detail.clone(),
+                },
+            ),
+        };
+        self.fail_watch(reason);
         if let Some(active) = &mut self.active {
+            active.receipt.catalogue_failure = Some(failure);
             for target in active.targets.values() {
                 for product in target.products.keys() {
                     active.receipt.products.push(ReloadProductProof {
@@ -665,7 +699,7 @@ impl ReloadSyncCoordinator {
                         product_ref: product.to_string(),
                         published_version: None,
                         status: ReloadSyncStatus::Rejected,
-                        reason: Some(ReloadSyncReason::ConsumerRejected),
+                        reason: Some(reason),
                         detail: Some(detail.clone()),
                     });
                 }

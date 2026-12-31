@@ -100,6 +100,20 @@ pub(super) struct ProjectImportObservations {
     pub(super) incomplete_import_inputs: bool,
 }
 
+// Only published inputs participate in equivalence checks. The most recent failed
+// candidate remains a separate source of wakeups until the next successful publication.
+#[derive(Clone, Default)]
+pub(super) struct WatchedInputs {
+    pub(super) published: Arc<ProjectImportObservations>,
+    failed: Option<Arc<ProjectImportObservations>>,
+}
+
+impl WatchedInputs {
+    fn observations(&self) -> impl Iterator<Item = &ProjectImportObservations> {
+        std::iter::once(self.published.as_ref()).chain(self.failed.as_deref())
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct ProductFingerprint {
     pub(super) mode: RuntimeAssetMode,
@@ -189,23 +203,20 @@ impl ProjectImportObservations {
     }
 
     fn watches_known(&self, input: &ProjectInput) -> bool {
-        matches!(input, ProjectInput::Source(id) if self.watched.contains(id))
-            || self.imports.values().any(|inputs| {
-                inputs
-                    .dependencies
-                    .as_ref()
-                    .is_some_and(|manifest| match input {
-                        ProjectInput::Source(id) => manifest
-                            .files()
-                            .values()
-                            .any(|dependency| dependency.id == *id),
-                        ProjectInput::Path(path) => {
-                            manifest.catalogue.is_some()
-                                || inputs.observes_settings()
-                                || observes_path(manifest, path)
-                        }
-                    })
-            })
+        matches!(input, ProjectInput::Source(id) if self.watched.contains(id) || self.raw_products.keys().any(|reference| reference.source_id() == *id))
+            || self
+                .imports
+                .values()
+                .flat_map(|inputs| inputs.observed_manifests())
+                .any(|manifest| match input {
+                    ProjectInput::Source(id) => manifest
+                        .files()
+                        .values()
+                        .any(|dependency| dependency.id == *id),
+                    ProjectInput::Path(path) => {
+                        manifest.catalogue.is_some() || observes_path(manifest, path)
+                    }
+                })
     }
 }
 
@@ -217,7 +228,8 @@ fn observes_path(manifest: &DependencyManifest, path: &AssetSourcePath) -> bool 
                 .strip_prefix(path.as_str())
                 .is_some_and(|rest| rest.starts_with('/'))
     };
-    manifest.files().keys().any(contains)
+    manifest.missing.iter().any(contains)
+        || manifest.files().keys().any(contains)
         || manifest.stem_resolutions().any(|(stem, extensions, _)| {
             // A new registered file can change a stem lookup without sharing a known UUID.
             contains(stem)
@@ -262,30 +274,18 @@ pub(super) fn record_project_import_observations(
                 let entry = imports
                     .entries
                     .entry(handle)
-                    .or_insert_with(|| (slot, Arc::clone(&project.inputs)));
+                    .or_insert_with(|| (slot, Arc::default()));
                 if entry.0 != slot {
-                    *entry = (slot, project.inputs);
-                } else {
-                    let previous = Arc::make_mut(&mut entry.1);
-                    previous.incomplete_import_inputs |= project.inputs.incomplete_import_inputs;
-                    previous
-                        .watched
-                        .extend(project.inputs.watched.iter().copied());
-                    for (&id, inputs) in &project.inputs.imports {
-                        previous
-                            .imports
-                            .entry(id)
-                            .or_insert_with(|| Arc::clone(inputs));
-                        if let Some(manifest) = &inputs.dependencies {
-                            previous
-                                .watched
-                                .extend(manifest.files().values().map(|dependency| dependency.id));
-                        }
-                    }
+                    *entry = (slot, Arc::default());
                 }
+                Arc::make_mut(&mut entry.1).failed = Some(project.inputs);
             }
             Some(project) => {
-                imports.entries.insert(handle, (slot, project.inputs));
+                let inputs = WatchedInputs {
+                    published: project.inputs,
+                    failed: None,
+                };
+                imports.entries.insert(handle, (slot, Arc::new(inputs)));
             }
             None if !failed => {
                 imports.entries.remove(&handle);
@@ -404,7 +404,7 @@ struct ProjectReloadProduct {
     version: AssetVersion,
     was_loaded: bool,
     loader: RegisteredLoader,
-    previous: Arc<ProjectImportObservations>,
+    previous: Arc<WatchedInputs>,
 }
 
 pub(crate) struct ProjectReload {
@@ -568,7 +568,11 @@ pub(crate) fn resident_project_import_sources(
             let (reference, _) = watched_project_product(world, handle, slot.as_ref())?;
             let source = reference.source_id();
             changed
-                .is_none_or(|changed| changed.iter().any(|input| observed.watches(input)))
+                .is_none_or(|changed| {
+                    observed
+                        .observations()
+                        .any(|inputs| changed.iter().any(|input| inputs.watches(input)))
+                })
                 .then_some(source)
         })
         .collect()
@@ -706,7 +710,8 @@ impl ProjectReload {
         crate::watch::project_inputs_pending(world, source, |input| {
             self.products
                 .iter()
-                .any(|product| product.previous.watches_known(input))
+                .flat_map(|product| product.previous.observations())
+                .any(|inputs| inputs.watches_known(input))
         })
     }
 
@@ -723,7 +728,7 @@ impl ProjectReload {
                     ReloadInput {
                         imports: &mut imports,
                         registry: &self.registry,
-                        previous: &product.previous,
+                        previous: &product.previous.published,
                         was_loaded: product.was_loaded,
                     },
                 );

@@ -9,6 +9,7 @@ pub(crate) struct ImportIdentity {
     pub version: String,
     pub uses_source_path: bool,
     pub settings: Option<u64>,
+    pub settings_inputs: Option<project_dependencies::DependencyManifest>,
 }
 
 #[cfg(any(feature = "cook", feature = "runtime"))]
@@ -17,10 +18,13 @@ impl ImportIdentity {
         importer: &dyn AssetImporter,
         context: &ImportContext<'_>,
     ) -> Result<Self, ImportError> {
+        let (settings, settings_inputs) =
+            context.observe_dependencies(|ctx| importer.cache_settings_fingerprint(ctx));
         Ok(Self {
             version: importer.version().to_owned(),
             uses_source_path: importer.uses_source_path(),
-            settings: importer.cache_settings_fingerprint(context)?,
+            settings: settings?,
+            settings_inputs,
         })
     }
 }

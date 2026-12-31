@@ -126,3 +126,29 @@ fn sharing_violation_keeps_the_mounted_catalogue_until_a_complete_rescan() {
     mount.publish_project_catalogue(mount.read_project_catalogue(None).unwrap().unwrap());
     assert!(mount.database().record_for_stable_id(id).is_none());
 }
+
+#[test]
+fn wide_directory_visits_every_sibling_in_deterministic_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let assets = tmp.path().join("assets");
+    fs::create_dir(&assets).unwrap();
+    for i in (0..1024).rev() {
+        let child = assets.join(format!("d{i:04}"));
+        fs::create_dir(&child).unwrap();
+        fs::write(child.join("x.bin"), []).unwrap();
+    }
+    let source = DirAssetSource::new(tmp.path()).unwrap();
+    let mut root = SourceDirectory::open_root(source.root()).unwrap();
+    let (found, _) = inventory(
+        &source,
+        &mut root,
+        &[AssetSourcePath::new("assets").unwrap()],
+        &Default::default(),
+        Err,
+    )
+    .unwrap();
+    assert_eq!(found.files.len(), 1024);
+    for (i, path) in found.files.keys().enumerate() {
+        assert_eq!(path.as_str(), format!("assets/d{i:04}/x.bin"));
+    }
+}

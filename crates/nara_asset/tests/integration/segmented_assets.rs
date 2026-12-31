@@ -918,6 +918,56 @@ mod managed {
     }
 
     #[test]
+    fn cancelled_queued_managed_retry_does_not_survive_remount() {
+        for cancel in [false, true] {
+            let (mut app, manual, _) = fixture();
+            let request = |app: &mut App| {
+                app.world_mut()
+                    .unwrap()
+                    .resource_mut::<AssetRequests>()
+                    .request_product::<Vec<u8>>(secondary())
+            };
+            let first = request(&mut app);
+            advance(&mut app, || !manual.gets.lock().unwrap().is_empty());
+            let handle = app
+                .world()
+                .resource::<AssetServer>()
+                .get_product_handle::<Vec<u8>>(secondary())
+                .unwrap();
+            let second = request(&mut app);
+            app.update().unwrap();
+            assert!(matches!(
+                app.world()
+                    .resource::<AssetStates>()
+                    .state(handle.id())
+                    .unwrap()
+                    .load_state(),
+                LoadState::NotResident { .. }
+            ));
+            if cancel {
+                assert!(first.cancel() && second.cancel());
+            }
+            drop((first, second));
+            let (_, next, backend) = fixture();
+            nara_asset::set_runtime_asset_source(
+                app.world_mut().unwrap(),
+                RuntimeAssetSource::new(backend),
+            )
+            .unwrap();
+            assert!(
+                app.world()
+                    .resource::<AssetStates>()
+                    .state(handle.id())
+                    .is_none()
+            );
+            assert!(nara_asset::runtime_assets_ready(app.world()));
+            app.update().unwrap();
+            assert!(nara_asset::runtime_assets_ready(app.world()));
+            assert!(next.gets.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
     fn surviving_managed_and_standalone_demand_keep_the_attempt() {
         let (mut app, manual, _) = fixture();
         let mut requests = app.world_mut().unwrap().resource_mut::<AssetRequests>();

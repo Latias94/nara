@@ -483,7 +483,7 @@ impl ProjectImportWatch {
                     Self::collect_sync_targets(world, source, generation);
                     let mut coordinator = world.resource_mut::<ReloadSyncCoordinator>();
                     if coordinator.input_generation() == generation {
-                        coordinator.fail_catalogue(error.to_string());
+                        coordinator.fail_catalogue(&error);
                     }
                     Err(BevyError::warning(error))
                 }

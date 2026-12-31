@@ -21,6 +21,8 @@ pub const MAX_STEM_EXTENSION_BYTES: usize = 64;
 pub struct DependencyManifest {
     /// A catalogue enumeration also observes absence (e.g. optional texture names).
     pub catalogue: Option<blake3::Hash>,
+    /// Negative registration probes are complete observations for memory reuse only.
+    pub missing: std::collections::BTreeSet<AssetSourcePath>,
     pub files: BTreeMap<AssetSourcePath, DependencyFingerprint>,
     pub stem_resolutions: BTreeMap<StemProbe, AssetSourcePath>,
 }
@@ -40,8 +42,16 @@ impl DependencyManifest {
     }
 
     #[must_use]
+    pub fn disk_cacheable(&self) -> bool {
+        self.missing.is_empty()
+    }
+
+    #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.catalogue.is_none() && self.files.is_empty() && self.stem_resolutions.is_empty()
+        self.missing.is_empty()
+            && self.catalogue.is_none()
+            && self.files.is_empty()
+            && self.stem_resolutions.is_empty()
     }
 }
 
@@ -177,7 +187,32 @@ impl ImportDependencyIo {
             .source
             .path(path)
             .inspect_err(|_| self.invalidate_observations())?;
-        Ok(self.catalog_paths().any(|candidate| *candidate == path))
+        let record = self.source.database.record_for_path(&path);
+        if let Some(recorder) = &self.recorder {
+            if let Some(record) = record {
+                if let Some(meta) = record.meta() {
+                    recorder.record(
+                        path,
+                        DependencyFingerprint {
+                            id: record.stable_id(),
+                            meta: blake3::hash(meta.as_ron().as_bytes()),
+                            content: None,
+                        },
+                        None,
+                    );
+                } else {
+                    recorder.invalidate();
+                }
+            } else {
+                let mut active = recorder.0.lock().unwrap_or_else(PoisonError::into_inner);
+                if active.manifest.missing.len() < MAX_DEPENDENCIES {
+                    active.manifest.missing.insert(path);
+                } else {
+                    active.incomplete = true;
+                }
+            }
+        }
+        Ok(record.is_some())
     }
 
     /// Reads a registered source at a normalized asset-root-relative path. This accepts paths
@@ -361,6 +396,10 @@ impl ImportDependencyIo {
         manifest
             .catalogue
             .is_none_or(|hash| hash == self.catalogue_fingerprint())
+            && manifest
+                .missing
+                .iter()
+                .all(|path| self.source.database.record_for_path(path).is_none())
             && manifest.stem_resolutions.iter().all(|(probe, expected)| {
                 self.source
                     .resolve_stem(&probe.stem, &probe.extensions)

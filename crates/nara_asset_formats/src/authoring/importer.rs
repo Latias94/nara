@@ -221,6 +221,21 @@ impl<'a> ImportContext<'a> {
     }
 
     #[cfg(all(feature = "project-import", any(unix, windows)))]
+    pub fn observe_dependencies<T>(
+        &self,
+        read: impl FnOnce(&Self) -> T,
+    ) -> (T, Option<DependencyManifest>) {
+        let Some(project) = &self.project else {
+            return (read(self), Some(DependencyManifest::default()));
+        };
+        project.observe_dependencies(|project| {
+            let mut ctx = self.clone();
+            ctx.project = Some(project);
+            read(&ctx)
+        })
+    }
+
+    #[cfg(all(feature = "project-import", any(unix, windows)))]
     pub fn dependencies_match(&self, manifest: &DependencyManifest) -> bool {
         manifest.is_empty()
             || self
@@ -535,16 +550,7 @@ impl ImporterRegistry {
         {
             return self.import(bytes, ctx).map(|bundle| (bundle, None));
         }
-        let Some(project) = &ctx.project else {
-            return self
-                .import(bytes, ctx)
-                .map(|bundle| (bundle, Some(DependencyManifest::default())));
-        };
-        let (result, dependencies) = project.observe_dependencies(|project| {
-            let mut ctx = ctx.clone();
-            ctx.project = Some(project);
-            self.import(bytes, &ctx)
-        });
+        let (result, dependencies) = ctx.observe_dependencies(|ctx| self.import(bytes, ctx));
         result.map(|bundle| (bundle, dependencies))
     }
 }

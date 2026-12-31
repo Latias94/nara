@@ -566,6 +566,8 @@ impl<E> AssetStateTable<E> {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AssetStateError {
+    #[error("missing asset publication resource {resource}")]
+    MissingResource { resource: &'static str },
     #[error("asset {id:?} changed since publication was staged")]
     StaleCommit { id: AssetHandleId },
     #[error("asset {id:?} has a publication for another asset type")]

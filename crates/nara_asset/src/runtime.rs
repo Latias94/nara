@@ -269,6 +269,7 @@ impl<T: Asset> PreparedAsset<T> {
         if crate::plugin::superseded(world, &ticket)? {
             return Ok(());
         }
+        let version = ticket.version();
         let (previous, slot) =
             world.resource_scope(|world, mut assets: nara_ecs::Mut<Assets<T>>| {
                 crate::plugin::with_publication(world, Some(&mut assets), |publication| {
@@ -283,15 +284,11 @@ impl<T: Asset> PreparedAsset<T> {
                 })
                 .map(|previous| (previous, assets.slot_revision(handle)))
             })?;
-        if world
-            .get_resource::<Assets<T>>()
-            .is_none_or(|assets| assets.slot_revision(handle) != slot)
-        {
-            return if is_runtime_asset_resident(world, handle.id()) {
-                Ok(())
-            } else {
-                Err(AssetStateError::StaleCommit { id: handle.id() }.into())
-            };
+        if !crate::plugin::published_at_least(world, handle, version) {
+            return Err(AssetStateError::StaleCommit { id: handle.id() }.into());
+        }
+        if world.resource::<Assets<T>>().slot_revision(handle) != slot {
+            return Ok(());
         }
         #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
         if world
@@ -337,7 +334,13 @@ use crate::source::ProjectImportInputs;
 #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
 #[derive(Default, nara_ecs::Resource)]
 pub(crate) struct PublishedProjectImports {
-    entries: BTreeMap<AssetHandleId, (Option<AssetSlotRevision>, Arc<ProjectImportObservations>)>,
+    entries: BTreeMap<
+        AssetHandleId,
+        (
+            Option<AssetSlotRevision>,
+            Arc<project_reload::WatchedInputs>,
+        ),
+    >,
     removal_epoch: u64,
     next_prune: Option<std::time::Instant>,
 }
@@ -690,6 +693,7 @@ fn update_loads(world: &mut World) {
 }
 
 fn publish_loads(world: &mut World) {
+    managed::prune(world);
     #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
     pending::publish_ready(world);
     let (source, requests, registry) = {

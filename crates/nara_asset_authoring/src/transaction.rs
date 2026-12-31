@@ -543,6 +543,14 @@ fn parent<'a>(root: &SafeDir, path: &'a str) -> io::Result<(Option<SafeDir>, &'a
     }
     Ok((child, rest))
 }
+fn verify_parent(root: &SafeDir, path: &str, dest: &SafeDir) -> Result<(), TxError> {
+    let (resolved, _) = parent(root, path)?;
+    if !dest.is_same_directory(resolved.as_ref().unwrap_or(root))? {
+        return Err(changed(path));
+    }
+    Ok(())
+}
+
 fn open(root: &SafeDir, path: &str) -> io::Result<File> {
     let (dir, name) = parent(root, path)?;
     dir.as_ref().unwrap_or(root).open_file(name)
@@ -616,9 +624,7 @@ impl Entry {
         name: &str,
         target: &mut File,
         restore: bool,
-        check: &mut TxBeforePublishHook<'_>,
     ) -> Result<(), TxError> {
-        check()?;
         let expected = self.expected(restore);
         let identity = FileIdentity::of(target)?;
         let entry = dir.file_entry(name)?;
@@ -655,6 +661,10 @@ impl Entry {
         let current = if restore { self.after } else { self.before };
         let (child, name) = parent(root, &self.path)?;
         let dest = child.as_ref().unwrap_or(root);
+        let mut check_destination = || {
+            check()?;
+            verify_parent(root, &self.path, dest)
+        };
         if let Some(expected) = desired {
             let input = dir.open_file(&format!("{prefix}-{i}"))?;
             let temp = format!(".nara-tx-{id}-{i}");
@@ -671,15 +681,13 @@ impl Entry {
                     file.set_permissions(std::fs::Permissions::from_mode(mode))?;
                     file.sync_all()?;
                 }
+                check_destination()?;
                 if current.is_some() {
                     let mut prior = optional_not_found(dest.open_file(name))?
                         .ok_or_else(|| changed(&self.path))?;
-                    self.check_target(dest, name, &mut prior, restore, check)?;
-                } else {
-                    check()?;
-                    if optional_not_found(dest.open_file(name))?.is_some() {
-                        return Err(changed(&self.path));
-                    }
+                    self.check_target(dest, name, &mut prior, restore)?;
+                } else if optional_not_found(dest.open_file(name))?.is_some() {
+                    return Err(changed(&self.path));
                 }
                 Ok(dest.publish_staging(&file, &temp, name, current.is_some())?)
             });
@@ -693,7 +701,8 @@ impl Entry {
             result
         } else {
             let mut target = dest.open_publish_file(name)?;
-            self.check_target(dest, name, target.file(), restore, check)?;
+            check_destination()?;
+            self.check_target(dest, name, target.file(), restore)?;
             target.remove()?;
             Ok(())
         }

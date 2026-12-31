@@ -58,10 +58,12 @@ pub struct ProjectImportInputs {
 
 #[cfg(feature = "hot-reload")]
 impl ProjectImportInputs {
-    pub fn observes_settings(&self) -> bool {
-        self.identity
-            .as_ref()
-            .is_some_and(|identity| identity.settings.is_some())
+    pub fn observed_manifests(&self) -> impl Iterator<Item = &DependencyManifest> {
+        self.dependencies.iter().chain(
+            self.identity
+                .iter()
+                .filter_map(|identity| identity.settings_inputs.as_ref()),
+        )
     }
 
     pub fn matches(&self, current: &Self) -> bool {
@@ -357,6 +359,11 @@ impl ProjectMount {
                 #[cfg(feature = "cook")]
                 identity.as_ref().map(|key| (self.directory.root(), key)),
             )?;
+            let dependencies = dependencies.filter(|_| {
+                identity
+                    .as_ref()
+                    .is_some_and(|key| key.settings_inputs.is_some())
+            });
             let mut dependency_edges = BTreeMap::new();
             for product in bundle.products() {
                 let edges = importer

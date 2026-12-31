@@ -77,7 +77,7 @@ fn direct_edits_win_over_in_flight_decodes() {
             Ok(bytes[0])
         }
     }
-    for edit in 0..3 {
+    for edit in 0..5 {
         let id = "0193a100-1111-7000-8000-000000000009".parse().unwrap();
         let mut bytes = crate::source::MemoryAssetSource::new();
         bytes
@@ -96,7 +96,7 @@ fn direct_edits_win_over_in_flight_decodes() {
             .resource_mut::<AssetServer>()
             .load_id::<u8>(id)
             .unwrap();
-        if edit != 0 {
+        if matches!(edit, 1 | 2) {
             world.resource_mut::<Assets<u8>>().insert(handle, 1);
         }
         super::super::publish_loads(world);
@@ -107,15 +107,21 @@ fn direct_edits_win_over_in_flight_decodes() {
                 assets.insert(handle, 8);
             }
             1 => *assets.get_mut(handle).unwrap() = 8,
-            _ => {
+            2 => {
                 assets.remove(handle);
+            }
+            _ => {
+                for value in 0..(edit - 2) {
+                    assets.insert(handle, value);
+                    assert_eq!(assets.remove(handle), Some(value));
+                }
             }
         }
         publish_ready(world);
         assert!(!contains(world, handle.id()));
         assert_eq!(
             world.resource::<Assets<u8>>().get(handle).copied(),
-            (edit != 2).then_some(8)
+            (edit < 2).then_some(8)
         );
         assert!(world.resource::<AssetStates>().state(handle.id()).is_none());
     }

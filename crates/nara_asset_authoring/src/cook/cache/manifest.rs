@@ -36,6 +36,9 @@ pub(super) const MAX_MANIFEST_BYTES: u64 = 8
     + MAX_DEPENDENCIES as u64 * (MAX_FILE_ROW_BYTES + MAX_STEM_ROW_BYTES);
 
 pub(super) fn write(output: &mut dyn Write, manifest: &DependencyManifest) -> io::Result<()> {
+    if !manifest.disk_cacheable() {
+        return Err(invalid("missing optional inputs cannot be persisted"));
+    }
     let flags = u32::from(manifest.catalogue.is_some()) << 31;
     output.write_all(&(manifest.files.len() as u32 | flags).to_le_bytes())?;
     if let Some(hash) = manifest.catalogue {

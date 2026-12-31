@@ -71,7 +71,7 @@ impl AssetMeta {
     }
 
     fn canonical(document: MetaDocument) -> Result<Self, AssetMetaError> {
-        Self::from_ron(document.to_ron().map_err(AssetMetaError::Serialize)?)
+        Self::from_ron(document.to_ron()?)
     }
 
     /// Produces a canonical sidecar with a new importer, retaining the ID and settings.
@@ -115,20 +115,12 @@ impl AssetMeta {
     }
 
     /// Serializes a new sidecar using the importer's default settings.
-    pub fn generated(id: AssetId, importer: &str) -> Result<Self, ron::Error> {
-        Self::try_generated(id, importer).map_err(|error| match error {
-            AssetMetaError::Serialize(error) => error,
-            other => ron::Error::Message(other.to_string()),
-        })
-    }
-
-    /// Builds a validated default sidecar with typed admission errors.
-    pub fn try_generated(id: AssetId, importer: &str) -> Result<Self, AssetMetaError> {
+    pub fn generated(id: AssetId, importer: &str) -> Result<Self, AssetMetaError> {
         Self::validate_importer(importer)?;
         Self::canonical(MetaDocument {
             id,
             importer: importer.to_owned(),
-            settings: RawValue::from_rust(&()).map_err(AssetMetaError::Serialize)?,
+            settings: RawValue::from_rust(&())?,
         })
     }
 }
@@ -170,6 +162,12 @@ impl Error for AssetMetaError {
     }
 }
 
+impl From<ron::Error> for AssetMetaError {
+    fn from(error: ron::Error) -> Self {
+        Self::Serialize(error)
+    }
+}
+
 impl From<SpannedError> for AssetMetaError {
     fn from(error: SpannedError) -> Self {
         Self::Ron(Box::new(error))
@@ -191,7 +189,20 @@ fn generated_sidecar_round_trips_at_the_serialized_limit() {
         &format!("{exact}a"),
         &"z".repeat(MAX_META_BYTES + 1),
     ] {
-        assert!(AssetMeta::generated(id, bad).is_err());
-        assert!(base.with_importer(bad).is_err());
+        for result in [AssetMeta::generated(id, bad), base.with_importer(bad)] {
+            if bad.len() > exact.len() {
+                assert!(matches!(result, Err(AssetMetaError::TooLarge)));
+            } else {
+                assert!(matches!(result, Err(AssetMetaError::InvalidImporter)));
+            }
+        }
     }
+}
+
+#[test]
+fn serialization_failures_preserve_the_ron_error() {
+    let error = ron::Error::Message("serialization failed".into());
+    assert!(
+        matches!(AssetMetaError::from(error), AssetMetaError::Serialize(ron::Error::Message(message)) if message == "serialization failed")
+    );
 }

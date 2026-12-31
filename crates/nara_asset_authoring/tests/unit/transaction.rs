@@ -715,3 +715,59 @@ fn equal_length_edit_with_preserved_timestamp_survives_publish_and_delete() {
         assert_eq!(fs::read(&path).unwrap(), b"other");
     }
 }
+
+#[test]
+fn parent_replacement_vetoes_create_overwrite_and_delete() {
+    for (exists, delete) in [(false, false), (true, false), (true, true)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let assets = root.join("assets");
+        let moved = root.join("moved");
+        fs::create_dir(&assets).unwrap();
+        if exists {
+            fs::write(assets.join("item"), b"original").unwrap();
+        }
+        let mut tx = AuthoringTransaction::new(root).unwrap();
+        let rel_path = "assets/item".into();
+        tx.push(if delete {
+            TxOp::DeleteFile { rel_path }
+        } else {
+            TxOp::WriteFile {
+                rel_path,
+                bytes: b"new".to_vec(),
+                overwrite: exists,
+            }
+        });
+        let result = tx.commit_with_hooks(&mut |_| Ok(()), &mut || {
+            fs::rename(&assets, &moved)?;
+            fs::create_dir(&assets)?;
+            Ok(())
+        });
+        // Windows can prohibit renaming a directory containing an open staging or delete file.
+        // Exercise the same identity check after that OS lock has been released.
+        #[cfg(windows)]
+        if !moved.exists() {
+            assert!(
+                matches!(result, Err(TxError::Io(ref e)) if matches!(e.raw_os_error(), Some(5 | 32))),
+                "{result:?}"
+            );
+            let tx = AuthoringTransaction::new(root).unwrap();
+            let held = tx.root.open_dir("assets").unwrap();
+            fs::rename(&assets, &moved).unwrap();
+            fs::create_dir(&assets).unwrap();
+            assert!(matches!(
+                verify_parent(&tx.root, "assets/item", &held),
+                Err(TxError::Conflict(_))
+            ));
+        } else {
+            assert!(matches!(result, Err(TxError::Conflict(_))), "{result:?}");
+        }
+        #[cfg(unix)]
+        assert!(matches!(result, Err(TxError::Conflict(_))), "{result:?}");
+        assert_eq!(fs::read_dir(&assets).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&moved).unwrap().count(), usize::from(exists));
+        if exists {
+            assert_eq!(fs::read(moved.join("item")).unwrap(), b"original");
+        }
+    }
+}

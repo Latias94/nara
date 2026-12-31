@@ -103,10 +103,10 @@ impl Write for MemoryWriter {
                 )
             })?;
         let bytes = self.cursor.get_mut();
-        let grow = end.saturating_sub(bytes.len());
-        if grow > 0 {
+        if end > bytes.capacity() {
+            let target = bytes.capacity().saturating_mul(2).max(end).min(self.limit);
             bytes
-                .try_reserve(grow)
+                .try_reserve_exact(target - bytes.len())
                 .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
         }
         self.cursor.write(buf)
@@ -114,6 +114,24 @@ impl Write for MemoryWriter {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+#[test]
+fn geometric_growth_stops_at_the_memory_limit() {
+    let mut writer = MemoryWriter {
+        cursor: Cursor::new(Vec::new()),
+        limit: 512,
+    };
+    for len in [200, 200, 1, 111] {
+        writer.write_all(&vec![1; len]).unwrap();
+        assert!(writer.cursor.get_ref().capacity() <= writer.limit);
+    }
+    assert_eq!(writer.cursor.get_ref().len(), 512);
+    assert_eq!(
+        writer.write(&[0]).unwrap_err().kind(),
+        std::io::ErrorKind::FileTooLarge
+    );
+    assert!(writer.cursor.get_ref().capacity() <= writer.limit);
 }
 
 #[test]

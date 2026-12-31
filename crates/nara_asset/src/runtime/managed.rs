@@ -129,7 +129,7 @@ pub struct AssetRequests {
 
 impl AssetRequests {
     pub(super) fn has_pending(&self) -> bool {
-        !self.active.is_empty()
+        self.active.iter().any(|subscriber| (subscriber.pending)())
     }
 
     pub fn request<T: Asset>(&mut self, id: AssetId) -> AssetRequest<T> {
@@ -300,32 +300,29 @@ pub(super) fn prune(world: &mut World) {
         .managed_only
         .iter()
         .filter_map(|(&id, &product)| {
-            if server.runtime.requests.contains_key(&id) {
+            let live = requests
+                .active
+                .iter()
+                .any(|s| s.product == product && (s.pending)());
+            let state = states.state(id).map(|s| s.load_state());
+            if !live && (state.is_none() || matches!(state, Some(LoadState::NotResident { .. }))) {
+                return Some((id, !is_runtime_asset_resident(world, id)));
+            }
+            if server.runtime.requests.contains_key(&id)
+                || matches!(
+                    state,
+                    Some(LoadState::Loading | LoadState::NotResident { .. })
+                )
+            {
                 return None;
             }
-            match states.state(id).map(|s| s.load_state()) {
-                Some(LoadState::Loading) => None,
-                Some(LoadState::NotResident { .. })
-                    if requests
-                        .active
-                        .iter()
-                        .any(|s| s.product == product && (s.pending)()) =>
-                {
-                    None
-                }
-                Some(LoadState::NotResident { .. }) => {
-                    Some((id, !is_runtime_asset_resident(world, id)))
-                }
-                _ => Some((id, false)),
-            }
+            Some((id, false))
         })
         .collect::<Vec<_>>();
     for (id, abandon) in finished {
-        world
-            .resource_mut::<AssetServer>()
-            .runtime
-            .managed_only
-            .remove(&id);
+        let mut server = world.resource_mut::<AssetServer>();
+        server.runtime.managed_only.remove(&id);
+        server.runtime.requests.remove(&id);
         if abandon {
             world.resource_mut::<AssetStates>().abandon_unpublished(id);
         }

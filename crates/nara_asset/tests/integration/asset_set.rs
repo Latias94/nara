@@ -833,3 +833,65 @@ fn a_reentrant_mount_switch_requeues_the_rest_of_the_batch() {
     });
     assert!(values.contains(&7));
 }
+
+#[test]
+fn batch_removal_invalidates_hook_loads_even_after_nested_removal_or_remount() {
+    use nara_asset::{AssetBatch, AssetStates, LoadState};
+    use nara_ecs::{Resource, World};
+    #[derive(Resource)]
+    struct Hook(u8);
+    for scenario in 0..3 {
+        let mut app = app(Arc::new(AtomicU8::new(1)));
+        let world = app.world_mut().unwrap();
+        let handle = load_asset_product_sync::<u8>(world, product(1)).unwrap();
+        world.insert_resource(Hook(scenario));
+        world
+            .register_component_hooks::<Assets<u64>>()
+            .on_add(|mut world, _| {
+                world.commands().queue(|world: &mut World| {
+                    let scenario = world.remove_resource::<Hook>().unwrap().0;
+                    let handle = world
+                        .resource::<AssetServer>()
+                        .get_product_handle::<u8>(product(1))
+                        .unwrap();
+                    if scenario == 1 {
+                        let mut nested = AssetBatch::default();
+                        nested.stage(handle, None);
+                        nested.commit(world).unwrap();
+                    }
+                    world
+                        .resource_mut::<AssetServer>()
+                        .load_product::<u8>(product(1))
+                        .unwrap();
+                    if scenario == 2 {
+                        nara_asset::set_runtime_asset_source(
+                            world,
+                            RuntimeAssetSource::new(Backend {
+                                stage: Arc::new(AtomicU8::new(7)),
+                            }),
+                        )
+                        .unwrap();
+                    }
+                });
+            });
+        let mut batch = AssetBatch::default();
+        batch.stage(handle, None);
+        batch.stage(
+            nara_asset::allocate_anonymous_handle::<u64>().unwrap(),
+            Some(1),
+        );
+        batch.commit(world).unwrap();
+        assert!(!world.contains_resource::<Hook>());
+        app.update().unwrap();
+        assert!(nara_asset::runtime_assets_ready(app.world()));
+        assert_eq!(app.world().resource::<Assets<u8>>().get(handle), None);
+        assert_eq!(
+            app.world()
+                .resource::<AssetStates>()
+                .state(handle.id())
+                .unwrap()
+                .load_state(),
+            &LoadState::Removed
+        );
+    }
+}

@@ -147,7 +147,7 @@ pub use nara_core::paths::SharedDdcMode;
 use disk::{PayloadReader, Staging, read_array, read_bytes, read_cached};
 
 const CHECKSUM_DOMAIN: &[u8] = b"nara.import-cache.bundle.v1\0";
-const NIC1_CODEC_VERSION: &[u8] = b"nara.import-cache.codec.v1";
+const NIC1_CODEC_VERSION: &[u8] = b"nara.import-cache.codec.v2";
 // Invalidate cached product bytes independently of the NIC1 envelope.
 const COOKED_PRODUCT_FORMAT_VERSION: &[u8] = b"nara.cooked-products.v1";
 const LOCK_FILE: &str = ProjectWorkspaceLayout::IMPORT_CACHE_GC_LOCK_FILE;
@@ -825,6 +825,10 @@ impl ImportCache {
         options: &mut ImportCacheOptions<'_>,
     ) -> Result<(ImportedBundle, Option<DependencyManifest>, bool), ImportCacheError<ImportError>>
     {
+        let settings_cacheable = identity
+            .settings_inputs
+            .as_ref()
+            .is_some_and(DependencyManifest::disk_cacheable);
         let key = ImportCacheKey::new(
             bytes,
             context.meta().as_ron().as_bytes(),
@@ -843,7 +847,9 @@ impl ImportCache {
                     touch,
                     Some(context.source_id()),
                     options,
-                    |dependencies| Ok(context.dependencies_match(dependencies)),
+                    |dependencies| {
+                        Ok(settings_cacheable && context.dependencies_match(dependencies))
+                    },
                 )
             },
         )? {
@@ -862,7 +868,10 @@ impl ImportCache {
         options.check_bundle(&bundle)?;
         self.counters.misses.fetch_add(1, Ordering::Relaxed);
         options.last_hit_tier = Some(CacheHitTier::Miss);
-        if let Some(dependencies) = &dependencies {
+        if settings_cacheable
+            && let Some(dependencies) = &dependencies
+            && dependencies.disk_cacheable()
+        {
             let published = publish.local_write(self, options, |options| {
                 let directory = self.directory(true)?;
                 let _lock = shared_lock(&directory, options)?;

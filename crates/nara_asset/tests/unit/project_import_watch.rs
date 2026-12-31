@@ -192,6 +192,13 @@ fn catalogue_scans_and_watch_remount_errors_allow_runtime_loads_to_progress() {
 #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
 #[test]
 fn an_in_flight_reload_publishes_during_continuous_unrelated_notifications() {
+    for settings in [false, true] {
+        publish_during_noise(settings);
+    }
+}
+
+#[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
+fn publish_during_noise(settings: bool) {
     use super::super::AssetChange;
     use crate::{AssetAppExt, AssetPlugin, Assets, load_asset_sync};
     use delayed::Blocking;
@@ -219,7 +226,51 @@ fn an_in_flight_reload_publishes_during_continuous_unrelated_notifications() {
         )
         .unwrap();
     }
-    let source = RuntimeAssetSource::from_project_dir(directory.path(), "assets").unwrap();
+    let source = if settings {
+        struct PureSettings;
+        impl crate::AssetImporter for PureSettings {
+            fn id(&self) -> &str {
+                "test.settings"
+            }
+            fn version(&self) -> &str {
+                "1"
+            }
+            fn cache_settings_fingerprint(
+                &self,
+                _: &crate::ImportContext<'_>,
+            ) -> Result<Option<u64>, crate::ImportError> {
+                Ok(Some(42))
+            }
+            fn import(
+                &self,
+                bytes: &[u8],
+                ctx: &crate::ImportContext<'_>,
+            ) -> Result<crate::ImportedBundle, crate::ImportError> {
+                Ok(crate::ImportedBundle::primary_only(
+                    ctx.source_id(),
+                    crate::NpakEntryKind::Raw,
+                    bytes.to_vec(),
+                    vec![],
+                ))
+            }
+        }
+        fs::write(
+            assets.join("owner.bin.meta"),
+            format!(r#"(id: "{owner}", importer: "test.settings", settings: ())"#),
+        )
+        .unwrap();
+        let mut registry = crate::ImporterRegistry::new();
+        registry.register(PureSettings).unwrap();
+        RuntimeAssetSource::from_project_dir_with_importers(
+            directory.path(),
+            "assets",
+            registry,
+            "host",
+        )
+        .unwrap()
+    } else {
+        RuntimeAssetSource::from_project_dir(directory.path(), "assets").unwrap()
+    };
     let mut app = App::new();
     app.add_plugin(AssetPlugin).unwrap();
     app.set_asset_source(source).unwrap();
@@ -645,4 +696,66 @@ fn explicit_new_path_waits_for_renamed_products_decode() {
         world.resource::<Assets<Vec<u8>>>().get(handle).unwrap(),
         b"new"
     );
+}
+
+#[test]
+fn catalogue_io_evidence_survives_empty_unknown_and_renamed_targets() {
+    use crate::sync::{CatalogueFailure, ReloadSyncPoll, ReloadSyncStage, ReloadSyncStatus};
+    use std::{fs, time::Duration};
+    for rename in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let assets = root.path().join("assets");
+        fs::create_dir(&assets).unwrap();
+        fs::write(assets.join("old.bin"), b"bytes").unwrap();
+        fs::write(
+            assets.join("old.bin.meta"),
+            r#"(id: "0193a100-1111-7000-8000-000000000001", importer: "nara.raw", settings: ())"#,
+        )
+        .unwrap();
+        let source = RuntimeAssetSource::from_project_dir(root.path(), "assets").unwrap();
+        if rename {
+            for suffix in ["bin", "bin.meta"] {
+                fs::rename(
+                    assets.join(format!("old.{suffix}")),
+                    assets.join(format!("new.{suffix}")),
+                )
+                .unwrap();
+            }
+        }
+        let mut app = App::new();
+        app.add_plugin(crate::AssetPlugin).unwrap();
+        app.init_resource::<PublishedProjectImports>().unwrap();
+        let world = app.world_mut().unwrap();
+        let mut sync = ReloadSyncCoordinator::default();
+        let request = sync.begin_request(
+            ReloadSyncStage::Applied,
+            vec!["new.bin".into()],
+            Duration::from_secs(1),
+            None,
+        );
+        sync.watch_inputs(Some(
+            [ProjectInput::Path(
+                AssetSourcePath::new("assets/new.bin").unwrap(),
+            )]
+            .into(),
+        ));
+        let generation = sync.input_generation();
+        world.insert_resource(sync);
+        ProjectImportWatch::collect_sync_targets(world, &source, generation);
+        let mut sync = world.resource_mut::<ReloadSyncCoordinator>();
+        sync.fail_catalogue(&crate::AssetScanError::Io {
+            operation: "read sidecar",
+            path: assets.join("new.bin.meta"),
+            source: io::Error::new(io::ErrorKind::WouldBlock, "busy"),
+        });
+        let ReloadSyncPoll::Complete(receipt) = sync.poll(request, Default::default()) else {
+            panic!("scan failure still pending")
+        };
+        assert_eq!(receipt.status, ReloadSyncStatus::Rejected);
+        assert_eq!(receipt.reason, Some(ReloadSyncReason::Deferred));
+        assert!(receipt.products.is_empty());
+        assert!(
+            matches!(receipt.catalogue_failure, Some(CatalogueFailure::RetryableIo { kind: io::ErrorKind::WouldBlock, detail, .. }) if detail.contains("new.bin.meta") && detail.contains("busy"))
+        );
+    }
 }

@@ -441,6 +441,37 @@ fn report_orphans(
     Ok(())
 }
 
+// One open handle per ancestor. Siblings remain unopened until their turn.
+struct ScanFrame {
+    relative: AssetSourcePath,
+    parent: SourceDirectory,
+    entries: std::vec::IntoIter<crate::source::SourceDirectoryEntry>,
+    case_folded: BTreeMap<String, AssetSourcePath>,
+}
+
+impl ScanFrame {
+    fn open(
+        source: &DirAssetSource,
+        relative: AssetSourcePath,
+        mut parent: SourceDirectory,
+    ) -> Result<Self, AssetScanError> {
+        let mut entries = parent.read_dir().map_err(|error| {
+            io_error(
+                "list directory",
+                native_path(source, relative.as_str()),
+                error,
+            )
+        })?;
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(Self {
+            relative,
+            parent,
+            entries: entries.into_iter(),
+            case_folded: BTreeMap::new(),
+        })
+    }
+}
+
 fn inventory(
     source: &DirAssetSource,
     project: &mut SourceDirectory,
@@ -455,7 +486,15 @@ fn inventory(
         match scan_root(source, project, root, &ignores) {
             Ok(Some(directory)) => {
                 ignores.read_file(&directory, &native_path(source, root.as_str()), Some(root))?;
-                pending.insert(root.clone(), directory);
+                let identity =
+                    nara_core::fs::journal::directory_identity(&directory).map_err(|e| {
+                        io_error(
+                            "verify root directory",
+                            native_path(source, root.as_str()),
+                            e,
+                        )
+                    })?;
+                pending.insert(root.clone(), identity);
             }
             Ok(None) => {}
             Err(error) => report(error)?,
@@ -464,24 +503,46 @@ fn inventory(
 
     let mut directories = BTreeSet::new();
     let mut inventory = Inventory::default();
-    while let Some((relative, mut parent)) = pending.pop_first() {
+    let mut stack = Vec::new();
+    for (relative, identity) in pending {
         if !directories.insert(relative.clone()) {
             continue;
         }
-        let directory = native_path(source, relative.as_str());
-        let mut entries = parent
-            .read_dir()
-            .map_err(|error| io_error("list directory", &directory, error))?;
-        entries.sort_by(|a, b| a.name.cmp(&b.name));
-        let mut case_folded = BTreeMap::<String, AssetSourcePath>::new();
-        for entry in entries {
+        let native = native_path(source, relative.as_str());
+        let changed = || {
+            io_error(
+                "verify root directory",
+                &native,
+                io::ErrorKind::Interrupted.into(),
+            )
+        };
+        let parent = scan_root(source, project, &relative, &ignores)?.ok_or_else(changed)?;
+        if nara_core::fs::journal::directory_identity(&parent)
+            .map_err(|e| io_error("verify root directory", &native, e))?
+            != identity
+        {
+            return Err(changed());
+        }
+        stack.push(ScanFrame::open(source, relative, parent)?);
+        while let Some(ScanFrame {
+            relative,
+            parent,
+            entries,
+            case_folded,
+        }) = stack.last_mut()
+        {
+            let Some(entry) = entries.next() else {
+                verify_directory(source, project, relative, parent)?;
+                stack.pop();
+                continue;
+            };
             let name = entry.name;
             if name.as_encoded_bytes().starts_with(b".") {
                 continue;
             }
             let Some(name) = name.to_str() else {
                 report(invalid_entry(
-                    directory.join(name),
+                    native_path(source, relative.as_str()).join(name),
                     "expected a UTF-8 filename",
                 ))?;
                 continue;
@@ -549,7 +610,9 @@ fn inventory(
             if directory {
                 match parent.open_dir(name) {
                     Ok(child) => {
-                        pending.insert(path, child);
+                        if directories.insert(path.clone()) {
+                            stack.push(ScanFrame::open(source, path, child)?);
+                        }
                     }
                     Err(error) => report(failure(error))?,
                 }
@@ -570,7 +633,6 @@ fn inventory(
             }
             inventory.files.insert(path, size);
         }
-        verify_directory(source, project, &relative, &parent)?;
     }
     let current = SourceDirectory::open_root(source.root())
         .map_err(|e| io_error("reopen project directory", source.root(), e))?;
@@ -690,12 +752,11 @@ fn discover_sidecar(
     let id = try_uuid_v7()
         .and_then(|id| AssetId::try_from_uuid(id).map_err(io::Error::other))
         .map_err(|error| io_error("generate asset UUID", &target, error))?;
-    let meta = AssetMeta::try_generated(id, importer).map_err(|source| {
-        AssetScanError::InvalidSidecar {
+    let meta =
+        AssetMeta::generated(id, importer).map_err(|source| AssetScanError::InvalidSidecar {
             path: sidecar.clone(),
             source,
-        }
-    })?;
+        })?;
     let proposed = AssetRecord::from_meta(path.clone(), meta.clone());
     database.validate_insert(&proposed)?;
     match publish_sidecar(parent, sidecar_name, meta.as_ron().as_bytes(), gate) {
