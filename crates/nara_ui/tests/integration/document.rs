@@ -843,9 +843,9 @@ extern readonly rows: List<Int>
 export component Hud() {
     row {
         split_pane &divider {
-            frame as part first
-            frame as part handle
-            frame as part second
+            frame @wire(headless::SplitPane::First) as part first
+            frame @wire(headless::SplitPane::Handle) as part handle
+            frame @wire(headless::SplitPane::Second) as part second
         }
         frame(key: "candidate")
         if (&divider.value == 0.5) {
@@ -903,9 +903,9 @@ export component Hud() {
         }
         if (show == true) {
             split_pane &divider {
-                frame as part first
-                frame as part handle
-                frame as part second
+                frame @wire(headless::SplitPane::First) as part first
+                frame @wire(headless::SplitPane::Handle) as part handle
+                frame @wire(headless::SplitPane::Second) as part second
             }
             if (&divider.value == 0.5) {
                 for group in [0] key group {

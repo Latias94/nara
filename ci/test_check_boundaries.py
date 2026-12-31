@@ -14,7 +14,7 @@ else:
     import check_boundaries
 
 
-PIN = "b1dae56a2f3bf29d32cec32c92f093e860487ab5"
+PIN = "68f3d4d16816c269bf5b9c511238e32a8a75d3f3"
 GIT_SOURCE = "git+https://github.com/fret-ui/fret"
 PINNED_SOURCE = f"{GIT_SOURCE}?rev={PIN}#{PIN}"
 

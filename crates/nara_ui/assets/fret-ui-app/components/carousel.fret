@@ -12,7 +12,7 @@ export struct CarouselSlide {
 
 export component Carousel(
     slides: List<CarouselSlide> = [],
-    inout! page: Int,
+    inout page: Int,
     label: String = "Carousel",
     previous_label: String = "Previous slide",
     next_label: String = "Next slide",
@@ -33,7 +33,7 @@ export component Carousel(
         text_style: $AppTokens.font.body,
         ...root,
         page <=> page,
-        orientation: vertical ? "vertical" : "horizontal",
+        orientation: vertical ? .vertical : .horizontal,
         wrap: wrap,
         slides_per_page: per_page,
         autoplay: autoplay,
@@ -46,7 +46,7 @@ export component Carousel(
                 w: .fit,
                 hit: .opaque,
                 a11y_label: autoplay > 0.0 ? "Pause slide rotation" : "Slide rotation unavailable",
-            ) as export part autoplay_toggle: Skin<Paint> {
+            ) @wire(headless::Carousel::AutoplayToggle) as export part autoplay_toggle: Skin<Paint> {
                 when autoplay > 0.0 && .checked { a11y_label: "Start slide rotation" }
                 icon($Icons.pause, size: 14px, a11y: .decorative)
                     @visual_from(&autoplay_btn, .checked) {
@@ -74,7 +74,7 @@ export component Carousel(
                     radius: $AppTokens.radius.md,
                     bg: $AppTokens.surface.elevated,
                     a11y_label: slide.label,
-                ) as export part slide: Skin<Paint, Typography> {
+                ) @wire(headless::Carousel::Slide) as export part slide: Skin<Paint, Typography> {
                     slot content(slide: slide) {
                         text(slide.label, selectable: false)
                     }
@@ -83,7 +83,7 @@ export component Carousel(
         }
         row(gap: $AppTokens.space.xs, align_y: .center) {
             row(skin: AppControl, hit: .opaque, a11y_label: previous_label)
-                as export part previous: Skin<Paint> {
+                @wire(headless::Carousel::Previous) as export part previous: Skin<Paint> {
                 text(previous_label, selectable: false)
             }
             text(
@@ -93,9 +93,9 @@ export component Carousel(
                 aria_live: .polite,
                 direction: .ltr,
                 selectable: false,
-            ) as export part status: Skin<Paint, Typography>
+            ) @wire(headless::Carousel::Status) as export part status: Skin<Paint, Typography>
             row(skin: AppControl, hit: .opaque, a11y_label: next_label)
-                as export part next: Skin<Paint> {
+                @wire(headless::Carousel::Next) as export part next: Skin<Paint> {
                 text(next_label, selectable: false)
             }
             for slide, index in slides key slide.id {
@@ -103,7 +103,7 @@ export component Carousel(
                     frame(
                         skin: AppControl,
                         a11y_label: f"Page {floor(index * 1.0 / per_page) + 1.0:.0}",
-                    ) as export part dot: Skin<Paint> {
+                    ) @wire(headless::Carousel::Dot) as export part dot: Skin<Paint> {
                         text(f"{floor(index * 1.0 / per_page) + 1.0:.0}", selectable: false)
                     }
                 }

@@ -44,21 +44,26 @@ impl UiDocument {
         state.tree.set_reduced_motion(live_tree.reduced_motion());
         let environment = self.live_environment();
         let template = &self.inner.template;
+        // Public snapshots omit secrets. Keep bound private values private in staging.
+        let mut copy_private = |name: &str| {
+            let data = &self.inner.data;
+            if let Some(path) = data.find_path(name)
+                && data.privacy(path) == Some(PathPrivacy::Secret)
+            {
+                let copy = state.data.path(name);
+                let _ = state.data.set_privacy(copy, PathPrivacy::Secret);
+                if let Some(text) = data.secret_str(path) {
+                    let _ = state.data.set_secret_str(copy, text);
+                } else if let Some(value) = data.get(path).filter(|value| **value != UiValue::Null)
+                {
+                    let _ = state.data.set(copy, value.clone());
+                }
+            }
+        };
         let mut candidate = match self.inner.mount() {
             DocumentMount::Bundle { program, .. } => {
-                // Public snapshots omit secrets. Keep bound private values private in staging.
                 for name in &program.bindings.externs {
-                    let data = &self.inner.data;
-                    if let Some(path) = data.find_path(name)
-                        && data.privacy(path) == Some(PathPrivacy::Secret)
-                    {
-                        let copy = state.data.path(name);
-                        let _ = state.data.set_privacy(copy, PathPrivacy::Secret);
-                        if let Some(value) = data.get(path).filter(|value| **value != UiValue::Null)
-                        {
-                            let _ = state.data.set(copy, value.clone());
-                        }
-                    }
+                    copy_private(name);
                 }
                 Self::mount_bundle(
                     state,
@@ -70,14 +75,20 @@ impl UiDocument {
                 .map_err(bundle_error)?
             }
             #[cfg(any(feature = "fret-source", feature = "fret-authoring"))]
-            DocumentMount::Source(mount) => Self::mount_source(
-                state,
-                Arc::clone(mount.module()),
-                template,
-                Arc::clone(resources),
-                Some(mount.namespace().clone()),
-                environment,
-            )?,
+            DocumentMount::Source(mount) => {
+                let module = mount.module().expect("source module");
+                for (name, _, _) in module.public_bundle_externs().unwrap_or_default() {
+                    copy_private(name);
+                }
+                Self::mount_source(
+                    state,
+                    Arc::clone(module),
+                    template,
+                    Arc::clone(resources),
+                    mount.namespace().cloned(),
+                    environment,
+                )?
+            }
         };
         candidate.inner.data.hydrate(&snapshot);
         let root = candidate.root();
@@ -130,13 +141,8 @@ impl UiDocument {
                 }
             }
         }
-        match inner.mount.as_mut().expect("live document mount") {
-            DocumentMount::Bundle { mount, .. } => controls
-                .flush_bundle(tree, data, mount)
-                .map_err(bundle_error)?,
-            #[cfg(any(feature = "fret-source", feature = "fret-authoring"))]
-            DocumentMount::Source(mount) => controls.flush(tree, data, mount)?,
-        }
+        let mount = inner.mount.as_mut().expect("live document mount");
+        controls.flush(tree, data, mount.mounted_mut())?;
         candidate.inner.clock = self.inner.clock;
         candidate.inner.input_handler = self.inner.input_handler;
         #[cfg(feature = "wgpu")]
@@ -145,8 +151,8 @@ impl UiDocument {
             candidate.inner.atlas_regions = self.inner.atlas_regions.clone();
         }
         // Mounting already installed the resource fonts. Replay only explicit additions.
-        for (id, blob) in &self.inner.registered_fonts {
-            candidate.register_face(*id, || blob.clone());
+        for (id, index, blob) in &self.inner.registered_fonts {
+            candidate.register_face(*id, *index, || blob.clone());
         }
         candidate.inner.language.clone_from(&self.inner.language);
         candidate.apply_language_fonts();
@@ -201,6 +207,10 @@ impl UiDocument {
         };
         environment.high_contrast = flag("$env.high-contrast");
         environment.reduced_transparency = flag("$env.reduced-transparency");
+        environment.hud_scale = self
+            .inner
+            .data
+            .surface_hud_scale(self.inner.tree.id(), surface);
         environment.font_scale = number("$env.font-scale", 1.0);
         environment.hdr_headroom = number("$env.hdr-headroom", 1.0);
         environment.sdr_white_scale = number("$env.sdr-white-scale", 1.0);

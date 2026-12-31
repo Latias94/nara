@@ -161,6 +161,7 @@ mod tests {
                 GpuShaderContract::Native,
             ] {
                 let config = RuntimeRenderProfile { contract, budget }.resolve();
+                assert_eq!(config.memory.preset, budget);
                 assert_eq!(config.total_target_bytes, total * MIB);
                 assert_eq!(config.memory.max_active_texture_bytes, Some(active * MIB));
                 assert_eq!(config.memory.max_total_ui_atlas_bytes, Some(ui * MIB));

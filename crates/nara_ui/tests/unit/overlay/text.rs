@@ -36,7 +36,7 @@ fn prewarm_walk_resumes_public_ranges_only_and_restores_nested_transforms() {
         let before = warmed.len();
         assert_eq!(
             cursor
-                .visit(&list, batch, |matrix, slice| {
+                .visit(&list, batch, |matrix, _, slice| {
                     warmed.extend(slice.iter().map(|glyph| (matrix, *glyph)));
                     Ok(())
                 })
@@ -59,7 +59,7 @@ fn prewarm_walk_resumes_public_ranges_only_and_restores_nested_transforms() {
     list.set_font_scope(FontScope::new(123, 5));
     assert!(
         cursor
-            .visit(&list, batch, |matrix, slice| {
+            .visit(&list, batch, |matrix, _, slice| {
                 assert_eq!(matrix, outer);
                 assert_eq!(slice, &glyphs[..2]);
                 Ok(())
@@ -73,7 +73,7 @@ fn prewarm_walk_resumes_public_ranges_only_and_restores_nested_transforms() {
     let mut next_batch = Vec::new();
     assert!(
         cursor
-            .visit(&next, batch, |_, slice| {
+            .visit(&next, batch, |_, _, slice| {
                 next_batch.extend_from_slice(slice);
                 Ok(())
             })
@@ -90,7 +90,7 @@ fn prewarm_walk_resumes_public_ranges_only_and_restores_nested_transforms() {
     );
     assert!(
         !cursor
-            .visit(&private, batch, |_, _| panic!(
+            .visit(&private, batch, |_, _, _| panic!(
                 "private text reached public atlas"
             ))
             .unwrap()
@@ -128,7 +128,12 @@ fn peer_pressure_requires_progress_after_one_retry() {
             assert!(!wakes.retry(0, 0, key, PinnedByPeer, idle));
         }
     }
-    for (pressure, retry) in [(None, false), (WorkQuota, true), (AwaitingSubmit, false)] {
+    for (pressure, retry) in [
+        (None, false),
+        (WorkQuota, true),
+        (AwaitingSubmit, false),
+        (BudgetExhausted, false),
+    ] {
         assert_eq!(wakes.retry(0, 0, key, pressure, idle), retry);
         assert!(wakes.retry(0, 0, key, PinnedByPeer, idle));
         assert!(!wakes.retry(0, 0, key, PinnedByPeer, idle));
@@ -253,7 +258,7 @@ fn prewarm_coalesces_offsets_and_excludes_transparent_stroked_and_unsnapped_runs
     let mut calls = 0;
     assert!(
         !PrewarmCursor::new(&list)
-            .visit(&list, NonZeroU32::MAX, |_, slice| {
+            .visit(&list, NonZeroU32::MAX, |_, _, slice| {
                 calls += 1;
                 assert_eq!(slice.len(), 2);
                 assert_eq!(slice[0].x, glyphs[0].x + 5.);
@@ -334,4 +339,61 @@ fn sequential_targets_keep_one_layout_and_retry_at_the_late_peak() {
         assert_eq!(state.select(policy, 1.), (3., false));
         assert_eq!(state.select(policy, 3.), (3., false));
     }
+}
+
+#[test]
+fn public_and_private_glyph_residency_stay_inside_the_surface_share() {
+    use fret_wgpu::{GlyphAtlasBudget, RenderBudgetPreset::*};
+    use nara_render_core::gpu::{RenderBudgetPreset as NaraPreset, RenderMemoryBudget};
+    for (host, preset) in [
+        (NaraPreset::CompactTbdr, Compact),
+        (NaraPreset::BalancedUma, Balanced),
+        (NaraPreset::Desktop, Desktop),
+    ] {
+        let mut world = World::new();
+        let mut memory = RenderMemoryBudget::for_preset(host);
+        memory.max_total_ui_atlas_bytes = Some(preset.glyph_atlas_budget().max_bytes);
+        world.insert_resource(memory);
+        let budget = FretBudget::from_world(&world).unwrap();
+        assert_eq!(budget.preset, preset);
+        for bytes in [0, 1024, 1 << 20, 64 << 20, u64::MAX] {
+            let (public, private) = glyphs::atlas_budgets(GlyphAtlasBudget::new(32, bytes), budget);
+            assert_eq!(
+                public.max_bytes + private.max_bytes,
+                bytes.min(preset.glyph_atlas_budget().max_bytes)
+            );
+            assert!(private.max_bytes <= preset.private_glyph_atlas_budget().max_bytes);
+            assert!(private.max_bytes > 0 || bytes <= 1024);
+            assert!(public.max_pages <= 32);
+            assert!(private.distance_array_layers <= 1);
+        }
+    }
+}
+
+#[test]
+fn live_memory_budget_overrides_the_desktop_profile_before_adapter_selection() {
+    use nara_render_core::gpu::{RenderBudgetPreset, RenderMemoryBudget, RuntimeRenderProfile};
+    let mut world = World::new();
+    assert!(FretBudget::from_world(&world).is_none());
+    let desktop = RuntimeRenderProfile {
+        contract: Default::default(),
+        budget: RenderBudgetPreset::Desktop,
+    };
+    world.insert_resource(desktop.resolve());
+    assert_eq!(
+        FretBudget::from_world(&world).unwrap().preset,
+        fret_wgpu::RenderBudgetPreset::Desktop
+    );
+    world.insert_resource(RenderMemoryBudget::for_preset(
+        RenderBudgetPreset::CompactTbdr,
+    ));
+    let compact = FretBudget::from_world(&world).unwrap();
+    assert_eq!(compact.preset, fret_wgpu::RenderBudgetPreset::Compact);
+    world
+        .resource_mut::<RenderMemoryBudget>()
+        .max_total_ui_atlas_bytes = Some(12 << 20);
+    let overridden = FretBudget::from_world(&world).unwrap();
+    assert_eq!(overridden.preset, compact.preset);
+    let (public, private) = glyphs::atlas_budgets(Default::default(), overridden);
+    assert_eq!(public.max_bytes + private.max_bytes, 12 << 20);
 }

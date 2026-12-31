@@ -87,14 +87,14 @@ export(package) component ChoiceRow<K>(
 component SelectControl<K>(
     label: String,
     invalid: Bool,
-    inout value: K? = null,
+    inout value: K? = state(null),
     options: List<ChoiceItem>,
     items: List<String>,
     virtualized: Bool,
     adapter: VirtualAdapter<ChoiceItem>?,
     placeholder: String,
     disabled: Bool,
-    inout open: Bool?,
+    inout? open: Bool?,
     close_on_select: Bool,
     max_popup_height: Int,
     empty_label: String,
@@ -118,14 +118,14 @@ component SelectControl<K>(
             described_by: &caption,
             placeholder: placeholder,
             aria_invalid: invalid,
-        ) as export part trigger: Skin<Paint, Typography> {
+        ) @wire(headless::Select::Trigger) as export part trigger: Skin<Paint, Typography> {
             text &caption(
                 placeholder,
                 key: "select_value",
                 w: 1fr,
                 truncate: true,
                 selectable: false,
-            ) as export part value_label: Skin<Paint, Typography>
+            ) @wire(headless::Select::ValueLabel) as export part value_label: Skin<Paint, Typography>
             Icon(glyph: $Icons.chevron_down, color: $AppTokens.text.secondary, a11y: .decorative)
         }
         col(
@@ -134,7 +134,7 @@ component SelectControl<K>(
             skin: [OverlaySurfaceSkin, PopupMotionSkin],
             pad_y: $AppTokens.space.xs,
             pad_x: 0dp,
-        ) as export part content: Skin<Paint, Typography> {
+        ) @wire(headless::Select::Content) as export part content: Skin<Paint, Typography> {
             scroll_view(
                 key: "scroll_area_viewport",
                 w: 100%,
@@ -154,7 +154,7 @@ component SelectControl<K>(
                                 key_value: item.id,
                                 label: item.label,
                                 disabled: item.disabled,
-                            ) as export part option = option {
+                            ) @wire(headless::Select::Option) as export part option = option {
                                 export part option_label = option_label
                             }
                         }
@@ -162,18 +162,18 @@ component SelectControl<K>(
                 } else {
                     for item in options key item.id {
                         ChoiceRow(key_value: item.id, label: item.label, disabled: item.disabled)
-                            as export part option = option {
+                            @wire(headless::Select::Option) as export part option = option {
                             export part option_label = option_label
                         }
                     }
                     for item in items key item {
-                        ChoiceRow(key_value: item, label: item) as export part option = option {
+                        ChoiceRow(key_value: item, label: item) @wire(headless::Select::Option) as export part option = option {
                             export part option_label = option_label
                         }
                     }
                 }
                 text(empty_label, color: $AppTokens.text.muted, role: .status, selectable: false)
-                    as export part empty: Skin<Paint, Typography>
+                    @wire(headless::Select::Empty) as export part empty: Skin<Paint, Typography>
             }
         }
     }
@@ -181,7 +181,7 @@ component SelectControl<K>(
 
 export component Select<K>(
     label: String = "Option",
-    inout value: K? = null,
+    inout value: K? = state(null),
     options: List<ChoiceItem> = [],
     items: List<String> = [],
     virtualized: Bool = false,
@@ -191,7 +191,7 @@ export component Select<K>(
     error: String = "",
     disabled: Bool = false,
     required: Bool = false,
-    inout open: Bool?,
+    inout? open: Bool?,
     close_on_select: Bool = true,
     max_popup_height: Int = 220,
     empty_label: String = "No options",

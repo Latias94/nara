@@ -22,7 +22,7 @@ LOCKFILES = (
     "reference-game/Cargo.lock",
     "reference-game-3d/Cargo.lock",
 )
-FRET_REVISION = "b1dae56a2f3bf29d32cec32c92f093e860487ab5"
+FRET_REVISION = "68f3d4d16816c269bf5b9c511238e32a8a75d3f3"
 FRET_SOURCE = f"git+https://github.com/fret-ui/fret?rev={FRET_REVISION}#{FRET_REVISION}"
 WORKSPACE_ADR = Path("docs/architecture/adr/ADR-001-workspace-and-dependency-law.md")
 SHIPPING_PROFILES = ("headless", "2d", "3d", "full-2d", "full-3d")
@@ -2669,10 +2669,10 @@ GAMEPLAY_BANS = re.compile(
 )
 # Audited external identities include Hodox 0.3, hodox-grid for 2D and allocation-counter for host tests.
 GAMEPLAY_LOCKS = {
-    "Cargo.lock": (809, "0675ac1acb8f80b173ce847d34a4df916aba40e6a00f9f549c748d6be65bc740"),
+    "Cargo.lock": (811, "b2c9e997679436cec56d00e3f5bedaa4a4b7ff4f61f1a01c92057e07302f2498"),
     # 2D Cook uses quick-xml 0.43 for Tiled data. Wayland's scanner still requires 0.41.
-    "reference-game/Cargo.lock": (533, "ca6ef9c711aafaf271c87cf3eb308ad68565647e7075bec151dc98b315f7d2c4"),
-    "reference-game-3d/Cargo.lock": (552, "750afaab63ca53d48a986ddf74ec5cb449d2679c9227fa16066d798bf5b1fd83"),
+    "reference-game/Cargo.lock": (533, "91dad3d7ada00887357c0d98b051a423dee6656507e29a8f1ebda8ed733a9786"),
+    "reference-game-3d/Cargo.lock": (552, "90a1eb05ad443a1c0e4592a247a25e8b3314773a99ef374cb9d1db041c9aa9dc"),
 }
 
 

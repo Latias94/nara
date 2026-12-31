@@ -10,20 +10,123 @@ use std::{
 use fret_render::{
     DrawCmd, DrawList, DrawListCacheKey, FontScope, GlyphRunSource, PositionedGlyph, SnapMode,
 };
-use fret_wgpu::{FrameStats, GlyphAtlasPressure, WgpuUiRenderer};
+use fret_wgpu::{
+    FrameStats, GlyphAtlasBudget, GlyphAtlasPressure, RenderBudgetPreset, WgpuUiRenderer,
+};
 use nara_core::Mat4;
-use nara_render_core::gpu::{RenderPassContext, WgpuRenderError};
+use nara_render_core::gpu::{
+    RenderBudgetPreset as NaraPreset, RenderMemoryBudget, RenderPassContext, ResolvedRenderConfig,
+    WgpuRenderError, wgpu,
+};
 
 use crate::{GammaParams, UiFrameWork, UiTextRenderSettings};
+
+/// Live host policy wins over the installation snapshot. The shader contract
+/// remains a property of the opened device, independent of residency policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FretBudget {
+    pub preset: RenderBudgetPreset,
+    atlas_bytes: Option<u64>,
+    offscreen_bytes: Option<u64>,
+}
+
+impl FretBudget {
+    pub fn from_world(world: &nara_ecs::World) -> Option<Self> {
+        world
+            .get_resource::<RenderMemoryBudget>()
+            .or_else(|| {
+                world
+                    .get_resource::<ResolvedRenderConfig>()
+                    .map(|config| &config.memory)
+            })
+            .map(|memory| Self {
+                preset: match memory.preset {
+                    NaraPreset::CompactTbdr => RenderBudgetPreset::Compact,
+                    NaraPreset::BalancedUma => RenderBudgetPreset::Balanced,
+                    NaraPreset::Desktop => RenderBudgetPreset::Desktop,
+                },
+                atlas_bytes: memory.max_total_ui_atlas_bytes,
+                offscreen_bytes: memory.max_active_texture_bytes,
+            })
+    }
+
+    pub fn for_adapter(adapter: &wgpu::Adapter) -> Self {
+        let preset = RenderBudgetPreset::recommended_for(adapter);
+        Self {
+            preset,
+            atlas_bytes: Some(preset.glyph_atlas_budget().max_bytes),
+            offscreen_bytes: None,
+        }
+    }
+
+    pub fn admission_limits(self, device: &wgpu::Device) -> fret_wgpu::GpuAdmissionLimits {
+        let mut limits = self.preset.gpu_admission_limits();
+        limits.max_attachment_dimension = limits
+            .max_attachment_dimension
+            .min(device.limits().max_texture_dimension_2d);
+        if let Some(bytes) = self.offscreen_bytes {
+            // Fret counts physical samples in whole megapixels. Reserve for RGBA16F
+            // even when the preset allows an SDR intermediate.
+            let mp = (bytes / 8_000_000).min(u64::from(limits.max_offscreen_megapixels)) as u32;
+            limits.max_offscreen_megapixels = mp;
+            limits.max_attachment_megapixels = limits.max_attachment_megapixels.min(mp);
+        }
+        limits
+    }
+
+    pub fn create_renderer(
+        self,
+        device: &wgpu::Device,
+        adapter: &wgpu::Adapter,
+    ) -> Result<WgpuUiRenderer, WgpuRenderError> {
+        // The engine allocates independent residency shares per surface. Only passes
+        // of that surface share a cache. Fret keeps private text local to the renderer.
+        let cache =
+            fret_wgpu::SharedGlyphCache::new(device, adapter, self.preset.glyph_atlas_budget())
+                .map_err(super::validation)?;
+        let mut renderer = cache.create_renderer().map_err(super::validation)?;
+        renderer.set_gpu_admission_limits(self.admission_limits(device));
+        Ok(renderer)
+    }
+}
+
+// Reserve the preset's private fraction inside the engine share. Do not charge
+// the full private atlas on top of each surface's public allowance.
+pub(super) fn atlas_budgets(
+    requested: GlyphAtlasBudget,
+    budget: FretBudget,
+) -> (GlyphAtlasBudget, GlyphAtlasBudget) {
+    let preset = budget.preset;
+    let mut public = preset.glyph_atlas_budget();
+    let mut private = preset.private_glyph_atlas_budget();
+    // Nara already split its global cap among mounts and applied pressure.
+    // The host may explicitly raise or disable that cap.
+    let total = requested
+        .max_bytes
+        .min(budget.atlas_bytes.unwrap_or(u64::MAX));
+    private.max_bytes = total.min(public.max_bytes) * private.max_bytes / public.max_bytes;
+    if private.max_bytes < nara_render_core::gpu::MIN_GLYPH_ATLAS_BYTES {
+        private.max_bytes = 0;
+    }
+    public.max_bytes = total - private.max_bytes;
+    for budget in [&mut public, &mut private] {
+        budget.max_pages = budget.max_pages.min(requested.max_pages);
+        budget.max_page_extent = budget.max_page_extent.min(requested.max_page_extent);
+        budget.distance_array_layers = budget
+            .distance_array_layers
+            .min(requested.distance_array_layers);
+    }
+    (public, private)
+}
 
 pub(super) fn apply_text_render_settings(
     renderer: &mut WgpuUiRenderer,
     settings: UiTextRenderSettings,
+    budget: FretBudget,
 ) {
-    renderer.set_distance_field_mode(settings.distance_field);
-    if super::atlas::drawable(settings) {
-        renderer.set_glyph_atlas_budget(settings.atlas_budget);
-    }
+    let (public, private) = atlas_budgets(settings.atlas_budget, budget);
+    renderer.set_glyph_atlas_budget(public);
+    renderer.set_private_glyph_atlas_budget(private);
     renderer.set_max_new_glyphs_per_frame(settings.max_new_glyphs_per_prepare);
     renderer.set_gamma(
         settings
@@ -32,6 +135,33 @@ pub(super) fn apply_text_render_settings(
             .filter(|g| g.is_valid())
             .unwrap_or_else(GammaParams::platform_default),
     );
+}
+
+// Fret clamps prewarm requests to the renderer quota as well. Explicit prewarm
+// batches and reload validation have their own limits, independent of live draws.
+pub(super) struct GlyphQuota<'a> {
+    pub(super) renderer: &'a mut WgpuUiRenderer,
+    restore: NonZeroU32,
+}
+
+impl<'a> GlyphQuota<'a> {
+    pub(super) fn override_for(
+        renderer: &'a mut WgpuUiRenderer,
+        settings: UiTextRenderSettings,
+        limit: NonZeroU32,
+    ) -> Self {
+        renderer.set_max_new_glyphs_per_frame(limit);
+        Self {
+            renderer,
+            restore: settings.max_new_glyphs_per_prepare,
+        }
+    }
+}
+
+impl Drop for GlyphQuota<'_> {
+    fn drop(&mut self) {
+        self.renderer.set_max_new_glyphs_per_frame(self.restore);
+    }
 }
 
 struct PendingWakeGuard(Weak<AtomicBool>);
@@ -142,7 +272,7 @@ impl GlyphWakes {
 /// Own a public snapshot so unrelated animation cannot restart a partially warmed list.
 pub(super) struct PrewarmCursor {
     scope: FontScope,
-    runs: std::collections::VecDeque<(Mat4, Vec<PositionedGlyph>)>,
+    runs: std::collections::VecDeque<(Mat4, fret_render::TextRenderMode, Vec<PositionedGlyph>)>,
     next: usize,
 }
 
@@ -177,6 +307,7 @@ impl PrewarmCursor {
                     color,
                     offset,
                     stroke_width,
+                    flags,
                     ..
                 } if stroke_width == 0. && color.a > 0. && active.1 == SnapMode::Pixel => {
                     let Some(range) = list
@@ -191,10 +322,15 @@ impl PrewarmCursor {
                         if modulation.is_some_and(|m| m[i].apply(color, true).a <= 0.) {
                             continue;
                         }
-                        if cursor.runs.back().is_none_or(|run| run.0 != active.0) {
-                            cursor.runs.push_back((active.0, Vec::new()));
+                        let mode = flags.render_mode();
+                        if cursor
+                            .runs
+                            .back()
+                            .is_none_or(|run| run.0 != active.0 || run.1 != mode)
+                        {
+                            cursor.runs.push_back((active.0, mode, Vec::new()));
                         }
-                        cursor.runs.back_mut().unwrap().1.push(PositionedGlyph {
+                        cursor.runs.back_mut().unwrap().2.push(PositionedGlyph {
                             x: glyph.x + offset[0],
                             y: glyph.y + offset[1],
                             ..*glyph
@@ -211,17 +347,21 @@ impl PrewarmCursor {
         &mut self,
         list: &DrawList,
         batch: NonZeroU32,
-        mut warm: impl FnMut(Mat4, &[PositionedGlyph]) -> Result<(), WgpuRenderError>,
+        mut warm: impl FnMut(
+            Mat4,
+            fret_render::TextRenderMode,
+            &[PositionedGlyph],
+        ) -> Result<(), WgpuRenderError>,
     ) -> Result<bool, WgpuRenderError> {
         if self.scope != list.font_scope() {
             *self = Self::new(list);
         }
         let mut remaining = batch.get() as usize;
         while remaining > 0
-            && let Some((transform, glyphs)) = self.runs.front()
+            && let Some((transform, mode, glyphs)) = self.runs.front()
         {
             let take = remaining.min(glyphs.len() - self.next);
-            warm(*transform, &glyphs[self.next..self.next + take])?;
+            warm(*transform, *mode, &glyphs[self.next..self.next + take])?;
             self.next += take;
             remaining -= take;
             if self.next == glyphs.len() {

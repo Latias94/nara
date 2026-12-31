@@ -19,7 +19,7 @@ export component Fieldset(
     ) as export part root: Skin<Layout, Paint, Typography> {
         if label != "" {
             text(label, font_weight: 600, selectable: false)
-                as export part label: Skin<Paint, Typography>
+                @wire(headless::Fieldset::Label) as export part label: Skin<Paint, Typography>
         }
         slot
     }

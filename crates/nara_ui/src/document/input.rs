@@ -8,7 +8,7 @@ use fret_data::{
     frame::{PublishedBatch, SurfaceFrame},
 };
 
-use super::{DocumentMount, UiDocument};
+use super::UiDocument;
 
 type InputHandler = fn(&mut UiTree, &mut DataStore, NodeId, InputEvent) -> InputResponse;
 type ControlInputHandler =
@@ -58,7 +58,9 @@ impl UiDocument {
 
     /// Returns IME geometry in the document's logical coordinates after layout.
     pub fn ime_query(&mut self) -> Option<ImeQuery> {
-        self.inner.tree.ime_query(self.root(), &mut self.inner.text)
+        self.inner
+            .tree
+            .ime_query_for_seat(self.root(), SeatId::PRIMARY, &mut self.inner.text)
     }
 
     /// Installs document-specific input handling. The handler may delegate to [`UiTree::dispatch`].
@@ -228,13 +230,8 @@ impl UiDocument {
             &mut self.inner.controls,
         )
         .with_clock(self.inner.clock);
-        let batch = match self.inner.mount.as_mut().expect("live document mount") {
-            DocumentMount::Bundle { mount, .. } => {
-                runtime.publish_with_bundles([], [&mut **mount], |_, _, _, _| {})
-            }
-            #[cfg(any(feature = "fret-source", feature = "fret-authoring"))]
-            DocumentMount::Source(mount) => runtime.publish([&mut **mount], |_, _, _, _| {}),
-        };
+        let mount = self.inner.mount.as_mut().expect("live document mount");
+        let batch = runtime.publish([mount.mounted_mut()], |_, _, _, _| {});
         if batch.is_ok() {
             self.inner.collections.captured.clear();
         }

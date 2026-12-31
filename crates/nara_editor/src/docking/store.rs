@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use super::*;
-use fret_data::patch::MountedBlueprint;
+use fret_data::runtime::MountedBundle;
 use nara_core::EntityUuid;
 use nara_editor_core::{EditorExtensionId, ExtensionHost};
 
@@ -101,7 +101,7 @@ pub struct PanelInstance {
     pub surface: SurfaceId,
     pub title: String,
     pub placeholder: bool,
-    pub(crate) mount: Option<MountedBlueprint>,
+    pub(crate) mount: Option<MountedBundle>,
     pub(crate) reload_bundle: bool,
     pub(crate) float_on_show: bool,
     pub(crate) inspector: Option<Box<crate::inspector::InspectorPanel>>,

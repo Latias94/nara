@@ -210,15 +210,15 @@ extern readonly rows: List<Int>
 export component Hud() {
     row {
         switch &power(key: "power", default_value: false) {
-            frame(key: "trigger", w: 80px, h: 30px) as part trigger
+            frame(key: "trigger", w: 80px, h: 30px) @wire(headless::Switch::Trigger) as part trigger
         }
         button(key: "previous", label: "Previous")
     }
 }"#;
     let split = r#"split_pane &divider {
-        frame as part first
-        frame as part handle
-        frame as part second
+        frame @wire(headless::SplitPane::First) as part first
+        frame @wire(headless::SplitPane::Handle) as part handle
+        frame @wire(headless::SplitPane::Second) as part second
     }
     if (&power.value == true && &divider.value == 0.5) {
         for group in [0] key group {
@@ -293,6 +293,7 @@ export component Hud() {
 }"#;
     let mut document = UiDocument::new(parse_blueprint(source)?, "Hud")?;
     let environment = SurfaceEnvironment::new(metrics(), 2.0, 2.0).with(|env| {
+        env.hud_scale = 1.75;
         env.keyboard_inset_bottom = 24.0;
         env.pointer_coarse = true;
         env.high_contrast = true;
@@ -663,6 +664,37 @@ fn repeated_atlas_feedback_restores_each_viewport_once() -> Result<(), Blueprint
             inner.tree.kind(id),
             Some(NodeKind::Viewport { texture: None, .. })
         ));
+    }
+    Ok(())
+}
+
+#[test]
+fn private_editor_writeback_is_excluded_from_public_contract_and_snapshot()
+-> Result<(), BlueprintError> {
+    let source = r#"@fret(1)
+extern password: String = "login.password"
+extern name: String = "login.name"
+export component Login() {
+    col {
+        text_input(key: "password", value <=> password, secret: true)
+        text_input(key: "name", value <=> name)
+    }
+}"#;
+    let mut document = UiDocument::new(parse_blueprint(source)?, "Login")?;
+    let path = document.data().find_path("login.password").unwrap();
+    assert_eq!(
+        document.data().privacy(path),
+        Some(fret_data::PathPrivacy::Secret)
+    );
+    assert!(document.data_mut().set_secret_str(path, "private fixture"));
+    document.prepare(metrics(), 1., 0.)?;
+    for doc in [&document, &document.detached()?] {
+        let contract = doc.host_contract();
+        assert!(contract.paths.contains("login.name"));
+        assert!(!contract.paths.contains("login.password"));
+        let path = doc.data().find_path("login.password").unwrap();
+        assert!(doc.data().public_value(path).is_none());
+        assert_eq!(doc.data().secret_str(path), Some("private fixture"));
     }
     Ok(())
 }

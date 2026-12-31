@@ -28,7 +28,12 @@ fn texture_transaction_keeps_the_warm_pass_and_metadata_on_failure() {
     let context = ui_gpu();
     let device = context.device();
     let queue = context.queue();
-    let mut gpu = SurfaceGpu::new(device, context.adapter(), Default::default()).unwrap();
+    let mut gpu = SurfaceGpu::new(
+        &context,
+        crate::overlay::FretBudget::for_adapter(context.adapter()),
+        Default::default(),
+    )
+    .unwrap();
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
     let target = PassTargetKey::new(format)
         .with_sample_count(1, &gpu.renderer)

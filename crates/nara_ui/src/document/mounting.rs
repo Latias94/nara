@@ -44,6 +44,23 @@ impl DocumentState {
     }
 }
 
+// A password field is now an ordinary string channel in the host ABI. Protect
+// its resolved write target before publishing the document to host bindings.
+fn protect_editor_paths(
+    tree: &UiTree,
+    data: &mut DataStore,
+    mount: &fret_data::runtime::MountedBundle,
+) {
+    for node in mount.live_nodes() {
+        if tree.secret_text(node)
+            && let Some(binding) = mount.write_binding(node, "value")
+            && data.privacy(binding.path) == Some(PathPrivacy::Public)
+        {
+            let _ = data.set_privacy(binding.path, PathPrivacy::Secret);
+        }
+    }
+}
+
 impl BundleProgram {
     pub(crate) fn validate_host_bindings(&self) -> Result<(), UiAssetError> {
         if !self.bindings.externs.is_empty() {
@@ -98,14 +115,7 @@ impl BundleProgram {
                 {
                     continue;
                 }
-                let path = data.find_path(external.name).unwrap_or_else(|| {
-                    let path = data.path(external.name);
-                    if external.is_secret() {
-                        let _ = data.set_privacy(path, PathPrivacy::Secret);
-                    }
-                    path
-                });
-                extern_paths.push(path);
+                extern_paths.push(data.path(external.name));
             }
         }
         let actions = self
@@ -194,7 +204,7 @@ impl UiDocument {
 
     /// Mounts a precompiled image with explicit names for host data and actions.
     /// Every supplied name must match its authored host key in the image. Supply the
-    /// bindings the host uses. Secret extern paths take their privacy from the image.
+    /// bindings the host uses. The host controls path privacy in the data store.
     pub fn from_fretb_with_bindings(
         bytes: &[u8],
         template: &str,
@@ -242,6 +252,7 @@ impl UiDocument {
                     .mount(template, &mut state.tree, data, options)
                     .map(Box::new)
             })?;
+        protect_editor_paths(&state.tree, &mut state.data, &mount);
         state
             .controls
             .attach_bundle(&mut state.tree, &mut state.data, &mount)?;
@@ -283,6 +294,7 @@ impl UiDocument {
             template,
             options.with_materials(materials),
         )?);
+        protect_editor_paths(&state.tree, &mut state.data, &mount);
         state
             .controls
             .attach(&mut state.tree, &mut state.data, &mount)?;
@@ -332,7 +344,7 @@ impl UiDocument {
                 layout_revision: 0,
                 prepared_inputs: (0, 0),
                 resources: Arc::clone(&resources),
-                font_containers: Default::default(),
+                installed_faces: Default::default(),
                 registered_fonts: Vec::new(),
                 language: None,
                 input_handler: None,
@@ -363,6 +375,7 @@ impl UiDocument {
         inner
             .controls
             .reload(&mut inner.tree, &mut inner.data, mount, blueprint)?;
+        protect_editor_paths(&inner.tree, &mut inner.data, mount);
         inner.contract_revision = next_contract_revision();
         Ok(())
     }
@@ -392,14 +405,16 @@ impl UiDocument {
         };
         next.select_template(Some(&inner.template))?;
         next.with_options(&mut inner.data, &resources, None, |data, options| {
-            mount.reload(&next.image, &inner.template, &mut inner.tree, data, options)
+            inner.controls.reload_bundle(
+                &mut inner.tree,
+                data,
+                mount,
+                &next.image,
+                &inner.template,
+                options,
+            )
         })?;
-        inner
-            .controls
-            .reconcile_bundle(&mut inner.tree, &mut inner.data, mount);
-        inner
-            .controls
-            .flush_bundle(&mut inner.tree, &mut inner.data, mount)?;
+        protect_editor_paths(&inner.tree, &mut inner.data, mount);
         inner.contract_revision = next_contract_revision();
         *program = next;
         self.replace_resources(resources);
@@ -465,10 +480,7 @@ impl UiDocument {
                         .externs()
                         .unwrap_or_default()
                         .into_iter()
-                        .filter(|e| {
-                            !e.is_secret()
-                                && program.bindings.externs.iter().any(|name| name == e.name)
-                        })
+                        .filter(|e| program.bindings.externs.iter().any(|name| name == e.name))
                         .map(|e| e.name.to_owned()),
                 );
                 contract.actions.extend(
@@ -482,23 +494,28 @@ impl UiDocument {
             }
             #[cfg(any(feature = "fret-source", feature = "fret-authoring"))]
             DocumentMount::Source(mount) => {
+                let module = mount.module().expect("source module");
                 contract.paths.extend(
-                    mount
-                        .module()
+                    module
                         .public_bundle_externs()
                         .unwrap_or_default()
                         .into_iter()
                         .map(|(name, _, _)| name.to_owned()),
                 );
                 contract.actions.extend(
-                    mount
-                        .module()
+                    module
                         .bundle_actions()
                         .into_iter()
                         .filter_map(|a| a.name.map(str::to_owned)),
                 );
             }
         }
+        contract.paths.retain(|name| {
+            self.data()
+                .find_path(name)
+                .and_then(|path| self.data().privacy(path))
+                != Some(PathPrivacy::Secret)
+        });
         contract
     }
 }

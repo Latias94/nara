@@ -8,10 +8,7 @@ use std::num::NonZeroU32;
 fn settings() -> UiTextRenderSettings {
     UiTextRenderSettings {
         distance_field: DistanceFieldMode::Mtsdf,
-        atlas_budget: GlyphAtlasBudget {
-            max_pages: 3,
-            max_bytes: 8 * 1024 * 1024,
-        },
+        atlas_budget: GlyphAtlasBudget::new(3, 8 * 1024 * 1024),
         max_new_glyphs_per_prepare: NonZeroU32::MIN,
         coverage: UiGlyphCoveragePolicy {
             gamma: Some(GammaParams::from_gamma_and_contrast(1.8, 0.2)),
@@ -98,24 +95,163 @@ fn screen_frames(
 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
+fn compact_host_budget_overrides_desktop_adapter_and_live_limits() {
+    use fret_wgpu::RenderBudgetPreset::Compact;
+    use nara_render_core::gpu::{RenderBudgetPreset, RenderMemoryBudget, RuntimeRenderProfile};
+    let context = ui_gpu();
+    let device = context.device();
+    let adapter = context.adapter();
+    let mut world = World::new();
+    let window = Window {
+        resolution: WindowResolution::new(320, 160),
+        ..Default::default()
+    };
+    let mut views = ExtractedViews::default();
+    views.push(ExtractedView {
+        viewport: ViewportRect::from_extent(Extent2d::new(320, 160).unwrap()).unwrap(),
+        ..view(Mat4::IDENTITY)
+    });
+    let packet = build_render_frame_packet_for_source(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        Some(window.id),
+        [&window],
+        &views,
+        None,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    let mut overlay = FretOverlay::new(&Ui::default(), OverlayKind::Screen);
+    overlay.prepare(&world, &packet);
+    let fallback = overlay.render_budget(&context);
+    assert_eq!(
+        fallback.preset,
+        fret_wgpu::RenderBudgetPreset::recommended_for(adapter)
+    );
+    let desktop = RuntimeRenderProfile {
+        contract: Default::default(),
+        budget: RenderBudgetPreset::Desktop,
+    };
+    world.insert_resource(desktop.resolve());
+    overlay.prepare(&world, &packet);
+    let original = overlay.render_budget(&context);
+    assert_eq!(original.preset, fret_wgpu::RenderBudgetPreset::Desktop);
+    let mut gpu = SurfaceGpu::new(&context, original, Default::default()).unwrap();
+    world.insert_resource(RenderMemoryBudget::for_preset(
+        RenderBudgetPreset::CompactTbdr,
+    ));
+    overlay.prepare(&world, &packet);
+    let compact = overlay.render_budget(&context);
+    gpu.sync_renderer(&context, compact, Default::default())
+        .unwrap();
+    assert_eq!(gpu.budget.preset, Compact);
+    assert_eq!(
+        gpu.renderer.private_glyph_atlas_budget(),
+        Compact.private_glyph_atlas_budget()
+    );
+    {
+        let mut memory = world.resource_mut::<RenderMemoryBudget>();
+        memory.max_active_texture_bytes = Some(16_000_000);
+        memory.max_total_ui_atlas_bytes = Some(2 << 20);
+    }
+    overlay.prepare(&world, &packet);
+    let custom = overlay.render_budget(&context);
+    gpu.sync_renderer(&context, custom, Default::default())
+        .unwrap();
+    assert_eq!(custom.preset, Compact);
+    assert_eq!(custom.admission_limits(device).max_offscreen_megapixels, 2);
+    assert_eq!(
+        gpu.renderer.private_glyph_atlas_budget().max_bytes,
+        128 << 10
+    );
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
 fn device_replacement_reapplies_settings_and_retires_completion_wakes() {
     let first = ui_gpu();
     let second = ui_gpu();
-    let mut gpu = SurfaceGpu::new(first.device(), first.adapter(), Default::default()).unwrap();
-    assert_eq!(gpu.renderer.distance_field_mode(), DistanceFieldMode::Sdf);
-    for context in [&first, &second] {
-        gpu.sync_renderer(context.device(), context.adapter(), settings())
+    let mut gpu = SurfaceGpu::new(
+        &first,
+        crate::overlay::FretBudget::for_adapter(first.adapter()),
+        Default::default(),
+    )
+    .unwrap();
+    // The distance mode now belongs to each prepare. Observe the actual glyph bake
+    // on both devices so a stale or omitted PrepareConfig cannot pass this test.
+    let mut doc =
+        UiDocument::from_fretb(include_bytes!("../../fixtures/overlay_text.fretb"), "Hud").unwrap();
+    doc.prepare_for_inspection(320., 160., 1.).unwrap();
+    let mut list = DrawList::new();
+    list.set_font_scope(doc.draw_list().font_scope());
+    list.push_glyph_run(&doc.draw_list().glyphs()[..1], fret_render::Color::WHITE);
+    let check_mode = |gpu: &mut SurfaceGpu, queue: &wgpu::Queue, expected| {
+        let mut state = gpu.renderer.create_pass_state();
+        let admission = RenderAdmission {
+            key: PassTargetKey::new(wgpu::TextureFormat::Rgba8Unorm),
+            budget: gpu.budget,
+            settings: gpu.applied_settings,
+            attachment_size: [320, 160],
+            viewport: [0., 0., 320., 160., 0., 1.],
+            surface: UiSurface::WorldSpace3D {
+                width: 320.,
+                height: 160.,
+                pixels_per_unit: 100.,
+                raster_scale: 1.,
+                model_matrix: Mat4::IDENTITY.to_cols_array_2d(),
+            },
+            metrics: ViewportMetrics::new([320., 160.]),
+            custom_projection: false,
+            stamp: RenderPresentationStamp {
+                source_generation: RenderFrameSourceGeneration::try_acquire().unwrap(),
+                frame_index: 1,
+                submission_id: None,
+            },
+            elapsed: 0.,
+        };
+        let stats = gpu
+            .renderer
+            .prepare_with(
+                &mut state,
+                queue,
+                &list,
+                admission.key,
+                admission.surface,
+                admission.config(doc.fonts()),
+            )
             .unwrap();
+        assert_eq!(gpu.applied_settings.distance_field, expected);
+        assert_eq!(stats.glyph_instances, 1);
+        assert_eq!(stats.atlas_rasterizations, 1);
+        assert_eq!(
+            stats.mtsdf_vector_rasterizations > 0 || stats.mtsdf_edt_fallbacks.total() > 0,
+            expected == DistanceFieldMode::Mtsdf
+        );
+    };
+    check_mode(&mut gpu, first.queue(), DistanceFieldMode::Sdf);
+    for context in [&first, &second] {
+        gpu.sync_renderer(
+            context,
+            crate::overlay::FretBudget::for_adapter(context.adapter()),
+            settings(),
+        )
+        .unwrap();
         assert_eq!(gpu.device, *context.device());
+        assert_eq!(gpu.epoch, context.epoch());
         assert_eq!(gpu.applied_settings, settings());
-        assert_eq!(gpu.renderer.distance_field_mode(), DistanceFieldMode::Mtsdf);
+        check_mode(&mut gpu, context.queue(), DistanceFieldMode::Mtsdf);
     }
     let key = DrawList::new().cache_key();
     let pinned = GlyphAtlasPressure::PinnedByPeer;
     assert!(gpu.wakes.retry(0, 0, key, pinned, Default::default()));
     assert!(!gpu.wakes.retry(0, 0, key, pinned, Default::default()));
-    gpu.sync_renderer(second.device(), second.adapter(), Default::default())
-        .unwrap();
+    gpu.sync_renderer(
+        &second,
+        crate::overlay::FretBudget::for_adapter(second.adapter()),
+        Default::default(),
+    )
+    .unwrap();
     assert!(gpu.wakes.retry(0, 0, key, pinned, Default::default()));
     let hub = second.callbacks();
     hub.set_wake_hook(Some(Arc::new(|| {})));
@@ -292,6 +428,7 @@ fn admission_encodes_linear_world_and_srgb_screen_pixels_and_scales_hdr_white() 
         let key = PassTargetKey::new(format);
         RenderAdmission {
             key,
+            budget: FretBudget::for_adapter(gpu.adapter()),
             settings: UiTextRenderSettings {
                 coverage: UiGlyphCoveragePolicy {
                     hdr_white_scale: 2.,
@@ -379,10 +516,7 @@ fn oversized_clipped_prewarm_does_not_block_visible_text_or_next_frame() {
     let id = ui.mount_overlay(
         UiDocument::from_fretb(include_bytes!("../../fixtures/overlay_text.fretb"), "Hud").unwrap(),
     );
-    let budget = GlyphAtlasBudget {
-        max_pages: 1,
-        max_bytes: 128 * 128,
-    };
+    let budget = GlyphAtlasBudget::new(1, 128 * 128);
     ui.set_text_render_settings(
         id,
         UiTextRenderSettings {
@@ -412,16 +546,23 @@ fn oversized_clipped_prewarm_does_not_block_visible_text_or_next_frame() {
             height: 160.,
             scale_factor: 1.,
         };
-        assert!(matches!(
-            probe.prewarm_glyphs(
+        let progress = probe
+            .prewarm_glyphs(
                 gpu.queue(),
-                doc.draw_list().font_scope(),
-                (surface, Mat4::IDENTITY.to_cols_array_2d()),
-                clipped.iter().copied(),
-                &fret_render::font_resolver(|id| doc.font(id))
-            ),
-            Err(fret_wgpu::RenderError::GlyphAtlasFull)
-        ));
+                fret_wgpu::GlyphPrewarmRequest::new(
+                    doc.draw_list().font_scope(),
+                    (surface, Mat4::IDENTITY.to_cols_array_2d()),
+                    &clipped,
+                    fret_render::GlyphRunSource::Text {
+                        start: 0,
+                        count: clipped.len() as u32,
+                    },
+                ),
+                doc.fonts(),
+            )
+            .unwrap();
+        assert!(progress.deferred > 0);
+        assert_eq!(progress.pressure, GlyphAtlasPressure::BudgetExhausted);
         doc.test_draw_list_mut()
             .push_glyph_run(&clipped, fret_render::Color::WHITE);
     }
@@ -449,10 +590,7 @@ fn quota_one_rejects_an_oversized_reload_before_publishing() {
         .unwrap(),
     );
     let settings = UiTextRenderSettings {
-        atlas_budget: GlyphAtlasBudget {
-            max_pages: 1,
-            max_bytes: 32 * 32,
-        },
+        atlas_budget: GlyphAtlasBudget::new(1, 32 * 32),
         max_new_glyphs_per_prepare: NonZeroU32::MIN,
         ..Default::default()
     };
@@ -467,7 +605,12 @@ fn quota_one_rejects_an_oversized_reload_before_publishing() {
     let mut candidate =
         UiDocument::from_fretb(include_bytes!("../../fixtures/overlay_text.fretb"), "Hud").unwrap();
     candidate.prepare_for_inspection(320., 160., 1.).unwrap();
-    let mut probe = SurfaceGpu::new(gpu.device(), gpu.adapter(), settings).unwrap();
+    let mut probe = SurfaceGpu::new(
+        &gpu,
+        crate::overlay::FretBudget::for_adapter(gpu.adapter()),
+        settings,
+    )
+    .unwrap();
     let mut state = probe.renderer.create_pass_state();
     let stats = probe
         .renderer
@@ -520,13 +663,10 @@ fn quota_one_rejects_an_oversized_reload_before_publishing() {
 fn failed_rasters_stall_until_prepared_peer_pins_are_released() {
     let context = ui_gpu();
     let mut gpu = SurfaceGpu::new(
-        context.device(),
-        context.adapter(),
+        &context,
+        crate::overlay::FretBudget::for_adapter(context.adapter()),
         UiTextRenderSettings {
-            atlas_budget: GlyphAtlasBudget {
-                max_pages: 1,
-                max_bytes: 4 * 1024 * 1024,
-            },
+            atlas_budget: GlyphAtlasBudget::new(1, 4 * 1024 * 1024),
             ..Default::default()
         },
     )
@@ -537,7 +677,7 @@ fn failed_rasters_stall_until_prepared_peer_pins_are_released() {
     let mut list = DrawList::new();
     list.set_font_scope(doc.draw_list().font_scope());
     list.push_glyph_run(&doc.draw_list().glyphs()[..1], fret_render::Color::WHITE);
-    let fonts = fret_render::font_resolver(|id| doc.font(id));
+    let fonts = doc.fonts();
     let world = UiSurface::WorldSpace3D {
         width: 320.,
         height: 160.,
@@ -548,13 +688,15 @@ fn failed_rasters_stall_until_prepared_peer_pins_are_released() {
     let key = PassTargetKey::new(wgpu::TextureFormat::Rgba8Unorm);
     let prepare = |gpu: &mut SurfaceGpu, slot: usize| {
         gpu.renderer
-            .prepare_with_resolver(
+            .prepare_with(
                 &mut gpu.states[slot],
                 context.queue(),
                 &list,
                 key,
                 world,
-                &fonts,
+                fret_wgpu::PrepareConfig::new()
+                    .with_fonts(fonts)
+                    .with_distance_field_mode(gpu.applied_settings.distance_field),
             )
             .unwrap()
     };
@@ -585,8 +727,13 @@ fn failed_rasters_stall_until_prepared_peer_pins_are_released() {
             )
             .unwrap();
     }
-    gpu.renderer
-        .set_distance_field_mode(DistanceFieldMode::Mtsdf);
+    gpu.apply_settings(
+        UiTextRenderSettings {
+            distance_field: DistanceFieldMode::Mtsdf,
+            ..gpu.applied_settings
+        },
+        gpu.budget,
+    );
     for retry in [true, false] {
         let stats = prepare(&mut gpu, 1);
         let pressure = gpu.states[1].glyph_atlas_pressure();
@@ -625,13 +772,18 @@ fn switching_from_fixed_to_quantized_density_resets_the_panel() {
     let gpu = ui_gpu();
     let mut settings = settings();
     settings.world_density = Fixed(1.3);
-    let mut surface = super::super::SurfaceGpu::new(gpu.device(), gpu.adapter(), settings).unwrap();
+    let mut surface = super::super::SurfaceGpu::new(
+        &gpu,
+        crate::overlay::FretBudget::for_adapter(gpu.adapter()),
+        settings,
+    )
+    .unwrap();
     assert_eq!(surface.density.select(settings.world_density, 1.3).0, 1.3);
     settings.world_density = Quantized {
         min: 1.,
         max: 4.,
         hysteresis: 0.25,
     };
-    surface.apply_settings(settings);
+    surface.apply_settings(settings, surface.budget);
     assert_eq!(surface.density.select(settings.world_density, 1.3).0, 1.5);
 }

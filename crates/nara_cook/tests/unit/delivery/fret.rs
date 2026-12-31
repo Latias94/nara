@@ -135,7 +135,7 @@ fn cooked_password_input_binds_the_secret_extern_privately() {
         "nara.fret",
         r#"@fret(1)
 import { PasswordInput } from "@fret_ui/app"
-extern password: Secret<String> = "login.password"
+extern password: String = "login.password"
 export component Login() {
     PasswordInput(value <=> password)
 }"#,
@@ -153,6 +153,7 @@ export component Login() {
     let path = document.data().find_path("login.password").unwrap();
     let secret = UiValue::Str("fixture-password".into());
     assert_eq!(document.data().privacy(path), Some(PathPrivacy::Secret));
+    assert!(!document.host_contract().paths.contains("login.password"));
     assert!(document.data_mut().set(path, secret.clone()));
     document
         .prepare(ViewportMetrics::new([320.0, 120.0]), 1.0, 0.0)

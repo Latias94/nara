@@ -1,9 +1,4 @@
-use std::{
-    collections::HashSet,
-    mem,
-    sync::{Arc, LazyLock, Mutex},
-    time::Duration,
-};
+use std::{collections::HashSet, mem, sync::Arc, time::Duration};
 
 use fret_base::UiSurfaceRuntime;
 use fret_core::{
@@ -17,32 +12,31 @@ use fret_data::{
 };
 use fret_render::{DrawList, FontResolver, FontSource, UiSurface};
 
+use super::UiDocument;
 #[cfg(feature = "wgpu")]
 use super::atlas::{ViewportAtlasRestore, map_atlas_nodes};
-use super::{DocumentMount, UiDocument};
 use crate::{FontFaceId, mounted_asset::UiResources};
 use skrifa::raw::{CollectionRef, FontRef, TableProvider};
 
 pub(super) const FIRA_SANS: &[u8] = include_bytes!("../../assets/FiraSans-Regular.ttf");
 
-fn register_container(
+fn install_face(
     text: &mut TextLayoutCache,
-    seen: &mut HashSet<blake3::Hash>,
+    seen: &mut HashSet<FontFaceId>,
+    id: FontFaceId,
+    index: u32,
     blob: Blob<u8>,
 ) -> bool {
-    let hash = blake3::hash(blob.data());
-    if !seen.insert(hash) {
+    if seen.contains(&id) {
         return false;
     }
-    if CollectionRef::new(blob.data()).is_ok_and(|collection| collection.len() > 1) {
-        // Snapshots and remounts have independent font databases but share this diagnostic.
-        static WARNED: LazyLock<Mutex<HashSet<blake3::Hash>>> = LazyLock::new(Default::default);
-        let first = WARNED.lock().unwrap().insert(hash);
-        if first {
-            tracing::warn!(%hash, "Fret scans all TTC faces until upstream supports single-face registration");
+    match text.register_font_face(blob, index) {
+        Ok(_) => seen.insert(id),
+        Err(error) => {
+            tracing::warn!(?error, index, "Failed to register UI font face");
+            false
         }
     }
-    text.register_font_blob(blob) > 0
 }
 
 // Stable partition keeps resource order within each pitch class. A TTC may mix both.
@@ -68,7 +62,9 @@ fn prioritize_fixed_pitch(text: &mut TextLayoutCache) {
 impl UiDocument {
     /// Registers a validated game font for named and generic family selection.
     pub fn register_font_face(&mut self, font: &crate::FontFace) {
-        self.register_face(font.id(), || Blob::new(font.shared_bytes()));
+        self.register_face(font.id(), font.face_index(), || {
+            Blob::new(font.shared_bytes())
+        });
     }
 
     pub(crate) fn replace_resources(&mut self, resources: Arc<UiResources>) {
@@ -81,17 +77,22 @@ impl UiDocument {
     pub(super) fn install_fonts(&mut self, resources: &UiResources) {
         self.inner.text = TextLayoutCache::new();
         let inner = &mut *self.inner;
-        inner.font_containers.clear();
-        let fonts = std::iter::once(Blob::new(Arc::new(FIRA_SANS)))
+        inner.installed_faces.clear();
+        let builtin = (
+            FontFaceId::for_face(FIRA_SANS, 0),
+            0,
+            Blob::new(Arc::new(FIRA_SANS)),
+        );
+        let fonts = std::iter::once(builtin)
             .chain(
                 resources
                     .fonts
                     .values()
-                    .map(|font| Blob::new(font.shared_bytes())),
+                    .map(|font| (font.id(), font.face_index(), Blob::new(font.shared_bytes()))),
             )
-            .chain(inner.registered_fonts.iter().map(|(_, blob)| blob.clone()));
-        for blob in fonts {
-            register_container(&mut inner.text, &mut inner.font_containers, blob);
+            .chain(inner.registered_fonts.iter().cloned());
+        for (id, index, blob) in fonts {
+            install_face(&mut inner.text, &mut inner.installed_faces, id, index, blob);
         }
         prioritize_fixed_pitch(&mut inner.text);
         self.apply_language_fonts();
@@ -173,22 +174,38 @@ impl UiDocument {
 
     /// Registers a font container for named and generic family selection.
     pub fn register_font(&mut self, font: Blob<u8>) {
-        self.register_face(FontFaceId::for_face(font.data(), 0), || font);
+        let faces = CollectionRef::new(font.data()).map_or(1, |collection| collection.len());
+        for index in 0..faces {
+            self.register_face(FontFaceId::for_face(font.data(), index), index, || {
+                font.clone()
+            });
+        }
     }
 
-    pub(super) fn register_face(&mut self, id: FontFaceId, blob: impl FnOnce() -> Blob<u8>) {
+    pub(super) fn register_face(
+        &mut self,
+        id: FontFaceId,
+        index: u32,
+        blob: impl FnOnce() -> Blob<u8>,
+    ) {
         if self
             .inner
             .registered_fonts
             .iter()
-            .any(|(known, _)| *known == id)
+            .any(|(known, ..)| *known == id)
         {
             return;
         }
         let font = blob();
-        self.inner.registered_fonts.push((id, font.clone()));
+        self.inner.registered_fonts.push((id, index, font.clone()));
         // Keep the explicit registration if a reload later drops the document resource.
-        if register_container(&mut self.inner.text, &mut self.inner.font_containers, font) {
+        if install_face(
+            &mut self.inner.text,
+            &mut self.inner.installed_faces,
+            id,
+            index,
+            font,
+        ) {
             prioritize_fixed_pitch(&mut self.inner.text);
             self.apply_language_fonts();
         }
@@ -342,20 +359,12 @@ impl UiDocument {
         .with_clock(self.inner.clock);
         runtime.advance(Duration::ZERO);
         let mount = self.inner.mount.as_mut().expect("live document mount");
-        match mount {
-            DocumentMount::Bundle { mount, .. } => {
-                runtime.set_frame_metrics(input);
-                runtime.flush_with_bundles([], [&mut **mount], |_, _, _, _| {})?;
-            }
-            #[cfg(any(feature = "fret-source", feature = "fret-authoring"))]
-            DocumentMount::Source(mount) => {
-                if metrics_changed {
-                    runtime.refresh_for_input(input, [&mut **mount])?;
-                } else {
-                    runtime.set_frame_metrics(input);
-                    runtime.flush([&mut **mount])?;
-                }
-            }
+        let mount = mount.mounted_mut();
+        if metrics_changed {
+            runtime.refresh_for_input(input, [&mut *mount])?;
+        } else {
+            runtime.set_frame_metrics(input);
+            runtime.flush([&mut *mount])?;
         }
 
         let mut geometry_dirty = has_dirty_geometry(runtime.frame.tree);
@@ -380,13 +389,7 @@ impl UiDocument {
                     );
                 }
             },
-            |(), runtime| match mount {
-                DocumentMount::Bundle { mount, .. } => {
-                    runtime.flush_with_bundles([], [&mut **mount], |_, _, _, _| {})
-                }
-                #[cfg(any(feature = "fret-source", feature = "fret-authoring"))]
-                DocumentMount::Source(mount) => runtime.flush([&mut **mount]),
-            },
+            |(), runtime| runtime.flush([&mut *mount]),
             |(), _| Ok(None),
         )?;
         #[cfg(feature = "wgpu")]
@@ -480,6 +483,11 @@ impl UiDocument {
     #[cfg(feature = "ui-inspect")]
     pub(crate) fn geometry_unprepared(&self) -> bool {
         self.inner.prepared.is_none() || self.has_pending_geometry_changes()
+    }
+
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn fonts(&self) -> &TextLayoutCache {
+        &self.inner.text
     }
 
     /// Resolves a glyph font ID from this document's draw list.

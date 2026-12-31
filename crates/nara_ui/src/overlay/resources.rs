@@ -11,7 +11,7 @@ use fret_data::{
         material::{MaterialGeneration, MaterialLayoutDigest},
     },
 };
-use fret_render::{AlphaMode, ColorTransfer, MaterialId, TextureId, UiSurface, font_resolver};
+use fret_render::{AlphaMode, ColorTransfer, MaterialId, TextureId, UiSurface};
 use fret_wgpu::{
     ExternalTextureDesc, MaterialDesc, PassTargetKey, TextureSamplerDesc, TextureTransaction,
     UiPassState, WgpuUiRenderer,
@@ -35,6 +35,7 @@ mod browser;
 #[derive(Clone, Copy)]
 pub(super) struct RenderAdmission {
     pub(super) key: PassTargetKey,
+    pub(super) budget: super::FretBudget,
     pub(super) settings: crate::UiTextRenderSettings,
     pub(super) attachment_size: [u32; 2],
     pub(super) viewport: [f32; 6],
@@ -46,6 +47,17 @@ pub(super) struct RenderAdmission {
 }
 
 impl RenderAdmission {
+    pub(super) fn config(
+        self,
+        fonts: &dyn fret_render::FontResolver,
+    ) -> fret_wgpu::PrepareConfig<'_> {
+        fret_wgpu::PrepareConfig::new()
+            .with_fonts(fonts)
+            .with_budget_preset(self.budget.preset)
+            .with_distance_field_mode(self.settings.distance_field)
+            .with_attachment_extent(self.attachment_size)
+    }
+
     pub(super) fn allows_backdrop(self, renderer: &WgpuUiRenderer) -> bool {
         let backdrop = renderer.backdrop_capabilities();
         backdrop.supports_pass(self.key, self.attachment_size, self.viewport)
@@ -437,9 +449,10 @@ impl SurfaceGpu {
             .as_deref()
             .filter(|staged| !staged.pipelines.is_empty())
         {
-            let mut renderer =
-                WgpuUiRenderer::new(context.device, context.adapter).map_err(validation)?;
-            apply_text_render_settings(&mut renderer, admission.settings);
+            let mut renderer = admission
+                .budget
+                .create_renderer(context.device, context.adapter)?;
+            apply_text_render_settings(&mut renderer, admission.settings, admission.budget);
             let pipelines = validate_custom_pipeline(context.device, || {
                 staged.create_pipelines(context.device, renderer.material_layout())
             })?;
@@ -459,7 +472,8 @@ impl SurfaceGpu {
         if let Some(staged) = staged
             && let Some(renderer) = &mut staged.renderer
         {
-            apply_text_render_settings(renderer, admission.settings);
+            renderer.set_gpu_admission_limits(admission.budget.admission_limits(context.device));
+            apply_text_render_settings(renderer, admission.settings, admission.budget);
             for (name, id) in register_pipelines(renderer, &staged.pipelines) {
                 publish_material(candidate.data_mut(), name, id)?;
             }
@@ -510,7 +524,7 @@ impl SurfaceGpu {
         #[cfg(target_family = "wasm")]
         if let Some(mut renderer) = staged.renderer.take() {
             // Settings may have changed while browser validation was pending.
-            apply_text_render_settings(&mut renderer, self.applied_settings);
+            apply_text_render_settings(&mut renderer, self.applied_settings, self.budget);
 
             patch_document(document)?;
             self.resources.frames.clear();
@@ -635,8 +649,7 @@ impl RenderResources {
         }
         #[cfg(target_family = "wasm")]
         {
-            let pending =
-                browser::PendingResources::new(staged, renderer, context, admission.settings)?;
+            let pending = browser::PendingResources::new(staged, renderer, context, admission)?;
             self.poll_validation(context, pending, current)
         }
     }
@@ -703,17 +716,6 @@ impl StagedMaterial {
     }
 }
 
-struct ValidationQuota<'a> {
-    renderer: &'a mut WgpuUiRenderer,
-    restore: std::num::NonZeroU32,
-}
-
-impl Drop for ValidationQuota<'_> {
-    fn drop(&mut self) {
-        self.renderer.set_max_new_glyphs_per_frame(self.restore);
-    }
-}
-
 fn validate_prepared(
     renderer: &mut WgpuUiRenderer,
     queue: &wgpu::Queue,
@@ -723,13 +725,11 @@ fn validate_prepared(
     previous: u32,
 ) -> Result<(), WgpuRenderError> {
     use fret_wgpu::GlyphAtlasPressure;
-    let guard = ValidationQuota {
+    let guard = super::glyphs::GlyphQuota::override_for(
         renderer,
-        restore: admission.settings.max_new_glyphs_per_prepare,
-    };
-    guard
-        .renderer
-        .set_max_new_glyphs_per_frame(std::num::NonZeroU32::MAX);
+        admission.settings,
+        std::num::NonZeroU32::MAX,
+    );
     let mut transaction = guard.renderer.texture_transaction();
     if let Some(textures) = textures {
         textures.stage(&mut transaction, previous)?;
@@ -756,15 +756,18 @@ fn validate_prepared(
         deferred.without_text(list)
     };
     transaction
-        .prepare_with_resolver(
+        .prepare_with(
             &mut state,
             queue,
             list,
             admission.key,
             admission.surface,
-            &font_resolver(|id| candidate.font(id)),
+            admission.config(candidate.fonts()),
         )
         .map_err(validation)?;
+    if state.has_budget_dropped_glyphs() {
+        return Err(validation("Fret reload exceeded glyph atlas budget"));
+    }
     match state.glyph_atlas_pressure() {
         GlyphAtlasPressure::None => Ok(()),
         GlyphAtlasPressure::WorkQuota => {
@@ -773,6 +776,7 @@ fn validate_prepared(
         GlyphAtlasPressure::AwaitingSubmit | GlyphAtlasPressure::PinnedByPeer => {
             Err(WgpuRenderError::TargetsBusy)
         }
+        _ => Err(validation("Fret reload exceeded glyph atlas budget")),
     }
 }
 

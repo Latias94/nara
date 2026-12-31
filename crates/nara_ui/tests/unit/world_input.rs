@@ -1004,9 +1004,9 @@ extern level: Number?
 export component Hud() {
     col(w: 100px, h: 100px, align: .stretch) {
         slider(key: "level-slider", w: 100px, h: 100px, min: 0, max: 100, step: 1, value <=> level) {
-            row(key: "level-track", w: 100px, h: 100px) as part track {
-                frame as part fill
-                frame(w: 10px, h: 10px) as part thumb
+            row(key: "level-track", w: 100px, h: 100px) @wire(headless::Slider::Track) as part track {
+                frame @wire(headless::Slider::Fill) as part fill
+                frame(w: 10px, h: 10px) @wire(headless::Slider::Thumb) as part thumb
             }
         }
     }
@@ -1618,7 +1618,7 @@ action modal_ok() = "modal-ok"
 
 export component Hud() {
     dialog(default_open: true, w: 100px, h: 100px) {
-        row(w: 100px, h: 100px) as part content {
+        row(w: 100px, h: 100px) @wire(headless::Dialog::Content) as part content {
             button(key: "confirm", w: 100px, h: 100px, label: "Modal") {
                 on click => emit modal_ok()
             }
@@ -1808,7 +1808,7 @@ action modal_ok() = "modal-ok"
 
 export component Hud() {
     dialog(default_open: true, w: 100px, h: 100px) {
-        row(w: 100px, h: 100px) as part content {
+        row(w: 100px, h: 100px) @wire(headless::Dialog::Content) as part content {
             button(key: "confirm", w: 100px, h: 100px, label: "Modal") {
                 on click => emit modal_ok()
             }

@@ -232,7 +232,12 @@ fn begin_frame_evicts_unmounted_or_reassigned_world_panel_gpu_state() {
     for id in [unmounted, reassigned, retained] {
         overlay.gpu.insert(
             id,
-            SurfaceGpu::new(gpu.device(), gpu.adapter(), Default::default()).unwrap(),
+            SurfaceGpu::new(
+                &gpu,
+                crate::overlay::FretBudget::for_adapter(gpu.adapter()),
+                Default::default(),
+            )
+            .unwrap(),
         );
     }
     ui.unmount(unmounted).unwrap();
@@ -253,7 +258,12 @@ fn begin_frame_evicts_unmounted_or_reassigned_world_panel_gpu_state() {
 #[ignore = "requires a native WGPU adapter"]
 fn shrunk_view_count_releases_unused_pass_states() {
     let context = ui_gpu();
-    let mut gpu = SurfaceGpu::new(context.device(), context.adapter(), Default::default()).unwrap();
+    let mut gpu = SurfaceGpu::new(
+        &context,
+        crate::overlay::FretBudget::for_adapter(context.adapter()),
+        Default::default(),
+    )
+    .unwrap();
     let window = RenderTarget::Window(WindowId::PRIMARY);
     let mask = RenderTarget::Image(RenderImage2d::allocate_handle().unwrap());
     gpu.states

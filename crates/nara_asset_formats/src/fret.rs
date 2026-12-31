@@ -50,8 +50,8 @@ pub struct FretAssetLink {
 
 /// Host names and record field order supplied to a precompiled Fret image.
 ///
-/// Extern privacy comes from the image's host ABI. A `Secret<T>` extern binds
-/// to a private store path and is omitted from public observations and snapshots.
+/// The host controls path privacy in the data store. Private paths are excluded
+/// from public observations and snapshots.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct FretHostBindings {
     pub externs: Vec<String>,

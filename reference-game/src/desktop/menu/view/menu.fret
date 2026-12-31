@@ -415,7 +415,7 @@ skin CallsignSkin {
     when .focused { border_color: $Palette.accent }
 }
 
-export component Volume(inout! gain: Number, preview: Number?, label: String, track_key: String, thumb_key: String) {
+export component Volume(inout gain: Number, preview: Number?, label: String, track_key: String, thumb_key: String) {
     row(skin: [RowSkin, SettingRowSkin]) {
         text(label, skin: [TextSkin, SettingLabelSkin])
         slider(
@@ -426,26 +426,26 @@ export component Volume(inout! gain: Number, preview: Number?, label: String, tr
             step: 0.05,
             value <=> gain,
         ) {
-            stack(skin: VolumeTrackSkin) as part track {
+            stack(skin: VolumeTrackSkin) @wire(headless::Slider::Track) as part track {
                 on pointer_down => emit menu_confirm()
-                frame(skin: VolumeFillSkin) as part fill
-                frame(skin: VolumeThumbSkin, key: thumb_key, aria_label: label) as part thumb
+                frame(skin: VolumeFillSkin) @wire(headless::Slider::Fill) as part fill
+                frame(skin: VolumeThumbSkin, key: thumb_key, aria_label: label) @wire(headless::Slider::Thumb) as part thumb
             }
         }
         text(f"{((preview ?? gain) ?? 0) * 100:.0}%", skin: [TextSkin, VolumeReadoutSkin])
     }
 }
 
-export component SettingSwitch(inout! checked: Bool, caption: String, control_key: String) {
+export component SettingSwitch(inout checked: Bool, caption: String, control_key: String) {
     switch(w: 100%, enter_activates: true, value <=> checked) {
         row(
             skin: [ControlSkin, ToggleSkin],
             key: control_key,
             cursor: .pointer,
             aria_label: caption,
-        ) as part trigger {
+        ) @wire(headless::Switch::Trigger) as part trigger {
             on click => emit menu_confirm()
-            frame(skin: ToggleMarkSkin, bg: checked == true ? $Palette.accent : $Palette.control) as part track
+            frame(skin: ToggleMarkSkin, bg: checked == true ? $Palette.accent : $Palette.control) @wire(headless::Switch::Track) as part track
             text(caption, skin: TextSkin)
         }
     }
@@ -504,7 +504,7 @@ export component Title() {
                                 key: "picker-previous",
                                 aria_label: "Sector 1",
                                 item_key: 0,
-                            ) as part option {
+                            ) @wire(headless::Listbox::Option) as part option {
                                 on click => emit menu_confirm()
                                 text("<", skin: [TextSkin, PickerArrowLabelSkin])
                             }
@@ -518,7 +518,7 @@ export component Title() {
                                 aria_label: "Sector 2",
                                 item_key: 1,
                                 disabled: menu_unlocked != true,
-                            ) as part option {
+                            ) @wire(headless::Listbox::Option) as part option {
                                 on click => emit menu_confirm()
                                 text(">", skin: [TextSkin, PickerArrowLabelSkin])
                             }
@@ -693,7 +693,7 @@ export component Settings() {
                                             key: "picker-previous",
                                             aria_label: "Windowed",
                                             item_key: 0,
-                                        ) as part option {
+                                        ) @wire(headless::Listbox::Option) as part option {
                                             on click => emit menu_confirm()
                                             text("<", skin: [TextSkin, PickerArrowLabelSkin])
                                         }
@@ -706,7 +706,7 @@ export component Settings() {
                                             key: "picker-next",
                                             aria_label: "Borderless",
                                             item_key: 1,
-                                        ) as part option {
+                                        ) @wire(headless::Listbox::Option) as part option {
                                             on click => emit menu_confirm()
                                             text(">", skin: [TextSkin, PickerArrowLabelSkin])
                                         }

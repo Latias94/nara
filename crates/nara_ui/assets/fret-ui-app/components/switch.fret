@@ -6,7 +6,7 @@ import { AppDensityTokens } from "../themes/comfortable.fret"
 import { AppTextSkin, FocusSkin } from "./button.fret"
 
 export component Switch(
-    inout checked: Bool = false,
+    inout checked: Bool = state(false),
     label: String = "Auto-save",
     aria_invalid: Bool = false,
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
@@ -25,7 +25,7 @@ export component Switch(
         value <=>? checked,
         a11y_label: label,
         aria_invalid: aria_invalid,
-    ) as export part trigger: Skin<Paint, Typography> {
+    ) @wire(headless::Switch::Trigger) as export part trigger: Skin<Paint, Typography> {
         when .hover && !.disabled { bg: $AppTokens.surface.hover }
         when .pressed && !.disabled { bg: $AppTokens.surface.pressed }
         when aria_invalid || .invalid { border_color: $AppTokens.status.danger }
@@ -44,7 +44,7 @@ export component Switch(
             border: { width: 1px, color: $AppTokens.border.strong },
             a11y: .decorative,
             hit: .none,
-        ) as export part track: Skin<Paint> @visual_from(&trigger, .checked) {
+        ) @wire(headless::Switch::Track) as export part track: Skin<Paint> @visual_from(&trigger, .checked) {
             when .checked {
                 bg: $AppTokens.accent.selection;
                 border_color: $AppTokens.accent.selection
@@ -59,7 +59,7 @@ export component Switch(
                 a11y: .decorative,
                 hit: .none,
             )
-                as export part thumb: Skin<Paint>
+                @wire(headless::Switch::Thumb) as export part thumb: Skin<Paint>
                 @visual_from(&trigger, .checked)
                 @transition(prop: .x, duration: 120ms, curve: .ease_out) {
                 when .checked { bg: $AppTokens.text.on_selection; transform: { x: 14px } }

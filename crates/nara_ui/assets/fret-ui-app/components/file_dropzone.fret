@@ -17,6 +17,7 @@ export component FileDropzone(
     ...root: Props<Layout, Paint, Typography, Motion, A11y>,
 ) {
     event browse()
+    let drop_types: List<String> = disabled ? [] : ["external-files"]
     col(w: 100%, gap: $AppTokens.space.sm, skin: AppTextSkin, ...root, disabled: disabled)
         as export part root: Skin<Paint> {
         col(
@@ -30,7 +31,7 @@ export component FileDropzone(
             border: { width: 1px, color: $AppTokens.border.default },
             border_style: .dashed,
             skin: FocusSkin,
-            drop_kinds: disabled ? null : "external-files",
+            drop_kinds: drop_types,
             aria_invalid: invalid || error != "",
             a11y_label: label,
         ) as export part target: Skin<Paint> {

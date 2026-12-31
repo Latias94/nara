@@ -35,14 +35,15 @@ impl PendingResources {
         mut staged: StagedResources,
         renderer: &WgpuUiRenderer,
         context: &RenderPassContext<'_>,
-        settings: crate::UiTextRenderSettings,
+        admission: RenderAdmission,
     ) -> Result<Self, WgpuRenderError> {
         // The async transaction borrows its renderer across WebGPU validation. Keep the live
         // renderer and its pass states available while validation owns a candidate renderer.
         if staged.textures.is_some() {
-            let mut candidate =
-                WgpuUiRenderer::new(context.device, context.adapter).map_err(validation)?;
-            apply_text_render_settings(&mut candidate, settings);
+            let mut candidate = admission
+                .budget
+                .create_renderer(context.device, context.adapter)?;
+            apply_text_render_settings(&mut candidate, admission.settings, admission.budget);
             staged.renderer = Some(candidate);
         }
         let snapshot = Arc::clone(&staged.snapshot);

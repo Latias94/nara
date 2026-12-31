@@ -15,7 +15,7 @@ pub(super) fn open_spatial_tab(ws: &mut Workspace) -> nara_core::DocumentId {
 
 pub(super) fn scene_pane() -> (
     fret_host::session::HostedSurface,
-    fret_data::patch::MountedBlueprint,
+    fret_data::runtime::MountedBundle,
     NodeId,
 ) {
     use nara_editor::{

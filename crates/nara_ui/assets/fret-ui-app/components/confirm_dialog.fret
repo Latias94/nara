@@ -12,7 +12,7 @@ import {
 
 /// Confirmation of irreversible actions. The controller owns focus and dismissal.
 export component ConfirmDialog(
-    inout open: Bool = false,
+    inout open: Bool = state(false),
     title: String = "Confirm action",
     description: String = "",
     impact: String = "",
@@ -52,7 +52,7 @@ export component ConfirmDialog(
             w: .fit,
             display: attached ? .contents : .auto,
             a11y_label: trigger_label,
-        ) as export part trigger: Skin<Paint, Typography> {
+        ) @wire(headless::AlertDialog::Trigger) as export part trigger: Skin<Paint, Typography> {
             on click => {
                 if !open {
                     emit self::open()
@@ -73,7 +73,7 @@ export component ConfirmDialog(
             anchor: .center,
             labelled_by: &confirm_title,
             described_by: &confirm_description,
-        ) as export part content: Skin<Paint, Typography> {
+        ) @wire(headless::AlertDialog::Content) as export part content: Skin<Paint, Typography> {
             on dismiss => emit self::cancel()
             text &confirm_title(
                 title,
@@ -119,7 +119,7 @@ export component ConfirmDialog(
                         key: "confirm_dialog_cancel",
                         skin: [ButtonSkin(variant: .Outline), ButtonSizeSkin],
                         a11y_label: cancel_label,
-                    ) as export part safe_action: Skin<Paint, Typography> {
+                    ) @wire(headless::AlertDialog::SafeAction) as export part safe_action: Skin<Paint, Typography> {
                         on click => {
                             if request_cancel {
                                 emit self::cancel()
@@ -141,7 +141,7 @@ export component ConfirmDialog(
 }
 
 export component AlertDialog(
-    inout open: Bool = false,
+    inout open: Bool = state(false),
     title: String = "Confirm action",
     description: String = "",
     trigger_label: String = "Open confirmation",
