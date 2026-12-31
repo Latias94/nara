@@ -29,7 +29,7 @@ mod checkpoint;
 pub use checkpoint::PhysicsCheckpoint2d;
 
 mod dirty;
-pub(crate) use dirty::Membership;
+pub(crate) use dirty::{Membership, refresh_membership};
 
 #[cfg(feature = "rapier")]
 mod events;
@@ -37,20 +37,26 @@ mod events;
 pub(crate) use events::RapierEvents;
 
 mod stepping;
+#[cfg(feature = "rapier")]
+pub(crate) use stepping::BackendStepScratch;
 #[cfg(feature = "baryx")]
-pub(crate) use stepping::StepQueries;
+pub(crate) use stepping::{DisabledBodies, DropThroughs};
 pub(crate) use stepping::{
-    DisabledBodies, DropThroughs, registration_order, step_physics, write_back_dynamic_state,
+    StepQueries, registration_order, should_park, step_physics, write_back_dynamic_state,
 };
 
 mod interpolation;
+#[cfg(any(test, feature = "baryx"))]
+pub(crate) use interpolation::BodyPoseMut;
+#[cfg(feature = "baryx")]
+pub(crate) use interpolation::InterpolationSet;
 pub(crate) use interpolation::{
-    PreviousPhysicsPose2d, interpolate_physics_transforms, restore_physics_transforms,
-    same_planar_pose, same_rotation,
+    InterpolatedBody, PreviousPhysicsPose2d, interpolate_physics_transforms,
+    restore_physics_transforms, same_planar_pose, same_rotation,
 };
 
 mod origin;
-pub(crate) use origin::{RebaseInputs, rebase_physics};
+pub(crate) use origin::{RebaseContext, RebaseInputs, rebase_physics};
 
 use nara_physics::GRAVITY_METERS_PER_SECOND_SQUARED;
 
@@ -94,6 +100,46 @@ pub(crate) struct WorldConfigWatch {
     pub(crate) active: Option<Physics2dConfig>,
     pub(crate) warned_replacement: bool,
     pub(crate) warned_scale: bool,
+}
+
+impl WorldConfigWatch {
+    pub(crate) fn resolve(
+        &mut self,
+        identity: &std::sync::Arc<()>,
+        configured: bool,
+        pixels_per_meter: f32,
+        config: Physics2dConfig,
+    ) -> Option<Physics2dConfig> {
+        let same_world = std::ptr::eq(self.world.as_ptr(), std::sync::Arc::as_ptr(identity));
+        if configured {
+            self.active =
+                Some(Physics2dConfig::with_pixels_per_meter(pixels_per_meter).unwrap_or_default());
+        } else if same_world {
+            self.active = None;
+        }
+        let running = self.active.is_some();
+        let active = *self.active.get_or_insert(config);
+        if active != config && !self.warned_scale {
+            self.warned_scale = true;
+            warn_config(
+                "physics2d.scale-changed",
+                "Ignored a 2D physics scale change after simulation started",
+            );
+        }
+        if !configured || !same_world {
+            if running && !same_world && !self.warned_replacement {
+                self.warned_replacement = true;
+                warn_config(
+                    "physics2d.world-replaced",
+                    "The 2D physics world was replaced after simulation started; live solver state was lost",
+                );
+            }
+            self.world = std::sync::Arc::downgrade(identity);
+            Some(active)
+        } else {
+            None
+        }
+    }
 }
 
 pub(crate) fn configure_world(
@@ -624,6 +670,44 @@ impl RejectionWarnings {
     pub(crate) fn report(&mut self, entity: Entity, kind: &str, error: PhysicsError2d) {
         if self.0.insert(entity) {
             warn_rejection(entity, kind, error);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) const TEST_BACKENDS: &[PhysicsBackend] = &[
+    #[cfg(feature = "rapier")]
+    PhysicsBackend::Rapier,
+    #[cfg(feature = "baryx")]
+    PhysicsBackend::Baryx,
+];
+#[cfg(test)]
+impl PhysicsWorld2d {
+    fn test_body(&mut self, e: Entity) -> (bool, BodyPoseMut<'_>) {
+        match &mut self.inner {
+            #[cfg(feature = "rapier")]
+            WorldInner2d::Rapier(w) => {
+                let b = w.bodies.get_mut(&e).unwrap();
+                (b.parked, b.interpolation())
+            }
+            #[cfg(feature = "baryx")]
+            WorldInner2d::Baryx(w) => w.test_body(e),
+        }
+    }
+    fn test_counts(&self) -> (usize, usize, usize) {
+        match &self.inner {
+            #[cfg(feature = "rapier")]
+            WorldInner2d::Rapier(w) => (
+                w.synced_last_tick,
+                w.writeback_candidates_last_tick,
+                w.written_back_last_tick,
+            ),
+            #[cfg(feature = "baryx")]
+            WorldInner2d::Baryx(w) => (
+                w.synced_last_tick,
+                w.writeback_candidates_last_tick,
+                w.written_back_last_tick,
+            ),
         }
     }
 }

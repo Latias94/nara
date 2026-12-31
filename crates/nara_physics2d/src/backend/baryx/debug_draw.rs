@@ -1,4 +1,5 @@
 use super::*;
+use crate::debug_draw::{draw_box, draw_capsule, outline};
 
 impl BaryxWorld2d {
     pub(crate) fn draw_debug(
@@ -34,9 +35,7 @@ impl BaryxWorld2d {
                     .q
                     .rotate(to_bx_vec2(joint.spec.second_frame.translation * inv_ppm)),
             ) * ppm;
-            draw.line(pa, from, config.joint_color);
-            draw.line(from, to, config.joint_color);
-            draw.line(to, pb, config.joint_color);
+            draw.polyline([pa, from, to, pb], config.joint_color);
         }
 
         for entity in self.body_entities() {
@@ -114,81 +113,19 @@ fn draw_bx_shape_2d(
     ppm: f32,
     color: nara_core::Color,
 ) {
-    const CIRCLE_SEGMENTS: usize = 24;
-    const CAP_SEGMENTS: usize = CIRCLE_SEGMENTS / 2;
-
     let world_pt = |local: BxVec2| from_bx_vec2(pose.p + pose.q.rotate(local)) * ppm;
-    fn draw_loop(
-        draw: &mut nara_render_frame::DebugDraw2d,
-        world_pt: impl Fn(BxVec2) -> Vec2,
-        color: nara_core::Color,
-        mut pts: impl Iterator<Item = BxVec2>,
-    ) {
-        let Some(first) = pts.next() else {
-            return;
-        };
-        let first = world_pt(first);
-        let mut prev = first;
-        for pt in pts {
-            if draw.remaining_lines() == 0 {
-                return;
-            }
-            let next = world_pt(pt);
-            draw.line(prev, next, color);
-            prev = next;
-        }
-        if draw.remaining_lines() > 0 {
-            draw.line(prev, first, color);
-        }
-    }
-
+    let project = |local| world_pt(to_bx_vec2(local));
     match shape {
-        Shape2d::Box(b) => {
-            let hx = b.half_extents.x;
-            let hy = b.half_extents.y;
-            draw.box_outline(
-                [
-                    world_pt(BxVec2::new(-hx, -hy)),
-                    world_pt(BxVec2::new(hx, -hy)),
-                    world_pt(BxVec2::new(hx, hy)),
-                    world_pt(BxVec2::new(-hx, hy)),
-                ],
-                color,
-            );
-        }
-        Shape2d::Circle(c) => {
-            let center = c.center;
-            let r = c.radius;
-            draw_loop(
-                draw,
-                world_pt,
-                color,
-                (0..CIRCLE_SEGMENTS).map(move |i| {
-                    let (sin, cos) = (TAU * i as f32 / CIRCLE_SEGMENTS as f32).sin_cos();
-                    BxVec2::new(center.x + cos * r, center.y + sin * r)
-                }),
-            );
-        }
-        Shape2d::Capsule(c) => {
-            let axis = c.b - c.a;
-            let len = axis.length();
-            let dir = if len > 1.0e-6 {
-                axis * (1.0 / len)
-            } else {
-                BxVec2::new(0.0, 1.0)
-            };
-            let perp = BxVec2::new(dir.y, -dir.x);
-            let r = c.radius;
-            let cap_b = (0..=CAP_SEGMENTS).map(move |i| {
-                let (sin, cos) = (PI * i as f32 / CAP_SEGMENTS as f32).sin_cos();
-                c.b + perp * (cos * r) + dir * (sin * r)
-            });
-            let cap_a = (0..=CAP_SEGMENTS).map(move |i| {
-                let (sin, cos) = (PI * i as f32 / CAP_SEGMENTS as f32).sin_cos();
-                c.a - perp * (cos * r) - dir * (sin * r)
-            });
-            draw_loop(draw, world_pt, color, cap_b.chain(cap_a));
-        }
+        Shape2d::Box(b) => draw_box(draw, from_bx_vec2(b.half_extents), project, color),
+        Shape2d::Circle(c) => draw.circle(world_pt(c.center), c.radius * ppm, color),
+        Shape2d::Capsule(c) => draw_capsule(
+            draw,
+            from_bx_vec2(c.a),
+            from_bx_vec2(c.b),
+            c.radius,
+            project,
+            color,
+        ),
         Shape2d::Segment(s) => {
             draw.line(world_pt(s.a), world_pt(s.b), color);
         }
@@ -197,7 +134,11 @@ fn draw_bx_shape_2d(
         }
         Shape2d::Polygon(p) => {
             let count = (p.count as usize).min(p.vertices.len());
-            draw_loop(draw, world_pt, color, p.vertices[..count].iter().copied());
+            outline(
+                draw,
+                p.vertices[..count].iter().copied().map(world_pt),
+                color,
+            );
         }
         Shape2d::Scaled(s) => {
             draw_bx_shape_2d(draw, pose, s.shape(), ppm, color);

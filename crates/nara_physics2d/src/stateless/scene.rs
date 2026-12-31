@@ -274,6 +274,8 @@ impl StaticCollisionScene {
         desired: Vec2,
         delta: Duration,
     ) -> Result<CharacterMovement, CollisionError> {
+        #[cfg(not(feature = "rapier"))]
+        let _ = delta;
         match &self.inner {
             #[cfg(feature = "rapier")]
             StaticSceneInner2d::Rapier(scene) => {
@@ -281,10 +283,6 @@ impl StaticCollisionScene {
             }
             #[cfg(feature = "baryx")]
             StaticSceneInner2d::Baryx(scene) => {
-                let seconds = delta.as_secs_f32();
-                if !desired.is_finite() || !seconds.is_finite() {
-                    return Err(CollisionError::InvalidMovement);
-                }
                 let bx_shape = character.shape_inner().baryx_shape()?;
                 scene.move_top_down(bx_shape, character.margin(), pose, desired)
             }
@@ -374,7 +372,7 @@ impl RapierStaticScene2d {
                     include(self.ids[handle]) && (0.0..=max_distance).contains(&hit.time_of_impact)
                 })
                 .try_fold(None, |nearest, (handle, collider, hit)| {
-                    let hit = self.ray_hit(handle, collider, &ray, hit)?;
+                    let hit = self.ray_hit(handle, collider, &ray, hit, solid)?;
                     Ok(Some(
                         nearest
                             .filter(|prior| !StaticRayHit::compare(prior, &hit).is_gt())
@@ -397,7 +395,7 @@ impl RapierStaticScene2d {
             query
                 .intersect_ray(ray, max_toi, false)
                 .filter(|(_, _, hit)| (0.0..=max_distance).contains(&hit.time_of_impact))
-                .map(|(handle, collider, hit)| self.ray_hit(handle, collider, &ray, hit))
+                .map(|(handle, collider, hit)| self.ray_hit(handle, collider, &ray, hit, false))
                 .collect::<Result<Vec<_>, _>>()
         })?;
         hits.sort_unstable_by(StaticRayHit::compare);
@@ -478,9 +476,6 @@ impl RapierStaticScene2d {
     ) -> Result<CharacterMovement, CollisionError> {
         let pose = pose.native().map_err(|_| CollisionError::InvalidPose)?;
         let seconds = delta.as_secs_f32();
-        if !desired.is_finite() || !seconds.is_finite() {
-            return Err(CollisionError::InvalidMovement);
-        }
         let queries = self.queries(QueryFilter::default().exclude_sensors());
         Ok(crate::character::sweep_character(
             character.rapier_controller(),
@@ -499,10 +494,12 @@ impl RapierStaticScene2d {
         collider: &Collider,
         ray: &Ray,
         hit: RayIntersection,
+        solid: bool,
     ) -> Result<StaticRayHit<Vec2>, CollisionError> {
         let id = self.ids[&handle];
         let point = ray.point_at(hit.time_of_impact);
         let normal = surface_normal(collider, ray, hit)
+            .or_else(|| (solid && hit.time_of_impact == 0.0).then_some(-ray.dir))
             .filter(|_| point.is_finite())
             .ok_or(CollisionError::InvalidRayHit(id))?;
         Ok(StaticRayHit {
@@ -581,17 +578,15 @@ fn shape_contact(
         };
     };
     contact.transform_by_mut(collider.position(), pose);
-    if !contact.dist.is_finite() || !contact.point1.is_finite() || !contact.point2.is_finite() {
-        return Err(());
-    }
-    let normal = contact.normal1.try_normalize().ok_or(())?;
-    Ok(Some(StaticShapeContact::new(
+    super::checked_contact(
         id,
         scene_vector(contact.point1),
         scene_vector(contact.point2),
-        scene_vector(normal),
+        scene_vector(contact.normal1),
         contact.dist,
-    )))
+    )
+    .map(Some)
+    .ok_or(())
 }
 
 #[cfg(feature = "rapier")]

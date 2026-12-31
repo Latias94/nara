@@ -18,6 +18,7 @@ pub(super) fn encode_contact_points(pts: &mut [CanonicalContactPoint2d], out: &m
         (
             p.0.map(nara_physics::canon_f32_bits),
             p.1.map(nara_physics::canon_f32_bits),
+            p.2.map(nara_physics::canon_f32_bits),
             p.3,
         )
     });
@@ -178,9 +179,13 @@ impl BaryxWorld2d {
         out.flag(self.state.custom_gravity);
 
         nara_physics::encode_pending_pushes(&self.state.pending_pushes, out, |v| v.to_array());
-        nara_physics::encode_contact_transitions(&self.state.pending_rebase_contacts, out, |v| {
-            v.to_array()
-        });
+        let transitions: Vec<_> = self
+            .state
+            .pending_rebase_contacts
+            .iter()
+            .map(|&(pair, phase)| (pair.ordered_by(|e| out.order(e)), phase))
+            .collect();
+        nara_physics::encode_contact_transitions(&transitions, out, |v| v.to_array());
         nara_physics::encode_active_contacts(&self.state.active_contacts, out, |v| v.to_array());
         // Active shape-pair refcount state mapped to canonical (entity_order, part_index) pairs.
         let mut shape_key_map: HashMap<ShapeKey2d, (u64, u32)> = HashMap::new();
@@ -294,7 +299,7 @@ impl BaryxWorld2d {
 
         // Physics area overlaps and applied overrides.
         self.state.areas.overlaps.encode_tracked(out);
-        let mut area_applied: Vec<(u64, (f32, f32, f32, Vec2))> = self
+        let mut area_applied: Vec<_> = self
             .state
             .areas
             .applied
@@ -306,9 +311,12 @@ impl BaryxWorld2d {
             .collect();
         area_applied.sort_unstable_by_key(|&(oe, _)| oe);
         out.len_prefix(area_applied.len());
-        for (oe, (scale, lin, ang, force)) in area_applied {
+        for (oe, applied) in area_applied {
             out.u64(oe);
-            out.floats([scale, lin, ang, force.x, force.y]);
+            out.f32(applied.effect.gravity_scale);
+            out.floats(applied.effect.damping);
+            out.floats(applied.effect.extra_force.to_array());
+            out.f32(applied.resting);
         }
     }
 

@@ -5,13 +5,16 @@ use nara_physics::PhysicsBodySample;
 
 impl JointMotor2d {
     pub(crate) fn encode_motor(&self, out: &mut FixedBytes<'_>) {
-        out.floats([
+        out.floats(self.values());
+    }
+    fn values(&self) -> [f32; 5] {
+        [
             self.target_pos,
             self.target_vel,
             self.stiffness,
             self.damping,
             self.max_force,
-        ]);
+        ]
     }
 }
 
@@ -19,7 +22,7 @@ impl nara_app::FixedCheckpoint for JointMotor2d {
     const KEY: &'static str = "nara.joint-motor-2d.v1";
 
     fn same_fixed_state(&self, saved: &Self) -> bool {
-        self == saved
+        self.values().map(f32::to_bits) == saved.values().map(f32::to_bits)
     }
 
     fn encode(&self, _: &nara_ecs::World, _: Entity, out: &mut FixedBytes<'_>) {
@@ -291,7 +294,7 @@ impl PhysicsWorld2d {
     }
 }
 
-#[cfg(all(test, feature = "rapier"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Physics2dPlugin, Physics2dSet};
@@ -300,12 +303,27 @@ mod tests {
     use nara_ecs::{Commands, Component, Disabled, IntoScheduleConfigs};
     use std::time::Duration;
 
+    #[test]
+    fn motor_checkpoint_compares_nan_payloads_by_bits() {
+        use nara_app::FixedCheckpoint;
+        let motor = JointMotor2d {
+            target_vel: f32::from_bits(0x7fc00001),
+            ..Default::default()
+        };
+        assert!(motor.same_fixed_state(&motor));
+        assert!(!motor.same_fixed_state(&JointMotor2d {
+            target_vel: f32::from_bits(0x7fc00002),
+            ..motor
+        }));
+    }
+
     #[derive(Component)]
     struct ParkAfterMotor;
 
-    fn parked_motor_bytes(rotation: Quat) -> Vec<u8> {
+    fn parked_motor_bytes(backend: PhysicsBackend, rotation: Quat) -> Vec<u8> {
         let mut app = App::new();
-        app.add_plugin(Physics2dPlugin).unwrap();
+        app.add_plugin(Physics2dPlugin::with_backend(backend))
+            .unwrap();
         app.add_systems(
             CoreStage::FixedUpdate,
             (|mut commands: Commands, motors: Query<Entity, With<ParkAfterMotor>>| {
@@ -339,11 +357,8 @@ mod tests {
         app.step_fixed(step).unwrap();
         let mut physics = app.world_mut().unwrap().resource_mut::<PhysicsWorld2d>();
         let checkpoint = physics.capture_checkpoint();
-        assert!(physics.as_rapier().bodies[&entity].parked);
-        let snapshot = physics.as_rapier().bodies[&entity]
-            .pose
-            .character_target
-            .unwrap();
+        assert!(physics.test_body(entity).0);
+        let snapshot = physics.test_body(entity).1.pose.character_target.unwrap();
         assert_eq!(
             snapshot.before.rotation.to_array().map(f32::to_bits),
             rotation.to_array().map(f32::to_bits)
@@ -358,10 +373,8 @@ mod tests {
             bytes.try_finish()
         };
         physics
-            .as_rapier_mut()
-            .bodies
-            .get_mut(&entity)
-            .unwrap()
+            .test_body(entity)
+            .1
             .pose
             .character_target
             .as_mut()
@@ -371,7 +384,9 @@ mod tests {
         assert!(matches!(encode(&physics), Err(FixedDigestError::NonFinite)));
         physics.restore_checkpoint(&checkpoint);
         assert_eq!(
-            physics.as_rapier().bodies[&entity]
+            physics
+                .test_body(entity)
+                .1
                 .pose
                 .character_target
                 .unwrap()
@@ -386,14 +401,19 @@ mod tests {
 
     #[test]
     fn parked_motor_digests_use_canonical_quaternions_and_keep_raw_checkpoints() {
-        for rotation in [
-            Quat::from_rotation_z(3.5),
-            Quat::from_xyzw(-1.0, 0.0, 0.0, -0.0),
-            Quat::from_xyzw(-0.0, -1.0, 0.0, 0.0),
-            Quat::from_xyzw(0.0, -0.0, -1.0, 0.0),
-            Quat::from_xyzw(-0.0, -0.0, -0.0, -0.0),
-        ] {
-            assert_eq!(parked_motor_bytes(rotation), parked_motor_bytes(-rotation));
+        for &backend in TEST_BACKENDS {
+            for rotation in [
+                Quat::from_rotation_z(3.5),
+                Quat::from_xyzw(-1.0, 0.0, 0.0, -0.0),
+                Quat::from_xyzw(-0.0, -1.0, 0.0, 0.0),
+                Quat::from_xyzw(0.0, -0.0, -1.0, 0.0),
+                Quat::from_xyzw(-0.0, -0.0, -0.0, -0.0),
+            ] {
+                assert_eq!(
+                    parked_motor_bytes(backend, rotation),
+                    parked_motor_bytes(backend, -rotation)
+                );
+            }
         }
     }
 }

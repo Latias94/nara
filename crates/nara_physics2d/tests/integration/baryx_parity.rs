@@ -7,7 +7,7 @@ use nara_app::{App, FixedBytes, FixedTime};
 use nara_core::{Quat, Vec2};
 use nara_ecs::{Entity, Messages, bevy_ecs::message::MessageCursor};
 use nara_physics2d::{
-    Collider2d, ColliderMass2d, CollisionEvent2d, CollisionGroups2d, CompoundCollider2d,
+    Ccd2d, Collider2d, ColliderMass2d, CollisionEvent2d, CollisionGroups2d, CompoundCollider2d,
     CompoundPart2d, ContactForceEvent2d, Damping2d, Dominance2d, ExternalImpulse2d,
     ExternalImpulseAtPoint2d, ImpactEvent2d, Joint2d, JointKind2d, JointMotor2d, LockedAxes2d,
     MassProperties2d, OneWayCollider2d, OneWayPassThrough2d, Physics2dConfig, Physics2dPlugin,
@@ -894,7 +894,7 @@ fn baryx_2d_toggling_lock_rotation_preserves_velocity_and_reattaches_joint() {
         ))
         .id();
     // Prismatic rail along +Y at x=2.0: allows translation along Y even when rotation is locked,
-    // while pulling X back to 2.0 to prove the joint re-attached to the recreated BodyId.
+    // while pulling X back to 2.0 to prove the joint stays bound.
     let joint = world
         .spawn(
             Joint2d::new(anchor, bob, JointKind2d::Prismatic { limits: None }).with_frames(
@@ -905,7 +905,7 @@ fn baryx_2d_toggling_lock_rotation_preserves_velocity_and_reattaches_joint() {
         .id();
     app.step_fixed(STEP).unwrap();
 
-    // Toggle `lock_rotation` on (rebuilds native body); linear velocity & joint must survive!
+    // Toggle rotation locking and apply an impulse on the same tick.
     app.world_mut().unwrap().entity_mut(bob).insert((
         LockedAxes2d {
             lock_rotation: true,
@@ -929,9 +929,132 @@ fn baryx_2d_toggling_lock_rotation_preserves_velocity_and_reattaches_joint() {
     );
     assert!(
         (pose.translation.x - 2.0).abs() < 0.15,
-        "prismatic joint must re-bind after body recreation and constrain x≈2.0, got x={}",
+        "prismatic joint must stay bound and constrain x≈2.0, got x={}",
         pose.translation.x
     );
+}
+
+#[test]
+fn teleport_and_rotation_lock_preserve_velocity_unless_overridden() {
+    let backends: &[PhysicsBackend] = &[
+        PhysicsBackend::Baryx,
+        #[cfg(feature = "rapier")]
+        PhysicsBackend::Rapier,
+    ];
+    for &backend in backends {
+        let mut app = App::new();
+        app.add_plugin(Physics2dPlugin::with_backend(backend))
+            .unwrap();
+        let world = app.world_mut().unwrap();
+        world
+            .resource_mut::<PhysicsWorld2d>()
+            .set_gravity(Vec2::ZERO)
+            .unwrap();
+        let body = world
+            .spawn((
+                RigidBody2d::Dynamic,
+                Collider2d::circle(0.5),
+                Transform::IDENTITY,
+                Velocity2d {
+                    linear: Vec2::new(4., -3.),
+                    angular: 2.,
+                },
+                Ccd2d,
+            ))
+            .id();
+        app.step_fixed(STEP).unwrap();
+        let before = *app.world().get::<Velocity2d>(body).unwrap();
+        assert!(before.angular.abs() > 1.);
+        let target = Vec2::new(11., 7.);
+        app.world_mut().unwrap().entity_mut(body).insert((
+            Teleport2d,
+            Transform::from_xy(target.x, target.y),
+            LockedAxes2d::ROTATION_LOCKED,
+        ));
+        app.step_fixed(STEP).unwrap();
+        let world = app.world();
+        let after = world.get::<Velocity2d>(body).unwrap();
+        assert!(
+            (after.linear - before.linear).length() < 1e-5,
+            "{backend:?}: {after:?}"
+        );
+        assert_eq!(after.angular, 0.);
+        assert!(world.get::<Teleport2d>(body).is_none());
+        let position = world
+            .resource::<PhysicsWorld2d>()
+            .body_pose(body)
+            .unwrap()
+            .translation;
+        assert!(
+            (position - target - before.linear * STEP.as_secs_f32()).length() < 1e-4,
+            "{backend:?}: {position:?}"
+        );
+        let replacement = Velocity2d::linear(Vec2::new(-7., 3.));
+        app.world_mut().unwrap().entity_mut(body).insert((
+            Teleport2d,
+            Transform::IDENTITY,
+            LockedAxes2d::default(),
+            replacement,
+        ));
+        app.step_fixed(STEP).unwrap();
+        assert_eq!(app.world().get::<Velocity2d>(body), Some(&replacement));
+    }
+}
+
+#[test]
+fn baryx_2d_mixed_segment_compound_tracks_dynamic_transitions() {
+    let mut app = baryx_app();
+    let compound = CompoundCollider2d::from_parts(vec![
+        part(
+            PhysicsPose2d::IDENTITY,
+            Collider2d::Segment {
+                a: -Vec2::X,
+                b: Vec2::X,
+            },
+        ),
+        part(PhysicsPose2d::IDENTITY, Collider2d::circle(0.5)),
+    ])
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    let converted = world
+        .spawn((
+            RigidBody2d::Static,
+            compound.clone(),
+            Transform::from_xy(-4., 3.),
+            Ccd2d,
+        ))
+        .id();
+    app.step_fixed(STEP).unwrap();
+    let world = app.world_mut().unwrap();
+    world.entity_mut(converted).insert(RigidBody2d::Dynamic);
+    let direct = world
+        .spawn((
+            RigidBody2d::Dynamic,
+            compound,
+            Transform::from_xy(4., 3.),
+            Ccd2d,
+        ))
+        .id();
+    for _ in 0..4 {
+        app.step_fixed(STEP).unwrap();
+    }
+    let physics = app.world().resource::<PhysicsWorld2d>();
+    assert_eq!(physics.body_error(converted), None);
+    assert_eq!(physics.body_error(direct), None);
+    let y = physics.body_pose(converted).unwrap().translation.y;
+    assert!(y < 3.);
+    assert!((y - physics.body_pose(direct).unwrap().translation.y).abs() < 1e-5);
+    for mode in [
+        RigidBody2d::KinematicPosition,
+        RigidBody2d::Static,
+        RigidBody2d::Dynamic,
+    ] {
+        app.world_mut().unwrap().entity_mut(converted).insert(mode);
+        app.step_fixed(STEP).unwrap();
+        let physics = app.world().resource::<PhysicsWorld2d>();
+        assert_eq!(physics.body_error(converted), None, "{mode:?}");
+        assert!(physics.body_pose(converted).is_some());
+    }
 }
 
 #[test]
@@ -1676,6 +1799,68 @@ fn baryx_2d_contact_manifolds_have_distinct_world_witnesses_and_collider_local_a
 }
 
 #[test]
+fn baryx_2d_elastic_bounce_publishes_consistent_impact_and_force() {
+    let mut app = baryx_app();
+    let world = app.world_mut().unwrap();
+    world
+        .resource_mut::<PhysicsWorld2d>()
+        .set_gravity(Vec2::ZERO)
+        .unwrap();
+    let surface = PhysicsMaterial::new(0., 0.9);
+    let floor = world
+        .spawn((
+            RigidBody2d::Static,
+            Collider2d::Box {
+                half_extents: Vec2::new(4., 0.5),
+            },
+            Transform::from_xy(0., -0.5),
+            surface,
+        ))
+        .id();
+    let ball = world
+        .spawn((
+            RigidBody2d::Dynamic,
+            Collider2d::circle(0.5),
+            Transform::from_xy(1., 0.5),
+            surface,
+            Velocity2d::linear(-Vec2::Y * 10.),
+        ))
+        .id();
+    app.step_fixed(STEP).unwrap();
+    let world = app.world();
+    assert!(world.get::<Velocity2d>(ball).unwrap().linear.y > 0.);
+    let mut impact_cursor = MessageCursor::default();
+    let mut force_cursor = MessageCursor::default();
+    let mut impacts = impact_cursor.read(world.resource::<Messages<ImpactEvent2d>>());
+    let mut forces = force_cursor.read(world.resource::<Messages<ContactForceEvent2d>>());
+    let impact = impacts.next().unwrap();
+    let force = forces.next().unwrap();
+    assert!(impacts.next().is_none());
+    assert!(forces.next().is_none());
+    assert_eq!((impact.a, impact.b), (force.a, force.b));
+    let direction = if impact.a == floor {
+        assert_eq!(impact.b, ball);
+        Vec2::Y
+    } else {
+        assert_eq!((impact.a, impact.b), (ball, floor));
+        -Vec2::Y
+    };
+    assert!(impact.normal.dot(direction) > 0.99);
+    assert!((impact.point.x - 1.).abs() < 0.01);
+    assert!(impact.max_normal_impulse > 0.);
+    assert!(impact.total_normal_impulse >= impact.max_normal_impulse);
+    assert!(
+        (force.total_force_magnitude * STEP.as_secs_f32() - impact.total_normal_impulse).abs()
+            < 1e-4
+    );
+    assert!(
+        (force.total_force * STEP.as_secs_f32() - impact.normal * impact.total_normal_impulse)
+            .length()
+            < 1e-4
+    );
+}
+
+#[test]
 fn baryx_2d_sleeping_contacts_emit_no_forces_and_multi_normal_forces_sum_as_vectors() {
     // Part A: Sleeping contact emits zero current-step forces/impacts.
     let mut app = baryx_app();
@@ -2034,6 +2219,57 @@ fn baryx_2d_rotating_platform_uses_relative_rider_velocity() {
         "rider separating relative to downward-rotating surface must not have velocity zeroed, got vy={}",
         vel.linear.y
     );
+}
+
+#[test]
+fn baryx_2d_rotating_support_respects_contact_disabled_joint() {
+    let mut app = baryx_app();
+    let world = app.world_mut().unwrap();
+    world
+        .resource_mut::<PhysicsWorld2d>()
+        .set_gravity(Vec2::ZERO)
+        .unwrap();
+    let platform = world
+        .spawn((
+            RigidBody2d::KinematicPosition,
+            Collider2d::Box {
+                half_extents: Vec2::new(3., 0.2),
+            },
+            Transform::IDENTITY,
+        ))
+        .id();
+    let rider = world
+        .spawn((
+            RigidBody2d::Dynamic,
+            Collider2d::circle(0.3),
+            Transform::from_xy(2., 0.5),
+            Velocity2d::default(),
+        ))
+        .id();
+    // A very soft spring suppresses collision without carrying the rider.
+    let spring = world
+        .spawn(Joint2d::new(
+            platform,
+            rider,
+            JointKind2d::Spring {
+                rest_length: Vec2::new(2., 0.5).length(),
+                stiffness: 0.01,
+                damping: 0.,
+            },
+        ))
+        .id();
+    app.step_fixed(STEP).unwrap();
+    app.world_mut()
+        .unwrap()
+        .get_mut::<Transform>(platform)
+        .unwrap()
+        .rotation = Quat::from_rotation_z(0.04);
+    app.step_fixed(STEP).unwrap();
+    let world = app.world();
+    let physics = world.resource::<PhysicsWorld2d>();
+    assert!(physics.contains_joint(spring));
+    assert!(physics.contacts_with(rider).is_empty());
+    assert!(world.get::<Velocity2d>(rider).unwrap().linear.length() < 0.01);
 }
 
 #[test]

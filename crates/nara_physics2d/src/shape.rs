@@ -147,7 +147,7 @@ impl Collider2d {
         }
     }
 
-    pub(crate) fn is_line(&self) -> bool {
+    pub(crate) const fn is_line(&self) -> bool {
         matches!(self, Self::Segment { .. } | Self::Polyline { .. })
     }
 

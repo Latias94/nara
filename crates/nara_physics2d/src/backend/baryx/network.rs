@@ -56,8 +56,9 @@ pub(super) fn step_host(host: &mut NaraBaryxHost2d) -> Result<(), BaryxError> {
     host.step(frame, &[], &mut ctx)
 }
 #[derive(Default, Clone)]
-pub(super) struct Bindings {
-    pub(super) keys: EntityHashMap<EntityKey>,
+pub(super) struct NetworkBindings {
+    keys: EntityHashMap<EntityKey>,
+    entities: HashMap<EntityKey, Entity>,
     pub(super) parked: EntityHashMap<BaryxBodyEntry>,
     epochs: EntityHashMap<u32>,
     // Only ECS retirement may be undone by a matching BodyFilter.
@@ -66,7 +67,7 @@ pub(super) struct Bindings {
 }
 #[derive(Clone)]
 pub struct BaryxCompanion2d {
-    network: Bindings,
+    network: NetworkBindings,
     state: BaryxWorldState2d,
 }
 impl BaryxCompanion2d {
@@ -152,13 +153,9 @@ impl BaryxWorld2d {
             return Err(PhysicsError2d::CheckpointFailed);
         }
         for (&e, entry) in c.state.bodies.iter().chain(&c.network.parked) {
-            let key = c
-                .network
-                .keys
-                .get(&e)
-                .ok_or(PhysicsError2d::NetworkIdentity)?;
-            if s.native.entities().get(key) != Some(&entry.body_id)
-                || s.native.quarantine().is_quarantined(*key) != c.network.parked.contains_key(&e)
+            let key = c.network.require_key(e)?;
+            if s.native.entities().get(&key) != Some(&entry.body_id)
+                || s.native.quarantine().is_quarantined(key) != c.network.parked.contains_key(&e)
             {
                 return Err(PhysicsError2d::NetworkIdentity);
             }
@@ -175,30 +172,58 @@ impl BaryxWorld2d {
         self.state.synchronized = false;
         Ok(())
     }
+    fn with_network_backup<T>(
+        &mut self,
+        edit: impl FnOnce(&mut Self) -> Result<T, PhysicsError2d>,
+    ) -> Result<T, PhysicsError2d> {
+        let mut backup = None;
+        self.capture(&mut backup)?;
+        let backup = backup.ok_or(PhysicsError2d::CheckpointFailed)?;
+        let result = edit(self);
+        if result.is_err() {
+            self.restore(&backup)?;
+        }
+        self.storage
+            .host_mut()?
+            .recycle_slot(&mut Some(backup.native));
+        result
+    }
+
     pub(super) fn reenter(&mut self, e: Entity) -> Result<(), PhysicsError2d> {
         if !self.network.parked.contains_key(&e) {
             return Err(PhysicsError2d::NetworkIdentity);
         }
-        let key = self.network.keys[&e];
+        let key = self.network.require_key(e)?;
         self.storage
             .host_mut()?
             .reenter_entity(key)
             .map_err(|_| PhysicsError2d::CheckpointFailed)?;
-        let entry = self
+        let mut entry = self
             .network
             .parked
             .remove(&e)
             .ok_or(PhysicsError2d::NetworkIdentity)?;
+        if let Some(p) = entry.deferred_position.take() {
+            let inv_ppm = self.inv_ppm();
+            let world = self.storage.world_mut();
+            let mut target = world
+                .body_transform(entry.body_id)
+                .ok_or(PhysicsError2d::NetworkIdentity)?;
+            target.p = to_bx_vec2(p);
+            Self::correct_rebase_pose(world, &entry, target, inv_ppm)
+                .map_err(PhysicsError2d::NetworkNative)?;
+            world
+                .sync_queries()
+                .map_err(PhysicsError2d::NetworkNative)?;
+        }
         self.state.body_entities.insert(entry.body_id, e);
         if let Some(col) = &entry.collider {
             for sh in &col.shapes {
                 self.state.shape_entities.insert(sh.id, e);
             }
-            if col.groups.memberships.0 == 0 || col.groups.filters.0 == 0 {
-                self.state.zero_mask_entities.insert(e);
-            }
         }
         self.state.bodies.insert(e, entry);
+        self.state.index_body(e);
         self.network.ecs_parked.remove(&e);
         Ok(())
     }
@@ -210,28 +235,24 @@ impl BaryxWorld2d {
         if self.network.parked.contains_key(&e) {
             return Ok(());
         }
-        let key = *self
-            .network
-            .keys
-            .get(&e)
-            .ok_or(PhysicsError2d::NetworkIdentity)?;
+        let key = self.network.require_key(e)?;
         if !self.state.bodies.contains_key(&e) {
             return Err(PhysicsError2d::NetworkIdentity);
         }
+        let exits = self.network.order_pairs(
+            self.network.area_exits.iter().copied().chain(
+                self.state
+                    .areas
+                    .overlaps
+                    .pairs()
+                    .filter(|&(a, b)| a == e || b == e),
+            ),
+        )?;
         self.storage
             .host_mut()?
             .quarantine_entity(key, tick)
             .map_err(|_| PhysicsError2d::CheckpointFailed)?;
-        self.network.area_exits.extend(
-            self.state
-                .areas
-                .overlaps
-                .pairs()
-                .filter(|&(a, b)| a == e || b == e),
-        );
-        self.network
-            .area_exits
-            .sort_by_key(|(a, b)| (self.network.keys[a], self.network.keys[b]));
+        self.network.area_exits = exits;
         let remaining = self
             .state
             .areas
@@ -252,7 +273,93 @@ impl BaryxWorld2d {
         Ok(())
     }
 }
-impl Bindings {
+impl NetworkBindings {
+    fn bind(&mut self, e: Entity, key: EntityKey, epoch: u32) -> Result<(), PhysicsError2d> {
+        if self.keys.contains_key(&e) || self.entities.contains_key(&key) {
+            return Err(PhysicsError2d::NetworkIdentity);
+        }
+        self.keys.insert(e, key);
+        self.entities.insert(key, e);
+        self.epochs.insert(e, epoch);
+        Ok(())
+    }
+    fn release(&mut self, e: Entity, key: EntityKey) {
+        self.keys.remove(&e);
+        self.entities.remove(&key);
+        self.epochs.remove(&e);
+    }
+    pub(super) fn require_key(&self, e: Entity) -> Result<EntityKey, PhysicsError2d> {
+        self.keys
+            .get(&e)
+            .copied()
+            .ok_or(PhysicsError2d::NetworkIdentity)
+    }
+    fn resolve_key(&self, key: EntityKey) -> Result<Entity, PhysicsError2d> {
+        self.entities
+            .get(&key)
+            .copied()
+            .ok_or(PhysicsError2d::NetworkIdentity)
+    }
+    fn epoch(&self, e: Entity) -> Result<u32, PhysicsError2d> {
+        self.epochs
+            .get(&e)
+            .copied()
+            .ok_or(PhysicsError2d::NetworkIdentity)
+    }
+    fn order_pairs(
+        &self,
+        pairs: impl Iterator<Item = (Entity, Entity)>,
+    ) -> Result<Vec<(Entity, Entity)>, PhysicsError2d> {
+        let mut keyed = pairs
+            .map(|(a, b)| Ok(((self.require_key(a)?, self.require_key(b)?), (a, b))))
+            .collect::<Result<Vec<_>, PhysicsError2d>>()?;
+        keyed.sort_unstable_by_key(|p| p.0);
+        Ok(keyed.into_iter().map(|(_, pair)| pair).collect())
+    }
+    fn is_entity_referenced(
+        &self,
+        host: &NaraBaryxHost2d,
+        state: &BaryxWorldState2d,
+        e: Entity,
+        key: EntityKey,
+    ) -> bool {
+        let touches = |(a, b): (Entity, Entity)| a == e || b == e;
+        host.body_id(key).is_some()
+            || self.parked.contains_key(&e)
+            || state.bodies.contains_key(&e)
+            || state.joints.contains_key(&e)
+            || state
+                .joints
+                .values()
+                .any(|j| touches((j.spec.first, j.spec.second)))
+            || state.pending_pushes.iter().any(|p| p.target_entity == e)
+            || state
+                .pending_rebase_contacts
+                .iter()
+                .any(|(p, _)| touches((p.a, p.b)))
+            || self.area_exits.iter().copied().any(touches)
+            || state.one_way_passages.contains_key(&e)
+            || state
+                .one_way_passages
+                .values()
+                .any(|platforms| platforms.contains_key(&e))
+            || state
+                .one_way_exits
+                .iter()
+                .chain(&state.solver_passages)
+                .copied()
+                .any(touches)
+            || state.moving_bodies.contains(&e)
+            || state.areas.overlaps.pairs().any(touches)
+            || state.areas.applied.contains_key(&e)
+            || state.active_contacts.values().any(|p| touches((p.a, p.b)))
+            || state
+                .active_shape_pairs
+                .iter()
+                .any(|(&(a, b, _), _)| touches((a, b)))
+            || state.posture_residuals.contains_key(&e)
+    }
+
     // Use the entire incarnation in the existing ordering seam. Never inherit
     // allocation order from a peer's local ECS arena.
     pub(super) fn order(&self, entity: Entity, fallback: EntityOrderKey) -> EntityOrderKey {
@@ -284,7 +391,7 @@ impl PhysicsWorld2d {
         epoch: u32,
     ) -> Result<(), PhysicsError2d> {
         let b = self.network_backend_mut()?;
-        if b.network.keys.get(&entity) != Some(&key) {
+        if b.network.require_key(entity)? != key {
             return Err(PhysicsError2d::NetworkIdentity);
         }
         b.network.epochs.insert(entity, epoch);
@@ -296,15 +403,7 @@ impl PhysicsWorld2d {
         if !(dt > 0.0 && dt.is_finite()) {
             return Err(PhysicsError2d::NetworkClock);
         }
-        let w = Self::new_baryx();
-        #[cfg(not(feature = "rapier"))]
-        let WorldInner2d::Baryx(mut b) = w.inner;
-        #[cfg(feature = "rapier")]
-        let mut b = match w.inner {
-            WorldInner2d::Baryx(b) => b,
-            #[cfg(feature = "rapier")]
-            _ => unreachable!(),
-        };
+        let mut b = BaryxWorld2d::new();
         let driver = NaraBaryxDriver2d {
             owner: Arc::new(()),
             dt,
@@ -349,41 +448,20 @@ impl PhysicsWorld2d {
         teleport_epoch: u32,
     ) -> Result<(), PhysicsError2d> {
         let b = self.network_backend_mut()?;
-        if b.network.keys.contains_key(&e) || b.network.keys.values().any(|k| *k == key) {
-            return Err(PhysicsError2d::NetworkIdentity);
-        }
-        b.network.keys.insert(e, key);
-        b.network.epochs.insert(e, teleport_epoch);
-        Ok(())
+        b.network.bind(e, key, teleport_epoch)
     }
     /// Release a metadata-only binding after its joint and all snapshot leases retire.
     /// The caller must also retire external references before reusing the key.
     pub fn unbind_networked_metadata(&mut self, e: Entity) -> Result<EntityKey, PhysicsError2d> {
         let b = self.network_backend_mut()?;
         let h = b.storage.host().ok_or(PhysicsError2d::NetworkIdentity)?;
-        let key = *b
-            .network
-            .keys
-            .get(&e)
-            .ok_or(PhysicsError2d::NetworkIdentity)?;
+        let key = b.network.require_key(e)?;
         if Arc::strong_count(&h.driver().owner) != 1
-            || h.body_id(key).is_some()
-            || b.state.joints.contains_key(&e)
-            || b.state
-                .joints
-                .values()
-                .any(|j| j.spec.first == e || j.spec.second == e)
-            || b.state.pending_pushes.iter().any(|p| p.target_entity == e)
-            || b.state
-                .pending_rebase_contacts
-                .iter()
-                .any(|(p, _)| p.a == e || p.b == e)
-            || b.network.area_exits.iter().any(|&(a, c)| a == e || c == e)
+            || b.network.is_entity_referenced(h, &b.state, e, key)
         {
             return Err(PhysicsError2d::NetworkIdentity);
         }
-        b.network.keys.remove(&e);
-        b.network.epochs.remove(&e);
+        b.network.release(e, key);
         b.state.joint_errors.remove(&e);
         Ok(key)
     }
@@ -429,7 +507,16 @@ impl PhysicsWorld2d {
     }
     pub fn restore_quarantined_entity(&mut self, e: Entity) -> Result<(), PhysicsError2d> {
         let b = self.network_backend_mut()?;
-        b.reenter(e)?;
+        // Automatic reentry already runs inside the fixed-step transaction.
+        if b.network
+            .parked
+            .get(&e)
+            .is_some_and(|entry| entry.deferred_position.is_some())
+        {
+            b.with_network_backup(|b| b.reenter(e))?;
+        } else {
+            b.reenter(e)?;
+        }
         b.state.synchronized = false;
         Ok(())
     }
@@ -440,54 +527,59 @@ impl PhysicsWorld2d {
     ) -> Result<Vec<EntityKey>, PhysicsError2d> {
         let b = self.network_backend_mut()?;
         // Host reclaim is a batch. Defer it while any eligible exit still needs its key.
-        if !b.network.area_exits.is_empty() || !b.state.pending_rebase_contacts.is_empty() {
-            let eligible = b
+        let eligible = b
+            .storage
+            .host_mut()?
+            .quarantine()
+            .eligible_for_reclaim(tick);
+        let retired = eligible
+            .iter()
+            .map(|&(key, _)| b.network.resolve_key(key))
+            .collect::<Result<EntityHashSet, _>>()?;
+        let touches = |a, b| retired.contains(&a) || retired.contains(&b);
+        if retired.is_empty()
+            || b.network.area_exits.iter().any(|&(a, b)| touches(a, b))
+            || b.state
+                .pending_rebase_contacts
+                .iter()
+                .any(|(p, _)| touches(p.a, p.b))
+        {
+            return Ok(Vec::new());
+        }
+        b.with_network_backup(|b| {
+            let keys = b
                 .storage
                 .host_mut()?
-                .quarantine()
-                .eligible_for_reclaim(tick);
-            let retained = |e: Entity| {
-                b.network
-                    .keys
-                    .get(&e)
-                    .is_some_and(|key| eligible.iter().any(|(k, _)| k == key))
-            };
-            if b.network
-                .area_exits
-                .iter()
-                .any(|&(a, body)| retained(a) || retained(body))
-                || b.state
-                    .pending_rebase_contacts
-                    .iter()
-                    .any(|(pair, _)| retained(pair.a) || retained(pair.b))
-            {
-                return Ok(Vec::new());
+                .reclaim_quarantined(tick)
+                .map_err(network_error)?;
+            // Native body reclamation destroys incident joints, but not joints owned
+            // by a separate entity. Destroy those in stable key order as well.
+            b.state
+                .joints
+                .retain(|_, j| !touches(j.spec.first, j.spec.second));
+            for &key in &keys {
+                let e = b.network.resolve_key(key)?;
+                if let Some(joint) = b.state.joints.remove(&e) {
+                    b.storage
+                        .world_mut()
+                        .destroy_joint(joint.joint_id)
+                        .map_err(PhysicsError2d::NetworkNative)?;
+                }
+                b.state.joint_errors.remove(&e);
             }
-        }
-        let mut backup = None;
-        b.capture(&mut backup)?;
-        let backup = backup.ok_or(PhysicsError2d::CheckpointFailed)?;
-        let result = b.storage.host_mut()?.reclaim_quarantined(tick);
-        if result.is_err() {
-            b.restore(&backup)?;
-        }
-        b.storage.host_mut()?.recycle_slot(&mut Some(backup.native));
-        let keys = result.map_err(|_| PhysicsError2d::CheckpointFailed)?;
-        for k in &keys {
-            if let Some((&e, _)) = b.network.keys.iter().find(|(_, key)| *key == k) {
-                b.state
-                    .joints
-                    .retain(|_, j| j.spec.first != e && j.spec.second != e);
-                b.state.one_way_exits.retain(|&(a, b)| a != e && b != e);
+            b.state.rebuild_joint_index();
+            b.state.one_way_exits.retain(|&(a, b)| !touches(a, b));
+            for &key in &keys {
+                let e = b.network.resolve_key(key)?;
                 b.network.parked.remove(&e);
                 b.network.ecs_parked.remove(&e);
-                b.network.keys.remove(&e);
-                b.network.epochs.remove(&e);
+                b.network.release(e, key);
+                b.state.retired_order.remove(&e);
                 b.state.posture_residuals.remove(&e);
                 b.state.errors.remove(&e);
             }
-        }
-        Ok(keys)
+            Ok(keys)
+        })
     }
 }
 pub(super) fn network_error(e: BaryxError) -> PhysicsError2d {
@@ -505,20 +597,7 @@ impl BaryxWorld2d {
         }
         let mut slot = None;
         self.capture(&mut slot)?;
-        self.state
-            .bodies
-            .extend(std::mem::take(&mut self.network.parked));
         Ok(slot)
-    }
-    pub(super) fn finish_rebase(&mut self, backup: Option<NetworkedSnapshot2d>) {
-        if let Some(s) = &backup {
-            for e in s.companion.network.parked.keys() {
-                if let Some(entry) = self.state.bodies.remove(e) {
-                    self.network.parked.insert(*e, entry);
-                }
-            }
-        }
-        self.finish_step(backup);
     }
     pub(super) fn finish_step(&mut self, mut backup: Option<NetworkedSnapshot2d>) {
         if let Some(s) = backup.take() {
@@ -538,6 +617,11 @@ impl BaryxWorld2d {
         let Some(h) = self.storage.host() else {
             return Ok(None);
         };
+        // Never recreate a native incarnation if its local entry was lost. Check before
+        // capturing a slot, since such a slot could not pass restore preflight.
+        if h.entities().len() != self.state.bodies.len() + self.network.parked.len() {
+            return Err(PhysicsError2d::NetworkRebuild);
+        }
         if h.driver().dt != dt || h.world().step_index().checked_add(1) != Some(tick) {
             return Err(PhysicsError2d::NetworkClock);
         }
@@ -655,6 +739,10 @@ impl PhysicsWorld2d {
             Teleported => return Err(PhysicsError2d::CheckpointFailed),
             ReconciledPreservingWarmStart { .. } => {}
         }
+        b.storage
+            .world_mut()
+            .sync_queries()
+            .map_err(PhysicsError2d::NetworkNative)?;
         let w = b.storage.world();
         let tf = w.body_transform(id).expect("reconciled body");
         let (lin, ang) = w.body_velocity(id).expect("reconciled body");
@@ -712,10 +800,11 @@ impl PhysicsWorld2d {
         for (key, e) in keys.iter().copied() {
             bytes.u64(key.network_id.get());
             bytes.u64(key.spawn_incarnation.into());
-            bytes.u64(b.network.epochs[&e].into());
+            bytes.u64(b.network.epoch(e)?.into());
             bytes.flag(b.network.ecs_parked.contains(&e));
             b.encode_topology(e, &mut bytes);
             if let Some(entry) = b.state.bodies.get(&e).or_else(|| b.network.parked.get(&e)) {
+                bytes.option(entry.deferred_position, |o, p| o.floats(p.to_array()));
                 bytes.u64(entry.mass_version);
                 bytes.u64(entry.pose.tick);
                 bytes.floats(entry.accepted.translation.to_array());
