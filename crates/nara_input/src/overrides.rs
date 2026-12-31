@@ -222,6 +222,7 @@ impl crate::InputSettingsModel {
                     }
                     ActionMapError::InvalidTransform { .. }
                     | ActionMapError::InvalidTrigger { .. } => IncompatibleTransform,
+                    ActionMapError::InvalidOverrides(_) => RequiredActionUnbound,
                     _ => Conflict,
                 })
                 .and_then(|d| {
@@ -239,7 +240,7 @@ impl crate::InputSettingsModel {
                             return Err(Conflict);
                         }
                     }
-                    crate::navigation::validate_navigation(&d).map_err(|_| RequiredActionUnbound)
+                    Ok(())
                 });
             match check {
                 Ok(()) => {

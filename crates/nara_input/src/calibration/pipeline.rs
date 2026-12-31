@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nara_app::RealTime;
 use nara_core::Vec2;
@@ -229,11 +229,11 @@ impl CalibratedInput {
         consumed: bool,
         profiles: &DeviceCalibrations,
         hardware_deadzone: f32,
-    ) {
+    ) -> AxisValue {
         if matches!(axis, GamepadAxis::DPadX | GamepadAxis::DPadY) {
             self.edges
                 .push(axis_edge(address, axis, value, None, consumed));
-            return;
+            return value;
         }
         let preview = SamplePreview::axis(
             self.gamepads.get(&address),
@@ -248,7 +248,7 @@ impl CalibratedInput {
             if update.next.value != AxisValue::ZERO && value != AxisValue::ZERO {
                 self.edges
                     .push(axis_edge(address, axis, update.next.value, None, true));
-                return;
+                return update.next.value;
             }
             update.pad.raw[usize::from(axis.code())] = None;
             update.next = update.pad.sample(axis);
@@ -266,7 +266,9 @@ impl CalibratedInput {
             self.edges
                 .push(axis_edge(address, axis, update.next.value, None, consumed));
         }
+        let calibrated = update.next.value;
         update.commit(&mut self.gamepads);
+        calibrated
     }
     pub(crate) fn preview_navigation(
         &mut self,
@@ -450,6 +452,9 @@ pub(crate) fn calibrate_input(params: CalibrationInputs<'_>) {
         }
     }
 
+    // Resolution follows calibration. Track neutral samples in this batch so a
+    // later physical deflection is admitted even when both share a frame.
+    let mut recentered = BTreeSet::new();
     for (index, edge) in frame.edges().iter().enumerate() {
         let consumed = frame.is_consumed(index);
         if frame
@@ -475,15 +480,21 @@ pub(crate) fn calibrate_input(params: CalibrationInputs<'_>) {
                 .map_or(0.0, |devices| devices.hardware_deadzone(gamepad, axis));
             #[cfg(not(feature = "gamepad"))]
             let hardware_deadzone = 0.0;
-            output.observe_axis(
+            let control = Control::sample(edge).expect("gamepad axis").0;
+            let address = (edge.seat, control);
+            let suppressed =
+                actions.suppressed(edge.seat, control) && !recentered.contains(&address);
+            let calibrated = output.observe_axis(
                 (edge.window, edge.seat, gamepad),
                 axis,
                 value,
-                consumed
-                    || Control::sample(edge).is_some_and(|(c, _)| actions.suppressed(edge.seat, c)),
+                consumed || suppressed,
                 &profiles,
                 hardware_deadzone,
             );
+            if suppressed && calibrated == AxisValue::ZERO {
+                recentered.insert(address);
+            }
         } else if let Some((control, Sample::Button(phase))) = Control::sample(edge) {
             output.edges.push(CalibratedEdge::Control {
                 seat: edge.seat,
