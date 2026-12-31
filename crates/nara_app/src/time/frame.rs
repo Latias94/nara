@@ -225,6 +225,7 @@ impl FrameTime {
             world.insert_resource(FrameExecutionStart {
                 frame: self.real.frame,
                 started_at,
+                paused: self.paused,
                 historical,
             });
         }

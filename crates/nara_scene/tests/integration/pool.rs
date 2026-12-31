@@ -161,3 +161,34 @@ fn pressure_trims_oldest_live_idle_once_and_caps_future_returns() {
         assert_eq!(pool.prewarm(&mut world, "bullet", 12, spawn), 12.min(max));
     }
 }
+
+#[test]
+fn evicting_pooled_ancestors_preserves_active_descendants_and_release_hooks() {
+    use nara_core::MemoryPressureLevel::Critical;
+    use nara_ecs::ChildOf;
+    for key in ["bullet", "other"] {
+        for immediate in [false, true] {
+            let mut world = World::new();
+            let mut pool = pool(2);
+            let parent = pool.acquire(&mut world, "bullet", spawn, |_, _| {});
+            let branch = world.spawn(ChildOf(parent)).id();
+            let child = pool.acquire(&mut world, key, spawn, |_, _| {});
+            world
+                .entity_mut(child)
+                .insert(ChildOf(if immediate { parent } else { branch }));
+            if immediate {
+                pool.trim_for_pressure(&mut world, Critical);
+            }
+            assert!(pool.release(&mut world, parent, |_, _| {}));
+            pool.trim_for_pressure(&mut world, Critical);
+            assert!(world.get_entity(parent).is_err());
+            assert!(world.get_entity(branch).is_err());
+            assert!(world.get::<ChildOf>(child).is_none());
+            assert_eq!(pool.stats(key).active, 1);
+            let mut released = false;
+            assert!(pool.release(&mut world, child, |_, _| released = true));
+            assert!(released);
+            assert_eq!(pool.stats(key).active, 0);
+        }
+    }
+}

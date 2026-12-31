@@ -31,7 +31,11 @@ pub(super) fn publish(
         if path == target {
             continue;
         }
-        let file = match File::create_new(&path) {
+        let mut options = File::options();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = match options.open(&path) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
@@ -40,7 +44,15 @@ pub(super) fn publish(
             path,
             published: false,
         };
-        let result = write(&file).and_then(|()| sync(&file));
+        let result = write(&file).and_then(|()| {
+            #[cfg(unix)]
+            match fs::metadata(target) {
+                Ok(meta) => file.set_permissions(meta.permissions())?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            sync(&file)
+        });
         drop(file);
         result?;
         rename(&stage.path, target)?;
@@ -58,6 +70,33 @@ mod tests {
     use super::super::{ChromeTraceRecorder, TraceValue, lock};
     use super::*;
     use io::{ErrorKind, Write};
+
+    #[cfg(unix)]
+    #[test]
+    fn trace_staging_is_private_and_replacement_preserves_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("nara-mode-{}", std::process::id()));
+        for mode in [None, Some(0o600), Some(0o640)] {
+            if let Some(mode) = mode {
+                fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            }
+            publish(
+                &path,
+                |file| {
+                    assert_eq!(file.metadata()?.permissions().mode() & 0o077, 0);
+                    Ok(())
+                },
+                File::sync_all,
+                |from, to| fs::rename(from, to),
+            )
+            .unwrap();
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                mode.unwrap_or(0o600)
+            );
+        }
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn bounded_ring_retains_only_latest_events() {

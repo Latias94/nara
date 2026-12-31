@@ -1,9 +1,12 @@
 use std::{
     collections::VecDeque,
+    panic::{AssertUnwindSafe, catch_unwind},
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    task::{Context, Poll},
 };
 
 use bevy_platform::cell::SyncCell;
@@ -46,8 +49,40 @@ pub struct TaskId(u64);
 pub enum TaskFailure {
     #[error("task builder panicked")]
     BuildPanicked,
-    #[error("task panicked during polling")]
+    #[error("task panicked during polling or destruction")]
     Panicked,
+}
+
+// async-task can also destroy a cancelled future outside the poll boundary.
+struct ContainedFuture<F>(Option<Pin<Box<F>>>);
+
+impl<F> ContainedFuture<F> {
+    fn dispose(&mut self) -> Result<(), TaskFailure> {
+        if let Some(future) = self.0.take() {
+            catch_unwind(AssertUnwindSafe(|| drop(future))).map_err(|_| TaskFailure::Panicked)?;
+        }
+        Ok(())
+    }
+}
+
+impl<F: Future> Future for ContainedFuture<F> {
+    type Output = Result<F::Output, TaskFailure>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let future = self.0.as_mut().expect("polled after completion");
+        let result = match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
+            Ok(Poll::Pending) => return Poll::Pending,
+            Ok(Poll::Ready(value)) => Ok(value),
+            Err(_) => Err(TaskFailure::Panicked),
+        };
+        Poll::Ready(self.dispose().and(result))
+    }
+}
+
+impl<F> Drop for ContainedFuture<F> {
+    fn drop(&mut self) {
+        let _ = self.dispose();
+    }
 }
 
 /// A result delivered to the owner of a task queue.
@@ -167,22 +202,12 @@ impl<T: ConditionalSend + 'static, K> ScopedTaskQueue<T, K> {
             generation: self.generation,
             token: CancellationToken::new(),
         };
-        use std::panic::{AssertUnwindSafe, catch_unwind};
         let Ok(future) = catch_unwind(AssertUnwindSafe(|| build(request.token.clone()))) else {
             self.ready
                 .push_back((request, SyncCell::new(Err(TaskFailure::BuildPanicked))));
             return Ok(id);
         };
-        let future = async move {
-            let mut future = std::pin::pin!(future);
-            std::future::poll_fn(|cx| {
-                match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
-                    Ok(poll) => poll.map(Ok),
-                    Err(_) => std::task::Poll::Ready(Err(TaskFailure::Panicked)),
-                }
-            })
-            .await
-        };
+        let future = ContainedFuture(Some(Box::pin(future)));
         let pool: &TaskPool = match pool {
             TaskPoolKind::AsyncCompute => async_compute_pool(),
             TaskPoolKind::Io => io_pool(),

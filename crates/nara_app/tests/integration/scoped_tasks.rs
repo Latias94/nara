@@ -47,6 +47,69 @@ mod queue {
         });
     }
 
+    struct PanicOnDrop {
+        poll: fn() -> std::task::Poll<()>,
+        events: mpsc::Sender<&'static str>,
+    }
+
+    impl Future for PanicOnDrop {
+        type Output = ();
+        fn poll(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<()> {
+            self.events.send("poll").unwrap();
+            (self.poll)()
+        }
+    }
+
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            let _ = self.events.send("drop");
+            panic!("future destruction");
+        }
+    }
+
+    #[test]
+    fn pending_drop_panics_are_contained_on_all_cancellation_paths() {
+        for action in ["cancel", "invalidate", "drop"] {
+            let (events, rx) = mpsc::channel();
+            let mut q = ScopedTaskQueue::<()>::new();
+            let id = q
+                .spawn_io(|_| PanicOnDrop {
+                    poll: || std::task::Poll::Pending,
+                    events,
+                })
+                .unwrap();
+            assert_eq!(rx.recv_timeout(TIMEOUT).unwrap(), "poll");
+            match action {
+                "cancel" => assert!(q.cancel(id)),
+                "invalidate" => assert_eq!(q.invalidate_scope(), 1),
+                _ => drop(q),
+            }
+            assert_eq!(rx.recv_timeout(TIMEOUT).unwrap(), "drop");
+            assert_eq!(
+                rx.recv_timeout(TIMEOUT),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            );
+        }
+    }
+
+    #[test]
+    fn drop_panics_after_ready_or_poll_panic_report_one_failure() {
+        for poll in [(|| std::task::Poll::Ready(())) as fn() -> _, || {
+            panic!("poll")
+        }] {
+            let (events, rx) = mpsc::channel();
+            let mut q = ScopedTaskQueue::<()>::new();
+            q.spawn_compute(|_| PanicOnDrop { poll, events }).unwrap();
+            wait_for_ready(&mut q, 1);
+            assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["poll", "drop"]);
+            assert_eq!(q.drain_ready(1)[0].result, Err(TaskFailure::Panicked));
+            assert!(q.is_empty());
+        }
+    }
+
     #[test]
     fn worker_failures_are_terminal_and_pools_recover() {
         let mut queue = ScopedTaskQueue::<usize>::new();

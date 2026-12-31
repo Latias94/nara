@@ -836,3 +836,164 @@ fn pressure_between_record_and_abort_keeps_one_retry() {
         assert_eq!(t.output_leases().len(), 2);
     }
 }
+
+fn pressure_runner(
+    gpu: GpuContext,
+    textures: &[&VideoTexture],
+    cap: Option<usize>,
+) -> OffscreenRunner {
+    let extent = Extent2d::new(32, 32).unwrap();
+    let mut builder =
+        OffscreenRunner::builder(gpu, Default::default(), extent, Default::default()).unwrap();
+    let app = builder.app_mut();
+    app.add_plugins(RenderPlugin::default()).unwrap();
+    let world = app.world_mut().unwrap();
+    world.insert_resource(RenderMemoryBudget {
+        max_active_textures: cap,
+        ..RenderMemoryBudget::desktop()
+    });
+    let mut passes = RenderPassRegistry::default();
+    for &texture in textures {
+        world
+            .resource_mut::<RenderImageTargets>()
+            .insert(RenderImagePacket::new(texture.image(), extent).unwrap());
+        passes
+            .register_image_producer(texture.image(), texture.clone())
+            .unwrap();
+    }
+    world.insert_non_send(passes);
+    builder.start().unwrap()
+}
+
+#[test]
+#[ignore = "native GPU"]
+fn four_active_textures_allow_incremental_growth_and_cold_recovery() {
+    use nara_core::MemoryPressureLevel::*;
+    let c = config(PixelFormat::Rgba8, [32, 32]);
+    let t = VideoTexture::new(c.clone(), c.coded_size, StreamGeneration(1), 3, false).unwrap();
+    let mut runner = pressure_runner(gpu(), &[&t], Some(4));
+    for (i, (level, slots, pipelines)) in [
+        (Nominal, 3, 1),
+        (Nominal, 3, 1),
+        (Nominal, 3, 1),
+        (Elevated, 2, 1),
+        (Nominal, 3, 1),
+        (Nominal, 2, 2),
+        (Nominal, 3, 2),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if i == 5 {
+            t.set_memory_pressure(Critical);
+            assert!(t.output_leases().is_empty());
+        }
+        t.set_memory_pressure(level);
+        let existing = t.output_leases();
+        let before = t.stats();
+        t.submit(decoded(&c, i as u32)).unwrap();
+        let frame = runner.step(Duration::ZERO).unwrap();
+        runner.readback_target(&frame, t.image()).unwrap();
+        assert_eq!(t.stats().commits, i as u64 + 1);
+        assert_eq!(t.stats().video_pipeline_creations, pipelines);
+        assert_eq!(t.output_leases().len(), slots);
+        assert_eq!(
+            t.stats().created_buffer_calls - before.created_buffer_calls,
+            2 * (slots - existing.len()) as u64
+        );
+        assert!(
+            existing
+                .iter()
+                .zip(t.output_leases())
+                .all(|(old, new)| old.ptr_eq(&new))
+        );
+    }
+}
+
+struct ExternalCallback(Option<VideoTexture>);
+impl ExternalFrameCopy for ExternalCallback {
+    fn copy(&self, _: &wgpu::Queue, _: &wgpu::Texture) -> Result<(), WgpuRenderError> {
+        if let Some(other) = &self.0 {
+            other.set_memory_pressure(nara_core::MemoryPressureLevel::Nominal);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+#[ignore = "native GPU"]
+fn cross_producer_growth_waits_for_the_next_plan() {
+    use nara_core::MemoryPressureLevel::Elevated;
+    let c = config(PixelFormat::Rgba8, [32, 32]);
+    let g = StreamGeneration(1);
+    let [a, b] =
+        std::array::from_fn(|_| VideoTexture::new(c.clone(), c.coded_size, g, 3, true).unwrap());
+    let mut runner = pressure_runner(gpu(), &[&a, &b], None);
+    for t in [&a, &b] {
+        t.set_memory_pressure(Elevated);
+        t.submit_external(g, ExternalCallback(None)).unwrap();
+    }
+    let first = runner.step(Duration::ZERO).unwrap();
+    let allocation = |frame: &RenderFrameOutput, t: &VideoTexture| {
+        frame
+            .images
+            .iter()
+            .find(|(p, _)| p.image() == t.image())
+            .unwrap()
+            .1
+            .allocation_id()
+    };
+    // Whichever producer runs first changes the other's target after admission.
+    a.submit_external(g, ExternalCallback(Some(b.clone())))
+        .unwrap();
+    b.submit_external(g, ExternalCallback(Some(a.clone())))
+        .unwrap();
+    let second = runner.step(Duration::ZERO).unwrap();
+    assert_eq!(a.stats().commits + b.stats().commits, 3);
+    let deferred = if a.stats().commits == 1 { &a } else { &b };
+    assert_eq!(allocation(&first, deferred), allocation(&second, deferred));
+    assert_eq!(deferred.output_leases().len(), 2);
+    let third = runner.step(Duration::ZERO).unwrap();
+    assert_ne!(allocation(&first, deferred), allocation(&third, deferred));
+    assert_eq!(deferred.output_leases().len(), 3);
+    assert_eq!((a.stats().commits, b.stats().commits), (2, 2));
+}
+
+#[test]
+#[ignore = "native GPU"]
+fn lost_epoch_clears_pending_external_input_after_critical_retirement() {
+    use nara_core::MemoryPressureLevel::*;
+    let c = config(PixelFormat::Rgba8, [32, 32]);
+    let g = StreamGeneration(1);
+    let t = VideoTexture::new(c, [32, 32], g, 3, true).unwrap();
+    let initial = gpu();
+    let recovery = gpu();
+    assert_ne!(initial.epoch(), recovery.epoch());
+    let mut runner = pressure_runner(initial, &[&t], None);
+    t.submit_external(g, ExternalCallback(None)).unwrap();
+    runner.step(Duration::ZERO).unwrap();
+    let drops = std::rc::Rc::new(std::cell::Cell::new(0));
+    t.submit_external(g, Reentrant(t.clone(), drops.clone()))
+        .unwrap();
+    t.set_memory_pressure(Critical);
+    assert_eq!(drops.get(), 0);
+    assert!(t.output_leases().is_empty());
+    let passes = runner.into_renderer().unwrap().retire_lost();
+    assert_eq!(drops.get(), 1);
+    let extent = Extent2d::new(32, 32).unwrap();
+    let mut builder =
+        OffscreenRunner::builder(recovery, Default::default(), extent, Default::default()).unwrap();
+    let app = builder.app_mut();
+    app.add_plugins(RenderPlugin::default()).unwrap();
+    let world = app.world_mut().unwrap();
+    world
+        .resource_mut::<RenderImageTargets>()
+        .insert(RenderImagePacket::new(t.image(), extent).unwrap());
+    world.insert_non_send(passes);
+    t.set_memory_pressure(Nominal);
+    let mut runner = builder.start().unwrap();
+    t.submit_external(g, ExternalCallback(None)).unwrap();
+    runner.step(Duration::ZERO).unwrap();
+    assert_eq!(t.stats().commits, 2);
+    assert_eq!(drops.get(), 1);
+}

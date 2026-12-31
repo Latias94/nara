@@ -1,5 +1,5 @@
 use nara_core::MemoryPressureLevel;
-use nara_ecs::{Component, Disabled, Entity, Resource, World};
+use nara_ecs::{ChildOf, Children, Component, Disabled, Entity, Resource, World};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -136,6 +136,21 @@ fn idle_limit(level: MemoryPressureLevel, configured: usize, live: usize) -> usi
     }
 }
 
+// Detach each independent pooled subtree before Bevy cascades the despawn.
+fn evict(world: &mut World, entity: Entity) -> bool {
+    if let Some(children) = world.get::<Children>(entity) {
+        let mut pending = children.to_vec();
+        while let Some(child) = pending.pop() {
+            if world.get::<PooledEntity>(child).is_some() {
+                world.entity_mut(child).remove::<ChildOf>();
+            } else if let Some(children) = world.get::<Children>(child) {
+                pending.extend_from_slice(children);
+            }
+        }
+    }
+    world.despawn(entity)
+}
+
 impl EntityPool {
     /// Elevated halves finite limits and snapshots half the live idle inventory
     /// for unlimited pools on entry. Critical releases all idle storage.
@@ -150,7 +165,7 @@ impl EntityPool {
                 if world
                     .get::<PooledEntity>(entity)
                     .is_some_and(|tag| tag.idle && Arc::ptr_eq(&tag.owner, &bucket.owner))
-                    && world.despawn(entity)
+                    && evict(world, entity)
                 {
                     bucket.totals.total_evictions += 1;
                 }
@@ -254,8 +269,7 @@ impl EntityPool {
             tag.set_idle(true);
             world.entity_mut(entity).insert(Disabled);
             bucket.idle.push(entity);
-        } else {
-            world.despawn(entity);
+        } else if evict(world, entity) {
             bucket.totals.total_evictions += 1;
         }
         true
@@ -276,8 +290,9 @@ impl EntityPool {
     pub fn clear(&mut self, world: &mut World, key: &str) {
         if let Some(bucket) = self.buckets.get_mut(key) {
             while let Some(entity) = bucket.pop(world) {
-                world.despawn(entity);
-                bucket.totals.total_evictions += 1;
+                if evict(world, entity) {
+                    bucket.totals.total_evictions += 1;
+                }
             }
         }
     }

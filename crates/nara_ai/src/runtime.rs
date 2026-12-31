@@ -53,6 +53,11 @@ pub(crate) fn run_workers<B: Send>(
             });
         }
     });
+    // All jobs have joined. A panic invalidates the batch even if an earlier
+    // worker reported a recoverable error. Otherwise preserve submission order.
+    if results.contains(&Err(AiError::WorkerPanicked)) {
+        return Err(AiError::WorkerPanicked);
+    }
     results.into_iter().collect()
 }
 
@@ -235,6 +240,11 @@ struct PendingDelivery {
     pressure_events: u64,
 }
 impl Delivery {
+    #[cfg(all(test, feature = "crowd"))]
+    pub(crate) fn ledger(&self) -> &BTreeSet<(EffectId, Tick)> {
+        &self.ledger
+    }
+
     // Prune on every watermark advance, so routing never scans the ledger or
     // evicts an unsettled edge that may still be replayed on another branch.
     fn settle_through(&mut self, tick: Tick) {
