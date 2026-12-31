@@ -279,7 +279,12 @@ impl RuntimeTelemetry {
             .map(|(_, key)| *key)
     }
     pub(crate) fn open(world: &mut World) {
-        Self::open_frame(world, true);
+        // Exact drives advance RealTime but leave the last display sample in the world.
+        let display = world
+            .get_resource::<crate::FrameExecutionStart>()
+            .zip(world.get_resource::<RealTime>())
+            .is_some_and(|(start, time)| start.frame() == time.frame);
+        Self::open_frame(world, display);
     }
     pub(crate) fn open_fixed(world: &mut World) {
         Self::open_frame(world, false);

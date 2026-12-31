@@ -241,3 +241,45 @@ fn snapshots_live_entities_registered_archetypes_and_exact_budget_violations() {
             .is_ok()
     );
 }
+
+#[cfg(feature = "profiling")]
+#[test]
+fn exact_spans_use_the_current_clock_after_a_display_frame() {
+    let recorder = ChromeTraceRecorder::default();
+    let mut app = nara_app::App::new();
+    let step = nara_app::FixedTime::DEFAULT_TIMESTEP;
+    app.update_with_delta(step).unwrap();
+    tracing::subscriber::with_default(recorder.clone(), || {
+        assert_eq!(app.step_fixed(step).unwrap().status.frame, 2);
+    });
+    let json = recorder.to_chrome_trace_json().unwrap();
+    for name in ["frame", "stage"] {
+        let pattern = format!(r#""name":"{name}""#);
+        let mut spans = json.split(&pattern).skip(1).peekable();
+        assert!(spans.peek().is_some());
+        for span in spans {
+            assert!(
+                span.split_once('}').unwrap().0.contains(r#""frame":2"#),
+                "{span}"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "telemetry")]
+#[test]
+fn only_matching_display_metadata_publishes_a_display_key() {
+    use nara_app::{App, FixedTime, RuntimeTelemetry};
+    let mut app = App::new();
+    let step = FixedTime::DEFAULT_TIMESTEP;
+    app.update_with_delta(step).unwrap();
+    let display = app.world().resource::<RuntimeTelemetry>().frame.unwrap();
+    app.step_fixed(step).unwrap();
+    let telemetry = app.world().resource::<RuntimeTelemetry>();
+    assert_eq!(
+        telemetry.display_key(display.session_epoch, 1),
+        Some(display)
+    );
+    assert_eq!(telemetry.display_key(display.session_epoch, 2), None);
+    assert_eq!(telemetry.history.back().unwrap().runtime_frame, 2);
+}

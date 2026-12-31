@@ -53,26 +53,50 @@ pub enum TaskFailure {
     Panicked,
 }
 
+fn drop_isolated<T>(value: T) -> Result<(), TaskFailure> {
+    catch_unwind(AssertUnwindSafe(|| drop(value))).map_err(|_| TaskFailure::Panicked)
+}
+
+// Keep the guard on the executor's result too. Cancellation can race a successful poll
+// before the queue ever receives the value. Only delivery transfers ownership to the caller.
+struct TaskOutput<T>(Option<T>);
+
+impl<T> TaskOutput<T> {
+    fn into_inner(mut self) -> T {
+        self.0.take().expect("task output delivered once")
+    }
+}
+
+impl<T> Drop for TaskOutput<T> {
+    fn drop(&mut self) {
+        if let Some(value) = self.0.take() {
+            let _ = drop_isolated(value);
+        }
+    }
+}
+
+type TaskResult<T> = Result<TaskOutput<T>, TaskFailure>;
+
 // async-task can also destroy a cancelled future outside the poll boundary.
 struct ContainedFuture<F>(Option<Pin<Box<F>>>);
 
 impl<F> ContainedFuture<F> {
     fn dispose(&mut self) -> Result<(), TaskFailure> {
         if let Some(future) = self.0.take() {
-            catch_unwind(AssertUnwindSafe(|| drop(future))).map_err(|_| TaskFailure::Panicked)?;
+            drop_isolated(future)?;
         }
         Ok(())
     }
 }
 
 impl<F: Future> Future for ContainedFuture<F> {
-    type Output = Result<F::Output, TaskFailure>;
+    type Output = TaskResult<F::Output>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let future = self.0.as_mut().expect("polled after completion");
         let result = match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
             Ok(Poll::Pending) => return Poll::Pending,
-            Ok(Poll::Ready(value)) => Ok(value),
+            Ok(Poll::Ready(value)) => Ok(TaskOutput(Some(value))),
             Err(_) => Err(TaskFailure::Panicked),
         };
         Poll::Ready(self.dispose().and(result))
@@ -128,9 +152,9 @@ pub struct ScopedTaskQueue<T, K = ()> {
     capacity: usize,
     poll_budget: std::num::NonZeroUsize,
     last_polls: usize,
-    in_flight: TaskEntries<K, Task<Result<T, TaskFailure>>>,
+    in_flight: TaskEntries<K, Task<TaskResult<T>>>,
     // Results leave through &mut self, so even Send-only values can travel through a Resource.
-    ready: TaskEntries<K, SyncCell<Result<T, TaskFailure>>>,
+    ready: TaskEntries<K, SyncCell<TaskResult<T>>>,
 }
 
 impl<T, K> Default for ScopedTaskQueue<T, K> {
@@ -288,7 +312,7 @@ impl<T, K> ScopedTaskQueue<T, K> {
                 id: request.id,
                 key: request.key,
                 generation: request.generation,
-                result: SyncCell::to_inner(value),
+                result: SyncCell::to_inner(value).map(TaskOutput::into_inner),
             })
             .collect()
     }
@@ -307,18 +331,26 @@ impl<T, K> ScopedTaskQueue<T, K> {
     }
 
     fn cancel_matching(&mut self, matches: impl Fn(&Request<K>) -> bool) -> bool {
-        let mut cancelled = false;
-        let mut keep = |request: &Request<K>| {
-            if matches(request) {
-                request.token.cancel();
-                cancelled = true;
-                return false;
+        fn extract<K, V>(
+            entries: &mut TaskEntries<K, V>,
+            matches: &impl Fn(&Request<K>) -> bool,
+        ) -> Vec<V> {
+            let mut removed = Vec::new();
+            for _ in 0..entries.len() {
+                let (request, value) = entries.pop_front().expect("one rotation per entry");
+                if matches(&request) {
+                    request.token.cancel();
+                    removed.push(value);
+                } else {
+                    entries.push_back((request, value));
+                }
             }
-            true
-        };
-        self.in_flight.retain(|(request, _)| keep(request));
-        self.ready.retain(|(request, _)| keep(request));
-        cancelled
+            removed
+        }
+        // Finish both queue updates and signal every token before releasing any result.
+        let tasks = extract(&mut self.in_flight, &matches);
+        let outputs = extract(&mut self.ready, &matches);
+        !tasks.is_empty() || !outputs.is_empty()
     }
 
     /// Cancels all outstanding requests and returns the new generation.
@@ -352,7 +384,8 @@ fn bounded_rotation_and_combined_admission() {
         assert_eq!(q.in_flight[0].0.id, ids[i % 3]);
     }
     let (r, _) = q.in_flight.pop_front().unwrap();
-    q.ready.push_back((r, SyncCell::new(Ok(()))));
+    q.ready
+        .push_back((r, SyncCell::new(Ok(TaskOutput(Some(()))))));
     assert_eq!(
         q.spawn_io(|_| std::future::ready(())),
         Err(TaskCapacityError { capacity: 3 })
