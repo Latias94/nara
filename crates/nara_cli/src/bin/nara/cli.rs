@@ -218,16 +218,16 @@ fn execute(command: Command, g: &Global) -> Outcome {
             checkout,
             template,
         } => {
-            create_project_with_template(&destination, &package, &checkout, template)?;
-            let template = match template {
+            let template_name = match template {
                 StarterTemplate::TwoD => "2d",
                 StarterTemplate::ThreeD => "3d",
             };
-            Ok(Report::new(
-                json!({"destination":destination,"package":package,"template":template}),
-            )
-            .executed(Execution::known(true))
-            .text(format!("Created {}.", destination.display())))
+            let mut report = Report::new(json!({"package":package,"template":template_name}));
+            report.data["destination"] = serde_json::to_value(&destination)?;
+            create_project_with_template(&destination, &package, &checkout, template)?;
+            Ok(report
+                .executed(Execution::known(true))
+                .text(format!("Created {}.", destination.display())))
         }
         Command::UiCompile {
             input,
@@ -306,7 +306,7 @@ fn execute(command: Command, g: &Global) -> Outcome {
                 |event| console.build(event),
                 |line| console.stderr(line),
             );
-            console.finish(&interrupted, g);
+            console.finish(&interrupted);
             show_replay(report)
         }
         Command::Verify { project, options } => {
@@ -332,7 +332,7 @@ fn execute(command: Command, g: &Global) -> Outcome {
                 |event| console.build(event),
                 |line| console.stderr(line),
             );
-            console.finish(&interrupted, g);
+            console.finish(&interrupted);
             let mut text = scene_text(&report.delivery_scenes)?;
             if report.ok {
                 text.push_str("Verification passed.");
@@ -382,7 +382,7 @@ fn execute(command: Command, g: &Global) -> Outcome {
                 || interrupted.load(Ordering::Relaxed),
                 |line| console.stderr(line),
             );
-            console.finish(&interrupted, g);
+            console.finish(&interrupted);
             let mut result = Report::from_output(&report)?;
             result.data["domain"] = "ui_preview".into();
             if let Some(e) = report.ui_preview {
@@ -402,7 +402,7 @@ fn execute(command: Command, g: &Global) -> Outcome {
                 || interrupted.load(Ordering::Relaxed),
                 |line| console.stderr(line),
             );
-            console.finish(&interrupted, g);
+            console.finish(&interrupted);
             Ok(report.into())
         }
         #[cfg(feature = "delivery")]
@@ -416,7 +416,7 @@ fn execute(command: Command, g: &Global) -> Outcome {
                 |event| console.build(event),
                 |line| console.stderr(line),
             );
-            console.finish(&interrupted, g);
+            console.finish(&interrupted);
             let mut result = Report::from_output(&report)?;
             result.data["domain"] = "preview_helper".into();
             let mut text = String::new();
@@ -431,7 +431,7 @@ fn execute(command: Command, g: &Global) -> Outcome {
             Ok(result.text(text))
         }
         #[cfg(feature = "delivery")]
-        Command::Cook { project, trusted } => deliver(g, |stop, emit| {
+        Command::Cook { project, trusted } => deliver(g, &project, None, |stop, emit| {
             cook_project_with_options(
                 &project,
                 if trusted {
@@ -450,9 +450,9 @@ fn execute(command: Command, g: &Global) -> Outcome {
             project,
             output,
             options,
-        } => deliver(g, |stop, emit| {
-            let (output, created_dist) = match output {
-                Some(output) => (output, false),
+        } => deliver(g, &project, output.as_deref(), |stop, emit| {
+            let (output, created_dist) = match &output {
+                Some(output) => (output.clone(), false),
                 None => {
                     let profile = resolve_export_profile(
                         &project,
@@ -509,14 +509,79 @@ fn scene_text(scenes: &[DeliveryScene]) -> io::Result<String> {
     write_delivery_scenes(&mut buf, scenes)?;
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
+// Keep in sync with the authoring contract, checked against nara_asset in tests.
+const MAX_FRET_DOCUMENT_BYTES: usize = 2 * 1024 * 1024;
+
+// Both Fret reads reject final-component links and non-regular files at open time.
+fn open_fret_file(path: &Path) -> io::Result<fs::File> {
+    #[cfg(windows)]
+    {
+        nara_core::vfs::open_regular(path)
+    }
+    #[cfg(unix)]
+    {
+        let file = nara_core::fs::open_nofollow_options()
+            .read(true)
+            .open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a regular file",
+            ));
+        }
+        Ok(file)
+    }
+}
+
+fn matches_image(path: &Path, expected: &[u8]) -> io::Result<bool> {
+    use std::io::Read;
+    let mut file = open_fret_file(path)?;
+    if file.metadata()?.len() != expected.len() as u64 {
+        return Ok(false);
+    }
+    let mut buffer = [0; 8192];
+    for chunk in expected.chunks(buffer.len()) {
+        match file.read_exact(&mut buffer[..chunk.len()]) {
+            Ok(()) if &buffer[..chunk.len()] == chunk => (),
+            Ok(()) => return Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(file.read(&mut buffer[..1])? == 0)
+}
+
 fn compile_ui(input: &Path, output: &Path, check: bool, display: &Path) -> Outcome {
-    let source = fs::read_to_string(input).map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!("could not read {}: {error}", input.display()),
-        )
-    })?;
-    let mut result = Report::new(json!({"input":input,"output":output,"check":check}));
+    let mut result = Report::new(json!({"check":check}));
+    result.data["input"] = serde_json::to_value(input)?;
+    result.data["output"] = serde_json::to_value(output)?;
+    let source = match open_fret_file(input)
+        .and_then(|mut file| nara_core::vfs::read_bounded(&mut file, MAX_FRET_DOCUMENT_BYTES))
+    {
+        Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
+            return Ok(Report::error(
+                FailureKind::Domain,
+                "nara.ui.source_too_large",
+                format!(
+                    "{} exceeds {MAX_FRET_DOCUMENT_BYTES} bytes",
+                    display.display()
+                ),
+            ));
+        }
+        Err(error) => {
+            return Err(io::Error::new(
+                error.kind(),
+                format!("could not read {}: {error}", input.display()),
+            )
+            .into());
+        }
+        Ok(bytes) => String::from_utf8(bytes).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("could not read {}: {error}", input.display()),
+            )
+        })?,
+    };
     let image = match nara_ui::compile_fretb(&source) {
         Ok(image) => image,
         Err(error) => {
@@ -531,23 +596,29 @@ fn compile_ui(input: &Path, output: &Path, check: bool, display: &Path) -> Outco
         }
     };
     if check {
-        match fs::read(output) {
-            Ok(current) if current == image => {
+        match matches_image(output, &image) {
+            Ok(true) => {
                 return Ok(result.text(format!("Verified {}.", output.display())));
             }
-            Ok(_) => {
-                return Err(format!(
-                    "{} is out of date. Run nara ui compile without --check.",
-                    output.display()
-                )
-                .into());
+            Ok(false) => {
+                return Ok(Report::error(
+                    FailureKind::Domain,
+                    "nara.ui.output_stale",
+                    format!(
+                        "{} is out of date. Run nara ui compile without --check.",
+                        output.display()
+                    ),
+                ));
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(format!(
-                    "{} is missing. Run nara ui compile without --check.",
-                    output.display()
-                )
-                .into());
+                return Ok(Report::error(
+                    FailureKind::Domain,
+                    "nara.ui.output_missing",
+                    format!(
+                        "{} is missing. Run nara ui compile without --check.",
+                        output.display()
+                    ),
+                ));
             }
             Err(error) => {
                 return Err(io::Error::new(
@@ -598,11 +669,29 @@ fn write_delivery_scenes(stdout: &mut impl io::Write, scenes: &[DeliveryScene]) 
 #[cfg(feature = "delivery")]
 fn deliver(
     g: &Global,
+    project: &Path,
+    output: Option<&Path>,
     run: impl FnOnce(
         &mut dyn FnMut() -> bool,
         &mut dyn FnMut(BuildEvent),
     ) -> Result<DeliveryReport, DeliveryError>,
 ) -> Outcome {
+    // Cook reports paths under the physical project. Export resolves the existing
+    // parent of its new destination, whose final name was checked during parsing.
+    for (label, path) in [
+        ("project", Some(project)),
+        ("export parent", output.and_then(Path::parent)),
+    ] {
+        if let Some(path) = path
+            && path.canonicalize()?.to_str().is_none()
+        {
+            return Ok(Report::error(
+                FailureKind::Usage,
+                "nara.cli.invalid_arguments",
+                format!("resolved {label} requires a UTF-8 path"),
+            ));
+        }
+    }
     let interrupted = watch_interrupt()?;
     let console = WorkflowConsole::start(g)?;
     let mut ds = vec![];
@@ -612,7 +701,7 @@ fn deliver(
         }
         console.build(event)
     });
-    console.finish(&interrupted, g);
+    console.finish(&interrupted);
     delivery_report(result, ds)
 }
 #[cfg(feature = "delivery")]
@@ -629,24 +718,28 @@ fn delivery_report(
                 delivery_scenes, ..
             } = &error
             {
-                result.data["delivery_scenes"] = json!(delivery_scenes);
+                result.data["delivery_scenes"] = serde_json::to_value(delivery_scenes)?;
                 result = result.text(scene_text(delivery_scenes)?);
             }
             return Ok(result);
         }
     };
     ds.append(&mut r.diagnostics);
+    let data = match published_delivery_data(&r) {
+        Ok(data) => data,
+        Err(error) => {
+            ds.push(Diagnostic::error(
+                "nara.cli.report_encoding",
+                "cli",
+                format!("Delivery published but could not encode the report: {error}"),
+            ));
+            return Ok(Report::new(json!({}))
+                .with(ds)
+                .failed(FailureKind::Tool)
+                .executed(Execution::known(true)));
+        }
+    };
     let seg = r.segmented.as_ref();
-    let mut data = json!({"archive":r.archive.ends_with("game.npak").then_some(&r.archive),"asset_manifest":seg.map(|s|&s.manifest),"packs":seg.map(|s|&s.packs),"segmented_bytes":seg.map(|s|s.bytes),"executable":r.executable,"bytes":r.bytes,"assets":r.assets,"cache_hits":r.cache_hits,"cache_misses":r.cache_misses,"delivery_scenes":r.delivery_scenes});
-    if let Some(w) = &r.web_wasm {
-        data["web_wasm"] = json!(w);
-    }
-    if let Some(b) = &r.build {
-        data["build"] = json!(b);
-    }
-    if let Some(p) = &r.export_profile {
-        data["export_profile"] = json!(p);
-    }
     let mut text = scene_text(&r.delivery_scenes)?;
     if diagnostics_ok(&ds) {
         text.push_str(&format!(
@@ -684,6 +777,31 @@ fn delivery_report(
         .with(ds)
         .text(text))
 }
+
+#[cfg(feature = "delivery")]
+fn published_delivery_data(r: &DeliveryReport) -> serde_json::Result<Value> {
+    let seg = r.segmented.as_ref();
+    let mut data = json!({
+        "segmented_bytes": seg.map(|s| s.bytes), "bytes": r.bytes, "assets": r.assets,
+        "cache_hits": r.cache_hits, "cache_misses": r.cache_misses,
+    });
+    data["archive"] = serde_json::to_value(r.archive.ends_with("game.npak").then_some(&r.archive))?;
+    data["asset_manifest"] = serde_json::to_value(seg.map(|s| &s.manifest))?;
+    data["packs"] = serde_json::to_value(seg.map(|s| &s.packs))?;
+    data["executable"] = serde_json::to_value(&r.executable)?;
+    data["delivery_scenes"] = serde_json::to_value(&r.delivery_scenes)?;
+    if let Some(w) = &r.web_wasm {
+        data["web_wasm"] = serde_json::to_value(w)?;
+    }
+    if let Some(b) = &r.build {
+        data["build"] = serde_json::to_value(b)?;
+    }
+    if let Some(p) = &r.export_profile {
+        data["export_profile"] = serde_json::to_value(p)?;
+    }
+    Ok(data)
+}
+
 fn watch_interrupt() -> Result<Arc<AtomicBool>, ctrlc::Error> {
     let interrupted = Arc::new(AtomicBool::new(false));
     let signal = Arc::clone(&interrupted);
@@ -696,14 +814,23 @@ enum ConsoleEvent {
     Game(OutputLine),
 }
 
-struct WorkflowConsole {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DrainStatus {
+    #[default]
+    Completed,
+    TimedOut,
+    Interrupted,
+}
+
+struct WorkflowConsole<'a> {
+    status: &'a std::cell::Cell<DrainStatus>,
     sender: Option<SyncSender<ConsoleEvent>>,
     omitted: Arc<AtomicUsize>,
     writer: Option<JoinHandle<()>>,
 }
 
-impl WorkflowConsole {
-    fn start(g: &Global) -> io::Result<Self> {
+impl<'a> WorkflowConsole<'a> {
+    fn start(g: &'a Global) -> io::Result<Self> {
         let quiet = g.quiet;
         let (sender, receiver) = sync_channel(256);
         let omitted = Arc::new(AtomicUsize::new(0));
@@ -729,6 +856,7 @@ impl WorkflowConsole {
                 }
             })?;
         Ok(Self {
+            status: &g.console_drain,
             sender: Some(sender),
             omitted,
             writer: Some(writer),
@@ -756,41 +884,42 @@ impl WorkflowConsole {
         }
     }
 
-    fn finish(self, interrupted: &AtomicBool, g: &Global) {
-        if g.machine() {
-            return self.finish_bounded(interrupted);
-        }
-        self.drain(interrupted, None);
+    fn finish(mut self, interrupted: &AtomicBool) -> DrainStatus {
+        self.drain(Some(interrupted))
     }
 
-    fn finish_bounded(self, interrupted: &AtomicBool) {
-        self.drain(interrupted, Some(Duration::from_millis(150)));
-    }
-
-    fn drain(mut self, interrupted: &AtomicBool, timeout: Option<Duration>) {
+    fn drain(&mut self, interrupted: Option<&AtomicBool>) -> DrainStatus {
         drop(self.sender.take());
         let Some(writer) = self.writer.take() else {
-            return;
+            return self.status.get();
         };
-        let started = std::time::Instant::now();
-        while !writer.is_finished()
-            && !interrupted.load(Ordering::Relaxed)
-            && timeout.is_none_or(|timeout| started.elapsed() < timeout)
-        {
-            thread::sleep(Duration::from_millis(10));
+        let status = Self::wait_writer(writer, interrupted);
+        // Early errors (including spawn failures) drain through Drop.
+        self.status.set(status);
+        status
+    }
+
+    fn wait_writer(writer: JoinHandle<()>, interrupted: Option<&AtomicBool>) -> DrainStatus {
+        // A full stderr pipe can block a write forever. Only join a completed writer.
+        let deadline = std::time::Instant::now() + Duration::from_millis(150);
+        while !writer.is_finished() {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if interrupted.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return DrainStatus::Interrupted;
+            }
+            if remaining.is_zero() {
+                return DrainStatus::TimedOut;
+            }
+            thread::sleep(remaining.min(Duration::from_millis(5)));
         }
-        if writer.is_finished() {
-            let _ = writer.join();
-        }
+        let _ = writer.join();
+        DrainStatus::Completed
     }
 }
 
-impl Drop for WorkflowConsole {
+impl Drop for WorkflowConsole<'_> {
     fn drop(&mut self) {
-        drop(self.sender.take());
-        if let Some(writer) = self.writer.take() {
-            let _ = writer.join();
-        }
+        self.drain(None);
     }
 }
 
@@ -845,10 +974,9 @@ mod tests {
     use super::*;
 
     #[cfg(feature = "delivery")]
-    #[test]
-    fn delivery_displays_error_diagnostics_and_scene_status_on_failure() {
+    fn delivery_fixture() -> DeliveryReport {
         let id = "0193a100-1111-7000-8000-000000000201".parse().unwrap();
-        let report = DeliveryReport {
+        DeliveryReport {
             archive: nara_core::ProjectWorkspaceLayout::COOK_ARCHIVE_REL.into(),
             pso_manifest: None,
             pso_manifest_cooked: None,
@@ -877,7 +1005,47 @@ mod tests {
                 "cook",
                 "asset invalid",
             )],
+        }
+    }
+
+    #[cfg(feature = "delivery")]
+    #[test]
+    fn published_delivery_encoding_failure_is_not_retry_safe() {
+        let mut report = delivery_fixture();
+        report.diagnostics.clear();
+        #[cfg(unix)]
+        let invalid = {
+            use std::os::unix::ffi::OsStringExt;
+            OsString::from_vec(vec![0xff])
         };
+        #[cfg(windows)]
+        let invalid = {
+            use std::os::windows::ffi::OsStringExt;
+            OsString::from_wide(&[0xd800])
+        };
+        report.archive = Path::new(&invalid).join("game.npak");
+        let global = Global {
+            format: args::Format::Json,
+            ..Default::default()
+        };
+        let mut stdout = Vec::new();
+        let code = delivery_report(Ok(report), vec![])
+            .unwrap()
+            .emit(&global, Path::new("."), &mut stdout, &mut Vec::new())
+            .unwrap();
+        assert_eq!(code, ExitCode::from(3));
+        let data: Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(data["failure_kind"], "tool");
+        assert_eq!(data["exit_code"], 3);
+        assert_eq!(data["diagnostics"][0]["code"], "nara.cli.report_encoding");
+        assert_eq!(data["receipt"]["applied"], true);
+        assert_eq!(data["receipt"]["retry_safe"], false);
+    }
+
+    #[cfg(feature = "delivery")]
+    #[test]
+    fn delivery_displays_error_diagnostics_and_scene_status_on_failure() {
+        let report = delivery_fixture();
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         let code = delivery_report(Ok(report), vec![])
             .unwrap()
@@ -891,12 +1059,21 @@ mod tests {
     }
 
     #[test]
+    fn source_limit_matches_authoring() {
+        assert_eq!(
+            MAX_FRET_DOCUMENT_BYTES,
+            nara_asset::fret::MAX_FRET_DOCUMENT_BYTES
+        );
+    }
+
+    #[test]
     fn console_closes_and_joins_its_writer_during_unwind() {
         let completed = Arc::new(AtomicBool::new(false));
         let result = std::panic::catch_unwind(|| {
             let (sender, receiver) = sync_channel::<ConsoleEvent>(1);
             let worker_completed = completed.clone();
             let _console = WorkflowConsole {
+                status: &Default::default(),
                 sender: Some(sender),
                 omitted: Arc::default(),
                 writer: Some(thread::spawn(move || {

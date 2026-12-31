@@ -80,14 +80,14 @@ pub(super) fn run(
     let executable = match result {
         Ok(path) => path,
         Err(e) => {
-            console.finish(&interrupted, g);
+            console.finish(&interrupted);
             ds.push(Diagnostic::from(&e));
             return Ok(Report::new(json!({})).with(ds));
         }
     };
     let launch = DevLaunchConfig::new(options.mode.unwrap_or(DevLaunchMode::Windowed));
     if stop() || !nara_cook::diagnostics::diagnostics_ok_with_policy(&ds, g.deny_warnings) {
-        console.finish(&interrupted, g);
+        console.finish(&interrupted);
         if stop() {
             ds.push(Diagnostic::error(
                 "nara.build.interrupted",
@@ -100,7 +100,7 @@ pub(super) fn run(
     let root = std::path::absolute(project)?;
     let executable = root.join(executable);
     if options.supervised {
-        console.finish(&interrupted, g);
+        console.finish(&interrupted);
         let spec = DevSessionSpec {
             executable,
             working_dir: root,
@@ -128,14 +128,9 @@ pub(super) fn run(
     } else {
         SupervisedProcess::spawn(&root, &executable, game_args)?
     };
-    let status = child.wait(stop, &mut |line| {
-        if g.machine() {
-            console.stderr(line)
-        } else {
-            console.game(line)
-        }
+    let status = wait_for_game(console, &interrupted, g.machine(), move |mut emit| {
+        child.wait(stop, &mut emit)
     })?;
-    console.finish(&interrupted, g);
     let mut report =
         Report::new(json!({"binary":binary,"status":status.code(),"mode":launch.mode}))
             .text("")
@@ -154,6 +149,29 @@ pub(super) fn run(
     }
     Ok(report)
 }
+
+// The waiter owns the child. It releases the process tree before draining the console,
+// even if the platform wait fails while the child is still running.
+fn wait_for_game(
+    console: WorkflowConsole,
+    interrupted: &AtomicBool,
+    machine: bool,
+    wait: impl FnOnce(&mut dyn FnMut(OutputLine)) -> io::Result<std::process::ExitStatus>,
+) -> io::Result<std::process::ExitStatus> {
+    let result = wait(&mut |line| {
+        if machine {
+            console.stderr(line)
+        } else {
+            console.game(line)
+        }
+    });
+    console.finish(interrupted);
+    result
+}
+
+#[cfg(test)]
+#[path = "../../../tests/support/session_wait.rs"]
+mod tests;
 
 fn invalid_log(e: &io::Error) -> bool {
     matches!(

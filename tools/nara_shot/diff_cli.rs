@@ -4,7 +4,9 @@ use std::{
     process::ExitCode,
 };
 
-use nara_dev_capture::diff::{VisualDiffError, VisualTolerance, assert_png_matches};
+use nara_dev_capture::diff::{
+    VisualDiffError, VisualDiffFailure, VisualTolerance, assert_png_matches,
+};
 
 #[derive(Debug)]
 pub struct Options {
@@ -23,16 +25,41 @@ pub fn options(args: nara_capture_args::DiffArgs) -> Result<Options, String> {
     })
 }
 
+pub fn exit_code(kind: VisualDiffFailure) -> u8 {
+    match kind {
+        VisualDiffFailure::Domain => 1,
+        VisualDiffFailure::Usage => 2,
+        VisualDiffFailure::Tool => 3,
+    }
+}
+
 pub fn run(
     options: Options,
     output: crate::args::OutputFormat,
 ) -> Result<ExitCode, VisualDiffError> {
+    // The heatmap path is the only filesystem path serialized in VisualDiffReport.
+    if output.machine()
+        && options
+            .out
+            .as_ref()
+            .is_some_and(|path| path.to_str().is_none())
+    {
+        return Err(VisualDiffError::InvalidOutput(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--out requires a UTF-8 path for machine output",
+        )));
+    }
     let report = assert_png_matches(
         &options.actual,
         &options.golden,
         options.tolerance,
         options.out.as_deref(),
     )?;
+    let code = if report.passed {
+        0
+    } else {
+        exit_code(VisualDiffFailure::Domain)
+    };
     if output.machine() {
         let mut payload = serde_json::to_value(&report).map_err(io::Error::other)?;
         payload["schema_version"] = 1.into();
@@ -49,11 +76,7 @@ pub fn run(
             })
             .collect();
         payload["diagnostics"] = serde_json::to_value(diagnostics).map_err(io::Error::other)?;
-        return Ok(crate::write_json(
-            Ok(payload),
-            u8::from(!report.passed),
-            output,
-        ));
+        return Ok(crate::write_json(Ok(payload), code, output));
     }
     let mut stdout = io::stdout().lock();
     writeln!(
@@ -73,7 +96,7 @@ pub fn run(
     for reason in &report.failure_reasons {
         eprintln!("{reason}");
     }
-    Ok(ExitCode::from(u8::from(!report.passed)))
+    Ok(ExitCode::from(code))
 }
 
 #[cfg(test)]

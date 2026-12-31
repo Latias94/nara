@@ -44,7 +44,7 @@ pub(super) fn run(project: &Path, options: CleanOptions) -> Outcome {
     }
 
     let data = serde_json::json!({
-        "project": project,
+        "project": serde_json::to_value(project)?,
         "dry_run": options.dry_run,
         "uncoordinated_estimate":uncoordinated_estimate,
         "applied": applied,

@@ -678,13 +678,7 @@ fn cli_accepts_offline_report_without_a_project_manifest() {
 #[cfg(unix)]
 #[test]
 fn cli_rejects_budget_fifos_without_waiting_for_a_writer() {
-    use std::{
-        ffi::CString,
-        os::unix::ffi::OsStrExt as _,
-        process::Stdio,
-        thread,
-        time::{Duration, Instant},
-    };
+    use std::{ffi::CString, os::unix::ffi::OsStrExt as _, time::Duration};
 
     let root = fixture(LIMITS);
     let fifo = CString::new(root.path().join("input.json").as_os_str().as_bytes()).unwrap();
@@ -710,23 +704,11 @@ fn cli_rejects_budget_fifos_without_waiting_for_a_writer() {
         ),
     ] {
         fs::write(root.path().join("unused.json"), "{}").unwrap();
-        let mut child = verify_command(root.path(), ".")
-            .arg("budget")
-            .args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while child.try_wait().unwrap().is_none() {
-            if Instant::now() >= deadline {
-                child.kill().unwrap();
-                child.wait().unwrap();
-                panic!("verify blocked on a FIFO");
-            }
-            thread::sleep(Duration::from_millis(2));
-        }
-        let report = payload(&child.wait_with_output().unwrap(), 3);
+        let output = super::process::Process::spawn(
+            verify_command(root.path(), ".").arg("budget").args(args),
+        )
+        .finish(Duration::from_secs(5));
+        let report = payload(&output, 3);
         assert_eq!(report["diagnostics"][0]["code"], code);
     }
 }

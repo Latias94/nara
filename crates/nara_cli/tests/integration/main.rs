@@ -9,6 +9,7 @@ mod discovery;
 mod heightfield;
 mod mcp_cli;
 mod mcp_editor_ipc;
+mod process;
 mod replay_cli;
 mod runtime_budget;
 mod session_args;

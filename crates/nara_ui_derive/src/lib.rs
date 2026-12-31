@@ -10,7 +10,7 @@ use proc_macro2::{Span, TokenStream as Tokens};
 use quote::quote;
 use syn::{
     Data, DeriveInput, Error, Fields, Ident, LitStr, Result, ext::IdentExt, parse_macro_input,
-    parse_quote,
+    parse_quote_spanned, spanned::Spanned,
 };
 
 /// Exposes the fields of a named struct as readable and writable UI paths.
@@ -24,6 +24,12 @@ pub fn derive_ui_bindable(input: TokenStream) -> TokenStream {
 }
 
 fn expand(input: DeriveInput) -> Result<Tokens> {
+    if let Some(attr) = input.attrs.iter().find(|attr| attr.path().is_ident("ui")) {
+        return Err(Error::new_spanned(
+            attr,
+            "UiBindable only accepts #[ui(...)] on fields",
+        ));
+    }
     let ident = input.ident;
     let Data::Struct(data) = input.data else {
         return Err(Error::new(
@@ -81,17 +87,25 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
         generics
             .make_where_clause()
             .predicates
-            .push(parse_quote!(#ty: #binding::UiField));
+            .push(parse_quote_spanned!(ty.span()=> #ty: #binding::UiField));
         names.push(name);
         members.push(member);
         types.push(ty);
     }
 
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+    let [fields, field, value, name, child] = [
+        "__nara_fields",
+        "__nara_field",
+        "__nara_value",
+        "__nara_name",
+        "__nara_child",
+    ]
+    .map(|local| Ident::new(local, Span::mixed_site()));
     if names.is_empty() {
         return Ok(quote! {
             impl #impl_generics #binding::UiBindable for #ident #ty_generics #where_clause {
-                fn ui_field(&self, _: &str) -> ::core::option::Option<#binding::UiValue> {
+                fn ui_field(&self, _: &::core::primitive::str) -> ::core::option::Option<#binding::UiValue> {
                     ::core::option::Option::None
                 }
             }
@@ -99,26 +113,28 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
     }
     Ok(quote! {
         impl #impl_generics #binding::UiBindable for #ident #ty_generics #where_clause {
-            const FIELDS: &'static [&'static str] = &[#(#names),*];
+            const FIELDS: &'static [&'static ::core::primitive::str] = &[#(#names),*];
 
-            fn ui_fields() -> ::std::vec::Vec<::std::borrow::Cow<'static, str>> {
-                let mut fields = ::std::vec::Vec::new();
-                #(<#types as #binding::UiField>::collect_paths(#names, &mut fields);)*
-                fields
+            fn ui_fields() -> ::std::vec::Vec<::std::borrow::Cow<'static, ::core::primitive::str>> {
+                let mut #fields = ::std::vec::Vec::new();
+                #(<#types as #binding::UiField>::collect_paths(#names, &mut #fields);)*
+                #fields
             }
 
-            fn ui_field(&self, field: &str) -> ::core::option::Option<#binding::UiValue> {
-                let (name, child) = field.split_once('.').unwrap_or((field, ""));
-                match name {
-                    #(#names => #binding::UiField::read(&self.#members, child),)*
+            fn ui_field(&self, #field: &::core::primitive::str) -> ::core::option::Option<#binding::UiValue> {
+                let (#name, #child) = <Self as #binding::UiField>::split_path(#field)?;
+                match #name {
+                    #(#names => #binding::UiField::read(&self.#members, #child),)*
                     _ => ::core::option::Option::None,
                 }
             }
 
-            fn set_ui_field(&mut self, field: &str, value: &#binding::UiValue) -> bool {
-                let (name, child) = field.split_once('.').unwrap_or((field, ""));
-                match name {
-                    #(#names => #binding::UiField::write(&mut self.#members, child, value),)*
+            fn set_ui_field(&mut self, #field: &::core::primitive::str, #value: &#binding::UiValue) -> ::core::primitive::bool {
+                let ::core::option::Option::Some((#name, #child)) = <Self as #binding::UiField>::split_path(#field) else {
+                    return false;
+                };
+                match #name {
+                    #(#names => #binding::UiField::write(&mut self.#members, #child, #value),)*
                     _ => false,
                 }
             }
@@ -144,4 +160,32 @@ fn binding_path() -> Result<Tokens> {
         Span::call_site(),
         "UiBindable requires nara_ui or nara",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_container_attributes_before_resolving_the_runtime() {
+        for input in [
+            syn::parse_quote!(
+                #[ui(skip)]
+                struct Hud {
+                    score: i32,
+                }
+            ),
+            syn::parse_quote!(
+                #[ui(rename = "stats")]
+                struct Hud {
+                    score: i32,
+                }
+            ),
+        ] {
+            assert_eq!(
+                expand(input).unwrap_err().to_string(),
+                "UiBindable only accepts #[ui(...)] on fields"
+            );
+        }
+    }
 }

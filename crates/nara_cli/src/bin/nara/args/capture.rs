@@ -59,7 +59,7 @@ pub(super) struct Input {
     #[arg(long)]
     scene: Option<String>,
     #[arg(long)]
-    archive: Option<PathBuf>,
+    pub(super) archive: Option<PathBuf>,
 }
 #[derive(Args, Debug)]
 pub(super) struct Helper {
