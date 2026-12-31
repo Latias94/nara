@@ -124,6 +124,20 @@ impl Default for MToonParams {
     }
 }
 
+fn finite(value: f32, fallback: f32) -> f32 {
+    if !value.is_finite() {
+        fallback
+    } else if value == 0.0 {
+        0.0
+    } else {
+        value
+    }
+}
+
+fn factor(value: f32) -> f32 {
+    finite(value, 0.0).clamp(0.0, 1.0)
+}
+
 impl MToonParams {
     /// Packs a [`Material3dDescriptor`] (and its optional [`MToonDescriptor`]) into a GPU uniform.
     #[must_use]
@@ -133,8 +147,7 @@ impl MToonParams {
 
         // Normalize cutoff identically to the shader's `coverage_value(cutoff, 1.0)` contract.
         let cutoff = match descriptor.alpha_mode {
-            AlphaMode::Mask { cutoff } if cutoff.is_finite() => cutoff.clamp(0.0, 1.0),
-            AlphaMode::Mask { .. } => 1.0,
+            AlphaMode::Mask { cutoff } => finite(cutoff, 1.0).clamp(0.0, 1.0),
             AlphaMode::Opaque | AlphaMode::Blend(_) => 0.0,
         };
 
@@ -149,6 +162,13 @@ impl MToonParams {
             mtoon.outline_width_texture.as_ref(),
         ];
 
+        let uv_animation = [
+            mtoon.uv_animation_scroll_x_speed,
+            mtoon.uv_animation_scroll_y_speed,
+            mtoon.uv_animation_rotation_speed,
+            0.0,
+        ]
+        .map(|v| finite(v, 0.0));
         let mut uv1_mask = 0_u32;
         let mut uv_offset_scale = [[0.0, 0.0, 1.0, 1.0]; 8];
         let mut uv_rotations = [[0.0; 4]; 2];
@@ -162,19 +182,23 @@ impl MToonParams {
                 scale,
                 rotation,
             } = binding.uv_transform;
-            uv_offset_scale[slot] = [offset.x, offset.y, scale.x, scale.y];
-            uv_rotations[slot / 4][slot % 4] = rotation;
+            uv_offset_scale[slot] = [
+                finite(offset.x, 0.0),
+                finite(offset.y, 0.0),
+                finite(scale.x, 1.0),
+                finite(scale.y, 1.0),
+            ];
+            uv_rotations[slot / 4][slot % 4] = finite(rotation, 0.0);
         }
 
-        let has_uv_anim = mtoon.uv_animation_scroll_x_speed != 0.0
-            || mtoon.uv_animation_scroll_y_speed != 0.0
-            || mtoon.uv_animation_rotation_speed != 0.0;
+        let has_uv_anim = uv_animation != [0.0; 4];
         let mut tex_flags = 0_u32;
         if let Some(normal) = descriptor.normal_texture.as_ref() {
             tex_flags |= MTOON_FLAG_HAS_NORMAL_MAP;
             if normal.uv_set == TextureUvSet::Uv1
-                || normal.uv_transform != UvTransform2d::IDENTITY
-                || mtoon.uv_animation_rotation_speed != 0.0
+                || uv_offset_scale[MTOON_UV_SLOT_NORMAL] != [0.0, 0.0, 1.0, 1.0]
+                || uv_rotations[0][MTOON_UV_SLOT_NORMAL] != 0.0
+                || uv_animation[2] != 0.0
                 || (has_uv_anim && mtoon.uv_animation_mask_texture.is_some())
             {
                 tex_flags |= MTOON_FLAG_DERIVATIVE_TANGENT;
@@ -224,42 +248,54 @@ impl MToonParams {
         }
 
         let base = descriptor.base_color;
-        let shade = mtoon.shade_color.to_array();
-        let emissive = descriptor.emissive.to_array();
-        let matcap = mtoon.matcap_color.to_array();
-        let rim = mtoon.parametric_rim_color.to_array();
-        let outline = mtoon.outline_color.to_array();
+        let shade = mtoon.shade_color.to_array().map(factor);
+        let emissive = descriptor
+            .emissive
+            .to_array()
+            .map(|v| finite(v, 0.0).max(0.0));
+        let matcap = mtoon.matcap_color.to_array().map(factor);
+        let rim = mtoon.parametric_rim_color.to_array().map(factor);
+        let outline = mtoon.outline_color.to_array().map(factor);
 
         Self {
-            base_color: [base.r, base.g, base.b, base.a],
-            shade_color_shift: [shade[0], shade[1], shade[2], mtoon.shading_shift],
+            base_color: [base.r, base.g, base.b, base.a].map(factor),
+            shade_color_shift: [
+                shade[0],
+                shade[1],
+                shade[2],
+                finite(mtoon.shading_shift, 0.0).clamp(-1.0, 1.0),
+            ],
             shading_params: [
-                mtoon.shading_toony,
-                mtoon.shading_shift_scale,
-                mtoon.gi_equalization,
+                factor(mtoon.shading_toony),
+                finite(mtoon.shading_shift_scale, 1.0),
+                factor(mtoon.gi_equalization),
                 cutoff,
             ],
             emissive_normal: [
                 emissive[0],
                 emissive[1],
                 emissive[2],
-                descriptor.normal_scale,
+                finite(descriptor.normal_scale, 1.0).max(0.0),
             ],
             matcap_color: [matcap[0], matcap[1], matcap[2], 0.0],
-            rim_color_power: [rim[0], rim[1], rim[2], mtoon.parametric_rim_fresnel_power],
+            rim_color_power: [
+                rim[0],
+                rim[1],
+                rim[2],
+                finite(
+                    mtoon.parametric_rim_fresnel_power,
+                    default_mtoon.parametric_rim_fresnel_power,
+                )
+                .max(0.0),
+            ],
             rim_outline_params: [
-                mtoon.parametric_rim_lift,
-                mtoon.rim_lighting_mix,
-                mtoon.outline_lighting_mix,
-                mtoon.outline_width_factor,
+                finite(mtoon.parametric_rim_lift, 0.0).clamp(-1.0, 1.0),
+                factor(mtoon.rim_lighting_mix),
+                factor(mtoon.outline_lighting_mix),
+                finite(mtoon.outline_width_factor, 0.0).max(0.0),
             ],
             outline_color: [outline[0], outline[1], outline[2], 0.0],
-            uv_animation: [
-                mtoon.uv_animation_scroll_x_speed,
-                mtoon.uv_animation_scroll_y_speed,
-                mtoon.uv_animation_rotation_speed,
-                0.0,
-            ],
+            uv_animation,
             flags: [uv1_mask, tex_flags, outline_and_queue, material_flags],
             uv_offset_scale,
             uv_rotations,
@@ -335,6 +371,60 @@ mod tests {
         raw[15] = 1;
         raw[31] = 7;
         TextureRef::product(AssetProductRef::from_bytes(raw).unwrap()).into()
+    }
+
+    #[test]
+    fn sanitizes_every_float_lane_and_preserves_signed_uv_motion() {
+        use nara_core::{Color, LinearRgb, Vec2};
+        let invalid = LinearRgb::new(f32::NAN, -2.0, f32::INFINITY);
+        let mut normal = sample_product_binding();
+        normal.uv_transform.offset = Vec2::new(f32::NAN, -0.0);
+        normal.uv_transform.scale = Vec2::new(f32::INFINITY, -1.0);
+        normal.uv_transform.rotation = f32::NEG_INFINITY;
+        let params = MToonParams::from_descriptor(&Material3dDescriptor {
+            base_color: Color::rgba(-1.0, 3.0, f32::NAN, f32::INFINITY),
+            emissive: LinearRgb::new(4.0, -1.0, f32::NEG_INFINITY),
+            normal_scale: -1.0,
+            normal_texture: Some(normal),
+            mtoon: Some(Box::new(MToonDescriptor {
+                shade_color: invalid,
+                matcap_color: invalid,
+                parametric_rim_color: invalid,
+                outline_color: invalid,
+                shading_shift: -3.0,
+                shading_shift_scale: f32::NAN,
+                shading_toony: 2.0,
+                gi_equalization: -1.0,
+                parametric_rim_fresnel_power: -4.0,
+                parametric_rim_lift: 2.0,
+                rim_lighting_mix: f32::NAN,
+                outline_lighting_mix: 2.0,
+                outline_width_factor: -0.2,
+                uv_animation_scroll_x_speed: -2.0,
+                uv_animation_scroll_y_speed: f32::NEG_INFINITY,
+                uv_animation_rotation_speed: f32::NAN,
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        for (i, bytes) in params.to_bytes().as_chunks::<4>().0.iter().enumerate() {
+            if !(36..40).contains(&i) {
+                let value = f32::from_le_bytes(*bytes);
+                assert!(value.is_finite(), "lane {i}");
+                assert_ne!(value.to_bits(), (-0.0f32).to_bits());
+            }
+        }
+        assert_eq!(params.base_color, [0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(params.emissive_normal, [4.0, 0.0, 0.0, 0.0]);
+        assert_eq!(params.shade_color_shift, [0.0, 0.0, 0.0, -1.0]);
+        assert_eq!(params.shading_params, [1.0, 1.0, 0.0, 0.0]);
+        assert_eq!(params.rim_color_power, [0.0; 4]);
+        assert_eq!(params.rim_outline_params, [1.0, 0.0, 1.0, 0.0]);
+        assert_eq!(params.uv_animation, [-2.0, 0.0, 0.0, 0.0]);
+        assert_eq!(
+            params.uv_offset_scale[MTOON_UV_SLOT_NORMAL],
+            [0.0, 0.0, 1.0, -1.0]
+        );
     }
 
     #[test]

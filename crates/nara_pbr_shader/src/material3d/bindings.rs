@@ -7,7 +7,10 @@ use naga::{
     TypeInner,
 };
 
-use super::{Material3dOptions, MaterialLayoutTier, ShaderCompileError};
+use super::{
+    Material3dOptions, MaterialLayoutTier, ShaderCompileError,
+    layout::{TextureLayout, TextureLayoutError},
+};
 #[cfg(feature = "shader-reflect")]
 use nara_render_frame::material::{
     MAX_MATERIAL_PARAMETERS, MaterialParameterLayout, MaterialUniformField,
@@ -43,17 +46,37 @@ pub struct Material3dBinding {
 }
 
 /// The discrete group 3 layout, ordered by binding index for deterministic identity.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Material3dResourceLayout {
     bindings: Vec<Material3dBinding>,
+    pub(super) textures: Result<TextureLayout, TextureLayoutError>,
+}
+
+impl Default for Material3dResourceLayout {
+    fn default() -> Self {
+        Self::ordered(Vec::new())
+    }
 }
 
 impl Material3dResourceLayout {
-    pub(super) fn from_cooked(
+    fn ordered(bindings: Vec<Material3dBinding>) -> Self {
+        Self {
+            textures: TextureLayout::collect(&bindings),
+            bindings,
+        }
+    }
+
+    /// Structural admission for both reflected and wire metadata, independent of Naga.
+    pub(super) fn validate_abi(
         bindings: Vec<Material3dBinding>,
         options: Material3dOptions,
-    ) -> Result<Self, ShaderCompileError> {
+        cloud_shadow: bool,
+    ) -> Result<(Self, bool), ShaderCompileError> {
         use Material3dBindingKind::*;
+        if options.tier == MaterialLayoutTier::UnlitCustom && cloud_shadow {
+            return Err(ShaderCompileError::UnlitCloudShadow);
+        }
+        let valid_size = |size: u64, limit| size > 0 && size.is_multiple_of(4) && size <= limit;
         let mut previous = None;
         let mut scene = 0;
         for &Material3dBinding { binding, kind } in &bindings {
@@ -66,9 +89,8 @@ impl Material3dResourceLayout {
             previous = Some(binding);
             match (binding, kind) {
                 (0, Uniform { min_size })
-                    if min_size <= u64::from(MAX_MATERIAL_UNIFORM_BYTES)
-                        && min_size.is_multiple_of(4) => {}
-                (1, Storage { min_size }) if min_size <= MAX_STORAGE_BINDING_SIZE => (),
+                    if valid_size(min_size, u64::from(MAX_MATERIAL_UNIFORM_BYTES)) => {}
+                (1, Storage { min_size }) if valid_size(min_size, MAX_STORAGE_BINDING_SIZE) => (),
                 (2, SceneColorImage) | (3, SceneColorSampler) if options.uses_scene_color => {
                     scene += 1
                 }
@@ -76,7 +98,7 @@ impl Material3dResourceLayout {
                 _ => {
                     return Err(invalid_binding(
                         binding,
-                        "invalid cooked slot, type or buffer size",
+                        "invalid slot, type or buffer size",
                     ));
                 }
             }
@@ -84,8 +106,12 @@ impl Material3dResourceLayout {
         if options.uses_scene_color && scene != 2 {
             return Err(invalid_binding(2, "missing scene color pair"));
         }
-        check_texture_sampler_budgets(options.tier, bindings.iter().map(|b| b.kind))?;
-        Ok(Self { bindings })
+        let occupied = check_texture_sampler_budgets(
+            options.tier,
+            cloud_shadow,
+            bindings.iter().map(|b| b.kind),
+        )?;
+        Ok((Self::ordered(bindings), occupied))
     }
 
     pub(super) fn previous_slot(&self) -> u32 {
@@ -99,34 +125,10 @@ impl Material3dResourceLayout {
         free
     }
 
-    pub(super) fn cloud_slot_occupied(
-        &self,
-        tier: MaterialLayoutTier,
-        cloud_shadow: bool,
-    ) -> Result<bool, ShaderCompileError> {
-        use Material3dBindingKind::*;
-        let occupied = tier == MaterialLayoutTier::LeanPbr
-            && self
-                .bindings
-                .iter()
-                .filter(|b| matches!(b.kind, Texture2d | Texture2dArray | SceneColorImage))
-                .count()
-                == 6;
-        if occupied && cloud_shadow {
-            return Err(ShaderCompileError::BindingBudget {
-                tier,
-                resource: "sampled textures",
-                max: 5,
-                count: 6,
-            });
-        }
-        Ok(occupied)
-    }
-
     pub(super) fn from_builtin(bindings: &[Material3dBinding]) -> Self {
-        Self {
-            bindings: bindings.to_vec(),
-        }
+        let mut bindings = bindings.to_vec();
+        bindings.sort_unstable_by_key(|entry| entry.binding);
+        Self::ordered(bindings)
     }
 
     #[must_use]
@@ -149,7 +151,7 @@ pub(super) fn reflect(
     base_len: usize,
     options: Material3dOptions,
     layout: Option<&MaterialParameterLayout>,
-) -> Result<(Material3dResourceLayout, Option<MaterialParameterLayout>), ShaderCompileError> {
+) -> Result<(Vec<Material3dBinding>, Option<MaterialParameterLayout>), ShaderCompileError> {
     let mut bindings = BTreeMap::new();
     let mut parameters = None;
     for (handle, global) in module.global_variables.iter() {
@@ -180,12 +182,6 @@ pub(super) fn reflect(
             });
         }
         let slot = binding.binding;
-        if slot >= MAX_BINDINGS_PER_GROUP {
-            return Err(invalid_binding(
-                slot,
-                "binding index exceeds the WebGPU default group limit",
-            ));
-        }
         let kind = binding_kind(module, global, slot, options.uses_scene_color)?;
         if bindings.insert(slot, kind).is_some() {
             return Err(invalid_binding(
@@ -209,20 +205,10 @@ pub(super) fn reflect(
             "the generated material_parameters declaration is missing",
         ));
     }
-    if options.uses_scene_color && !(bindings.contains_key(&2) && bindings.contains_key(&3)) {
-        return Err(invalid_binding(
-            2,
-            "the generated scene color declarations are missing",
-        ));
-    }
-
-    check_texture_sampler_budgets(options.tier, bindings.values().copied())?;
-    let resources = Material3dResourceLayout {
-        bindings: bindings
-            .into_iter()
-            .map(|(binding, kind)| Material3dBinding { binding, kind })
-            .collect(),
-    };
+    let resources = bindings
+        .into_iter()
+        .map(|(binding, kind)| Material3dBinding { binding, kind })
+        .collect();
     Ok((resources, parameters))
 }
 
@@ -257,12 +243,7 @@ fn binding_kind(
 
     let name = global.name.as_deref();
     let ty = &module.types[global.ty];
-    let size_if_bounded = |max| {
-        ty.inner
-            .try_size(module.to_ctx())
-            .map(u64::from)
-            .filter(|&size| size > 0 && size <= max)
-    };
+    let size = || ty.inner.try_size(module.to_ctx()).map(u64::from);
     let texture = match ty.inner {
         TypeInner::Image {
             dim: ImageDimension::D2,
@@ -287,7 +268,7 @@ fn binding_kind(
         0 => {
             if global.space == AddressSpace::Uniform
                 && matches!(ty.inner, TypeInner::Struct { .. })
-                && let Some(min_size) = size_if_bounded(u64::from(MAX_MATERIAL_UNIFORM_BYTES))
+                && let Some(min_size) = size()
             {
                 return Ok(Kind::Uniform { min_size });
             }
@@ -302,7 +283,7 @@ fn binding_kind(
                     access: StorageAccess::LOAD,
                 })
                 && matches!(ty.inner, TypeInner::Array { .. })
-                && let Some(min_size) = size_if_bounded(MAX_STORAGE_BINDING_SIZE)
+                && let Some(min_size) = size()
             {
                 return Ok(Kind::Storage { min_size });
             }
@@ -336,11 +317,12 @@ fn binding_kind(
 
 fn check_texture_sampler_budgets(
     tier: MaterialLayoutTier,
+    cloud_shadow: bool,
     bindings: impl Iterator<Item = Material3dBindingKind>,
-) -> Result<(), ShaderCompileError> {
+) -> Result<bool, ShaderCompileError> {
     let (stock_textures, stock_samplers) = match tier {
         MaterialLayoutTier::FullPbr => (14, 9),
-        MaterialLayoutTier::LeanPbr => (10, 7),
+        MaterialLayoutTier::LeanPbr => (10 + usize::from(cloud_shadow), 7),
         MaterialLayoutTier::UnlitCustom => (1, 1),
         MaterialLayoutTier::MToon => (14, 10),
     };
@@ -379,7 +361,7 @@ fn check_texture_sampler_budgets(
             });
         }
     }
-    Ok(())
+    Ok(tier == MaterialLayoutTier::LeanPbr && textures == 6)
 }
 
 fn invalid_binding(binding: u32, reason: &'static str) -> ShaderCompileError {

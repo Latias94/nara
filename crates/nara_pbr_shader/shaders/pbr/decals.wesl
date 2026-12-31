@@ -27,10 +27,12 @@ fn decal_sample(rect: vec4f, layer: u32, frame: vec4f, uv: vec2f) -> vec4f {
     if layer == 65535u { return vec4f(1.0); }
     let half_pixel = 0.5 / vec2f(textureDimensions(lightmap_array, 0));
     let start = rect.xy + rect.zw * frame.xy;
-    let size = rect.zw * frame.zw;
+    let size = max(rect.zw * frame.zw, vec2f(0.0));
     let inset = min(half_pixel, size * 0.5);
     let sub_uv = start + clamp(uv * size, inset, size - inset);
-    let atlas_uv = clamp(sub_uv, rect.xy + half_pixel, rect.xy + rect.zw - half_pixel);
+    let padding = min(half_pixel, max(rect.zw * 0.5, vec2f(0.0)));
+    let lo = rect.xy + padding;
+    let atlas_uv = clamp(sub_uv, lo, max(lo, rect.xy + rect.zw - padding));
     return textureSampleLevel(lightmap_array, ibl_sampler, atlas_uv, i32(layer), 0.0);
 }
 
@@ -39,7 +41,7 @@ fn decal_normal(g: MaterialGradients, u: vec3f, v: vec3f, n: vec3f, sample_n: ve
     let dx = vec2f(dot(u, g.dx), dot(v, g.dx));
     let dy = vec2f(dot(u, g.dy), dot(v, g.dy));
     let det = dx.x * dy.y - dx.y * dy.x;
-    if abs(det) <= 1e-6 * length(dx) * length(dy) { return n; }
+    if !(abs(det) > max(1e-6 * length(dx) * length(dy), 1e-30)) { return n; }
     let du = (g.dx * dy.y - g.dy * dx.y) / det;
     let dv = (g.dy * dx.x - g.dx * dy.x) / det;
     let tangent = unit(du - n * dot(n, du), vec3f(0.0));
@@ -50,7 +52,7 @@ fn decal_normal(g: MaterialGradients, u: vec3f, v: vec3f, n: vec3f, sample_n: ve
 }
 
 fn decal_fade(x: f32, range: vec2f) -> f32 {
-    if range.y <= range.x { return 1.0; }
+    if !(range.y > range.x) { return 1.0; }
     return 1.0 - smoothstep(range.x, range.y, x);
 }
 
@@ -93,7 +95,7 @@ fn apply_clustered_decals(input: Varyings, g: MaterialGradients, surface: Surfac
             let normal = decal_normal(g, x.xyz, -y.xyz, n, vec3f(mapped.xy * factors.z, mapped.z));
             result.world_normal = unit(mix(result.world_normal, normal, a), n);
         }
-        if (mask & 128u) != 0u && orm_layer != 65535u { result.ao = mix(result.ao, orm.r, a); }
+        if (mask & 128u) != 0u && orm_layer != 65535u { result.ao = mix(result.ao, saturate(orm.r), a); }
         if (mask & 16u) != 0u { result.roughness = mix(result.roughness, clamp(factors.x * orm.g, 0.045, 1.0), a); }
         if (mask & 32u) != 0u { result.metallic = mix(result.metallic, saturate(factors.y * orm.b), a); }
         if (mask & 64u) != 0u { result.emissive = mix(result.emissive, color.rgb * factors.w, a); }

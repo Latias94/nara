@@ -580,3 +580,105 @@ fn normalize_emits_the_exact_constant_used_for_domain_checks() {
     assert!(dynamic.find("0x5f800000u").unwrap() < dynamic.find("dot(v, v)").unwrap());
     assert!(dynamic.contains("0x1f800000u") && dynamic.contains("0x00800000u"));
 }
+
+#[test]
+fn dynamic_domains_are_guarded_per_lane_after_cse() {
+    for (a, b, width) in [
+        (Time, WindPhase, 1),
+        (Uv, ConstVec2(Vec2::ONE), 2),
+        (WorldNormal, ViewDir, 3),
+        (InstanceData, UniformParam(0), 4),
+    ] {
+        let g = graph([
+            a.clone(),
+            a,
+            b,
+            Smoothstep(p(0), p(1), p(0)),
+            Smoothstep(p(0), p(2), p(3)),
+            Clamp(p(4), p(2), p(0)),
+            if width == 1 {
+                Saturate(p(5))
+            } else {
+                swizzle(5, "x")
+            },
+            WorldNormal,
+            ViewDir,
+            Time,
+            Fresnel {
+                normal: p(7),
+                view_dir: p(8),
+                power: p(9),
+            },
+            SurfaceOutput {
+                base_color: p(7),
+                roughness: p(6),
+                metallic: p(10),
+                emissive: p(8),
+                normal_strength: p(6),
+                alpha: p(10),
+            },
+        ]);
+        let source = g.emit_wesl().unwrap();
+        assert!(source.contains("step(n0, n0)") && !source.contains("smoothstep("));
+        assert!(source.contains(&format!("fn graph_smooth{width}(")));
+        assert!(
+            source.contains("safe_span = select(span,")
+                && source.contains("saturate((x - edge0) / safe_span)")
+        );
+        assert!(source.contains("clamp(n4, min(n2, n0), max(n2, n0))"));
+        assert!(source.contains("if base == 0.0") && source.contains("max(0.0, select(exponent"));
+        assert!(
+            source
+                .contains("(view.eye.xyz - view.camera_world_origin.xyz) - input.camera_relative")
+        );
+        assert!(!source.contains("- input.world_position"));
+        lower_and_compile(g);
+    }
+}
+
+#[test]
+fn lit_graph_roughness_reaches_guarded_full_tier2_and_lean_brdf() {
+    use nara_pbr_shader::{MaterialLayoutTier::*, compile_material_3d_wesl};
+    use nara_render_frame::shader::WeslSource;
+    for roughness in [ConstFloat(0.0), ConstFloat(0.001), Time] {
+        let graph = graph([
+            roughness,
+            WorldNormal,
+            ConstFloat(1.),
+            SurfaceOutput {
+                base_color: p(1),
+                roughness: p(0),
+                metallic: p(2),
+                emissive: p(1),
+                normal_strength: p(2),
+                alpha: p(2),
+            },
+        ]);
+        let text = graph.emit_wesl().unwrap();
+        for tier in [FullPbr, LeanPbr] {
+            let compiled = compile_material_3d_wesl(
+                WeslSource::new("rough.3d.wesl", &text),
+                None,
+                Material3dOptions {
+                    tier,
+                    ..Default::default()
+                },
+                |_, _| unreachable!(),
+            )
+            .unwrap();
+            let source = compiled.gpu_source(false);
+            assert_webgpu_core("roughness", &source, true);
+            let compact: String = source.split_whitespace().collect();
+            assert!(compact.contains("sanitize_surface(surface,facing,lit)"));
+            assert!(compact.contains("surface.roughness=surface_roughness(raw.roughness)"));
+            assert!(compact.contains("clamp(finite_scalar(value,1.0),0.045,1.0)"));
+            assert!(compact.contains("one_minus_no_h2+no_h*no_h*a2"));
+            assert!(compact.contains("a2/max(PI*d*d,"));
+            assert_eq!(
+                compact.matches("ggx_distribution(no_h,a2)").count(),
+                if tier == FullPbr { 2 } else { 1 }
+            );
+            assert!(!compact.contains("(no_h*a2-no_h)*no_h"));
+        }
+    }
+}

@@ -1,7 +1,7 @@
 import package::core::math::{PI, unit};
 
 public fn fresnel(f0: vec3<f32>, cos_theta: f32) -> vec3<f32> {
-    return f0 + (vec3(1.0) - f0) * pow(1.0 - cos_theta, 5.0);
+    return f0 + (vec3(1.0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
 }
 
 public fn direct_brdf(
@@ -17,6 +17,13 @@ struct BrdfTerms {
     specular: vec3f,
 };
 
+fn ggx_distribution(cosine: f32, a2: f32) -> f32 {
+    let no_h = clamp(cosine, 0.0, 1.0);
+    let one_minus_no_h2 = max(1.0 - no_h * no_h, 0.0);
+    let d = one_minus_no_h2 + no_h * no_h * a2;
+    return a2 / max(PI * d * d, 1e-12);
+}
+
 fn brdf_terms(albedo: vec3f, f0: vec3f, metal: f32, roughness: f32, n: vec3f, v: vec3f, l: vec3f) -> BrdfTerms {
     let no_l = max(0.0, dot(n, l));
     if no_l == 0.0 {
@@ -26,9 +33,8 @@ fn brdf_terms(albedo: vec3f, f0: vec3f, metal: f32, roughness: f32, n: vec3f, v:
     let no_v = max(0.0001, dot(n, v));
     let no_h = max(0.0, dot(n, h));
     let f = fresnel(f0, clamp(dot(v, h), 0.0, 1.0));
-    let a2 = pow(roughness, 4.0);
-    let d = (no_h * a2 - no_h) * no_h + 1.0;
-    let distribution = a2 / (PI * d * d);
+    let a2 = pow(clamp(roughness, 0.045, 1.0), 4.0);
+    let distribution = ggx_distribution(no_h, a2);
     let ggx_v = no_l * sqrt(no_v * no_v * (1.0 - a2) + a2);
     let ggx_l = no_v * sqrt(no_l * no_l * (1.0 - a2) + a2);
     let visibility = 0.5 / max(ggx_v + ggx_l, 0.0001);
@@ -37,6 +43,6 @@ fn brdf_terms(albedo: vec3f, f0: vec3f, metal: f32, roughness: f32, n: vec3f, v:
 }
 
 fn material_f0(base: vec3f, metal: f32, ior: f32) -> vec3f {
-    let f = (ior - 1.0) / (ior + 1.0);
-    return mix(vec3f(f * f), base, metal);
+    let f = (ior - 1.0) / max(ior + 1.0, 1.0);
+    return saturate(mix(vec3f(f * f), base, metal));
 }

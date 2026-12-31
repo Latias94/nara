@@ -65,9 +65,11 @@ fn rejects_ambiguous_or_incomplete_bindings() {
         assert!(resolve_custom_material_textures(&layout(&[(4, kind)]), &[]).is_err());
     }
     let invalid = layout(&[(4, Texture2d), (5, Sampler), (6, Sampler)]);
+    let error = resolve_custom_material_textures(&invalid, &[0]).unwrap_err();
+    assert_eq!(error, TextureLayoutError::SamplerLayout);
     assert_eq!(
-        resolve_custom_material_textures(&invalid, &[0]),
-        Err("incompatible custom shader sampler layout")
+        error.to_string(),
+        "incompatible custom shader sampler layout"
     );
     assert_eq!(invalid.sampler_binding_for_texture(4), None);
 }

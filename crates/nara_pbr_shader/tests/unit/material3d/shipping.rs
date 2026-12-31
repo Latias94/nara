@@ -77,7 +77,75 @@ fn material_shader_rejects_invalid_group_three_layouts() {
         (4..12).map(|i| slot(i, Sampler)).collect(),
     ] {
         assert!(
-            Material3dResourceLayout::from_cooked(bindings, Material3dOptions::default()).is_err()
+            Material3dResourceLayout::validate_abi(bindings, Material3dOptions::default(), false)
+                .is_err()
         );
+    }
+}
+
+#[test]
+fn rejects_resigned_storage_sizes_and_unlit_cloud_without_reflection() {
+    // Encode the modified interface with valid base, interface, material and envelope hashes.
+    let original = Shader3dAsset::from_cooked(PRODUCT).unwrap().0;
+    for min_size in [0, 1, 2, 3, 5, (128 << 20) + 4, u64::MAX] {
+        let mut shader = original.clone();
+        let mut bindings = shader.resource_layout.bindings().to_vec();
+        bindings.insert(
+            1,
+            Material3dBinding {
+                binding: 1,
+                kind: Material3dBindingKind::Storage { min_size },
+            },
+        );
+        shader.resource_layout = Material3dResourceLayout::from_builtin(&bindings);
+        let bytes = Shader3dAsset::from_compiled(shader)
+            .encode_cooked()
+            .unwrap();
+        assert!(matches!(
+            Shader3dAsset::from_cooked(&bytes),
+            Err(Shader3dAssetError::Shader(
+                ShaderCompileError::InvalidBinding { binding: 1, .. }
+            ))
+        ));
+    }
+    let mut shader = original;
+    let old_base = shader.options.shader_base(shader.hooks);
+    shader.options.tier = MaterialLayoutTier::UnlitCustom;
+    let base = shader.options.shader_base(shader.hooks);
+    shader.source.replace_range(..old_base.len(), base);
+    shader.authored_offset = shader.authored_offset - old_base.len() + base.len();
+    shader.digest = material_digest(&shader.source, shader.options, shader.hooks);
+    shader.view_resources.cloud_shadow = true;
+    let bytes = Shader3dAsset::from_compiled(shader)
+        .encode_cooked()
+        .unwrap();
+    assert!(matches!(
+        Shader3dAsset::from_cooked(&bytes),
+        Err(Shader3dAssetError::Shader(
+            ShaderCompileError::UnlitCloudShadow
+        ))
+    ));
+}
+
+#[test]
+fn malformed_builtin_offsets_are_safe_and_cannot_be_cooked() {
+    let shader = Shader3dAsset::from_cooked(PRODUCT).unwrap();
+    for authored_offset in [1, usize::MAX] {
+        let builtin = crate::BuiltinMaterial3d {
+            source: "é",
+            authored_offset,
+            digest: [0; 32],
+            bindings: &[],
+            options: Default::default(),
+            hooks: Default::default(),
+            view_resources: Default::default(),
+        }
+        .into_compiled(shader.compiled().parameter_layout().unwrap().clone());
+        assert!(builtin.reads_mesh_uv0());
+        assert!(builtin.gpu_source(false).is_empty());
+        assert!(matches!(
+            Shader3dAsset::from_compiled(builtin).encode_cooked(),
+            Err(Shader3dAssetError::Metadata)
+        ));
     }
 }
