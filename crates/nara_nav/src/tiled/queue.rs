@@ -262,7 +262,7 @@ impl DirtyNavTiles {
         const FAIR_WAIT_FRAMES: u64 = 8;
         let &(enqueued_at, _, oldest) = self.fifo.first()?;
         let coord = focus
-            .filter(|_| self.frame - enqueued_at < FAIR_WAIT_FRAMES)
+            .filter(|_| self.frame.saturating_sub(enqueued_at) < FAIR_WAIT_FRAMES)
             .and_then(|point| {
                 let mut closest = self
                     .priority
@@ -389,6 +389,12 @@ mod portable {
             if r.get::<usize>()? != 0 {
                 return Err(crate::rollback::BakeCheckpointError::Unsettled.into());
             }
+            check(
+                queue
+                    .pending
+                    .values()
+                    .all(|entry| entry.enqueued_at <= frame && entry.ready_at <= frame + 64),
+            )?;
             Ok(queue)
         }
     }

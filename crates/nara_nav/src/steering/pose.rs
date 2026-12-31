@@ -22,7 +22,7 @@ pub(crate) type PoseQuery<'w, 's> = Query<
 
 pub(crate) fn pose_query_builder()
 -> impl SystemParamBuilder<PoseQuery<'static, 'static>> + Send + Sync {
-    QueryParamBuilder::new(crate::origin::include_disabled)
+    QueryParamBuilder::new(crate::runtime::include_disabled)
 }
 
 #[derive(Clone, Copy)]

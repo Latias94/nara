@@ -1,0 +1,290 @@
+//! Per-view tile geometry and the painter keys needed to compare it with submitted draws.
+use super::*;
+use nara_asset::tilemap::TilemapMutationLog;
+use nara_ecs::bevy_ecs::{system::SystemState, world::FromWorld};
+use nara_ecs::{
+    Query, SystemParam,
+    bevy_ecs::entity::{Entities, EntityHashMap},
+};
+use nara_render_2d::{camera::parallax::ParallaxScene, mesh2d::Mesh2d};
+use nara_render_frame::{SpritePickPosition2d, WorldCanvasFrame};
+use std::sync::{Mutex, OnceLock};
+
+/// Manual packets can be queried directly before the next input schedule.
+/// Keep their first observation on the same capture path as extracted views.
+#[derive(Resource)]
+pub(super) struct ManualCapture(Mutex<SystemState<TileCapture<'static, 'static>>>);
+impl FromWorld for ManualCapture {
+    fn from_world(world: &mut World) -> Self {
+        Self(Mutex::new(SystemState::new(world)))
+    }
+}
+
+pub(crate) struct FlatFrame {
+    view: ExtractedView,
+    pub(crate) parallax: bool,
+    snapshot: OnceLock<Snapshot>,
+}
+
+#[derive(Default)]
+struct Snapshot {
+    tiles: Vec<Tile>,
+    draws: EntityHashMap<(PainterOrder, Hierarchy)>,
+}
+
+type Hierarchy = (u32, Vec<usize>);
+type Placement = Option<parallax::ParallaxPlacement>;
+struct Tile {
+    entity: Entity,
+    layer: PickTileLayer2d,
+    global: GlobalTransform,
+    pose: Placement,
+    masks: Vec<(ClipMask2d, GlobalTransform, Placement)>,
+    scene: GlobalRenderOrder2d,
+    hierarchy: Hierarchy,
+}
+
+type Layers<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        Option<&'static PickTileLayer2d>,
+        &'static GlobalTransform,
+        Option<&'static InheritedVisibility>,
+        Option<&'static RenderLayers>,
+        Option<&'static PickTilemapLayer2d>,
+        Option<&'static TilemapMutationLog>,
+    ),
+    (
+        With<Pickable2d>,
+        nara_ecs::bevy_ecs::query::Or<(With<PickTileLayer2d>, With<PickTilemapLayer2d>)>,
+    ),
+>;
+
+#[derive(SystemParam)]
+pub(crate) struct TileCapture<'w, 's> {
+    tiles: Layers<'w, 's>,
+    sprites: Query<'w, 's, (Entity, &'static Sprite, &'static GlobalTransform)>,
+    meshes: Query<'w, 's, (Entity, &'static Mesh2d, &'static GlobalTransform), With<Pickable2d>>,
+    hierarchy: super::plugin::PickHierarchy<'w, 's>,
+    parallax: ParallaxScene<'w, 's>,
+    entities: &'w Entities,
+}
+
+impl FlatFrame {
+    pub(crate) fn new(view: ExtractedView, parallax: bool) -> Self {
+        Self {
+            view,
+            parallax,
+            snapshot: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn freeze(&self, sources: &TileCapture) {
+        self.snapshot
+            .get_or_init(|| sources.capture(&self.view, self.parallax));
+    }
+
+    pub(super) fn observe(&self, world: &World) {
+        if self.snapshot.get().is_none()
+            && let Some(state) = world.get_resource::<ManualCapture>()
+        {
+            let mut state = state
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Ok(sources) = state.get(world) {
+                self.freeze(&sources);
+            }
+        }
+    }
+
+    pub(crate) fn pick(
+        &self,
+        canvas: Option<WorldCanvasFrame>,
+        position: SpritePickPosition2d,
+        policy: Pick2dPolicy,
+        sprite: Option<RayPickHit2d>,
+        eligible: impl Fn(Entity) -> bool,
+    ) -> Option<RayPickHit2d> {
+        let Some(snapshot) = self.snapshot.get().filter(|s| !s.tiles.is_empty()) else {
+            return sprite;
+        };
+        let (raster, screen_position) = match position {
+            SpritePickPosition2d::Raster(p) => (p, p),
+            SpritePickPosition2d::Target(p) => (
+                match canvas {
+                    Some(canvas) => Vec2::from_array(
+                        canvas
+                            .mapping()
+                            .panel_to_target_physical(p.as_dvec2().to_array())?,
+                    ),
+                    None => p,
+                },
+                p,
+            ),
+        };
+        in_viewport(&self.view, raster)?;
+        let point = self.view.viewport_to_world(raster)?;
+        let compare =
+            |(a, order_a, path_a): &(Entity, PainterOrder, &Hierarchy),
+             (b, order_b, path_b): &(Entity, PainterOrder, &Hierarchy)| {
+                order_a
+                    .compare(order_b)
+                    .then_with(|| path_a.cmp(path_b))
+                    .then_with(|| a.index_u32().cmp(&b.index_u32()))
+            };
+        let tile = snapshot
+            .tiles
+            .iter()
+            .filter_map(|tile| {
+                if !eligible(tile.entity)
+                    || policy.respect_masks
+                        && !tile.masks.iter().all(|&(clip, ref global, pose)| {
+                            mask_contains_point(clip, global, point, pose)
+                        })
+                {
+                    return None;
+                }
+                let order = tile.layer.hit_order(
+                    &tile.global,
+                    point,
+                    tile.pose,
+                    policy.skip_empty_tiles,
+                    (tile.scene, 0.),
+                )?;
+                Some((tile.entity, order, &tile.hierarchy))
+            })
+            .max_by(compare);
+        let Some(tile) = tile else { return sprite };
+        if let Some(hit) = sprite {
+            // External geometry with no corresponding ECS draw has no comparable key.
+            let Some((order, path)) = snapshot.draws.get(&hit.entity) else {
+                return Some(hit);
+            };
+            if !compare(&tile, &(hit.entity, *order, path)).is_gt() {
+                return Some(hit);
+            }
+        }
+        Some(RayPickHit2d {
+            entity: tile.0,
+            camera: self.view.camera_entity,
+            view: self.view.id,
+            screen_position,
+            world_position: point,
+        })
+    }
+}
+
+impl TileCapture<'_, '_> {
+    fn capture(&self, view: &ExtractedView, parallax: bool) -> Snapshot {
+        let mut snapshot = Snapshot::default();
+        if self.tiles.is_empty() {
+            return snapshot;
+        }
+        let layers = RenderLayers::from(view.view_layers);
+        let mapping = view.mapping_2d().expect("flat view");
+        let depth = self.entities.len() as usize;
+        let parent = |e| self.hierarchy.parents.get(e).ok().map(ChildOf::parent);
+        let scene = |e| self.hierarchy.scene_order(e, depth);
+        let has_parallax = parallax && !self.parallax.is_empty();
+        let pose = |e| {
+            has_parallax
+                .then(|| self.parallax.placement(e, mapping))
+                .flatten()
+        };
+        let mut index = PainterHierarchyIndex::default();
+        let mut hierarchy = |e| {
+            let mut path = Vec::new();
+            let root = index.root_with(e, &mut path, depth, parent, |p| {
+                self.hierarchy.children.get(p).ok()
+            });
+            (root, path)
+        };
+        for (entity, layer, global, visible, mask, link, log) in &self.tiles {
+            if visible.is_some_and(|v| !v.get())
+                || !layers.intersects(mask.copied().unwrap_or_default())
+            {
+                continue;
+            }
+            let Some(layer) = PickTileLayer2d::freeze(layer, link, log) else {
+                continue;
+            };
+            let mut masks = Vec::new();
+            let mut cursor = Some(entity);
+            for _ in 0..depth {
+                let Some(node) = cursor else { break };
+                if let Ok((clip, group, Some(global))) = self.hierarchy.ancestors.get(node) {
+                    if let Some(clip) = clip {
+                        masks.push((*clip, *global, pose(node)));
+                    }
+                    if let Some(size) = group.and_then(|g| g.clip_rect) {
+                        masks.push((
+                            ClipMask2d {
+                                size,
+                                corner_radius: 0.,
+                                inverted: false,
+                            },
+                            *global,
+                            pose(node),
+                        ));
+                    }
+                }
+                cursor = parent(node);
+            }
+            snapshot.tiles.push(Tile {
+                entity,
+                layer,
+                global: *global,
+                pose: pose(entity),
+                masks,
+                scene: scene(entity),
+                hierarchy: hierarchy(entity),
+            });
+        }
+        if snapshot.tiles.is_empty() {
+            return snapshot;
+        }
+        for (entity, sprite, global) in &self.sprites {
+            let Some(affine) = projected_affine(global) else {
+                continue;
+            };
+            let order = sprite_order(
+                entity,
+                sprite,
+                placed_affine(affine, pose(entity)),
+                scene(entity),
+                depth,
+                |_| 0.,
+                |child| {
+                    let (e, s, g) = self.sprites.get(parent(child)?).ok()?;
+                    Some((e, s, placed_affine(finite_xy_affine(g)?, pose(e)), scene(e)))
+                },
+            );
+            if let Some(order) = order {
+                snapshot.draws.insert(entity, (order, hierarchy(entity)));
+            }
+        }
+        for (entity, mesh, global) in &self.meshes {
+            let Some(affine) = projected_affine(global) else {
+                continue;
+            };
+            let painter = PainterOrder {
+                layer: mesh.layer,
+                z: mesh.z_order,
+                ..Default::default()
+            };
+            if let Some(order) = resolve_order(
+                painter,
+                scene(entity),
+                placed_affine(affine, pose(entity)),
+                None,
+                0.,
+            ) {
+                snapshot.draws.insert(entity, (order, hierarchy(entity)));
+            }
+        }
+        snapshot
+    }
+}

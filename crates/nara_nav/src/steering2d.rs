@@ -15,7 +15,7 @@ use crate::{
 mod rollback;
 mod simulation;
 pub use simulation::NavSteeringState2d;
-pub(crate) use simulation::update;
+pub(crate) use simulation::{pose_query_builder, update};
 
 /// Runs planning and motion in [`nara_app::FixedSimSet::NavPlan`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, SystemSet)]
@@ -335,7 +335,9 @@ impl NavAgent2d {
                 && self.committed_progress.is_none()
                 && (path.carve_changed(nav) || !path.poses_current(nav))
             {
-                if !nav.remaining_is_open(path, self.next, position, nav.filter()) {
+                let mut filter = nav.filter().clone();
+                filter.area_mask.0 &= self.area_mask.0;
+                if !nav.remaining_is_open(path, self.next, position, &filter) {
                     self.outcome = self.outcome.invalidate();
                     break;
                 } else if self.outcome.is_invalidated() {
@@ -812,7 +814,7 @@ impl NavAgent2d {
         let waypoint = self.next_waypoint()?;
         let offset = waypoint - position;
         let distance = offset.length();
-        let direction = offset / distance;
+        let direction = offset.try_normalize()?;
         let speed = nonnegative(self.speed);
         if speed == 0.0 {
             return None;

@@ -1442,3 +1442,109 @@ fn moving_link_batch_resolves_swap_cycle_with_spoiler_across_id_permutations() {
         }
     }
 }
+
+#[cfg(feature = "rollback")]
+#[test]
+fn detached_retargeted_and_installed_crossings_round_trip_in_both_dimensions() {
+    use nara_nav::{NavLinkAnchor::World, portable::*};
+    fn round_trip(run: &mut Crossing) {
+        let ids = [run.agents.0, run.agents.1];
+        let world = run.app.world_mut().unwrap();
+        let xy = export_2d(world, &ids).unwrap();
+        let xz = export_3d(world, &ids).unwrap();
+        import_2d(world, &ids, &xy, Default::default()).unwrap();
+        import_3d(world, &ids, &xz, Default::default()).unwrap();
+        assert_eq!(export_2d(world, &ids).unwrap(), xy);
+        assert_eq!(export_3d(world, &ids).unwrap(), xz);
+    }
+    for moving in [false, true] {
+        let mut run = Crossing::new(MotionMode::Transform);
+        if moving {
+            let flat = run.direct_2d();
+            let world = run.app.world_mut().unwrap();
+            assert!(
+                world
+                    .resource_mut::<NavMesh2dQuery>()
+                    .set_off_mesh_link_anchors(flat, World(ENTRY), World(LANDING))
+            );
+            assert!(
+                world
+                    .resource_mut::<NavMesh3dQuery>()
+                    .set_off_mesh_link_anchors(
+                        run.bridges[0],
+                        World(xyz(ENTRY)),
+                        World(xyz(LANDING))
+                    )
+            );
+        }
+        run.teleport(Vec2::ONE);
+        run.step(30);
+        let (a, b) = run.agents();
+        let xy = a.off_mesh_link_snapshot().unwrap();
+        let xz = b.off_mesh_link_snapshot().unwrap();
+        assert!(xy.link.progress > 0. && xz.link.progress > 0.);
+        round_trip(&mut run);
+        let world = run.app.world_mut().unwrap();
+        world
+            .get_mut::<NavAgent2d>(run.agents.0)
+            .unwrap()
+            .set_destination(GOAL + Vec2::Y);
+        world
+            .get_mut::<NavAgent3d>(run.agents.1)
+            .unwrap()
+            .set_destination(xyz(GOAL + Vec2::Y));
+        round_trip(&mut run);
+        let world = run.app.world_mut().unwrap();
+        world
+            .get_mut::<NavAgent2d>(run.agents.0)
+            .unwrap()
+            .resume_off_mesh_link_snapshot(xy)
+            .unwrap();
+        world
+            .get_mut::<NavAgent3d>(run.agents.1)
+            .unwrap()
+            .resume_off_mesh_link_snapshot(xz)
+            .unwrap();
+        round_trip(&mut run);
+    }
+}
+
+#[test]
+fn coincident_live_exit_keeps_steering_finite() {
+    use nara_nav::NavLinkAnchor::World;
+    let mut run = Crossing::new(MotionMode::Transform);
+    let id = run.direct_2d();
+    let world = run.app.world_mut().unwrap();
+    assert!(
+        world
+            .resource_mut::<NavMesh2dQuery>()
+            .set_off_mesh_link_anchors(id, World(ENTRY), World(LANDING))
+    );
+    run.step(30);
+    assert!(run.agents().0.active_off_mesh_link().unwrap().progress > 0.);
+    let world = run.app.world_mut().unwrap();
+    let landing = Vec2::new(7.5, 1.);
+    world
+        .get_mut::<Transform>(run.agents.0)
+        .unwrap()
+        .set_xy(landing);
+    assert!(
+        world
+            .resource_mut::<NavMesh2dQuery>()
+            .set_off_mesh_link_anchors(id, World(ENTRY), World(landing))
+    );
+    run.step(1);
+    let agent = run.agents().0;
+    assert!(agent.velocity().is_finite() && agent.desired_velocity().is_finite());
+    #[cfg(feature = "rollback")]
+    {
+        let mut digest = nara_input::replay::CanonicalDigest::new("live exit");
+        agent
+            .write_checkpoint_digest(
+                Some(run.app.world().resource::<NavMesh2dQuery>()),
+                &mut digest,
+            )
+            .unwrap();
+        nara_nav::portable::export_2d(run.app.world(), &[run.agents.0, run.agents.1]).unwrap();
+    }
+}

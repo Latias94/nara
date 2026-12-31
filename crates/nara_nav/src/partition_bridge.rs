@@ -768,7 +768,6 @@ impl Bridge for PartitionNav2dBridgeState {
                     .insert(coord, product.expect("paired staged product"));
                 nav.mount_owned(coord, grid, *k);
             }
-            nav.clear_dirty_chunks();
         }
         true
     }
@@ -788,7 +787,6 @@ impl Bridge for PartitionNav2dBridgeState {
             if !nav.unmount_owned(c, key) {
                 return Retirement::StaleOwner;
             }
-            nav.clear_dirty_chunks();
         }
         result
     }

@@ -6,7 +6,7 @@ use nara_app::FixedTime;
 use nara_core::{Affine2, Affine3A, Vec2};
 use nara_ecs::{
     ChildOf, DetectChangesMut, Entity, Local, Mut, ParamSet, Query, Res, ResMut, Resource, With,
-    bevy_ecs::{entity_disabling::Disabled, query::Allow},
+    bevy_ecs::system::{QueryParamBuilder, SystemParamBuilder},
 };
 use nara_scene::{
     EntityIdentity, EntityOrderKey,
@@ -29,8 +29,11 @@ type Poses<'w, 's> = Query<
         Option<&'static ChildOf>,
         Option<&'static SpatialAffineOverride>,
     ),
-    Allow<Disabled>,
 >;
+pub(crate) fn pose_query_builder() -> impl SystemParamBuilder<Poses<'static, 'static>> + Send + Sync
+{
+    QueryParamBuilder::new(crate::runtime::include_disabled)
+}
 type TransformAccess<'w, 's> = ParamSet<
     'w,
     's,
@@ -440,7 +443,12 @@ pub(crate) fn update(
         let travel = frame.travel;
         frame.velocity = frame.body.map_or(travel.preferred, |body| {
             filter.area_mask = frame.mask;
-            if !orca.walls2(
+            if travel.crossing {
+                return travel.preferred;
+            }
+            if travel.approach {
+                orca.clear_walls();
+            } else if !orca.walls2(
                 &view,
                 nav.runtime.filter(&filter),
                 crowd.bodies[body],

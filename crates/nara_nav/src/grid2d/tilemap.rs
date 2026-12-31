@@ -77,6 +77,8 @@ pub(crate) fn sync_tilemap_grids(
 
 impl GridNav2d {
     /// Apply one map's pending edits to its dedicated local navigation grid.
+    /// Solid tiles block sight unless overridden via [Self::set_opaque].
+    /// One-way tiles and agent clearance margins remain transparent.
     /// The grid origin must lie on a tile boundary. Keep the same radius for
     /// incremental updates. Use [Self::rebuild_tilemap] for a new grid or radius.
     pub fn update_tilemap_region(
@@ -251,6 +253,7 @@ pub(super) struct TilePatch {
     // Include the halo of unchanged obstacles that can reach the output.
     input: TileRect,
     blocked: Vec<bool>,
+    opaque: Vec<bool>,
 }
 
 impl TilePatch {
@@ -323,7 +326,7 @@ impl TilePatch {
         let cells = (u64::from(input.max.0.abs_diff(input.min.0)) + 1)
             .saturating_mul(u64::from(input.max.1.abs_diff(input.min.1)) + 1);
         if margin > 0 && cells > MAX_HALO_DENSE_CELLS {
-            let mut patch = Self::empty(state, output, output)?;
+            let mut patch = Self::read(state, output, output)?;
             patch.inflate_sparse(state, input, radius);
             return Ok(patch);
         }
@@ -346,6 +349,7 @@ impl TilePatch {
             output,
             input,
             blocked,
+            opaque: Vec::new(),
         })
     }
 
@@ -368,6 +372,15 @@ impl TilePatch {
                 let index = patch.index(x, y);
                 patch.blocked[index] = true;
             });
+        }
+        // Visibility uses only solid, non-one-way tiles. Save just the output
+        // footprint before either dense or sparse clearance expansion.
+        patch.opaque.try_reserve_exact(area(output))?;
+        for y in output.min.1..=output.max.1 {
+            let start = patch.index(output.min.0, y);
+            patch
+                .opaque
+                .extend_from_slice(&patch.blocked[start..start + width(output)]);
         }
         Ok(patch)
     }
@@ -493,12 +506,21 @@ impl TilePatch {
         // The iterator owns its read snapshot. Hodox drops it after grouping
         // writes, before making the first edited page mutable.
         let source = grid.grid.clone();
+        let manual = grid.manual_opacity.clone();
+        let stride = grid.layout.width as usize;
         let edits = (0..area(self.output)).map(move |i| {
             let x = left + (i % width) as i32;
             let y = bottom + (i / width) as i32;
             let cell = GlobalGridCell::new(x - bounds.min.0, y - bounds.min.1);
             let mut data = source.get_cell(cell).expect("resident patch");
             data.blocked = self.blocked[self.index(x, y)];
+            if !manual
+                .get(cell.y as usize * stride + cell.x as usize)
+                .copied()
+                .unwrap_or(false)
+            {
+                data.opaque = self.opaque[i];
+            }
             (cell, data)
         });
         grid.replace_cells(edits).expect("resident patch");
@@ -716,6 +738,47 @@ mod tests {
         assert_eq!(grid.revision(), 0);
         assert_eq!(grid.update_tilemap_region(&log, 0.0).unwrap(), 1);
         assert!(!grid.is_walkable(GridCell::new(0, 0), 1));
+    }
+
+    #[test]
+    fn opacity_tracks_raw_solids_and_preserves_both_kinds_of_override() {
+        let log = TilemapMutationLog::new(Vec2::ONE);
+        let mut grid = GridNav2d::new(8, 2, 1., Vec2::ZERO).unwrap();
+        let c = |x| GridCell::new(x, 0);
+        let solid = || TileDefinition {
+            solid: true,
+            ..Default::default()
+        };
+        grid.set_opaque(c(0), true);
+        grid.set_rect_opaque(c(5), c(6), false);
+        log.record((2, 0), solid());
+        log.record((5, 0), solid());
+        log.record(
+            (7, 0),
+            TileDefinition {
+                one_way: true,
+                ..solid()
+            },
+        );
+        grid.rebuild_tilemap(&log, 1.).unwrap();
+        assert!(grid.is_opaque(c(2)) && !grid.is_walkable(c(2), 1));
+        let mut visible = Vec::new();
+        grid.compute_fov_into(c(1), 5, &mut visible).unwrap();
+        assert!(!visible.contains(&c(4).graph()));
+        assert!(!grid.is_opaque(c(3)) && !grid.is_walkable(c(3), 1));
+        assert!(grid.is_opaque(c(0)) && !grid.is_opaque(c(5)) && !grid.is_opaque(c(7)));
+        let saved = grid.capture_snapshot();
+        grid.set_opaque(c(0), false);
+        grid.set_opaque(c(5), true);
+        log.record((2, 0), TileDefinition::default());
+        grid.update_tilemap_region(&log, 1.).unwrap();
+        assert!(grid.is_walkable(c(2), 1) && !grid.is_opaque(c(2)));
+        grid.compute_fov_into(c(1), 5, &mut visible).unwrap();
+        assert!(visible.contains(&c(4).graph()));
+        grid.restore_snapshot(&saved).unwrap();
+        assert!(grid.is_opaque(c(2)));
+        grid.update_tilemap_region(&log, 1.).unwrap();
+        assert!(grid.is_opaque(c(0)) && !grid.is_opaque(c(5)) && !grid.is_opaque(c(2)));
     }
 
     #[test]

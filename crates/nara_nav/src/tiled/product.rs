@@ -481,7 +481,7 @@ impl BorderCuts {
                 .entry([bits(a.min(b)), bits(a.max(b))])
                 .or_default() += 1;
         }
-        index.positions.sort_by(f64::total_cmp);
+        index.positions.sort_unstable_by(f64::total_cmp);
         index.positions.dedup();
         index
     }
@@ -543,7 +543,7 @@ impl NavMeshTile3d {
                         cuts.push(((x - a[axis]) / (b[axis] - a[axis]), x));
                     }
                 }
-                cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
+                cuts.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
                 cuts.dedup();
                 let [mut start, end] = self.mesh.edge(edge.edge);
                 let source = self
@@ -616,12 +616,13 @@ impl NavMeshTile3d {
             layers.entry(span(edge.endpoints)).or_default().push(i);
         }
         for ids in layers.values_mut() {
-            ids.sort_by(|&i, &j| {
+            ids.sort_unstable_by(|&i, &j| {
                 let (a, b) = (edges[i].0, edges[j].0);
                 a.endpoints[0]
                     .y
                     .total_cmp(&b.endpoints[0].y)
                     .then(a.edge.cmp(&b.edge))
+                    .then(i.cmp(&j))
             });
         }
         Ok(Product {

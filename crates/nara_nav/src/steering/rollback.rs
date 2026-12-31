@@ -269,14 +269,12 @@ impl NavAgent3d {
             ]
             .iter()
             .all(|v| *v >= 0.)
-                && self
-                    .committed_progress
-                    .is_none_or(|p| (0. ..=1.).contains(&p))
-                && self
-                    .resumed
-                    .as_ref()
-                    .is_none_or(|s| (0. ..=1.).contains(&s.link.progress))
-                && self.next <= self.path.as_ref().map_or(0, |p| p.points().len()),
+                && crate::traversal::valid_cursor(
+                    self.next,
+                    self.path.as_ref().map(|p| p.points().len()),
+                    self.resumed.as_deref(),
+                    self.committed_progress,
+                ),
         )
     }
 }

@@ -43,23 +43,22 @@ impl NavMesh2dQuery {
         if link.start.position == link.end.position {
             return Err(NavQueryError::InvalidLinkEndpoints);
         }
-        let mut budget = LinkBudget::default();
-        for resolved in self.links.values() {
-            budget.insert(resolved.key(), resolved.incident_faces())?;
-        }
-        budget.insert(link.key(), link.incident_faces())?;
         let id = OffMeshLinkId::allocate()?;
-        self.runtime.insert(
+        self.budget.insert(link.key(), link.incident_faces())?;
+        if let Err(error) = self.runtime.insert(
             id,
             desc(spec, endpoints.map(|p| p - self.origin_translation)),
             hodox::filter::OffMeshLinkPolicy::Open,
-        )?;
+        ) {
+            self.budget.remove(link.key(), link.incident_faces());
+            return Err(error);
+        }
+        Arc::make_mut(&mut self.links).insert(id, link);
         self.declarations.insert(
             id,
             LinkDeclaration::new(spec, endpoints.map(|point| point - self.origin_translation)),
         );
         self.bump();
-        self.reindex();
         Ok(id)
     }
 
@@ -221,57 +220,104 @@ impl NavMesh2dQuery {
         &mut self,
         changes: &crate::traversal::MotionChanges<DVec2>,
     ) -> Option<std::collections::BTreeSet<OffMeshLinkId>> {
-        let pending: BTreeMap<_, _> = changes.iter().copied().collect();
-        let mut moved = std::collections::BTreeSet::new();
+        use crate::traversal::{PlacementFaces, PlacementSpec, plan_link_batch};
+        let mut budget = LinkBudget::default();
         let mut links = BTreeMap::new();
+        let mut moved = std::collections::BTreeSet::new();
         let mut tx = self.runtime.tx();
         let mut dirty = false;
-        if let Some(mesh) = self.mesh().filter(|_| !self.declarations.is_empty()) {
-            let mut budget = LinkBudget::default();
-            let mut unavailable = Vec::new();
-            // Reserve stationary registrations first. Pending anchors can swap docks.
-            for (&id, &declaration) in self
-                .declarations
-                .iter()
-                .filter(|(id, _)| !pending.contains_key(id))
-                .chain(pending.keys().map(|id| (id, &self.declarations[id])))
-            {
-                let spec = declaration.spec;
+        if let Some(mesh) = self.mesh() {
+            let resolve = |id, source: [DVec2; 2]| {
+                let endpoints = source.map(|point| point + self.origin_translation);
+                self.resolve_live(mesh, self.declarations[&id].spec, endpoints)
+                    .ok()
+                    .filter(|l| l.start.position != l.end.position)
+            };
+            let pending: BTreeMap<_, _> = changes.iter().copied().collect();
+            if pending.is_empty() {
+                // A carve, reload or rebase invalidates the old projected placements.
+                for (&id, declaration) in &self.declarations {
+                    let source = self
+                        .motions
+                        .get(&id)
+                        .and_then(|m| m.published)
+                        .unwrap_or(declaration.source_endpoints);
+                    if let Some(link) = resolve(id, source)
+                        && budget.insert(link.key(), link.incident_faces()).is_ok()
+                    {
+                        links.insert(id, link);
+                    }
+                }
+            } else {
+                // Failed moves keep their last dock reserved, including moves that
+                // depend transitively on a stationary registration.
+                links.clone_from(&self.links);
+                budget.clone_from(&self.budget);
+                let mut batch = Vec::new();
+                let mut unplaced = Vec::new();
+                for (&id, &sample) in &pending {
+                    let Some(next) = sample.and_then(|source| resolve(id, source)) else {
+                        continue;
+                    };
+                    if let Some(old) = links.get(&id) {
+                        batch.push((id, old.clone(), next));
+                    } else {
+                        unplaced.push((id, next));
+                    }
+                }
+                (moved, _) = plan_link_batch(
+                    &budget,
+                    &batch,
+                    crate::asset::MAX_LINKS_PER_FACE,
+                    |l| PlacementSpec {
+                        key: l.key(),
+                        faces: PlacementFaces::from_iter(l.incident_faces()),
+                    },
+                    (LinkBudget::contains_key, LinkBudget::face_degree),
+                    std::convert::identity,
+                );
+                for (id, old, _) in &batch {
+                    if moved.contains(id) {
+                        budget.remove(old.key(), old.incident_faces());
+                    }
+                }
+                for (id, _, next) in batch {
+                    if moved.contains(&id) {
+                        budget.insert(next.key(), next.incident_faces()).ok()?;
+                        links.insert(id, next);
+                    }
+                }
+                for (id, next) in unplaced {
+                    if budget.insert(next.key(), next.incident_faces()).is_ok() {
+                        links.insert(id, next);
+                        moved.insert(id);
+                    }
+                }
+            }
+            let view = self.view();
+            for (&id, declaration) in &self.declarations {
+                let key = *self.runtime.ids.get(&id)?;
                 let motion = self.motions.get(&id);
-                let sample = pending.get(&id);
-                let ready = sample.map_or_else(|| motion.is_none_or(|m| m.ready), Option::is_some);
-                let last = sample
+                let ready = if pending.contains_key(&id) {
+                    moved.contains(&id)
+                } else {
+                    motion.is_none_or(|m| m.ready)
+                };
+                let policy = crate::traversal::effective_policy(
+                    self.off_mesh_link_policy(id)?,
+                    ready && links.contains_key(&id),
+                );
+                let published = pending
+                    .get(&id)
                     .copied()
                     .flatten()
+                    .filter(|_| ready)
                     .or_else(|| motion.and_then(|m| m.published));
-                let source = last.unwrap_or(declaration.source_endpoints);
-                let endpoints = source.map(|point| point + self.origin_translation);
-                let Some(&key) = self.runtime.ids.get(&id) else {
-                    continue;
-                };
-                let resolved = ready
-                    .then(|| self.resolve_live(mesh, spec, endpoints).ok())
-                    .flatten()
-                    .filter(|link| link.start.position != link.end.position)
-                    .filter(|link| budget.insert(link.key(), link.incident_faces()).is_ok());
-                let admitted = resolved.is_some();
-                if !admitted && (!ready || sample.is_some()) {
-                    unavailable.push(id);
-                }
-                if admitted && sample.is_some() {
-                    moved.insert(id);
-                }
-                let policy =
-                    crate::traversal::effective_policy(self.off_mesh_link_policy(id)?, admitted);
-                let view = self.view();
-                if last.is_some() && (admitted || (!ready && sample.is_none())) {
-                    let d = desc(spec, source);
+                if let Some(source) = published {
+                    let d = desc(declaration.spec, source);
                     if view.link(key).is_none_or(|l| l.desc != d) {
                         tx.upsert_link(key, d, policy.into());
                         dirty = true;
-                        if let Some(link) = resolved {
-                            links.insert(id, link);
-                        }
                         continue;
                     }
                 }
@@ -279,30 +325,12 @@ impl NavMesh2dQuery {
                     tx.set_link_policy(key, policy.into());
                     dirty = true;
                 }
-                let Some(link) = resolved else { continue };
-                links.insert(id, link);
-            }
-            // Riders can still resolve a platform between docks. Keep a closed
-            // registration at the last published dock, independently of readiness.
-            unavailable.sort_unstable();
-            for id in unavailable {
-                let declaration = self.declarations[&id];
-                let endpoints = self
-                    .motions
-                    .get(&id)
-                    .and_then(|m| m.published)
-                    .unwrap_or(declaration.source_endpoints)
-                    .map(|p| p + self.origin_translation);
-                if let Ok(link) = self.resolve_live(mesh, declaration.spec, endpoints)
-                    && budget.insert(link.key(), link.incident_faces()).is_ok()
-                {
-                    links.insert(id, link);
-                }
             }
         }
         if dirty {
             self.runtime.commit(tx).ok()?;
         }
+        self.budget = budget;
         self.links = Arc::new(links);
         Some(moved)
     }

@@ -3,12 +3,7 @@ use std::collections::{HashMap, HashSet};
 use glam::DVec3;
 use nara_ecs::{
     DetectChangesMut, Entity, Local, Mut, Query, Res, ResMut, Resource, With, World,
-    bevy_ecs::{
-        entity_disabling::DefaultQueryFilters,
-        lifecycle::HookContext,
-        query::{FilteredAccess, QueryBuilder, QueryData, QueryFilter},
-        world::DeferredWorld,
-    },
+    bevy_ecs::{lifecycle::HookContext, query::QueryBuilder, world::DeferredWorld},
 };
 use nara_scene::{
     SpatialRoots, WorldOriginOffset3d, WorldOriginRebaseEvent, WorldOriginRebasePoses3d,
@@ -132,7 +127,7 @@ pub(crate) fn rebase_navigation(world: &mut World) {
         state.translate_origin(world.resource::<WorldOriginRebasePoses3d>(), delta);
     });
     let mut agents = QueryBuilder::<(Entity, &mut NavAgent3d)>::new(world);
-    include_disabled(&mut agents);
+    crate::runtime::include_disabled(&mut agents);
     let entities: Vec<_> = agents
         .build()
         .iter(world)
@@ -149,16 +144,6 @@ pub(crate) fn rebase_navigation(world: &mut World) {
                 .translate_origin(shift);
         }
     }
-}
-
-pub(crate) fn include_disabled<D: QueryData, F: QueryFilter>(builder: &mut QueryBuilder<D, F>) {
-    let mut access = FilteredAccess::default();
-    if let Some(filters) = builder.world().get_resource::<DefaultQueryFilters>() {
-        for id in filters.disabling_ids() {
-            access.access_mut().add_archetypal(id);
-        }
-    }
-    builder.extend_access(access);
 }
 
 #[cfg(test)]

@@ -134,7 +134,9 @@ impl LinkDeclaration {
 
 #[derive(Debug, Default, Resource)]
 #[cfg_attr(feature = "rollback", derive(Clone))]
+#[component(on_insert = crate::origin2d::sync_inserted_query)]
 pub struct NavMesh2dQuery {
+    budget: crate::asset::LinkBudget<2>,
     origin_translation: DVec2,
     mesh: Option<Arc<NavMesh2dAsset>>,
 

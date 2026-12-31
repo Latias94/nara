@@ -28,6 +28,8 @@ impl NavMesh2dQuery {
             &other.runtime.world.capture(),
         ) && self.origin_translation == other.origin_translation
             && self.ecs_carves == other.ecs_carves
+            && self.footprints == other.footprints
+            && Arc::ptr_eq(&self.carve_revision, &other.carve_revision)
             && Arc::ptr_eq(&self.publication, &other.publication)
             && self.motions == other.motions
             && self.policies == other.policies

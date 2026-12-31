@@ -194,18 +194,41 @@ impl<H: PickHit> PointerRoutes<H> {
         }
     }
 
+    pub(crate) fn cancel_windows(
+        &mut self,
+        retired: &[WindowId],
+        events: &mut MessageWriter<PointerPickEvent<H>>,
+    ) {
+        if retired.is_empty() {
+            return;
+        }
+        self.0.retain(|(window, _, _), track| {
+            if !retired.contains(window) {
+                return true;
+            }
+            track.cancel(None, events);
+            false
+        });
+    }
+
     pub(crate) fn prune(
         &mut self,
         entities: &Entities,
+        enabled: &nara_ecs::Query<Entity>,
         is_present: impl Fn(WindowId, PointerPick<H>) -> bool,
         events: &mut MessageWriter<PointerPickEvent<H>>,
     ) {
+        // Disabled recipients still exist and receive terminal events. Despawned
+        // presses and receivers are forgotten without addressing a dead entity.
+        let available = |window, pick: PointerPick<H>| {
+            enabled.contains(pick.hit.entity()) && is_present(window, pick)
+        };
         self.0.retain(|(window, _, _), track| {
             track.presses.retain(|&button, press| {
                 if let Some(receiver) = press.receiver {
                     if !entities.contains_spawned(receiver.hit.entity()) {
                         press.receiver = None;
-                    } else if !is_present(*window, receiver) {
+                    } else if !available(*window, receiver) {
                         press.set_receiver(button, press.at(press.previous), None, events);
                     }
                 }
@@ -213,15 +236,13 @@ impl<H: PickHit> PointerRoutes<H> {
                     press.set_receiver(button, press.at(press.previous), None, events);
                     return false;
                 }
-                if is_present(*window, press.last_hit) {
+                if available(*window, press.last_hit) {
                     return true;
                 }
                 press.cancel(button, None, events);
                 false
             });
-            if track.hover.is_some_and(|pick| {
-                !entities.contains_spawned(pick.hit.entity()) || !is_present(*window, pick)
-            }) {
+            if track.hover.is_some_and(|pick| !available(*window, pick)) {
                 track.set_hover(None, events);
             }
             track.live()
@@ -242,10 +263,9 @@ impl<H: PickHit> PointerRoutes<H> {
                 let hit = resolve_hit(key, position);
                 track.set_hover(hit, events);
                 for (&button, press) in &mut track.presses {
-                    if let Some(receiver) = press.receiver
-                        && hit.is_none_or(|pick| !same_target(receiver, pick))
-                    {
-                        press.set_receiver(button, press.at(position), None, events);
+                    if press.dragging {
+                        let next = hit.filter(|pick| !same_target(press.last_hit, *pick));
+                        press.set_receiver(button, press.at(position), next, events);
                     }
                 }
             }
