@@ -543,18 +543,18 @@ impl MotionFrame {
                         .or_insert_with(|| draw.mesh.clone());
                     last_mesh = Some(key.1);
                 }
-                if last_entity != Some(draw.material_id) {
+                if last_entity != Some(&draw.material_id) {
                     let material = next
                         .materials
-                        .entry(draw.material_id)
-                        .or_insert_with(|| pipelines.motion_material(draw.material_id));
+                        .entry(draw.material_id.clone())
+                        .or_insert_with(|| pipelines.motion_material(&draw.material_id));
                     let old = previous
                         .and_then(|sample| sample.materials.get(&draw.material_id))
                         .and_then(Option::as_ref);
                     compatible = compatible_material(old, material.as_ref());
                     displaced = material.is_some();
                     parameters = old.and_then(|m| m.parameters.as_ref());
-                    last_entity = Some(draw.material_id);
+                    last_entity = Some(&draw.material_id);
                 }
                 if displaced {
                     appearance_slots = appearance_slots.max(index as usize + 1);
@@ -611,7 +611,7 @@ impl MotionFrame {
                         {
                             if let Some(parameters) = parameters.take() {
                                 self.previous_parameters
-                                    .entry(draw.material_id)
+                                    .entry(draw.material_id.clone())
                                     .or_insert_with(|| Arc::clone(parameters));
                             }
                             old = pose.data;
@@ -1065,7 +1065,13 @@ impl DeviceData {
         motion: &mut MotionFrame,
         seed_mrt: bool,
     ) -> GpuResult {
-        let geometry = self.prepare_motion(context, record, inputs, motion)?;
+        let geometry = if let Some(cached) = record.recording.motion.borrow().clone() {
+            cached
+        } else {
+            let prepared = self.prepare_motion(context, record, inputs, motion)?;
+            *record.recording.motion.borrow_mut() = Some(prepared.clone());
+            prepared
+        };
         let upload = &geometry.upload;
         // MRT only needs the fullscreen sky/depth seed. Geometry consumes the same upload
         // in the color pass, including the reset variant with no previous palette.
@@ -1138,9 +1144,6 @@ impl DeviceData {
         }
         drop(pass);
         self.finish_replay(context, draws);
-        if seed_mrt {
-            *record.recording.motion.borrow_mut() = Some(geometry);
-        }
         Ok(())
     }
 }

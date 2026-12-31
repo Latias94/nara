@@ -180,15 +180,12 @@ use repath::RepathBudget;
 use nara_app::{
     App, CoreStage, FixedSimSet, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId,
 };
-#[cfg(feature = "3d")]
 use nara_app::{FrameIntent, FrameIntentSet};
 use nara_asset::{AssetAppExt, AssetLoadContext, AssetLoadSet, AssetLoader, NpakEntryKind};
 use nara_ecs::IntoScheduleConfigs;
 #[cfg(feature = "3d")]
-use nara_ecs::{
-    SystemSet,
-    bevy_ecs::system::{ParamBuilder, ParamSetBuilder, SystemParamBuilder},
-};
+use nara_ecs::SystemSet;
+use nara_ecs::bevy_ecs::system::{ParamBuilder, ParamSetBuilder, SystemParamBuilder};
 use nara_scene::spatial::{OriginRebaseHandlerSet, SpatialConsumerSet, SpatialFixedSet};
 
 #[cfg(feature = "3d")]
@@ -368,7 +365,25 @@ impl Plugin for Nav2dPlugin {
                 .in_set(Nav2dUpdateSet)
                 .before(steering2d::update),
         )?;
+        let steering = (
+            ParamBuilder,
+            ParamBuilder,
+            ParamSetBuilder((steering2d::pose_query_builder(), ParamBuilder)),
+            ParamBuilder,
+            ParamBuilder,
+            ParamBuilder,
+            ParamBuilder,
+        )
+            .build_system(steering2d::update);
         app.init_resource::<NavMesh2dQuery>()?
+            .add_systems(
+                CoreStage::TaskUpdate,
+                origin2d::sync_navigation.in_set(AssetLoadSet::Refresh),
+            )?
+            .add_systems(
+                FrameIntent,
+                origin2d::sync_navigation.after(FrameIntentSet::Collect),
+            )?
             .init_resource::<NavRepathConfig>()?
             .init_resource::<repath::RepathLatch>()?
             .init_resource::<NavStepMetrics2d>()?
@@ -391,7 +406,7 @@ impl Plugin for Nav2dPlugin {
             )?
             .add_systems(
                 CoreStage::FixedUpdate,
-                (origin2d::sync_navigation, steering2d::update)
+                (origin2d::sync_navigation, steering)
                     .chain()
                     .in_set(Nav2dUpdateSet),
             )?;

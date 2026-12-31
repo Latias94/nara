@@ -623,18 +623,24 @@ impl Gpu3dPass {
             .as_ref()
             .is_some_and(|gpu| gpu.epoch != context.epoch())
         {
-            // Collect concrete demands during graph extraction on the first new-device frame.
-            if let Some(warm) = &mut self.startup_prewarm {
-                warm.invalidate_epoch();
-            }
-            // Keep graph inputs, but rebuild material groups for the new device.
-            self.target_captures.invalidate_pipelines();
-            self.gpu = None;
-            self.motion = motion::MotionFrame::default();
-            self.csm = Default::default();
-            self.pipeline_cache = None;
-            self.clear_feature_caches();
+            self.reset_device_state();
         }
+    }
+
+    fn reset_device_state(&mut self) {
+        if let Some(warm) = &mut self.startup_prewarm {
+            warm.invalidate_epoch();
+        }
+        self.target_captures.invalidate_pipelines();
+        self.scene.instances.last_good.clear();
+        self.gpu = None;
+        self.motion = Default::default();
+        self.csm = Default::default();
+        self.pipeline_cache = None;
+        if let Some(effects) = &mut self.effects {
+            effects.clear_caches();
+        }
+        self.clear_feature_caches();
     }
 
     fn device_data(&mut self, context: &GpuContext) -> GpuResult<&mut DeviceData> {
@@ -751,6 +757,39 @@ struct DeviceData {
 }
 
 impl DeviceData {
+    /// Returns whether the frame's deformation recording was rolled back.
+    fn finish_target(
+        &mut self,
+        frame: &nara_render_core::RenderFramePacket,
+        submitted: bool,
+        table: &mut instances::InstanceTable,
+    ) -> bool {
+        self.images.finish_target(frame, submitted);
+        self.ibl.finish_target(frame, submitted);
+        let stamp = (frame.target().logical_id(), frame.presentation_stamp());
+        if submitted {
+            self.pre_skin.submit_target(stamp);
+        } else {
+            self.geometry.discard_recording();
+            if self.pre_skin.discard_target(stamp) {
+                self.instances.set_baked(table, Default::default());
+                return true;
+            }
+        }
+        false
+    }
+
+    fn abort_frame(&mut self, table: &mut instances::InstanceTable) {
+        self.images.abort_frame();
+        self.ibl.abort_frame();
+        self.geometry.discard_recording();
+        if self.pre_skin.discard_pending() {
+            self.instances.set_baked(table, Default::default());
+        }
+        self.commands.clear();
+        self.shadow_commands.clear();
+    }
+
     fn apply_memory_budget(&mut self, budget: nara_render_core::gpu::RenderMemoryBudget) {
         self.images
             .set_scalar_budget_bytes(budget.resolved_scalar_atlas_budget_bytes());
@@ -760,6 +799,7 @@ impl DeviceData {
 
     fn new(context: &GpuContext, pipeline_cache: Option<wgpu::PipelineCache>) -> GpuResult<Self> {
         let device = context.device();
+        pipeline::validate_geometry_limits(&device.limits())?;
         Ok(Self {
             epoch: context.epoch(),
             device: device.clone(),

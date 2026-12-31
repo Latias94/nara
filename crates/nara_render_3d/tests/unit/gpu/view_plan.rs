@@ -56,6 +56,7 @@ fn repeated_plan_keeps_attachment_topology_across_view_variants() {
         let ViewPlan3d { color, depth, .. } = first;
         let later = transparent || z_write;
         assert_eq!(color.raster.format, format);
+        assert_eq!(color.apply_opaque_delta, msaa && later && hdr);
         assert!(!color.raster.usage.contains(Usage::TRANSIENT_ATTACHMENT));
         assert_eq!(color.raster.sample_count, if msaa { 4 } else { 1 });
         assert_eq!(depth.raster.sample_count, color.raster.sample_count);
@@ -70,7 +71,7 @@ fn repeated_plan_keeps_attachment_topology_across_view_variants() {
         assert_eq!(color.decal_resolves_final, msaa && !later && !ssr && decals);
         assert_eq!(
             color.snapshot.is_some(),
-            snapshot && (later || ssr) || msaa && ssr
+            (snapshot || msaa) && (later || ssr)
         );
         if let Some(copy) = color.snapshot {
             assert_eq!(copy.sample_count, 1);
@@ -292,7 +293,7 @@ fn inline_opaque_resolve_discards_samples_with_features_and_ssr() {
                 assert!(snapshot.usage.contains(Usage::TEXTURE_BINDING));
                 assert!(!snapshot.usage.contains(Usage::TRANSIENT_ATTACHMENT));
             }
-            assert!(!color.apply_ssr_delta);
+            assert!(!color.apply_opaque_delta);
             assert_eq!(plan.opaque_resolve_store(), wgpu::StoreOp::Discard);
             let memoryless = saves && !seed_prior;
             let mut usage = Usage::RENDER_ATTACHMENT;
@@ -650,7 +651,7 @@ fn ssr_four_sample_graph_reuses_slots_within_desktop_surface_budget() {
                 ..inputs()
             }
             .plan();
-            assert!(plan.color.apply_ssr_delta && plan.color.preserve_decal_color);
+            assert!(plan.color.apply_opaque_delta && plan.color.preserve_decal_color);
             let hdr = PooledTextureDescriptor::target(extent, reflectance::FORMAT);
             let mut graph = CpuGraph::new();
             let scene = graph.transient("scene.color", hdr);

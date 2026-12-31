@@ -256,7 +256,17 @@ impl NavAgent3d {
             self.retreat = None;
         }
         while self.next_waypoint().is_some_and(|point| {
-            waypoint_reached(point, position)
+            let at_entry = self.resumed.is_none()
+                && self
+                    .path
+                    .as_ref()
+                    .is_some_and(|path| path.active_link(self.next + 1).is_some());
+            let reached = if at_entry {
+                Self::within_entry_tolerance(point, position - point)
+            } else {
+                waypoint_reached(point, position)
+            };
+            reached
                 && (self.resumed.is_some()
                     || self.remaining().len() > 1
                     || self

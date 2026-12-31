@@ -970,6 +970,10 @@ fn submitted_mesh_eligibility_is_frozen_but_despawn_reveals_the_next_hit() {
     world.entity_mut(wall).insert(Pickable3d::Bounds);
     world.entity_mut(gap).insert(Pickable3d::Bounds);
     assert_eq!(pick(world), Some(front));
+    world.entity_mut(front).insert(nara_ecs::Disabled);
+    assert_eq!(pick(world), Some(back));
+    world.entity_mut(front).remove::<nara_ecs::Disabled>();
+    assert_eq!(pick(world), Some(front));
     world.despawn(front);
     assert_eq!(pick(world), Some(back));
     world.despawn(back);
@@ -1596,4 +1600,141 @@ fn cached_hit_rechecks_camera_after_ui_routing() {
                 .any(|event| matches!(event, PointerPickEvent3d::Down { .. }))
         );
     }
+}
+
+#[test]
+fn host_focus_loss_removal_and_replacement_cancel_before_release() {
+    use PointerPickEvent3d as Event;
+    for action in ["blur", "remove", "replace", "disable"] {
+        let mut f = Fixture::new();
+        f.send(false, [button(ButtonTransitionPhase::Pressed, CENTER)]);
+        let world = f.app.world_mut().unwrap();
+        let (id, window) = world
+            .query::<(Entity, &Window)>()
+            .single(world)
+            .map(|(id, w)| (id, w.clone()))
+            .unwrap();
+        match action {
+            "blur" => world.get_mut::<Window>(id).unwrap().focused = false,
+            "disable" => {
+                world.entity_mut(f.mesh).insert(nara_ecs::Disabled);
+            }
+            _ => {
+                world.despawn(id);
+                if action == "replace" {
+                    world.spawn(window);
+                }
+            }
+        }
+        let events = f.send(true, [button(ButtonTransitionPhase::Released, CENTER)]);
+        assert!(
+            matches!(events.as_slice(), [Event::Cancel { .. }, Event::Out(_), ..]),
+            "{action} {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::Click { .. } | Event::Up { .. }))
+        );
+    }
+}
+
+#[test]
+fn stationary_drag_enters_newly_enabled_receiver_once() {
+    use PointerPickEvent3d as Event;
+    let (mut f, receiver, _) = dragging_over_receiver();
+    f.app
+        .world_mut()
+        .unwrap()
+        .entity_mut(receiver)
+        .insert(nara_ecs::Disabled);
+    let events = f.send(false, []);
+    assert!(
+        events.iter().any(
+            |event| matches!(event, Event::DragLeave{target,..} if target.hit.entity==receiver)
+        )
+    );
+    f.app
+        .world_mut()
+        .unwrap()
+        .entity_mut(receiver)
+        .remove::<nara_ecs::Disabled>();
+    let events = f.send(true, []);
+    assert!(
+        matches!(events.as_slice(),[Event::Over(_),Event::DragEnter{target,..}] if target.hit.entity==receiver),
+        "{events:?}"
+    );
+    assert!(f.send(false, []).is_empty());
+}
+
+#[test]
+fn changed_instance_or_disabled_winner_recasts_to_the_next_host() {
+    use nara_render_data_3d::{MultiMesh3d, MultiMesh3dInstance, MultiMesh3dInstances};
+    for disable in [false, true] {
+        let mut app = App::new();
+        app.add_systems(
+            FrameIntent,
+            (move |world: &mut nara_ecs::World| {
+                let Some((_, Some(hit))) = world.resource::<WorldPointerHits3d>().get(0) else {
+                    return;
+                };
+                if disable {
+                    world.entity_mut(hit.entity).insert(nara_ecs::Disabled);
+                } else {
+                    let mut host = world.get_mut::<MultiMesh3d>(hit.entity).unwrap();
+                    let mut record = host.visible_instances()[0];
+                    record.transform.translation.x = 5.;
+                    host.instances.set_range(0, &[record]).unwrap();
+                }
+            })
+            .after(InputSet::QueryWorldPointer)
+            .before(InputSet::PickWorld),
+        )
+        .unwrap();
+        let mut f = Fixture::with_app(app, Mat4::IDENTITY);
+        let world = f.app.world_mut().unwrap();
+        world
+            .entity_mut(f.mesh)
+            .remove::<Mesh3d>()
+            .insert(MultiMesh3d::from_mesh(
+                test_cuboid(Vec3::splat(0.5)),
+                MultiMesh3dInstances::new([MultiMesh3dInstance::default()]).unwrap(),
+            ));
+        let back = world
+            .spawn((
+                Mesh3d::from_mesh(test_cuboid(Vec3::splat(0.25))),
+                Pickable3d::Triangles,
+                Transform::from_xyz(0., 0., 0.25),
+            ))
+            .id();
+        f.app.step_fixed(Duration::from_millis(17)).unwrap();
+        let events = f.send(true, [button(ButtonTransitionPhase::Pressed, CENTER)]);
+        assert_eq!(f.hits().get(0).unwrap().1.unwrap().entity, f.mesh);
+        assert!(
+            events.iter().any(
+                |event| matches!(event,PointerPickEvent3d::Down{pick,..} if pick.hit.entity==back)
+            ),
+            "{events:?}"
+        );
+    }
+}
+
+#[test]
+fn presentation_retired_between_query_and_dispatch_rejects_the_cached_press() {
+    let mut app = App::new();
+    app.add_systems(
+        FrameIntent,
+        (|world: &mut nara_ecs::World| {
+            if !world.resource::<InputFrame>().edges().is_empty() {
+                nara_render_frame::runtime_integration::clear_presented_world_frame(world);
+            }
+        })
+        .after(InputSet::QueryWorldPointer)
+        .before(InputSet::PickWorld),
+    )
+    .unwrap();
+    let mut f = Fixture::with_app(app, Mat4::IDENTITY);
+    let events = f.send(true, [button(ButtonTransitionPhase::Pressed, CENTER)]);
+    assert_eq!(f.hits().get(0).unwrap().1.unwrap().entity, f.mesh);
+    assert!(events.is_empty(), "{events:?}");
 }

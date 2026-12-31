@@ -129,6 +129,32 @@ impl Driver {
 }
 
 #[test]
+fn replacing_a_grid_or_baker_releases_the_only_slot_before_the_old_task_finishes() {
+    for replace_grid in [true, false] {
+        let mut driver = Driver::default();
+        let mut grid = TiledNavMesh3d::default().with_baker(ShapeBake(0.));
+        grid.insert_tile(WEST, tile(WEST, 0.)).unwrap();
+        let first = grid.mark_dirty(WEST).unwrap().generation();
+        driver.frame(&mut grid, 1);
+        let old = driver.jobs[&first].1.clone();
+        if replace_grid {
+            grid = TiledNavMesh3d::default().with_baker(ShapeBake(1.));
+            grid.insert_tile(WEST, tile(WEST, 0.)).unwrap();
+            grid.mark_dirty(WEST).unwrap();
+        } else {
+            grid.set_baker(ShapeBake(1.));
+        }
+        driver.frame(&mut grid, 1);
+        assert_eq!(driver.stats.discarded_stale_bakes, 1);
+        assert_eq!(driver.state.in_flight.len(), 1);
+        assert!(!Arc::ptr_eq(&driver.jobs[&first].1, &old));
+        driver.complete(first, Some(tile(WEST, 1.)));
+        driver.frame(&mut grid, 1);
+        assert_eq!(driver.stats.completed_swaps, 1);
+    }
+}
+
+#[test]
 fn out_of_order_publications_preserve_the_load_epoch_with_two_slots() {
     let mut driver = Driver::default();
     let mut grid = TiledNavMesh3d::default().with_baker(ShapeBake(0.0));

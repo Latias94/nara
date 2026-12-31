@@ -548,3 +548,54 @@ fn avoidance_and_carving_bind_equal_entities_independently_and_drop_retired_deck
     let history = app.world().resource::<crate::NavSteeringState2d>();
     assert!(history.previous.is_empty() && history.attachments.is_empty());
 }
+
+#[test]
+fn rejected_moves_preserve_every_dock_in_a_dependency_chain() {
+    use crate::NavLinkAnchor::World;
+    let mut nav = NavMesh2dQuery::new(Arc::new(floor())).unwrap();
+    let [a, b, _] = [0.1, 0.2, 0.3].map(|y| nav.add_off_mesh_link(crossing(y)).unwrap());
+    for (id, y) in [(a, 0.2), (b, 0.3)] {
+        let link = crossing(y);
+        assert!(nav.set_off_mesh_link_anchors(id, World(link.start), World(link.end)));
+    }
+    nav.update_link_anchors(|_, _| None);
+    for (id, y) in [(a, 0.1), (b, 0.2)] {
+        assert_eq!(nav.links[&id].start.position, crossing(y).start.as_dvec2());
+        assert_eq!(
+            nav.add_off_mesh_link(crossing(y)),
+            Err(NavQueryError::DuplicateLink)
+        );
+    }
+}
+
+#[test]
+fn planar_docks_swap_atomically_despite_a_competing_move() {
+    use crate::NavLinkAnchor::World;
+    let mut nav = NavMesh2dQuery::new(Arc::new(floor())).unwrap();
+    let [spoiler, a, b] = [0.1, 0.2, 0.3].map(|y| nav.add_off_mesh_link(crossing(y)).unwrap());
+    for (id, y) in [(spoiler, 0.2), (a, 0.3), (b, 0.2)] {
+        let link = crossing(y);
+        assert!(nav.set_off_mesh_link_anchors(id, World(link.start), World(link.end)));
+    }
+    assert!(nav.update_link_anchors(|_, _| None));
+    for (id, y) in [(spoiler, 0.1), (a, 0.3), (b, 0.2)] {
+        assert_eq!(nav.links[&id].start.position, crossing(y).start.as_dvec2());
+        assert_eq!(nav.motions[&id].ready, id != spoiler);
+    }
+}
+
+#[test]
+fn manual_revalidation_applies_the_agents_area_mask_after_a_carve() {
+    let mut nav = NavMesh2dQuery::new(Arc::new(floor())).unwrap();
+    let start = Vec2::splat(0.1);
+    let path = nav
+        .find_path(start, Vec2::new(0.5, 0.1), nav.filter())
+        .unwrap();
+    let mut agent = crate::NavAgent2d::default();
+    agent.follow_path(path);
+    agent.area_mask = crate::NavAreaMask::NONE;
+    nav.carve_revision = Arc::new(());
+    assert_eq!(agent.advance_with_query(&nav, start, 0.2), start);
+    agent.area_mask = crate::NavAreaMask::ALL;
+    assert!(agent.advance_with_query(&nav, start, 0.2).x > start.x);
+}

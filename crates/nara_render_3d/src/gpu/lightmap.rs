@@ -658,3 +658,15 @@ fn lightmap_gl_arrays_preserve_idle_state_and_logical_placements() {
     };
     assert_eq!(pack_array(&[footprint], 1, &square_only, Gl).1, [None]);
 }
+
+#[test]
+fn stale_draw_indices_never_survive_abort_or_uninspected_begin() {
+    use nara_render_core::gpu::RenderViewPass;
+    let mut pass = super::Gpu3dPass::default();
+    pass.lightmap_views.get_mut().add_draw(usize::MAX, true);
+    pass.abort_frame();
+    assert!(pass.lightmap_views.borrow().draws.is_empty());
+    pass.lightmap_views.get_mut().add_draw(usize::MAX, true);
+    pass.begin_frame(&nara_ecs::World::new(), &[]);
+    assert!(pass.lightmap_views.borrow().draws.is_empty());
+}

@@ -201,6 +201,22 @@ fn dual_pipelines_publish_one_snapshot_in_view_order_and_discard_only_pending_dr
                 .passes_mut()
                 .on_presented(&mut world, packet)
                 .unwrap();
+            if frame_index == 1 {
+                for (owner, pipeline) in pipelines.into_iter().enumerate() {
+                    let pass = renderer
+                        .passes_mut()
+                        .view_pass_mut::<Gpu3dPass>(pipeline)
+                        .unwrap();
+                    assert!(
+                        pass.view_submission_stats(target, views[owner].id)
+                            .is_some()
+                    );
+                    assert!(
+                        pass.view_submission_stats(target, views[1 - owner].id)
+                            .is_none()
+                    );
+                }
+            }
             let snapshots = world.resource::<PresentedMeshes3d>();
             let seen = |view: ExtractedView, stamp: RenderPresentationStamp| {
                 snapshots.with_view(

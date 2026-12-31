@@ -1,3 +1,5 @@
+#[cfg(feature = "2d")]
+use crate::picking2d::presented::{FlatFrame, TileCapture};
 use nara_app::{App, PluginError};
 use nara_app::{FrameExecutionStart, RuntimeGeneration};
 use nara_core::Vec3;
@@ -91,6 +93,12 @@ struct Installed;
 
 pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
     if !app.world().contains_resource::<Installed>() {
+        let freeze = mark_pending
+            .in_set(CameraCanvasSet::Freeze)
+            .after(CameraCanvasSet::Merge)
+            .after(nara_scene::spatial::SpatialExtractSet::PublishViews)
+            .after(nara_render_data::AtmosphereFreezeSet::Reset)
+            .after(nara_render_data::AtmosphereFreezeSet::Capture);
         app.init_resource::<OriginHistory>()?
             .init_resource::<Installed>()?
             .init_resource::<ViewOverrides<Arc<Capture>>>()?
@@ -115,15 +123,7 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
                     .after(nara_scene::spatial::SpatialSet::CameraBrain)
                     .before(nara_scene::spatial::WorldOriginRebaseSet),
             )?
-            .add_systems(
-                nara_app::CoreStage::Extract,
-                mark_pending
-                    .in_set(CameraCanvasSet::Freeze)
-                    .after(CameraCanvasSet::Merge)
-                    .after(nara_scene::spatial::SpatialExtractSet::PublishViews)
-                    .after(nara_render_data::AtmosphereFreezeSet::Reset)
-                    .after(nara_render_data::AtmosphereFreezeSet::Capture),
-            )?
+            .add_systems(nara_app::CoreStage::Extract, freeze)?
             .add_systems(
                 WorldOriginRebase,
                 capture_rebase
@@ -168,16 +168,16 @@ struct Capture {
     lease: PickOriginLease,
     #[cfg(feature = "2d")]
     offset: [f64; 3],
+    #[cfg(feature = "2d")]
+    canvas: Option<nara_render_frame::WorldCanvasFrame>,
     views: HashMap<RenderViewId, CapturedView>,
     registration: Option<RenderImageRegistration>,
     gpu_epoch: Option<nara_render_frame::frame::PresentationEpoch>,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum CapturedView {
     #[cfg(feature = "2d")]
-    Flat {
-        parallax: bool,
-    },
+    Flat(Arc<FlatFrame>),
     Other,
 }
 
@@ -185,7 +185,7 @@ impl CapturedView {
     fn new(view: &nara_render_frame::ExtractedView, parallax: bool) -> Self {
         #[cfg(feature = "2d")]
         if view.mapping_2d().is_some() {
-            return Self::Flat { parallax };
+            return Self::Flat(Arc::new(FlatFrame::new(*view, parallax)));
         }
         #[cfg(not(feature = "2d"))]
         let _ = (view, parallax);
@@ -228,8 +228,13 @@ fn capture_rebase(
         event.accumulated_offset,
         (-event.delta).as_dvec3().to_array(),
         entities.iter().filter_map(|entity| {
-            let actual = poses.translate_position(entity, Vec3::ZERO, Vec3::splat(f32::NAN));
-            (!actual.is_nan()).then_some((entity, actual.as_dvec3().to_array()))
+            // Cancel the large nominal shift inside the pose calculation. Only
+            // the small hierarchy residual crosses the f32 return boundary.
+            let residual = poses.translate_position(entity, event.delta, Vec3::splat(f32::NAN));
+            (!residual.is_nan()).then_some((
+                entity,
+                (residual.as_dvec3() - event.delta.as_dvec3()).to_array(),
+            ))
         }),
     );
     // A departure may be a despawn rather than a temporary loss of the pose.
@@ -255,8 +260,24 @@ struct Receipts<'w, 's> {
     committed: Res<'w, ViewOverrides<Arc<Capture>>>,
     images: Option<Res<'w, RenderImageTargets>>,
 }
-fn reconcile(mut history: ResMut<OriginHistory>, receipts: Receipts) {
+fn reconcile(
+    mut history: ResMut<OriginHistory>,
+    receipts: Receipts,
+    #[cfg(feature = "2d")] tiles: TileCapture,
+) {
     history.reconcile(&receipts);
+    // Manually bound packets have no extraction overrides. Freeze on first
+    // observation, before pointer edges can mutate the scene.
+    #[cfg(feature = "2d")]
+    for (stamp, capture) in history.displayed.values().chain(history.retained.values()) {
+        if stamp.submission_id.is_some() {
+            for view in capture.views.values() {
+                if let CapturedView::Flat(frame) = view {
+                    frame.freeze(&tiles);
+                }
+            }
+        }
+    }
 }
 
 #[derive(SystemParam)]
@@ -277,7 +298,11 @@ fn mark_pending(
     snapshot: Option<ResMut<OverrideSnapshot>>,
     source: CaptureSource,
     receipts: Receipts,
-    #[cfg(feature = "2d")] prepared: Option<Res<nara_render_2d::PreparedFlatViews>>,
+    #[cfg(feature = "2d")] (tiles, windows, prepared): (
+        TileCapture,
+        Query<&nara_window::Window>,
+        Option<Res<nara_render_2d::PreparedFlatViews>>,
+    ),
 ) {
     history.reconcile(&receipts);
     let (Some(views), Some(merged), Some(mut snapshot)) = (views, merged, snapshot) else {
@@ -312,6 +337,16 @@ fn mark_pending(
                 .origin
                 .as_ref()
                 .map_or([0.; 3], |origin| origin.accumulated_offset),
+            #[cfg(feature = "2d")]
+            canvas: target
+                .window_id(source.primary.as_ref().map(|p| p.0))
+                .and_then(|id| {
+                    let window = windows.iter().find(|w| w.id == id)?;
+                    nara_render_frame::WorldCanvasFrame::new(
+                        views.world_canvas()?,
+                        window.resolution,
+                    )
+                }),
             views: visible
                 .iter()
                 .map(|v| {
@@ -321,7 +356,12 @@ fn mark_pending(
                         .is_some_and(|p| p.views_without_parallax().contains(&v.id));
                     #[cfg(not(feature = "2d"))]
                     let fixed = false;
-                    (v.id, CapturedView::new(v, !fixed))
+                    let view = CapturedView::new(v, !fixed);
+                    #[cfg(feature = "2d")]
+                    if let CapturedView::Flat(frame) = &view {
+                        frame.freeze(&tiles);
+                    }
+                    (v.id, view)
                 })
                 .collect(),
             registration: match target {
@@ -458,7 +498,7 @@ impl OriginHistory {
             let policy = packet
                 .view_override::<Arc<Capture>>(v.id)
                 .and_then(|c| c.views.get(&v.id))
-                .copied()
+                .cloned()
                 .unwrap_or_else(|| CapturedView::new(v, true));
             views.insert(v.id, policy);
         }
@@ -467,6 +507,8 @@ impl OriginHistory {
             lease: lease.clone(),
             #[cfg(feature = "2d")]
             offset: packet.world_origin_offset(),
+            #[cfg(feature = "2d")]
+            canvas: packet.world_canvas(),
             views,
             registration: packet.image_registration().cloned(),
             gpu_epoch: packet.presentation_epoch().cloned(),
@@ -538,7 +580,7 @@ impl OriginHistory {
             .ok_or(PickUnavailable::MissingPresentation)?;
         if *actual != stamp
             || !c.live()
-            || !matches!(c.views.get(&view), Some(CapturedView::Flat { .. }))
+            || !matches!(c.views.get(&view), Some(CapturedView::Flat(_)))
         {
             return Err(PickUnavailable::MissingPresentation);
         }
@@ -548,18 +590,39 @@ impl OriginHistory {
         self.require_epoch(epoch)
     }
     #[cfg(feature = "2d")]
+    pub(crate) fn flat_frame(
+        &self,
+        target: RenderTarget,
+        stamp: Stamp,
+        view: RenderViewId,
+    ) -> Option<(Arc<FlatFrame>, Option<nara_render_frame::WorldCanvasFrame>)> {
+        // Direct picks have no independent renderer-side receipt check for tiles.
+        // Never fall back to a pending extraction or a different submission.
+        let (actual, c) = self
+            .displayed
+            .get(&target)
+            .or_else(|| self.retained.get(&target))?;
+        if *actual != stamp || !c.live() {
+            return None;
+        }
+        let CapturedView::Flat(frame) = c.views.get(&view)? else {
+            return None;
+        };
+        Some((frame.clone(), c.canvas))
+    }
+    #[cfg(feature = "2d")]
     pub(crate) fn window_origin(
         &self,
         window: nara_window::WindowId,
         stamp: Stamp,
         view: RenderViewId,
-    ) -> Option<(u64, [f64; 3], bool)> {
+    ) -> Option<(u64, [f64; 3], Arc<FlatFrame>)> {
         let c = self.capture(RenderTarget::Window(window), stamp, view)?;
         let epoch = c.lease.epoch();
-        let CapturedView::Flat { parallax } = c.views[&view] else {
+        let CapturedView::Flat(frame) = &c.views[&view] else {
             return None;
         };
-        Some((epoch, c.offset, parallax))
+        Some((epoch, c.offset, frame.clone()))
     }
     pub fn require_epoch(&self, epoch: u64) -> Result<(), PickUnavailable> {
         if self.is_live(epoch) {
@@ -875,7 +938,13 @@ fn runtime_receipts_bound_parallax_history_while_a_window_stays_frozen() {
         app.update_display_boundary(false).unwrap();
         let history = app.world().resource::<OriginHistory>();
         assert!(history.candidates.len() <= 3);
-        assert!(history.window_origin(window.id, stamp, view).unwrap().2);
+        assert!(
+            history
+                .window_origin(window.id, stamp, view)
+                .unwrap()
+                .2
+                .parallax
+        );
     }
 }
 

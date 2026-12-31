@@ -31,8 +31,6 @@ use nara_render_data_3d::surface_packing::{SCALAR_COUNT, SCALAR_MAPS, ScalarLayo
 use super::instances::MToonMaterial;
 use crate::material::{MaterialBindingError, MaterialLayoutTier};
 
-use nara_render_core::gpu::dispatch_compute;
-
 pub(super) const TEXTURE_SLOTS: usize = 10;
 const MAX_MATERIAL_BINDINGS: usize = 1024;
 const SCALAR_ATLAS_BINDING: u32 = 10;
@@ -580,7 +578,7 @@ impl ImageBindings {
                 (params, hash)
             }
         });
-        let packed = if tier == MaterialLayoutTier::FullPbr {
+        let packed_info = if tier == MaterialLayoutTier::FullPbr {
             if super::binding_budget::scalar(context.gpu_context()).is_err() {
                 return Err(WgpuRenderError::InvalidTarget(
                     "FullPbr requires scalar atlas compute",
@@ -627,18 +625,13 @@ impl ImageBindings {
                     .expect("staged scalar atlas")
                     .1
             };
-            entry.used = frame;
-            Some(entry)
+            Some(entry.for_submission(frame, |reservation| {
+                context.retain_for_submission(reservation)
+            }))
         } else {
             None
         };
-        let packed_info = packed.as_ref().map(|entry| {
-            (
-                entry.view.clone(),
-                entry.residency.id(),
-                entry.reservation.clone(),
-            )
-        });
+
         // Resolve physical sampled-image views and revisions BEFORE cache lookup so any
         // committed mip promotion or demotion invalidates stale material bind groups immediately.
         let mut image_revisions = [(None, PhysicalImageRevision::ZERO); TEXTURE_SLOTS];
@@ -657,16 +650,13 @@ impl ImageBindings {
             slots,
             image_revisions,
             frame_views,
-            packed_view: packed_info.as_ref().map(|(view, _, _)| view.clone()),
+            packed_view: packed_info.as_ref().map(|(view, _)| view.clone()),
             mtoon_slot: (tier == MaterialLayoutTier::MToon).then_some(material_slot),
         };
         if let Some(binding) = self.materials.get(&key)
             && binding.used == frame
         {
             return Ok(binding.group.clone());
-        }
-        if let Some((_, _, reservation)) = &packed_info {
-            context.retain_for_submission(reservation.clone());
         }
         let mtoon_buffer = mtoon_entry
             .map(|(params, hash)| self.mtoon_uniform(context, material_slot, &params, hash, frame));
@@ -686,7 +676,7 @@ impl ImageBindings {
                 let resource = if index.is_multiple_of(2) {
                     let view = match (slot, &key.frame_views[slot], &packed_info) {
                         (_, Some(view), _) => view,
-                        (slot, _, Some((packed_view, _, _)))
+                        (slot, _, Some((packed_view, _)))
                             if slot as u32 * 2 == SCALAR_ATLAS_BINDING =>
                         {
                             packed_view
@@ -729,7 +719,7 @@ impl ImageBindings {
                     group: group.clone(),
                     used: frame,
                     residency,
-                    packed: packed_info.map(|(_, id, _)| id),
+                    packed: packed_info.map(|(_, id)| id),
                 },
             );
         }
@@ -785,6 +775,19 @@ struct PackedScalars {
     residency: Arc<GpuAllocation>,
     used: u64,
     reservation: GpuByteReservation,
+}
+
+impl PackedScalars {
+    // A material cache hit can cross encoders. Every encoder owns its own reservation.
+    fn for_submission(
+        &mut self,
+        frame: u64,
+        retain: impl FnOnce(GpuByteReservation),
+    ) -> (wgpu::TextureView, GpuAllocationId) {
+        self.used = frame;
+        retain(self.reservation.clone());
+        (self.view.clone(), self.residency.id())
+    }
 }
 
 pub(super) struct ScalarPacker {
@@ -863,9 +866,15 @@ impl ScalarPacker {
             ..Default::default()
         });
         if let Some(parameters) = &parameters {
+            let device = context.device;
+            let mut pass = context.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("nara_pbr_pack_layer"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipeline);
             for (index, (image, extent)) in dispatches.into_iter().enumerate() {
                 let bindings = bind_group(
-                    context.device,
+                    device,
                     "nara_pbr_pack_layer",
                     &self.layout,
                     &[
@@ -881,16 +890,12 @@ impl ScalarPacker {
                         ),
                     ],
                 );
-                dispatch_compute(
-                    context,
-                    Some("nara_pbr_pack_layer"),
-                    &self.pipeline,
-                    &bindings,
-                    crate::shader::builtin::dispatch::dispatch_workgroups_2d(
-                        extent,
-                        crate::shader::builtin::PBR_PACK_LAYER_PACK_WORKGROUP_SIZE,
-                    ),
+                pass.set_bind_group(0, &bindings, &[]);
+                let [x, y, z] = crate::shader::builtin::dispatch::dispatch_workgroups_2d(
+                    extent,
+                    crate::shader::builtin::PBR_PACK_LAYER_PACK_WORKGROUP_SIZE,
                 );
+                pass.dispatch_workgroups(x, y, z);
             }
         }
         Ok(PackedScalars {
@@ -914,4 +919,37 @@ impl ImageBindings {
                 .then_some(&binding.group)
         })
     }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn same_frame_scalar_cache_hit_retains_bytes_after_first_encoder_aborts() {
+    let gpu = super::gpu_driven::noop_gpu(None);
+    let texture = gpu.device().create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d::default(),
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: ScalarPacker::FORMAT,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let budget = GpuByteBudget::new(4);
+    let mut atlas = PackedScalars {
+        view: texture.create_view(&Default::default()),
+        residency: Arc::default(),
+        used: 0,
+        reservation: budget.reserve(4).unwrap(),
+    };
+    let mut first = Vec::new();
+    let mut second = Vec::new();
+    let (_, id) = atlas.for_submission(1, |r| first.push(r));
+    let (_, retry) = atlas.for_submission(1, |r| second.push(r));
+    assert_eq!(id, retry);
+    drop(first);
+    drop(atlas);
+    assert_eq!(budget.used(), 4);
+    drop(second);
+    assert_eq!(budget.used(), 0);
 }

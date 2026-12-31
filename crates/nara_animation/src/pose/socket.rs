@@ -136,7 +136,7 @@ fn unique_match(mut matches: impl Iterator<Item = Entity>) -> Option<Entity> {
 
 #[derive(Default)]
 pub(super) struct SocketPoses {
-    owned: BTreeMap<Entity, SpatialAffineOverride>,
+    owned: BTreeMap<Entity, Option<(SpatialAffineOverride, Tick)>>,
 }
 
 impl SocketPoses {
@@ -151,7 +151,9 @@ impl SocketPoses {
     pub(super) fn reset(&mut self, world: &mut World) -> bool {
         let mut changed = false;
         for (entity, exact) in std::mem::take(&mut self.owned) {
-            changed |= remove_owned_override(world, entity, exact);
+            if let Some(exact) = exact {
+                changed |= remove_owned_override(world, entity, exact);
+            }
         }
         changed
     }
@@ -159,6 +161,7 @@ impl SocketPoses {
     pub(super) fn clear(&mut self, world: &mut World, entity: Entity) -> bool {
         self.owned
             .remove(&entity)
+            .flatten()
             .is_some_and(|exact| remove_owned_override(world, entity, exact))
     }
 }
@@ -166,17 +169,23 @@ impl SocketPoses {
 fn remove_owned_override(
     world: &mut World,
     entity: Entity,
-    mut owned: SpatialAffineOverride,
+    (mut owned, written_at): (SpatialAffineOverride, Tick),
 ) -> bool {
-    let Some(current) = world.get::<SpatialAffineOverride>(entity) else {
+    let Some(current) = world
+        .get_entity(entity)
+        .ok()
+        .and_then(|row| row.get_ref::<SpatialAffineOverride>())
+    else {
         return false;
     };
-    if current != &owned
+    if *current != owned
         && let Some(event) = world.get_resource::<nara_scene::WorldOriginRebaseEvent>()
     {
         owned.0.translation -= event.delta.as_dvec3();
+    } else if current.last_changed() != written_at {
+        return false;
     }
-    current == &owned
+    *current == owned
         && world
             .entity_mut(entity)
             .take::<SpatialAffineOverride>()
@@ -286,8 +295,26 @@ pub(super) fn sync_socket(
         if world.get::<SpatialAffineOverride>(entity) != Some(&exact) {
             world.entity_mut(entity).insert(exact);
             changed = true;
+            if let Some(written) = world.entity(entity).get_ref::<SpatialAffineOverride>() {
+                state
+                    .socket_poses
+                    .owned
+                    .insert(entity, Some((exact, written.last_changed())));
+                world.increment_change_tick();
+            }
+        } else {
+            let current_tick = world
+                .entity(entity)
+                .get_ref::<SpatialAffineOverride>()
+                .map(|r| r.last_changed());
+            let next = match state.socket_poses.owned.get(&entity).copied().flatten() {
+                Some((_, written_at)) if current_tick == Some(written_at) => {
+                    Some((exact, written_at))
+                }
+                _ => None,
+            };
+            state.socket_poses.owned.insert(entity, next);
         }
-        state.socket_poses.owned.insert(entity, exact);
     } else {
         changed |= state.socket_poses.clear(world, entity);
     }

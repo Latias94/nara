@@ -173,12 +173,14 @@ impl Gpu3dPass {
         if !capture.selected {
             self.device_data(context.gpu_context())?;
             let gpu = self.gpu.as_mut().expect("3D device data initialized");
+            gpu.ibl
+                .pin_batch(context.device, self.target_captures.scenes());
             let capture = self.target_captures.active_mut();
             let scene = self.scene.view(&capture.scene);
             let mut requests = capture.material_requests.borrow_mut();
             gpu.pipelines.probe_demands(requests.probes.drain());
             requests.finish(&scene);
-            let fallback = gpu.pipelines.select_groups(
+            let mut fallback = gpu.pipelines.select_groups(
                 &requests,
                 &mut capture.selection,
                 &scene,
@@ -186,12 +188,6 @@ impl Gpu3dPass {
                 &mut gpu.images,
                 self.frame,
             );
-            drop(requests);
-            if !fallback.is_empty() {
-                self.prepare_fallbacks(context.gpu_context(), fallback)?;
-            }
-            let gpu = self.gpu.as_mut().expect("3D device data initialized");
-            let capture = self.target_captures.active_mut();
             gpu.images.prepare_bindless(
                 context,
                 &self.scene.instances.materials,
@@ -199,6 +195,17 @@ impl Gpu3dPass {
                 gpu.pipelines.material_lean_bindless_layout.as_ref(),
                 self.frame,
             )?;
+            if capture.scene.bindless.rebatch
+                && let Some(concrete) = &requests.concrete
+            {
+                fallback.extend(concrete.bindful_fallbacks());
+            }
+            drop(requests);
+            if !fallback.is_empty() {
+                self.prepare_fallbacks(context.gpu_context(), fallback)?;
+            }
+            let gpu = self.gpu.as_mut().expect("3D device data initialized");
+            let capture = self.target_captures.active_mut();
             let scene = self.scene.view(&capture.scene);
             capture
                 .draws
@@ -865,6 +872,7 @@ impl Gpu3dPass {
                     | schedule::DEPTH_RECOVER
                     | schedule::OPAQUE
                     | schedule::MTOON_OUTLINE
+                    | schedule::MOTION_OPAQUE
                     | schedule::MOTION
                     | schedule::REFLECTANCE
                     | schedule::SHADING_NORMALS
@@ -897,8 +905,8 @@ impl Gpu3dPass {
             schedule::SHADING_NORMALS => {
                 gpu.record_surface_replay(context, record, pass, SurfaceReplay::Normals)
             }
-            schedule::MOTION_SEED | schedule::MOTION => {
-                context.record_scope("3d.motion", |context| {
+            schedule::MOTION_SEED | schedule::MOTION_OPAQUE | schedule::MOTION => context
+                .record_scope("3d.motion", |context| {
                     gpu.record_motion(
                         context,
                         record,
@@ -907,8 +915,7 @@ impl Gpu3dPass {
                         &mut self.motion,
                         step == schedule::MOTION_SEED,
                     )
-                })
-            }
+                }),
             schedule::CSM | schedule::ATLAS => unreachable!("shadow steps handled above"),
             schedule::DEPTH | schedule::DEPTH_LOAD => {
                 context.record_sampled_scope("3d.depth", |context| {

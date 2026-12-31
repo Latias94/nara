@@ -980,6 +980,17 @@ fn atmosphere_entries() -> [wgpu::BindGroupLayoutEntry; 2] {
     ]
 }
 
+pub(super) fn validate_geometry_limits(limits: &wgpu::Limits) -> GpuResult {
+    let required = geometry_entries()
+        .iter()
+        .filter(|entry| entry.visibility.contains(wgpu::ShaderStages::VERTEX))
+        .count();
+    if required > limits.max_storage_buffers_per_shader_stage as usize {
+        return Err(WgpuRenderError::Capacity("3D vertex storage buffers"));
+    }
+    Ok(())
+}
+
 fn geometry_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
     let vertex = wgpu::ShaderStages::VERTEX;
     [

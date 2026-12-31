@@ -425,7 +425,7 @@ fn tier_two_builders_and_descriptor_edit_share_one_validated_asset() {
 fn pbr_sharp_bilinear_preserves_texel_interiors_and_antialiases_boundaries() {
     use nara_app::{App, FixedTime};
     use nara_asset::{
-        AssetPlugin, AssetServer, Assets,
+        AssetBatch, AssetPlugin, AssetServer,
         image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
     };
     use nara_render_3d::{Camera, CameraProjection, Mesh3d, Render3dCorePlugin, geometry};
@@ -485,15 +485,28 @@ fn pbr_sharp_bilinear_preserves_texel_interiors_and_antialiases_boundaries() {
             }
         })
         .collect();
-    world.get_resource_or_init::<Assets<ImageAsset>>().insert(
+    // AssetPlugin installs AssetStates. Publish the product and its slot revision together.
+    let mut images = AssetBatch::default();
+    images.stage(
         handle,
-        ImageAsset::new(
-            ImageExtent::new(4, 4),
-            ImageFormat::Rgba8,
-            ImageColorSpace::Linear,
-            texels,
+        Some(
+            ImageAsset::new(
+                ImageExtent::new(4, 4),
+                ImageFormat::Rgba8,
+                ImageColorSpace::Linear,
+                texels,
+            )
+            .unwrap(),
+        ),
+    );
+    images.commit(world).unwrap();
+    assert!(
+        nara_asset::AssetResolver::resolve(
+            world,
+            Some(&nara_asset::AssetSlot::<ImageAsset>::Product(product))
         )
-        .unwrap(),
+        .value
+        .is_some()
     );
     for (x, sharp_bilinear) in [(-2.0, false), (2.0, true)] {
         let material = Material3dDescriptor {

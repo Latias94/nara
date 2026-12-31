@@ -215,6 +215,18 @@ fn nav2d_bridge_mounts_on_pre_publish_unmounts_before_despawn_and_guards_stale_g
     assert!(app.world().get_entity(collider_entity).is_err());
     assert_eq!(app.world().resource::<SceneManager>().state(inst1), None);
 
+    // Gameplay edits must remain dirty across unrelated owner publications.
+    let gameplay_dirty = {
+        let mut nav = app
+            .world_mut()
+            .unwrap()
+            .resource_mut::<PartitionedGridNav2d>();
+        nav.mount_open_chunk(NavChunkCoord2d::new(-1, 0)).unwrap();
+        nav.clear_dirty_chunks();
+        assert!(nav.set_blocked(GlobalGridCell::new(-1, 0), true));
+        nav.dirty_chunks().clone()
+    };
+    assert!(!gameplay_dirty.is_empty());
     // 3. Reload generation 2 at same RegionId and inject a stale Retiring event from (inst1, gen1)!
     let inst2 = app
         .world_mut()
@@ -240,6 +252,12 @@ fn nav2d_bridge_mounts_on_pre_publish_unmounts_before_despawn_and_guards_stale_g
             .is_chunk_resident(coord_a)
     );
 
+    assert_eq!(
+        app.world()
+            .resource::<PartitionedGridNav2d>()
+            .dirty_chunks(),
+        &gameplay_dirty
+    );
     // Inject stale Retiring for (inst1, gen1) -> MUST NOT evict generation 2!
     app.world_mut()
         .unwrap()

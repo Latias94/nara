@@ -30,9 +30,6 @@ struct RigSignature {
     joints: Vec<Entity>,
     topology: Vec<(Entity, bool)>,
     origin_exempt: bool,
-    wind_sensitivity: f32,
-    teleport_distance: f32,
-    colliders: Vec<crate::PoseEntity3d>,
     skeleton_entities: Vec<Entity>,
     offsets: Vec<[u32; 3]>,
     stiffness_bits: u32,
@@ -296,9 +293,6 @@ pub(super) fn prepare<'a>(
         c.signature.joints == work.joints
             && c.signature.topology == work.topology
             && c.signature.origin_exempt == origin_exempt
-            && c.signature.wind_sensitivity == spring.wind_sensitivity
-            && c.signature.teleport_distance == spring.teleport_distance
-            && c.signature.colliders == spring.colliders
             && c.signature.skeleton_entities.len() == work.skeleton_bones.len()
             && c.signature
                 .skeleton_entities
@@ -387,9 +381,6 @@ pub(super) fn prepare<'a>(
             joints: work.joints.clone(),
             topology: work.topology.clone(),
             origin_exempt,
-            wind_sensitivity: spring.wind_sensitivity,
-            teleport_distance: spring.teleport_distance,
-            colliders: spring.colliders.clone(),
             skeleton_entities: work.skeleton_bones.iter().map(|&(e, _)| e).collect(),
             offsets: work
                 .offsets

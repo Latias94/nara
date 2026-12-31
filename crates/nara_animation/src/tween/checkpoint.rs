@@ -40,7 +40,10 @@ impl TweenCore {
         for v in [self.paused, self.finished, self.valid] {
             out.flag(v);
         }
-        out.option(self.error.as_ref(), |o, e| o.text(&e.to_string()));
+        out.option(
+            self.error.as_ref(),
+            crate::checkpoint::encode_property_error,
+        );
         for v in self.tracks.translation_offset {
             out.f64(v);
         }
@@ -87,6 +90,9 @@ macro_rules! run_checkpoint {
         }
 
         fn restore(&mut self, saved: &Self) {
+            if saved.$($field).+.clock(saved.clock) == SimClock::Fixed && self.$($field).+.clock(self.clock) != SimClock::Fixed {
+                self.$($field).+.cancel();
+            }
             let mut events = std::mem::take(&mut self.$($field).+.cancellations);
             events.retain(|c| c.1 != SimClock::Fixed);
             events.extend(fixed_events(&saved.$($field).+));
@@ -169,7 +175,10 @@ impl FixedCheckpoint for TweenSequence {
         out.duration(self.pending_delta);
         out.flag(self.paused);
         out.flag(self.finished);
-        out.option(self.error.as_ref(), |o, e| o.text(&e.to_string()));
+        out.option(
+            self.error.as_ref(),
+            crate::checkpoint::encode_property_error,
+        );
         out.len_prefix(self.steps.len());
         for step in &self.steps {
             step.encode(out);

@@ -84,7 +84,8 @@ impl KeyframeValue {
 
     fn interpolate_between(&self, end: &Self, progress: f64) -> Cow<'_, Self> {
         let lerp = |start: f32, end: f32| {
-            ((1.0 - progress) * f64::from(start) + progress * f64::from(end)) as f32
+            ((1.0 - progress) * f64::from(start) + progress * f64::from(end))
+                .clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32
         };
         let value = match (self, end) {
             (Self::F32(start), Self::F32(end)) => Self::F32(lerp(*start, *end)),

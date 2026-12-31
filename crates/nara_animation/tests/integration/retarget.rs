@@ -1347,3 +1347,49 @@ fn samples_a_cooked_npan_clip_through_a_shared_map_without_source_entities() {
     app.step_fixed(STEP).unwrap();
     assert_eq!(app.world().get::<Transform>(bone), Some(&result));
 }
+
+#[test]
+fn live_root_motion_inverts_a_rotated_scaled_target_relay_once() {
+    let mut app = App::new();
+    app.add_plugins((SpatialPlugin, AnimationRetargetPlugin))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let (source, source_bone) = spawn_skin(world, "hips", Transform::IDENTITY);
+    let delta = Vec3::new(2., 1., -3.);
+    world
+        .entity_mut(source_bone)
+        .insert(Transform::from_translation(delta));
+    let model = world.spawn(Transform::IDENTITY).id();
+    let relay =
+        Transform::from_rotation(Quat::from_rotation_z(FRAC_PI_2)).with_scale(Vec3::splat(2.));
+    let parent = world.spawn((relay, ChildOf(model))).id();
+    let hips = world.spawn((Transform::IDENTITY, ChildOf(parent))).id();
+    let skin = world
+        .spawn((
+            MeshSkin3d::new(single_joint("hips", relay), vec![hips]).unwrap(),
+            ChildOf(model),
+        ))
+        .id();
+    world.entity_mut(model).insert((
+        ModelInstance3d::new(
+            vec![parent],
+            vec![parent, hips],
+            vec![skin],
+            BTreeMap::new(),
+            model,
+        ),
+        AnimationRetargetMap {
+            rules: vec![BoneRetargetRule::named("hips", "hips")],
+            root_motion: RetargetRootMotion::Joint {
+                target: "hips".into(),
+                source_hip_height: Some(1.),
+                target_hip_height: Some(1.),
+            },
+            ..Default::default()
+        },
+        AnimationRetarget3d::new(source),
+    ));
+    app.update_with_delta(STEP).unwrap();
+    let local = app.world().get::<Transform>(hips).unwrap();
+    assert_vec(relay.affine().transform_point3(local.translation), delta);
+}

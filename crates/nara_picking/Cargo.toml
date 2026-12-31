@@ -17,7 +17,7 @@ nara_physics2d = { workspace = true, optional = true }
 nara_physics3d = { workspace = true, optional = true }
 nara_render_2d = { workspace = true, optional = true, features = ["sprites"] }
 nara_render_frame = { workspace = true, optional = true, features = ["runtime"] }
-nara_render_data = { workspace = true, optional = true }
+nara_render_data = { workspace = true, optional = true, features = ["runtime"] }
 nara_render_data_3d = { workspace = true, optional = true }
 nara_scene = { workspace = true, optional = true }
 nara_window = { workspace = true, optional = true, features = ["runtime"] }

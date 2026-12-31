@@ -303,7 +303,7 @@ impl IblCache {
         &mut self,
         context: &mut RenderPassContext<'_>,
     ) -> GpuResult<IblBindings> {
-        let mut bindings = self.bindings(context, None)?;
+        let mut bindings = self.bindings(context, None, true)?;
         bindings.specular = self
             .fallback
             .get_or_insert_with(|| fallback(context))

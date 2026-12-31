@@ -98,7 +98,7 @@ fn commit(
     };
     player.bypass_change_detection().sampling = true;
     let clock = player.clock;
-    let active_materials = if tick.skipped_pose_eval && clock != SimClock::Fixed {
+    let committed_pose = if tick.skipped_pose_eval && clock != SimClock::Fixed {
         None
     } else {
         // A component hook can restart, replace, or remove the player during a prepared write.
@@ -130,15 +130,6 @@ fn commit(
         let Some(player) = world.get::<AnimationGraphPlayer>(entity) else {
             return RootMotionDelta::IDENTITY;
         };
-        let active: std::collections::BTreeSet<_> = scratch
-            .held_fields
-            .iter()
-            .filter_map(|&index| {
-                let field = player.bindings.field(&scratch.pending_bindings, index);
-                (field.component.as_str() == crate::MATERIAL_ANIMATION_COMPONENT_ID)
-                    .then(|| (field.target, crate::material::field_key(&field.path)))
-            })
-            .collect();
         let snapshot = if tick.skipped_pose_eval {
             None
         } else {
@@ -150,7 +141,7 @@ fn commit(
                 tick.effective_delta,
             ))
         };
-        Some((active, snapshot))
+        Some(snapshot)
     };
     let Some(mut player) = world.get_mut::<AnimationGraphPlayer>(entity) else {
         return RootMotionDelta::IDENTITY;
@@ -210,16 +201,17 @@ fn commit(
     });
     runtime.asset = tick.asset;
     std::mem::swap(&mut runtime.nodes, &mut scratch.nodes);
-    if let Some((active, snapshot)) = active_materials {
+    if let Some(snapshot) = committed_pose {
         player.bindings.commit(&mut scratch.pending_bindings);
         std::mem::swap(&mut player.held_fields, &mut scratch.held_fields);
         if let Some(snapshot) = snapshot {
             player.presentation.snapshot = snapshot;
         }
         player.presentation.dead_blend = tick.blend;
-        if player
+        let player = &mut *player;
+        if let Some(active) = player
             .bindings
-            .release_inactive_materials(&active, &mut scratch.binding_remap)
+            .release_inactive_materials(&player.held_fields, &mut scratch.binding_remap)
         {
             player.remap_bindings(&scratch.binding_remap);
             crate::MaterialAnimationSource::Graph(entity).retain_fields(world, &active);
@@ -659,13 +651,7 @@ fn prepare(
                 root,
             )
         } else if let Some(previous) = tick.blend.take() {
-            previous.step(
-                world,
-                &mut pose,
-                fields,
-                if fixed { accumulated } else { delta },
-                root,
-            )
+            previous.step(world, &mut pose, fields, accumulated, root)
         } else {
             Ok(None)
         };

@@ -658,3 +658,35 @@ fn deep_code_first_input_drains_iteratively_and_nested_group_is_rejected() {
         Err(AnimationGraphError::InvalidGraph(_))
     ));
 }
+
+#[test]
+fn frame_dead_blend_counts_uro_skipped_time() {
+    use nara_animation::graph::AnimationUpdateCadence;
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let old = once(world, 1000, [translation(None, [(0, Vec3::ZERO)])]);
+    let next = once(world, 1000, [translation(None, [(0, Vec3::X)])]);
+    let handle = graph(world, old, []);
+    let mut graph_player = AnimationGraphPlayer::new(handle);
+    graph_player.clock = SimClock::Virtual;
+    graph_player.set_hot_reload_blend_duration(ms(100));
+    let owner = world.spawn((Transform::IDENTITY, graph_player)).id();
+    app.update_with_delta(ms(10)).unwrap();
+    reload(&mut app, handle, AnimationGraph::new(next, []).unwrap());
+    app.update_with_delta(ms(10)).unwrap();
+    assert_eq!(pose(&app, owner).translation, Vec3::ZERO);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AnimationGraphPlayer>(owner)
+        .unwrap()
+        .set_update_cadence(AnimationUpdateCadence::offscreen());
+    app.update_with_delta(ms(80)).unwrap();
+    assert_eq!(player(&app, owner).uro_skipped_pose_evals(), 1);
+    app.world_mut()
+        .unwrap()
+        .get_mut::<AnimationGraphPlayer>(owner)
+        .unwrap()
+        .set_update_cadence(AnimationUpdateCadence::EVERY_TICK);
+    app.update_with_delta(ms(20)).unwrap();
+    assert_eq!(pose(&app, owner).translation, Vec3::X);
+}

@@ -96,6 +96,7 @@ pub(super) fn extend_surfaces(
 
 pub(super) fn plan_motion(
     graph: &mut ViewGraph<'_>,
+    step: ViewStepId,
     depth: Option<(GraphTextureHandle, MsaaSamples)>,
     scene_color: Option<GraphTextureHandle>,
     preserves_outside: bool,
@@ -128,7 +129,7 @@ pub(super) fn plan_motion(
         let multisampled = graph.transient(texture::VELOCITY_SAMPLES, msaa_descriptor);
         graph.add_pass(
             PassId("3d.velocity_samples"),
-            MOTION,
+            step,
             &reads,
             &[multisampled.with_key(texture::VELOCITY)],
         );
@@ -147,7 +148,7 @@ pub(super) fn plan_motion(
         reads.extend(prior);
         graph.add_pass(
             PassId(Render3dShared::VELOCITY_LABEL),
-            MOTION,
+            step,
             &reads,
             &[velocity],
         );

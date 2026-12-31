@@ -227,6 +227,46 @@ fn mrt_prepass_feature_adds_one_pixel_detail_over_moving_mesh() {
 #[ignore = "requires native Vulkan"]
 fn mrt_before_transparent_reads_merged_feature_detail() {
     check_late_detail(PostProcessStage::BeforeTransparent);
+    for samples in [MsaaSamples::Off, MsaaSamples::X4] {
+        let mut fixture = Fixture::with_probe(
+            OffscreenRunnerConfig::default(),
+            PostProcessStage::BeforeTransparent,
+        );
+        fixture.observations.borrow_mut().capture_normals = true;
+        fixture.camera(samples, ORTHO, Transform::IDENTITY);
+        let world = fixture.world();
+        let mesh = geometry::quad(Vec2::splat(2.0)).unwrap();
+        let opaque = spawn_mesh(world, mesh.clone(), Vec3::NEG_Z * 4.0);
+        let transparent = spawn_mesh(world, mesh, Vec3::NEG_Z * 5.0);
+        world.entity_mut(transparent).insert(
+            StandardMaterial::default()
+                .alpha_mode(AlphaMode::Blend(nara_asset::BlendMode::Premultiplied)),
+        );
+        let mut harness = fixture.start();
+        harness.frame();
+        harness.change(|world| world.get_mut::<Transform>(opaque).unwrap().translation.x += 0.25);
+        let frame = harness.frame();
+        let passes = frame.report.pass_ids(harness.target());
+        let at = |name| {
+            passes
+                .iter()
+                .position(|p| *p == PassId(name))
+                .unwrap_or_else(|| panic!("{name} missing: {passes:?}"))
+        };
+        assert!(at("test.motion_readback") < at("3d.transparent"));
+        if samples == MsaaSamples::X4 {
+            assert!(at("3d.shading_normals_resolve") < at("test.motion_readback"));
+        }
+        let pixels = harness.readback();
+        let (velocity, depth) = pixels.at(64, 48);
+        assert!(depth > 0.0);
+        assert_half(velocity.x, 6.0 / 128.0);
+        assert_half(
+            pixels.normal.as_ref().unwrap()[(48 * EXTENT.width + 64) as usize][2],
+            1.0,
+        );
+        harness.runner.renderer_mut().check_errors().unwrap();
+    }
 }
 
 #[test]

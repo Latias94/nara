@@ -839,6 +839,112 @@ mod playback {
     }
 
     #[test]
+    fn redirecting_a_uuid_after_prepare_defers_pose_and_events() {
+        let mut app = app();
+        let id = nara_core::EntityUuid::try_from_bytes([7; 16]).unwrap();
+        let handle = add(
+            &mut app,
+            1.,
+            vec![
+                depth(TimelineTarget::EntityUuid(id), 4.),
+                signals(&[(0.25, "once")]),
+            ],
+        );
+        let world = app.world_mut().unwrap();
+        let [old, new] = [(); 2].map(|_| world.spawn(RenderOrder2d::default()).id());
+        let owner = world
+            .spawn((
+                fixed(handle),
+                TimelineBindings {
+                    entities: [(id, old)].into(),
+                    ..Default::default()
+                },
+            ))
+            .id();
+        app.add_systems(
+            CoreStage::FixedUpdate,
+            (move |mut players: Query<&mut TimelineBindings>| {
+                players.get_mut(owner).unwrap().entities.insert(id, new);
+            })
+            .after(TimelineUpdateSet::Prepare)
+            .before(TimelineUpdateSet::Commit),
+        )
+        .unwrap();
+        let dt = Duration::from_millis(500);
+        app.step_fixed(dt).unwrap();
+        assert_eq!(read(&app, owner).position_secs(), 0.);
+        assert!(signal_names(&mut app).is_empty());
+        for e in [old, new] {
+            assert_eq!(app.world().get::<RenderOrder2d>(e).unwrap().sub_order, 0.);
+        }
+        app.step_fixed(dt).unwrap();
+        assert_eq!(read(&app, owner).position_secs(), 0.5);
+        assert_eq!(app.world().get::<RenderOrder2d>(new).unwrap().sub_order, 4.);
+        assert_eq!(signal_names(&mut app), ["once"]);
+    }
+
+    #[test]
+    fn rebinding_inside_a_setter_rolls_back_and_retries_the_entire_step() {
+        #[derive(Resource)]
+        struct Redirect(Entity, Entity);
+        let mut app = app();
+        let actor = TimelineTarget::Named("actor".into());
+        let handle = add(
+            &mut app,
+            1.,
+            vec![
+                depth(actor.clone(), 7.),
+                property(
+                    actor,
+                    "test.Redirect",
+                    "value",
+                    vec![key(0., 9., TimelineInterpolation::Step)],
+                ),
+                actor_activation(vec![]),
+                signals(&[(0.25, "once")]),
+            ],
+        );
+        let world = app.world_mut().unwrap();
+        let [old, new] =
+            [(); 2].map(|_| world.spawn((Registered(5.), RenderOrder2d::default())).id());
+        let owner = world.spawn((fixed(handle), actor_binding(old))).id();
+        world.insert_resource(Redirect(owner, new));
+        world.resource_mut::<PropertyAppliers>().register_prepared(
+            "test.Redirect",
+            |world, e, _, _| {
+                let before = world.get::<Registered>(e).unwrap().0;
+                Ok(PreparedPropertyWrite::reversible(
+                    move |world| {
+                        world.get_mut::<Registered>(e).unwrap().0 = 9.;
+                        let Redirect(owner, new) = *world.resource::<Redirect>();
+                        world.entity_mut(owner).insert(actor_binding(new));
+                        true
+                    },
+                    move |world| world.get_mut::<Registered>(e).unwrap().0 = before,
+                ))
+            },
+            |_, _, _| Ok(true),
+        );
+        let dt = Duration::from_millis(500);
+        app.step_fixed(dt).unwrap();
+        assert_eq!(read(&app, owner).position_secs(), 0.);
+        for e in [old, new] {
+            assert_eq!(app.world().get::<Registered>(e).unwrap().0, 5.);
+            assert_eq!(app.world().get::<RenderOrder2d>(e).unwrap().sub_order, 0.);
+            assert!(app.world().get::<Disabled>(e).is_none());
+        }
+        assert!(signal_names(&mut app).is_empty());
+        assert!(messages::<TimelineActivationEvent>(&mut app).is_empty());
+        app.step_fixed(dt).unwrap();
+        assert_eq!(read(&app, owner).position_secs(), 0.5);
+        assert_eq!(app.world().get::<Registered>(new).unwrap().0, 9.);
+        assert_eq!(app.world().get::<RenderOrder2d>(new).unwrap().sub_order, 7.);
+        assert!(app.world().get::<Disabled>(old).is_none());
+        assert!(app.world().get::<Disabled>(new).is_some());
+        assert_eq!(signal_names(&mut app), ["once"]);
+    }
+
+    #[test]
     fn unresident_assets_release_activation_and_pose_for_playing_and_paused_players() {
         for (switch, pause) in [(false, false), (false, true), (true, false), (true, true)] {
             let mut app = app();

@@ -27,6 +27,7 @@ impl Link {
     }
 }
 
+#[derive(Default)]
 pub(super) struct Chain {
     pub parent: Affine2,
     pub links: Vec<Link>,
@@ -65,24 +66,37 @@ pub(super) const MAX_JOINTS: usize = 64;
 
 impl Chain {
     pub fn resolve(world: &World, owner: Entity, refs: &[PoseEntity2d], tail: f32) -> Option<Self> {
+        let mut chain = Self::default();
+        chain.resolve_into(world, owner, refs, tail)?;
+        Some(chain)
+    }
+
+    pub fn resolve_into(
+        &mut self,
+        world: &World,
+        owner: Entity,
+        refs: &[PoseEntity2d],
+        tail: f32,
+    ) -> Option<()> {
         if !(1..=MAX_JOINTS).contains(&refs.len())
             || !tail.is_finite()
             || (tail <= 0. && refs.len() < 2)
         {
             return None;
         }
-        let joints = refs
-            .iter()
-            .map(|r| r.resolve(world, owner))
-            .collect::<Option<Vec<_>>>()?;
-        let mut path = Vec::new();
-        if !hierarchy_into(world, *joints.last()?, &mut path) {
+        let joints = &mut self.joints;
+        joints.clear();
+        for joint in refs {
+            joints.push(joint.resolve(world, owner)?);
+        }
+        let path = &mut self.path;
+        if !hierarchy_into(world, *joints.last()?, path) {
             return None;
         }
         path.reverse();
-        let mut indices = Vec::with_capacity(joints.len());
+        let mut indices = [0; MAX_JOINTS];
         let mut start = 0;
-        for &entity in &joints {
+        for (i, &entity) in joints.iter().enumerate() {
             let index = start + path[start..].iter().position(|&e| e == entity)?;
             let t = world.get::<Transform>(entity)?;
             if world.get::<Disabled>(entity).is_some()
@@ -92,7 +106,7 @@ impl Chain {
             {
                 return None;
             }
-            indices.push(index);
+            indices[i] = index;
             start = index + 1;
         }
         let mut parent = compose(world, &path[..indices[0]]);
@@ -100,7 +114,9 @@ impl Chain {
         if !parent.is_finite() || parent.matrix2.determinant() == 0. {
             return None;
         }
-        let mut links = Vec::with_capacity(joints.len());
+        let indices = &indices[..joints.len()];
+        let links = &mut self.links;
+        links.clear();
         for (i, &entity) in joints.iter().enumerate() {
             let mut basis = Affine2::from_scale(world.get::<Transform>(entity)?.scale.truncate());
             let offset = if let Some(&next) = indices.get(i + 1) {
@@ -127,12 +143,8 @@ impl Chain {
                 basis,
             });
         }
-        Some(Self {
-            parent,
-            links,
-            path,
-            joints,
-        })
+        self.parent = parent;
+        Some(())
     }
 
     pub fn target(&self, world: &World, owner: Entity, target: IkTarget2d) -> Option<Vec2> {

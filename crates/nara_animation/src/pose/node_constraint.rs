@@ -119,15 +119,10 @@ impl NodeConstraintRest {
 }
 
 pub(super) fn capture_references(world: &mut World, state: &mut PoseState) {
-    if let Some(component) = world.component_id::<NodeConstraint3d>()
-        && let Some(removed) = world.removed_components().get(component)
-    {
-        if state.removed_node_constraint.missed_messages(removed) != 0 {
-            state.node_constraint_rests.clear();
-        }
-        for removal in state.removed_node_constraint.read(removed).cloned() {
-            state.node_constraint_rests.remove(&Entity::from(removal));
-        }
+    if crate::drain_removed(world, &mut state.removed_node_constraint, |entity| {
+        state.node_constraint_rests.remove(&entity);
+    }) {
+        state.node_constraint_rests.clear();
     }
     state.node_constraint_rests.retain(|&owner, _| {
         world.get::<Disabled>(owner).is_none() && world.get::<NodeConstraint3d>(owner).is_some()

@@ -599,9 +599,11 @@ impl Wire for ObstacleOrigins {
     }
 }
 #[cfg(feature = "3d")]
-trait Prepare: Wire {
-    fn prepare(r: &mut Reader<'_>, _: &World) -> Result<Option<Self>> {
-        r.get()
+trait Prepare: Wire + nara_ecs::Resource {
+    fn prepare(r: &mut Reader<'_>, world: &World) -> Result<Option<Self>> {
+        let value = r.get::<Option<Self>>()?;
+        check(value.is_some() == world.contains_resource::<Self>())?;
+        Ok(value)
     }
 }
 #[cfg(feature = "3d")]
@@ -799,6 +801,27 @@ mod tests {
             Err(Bundle)
         ));
     }
+    #[test]
+    fn partial_import_cannot_remove_plugin_resources_or_publish_earlier_rows() {
+        for omit_origins in [false, true] {
+            let mut target = World::new();
+            target.insert_resource(ObstacleOrigins::default());
+            target.insert_resource(NavTileBakeFocus(Some(Vec3::X)));
+            let before = export_3d(&target, &[]).unwrap();
+            let mut source = World::new();
+            if omit_origins {
+                source.insert_resource(NavTileBakeFocus(Some(Vec3::Y)));
+            } else {
+                source.insert_resource(ObstacleOrigins::default());
+            }
+            let bytes = export_3d(&source, &[]).unwrap();
+            assert!(import_3d(&mut target, &[], &bytes, Default::default()).is_err());
+            assert_eq!(export_3d(&target, &[]).unwrap(), before);
+            assert!(import_3d(&mut source, &[], &before, Default::default()).is_err());
+            assert_eq!(export_3d(&source, &[]).unwrap(), bytes);
+        }
+    }
+
     #[test]
     fn import_rejects_nonportable_work_before_publication() {
         use crate::rollback::BakeCheckpointError;

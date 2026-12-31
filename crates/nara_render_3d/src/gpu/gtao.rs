@@ -372,14 +372,16 @@ impl GtaoView {
         prev_origin: Vec3,
     ) -> Option<Self> {
         let camera = Camera::new(view.mapping_3d()?)?;
-        let (origin, orthographic_view) = if camera.eye.w == 0.0 {
-            (camera.near_center, -camera.forward)
+        let origin = camera.relative_origin(None);
+        let inverse = camera.relative_clip(origin).inverse();
+        // Keep the orthographic near-plane anchor without forming an absolute f32 point.
+        let (anchor, orthographic_view) = if camera.eye.w == 0.0 {
+            (inverse.project_point3(Vec3::Z), -camera.forward)
         } else {
-            (camera.eye.truncate(), Vec3::ZERO)
+            (Vec3::ZERO, Vec3::ZERO)
         };
-        let clip_to_relative = jitter.raster_clip_inverse(
-            Mat4::from_translation(-origin) * camera.mapping.clip_to_world_matrix(),
-        );
+        let clip_to_relative =
+            jitter.raster_clip_inverse(Mat4::from_translation(-anchor) * inverse);
         if !clip_to_relative.is_finite() {
             return None;
         }
@@ -401,7 +403,7 @@ impl GtaoView {
                 world_to_view_normal.y_axis.extend(0.0).to_array(),
                 world_to_view_normal.z_axis.extend(0.0).to_array(),
             ],
-            origin_delta: (origin.as_dvec3() - prev_origin.as_dvec3())
+            origin_delta: (origin.as_dvec3() - prev_origin.as_dvec3() + anchor.as_dvec3())
                 .as_vec3()
                 .to_array(),
             ..Self::zeroed()

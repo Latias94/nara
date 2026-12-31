@@ -8,8 +8,8 @@ use nara_app::{
 };
 use nara_asset::{AssetSlotRevision, Assets, Handle, model::SkeletonAsset};
 use nara_ecs::{
-    Component, DetectChanges, DetectChangesMut, Entity, IntoScheduleConfigs, Message, Mut,
-    QueryState, Resource, SystemSet, World,
+    Component, DetectChanges, DetectChangesMut, Disabled, Entity, IntoScheduleConfigs, Message,
+    Mut, QueryState, Resource, SystemSet, World,
     bevy_ecs::{change_detection::Tick, entity::EntityHashMap},
 };
 use nara_scene::spatial::{SPATIAL_PLUGIN_ID, SpatialFixedSet, SpatialRestoreSet, Transform};
@@ -262,9 +262,9 @@ fn apply_retarget(world: &mut World, drivers: &mut Drivers, clock: SimClock) {
 fn apply_jobs(world: &mut World, drivers: &mut Drivers, frame: &mut FrameJobs, clock: SimClock) {
     frame.writers.clear();
     frame.rigs.begin();
-    frame
-        .bindings
-        .retain(|&owner, _| world.get::<AnimationRetarget3d>(owner).is_some());
+    frame.bindings.retain(|&owner, _| {
+        world.get::<AnimationRetarget3d>(owner).is_some() && world.get::<Disabled>(owner).is_none()
+    });
     for (owner, driver) in drivers.iter(world) {
         let Some(input) = JobInput::resolve(world, owner, driver, &mut frame.rigs) else {
             continue;

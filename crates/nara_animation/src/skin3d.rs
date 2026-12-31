@@ -736,9 +736,13 @@ impl SkinPoseBuffer3d {
                     target_joint_count,
                     track_to_joint,
                     missing_policy,
-                    ..
+                    coverage_mask,
                 } => {
                     out.tag(1);
+                    out.len_prefix(coverage_mask.len());
+                    for &weight in coverage_mask {
+                        out.f32(weight);
+                    }
                     out.len_prefix(*target_joint_count);
                     out.tag(*missing_policy as u8);
                     out.len_prefix(track_to_joint.len());
@@ -756,16 +760,15 @@ impl SkinPoseBuffer3d {
         for x in self.pose.root().to_cols_array() {
             out.f32(x);
         }
-        out.len_prefix(self.pose.locals().len());
-        for tr in self.pose.locals() {
-            for x in tr
-                .translation
-                .to_array()
-                .into_iter()
-                .chain(tr.rotation.to_array())
-                .chain(tr.scale.to_array())
-            {
-                out.f32(x);
+        for locals in [
+            self.layout.scene.afterpose_skeleton.rest_locals(),
+            self.pose.locals(),
+        ] {
+            out.len_prefix(locals.len());
+            for tr in locals {
+                out.floats(tr.translation.to_array());
+                out.quat(tr.rotation.to_array());
+                out.floats(tr.scale.to_array());
             }
         }
     }

@@ -486,3 +486,32 @@ pub(crate) fn capture_cache_restarts_both_modes_on_a_domain_change_and_retries()
         .poll(wgpu::PollType::wait_indefinitely())
         .unwrap();
 }
+
+#[test]
+fn exempt_ambient_grid_keeps_local_bounds_and_reuses_unchanged_words() {
+    use crate::AmbientCubeGrid3d;
+    let mut world = World::new();
+    let id = world
+        .spawn((OriginExempt, AmbientCubeGrid3d::default()))
+        .id();
+    let offset = WorldOriginOffset3d {
+        accumulated_offset: [1000.; 3],
+        ..Default::default()
+    };
+    let views = [Some((
+        RenderLayers::default(),
+        Frustum::from_clip_matrix(Mat4::IDENTITY).unwrap(),
+    ))];
+    let mut extractor = super::ambient::AmbientExtractor::default();
+    let mut grids = Vec::new();
+    extractor.capture(&world, offset, &views, &mut grids);
+    let original = grids[0].words.clone();
+    extractor.capture(&world, offset, &views, &mut grids);
+    assert!(std::sync::Arc::ptr_eq(&original, &grids[0].words));
+    world.get_mut::<AmbientCubeGrid3d>(id).unwrap().irradiance.0[0] ^= 1;
+    extractor.capture(&world, offset, &views, &mut grids);
+    assert_ne!(original, grids[0].words);
+    world.entity_mut(id).remove::<OriginExempt>();
+    extractor.capture(&world, offset, &views, &mut grids);
+    assert!(grids.is_empty());
+}

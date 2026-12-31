@@ -89,6 +89,7 @@ pub(in crate::gpu) const FEATURE_DEPTH_SURFACES: ViewStepId =
 pub(in crate::gpu) const MOTION_SEED: ViewStepId = ViewStepId::new("motion_seed");
 pub(in crate::gpu) const MOTION_INPUTS: ViewStepId = ViewStepId::new("motion_inputs");
 pub(in crate::gpu) const MOTION_BACKGROUND: ViewStepId = ViewStepId::new("motion_background");
+pub(in crate::gpu) const MOTION_OPAQUE: ViewStepId = ViewStepId::new("motion_opaque");
 pub(in crate::gpu) const MOTION: ViewStepId = ViewStepId::new("motion");
 pub(in crate::gpu) const MOTION_RESOLVE: ViewStepId = ViewStepId::new("motion_resolve");
 pub(in crate::gpu) const REFLECTANCE: ViewStepId = ViewStepId::new("reflectance");

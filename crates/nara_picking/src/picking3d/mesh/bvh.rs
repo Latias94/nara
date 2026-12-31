@@ -273,6 +273,7 @@ pub fn set_mesh_bvh_cache_budget_bytes(bytes: usize) {
 /// Drops resident trees and resets counters, preserving the budget. Builds already in progress
 /// may finish for their callers but cannot repopulate the cleared cache.
 pub fn clear_mesh_bvh_cache() {
+    super::multi::clear_caches();
     let mut cache = cache();
     *cache = BvhCache::new(cache.trees.budget);
 }

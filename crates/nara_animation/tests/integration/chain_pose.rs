@@ -804,3 +804,60 @@ fn scaled_spring_auto_colliders_match_explicit_at_deflected_tip() {
         assert!(auto.distance(manual) < 1e-5, "{auto:?} vs {manual:?}");
     }
 }
+
+#[test]
+fn dynamic_spring_settings_preserve_particle_momentum() {
+    let run = |edit| {
+        let mut app = app();
+        let joints = chain(&mut app, Transform::IDENTITY, 3);
+        let owner = app
+            .world_mut()
+            .unwrap()
+            .spawn(SpringBone3d::new(joints.iter().copied()))
+            .id();
+        for _ in 0..10 {
+            tick(&mut app);
+        }
+        if edit {
+            let mut spring = app
+                .world_mut()
+                .unwrap()
+                .get_mut::<SpringBone3d>(owner)
+                .unwrap();
+            spring.wind_sensitivity += 1.;
+            spring.teleport_distance += 2.;
+            spring.colliders.push(owner.into());
+        }
+        std::array::from_fn::<_, 3, _>(|_| {
+            tick(&mut app);
+            position(&app, joints[2])
+        })
+    };
+    let control = run(false);
+    assert_ne!(control[0], control[2]);
+    assert_eq!(run(true), control);
+}
+
+#[test]
+fn hit_reaction_reads_and_republishes_early_sockets() {
+    use nara_animation::HitReaction3d;
+    let mut app = app();
+    let world = app.world_mut().unwrap();
+    let bone = world.spawn(Transform::IDENTITY).id();
+    let socket = world
+        .spawn(BoneSocket {
+            local_offset: Transform::from_translation(Vec3::X),
+            ..BoneSocket::new(BoneSocketTarget::Entity(bone.into()))
+        })
+        .id();
+    let child = world.spawn((Transform::IDENTITY, ChildOf(socket))).id();
+    let mut hit = HitReaction3d::new([bone]);
+    hit.apply_impulse(bone, Vec3::Z * 8.);
+    world.spawn(hit);
+    world.spawn(HitReaction3d::new([child]));
+    tick(&mut app);
+    let tip = orientation(&app, bone) * Vec3::X;
+    assert!(tip.y.abs() > 0.001);
+    assert!(position(&app, socket).distance(tip) < 1e-5);
+    assert!(position(&app, child).distance(tip) < 1e-5);
+}

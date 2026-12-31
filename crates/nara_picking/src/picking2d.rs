@@ -23,6 +23,7 @@ use nara_render_frame::PresentedSpritePicks2d;
 use crate::pointer::{PickHit, PointerPick, PointerPickEvent};
 
 mod mesh;
+pub(crate) mod presented;
 mod tilemap;
 pub use mesh::{pick_mesh_2d, pick_mesh_pointer_2d};
 pub use nara_render_data::Pickable2d;
@@ -354,7 +355,8 @@ impl RayPickQuery2d {
         ))
     }
     /// Picks submitted geometry from a successfully rendered 2D view, including an offscreen image.
-    /// Geometry is frozen at submission. Despawns and pick locks apply in painter order.
+    /// Tile geometry is frozen at extraction or first observation of a manual packet.
+    /// Despawns, disabled entities and pick locks apply in painter order.
     /// Use the physical target and stamp from the render report or image lease, and pass
     /// pixels in the final output, including any canvas scale and letterboxing.
     #[must_use]
@@ -365,19 +367,34 @@ impl RayPickQuery2d {
         view: RenderViewId,
         screen_position: Vec2,
     ) -> Option<RayPickHit2d> {
-        let skip_locked = world
+        let policy = world
             .get_resource::<Pick2dPolicy>()
-            .is_none_or(|policy| policy.skip_locked);
-        world
-            .get_resource::<PresentedSpritePicks2d>()?
-            .pick_filtered(
-                target,
-                stamp,
-                view,
-                nara_render_frame::SpritePickPosition2d::Target(screen_position),
-                world.entities(),
-                |entity| !skip_locked || world.get::<PickLocked2d>(entity).is_none(),
-            )
+            .copied()
+            .unwrap_or_default();
+        let filters =
+            world.get_resource::<nara_ecs::bevy_ecs::entity_disabling::DefaultQueryFilters>();
+        let eligible = |entity: Entity| {
+            world.get_entity(entity).is_ok_and(|e| {
+                filters.map_or_else(
+                    || !e.contains::<nara_ecs::Disabled>(),
+                    |f| f.disabling_ids().all(|id| !e.contains_id(id)),
+                )
+            }) && (!policy.skip_locked || world.get::<PickLocked2d>(entity).is_none())
+        };
+        let position = nara_render_frame::SpritePickPosition2d::Target(screen_position);
+        let sprite = world
+            .get_resource::<PresentedSpritePicks2d>()
+            .and_then(|picks| {
+                picks.pick_filtered(target, stamp, view, position, world.entities(), eligible)
+            });
+        let Some((frame, canvas)) = world
+            .get_resource::<crate::OriginHistory>()
+            .and_then(|h| h.flat_frame(target, stamp, view))
+        else {
+            return sprite;
+        };
+        frame.observe(world);
+        frame.pick(canvas, position, policy, sprite, eligible)
     }
 }
 
@@ -463,6 +480,7 @@ mod plugin {
             app.init_resource::<PickWindows2d>()?
                 .init_resource::<PointerRoutes<RayPickHit2d>>()?
                 .init_resource::<PresentedSpritePicks2d>()?
+                .init_resource::<super::presented::ManualCapture>()?
                 .add_message::<PointerPickEvent2d>()?
                 .add_systems(
                     WorldOriginRebase,
@@ -545,12 +563,15 @@ mod plugin {
         input: Res<InputFrame>,
         windows: Query<(Entity, &Window)>,
         mut state: ResMut<PickWindows2d>,
+        mut routes: ResMut<PointerRoutes<RayPickHit2d>>,
+        mut events: MessageWriter<PointerPickEvent2d>,
     ) {
         // Full frames dispatch in First. Exact fixed steps capture and dispatch in FrameIntent.
         if input.is_resolved() {
             return;
         }
-        state.focus.capture(&windows);
+        let retired = state.focus.capture(&windows);
+        routes.cancel_windows(&retired, &mut events);
     }
 
     type PickableSpriteQuery<'w, 's> = Query<
@@ -601,15 +622,15 @@ mod plugin {
     }
 
     #[derive(SystemParam)]
-    struct PickHierarchy<'w, 's> {
-        parents: Query<'w, 's, &'static ChildOf, Allow<Disabled>>,
-        children: Query<'w, 's, &'static Children, Allow<Disabled>>,
-        ancestors: AncestorStateQuery<'w, 's>,
+    pub(super) struct PickHierarchy<'w, 's> {
+        pub(super) parents: Query<'w, 's, &'static ChildOf, Allow<Disabled>>,
+        pub(super) children: Query<'w, 's, &'static Children, Allow<Disabled>>,
+        pub(super) ancestors: AncestorStateQuery<'w, 's>,
         orders: Query<'w, 's, &'static GlobalRenderOrder2d, (With<RenderOrder2d>, Allow<Disabled>)>,
     }
 
     impl PickHierarchy<'_, '_> {
-        fn scene_order(&self, entity: Entity, max_depth: usize) -> GlobalRenderOrder2d {
+        pub(super) fn scene_order(&self, entity: Entity, max_depth: usize) -> GlobalRenderOrder2d {
             if self.orders.is_empty() {
                 return GlobalRenderOrder2d::default();
             }
@@ -653,6 +674,7 @@ mod plugin {
         skin_scene: SkinScene<'w, 's>,
         hierarchy: PickHierarchy<'w, 's>,
         entities: &'w Entities,
+        enabled: Query<'w, 's, Entity>,
         parallax: ParallaxScene<'w, 's>,
         presented: Option<Res<'w, PresentedSpritePicks2d>>,
         origins: OriginDomains<'w, 's>,
@@ -676,6 +698,7 @@ mod plugin {
             .retain(|window, stamp| pointer.presentation_stamp(*window) == Some(*stamp));
         routes.prune(
             sources.entities,
+            &sources.enabled,
             |window, pick| pointer.is_2d_view_presented(window, pick.view),
             &mut events,
         );
@@ -690,7 +713,11 @@ mod plugin {
                 }
                 match event {
                     InputWindowEvent::Focused(value) => state.focus.set(window, value),
-                    InputWindowEvent::ApplicationSuspended => state.focus.suspend(),
+                    InputWindowEvent::ApplicationSuspended => state.focus.suspend(|id| {
+                        if let Some(stamp) = pointer.presentation_stamp(id) {
+                            state.stale.insert(id, stamp);
+                        }
+                    }),
                     _ => {}
                 }
             },
@@ -726,7 +753,7 @@ mod plugin {
             return None;
         }
         let projected = pointer.topmost_point_2d(window, logical_position)?;
-        let (epoch, offset, parallax) =
+        let (epoch, offset, frame) =
             sources
                 .history
                 .window_origin(window, projected.presentation, projected.view)?;
@@ -745,7 +772,7 @@ mod plugin {
             seat,
             pointer: source,
             logical_position,
-            hit: sources.pick(projected, shift, parallax)?,
+            hit: sources.pick(projected, shift, &frame)?,
         })
     }
 
@@ -805,7 +832,7 @@ mod plugin {
             &self,
             projected: PresentedPoint2d,
             shift: PresentationShift,
-            parallax_enabled: bool,
+            frame: &super::presented::FlatFrame,
         ) -> Option<RayPickHit2d> {
             let policy = self.assets.policy.as_deref().copied().unwrap_or_default();
             let displacement = |entity| shift.for_entity(entity, &self.origins);
@@ -816,14 +843,22 @@ mod plugin {
                 )
             };
             if projected.presentation.submission_id.is_some() {
-                let mut hit = self.presented.as_deref()?.pick_filtered(
+                let eligible = |entity| {
+                    self.enabled.contains(entity)
+                        && (!policy.skip_locked || !self.locked.contains(entity))
+                };
+                let position =
+                    nara_render_frame::SpritePickPosition2d::Raster(projected.screen_position);
+                let sprite = self.presented.as_deref()?.pick_filtered(
                     projected.target,
                     projected.presentation,
                     projected.view,
-                    nara_render_frame::SpritePickPosition2d::Raster(projected.screen_position),
+                    position,
                     self.entities,
-                    |entity| !policy.skip_locked || !self.locked.contains(entity),
-                )?;
+                    eligible,
+                );
+                // WorldPointer has already validated the receipt and converted to raster pixels.
+                let mut hit = frame.pick(None, position, policy, sprite, eligible)?;
                 hit.world_position = shift_point(hit.world_position, displacement(hit.entity));
                 return hit.world_position.is_finite().then_some(hit);
             }
@@ -831,7 +866,7 @@ mod plugin {
             if !projected.world_position.is_finite() || layers.is_empty() {
                 return None;
             }
-            let has_parallax = parallax_enabled && !self.parallax.is_empty();
+            let has_parallax = frame.parallax && !self.parallax.is_empty();
             let projection_for = |entity| {
                 let shift = displacement(entity);
                 if shift[0] == 0.0 && shift[1] == 0.0 {
@@ -1394,13 +1429,22 @@ fn mask_contains_point(
     world_position: Vec2,
     placement: Option<parallax::ParallaxPlacement>,
 ) -> bool {
-    let Some(affine) = projected_affine(global).map(|affine| placed_affine(affine, placement))
+    let Some(affine) = finite_xy_affine(global).map(|affine| placed_affine(affine, placement))
     else {
         return false;
     };
+    if !affine.is_finite() || !world_position.is_finite() || !clip.size.is_finite() {
+        return false;
+    }
     let half = clip.size.as_dvec2() * 0.5;
     let basis = affine.matrix2.as_dmat2();
-    if !half.is_finite() || half.min_element() <= 0.0 {
+    if basis.determinant() == 0. {
+        // A collapsed mask is empty. An intact 3D plane viewed edge-on
+        // has no valid XY projection and cannot participate in 2D picking.
+        let axes = global.affine().matrix3;
+        return axes.x_axis.cross(axes.y_axis) == nara_core::Vec3::ZERO.into() && clip.inverted;
+    }
+    if half.min_element() <= 0.0 {
         return clip.inverted;
     }
     let local = basis.inverse() * (world_position.as_dvec2() - affine.translation.as_dvec2());

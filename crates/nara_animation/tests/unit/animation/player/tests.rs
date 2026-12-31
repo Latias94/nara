@@ -449,3 +449,79 @@ fn scan_markers_after_seek_is_monotonic_across_before_at_and_after_markers() {
     app.step_fixed(Duration::from_millis(15)).unwrap();
     assert_eq!(drain_names(&app, &mut cursor), ["end", "start"]);
 }
+
+#[test]
+fn fixed_restore_replays_first_source_hydration_and_restores_applied_clip() {
+    use super::{AnimationPlayer, AnimationRequest};
+    use nara_app::{FixedBytes, FixedCheckpoint, FixedRestorePhase};
+    let mut world = World::new();
+    let a = nara_asset::allocate_anonymous_handle().unwrap();
+    let b = nara_asset::allocate_anonymous_handle().unwrap();
+    let owner = world.spawn(AnimationPlayer::new(a)).id();
+    let encode = |w: &World| {
+        let mut out = FixedBytes::new(&|_| None);
+        w.get::<AnimationPlayer>(owner)
+            .unwrap()
+            .encode(w, owner, &mut out);
+        out.finish()
+    };
+    let before = encode(&world);
+    let restore = AnimationPlayer::capture_components(&world, &[owner]);
+    let clip = PropertyAnimationClip::new(
+        Duration::from_secs(1),
+        PropertyPlaybackMode::Once,
+        vec![],
+        vec![],
+    )
+    .unwrap();
+    let mut clips = nara_asset::Assets::default();
+    clips.insert(b, clip.clone());
+    let revision = clips.slot_revision(b);
+    world.insert_resource(clips);
+    let hydrate = |w: &mut World| {
+        let mut request = w
+            .get::<AnimationRequest>(owner)
+            .cloned()
+            .unwrap_or(AnimationRequest { applied_clip: None });
+        request.apply(w.get_mut::<AnimationPlayer>(owner).unwrap(), b, revision);
+        w.entity_mut(owner).insert(request);
+    };
+    hydrate(&mut world);
+    let after = encode(&world);
+    use nara_ecs::DetectChanges;
+    let changed = |w: &World| {
+        w.entity(owner)
+            .get_ref::<AnimationPlayer>()
+            .unwrap()
+            .last_changed()
+    };
+    let initial = changed(&world);
+    world.increment_change_tick();
+    hydrate(&mut world);
+    assert_eq!(changed(&world), initial);
+    let applied = AnimationPlayer::capture_components(&world, &[owner]);
+    world.entity_mut(owner).remove::<AnimationRequest>();
+    assert_ne!(encode(&world), after);
+    applied(&mut world, FixedRestorePhase::Write, &[]).unwrap();
+    assert_eq!(
+        world.get::<AnimationRequest>(owner).unwrap().applied_clip,
+        Some(b)
+    );
+    for phase in [
+        FixedRestorePhase::Write,
+        FixedRestorePhase::Prune,
+        FixedRestorePhase::Finalize,
+    ] {
+        restore(&mut world, phase, &[]).unwrap();
+    }
+    assert!(world.get::<AnimationRequest>(owner).is_none());
+    assert_eq!(encode(&world), before);
+    hydrate(&mut world);
+    assert_eq!(world.get::<AnimationPlayer>(owner).unwrap().clip(), b);
+    assert_eq!(encode(&world), after);
+    // Replacing a clip with identical content invalidates the observed slot.
+    world
+        .resource_mut::<nara_asset::Assets<PropertyAnimationClip>>()
+        .insert(b, clip);
+    assert_ne!(encode(&world), after);
+}

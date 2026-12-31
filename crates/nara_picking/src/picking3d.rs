@@ -146,6 +146,7 @@ pub struct RayPickQuery3d<'w, 's> {
 struct PresentedSceneView<'a> {
     ray: PresentedRay3d,
     draws: Option<&'a [PresentedMeshDraw]>,
+    stale_instances: Option<Entity>,
     sprites: Option<&'a nara_render_data_3d::Sprite3dPickBatch>,
     shift: PresentationShift<'a>,
 }
@@ -191,8 +192,18 @@ impl RayPickQuery3d<'_, '_> {
     pub fn try_cast_presented(
         &self,
         ray: PresentedRay3d,
+        options: RayPick3d,
+        layers: RenderLayers,
+    ) -> Result<Option<RayPickHit3d>, crate::PickUnavailable> {
+        self.cast_presented_excluding(ray, options, layers, None)
+    }
+
+    fn cast_presented_excluding(
+        &self,
+        ray: PresentedRay3d,
         mut options: RayPick3d,
         layers: RenderLayers,
+        stale_instances: Option<Entity>,
     ) -> Result<Option<RayPickHit3d>, crate::PickUnavailable> {
         let layers = layers.intersection(ray.view_layers.into());
         if let Some(far) = ray.far_distance
@@ -200,7 +211,8 @@ impl RayPickQuery3d<'_, '_> {
         {
             options.max_distance = far;
         }
-        self.with_presented_view(ray, |view| {
+        self.with_presented_view(ray, |mut view| {
+            view.stale_instances = stale_instances;
             self.cast_with_layers(ray.ray, options, Some(layers), Some(view))
         })
     }
@@ -239,6 +251,7 @@ impl RayPickQuery3d<'_, '_> {
                         None => None,
                     };
                     Ok(query(PresentedSceneView {
+                        stale_instances: None,
                         ray,
                         draws: Some(draws),
                         sprites: sprites.as_deref(),
@@ -256,6 +269,7 @@ impl RayPickQuery3d<'_, '_> {
                 table.snapshot(ray.target, ray.view, ray.presentation)
             });
             Ok(query(PresentedSceneView {
+                stale_instances: None,
                 ray,
                 draws: None,
                 sprites: sprites.as_deref(),
@@ -286,7 +300,10 @@ impl RayPickQuery3d<'_, '_> {
         } else {
             None
         };
-        let sprite = self.cast_sprite(ray, options.max_distance, layers, presented);
+        let limit = mesh
+            .or(collider)
+            .map_or(options.max_distance, |hit| hit.distance);
+        let sprite = self.cast_sprite(ray, limit, layers, presented);
         [collider, mesh, sprite]
             .into_iter()
             .flatten()
@@ -314,7 +331,7 @@ impl RayPickQuery3d<'_, '_> {
             .enumerate()
             .filter_map(|(index, quad)| {
                 if layers.is_some_and(|mask| !mask.intersects(quad.render_layers))
-                    || !self.meshes.entities.contains_spawned(quad.entity)
+                    || !self.meshes.enabled.contains(quad.entity)
                 {
                     return None;
                 }
@@ -540,6 +557,7 @@ fn dispatch_scene_picks(
     }
     routes.prune(
         entities,
+        &scene.query.meshes.enabled,
         |window, pick| {
             scene.camera(pick.camera).is_some()
                 && pointer.is_3d_view_presented(window, pick.view)
@@ -559,17 +577,23 @@ fn dispatch_scene_picks(
         |_, _, _| {},
         |_, index, (window, seat, source), logical_position| {
             let (ray, hit) = hits.get(index)?;
+            // The edge batch retains the full presented ray, including its camera,
+            // view and stamp. UI routing can replace the presentation before dispatch.
+            let current = pointer.topmost_ray_3d(window, logical_position)?;
+            if current.presentation != ray.presentation
+                || current.view != ray.view
+                || current.camera != ray.camera
+                || current.target != ray.target
+            {
+                return None;
+            }
             let hit = hit?;
             let options = scene.camera(ray.camera)?;
-            // UI routing can despawn the cached winner between the query and dispatch sets.
-            let hit = if entities.contains_spawned(hit.entity) {
-                // UI systems may also reorder or hide records while keeping the host alive.
-                let identity = windows.instances.get(index).copied().flatten();
-                if let Some((ordinal, revision)) = identity
-                    && scene.query.meshes.instance_revision(hit.entity, ordinal) != Some(revision)
-                {
-                    return None;
-                }
+            let identity = windows.instances.get(index).copied().flatten();
+            let hit = if scene.query.meshes.enabled.contains(hit.entity)
+                && identity.is_none_or(|(ordinal, revision)| {
+                    scene.query.meshes.instance_revision(hit.entity, ordinal) == Some(revision)
+                }) {
                 RayPickHit3d {
                     instance_index: identity.map(|(ordinal, _)| ordinal),
                     instance_revision: identity.map(|(_, revision)| revision),
@@ -578,7 +602,14 @@ fn dispatch_scene_picks(
             } else {
                 scene
                     .query
-                    .cast_presented(ray, options, ray.view_layers.into())?
+                    .cast_presented_excluding(
+                        ray,
+                        options,
+                        ray.view_layers.into(),
+                        identity.map(|_| hit.entity),
+                    )
+                    .ok()
+                    .flatten()?
             };
             Some(PointerPick3d {
                 window,
@@ -632,9 +663,12 @@ fn capture_window_focus(
     input: Res<InputFrame>,
     windows: Query<(Entity, &Window)>,
     mut state: ResMut<PickWindows3d>,
+    mut routes: ResMut<PointerRoutes<RayPickHit3d>>,
+    mut events: MessageWriter<PointerPickEvent3d>,
 ) {
     if !input.is_resolved() {
-        state.focus.capture(&windows);
+        let retired = state.focus.capture(&windows);
+        routes.cancel_windows(&retired, &mut events);
     }
 }
 
@@ -701,7 +735,14 @@ fn query_world_pointer(
             }
             match event {
                 InputWindowEvent::Focused(value) => windows.focus.set(window, value),
-                InputWindowEvent::ApplicationSuspended => windows.focus.suspend(),
+                InputWindowEvent::ApplicationSuspended => {
+                    let PickWindows3d { focus, stale, .. } = &mut *windows;
+                    focus.suspend(|id| {
+                        if let Some(stamp) = pointer.presentation_stamp(id) {
+                            stale.insert(id, stamp);
+                        }
+                    });
+                }
                 _ => {}
             }
             continue;

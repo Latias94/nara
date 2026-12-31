@@ -8,7 +8,7 @@ use crate::shader::builtin::culling::{
 use nara_core::Vec3;
 use nara_render_core::gpu::{
     GpuAllocation, GpuContext, GpuEpoch, RenderPassContext, WgpuRenderError, bind_group,
-    buffer_binding, compute_pipeline, dispatch_compute,
+    buffer_binding, compute_pipeline,
 };
 use nara_render_data_3d::{
     clusters::CELLS,
@@ -212,6 +212,11 @@ impl GpuClusterCuller {
                 ),
             ],
         );
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("nara_cluster_cull"),
+            timestamp_writes: None,
+        });
+        pass.set_bind_group(0, &group, &[]);
         for (pipeline, groups) in self.pipelines.iter().zip([
             input
                 .count()
@@ -220,13 +225,8 @@ impl GpuClusterCuller {
             1,
             (CELLS as u32).div_ceil(CLUSTER_CULL_SCATTER_WORKGROUP_SIZE[0]),
         ]) {
-            dispatch_compute(
-                encoder,
-                Some("nara_cluster_cull"),
-                pipeline,
-                &group,
-                [groups, 1, 1],
-            );
+            pass.set_pipeline(pipeline);
+            pass.dispatch_workgroups(groups, 1, 1);
         }
     }
 }

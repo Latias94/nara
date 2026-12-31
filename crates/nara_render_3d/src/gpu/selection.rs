@@ -14,9 +14,9 @@ use nara_render_core::{
     Extent2d, ExtractedViews, FrozenFeatureFrame, RenderFramePacket, RenderImage2d, RenderTarget,
     ViewDimension, ViewMapping3d, ViewportRect,
     gpu::{
-        GpuContext, GpuEpoch, PooledTextureDescriptor, RasterPipeline, RenderPass,
-        RenderPassContext, begin_raster_pass, bind_group, binding, color_attachment,
-        depth_attachment, mesh_asset, post_process::BindingCache, sampler_binding, texture_binding,
+        BindGroupKind, GpuAllocationId, GpuContext, GpuEpoch, PooledTextureDescriptor,
+        RasterPipeline, RenderPass, RenderPassContext, begin_raster_pass, binding,
+        color_attachment, depth_attachment, mesh_asset, sampler_binding, texture_binding,
     },
     view::AdditionalViews,
 };
@@ -220,9 +220,16 @@ impl SelectionSnapshot3d {
 
     fn prepare(&self, draws: &mut Vec<Draw>) {
         draws.clear();
-        let Some(camera) = self.camera else { return };
+        let Some(camera) = self
+            .camera
+            .and_then(nara_render_data_3d::view_geometry::CameraGeometry3d::new)
+        else {
+            return;
+        };
+        let origin = camera.relative_origin(None);
+        let clip = camera.relative_clip(origin);
         draws.extend(self.plan().map(|(mesh, selected)| Draw {
-            clip: (camera.world_to_clip_matrix() * mesh.transform).to_cols_array_2d(),
+            clip: model_clip(clip, origin, mesh.transform).to_cols_array_2d(),
             skin: [
                 mesh.joint_offset,
                 mesh.joint_count,
@@ -233,6 +240,35 @@ impl SelectionSnapshot3d {
     }
 }
 
+fn model_clip(
+    clip: nara_core::Mat4,
+    origin: nara_core::Vec3,
+    mut model: nara_core::Mat4,
+) -> nara_core::Mat4 {
+    model.w_axis = (model.w_axis.as_dvec4() - origin.as_dvec3().extend(0.0)).as_vec4();
+    clip * model
+}
+
+#[test]
+fn mask_projection_preserves_small_offsets_in_large_worlds() {
+    use nara_core::{Mat4, Quat, Vec3};
+    use nara_render_data_3d::view_geometry::CameraGeometry3d;
+    let project = |origin| {
+        let pose = Mat4::from_rotation_translation(Quat::from_rotation_y(0.42), origin);
+        let mapping = crate::CameraProjection::default()
+            .view_mapping(pose, ViewportRect::new(0, 0, 160, 100).unwrap())
+            .unwrap();
+        let camera = CameraGeometry3d::new(mapping).unwrap();
+        let basis = camera.relative_origin(None);
+        model_clip(
+            camera.relative_clip(basis),
+            basis,
+            Mat4::from_translation(origin + Vec3::new(0.125, 0.25, -4.0)),
+        )
+    };
+    assert!(project(Vec3::ZERO).abs_diff_eq(project(Vec3::splat(524288.)), 1e-6));
+}
+
 enum Classifier {
     Entity(fn(&World, Entity) -> Option<bool>),
     Material(fn(&SelectionMesh3d) -> bool),
@@ -240,7 +276,7 @@ enum Classifier {
 
 struct Pipeline {
     raw: wgpu::RenderPipeline,
-    groups: BindingCache<(wgpu::Buffer, wgpu::Buffer), wgpu::BindGroup>,
+    groups: bindings::PassBindings,
 }
 
 impl Pipeline {
@@ -268,23 +304,22 @@ impl Pipeline {
     fn bind(
         &mut self,
         device: &wgpu::Device,
-        draws: &wgpu::Buffer,
-        joints: &wgpu::Buffer,
-        frame: u64,
-    ) -> (&wgpu::RenderPipeline, &wgpu::BindGroup) {
-        let group = self
-            .groups
-            .get_or_create(&(draws.clone(), joints.clone()), frame, || {
-                bind_group(
-                    device,
-                    LABEL,
-                    &self.raw.get_bind_group_layout(0),
-                    &[
-                        binding(0, draws.as_entire_binding()),
-                        binding(1, joints.as_entire_binding()),
-                    ],
-                )
-            });
+        draws: &(wgpu::Buffer, GpuAllocationId),
+        joints: &(wgpu::Buffer, GpuAllocationId),
+    ) -> (&wgpu::RenderPipeline, wgpu::BindGroup) {
+        let group = self.groups.group(
+            device,
+            &self.raw.get_bind_group_layout(0),
+            (
+                BindGroupKind::Other,
+                LABEL,
+                &[
+                    binding(0, draws.0.as_entire_binding()),
+                    binding(1, joints.0.as_entire_binding()),
+                ],
+            ),
+            [Some(draws.1), Some(joints.1)],
+        );
         (&self.raw, group)
     }
 }
@@ -292,7 +327,7 @@ impl Pipeline {
 #[derive(Default)]
 struct CutoutBindings {
     pipelines: [Option<Pipeline>; 2],
-    groups: BindingCache<(wgpu::Buffer, wgpu::TextureView, wgpu::Sampler, bool), wgpu::BindGroup>,
+    groups: bindings::PassBindings,
 }
 
 impl CutoutBindings {
@@ -300,7 +335,6 @@ impl CutoutBindings {
         &mut self,
         ctx: &mut RenderPassContext<'_>,
         cutouts: &[Cutout],
-        frame: u64,
     ) -> GpuResult<Vec<wgpu::BindGroup>> {
         if cutouts.is_empty() {
             return Ok(Vec::new());
@@ -308,7 +342,7 @@ impl CutoutBindings {
         // Auto layouts belong to their pipeline, even for identical bindings.
         let mut layouts = [None, None];
         let data: Vec<_> = cutouts.iter().map(|mask| mask.parameters).collect();
-        let buffer = ctx.upload_buffer(
+        let (buffer, allocation) = ctx.upload_buffer_with_allocation(
             LABEL,
             wgpu::BufferUsages::STORAGE,
             bytemuck::cast_slice(&data),
@@ -329,20 +363,20 @@ impl CutoutBindings {
             });
             let view = mask.view(ctx)?;
             let sampler = ctx.image_sampler(mask.sampler);
-            let key = (buffer.clone(), view, sampler, projected);
-            let group = self.groups.get_or_create(&key, frame, || {
-                bind_group(
-                    ctx.device,
+            bindings.push(self.groups.group(
+                ctx.device,
+                layout,
+                (
+                    BindGroupKind::Other,
                     LABEL,
-                    layout,
                     &[
                         binding(0, buffer.as_entire_binding()),
-                        texture_binding(1, &key.1),
-                        sampler_binding(2, &key.2),
+                        texture_binding(1, &view),
+                        sampler_binding(2, &sampler),
                     ],
-                )
-            });
-            bindings.push(group.clone());
+                ),
+                [Some(allocation)],
+            ));
         }
         Ok(bindings)
     }
@@ -351,7 +385,6 @@ impl CutoutBindings {
 /// Register as an overlay on a mask image, then composite with `SelectionOutline::from_frame_image`.
 /// Mesh buffers use the same device residency and vertex layout as the main renderer.
 pub struct SelectionMask3dPass {
-    clock: nara_render_core::gpu::SubmissionSequence,
     image: Handle<RenderImage2d>,
     camera: Entity,
     classify: Classifier,
@@ -396,7 +429,6 @@ impl SelectionMask3dPass {
             draws: vec![],
             pipeline: None,
             masked: Default::default(),
-            clock: Default::default(),
         }
     }
 
@@ -556,14 +588,13 @@ impl RenderPass for SelectionMask3dPass {
     }
 
     fn begin_frame(&mut self) {
-        let frame = self.clock.advance();
         if let Some((_, _, pipeline)) = &mut self.pipeline {
-            pipeline.groups.prune(frame);
+            pipeline.groups.begin_frame();
         }
         for pipeline in self.masked.pipelines.iter_mut().flatten() {
-            pipeline.groups.prune(frame);
+            pipeline.groups.begin_frame();
         }
-        self.masked.groups.prune(frame);
+        self.masked.groups.begin_frame();
     }
     fn scratch_textures(
         &self,
@@ -612,12 +643,12 @@ impl RenderPass for SelectionMask3dPass {
             .iter()
             .map(|mesh| ctx.mesh_buffers(&mesh.mesh))
             .collect::<Result<Vec<_>, _>>()?;
-        let draws = ctx.upload_buffer(
+        let draws = ctx.upload_buffer_with_allocation(
             LABEL,
             wgpu::BufferUsages::STORAGE,
             bytemuck::cast_slice(&self.draws),
         )?;
-        let joints = ctx.upload_buffer(
+        let joints = ctx.upload_buffer_with_allocation(
             LABEL,
             wgpu::BufferUsages::STORAGE,
             bytemuck::cast_slice(&snapshot.joints),
@@ -631,15 +662,14 @@ impl RenderPass for SelectionMask3dPass {
             self.masked = CutoutBindings::default();
             self.pipeline = Some((ctx.epoch, format, Pipeline::new(ctx, "vs", "fs")));
         }
-        let frame = self.clock.current();
         let pipeline = &mut self.pipeline.as_mut().unwrap().2;
-        let (opaque, group) = pipeline.bind(ctx.device, &draws, &joints, frame);
-        let textures = self.masked.prepare(ctx, &snapshot.cutouts, frame)?;
+        let (opaque, group) = pipeline.bind(ctx.device, &draws, &joints);
+        let textures = self.masked.prepare(ctx, &snapshot.cutouts)?;
         let masked = self.masked.pipelines.each_mut().map(|pipeline| {
             pipeline
                 .as_mut()
                 .filter(|_| !textures.is_empty())
-                .map(|pipeline| pipeline.bind(ctx.device, &draws, &joints, frame))
+                .map(|pipeline| pipeline.bind(ctx.device, &draws, &joints))
         });
         let depth = ctx.scratch_texture(0)?.target.view;
         let mut pass = begin_raster_pass(
@@ -656,7 +686,7 @@ impl RenderPass for SelectionMask3dPass {
             nara_render_core::gpu::set_viewport(&mut pass, viewport);
         }
         pass.set_pipeline(opaque);
-        pass.set_bind_group(0, group, &[]);
+        pass.set_bind_group(0, &group, &[]);
         let mut active_mask = None;
         let mut calls = 0;
         for band in [0, 1] {
@@ -672,7 +702,10 @@ impl RenderPass for SelectionMask3dPass {
                 let cutout = slot.checked_sub(1).map(|slot| slot as usize);
                 let kind = cutout.map(|slot| usize::from(snapshot.cutouts[slot].projected()));
                 if active_mask != kind {
-                    let (raw, bindings) = kind.map_or((opaque, group), |k| masked[k].unwrap());
+                    let (raw, bindings) = kind.map_or((opaque, &group), |k| {
+                        let (raw, group) = masked[k].as_ref().unwrap();
+                        (*raw, group)
+                    });
                     pass.set_pipeline(raw);
                     pass.set_bind_group(0, bindings, &[]);
                     active_mask = kind;

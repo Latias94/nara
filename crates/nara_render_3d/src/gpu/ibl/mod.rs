@@ -37,6 +37,7 @@ pub(super) use {
 #[derive(Default)]
 pub(super) struct IblRenderer {
     cache: cache::IblCache,
+    batch_pinned: bool,
     probes: reflections::ProbeBuffer,
 }
 
@@ -46,7 +47,26 @@ impl IblRenderer {
     }
 
     pub(super) fn begin_frame(&mut self) {
+        self.batch_pinned = false;
         self.cache.begin_frame();
+    }
+
+    pub(super) fn pin_batch<'a>(
+        &mut self,
+        device: &wgpu::Device,
+        scenes: impl Iterator<Item = &'a super::scene::CapturedScene>,
+    ) {
+        if self.batch_pinned {
+            return;
+        }
+        // Graph planning has frozen every target's atmospheric selection before the first bake.
+        for scene in scenes {
+            let environments = scene.environments(device, Some(self));
+            self.cache
+                .batch_keys
+                .extend(environments.keys().iter().cloned());
+        }
+        self.batch_pinned = true;
     }
 
     pub(super) fn begin_target(&mut self) {
@@ -54,6 +74,7 @@ impl IblRenderer {
     }
 
     pub(super) fn abort_frame(&mut self) {
+        self.batch_pinned = false;
         self.cache.abort_frame();
         self.probes.clear_target();
     }
@@ -109,12 +130,13 @@ impl IblRenderer {
         context: &mut RenderPassContext<'_>,
         view: RenderViewId,
         inputs: ProbeInputs<'a>,
+        enabled: bool,
         camera: impl Fn(RenderViewId) -> Option<IblSource<'a>>,
     ) -> GpuResult<(IblBindings, ProbeBinding)> {
         let probes = self
             .probes
             .upload(context, &mut self.cache, inputs, &camera)?;
-        Ok((self.cache.bindings(context, camera(view))?, probes))
+        Ok((self.cache.bindings(context, camera(view), enabled)?, probes))
     }
 
     pub(super) fn ambient_coverage(&self, view: usize) -> (usize, bool) {

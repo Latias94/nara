@@ -86,6 +86,7 @@ pub struct PartitionedGridNav2d {
     projection: h::GridProjection,
     chunks: Arc<BTreeMap<NavChunkCoord2d, ResidentChunk>>,
     pub(crate) staged: Option<(NavChunkCoord2d, GridNav2d)>,
+    dirty: Arc<BTreeSet<ChunkCoord>>,
     revision: u64,
 }
 
@@ -96,6 +97,7 @@ pub struct PartitionedGridSnapshot2d {
     projection: h::GridProjection,
     unified: h::GridSnapshot,
     chunks: Arc<BTreeMap<NavChunkCoord2d, ResidentChunk>>,
+    dirty: Arc<BTreeSet<ChunkCoord>>,
     revision: u64,
 }
 
@@ -151,6 +153,7 @@ impl PartitionedGridNav2d {
                 .expect("valid page side"),
             chunks: Default::default(),
             staged: None,
+            dirty: Default::default(),
             revision: 0,
         })
     }
@@ -401,7 +404,14 @@ impl PartitionedGridNav2d {
                 owner: Some(owner),
             },
         );
-        self.sync_chunk(coord);
+        self.publish_owned(coord);
+    }
+    // The bridge consumes its own publication immediately. Earlier gameplay
+    // edits remain pending even when they touch the same backing page.
+    #[cfg(feature = "scene-runtime")]
+    fn publish_owned(&mut self, coord: NavChunkCoord2d) {
+        self.write_chunk(coord);
+        self.unified.clear_dirty_chunks();
     }
     #[cfg(feature = "scene-runtime")]
     pub(crate) fn unmount_owned(
@@ -409,10 +419,16 @@ impl PartitionedGridNav2d {
         coord: NavChunkCoord2d,
         owner: nara_scene::SceneActivationKey,
     ) -> bool {
-        self.chunks
+        if self
+            .chunks
             .get(&coord)
-            .is_some_and(|c| c.owner == Some(owner))
-            && self.unmount_chunk(coord).is_some()
+            .is_none_or(|c| c.owner != Some(owner))
+        {
+            return false;
+        }
+        Arc::make_mut(&mut self.chunks).remove(&coord);
+        self.publish_owned(coord);
+        true
     }
 
     fn tile_bounds(&self, coord: NavChunkCoord2d) -> Result<TileRect, GridNavError> {
@@ -440,7 +456,16 @@ impl PartitionedGridNav2d {
         log: &TilemapMutationLog,
         agent_radius: f32,
     ) -> Result<usize, GridNavError> {
-        self.update_with_budget(log, agent_radius, GridNav2d::MAX_CELLS)
+        self.update_with_budget(log, agent_radius, GridNav2d::MAX_CELLS, false)
+    }
+
+    /// Refresh every resident chunk, even when the mutation log is idle.
+    pub fn rebuild_tilemap(
+        &mut self,
+        log: &TilemapMutationLog,
+        agent_radius: f32,
+    ) -> Result<usize, GridNavError> {
+        self.update_with_budget(log, agent_radius, GridNav2d::MAX_CELLS, true)
     }
 
     fn update_with_budget(
@@ -448,6 +473,7 @@ impl PartitionedGridNav2d {
         log: &TilemapMutationLog,
         agent_radius: f32,
         max_cells: usize,
+        rebuild: bool,
     ) -> Result<usize, GridNavError> {
         if !agent_radius.is_finite() || agent_radius < 0. {
             return Err(GridNavError::InvalidAgentRadius);
@@ -463,7 +489,8 @@ impl PartitionedGridNav2d {
                 return Err(GridNavError::InvalidTilemapGrid);
             }
             // On idle ticks validate coverage without cloning either directory.
-            if state.pending(TilemapConsumer::Nav).is_none()
+            if !rebuild
+                && state.pending(TilemapConsumer::Nav).is_none()
                 && !state.nav_rebuild_required()
                 && self.chunks.iter().all(|(&coord, chunk)| {
                     chunk.grid.tilemap.is_some()
@@ -477,11 +504,11 @@ impl PartitionedGridNav2d {
             }
             let (mut staged, scanned) = if attempt == tilemap::MAX_OPTIMISTIC_RETRIES {
                 // Guarantee progress under continuous edits, as for a local grid.
-                self.prepare_update(log, &state, dilation, max_cells)?
+                self.prepare_update(log, &state, dilation, max_cells, rebuild)?
             } else {
                 let captured = state.clone();
                 drop(state);
-                let prepared = self.prepare_update(log, &captured, dilation, max_cells)?;
+                let prepared = self.prepare_update(log, &captured, dilation, max_cells, rebuild)?;
                 state = log.snapshot();
                 if state.epoch() != captured.epoch()
                     || state.revisions().logical_revision != captured.revisions().logical_revision
@@ -513,12 +540,17 @@ impl PartitionedGridNav2d {
         state: &TilemapSnapshot,
         dilation: Dilation,
         max_cells: usize,
+        rebuild: bool,
     ) -> Result<(Self, usize), GridNavError> {
         let mut scanned = 0usize;
         let mut plan = Vec::new();
         for (&coord, chunk) in self.chunks.iter() {
             let bounds = self.tile_bounds(coord)?;
-            let output = TilePatch::partition_output(&chunk.grid, log, state, bounds, dilation);
+            let output = if rebuild {
+                Some(bounds)
+            } else {
+                TilePatch::partition_output(&chunk.grid, log, state, bounds, dilation)
+            };
             if let Some(rect) = output {
                 scanned = scanned
                     .checked_add(tilemap::area(rect))
@@ -561,11 +593,19 @@ impl PartitionedGridNav2d {
                 .unified
                 .edit_batch(writes)
                 .expect("resident partition patch");
+            staged.collect_dirty();
         }
         Ok((staged, scanned))
     }
 
+    fn collect_dirty(&mut self) {
+        Arc::make_mut(&mut self.dirty).extend(self.unified.take_dirty_chunks());
+    }
     fn sync_chunk(&mut self, coord: NavChunkCoord2d) {
+        self.write_chunk(coord);
+        self.collect_dirty();
+    }
+    fn write_chunk(&mut self, coord: NavChunkCoord2d) {
         // Local rebuilds cannot see adjacent chunks. Moving a resident also
         // invalidates its coverage, even if the log has no pending edits.
         if let Some(cursor) = self.chunk(coord).and_then(|g| g.tilemap.as_ref())
@@ -668,6 +708,7 @@ impl PartitionedGridNav2d {
         let revision = self.revision.wrapping_add(edits.len() as u64);
         if !self.direct() {
             self.unified.edit_batch(edits.iter().copied())?;
+            self.collect_dirty();
         }
         for (coord, group) in groups {
             Arc::make_mut(&mut self.chunks)
@@ -712,6 +753,7 @@ impl PartitionedGridNav2d {
                 .expect("resident cell");
             self.cardinal.take();
             self.unified.set_cell(cell, data).expect("resident page");
+            self.collect_dirty();
             self.revision = self.revision.wrapping_add(1);
         }
         true
@@ -758,6 +800,7 @@ impl PartitionedGridNav2d {
             projection: self.projection,
             unified: self.unified.capture_snapshot(),
             chunks: self.chunks.clone(),
+            dirty: self.dirty.clone(),
             revision: self.revision,
         }
     }
@@ -774,18 +817,19 @@ impl PartitionedGridNav2d {
         self.chunks = snapshot.chunks.clone();
         self.unified.restore_snapshot(&snapshot.unified);
         self.cardinal.take();
+        self.dirty.clone_from(&snapshot.dirty);
         self.revision = snapshot.revision;
         Ok(())
     }
     /// Unified Hodox page addresses touched since the last drain or clear.
     pub fn dirty_chunks(&self) -> &BTreeSet<ChunkCoord> {
-        self.unified.dirty_chunks()
+        &self.dirty
     }
     pub fn take_dirty_chunks(&mut self) -> BTreeSet<ChunkCoord> {
-        self.unified.take_dirty_chunks()
+        Arc::unwrap_or_clone(std::mem::take(&mut self.dirty))
     }
     pub fn clear_dirty_chunks(&mut self) {
-        self.unified.clear_dirty_chunks();
+        self.dirty = Default::default();
     }
 }
 
@@ -894,6 +938,43 @@ mod tests {
     }
 
     #[test]
+    fn signed_partition_opacity_survives_sparse_halos_and_snapshot_resync() {
+        for radius in [1., 900.] {
+            let mut nav = PartitionedGridNav2d::new(67, 3, 1., Vec2::ZERO).unwrap();
+            for x in [-1, 0] {
+                nav.mount_open_chunk(NavChunkCoord2d::new(x, 0)).unwrap();
+            }
+            let c = |x| GlobalGridCell::new(x, 1);
+            let log = obstacle(-1, 1);
+            log.record(
+                (-65, 1),
+                TileDefinition {
+                    solid: true,
+                    ..Default::default()
+                },
+            );
+            nav.set_opaque(c(-65), false);
+            nav.set_opaque(c(65), true);
+            nav.update_tilemap_region(&log, radius).unwrap();
+            assert_eq!(nav.rebuild_tilemap(&log, radius).unwrap(), 402);
+            assert!(nav.is_opaque(c(-1)) && !nav.is_walkable(c(-1), 1));
+            assert!(!nav.has_line_of_sight(c(-3), c(1)));
+            assert!(!nav.is_opaque(c(0)) && !nav.is_walkable(c(0), 1));
+            let saved = nav.capture_snapshot();
+            nav.set_opaque(c(-65), true);
+            nav.set_opaque(c(65), false);
+            log.record((-1, 1), TileDefinition::default());
+            nav.update_tilemap_region(&log, radius).unwrap();
+            assert!(!nav.is_opaque(c(-1)));
+            assert!(nav.has_line_of_sight(c(-3), c(1)));
+            nav.restore_snapshot(&saved).unwrap();
+            assert!(nav.is_opaque(c(-1)));
+            nav.update_tilemap_region(&log, radius).unwrap();
+            assert!(!nav.is_opaque(c(-1)) && !nav.is_opaque(c(-65)) && nav.is_opaque(c(65)));
+        }
+    }
+
+    #[test]
     fn overlapping_halos_stage_only_bounded_output_and_fail_atomically() {
         let mut nav = PartitionedGridNav2d::new(4, 4, 1., Vec2::ZERO).unwrap();
         for x in 0..256 {
@@ -902,7 +983,7 @@ mod tests {
         let log = obstacle(0, 1);
         let before = (nav.digest(), nav.revision(), log.revisions());
         assert!(matches!(
-            nav.update_with_budget(&log, 900., 3603),
+            nav.update_with_budget(&log, 900., 3603, false),
             Err(GridNavError::InvalidDimensions { max_cells: 3603 })
         ));
         assert_eq!((nav.digest(), nav.revision(), log.revisions()), before);

@@ -101,14 +101,22 @@ struct MorphExtents {
     extents: Arc<[Vec3]>,
 }
 
+type ExtentsCache = ByteLru<(usize, usize), MorphExtents>;
+static EXTENTS: LazyLock<Mutex<ExtentsCache>> =
+    LazyLock::new(|| Mutex::new(ByteLru::new(1024 * 1024)));
+static GROUPS: LazyLock<Mutex<ByteLru<Key, Arc<Group>>>> =
+    LazyLock::new(|| Mutex::new(ByteLru::new(16 * 1024 * 1024)));
+pub(super) fn clear_caches() {
+    let mut extents = EXTENTS.lock().unwrap_or_else(PoisonError::into_inner);
+    *extents = ByteLru::new(extents.budget);
+    let mut groups = GROUPS.lock().unwrap_or_else(PoisonError::into_inner);
+    *groups = ByteLru::new(groups.budget);
+}
 fn morph_extents(
     mesh: &MeshAsset,
     multi: &MultiMesh3d,
     revision: Option<AssetSlotRevision>,
 ) -> Arc<[Vec3]> {
-    type ExtentsCache = ByteLru<(usize, usize), MorphExtents>;
-    static EXTENTS: LazyLock<Mutex<ExtentsCache>> =
-        LazyLock::new(|| Mutex::new(ByteLru::new(1024 * 1024)));
     let cache = || EXTENTS.lock().unwrap_or_else(PoisonError::into_inner);
     let geometry = mesh.geometry_identity();
     let key = (geometry.as_ptr().addr(), std::ptr::from_ref(mesh).addr());
@@ -206,8 +214,6 @@ fn chunk_bounds(records: &[MultiMesh3dInstance], mesh: Aabb3d) -> Option<LocalBo
 }
 
 fn group(multi: &MultiMesh3d, bounds: Aabb3d) -> Arc<Group> {
-    static GROUPS: LazyLock<Mutex<ByteLru<Key, Arc<Group>>>> =
-        LazyLock::new(|| Mutex::new(ByteLru::new(16 * 1024 * 1024)));
     let records = multi.visible_instances();
     let key = Key {
         revision: multi.instances.revision(),

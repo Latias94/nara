@@ -45,6 +45,8 @@ pub(super) struct ReferencePose {
     limits: [f32; 2],
     orientation: Quat,
     vel_state: AngularVelocityState,
+    aligned: Option<(Quat, afterpose::Skeleton, Pose)>,
+    point_path: Vec<Entity>,
     heading: f64,
     previous: Option<Quat>,
 }
@@ -60,6 +62,8 @@ impl ReferencePose {
             limits: [solver.max_yaw_rad, solver.max_pitch_rad],
             orientation,
             vel_state: AngularVelocityState::new(&sk),
+            aligned: None,
+            point_path: Vec::new(),
             heading: 0.0,
             previous: None,
         }
@@ -73,15 +77,10 @@ impl ReferencePose {
 }
 
 pub(super) fn capture_references(world: &mut World, state: &mut PoseState) {
-    if let Some(component) = world.component_id::<LookAtIk3d>()
-        && let Some(removed) = world.removed_components().get(component)
-    {
-        if state.removed_look_at.missed_messages(removed) != 0 {
-            state.look_at.clear();
-        }
-        for removal in state.removed_look_at.read(removed).cloned() {
-            state.look_at.remove(&Entity::from(removal));
-        }
+    if crate::drain_removed(world, &mut state.removed_look_at, |entity| {
+        state.look_at.remove(&entity);
+    }) {
+        state.look_at.clear();
     }
     state.look_at.retain(|&entity, _| {
         world.get::<Disabled>(entity).is_none()
@@ -154,13 +153,13 @@ fn solve_one(
     {
         return None;
     }
-    let mut path = Vec::new();
-    let origin = socket::precise_point(world, entity, Vec3::ZERO, &mut path)?;
+    let path = &mut reference.point_path;
+    let origin = socket::precise_point(world, entity, Vec3::ZERO, path)?;
     let target_pt = match solver.target_entity {
         Some(target) => {
             let target = target.resolve(world, entity)?;
             world.get::<GlobalTransform>(target)?;
-            socket::precise_point(world, target, solver.target_offset, &mut path)?
+            socket::precise_point(world, target, solver.target_offset, path)?
         }
         None => solver.target.as_dvec3().to_array(),
     };
@@ -230,14 +229,22 @@ fn solve_one(
         dir_parent.as_vec3()
     };
 
-    // Build 1-bone afterpose skeleton in basis-aligned space (`rest = reference * basis_quat`).
-    let mut builder = SkeletonBuilder::new(CoordSystem::RH_Y_UP);
+    // A scale change can rotate the aligned rest basis even on an unchanged rig.
     let rest_aligned = (reference.orientation * basis_quat).normalize();
-    builder.add_bone(None, AfterTransform::from_rotation(rest_aligned));
-    let (skeleton, _) = builder.build().ok()?;
-    let mut pose = Pose::from_rest(&skeleton);
+    if reference
+        .aligned
+        .as_ref()
+        .is_none_or(|(rest, ..)| *rest != rest_aligned)
+    {
+        let mut builder = SkeletonBuilder::new(CoordSystem::RH_Y_UP);
+        builder.add_bone(None, AfterTransform::from_rotation(rest_aligned));
+        let (skeleton, _) = builder.build().ok()?;
+        let pose = Pose::from_rest(&skeleton);
+        reference.aligned = Some((rest_aligned, skeleton, pose));
+    }
+    let (_, skeleton, pose) = reference.aligned.as_mut()?;
     let base_aligned = (local.orientation() * basis_quat).normalize();
-    pose.set_local_rotation(&skeleton, BoneId(0), base_aligned);
+    pose.set_local_rotation(skeleton, BoneId(0), base_aligned);
 
     let cfg = LookAtConfig {
         bone: BoneId(0),
@@ -261,8 +268,8 @@ fn solve_one(
         ..LookAtState::default()
     };
     if !apply_look_at(
-        &skeleton,
-        &mut pose,
+        skeleton,
+        pose,
         &cfg,
         &mut eval_state,
         effective_dir_parent,
@@ -331,22 +338,22 @@ fn solve_one(
             // The last displayed rotation is authoritative, including after an
             // unlimited or seam-crossing frame. Use the limiter only as scratch.
             reference.vel_state.reset();
-            pose.set_local_rotation(&skeleton, BoneId(0), prev_aligned);
+            pose.set_local_rotation(skeleton, BoneId(0), prev_aligned);
             step_angular_velocity_limit(
-                &skeleton,
-                &mut pose,
+                skeleton,
+                pose,
                 &AngularVelocityConfig::default(),
                 &mut reference.vel_state,
                 0.0,
             );
-            pose.set_local_rotation(&skeleton, BoneId(0), solved_aligned);
+            pose.set_local_rotation(skeleton, BoneId(0), solved_aligned);
             let vel_cfg = AngularVelocityConfig {
                 max_angular_velocity: speed.max(0.0),
                 ..Default::default()
             };
             step_angular_velocity_limit(
-                &skeleton,
-                &mut pose,
+                skeleton,
+                pose,
                 &vel_cfg,
                 &mut reference.vel_state,
                 dt.max(0.0),

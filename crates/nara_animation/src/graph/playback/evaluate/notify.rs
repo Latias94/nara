@@ -55,22 +55,28 @@ impl Evaluation<'_, '_> {
         if windows.is_empty() || duration.is_zero() {
             return Ok(());
         }
-        let mut exposed = traversal;
-        if starts_visible != ends_visible
-            && let Some(cut) = linear_fade_crossing(&self.scratch.influences, self.marker_threshold)
-        {
-            // Split only the notify traversal. Pose, root motion, and marker clocks stay intact.
-            let cut = cut.clamp(span.start, span.end);
-            let offset = seconds((cut - span.start).as_secs_f64() * traversal.speed);
-            let position = before.saturating_add(offset).min(after);
-            if starts_visible {
-                exposed.after = position;
-                exposed.span.end = cut;
-            } else {
-                exposed.before = position;
-                exposed.span.start = cut;
+        let Some(region) = visible_span(
+            &self.scratch.influences,
+            self.marker_threshold,
+            span,
+            starts_visible,
+            ends_visible,
+        ) else {
+            return Ok(());
+        };
+        let position = |time: Duration| {
+            if time == span.end {
+                return after;
             }
-        }
+            let offset = seconds((time - span.start).as_secs_f64() * traversal.speed);
+            before.saturating_add(offset).min(after)
+        };
+        let exposed = ClipTraversal {
+            before: position(region.start),
+            after: position(region.end),
+            span: region,
+            ..traversal
+        };
         let final_phase = sample_time(exposed.after, duration, mode);
         for (window_index, win) in windows.iter().enumerate() {
             if self.scratch.notify_event_order > super::super::NOTIFY_EVENTS_PER_TICK {
@@ -174,6 +180,94 @@ impl Evaluation<'_, '_> {
         }
         Ok(())
     }
+}
+
+// Machine traversal splits at every fade boundary, so all factors are nonnegative
+// affine functions here. Their product is log-concave: even opposite ramps expose
+// at most one interval. Search on the Duration grid, never on frame fractions.
+fn visible_span(
+    influences: &[Influence],
+    threshold: f64,
+    span: Span,
+    starts: bool,
+    ends: bool,
+) -> Option<Span> {
+    if starts && ends {
+        return Some(span);
+    }
+    if starts != ends
+        && let Some(cut) = linear_fade_crossing(influences, threshold)
+    {
+        let cut = cut.clamp(span.start, span.end);
+        return Some(if starts {
+            Span { end: cut, ..span }
+        } else {
+            Span { start: cut, ..span }
+        });
+    }
+    let visible = |time| {
+        let weight: f64 = influences.iter().map(|i| i.at(time)).product();
+        weight > 0. && weight >= threshold
+    };
+    let peak = if starts {
+        span.start
+    } else if ends {
+        span.end
+    } else {
+        // Find the zero of d(log weight)/dt. Test both adjacent nanoseconds for
+        // a narrow interval, including the case of a single tangent point.
+        let mut lo = span.start;
+        let mut hi = span.end;
+        if !influences.iter().any(|i| i.at(lo) < i.at(hi))
+            || !influences.iter().any(|i| i.at(lo) > i.at(hi))
+        {
+            return None;
+        }
+        while (hi - lo).as_nanos() > 1 {
+            let mid = lo + (hi - lo) / 2;
+            let slope: f64 = influences
+                .iter()
+                .filter_map(|i| match *i {
+                    Influence::Crossfade {
+                        from, to, duration, ..
+                    } if from != to => Some((to - from) / (duration.as_secs_f64() * i.at(mid))),
+                    _ => None,
+                })
+                .sum();
+            if slope > 0. {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        if visible(lo) {
+            lo
+        } else if visible(hi) {
+            hi
+        } else {
+            return None;
+        }
+    };
+    let boundary = |mut outside: Duration| {
+        let mut inside = peak;
+        while outside.abs_diff(inside).as_nanos() > 1 {
+            let mid = outside.min(inside) + outside.abs_diff(inside) / 2;
+            if visible(mid) {
+                inside = mid;
+            } else {
+                outside = mid;
+            }
+        }
+        inside
+    };
+    Some(Span {
+        start: if starts {
+            span.start
+        } else {
+            boundary(span.start)
+        },
+        end: if ends { span.end } else { boundary(span.end) },
+    })
 }
 
 // One changing fade multiplied by any number of constant layer or blend weights is linear.

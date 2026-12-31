@@ -144,6 +144,14 @@ pub(super) struct CapturedScene {
 }
 
 impl CapturedScene {
+    pub(super) fn camera_origin(&self, id: RenderViewId) -> nara_scene::WorldOriginOffset3d {
+        if self.views.get(&id).is_some_and(|s| s.camera_origin_exempt) {
+            Default::default()
+        } else {
+            self.world_origin
+        }
+    }
+
     pub(super) fn clear(&mut self) {
         self.has_outlines = false;
         self.views.clear();

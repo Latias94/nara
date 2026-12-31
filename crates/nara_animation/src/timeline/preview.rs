@@ -370,8 +370,8 @@ impl SharedTimelinePreviewSession {
         }
         frame
             .signals
-            .sort_by(|a, b| a.1.time_secs.total_cmp(&b.1.time_secs));
-        audio.sort_by(|a, b| a.time_secs.total_cmp(&b.time_secs));
+            .sort_by(|a, b| (a.1.time_secs + 0.).total_cmp(&(b.1.time_secs + 0.)));
+        audio.sort_by(|a, b| (a.time_secs + 0.).total_cmp(&(b.time_secs + 0.)));
         frame.audio_markers = audio.into();
         if !self.audio_muted {
             frame.audition_queue.clone_from(&frame.audio_markers);

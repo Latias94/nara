@@ -40,6 +40,14 @@ pub(super) struct SkeletalPoseOutput {
 }
 
 #[cfg(feature = "skeletal-3d")]
+#[derive(Default)]
+pub(super) struct SkeletalLayer<'a> {
+    /// An enclosing additive layer will also consume this layer's reference pose.
+    pub(super) need_reference: bool,
+    pub(super) mask: Option<(&'a [f32], f32)>,
+}
+
+#[cfg(feature = "skeletal-3d")]
 impl SkeletalPoseOutput {
     pub(super) fn validate(&self) -> Result<(), AnimationGraphError> {
         if self.locals.iter().chain(&self.ref_locals).all(|t| {
@@ -532,20 +540,28 @@ impl Pose {
         mode: LayerMode,
         weight: f64,
         mask: Option<&BoneMask>,
-        #[cfg(feature = "skeletal-3d")] skeletal_mask: Option<(&[f32], f32)>,
+        #[cfg(feature = "skeletal-3d")] skeletal: SkeletalLayer<'_>,
         fields: BindingFields<'_>,
     ) -> Result<(), AnimationGraphError> {
         #[cfg(feature = "skeletal-3d")]
         if let Some(upper_skeletal) = &overlay.skeletal {
-            let (joint_mask, scalar_mask_weight) = match skeletal_mask {
+            let (joint_mask, scalar_mask_weight) = match skeletal.mask {
                 Some((joints, scalar)) => (Some(joints), scalar),
                 None => (None, 1.0),
             };
             let base = self.skeletal.get_or_insert_with(|| SkeletalPoseOutput {
                 locals: upper_skeletal.rest_locals.to_vec(),
-                ref_locals: upper_skeletal.rest_locals.to_vec(),
+                ref_locals: if skeletal.need_reference {
+                    upper_skeletal.rest_locals.to_vec()
+                } else {
+                    vec![]
+                },
                 scalars: vec![0.; upper_skeletal.scalars.len()],
-                ref_scalars: vec![0.; upper_skeletal.scalars.len()],
+                ref_scalars: if skeletal.need_reference {
+                    vec![0.; upper_skeletal.scalars.len()]
+                } else {
+                    vec![]
+                },
                 rest_locals: upper_skeletal.rest_locals.clone(),
             });
             layer_skeletal_output(
