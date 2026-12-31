@@ -167,7 +167,20 @@ fn budget_publishes_an_independent_trace_and_rechecks_wasm_identity() {
 fn built_in_shot_samples_health_for_budget_and_standalone_perf() {
     use nara_project::workflow::verify::PerfBudgets;
     use nara_telemetry::HealthBudget;
-    let helper = std::path::PathBuf::from(std::env::var_os("NARA_SHOT_BIN").unwrap());
+    let helper = std::env::var_os("NARA_SHOT_BIN")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            let exe = std::env::current_exe().ok()?;
+            let name = format!("nara-shot{}", std::env::consts::EXE_SUFFIX);
+            exe.ancestors()
+                .skip(1)
+                .take(5)
+                .map(|dir| dir.join(&name))
+                .find(|candidate| candidate.is_file())
+        })
+        .expect(
+            "set NARA_SHOT_BIN or build `cargo build --locked -p nara_shot --bin nara-shot` in this target dir",
+        );
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     fs::create_dir(root.join("assets")).unwrap();
