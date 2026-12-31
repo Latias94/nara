@@ -18,9 +18,13 @@ use nara_sprite_anim::{SpriteAnimationSet, validate_sprite_animation_clip};
 use super::pso;
 use super::{
     Cooker, DeliveryError,
-    pack::{Pack, Payload},
+    pack::{MAX_PACK_DEPENDENCY_EDGES, MAX_PRODUCT_DEPENDENCIES, Pack, Payload},
+    source::Source,
 };
-use crate::delivery::check_stop;
+use crate::delivery::{
+    check_stop,
+    product_validation::{LinkPolicy, References},
+};
 
 pub(super) struct TilemapReference {
     pub(super) owner: AssetProductRef,
@@ -105,7 +109,77 @@ pub(super) struct ProductLinks {
     pub(super) material_uv_sets: BTreeMap<AssetProductRef, [bool; 2]>,
 }
 
+// Bound the owner × hull expansion before allocating a graph that cannot be shipped.
+// An owner may reference the same hull through multiple models.
+fn reserve_hull(
+    targets: &mut BTreeSet<AssetProductRef>,
+    hull: AssetProductRef,
+    remaining: &mut usize,
+) -> Result<(), &'static str> {
+    if targets.contains(&hull) {
+        return Ok(());
+    }
+    if targets.len() >= MAX_PRODUCT_DEPENDENCIES {
+        return Err("convex hull links exceed the per-product limit");
+    }
+    *remaining = remaining
+        .checked_sub(1)
+        .ok_or("cooked pack dependency edge budget exceeded")?;
+    targets.insert(hull);
+    Ok(())
+}
+
 impl ProductLinks {
+    /// Merge wire links into the declared dependency list without reordering positional edges.
+    pub(super) fn record_references(
+        &mut self,
+        asset: Source<'_>,
+        owner: AssetProductRef,
+        policy: LinkPolicy,
+        refs: References,
+        required: &mut Vec<AssetProductRef>,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Vec<AssetProductRef>, DeliveryError> {
+        self.optional_model_lods.extend(
+            refs.optional_lods
+                .into_iter()
+                .map(|(mesh, material)| (owner, mesh, material)),
+        );
+        required.extend(refs.required);
+        let mut deferred = refs.deferred;
+        for (target, expected) in refs.deferred_typed {
+            check_stop(stop)?;
+            self.product_kinds.push((owner, target, expected, false));
+            if policy == LinkPolicy::Video {
+                self.video_audio.push((owner, target));
+            }
+            deferred.push(target);
+        }
+        if matches!(policy, LinkPolicy::Video | LinkPolicy::Deferred) {
+            let mut weak = BTreeSet::new();
+            for &target in &deferred {
+                check_stop(stop)?;
+                if target == owner {
+                    return Err(asset.error(format!("product {owner} links to itself")));
+                }
+                weak.insert(target);
+            }
+            required.retain(|id| !weak.contains(id));
+        }
+        for (target, expected) in refs.required_typed {
+            check_stop(stop)?;
+            if target == owner {
+                return Err(asset.error(format!("product {owner} links to itself")));
+            }
+            // The mix validator has already partitioned its declared resident and streaming clips.
+            if policy != LinkPolicy::AudioMix {
+                required.push(target);
+            }
+            self.product_kinds.push((owner, target, expected, true));
+        }
+        Ok(deferred)
+    }
+
     pub(super) fn record_draw(
         &mut self,
         owner: AssetProductRef,
@@ -222,7 +296,7 @@ impl ProductLinks {
         mut self,
         cooker: &Cooker,
         mut pack: BTreeMap<AssetProductRef, Payload>,
-        stop: &mut impl FnMut() -> bool,
+        stop: &mut dyn FnMut() -> bool,
     ) -> Result<Pack, DeliveryError> {
         let mut first = None;
         self.check_mix_audio(cooker, stop, |error, _| {
@@ -234,7 +308,8 @@ impl ProductLinks {
         // Every derived hull belongs to the same source bundle as its model node's linked mesh.
         // Traversal has imported those bundles. Attach the hulls to the scene or prefab that
         // requests collision so its segment closure includes them.
-        let mut hull_links = BTreeSet::new();
+        let mut hull_links = BTreeMap::<_, BTreeSet<_>>::new();
+        let mut remaining = MAX_PACK_DEPENDENCY_EDGES;
         for (model, owners) in self.model_colliders {
             check_stop(stop)?;
             let Some(payload) = pack
@@ -260,13 +335,20 @@ impl ProductLinks {
                 return Err(asset.error("convex hull collision requires a triangle mesh"));
             }
             for owner in owners {
-                hull_links.extend(hulls.iter().map(|&hull| (owner, hull)));
+                let targets = hull_links.entry(owner).or_default();
+                for &hull in &hulls {
+                    check_stop(stop)?;
+                    reserve_hull(targets, hull, &mut remaining)
+                        .map_err(|reason| asset.error(format!("{reason} at product {owner}")))?;
+                }
             }
         }
         let hull_kind = convex_collision_kind();
-        let hull_links = hull_links
-            .into_iter()
-            .map(|(owner, hull)| (owner, hull, hull_kind, true));
+        let hull_links = hull_links.into_iter().flat_map(|(owner, hulls)| {
+            hulls
+                .into_iter()
+                .map(move |hull| (owner, hull, hull_kind, true))
+        });
         for (owner, reference, expected, immediate) in
             self.product_kinds.into_iter().chain(hull_links)
         {
@@ -610,15 +692,6 @@ impl ProductLinks {
                 }
             }
         }
-        if let Some(cache) = &cooker.cache {
-            let stats = cache.stats();
-            if cooker.cache_misses > 0 || stats.l2_promotions > 0 {
-                let _ = cache.prune_configured();
-            }
-            if stats.l2_writes > 0 {
-                let _ = cache.prune_shared_ddc();
-            }
-        }
         #[cfg(feature = "3d")]
         let (pso_manifest, pso_manifest_cooked) = {
             let pso = self.pso.manifest(&self.meshes, &self.models, &pack, stop)?;
@@ -659,4 +732,17 @@ impl ResolveProduct for PackedProducts<'_> {
     fn lookup_product(&self, key: AssetProductRef) -> Option<(&Payload, NpakEntryKind)> {
         self.0.get(&key).map(|entry| (entry, entry.kind))
     }
+}
+
+#[test]
+fn derived_hulls_charge_only_distinct_links_before_expansion() {
+    let id = AssetId::try_from_bytes([1; 16]).unwrap();
+    let first = AssetProductRef::primary(id);
+    let second = AssetProductRef::named(id, "next").unwrap();
+    let mut targets = BTreeSet::new();
+    let mut remaining = 1;
+    reserve_hull(&mut targets, first, &mut remaining).unwrap();
+    reserve_hull(&mut targets, first, &mut remaining).unwrap();
+    assert!(reserve_hull(&mut targets, second, &mut remaining).is_err());
+    assert_eq!(targets, BTreeSet::from([first]));
 }

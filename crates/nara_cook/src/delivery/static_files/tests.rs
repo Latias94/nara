@@ -255,3 +255,20 @@ fn desktop_static_files_reject_a_junction() {
         assert!(!staging.path().join("deploy/link").exists());
     }
 }
+
+#[test]
+fn first_invalid_static_name_is_independent_of_creation_order() {
+    for names in [["z z", "a a"], ["a a", "z z"]] {
+        let project = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let source = project.path().join("runtime");
+        fs::create_dir(&source).unwrap();
+        for name in names {
+            fs::write(source.join(name), b"data").unwrap();
+        }
+        let error = stage(project.path(), staging.path(), "runtime").unwrap_err();
+        assert!(
+            matches!(error, DeliveryError::ExtraFile { path, .. } if path == source.join("a a"))
+        );
+    }
+}

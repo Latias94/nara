@@ -122,6 +122,13 @@ impl ParticleDevice {
             residents: HashMap::new(),
             emitters: Vec::new(),
             error: None,
+            skip: None,
+            admission: ParticleLimits::admit(
+                gpu.capabilities().supports_compute(),
+                gpu.adapter().get_downlevel_capabilities().flags,
+                gpu.device().features(),
+                &gpu.device().limits(),
+            ),
         }));
         extraction
             .devices
@@ -144,6 +151,8 @@ pub(super) struct DeviceParticles {
     residents: EmitterSlots<Resident>,
     pub(super) emitters: Vec<ExtractedEmitter>,
     pub(super) error: Option<WgpuRenderError>,
+    pub(super) skip: Option<WgpuRenderError>,
+    admission: Result<ParticleLimits, WgpuRenderError>,
 }
 
 struct EmitterSlot<T> {
@@ -305,47 +314,7 @@ fn prepare_emitters(
     }
 }
 
-struct ParticleLimits;
-
-impl ParticleLimits {
-    fn admit(
-        compute_shaders: bool,
-        flags: wgpu::DownlevelFlags,
-        limits: &wgpu::Limits,
-        capacity: u32,
-    ) -> Result<(), WgpuRenderError> {
-        use crate::shader::builtin::GPU_PARTICLES_2D_CS_ADVANCE_WORKGROUP_SIZE;
-        let [width, _, _] = GPU_PARTICLES_2D_CS_ADVANCE_WORKGROUP_SIZE;
-        if !compute_shaders
-            || !flags.contains(
-                wgpu::DownlevelFlags::VERTEX_STORAGE | wgpu::DownlevelFlags::INDIRECT_EXECUTION,
-            )
-        {
-            return Err(WgpuRenderError::Validation(
-                "2D particles require compute shaders, vertex storage and indirect execution"
-                    .into(),
-            ));
-        }
-        // WGPU exposes a common per-stage limit. Compute needs four, vertex needs two.
-        if limits.max_storage_buffers_per_shader_stage < 4
-            || u64::from(capacity) * compute::PARTICLE_BYTES
-                > limits
-                    .max_storage_buffer_binding_size
-                    .min(limits.max_buffer_size)
-        {
-            return Err(WgpuRenderError::Capacity("2D particle storage buffers"));
-        }
-        if width > limits.max_compute_workgroup_size_x
-            || limits.max_compute_workgroup_size_y == 0
-            || limits.max_compute_workgroup_size_z == 0
-            || width > limits.max_compute_invocations_per_workgroup
-            || capacity.div_ceil(width) > limits.max_compute_workgroups_per_dimension
-        {
-            return Err(WgpuRenderError::Capacity("2D particle dispatch"));
-        }
-        Ok(())
-    }
-}
+pub(super) use compute::ParticleLimits;
 
 impl DeviceParticles {
     fn prepare(
@@ -359,7 +328,8 @@ impl DeviceParticles {
     ) {
         self.emitters.clear();
         self.error = None;
-        if !self.gpu.capabilities().compute_shaders || self.gpu.is_lost() {
+        self.skip = None;
+        if self.gpu.is_lost() {
             self.residents.clear();
             self.shaders = None;
             return;
@@ -375,54 +345,23 @@ impl DeviceParticles {
                 },
             });
         }
-        let capacity = emitters
-            .iter()
-            .filter(|(_, _, state, ..)| state.mode() != GpuParticlePlaybackMode::Stopped)
-            .map(|(_, settings, ..)| settings.capacity())
-            .max()
-            .unwrap_or(0);
-        if capacity == 0 {
-            // Remove explicitly stopped or zero-capacity emitters while keeping
-            // disabled emitters resident until they are re-enabled or despawned.
-            for (entity, settings, state, ..) in emitters.iter() {
-                if settings.capacity() == 0 || state.mode() == GpuParticlePlaybackMode::Stopped {
-                    self.residents.remove(&entity);
-                }
-            }
-            return;
-        }
-        if let Err(error) = ParticleLimits::admit(
-            self.gpu.capabilities().compute_shaders,
-            self.gpu.adapter().get_downlevel_capabilities().flags,
-            &self.gpu.device().limits(),
-            capacity,
-        ) {
-            self.residents.clear();
-            self.shaders = None;
-            self.error = Some(error);
-            return;
-        }
         let gpu = &self.gpu;
-        let shaders = self
-            .shaders
-            .get_or_insert_with(|| Job::new(compute::compile(gpu.clone())))
-            .poll(gpu);
-        let shaders = match shaders {
-            Some(Ok(shaders)) => Some(Arc::clone(shaders)),
-            Some(Err(WgpuRenderError::GpuBoundaryBusy)) => {
-                self.shaders = None;
-                None
-            }
-            Some(Err(error)) => {
-                self.error = Some(error.clone());
-                None
-            }
-            None => None,
-        };
+        // Poll once, and only if at least one emitter fits this device.
+        let shaders = std::cell::OnceCell::new();
         for (entity, settings, state, global, layers, visibility) in emitters.iter() {
             let capacity = settings.capacity();
             if capacity == 0 || state.mode() == GpuParticlePlaybackMode::Stopped {
                 self.residents.remove(&entity);
+                continue;
+            }
+            if let Err(reason) = self
+                .admission
+                .as_ref()
+                .map_err(Clone::clone)
+                .and_then(|limits| limits.capacity(capacity))
+            {
+                self.residents.remove(&entity);
+                self.skip.get_or_insert(reason);
                 continue;
             }
             let slot = EmitterSlot::get_or_insert(
@@ -451,7 +390,26 @@ impl DeviceParticles {
                         bursts.get(&entity).copied().unwrap_or(0),
                     );
             }
-            let Some(shaders) = &shaders else { continue };
+            let Some(shaders) = shaders.get_or_init(|| {
+                let shaders = self
+                    .shaders
+                    .get_or_insert_with(|| Job::new(compute::compile(gpu.clone())))
+                    .poll(gpu);
+                match shaders {
+                    Some(Ok(shaders)) => Some(Arc::clone(shaders)),
+                    Some(Err(WgpuRenderError::GpuBoundaryBusy)) => {
+                        self.shaders = None;
+                        None
+                    }
+                    Some(Err(error)) => {
+                        self.error = Some(error.clone());
+                        None
+                    }
+                    None => None,
+                }
+            }) else {
+                continue;
+            };
             let ready = slot
                 .ready
                 .get_or_insert_with(|| {
@@ -761,13 +719,9 @@ impl NativeScene {
         );
         key.stencil = lighting.stencil;
         key.sample_count = lighting.sample_count(ctx.target.format);
-        let pipelines = self.pipelines.stock(
-            ctx.device,
-            ctx.pipeline_cache(),
-            &self.textures.layout,
-            key,
-            self.frame,
-        )?;
+        let pipelines =
+            self.pipelines
+                .stock(ctx.gpu_context(), &self.textures.layout, key, self.frame)?;
         let texture = self.textures.bind(
             ctx,
             emitter.image.as_ref().and_then(Option::as_ref),

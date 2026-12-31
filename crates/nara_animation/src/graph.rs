@@ -56,9 +56,7 @@ pub use playback::{AnimationGraphPlayer, AnimationMachine};
 #[cfg(feature = "runtime")]
 pub use root_motion::{AnimationRootMotionSet, RootMotion3d, RootMotionDelta, RootMotionMode};
 #[cfg(feature = "authoring")]
-pub use source::{
-    AnimationGraphSource, MAX_ANIMATION_GRAPH_SOURCE_BYTES, SpatialGraphMigrationError,
-};
+pub use source::{AnimationGraphSource, MAX_ANIMATION_GRAPH_SOURCE_BYTES};
 pub use state_machine::StateMachineBuilder;
 
 #[cfg(feature = "runtime")]

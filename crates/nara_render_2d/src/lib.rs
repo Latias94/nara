@@ -206,3 +206,17 @@ where
 #[doc(hidden)]
 #[cfg(any(feature = "wgpu", feature = "material"))]
 pub(crate) mod shader;
+
+/// Procedural assets without a loader are immediately usable. Managed slots
+/// must still hold the exact typed revision published by the loader.
+#[cfg(any(feature = "sprites", feature = "tiles"))]
+fn published_asset<'a, T: nara_asset::Asset>(
+    assets: &'a nara_asset::Assets<T>,
+    states: Option<&nara_asset::AssetStates>,
+    handle: nara_asset::Handle<T>,
+) -> Option<&'a T> {
+    if let Some(state) = states.and_then(|s| s.state(handle.id())) {
+        state.published_value_for::<T>(Some(assets.slot_revision(handle)))?;
+    }
+    assets.get(handle)
+}

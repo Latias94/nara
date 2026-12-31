@@ -45,10 +45,16 @@ struct SpriteView {
 
 impl SpriteView {
     fn new(index: usize, view: &ExtractedView, parallax: bool) -> Option<Self> {
+        let mapping = view.mapping_2d()?;
+        if !mapping.world_to_clip_matrix().is_finite()
+            || !mapping.clip_to_world_matrix().is_finite()
+        {
+            return None;
+        }
         Some(Self {
             index,
             view: *view,
-            mapping: view.mapping_2d()?,
+            mapping,
             layers: view.view_layers.into(),
             parallax,
         })
@@ -98,18 +104,14 @@ pub(super) fn queue_sprites(
         &mut stats,
         &extracted.snapshot,
         visible,
-        |view, entity, mapping| {
-            if has_parallax {
-                *placements.entry((view, entity)).or_insert_with(|| {
-                    #[cfg(feature = "wgpu")]
-                    if let Some(scene) = scene {
-                        return scene.placement(entity, mapping);
-                    }
-                    parallax.placement(entity, mapping)
-                })
-            } else {
-                None
+        placements,
+        has_parallax,
+        |entity, mapping| {
+            #[cfg(feature = "wgpu")]
+            if let Some(scene) = scene {
+                return scene.placement(entity, mapping);
             }
+            parallax.placement(entity, mapping)
         },
     );
     #[cfg(feature = "wgpu")]
@@ -126,8 +128,18 @@ fn queue_for_views(
     stats: &mut SpriteRenderStats,
     extracted: &super::types::SpriteSnapshot,
     views: &[SpriteView],
-    mut placement: impl FnMut(RenderViewId, Entity, ViewMapping2d) -> Option<ParallaxPlacement>,
+    placements: &mut HashMap<(RenderViewId, Entity), Option<ParallaxPlacement>>,
+    has_parallax: bool,
+    mut resolve: impl FnMut(Entity, ViewMapping2d) -> Option<ParallaxPlacement>,
 ) {
+    let mut placement = |view, entity, mapping| {
+        if !has_parallax {
+            return None;
+        }
+        *placements
+            .entry((view, entity))
+            .or_insert_with(|| resolve(entity, mapping))
+    };
     queued.clear();
     queued.surfaces = extracted.surfaces.clone();
     queued.tilemap_surfaces = extracted.tilemap_surfaces.clone();
@@ -472,7 +484,7 @@ pub(super) fn finish_batches(
     if Arc::get_mut(&mut batches.batches).is_none() {
         batches.batches = Arc::new(Vec::with_capacity(batches.len()));
     }
-    let output = Arc::get_mut(&mut batches.batches).unwrap();
+    let output = Arc::make_mut(&mut batches.batches);
     fill_batches_with_usage(items, output, &mut usage.instances);
     usage.batches.trim_vec(output);
     #[cfg(feature = "wgpu")]
@@ -635,14 +647,9 @@ impl SpriteBatches {
             &mut SpriteRenderStats::default(),
             snapshot,
             &views,
-            |view, entity, mapping| {
-                if !scene.has_parallax() {
-                    return None;
-                }
-                *placements
-                    .entry((view, entity))
-                    .or_insert_with(|| scene.placement(entity, mapping))
-            },
+            &mut placements,
+            scene.has_parallax(),
+            |entity, mapping| scene.placement(entity, mapping),
         );
         let mut batches = Self::default();
         finish_batches(&mut queued, &mut batches, &mut BatchUsage::default());
@@ -755,7 +762,15 @@ fn tile_projection_margin_quad(
 }
 
 fn clip_quad_may_intersect(instance: &SpriteInstance, projection_margin: Vec2) -> bool {
+    // Reject invalid inputs, but keep finite geometry whose conservative bounds overflow.
+    if !instance.center.is_finite() || !instance.x_axis.is_finite() || !instance.y_axis.is_finite()
+    {
+        return false;
+    }
     if let Some(end) = instance.trail_end {
+        if !end.center.is_finite() || !end.offset.is_finite() {
+            return false;
+        }
         let start_radius = instance.x_axis.abs();
         let end_radius = end.offset.abs();
         let magnitude = (instance.center.abs() + start_radius).max(end.center.abs() + end_radius);

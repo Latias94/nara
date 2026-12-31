@@ -34,6 +34,7 @@ mod aseprite;
 mod aseprite_binary;
 #[cfg(feature = "delivery")]
 pub(crate) mod cook;
+mod ids;
 mod ldtk;
 mod ldtk_external;
 mod semantic;
@@ -42,6 +43,8 @@ mod tile_scene;
 mod tiled;
 #[cfg(feature = "2d")]
 mod tmx;
+#[cfg(feature = "2d")]
+mod zlib;
 pub use aseprite::*;
 #[cfg(feature = "2d")]
 pub use aseprite_binary::*;
@@ -54,11 +57,23 @@ pub use tiled::*;
 #[cfg(feature = "2d")]
 pub use tmx::*;
 
+// Keep the same portable path budget for TSX, external LDtk levels and image references.
+const MAX_REFERENCE_BYTES: usize = 4096;
+
 /// Resolve an atlas reference relative to its source without leaving the asset root.
 pub fn resolve_image_path(entry: &str, image: &str) -> Result<nara_asset::AssetSourcePath, String> {
     use nara_asset::AssetSourcePath;
     use nara_core::vfs::VfsPath;
+    if entry.len() > MAX_REFERENCE_BYTES || image.len() > MAX_REFERENCE_BYTES {
+        return Err("2D dependency path exceeds byte limit".into());
+    }
     let invalid = || format!("invalid or out-of-root image path '{image}'");
+    if !entry.is_empty() {
+        VfsPath::new(entry).map_err(|_| invalid())?;
+    }
+    if matches!(image.rsplit('/').next(), Some("" | "." | "..")) {
+        return Err(invalid());
+    }
     let parent = entry.rsplit_once('/').map_or("", |(parent, _)| parent);
     let mut parts: Vec<_> = parent.split_terminator('/').collect();
     for part in image.split('/') {
@@ -73,7 +88,11 @@ pub fn resolve_image_path(entry: &str, image: &str) -> Result<nara_asset::AssetS
             }
         }
     }
-    AssetSourcePath::new(parts.join("/")).map_err(|_| invalid())
+    let resolved = parts.join("/");
+    if resolved.len() > MAX_REFERENCE_BYTES {
+        return Err(invalid());
+    }
+    AssetSourcePath::new(resolved).map_err(|_| invalid())
 }
 
 impl ImportedTiledMap {
@@ -174,6 +193,42 @@ pub enum Import2dError {
 
 use Import2dError::Invalid;
 
+// One budget covers the root and every external level, including ignored fields.
+struct JsonBudget {
+    bytes: usize,
+    elements: usize,
+}
+
+impl JsonBudget {
+    fn map() -> Self {
+        Self {
+            bytes: MAX_SOURCE_BYTES,
+            elements: MAX_ELEMENTS,
+        }
+    }
+
+    fn parse<'de, T: Deserialize<'de>>(&mut self, bytes: &'de [u8]) -> Result<T, Import2dError> {
+        self.check(bytes)?;
+        Ok(serde_json::from_slice(bytes)?)
+    }
+
+    fn check(&mut self, bytes: &[u8]) -> Result<(), Import2dError> {
+        self.bytes = self
+            .bytes
+            .checked_sub(bytes.len())
+            .ok_or(Import2dError::SourceTooLarge)?;
+        let mut parser = serde_json::Deserializer::from_slice(bytes);
+        Budget {
+            remaining: &mut self.elements,
+            limit: MAX_CELLS,
+            depth: 0,
+        }
+        .deserialize(&mut parser)?;
+        parser.end()?;
+        Ok(())
+    }
+}
+
 // Count the complete tree (including ignored fields and arbitrary entity values) before
 // allocating collections. This also bounds many individually small nested arrays.
 struct Budget<'a> {
@@ -263,26 +318,15 @@ impl<'de> Visitor<'de> for Budget<'_> {
 }
 
 fn parse<'de, T: Deserialize<'de>>(bytes: &'de [u8]) -> Result<T, Import2dError> {
-    parse_bounded(bytes, MAX_SOURCE_BYTES, MAX_ELEMENTS)
+    JsonBudget::map().parse(bytes)
 }
-fn parse_bounded<'de, T: Deserialize<'de>>(
-    bytes: &'de [u8],
-    limit: usize,
-    mut remaining: usize,
-) -> Result<T, Import2dError> {
-    if bytes.len() > limit {
-        return Err(Import2dError::SourceTooLarge);
-    }
 
-    let mut parser = serde_json::Deserializer::from_slice(bytes);
-    Budget {
-        remaining: &mut remaining,
-        limit: MAX_CELLS,
-        depth: 0,
-    }
-    .deserialize(&mut parser)?;
-    parser.end()?;
-    Ok(serde_json::from_slice(bytes)?)
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_opacity() -> f32 {
+    1.0
 }
 
 fn dimensions(w: u32, h: u32) -> Result<(), Import2dError> {
@@ -383,6 +427,16 @@ pub struct TilesetGrid {
 }
 
 impl TilesetGrid {
+    #[cfg(feature = "2d")]
+    fn charge_definitions(&self, remaining: &mut usize) -> Result<(), nara_asset::ImportError> {
+        *remaining = remaining
+            .checked_sub(self.tile_count as usize)
+            .ok_or_else(|| {
+                nara_asset::ImportError::adapter("map exceeds tile definition budget")
+            })?;
+        Ok(())
+    }
+
     fn layout(&self) -> Result<TileAtlasLayout, Import2dError> {
         let [w, h] = self.tile_size;
         dimensions(w, h)?;
@@ -522,3 +576,63 @@ impl SourceProducts {
 #[cfg(test)]
 #[path = "../tests/unit/import_2d.rs"]
 mod tests;
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+
+    #[test]
+    fn file_references_require_a_portable_entry_and_a_file_name() {
+        let entry = "maps/sub/map.tmj";
+        assert_eq!(
+            resolve_image_path(entry, ".././art/sheet.png")
+                .unwrap()
+                .as_str(),
+            "maps/art/sheet.png"
+        );
+        for path in [
+            ".",
+            "..",
+            "tiles/.",
+            "tiles/..",
+            "../art/",
+            "aux.png",
+            "../../../x",
+        ] {
+            assert!(resolve_image_path(entry, path).is_err(), "{path}");
+        }
+        assert!(resolve_image_path("con/map.tmj", "a.png").is_err());
+        let file = "x".repeat(MAX_REFERENCE_BYTES);
+        assert!(resolve_image_path("", &file).is_ok());
+        assert!(resolve_image_path(entry, &file).is_err());
+        assert!(resolve_image_path("", &format!("{file}x")).is_err());
+    }
+
+    #[test]
+    fn external_level_directory_does_not_reach_the_reader() {
+        let input =
+            br#"{"defs":{"tilesets":[]},"levels":[{"iid":"a","externalRelPath":"levels/."}]}"#;
+        assert!(matches!(
+            import_ldtk_project_with_externals(input, &mut |_| panic!(
+                "unexpected dependency read"
+            )),
+            Err(Invalid("invalid LDtk external path"))
+        ));
+    }
+
+    #[test]
+    fn ignored_json_values_count_across_documents() {
+        let mut budget = JsonBudget {
+            bytes: 100,
+            elements: 4,
+        };
+        budget
+            .parse::<serde_json::Value>(br#"{"ignored":[1]}"#)
+            .unwrap();
+        assert_eq!(budget.elements, 1);
+        assert!(matches!(
+            budget.parse::<serde_json::Value>(b"[1]"),
+            Err(Import2dError::Json(_))
+        ));
+    }
+}

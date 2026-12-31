@@ -333,10 +333,17 @@ impl BackgroundOpManager {
     /// Waits up to `timeout` for all spawned background workers to exit and joins finished handles.
     /// Returns `true` when every worker exited cleanly before the deadline.
     pub fn wait_all(&self, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
+        let deadline = Instant::now().checked_add(timeout);
         let (all_exited, handles) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             while state.active_workers > 0 || state.pending_spawns > 0 {
+                let Some(deadline) = deadline else {
+                    state = self
+                        .worker_done
+                        .wait(state)
+                        .unwrap_or_else(|e| e.into_inner());
+                    continue;
+                };
                 let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                     break;
                 };
@@ -358,8 +365,10 @@ impl BackgroundOpManager {
         let mut clean = all_exited;
         let mut remaining_handles = handles.into_iter();
         while let Some(handle) = remaining_handles.next() {
-            while !handle.is_finished() {
-                let remaining = deadline.saturating_duration_since(Instant::now());
+            while let Some(end) = deadline
+                && !handle.is_finished()
+            {
+                let remaining = end.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     state.handles.push(handle);
@@ -427,8 +436,9 @@ impl BackgroundOpManager {
         revision: String,
         from_op: bool,
     ) -> Option<(String, StoredReport)> {
-        let encoded = serde_json::to_vec(value).ok()?;
-        if encoded.len() > MAX_SINGLE_REPORT_BYTES {
+        let encoded =
+            crate::bounded_json::BoundedJson::encode(value, MAX_SINGLE_REPORT_BYTES).ok()?;
+        if !encoded.fits() {
             return None;
         }
         let id_num = self.seq.fetch_add(1, Ordering::Relaxed);
@@ -437,8 +447,8 @@ impl BackgroundOpManager {
             report_id,
             StoredReport {
                 revision,
-                total_bytes: encoded.len(),
-                payload: encoded.into(),
+                total_bytes: encoded.total_bytes,
+                payload: encoded.bytes.into(),
                 from_op,
             },
         ))
@@ -576,6 +586,13 @@ fn now_epoch_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maximum_timeout_joins_workers_without_overflow() {
+        let ops = BackgroundOpManager::new();
+        ops.spawn("short", |_| Ok(Value::Null));
+        assert!(ops.wait_all(Duration::MAX));
+    }
 
     #[test]
     fn cancelled_worker_survives_history_pressure_and_publishes_a_consistent_report() {

@@ -1152,3 +1152,45 @@ fn eof_drains_accepted_foreground_game_rpc() {
     assert_eq!(reply["result"]["isError"], false, "{reply}");
     assert!(session.managed.active().is_some());
 }
+
+#[test]
+fn idle_dispatch_retires_previous_game_after_background_restart() {
+    let old = tempfile::tempdir().unwrap();
+    let new = tempfile::tempdir().unwrap();
+    let options = McpOptions {
+        trusted: true,
+        editor_ipc: false,
+    };
+    let mut session = managed(old.path(), &options);
+    let mut replacement = managed(new.path(), &options);
+    let game = replacement.managed.take_active().unwrap();
+    let (tx, candidate) = mpsc::sync_channel(1);
+    let (start, ready) = mpsc::channel();
+    let op = session.ops.spawn("restart", move |_| {
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        tx.send(*game).unwrap();
+        Ok(json!({}))
+    });
+    session.managed.generation = Generation::Starting {
+        op_id: op.op_id,
+        candidate,
+        previous: session.managed.take_active(),
+        cancelled: false,
+    };
+    let (stdin, rx) = mpsc::sync_channel(1);
+    let (reply, _out) = mpsc::sync_channel(1);
+    thread::scope(|scope| {
+        let dispatch = scope.spawn(|| session.dispatch(rx, &reply, &mut None, &mut None));
+        start.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !old.path().join("stopped").exists() && Instant::now() < deadline {
+            thread::park_timeout(Duration::from_millis(5));
+        }
+        let retired = old.path().join("stopped").exists();
+        drop(stdin);
+        dispatch.join().unwrap().unwrap();
+        assert!(retired);
+    });
+    assert!(session.managed.active().is_some());
+    assert!(!new.path().join("stopped").exists());
+}

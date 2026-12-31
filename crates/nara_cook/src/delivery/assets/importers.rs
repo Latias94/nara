@@ -18,7 +18,6 @@ use nara_asset::{
 use nara_audio::{register_audio_importer, register_audio_mix_importer};
 use nara_sprite_anim::MAX_SPRITE_ANIMATION_SOURCE_BYTES;
 
-use nara_asset::cooked::NpakEntryKind;
 use nara_render_data::Material2dData;
 use nara_scene::cooked::CookedScene;
 use nara_sprite_anim::SpriteAnimationSet;
@@ -148,7 +147,6 @@ pub(in crate::delivery) fn registry() -> Result<ImporterRegistry, ImportError> {
         nara_asset::GAMEPLAY_EXTENSIONS,
         "nara.gameplay.ngly.v1",
         nara_gameplay::MAX_GAMEPLAY_SOURCE_BYTES,
-        NpakEntryKind::Gameplay,
         |bytes, _| {
             let cooked =
                 nara_gameplay::cook::compile_ron(utf8(bytes)?).map_err(ImportError::adapter)?;
@@ -164,7 +162,6 @@ pub(in crate::delivery) fn registry() -> Result<ImporterRegistry, ImportError> {
         BAKED_SCENE_EXTENSIONS,
         crate::baked_scene::BAKED_SCENE_IMPORT_VERSION,
         MAX_NPAK_ENTRY_BYTES,
-        NpakEntryKind::Scene,
         |bytes, _| {
             CookedScene::parse(bytes).map_err(ImportError::adapter)?;
             Ok((bytes.to_vec(), Vec::new()))
@@ -177,7 +174,6 @@ pub(in crate::delivery) fn registry() -> Result<ImporterRegistry, ImportError> {
         MATERIAL_2D_EXTENSIONS,
         "nara.material-2d.nsmt.v1",
         64 * 1024,
-        NpakEntryKind::Material2d,
         |bytes, _| {
             let material = Material2dData::from_ron(utf8(bytes)?).map_err(ImportError::adapter)?;
             Ok((material.encode_descriptor(), Vec::new()))
@@ -217,7 +213,6 @@ pub(in crate::delivery) fn registry() -> Result<ImporterRegistry, ImportError> {
         FONT_EXTENSIONS,
         "nara.font.sfnt.v1",
         nara_asset_formats::font::MAX_FONT_CONTAINER_BYTES,
-        NpakEntryKind::Font,
         |bytes, _| {
             nara_asset_formats::font::FontContainer::validate_bytes(bytes)
                 .map_err(ImportError::adapter)?;
@@ -230,7 +225,6 @@ pub(in crate::delivery) fn registry() -> Result<ImporterRegistry, ImportError> {
         TILESET_EXTENSIONS,
         "nara.tileset.ntls.v1",
         MAX_TILESET_SOURCE_BYTES,
-        NpakEntryKind::TileSet,
         |bytes, _| {
             let tileset = TileSetAsset::from_ron(utf8(bytes)?).map_err(ImportError::adapter)?;
             Ok((
@@ -249,7 +243,6 @@ pub(in crate::delivery) fn registry() -> Result<ImporterRegistry, ImportError> {
         SPRITE_ANIMATION_EXTENSIONS,
         "nara.sprite-animation.nsan.v1",
         MAX_SPRITE_ANIMATION_SOURCE_BYTES,
-        NpakEntryKind::SpriteAnimation,
         |bytes, _| {
             let bytes = SpriteAnimationSet::from_ron(utf8(bytes)?)
                 .and_then(|asset| asset.encode_cooked())
@@ -263,7 +256,6 @@ pub(in crate::delivery) fn registry() -> Result<ImporterRegistry, ImportError> {
         PROPERTY_ANIMATION_EXTENSIONS,
         "nara.property-animation.npan.v1",
         MAX_PROPERTY_ANIMATION_SOURCE_BYTES,
-        NpakEntryKind::PropertyAnimation,
         |bytes, _| {
             let bytes = PropertyAnimationClip::from_ron(utf8(bytes)?)
                 .and_then(|asset| asset.encode_cooked())
@@ -277,7 +269,6 @@ pub(in crate::delivery) fn registry() -> Result<ImporterRegistry, ImportError> {
         ANIMATION_GRAPH_EXTENSIONS,
         "nara.animation-graph.nagr.v1",
         MAX_ANIMATION_GRAPH_SOURCE_BYTES,
-        NpakEntryKind::AnimationGraph,
         |bytes, _| {
             let graph = AnimationGraphSource::from_ron(utf8(bytes)?)
                 .and_then(AnimationGraphSource::cook)
@@ -294,18 +285,19 @@ pub(in crate::delivery) fn registry() -> Result<ImporterRegistry, ImportError> {
     Ok(importers)
 }
 
+type Convert =
+    fn(&[u8], &ImportContext<'_>) -> Result<(Vec<u8>, Vec<AssetProductRef>), ImportError>;
+
 fn register(
     registry: &mut ImporterRegistry,
     id: &'static str,
     extensions: &'static [&'static str],
     version: &'static str,
     limit: usize,
-    kind: NpakEntryKind,
-    convert: impl Fn(&[u8], &ImportContext<'_>) -> Result<(Vec<u8>, Vec<AssetProductRef>), ImportError>
-    + Send
-    + Sync
-    + 'static,
+    convert: Convert,
 ) -> Result<(), ImportError> {
+    let kind = nara_asset::authoring_importer_primary_kind(id)
+        .ok_or_else(|| ImportError::UnknownImporter(id.to_owned()))?;
     registry.register_limited_path_independent_adapter_with_extensions(
         id,
         version,
