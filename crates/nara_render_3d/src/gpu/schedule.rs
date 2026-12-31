@@ -79,6 +79,15 @@ pub(super) use features::{
     SharedPlan, StageNeeds, feature_active, feature_stage, raster_feature_active,
 };
 
+/// Private depth cleared and discarded within each physical pass.
+pub(super) fn scratch_depth(
+    extent: Extent2d,
+    transient_saves_memory: bool,
+) -> PooledTextureDescriptor {
+    depth_descriptor(extent, MsaaSamples::Off, false)
+        .with_transient_attachment(transient_saves_memory)
+}
+
 pub(super) fn plan_pre_visibility(
     graph: &mut SubmissionGraph<'_>,
     features: &[Box<dyn RenderFeature3d>],

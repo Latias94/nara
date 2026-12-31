@@ -244,6 +244,44 @@ fn memoryless_opaque_requires_a_single_clear_and_final_resolve() {
 }
 
 #[test]
+fn inline_opaque_resolve_discards_samples_with_features_and_ssr() {
+    for (after_opaque, reflectance) in [(true, false), (false, true), (true, true)] {
+        for (saves, seed_prior) in [(false, false), (true, false), (true, true)] {
+            let plan = ChainInputs {
+                samples: MsaaSamples::X4,
+                transient_saves_memory: saves,
+                seed_prior,
+                steps: RasterSteps {
+                    after_opaque,
+                    reflectance,
+                    ..Default::default()
+                },
+                ..inputs()
+            }
+            .plan();
+            let color = plan.color;
+            assert_eq!(plan.mrt, crate::gpu::pipeline::OpaqueMrt::COLOR);
+            assert_eq!(color.opaque_resolves_final, !reflectance);
+            assert_eq!(color.snapshot.is_some(), reflectance);
+            if let Some(snapshot) = color.snapshot {
+                assert_eq!(snapshot.sample_count, 1);
+                assert!(snapshot.usage.contains(Usage::TEXTURE_BINDING));
+                assert!(!snapshot.usage.contains(Usage::TRANSIENT_ATTACHMENT));
+            }
+            assert!(!color.apply_ssr_delta);
+            assert_eq!(plan.opaque_resolve_store(), wgpu::StoreOp::Discard);
+            let memoryless = saves && !seed_prior;
+            let mut usage = Usage::RENDER_ATTACHMENT;
+            usage.set(Usage::TRANSIENT_ATTACHMENT, memoryless);
+            usage.set(Usage::TEXTURE_BINDING, reflectance && !memoryless);
+            assert_eq!(color.raster.usage, usage);
+            let info = inspect_resolve(color.raster, color.opaque_intent());
+            assert_eq!(info.attachment_eligible_for_memoryless, memoryless);
+        }
+    }
+}
+
+#[test]
 fn memoryless_excludes_continuations_and_feature_passes() {
     let base = RasterSteps::default();
     for steps in [
@@ -261,6 +299,7 @@ fn memoryless_excludes_continuations_and_feature_passes() {
         },
         RasterSteps {
             after_opaque: true,
+            needs_decals: true,
             ..base
         },
         RasterSteps {
@@ -285,6 +324,7 @@ fn memoryless_excludes_continuations_and_feature_passes() {
         },
         RasterSteps {
             reflectance: true,
+            sorted: true,
             ..base
         },
         RasterSteps {
@@ -309,9 +349,6 @@ fn memoryless_excludes_continuations_and_feature_passes() {
             "{steps:?}"
         );
         assert!(!color.opaque_intent().discard, "{steps:?}");
-        if steps.after_opaque {
-            assert!(color.opaque_resolves_final);
-        }
     }
     let single = ChainInputs {
         transient_saves_memory: true,
@@ -473,6 +510,51 @@ fn isolated_layers_start_transparent_and_shared_loads_seed_once() {
                 .count(),
             usize::from(expected)
         );
+    }
+}
+
+#[test]
+fn depth_store_preserves_live_writes_and_intermediate_fused_and_glass_passes() {
+    use raster::{color_depth_store, physical_depth_store};
+    use wgpu::StoreOp::{Discard, Store};
+    let plan = ChainInputs {
+        fuse_surfaces: true,
+        steps: RasterSteps {
+            shading_normals: true,
+            after_opaque: true,
+            sorted: true,
+            transmission_depth: true,
+            ..Default::default()
+        },
+        ..inputs()
+    }
+    .plan();
+    let split = plan.mrt != crate::gpu::pipeline::OpaqueMrt::COLOR && plan.steps.after_opaque;
+    assert!(split);
+    for live in [false, true] {
+        let mut graph = CpuGraph::new();
+        let depth = graph.transient("depth", plan.depth.raster);
+        graph.add_pass(PassId("depth"), DEPTH, &[], &[depth], &[]);
+        let next = graph.next_version(depth);
+        graph.add_pass(PassId("opaque"), OPAQUE, &[depth], &[next], &[]);
+        if live {
+            graph.add_pass(PassId("reader"), TRANSPARENT, &[next], &[], &[]);
+        }
+        let discardable = graph.compile().unwrap().write_is_discardable(next);
+        assert_eq!(discardable, !live);
+        let expected = if live { Store } else { Discard };
+        assert_eq!(color_depth_store(false, discardable), Store);
+        let store = color_depth_store(true, discardable);
+        assert_eq!(store, expected);
+        assert_eq!(physical_depth_store(store, !split), Store);
+        assert_eq!(physical_depth_store(store, true), expected);
+        for (last, vfx) in [(false, false), (true, true), (true, false)] {
+            let finished = plan.glass_finishes_sorted(last, vfx);
+            assert_eq!(
+                physical_depth_store(store, finished),
+                if last && !vfx { expected } else { Store }
+            );
+        }
     }
 }
 

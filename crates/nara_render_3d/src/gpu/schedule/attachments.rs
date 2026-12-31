@@ -355,9 +355,10 @@ pub(super) fn outline_scratch(
     first: bool,
     transient_saves_memory: bool,
 ) -> (PooledTextureDescriptor, AttachmentIntent) {
-    let mut desc = multisampled_color_descriptor(extent, OUTLINE_FORMAT, 4);
-    let intent = if first && transient_saves_memory {
-        desc.usage |= wgpu::TextureUsages::TRANSIENT_ATTACHMENT;
+    let memoryless = first && transient_saves_memory;
+    let desc = multisampled_color_descriptor(extent, OUTLINE_FORMAT, 4)
+        .with_transient_attachment(memoryless);
+    let intent = if memoryless {
         AttachmentIntent::single_clear_discard(AttachmentRole::Mask)
     } else {
         chains::attachment_intent(AttachmentRole::Mask, !first)

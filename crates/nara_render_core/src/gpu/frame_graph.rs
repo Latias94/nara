@@ -323,7 +323,7 @@ impl FrameDeclaration {
             append_overlay_scratch(
                 &mut graph,
                 &mut writes,
-                &pass.scratch_textures(world, packet, target_extent, target_format),
+                &pass.scratch_textures(gpu, world, packet, target_extent, target_format),
             );
             last = Some(graph.add_pass(
                 id,

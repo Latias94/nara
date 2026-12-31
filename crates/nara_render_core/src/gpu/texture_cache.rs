@@ -83,6 +83,13 @@ impl PooledTextureDescriptor {
         }
     }
 
+    /// Opt a single-pass clear/discard attachment into transient storage when supported.
+    #[must_use]
+    pub fn with_transient_attachment(mut self, transient_saves_memory: bool) -> Self {
+        self.usage = self.transient_attachment_usage(transient_saves_memory);
+        self
+    }
+
     pub(super) fn image_output(image: crate::RenderImagePacket) -> Self {
         Self::target(image.extent(), super::WgpuImageOutput::format_for(image))
     }

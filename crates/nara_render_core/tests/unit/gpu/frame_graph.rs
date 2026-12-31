@@ -598,7 +598,7 @@ fn inactive_view_overlays_request_no_depth_and_emit_no_nodes() {
             unreachable!()
         }
     }
-    struct Overlay(bool);
+    struct Overlay(bool, wgpu::Device);
     impl RenderPass for Overlay {
         fn is_active_for_view(
             &self,
@@ -607,6 +607,18 @@ fn inactive_view_overlays_request_no_depth_and_emit_no_nodes() {
             _: &crate::ExtractedView,
         ) -> bool {
             self.0
+        }
+        fn scratch_textures(
+            &self,
+            gpu: &GpuContext,
+            _: &World,
+            _: &RenderFramePacket,
+            extent: Extent2d,
+            format: wgpu::TextureFormat,
+        ) -> Vec<PooledTextureDescriptor> {
+            assert!(self.0);
+            assert_eq!(gpu.device(), &self.1);
+            vec![PooledTextureDescriptor::target(extent, format)]
         }
         fn execute(&mut self, _: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
             unreachable!()
@@ -649,7 +661,15 @@ fn inactive_view_overlays_request_no_depth_and_emit_no_nodes() {
             .unwrap();
         let id = PassId("test.overlay");
         passes
-            .register_view_overlay(crate::ViewDimension::ThreeD, id, Overlay(active))
+            .register_view_overlay(
+                crate::ViewDimension::ThreeD,
+                id,
+                Overlay(active, gpu.device().clone()),
+            )
+            .unwrap();
+        let screen = PassId("test.screen");
+        passes
+            .register_overlay(screen, Overlay(true, gpu.device().clone()))
             .unwrap();
         let requirements = FrameRequirements::inspect(&world, &frame, &gpu, &passes);
         let plan = FrameDeclaration::new(
@@ -664,7 +684,16 @@ fn inactive_view_overlays_request_no_depth_and_emit_no_nodes() {
         .unwrap()
         .compile()
         .unwrap();
+        assert!(plan.pass_ids.contains(&screen));
         assert_eq!(plan.pass_ids.contains(&id), active);
+        for pass in plan
+            .inspection
+            .passes
+            .iter()
+            .filter(|pass| pass.name == screen.0 || pass.name == id.0)
+        {
+            assert_eq!(pass.writes.len(), 2);
+        }
         assert!(!plan.inspection.culled_passes.contains(&id));
     }
 }

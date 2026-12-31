@@ -519,6 +519,74 @@ fn budget_and_reset_retire_evicted_textures_and_update_residency() {
 }
 
 #[test]
+fn transient_opt_in_respects_descriptor_and_adapter_constraints() {
+    let attachment = PooledTextureDescriptor {
+        usage: TextureUsages::RENDER_ATTACHMENT,
+        ..target()
+    };
+    let transient = attachment.with_transient_attachment(true);
+    assert_eq!(
+        transient.usage,
+        attachment.usage | TextureUsages::TRANSIENT_ATTACHMENT
+    );
+    assert_eq!(transient.with_transient_attachment(false), attachment);
+    assert_eq!(target().with_transient_attachment(true), target());
+    let layered = PooledTextureDescriptor {
+        size: wgpu::Extent3d {
+            depth_or_array_layers: 2,
+            ..attachment.size
+        },
+        ..attachment
+    };
+    assert_eq!(layered.with_transient_attachment(true), layered);
+}
+
+#[cfg(all(debug_assertions, panic = "unwind", not(target_family = "wasm")))]
+#[test]
+fn noop_transient_attachments_reject_invalid_ops_before_encoding() {
+    use crate::gpu::{color_attachment, depth_attachment};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use wgpu::{
+        LoadOp::{Clear, Load},
+        StoreOp::{Discard, Store},
+    };
+    let (device, _) = wgpu::Device::noop(&Default::default());
+    let view = |format, sample_count, transient| {
+        let desc = PooledTextureDescriptor {
+            format,
+            sample_count,
+            usage: TextureUsages::RENDER_ATTACHMENT,
+            ..target()
+        }
+        .with_transient_attachment(transient);
+        device
+            .create_texture(&desc.allocation())
+            .create_view(&Default::default())
+    };
+    let color = view(TextureFormat::Rgba8Unorm, 4, true);
+    let resolved = view(TextureFormat::Rgba8Unorm, 1, false);
+    let invalid_target = view(TextureFormat::Rgba8Unorm, 1, true);
+    let clear = Clear(wgpu::Color::BLACK);
+    let resolve = Some((&resolved, Discard));
+    color_attachment(&color, clear, resolve).unwrap();
+    color_attachment(&resolved, Load, None).unwrap();
+    for (load, target) in [
+        (Load, resolve),
+        (clear, Some((&resolved, Store))),
+        (clear, None),
+        (clear, Some((&invalid_target, Discard))),
+    ] {
+        assert!(catch_unwind(AssertUnwindSafe(|| color_attachment(&color, load, target))).is_err());
+    }
+    let depth = view(TextureFormat::Depth32Float, 1, true);
+    let clear = Some(Clear(0.0));
+    depth_attachment(&depth, clear, Discard);
+    for (load, store) in [(None, Discard), (Some(Load), Discard), (clear, Store)] {
+        assert!(catch_unwind(AssertUnwindSafe(|| depth_attachment(&depth, load, store))).is_err());
+    }
+}
+
+#[test]
 fn transient_allocation_is_free_only_on_memory_saving_adapters() {
     let mut descriptor = wgpu::TextureDescriptor {
         label: None,

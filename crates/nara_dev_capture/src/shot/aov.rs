@@ -4,8 +4,8 @@ use nara_dev_protocol::visual_verification::{Aov, CaptureSettings, VisualProbe};
 use nara_ecs::World;
 use nara_render_3d::Render3dShared;
 use nara_render_core::gpu::{
-    GraphPass, GraphTexture, PooledTextureDescriptor, PostProcessPass, PostProcessViewScope,
-    RenderPassContext, WgpuRenderError, begin_color_pass, wgpu,
+    GpuContext, GraphPass, GraphTexture, PooledTextureDescriptor, PostProcessPass,
+    PostProcessViewScope, RenderPassContext, WgpuRenderError, begin_color_pass, wgpu,
 };
 use nara_render_core::{
     Extent2d, RenderFramePacket, RenderFrameTarget, ViewDimension, graph::PassId,
@@ -95,12 +95,12 @@ impl PostProcessPass for CapturePass {
         &self.labels
     }
 
-    fn plan(
+    fn plan_with_gpu(
         &self,
         _world: &World,
         frame: &RenderFramePacket,
         extent: Extent2d,
-        _device: &wgpu::Device,
+        gpu: &GpuContext,
     ) -> Result<Option<Vec<PooledTextureDescriptor>>, WgpuRenderError> {
         if !frame
             .views()
@@ -119,10 +119,13 @@ impl PostProcessPass for CapturePass {
         }
         if self.som.is_some() {
             scratch.push(descriptor(wgpu::TextureFormat::R32Uint));
-            scratch.push(PooledTextureDescriptor {
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                ..descriptor(wgpu::TextureFormat::Depth32Float)
-            });
+            scratch.push(
+                PooledTextureDescriptor {
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    ..descriptor(wgpu::TextureFormat::Depth32Float)
+                }
+                .with_transient_attachment(gpu.transient_saves_memory()),
+            );
         }
         Ok(Some(scratch))
     }

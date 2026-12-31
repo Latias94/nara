@@ -58,6 +58,15 @@ impl DeviceData {
             record.plan.steps.after_opaque,
             record.plan.mrt,
         )?;
+        debug_assert_eq!(
+            attachments
+                .color
+                .view
+                .texture()
+                .usage()
+                .contains(wgpu::TextureUsages::TRANSIENT_ATTACHMENT),
+            graph.attachment_eligible_for_memoryless(texture::COLOR),
+        );
         attachments.resolve_store = record.plan.opaque_resolve_store();
         let viewport_clear = match record.view.load {
             ViewLoadOp::ClearViewport(color) if record.plan.mrt.count() > 1 => {
@@ -250,6 +259,7 @@ impl DeviceData {
                 resolve: None,
                 depth: graph.read(texture::DEPTH)?.target.view,
                 depth_write: false,
+                depth_store: wgpu::StoreOp::Store,
                 resolve_store: wgpu::StoreOp::Store,
                 load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
             }
@@ -428,7 +438,9 @@ impl DeviceData {
         )?;
         let glass_surfaces = attachments.surfaces;
         attachments.surfaces = Default::default();
+        let glass_depth_store = attachments.depth_store;
         attachments.depth_write = false;
+        attachments.depth_store = wgpu::StoreOp::Store;
         let snapshot = opaque_scene_color(graph, record.batches.uses_scene_color)?;
         let mut batches = record.batches.sorted_transparent();
         let ordered = &mut scratch.ordered;
@@ -578,6 +590,10 @@ impl DeviceData {
                     record,
                     ColorAttachments {
                         depth_write,
+                        depth_store: physical_depth_store(
+                            glass_depth_store,
+                            depth_write && finished,
+                        ),
                         surfaces: if depth_write {
                             glass_surfaces
                         } else {
@@ -725,7 +741,14 @@ impl DeviceData {
                 )),
             )
         } else {
-            attachments.begin(context, label)
+            let first = ColorAttachments {
+                depth_store: physical_depth_store(
+                    attachments.depth_store,
+                    !(fused && features.is_some()),
+                ),
+                ..attachments
+            };
+            first.begin(context, label)
         };
         set_viewport(&mut pass, record.view.viewport);
         let mut draws = 0;
@@ -820,6 +843,14 @@ impl DeviceData {
         }
         if let Some((features, view, graph, metadata)) = features {
             if fused {
+                debug_assert!(
+                    !attachments
+                        .color
+                        .view
+                        .texture()
+                        .usage()
+                        .contains(wgpu::TextureUsages::TRANSIENT_ATTACHMENT)
+                );
                 drop(pass);
                 attachments.load = wgpu::LoadOp::Load;
                 pass = attachments
@@ -1109,6 +1140,23 @@ pub(super) fn resolve_store(preserve: bool) -> wgpu::StoreOp {
     }
 }
 
+pub(super) fn color_depth_store(depth_write: bool, discardable: bool) -> wgpu::StoreOp {
+    if depth_write && discardable {
+        wgpu::StoreOp::Discard
+    } else {
+        wgpu::StoreOp::Store
+    }
+}
+
+// Graph liveness applies only after the last physical pass in the step.
+pub(super) fn physical_depth_store(step_store: wgpu::StoreOp, final_pass: bool) -> wgpu::StoreOp {
+    if final_pass {
+        step_store
+    } else {
+        wgpu::StoreOp::Store
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ColorAttachments<'a> {
     surfaces: SurfaceAttachments<'a>,
@@ -1116,6 +1164,7 @@ struct ColorAttachments<'a> {
     resolve: Option<&'a wgpu::TextureView>,
     depth: &'a wgpu::TextureView,
     depth_write: bool,
+    depth_store: wgpu::StoreOp,
     resolve_store: wgpu::StoreOp,
     load: wgpu::LoadOp<wgpu::Color>,
 }
@@ -1158,6 +1207,7 @@ impl<'a> ColorAttachments<'a> {
             .target
             .view,
             depth_write,
+            depth_store: color_depth_store(depth_write, graph.write_is_discardable(texture::DEPTH)),
             resolve_store: wgpu::StoreOp::Discard,
             load,
         })
@@ -1199,7 +1249,7 @@ impl<'a> ColorAttachments<'a> {
             Some(depth_attachment(
                 self.depth,
                 self.depth_write.then_some(wgpu::LoadOp::Load),
-                wgpu::StoreOp::Store,
+                self.depth_store,
             )),
         )
     }

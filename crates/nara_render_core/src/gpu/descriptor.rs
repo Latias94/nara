@@ -241,14 +241,36 @@ pub fn color_attachment<'a>(
     load: wgpu::LoadOp<wgpu::Color>,
     resolve: Option<(&'a wgpu::TextureView, wgpu::StoreOp)>,
 ) -> Option<wgpu::RenderPassColorAttachment<'a>> {
+    let resolve_target = resolve.map(|(target, _)| target);
+    let store = resolve.map_or(wgpu::StoreOp::Store, |(_, store)| store);
+    #[cfg(debug_assertions)]
+    if view
+        .texture()
+        .usage()
+        .contains(wgpu::TextureUsages::TRANSIENT_ATTACHMENT)
+    {
+        debug_assert!(
+            !matches!(load, wgpu::LoadOp::Load),
+            "transient color cannot load"
+        );
+        debug_assert_eq!(
+            store,
+            wgpu::StoreOp::Discard,
+            "transient color must discard"
+        );
+    }
+    debug_assert!(
+        resolve_target.is_none_or(|target| !target
+            .texture()
+            .usage()
+            .contains(wgpu::TextureUsages::TRANSIENT_ATTACHMENT)),
+        "resolve target cannot be transient"
+    );
     Some(wgpu::RenderPassColorAttachment {
         view,
         depth_slice: None,
-        resolve_target: resolve.map(|(target, _)| target),
-        ops: wgpu::Operations {
-            load,
-            store: resolve.map_or(wgpu::StoreOp::Store, |(_, store)| store),
-        },
+        resolve_target,
+        ops: wgpu::Operations { load, store },
     })
 }
 
@@ -258,6 +280,23 @@ pub fn depth_attachment(
     load: Option<wgpu::LoadOp<f32>>,
     store: wgpu::StoreOp,
 ) -> wgpu::RenderPassDepthStencilAttachment<'_> {
+    #[cfg(debug_assertions)]
+    if view
+        .texture()
+        .usage()
+        .contains(wgpu::TextureUsages::TRANSIENT_ATTACHMENT)
+    {
+        debug_assert!(load.is_some(), "transient depth cannot be read-only");
+        debug_assert!(
+            !matches!(load, Some(wgpu::LoadOp::Load)),
+            "transient depth cannot load"
+        );
+        debug_assert_eq!(
+            store,
+            wgpu::StoreOp::Discard,
+            "transient depth must discard"
+        );
+    }
     wgpu::RenderPassDepthStencilAttachment {
         view,
         depth_ops: load.map(|load| wgpu::Operations { load, store }),
