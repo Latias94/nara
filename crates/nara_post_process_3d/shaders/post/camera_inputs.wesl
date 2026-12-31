@@ -1,3 +1,7 @@
+import package::post::finite::{finite_vector, unit_interval};
+import package::post::sanitize::sanitize_post_color;
+import package::core::math::unit;
+
 struct CameraPost {
     projection: mat4x4f,
     inverse_projection: mat4x4f,
@@ -30,25 +34,38 @@ fn jittered_raster_pixel(pixel: vec2i, jitter: vec2f) -> vec2i {
 }
 
 fn scene_at(pixel: vec2i) -> vec4f {
-    return textureLoad(scene, clamp_pixel(pixel), 0);
+    return sanitize_post_color(textureLoad(scene, clamp_pixel(pixel), 0), 0.0);
 }
 
 fn scene_sample(pixel: vec2f) -> vec4f {
     let uv = pixel / vec2f(textureDimensions(scene));
-    return textureSampleLevel(scene, linear_sampler, clamp(uv, camera.bounds.xy, camera.bounds.zw), 0.0);
+    let color = textureSampleLevel(scene, linear_sampler, clamp(uv, camera.bounds.xy, camera.bounds.zw), 0.0);
+    return sanitize_post_color(color, 0.0);
 }
 
 fn depth_at(pixel: vec2i) -> f32 {
-    return textureLoad(depth, clamp_pixel(pixel), 0);
+    return unit_interval(textureLoad(depth, clamp_pixel(pixel), 0));
 }
 
 fn aux_at(pixel: vec2i) -> vec4f {
     return textureLoad(auxiliary, clamp_pixel(pixel), 0);
 }
 
+fn view_position(uv: vec2f, z: f32) -> vec3f {
+    let pos = camera.inverse_projection * vec4f(uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), z, 1.0);
+    if !finite_vector(pos) || !(pos.w > 0.0) { return vec3f(0.0); }
+    return pos.xyz / pos.w;
+}
+
+fn view_incident(origin: vec3f) -> vec3f {
+    let forward = vec3f(0.0, 0.0, -1.0);
+    if camera.projection[2].w == 0.0 { return forward; }
+    return unit(origin, forward);
+}
+
 fn reactive_at(pixel: vec2i) -> f32 {
     if camera.extra.w == 0.0 { return 0.0; }
-    return textureLoad(specular_environment_buffer, clamp_pixel(pixel), 0).r;
+    return unit_interval(textureLoad(specular_environment_buffer, clamp_pixel(pixel), 0).r);
 }
 
 fn reactive_footprint(raster: vec2f) -> f32 {

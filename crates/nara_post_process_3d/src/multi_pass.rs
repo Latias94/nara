@@ -5,12 +5,59 @@ use std::collections::HashMap;
 use nara_render_core::{
     Extent2d,
     gpu::{
-        GpuAllocationId, GpuEpoch, GraphPass, GraphTexture, PooledTextureDescriptor,
-        RasterPipeline, RenderPassContext, WgpuRenderError, begin_color_pass, bind_group, binding,
-        post_process::BindingCache, sampler_layout_entry,
+        GpuAllocationId, GpuContext, GpuEpoch, GraphPass, GraphTexture, PipelineTarget,
+        PooledTextureDescriptor, RasterPipeline, RenderPassContext, ResidencyBindGroupCache,
+        WgpuRenderError, begin_color_pass, bind_group, binding, post_process::HDR_SCENE_FORMAT,
+        sampler_layout_entry,
     },
 };
 use wgpu::{TextureFormat, TextureSampleType};
+
+const MAX_TEXTURES: usize = 16; // WebGPU Core sampled textures per stage.
+
+/// Keep the physical view and its lifetime token together through graph and history selection.
+#[derive(Clone, Copy)]
+pub(crate) struct TextureBinding<'a> {
+    pub(crate) view: &'a wgpu::TextureView,
+    residency: Option<GpuAllocationId>,
+}
+
+impl<'a> TextureBinding<'a> {
+    pub(crate) fn new(view: &'a wgpu::TextureView, residency: Option<GpuAllocationId>) -> Self {
+        Self {
+            view,
+            residency: residency.filter(|&id| id != GpuAllocationId::UNTRACKED),
+        }
+    }
+}
+
+impl<'a> From<GraphTexture<'a>> for TextureBinding<'a> {
+    fn from(texture: GraphTexture<'a>) -> Self {
+        Self::new(texture.target.view, texture.allocation_id)
+    }
+}
+
+// Each cache belongs to one layout with a fixed sampler and uniform binding range.
+// Dynamic offsets and the destination format do not affect that binding.
+pub(crate) type TextureBindings =
+    ResidencyBindGroupCache<(GpuAllocationId, Vec<Option<wgpu::TextureView>>)>;
+
+pub(crate) fn texture_group(
+    cache: &mut TextureBindings,
+    uniform: GpuAllocationId,
+    textures: &[TextureBinding<'_>],
+    create: impl FnOnce() -> wgpu::BindGroup,
+) -> wgpu::BindGroup {
+    if uniform == GpuAllocationId::UNTRACKED {
+        return create();
+    }
+    let mut views = [const { None }; MAX_TEXTURES];
+    for (slot, texture) in views.iter_mut().zip(textures) {
+        *slot = Some(texture.view.clone());
+    }
+    let tokens = std::iter::once(Some(uniform)).chain(textures.iter().map(|t| t.residency));
+    cache.get_or_create_borrowed(&uniform, &views[..textures.len()], tokens, create)
+}
 
 /// A viewport-local intermediate. Half resolution rounds odd dimensions up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,8 +141,8 @@ impl MultiPassStage {
 }
 
 /// Records a chain inside one `PostProcessPass` invocation. Use [`Self::plan`] in
-/// `plan_view_with_gpu` with the selected viewport's extent and forward `begin_frame`
-/// and `clear_caches`. The WGSL module provides a fullscreen `vs_main` and one fragment
+/// `plan_view_with_gpu` with the selected viewport's extent and forward `begin_frame`,
+/// `abort_frame` and `clear_caches`. The WGSL module provides a fullscreen `vs_main` and one fragment
 /// entry per stage. Intermediate fragment positions are viewport-local. The final stage
 /// uses the active viewport's scissor and raster coordinates on the full attachment.
 pub struct MultiPassEffect {
@@ -103,9 +150,25 @@ pub struct MultiPassEffect {
     shader: &'static str,
     uniform_size: u64,
     scratch: &'static [MultiPassScratchSpec],
-    stages: &'static [MultiPassStage],
+    stages: Vec<StageLayout>,
     gpu: Option<EffectGpu>,
-    frame: u64,
+}
+
+struct StageLayout {
+    stage: MultiPassStage,
+    entries: Vec<wgpu::BindGroupLayoutEntry>,
+}
+
+impl StageLayout {
+    fn admit(&self, format: TextureFormat, gpu: &GpuContext) -> Result<(), WgpuRenderError> {
+        PipelineTarget::Raster {
+            colors: &[format],
+            samples: 1,
+            depth: None,
+            vertex_buffers: 0,
+        }
+        .admit(gpu, self.stage.fragment_entry, &[&self.entries])
+    }
 }
 
 impl MultiPassEffect {
@@ -137,7 +200,7 @@ impl MultiPassEffect {
         }
         let mut written = vec![false; scratch.len()];
         for (index, stage) in stages.iter().enumerate() {
-            if stage.inputs.len() > 16 {
+            if stage.inputs.len() > MAX_TEXTURES {
                 return Err(invalid(
                     "multi-pass stage exceeds WebGPU Core sampled texture limit",
                 ));
@@ -169,9 +232,14 @@ impl MultiPassEffect {
             shader,
             uniform_size,
             scratch,
-            stages,
+            stages: stages
+                .iter()
+                .map(|&stage| StageLayout {
+                    stage,
+                    entries: stage.layout_entries(uniform_size),
+                })
+                .collect(),
             gpu: None,
-            frame: 0,
         })
     }
 
@@ -183,11 +251,41 @@ impl MultiPassEffect {
             .collect()
     }
 
+    /// The stock stylized passes sample linear HDR scene color and intermediate targets.
+    pub(super) fn supports(&self, output: PooledTextureDescriptor, gpu: &GpuContext) -> bool {
+        output.format == HDR_SCENE_FORMAT
+            && output.sample_count == 1
+            && output
+                .usage
+                .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+            && self.uniform_size <= gpu.device().limits().max_uniform_buffer_binding_size
+            && self.stages.iter().all(|layout| {
+                let format = layout
+                    .stage
+                    .output
+                    .map_or(output.format, |slot| self.scratch[slot].format);
+                let caps = gpu.format_features(format);
+                caps.allowed_usages
+                    .contains(wgpu::TextureUsages::TEXTURE_BINDING)
+                    && caps
+                        .flags
+                        .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE)
+                    && layout.admit(format, gpu).is_ok()
+            })
+    }
+
     pub fn begin_frame(&mut self) {
-        self.frame = self.frame.saturating_add(1);
         if let Some(gpu) = &mut self.gpu {
             for stage in &mut gpu.stages {
-                stage.bindings.prune(self.frame);
+                stage.bindings.begin_frame();
+            }
+        }
+    }
+
+    pub fn abort_frame(&mut self) {
+        if let Some(gpu) = &mut self.gpu {
+            for stage in &mut gpu.stages {
+                stage.bindings.clear();
             }
         }
     }
@@ -225,9 +323,9 @@ impl MultiPassEffect {
         }
         let device = context.device;
         let label = self.label;
-        for (i, stage) in self.stages.iter().enumerate() {
+        for (i, layout) in self.stages.iter().enumerate() {
             let format = graph
-                .write(stage.output.map_or(0, |slot| 1 + slot))?
+                .write(layout.stage.output.map_or(0, |slot| 1 + slot))?
                 .target
                 .format;
             if self
@@ -235,39 +333,19 @@ impl MultiPassEffect {
                 .as_ref()
                 .is_none_or(|gpu| !gpu.stages[i].pipelines.contains_key(&format))
             {
-                nara_render_core::gpu::PipelineTarget::Raster {
-                    colors: &[format],
-                    samples: 1,
-                    depth: None,
-                    vertex_buffers: 0,
-                }
-                .admit(
-                    context.gpu_context(),
-                    stage.fragment_entry,
-                    &[&stage.layout_entries(self.uniform_size)],
-                )?;
+                layout.admit(format, context.gpu_context())?;
             }
         }
         let gpu = self.gpu.get_or_insert_with(|| {
-            EffectGpu::new(
-                device,
-                context.epoch,
-                label,
-                self.shader,
-                self.uniform_size,
-                self.stages,
-            )
+            EffectGpu::new(device, context.epoch, label, self.shader, &self.stages)
         });
         let (uniform, uniform_id) =
             context.upload_buffer_with_allocation(label, wgpu::BufferUsages::UNIFORM, uniform)?;
-        for (stage, native) in self.stages.iter().zip(&mut gpu.stages) {
+        for (layout, native) in self.stages.iter().zip(&mut gpu.stages) {
+            let stage = layout.stage;
             let output = graph.write(stage.output.map_or(0, |slot| 1 + slot))?.target;
             if let Some(slot) = stage.output {
-                let local = Extent2d {
-                    width: viewport.physical_width,
-                    height: viewport.physical_height,
-                };
-                let expected = self.scratch[slot].descriptor(local);
+                let expected = self.scratch[slot].descriptor(viewport.extent());
                 if output.extent.width != expected.size.width
                     || output.extent.height != expected.size.height
                     || output.format != expected.format
@@ -277,22 +355,17 @@ impl MultiPassEffect {
                     ));
                 }
             }
-            let textures = stage
-                .inputs
-                .iter()
-                .map(|input| match *input {
+            let mut textures = [TextureBinding::new(output.view, None); MAX_TEXTURES];
+            for (slot, input) in textures.iter_mut().zip(stage.inputs) {
+                *slot = match *input {
                     MultiPassInput::GraphRead(index, _) => graph.read(index),
                     MultiPassInput::OptionalColor(index) => {
                         graph.read(if graph.has_read(index) { index } else { 0 })
                     }
                     MultiPassInput::Scratch(slot) => graph.write(1 + slot),
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let key = StageBindings {
-                format: output.format,
-                uniform: uniform_id,
-                textures: textures.iter().copied().map(TextureKey::from).collect(),
-            };
+                }?
+                .into();
+            }
             let pipeline_cache = context.pipeline_cache();
             let pipeline = native.pipelines.entry(output.format).or_insert_with(|| {
                 RasterPipeline {
@@ -308,43 +381,46 @@ impl MultiPassEffect {
                 }
                 .create(device)
             });
-            let group = native.bindings.get_or_create(&key, self.frame, || {
-                let mut entries = vec![
-                    binding(
-                        0,
-                        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &uniform,
-                            offset: 0,
-                            size: wgpu::BufferSize::new(self.uniform_size),
-                        }),
-                    ),
-                    binding(1, wgpu::BindingResource::Sampler(&gpu.sampler)),
-                ];
-                entries.extend(textures.iter().enumerate().map(|(index, input)| {
-                    binding(
-                        2 + index as u32,
-                        wgpu::BindingResource::TextureView(input.target.view),
+            let group = texture_group(
+                &mut native.bindings,
+                uniform_id,
+                &textures[..stage.inputs.len()],
+                || {
+                    let entries = std::array::from_fn::<_, { MAX_TEXTURES + 2 }, _>(|i| {
+                        use wgpu::BindingResource::{Buffer, Sampler, TextureView};
+                        binding(
+                            i as u32,
+                            match i {
+                                0 => Buffer(wgpu::BufferBinding {
+                                    buffer: &uniform,
+                                    offset: 0,
+                                    size: wgpu::BufferSize::new(self.uniform_size),
+                                }),
+                                1 => Sampler(&gpu.sampler),
+                                _ => TextureView(textures[i - 2].view),
+                            },
+                        )
+                    });
+                    context.record_post_process_bind_group_creation();
+                    bind_group(
+                        device,
+                        label,
+                        &native.layout,
+                        &entries[..stage.inputs.len() + 2],
                     )
-                }));
-                context.record_post_process_bind_group_creation();
-                bind_group(device, label, &native.layout, &entries)
-            });
-            let mut pass = begin_color_pass(
-                context,
-                output.view,
-                label,
-                if stage.output.is_some() {
-                    crate::Coverage::Full
-                } else {
-                    crate::Coverage::Viewport
-                }
-                .load(),
+                },
             );
+            let coverage = if stage.output.is_some() {
+                crate::Coverage::Full
+            } else {
+                crate::Coverage::for_target(viewport, output.extent)
+            };
+            let mut pass = begin_color_pass(context, output.view, label, coverage.load());
             if stage.output.is_none() {
                 nara_render_core::gpu::set_viewport(&mut pass, viewport);
             }
             pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, group, &[]);
+            pass.set_bind_group(0, &group, &[]);
             pass.draw(0..3, 0..1);
             drop(pass);
             context.record_draw_calls(1);
@@ -353,33 +429,11 @@ impl MultiPassEffect {
     }
 }
 
-#[derive(Clone, Eq, Hash, PartialEq)]
-enum TextureKey {
-    Pooled(GpuAllocationId),
-    External(wgpu::TextureView),
-}
-
-impl From<GraphTexture<'_>> for TextureKey {
-    fn from(texture: GraphTexture<'_>) -> Self {
-        match texture.allocation_id {
-            Some(id) if id != GpuAllocationId::UNTRACKED => Self::Pooled(id),
-            _ => Self::External(texture.target.view.clone()),
-        }
-    }
-}
-
-#[derive(Clone, Eq, Hash, PartialEq)]
-struct StageBindings {
-    format: TextureFormat,
-    uniform: GpuAllocationId,
-    textures: Vec<TextureKey>,
-}
-
 struct StageGpu {
     layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     pipelines: HashMap<TextureFormat, wgpu::RenderPipeline>,
-    bindings: BindingCache<StageBindings, wgpu::BindGroup>,
+    bindings: TextureBindings,
 }
 
 struct EffectGpu {
@@ -395,8 +449,7 @@ impl EffectGpu {
         epoch: GpuEpoch,
         label: &'static str,
         shader: &'static str,
-        uniform_size: u64,
-        stages: &[MultiPassStage],
+        stages: &[StageLayout],
     ) -> Self {
         Self {
             epoch,
@@ -416,7 +469,7 @@ impl EffectGpu {
                     let layout =
                         device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                             label: Some(label),
-                            entries: &stage.layout_entries(uniform_size),
+                            entries: &stage.entries,
                         });
                     let pipeline_layout =
                         device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -428,7 +481,7 @@ impl EffectGpu {
                         layout,
                         pipeline_layout,
                         pipelines: HashMap::new(),
-                        bindings: BindingCache::default(),
+                        bindings: TextureBindings::default(),
                     }
                 })
                 .collect(),

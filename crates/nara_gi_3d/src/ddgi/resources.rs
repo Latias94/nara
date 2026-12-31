@@ -4,8 +4,8 @@ use nara_render_3d::RenderFeature3dPrepare;
 use nara_render_core::{
     RenderPresentationStamp,
     gpu::{
-        GpuAllocationId, bind_group, buffer_binding, dispatch_compute, sampler_binding,
-        texture_binding,
+        GpuAllocationId, MeteredAllocation, WgpuRenderError, bind_group, buffer_binding,
+        dispatch_compute, sampler_binding, texture_binding,
     },
 };
 
@@ -16,14 +16,15 @@ pub(super) type TextureBinding<'a> = (&'a wgpu::TextureView, Option<GpuAllocatio
 pub(super) struct ViewGpu {
     pub(super) camera: Entity,
     pub(super) stamp: RenderPresentationStamp,
-    uniforms: wgpu::Buffer,
+    pub(super) recording_stamp: RenderPresentationStamp,
+    uniforms: MeteredAllocation<wgpu::Buffer>,
     resolve_groups: Groups,
     pub(super) probes: Option<ProbeUpdateGpu>,
 }
 pub(super) struct ProbeUpdateGpu {
-    influences: wgpu::Buffer,
+    influences: MeteredAllocation<wgpu::Buffer>,
     last_influences: Influences,
-    uniforms: wgpu::Buffer,
+    uniforms: MeteredAllocation<wgpu::Buffer>,
     stride: u64,
     update_groups: [Groups; 2],
 }
@@ -34,23 +35,19 @@ impl ViewGpu {
         camera: Entity,
         stamp: RenderPresentationStamp,
     ) -> Result<Self, nara_render_core::gpu::WgpuRenderError> {
-        let epoch = gpu.epoch;
-        let uniforms = gpu
-            .uploads()
-            .create_buffer(
-                &wgpu::BufferDescriptor {
-                    label: Some("nara_ddgi_view_uniforms"),
-                    size: size_of::<Resolve>() as u64,
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                },
-                None,
-            )?
-            .get(epoch)?
-            .clone();
+        let uniforms = gpu.uploads().create_buffer(
+            &wgpu::BufferDescriptor {
+                label: Some("nara_ddgi_view_uniforms"),
+                size: size_of::<Resolve>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            },
+            None,
+        )?;
         Ok(Self {
             camera,
             stamp,
+            recording_stamp: stamp,
             uniforms,
             resolve_groups: Groups::default(),
             probes: None,
@@ -69,36 +66,27 @@ impl ProbeUpdateGpu {
     pub(super) fn new(
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
     ) -> Result<Self, nara_render_core::gpu::WgpuRenderError> {
-        let epoch = gpu.epoch;
         let stride = (size_of::<Update>() as u64).next_multiple_of(u64::from(
             gpu.device().limits().min_uniform_buffer_offset_alignment,
         ));
-        let uniforms = gpu
-            .uploads()
-            .create_buffer(
-                &wgpu::BufferDescriptor {
-                    label: Some(UPDATE),
-                    size: stride * 2,
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                },
-                None,
-            )?
-            .get(epoch)?
-            .clone();
-        let influences = gpu
-            .uploads()
-            .create_buffer(
-                &wgpu::BufferDescriptor {
-                    label: Some("nara_ddgi_dirty_regions_and_emissive_proxies"),
-                    size: size_of::<Influences>() as u64,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                },
-                None,
-            )?
-            .get(epoch)?
-            .clone();
+        let uniforms = gpu.uploads().create_buffer(
+            &wgpu::BufferDescriptor {
+                label: Some(UPDATE),
+                size: stride * 2,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            },
+            None,
+        )?;
+        let influences = gpu.uploads().create_buffer(
+            &wgpu::BufferDescriptor {
+                label: Some("nara_ddgi_dirty_regions_and_emissive_proxies"),
+                size: size_of::<Influences>() as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            },
+            None,
+        )?;
         Ok(Self {
             influences,
             last_influences: Influences::zeroed(),
@@ -112,60 +100,92 @@ impl ProbeUpdateGpu {
         &mut self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
         influences: Influences,
-    ) {
+    ) -> Result<(), WgpuRenderError> {
         // This buffer belongs to one target/view. Both cascade dispatches read the same snapshot.
         let bytes = bytemuck::bytes_of(&influences);
         if bytes != bytemuck::bytes_of(&self.last_influences) {
-            gpu.write_buffer(&self.influences, 0, bytes);
+            let buffer = self.influences.get(gpu.epoch)?;
+            gpu.write_buffer(buffer, 0, bytes);
             self.last_influences = influences;
         }
+        Ok(())
     }
 
     pub(super) fn update(
         &mut self,
         gpu: &mut RenderFeature3dPrepare<'_, '_>,
-        tracing: &super::tracing::UpdatePipeline<'_>,
-        cascade: usize,
-        uniform: &Update,
-        textures: [TextureBinding<'_>; 7],
-        workgroups: [u32; 3],
-    ) {
-        let pipeline = tracing.pipeline;
-        let offset = self.stride * cascade as u64;
-        gpu.write_buffer(&self.uniforms, offset, bytemuck::bytes_of(uniform));
-        let device = gpu.device();
-        let group = self.update_groups[cascade].get(textures, || {
-            let mut entries = Vec::with_capacity(9);
-            entries.push(buffer_binding(
-                0,
-                &self.uniforms,
-                offset,
-                wgpu::BufferSize::new(size_of::<Update>() as u64),
-            ));
-            entries.extend(
-                textures
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (view, _))| texture_binding(i as u32 + 1, view)),
-            );
-            entries.push(buffer_binding(8, &self.influences, 0, None));
-            bind_group(device, UPDATE, &pipeline.get_bind_group_layout(0), &entries)
+        tracing: &crate::tracing::Selected<'_>,
+        cascades: [CascadeDispatch<'_>; 2],
+    ) -> Result<(), WgpuRenderError> {
+        let uniforms = self.uniforms.get(gpu.epoch)?;
+        let influences = self.influences.get(gpu.epoch)?;
+        let groups = std::array::from_fn::<_, 2, _>(|index| {
+            let CascadeDispatch {
+                uniform, textures, ..
+            } = &cascades[index];
+            let offset = self.stride * index as u64;
+            gpu.write_buffer(uniforms, offset, bytemuck::bytes_of(uniform));
+            self.update_groups[index].get(*textures, || {
+                let entries = entries(
+                    uniforms,
+                    offset,
+                    size_of::<Update>(),
+                    textures,
+                    buffer_binding(8, influences, 0, None),
+                );
+                bind_group(
+                    gpu.device(),
+                    UPDATE,
+                    &tracing.pipeline.get_bind_group_layout(0),
+                    &entries,
+                )
+            })
         });
         gpu.insert_debug_marker("3d.ddgi.update");
-        if let Some(scene) = tracing.scene {
-            let mut pass = gpu.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("nara_3d_ddgi_update_rt"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &group, &[]);
+        let mut pass = gpu.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some(UPDATE),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(tracing.pipeline);
+        if let Some(scene) = &tracing.scene {
             pass.set_bind_group(1, scene, &[]);
-            pass.dispatch_workgroups(workgroups[0], workgroups[1], workgroups[2]);
-        } else {
-            dispatch_compute(gpu, Some(UPDATE), pipeline, &group, workgroups);
         }
+        for (group, cascade) in groups.iter().zip(cascades) {
+            pass.set_bind_group(0, group, &[]);
+            let [x, y, z] = cascade.counts;
+            pass.dispatch_workgroups(x, y, z);
+        }
+        Ok(())
     }
 }
+
+pub(super) struct CascadeDispatch<'a> {
+    pub uniform: Update,
+    pub textures: [TextureBinding<'a>; 7],
+    pub counts: [u32; 3],
+}
+
+fn entries<'a>(
+    buffer: &'a wgpu::Buffer,
+    offset: u64,
+    size: usize,
+    textures: &[TextureBinding<'a>; 7],
+    last: wgpu::BindGroupEntry<'a>,
+) -> [wgpu::BindGroupEntry<'a>; 9] {
+    let [a, b, c, d, e, f, g] = textures.map(|(view, _)| view);
+    [
+        buffer_binding(0, buffer, offset, wgpu::BufferSize::new(size as u64)),
+        texture_binding(1, a),
+        texture_binding(2, b),
+        texture_binding(3, c),
+        texture_binding(4, d),
+        texture_binding(5, e),
+        texture_binding(6, f),
+        texture_binding(7, g),
+        last,
+    ]
+}
+
 impl ViewGpu {
     pub(super) fn resolve(
         &mut self,
@@ -175,25 +195,18 @@ impl ViewGpu {
         uniform: &Resolve,
         textures: [TextureBinding<'_>; 7],
         workgroups: [u32; 3],
-    ) {
-        let offset = 0;
-        gpu.write_buffer(&self.uniforms, offset, bytemuck::bytes_of(uniform));
+    ) -> Result<(), WgpuRenderError> {
+        let uniforms = self.uniforms.get(gpu.epoch)?;
+        gpu.write_buffer(uniforms, 0, bytemuck::bytes_of(uniform));
         let device = gpu.device();
         let group = self.resolve_groups.get(textures, || {
-            let mut entries = Vec::with_capacity(9);
-            entries.push(buffer_binding(
+            let entries = entries(
+                uniforms,
                 0,
-                &self.uniforms,
-                offset,
-                wgpu::BufferSize::new(size_of::<Resolve>() as u64),
-            ));
-            entries.extend(
-                textures
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (view, _))| texture_binding(i as u32 + 1, view)),
+                size_of::<Resolve>(),
+                &textures,
+                sampler_binding(8, sampler),
             );
-            entries.push(sampler_binding(8, sampler));
             bind_group(
                 device,
                 RESOLVE,
@@ -203,6 +216,7 @@ impl ViewGpu {
         });
         gpu.insert_debug_marker("3d.ddgi.resolve");
         dispatch_compute(gpu, Some(RESOLVE), pipeline, &group, workgroups);
+        Ok(())
     }
 }
 

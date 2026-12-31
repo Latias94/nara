@@ -12,17 +12,17 @@ fn main() -> Result<(), Box<dyn Error>> {
     let core = dependency_shaders_dir("DEP_NARA_RENDER_SHADERS_SHADERS_DIR")?;
     let pbr = dependency_shaders_dir("DEP_NARA_PBR_SHADER_SHADERS_SHADERS_DIR")?;
     let resolver = MultiRootResolver::new([shaders, pbr, core]);
-    write_builtins_dedup(
-        &resolver,
-        &[
-            BuiltinShader::stock("CAMERA_POST", "post::camera_post"),
-            BuiltinShader {
-                capabilities: BuiltinCapabilities::RayQuery,
-                ..BuiltinShader::stock("SSR_RT", "post::ssr_rt")
-            },
-            BuiltinShader::stock("SSR", "post::ssr"),
-            BuiltinShader::stock("STYLIZED", "post::stylized"),
-        ],
-    )?;
+    let mut builtins = vec![
+        BuiltinShader::stock("CAMERA_POST", "post::camera_post"),
+        BuiltinShader::stock("SSR", "post::ssr"),
+        BuiltinShader::stock("STYLIZED", "post::stylized"),
+    ];
+    if env::var("CARGO_CFG_TARGET_FAMILY")? != "wasm" {
+        builtins.extend([BuiltinShader {
+            capabilities: BuiltinCapabilities::RayQuery,
+            ..BuiltinShader::stock("SSR_RT", "post::ssr_rt")
+        }]);
+    }
+    write_builtins_dedup(&resolver, &builtins)?;
     Ok(())
 }
