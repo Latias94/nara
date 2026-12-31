@@ -249,25 +249,30 @@ impl<D: VideoDecoder> VideoPlayer<D> {
     }
     pub fn background(&mut self, suspended: bool) -> Result<(), VideoError> {
         self.active()?;
-        if !suspended && self.poster {
-            self.suspended = false;
-            return self.relieve_memory_pressure();
-        }
-        if suspended == self.suspended {
-            return Ok(());
-        }
-        self.suspended = suspended;
-        self.apply_pressure()
+        self.apply_pressure(suspended, self.pressure)
     }
     /// A sequential source may reopen and preroll from zero for this generation.
     pub fn recovering_from_pressure(&self) -> bool {
         self.recovering
     }
-    fn apply_pressure(&mut self) -> Result<(), VideoError> {
+    fn apply_pressure(
+        &mut self,
+        suspended: bool,
+        pressure: Option<usize>,
+    ) -> Result<(), VideoError> {
+        if (suspended, pressure) == (self.suspended, self.pressure) {
+            return Ok(());
+        }
+        let blocked = self.suspended || self.poster;
+        self.suspended = suspended;
+        self.pressure = pressure;
         self.poster = self
             .pressure
             .is_some_and(|limit| limit < self.decoder.minimum_output_window().max(1));
         if self.suspended || self.poster {
+            if blocked {
+                return Ok(());
+            }
             self.flush().map_err(|e| self.fail(e))?;
             self.state = VideoState::Paused;
         } else {
@@ -278,19 +283,11 @@ impl<D: VideoDecoder> VideoPlayer<D> {
     }
     pub fn memory_pressure(&mut self, severe: bool) -> Result<(), VideoError> {
         self.active()?;
-        let limit = Some(usize::from(!severe));
-        if self.pressure == limit {
-            return Ok(());
-        }
-        self.pressure = limit;
-        self.apply_pressure()
+        self.apply_pressure(self.suspended, Some(usize::from(!severe)))
     }
     pub fn relieve_memory_pressure(&mut self) -> Result<(), VideoError> {
         self.active()?;
-        if self.pressure.take().is_some() {
-            self.apply_pressure()?;
-        }
-        Ok(())
+        self.apply_pressure(self.suspended, None)
     }
     pub fn enqueue(&mut self, p: EncodedVideoPacket) -> Result<EnqueueResult, VideoError> {
         self.enqueue_picture(p, false)

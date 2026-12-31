@@ -41,13 +41,22 @@ pub enum TaskPoolKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TaskId(u64);
 
+/// Terminal failures on targets supporting panic unwinding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum TaskFailure {
+    #[error("task builder panicked")]
+    BuildPanicked,
+    #[error("task panicked during polling")]
+    Panicked,
+}
+
 /// A result delivered to the owner of a task queue.
 #[derive(Debug, PartialEq, Eq)]
 pub struct CompletedTask<T, K = ()> {
     pub id: TaskId,
     pub key: Option<K>,
     pub generation: u64,
-    pub value: T,
+    pub result: Result<T, TaskFailure>,
 }
 
 struct Request<K> {
@@ -70,6 +79,8 @@ pub struct TaskBacklog {
     pub last_polls: usize,
 }
 
+type TaskEntries<K, V> = VecDeque<(Request<K>, V)>;
+
 /// Owns one generation of background work and its undelivered results.
 ///
 /// Call [`Self::invalidate_scope`] when the owner changes scenes or reloads data.
@@ -82,9 +93,9 @@ pub struct ScopedTaskQueue<T, K = ()> {
     capacity: usize,
     poll_budget: std::num::NonZeroUsize,
     last_polls: usize,
-    in_flight: VecDeque<(Request<K>, Task<T>)>,
+    in_flight: TaskEntries<K, Task<Result<T, TaskFailure>>>,
     // Results leave through &mut self, so even Send-only values can travel through a Resource.
-    ready: VecDeque<(Request<K>, SyncCell<T>)>,
+    ready: TaskEntries<K, SyncCell<Result<T, TaskFailure>>>,
 }
 
 impl<T, K> Default for ScopedTaskQueue<T, K> {
@@ -156,7 +167,22 @@ impl<T: ConditionalSend + 'static, K> ScopedTaskQueue<T, K> {
             generation: self.generation,
             token: CancellationToken::new(),
         };
-        let future = build(request.token.clone());
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let Ok(future) = catch_unwind(AssertUnwindSafe(|| build(request.token.clone()))) else {
+            self.ready
+                .push_back((request, SyncCell::new(Err(TaskFailure::BuildPanicked))));
+            return Ok(id);
+        };
+        let future = async move {
+            let mut future = std::pin::pin!(future);
+            std::future::poll_fn(|cx| {
+                match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
+                    Ok(poll) => poll.map(Ok),
+                    Err(_) => std::task::Poll::Ready(Err(TaskFailure::Panicked)),
+                }
+            })
+            .await
+        };
         let pool: &TaskPool = match pool {
             TaskPoolKind::AsyncCompute => async_compute_pool(),
             TaskPoolKind::Io => io_pool(),
@@ -237,7 +263,7 @@ impl<T, K> ScopedTaskQueue<T, K> {
                 id: request.id,
                 key: request.key,
                 generation: request.generation,
-                value: SyncCell::to_inner(value),
+                result: SyncCell::to_inner(value),
             })
             .collect()
     }
@@ -301,7 +327,7 @@ fn bounded_rotation_and_combined_admission() {
         assert_eq!(q.in_flight[0].0.id, ids[i % 3]);
     }
     let (r, _) = q.in_flight.pop_front().unwrap();
-    q.ready.push_back((r, SyncCell::new(())));
+    q.ready.push_back((r, SyncCell::new(Ok(()))));
     assert_eq!(
         q.spawn_io(|_| std::future::ready(())),
         Err(TaskCapacityError { capacity: 3 })

@@ -2397,3 +2397,53 @@ fn skipped_or_faulted_fixed_step_returns_capacity_before_next_capture() {
         drop(rt.check_step(1).unwrap());
     }
 }
+
+#[test]
+fn zero_ledger_suppresses_all_edges_without_stalling_simulation() {
+    let mut limited = runtime(2, 4, ActionDeliveryPolicy::DeduplicatedEdge);
+    let mut peer = runtime(2, 4, ActionDeliveryPolicy::DeduplicatedEdge);
+    limited.delivery.ledger_limit = 0;
+    for tick in 1..=12 {
+        limited.sync_agents([agent(tick)]).unwrap();
+        peer.sync_agents([agent(tick)]).unwrap();
+        assert_eq!(step(&mut limited, tick), step(&mut peer, tick));
+        assert!(limited.effects().is_empty());
+        assert_eq!(peer.effects().len(), 1);
+        assert_eq!(limited.ledger_pressure_events(), tick);
+    }
+}
+
+#[test]
+fn scoped_worker_panic_aborts_before_publication_and_pool_recovers() {
+    let (send, recv) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        for crowd_failure in [false, true] {
+            let mut r = simple();
+            if crowd_failure {
+                #[cfg(feature = "crowd")]
+                {
+                    let mut c = crowd(32, 2);
+                    c.panic_worker = Some(1);
+                    r.attach_crowd(c).unwrap();
+                }
+                #[cfg(not(feature = "crowd"))]
+                continue;
+            } else {
+                r.panic_worker = Some(1);
+            }
+            r.sync_agents([agent(1), agent(2)]).unwrap();
+            let before = r.kernel().canonical_digest();
+            let error = r
+                .step(Tick(1), &AiReadView::default(), &mut AiInputs::default())
+                .unwrap_err();
+            assert_eq!(error, AiError::WorkerPanicked);
+            assert!(r.effects().is_empty());
+            assert_eq!(r.kernel().canonical_digest(), before);
+            step(&mut simple(), 1);
+        }
+        send.send(()).unwrap();
+    });
+    recv.recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    worker.join().unwrap();
+}

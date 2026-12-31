@@ -45,13 +45,14 @@ fn setup_ring(
     count: usize,
 ) -> (OffscreenRunner, VideoTexture) {
     let texture = VideoTexture::new(c.clone(), size, StreamGeneration(1), count, false).unwrap();
-    setup_texture(gpu, size, ui, texture)
+    setup_texture(gpu, size, ui, texture, |_| {})
 }
 fn setup_texture(
     gpu: GpuContext,
     size: [u32; 2],
     ui: bool,
     texture: VideoTexture,
+    configure: impl FnOnce(&mut RenderPassRegistry),
 ) -> (OffscreenRunner, VideoTexture) {
     let extent = Extent2d::new(size[0], size[1]).unwrap();
     let packet = RenderImagePacket::new(texture.image(), extent).unwrap();
@@ -90,6 +91,7 @@ fn setup_texture(
             .unwrap();
         world.insert_non_send(ui);
     }
+    configure(&mut passes);
     world.insert_non_send(passes);
     (builder.start().unwrap(), texture)
 }
@@ -416,6 +418,8 @@ fn lifecycle() {
             .allocation_id();
         runner.readback_target(&out, t.image()).unwrap();
         drop(out);
+        t.set_memory_pressure(nara_core::MemoryPressureLevel::Elevated);
+        assert_eq!(t.output_leases().len(), 2);
         let new = player.device_lost().unwrap();
         let mut passes = runner.into_renderer().unwrap().retire_lost();
         passes.remove_overlay(PassId("cutscene"));
@@ -442,6 +446,7 @@ fn lifecycle() {
             .insert(RenderImagePacket::new(t.image(), extent).unwrap());
         world.insert_non_send(passes);
         let mut runner = builder.start().unwrap();
+        t.set_memory_pressure(nara_core::MemoryPressureLevel::Nominal);
         t.reset(new).unwrap();
         assert!(t.submit(decoded(&c, 1)).is_err());
         let mut f = decoded(&c, 2);
@@ -587,6 +592,9 @@ impl ExternalFrameCopy for Reentrant {
             self.0.reset(StreamGeneration(2)),
             Err(VideoError::InvalidState)
         );
+        self.0
+            .set_memory_pressure(nara_core::MemoryPressureLevel::Critical);
+        assert_eq!(self.0.output_leases().len(), 2);
         self.1.set(self.1.get() + 1);
         Ok(())
     }
@@ -602,7 +610,7 @@ impl Drop for Reentrant {
 fn external_copy_and_commit_allow_reentrant_stats() {
     let c = config(PixelFormat::Rgba8, [8, 8]);
     let texture = VideoTexture::new(c, [8, 8], StreamGeneration(1), 2, true).unwrap();
-    let (mut runner, texture) = setup_texture(gpu(), [8, 8], false, texture);
+    let (mut runner, texture) = setup_texture(gpu(), [8, 8], false, texture, |_| {});
     let count = std::rc::Rc::new(std::cell::Cell::new(0));
     texture
         .submit_external(
@@ -612,6 +620,7 @@ fn external_copy_and_commit_allow_reentrant_stats() {
         .unwrap();
     runner.step(Duration::ZERO).unwrap();
     assert_eq!(count.get(), 2);
+    assert!(texture.output_leases().is_empty());
     assert_eq!(texture.stats().commits, 1);
 }
 
@@ -638,7 +647,7 @@ fn abandoned_failed_copy_releases_self_referential_input() {
         true,
     )
     .unwrap();
-    let (mut runner, texture) = setup_texture(gpu(), [8, 8], false, texture);
+    let (mut runner, texture) = setup_texture(gpu(), [8, 8], false, texture, |_| {});
     let count = std::rc::Rc::new(std::cell::Cell::new(0));
     let observer = texture.observe();
     texture
@@ -765,4 +774,65 @@ fn budgeted_upload_plan_includes_private_planes_and_buffers() {
     assert_eq!(plan.new_leases, 2);
     // Each slot owns output, RGBA plane, aligned staging (including header) and uniform.
     assert_eq!(plan.new_lease_bytes, 2 * ((48 << 20) + 256 + 48));
+    use nara_core::MemoryPressureLevel::*;
+    texture.set_memory_pressure(Critical);
+    assert_eq!(texture.plan(&context).unwrap().new_lease_bytes, 16 << 20);
+    texture.set_memory_pressure(Nominal);
+    assert_eq!(
+        texture.plan(&context).unwrap().new_lease_bytes,
+        plan.new_lease_bytes
+    );
+    assert!(texture.output_leases().is_empty());
+    assert_eq!(texture.stats().video_pipeline_creations, 0);
+}
+
+#[test]
+#[ignore = "native GPU"]
+fn pressure_between_record_and_abort_keeps_one_retry() {
+    use nara_core::MemoryPressureLevel::*;
+    struct RejectFirst(VideoTexture, bool);
+    impl RenderPass for RejectFirst {
+        fn frame_image_reads(
+            &self,
+            _: &nara_asset::AssetWorld,
+            _: &nara_render_frame::RenderFramePacket,
+            read: &mut dyn FnMut(nara_asset::Handle<nara_asset::RenderImage2d>),
+        ) -> Result<(), WgpuRenderError> {
+            read(self.0.image());
+            Ok(())
+        }
+        fn execute(&mut self, ctx: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+            assert!(ctx.frame_image(self.0.image()).is_some());
+            if std::mem::take(&mut self.1) {
+                self.0.set_memory_pressure(Critical);
+                assert_eq!(self.0.output_leases().len(), 3);
+                return Err(WgpuRenderError::InvalidTarget("abort recorded video"));
+            }
+            Ok(())
+        }
+    }
+    let mut c = config(PixelFormat::Rgba8, [32, 32]);
+    c.color.transfer = TransferFunction::Srgb;
+    let texture =
+        VideoTexture::new(c.clone(), c.coded_size, StreamGeneration(1), 3, false).unwrap();
+    let reject = RejectFirst(texture.clone(), true);
+    let (mut runner, t) = setup_texture(gpu(), c.coded_size, false, texture, |passes| {
+        passes
+            .register_overlay(PassId("reject-first"), reject)
+            .unwrap();
+    });
+    t.submit(decoded(&c, 0)).unwrap();
+    assert!(runner.step(Duration::ZERO).is_err());
+    assert!(t.output_leases().is_empty());
+    assert_eq!(t.stats().commits, 0);
+    t.set_memory_pressure(Elevated);
+    for _ in 0..2 {
+        let out = runner.step(Duration::ZERO).unwrap();
+        compare(
+            &decoded(&c, 0),
+            &runner.readback_target(&out, t.image()).unwrap(),
+        );
+        assert_eq!(t.stats().commits, 1);
+        assert_eq!(t.output_leases().len(), 2);
+    }
 }

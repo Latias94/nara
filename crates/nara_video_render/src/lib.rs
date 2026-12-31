@@ -1,6 +1,7 @@
 //! Transactional, main-thread video outputs for the shared renderer.
 #![forbid(unsafe_code)]
 use nara_asset::{Handle, RenderImage2d, TextureRef};
+use nara_core::MemoryPressureLevel;
 pub use nara_render_core::gpu::WgpuRenderError;
 use nara_render_core::gpu::*;
 use nara_video::*;
@@ -374,7 +375,9 @@ struct State {
     extent: [u32; 2],
     generation: StreamGeneration,
     external: bool,
-    count: usize,
+    configured_slots: usize,
+    pressure: MemoryPressureLevel,
+    next_generation: Option<StreamGeneration>,
     input: Option<Input>,
     sender: std::rc::Weak<()>,
     pool: Option<Pool>,
@@ -442,6 +445,45 @@ impl VideoTexture {
         )
     }
 
+    /// Apply a host pressure sample to a paired player and texture. Pressure-driven
+    /// generation changes discard stale input but keep the last committed image.
+    pub fn apply_memory_pressure<D: VideoDecoder>(
+        &self,
+        player: &mut VideoPlayer<D>,
+        level: MemoryPressureLevel,
+    ) -> std::result::Result<(), VideoError> {
+        let previous = player.generation();
+        {
+            let s = self.state.borrow();
+            if s.next_generation.unwrap_or(s.generation) != previous {
+                return Err(VideoError::StaleGeneration);
+            }
+        }
+        match level {
+            MemoryPressureLevel::Nominal => player.relieve_memory_pressure(),
+            MemoryPressureLevel::Elevated => player.memory_pressure(false),
+            MemoryPressureLevel::Critical => player.memory_pressure(true),
+        }?;
+        let mut s = self.state.borrow_mut();
+        if player.generation() != previous {
+            s.next_generation = Some(player.generation());
+        }
+        s.pressure = level;
+        let retired = s.reconcile_pressure();
+        drop(s);
+        drop(retired);
+        Ok(())
+    }
+
+    /// Independent GPU pressure. Retain any pending input for retry on recovery.
+    pub fn set_memory_pressure(&self, level: MemoryPressureLevel) {
+        let mut s = self.state.borrow_mut();
+        s.pressure = level;
+        let retired = s.reconcile_pressure();
+        drop(s);
+        drop(retired);
+    }
+
     pub fn observe(&self) -> VideoTextureObserver {
         VideoTextureObserver(Rc::downgrade(&self.state))
     }
@@ -469,7 +511,9 @@ impl VideoTexture {
                 extent,
                 generation,
                 external,
-                count,
+                configured_slots: count,
+                pressure: MemoryPressureLevel::Nominal,
+                next_generation: None,
                 input: None,
                 sender: Default::default(),
                 pool: None,
@@ -538,7 +582,7 @@ impl VideoTexture {
         let retired = s.input.take();
         // NotReady retains the last committed output. Explicitly clear it if
         // the new generation has not produced its first frame by the next pass.
-        s.clear_pending = s.pool.is_some();
+        s.clear_pending = s.pool.is_some() || s.stats.commits != 0;
         s.generation = g;
         drop(s);
         drop(retired);
@@ -592,6 +636,7 @@ impl VideoTexture {
             s.clear_pending = false;
         }
         s.clear_recorded = false;
+        let mut retired = None;
         if let Some(i) = s.recorded.take() {
             let pool = s.pool.as_mut().unwrap();
             if let Some(upload) = &mut pool.slots[i].upload {
@@ -600,12 +645,13 @@ impl VideoTexture {
             }
             if commit {
                 pool.cursor = (i + 1) % pool.slots.len();
-                let retired = s.input.take();
+                retired = s.input.take();
                 s.stats.commits += 1;
-                drop(s);
-                drop(retired);
             }
         }
+        let stale = s.reconcile_pressure();
+        drop(s);
+        drop((retired, stale));
     }
 }
 // No RefCell guard crosses an application callback or an external destructor.
@@ -631,9 +677,50 @@ impl Drop for ExternalRecording<'_> {
         if state.pool.is_some() && state.sender.strong_count() > 0 {
             state.input = self.frame.take().map(Input::External);
         }
+        let retired = state.reconcile_pressure();
+        drop(state);
+        drop(retired);
     }
 }
 impl State {
+    fn target_slots(&self) -> usize {
+        match self.pressure {
+            MemoryPressureLevel::Nominal => self.configured_slots,
+            MemoryPressureLevel::Elevated => 2,
+            MemoryPressureLevel::Critical => 0,
+        }
+    }
+
+    // Defer retirement while a recording owns slot indices. Output leases are
+    // independently owned by the renderer and any outstanding consumers.
+    fn reconcile_pressure(&mut self) -> Option<Input> {
+        if self.recording || self.recorded.is_some() || self.clear_recorded {
+            return None;
+        }
+        let target = self.target_slots();
+        if target == 0 {
+            self.pool = None;
+        } else if let Some(pool) = &mut self.pool {
+            pool.slots.truncate(target);
+            pool.cursor %= pool.slots.len();
+        }
+        let generation = self.next_generation.take()?;
+        self.generation = generation;
+        self.input.take()
+    }
+
+    fn upload_plan(&self, epoch: GpuEpoch) -> Option<(usize, bool)> {
+        let target = self.target_slots();
+        if target == 0 || self.input.is_none() {
+            return None;
+        }
+        let rebuild = self
+            .pool
+            .as_ref()
+            .is_none_or(|p| p.epoch != epoch || p.slots.len() != target);
+        Some((target, rebuild))
+    }
+
     fn fallback(&mut self, c: &mut ImageProducerContext<'_>) -> Result<ImageProduction> {
         if !self.clear_pending {
             return Ok(c
@@ -648,7 +735,7 @@ impl State {
             .as_ref()
             .filter(|pool| pool.epoch == c.epoch())
             .and_then(|pool| {
-                ready_slots(pool.cursor, self.count, |i| {
+                ready_slots(pool.cursor, pool.slots.len(), |i| {
                     let output = &pool.slots[i].output;
                     Arc::strong_count(output) == 1
                         && output
@@ -656,13 +743,15 @@ impl State {
                             .is_none_or(|t| !committed.is_some_and(|p| std::ptr::eq(t, p)))
                 })
                 .next()
-                .map(|i| pool.slots[i].output.clone())
+                .map(|i| &pool.slots[i].output)
             });
-        let slot = match pooled {
-            Some(slot) => slot,
-            None => c.acquire_output(self.external)?,
+        let blank = match pooled {
+            Some(slot) => c.writable_output(slot)?,
+            None => {
+                let slot = c.acquire_output(self.external)?;
+                c.writable_output(&slot)?
+            }
         };
-        let blank = c.writable_output(&slot)?;
         drop(begin_color_pass(
             c.encoder,
             blank.native_view().unwrap(),
@@ -683,19 +772,19 @@ impl PersistentImageProducer for VideoTexture {
         {
             return Err(WgpuRenderError::InvalidTarget("video target"));
         }
-        let build = s.input.is_some() && s.pool.as_ref().is_none_or(|p| p.epoch != c.epoch);
-        let new_leases = if s.input.is_none() {
-            usize::from(s.clear_pending || c.committed.is_none())
-        } else if build {
-            s.count
-        } else {
-            usize::from(s.clear_pending)
+        let upload = s.upload_plan(c.epoch);
+        let new_leases = match upload {
+            None => usize::from(s.clear_pending || c.committed.is_none()),
+            Some((slots, true)) => slots,
+            Some((_, false)) => usize::from(s.clear_pending),
         };
         let mut plan = ImageProducerPlan::outputs(c.image, new_leases);
-        if build && !s.external {
+        if let Some((slots, true)) = upload
+            && !s.external
+        {
             let private = UploadLayout::new(&s.config)?
                 .bytes()
-                .saturating_mul(s.count as u64);
+                .saturating_mul(slots as u64);
             plan.new_lease_bytes = plan.new_lease_bytes.saturating_add(private);
         }
         Ok(plan)
@@ -704,15 +793,15 @@ impl PersistentImageProducer for VideoTexture {
         self.producer = true;
         let mut state = self.state.borrow_mut();
         let s = &mut *state;
-        if s.recording || s.recorded.is_some() {
+        if s.recording || s.recorded.is_some() || s.clear_recorded {
             return Err(WgpuRenderError::InvalidTarget(
                 "video recording in progress",
             ));
         }
-        if s.input.is_none() {
+        let Some((count, rebuild)) = s.upload_plan(c.epoch()) else {
             return s.fallback(c);
-        }
-        if s.pool.as_ref().is_none_or(|p| p.epoch != c.epoch()) {
+        };
+        if rebuild {
             if s.config
                 .coded_size
                 .iter()
@@ -730,7 +819,7 @@ impl PersistentImageProducer for VideoTexture {
                 .transpose()?;
             let mut slots = vec![];
             let before = s.stats;
-            for _ in 0..s.count {
+            for _ in 0..count {
                 let output = c.acquire_output(s.external)?;
                 let upload = pipe
                     .as_ref()
@@ -818,7 +907,7 @@ impl PersistentImageProducer for VideoTexture {
         }
         let input = s.input.as_ref().unwrap();
         let p = s.pool.as_ref().unwrap();
-        let selected = ready_slots(p.cursor, s.count, |i| {
+        let selected = ready_slots(p.cursor, p.slots.len(), |i| {
             let slot = &p.slots[i];
             Arc::strong_count(&slot.output) == 1
                 && slot
@@ -881,8 +970,9 @@ impl PersistentImageProducer for VideoTexture {
         // producer clone has no GPU cache and does not own the sender's input.
         let invalidate = s.pool.take().is_some() || s.sender.ptr_eq(&Rc::downgrade(&self.endpoint));
         let retired = if invalidate { s.input.take() } else { None };
+        let stale = s.reconcile_pressure();
         drop(s);
-        drop(retired);
+        drop((retired, stale));
     }
 }
 
@@ -922,7 +1012,7 @@ fn video_player_and_texture_share_budget_limits() {
             false,
         )
         .unwrap();
-        assert_eq!(texture.state.borrow().count, slots);
+        assert_eq!(texture.state.borrow().configured_slots, slots);
         let decoder = MockVideoDecoder {
             output_window: 2,
             ..Default::default()
@@ -936,6 +1026,35 @@ fn video_player_and_texture_share_budget_limits() {
         } else {
             player.open(config.clone()).unwrap();
         }
+    }
+    for (slots, expected) in [
+        (None, 3),
+        (Some(0), 2),
+        (Some(1), 2),
+        (Some(2), 2),
+        (Some(3), 3),
+        (Some(usize::MAX), 3),
+    ] {
+        let budget = RenderMemoryBudget {
+            video_upload_slots: slots,
+            video_decoded_budget_bytes: Some(0),
+            ..RenderMemoryBudget::desktop()
+        };
+        let limits = video_limits_for_budget(&budget);
+        assert_eq!(limits.max_decoded_frames, expected);
+        let mut player = VideoPlayer::new(MockVideoDecoder::default(), limits);
+        assert_eq!(player.open(config.clone()), Err(VideoError::Budget));
+    }
+    let mut player = VideoPlayer::new(MockVideoDecoder::default(), platform);
+    let g = player.open(config.clone()).unwrap();
+    let t = VideoTexture::new(config.clone(), config.coded_size, g, 3, false).unwrap();
+    use MemoryPressureLevel::*;
+    for (level, slots) in [(Elevated, 2), (Critical, 0), (Nominal, 3)] {
+        t.apply_memory_pressure(&mut player, level).unwrap();
+        let state = t.state.borrow();
+        assert_eq!(state.generation, player.generation());
+        assert_eq!(player.poster(), level == Critical);
+        assert_eq!(state.target_slots(), slots);
     }
     let budget = RenderMemoryBudget {
         video_decoded_budget_bytes: Some(12 << 20),
@@ -1068,6 +1187,60 @@ mod gpu_tests {
             .unwrap();
         world.insert_non_send(passes);
         (builder.start().unwrap(), texture, c)
+    }
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn pressure_retires_mapping_slots_and_rebuilds_lazily() {
+        use MemoryPressureLevel::*;
+        let (mut runner, t, c) = setup(3);
+        let mut draw = || {
+            let frame = runner.step(std::time::Duration::ZERO).unwrap();
+            runner.readback_target(&frame, t.image()).unwrap()
+        };
+        t.submit(test_pattern(&c, 0).unwrap()).unwrap();
+        draw();
+        t.set_memory_pressure(Elevated);
+        assert_eq!(t.output_leases().len(), 2);
+        let steady = t.stats();
+        for i in 1..12 {
+            t.set_memory_pressure(Elevated);
+            t.submit(test_pattern(&c, i).unwrap()).unwrap();
+            draw();
+        }
+        assert_eq!(t.stats().commits, 12);
+        assert_eq!(t.stats().created_buffer_calls, steady.created_buffer_calls);
+        assert_eq!(t.stats().video_pipeline_creations, 1);
+        let held: Vec<_> = t
+            .output_leases()
+            .iter()
+            .map(|w| w.upgrade().unwrap())
+            .collect();
+        t.submit(test_pattern(&c, 12).unwrap()).unwrap();
+        let committed = draw();
+        assert_eq!(t.stats().commits, 12);
+        let status = t.state.borrow().pool.as_ref().unwrap().slots[0]
+            .upload
+            .as_ref()
+            .unwrap()
+            .status
+            .clone();
+        status.set(UploadState::Mapping);
+        t.set_memory_pressure(Critical);
+        status.complete(true);
+        assert_eq!(status.state(), UploadState::Retiring);
+        assert!(t.output_leases().is_empty());
+        assert_eq!(draw(), committed);
+        assert!(held.iter().all(|lease| lease.texture().is_some()));
+        t.set_memory_pressure(Nominal);
+        assert!(t.output_leases().is_empty());
+        draw();
+        assert_eq!(t.output_leases().len(), 3);
+        assert_eq!(t.stats().commits, 13);
+        t.set_memory_pressure(Critical);
+        t.set_memory_pressure(Nominal);
+        draw();
+        assert!(t.output_leases().is_empty());
+        assert_eq!(t.stats().video_pipeline_creations, 2);
     }
     #[test]
     #[ignore = "requires a native WGPU adapter"]

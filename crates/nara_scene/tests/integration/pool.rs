@@ -116,3 +116,48 @@ fn external_despawns_free_capacity_and_stale_ids_are_skipped() {
     assert!(!pool.release(&mut world, second, |_, _| unreachable!()));
     assert_eq!(pool.prewarm(&mut world, "bullet", 1, spawn), 1);
 }
+
+#[test]
+fn pressure_trims_oldest_live_idle_once_and_caps_future_returns() {
+    use nara_core::MemoryPressureLevel::*;
+    for (max, elevated) in [(0, 0), (1, 0), (8, 4), (usize::MAX, 3)] {
+        let mut world = World::new();
+        let mut pool = pool(max);
+        let active = pool.acquire(&mut world, "bullet", spawn, |_, _| {});
+        let mut ids = Vec::new();
+        let initial = pool.prewarm(&mut world, "bullet", 8, |w| {
+            let e = spawn(w);
+            ids.push(e);
+            e
+        });
+        if initial > 1 {
+            world.despawn(ids[0]);
+        }
+        for _ in 0..1000 {
+            pool.trim_for_pressure(&mut world, Elevated);
+        }
+        let live = initial - usize::from(initial > 1);
+        assert_eq!(pool.stats("bullet").idle, elevated);
+        assert_eq!(
+            pool.stats("bullet").total_evictions,
+            (live - elevated) as u64
+        );
+        assert_eq!(pool.prewarm(&mut world, "bullet", 1, |_| unreachable!()), 0);
+        let mut hooks = 0;
+        if elevated > 0 {
+            let hot = pool.acquire(&mut world, "bullet", spawn, |_, _| {});
+            assert_eq!(Some(&hot), ids.last());
+            assert!(pool.release(&mut world, hot, |_, _| hooks += 1));
+        }
+        pool.trim_for_pressure(&mut world, Critical);
+        assert_eq!(pool.stats("bullet").active, 1);
+        assert_eq!(pool.stats("bullet").idle, 0);
+        assert_eq!(pool.prewarm(&mut world, "bullet", 3, |_| unreachable!()), 0);
+        assert!(pool.release(&mut world, active, |_, _| hooks += 1));
+        assert_eq!(hooks, 1 + usize::from(elevated > 0));
+        assert_eq!(pool.stats("bullet").total_evictions, live as u64 + 1);
+        pool.trim_for_pressure(&mut world, Nominal);
+        assert_eq!(pool.stats("bullet").idle, 0);
+        assert_eq!(pool.prewarm(&mut world, "bullet", 12, spawn), 12.min(max));
+    }
+}

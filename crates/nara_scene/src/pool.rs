@@ -1,3 +1,4 @@
+use nara_core::MemoryPressureLevel;
 use nara_ecs::{Component, Disabled, Entity, Resource, World};
 use std::{
     collections::BTreeMap,
@@ -77,6 +78,7 @@ struct Bucket {
     owner: Arc<Membership>,
     idle: Vec<Entity>,
     max_idle: usize,
+    limit: usize,
     totals: PoolStats,
 }
 
@@ -120,11 +122,49 @@ impl Bucket {
 #[derive(Resource, Default)]
 pub struct EntityPool {
     buckets: BTreeMap<PoolKey, Bucket>,
+    pressure: MemoryPressureLevel,
+}
+
+fn idle_limit(level: MemoryPressureLevel, configured: usize, live: usize) -> usize {
+    match level {
+        MemoryPressureLevel::Nominal => configured,
+        MemoryPressureLevel::Elevated => match configured {
+            usize::MAX => live / 2,
+            finite => finite / 2,
+        },
+        MemoryPressureLevel::Critical => 0,
+    }
 }
 
 impl EntityPool {
+    /// Elevated halves finite limits and snapshots half the live idle inventory
+    /// for unlimited pools on entry. Critical releases all idle storage.
+    pub fn trim_for_pressure(&mut self, world: &mut World, level: MemoryPressureLevel) {
+        for bucket in self.buckets.values_mut() {
+            bucket.compact(world);
+            if self.pressure != level {
+                bucket.limit = idle_limit(level, bucket.max_idle, bucket.idle.len());
+            }
+            let excess = bucket.idle.len().saturating_sub(bucket.limit);
+            for entity in bucket.idle.drain(..excess) {
+                if world
+                    .get::<PooledEntity>(entity)
+                    .is_some_and(|tag| tag.idle && Arc::ptr_eq(&tag.owner, &bucket.owner))
+                    && world.despawn(entity)
+                {
+                    bucket.totals.total_evictions += 1;
+                }
+            }
+            if level == MemoryPressureLevel::Critical {
+                bucket.idle.shrink_to_fit();
+            }
+        }
+        self.pressure = level;
+    }
+
     /// First registration wins, preserving any live entities in the bucket.
     pub fn register_pool(&mut self, key: impl Into<String>, config: EntityPoolConfig) {
+        let limit = idle_limit(self.pressure, config.max_idle, 0);
         self.buckets
             .entry(key.into())
             .or_insert_with_key(|key| Bucket {
@@ -132,7 +172,8 @@ impl EntityPool {
                     key: key.clone(),
                     ..Default::default()
                 }),
-                idle: Vec::with_capacity(config.initial_capacity.min(config.max_idle)),
+                idle: Vec::with_capacity(config.initial_capacity.min(limit)),
+                limit,
                 max_idle: config.max_idle,
                 totals: PoolStats::default(),
             });
@@ -155,7 +196,7 @@ impl EntityPool {
     ) -> usize {
         let bucket = self.bucket(key);
         bucket.compact(world);
-        let count = count.min(bucket.max_idle - bucket.idle.len());
+        let count = count.min(bucket.limit.saturating_sub(bucket.idle.len()));
         for _ in 0..count {
             let entity = factory(world);
             bucket.tag(world, entity, true);
@@ -209,7 +250,7 @@ impl EntityPool {
         let Some(mut tag) = world.get_mut::<PooledEntity>(entity) else {
             return true;
         };
-        if bucket.idle.len() < bucket.max_idle {
+        if bucket.idle.len() < bucket.limit {
             tag.set_idle(true);
             world.entity_mut(entity).insert(Disabled);
             bucket.idle.push(entity);
