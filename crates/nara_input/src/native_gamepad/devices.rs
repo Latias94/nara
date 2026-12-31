@@ -45,12 +45,35 @@ pub struct GamepadDevice {
     pub(super) layout: GamepadLayout,
     pub(super) route: Option<GamepadRoute>,
     pub(super) emitted_route: Option<GamepadRoute>,
+    pub(super) pending_stop: super::rumble::PendingStop,
     pub(super) native: DeviceId,
+    // State at the delivery cursor, independent of samples not yet dispatched.
+    pub(super) active: Vec<crate::GamepadInputKind>,
     pub(super) supports_rumble: bool,
     pub(super) hardware_deadzones: [f32; 4],
 }
 
 impl GamepadDevice {
+    pub(super) fn observe(&mut self, kind: crate::GamepadInputKind) {
+        use crate::{AxisValue, ButtonTransitionPhase, GamepadInputKind as Kind};
+        let active = match kind {
+            Kind::Button { button, phase } => {
+                self.active
+                    .retain(|k| !matches!(k,Kind::Button{button:b,..} if *b==button));
+                phase == ButtonTransitionPhase::Pressed
+            }
+            Kind::Axis { axis, value } => {
+                self.active
+                    .retain(|k| !matches!(k,Kind::Axis{axis:a,..} if *a==axis));
+                value != AxisValue::ZERO
+            }
+            _ => false,
+        };
+        if active {
+            self.active.push(kind);
+        }
+    }
+
     #[must_use]
     pub const fn id(&self) -> u64 {
         self.token.serial

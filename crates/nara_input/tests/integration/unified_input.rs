@@ -726,3 +726,21 @@ fn two_motion_axes_have_one_disposition_and_two_contributions() {
             .fixed_action_emitted
     );
 }
+
+#[test]
+fn retired_unbound_seat_fences_only_pre_close_pulses() {
+    let mut maps = ActionMaps::default();
+    let mut state = ActionState::default();
+    let seat = InputSeatId::new(17);
+    assert!(maps.get(seat).is_none());
+    let token = maps.push_context(modal(seat)).unwrap();
+    assert!(state.pulse(VirtualActionPulse::new(seat, ActionId::new("old").unwrap())));
+    assert!(maps.pop_context(token));
+    assert!(state.pulse(VirtualActionPulse::new(
+        seat,
+        ActionId::new("fresh").unwrap()
+    )));
+    let captured = state.capture_fixed_input(&maps, STEP, 1).unwrap();
+    assert_eq!(captured.edges().len(), 1);
+    assert_eq!(captured.edges()[0].action.as_str(), "fresh");
+}

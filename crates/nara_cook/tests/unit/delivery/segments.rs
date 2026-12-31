@@ -887,46 +887,23 @@ fn publish_replacement(state: &SourceDirectory, publish_receipt: bool) {
             hash(file.file()).unwrap()
         })
     });
-    let pending = JournaledDirCommit::new(state, COOK_JOURNAL)
+    let mut pending = JournaledDirCommit::new(state, COOK_JOURNAL)
         .begin(Some(&next))
         .unwrap();
-    drop(pending);
     // The pending journal protects packs even before the new manifest is visible.
     drop(unpublished);
     directory
         .open_file(&format!("{}.npak", packs.manifest.boot().digest.to_hex()))
         .unwrap();
     if !publish_receipt {
-        staged[4] = None;
+        staged[4] = Some(stage_bytes(state, b"partial receipt", false).unwrap());
     }
-    for (file, (name, _)) in staged.into_iter().zip(ROLLBACK_FILES) {
-        if let Some(mut file) = file {
-            file.publish(name, true).unwrap();
+    for (i, file) in staged.into_iter().enumerate() {
+        match file {
+            Some(mut file) => pending.publish(i, &mut file, true).unwrap(),
+            None => pending.remove(i).unwrap(),
         }
     }
-}
-
-fn publish_pending_journal(
-    state: &SourceDirectory,
-    next: [blake3::Hash; ROLLBACK_FILES.len()],
-    previous: [Option<blake3::Hash>; ROLLBACK_FILES.len()],
-) {
-    let mut journal = state.stage_file(false).unwrap();
-    journal.file().write_all(JOURNAL_MAGIC).unwrap();
-    for digest in next {
-        journal.file().write_all(digest.as_bytes()).unwrap();
-    }
-    for old in previous {
-        journal
-            .file()
-            .write_all(&[u8::from(old.is_some())])
-            .unwrap();
-        journal
-            .file()
-            .write_all(old.unwrap_or(blake3::Hash::from_bytes([0; 32])).as_bytes())
-            .unwrap();
-    }
-    journal.publish(PENDING_COOK, false).unwrap();
 }
 
 #[test]
@@ -934,17 +911,27 @@ fn pending_cook_keeps_the_fully_published_generation() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path();
     let state = SourceDirectory::open_root(path).unwrap();
-    let next = ROLLBACK_FILES.map(|(name, backup)| {
-        fs::write(path.join(backup), b"previous generation").unwrap();
-        fs::write(path.join(name), name.as_bytes()).unwrap();
-        blake3::hash(name.as_bytes())
+    let next = ROLLBACK_FILES.map(|(name, _)| {
+        fs::write(path.join(name), b"previous generation").unwrap();
+        Some(blake3::hash(name.as_bytes()))
     });
-    let previous = [Some(blake3::hash(b"previous generation")); ROLLBACK_FILES.len()];
-    publish_pending_journal(&state, next, previous);
-
+    let mut pending = JournaledDirCommit::new(&state, COOK_JOURNAL)
+        .begin(Some(&next))
+        .unwrap();
+    for (i, (name, _)) in ROLLBACK_FILES.iter().enumerate() {
+        pending
+            .publish(
+                i,
+                &mut stage_bytes(&state, name.as_bytes(), false).unwrap(),
+                true,
+            )
+            .unwrap();
+    }
+    drop(pending);
     let record = fs::read(path.join(PENDING_COOK)).unwrap();
     assert_eq!(&record[..4], b"NCP1");
-    assert_eq!(record.len(), 329);
+    assert_eq!(&record[4..8], &3u32.to_le_bytes());
+    assert_eq!(record.len(), 64 + (122 + 97) * ROLLBACK_FILES.len());
     recover(&state).unwrap();
     for (name, backup) in ROLLBACK_FILES {
         assert_eq!(fs::read(path.join(name)).unwrap(), name.as_bytes());
@@ -959,17 +946,27 @@ fn pending_cook_rejects_a_missing_backup_for_an_unrestored_file() {
     let path = directory.path();
     let state = SourceDirectory::open_root(path).unwrap();
     let receipt = path.join(ARCHIVE_RECEIPT);
-    fs::write(&receipt, b"unexpected receipt").unwrap();
-    let next = [blake3::hash(b"new generation"); ROLLBACK_FILES.len()];
-    let previous = ROLLBACK_FILES
-        .map(|(name, _)| (name == ARCHIVE_RECEIPT).then(|| blake3::hash(b"previous receipt")));
-    publish_pending_journal(&state, next, previous);
-
+    fs::write(&receipt, b"previous receipt").unwrap();
+    let mut pending = JournaledDirCommit::new(&state, COOK_JOURNAL)
+        .begin(Some(&[Some(blake3::hash(b"new generation")); 5]))
+        .unwrap();
+    pending
+        .publish(
+            4,
+            &mut stage_bytes(&state, b"unexpected receipt", false).unwrap(),
+            true,
+        )
+        .unwrap();
+    drop(pending);
+    fs::remove_file(path.join(ROLLBACK_FILES[4].1)).unwrap();
     let error = recover(&state).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     assert_eq!(
         error.to_string(),
-        format!("missing rollback file for {ARCHIVE_RECEIPT}")
+        format!(
+            "missing rollback file for {ARCHIVE_RECEIPT}. Restore its original bytes in place at {} before retrying",
+            ROLLBACK_FILES[4].1
+        )
     );
     assert_eq!(fs::read(receipt).unwrap(), b"unexpected receipt");
     assert!(path.join(PENDING_COOK).exists());
@@ -980,12 +977,20 @@ fn pending_cook_rejects_wrong_magic_and_truncated_journals() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join(PENDING_COOK);
     let state = SourceDirectory::open_root(directory.path()).unwrap();
-    let mut wrong_magic = [0; JOURNAL_BYTES as usize];
-    wrong_magic[..4].copy_from_slice(b"BAD!");
-    let mut truncated = [0; JOURNAL_BYTES as usize - 1];
-    truncated[..4].copy_from_slice(b"NCP1");
-
-    for record in [wrong_magic.as_slice(), truncated.as_slice()] {
+    drop(
+        JournaledDirCommit::new(&state, COOK_JOURNAL)
+            .begin(Some(&[None; 5]))
+            .unwrap(),
+    );
+    let valid = fs::read(&path).unwrap();
+    for offset in [Some(0), Some(4), Some(8), Some(valid.len() - 1), None] {
+        let mut corrupted = valid.clone();
+        if let Some(i) = offset {
+            corrupted[i] ^= 1;
+        } else {
+            corrupted.pop();
+        }
+        let record = &corrupted[..];
         fs::write(&path, record).unwrap();
         assert_eq!(
             recover(&state).unwrap_err().kind(),
@@ -1086,7 +1091,10 @@ fn rollback_preflight_validates_all_five_entries_before_mutating_targets() {
 
     // Leave a partial receipt and delete its backup so recovery requires an unavailable file.
     publish_replacement(&state, false);
-    fs::write(state_path.join(ARCHIVE_RECEIPT), b"partial receipt").unwrap();
+    assert_eq!(
+        fs::read(state_path.join(ARCHIVE_RECEIPT)).unwrap(),
+        b"partial receipt"
+    );
     let published_before_recovery = read_generation(&state_path);
     fs::remove_file(state_path.join(ROLLBACK_FILES[4].1)).unwrap();
 
@@ -1097,19 +1105,26 @@ fn rollback_preflight_validates_all_five_entries_before_mutating_targets() {
     assert!(error.to_string().contains(ROLLBACK_FILES[4].0));
     assert_eq!(read_generation(&state_path), published_before_recovery);
 
-    // Restoring the last backup and putting entry 0 back in place with a corrupted backup
-    // must still succeed because preflight accepts the already-valid target digest first.
+    // Repair the reserved backup in place. Simulate an interrupted restore by
+    // moving the owned archive backup, then leave a corrupt, foreign backup.
     fs::write(
         state_path.join(ROLLBACK_FILES[4].1),
         original[4].as_deref().unwrap(),
     )
     .unwrap();
-    fs::write(
-        state_path.join(ROLLBACK_FILES[0].0),
-        original[0].as_deref().unwrap(),
-    )
-    .unwrap();
-    fs::write(state_path.join(ROLLBACK_FILES[0].1), b"corrupt backup").unwrap();
+    let (name, backup) = ROLLBACK_FILES[0];
+    state
+        .open_publish_file(backup)
+        .unwrap()
+        .publish(name, true)
+        .unwrap();
+    fs::write(state_path.join(backup), b"corrupt backup").unwrap();
+    recover(&state).unwrap();
+    assert_eq!(
+        fs::read(state_path.join(backup)).unwrap(),
+        b"corrupt backup"
+    );
+    fs::remove_file(state_path.join(backup)).unwrap();
     recover(&state).unwrap();
     assert_eq!(read_generation(&state_path), original);
     for (_, backup) in ROLLBACK_FILES {
@@ -1287,4 +1302,33 @@ fn cook_streaming_compression_policy_applies_on_cold_and_warm_nic1_cache() {
         "expected NIC1 cache hits on second cook"
     );
     assert_compressions(&warm.archive);
+}
+
+#[test]
+fn shared_directory_bypass_keeps_foreign_file_marker_and_backup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = SourceDirectory::open_root(tmp.path()).unwrap();
+    let (name, backup) = ROLLBACK_FILES[0];
+    dir.write_atomic(name, b"old", false).unwrap();
+    let journal = JournaledDirCommit::new(&dir, COOK_JOURNAL);
+    let pending = journal.begin(Some(&[None; 5])).unwrap();
+    dir.write_atomic(name, b"foreign", false).unwrap();
+    drop(pending);
+    let marker = fs::read(tmp.path().join(PENDING_COOK)).unwrap();
+    for _ in 0..2 {
+        let error = recover(&dir).unwrap_err();
+        assert!(
+            error
+                .get_ref()
+                .unwrap()
+                .is::<nara_core::fs::journal::RecoveryConflict>()
+        );
+        for (entry, bytes) in [
+            (name, &b"foreign"[..]),
+            (backup, b"old"),
+            (PENDING_COOK, &marker),
+        ] {
+            assert_eq!(fs::read(tmp.path().join(entry)).unwrap(), bytes);
+        }
+    }
 }

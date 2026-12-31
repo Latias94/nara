@@ -19,9 +19,10 @@ pub enum PlatformEvent {
 #[derive(Default, Clone, Resource)]
 pub struct OverlayStateTable {
     pub sequence: u64,
-    open: BTreeMap<(String, String), u64>,
+    open: std::sync::Arc<BTreeMap<(String, String), u64>>,
 }
 impl OverlayStateTable {
+    pub const CAPACITY: usize = 256;
     pub fn active(&self) -> bool {
         !self.open.is_empty()
     }
@@ -32,29 +33,54 @@ impl OverlayStateTable {
     }
     pub(crate) fn reset(&mut self, provider: &str) {
         let n = self.open.len();
-        self.open.retain(|(p, _), _| p != provider);
+        if !self.open.keys().any(|(p, _)| p == provider) {
+            return;
+        }
+        std::sync::Arc::make_mut(&mut self.open).retain(|(p, _), _| p != provider);
         if n != self.open.len() {
             self.sequence += 1
+        }
+    }
+}
+pub(crate) struct StagedEvent {
+    pub event: PlatformEvent,
+    pub account: Option<std::sync::Weak<crate::lobby::Account>>,
+}
+impl StagedEvent {
+    fn validate(&mut self) -> bool {
+        match &mut self.event {
+            PlatformEvent::Completed(id, result) => {
+                if let Some(credential) = &self.account
+                    && !credential.upgrade().is_some_and(|a| {
+                        a.provider == id.provider_id
+                            && a.generation == id.account_generation
+                            && a.clock.generation() == a.generation
+                    })
+                {
+                    *result = Err(PlatformError::StaleAccount);
+                }
+                true
+            }
+            PlatformEvent::JoinRequested(invite) => invite.is_current(),
         }
     }
 }
 #[derive(Resource, Default)]
 pub struct PlatformIngress {
     pub overlays: OverlayStateTable,
-    pub(crate) events: VecDeque<PlatformEvent>,
+    pub(crate) events: VecDeque<StagedEvent>,
 }
 impl PlatformIngress {
     pub fn depth(&self) -> usize {
         self.events.len()
     }
     pub fn drain(&mut self) -> impl Iterator<Item = PlatformEvent> + '_ {
-        self.events.drain(..).filter(Self::current)
+        self.events
+            .drain(..)
+            .filter_map(|mut staged| staged.validate().then_some(staged.event))
     }
-    fn current(event: &PlatformEvent) -> bool {
-        !matches!(event,PlatformEvent::JoinRequested(invite) if !invite.is_current())
-    }
-    pub(crate) fn prune_invites(&mut self) {
-        self.events.retain(Self::current);
+    pub(crate) fn validate(&mut self) {
+        self.events.retain_mut(StagedEvent::validate);
     }
 }
 /// The sink binds callbacks to one provider. Supply the generation captured at submission.
@@ -108,11 +134,21 @@ impl PlatformEventSink<'_> {
             return Ok(());
         }
         let table = &mut self.queues.ingress.overlays;
+        if user.len() > 256 {
+            return Err(PlatformError::InvalidAdapter);
+        }
         let key = (self.provider.to_owned(), user);
+        if table.open.contains_key(&key) == open {
+            return Ok(());
+        }
+        if open && table.open.len() >= OverlayStateTable::CAPACITY {
+            return Err(PlatformError::QueueFull);
+        }
+        let entries = std::sync::Arc::make_mut(&mut table.open);
         let changed = if open {
-            table.open.insert(key, generation).is_none()
+            entries.insert(key, generation).is_none()
         } else {
-            table.open.remove(&key).is_some()
+            entries.remove(&key).is_some()
         };
         if changed {
             table.sequence += 1
@@ -134,14 +170,40 @@ impl PlatformEventSink<'_> {
         if self.queues.full() {
             return Err(PlatformError::QueueFull);
         }
-        self.queues
-            .ingress
-            .events
-            .push_back(PlatformEvent::JoinRequested(StagedJoin {
+        self.queues.ingress.events.push_back(StagedEvent {
+            account: None,
+            event: PlatformEvent::JoinRequested(StagedJoin {
                 account_generation: generation,
                 account: std::sync::Arc::downgrade(&self.queues.accounts[self.provider]),
                 request,
-            }));
+            }),
+        });
         Ok(())
     }
+}
+
+#[test]
+fn overlay_capacity_and_shared_projection() {
+    let mut queues = crate::host::Queues::default();
+    let mut sink = PlatformEventSink {
+        provider: "sdk",
+        generation: 1,
+        remaining: 300,
+        queues: &mut queues,
+    };
+    for i in 0..OverlayStateTable::CAPACITY {
+        sink.overlay(1, i.to_string(), true).unwrap();
+    }
+    assert_eq!(
+        sink.overlay(1, "extra".into(), true),
+        Err(PlatformError::QueueFull)
+    );
+    let prior = sink.queues.ingress.overlays.clone();
+    sink.overlay(1, "0".into(), true).unwrap();
+    assert!(std::sync::Arc::ptr_eq(
+        &prior.open,
+        &sink.queues.ingress.overlays.open
+    ));
+    sink.overlay(1, "0".into(), false).unwrap();
+    assert_eq!(prior.open.len(), OverlayStateTable::CAPACITY);
 }

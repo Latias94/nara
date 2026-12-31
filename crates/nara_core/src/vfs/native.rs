@@ -305,7 +305,49 @@ fn lock_with_timeout(
     }
 }
 
+/// Visibility and durability of an atomic publication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitPhase {
+    Unpublished,
+    PublishedDurabilityUnconfirmed,
+    Durable,
+    CleanupPending,
+}
+#[derive(Debug)]
+struct PublishedError(io::Error);
+impl std::fmt::Display for PublishedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "published, durability unconfirmed ({})", self.0)
+    }
+}
+impl std::error::Error for PublishedError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+impl CommitPhase {
+    pub(crate) fn published(error: io::Error) -> io::Error {
+        io::Error::new(error.kind(), PublishedError(error))
+    }
+    #[must_use]
+    pub fn from_error(error: &io::Error) -> Self {
+        if error.get_ref().is_some_and(|e| e.is::<PublishedError>()) {
+            Self::PublishedDurabilityUnconfirmed
+        } else {
+            Self::Unpublished
+        }
+    }
+}
 fn write_atomic_inner(path: &Path, bytes: &[u8], sync_parent: bool) -> io::Result<()> {
+    write_with_sync(path, bytes, sync_parent, fs::File::sync_all, sync_directory)
+}
+fn write_with_sync(
+    path: &Path,
+    bytes: &[u8],
+    sync_parent: bool,
+    sync_file: impl FnOnce(&fs::File) -> io::Result<()>,
+    sync_dir: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
     let spelling = path.as_os_str().as_encoded_bytes();
     let name = path
         .file_name()
@@ -334,11 +376,11 @@ fn write_atomic_inner(path: &Path, bytes: &[u8], sync_parent: bool) -> io::Resul
     };
     let (temporary, mut file) = TempFileGuard::create(&parent, staging_suffix)?;
     file.write_all(bytes)?;
-    file.sync_all()?;
+    sync_file(&file)?;
     drop(file);
     temporary.persist(&target)?;
     if sync_parent {
-        sync_directory(&parent)?;
+        sync_dir(&parent).map_err(CommitPhase::published)?;
     }
     Ok(())
 }
@@ -561,5 +603,31 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
         assert_eq!(error.to_string(), "lock failed");
+    }
+}
+
+#[test]
+fn sync_errors_report_visibility() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("out");
+    for before in [true, false] {
+        let fail = || Err(io::Error::from(io::ErrorKind::StorageFull));
+        let error = write_with_sync(
+            &path,
+            b"new",
+            true,
+            |f| if before { fail() } else { f.sync_all() },
+            |_| fail(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            CommitPhase::from_error(&error),
+            if before {
+                CommitPhase::Unpublished
+            } else {
+                CommitPhase::PublishedDurabilityUnconfirmed
+            }
+        );
+        assert_eq!(path.exists(), !before);
     }
 }

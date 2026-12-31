@@ -31,6 +31,7 @@ pub(super) const READ_ATTEMPTS: usize = 3;
 #[derive(Debug, Clone)]
 pub struct FileSaveBackend {
     limits: crate::SaveLimits,
+    last_unconfirmed: std::sync::Arc<std::sync::Mutex<Option<(SaveOperationId, SaveError)>>>,
     directory: PathBuf,
     role: Option<SaveSlotKey>,
     pub(super) app_directory: Option<PathBuf>,
@@ -151,6 +152,7 @@ impl SaveStore<FileSaveBackend> {
             #[cfg(unix)]
             storage_root: storage_root(parent_directory(&app_directory)),
             limits: crate::SaveLimits::default(),
+            last_unconfirmed: Default::default(),
             app_directory: Some(app_directory),
             #[cfg(all(test, unix))]
             sync_fault: None,
@@ -177,6 +179,7 @@ impl FileSaveBackend {
             storage_root: storage_root(&directory),
             directory,
             limits: crate::SaveLimits::default(),
+            last_unconfirmed: Default::default(),
             app_directory: None,
             role: None,
             #[cfg(all(test, unix))]
@@ -308,6 +311,16 @@ impl FileSaveBackend {
         Ok(file)
     }
 
+    /// Retrieve the cause of the latest unconfirmed publication across backend clones.
+    /// Matching the operation prevents a concurrent caller from taking another failure.
+    pub fn take_indeterminate_source(&self, operation: SaveOperationId) -> Option<SaveError> {
+        self.last_unconfirmed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take_if(|(id, _)| *id == operation)
+            .map(|(_, error)| error)
+    }
+
     fn publish(
         &self,
         directory: &SafeDir,
@@ -340,10 +353,25 @@ impl FileSaveBackend {
         let mut staged = directory.stage_file(false).map_err(failure)?;
         staged.file().write_all(&record.encode()).map_err(failure)?;
         staged.file().sync_all().map_err(failure)?;
-        staged.publish(entry_name(path)?, true).map_err(failure)?;
-        let indeterminate = |_| SaveError::Indeterminate {
-            operation_id: receipt.operation_id,
+        let indeterminate = |source| {
+            let operation_id = receipt.operation_id;
+            *self
+                .last_unconfirmed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((operation_id, source));
+            SaveError::Indeterminate { operation_id }
         };
+        staged.publish(entry_name(path)?, true).map_err(|error| {
+            use nara_core::vfs::CommitPhase;
+            if CommitPhase::from_error(&error) == CommitPhase::PublishedDurabilityUnconfirmed {
+                indeterminate(SaveError::Io {
+                    path: path.to_owned(),
+                    source: error,
+                })
+            } else {
+                failure(error)
+            }
+        })?;
         verify_opened(parent, directory).map_err(indeterminate)?;
         #[cfg(unix)]
         self.sync_directory(parent, directory)
@@ -776,4 +804,76 @@ fn desktop_roles_isolate_slot_files_and_report_storage_identity() {
         SaveStore::for_app_role("demo", "../bad"),
         Err(SaveError::InvalidSlot(_))
     ));
+}
+
+#[test]
+fn blocked_service_polls_charge_save_backoff_once_per_host_sample() {
+    use crate::{
+        MemorySaveBackend, MemorySaveFault,
+        manager::{DesktopSaveSlot, SaveManager, SaveManagerConfig, SavePlugin, SaveRequestState},
+    };
+    use nara_reflect::Schema;
+    #[derive(Clone, Schema)]
+    #[schema(crate = "nara_reflect", id = "test.BlockedSave", version = 1)]
+    struct Progress {
+        level: u32,
+    }
+    type Manager = SaveManager<Progress, MemorySaveBackend>;
+    let backend = MemorySaveBackend::default();
+    let mut slot = DesktopSaveSlot::with_store_blocking(
+        SaveManagerConfig::for_app("test", "progress").unwrap(),
+        SaveStore::with_backend(backend.clone()),
+    );
+    backend.fail_next_commit(MemorySaveFault::Blocked).unwrap();
+    slot.checkpoint(Progress { level: 1 }).unwrap();
+    let start = std::time::Instant::now();
+    while !matches!(slot.request_state(), SaveRequestState::Retrying { .. }) {
+        slot.poll(Duration::ZERO);
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::yield_now();
+    }
+    let mut app = nara_app::App::new();
+    app.add_plugin(SavePlugin::default().with_backend_slots::<Progress, MemorySaveBackend>())
+        .unwrap();
+    app.add_fixed_tick_gate(|_| false);
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<Manager>()
+        .try_insert(slot)
+        .unwrap();
+    for ms in [400, 300, 299] {
+        assert_eq!(
+            app.update_with_delta(Duration::from_millis(ms))
+                .unwrap()
+                .status
+                .fixed_steps,
+            0
+        );
+        assert!(matches!(
+            app.world()
+                .resource::<Manager>()
+                .get("progress")
+                .unwrap()
+                .request_state(),
+            SaveRequestState::Retrying { .. }
+        ));
+    }
+    app.update_with_delta(Duration::from_millis(20)).unwrap();
+    let start = std::time::Instant::now();
+    let mut manager = app.world_mut().unwrap().resource_mut::<Manager>();
+    while manager.get("progress").unwrap().last_receipt().is_none() {
+        manager.poll(Duration::ZERO);
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        manager
+            .get("progress")
+            .unwrap()
+            .last_receipt()
+            .unwrap()
+            .revision
+            .revision,
+        1
+    );
 }

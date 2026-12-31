@@ -244,7 +244,7 @@ fn publish_with(
                 staged.push(Some(file));
                 next.push(Some(blake3::hash(bytes)));
             }
-            let pending = journal.begin_with(
+            let mut pending = journal.begin_with(
                 Some(&next),
                 |_, exists| {
                     if exists && !overwrite {
@@ -263,21 +263,16 @@ fn publish_with(
             // Withdraw the old manifest before replacing any referenced page.
             // Planned recovery restores pages first and the manifest last.
             if slots.len() > 1 && pending.previous().last().is_some_and(Option::is_some) {
-                dir.open_publish_file(slots[slots.len() - 1].0)?.remove()?;
+                pending.remove(slots.len() - 1)?;
                 dir.sync_entries()?;
             }
-            for (i, (file, &(name, _))) in staged.into_iter().zip(&slots).enumerate() {
+            for (i, file) in staged.into_iter().enumerate() {
                 if i > 0 && i + 1 == slots.len() {
                     dir.sync_entries()?;
                 }
                 let apply = || match file {
-                    Some(mut file) => file.publish(name, overwrite),
-                    None => {
-                        if let Some(old) = optional_not_found(dir.open_publish_file(name))? {
-                            old.remove()?;
-                        }
-                        Ok(())
-                    }
+                    Some(mut file) => pending.publish(i, &mut file, overwrite),
+                    None => pending.remove(i),
                 };
                 if let Err(error) = before_publish(i).and_then(|()| apply()) {
                     if overwrite {
@@ -294,7 +289,7 @@ fn publish_with(
             // the manifest again before restoring the previously durable set.
             if let Err(error) = dir.sync_entries() {
                 if slots.len() > 1 {
-                    dir.open_publish_file(slots[slots.len() - 1].0)?.remove()?;
+                    pending.remove(slots.len() - 1)?;
                 }
                 pending.rollback_planned()?;
                 pending.finish()?;
@@ -496,7 +491,7 @@ mod tests {
                 .iter()
                 .map(|(a, b)| (a.as_str(), b.as_str()))
                 .collect();
-            let _pending = JournaledDirCommit::new(&dir, spec(&slots))
+            let mut pending = JournaledDirCommit::new(&dir, spec(&slots))
                 .begin(Some(&[Some(blake3::hash(b"new")); 3]))
                 .unwrap();
             fs::write(
@@ -504,9 +499,12 @@ mod tests {
                 b"unpublished",
             )
             .unwrap();
-            fs::remove_file(path.join("a.json")).unwrap();
-            fs::write(path.join("a_page0.png"), b"new").unwrap();
-            fs::write(path.join("a_page1.png"), b"new").unwrap();
+            pending.remove(2).unwrap();
+            for i in 0..2 {
+                let mut file = dir.stage_file(false).unwrap();
+                file.file().write_all(b"new").unwrap();
+                pending.publish(i, &mut file, true).unwrap();
+            }
         }
         assert!(publish(&[(path.join("a.json"), vec![])], false, None, None).is_err());
         assert_eq!(snapshot(path), before);

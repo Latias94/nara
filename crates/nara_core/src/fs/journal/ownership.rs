@@ -3,7 +3,6 @@ use std::collections::HashSet;
 
 #[cfg(windows)]
 const LOCK: &str = ".nara-journal.lock";
-const OWNER: &str = ".nara-journal.owner";
 
 impl JournalSpec<'_> {
     fn names(&self) -> impl Iterator<Item = &str> {
@@ -41,7 +40,7 @@ impl JournalSpec<'_> {
     pub(super) fn validate_files(&self, directory: &SafeDir) -> io::Result<()> {
         let mut files = HashSet::new();
         let owner = self.owner_name();
-        for name in self.names().chain([owner.as_str(), OWNER]) {
+        for name in self.names().chain([owner.as_str()]) {
             // Non-regular entries are reported by the slot operation that owns
             // them, including post-commit cleanup diagnostics.
             if let Ok(file) = directory.open_file(name)
@@ -267,10 +266,7 @@ impl Ownership {
         dir: &SafeDir,
         spec: &JournalSpec<'_>,
         index: usize,
-    ) -> io::Result<bool> {
-        if self.name == OWNER {
-            return Ok(false);
-        }
+    ) -> io::Result<()> {
         let Some((token, stage_name)) = &self.slots[index] else {
             return Err(mismatch());
         };
@@ -308,7 +304,7 @@ impl Ownership {
             stage.publish(backup, false)?;
         }
         dir.sync_entries()?;
-        Ok(true)
+        Ok(())
     }
 
     pub(super) fn read(dir: &SafeDir, spec: &JournalSpec<'_>) -> io::Result<Option<Self>> {
@@ -340,24 +336,7 @@ impl Ownership {
             }
             return Ok(Some(Self { name, slots }));
         }
-        let Some(mut file) = optional_not_found(dir.open_file(OWNER))? else {
-            return Ok(None);
-        };
-        let len = 32 + 24 * spec.entries.len();
-        let bytes = crate::vfs::read_bounded(&mut file, len + 32)?;
-        if bytes.len() != len + 32
-            || &bytes[..32] != spec.fingerprint().as_bytes()
-            || &bytes[len..] != blake3::hash(&bytes[..len]).as_bytes()
-        {
-            return Err(mismatch());
-        }
-        for (slot, token) in slots.iter_mut().zip(bytes[32..len].as_chunks::<24>().0) {
-            *slot = Some((*token, String::new()));
-        }
-        Ok(Some(Self {
-            name: OWNER.to_owned(),
-            slots,
-        }))
+        Ok(None)
     }
 
     pub(super) fn owns(&self, index: usize, file: &File) -> io::Result<bool> {
@@ -371,7 +350,6 @@ impl Ownership {
 pub(super) fn cleanup<E>(
     dir: &SafeDir,
     spec: &JournalSpec<'_>,
-    previous: Option<&[Option<blake3::Hash>]>,
     map_io: &mut impl FnMut(JournalOp, Option<usize>, io::Error) -> E,
 ) -> Result<(), E> {
     let owner = Ownership::read(dir, spec).map_err(|e| map_io(JournalOp::ReadJournal, None, e))?;
@@ -382,10 +360,7 @@ pub(super) fn cleanup<E>(
             };
             let owned = match &owner {
                 Some(record) => record.owns(index, file.file())?,
-                None => match previous.and_then(|p| p[index]) {
-                    Some(digest) => hash_file(file.file())? == digest,
-                    None => false,
-                },
+                None => false,
             };
             if !owned {
                 return Err(io::Error::new(
@@ -399,9 +374,6 @@ pub(super) fn cleanup<E>(
     }
     if let Some(owner) = owner {
         for (token, name) in owner.slots.iter().flatten() {
-            if name.is_empty() {
-                continue;
-            }
             let cleanup_stage = || -> io::Result<()> {
                 if let Some(mut stage) = optional_not_found(dir.open_publish_file(name))? {
                     if identity_token(FileIdentity::of(stage.file())?) != *token {

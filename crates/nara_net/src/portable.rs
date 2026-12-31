@@ -61,6 +61,7 @@ fn clock_bytes(c: FixedClockParts, o: &mut Vec<u8>) {
         c.max_steps_per_frame.get(),
         c.max_debt_steps.get(),
         c.steps_this_frame,
+        c.unfinished_steps,
     ] {
         o.extend(n.to_le_bytes())
     }
@@ -91,6 +92,7 @@ fn clock_read(r: &mut Reader<'_>) -> Result<FixedClockParts, NetError> {
         max_steps_per_frame: NonZeroU32::new(r.u32()?).ok_or_else(bad)?,
         max_debt_steps: NonZeroU32::new(r.u32()?).ok_or_else(bad)?,
         steps_this_frame: r.u32()?,
+        unfinished_steps: r.u32()?,
         scaled_remainder: ScaledTimeRemainder::from_words([r.u64()?, r.u64()?, r.u64()?])
             .ok_or_else(bad)?,
         tick: r.u64()?,

@@ -153,7 +153,7 @@ impl App {
         if starting {
             time = time::FrameTime::resume(&self.world, delta, steps)?;
         }
-        self.run_planned_frame(time, Instant::now(), false)
+        self.run_planned_frame(time, Instant::now(), None)
             .map_err(|error| {
                 AppRunError::managed_runtime_fault(&self.reporter.record(RuntimeFault::app(error)))
             })
@@ -313,19 +313,34 @@ impl App {
         let started_at = Instant::now();
         crate::pause::project(&mut self.world);
         let time = time::FrameTime::plan(&self.world, delta, drive)?;
-        self.run_planned_frame(time, started_at, poll_services)
+        self.run_planned_frame(time, started_at, poll_services.then_some((delta, drive)))
     }
 
     fn run_planned_frame(
         &mut self,
         mut time: time::FrameTime,
         started_at: Instant,
-        poll_services: bool,
+        service_sample: Option<(Duration, FrameDrive)>,
     ) -> Result<AppFrameOutcome, AppRunError> {
+        let poll_services = service_sample.is_some();
+        let mut run_services = poll_services;
         if time.steps > 0 && !self.fixed_tick_admitted() {
-            return self.blocked_fixed_outcome();
+            if let Some((delta, drive)) = service_sample {
+                // Services consume this drive's host sample even when simulation stays blocked.
+                time.sample_services(&mut self.world)?;
+                self.frame_schedule(CoreStage::TaskUpdate)?;
+                run_services = false;
+                time = time::FrameTime::plan_sample(&self.world, delta, drive, true)?;
+            }
+            if !self.fixed_tick_admitted() {
+                let mut outcome = self.blocked_fixed_outcome()?;
+                if poll_services {
+                    outcome.exit = time::get_mut::<AppExitRequests>(&mut self.world)?.0.take();
+                }
+                return Ok(outcome);
+            }
         }
-        time.start(&mut self.world, started_at, !poll_services);
+        time.start(&mut self.world, started_at, !poll_services)?;
         #[cfg(feature = "telemetry")]
         crate::RuntimeTelemetry::open(&mut self.world);
         #[cfg(feature = "profiling")]
@@ -334,7 +349,7 @@ impl App {
             self.run_fixed_ticks(&mut time, false)?
         } else if time.is_exact() {
             let intent = (|| {
-                if poll_services {
+                if run_services {
                     self.frame_schedule(CoreStage::TaskUpdate)?;
                 }
                 self.frame_schedule(FrameIntent)
@@ -347,7 +362,7 @@ impl App {
         } else {
             let mut status = RuntimeFrameStatus::default();
             for stage in CoreStage::ALL {
-                if !poll_services && stage == CoreStage::TaskUpdate {
+                if !run_services && stage == CoreStage::TaskUpdate {
                     continue;
                 }
                 if stage == CoreStage::FixedUpdate {
@@ -507,4 +522,221 @@ fn require_runtime_schedules(world: &mut World) -> Result<(), RuntimeFault> {
         RuntimeFaultKind::RuntimeAuthority,
         "nara.app.schedules-removed",
     ))
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    use crate::{
+        AppExit, FixedCatchUpPolicy, FixedTime, RuntimeTimeContinuation, RuntimeTimeSettings,
+    };
+    #[derive(nara_ecs::Resource, Default)]
+    struct Pump(usize);
+    #[test]
+    fn blocked_live_drives_pump_once_and_deliver_exit() {
+        for release in [false, true] {
+            let mut app = App::new();
+            app.init_resource::<Pump>().unwrap();
+            app.add_systems(CoreStage::TaskUpdate, |mut p: nara_ecs::ResMut<Pump>| {
+                p.0 += 1
+            })
+            .unwrap();
+            if release {
+                app.add_fixed_tick_gate(|w| w.resource::<Pump>().0 > 0);
+            } else {
+                app.add_fixed_tick_gate(|_| false);
+                app.world.resource_mut::<AppExitRequests>().request_exit();
+            }
+            let outcome = app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+            assert_eq!(outcome.status.fixed_steps, u32::from(release));
+            assert_eq!(outcome.exit, (!release).then_some(AppExit::Requested));
+            assert_eq!(app.world.resource::<Pump>().0, 1);
+        }
+    }
+    #[test]
+    fn replay_bypasses_the_service_pump_and_elapsed_gate_rechecks_it_once() {
+        let mut app = App::new();
+        app.init_resource::<Pump>().unwrap();
+        app.add_systems(CoreStage::TaskUpdate, |mut p: nara_ecs::ResMut<Pump>| {
+            p.0 += 1
+        })
+        .unwrap();
+        app.add_fixed_tick_gate(|w| w.resource::<Pump>().0 > 0);
+        let step = FixedTime::DEFAULT_TIMESTEP;
+        assert_eq!(
+            app.replay_fixed_frame(step, NonZeroU32::MIN)
+                .unwrap()
+                .status
+                .fixed_steps,
+            0
+        );
+        assert_eq!(app.world.resource::<Pump>().0, 0);
+        assert_eq!(app.update_with_delta(step).unwrap().status.fixed_steps, 1);
+        assert_eq!(app.world.resource::<Pump>().0, 1);
+    }
+    #[test]
+    fn interrupted_batch_is_resumable_without_charging_settled_debt() {
+        let mut app = App::new();
+        let step = Duration::from_millis(10);
+        app.world.insert_resource(
+            FixedTime::new(step)
+                .unwrap()
+                .with_max_steps_per_frame(4)
+                .unwrap()
+                .with_max_debt_steps(1)
+                .unwrap()
+                .with_catch_up_policy(FixedCatchUpPolicy::PreserveDebt),
+        );
+        app.add_fixed_tick_gate(|w| {
+            w.resource::<FixedTime>().tick() != 1 || w.contains_resource::<Pump>()
+        });
+        let outcome = app.update_with_delta(step * 5).unwrap();
+        assert_eq!(outcome.status.fixed_steps, 1);
+        let fixed = app.world.resource::<FixedTime>();
+        let continuation = RuntimeTimeContinuation::from_clocks(
+            app.world.resource::<RuntimeTimeSettings>(),
+            fixed,
+        )
+        .unwrap();
+        assert_eq!(continuation.debt(), step);
+        assert_eq!(continuation.unfinished_steps(), 3);
+        let clock = app.capture_fixed_clock().unwrap();
+        assert_eq!(
+            crate::FixedClockSnapshot::try_from_parts(clock.parts()).unwrap(),
+            clock
+        );
+        continuation.apply(&mut app.world).unwrap();
+        app.world.insert_resource(Pump::default());
+        assert_eq!(
+            app.update_with_delta(step * 2).unwrap().status.fixed_steps,
+            4
+        );
+        assert_eq!(
+            app.update_with_delta(Duration::ZERO)
+                .unwrap()
+                .status
+                .fixed_tick,
+            7
+        );
+    }
+
+    #[test]
+    fn service_samples_are_fresh_and_unlock_does_not_advance_twice() {
+        #[derive(Default, nara_ecs::Resource)]
+        struct Samples(Vec<(u64, Duration)>);
+        let mut app = App::new();
+        app.init_resource::<Samples>().unwrap();
+        app.add_fixed_tick_gate(|w| w.resource::<Samples>().0.len() >= 3);
+        app.add_systems(
+            CoreStage::TaskUpdate,
+            |t: nara_ecs::Res<RealTime>, mut samples: nara_ecs::ResMut<Samples>| {
+                samples.0.push((t.frame, t.delta))
+            },
+        )
+        .unwrap();
+        let dt = FixedTime::DEFAULT_TIMESTEP;
+        for i in 1..=3 {
+            let status = app.update_with_delta(dt * i).unwrap().status;
+            assert_eq!(status.fixed_steps, if i == 3 { 3 } else { 0 });
+            assert_eq!(
+                app.world.resource::<VirtualTime>().elapsed,
+                if i == 3 { dt * 3 } else { Duration::ZERO }
+            );
+        }
+        assert_eq!(
+            app.world.resource::<Samples>().0,
+            [(1, dt), (2, dt * 2), (3, dt * 3)]
+        );
+        assert_eq!(app.world.resource::<RealTime>().elapsed, dt * 6);
+    }
+    #[test]
+    fn opening_gate_replans_replaced_clocks_and_reports_missing_clocks() {
+        for remove in 0..4 {
+            let mut app = App::new();
+            app.add_fixed_tick_gate(|w| w.contains_resource::<Pump>());
+            let dt = FixedTime::DEFAULT_TIMESTEP;
+            app.add_systems(CoreStage::TaskUpdate, move |w: &mut World| {
+                w.init_resource::<Pump>();
+                match remove {
+                    0 => {
+                        w.remove_resource::<RealTime>();
+                    }
+                    1 => {
+                        w.remove_resource::<VirtualTime>();
+                    }
+                    2 => {
+                        w.remove_resource::<FixedTime>();
+                    }
+                    _ => w.insert_resource(FixedTime::new(dt * 2).unwrap()),
+                }
+            })
+            .unwrap();
+            let outcome = app.update_with_delta(dt * 2);
+            if remove == 3 {
+                assert_eq!(outcome.unwrap().status.fixed_steps, 1);
+            } else {
+                assert!(matches!(
+                    outcome,
+                    Err(AppRunError::ManagedRuntime {
+                        kind: RuntimeFaultKind::AppFrame,
+                        ..
+                    })
+                ));
+                let fault = app.reporter.fault_ref().unwrap();
+                let expected = [
+                    std::any::type_name::<RealTime>(),
+                    std::any::type_name::<VirtualTime>(),
+                    std::any::type_name::<FixedTime>(),
+                ][remove];
+                assert!(
+                    matches!(fault.app_error(),Some(AppRunError::Time{error:TimeFrameError::MissingResource{resource}}) if *resource==expected)
+                );
+            }
+        }
+    }
+    #[test]
+    fn paused_exact_and_repeated_interruptions_round_trip_reservations() {
+        let mut app = App::new();
+        let dt = Duration::from_millis(10);
+        app.world.insert_resource(
+            FixedTime::new(dt)
+                .unwrap()
+                .with_max_steps_per_frame(4)
+                .unwrap()
+                .with_max_debt_steps(4)
+                .unwrap()
+                .with_catch_up_policy(FixedCatchUpPolicy::PreserveDebt),
+        );
+        app.init_resource::<Pump>().unwrap();
+        app.add_fixed_tick_gate(|w| {
+            w.resource::<FixedTime>().tick() < w.resource::<Pump>().0 as u64
+        });
+        let verify = |app: &App, unfinished, debt| {
+            let snapshot = app.capture_fixed_clock().unwrap();
+            assert_eq!(snapshot.time().unfinished_steps(), unfinished);
+            assert_eq!(snapshot.time().debt(), debt);
+            assert_eq!(
+                crate::FixedClockSnapshot::try_from_parts(snapshot.parts()).unwrap(),
+                snapshot
+            );
+        };
+        for tick in 1..=2 {
+            app.world.resource_mut::<Pump>().0 = tick;
+            app.update_with_delta(if tick == 1 { dt * 3 } else { dt })
+                .unwrap();
+            verify(&app, 2, Duration::ZERO);
+            app.run_frame(
+                Duration::ZERO,
+                FrameDrive::DisplayBoundary { paused: true },
+                true,
+            )
+            .unwrap();
+            verify(&app, 2, Duration::ZERO);
+        }
+        app.world.resource_mut::<Pump>().0 = 20;
+        app.update_with_delta(dt * 4).unwrap();
+        verify(&app, 0, dt * 2);
+        app.step_fixed(dt).unwrap();
+        verify(&app, 0, dt * 2);
+    }
 }

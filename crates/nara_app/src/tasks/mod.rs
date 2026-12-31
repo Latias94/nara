@@ -21,7 +21,10 @@ pub use bevy_tasks::{
 #[cfg(all(not(feature = "tasks"), not(target_arch = "wasm32")))]
 use bevy_tasks::{ComputeTaskPool, TaskPoolBuilder};
 #[cfg(feature = "tasks")]
-pub use queue::{CancellationToken, CompletedTask, ScopedTaskQueue, TaskId, TaskPoolKind};
+pub use queue::{
+    CancellationToken, CompletedTask, ScopedTaskQueue, TaskBacklog, TaskCapacityError, TaskId,
+    TaskPoolKind,
+};
 
 /// Returns the process-wide pool for per-frame parallel ECS and compute workloads.
 #[cfg(any(feature = "tasks", not(target_arch = "wasm32")))]
