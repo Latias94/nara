@@ -52,6 +52,17 @@ struct Local {
 thread_local! {
     static LOCAL: std::cell::RefCell<Local> = Default::default();
 }
+fn with_local<T>(query: impl FnOnce(&mut Local) -> T) -> T {
+    const RETAIN: usize = 2048;
+    LOCAL.with_borrow_mut(|slot| {
+        let result = query(slot);
+        if slot.faces > RETAIN || slot.links.capacity() > RETAIN || slot.visits.capacity() > RETAIN
+        {
+            *slot = Local::default();
+        }
+        result
+    })
+}
 const LIMIT: usize = 1 << 20;
 fn neighborhood<T>(
     mut query: impl FnMut(
@@ -59,7 +70,7 @@ fn neighborhood<T>(
         &mut Vec<hodox::identity::LinkCrossingKey>,
     ) -> (LocalQueryOutcome, Option<T>),
 ) -> Option<T> {
-    LOCAL.with_borrow_mut(|slot| {
+    with_local(|slot| {
         loop {
             if slot.faces != 0 {
                 match query(&mut slot.scratch, &mut slot.links) {
@@ -215,7 +226,7 @@ impl<V: SurfacePoint> Runtime<V> {
             budget: QueryBudget(u32::MAX),
         };
         let f = self.filter(filter);
-        LOCAL.with_borrow_mut(|slot| {
+        with_local(|slot| {
             if slot.visits.is_empty() {
                 slot.visits.resize(16, SurfaceVisit::default());
             }

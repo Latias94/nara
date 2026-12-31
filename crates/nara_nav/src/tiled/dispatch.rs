@@ -360,6 +360,13 @@ struct BakeStamp {
     obstacle_revision: u64,
 }
 
+impl BakeStamp {
+    fn current(&self, grid: &TiledNavMesh3d) -> bool {
+        Arc::ptr_eq(&self.publication_epoch, grid.dirty.publication_epoch())
+            && self.baker_generation == grid.baker_generation
+    }
+}
+
 enum BakeTask {
     Ready(Option<Box<BakeResult>>),
     #[cfg(not(target_arch = "wasm32"))]
@@ -428,6 +435,7 @@ fn dispatch_bakes<const FIXED: bool>(
     if (!FIXED && (settings.deterministic || grid.baker.is_none()))
         || FIXED && !grid.dirty.enter_fixed_tick(time.tick())
     {
+        state.retire_stale(&grid, &mut stats);
         return;
     }
     if FIXED
@@ -456,6 +464,7 @@ fn dispatch_bakes<const FIXED: bool>(
     });
     grid.track_obstacles(settings.obstacle_change_epsilon.max(0.0), obstacles);
     if FIXED && !settings.deterministic {
+        state.retire_stale(&grid, &mut stats);
         if grid.runtime.world.provisional_token().is_none() {
             grid.publish_completed(&mut stats);
         }
@@ -476,6 +485,15 @@ fn dispatch_bakes<const FIXED: bool>(
 }
 
 impl BakeState {
+    fn retire_stale(&mut self, grid: &TiledNavMesh3d, stats: &mut TiledNavMeshStats) {
+        self.in_flight.retain(|(stamp, _)| {
+            let current = stamp.current(grid);
+            if !current {
+                stats.discarded_stale_bakes += 1;
+            }
+            current
+        });
+    }
     #[cfg(test)]
     fn run_frame(
         &mut self,
@@ -504,6 +522,7 @@ impl BakeState {
         order: impl Fn(Entity) -> EntityOrderKey,
         mut spawn: impl FnMut(Arc<dyn NavTileBaker>, NavTileCoord, NavTileBakeRequest) -> BakeTask,
     ) {
+        self.retire_stale(grid, stats);
         if grid.runtime.world.provisional_token().is_some() {
             if FIXED {
                 grid.step_obstacles(&mut self.active_obstacles, order);
@@ -605,9 +624,7 @@ fn publish_bake<const FIXED: bool>(
     result: BakeResult,
 ) {
     let coord = stamp.coord;
-    if !Arc::ptr_eq(&stamp.publication_epoch, grid.dirty.publication_epoch())
-        || stamp.baker_generation != grid.baker_generation
-    {
+    if !stamp.current(grid) {
         stats.discarded_stale_bakes += 1;
         return;
     }

@@ -54,6 +54,35 @@ pub(super) struct Source {
 }
 
 impl PickTileLayer2d {
+    // A clone of a mutation log still follows live writes. Fork once so that
+    // sparse occupancy and rule resolution both read the submitted generation.
+    pub(super) fn freeze(
+        layer: Option<&Self>,
+        link: Option<&PickTilemapLayer2d>,
+        log: Option<&TilemapMutationLog>,
+    ) -> Option<Self> {
+        let mut layer = layer
+            .cloned()
+            .unwrap_or_else(|| Self::new(Vec2::ZERO, 0, 0, 0, Vec::new()));
+        if let Some(link) = link {
+            let log = log?;
+            layer.sync_from_tilemap_layer(log, link.layer_index);
+            if layer.cells.is_empty() {
+                // Resolve bounds and terrain from the same immutable log as occupancy.
+                layer.sync_from_tilemap_layer(&log.fork(), link.layer_index);
+            }
+        } else if let Some(source) = layer.source.as_mut()
+            && layer.cells.is_empty()
+        {
+            source.log = source.log.fork();
+        }
+        if !layer.cells.is_empty() {
+            // A dense manual plane is already self-contained.
+            layer.source = None;
+        }
+        (layer.width != 0 && layer.height != 0).then_some(layer)
+    }
+
     pub(super) fn local_offset(&self) -> Vec2 {
         if matches!(
             self.source.as_ref().and_then(|s| s.auto),

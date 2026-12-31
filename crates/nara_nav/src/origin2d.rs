@@ -11,6 +11,17 @@ use nara_scene::{
 
 use crate::{NavAgent2d, NavMesh2dQuery, NavObstacle2d, NavSteeringState2d};
 
+pub(crate) fn sync_inserted_query(
+    mut world: nara_ecs::bevy_ecs::world::DeferredWorld<'_>,
+    context: nara_ecs::bevy_ecs::lifecycle::HookContext,
+) {
+    if let Some(origin) = world.get_resource::<WorldOriginOffset3d>().copied()
+        && let Some(mut query) = world.get_mut::<NavMesh2dQuery>(context.entity)
+    {
+        query.sync_origin(translation(origin.accumulated_offset));
+    }
+}
+
 pub(crate) fn sync_navigation(
     offset: Option<nara_ecs::Res<WorldOriginOffset3d>>,
     mut query: nara_ecs::ResMut<NavMesh2dQuery>,

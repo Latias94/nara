@@ -15,6 +15,7 @@ impl NavAgent2d {
                 .zip(other.plan.as_ref())
                 .is_none_or(|(a, b)| {
                     Arc::ptr_eq(&a.publication, &b.publication)
+                        && Arc::ptr_eq(&a.carve_revision, &b.carve_revision)
                         && Arc::ptr_eq(&a.generation, &b.generation)
                         && Arc::ptr_eq(&a.filter_revision, &b.filter_revision)
                 })
@@ -175,14 +176,12 @@ impl NavAgent2d {
             ]
             .iter()
             .all(|v| *v >= 0.)
-                && self
-                    .committed_progress
-                    .is_none_or(|p| (0. ..=1.).contains(&p))
-                && self
-                    .resumed
-                    .as_ref()
-                    .is_none_or(|s| (0. ..=1.).contains(&s.link.progress))
-                && self.next <= self.path.as_ref().map_or(0, |p| p.points().len()),
+                && crate::traversal::valid_cursor(
+                    self.next,
+                    self.path.as_ref().map(|p| p.points().len()),
+                    self.resumed.as_deref(),
+                    self.committed_progress,
+                ),
         )
     }
 }

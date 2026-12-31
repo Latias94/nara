@@ -450,7 +450,6 @@ impl<const AXES: usize> LinkBudget<AXES> {
         Ok(())
     }
 
-    #[cfg(feature = "3d")]
     pub(crate) fn remove(&mut self, key: LinkKey<AXES>, faces: impl Iterator<Item = u32>) {
         self.keys.remove(&key);
         for face in faces {
@@ -464,12 +463,10 @@ impl<const AXES: usize> LinkBudget<AXES> {
         }
     }
 
-    #[cfg(feature = "3d")]
     pub(crate) fn contains_key(&self, key: &LinkKey<AXES>) -> bool {
         self.keys.contains(key)
     }
 
-    #[cfg(feature = "3d")]
     pub(crate) fn face_degree(&self, face: u32) -> usize {
         self.degree.get(&face).copied().unwrap_or(0)
     }

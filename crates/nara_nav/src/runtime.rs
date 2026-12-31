@@ -4,6 +4,11 @@ mod corridor;
 pub(crate) mod local;
 mod obstacle;
 
+use nara_ecs::bevy_ecs::{
+    entity_disabling::DefaultQueryFilters,
+    query::{FilteredAccess, QueryBuilder, QueryData, QueryFilter},
+};
+
 use crate::{NavQueryError, NavQueryFilter, OffMeshLinkId, OffMeshLinkPolicy};
 pub(crate) use corridor::{ApplyStep, LiveCorridor, SurfaceStepResult, agent_motion};
 use hodox::{
@@ -18,6 +23,17 @@ use std::{
     collections::{BTreeMap, VecDeque},
     sync::Arc,
 };
+
+// Pose resolution must see ancestors hidden by any registered disabling component.
+pub(crate) fn include_disabled<D: QueryData, F: QueryFilter>(builder: &mut QueryBuilder<D, F>) {
+    let mut access = FilteredAccess::default();
+    if let Some(filters) = builder.world().get_resource::<DefaultQueryFilters>() {
+        for id in filters.disabling_ids() {
+            access.access_mut().add_archetypal(id);
+        }
+    }
+    builder.extend_access(access);
+}
 
 // Scratch belongs to a worker and dimension. A returned path owns its output,
 // so its initial capacity must never reflect a previous query's frontier.

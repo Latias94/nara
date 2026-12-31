@@ -5,7 +5,7 @@ use nara_asset::{
     model::{AlphaMode, Material3dAsset, MeshAsset, MeshTopology},
 };
 use nara_core::{Aabb3d, Affine3A, Mat3, Ray3d, Vec3};
-use nara_ecs::{Entity, Has, Query, Res, SystemParam, bevy_ecs::entity::Entities};
+use nara_ecs::{Entity, Has, Query, Res, SystemParam};
 use nara_render_data::{CameraPresentationPoses, RenderLayers};
 use nara_render_frame::{
     PresentedMeshDraw, PresentedMeshPick3d, PresentedMeshes3d, PresentedRay3d,
@@ -48,7 +48,7 @@ pub(super) struct MeshPicker<'w, 's> {
     asset_server: Option<Res<'w, AssetServer>>,
     asset_states: Option<Res<'w, AssetStates>>,
     pickable: Query<'w, 's, &'static Pickable3d>,
-    pub(super) entities: &'w Entities,
+    pub(super) enabled: Query<'w, 's, Entity>,
     presented: Option<Res<'w, PresentedMeshes3d>>,
     presentation: Option<Res<'w, CameraPresentationPoses>>,
     pub(super) origins: OriginDomains<'w, 's>,
@@ -133,7 +133,7 @@ impl MeshPicker<'_, '_> {
         {
             closest.ray = ray_info.ray;
             let candidates = draws.iter().filter_map(|draw| {
-                if !self.entities.contains_spawned(draw.entity())
+                if (!depth && !self.enabled.contains(draw.entity()))
                     || layers.is_some_and(|layers| !draw.layers().intersects(layers.into()))
                     || !draw.covers_pixel(ray_info.raster_position)
                 {
@@ -254,7 +254,10 @@ impl MeshPicker<'_, '_> {
         for (entity, multi, global, visibility, standard, render_layers, weights, skin) in
             &self.multi_meshes
         {
-            if !visibility.get()
+            // A manual view has no frozen instance records. After a revision
+            // change only other hosts may receive this already sampled edge.
+            if presented.is_some_and(|view| view.stale_instances == Some(entity))
+                || !visibility.get()
                 || multi.visible_instances().is_empty()
                 || layers.is_some_and(|layers| {
                     !render_layers

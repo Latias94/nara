@@ -255,7 +255,6 @@ pub(crate) fn avoidance_clearance(
     }
 }
 impl OrcaScratch {
-    #[cfg(feature = "3d")]
     pub fn clear_walls(&mut self) {
         self.walls.clear();
     }

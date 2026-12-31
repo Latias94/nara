@@ -113,6 +113,7 @@ pub struct GridSnapshot2d {
     layout: Layout,
     hodox: hodox_grid::GridSnapshot,
     tilemap_agent_radius: Option<f32>,
+    manual_opacity: std::sync::Arc<Vec<bool>>,
 }
 
 // Budget every page as independently writable, even when open templates are shared.
@@ -148,6 +149,7 @@ fn page_side(w: u32, h: u32, max_cells: usize) -> Option<u32> {
 pub struct GridNav2d {
     tilemap: Option<tilemap::Cursor>,
     tilemap_agent_radius: Option<f32>,
+    manual_opacity: std::sync::Arc<Vec<bool>>,
     cardinal: std::sync::OnceLock<ChunkedGrid>,
     layout: Layout,
     grid: ChunkedGrid,
@@ -239,6 +241,7 @@ impl GridNav2d {
         Ok(Self {
             tilemap: None,
             tilemap_agent_radius: None,
+            manual_opacity: Default::default(),
             // Preserve allocation-free first queries on pristine maps. Writes
             // drop this cache and never reconstruct it until a cardinal query.
             cardinal: if matches!(topology, GridTopology::Square8 { .. }) {
@@ -289,7 +292,8 @@ impl GridNav2d {
         Some(projection::center(self.projection(), cell.graph()))
     }
 
-    /// Atomically replace cells in order. Duplicate entries count as writes, last value wins.
+    /// Atomically replace whole cells, including a manual opacity override.
+    /// Duplicate entries count as writes, last value wins.
     pub fn edit_batch(
         &mut self,
         edits: &[(GridCell, CellData)],
@@ -297,7 +301,15 @@ impl GridNav2d {
         if edits.iter().any(|(c, _)| !self.layout.contains(*c)) {
             return Err(hodox_grid::GridError::OutOfBounds);
         }
-        self.replace_cells(edits.iter().map(|(c, data)| (c.graph(), *data)))
+        self.replace_cells(edits.iter().map(|(c, data)| (c.graph(), *data)))?;
+        if !edits.is_empty() {
+            let width = self.layout.width;
+            let mask = self.opacity_mask();
+            for &(c, _) in edits {
+                mask[(c.y * width + c.x) as usize] = true;
+            }
+        }
+        Ok(())
     }
 
     fn replace_cells(
@@ -361,12 +373,29 @@ impl GridNav2d {
         self.edit(min, max, |g, a, b| g.set_rect_blocked(a, b, blocked))
     }
 
+    // The cell stores the effective value. The mask records whether that value
+    // was authored manually (including an explicit transparent override).
+    fn opacity_mask(&mut self) -> &mut [bool] {
+        let mask = std::sync::Arc::make_mut(&mut self.manual_opacity);
+        mask.resize((self.layout.width * self.layout.height) as usize, false);
+        mask
+    }
+
+    /// Override tile opacity, including across subsequent tilemap rebuilds.
     pub fn set_opaque(&mut self, cell: GridCell, opaque: bool) -> bool {
         self.set_rect_opaque(cell, cell, opaque)
     }
 
     pub fn set_rect_opaque(&mut self, min: GridCell, max: GridCell, opaque: bool) -> bool {
-        self.edit(min, max, |g, a, b| g.set_rect_opaque(a, b, opaque))
+        if !self.edit(min, max, |g, a, b| g.set_rect_opaque(a, b, opaque)) {
+            return false;
+        }
+        let width = self.layout.width;
+        let mask = self.opacity_mask();
+        for y in min.y..=max.y {
+            mask[(y * width + min.x) as usize..=(y * width + max.x) as usize].fill(true);
+        }
+        true
     }
 
     pub fn is_opaque(&self, cell: GridCell) -> bool {
@@ -392,6 +421,7 @@ impl GridNav2d {
             layout: self.layout,
             hodox: self.grid.capture_snapshot(),
             tilemap_agent_radius: self.tilemap_agent_radius,
+            manual_opacity: self.manual_opacity.clone(),
         }
     }
 
@@ -404,6 +434,7 @@ impl GridNav2d {
         self.grid.restore_snapshot(&snapshot.hodox);
         self.cardinal.take();
         self.tilemap_agent_radius = snapshot.tilemap_agent_radius;
+        self.manual_opacity.clone_from(&snapshot.manual_opacity);
         self.tilemap = None;
         self.advance_revision(1);
         Ok(())

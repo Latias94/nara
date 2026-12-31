@@ -599,9 +599,8 @@ impl NavAgent3d {
     }
 
     fn within_entry_tolerance(start: DVec3, offset: DVec3) -> bool {
-        let margin = (start.abs().max_element() * f64::from(f32::EPSILON) * 2.)
-            .max(crate::traversal::WAYPOINT_TOLERANCE);
-        offset.length() <= margin
+        let tolerance = start.abs().max(DVec3::ONE) * f64::from(f32::EPSILON);
+        offset.abs().cmple(tolerance).all()
     }
 
     fn next_waypoint(&self) -> Option<DVec3> {
@@ -754,6 +753,9 @@ impl NavAgent3d {
             if vertical_tolerance
                 .is_some_and(|tolerance| (target.y - position.y).abs() > f64::from(tolerance))
             {
+                if remaining > 0. {
+                    self.commit_link_motion(position, false);
+                }
                 break;
             }
             if self.next == 0 {
@@ -879,6 +881,33 @@ mod tests {
 
     use super::*;
     use crate::{NavMesh3dAsset, NavMesh3dQuery};
+
+    #[test]
+    fn xz_advance_commits_before_waiting_for_vertical_landing() {
+        let mut agent = NavAgent3d::default();
+        let link = crate::ActiveOffMeshLink3d {
+            id: crate::OffMeshLinkId::allocate().unwrap(),
+            start: Vec3::ZERO,
+            end: Vec3::new(4., 3., 0.),
+            progress: 0.,
+            tag: 0,
+            area: crate::NavAreaId(0),
+        };
+        let start = agent.resume_off_mesh_link(link).unwrap();
+        let point = agent.advance_xz(start, 5., 0.1);
+        assert_eq!(point, Vec3::X * 4.);
+        assert_eq!(agent.active_off_mesh_link().unwrap().progress, 16. / 25.);
+        assert_eq!(agent.advance_xz(link.end, 1., 0.1), link.end);
+        assert!(agent.active_off_mesh_link().is_none());
+    }
+
+    #[test]
+    fn distant_x_does_not_relax_link_entry_on_other_axes() {
+        let start = DVec3::new(16_777_216., 0., 0.);
+        assert!(NavAgent3d::within_entry_tolerance(start, DVec3::X * 0.25));
+        assert!(!NavAgent3d::within_entry_tolerance(start, DVec3::Z * 0.25));
+        assert!(!NavAgent3d::within_entry_tolerance(start, DVec3::Y * 0.25));
+    }
 
     #[test]
     fn obstacle_spawns_with_a_default_transform() {

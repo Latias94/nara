@@ -223,3 +223,48 @@ fn simultaneous_rebase_and_obstacle_edits_keep_the_moving_deck_binding() {
     app.step_fixed(STEP).unwrap();
     check(&app);
 }
+
+#[test]
+fn newly_inserted_planar_query_uses_accumulated_xy_immediately() {
+    let mut app = room();
+    rebase(&mut app, 128.);
+    let mesh = NavMesh2dAsset::new(
+        rectangle(Vec2::ZERO, Vec2::new(64., 16.)).into(),
+        vec![[0, 1, 2], [0, 2, 3]],
+    )
+    .unwrap();
+    app.world_mut()
+        .unwrap()
+        .insert_resource(NavMesh2dQuery::new(Arc::new(mesh)).unwrap());
+    assert!(walkable(&app, Vec2::new(-124., 4.)));
+    assert!(!walkable(&app, Vec2::splat(4.)));
+}
+
+#[test]
+fn active_planar_agent_resolves_a_custom_disabled_parent() {
+    use nara_nav::{MotionMode, NavAgent2d};
+    #[derive(nara_ecs::Component)]
+    struct Hidden;
+    let mut app = App::new();
+    app.world_mut()
+        .unwrap()
+        .register_disabling_component::<Hidden>();
+    app.add_plugins((SpatialPlugin, Nav2dPlugin)).unwrap();
+    let mesh = NavMesh2dAsset::new(
+        rectangle(Vec2::ZERO, Vec2::new(64., 16.)).into(),
+        vec![[0, 1, 2], [0, 2, 3]],
+    )
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    world.insert_resource(NavMesh2dQuery::new(Arc::new(mesh)).unwrap());
+    let parent = world.spawn((Hidden, Transform::from_xy(32., 0.))).id();
+    let agent = world
+        .spawn((
+            ChildOf(parent),
+            Transform::from_xy(4., 4.),
+            NavAgent2d::autonomous(Vec2::new(20., 4.)).with_motion_mode(MotionMode::Velocity),
+        ))
+        .id();
+    app.step_fixed(STEP).unwrap();
+    assert!(app.world().get::<NavAgent2d>(agent).unwrap().velocity().x < 0.);
+}
