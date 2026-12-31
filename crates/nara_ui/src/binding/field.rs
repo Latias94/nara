@@ -6,6 +6,17 @@ use super::{UiBindable, UiValue};
 
 /// Field operations shared by derived bindings and their nested leaves.
 pub trait UiField {
+    /// An empty child denotes a leaf only when there was no separator.
+    fn split_path(path: &str) -> Option<(&str, &str)>
+    where
+        Self: Sized,
+    {
+        if path.split('.').any(str::is_empty) {
+            return None;
+        }
+        Some(path.split_once('.').unwrap_or((path, "")))
+    }
+
     fn collect_paths(name: &'static str, paths: &mut Vec<Cow<'static, str>>) {
         paths.push(Cow::Borrowed(name));
     }
@@ -117,5 +128,63 @@ impl UiField for UiValue {
             self.clone_from(value);
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{UiBindable, UiValue};
+    use core::primitive::{i32 as str, u8 as bool};
+    const SENTINEL: u8 = 255;
+    use SENTINEL as field;
+    use SENTINEL as fields;
+    use SENTINEL as value;
+    use SENTINEL as name;
+    use SENTINEL as child;
+
+    #[derive(UiBindable)]
+    struct Hud {
+        score: str,
+        rank: bool,
+    }
+
+    #[derive(UiBindable)]
+    struct Model {
+        hud: Hud,
+    }
+
+    #[test]
+    fn malformed_paths_cannot_read_or_mutate_leaves() {
+        let mut model = Model {
+            hud: Hud { score: 7, rank: 1 },
+        };
+        for path in [
+            "",
+            ".",
+            "hud.",
+            ".hud.score",
+            "hud.score.",
+            "hud..score",
+            "hud.score..",
+            "hud.rank.",
+        ] {
+            assert_eq!(model.ui_field(path), None, "{path:?}");
+            assert!(!model.set_ui_field(path, &UiValue::I64(99)), "{path:?}");
+            assert_eq!((model.hud.score, model.hud.rank), (7, 1));
+        }
+        assert_eq!(model.hud.ui_field("score."), None);
+        assert!(!model.hud.set_ui_field("score.", &UiValue::I64(99)));
+        assert_eq!(model.hud.score, 7);
+    }
+
+    #[test]
+    fn derive_handles_shadowed_primitives_and_constants() {
+        assert_eq!([field, fields, value, name, child], [255; 5]);
+        let mut model = Model {
+            hud: Hud { score: 0, rank: 0 },
+        };
+        assert_eq!(Model::ui_fields(), ["hud.score", "hud.rank"]);
+        assert!(model.set_ui_field("hud.score", &UiValue::I64(12)));
+        assert_eq!(model.ui_field("hud.score"), Some(UiValue::I64(12)));
     }
 }

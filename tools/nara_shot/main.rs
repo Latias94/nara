@@ -45,7 +45,10 @@ fn main() -> std::process::ExitCode {
             Ok(Ok(args::Command::UiPreview(args))) => return ui_preview::run(args, output),
             Ok(Ok(args::Command::Diff(options))) => match diff_cli::run(options, output) {
                 Ok(code) => return code,
-                Err(error) => (failure("nara.shot.diff_failed", &error.to_string()), 1),
+                Err(error) => (
+                    failure("nara.shot.diff_failed", &error.to_string()),
+                    diff_cli::exit_code(error.failure_kind()),
+                ),
             },
             Ok(Ok(args::Command::Budget(options, profile))) => {
                 match budget::run_with_profile(&options, profile.as_deref()) {

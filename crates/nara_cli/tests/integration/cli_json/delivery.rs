@@ -1,0 +1,286 @@
+use super::*;
+
+#[test]
+fn delivery_json_preserves_missing_product_and_owner_coordinates() {
+    use nara_asset::AssetProductRef;
+
+    const SCENE: &str = "0193f300-657f-7000-8000-000000000101";
+    const SOURCE: &str = "0193f300-657f-7000-8000-000000000102";
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    project(root, &format!("[delivery]\nscenes = ['{SCENE}']\n"));
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() {}").unwrap();
+    fs::write(
+        root.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = 'cli-fixture'\nversion = '0.1.0'\n",
+    )
+    .unwrap();
+    let reference = AssetProductRef::named(SOURCE.parse().unwrap(), "missing-mesh").unwrap();
+    let asset = |path, id, importer, data: &str| {
+        fs::write(root.join("assets").join(path), data).unwrap();
+        fs::write(
+            root.join("assets").join(format!("{path}.meta")),
+            format!(r#"AssetMeta(id: "{id}", importer: "{importer}", settings: ())"#),
+        )
+        .unwrap();
+    };
+    asset("mesh.bin", SOURCE, "nara.raw", "primary product only");
+    asset(
+        "entry.scene.ron",
+        SCENE,
+        "nara.scene",
+        &format!(
+            r#"Scene(version: 1, id: "{SCENE}", entities: [(
+                id: "0193f300-657f-7000-8000-000000000103", name: "Mesh",
+                components: {{"nara.Mesh3d": "product:{reference}"}},
+            )])"#
+        ),
+    );
+
+    for options in [
+        &["build", "--json"][..],
+        &["export", "--out", "dist", "--trusted", "--json"],
+    ] {
+        let output = cli(root).args(options).bounded_output();
+        let failed = payload(&output, false);
+        assert_eq!(failed["ok"], false);
+        let diagnostic = &failed["diagnostics"][0];
+        assert_eq!(diagnostic["code"], "nara.delivery.missing_product");
+        assert_eq!(diagnostic["severity"], "error");
+        assert_eq!(diagnostic["asset_id"], SOURCE);
+        assert_eq!(diagnostic["path"], "assets/mesh.bin");
+        assert_eq!(diagnostic["owner_path"], "assets/entry.scene.ron");
+        assert_eq!(
+            diagnostic["product_ref"],
+            serde_json::to_value(reference).unwrap()
+        );
+        let owner = AssetProductRef::primary(SCENE.parse().unwrap());
+        assert_eq!(
+            diagnostic["owner_ref"],
+            serde_json::to_value(owner).unwrap()
+        );
+    }
+}
+
+#[test]
+fn inspect_export_profile_matches_library_and_reports_invalid_selections() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    project(
+        root,
+        r#"[delivery]
+default_preset = "site"
+[delivery.presets.site]
+target = "web"
+features = ["gpu", "web"]
+feature_tags = ["low", "gpu.etc2"]
+texture_profile = "etc2"
+audio_profile = "opus"
+max_segment_mib = 4
+[delivery.presets.phone]
+target = "android"
+"#,
+    );
+    let expected =
+        nara_project::workflow::resolve_export_profile(root, Some("site"), None).unwrap();
+    let run = |args: &[&str]| {
+        cli(root)
+            .env("CARGO", root.join("no-cargo"))
+            .args(["inspect", "export-profile", "--json"])
+            .args(args)
+            .bounded_output()
+    };
+    for args in [&[][..], &["--preset=site", "--target", "web"]] {
+        let output = run(args);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let actual = payload(&output, true);
+        for (key, value) in serde_json::to_value(&expected)
+            .unwrap()
+            .as_object()
+            .unwrap()
+        {
+            assert_eq!(&actual[key], value);
+        }
+    }
+    for (arg, message) in [
+        ("--preset=missing", "unknown export preset"),
+        ("--preset=phone", "unsupported export target"),
+        ("--target=host", "conflicting"),
+    ] {
+        let report = payload(&run(&[arg]), false);
+        assert_eq!(
+            report["diagnostics"][0]["code"],
+            "nara.delivery.export_profile"
+        );
+        assert!(
+            report["diagnostics"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains(message)
+        );
+    }
+    assert!(!root.join(".nara").exists());
+}
+
+pub(super) fn exercise_trusted_delivery() {
+    use nara_reflect::ComponentSchemaCatalog;
+
+    const RAW: &str = "0193f300-657f-7000-8000-000000000104";
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    project(
+        root,
+        &format!(
+            "[delivery]\nassets = ['{RAW}']\nfeatures = ['desktop']\nextra_files = ['deploy/runtime', 'guest.dll']\n[delivery.presets.release]\ntarget='host'\nfeatures=['publish']\nfeature_tags=['hd']\ntexture_profile='bc7'\naudio_profile='pcm'\n"
+        ),
+    );
+    fs::create_dir_all(root.join("deploy/runtime/data")).unwrap();
+    fs::write(
+        root.join("deploy/runtime/data/settings.bin"),
+        b"runtime data",
+    )
+    .unwrap();
+    fs::write(root.join("deploy/private.bin"), b"not part of the bundle").unwrap();
+    fs::write(root.join("guest.dll"), b"guest library").unwrap();
+    fs::write(root.join("assets/data.bin"), b"abcd").unwrap();
+    fs::write(root.join("assets/unused.bin"), b"unused and unregistered").unwrap();
+    let cargo = root.join("Cargo.toml");
+    let manifest = fs::read_to_string(&cargo).unwrap();
+    fs::write(
+        cargo,
+        format!("{manifest}\n[features]\ndesktop = []\npublish = ['nested']\nnested = []\n"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("assets/data.bin.meta"),
+        format!(r#"AssetMeta(id: "{RAW}", importer: "nara.raw", settings: ())"#),
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("src/bin")).unwrap();
+    let catalog = ComponentSchemaCatalog::default().to_json_string().unwrap();
+    fs::write(
+        root.join("src/bin/nara_schema.rs"),
+        format!(
+            r#"fn main() {{
+                eprintln!("schema exporter log");
+                if std::env::var_os("NARA_TEST_NOISY_SCHEMA").is_some() {{
+                    let log_line = "schema exporter log ".repeat(400);
+                    for _ in 0..512 {{ eprintln!("{{log_line}}"); }}
+                }}
+                println!("{{}}", {catalog:?});
+            }}"#
+        ),
+    )
+    .unwrap();
+    let game = root.join("src/bin/game.rs");
+    fs::write(&game, "fn main() { let inspection_warning = 42; }").unwrap();
+    let run = |options: &[&str]| {
+        cli(root)
+            .env("CARGO_TARGET_DIR", fixture_target("cli-trusted-delivery"))
+            .args(options)
+            .bounded_output()
+    };
+
+    let cooked = run(&["build", "--trusted", "--json"]);
+    let report = payload(&cooked, true);
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["assets"], 1);
+    assert!(String::from_utf8_lossy(&cooked.stderr).contains("schema exporter log"));
+    let lockfile = fs::read(root.join("Cargo.lock")).unwrap();
+
+    let exported = run(&[
+        "export",
+        "--preset",
+        "release",
+        "--trusted",
+        "--out",
+        "dist",
+        "--json",
+    ]);
+    let report = payload(&exported, true);
+    assert_eq!(report["ok"], true);
+    let inspected = run(&["inspect", "export-profile", "--preset=release", "--json"]);
+    assert!(inspected.status.success());
+    let profile = payload(&inspected, true);
+    for (key, value) in report["export_profile"].as_object().unwrap() {
+        assert_eq!(&profile[key], value);
+    }
+    assert_eq!(report["build"]["lockfile_policy"], "locked");
+    assert_eq!(
+        report["build"]["features"],
+        serde_json::json!(["nested", "publish"])
+    );
+    assert_eq!(
+        report["build"]["lockfile_blake3"],
+        blake3::hash(&lockfile).to_hex().as_str()
+    );
+    assert!(
+        report["build"]["toolchain"]
+            .as_str()
+            .unwrap()
+            .starts_with("rustc ")
+    );
+    assert_eq!(fs::read(root.join("Cargo.lock")).unwrap(), lockfile);
+    assert!(!root.join("assets/unused.bin.meta").exists());
+    assert!(report["executable"].is_string());
+    assert!(root.join("dist/game.npak").is_file());
+    assert_eq!(
+        fs::read(root.join("dist/guest.dll")).unwrap(),
+        b"guest library"
+    );
+    assert_eq!(
+        fs::read(root.join("dist/deploy/runtime/data/settings.bin")).unwrap(),
+        b"runtime data"
+    );
+    assert!(!root.join("dist/deploy/private.bin").exists());
+    assert!(String::from_utf8_lossy(&exported.stderr).contains("inspection_warning"));
+    assert!(
+        report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diagnostic| {
+                diagnostic["code"] == "nara.build.compiler_warning" && diagnostic["line"] == 1
+            })
+    );
+
+    for args in [
+        &["asset", "schema-refresh", "--trusted", "--json"][..],
+        &["build", "--trusted", "--json"],
+        &["export", "--trusted", "--json", "--out", "noisy-dist"],
+    ] {
+        let output = Process::backpressure(
+            cli(root)
+                .env("CARGO_TARGET_DIR", fixture_target("cli-trusted-delivery"))
+                .env("NARA_TEST_NOISY_SCHEMA", "1")
+                .args(args),
+        )
+        .finish(Duration::from_secs(30));
+        assert_eq!(payload(&output, true)["ok"], true);
+        assert!(String::from_utf8_lossy(&output.stderr).contains("schema exporter log"));
+    }
+
+    fs::write(
+        &game,
+        "compile_error!(\"delivery compiler marker\"); fn main() {}",
+    )
+    .unwrap();
+    let failed = run(&["export", "--trusted", "--out", "failed-dist", "--json"]);
+    let report = payload(&failed, false);
+    assert_eq!(report["ok"], false);
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("delivery compiler marker"));
+    assert!(
+        report["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diagnostic| {
+                diagnostic["code"] == "nara.build.compiler_error" && diagnostic["line"] == 1
+            })
+    );
+}

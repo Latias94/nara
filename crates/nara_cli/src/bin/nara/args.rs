@@ -1,4 +1,4 @@
-use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use nara_cook::process::ProjectTrust;
 pub(super) use nara_project::workflow::session::{AssetMode, RunOptions};
 use nara_project::workflow::{
@@ -882,20 +882,42 @@ pub(super) enum ParseError {
     Usage(String),
     Trust(&'static str),
 }
+// Inspect clap's typed paths, including nested subcommands and environment defaults.
+// Game arguments are opaque OsStrings and need not be Unicode.
+fn validate_paths(matches: &clap::ArgMatches) -> Result<(), ParseError> {
+    for id in matches.ids() {
+        if let Ok(Some(paths)) = matches.try_get_many::<PathBuf>(id.as_str()) {
+            for path in paths {
+                if absolute(path.clone()).to_str().is_none() {
+                    return Err(ParseError::Usage(format!("{id} requires a UTF-8 path")));
+                }
+            }
+        }
+    }
+    if let Some((_, subcommand)) = matches.subcommand() {
+        validate_paths(subcommand)?;
+    }
+    Ok(())
+}
+
 pub(super) fn parse_with(
     input: impl IntoIterator<Item = OsString>,
     out: &mut Global,
 ) -> Result<Command, ParseError> {
     let args: Vec<_> = input.into_iter().collect();
     nara_capture_args::check_globals(&args).map_err(ParseError::Usage)?;
-    let parsed =
-        Cli::try_parse_from(std::iter::once(OsString::from("nara")).chain(args)).map_err(|e| {
+    let mut matches = Cli::command()
+        .try_get_matches_from(std::iter::once(OsString::from("nara")).chain(args))
+        .map_err(|e| {
             if e.use_stderr() {
                 ParseError::Usage(e.to_string())
             } else {
                 ParseError::Display(e.to_string())
             }
         })?;
+    validate_paths(&matches)?;
+    let parsed =
+        Cli::from_arg_matches_mut(&mut matches).map_err(|e| ParseError::Usage(e.to_string()))?;
     // clap evaluates conflicts within each command level. Recheck propagated globals.
     if parsed.global.json && parsed.global.format.is_some() {
         return Err(ParseError::Usage("--json conflicts with --format".into()));

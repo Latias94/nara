@@ -29,9 +29,31 @@ pub enum VisualDiffError {
     #[error("expected min_ssim in [-1, 1] and MAE and mismatch limits in [0, 1]")]
     InvalidTolerance,
     #[error(transparent)]
+    InvalidOutput(std::io::Error),
+    #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Png(#[from] image::ImageError),
+}
+
+/// Failure category shared by diff callers, independent of the output format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisualDiffFailure {
+    Domain,
+    Usage,
+    Tool,
+}
+
+impl VisualDiffError {
+    pub fn failure_kind(&self) -> VisualDiffFailure {
+        match self {
+            Self::Dimensions { .. } => VisualDiffFailure::Domain,
+            Self::InvalidTolerance | Self::InvalidBuffers { .. } | Self::InvalidOutput(_) => {
+                VisualDiffFailure::Usage
+            }
+            Self::Io(_) | Self::Png(_) => VisualDiffFailure::Tool,
+        }
+    }
 }
 
 // Rec. 709 luma on sRGB code values, normalized to the unit interval.
@@ -225,6 +247,9 @@ pub fn assert_png_matches(
     tolerance: VisualTolerance,
     diff_out: Option<&Path>,
 ) -> Result<VisualDiffReport, VisualDiffError> {
+    if !tolerance.is_valid() {
+        return Err(VisualDiffError::InvalidTolerance);
+    }
     let actual = read_png(actual_path)?;
     let golden = read_png(golden_path)?;
     if actual.dimensions() != golden.dimensions() {
@@ -236,7 +261,13 @@ pub fn assert_png_matches(
     let (width, height) = actual.dimensions();
     let mut report = compare_rgba8(&actual, &golden, width, height, tolerance)?;
     if let Some(path) = diff_out {
-        let dest = validate_png_output(path, &[actual_path, golden_path])?;
+        let dest = validate_png_output(path, &[actual_path, golden_path]).map_err(|err| {
+            if err.kind() == std::io::ErrorKind::InvalidInput && !path.is_dir() {
+                VisualDiffError::InvalidOutput(err)
+            } else {
+                VisualDiffError::Io(err)
+            }
+        })?;
         let mut png = Vec::new();
         PngEncoder::new(&mut png).write_image(
             &heatmap(&actual, &golden),

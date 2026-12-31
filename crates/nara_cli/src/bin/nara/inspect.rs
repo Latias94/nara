@@ -30,7 +30,7 @@ pub(super) fn schema(project: &Path, refresh: bool, g: &Global) -> Outcome {
                 console.build(event)
             },
         );
-        console.finish(&interrupted, g);
+        console.finish(&interrupted);
         match result {
             Ok(c) => c,
             Err(e) => {

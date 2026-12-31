@@ -805,22 +805,88 @@ fn cli_and_mcp_dispatch_ui_preview_and_validate_the_request() {
         response(6)["diagnostics"][0]["code"],
         "nara.shot.helper_missing"
     );
-    // Each invocation fits separately. Only a shared budget rejects their sum.
-    fs::write(root.join("tools/slow-handshake"), []).unwrap();
-    let late = capture(&[
-        "--out",
-        "late.png",
-        "--width",
-        "8",
-        "--height",
-        "8",
-        "--scale",
-        "2",
-        "--helper",
-        &helper,
-        "--timeout",
-        "1s",
-    ]);
+}
+
+#[cfg(feature = "delivery")]
+#[test]
+fn ui_preview_shares_one_deadline_across_both_helper_invocations() {
+    use super::process::Process;
+    use std::{io::Read, net::TcpListener, time::Duration};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    project(root);
+    fs::write(
+        root.join("hud.fret"),
+        "@fret(1)\nexport component Hud() { frame() }",
+    )
+    .unwrap();
+    let helper = super::cli_json::shot_probe(root);
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    fs::write(
+        root.join("tools/handshake"),
+        listener.local_addr().unwrap().to_string(),
+    )
+    .unwrap();
+    let process = Process::spawn(
+        Command::new(env!("CARGO_BIN_EXE_nara"))
+            .current_dir(root)
+            .args([
+                "capture",
+                "ui",
+                "hud.fret",
+                "--json",
+                "--out",
+                "late.png",
+                "--width",
+                "8",
+                "--height",
+                "8",
+                "--scale",
+                "2",
+                "--helper",
+                &helper,
+                "--timeout",
+                "2s",
+            ]),
+    );
+    // Hold each invocation for less than its own timeout. Only the shared deadline
+    // can expire before the second release. EOF signals helper termination.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().take(2) {
+            if tx.send(stream).is_err() {
+                break;
+            }
+        }
+    });
+    for stage in [1, 0] {
+        let mut stream = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(1250)))
+            .unwrap();
+        let mut flag = [0];
+        stream.read_exact(&mut flag).unwrap();
+        assert_eq!(flag[0], stage);
+        match stream.read(&mut flag) {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                stream.write_all(&[1]).unwrap()
+            }
+            Ok(0) if stage == 0 => {}
+            Err(e)
+                if stage == 0
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                    ) => {}
+            other => panic!("unexpected handshake result {other:?}"),
+        }
+    }
+    let late = process.finish(Duration::from_secs(5));
     assert_eq!(late.status.code(), Some(3));
     let reply: Value = serde_json::from_slice(&late.stdout).unwrap();
     assert_eq!(reply["diagnostics"][0]["code"], "nara.shot.helper_timeout");

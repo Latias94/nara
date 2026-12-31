@@ -218,16 +218,16 @@ fn execute(command: Command, g: &Global) -> Outcome {
             checkout,
             template,
         } => {
-            create_project_with_template(&destination, &package, &checkout, template)?;
-            let template = match template {
+            let template_name = match template {
                 StarterTemplate::TwoD => "2d",
                 StarterTemplate::ThreeD => "3d",
             };
-            Ok(Report::new(
-                json!({"destination":destination,"package":package,"template":template}),
-            )
-            .executed(Execution::known(true))
-            .text(format!("Created {}.", destination.display())))
+            let mut report = Report::new(json!({"package":package,"template":template_name}));
+            report.data["destination"] = serde_json::to_value(&destination)?;
+            create_project_with_template(&destination, &package, &checkout, template)?;
+            Ok(report
+                .executed(Execution::known(true))
+                .text(format!("Created {}.", destination.display())))
         }
         Command::UiCompile {
             input,
@@ -306,7 +306,7 @@ fn execute(command: Command, g: &Global) -> Outcome {
                 |event| console.build(event),
                 |line| console.stderr(line),
             );
-            console.finish(&interrupted, g);
+            console.finish(&interrupted);
             show_replay(report)
         }
         Command::Verify { project, options } => {
@@ -332,7 +332,7 @@ fn execute(command: Command, g: &Global) -> Outcome {
                 |event| console.build(event),
                 |line| console.stderr(line),
             );
-            console.finish(&interrupted, g);
+            console.finish(&interrupted);
             let mut text = scene_text(&report.delivery_scenes)?;
             if report.ok {
                 text.push_str("Verification passed.");
@@ -382,7 +382,7 @@ fn execute(command: Command, g: &Global) -> Outcome {
                 || interrupted.load(Ordering::Relaxed),
                 |line| console.stderr(line),
             );
-            console.finish(&interrupted, g);
+            console.finish(&interrupted);
             let mut result = Report::from_output(&report)?;
             result.data["domain"] = "ui_preview".into();
             if let Some(e) = report.ui_preview {
@@ -402,7 +402,7 @@ fn execute(command: Command, g: &Global) -> Outcome {
                 || interrupted.load(Ordering::Relaxed),
                 |line| console.stderr(line),
             );
-            console.finish(&interrupted, g);
+            console.finish(&interrupted);
             Ok(report.into())
         }
         #[cfg(feature = "delivery")]
@@ -416,7 +416,7 @@ fn execute(command: Command, g: &Global) -> Outcome {
                 |event| console.build(event),
                 |line| console.stderr(line),
             );
-            console.finish(&interrupted, g);
+            console.finish(&interrupted);
             let mut result = Report::from_output(&report)?;
             result.data["domain"] = "preview_helper".into();
             let mut text = String::new();
@@ -509,14 +509,56 @@ fn scene_text(scenes: &[DeliveryScene]) -> io::Result<String> {
     write_delivery_scenes(&mut buf, scenes)?;
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
+// Keep in sync with the authoring contract, checked against nara_asset in tests.
+const MAX_FRET_DOCUMENT_BYTES: usize = 2 * 1024 * 1024;
+
+fn matches_image(path: &Path, expected: &[u8]) -> io::Result<bool> {
+    use std::io::Read;
+    let mut file = nara_core::vfs::open_regular(path)?;
+    if file.metadata()?.len() != expected.len() as u64 {
+        return Ok(false);
+    }
+    let mut buffer = [0; 8192];
+    for chunk in expected.chunks(buffer.len()) {
+        match file.read_exact(&mut buffer[..chunk.len()]) {
+            Ok(()) if &buffer[..chunk.len()] == chunk => (),
+            Ok(()) => return Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(file.read(&mut buffer[..1])? == 0)
+}
+
 fn compile_ui(input: &Path, output: &Path, check: bool, display: &Path) -> Outcome {
-    let source = fs::read_to_string(input).map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!("could not read {}: {error}", input.display()),
-        )
-    })?;
-    let mut result = Report::new(json!({"input":input,"output":output,"check":check}));
+    let mut result = Report::new(json!({"check":check}));
+    result.data["input"] = serde_json::to_value(input)?;
+    result.data["output"] = serde_json::to_value(output)?;
+    let source = match nara_core::vfs::open_and_read_bounded(input, MAX_FRET_DOCUMENT_BYTES) {
+        Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
+            return Ok(Report::error(
+                FailureKind::Domain,
+                "nara.ui.source_too_large",
+                format!(
+                    "{} exceeds {MAX_FRET_DOCUMENT_BYTES} bytes",
+                    display.display()
+                ),
+            ));
+        }
+        Err(error) => {
+            return Err(io::Error::new(
+                error.kind(),
+                format!("could not read {}: {error}", input.display()),
+            )
+            .into());
+        }
+        Ok(bytes) => String::from_utf8(bytes).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("could not read {}: {error}", input.display()),
+            )
+        })?,
+    };
     let image = match nara_ui::compile_fretb(&source) {
         Ok(image) => image,
         Err(error) => {
@@ -531,23 +573,29 @@ fn compile_ui(input: &Path, output: &Path, check: bool, display: &Path) -> Outco
         }
     };
     if check {
-        match fs::read(output) {
-            Ok(current) if current == image => {
+        match matches_image(output, &image) {
+            Ok(true) => {
                 return Ok(result.text(format!("Verified {}.", output.display())));
             }
-            Ok(_) => {
-                return Err(format!(
-                    "{} is out of date. Run nara ui compile without --check.",
-                    output.display()
-                )
-                .into());
+            Ok(false) => {
+                return Ok(Report::error(
+                    FailureKind::Domain,
+                    "nara.ui.output_stale",
+                    format!(
+                        "{} is out of date. Run nara ui compile without --check.",
+                        output.display()
+                    ),
+                ));
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(format!(
-                    "{} is missing. Run nara ui compile without --check.",
-                    output.display()
-                )
-                .into());
+                return Ok(Report::error(
+                    FailureKind::Domain,
+                    "nara.ui.output_missing",
+                    format!(
+                        "{} is missing. Run nara ui compile without --check.",
+                        output.display()
+                    ),
+                ));
             }
             Err(error) => {
                 return Err(io::Error::new(
@@ -612,7 +660,7 @@ fn deliver(
         }
         console.build(event)
     });
-    console.finish(&interrupted, g);
+    console.finish(&interrupted);
     delivery_report(result, ds)
 }
 #[cfg(feature = "delivery")]
@@ -629,7 +677,7 @@ fn delivery_report(
                 delivery_scenes, ..
             } = &error
             {
-                result.data["delivery_scenes"] = json!(delivery_scenes);
+                result.data["delivery_scenes"] = serde_json::to_value(delivery_scenes)?;
                 result = result.text(scene_text(delivery_scenes)?);
             }
             return Ok(result);
@@ -637,15 +685,23 @@ fn delivery_report(
     };
     ds.append(&mut r.diagnostics);
     let seg = r.segmented.as_ref();
-    let mut data = json!({"archive":r.archive.ends_with("game.npak").then_some(&r.archive),"asset_manifest":seg.map(|s|&s.manifest),"packs":seg.map(|s|&s.packs),"segmented_bytes":seg.map(|s|s.bytes),"executable":r.executable,"bytes":r.bytes,"assets":r.assets,"cache_hits":r.cache_hits,"cache_misses":r.cache_misses,"delivery_scenes":r.delivery_scenes});
+    let mut data = json!({
+        "segmented_bytes": seg.map(|s| s.bytes), "bytes": r.bytes, "assets": r.assets,
+        "cache_hits": r.cache_hits, "cache_misses": r.cache_misses,
+    });
+    data["archive"] = serde_json::to_value(r.archive.ends_with("game.npak").then_some(&r.archive))?;
+    data["asset_manifest"] = serde_json::to_value(seg.map(|s| &s.manifest))?;
+    data["packs"] = serde_json::to_value(seg.map(|s| &s.packs))?;
+    data["executable"] = serde_json::to_value(&r.executable)?;
+    data["delivery_scenes"] = serde_json::to_value(&r.delivery_scenes)?;
     if let Some(w) = &r.web_wasm {
-        data["web_wasm"] = json!(w);
+        data["web_wasm"] = serde_json::to_value(w)?;
     }
     if let Some(b) = &r.build {
-        data["build"] = json!(b);
+        data["build"] = serde_json::to_value(b)?;
     }
     if let Some(p) = &r.export_profile {
-        data["export_profile"] = json!(p);
+        data["export_profile"] = serde_json::to_value(p)?;
     }
     let mut text = scene_text(&r.delivery_scenes)?;
     if diagnostics_ok(&ds) {
@@ -756,41 +812,31 @@ impl WorkflowConsole {
         }
     }
 
-    fn finish(self, interrupted: &AtomicBool, g: &Global) {
-        if g.machine() {
-            return self.finish_bounded(interrupted);
-        }
-        self.drain(interrupted, None);
+    fn finish(mut self, interrupted: &AtomicBool) {
+        self.drain(Some(interrupted));
     }
 
-    fn finish_bounded(self, interrupted: &AtomicBool) {
-        self.drain(interrupted, Some(Duration::from_millis(150)));
-    }
-
-    fn drain(mut self, interrupted: &AtomicBool, timeout: Option<Duration>) {
+    fn drain(&mut self, interrupted: Option<&AtomicBool>) {
         drop(self.sender.take());
         let Some(writer) = self.writer.take() else {
             return;
         };
-        let started = std::time::Instant::now();
-        while !writer.is_finished()
-            && !interrupted.load(Ordering::Relaxed)
-            && timeout.is_none_or(|timeout| started.elapsed() < timeout)
-        {
-            thread::sleep(Duration::from_millis(10));
+        // A full stderr pipe can block a write forever. Only join a completed writer.
+        let deadline = std::time::Instant::now() + Duration::from_millis(150);
+        while !writer.is_finished() {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() || interrupted.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return;
+            }
+            thread::sleep(remaining.min(Duration::from_millis(5)));
         }
-        if writer.is_finished() {
-            let _ = writer.join();
-        }
+        let _ = writer.join();
     }
 }
 
 impl Drop for WorkflowConsole {
     fn drop(&mut self) {
-        drop(self.sender.take());
-        if let Some(writer) = self.writer.take() {
-            let _ = writer.join();
-        }
+        self.drain(None);
     }
 }
 
@@ -888,6 +934,14 @@ mod tests {
         let stdout = String::from_utf8(stdout).unwrap();
         assert!(stdout.contains("level.scene.ron"));
         assert!(!stdout.contains("Cooked"));
+    }
+
+    #[test]
+    fn source_limit_matches_authoring() {
+        assert_eq!(
+            MAX_FRET_DOCUMENT_BYTES,
+            nara_asset::fret::MAX_FRET_DOCUMENT_BYTES
+        );
     }
 
     #[test]
