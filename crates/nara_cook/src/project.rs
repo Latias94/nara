@@ -205,7 +205,7 @@ impl AuthoringSession {
         Ok(session)
     }
 
-    #[cfg(feature = "delivery")]
+    #[cfg(all(test, feature = "delivery"))]
     pub(crate) fn open_source_only(project: &Path) -> Result<Self, ProjectCheckError> {
         Self::with_registry(project, read_manifest_config(project)?, Default::default())
     }
