@@ -38,6 +38,15 @@ use super::{
     write_archive,
 };
 
+mod cleanup;
+use cleanup::{PendingPacks, prune_packs};
+#[cfg(feature = "web-export")]
+mod web_budget;
+#[cfg(all(test, feature = "web-export"))]
+use web_budget::WebSegmentLimit;
+#[cfg(feature = "web-export")]
+use web_budget::{validate_web_input, validate_web_segments};
+
 struct Grouping<'a> {
     pack: &'a Pack,
     entry_scene: Option<AssetProductRef>,
@@ -134,6 +143,7 @@ pub(super) fn boot_products(pack: &Pack, boot_assets: &[AssetId]) -> Vec<AssetPr
 pub(super) struct PublishedPacks {
     pub(super) manifest: AssetBuildManifest,
     pub(super) bytes: u64,
+    pub(super) cleanup_warning: Option<crate::diagnostics::Diagnostic>,
 }
 
 impl PublishedPacks {
@@ -188,7 +198,7 @@ pub(super) fn export_web(
     scenes: &[AssetId],
     boot_assets: &[AssetId],
     output: &Path,
-    stop: &mut impl FnMut() -> bool,
+    stop: &mut dyn FnMut() -> bool,
 ) -> Result<PublishedPacks, DeliveryError> {
     export_web_with_budget(
         pack,
@@ -207,7 +217,7 @@ pub(super) fn export_web_with_budget(
     boot_assets: &[AssetId],
     output: &Path,
     budget: SegmentBudgetConfig,
-    stop: &mut impl FnMut() -> bool,
+    stop: &mut dyn FnMut() -> bool,
 ) -> Result<PublishedPacks, DeliveryError> {
     let grouping = Grouping::boot(pack, scenes, boot_assets).complete(scenes);
     validate_web_segments(&grouping, budget, |key| {
@@ -233,186 +243,13 @@ pub(super) fn export_web_with_budget(
     Ok(packs)
 }
 
-#[cfg(feature = "web-export")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WebSegmentLimit {
-    Encoded,
-    Decode,
-    Resident,
-    Closure,
-}
-
-#[cfg(feature = "web-export")]
-#[derive(Debug, thiserror::Error)]
-#[error(
-    "Web segment {} exceeds its {budget:?} budget ({bytes} bytes required, {limit} bytes allowed). Largest contributors: {largest}. Split the scene into independently requested segments, defer shared dependencies or reduce cooked asset sizes", .segment.0
-)]
-pub struct WebSegmentBudgetError {
-    pub segment: SegmentId,
-    pub budget: WebSegmentLimit,
-    pub bytes: u64,
-    pub limit: u64,
-    pub largest: String,
-}
-
-#[cfg(feature = "web-export")]
-impl DeliveryError {
-    /// Returns the structured budget failure from a staged Web pack.
-    pub fn web_segment_budget(&self) -> Option<&WebSegmentBudgetError> {
-        let Self::Io(error) = self else { return None };
-        error.get_ref()?.downcast_ref()
-    }
-}
-
-#[cfg(feature = "web-export")]
-fn web_budget_error(
-    pack: &Pack,
-    segment: SegmentId,
-    budget: WebSegmentLimit,
-    bytes: u64,
-    limit: u64,
-    mut products: Vec<(u64, AssetProductRef)>,
-) -> DeliveryError {
-    products.sort_unstable_by(|a, b| b.cmp(a));
-    let largest = products
-        .iter()
-        .take(5)
-        .map(|(cost, key)| match pack.paths.get(&key.source_id()) {
-            Some(path) => format!("{path} ({key}, {cost} bytes)"),
-            None => format!("{key} ({cost} bytes)"),
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    io::Error::new(
-        io::ErrorKind::FileTooLarge,
-        WebSegmentBudgetError {
-            segment,
-            budget,
-            bytes,
-            limit,
-            largest,
-        },
-    )
-    .into()
-}
-
-#[cfg(feature = "web-export")]
-fn validate_web_segments(
-    grouping: &Grouping<'_>,
-    budget: SegmentBudgetConfig,
-    decoded_len: impl Fn(AssetProductRef) -> u64,
-) -> Result<(), DeliveryError> {
-    let mut charges = Vec::with_capacity(grouping.groups.len());
-    let mut links = Vec::with_capacity(grouping.groups.len());
-    let mut totals = Vec::with_capacity(grouping.groups.len());
-    let limit = budget.resident_output_bytes as u64;
-    for (position, members) in grouping.groups.iter().enumerate() {
-        let id = SegmentId(position as u32);
-        let mut products = members
-            .iter()
-            .map(|&key| {
-                (
-                    SegmentBudgetConfig::web_resident_product_bytes(decoded_len(key)),
-                    key,
-                )
-            })
-            .collect::<Vec<_>>();
-        if id == SegmentId::BOOT && (!members.is_empty() || grouping.entry_scene.is_some()) {
-            let index = encode_boot_index(grouping.entry_scene, members)?;
-            products.push((
-                SegmentBudgetConfig::web_resident_product_bytes(index.len() as u64),
-                BOOT_INDEX_PRODUCT,
-            ));
-        }
-        let bytes = products.iter().map(|(cost, _)| cost).sum::<u64>();
-        if bytes > limit {
-            return Err(web_budget_error(
-                grouping.pack,
-                id,
-                WebSegmentLimit::Resident,
-                bytes,
-                limit,
-                products,
-            ));
-        }
-        charges.push(products);
-        totals.push(bytes);
-        links.push(grouping.links(id));
-    }
-    if totals.iter().sum::<u64>() <= limit {
-        return Ok(());
-    }
-    for position in 1..links.len() {
-        let id = SegmentId(position as u32);
-        let (bytes, closure) = SegmentBudgetConfig::web_resident_peak(
-            id,
-            |key| links.get(key.0 as usize).map(Vec::as_slice),
-            |key| totals[key.0 as usize],
-        )
-        .expect("grouping assigns every dependency to a segment");
-        if bytes > limit {
-            let products = closure
-                .iter()
-                .flat_map(|key| charges[key.0 as usize].iter().copied())
-                .collect();
-            return Err(web_budget_error(
-                grouping.pack,
-                id,
-                WebSegmentLimit::Closure,
-                bytes,
-                limit,
-                products,
-            ));
-        }
-    }
-    Ok(())
-}
-
-#[cfg(feature = "web-export")]
-fn validate_web_input(
-    pack: &Pack,
-    id: SegmentId,
-    reader: &mut (impl io::Read + Seek),
-    encoded: u64,
-    count: u32,
-    budget: SegmentBudgetConfig,
-) -> Result<(), DeliveryError> {
-    let mut products = Vec::new();
-    let mut reader = io::BufReader::new(reader);
-    let peak =
-        SegmentBudgetConfig::inspect_staged_pack(&mut reader, encoded, count, |entry, scratch| {
-            products.push((entry.stored_len, scratch as u64, entry.reference()));
-        })?;
-    let decode_limit = budget.input_decode_bytes as u64;
-    let encoded_limit = decode_limit.min(pack.limits.max_pack_bytes as u64);
-    let (budget, bytes, limit) = if encoded > encoded_limit {
-        (WebSegmentLimit::Encoded, encoded, encoded_limit)
-    } else if peak > decode_limit {
-        (WebSegmentLimit::Decode, peak, decode_limit)
-    } else {
-        return Ok(());
-    };
-    let products = products
-        .into_iter()
-        .map(|(stored, scratch, key)| {
-            let charge = if budget == WebSegmentLimit::Encoded {
-                stored
-            } else {
-                stored + scratch
-            };
-            (charge, key)
-        })
-        .collect();
-    Err(web_budget_error(pack, id, budget, bytes, limit, products))
-}
-
 pub(super) fn cook(
     pack: &Pack,
     scenes: &[AssetId],
     boot_assets: &[AssetId],
     project: &Path,
     receipt: CookReceipt,
-    stop: &mut impl FnMut() -> bool,
+    stop: &mut dyn FnMut() -> bool,
 ) -> Result<(PublishedPacks, u64), DeliveryError> {
     let project = SourceDirectory::open_root(project)?;
     let state = project.ensure_nested_dir(ProjectWorkspaceLayout::COOK_COMPONENTS)?;
@@ -441,7 +278,7 @@ pub(super) fn cook(
         directory: &directory,
         created: Vec::new(),
     };
-    let packs = publish_packs(
+    let mut packs = publish_packs(
         Grouping::boot(pack, scenes, boot_assets).complete(scenes),
         &directory,
         false,
@@ -469,88 +306,8 @@ pub(super) fn cook(
     pending.committed();
     // Publication is complete. Keep the Cook lock through collection so another writer
     // cannot publish packs between the manifest comparison and removal.
-    prune_packs(&mut directory, &packs.manifest);
+    packs.cleanup_warning = prune_packs(&mut directory, &packs.manifest).warning();
     Ok((packs, bytes))
-}
-
-// This guard lives inside the exclusive Cook lock through the manifest commit.
-// Keeping names instead of handles avoids exhausting file descriptors on large cooks.
-struct PendingPacks<'a> {
-    state: &'a SourceDirectory,
-    directory: &'a SourceDirectory,
-    created: Vec<String>,
-}
-
-impl PendingPacks<'_> {
-    fn committed(mut self) {
-        self.created.clear();
-    }
-
-    fn active(&self) -> io::Result<BTreeSet<String>> {
-        let Some(mut file) = optional(self.state.open_file(ASSET_BUILD_MANIFEST))? else {
-            return Ok(BTreeSet::new());
-        };
-        let bytes = nara_core::vfs::read_bounded(
-            &mut file,
-            nara_asset::cooked::MAX_ASSET_BUILD_MANIFEST_BYTES,
-        )?;
-        Ok(AssetBuildManifest::decode(&bytes)
-            .map(|manifest| pack_names(&manifest))
-            .unwrap_or_default())
-    }
-}
-
-impl Drop for PendingPacks<'_> {
-    fn drop(&mut self) {
-        if self.created.is_empty()
-            || !matches!(
-                JournaledDirCommit::new(self.state, COOK_JOURNAL).has_pending(),
-                Ok(false)
-            )
-        {
-            return;
-        }
-        // A failed finish can leave a committed manifest. A new file may also
-        // have repaired a missing pack from the previous generation.
-        let Ok(active) = self.active() else { return };
-        for name in &self.created {
-            if !active.contains(name) {
-                let _ = remove_if_present(self.directory, name);
-            }
-        }
-        let _ = self.directory.sync_entries();
-    }
-}
-
-fn pack_names(manifest: &AssetBuildManifest) -> BTreeSet<String> {
-    std::iter::once(manifest.boot())
-        .chain(manifest.segments())
-        .map(|segment| format!("{}.npak", segment.digest.to_hex()))
-        .collect()
-}
-
-fn prune_packs(directory: &mut SourceDirectory, manifest: &AssetBuildManifest) {
-    let active = pack_names(manifest);
-    let Ok(entries) = directory.read_dir() else {
-        return;
-    };
-    for entry in entries.into_iter().filter(|entry| !entry.is_dir) {
-        let Some(name) = entry.name.to_str() else {
-            continue;
-        };
-        if let Some(digest) = name.strip_suffix(".npak")
-            && digest.len() == 64
-            && digest
-                .bytes()
-                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-            && !active.contains(name)
-        {
-            // Readers can still hold a file from an older generation. Retry any
-            // file the platform is unable to unlink on the next successful Cook.
-            let _ = remove_if_present(directory, name);
-        }
-    }
-    let _ = directory.sync_entries();
 }
 
 const COOK_LOCK: &str = ProjectWorkspaceLayout::COOK_LOCK_FILE;
@@ -608,16 +365,24 @@ pub(super) fn read_snapshot<T>(
     mut stop: impl FnMut() -> bool,
     read: impl FnOnce(&SourceDirectory) -> io::Result<T>,
 ) -> io::Result<T> {
+    let (state, _lock) = lock_snapshot(project, &mut stop)?;
+    read(&state)
+}
+
+fn lock_snapshot(
+    project: &Path,
+    stop: &mut dyn FnMut() -> bool,
+) -> io::Result<(SourceDirectory, std::fs::File)> {
     let state = SourceDirectory::open_root(project)?
         .open_nested_dir(ProjectWorkspaceLayout::COOK_COMPONENTS)?;
     let lock = state.open_file(COOK_LOCK)?;
-    if !wait_for_lock(|| lock.try_lock_shared(), &mut stop)? || stop() {
+    if !wait_for_lock(|| lock.try_lock_shared(), &mut *stop)? || stop() {
         return Err(io::ErrorKind::Interrupted.into());
     }
     if JournaledDirCommit::new(&state, COOK_JOURNAL).has_pending()? {
         return Err(io::Error::other("an interrupted Cook needs recovery"));
     }
-    read(&state)
+    Ok((state, lock))
 }
 
 fn commit(
@@ -634,19 +399,12 @@ fn recover(state: &SourceDirectory) -> io::Result<()> {
     JournaledDirCommit::new(state, COOK_JOURNAL).recover()
 }
 
-fn remove_if_present(state: &SourceDirectory, name: &str) -> io::Result<()> {
-    if let Some(file) = optional(state.open_publish_file(name))? {
-        file.remove()?;
-    }
-    Ok(())
-}
-
 fn publish_packs(
     grouping: Grouping<'_>,
     directory: &SourceDirectory,
     public: bool,
     pending: Option<&mut PendingPacks<'_>>,
-    stop: &mut impl FnMut() -> bool,
+    stop: &mut dyn FnMut() -> bool,
 ) -> Result<PublishedPacks, DeliveryError> {
     publish_packs_with_budget(
         grouping,
@@ -665,7 +423,7 @@ fn publish_packs_with_budget(
     public: bool,
     #[cfg(feature = "web-export")] web_budget: Option<SegmentBudgetConfig>,
     mut pending: Option<&mut PendingPacks<'_>>,
-    stop: &mut impl FnMut() -> bool,
+    stop: &mut dyn FnMut() -> bool,
 ) -> Result<PublishedPacks, DeliveryError> {
     let pack = grouping.pack;
     let entry_scene = grouping.entry_scene;
@@ -734,6 +492,10 @@ fn publish_packs_with_budget(
         };
         let name = format!("{}.npak", descriptor.digest.to_hex());
         file.file().sync_all()?;
+        let identity = pending
+            .as_ref()
+            .map(|_| nara_core::fs::FileIdentity::of(file.file()))
+            .transpose()?;
         if let Err(error) = file.publish(&name, false) {
             if error.kind() != io::ErrorKind::AlreadyExists {
                 return Err(error.into());
@@ -748,8 +510,8 @@ fn publish_packs_with_budget(
                 )
                 .into());
             }
-        } else if let Some(pending) = &mut pending {
-            pending.created.push(name);
+        } else if let (Some(pending), Some(identity)) = (&mut pending, identity) {
+            pending.created.push((name, identity));
         }
         bytes += descriptor.byte_len;
         descriptors.push(descriptor);
@@ -782,7 +544,11 @@ fn publish_packs_with_budget(
         );
     }
     let manifest = AssetBuildManifest::new(boot, descriptors.collect(), index)?;
-    Ok(PublishedPacks { manifest, bytes })
+    Ok(PublishedPacks {
+        manifest,
+        bytes,
+        cleanup_warning: None,
+    })
 }
 
 #[cfg(test)]
@@ -839,4 +605,44 @@ fn check_deferred_isolation(kind: nara_asset::NpakEntryKind, prefix: &str) {
     for deferred in [a, b] {
         assert_eq!(cold.groups[cold.index[&deferred].0 as usize], [deferred]);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn cleanup_warns_about_linked_stale_packs_without_invalidating_the_commit() {
+    use std::fs;
+    let root = tempfile::tempdir().unwrap();
+    let state = ProjectWorkspaceLayout::new(root.path()).cook_dir();
+    let directory = state.join("packs");
+    fs::create_dir_all(&directory).unwrap();
+    let outside = root.path().join("outside");
+    fs::write(&outside, b"private").unwrap();
+    for digit in ["b", "a"] {
+        let path = directory.join(format!("{}.npak", digit.repeat(64)));
+        std::os::unix::fs::symlink(&outside, path).unwrap();
+    }
+    let pack = Pack {
+        products: Default::default(),
+        paths: Default::default(),
+        limits: Default::default(),
+        pso_manifest: None,
+        pso_manifest_cooked: None,
+    };
+    let receipt = CookReceipt::new(
+        "assets",
+        None,
+        nara_reflect::ComponentSchemaCatalog::default().fingerprint(),
+        Default::default(),
+        Default::default(),
+    )
+    .unwrap();
+    let (published, _) = cook(&pack, &[], &[], root.path(), receipt, &mut || false).unwrap();
+    let warning = published.cleanup_warning.unwrap();
+    assert_eq!(warning.code, "nara.delivery.pack_cleanup");
+    assert!(warning.message.contains(&"a".repeat(64)));
+    assert_eq!(fs::read(outside).unwrap(), b"private");
+    assert_eq!(
+        fs::read(state.join(ASSET_BUILD_MANIFEST)).unwrap(),
+        published.manifest.encode()
+    );
 }

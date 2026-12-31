@@ -89,7 +89,7 @@ impl PsoProducts {
         meshes: &BTreeMap<AssetProductRef, MeshTopology>,
         models: &BTreeMap<AssetProductRef, BTreeSet<Draw>>,
         products: &BTreeMap<AssetProductRef, Payload>,
-        stop: &mut impl FnMut() -> bool,
+        stop: &mut dyn FnMut() -> bool,
     ) -> Result<PsoManifest, DeliveryError> {
         let authored = self.draws.iter().chain(models.values().flatten());
         let mut used_meshes = BTreeSet::new();

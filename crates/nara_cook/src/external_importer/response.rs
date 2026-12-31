@@ -74,14 +74,7 @@ impl ExternalImporterBridge {
                 return Err(invalid("product path must use '/' separators"));
             }
             let path = VfsPath::new(path_str)?;
-            let mut parts = path.as_str().rsplitn(2, '/');
-            let filename = parts.next().ok_or_else(|| invalid("missing filename"))?;
-            let mut parent = None;
-            if let Some(prefix) = parts.next() {
-                for part in prefix.split('/') {
-                    parent = Some(parent.as_ref().unwrap_or(&root).open_dir(part)?);
-                }
-            }
+            let (parent, filename) = relative_parent(&root, &path)?;
             let kind = resolve_product_kind(&product.kind)?;
             let mut file = parent.as_ref().unwrap_or(&root).open_file(filename)?;
             if !single_link(&file)? {
@@ -127,15 +120,7 @@ impl ExternalImporterBridge {
             ImportedBundle::new(primary.ok_or_else(|| invalid("missing primary"))?, others)?;
         validate_bundle_internal_graph(&bundle, &embedded_deps_by_product)?;
 
-        let mut diagnostics = self
-            .run
-            .diagnostics
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if diagnostics.len() + messages.len() > 4096 {
-            return Err(invalid("too many tool diagnostics in one session"));
-        }
-        diagnostics.extend(messages);
+        self.diagnostics.append(messages)?;
         Ok(bundle)
     }
 }

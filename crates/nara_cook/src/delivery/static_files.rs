@@ -32,7 +32,7 @@ pub(super) fn stage_extra_files(
     staging: &Path,
     entries: &[String],
     executable: &OsStr,
-    stop: &mut impl FnMut() -> bool,
+    stop: &mut dyn FnMut() -> bool,
 ) -> Result<(), DeliveryError> {
     if entries.is_empty() {
         return Ok(());
@@ -102,7 +102,7 @@ fn selected_children<'a>(
     path: &Path,
     entries: impl IntoIterator<Item = &'a str>,
     reserved: &[String],
-    stop: &mut impl FnMut() -> bool,
+    stop: &mut dyn FnMut() -> bool,
 ) -> Result<Vec<SelectedChild<'a>>, DeliveryError> {
     let kind = StaticFiles::Desktop;
     let mut groups = ExtraFileGroups::new();
@@ -171,7 +171,7 @@ impl StaticFiles {
         input: &Path,
         output: &Path,
         reserved: &[&str],
-        stop: &mut impl FnMut() -> bool,
+        stop: &mut dyn FnMut() -> bool,
         mut copied_file: impl FnMut(&Path),
     ) -> Result<(), DeliveryError> {
         let children = self.children(&mut directory, input, reserved, None, stop)?;
@@ -212,11 +212,14 @@ impl StaticFiles {
         path: &Path,
         reserved: &[&str],
         selected: Option<&ExtraFileGroups<'_>>,
-        stop: &mut impl FnMut() -> bool,
+        stop: &mut dyn FnMut() -> bool,
     ) -> Result<BTreeMap<String, (String, bool)>, DeliveryError> {
         check_export_stop(stop)?;
         let mut children = BTreeMap::new();
-        for entry in directory.read_dir().map_err(|error| self.io(path, error))? {
+        // Report the same first invalid name or case collision on every filesystem.
+        let mut entries = directory.read_dir().map_err(|error| self.io(path, error))?;
+        entries.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        for entry in entries {
             check_export_stop(stop)?;
             let invalid_name = |path: &Path| {
                 let message = match self {
@@ -280,7 +283,7 @@ impl StaticFiles {
         source: fs::File,
         input: &Path,
         destination: &Path,
-        stop: &mut impl FnMut() -> bool,
+        stop: &mut dyn FnMut() -> bool,
     ) -> Result<(), DeliveryError> {
         check_export_stop(stop)?;
         let mut reader = io::BufReader::with_capacity(64 * 1024, source);

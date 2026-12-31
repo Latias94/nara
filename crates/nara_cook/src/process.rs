@@ -423,6 +423,26 @@ pub fn exchange_isolated(
     limits: &ProcessLimits,
     mut stop: impl FnMut() -> bool,
 ) -> io::Result<IsolatedRun> {
+    exchange_worker(
+        directory,
+        executable,
+        arguments,
+        environment,
+        input,
+        limits,
+        &mut stop,
+    )
+}
+
+fn exchange_worker(
+    directory: &Path,
+    executable: &Path,
+    arguments: &[OsString],
+    environment: &[(&str, &OsStr)],
+    input: &[u8],
+    limits: &ProcessLimits,
+    stop: &mut dyn FnMut() -> bool,
+) -> io::Result<IsolatedRun> {
     use std::io::Write;
     if stop() {
         return Ok(IsolatedRun {
@@ -459,9 +479,7 @@ pub fn exchange_isolated(
         };
         let writer = thread::Builder::new()
             .name("nara-isolated-stdin".into())
-            .spawn_scoped(scope, move || {
-                let _ = stdin_writer.write_all(input);
-            })?;
+            .spawn_scoped(scope, move || stdin_writer.write_all(input))?;
         let mut stop_breach = None;
         let mut output_capped = false;
         let mut stdout = Vec::new();
@@ -508,7 +526,9 @@ pub fn exchange_isolated(
         process.sample_resource_usage();
         let usage = process.resource_usage();
         drop(process);
-        let _ = writer.join();
+        let written = writer
+            .join()
+            .map_err(|_| io::Error::other("isolated stdin writer panicked"))?;
         let status = match wait_result {
             Ok(status) => Some(status),
             Err(error) if breach.is_some() || error.kind() == io::ErrorKind::FileTooLarge => None,
@@ -516,9 +536,14 @@ pub fn exchange_isolated(
         };
         if breach.is_none()
             && let Some(status) = status
-            && !status.success()
         {
-            breach = classify_exit_breach(status, limits, usage);
+            if status.success() {
+                // A worker that exits early can otherwise appear to have accepted a
+                // truncated request. Preserve failure and cancellation diagnostics.
+                written?;
+            } else {
+                breach = classify_exit_breach(status, limits, usage);
+            }
         }
         Ok(IsolatedRun {
             status,
@@ -725,6 +750,35 @@ mod tests {
         }
         #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         assert_eq!(usage.peak_memory_bytes, None);
+    }
+
+    #[test]
+    fn successful_worker_cannot_discard_an_unwritten_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let limits = ProcessLimits {
+            memory_bytes: None,
+            cpu_time_secs: None,
+            wall_time: Duration::from_secs(10),
+            max_active_processes: None,
+            read_only_fs: false,
+            max_stdout_bytes: 256 * 1024,
+            max_stderr_bytes: 64 * 1024,
+        };
+        // The test harness exits successfully without reading stdin. Use a request
+        // larger than the pipe so the writer observes the closed reader.
+        let args = ["--list".into(), "--exact".into(), "__no_test__".into()];
+        let error = exchange_isolated(
+            dir.path(),
+            &exe,
+            &args,
+            &[],
+            &vec![0; 4 << 20],
+            &limits,
+            || false,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
     }
 
     #[test]

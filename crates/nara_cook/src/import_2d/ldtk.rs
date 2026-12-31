@@ -1,16 +1,11 @@
-use super::{Import2dError, Invalid, TilesetCompanionMapPaths, TilesetGrid, cells, dimensions};
+use super::{
+    Import2dError, Invalid, TilesetCompanionMapPaths, TilesetGrid, cells, default_opacity,
+    default_true, dimensions, ids::LdtkIds,
+};
 use nara_asset::tilemap::{TileDefinition, TileSetAsset, TileSetMaps};
 use nara_core::AssetId;
 use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet};
-
-const fn default_true() -> bool {
-    true
-}
-
-const fn default_opacity() -> f32 {
-    1.0
-}
+use std::collections::BTreeMap;
 
 #[derive(Debug)]
 pub struct ImportedLdtkProject {
@@ -145,6 +140,15 @@ pub struct LdtkLayer {
 }
 
 impl LdtkLayer {
+    pub(super) fn grid_dimensions(&self, level: &LdtkLevel) -> Result<(u32, u32), Import2dError> {
+        let side = self.grid_size;
+        dimensions(side, side)?;
+        Ok((
+            self.columns.unwrap_or_else(|| level.px_wid.div_ceil(side)),
+            self.rows.unwrap_or_else(|| level.px_hei.div_ceil(side)),
+        ))
+    }
+
     /// Preserve the same auto-before-grid order used by scene lowering.
     pub fn split_stacked_tiles(&self) -> Result<Vec<Vec<&LdtkTile>>, Import2dError> {
         split_stacked_tiles(
@@ -346,52 +350,18 @@ pub(super) fn finish_project(
         });
     }
     {
-        let mut seen_level_iids = BTreeSet::new();
-        let mut seen_layer_iids = BTreeSet::new();
-        let mut seen_entity_iids = BTreeSet::new();
+        let mut ids = LdtkIds::default();
         for level in &levels {
             dimensions(level.px_wid, level.px_hei)?;
-            if let Some(iid) = level.iid.as_deref() {
-                if iid.trim().is_empty() {
-                    return Err(Import2dError::InvalidLayerId {
-                        format: "LDtk",
-                        layer: level.identifier.clone(),
-                        reason: "level iid must be non-empty",
-                    });
-                }
-                if !seen_level_iids.insert(iid) {
-                    return Err(Import2dError::DuplicateLayerId {
-                        format: "LDtk",
-                        id: iid.to_owned(),
-                        layer: level.identifier.clone(),
-                    });
-                }
-            }
+            ids.level(level)?;
             for layer in &level.layers {
-                let layer_name = || format!("{}/{}", level.identifier, layer.identifier);
                 if let Some(iid) = layer.iid.as_deref() {
-                    if iid.trim().is_empty() {
-                        return Err(Import2dError::InvalidLayerId {
-                            format: "LDtk",
-                            layer: layer_name(),
-                            reason: "layer iid must be non-empty",
-                        });
-                    }
-                    if !seen_layer_iids.insert(iid) {
-                        return Err(Import2dError::DuplicateLayerId {
-                            format: "LDtk",
-                            id: iid.to_owned(),
-                            layer: layer_name(),
-                        });
-                    }
+                    ids.layer(iid, level, layer)?;
                 }
                 if !layer.opacity.is_finite() || !(0.0..=1.0).contains(&layer.opacity) {
                     return Err(Invalid("LDtk layer opacity outside 0..=1"));
                 }
-                let side = layer.grid_size;
-                dimensions(side, side)?;
-                let width = layer.columns.unwrap_or_else(|| level.px_wid.div_ceil(side));
-                let height = layer.rows.unwrap_or_else(|| level.px_hei.div_ceil(side));
+                let (width, height) = layer.grid_dimensions(level)?;
                 let count = cells(width, height)?;
                 if !layer.int_grid.is_empty() && layer.int_grid.len() != count {
                     return Err(Invalid("LDtk IntGrid length"));
@@ -406,22 +376,7 @@ pub(super) fn finish_project(
                     }
                 }
                 for entity in &layer.entities {
-                    if let Some(iid) = entity.iid.as_deref() {
-                        if iid.trim().is_empty() {
-                            return Err(Import2dError::InvalidObjectId {
-                                format: "LDtk",
-                                layer: layer_name(),
-                                reason: "entity iid must be non-empty",
-                            });
-                        }
-                        if !seen_entity_iids.insert(iid) {
-                            return Err(Import2dError::DuplicateObjectId {
-                                format: "LDtk",
-                                id: iid.to_owned(),
-                                layer: layer_name(),
-                            });
-                        }
-                    }
+                    ids.entity(entity, level, layer)?;
                     if entity.width > super::MAX_SIDE || entity.height > super::MAX_SIDE {
                         return Err(Invalid("LDtk entity dimensions outside 0..=16384"));
                     }
@@ -464,9 +419,20 @@ pub fn split_stacked_tiles<'a>(
     grid_size: u32,
 ) -> Result<Vec<Vec<&'a LdtkTile>>, Import2dError> {
     dimensions(grid_size, grid_size)?;
+    split_planes(&mut tiles.into_iter(), grid_size, super::MAX_ELEMENTS)
+}
+
+fn split_planes<'a>(
+    tiles: &mut dyn Iterator<Item = &'a LdtkTile>,
+    grid_size: u32,
+    limit: usize,
+) -> Result<Vec<Vec<&'a LdtkTile>>, Import2dError> {
     let mut counts = BTreeMap::<_, usize>::new();
     let mut planes = Vec::new();
-    for tile in tiles {
+    for (index, tile) in tiles.enumerate() {
+        if index >= limit {
+            return Err(Invalid("LDtk stacked tile budget exceeded"));
+        }
         let cell = tile.px.map(|p| p.div_euclid(grid_size as i32));
         let depth = counts.entry(cell).or_default();
         if *depth == planes.len() {
@@ -704,5 +670,21 @@ impl LdtkAutoRule {
                 })
                 .collect(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stacked_tiles_stop_at_the_first_excess_item_even_without_a_size_hint() {
+        let tile: LdtkTile = serde_json::from_str(r#"{"px":[0,0],"t":0}"#).unwrap();
+        let mut input = std::iter::repeat_n(&tile, 4).filter(|_| true);
+        assert!(matches!(
+            split_planes(&mut input, 1, 2),
+            Err(Invalid("LDtk stacked tile budget exceeded"))
+        ));
+        assert_eq!(input.count(), 1);
     }
 }
