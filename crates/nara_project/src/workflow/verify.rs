@@ -94,7 +94,13 @@ impl VerifyOptions {
             return Err("--log requires the gameplay or all suite".into());
         }
         let perf_helper = self.perf_helper();
-        if (perf_helper.is_some() || self.budgets != PerfBudgets::default())
+        let shared = PerfBudgets {
+            health: (self.suite == VerifySuite::Budget)
+                .then_some(self.budgets.health)
+                .flatten(),
+            ..Default::default()
+        };
+        if (perf_helper.is_some() || self.budgets != shared)
             && !self.suite.includes(VerifySuite::Perf)
         {
             return Err("performance options require the perf or all suite".into());
@@ -230,9 +236,14 @@ pub fn verify_project(
             manifest.as_ref(),
             options.budget_file(),
             options.budget.as_ref(),
+            options.budgets.health,
         )
     });
-    let budget_inputs = budget::prepare_inputs(project, options, gameplay_log.as_deref());
+    let perf_health = run_perf
+        && options.budget.is_none()
+        && matches!(&limits, Some(Ok(l)) if l.health.is_some());
+    let budget_inputs =
+        budget::prepare_inputs(project, options, gameplay_log.as_deref(), perf_health);
     if (run_static || run_perf)
         && let Ok(Some(manifest)) = &manifest
     {
@@ -337,6 +348,7 @@ pub fn verify_project(
         }
     }
     if let (Some(inputs), Some(Ok(limits)), Ok(manifest)) = (budget_inputs, &limits, &manifest)
+        && (!perf_health || report.perf.as_ref().is_some_and(|p| !p.capture_failed))
         && !stop()
     {
         budget::run(

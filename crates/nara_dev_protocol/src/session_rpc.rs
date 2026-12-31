@@ -1725,6 +1725,8 @@ impl PerfObservation {
         })
     }
 }
+pub use nara_telemetry::EngineHealthSnapshot;
+
 /// Preserve only typed, label-free profiler and health evidence through both trust boundaries.
 pub fn project_perf(value: &mut Value) {
     let perf = value
@@ -1734,7 +1736,11 @@ pub fn project_perf(value: &mut Value) {
     let health = value
         .as_object_mut()
         .and_then(|o| o.remove("health"))
-        .and_then(|v| serde_json::from_value::<nara_telemetry::EngineHealthSnapshot>(v).ok());
+        .and_then(|v| {
+            serde_json::from_value::<EngineHealthSnapshot>(v)
+                .ok()
+                .filter(|h| h.validate().is_ok())
+        });
     project_causal(value);
     if let Some(p) = perf {
         value["profiler"] = serde_json::json!(p);
@@ -1743,6 +1749,29 @@ pub fn project_perf(value: &mut Value) {
         value["health"] = serde_json::json!(h);
     }
 }
+/// Drop optional detail before either required health or network summary.
+pub fn shrink_perf_summary(data: &mut Value) -> bool {
+    let Some(o) = data.as_object_mut() else {
+        return false;
+    };
+    if let Some(key) = o
+        .iter()
+        .find(|(k, v)| !matches!(k.as_str(), "network" | "health" | "profiler") || v.is_null())
+        .map(|(k, _)| k.clone())
+    {
+        o.remove(&key);
+        return true;
+    }
+    if let Some(p) = o.get_mut("profiler").and_then(Value::as_object_mut)
+        && p.remove("sample").is_some()
+    {
+        return true;
+    }
+    o.get("health")
+        .is_some_and(|h| h.as_object().is_some_and(|fields| !fields.is_empty()))
+        && o.remove("profiler").is_some()
+}
+
 pub fn shrink_perf(data: &mut Value) -> bool {
     for path in [
         "/profiler/spans",

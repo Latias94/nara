@@ -738,7 +738,12 @@ mod tests {
                 history.lose(n as u64, now);
             }
             world.insert_resource(history.stats);
-            crate::recovery::publish_health(&mut world, None);
+            crate::recovery::publish_health(
+                &mut world,
+                Some(RenderMemoryPressure(
+                    nara_core::MemoryPressureLevel::Nominal,
+                )),
+            );
             let h = world.resource::<RenderDiagnostics>().health().unwrap();
             assert_eq!(h.gpu_breaker.value().unwrap().to_string(), state);
             assert_eq!(h.recent_device_losses.value(), Some(&(n as u32)));

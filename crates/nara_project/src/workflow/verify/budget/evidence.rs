@@ -69,6 +69,16 @@ struct RuntimeSample {
     health: Option<nara_telemetry::EngineHealthSnapshot>,
 }
 
+impl RuntimeSample {
+    fn validate(&self) -> Result<(), String> {
+        self.metrics.validate()?;
+        if let Some(h) = &self.health {
+            h.validate()?;
+        }
+        Ok(())
+    }
+}
+
 impl BudgetSnapshot {
     fn validate(&self) -> Result<(), String> {
         check_version(self.schema_version)?;
@@ -486,7 +496,7 @@ fn parse_trace(bytes: &[u8], samples: &mut Samples) -> io::Result<EvidenceFormat
             let mut args = JsonCursor(field(source, "args").map_err(event_error)?);
             let JsonObject(snapshot): JsonObject<RuntimeSample> =
                 args.next().map_err(event_error)?;
-            snapshot.metrics.validate().map_err(event_error)?;
+            snapshot.validate().map_err(event_error)?;
             samples
                 .push(snapshot)
                 .map_err(|error| event_error(error.to_string()))?;
@@ -519,7 +529,6 @@ fn for_snapshots(
 ) -> io::Result<()> {
     let mut accept = |index, snapshot: RuntimeSample| {
         snapshot
-            .metrics
             .validate()
             .map_err(|error| invalid(format!("snapshot {index}: {error}")))?;
         visit(index, snapshot)
@@ -601,6 +610,16 @@ fn summary(
         args.insert("health_sample_count".into(), Value::from(count));
     }
     for check in &report.checks {
+        if let Some(count) = check.valid_samples {
+            args.insert(
+                format!("{}_valid_samples", check.metric),
+                Value::from(count),
+            );
+            args.insert(
+                format!("{}_ok", check.metric),
+                Value::from(u8::from(check.ok)),
+            );
+        }
         args.insert(
             format!("{}_limit", check.metric),
             serde_json::to_value(check.limit)?,

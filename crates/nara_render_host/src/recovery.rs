@@ -46,23 +46,12 @@ pub(crate) fn publish_health(
     #[cfg(feature = "render-diagnostics")]
     use nara_render_core::gpu::RenderDiagnostics;
     #[cfg(feature = "render-diagnostics")]
-    let mut health = RenderDiagnostics::sample_health(world, effective);
-    #[cfg(not(feature = "render-diagnostics"))]
     let mut health = {
-        let cpu = world
-            .get_resource::<nara_asset::MemoryLedgerResource>()
-            .map(|l| l.pressure(nara_core::MemoryDomainClass::CpuLinear));
-        let gpu = effective.map(|p| p.0).max(
-            world
-                .get_resource::<nara_render_core::gpu::RenderMemoryPressure>()
-                .map(|p| p.0),
-        );
-        nara_dev_runtime::ObservedEngineHealth::from_pressure(world, cpu, gpu).0
+        world.init_resource::<RenderDiagnostics>();
+        RenderDiagnostics::sample_health(world, effective)
     };
-    if let Some(server) = world.get_resource::<nara_asset::AssetServer>() {
-        let io = server.io_scheduler_stats();
-        health.set_io(io.queued_requests, io.in_flight_reads, io.rejected_requests);
-    }
+    #[cfg(not(feature = "render-diagnostics"))]
+    let mut health = sample_live(world, effective).0;
     if let Some(stats) = world.get_resource::<GpuRecoveryStats>() {
         health.set_device_counts(
             stats.device_losses,
@@ -96,12 +85,49 @@ pub(crate) fn publish_health(
     ))]
     {
         health = nara_dev_runtime::ObservedEngineHealth::sample(world, health).0;
-        world.insert_resource(nara_dev_runtime::ObservedEngineHealth(health));
+        nara_dev_runtime::ObservedEngineHealth::publish(world, health, |world| {
+            #[cfg(feature = "render-diagnostics")]
+            {
+                nara_dev_runtime::ObservedEngineHealth(RenderDiagnostics::sample_health(
+                    world, None,
+                ))
+            }
+            #[cfg(not(feature = "render-diagnostics"))]
+            {
+                sample_live(world, None)
+            }
+        });
     }
     #[cfg(feature = "render-diagnostics")]
-    world
-        .get_resource_or_init::<RenderDiagnostics>()
-        .set_health(health);
+    RenderDiagnostics::publish_health(world, health);
+}
+
+#[cfg(all(
+    not(feature = "render-diagnostics"),
+    feature = "dev-runtime",
+    any(windows, target_os = "linux", target_os = "macos")
+))]
+fn sample_live(
+    world: &nara_ecs::World,
+    effective: Option<nara_render_core::gpu::RenderMemoryPressure>,
+) -> nara_dev_runtime::ObservedEngineHealth {
+    let cpu = world
+        .get_resource::<nara_asset::MemoryLedgerResource>()
+        .map(|l| l.pressure(nara_core::MemoryDomainClass::CpuLinear));
+    let gpu = effective.map(|p| {
+        p.0.max(
+            world
+                .get_resource::<nara_render_core::gpu::RenderMemoryPressure>()
+                .map_or(p.0, |floor| floor.0),
+        )
+    });
+    let mut live = nara_dev_runtime::ObservedEngineHealth::from_pressure(world, cpu, gpu);
+    if let Some(server) = world.get_resource::<nara_asset::AssetServer>() {
+        let io = server.io_scheduler_stats();
+        live.0
+            .backfill_io(io.queued_requests, io.in_flight_reads, io.rejected_requests);
+    }
+    live
 }
 
 #[derive(Default)]
@@ -114,6 +140,9 @@ pub(crate) struct DeviceLossHistory {
     pub stats: GpuRecoveryStats,
 }
 impl DeviceLossHistory {
+    pub fn is_live(&self, epoch: u64) -> bool {
+        self.live == Some(epoch)
+    }
     pub fn install(&mut self, epoch: u64, now: Instant) {
         if self.recovering {
             self.stats.device_recoveries = self.stats.device_recoveries.saturating_add(1);
@@ -144,7 +173,7 @@ impl DeviceLossHistory {
         }
     }
     pub fn lose(&mut self, epoch: u64, now: Instant) {
-        if self.live != Some(epoch) {
+        if !self.is_live(epoch) {
             return;
         }
         self.live = None;
@@ -204,6 +233,14 @@ impl DeviceLossHistory {
             }
         });
         world.insert_resource(self.stats);
+        #[cfg(any(
+            feature = "render-diagnostics",
+            all(
+                feature = "dev-runtime",
+                any(windows, target_os = "linux", target_os = "macos")
+            )
+        ))]
+        publish_health(world, None);
         world.resource::<LifecycleStateMachine>().record(event)?;
         Ok(())
     }

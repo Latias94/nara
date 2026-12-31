@@ -320,7 +320,8 @@ impl Plugin for DevRuntimeBindingsPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
-        app.init_resource::<DevRuntimeProviders>()?;
+        app.init_resource::<DevRuntimeProviders>()?
+            .init_resource::<crate::bindings::perf::HealthObservationState>()?;
         DevRuntimeProviders::register_frame_observer(app)?;
         crate::bindings::install(&mut app.world_mut()?.resource_mut::<DevRuntimeProviders>());
         Ok(())

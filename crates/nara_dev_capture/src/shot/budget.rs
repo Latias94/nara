@@ -3,6 +3,7 @@ use std::{io, path::Path, time::Instant};
 use nara_app::profiling::RuntimeBudgetSnapshot;
 use nara_asset::{AssetStates, is_runtime_asset_resident};
 use nara_core::AssetId;
+use nara_dev_protocol::session_rpc::EngineHealthSnapshot;
 use nara_dev_protocol::visual_verification::{
     BudgetCaptureReport, BudgetDiagnostic, BudgetSeverity,
 };
@@ -161,7 +162,10 @@ pub fn run_with_profile(
                 .device()
                 .generate_allocator_report()
                 .map(|report| report.total_reserved_bytes);
-            samples.push(sample(runtime, resident_assets, vram_bytes));
+            let health = sample_health(world, renderer.effective_memory_pressure());
+            let mut snapshot = sample(runtime, resident_assets, vram_bytes);
+            snapshot["health"] = json!(health);
+            samples.push(snapshot);
         }
     }
     if let Some((path, profiles)) = profile_path.zip(profiles) {
@@ -197,6 +201,30 @@ pub fn run_with_profile(
         gpu_timing,
         diagnostics: capture::skipped_diagnostics(scene, &preview.spawned, severity),
     })
+}
+
+fn sample_health(
+    world: &nara_ecs::World,
+    gpu: nara_core::MemoryPressureLevel,
+) -> EngineHealthSnapshot {
+    use nara_core::{MemoryDomainClass, MemoryPressureLevel};
+    let mut h = EngineHealthSnapshot::default();
+    if let Some(server) = world.get_resource::<nara_asset::AssetServer>() {
+        let io = server.io_scheduler_stats();
+        h.set_io(io.queued_requests, io.in_flight_reads, io.rejected_requests);
+    }
+    let cpu = world
+        .get_resource::<nara_asset::MemoryLedgerResource>()
+        .map(|l| l.pressure(MemoryDomainClass::CpuLinear));
+    for (level, reading) in [(cpu, &mut h.cpu_pressure), (Some(gpu), &mut h.gpu_pressure)] {
+        match level {
+            Some(MemoryPressureLevel::Nominal) => reading.set_nominal(),
+            Some(MemoryPressureLevel::Elevated) => reading.set_elevated(),
+            Some(MemoryPressureLevel::Critical) => reading.set_critical(),
+            None => {}
+        }
+    }
+    h
 }
 
 pub fn sample(

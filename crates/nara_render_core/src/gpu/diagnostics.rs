@@ -31,6 +31,11 @@ pub struct RenderFrameDiagnostics {
 pub struct RenderDiagnostics {
     enabled: bool,
     health: Option<EngineHealthSnapshot>,
+    health_epoch: Option<std::num::NonZeroU64>,
+    pressure: nara_telemetry::PressureCursor<
+        nara_ecs::bevy_ecs::world::WorldId,
+        nara_window::MemoryPressureLevel,
+    >,
     health_providers: Vec<fn(&nara_ecs::World, &mut EngineHealthSnapshot)>,
     frames: Vec<RenderFrameDiagnostics>,
     presented_ticket: Option<SubmissionTicket>,
@@ -56,13 +61,23 @@ impl RenderDiagnostics {
                 Level::Critical => Pressure::Critical,
             })
         };
-        let platform = world
-            .get_resource::<LifecycleStateMachine>()
-            .and_then(|m| m.cache_trims_since(0).1)
-            .or_else(|| {
+        let fallback = Default::default();
+        let cursor = world
+            .get_resource::<Self>()
+            .map_or(&fallback, |s| &s.pressure);
+        let service = world
+            .get_resource::<PlatformServiceState>()
+            .zip(world.get_resource_change_ticks::<PlatformServiceState>())
+            .map(|(s, t)| (s.memory_pressure, t.changed.get()));
+        let platform = cursor
+            .observe(world.id(), service, |last| {
                 world
-                    .get_resource::<PlatformServiceState>()
-                    .map(|s| s.memory_pressure)
+                    .get_resource::<LifecycleStateMachine>()
+                    .map(|m| {
+                        let (serial, level, _) = m.cache_trims_since(last);
+                        (serial, level)
+                    })
+                    .unwrap_or_default()
             })
             .map(|p| match p {
                 Platform::Normal => Level::Nominal,
@@ -73,11 +88,13 @@ impl RenderDiagnostics {
         let cpu = ledger
             .map(|l| l.pressure(MemoryDomainClass::CpuLinear))
             .max(platform);
-        let gpu = effective.map(|p| p.0).max(
-            world
-                .get_resource::<super::RenderMemoryPressure>()
-                .map(|p| p.0),
-        );
+        let gpu = effective.map(|p| {
+            p.0.max(
+                world
+                    .get_resource::<super::RenderMemoryPressure>()
+                    .map_or(p.0, |floor| floor.0),
+            )
+        });
         let mut sample = EngineHealthSnapshot {
             cpu_pressure: cpu.map(pressure).unwrap_or_default(),
             gpu_pressure: gpu.map(pressure).unwrap_or_default(),
@@ -88,7 +105,39 @@ impl RenderDiagnostics {
                 provide(world, &mut sample);
             }
         }
+        if let Some(server) = world.get_resource::<nara_asset::AssetServer>() {
+            let io = server.io_scheduler_stats();
+            sample.backfill_io(io.queued_requests, io.in_flight_reads, io.rejected_requests);
+        }
         sample
+    }
+
+    fn epoch(world: &nara_ecs::World) -> Option<std::num::NonZeroU64> {
+        world
+            .get_resource::<nara_window::LifecycleStateMachine>()
+            .and_then(|m| m.snapshot(None).gpu_epoch)
+    }
+
+    pub fn publish_health(world: &mut nara_ecs::World, sample: EngineHealthSnapshot) {
+        let epoch = Self::epoch(world);
+        let mut diagnostics = world.get_resource_or_init::<Self>();
+        diagnostics.health_epoch = epoch;
+        diagnostics.set_health(sample);
+    }
+
+    pub fn refresh_health(world: &mut nara_ecs::World) {
+        let diagnostics = world.resource::<Self>();
+        if !diagnostics.enabled {
+            return;
+        }
+        let mut live = diagnostics
+            .health
+            .unwrap_or_default()
+            .with_live_providers(Self::sample_health(world, None));
+        if diagnostics.health_epoch != Self::epoch(world) {
+            live.invalidate_gpu();
+        }
+        world.resource_mut::<Self>().set_health(live);
     }
 
     /// Register a sampler for a subsystem such as storage. Providers should read only
@@ -194,6 +243,9 @@ impl RenderDiagnostics {
     pub fn revoke_target(&mut self, target: RenderTarget) {
         self.frames.retain(|frame| frame.target != target);
         if self.frames.is_empty() {
+            if let Some(health) = &mut self.health {
+                health.invalidate_gpu();
+            }
             self.clear();
         } else {
             self.retain_presented_timings();
@@ -239,6 +291,36 @@ mod tests {
             RenderDiagnostics::sample_health(&world, None),
             EngineHealthSnapshot::default()
         );
+    }
+
+    #[test]
+    fn pressure_event_does_not_pin_a_later_service_write() {
+        use nara_window::{
+            LifecycleEvent, LifecycleStateMachine, MemoryPressureLevel as Level,
+            PlatformServiceState,
+        };
+        let mut world = nara_ecs::World::new();
+        world.init_resource::<RenderDiagnostics>();
+        world.init_resource::<PlatformServiceState>();
+        world.init_resource::<LifecycleStateMachine>();
+        world
+            .resource::<LifecycleStateMachine>()
+            .record(LifecycleEvent::MemoryPressure {
+                level: Level::Warning,
+            })
+            .unwrap();
+        let pressure = |w: &nara_ecs::World| {
+            RenderDiagnostics::sample_health(w, None)
+                .cpu_pressure
+                .value()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(pressure(&world), "Elevated");
+        for (level, expected) in [(Level::Critical, "Critical"), (Level::Normal, "Nominal")] {
+            world.resource_mut::<PlatformServiceState>().memory_pressure = level;
+            assert_eq!(pressure(&world), expected);
+        }
     }
 
     #[test]

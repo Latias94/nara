@@ -659,6 +659,66 @@ fn duplicate_late_registration_preserves_the_active_desktop_registry() {
     );
 }
 
+#[cfg(all(feature = "render-diagnostics", not(target_family = "wasm")))]
+#[test]
+fn suspend_and_retire_withdraw_readings_and_keep_recovery_history() {
+    let mut runtime = desktop_runtime(None, true);
+    let mut driver = DesktopPresentationDriver::default();
+    let handles = BackendWindowHandles::default();
+    let now = Instant::now();
+    for epoch in 1..=3 {
+        driver.transition.history.install(epoch, now);
+        driver.transition.history.lose(epoch, now);
+    }
+    for suspend in [true, false] {
+        runtime
+            .with_driver_scope(|scope| {
+                scope.with_world_mut(|world| {
+                    world.insert_resource(DesktopGpuHealth {
+                        frames_in_flight: 2,
+                        frame_limit: 3,
+                        drs_scale: Some(0.75),
+                        ..Default::default()
+                    });
+                    crate::recovery::publish_health(
+                        world,
+                        Some(nara_render_core::gpu::RenderMemoryPressure(
+                            nara_core::MemoryPressureLevel::Elevated,
+                        )),
+                    );
+                    assert_eq!(
+                        world
+                            .resource::<RenderDiagnostics>()
+                            .health()
+                            .unwrap()
+                            .drs_scale_bps
+                            .value(),
+                        Some(&7500)
+                    );
+                })
+            })
+            .unwrap();
+        if suspend {
+            driver.suspend(&mut runtime, &handles, now).unwrap();
+        } else {
+            driver.retire(&mut runtime, &handles, &[], now).unwrap();
+        }
+        let world = runtime.world();
+        let h = world.resource::<RenderDiagnostics>().health().unwrap();
+        assert_eq!(h.gpu_breaker.value().unwrap().to_string(), "Open");
+        assert_eq!(h.device_losses.value(), Some(&3));
+        assert_eq!(h.drs_scale_bps, Default::default());
+        assert_eq!(h.frames_in_flight, Default::default());
+        assert_eq!(h.gpu_pressure, Default::default());
+        assert!(!world.contains_resource::<DesktopGpuHealth>());
+        #[cfg(feature = "dev-runtime")]
+        assert_eq!(
+            h,
+            &world.resource::<nara_dev_runtime::ObservedEngineHealth>().0
+        );
+    }
+}
+
 #[test]
 fn wait_redraw_propagates_from_an_image_through_consumers_only() {
     let image = || {

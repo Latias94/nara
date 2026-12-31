@@ -14,6 +14,25 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[test]
+fn fallback_keeps_failures_without_claiming_xruns() {
+    let m = Monitor::default();
+    m.failures.store(2, Relaxed);
+    let d = m.snapshot(AudioBackendDiagnostics::new(
+        crate::AudioOutput::Mock,
+        48000,
+        0,
+    ));
+    assert_eq!(d.measured_underruns(), None);
+    assert_eq!(d.reopen_failures, Some(2));
+    m.running.store(true, Release);
+    let d = m.snapshot(AudioBackendDiagnostics::new(
+        crate::AudioOutput::Device,
+        48000,
+        0,
+    ));
+    assert_eq!(d.measured_underruns(), Some(0));
+}
 #[derive(Default)]
 pub(crate) struct Monitor {
     stop: AtomicBool,
@@ -31,6 +50,8 @@ impl Monitor {
         d.reopens = Some(self.reopens.load(Relaxed));
         d.reopen_failures = Some(self.failures.load(Relaxed));
         d.underrun_count = self.xruns.load(Relaxed);
+        d.underruns_measured =
+            d.native_connected == Some(true) && d.output == crate::AudioOutput::Device;
         d
     }
     pub fn startup_mock(&self) -> bool {

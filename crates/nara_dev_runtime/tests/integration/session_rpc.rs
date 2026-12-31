@@ -40,7 +40,7 @@ fn mcp_perf_health_survives_session_projection() {
         result.gpu_breaker,
         Measurement::Measured(HealthGpuBreakerState::Degraded)
     );
-    assert_eq!(result, sample);
+    assert_eq!(result, sample.with_live_providers(Default::default()));
 }
 
 struct Session {

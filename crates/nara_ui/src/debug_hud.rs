@@ -184,7 +184,8 @@ impl Plugin for UiDebugHudPlugin {
             .add_systems(CoreStage::Update, toggle_layers)?
             .add_systems(
                 CoreStage::Extract,
-                update_overlays
+                (RenderDiagnostics::refresh_health, update_overlays)
+                    .chain()
                     .after(nara_scene::spatial::SpatialExtractSet::PublishViews)
                     .after(crate::mounted_asset::patch_bundles)
                     .before(crate::WorldHudSyncSet),
@@ -195,10 +196,11 @@ impl Plugin for UiDebugHudPlugin {
             .add_health_provider(|world, health| {
                 if let Some(mixer) = world.get_resource::<nara_audio::AudioMixer>() {
                     let backend = mixer.backend_diagnostics();
-                    let underruns = (backend.native_connected.is_some()
-                        || backend.context_state.is_some())
-                    .then_some(backend.underrun_count);
-                    health.set_audio(underruns, backend.reopens, backend.reopen_failures);
+                    health.backfill_audio(
+                        backend.measured_underruns(),
+                        backend.reopens,
+                        backend.reopen_failures,
+                    );
                 }
             });
         app.world_mut()?.insert_non_send(DebugHud {

@@ -8,7 +8,7 @@ use super::{
 };
 use nara_core::AssetId;
 use nara_manifest::BudgetLimits;
-use nara_telemetry::{EngineHealthSnapshot, HealthBudget, evaluate_health_budget};
+use nara_telemetry::{EngineHealthSnapshot, HealthBudget};
 
 use crate::workflow::{
     inspect::{InspectionContext, inspect_scene_with_context},
@@ -73,32 +73,8 @@ pub struct PerfReport {
     pub budgets: PerfBudgets,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub health_samples: Vec<EngineHealthSnapshot>,
-}
-
-pub(super) fn check_health(
-    samples: &[EngineHealthSnapshot],
-    budget: &HealthBudget,
-) -> Option<Diagnostic> {
-    if samples.is_empty() {
-        let mut diagnostic = Diagnostic::error(
-            "nara.verify.metric_unavailable",
-            "verify",
-            "Health verification requires a runtime report with health samples",
-        );
-        diagnostic.slot = Some("health".into());
-        return Some(diagnostic);
-    }
-    evaluate_health_budget(samples, budget)
-        .err()
-        .map(|failure| {
-            let mut diagnostic = Diagnostic::error(
-                "nara.verify.health_budget_failed",
-                "verify",
-                format!("Health budget failed for {failure}"),
-            );
-            diagnostic.slot = Some(failure.code().into());
-            diagnostic
-        })
+    #[serde(skip)]
+    pub(super) capture_failed: bool,
 }
 
 pub(super) fn run(
@@ -123,7 +99,7 @@ pub(super) fn run(
         budgets: options.budgets.with_defaults(&limits.metrics),
         ..PerfReport::default()
     };
-    metrics.budgets.health = options.budgets.health.or(limits.health);
+    metrics.budgets.health = limits.health;
     #[cfg(feature = "delivery")]
     match archive_metrics(project, Path::new(&inventory.assets_root), &mut *stop) {
         Ok(Some((bytes, products, digest))) => {
@@ -160,7 +136,8 @@ pub(super) fn run(
     }
     metrics.max_scene_entities = largest_scene;
     let explicit = options.perf_helper();
-    let required = metrics.budgets.requires_capture() || explicit.is_some();
+    let required = metrics.budgets.requires_capture()
+        || (explicit.is_some() && metrics.budgets.health.is_none());
     let capture_diagnostics = report.diagnostics.len();
     if required {
         if options.trust != ProjectTrust::Trusted {
@@ -184,13 +161,8 @@ pub(super) fn run(
     }
     let capture_failed = !diagnostics_ok(&report.diagnostics[capture_diagnostics..]);
     check_budgets(&metrics, report, capture_failed);
-    // A combined run evaluates the runtime window once, after the probe completes.
-    if options.budget.is_none()
-        && let Some(budget) = &metrics.budgets.health
-        && let Some(diagnostic) = check_health(&metrics.health_samples, budget)
-    {
-        report.diagnostics.push(diagnostic);
-    }
+    // Health uses the budget protocol, including for standalone perf runs.
+    metrics.capture_failed = capture_failed;
     if let (Some(draws), Some(baseline)) =
         (metrics.max_draw_calls, metrics.budgets.baseline_draw_calls)
     {
@@ -412,14 +384,14 @@ mod tests {
             let failed = verify_health(json!({"max_io_rejected":limit}), samples);
             assert!(!failed.ok);
             assert!(!failed.budget.unwrap().ok);
-            assert!(
-                failed
-                    .diagnostics
-                    .iter()
-                    .any(|d| d.code == "nara.verify.health_budget_failed"
-                        && d.slot.as_deref() == Some("io_rejected")
-                        && d.message.contains("IoRejected"))
-            );
+            assert!(failed.diagnostics.iter().any(|d| d.code
+                == if limit == 1 {
+                    "nara.verify.health_budget_failed"
+                } else {
+                    "nara.verify.metric_unavailable"
+                }
+                && d.slot.as_deref() == Some("io_rejected")
+                && d.message.contains("IoRejected")));
         }
     }
 
@@ -438,6 +410,13 @@ mod tests {
                 .iter()
                 .any(|d| d.message.contains("BreakerOpen"))
         );
+        assert_eq!(failed.exit_code(), 1);
+        let check = &failed.budget.unwrap().checks[0];
+        assert_eq!(check.metric, "gpu_breaker");
+        assert_eq!(
+            check.health_outcome,
+            Some(nara_telemetry::HealthOutcome::BreakerOpen)
+        );
         let absent = verify_health(budget.clone(), json!([{}, {}]));
         assert!(!absent.ok);
         assert!(
@@ -451,11 +430,108 @@ mod tests {
             json!([{"health":{}},{"health":{"audio_underruns":{"unavailable":"missing_provider"}}}]),
         );
         assert!(!missing.ok);
+        assert_eq!(missing.exit_code(), 3);
         assert!(
             missing
                 .diagnostics
                 .iter()
                 .any(|d| d.message.contains("AudioUnderruns"))
+        );
+    }
+
+    #[test]
+    fn health_checks_drive_reports_and_trace_counts() {
+        use crate::workflow::verify::BudgetOptions;
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("capture.json");
+        let trace = dir.path().join("trace.json");
+        let file = dir.path().join("limits.json");
+        fs::write(&file, r#"{"health":{"max_device_losses":0}}"#).unwrap();
+        for (samples, expected, valid) in [
+            (
+                json!([{"health":{"device_losses":{"measured":0}}}]),
+                nara_telemetry::BudgetVerdict::InsufficientEvidence,
+                1,
+            ),
+            (
+                json!([{"health":{"device_losses":{"measured":0}}},{"health":{"device_losses":{"measured":1}}}]),
+                nara_telemetry::BudgetVerdict::Exceeded,
+                2,
+            ),
+        ] {
+            fs::write(&path, json!({"snapshots":samples}).to_string()).unwrap();
+            let options = VerifyOptions {
+                suite: VerifySuite::Budget,
+                budget_file: Some(file.clone()),
+                budgets: PerfBudgets {
+                    health: Some(HealthBudget::default()),
+                    ..Default::default()
+                },
+                budget: Some(BudgetOptions {
+                    report_file: Some(path.clone()),
+                    trace_out: Some(trace.clone()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let result = verify_project(dir.path(), &options, || false, |_| {}, |_| {});
+            let budget = result.budget.unwrap();
+            assert_eq!(budget.verdict, expected);
+            let checks = json!(budget.checks);
+            assert_eq!(checks[0]["metric"], "device_losses");
+            assert_eq!(checks[0]["valid_samples"], valid);
+            assert_eq!(checks[0]["ok"], false);
+            let wire: serde_json::Value =
+                serde_json::from_slice(&fs::read(&trace).unwrap()).unwrap();
+            let summary = &wire["traceEvents"].as_array().unwrap().last().unwrap()["args"];
+            assert_eq!(summary["failed"], 1);
+            assert_eq!(summary["device_losses_valid_samples"], valid);
+            assert_eq!(summary["device_losses"], checks[0]["observed"]);
+        }
+    }
+
+    #[test]
+    fn failed_capture_does_not_produce_missing_health_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("assets")).unwrap();
+        fs::write(
+            root.join("nara.toml"),
+            "[project]\nname='Fixture'\nversion='1.0.0'\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='fixture'\nversion='1.0.0'\n",
+        )
+        .unwrap();
+        let options = VerifyOptions {
+            suite: VerifySuite::Perf,
+            budgets: PerfBudgets {
+                max_draw_calls: Some(0),
+                health: Some(HealthBudget {
+                    max_device_losses: Some(0),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let result = verify_project(root, &options, || false, |_| {}, |_| {});
+        assert_eq!(
+            result
+                .diagnostics
+                .iter()
+                .filter(|d| d.code == "nara.verify.helper_untrusted")
+                .count(),
+            1
+        );
+        assert!(
+            !result
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "nara.verify.metric_unavailable")
         );
     }
 

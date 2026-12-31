@@ -616,7 +616,9 @@ impl DevRuntimeHost {
                 .as_object_mut()
                 .and_then(|o| o.remove("health"))
                 .and_then(|v| {
-                    serde_json::from_value::<nara_telemetry::EngineHealthSnapshot>(v).ok()
+                    serde_json::from_value::<nara_telemetry::EngineHealthSnapshot>(v)
+                        .ok()
+                        .filter(|h| h.validate().is_ok())
                 });
             project_causal(&mut r.data);
             if let Some(t) = rt.world().get_resource::<nara_app::RuntimeTelemetry>() {
@@ -687,14 +689,6 @@ impl DevRuntimeHost {
             }
             if let Some(health) = health {
                 r.data["health"] = json!(health);
-                // Network detail shares this envelope. Omitted fields round-trip as
-                // MissingProvider, while every other measurement state stays explicit.
-                if r.data["network"].is_object()
-                    && let Some(fields) = r.data["health"].as_object_mut()
-                {
-                    let missing = json!(nara_telemetry::Measurement::<u64>::default());
-                    fields.retain(|_, value| *value != missing);
-                }
             }
         } else if matches!(q.view, ObserveView::Ui | ObserveView::Audio) {
             project_causal(&mut r.data);
@@ -812,6 +806,43 @@ fn shrink(v: &mut Value) -> bool {
         _ => false,
     }
 }
+#[test]
+fn bounded_perf_preserves_breaker_or_fails_explicitly() {
+    for network in [
+        None,
+        Some(Value::Null),
+        Some(json!({"local_tick":2,"peers":[{"id":1}]})),
+    ] {
+        let mut data = json!({"health":{"gpu_breaker":{"measured":"open"}},"profiler":{"spans":vec![1;10000],"sample":vec![0;4096]}});
+        if let Some(n) = network {
+            data["network"] = n;
+        }
+        for limit in [128, 512, 4096, 16384] {
+            let r = ObserveResponse {
+                stamp: Default::default(),
+                view: ObserveView::Perf,
+                truncated: false,
+                total_items: 1,
+                data: data.clone(),
+            };
+            let response = bounded(
+                r,
+                limit,
+                #[cfg(feature = "net")]
+                &World::new(),
+            );
+            if limit == 128 {
+                assert!(matches!(response,Response::Error{code,..} if code=="budget_too_small"));
+            } else {
+                assert!(serde_json::to_vec(&response).unwrap().len() <= limit);
+                let Response::Observe(r) = response else {
+                    panic!("missing summary")
+                };
+                assert_eq!(r.data["health"]["gpu_breaker"]["measured"], "open");
+            }
+        }
+    }
+}
 fn bounded(r: ObserveResponse, limit: usize, #[cfg(feature = "net")] world: &World) -> Response {
     let mut response = Response::Observe(r);
     while serde_json::to_vec(&response).map_or(usize::MAX, |v| v.len()) > limit {
@@ -826,12 +857,21 @@ fn bounded(r: ObserveResponse, limit: usize, #[cfg(feature = "net")] world: &Wor
             continue;
         }
         if !shrink(&mut r.data) {
+            if r.view == ObserveView::Perf
+                && (!r.data["network"].is_object()
+                    || r.data["health"].as_object().is_some_and(|o| !o.is_empty()))
+                && shrink_perf_summary(&mut r.data)
+            {
+                continue;
+            }
             #[cfg(feature = "net")]
             if let Some(network) = match r.view {
                 ObserveView::Status | ObserveView::Perf => r.data.get_mut("network"),
                 ObserveView::Snapshot => r.data.pointer_mut("/perf/network"),
                 _ => None,
-            } {
+            }
+            .filter(|n| n.is_object())
+            {
                 // Keep the full Perf summary if removing just the empty rows suffices.
                 if let Some(network) = network.as_object_mut()
                     && network.remove("peers").is_some()
@@ -846,6 +886,9 @@ fn bounded(r: ObserveResponse, limit: usize, #[cfg(feature = "net")] world: &Wor
                     continue;
                 }
                 return error("budget_too_small", "network summary exceeds max_bytes");
+            }
+            if r.view == ObserveView::Perf {
+                return error("budget_too_small", "Perf summary exceeds max_bytes");
             }
             r.data = Value::Null;
         }

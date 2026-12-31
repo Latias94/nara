@@ -20,6 +20,12 @@ fn populate_health(diagnostics: &mut RenderDiagnostics) {
     health.set_io(3, 1, 0);
     health.set_audio(Some(2), Some(1), None);
     health.set_storage(None, Some(1));
+    diagnostics.add_health_provider(|_, health| {
+        health.cpu_pressure.set_nominal();
+        health.set_io(3, 1, 0);
+        health.set_audio(Some(2), Some(1), None);
+        health.set_storage(None, Some(1));
+    });
 }
 
 #[test]
@@ -30,7 +36,16 @@ fn health_distinguishes_missing_providers_and_measured_zero() {
     send(&mut app, [metrics_key(ButtonTransitionPhase::Pressed)]);
     let id = app.world().non_send::<DebugHud>().metrics.mounted.unwrap();
     let read = |app: &App| read_value(app.world().non_send::<Ui>(), id, "health");
-    assert_eq!(read(&app), text("Unavailable"));
+    assert!(read(&app).as_str().unwrap().contains("0 queued"));
+    // Other AssetPlugin systems require the server, so refresh just the HUD while detached.
+    let world = app.world_mut().unwrap();
+    let server = world.remove_resource::<nara_asset::AssetServer>().unwrap();
+    RenderDiagnostics::refresh_health(world);
+    assert_eq!(
+        health_text(world.resource::<RenderDiagnostics>()),
+        "Unavailable"
+    );
+    world.insert_resource(server);
     let mut diagnostics = app.world_mut().unwrap().resource_mut::<RenderDiagnostics>();
     diagnostics.health_mut().set_audio(None, None, None);
     assert_eq!(health_text(&diagnostics), "Unavailable");
@@ -448,6 +463,55 @@ fn metrics_key(phase: ButtonTransitionPhase) -> InputEdgeKind {
     }
 }
 
+#[test]
+fn metrics_actions_stay_inside_every_viewport() {
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, InputPlugin, UiPlugin, UiDebugHudPlugin))
+        .unwrap();
+    send(&mut app, [metrics_key(ButtonTransitionPhase::Pressed)]);
+    let id = app.world().non_send::<DebugHud>().metrics.mounted.unwrap();
+    let mut ui = app.world_mut().unwrap().non_send_mut::<Ui>();
+    let mut document = ui.document_mut(id).unwrap();
+    let mixed = "GPU Elevated   Frames 1/2\nDRS 87.5%\nBreaker Open\nI/O 3 queued\nAudio underruns 2\nStorage quota failures 1";
+    let extreme = "Audio underruns 18446744073709551615\n".repeat(8);
+    for label in ["Unavailable", mixed, &extreme] {
+        set(document.data_mut(), "health", text(label));
+        for [width, height] in [[640., 400.], [640., 420.], [640., 540.], [360., 720.]] {
+            document
+                .prepare(ViewportMetrics::new([width, height]), 1., 0.)
+                .unwrap();
+            let tree = document.tree();
+            let mut stack = vec![document.root()];
+            let mut buttons = Vec::new();
+            let mut body_bottom = None;
+            while let Some(node) = stack.pop() {
+                stack.extend_from_slice(tree.children(node));
+                let Some(key) = tree.key(node) else { continue };
+                if key.starts_with("debug-") || matches!(key, "metrics-body" | "frame-metrics") {
+                    let b = tree.visual_bounds(node).unwrap();
+                    assert!(
+                        b.width > 0.
+                            && b.height > 0.
+                            && b.x >= 0.
+                            && b.y >= 0.
+                            && b.x + b.width <= width
+                            && b.y + b.height <= height,
+                        "{key} {b:?} in {width}x{height}"
+                    );
+                    if key.starts_with("debug-") {
+                        buttons.push(b);
+                    }
+                    if key == "metrics-body" {
+                        body_bottom = Some(b.y + b.height);
+                    }
+                }
+            }
+            assert_eq!(buttons.len(), 4);
+            assert!(buttons.iter().all(|b| b.y >= body_bottom.unwrap()));
+        }
+    }
+}
+
 fn present_metrics(app: &mut App) -> (UiId, Vec2) {
     let world = app.world_mut().unwrap();
     let id = world.non_send::<DebugHud>().metrics.mounted.unwrap();
@@ -514,7 +578,7 @@ fn read_value(ui: &Ui, id: UiId, key: &str) -> UiValue {
 fn render_health_panel() {
     use nara_render_core::RenderPlugin;
     use nara_window::{WindowPlugin, WindowResolution};
-    let window = Window::new("Health", WindowResolution::new(640, 540));
+    let window = Window::new("Health", WindowResolution::new(640, 400));
     let mut app = App::new();
     app.add_plugins((
         AssetPlugin,

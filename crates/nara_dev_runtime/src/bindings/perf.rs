@@ -6,7 +6,29 @@ use std::sync::Arc;
 #[derive(nara_ecs::Resource, Default, Clone, Copy, Debug)]
 pub struct ObservedEngineHealth(pub EngineHealthSnapshot);
 
+#[derive(nara_ecs::Resource, Default)]
+pub(crate) struct HealthObservationState {
+    pressure: nara_telemetry::PressureCursor<
+        nara_ecs::bevy_ecs::world::WorldId,
+        nara_window::MemoryPressureLevel,
+    >,
+    epoch: Option<std::num::NonZeroU64>,
+    live: Option<fn(&World) -> ObservedEngineHealth>,
+}
+
+fn epoch(world: &World) -> Option<std::num::NonZeroU64> {
+    super::lifecycle::machine(world).and_then(|m| m.snapshot(None).gpu_epoch)
+}
+
 impl ObservedEngineHealth {
+    pub fn publish(w: &mut World, health: EngineHealthSnapshot, live: fn(&World) -> Self) {
+        let current = epoch(w);
+        let mut state = w.get_resource_or_init::<HealthObservationState>();
+        state.epoch = current;
+        state.live = Some(live);
+        w.insert_resource(Self(health));
+    }
+
     /// Build the pressure readings for development hosts without render diagnostics.
     pub fn from_pressure(
         w: &World,
@@ -15,11 +37,22 @@ impl ObservedEngineHealth {
     ) -> Self {
         use nara_core::MemoryPressureLevel as Level;
         use nara_window::{MemoryPressureLevel as Platform, PlatformServiceState};
-        let platform = super::lifecycle::machine(w)
-            .and_then(|m| m.cache_trims_since(0).1)
-            .or_else(|| {
-                w.get_resource::<PlatformServiceState>()
-                    .map(|s| s.memory_pressure)
+        let fallback = Default::default();
+        let cursor = w
+            .get_resource::<HealthObservationState>()
+            .map_or(&fallback, |s| &s.pressure);
+        let service = w
+            .get_resource::<PlatformServiceState>()
+            .zip(w.get_resource_change_ticks::<PlatformServiceState>())
+            .map(|(s, t)| (s.memory_pressure, t.changed.get()));
+        let platform = cursor
+            .observe(w.id(), service, |last| {
+                super::lifecycle::machine(w)
+                    .map(|m| {
+                        let (serial, level, _) = m.cache_trims_since(last);
+                        (serial, level)
+                    })
+                    .unwrap_or_default()
             })
             .map(|p| match p {
                 Platform::Normal => Level::Nominal,
@@ -52,22 +85,14 @@ impl ObservedEngineHealth {
             health.cpu_pressure = Self::from_pressure(w, cpu, None).0.cpu_pressure;
         }
         #[cfg(feature = "asset")]
-        if health.io_queued == Default::default()
-            && let Some(server) = w.get_resource::<nara_asset::AssetServer>()
-        {
+        if let Some(server) = w.get_resource::<nara_asset::AssetServer>() {
             let io = server.io_scheduler_stats();
-            health.set_io(io.queued_requests, io.in_flight_reads, io.rejected_requests);
+            health.backfill_io(io.queued_requests, io.in_flight_reads, io.rejected_requests);
         }
         #[cfg(feature = "audio")]
-        if health.audio_underruns == Default::default()
-            && health.audio_reopens == Default::default()
-            && health.audio_reopen_failures == Default::default()
-            && let Some(mixer) = w.get_resource::<nara_audio::AudioMixer>()
-        {
+        if let Some(mixer) = w.get_resource::<nara_audio::AudioMixer>() {
             let d = mixer.backend_diagnostics();
-            let underruns = (d.native_connected.is_some() || d.context_state.is_some())
-                .then_some(d.underrun_count);
-            health.set_audio(underruns, d.reopens, d.reopen_failures);
+            health.backfill_audio(d.measured_underruns(), d.reopens, d.reopen_failures);
         }
         Self(health)
     }
@@ -87,7 +112,16 @@ fn perf(w: &World, q: &ObserveRequest, s: SessionSampleStamp) -> Result<ObserveR
         .get_resource::<ObservedEngineHealth>()
         .copied()
         .unwrap_or_default();
-    data["health"] = serde_json::to_value(ObservedEngineHealth::sample(w, host.0).0)
+    let state = w.get_resource::<HealthObservationState>();
+    let live = state
+        .and_then(|s| s.live)
+        .map(|read| read(w).0)
+        .unwrap_or_default();
+    let mut current = host.0.with_live_providers(live);
+    if state.is_some_and(|s| s.epoch != epoch(w)) {
+        current.invalidate_gpu();
+    }
+    data["health"] = serde_json::to_value(ObservedEngineHealth::sample(w, current).0)
         .map_err(|e| e.to_string())?;
     if let Some(machine) = super::lifecycle::machine(w) {
         data["lifecycle_metrics"] = json!({"attempts":machine.gpu().attempts,"overwritten":machine.history().overwritten()});
@@ -196,6 +230,34 @@ mod tests {
     }
 
     #[test]
+    fn service_write_supersedes_consumed_pressure() {
+        use nara_window::{
+            LifecycleEvent, LifecycleStateMachine, MemoryPressureLevel as Level,
+            PlatformServiceState,
+        };
+        let mut w = World::new();
+        w.init_resource::<HealthObservationState>();
+        w.init_resource::<PlatformServiceState>();
+        w.init_resource::<LifecycleStateMachine>();
+        w.resource::<LifecycleStateMachine>()
+            .record(LifecycleEvent::MemoryPressure {
+                level: Level::Warning,
+            })
+            .unwrap();
+        assert_eq!(
+            observe(&w).cpu_pressure,
+            Measured(HealthPressureLevel::Elevated)
+        );
+        for (level, expected) in [
+            (Level::Critical, HealthPressureLevel::Critical),
+            (Level::Normal, HealthPressureLevel::Nominal),
+        ] {
+            w.resource_mut::<PlatformServiceState>().memory_pressure = level;
+            assert_eq!(observe(&w).cpu_pressure, Measured(expected));
+        }
+    }
+
+    #[test]
     fn perf_round_trips_host_and_live_providers() {
         let mut world = World::new();
         assert_eq!(observe(&world), EngineHealthSnapshot::default());
@@ -208,7 +270,10 @@ mod tests {
         host.drs_timing_source.set_timestamp();
         host.set_audio(Some(4), Some(1), Some(0));
         world.insert_resource(ObservedEngineHealth(host));
-        assert_eq!(observe(&world), host);
+        assert_eq!(
+            observe(&world),
+            host.with_live_providers(Default::default())
+        );
         world.insert_resource(nara_window::PlatformServiceState {
             memory_pressure: nara_window::MemoryPressureLevel::Warning,
             ..Default::default()
@@ -221,8 +286,8 @@ mod tests {
             sample.drs_timing_source,
             Measured(HealthResolutionTimingSource::GpuTimestamp)
         );
-        assert_eq!(sample.audio_underruns, Measured(4));
-        assert_eq!(sample.audio_reopen_failures, Measured(0));
+        assert_eq!(sample.audio_underruns, Default::default());
+        assert_eq!(sample.audio_reopen_failures, Default::default());
         assert_eq!(
             sample.io_queued,
             Measurement::Unavailable(ReasonCode::MissingProvider)
@@ -247,6 +312,18 @@ mod tests {
             assert_eq!(sample.io_queued, Measured(0));
             assert_eq!(sample.io_in_flight, Measured(0));
             assert_eq!(sample.io_rejected, Measured(0));
+            let mut partial = EngineHealthSnapshot {
+                io_rejected: Measured(9),
+                io_in_flight: Measurement::Disabled,
+                ..Default::default()
+            };
+            partial = ObservedEngineHealth::sample(&world, partial).0;
+            assert_eq!(partial.io_rejected, Measured(9));
+            assert_eq!(partial.io_in_flight, Measurement::Disabled);
+            assert_eq!(partial.io_queued, Measured(0));
+            world.insert_resource(ObservedEngineHealth(partial));
+            world.remove_resource::<nara_asset::AssetServer>();
+            assert_eq!(observe(&world).io_queued, Default::default());
         }
         #[cfg(feature = "audio")]
         {

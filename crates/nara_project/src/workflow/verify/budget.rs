@@ -34,7 +34,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(120);
 pub struct BudgetOptions {
     /// Per-metric overrides of the budget file and `nara.toml` values.
     pub limits: BudgetLimits,
-    /// A JSON object or a RON struct with the same field names as `[verify.budget]`.
+    /// A JSON object, TOML table or RON struct with the same field names as `[verify.budget]`.
     pub config_file: Option<PathBuf>,
     /// A JSON [`BudgetSnapshot`], snapshot series, or Chrome Trace with budget samples.
     /// Accepts at most 64 MiB, 100,000 snapshots, and 200,001 trace events.
@@ -76,6 +76,10 @@ pub struct BudgetProvenance {
 #[derive(Debug, Serialize)]
 pub struct BudgetCheck {
     pub metric: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub valid_samples: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub health_outcome: Option<nara_telemetry::HealthOutcome>,
     pub observed: Option<BudgetValue>,
     pub limit: BudgetValue,
     pub ok: bool,
@@ -187,9 +191,13 @@ pub(super) fn prepare_inputs<'a>(
     project: &Path,
     options: &'a VerifyOptions,
     replay_log: Option<&Path>,
+    perf_health: bool,
 ) -> Option<BudgetInputs<'a>> {
-    let budget = options.budget.as_ref()?;
-    let source = if let Some(path) = &budget.report_file {
+    let budget = options.budget.as_ref();
+    if budget.is_none() && !perf_health {
+        return None;
+    }
+    let source = if let Some(path) = budget.and_then(|b| b.report_file.as_ref()) {
         Ok(EvidenceSource::Report(path))
     } else if options.trust == ProjectTrust::Trusted {
         find_helper(options.helper.as_deref())
@@ -201,8 +209,7 @@ pub(super) fn prepare_inputs<'a>(
     let manifest = project.join("nara.toml");
     let archive = nara_cook::project::project_archive(project);
     let trace = budget
-        .trace_out
-        .as_deref()
+        .and_then(|b| b.trace_out.as_deref())
         .map(|path| {
             let evidence = source.as_ref().ok().map(EvidenceSource::path);
             let inputs = options.protected_inputs(&manifest, evidence, replay_log);
@@ -221,11 +228,14 @@ pub(super) fn run(
     stop: &mut impl FnMut() -> bool,
     output: &mut impl FnMut(OutputLine),
 ) {
-    let Some(budget) = &options.budget else {
-        return;
+    let defaults = BudgetOptions::default();
+    let budget = options.budget.as_ref().unwrap_or(&defaults);
+    let limits = if options.budget.is_some() {
+        &resolved.metrics
+    } else {
+        &defaults.limits
     };
-    let limits = &resolved.metrics;
-    let health = options.budgets.health.or(resolved.health);
+    let health = resolved.health;
     if let Err(error) = validate_runtime_limits(limits, health.is_some()) {
         report
             .diagnostics
@@ -373,18 +383,32 @@ pub(super) fn run(
         diagnostic.slot = Some(check.metric.into());
         report.diagnostics.push(diagnostic);
     }
-    if let Some(budget) = health {
+    if let Some(budget) = health
+        && diagnostics_ok(&evidence.diagnostics)
+    {
         let samples = &mut evidence.samples.health;
         result.health_sample_count = Some(evidence.samples.health_count);
-        if let Some(diagnostic) = super::perf::check_health(samples, &budget) {
-            result.ok = false;
-            if samples.is_empty() {
-                result.verdict = nara_telemetry::BudgetVerdict::InsufficientEvidence;
-            } else {
-                result.verdict = nara_telemetry::BudgetVerdict::Exceeded;
+        use nara_telemetry::BudgetVerdict;
+        let checks = match health_checks(samples, &budget, result.verdict, report) {
+            Ok(checks) => checks,
+            Err(error) => {
+                report
+                    .diagnostics
+                    .push(error.diagnostic(Some(source.path())));
+                return;
             }
-            report.diagnostics.push(diagnostic);
+        };
+        if checks.iter().any(|c| !c.ok) {
+            result.ok = false;
+            if result.verdict == BudgetVerdict::Passed {
+                result.verdict = if checks.iter().any(|c| !c.ok && c.observed.is_some()) {
+                    BudgetVerdict::Exceeded
+                } else {
+                    BudgetVerdict::InsufficientEvidence
+                };
+            }
         }
+        result.checks.extend(checks);
         if let Some(perf) = &mut report.perf {
             perf.health_samples = std::mem::take(samples);
         }
@@ -402,18 +426,86 @@ pub(super) fn run(
     report.budget = Some(result);
 }
 
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
+fn health_checks(
+    samples: &[nara_telemetry::EngineHealthSnapshot],
+    budget: &nara_telemetry::HealthBudget,
+    previous: nara_telemetry::BudgetVerdict,
+    report: &mut VerifyReport,
+) -> Result<Vec<BudgetCheck>, BudgetError> {
+    use nara_telemetry::HealthOutcome;
+    let checks = nara_telemetry::evaluate_health_budget(samples, budget)
+        .map_err(|error| BudgetError::ReportInvalid(error.into()))?;
+    // A missing secondary metric must not turn an observed failure into a tool error.
+    let measured_failure = previous == nara_telemetry::BudgetVerdict::Exceeded
+        || checks.iter().any(|c| {
+            matches!(
+                c.outcome,
+                HealthOutcome::Exceeded | HealthOutcome::BreakerOpen
+            )
+        });
+    Ok(checks
+        .into_iter()
+        .map(|check| {
+            let ok = check.outcome == HealthOutcome::Passed;
+            let insufficient = check.outcome == HealthOutcome::InsufficientEvidence;
+            if !(ok || insufficient && measured_failure) {
+                let (code, detail) = match check.observed {
+                    Some(value) => (
+                        "nara.verify.health_budget_failed",
+                        format!("{:?}, observed {value}", check.outcome),
+                    ),
+                    None => (
+                        "nara.verify.metric_unavailable",
+                        String::from("insufficient evidence"),
+                    ),
+                };
+                let mut diagnostic = Diagnostic::error(
+                    code,
+                    "verify",
+                    format!(
+                        "{} {detail}, limit {}, valid samples {}",
+                        check.metric, check.limit, check.valid_samples
+                    ),
+                );
+                diagnostic.slot = Some(check.metric.code().into());
+                report.diagnostics.push(diagnostic);
+            }
+            BudgetCheck {
+                metric: check.metric.code(),
+                observed: check.observed.map(Into::into),
+                limit: check.limit.into(),
+                ok,
+                valid_samples: Some(check.valid_samples),
+                health_outcome: Some(check.outcome),
+            }
+        })
+        .collect())
+}
+
+#[derive(Default)]
 pub(super) struct ResolvedLimits {
-    #[serde(flatten)]
     pub metrics: BudgetLimits,
     pub health: Option<nara_telemetry::HealthBudget>,
+}
+
+fn health_limits(h: nara_manifest::HealthBudget) -> nara_telemetry::HealthBudget {
+    nara_telemetry::HealthBudget {
+        max_device_losses: h.max_device_losses,
+        max_audio_underruns: h.max_audio_underruns,
+        max_audio_reopen_failures: h.max_audio_reopen_failures,
+        max_io_rejected: h.max_io_rejected,
+        max_storage_quota_failures: h.max_storage_quota_failures,
+        max_io_queued: h.max_io_queued,
+        max_saturated_frames: h.max_saturated_frames,
+        min_drs_scale_bps: h.min_drs_scale_bps,
+    }
 }
 
 pub(super) fn resolve_limits(
     manifest: Option<&ProjectManifest>,
     path: Option<&Path>,
     options: Option<&BudgetOptions>,
+    overrides: Option<nara_telemetry::HealthBudget>,
 ) -> Result<ResolvedLimits, BudgetError> {
     let defaults = manifest
         .and_then(|manifest| manifest.verify.as_ref())
@@ -424,18 +516,112 @@ pub(super) fn resolve_limits(
         .map_err(|err| BudgetError::ConfigInvalid(err.to_string()))?;
     let file = path.map(read_limits).transpose()?.unwrap_or_default();
     let limits = defaults
-        .try_override_with(&file.metrics)
+        .try_override_with(&file)
         .map_err(|err| BudgetError::ConfigInvalid(err.to_string()))?;
-    let metrics = match options {
+    let mut metrics = match options {
         Some(options) => limits
             .try_override_with(&options.limits)
             .map_err(|err| BudgetError::ConfigInvalid(err.to_string()))?,
         None => limits,
     };
-    Ok(ResolvedLimits {
-        metrics,
-        health: file.health,
-    })
+    let mut health = metrics.health.take().map(health_limits);
+    if let Some(h) = overrides {
+        h.validate()
+            .map_err(|e| BudgetError::ConfigInvalid(e.into()))?;
+        health = Some(health.unwrap_or_default().merge(&h));
+    }
+    Ok(ResolvedLimits { metrics, health })
+}
+
+#[test]
+fn health_budget_layers_are_independent_across_all_formats() {
+    use nara_telemetry::HealthBudget;
+    let manifest:ProjectManifest=toml::from_str("[project]\nname='Test'\nversion='1'\n[verify.budget.health]\nmax_audio_underruns=1\nmax_io_queued=8").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for (name, source) in [
+        (
+            "limits.json",
+            r#"{"health":{"max_device_losses":0,"max_io_queued":5}}"#,
+        ),
+        (
+            "limits.toml",
+            "[health]\nmax_device_losses=0\nmax_io_queued=5",
+        ),
+        (
+            "limits.ron",
+            "(health:(max_device_losses:0,max_io_queued:5))",
+        ),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, source).unwrap();
+        for max_io_queued in [None, Some(4)] {
+            let h = resolve_limits(
+                Some(&manifest),
+                Some(&path),
+                None,
+                Some(HealthBudget {
+                    max_io_queued,
+                    ..Default::default()
+                }),
+            )
+            .unwrap()
+            .health
+            .unwrap();
+            assert_eq!(h.max_audio_underruns, Some(1));
+            assert_eq!(h.max_device_losses, Some(0));
+            assert_eq!(h.max_io_queued, max_io_queued.or(Some(5)));
+        }
+    }
+}
+
+#[test]
+fn health_options_are_shared_and_perf_only_fields_stay_scoped() {
+    use super::VerifySuite;
+    for suite in [
+        VerifySuite::Budget,
+        VerifySuite::Perf,
+        VerifySuite::All,
+        VerifySuite::Static,
+        VerifySuite::Gameplay,
+    ] {
+        let mut options = VerifyOptions {
+            suite,
+            budget: Some(Default::default()),
+            ..Default::default()
+        };
+        options.budgets.health = Some(Default::default());
+        assert_eq!(
+            options.validate().is_ok(),
+            matches!(
+                suite,
+                VerifySuite::Budget | VerifySuite::Perf | VerifySuite::All
+            )
+        );
+        options.budgets.max_draw_calls = Some(1);
+        assert_eq!(
+            options.validate().is_ok(),
+            matches!(suite, VerifySuite::Perf | VerifySuite::All)
+        );
+    }
+}
+
+#[test]
+fn invalid_health_is_rejected_in_both_reports_and_traces() {
+    use serde_json::json;
+    for health in [
+        json!({"drs_scale_bps":{"measured":65535}}),
+        json!({"drs_scale_bps":{"measured":0}}),
+        json!({"frames_in_flight":{"measured":2},"frame_limit":{"measured":0}}),
+    ] {
+        let sample = json!({"health":health});
+        let trace = json!({"traceEvents":[{"ph":"C","cat":"budget","name":"nara.runtime_budget","ts":0,"pid":1,"tid":1,"args":sample}]});
+        for input in [sample, trace] {
+            let err = BudgetEvidence::parse(serde_json::to_vec(&input).unwrap())
+                .err()
+                .unwrap();
+            assert!(err.to_string().contains("must be"), "{err}");
+        }
+    }
 }
 
 #[test]
@@ -443,7 +629,7 @@ fn invalid_budget_layers_fail_even_if_a_later_override_is_valid() {
     let mut options = BudgetOptions::default();
     options.limits.min_gpu_coverage_bps = Some(10001);
     assert!(matches!(
-        resolve_limits(None, None, Some(&options)),
+        resolve_limits(None, None, Some(&options), None),
         Err(BudgetError::ConfigInvalid(_))
     ));
     let directory = tempfile::tempdir().unwrap();
@@ -451,7 +637,7 @@ fn invalid_budget_layers_fail_even_if_a_later_override_is_valid() {
     std::fs::write(&file, r#"{"min_gpu_coverage_bps":10001}"#).unwrap();
     options.limits.min_gpu_coverage_bps = Some(8000);
     assert!(matches!(
-        resolve_limits(None, Some(&file), Some(&options)),
+        resolve_limits(None, Some(&file), Some(&options), None),
         Err(BudgetError::ConfigInvalid(_))
     ));
 }
@@ -486,7 +672,7 @@ fn validate_runtime_limits(limits: &BudgetLimits, has_health: bool) -> Result<()
     Ok(())
 }
 
-fn read_limits(path: &Path) -> Result<ResolvedLimits, BudgetError> {
+fn read_limits(path: &Path) -> Result<BudgetLimits, BudgetError> {
     let source = read_limited(path, MAX_CONFIG_BYTES).map_err(BudgetError::ConfigRead)?;
     let invalid = BudgetError::ConfigInvalid;
     match path.extension().and_then(|extension| extension.to_str()) {
@@ -494,10 +680,6 @@ fn read_limits(path: &Path) -> Result<ResolvedLimits, BudgetError> {
             let source =
                 std::str::from_utf8(&source).map_err(|error| invalid(error.to_string()))?;
             nara_asset::parse_authoring_ron(&format!("#![enable(implicit_some)]\n{source}"))
-                .map(|metrics| ResolvedLimits {
-                    metrics,
-                    health: None,
-                })
                 .map_err(|error| invalid(error.to_string()))
         }
         Some(extension) if extension.eq_ignore_ascii_case("toml") => {
@@ -708,6 +890,8 @@ fn evaluate(evidence: &mut BudgetEvidence, limits: &BudgetLimits) -> BudgetRepor
         .map(|(check, (metric, limit, scale))| self::BudgetCheck {
             metric,
             limit,
+            valid_samples: None,
+            health_outcome: None,
             ok: check.verdict == BudgetVerdict::Passed,
             observed: check.observed.map(|v| match limit {
                 BudgetValue::Number(_) => BudgetValue::Number(v as f64 / scale),

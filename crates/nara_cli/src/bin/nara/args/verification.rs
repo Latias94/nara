@@ -57,6 +57,7 @@ pub(super) struct Runtime {
     scene: Option<String>,
     #[arg(long)]
     helper: Option<PathBuf>,
+    /// JSON, TOML or RON limits, including optional health thresholds from [verify.budget.health].
     #[arg(long)]
     budget_file: Option<PathBuf>,
     #[arg(long)]

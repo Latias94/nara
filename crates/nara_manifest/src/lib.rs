@@ -65,6 +65,12 @@ impl BudgetLimits {
                 return Err(ManifestError::InvalidBudgetLimit(name));
             }
         }
+        if matches!(
+            self.health.and_then(|h| h.min_drs_scale_bps),
+            Some(0 | 10001..)
+        ) {
+            return Err(ManifestError::InvalidBudgetLimit("min_drs_scale_bps"));
+        }
         self.min_gpu_coverage_bps
             .map(GpuCoverageBps::try_from)
             .transpose()?;
@@ -81,6 +87,10 @@ impl BudgetLimits {
     /// Merge without validation so workflow callers can diagnose the effective limits.
     pub fn override_with(&self, overrides: &Self) -> Self {
         Self {
+            health: match (self.health, overrides.health) {
+                (Some(base), Some(other)) => Some(base.merge(other)),
+                (a, b) => a.or(b),
+            },
             max_vram_mb: overrides.max_vram_mb.or(self.max_vram_mb),
             max_steady_gpu_allocs: overrides
                 .max_steady_gpu_allocs
@@ -327,12 +337,45 @@ pub struct ProjectVerify {
     pub budget: Option<BudgetLimits>,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HealthBudget {
+    pub max_device_losses: Option<u64>,
+    pub max_audio_underruns: Option<u64>,
+    pub max_audio_reopen_failures: Option<u64>,
+    pub max_io_rejected: Option<u64>,
+    pub max_storage_quota_failures: Option<u64>,
+    pub max_io_queued: Option<u32>,
+    pub max_saturated_frames: Option<u64>,
+    pub min_drs_scale_bps: Option<u16>,
+}
+impl HealthBudget {
+    fn merge(self, other: Self) -> Self {
+        Self {
+            max_device_losses: other.max_device_losses.or(self.max_device_losses),
+            max_audio_underruns: other.max_audio_underruns.or(self.max_audio_underruns),
+            max_audio_reopen_failures: other
+                .max_audio_reopen_failures
+                .or(self.max_audio_reopen_failures),
+            max_io_rejected: other.max_io_rejected.or(self.max_io_rejected),
+            max_storage_quota_failures: other
+                .max_storage_quota_failures
+                .or(self.max_storage_quota_failures),
+            max_io_queued: other.max_io_queued.or(self.max_io_queued),
+            max_saturated_frames: other.max_saturated_frames.or(self.max_saturated_frames),
+            min_drs_scale_bps: other.min_drs_scale_bps.or(self.min_drs_scale_bps),
+        }
+    }
+}
+
 /// Inclusive `[verify.budget]` limits. The perf suite measures authored scenes,
 /// artifacts, and captures; the runtime budget gate measures a running scene.
 /// Omitted metrics are unlimited in this configuration layer.
 #[derive(Debug, Default, Clone, PartialEq, Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BudgetLimits {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub health: Option<HealthBudget>,
     /// Total measured VRAM, in units of 1,048,576 bytes.
     #[serde(deserialize_with = "parse_max_vram_mb")]
     pub max_vram_mb: Option<f64>,

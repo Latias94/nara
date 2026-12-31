@@ -40,23 +40,95 @@ pub enum HealthGpuBreakerState {
     serde(default, rename_all = "snake_case")
 )]
 pub struct EngineHealthSnapshot {
+    #[cfg_attr(
+        feature = "serde",
+        serde(skip_serializing_if = "Measurement::is_missing_provider")
+    )]
     pub cpu_pressure: Measurement<HealthPressureLevel>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(skip_serializing_if = "Measurement::is_missing_provider")
+    )]
     pub gpu_pressure: Measurement<HealthPressureLevel>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(skip_serializing_if = "Measurement::is_missing_provider")
+    )]
     pub drs_scale_bps: Measurement<u16>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(skip_serializing_if = "Measurement::is_missing_provider")
+    )]
     pub drs_timing_source: Measurement<HealthResolutionTimingSource>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(skip_serializing_if = "Measurement::is_missing_provider")
+    )]
     pub frames_in_flight: Measurement<u32>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(skip_serializing_if = "Measurement::is_missing_provider")
+    )]
     pub frame_limit: Measurement<u32>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(skip_serializing_if = "Measurement::is_missing_provider")
+    )]
     pub device_losses: Measurement<u64>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(skip_serializing_if = "Measurement::is_missing_provider")
+    )]
     pub device_recoveries: Measurement<u64>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(skip_serializing_if = "Measurement::is_missing_provider")
+    )]
     pub recent_device_losses: Measurement<u32>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(skip_serializing_if = "Measurement::is_missing_provider")
+    )]
     pub gpu_breaker: Measurement<HealthGpuBreakerState>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(skip_serializing_if = "Measurement::is_missing_provider")
+    )]
     pub io_queued: Measurement<u32>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(skip_serializing_if = "Measurement::is_missing_provider")
+    )]
     pub io_in_flight: Measurement<u32>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(skip_serializing_if = "Measurement::is_missing_provider")
+    )]
     pub io_rejected: Measurement<u64>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(skip_serializing_if = "Measurement::is_missing_provider")
+    )]
     pub storage_free_bytes: Measurement<u64>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(skip_serializing_if = "Measurement::is_missing_provider")
+    )]
     pub storage_quota_failures: Measurement<u64>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(skip_serializing_if = "Measurement::is_missing_provider")
+    )]
     pub audio_underruns: Measurement<u64>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(skip_serializing_if = "Measurement::is_missing_provider")
+    )]
     pub audio_reopens: Measurement<u64>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(skip_serializing_if = "Measurement::is_missing_provider")
+    )]
     pub audio_reopen_failures: Measurement<u64>,
 }
 // Typed writers let a host translate its own enums without relying on ordinal values.
@@ -76,9 +148,75 @@ health_states!(HealthPressureLevel, set_nominal => Nominal, "Nominal"; set_eleva
 health_states!(HealthGpuBreakerState, set_healthy => Healthy, "Healthy"; set_degraded => Degraded, "Degraded"; set_open => Open, "Open");
 health_states!(HealthResolutionTimingSource, set_timestamp => GpuTimestamp, "GPU timestamp"; set_estimate => CompletionEstimate, "estimate"; set_unavailable => Unavailable, "no timing");
 
+impl<T> Measurement<T> {
+    pub fn is_missing_provider(&self) -> bool {
+        matches!(self, Self::Unavailable(crate::ReasonCode::MissingProvider))
+    }
+    pub fn backfill(&mut self, reading: Self) {
+        if self.is_missing_provider() {
+            *self = reading;
+        }
+    }
+}
+
 impl EngineHealthSnapshot {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if matches!(self.drs_scale_bps, Measured(0 | 10001..)) {
+            return Err("drs_scale_bps must be in 1..=10000");
+        }
+        if self.frame_limit == Measured(0) {
+            return Err("frame_limit must be positive");
+        }
+        Ok(())
+    }
+
+    /// Retain only host-owned readings when sampling independently changing providers.
+    pub fn with_live_providers(&self, live: Self) -> Self {
+        Self {
+            gpu_pressure: self.gpu_pressure,
+            drs_scale_bps: self.drs_scale_bps,
+            drs_timing_source: self.drs_timing_source,
+            frames_in_flight: self.frames_in_flight,
+            frame_limit: self.frame_limit,
+            device_losses: self.device_losses,
+            device_recoveries: self.device_recoveries,
+            recent_device_losses: self.recent_device_losses,
+            gpu_breaker: self.gpu_breaker,
+            ..live
+        }
+    }
+
+    pub fn invalidate_gpu(&mut self) {
+        self.gpu_pressure = Default::default();
+        self.drs_scale_bps = Default::default();
+        self.drs_timing_source = Default::default();
+        self.frames_in_flight = Default::default();
+        self.frame_limit = Default::default();
+    }
+
+    pub fn backfill_io(&mut self, queued: usize, in_flight: usize, rejected: u64) {
+        let mut io = Self::default();
+        io.set_io(queued, in_flight, rejected);
+        self.io_queued.backfill(io.io_queued);
+        self.io_in_flight.backfill(io.io_in_flight);
+        self.io_rejected.backfill(io.io_rejected);
+    }
+    pub fn backfill_audio(
+        &mut self,
+        underruns: Option<u64>,
+        reopens: Option<u64>,
+        failures: Option<u64>,
+    ) {
+        self.audio_underruns
+            .backfill(underruns.map(Measured).unwrap_or_default());
+        self.audio_reopens
+            .backfill(reopens.map(Measured).unwrap_or_default());
+        self.audio_reopen_failures
+            .backfill(failures.map(Measured).unwrap_or_default());
+    }
+
     pub fn set_drs_scale(&mut self, scale: f32) {
-        self.drs_scale_bps = if scale > 0.0 && scale <= 1.0 {
+        self.drs_scale_bps = if (scale * 10_000.0).round() >= 1.0 && scale <= 1.0 {
             Measured((scale * 10_000.0).round() as u16)
         } else {
             Measurement::Unavailable(crate::ReasonCode::InvalidSample)
@@ -124,6 +262,56 @@ impl EngineHealthSnapshot {
     }
 }
 
+/// The newest lifecycle event supersedes its frame-ingress mirror. A later
+/// service write can raise or lower the steady level until the next event.
+#[derive(Debug)]
+pub struct PressureCursor<W, L>(std::sync::Mutex<Option<PressureObservation<W, L>>>);
+#[derive(Debug)]
+struct PressureObservation<W, L> {
+    world: W,
+    serial: u64,
+    service: Option<(L, u32)>,
+    level: Option<L>,
+}
+impl<W, L> Default for PressureCursor<W, L> {
+    fn default() -> Self {
+        Self(Default::default())
+    }
+}
+impl<W: Eq, L: Copy + Eq> PressureCursor<W, L> {
+    pub fn observe(
+        &self,
+        world: W,
+        service: Option<(L, u32)>,
+        events: impl FnOnce(u64) -> (u64, Option<L>),
+    ) -> Option<L> {
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let old = state.as_ref().filter(|s| s.world == world);
+        let last = old.map_or(0, |s| s.serial);
+        let (serial, event) = events(last);
+        let level = if serial != last && event.is_some() {
+            event
+        } else if let Some(old) = old
+            && serial != 0
+            && service == old.service
+        {
+            old.level
+        } else {
+            service.map(|s| s.0).or(event)
+        };
+        *state = Some(PressureObservation {
+            world,
+            serial,
+            service,
+            level,
+        });
+        level
+    }
+}
+
 /// Limits are inclusive. A requested limit without any valid readings fails closed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(
@@ -142,8 +330,8 @@ pub struct HealthBudget {
     pub min_drs_scale_bps: Option<u16>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HealthBudgetFailure {
-    BreakerOpen,
+pub enum HealthMetric {
+    GpuBreaker,
     DeviceLosses,
     AudioUnderruns,
     AudioReopenFailures,
@@ -153,10 +341,10 @@ pub enum HealthBudgetFailure {
     SaturatedFrames,
     DrsScale,
 }
-impl HealthBudgetFailure {
+impl HealthMetric {
     pub const fn code(self) -> &'static str {
         match self {
-            Self::BreakerOpen => "gpu_breaker",
+            Self::GpuBreaker => "gpu_breaker",
             Self::DeviceLosses => "device_losses",
             Self::AudioUnderruns => "audio_underruns",
             Self::AudioReopenFailures => "audio_reopen_failures",
@@ -169,14 +357,66 @@ impl HealthBudgetFailure {
     }
 }
 
-impl std::fmt::Display for HealthBudgetFailure {
+impl std::fmt::Display for HealthMetric {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{self:?} ({})", self.code())
     }
 }
 
+impl HealthBudget {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if matches!(self.min_drs_scale_bps, Some(0 | 10001..)) {
+            return Err("min_drs_scale_bps must be in 1..=10000");
+        }
+        Ok(())
+    }
+    pub fn merge(&self, override_budget: &Self) -> Self {
+        Self {
+            max_device_losses: override_budget.max_device_losses.or(self.max_device_losses),
+            max_audio_underruns: override_budget
+                .max_audio_underruns
+                .or(self.max_audio_underruns),
+            max_audio_reopen_failures: override_budget
+                .max_audio_reopen_failures
+                .or(self.max_audio_reopen_failures),
+            max_io_rejected: override_budget.max_io_rejected.or(self.max_io_rejected),
+            max_storage_quota_failures: override_budget
+                .max_storage_quota_failures
+                .or(self.max_storage_quota_failures),
+            max_io_queued: override_budget.max_io_queued.or(self.max_io_queued),
+            max_saturated_frames: override_budget
+                .max_saturated_frames
+                .or(self.max_saturated_frames),
+            min_drs_scale_bps: override_budget.min_drs_scale_bps.or(self.min_drs_scale_bps),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize),
+    serde(rename_all = "snake_case")
+)]
+pub enum HealthOutcome {
+    Passed,
+    InsufficientEvidence,
+    Exceeded,
+    BreakerOpen,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HealthCheck {
+    pub metric: HealthMetric,
+    pub observed: Option<u64>,
+    pub valid_samples: usize,
+    pub limit: u64,
+    pub outcome: HealthOutcome,
+}
+
 #[derive(Default)]
 struct Counter {
+    valid: usize,
     previous: Option<u64>,
     delta: Option<u64>,
 }
@@ -186,6 +426,7 @@ impl Counter {
             self.previous = None;
             return;
         };
+        self.valid += 1;
         if let Some(old) = self.previous.replace(value)
             && let Some(step) = value.checked_sub(old)
         {
@@ -198,15 +439,20 @@ impl Counter {
 pub fn evaluate_health_budget(
     window: &[EngineHealthSnapshot],
     budget: &HealthBudget,
-) -> Result<(), HealthBudgetFailure> {
-    use HealthBudgetFailure::*;
+) -> Result<Vec<HealthCheck>, &'static str> {
+    use HealthMetric::*;
+    budget.validate()?;
     let mut counters: [Counter; 5] = Default::default();
     let mut peak = None;
     let mut scale = None;
     let mut saturated = None;
+    let (mut queue_count, mut scale_count, mut pacing_count, mut breaker_count) = (0, 0, 0, 0);
+    let mut open = false;
     for sample in window {
-        if sample.gpu_breaker == Measured(HealthGpuBreakerState::Open) {
-            return Err(BreakerOpen);
+        sample.validate()?;
+        if let Measured(breaker) = sample.gpu_breaker {
+            breaker_count += 1;
+            open |= breaker == HealthGpuBreakerState::Open;
         }
         for (counter, value) in counters.iter_mut().zip([
             sample.device_losses,
@@ -218,14 +464,15 @@ pub fn evaluate_health_budget(
             counter.observe(value);
         }
         if let Measured(n) = sample.io_queued {
+            queue_count += 1;
             peak = Some(n.max(peak.unwrap_or_default()));
         }
         if let Measured(n) = sample.drs_scale_bps {
+            scale_count += 1;
             scale = Some(n.min(scale.unwrap_or(u16::MAX)));
         }
-        if let (Measured(n), Measured(limit)) = (sample.frames_in_flight, sample.frame_limit)
-            && limit != 0
-        {
+        if let (Measured(n), Measured(limit)) = (sample.frames_in_flight, sample.frame_limit) {
+            pacing_count += 1;
             saturated = Some(
                 saturated
                     .unwrap_or(0u64)
@@ -233,41 +480,73 @@ pub fn evaluate_health_budget(
             );
         }
     }
-    for (counter, (limit, failure)) in counters.iter().zip([
+    let mut checks = Vec::new();
+    // The implicit breaker gate measures whether the window contained an open breaker.
+    if breaker_count > 0 || (window.is_empty() && *budget == HealthBudget::default()) {
+        checks.push(HealthCheck {
+            metric: GpuBreaker,
+            observed: (breaker_count > 0).then_some(u64::from(open)),
+            valid_samples: breaker_count,
+            limit: 0,
+            outcome: if open {
+                HealthOutcome::BreakerOpen
+            } else if breaker_count == 0 {
+                HealthOutcome::InsufficientEvidence
+            } else {
+                HealthOutcome::Passed
+            },
+        });
+    }
+    let mut check = |metric, observed, valid_samples, limit: Option<u64>| {
+        if let Some(limit) = limit {
+            let outcome = match observed {
+                None => HealthOutcome::InsufficientEvidence,
+                Some(n) if metric == DrsScale && n < limit => HealthOutcome::Exceeded,
+                Some(n) if metric != DrsScale && n > limit => HealthOutcome::Exceeded,
+                Some(_) => HealthOutcome::Passed,
+            };
+            checks.push(HealthCheck {
+                metric,
+                observed,
+                valid_samples,
+                limit,
+                outcome,
+            });
+        }
+    };
+    for (counter, (limit, metric)) in counters.iter().zip([
         (budget.max_device_losses, DeviceLosses),
         (budget.max_audio_underruns, AudioUnderruns),
         (budget.max_audio_reopen_failures, AudioReopenFailures),
         (budget.max_io_rejected, IoRejected),
         (budget.max_storage_quota_failures, QuotaFailures),
     ]) {
-        if limit.is_some_and(|max| counter.delta.is_none_or(|n| n > max)) {
-            return Err(failure);
-        }
+        check(metric, counter.delta, counter.valid, limit);
     }
-    if budget
-        .max_io_queued
-        .is_some_and(|max| peak.is_none_or(|n| n > max))
-    {
-        return Err(IoQueued);
-    }
-    if budget
-        .max_saturated_frames
-        .is_some_and(|max| saturated.is_none_or(|n| n > max))
-    {
-        return Err(SaturatedFrames);
-    }
-    if budget
-        .min_drs_scale_bps
-        .is_some_and(|min| scale.is_none_or(|n| n < min))
-    {
-        return Err(DrsScale);
-    }
-    Ok(())
+    check(
+        IoQueued,
+        peak.map(u64::from),
+        queue_count,
+        budget.max_io_queued.map(u64::from),
+    );
+    check(
+        SaturatedFrames,
+        saturated,
+        pacing_count,
+        budget.max_saturated_frames,
+    );
+    check(
+        DrsScale,
+        scale.map(u64::from),
+        scale_count,
+        budget.min_drs_scale_bps.map(u64::from),
+    );
+    Ok(checks)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
-    use HealthBudgetFailure::*;
+    use HealthMetric::*;
     fn sample(n: u64) -> EngineHealthSnapshot {
         EngineHealthSnapshot {
             cpu_pressure: Measured(HealthPressureLevel::Elevated),
@@ -321,8 +600,81 @@ mod tests {
         );
     }
     #[test]
-    fn t04_empty_budget() {
-        assert_eq!(evaluate_health_budget(&[], &Default::default()), Ok(()));
+    fn invalid_values_and_insufficient_windows() {
+        let mut s = sample(1);
+        for n in [0, 10001, u16::MAX] {
+            s.drs_scale_bps = Measured(n);
+            assert!(evaluate_health_budget(&[s], &HealthBudget::default()).is_err());
+            assert!(
+                evaluate_health_budget(
+                    &[],
+                    &HealthBudget {
+                        min_drs_scale_bps: Some(n),
+                        ..Default::default()
+                    }
+                )
+                .is_err()
+            );
+        }
+        s = sample(1);
+        s.frame_limit = Measured(0);
+        assert!(s.validate().is_err());
+        let b = HealthBudget {
+            max_device_losses: Some(0),
+            ..Default::default()
+        };
+        for w in [vec![], vec![sample(0)], vec![Default::default(); 2]] {
+            let c = *evaluate_health_budget(&w, &b).unwrap().last().unwrap();
+            assert_eq!(c.outcome, HealthOutcome::InsufficientEvidence);
+            assert_eq!(c.valid_samples, usize::from(w.len() == 1));
+            assert_eq!(c.observed, None);
+        }
+    }
+    #[cfg(feature = "chrome")]
+    #[test]
+    fn sparse_only_omits_missing_providers() {
+        let s = EngineHealthSnapshot {
+            gpu_breaker: Measured(HealthGpuBreakerState::Open),
+            io_queued: Measurement::Disabled,
+            ..Default::default()
+        };
+        let wire = serde_json::to_string(&s).unwrap();
+        assert!(wire.len() < 80);
+        assert_eq!(
+            serde_json::from_str::<EngineHealthSnapshot>(&wire).unwrap(),
+            s
+        );
+    }
+    fn first_failure(w: &[EngineHealthSnapshot], b: &HealthBudget) -> Result<(), HealthMetric> {
+        evaluate_health_budget(w, b)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.outcome != HealthOutcome::Passed)
+            .map_or(Ok(()), |c| Err(c.metric))
+    }
+    #[test]
+    fn partial_subsystem_readings_backfill_only_missing_fields() {
+        let mut s = EngineHealthSnapshot {
+            io_in_flight: Measurement::Disabled,
+            io_rejected: Measured(9),
+            audio_underruns: Measurement::Expired(crate::ReasonCode::EpochReplaced),
+            audio_reopen_failures: Measurement::Unavailable(crate::ReasonCode::DeviceLost),
+            ..Default::default()
+        };
+        s.backfill_io(2, 1, 0);
+        s.backfill_audio(Some(4), Some(2), Some(1));
+        assert_eq!(s.io_queued, Measured(2));
+        assert_eq!(s.io_in_flight, Measurement::Disabled);
+        assert_eq!(s.io_rejected, Measured(9));
+        assert_eq!(
+            s.audio_underruns,
+            Measurement::Expired(crate::ReasonCode::EpochReplaced)
+        );
+        assert_eq!(s.audio_reopens, Measured(2));
+        assert_eq!(
+            s.audio_reopen_failures,
+            Measurement::Unavailable(crate::ReasonCode::DeviceLost)
+        );
     }
     #[test]
     fn t05_disabled() {
@@ -351,12 +703,9 @@ mod tests {
             max_device_losses: Some(1),
             ..Default::default()
         };
+        assert_eq!(first_failure(&[sample(100), sample(101)], &b), Ok(()));
         assert_eq!(
-            evaluate_health_budget(&[sample(100), sample(101)], &b),
-            Ok(())
-        );
-        assert_eq!(
-            evaluate_health_budget(&[sample(100), sample(102)], &b),
+            first_failure(&[sample(100), sample(102)], &b),
             Err(DeviceLosses)
         );
     }
@@ -366,9 +715,9 @@ mod tests {
             max_audio_underruns: Some(0),
             ..Default::default()
         };
-        assert_eq!(evaluate_health_budget(&[sample(0); 2], &b), Ok(()));
+        assert_eq!(first_failure(&[sample(0); 2], &b), Ok(()));
         assert_eq!(
-            evaluate_health_budget(&[Default::default(); 2], &b),
+            first_failure(&[Default::default(); 2], &b),
             Err(AudioUnderruns)
         );
     }
@@ -377,7 +726,7 @@ mod tests {
         let s = EngineHealthSnapshot::default();
         assert_eq!(s.storage_free_bytes, Measurement::default());
         assert_eq!(
-            evaluate_health_budget(
+            first_failure(
                 &[s],
                 &HealthBudget {
                     max_io_queued: Some(0),
@@ -391,10 +740,7 @@ mod tests {
     fn t11_open() {
         let mut w = [sample(0); 3];
         w[1].gpu_breaker = Measured(HealthGpuBreakerState::Open);
-        assert_eq!(
-            evaluate_health_budget(&w, &Default::default()),
-            Err(BreakerOpen)
-        );
+        assert_eq!(first_failure(&w, &Default::default()), Err(GpuBreaker));
     }
     #[test]
     fn t12_reset() {
@@ -408,9 +754,9 @@ mod tests {
             sample(10),
             sample(11),
         ];
-        assert_eq!(evaluate_health_budget(&w, &b), Ok(()));
+        assert_eq!(first_failure(&w, &b), Ok(()));
         w[3] = sample(12);
-        assert_eq!(evaluate_health_budget(&w, &b), Err(QuotaFailures));
+        assert_eq!(first_failure(&w, &b), Err(QuotaFailures));
     }
     #[test]
     fn t13_inline() {
@@ -422,7 +768,7 @@ mod tests {
     #[test]
     fn t14_saturation() {
         assert_eq!(
-            evaluate_health_budget(
+            first_failure(
                 &[sample(0); 3],
                 &HealthBudget {
                     max_saturated_frames: Some(2),
