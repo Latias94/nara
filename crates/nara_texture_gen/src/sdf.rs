@@ -17,15 +17,40 @@ pub fn sd_rounded_box(p: Vec2, half_size: Vec2, radius: f32) -> f32 {
     sd_box(p, half_size - Vec2::splat(r)) - r
 }
 
+pub(crate) struct SegmentProjection {
+    pub(crate) t: f32,
+    distance: f32,
+}
+
+pub(crate) fn project_segment(p: Vec2, a: Vec2, b: Vec2) -> SegmentProjection {
+    // Even the smallest and largest nonzero f32 spans can be squared in f64.
+    let (p, a, b) = (p.as_dvec2(), a.as_dvec2(), b.as_dvec2());
+    let ab = b - a;
+    let along = (p - a).dot(ab);
+    if a == b || along <= 0. {
+        return SegmentProjection {
+            t: 0.,
+            distance: p.distance(a) as f32,
+        };
+    }
+    if (p - b).dot(ab) >= 0. {
+        return SegmentProjection {
+            t: 1.,
+            distance: p.distance(b) as f32,
+        };
+    }
+    // Evaluate the line equation at p directly. Reconstructing a + t * ab
+    // would lose pixel-sized offsets between very distant endpoints.
+    let length_squared = ab.length_squared();
+    SegmentProjection {
+        t: (along / length_squared) as f32,
+        distance: ((p.perp_dot(ab) - a.perp_dot(b)).abs() / length_squared.sqrt()) as f32,
+    }
+}
+
 /// Unsigned distance to the finite segment, including coincident endpoints.
 pub fn sd_segment(p: Vec2, a: Vec2, b: Vec2) -> f32 {
-    let ab = b - a;
-    let l = ab.length_squared();
-    if l == 0. {
-        return (p - a).length();
-    }
-    let t = ((p - a).dot(ab) / l).clamp(0., 1.);
-    (p - a - ab * t).length()
+    project_segment(p, a, b).distance
 }
 
 pub fn sd_capsule(p: Vec2, a: Vec2, b: Vec2, radius: f32) -> f32 {
@@ -84,11 +109,14 @@ pub fn op_onion(d: f32, half_width: f32) -> f32 {
 /// Fold into a centered tile. A zero period disables repetition on that axis.
 pub fn op_repeat_tile(p: Vec2, period: Vec2) -> Vec2 {
     let fold = |x: f32, n: f32| {
-        if n == 0. {
-            x
-        } else {
-            (x + 0.5 * n).rem_euclid(n) - 0.5 * n
+        let (x, n) = (f64::from(x), f64::from(n));
+        let half = 0.5 * n;
+        // A tiny negative x plus a huge period can round to the period itself.
+        if n == 0. || (-half..half).contains(&x) {
+            return x as f32;
         }
+        let r = x.rem_euclid(n);
+        (if r >= half { r - n } else { r }) as f32
     };
     Vec2::new(fold(p.x, period.x.abs()), fold(p.y, period.y.abs()))
 }
@@ -119,4 +147,40 @@ impl Field2d {
     pub fn coverage_mask(&self, footprint: f32) -> Result<Self, TextureGenError> {
         self.map(|d| coverage(d, footprint))
     }
+}
+
+#[test]
+fn segment_distances_cover_extreme_scales_and_coincident_caps() {
+    for size in [1e20, 1e-20, f32::MAX] {
+        for (axis, normal) in [(Vec2::X, Vec2::Y), (Vec2::Y, Vec2::X)] {
+            let b = axis * size;
+            assert_eq!(project_segment(Vec2::ZERO, -b, b).t, 0.5);
+            assert_eq!(project_segment(b * 0.5, -b, b).t, 0.75);
+            assert_eq!(sd_segment(Vec2::ZERO, -b, b), 0.);
+            assert_eq!(sd_segment(normal * size, -b, b), size);
+            assert_eq!(sd_segment(Vec2::ZERO, b, b), size);
+            assert_eq!(sd_segment(-b, Vec2::ZERO, b), size);
+        }
+    }
+    let b = Vec2::splat(1e20);
+    assert_eq!(sd_segment(Vec2::Y, -b, b), std::f32::consts::FRAC_1_SQRT_2);
+}
+
+#[test]
+fn repeat_reduces_before_centering_and_folds_half_periods_left() {
+    assert_eq!(
+        op_repeat_tile(Vec2::splat(16_777_216.), Vec2::ONE),
+        Vec2::ZERO
+    );
+    let m = f32::MAX;
+    assert_eq!(
+        op_repeat_tile(Vec2::new(m, -m), Vec2::splat(-m)),
+        Vec2::ZERO
+    );
+    assert_eq!(
+        op_repeat_tile(Vec2::new(0.5, -0.5), -Vec2::ONE),
+        Vec2::splat(-0.5)
+    );
+    let point = Vec2::new(-1., m);
+    assert_eq!(op_repeat_tile(point, Vec2::new(m, 0.)), point);
 }
