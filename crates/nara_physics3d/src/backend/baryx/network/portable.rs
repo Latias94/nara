@@ -193,7 +193,7 @@ record!(
     push_impulse_scale
 );
 record!(
-    BaryxPendingPush,
+    PendingCharacterPush<Vec3>,
     target_entity,
     local_point,
     direction,
@@ -274,7 +274,11 @@ impl BaryxWorld3d {
     // The full digest in the extra header binds the candidate's committed definitions
     // to the imported native handles, including the ordered part-to-handle mapping.
     pub(super) fn encode_topology(&self, e: Entity, out: &mut FixedBytes<'_>) {
-        let body = self.bodies.get(&e).or_else(|| self.network.parked.get(&e));
+        let body = self
+            .state
+            .bodies
+            .get(&e)
+            .or_else(|| self.network.parked.get(&e));
         out.option(body.and_then(|b| b.collider.as_ref()), |out, c| {
             encode_pose(out, from_bx_pose3(c.offset.into()));
             match &c.spec {
@@ -298,7 +302,7 @@ impl BaryxWorld3d {
                 out.u64(id.generation.into());
             }
         });
-        out.option(self.joints.get(&e), |out, j| {
+        out.option(self.state.joints.get(&e), |out, j| {
             j.encode_spec(out);
             out.u64(j.joint_id.index.into());
             out.u64(j.joint_id.generation.into());
@@ -312,20 +316,24 @@ impl BaryxWorld3d {
         w.put(2u32)?;
         w.put(self.storage.host().ok_or(Invalid)?.driver().dt)?;
         self.network.area_exits.write(&mut w)?;
-        self.gravity.write(&mut w)?;
-        self.pending_pushes.write(&mut w)?;
-        self.moving_bodies.write(&mut w)?;
-        self.pending_rebase_contacts.write(&mut w)?;
-        self.per_contact_friction.write(&mut w)?;
-        self.last_step_dt.write(&mut w)?;
-        self.initialized.write(&mut w)?;
-        self.writeback.write(&mut w)?;
+        self.state.gravity.write(&mut w)?;
+        self.state.pending_pushes.write(&mut w)?;
+        self.state.moving_bodies.write(&mut w)?;
+        self.state.pending_rebase_contacts.write(&mut w)?;
+        self.state.per_contact_friction.write(&mut w)?;
+        self.state.last_step_dt.write(&mut w)?;
+        self.state.initialized.write(&mut w)?;
+        self.state.writeback.write(&mut w)?;
         let keys = self.ordered_keys();
         w.put(keys.len())?;
         for (_, e) in keys {
             w.put(e)?;
             w.put(self.network.epochs[&e])?;
-            let body = self.bodies.get(&e).or_else(|| self.network.parked.get(&e));
+            let body = self
+                .state
+                .bodies
+                .get(&e)
+                .or_else(|| self.network.parked.get(&e));
             w.put(body.is_some())?;
             if let Some(b) = body {
                 w.put(self.network.ecs_parked.contains(&e))?;
@@ -366,15 +374,16 @@ impl BaryxWorld3d {
                 w.put(shapes)?;
             }
             w.put(
-                self.joints
+                self.state
+                    .joints
                     .get(&e)
                     .map(|j| (j.joint_id, j.endpoint_mass_versions)),
             )?;
-            w.put(self.posture_residuals.get(&e).copied())?;
+            w.put(self.state.posture_residuals.get(&e).copied())?;
 
-            w.put(self.velocity_kinematics.contains(&e))?;
+            w.put(self.state.velocity_kinematics.contains(&e))?;
         }
-        self.network.pending_wakes.write(&mut w)?;
+        self.state.pending_wakes.write(&mut w)?;
         let supports = self.ordered_supports()?;
         w.put(supports.len())?;
         for (id, support) in supports {
@@ -393,6 +402,7 @@ impl BaryxWorld3d {
         }
         let key = |e: Entity| self.network.keys[&e];
         let mut contacts: Vec<_> = self
+            .state
             .active_contacts
             .values()
             .map(|p| p.ordered_by(key))
@@ -401,7 +411,7 @@ impl BaryxWorld3d {
         w.put(contacts)?;
         // Native shape IDs are local to the snapshot. Pair entries use authored part indices.
         let mut parts = HashMap::new();
-        for (&e, body) in &self.bodies {
+        for (&e, body) in &self.state.bodies {
             if let Some(c) = &body.collider {
                 for (part, &id) in c.shapes.iter().enumerate() {
                     parts.insert(id, (e, part));
@@ -409,7 +419,7 @@ impl BaryxWorld3d {
             }
         }
         let mut groups = Vec::new();
-        for (&(a, b, sensor), pairs) in &self.active_shape_pairs {
+        for (&(a, b, sensor), pairs) in self.state.active_shape_pairs.iter() {
             let (a, b) = if key(a) < key(b) { (a, b) } else { (b, a) };
             let mut indices = BTreeSet::new();
             for (x, y) in pairs {
@@ -427,7 +437,7 @@ impl BaryxWorld3d {
         }
         groups.sort_by_key(|&((a, b), (sensor, _))| (key(a), key(b), sensor));
         w.put(groups)?;
-        let mut overlaps: Vec<_> = self.areas.overlaps.pairs().collect();
+        let mut overlaps: Vec<_> = self.state.areas.overlaps.pairs().collect();
         overlaps.sort_by_key(|&(a, b)| (key(a), key(b)));
         w.put(overlaps)?;
         Ok(w.data)
@@ -449,32 +459,34 @@ impl BaryxWorld3d {
             owners.insert(id, body);
         });
         let mut joints = BTreeSet::new();
-        self.gravity = r.get()?;
-        self.pending_pushes = r.get()?;
-        self.moving_bodies = r.get()?;
-        self.pending_rebase_contacts = r.get()?;
-        self.per_contact_friction = r.get()?;
-        self.last_step_dt = r.get()?;
-        self.initialized = r.get()?;
-        self.writeback = r.get()?;
-        self.visual_bodies.clear();
-        self.retired_order.clear();
-        self.vehicle_supports.clear();
-        self.written.clear();
-        self.velocity_kinematics.clear();
+        self.state.gravity = r.get()?;
+        self.state.pending_pushes = r.get()?;
+        self.state.moving_bodies = r.get()?;
+        self.state.pending_rebase_contacts = r.get()?;
+        self.state.per_contact_friction = r.get()?;
+        self.state.last_step_dt = r.get()?;
+        self.state.initialized = r.get()?;
+        self.state.writeback = r.get()?;
+        self.state.visual_bodies.clear();
+        self.state.retired_order.clear();
+        self.state.vehicle_supports.clear();
+        self.state.written.clear();
+        self.state.velocity_kinematics.clear();
+        self.state.kinematics.clear();
         if r.count()? != r.entities.len() {
             return Err(Invalid);
         }
-        self.body_entities.clear();
-        self.shape_entities.clear();
-        self.zero_mask_entities.clear();
-        self.posture_residuals.clear();
+        self.state.body_entities.clear();
+        self.state.shape_entities.clear();
+        self.state.zero_mask_entities.clear();
+        self.state.posture_residuals.clear();
         for (key, e) in self.ordered_keys() {
             if r.get::<Entity>()? != e {
                 return Err(Invalid);
             }
             self.network.epochs.insert(e, r.get()?);
             let body = self
+                .state
                 .bodies
                 .remove(&e)
                 .or_else(|| self.network.parked.remove(&e));
@@ -544,24 +556,30 @@ impl BaryxWorld3d {
                             return Err(Invalid);
                         }
                         *sh = id;
-                        if !parked && self.shape_entities.insert(id, e).is_some() {
+                        if !parked && self.state.shape_entities.insert(id, e).is_some() {
                             return Err(Invalid);
                         }
                     }
                     if !parked && (c.groups.memberships.0 == 0 || c.groups.filters.0 == 0) {
-                        self.zero_mask_entities.insert(e);
+                        self.state.zero_mask_entities.insert(e);
                     }
                 }
                 if parked {
-                    self.retired_order.insert(e, b.order);
+                    self.state.retired_order.insert(e, b.order);
                     self.network.parked.insert(e, b);
                 } else {
-                    self.body_entities.insert(b.body_id, e);
-                    self.bodies.insert(e, b);
+                    self.state.body_entities.insert(b.body_id, e);
+                    if matches!(
+                        b.motion,
+                        RigidBodyMode::KinematicPosition | RigidBodyMode::KinematicVelocity
+                    ) {
+                        self.state.kinematics.insert(e);
+                    }
+                    self.state.bodies.insert(e, b);
                 }
             }
             match (
-                self.joints.get_mut(&e),
+                self.state.joints.get_mut(&e),
                 r.get::<Option<(JointId, (u64, u64))>>()?,
             ) {
                 (None, None) => {}
@@ -582,18 +600,19 @@ impl BaryxWorld3d {
                 _ => return Err(Invalid),
             }
             if let Some(value) = r.get()? {
-                self.posture_residuals.insert(e, value);
+                self.state.posture_residuals.insert(e, value);
             }
 
             if r.get()? {
-                self.velocity_kinematics.insert(e);
+                self.state.velocity_kinematics.insert(e);
             }
         }
-        if !owners.is_empty() || h.entities().len() != self.bodies.len() + self.network.parked.len()
+        if !owners.is_empty()
+            || h.entities().len() != self.state.bodies.len() + self.network.parked.len()
         {
             return Err(Invalid);
         }
-        self.network.pending_wakes = r.get()?;
+        self.state.pending_wakes = r.get()?;
         let mut authored = BTreeMap::new();
         for (&e, &uuid) in &self.network.wheel_ids {
             if !self.network.keys.contains_key(&e)
@@ -608,16 +627,19 @@ impl BaryxWorld3d {
             } else {
                 r.get::<Entity>()?
             };
-            if self.vehicle_supports.insert(e, r.get()?).is_some() {
+            if self.state.vehicle_supports.insert(e, r.get()?).is_some() {
                 return Err(Invalid);
             }
         }
-        self.reconcile_ecs = true;
-        self.active_contacts = Default::default();
+        self.state.reconcile_ecs = true;
+        self.state.active_contacts = Default::default();
         for pair in r.get::<Vec<ContactPair<Vec3>>>()? {
-            self.active_contacts.transition(pair, true).ok_or(Invalid)?;
+            self.state
+                .active_contacts
+                .transition(pair, true)
+                .ok_or(Invalid)?;
         }
-        self.active_shape_pairs.clear();
+        self.state.active_shape_pairs.clear();
         for _ in 0..r.count()? {
             let (a, b): (Entity, Entity) = r.get()?;
             if self.network.keys[&a] >= self.network.keys[&b] {
@@ -626,6 +648,7 @@ impl BaryxWorld3d {
             let sensor = r.get()?;
             let shape = |e, part: usize| {
                 let c = self
+                    .state
                     .bodies
                     .get(&e)
                     .and_then(|b| b.collider.as_ref())
@@ -639,17 +662,16 @@ impl BaryxWorld3d {
                     return Err(Invalid);
                 }
             }
-            let (a, b) = canonical_entity_pair(a, b);
-            if self
-                .active_shape_pairs
-                .insert((a, b, sensor), pairs)
-                .is_some()
-            {
+            if pairs.is_empty() || self.state.active_shape_pairs.is_active(a, b, sensor) {
                 return Err(Invalid);
             }
+            self.state
+                .active_shape_pairs
+                .replace_pairs(a, b, sensor, pairs);
         }
-        self.areas.overlaps = Default::default();
-        self.areas
+        self.state.areas.overlaps = Default::default();
+        self.state
+            .areas
             .overlaps
             .update(r.get()?, |a, b| (a, b), |_, _, _| {});
         if !r.data.is_empty() {
@@ -719,50 +741,5 @@ impl Collider3d {
                 }
             }
         }
-    }
-}
-fn encode_pose(out: &mut FixedBytes<'_>, pose: PhysicsPose3d) {
-    out.floats(pose.translation.to_array());
-    out.quat(pose.rotation.to_array());
-}
-impl BaryxJointEntry {
-    fn encode_spec(&self, out: &mut FixedBytes<'_>) {
-        out.entity(self.spec.first);
-        out.entity(self.spec.second);
-        encode_pose(out, self.spec.first_frame);
-        encode_pose(out, self.spec.second_frame);
-        out.flag(self.spec.contacts_enabled);
-        out.floats(self.spec.local_axis.to_array());
-        out.option(self.spec.cone_limit, |o, v| o.f32(v));
-        match self.spec.kind {
-            JointKind3d::Fixed => out.tag(0),
-            JointKind3d::Spherical => out.tag(4),
-            JointKind3d::Revolute { limits } => {
-                out.tag(1);
-                out.option(limits, |out, lim| out.floats(lim));
-            }
-            JointKind3d::Prismatic { limits } => {
-                out.tag(2);
-                out.option(limits, |out, lim| out.floats(lim));
-            }
-            JointKind3d::Spring {
-                rest_length,
-                stiffness,
-                damping,
-            } => {
-                out.tag(3);
-                out.floats([rest_length, stiffness, damping]);
-            }
-        }
-
-        out.option(self.motor, |o, m| {
-            o.floats([
-                m.target_pos,
-                m.target_vel,
-                m.stiffness,
-                m.damping,
-                m.max_force,
-            ])
-        });
     }
 }
