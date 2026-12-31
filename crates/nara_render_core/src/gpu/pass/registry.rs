@@ -462,12 +462,25 @@ impl RenderPassRegistry {
         })
     }
 
+    fn owns_atlas(&self, pass: &dyn RenderPass) -> bool {
+        let Some(owner) = pass.atlas_owner() else {
+            return false;
+        };
+        self.overlays
+            .iter()
+            .any(|(_, p)| p.atlas_owner() == Some(owner))
+            || self
+                .view_overlays
+                .iter()
+                .any(|(_, _, p)| p.atlas_owner() == Some(owner))
+    }
+
     pub fn register_overlay(
         &mut self,
         id: PassId,
         pass: impl RenderPass + 'static,
     ) -> Result<(), GraphError> {
-        if self.overlay_ids().any(|previous| previous == id) {
+        if self.overlay_ids().any(|previous| previous == id) || self.owns_atlas(&pass) {
             return Err(GraphError::DuplicatePass(id));
         }
         self.overlays.push((id, Box::new(pass)));
@@ -491,6 +504,7 @@ impl RenderPassRegistry {
             .view_overlays
             .iter()
             .any(|(_, previous, _)| *previous == id)
+            || self.owns_atlas(&pass)
         {
             return Err(GraphError::DuplicatePass(id));
         }

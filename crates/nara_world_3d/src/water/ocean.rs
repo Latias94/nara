@@ -156,6 +156,56 @@ fn webgpu_core_ocean_layout() {
     nara_render_3d::assert_webgpu_core_layout(OCEAN_LABEL, &[&layout_entries()]);
 }
 
+#[test]
+fn ocean_fft_requires_compute_sparse_index_and_full_workgroup() {
+    use nara_render_core::gpu::{
+        PipelineRequirementViolation as Error, PipelineRequirementsExt, PipelineTarget,
+    };
+    use wgpu::{DownlevelFlags as Flags, Features, Limits};
+    let mut req = PipelineTarget::Compute.requirements(&[&layout_entries()]);
+    let size = crate::shader::builtin::FFT_OCEAN_3D_IFFT_ROWS_WORKGROUP_SIZE;
+    req.workgroup_size = Some(size);
+    req.workgroup_storage_bytes = Some(8192);
+    let check = |limits: Limits, flags| req.check_against_device(&limits, flags, Features::empty());
+    let limits = Limits {
+        max_compute_workgroup_storage_size: 8192,
+        max_bindings_per_bind_group: 5,
+        ..Default::default()
+    };
+    let flags = Flags::all();
+    check(limits.clone(), flags).unwrap();
+    assert_eq!(
+        check(limits.clone(), flags - Flags::COMPUTE_SHADERS),
+        Err(Error::Compute)
+    );
+    assert!(matches!(
+        check(
+            Limits {
+                max_bindings_per_bind_group: 4,
+                ..limits.clone()
+            },
+            flags
+        ),
+        Err(Error::BindingIndex { index: 4, .. })
+    ));
+    for limits in [
+        Limits {
+            max_compute_workgroup_storage_size: 8191,
+            ..limits.clone()
+        },
+        Limits {
+            max_compute_workgroup_size_x: size[0] - 1,
+            ..limits.clone()
+        },
+        Limits {
+            max_compute_invocations_per_workgroup: size.iter().product::<u32>() - 1,
+            ..limits
+        },
+    ] {
+        assert!(check(limits, flags).is_err());
+    }
+}
+
 impl OceanCompute {
     pub(super) fn new(device: &wgpu::Device) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {

@@ -439,11 +439,11 @@ impl RenderFeature3d for GpuParticles {
             };
             layout
         } else {
-            &gpu.fog_layout
+            gpu.fog_layout.as_ref().expect("admitted fog layout")
         };
         gpu.draws.insert(
             key,
-            key.pipeline(ctx.device, &gpu.shader, group, scene, ctx.pipeline_cache),
+            key.pipeline(ctx.device, gpu.shader(), group, scene, ctx.pipeline_cache),
         );
         Result::Resident { cache_hit: false }
     }
@@ -505,7 +505,7 @@ impl RenderFeature3d for GpuParticles {
             self.clear_caches();
         }
         self.world = Some(world.id());
-        let budget = RenderMemoryBudget::effective(world);
+        let budget = nara_render_core::gpu::RenderMemoryPressure::budget(world);
         self.gpu_limit = budget.resolved_vfx_gpu_budget_bytes();
         self.capture = self.capture.wrapping_add(1);
         self.time = frames
@@ -651,27 +651,24 @@ impl RenderFeature3d for GpuParticles {
             gpu.budget.set_limit(self.gpu_limit);
         }
         gpu.epoch = Some(epoch);
-        if gpu.fields.is_none() {
-            if gpu.available() < interactions::FieldsGpu::MIN_BYTES {
-                if let Some(d) = &self.diagnostics {
-                    d.records().degraded_particle_pools += self
-                        .emitters
-                        .iter()
-                        .filter(|e| layers.sees(e.entity, e.layers))
-                        .count();
-                }
-                return Ok(());
+        if gpu.fields.is_none() && gpu.available() < interactions::FieldsGpu::MIN_BYTES {
+            if let Some(d) = &self.diagnostics {
+                d.records().degraded_particle_pools += self
+                    .emitters
+                    .iter()
+                    .filter(|e| layers.sees(e.entity, e.layers))
+                    .count();
             }
+            return Ok(());
+        }
+        gpu.ensure_base(context.gpu_context().into())?;
+        if gpu.fields.is_none() {
             gpu.fields = Some(interactions::FieldsGpu::new(context, &gpu.budget)?);
         }
         gpu.fields
             .as_mut()
             .ok_or(WgpuRenderError::InvalidTarget("particle fields"))?
             .upload(context, &self.interactions, self.capture, &gpu.budget)?;
-        for i in 0..8 {
-            gpu.ensure_compute(i, context.gpu_context().into())?;
-        }
-        gpu.ensure_draw_group(context.gpu_context().into(), false)?;
         let fog = board.optional_read(nara_render_3d::AtmosphereLut::TEXTURE)?;
 
         let wind = board.get::<WindField3d>();
@@ -1033,7 +1030,7 @@ impl RenderFeature3d for GpuParticles {
                                 .as_ref()
                                 .expect("admitted compute layout"),
                             gpu.draw_layout.as_ref().expect("admitted draw layout"),
-                            &gpu.fog_layout,
+                            gpu.fog_layout.as_ref().expect("admitted fog layout"),
                             gpu.expansion_layout
                                 .as_ref()
                                 .expect("admitted expansion layout"),
@@ -1173,7 +1170,10 @@ impl RenderFeature3d for GpuParticles {
             } else {
                 None
             };
-            let (scene_group, scene_layout) = lighting.unwrap_or((&binding.fog, &gpu.fog_layout));
+            let (scene_group, scene_layout) = lighting.unwrap_or((
+                &binding.fog,
+                gpu.fog_layout.as_ref().expect("admitted fog layout"),
+            ));
             let lit = lighting.is_some();
             let reactive = emitter.options.reactive;
             if let (Some(pool), Some((update, ribbon))) = (&state.trail, &binding.trail) {
@@ -1203,7 +1203,7 @@ impl RenderFeature3d for GpuParticles {
                 let pipeline = gpu.draws.entry(key).or_insert_with(|| {
                     key.pipeline(
                         device,
-                        &gpu.shader,
+                        gpu.shader.get().expect("admitted particle shader"),
                         gpu.ribbon_layout.as_ref().expect("admitted ribbon layout"),
                         scene_layout,
                         gpu.pipeline_cache.as_ref(),
@@ -1292,7 +1292,7 @@ impl RenderFeature3d for GpuParticles {
             let pipeline = gpu.draws.entry(key).or_insert_with(|| {
                 key.pipeline(
                     device,
-                    &gpu.shader,
+                    gpu.shader.get().expect("admitted particle shader"),
                     gpu.draw_layout.as_ref().expect("admitted draw layout"),
                     scene_layout,
                     gpu.pipeline_cache.as_ref(),
@@ -1357,13 +1357,13 @@ impl RenderFeature3d for GpuParticles {
                 gpu.draws.entry(key).or_insert_with(|| {
                     key.pipeline(
                         &gpu.device,
-                        &gpu.shader,
+                        gpu.shader.get().expect("admitted particle shader"),
                         if key.geometry == DrawGeometry::Ribbon {
                             gpu.ribbon_layout.as_ref().expect("admitted ribbon layout")
                         } else {
                             gpu.draw_layout.as_ref().expect("admitted draw layout")
                         },
-                        &gpu.fog_layout,
+                        gpu.fog_layout.as_ref().expect("admitted fog layout"),
                         gpu.pipeline_cache.as_ref(),
                     )
                 });
@@ -1535,10 +1535,10 @@ struct DeviceParticles {
     epoch: Option<GpuEpoch>,
     device: wgpu::Device,
     pipeline_cache: Option<wgpu::PipelineCache>,
-    shader: wgpu::ShaderModule,
+    shader: std::sync::OnceLock<wgpu::ShaderModule>,
     expansion_layout: Option<wgpu::BindGroupLayout>,
     compute_layout: Option<wgpu::BindGroupLayout>,
-    fog_layout: wgpu::BindGroupLayout,
+    fog_layout: Option<wgpu::BindGroupLayout>,
     draw_layout: Option<wgpu::BindGroupLayout>,
     trail_layout: Option<wgpu::BindGroupLayout>,
     ribbon_layout: Option<wgpu::BindGroupLayout>,
@@ -1588,6 +1588,57 @@ const COMPUTE: [&str; 13] = [
     "cs_trail_scatter",
 ];
 impl DeviceParticles {
+    fn shader(&self) -> &wgpu::ShaderModule {
+        self.shader.get_or_init(|| {
+            self.device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some(LABEL),
+                    source: wgpu::ShaderSource::Wgsl(GPU_PARTICLES().into()),
+                })
+        })
+    }
+
+    fn admit_compute(
+        i: usize,
+        gpu: nara_render_core::gpu::PipelineDevice<'_>,
+        entries: &[wgpu::BindGroupLayoutEntry],
+    ) -> Result<(), WgpuRenderError> {
+        let size = PARTICLE_WORKGROUPS[i];
+        let shared = match COMPUTE[i] {
+            "cs_rank_dead" => size[0] * 4 + 16,
+            "cs_rank_alive" | "cs_trail_rank" => size[0] * 4,
+            _ => 0,
+        };
+        nara_render_core::gpu::PipelineTarget::admit_compute(
+            gpu,
+            COMPUTE[i],
+            &[entries],
+            size,
+            shared,
+        )
+    }
+
+    fn ensure_base(
+        &mut self,
+        gpu: nara_render_core::gpu::PipelineDevice<'_>,
+    ) -> Result<(), WgpuRenderError> {
+        if self.compute[..8].iter().all(Option::is_some) && self.draw_layout.is_some() {
+            return Ok(());
+        }
+        // Preflight the complete simulation before creating any shared state. A
+        // draw-only prewarm can succeed even on devices without particle compute.
+        let (simulation, _) = particle_layout_entries();
+        let expansion = expansion_entries();
+        for i in 0..8 {
+            Self::admit_compute(i, gpu, if i == 1 { &expansion } else { &simulation })?;
+        }
+        self.ensure_draw_group(gpu, false)?;
+        for i in 0..8 {
+            self.ensure_compute(i, gpu)?;
+        }
+        Ok(())
+    }
+
     fn ensure_compute(
         &mut self,
         i: usize,
@@ -1601,19 +1652,7 @@ impl DeviceParticles {
             0..8 => (&mut self.compute_layout, &particle_layout_entries().0),
             _ => (&mut self.trail_layout, &trail_layout_entries()),
         };
-        let size = PARTICLE_WORKGROUPS[i];
-        let shared = match COMPUTE[i] {
-            "cs_rank_dead" => size[0] * 4 + 16,
-            "cs_rank_alive" | "cs_trail_rank" => size[0] * 4,
-            _ => 0,
-        };
-        nara_render_core::gpu::PipelineTarget::admit_compute(
-            gpu,
-            COMPUTE[i],
-            &[entries],
-            size,
-            shared,
-        )?;
+        Self::admit_compute(i, gpu, entries)?;
         let group = slot.get_or_insert_with(|| {
             self.device
                 .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1627,7 +1666,7 @@ impl DeviceParticles {
             &wgpu::ComputePipelineDescriptor {
                 label: Some(LABEL),
                 layout: Some(&layout),
-                module: &self.shader,
+                module: self.shader(),
                 entry_point: Some(COMPUTE[i]),
                 compilation_options: Default::default(),
                 cache: self.pipeline_cache.as_ref(),
@@ -1654,7 +1693,14 @@ impl DeviceParticles {
                 samples: 1,
                 vertex_buffers: 0,
             }
-            .admit(gpu, LABEL, &[&[], &entries])?;
+            .admit(gpu, LABEL, &[&[froxel_lut_layout(8)], &entries])?;
+            self.fog_layout.get_or_insert_with(|| {
+                self.device
+                    .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                        label: Some(LABEL),
+                        entries: &[froxel_lut_layout(8)],
+                    })
+            });
             *slot = Some(
                 self.device
                     .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1681,21 +1727,14 @@ impl DeviceParticles {
                 ..Default::default()
             })
         };
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(LABEL),
-            source: wgpu::ShaderSource::Wgsl(GPU_PARTICLES().into()),
-        });
         Self {
             epoch: None,
             device: device.clone(),
             pipeline_cache: pipeline_cache.cloned(),
-            shader,
+            shader: Default::default(),
             expansion_layout: None,
             compute_layout: None,
-            fog_layout: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some(LABEL),
-                entries: &[froxel_lut_layout(8)],
-            }),
+            fog_layout: None,
             draw_layout: None,
             trail_layout: None,
             ribbon_layout: None,

@@ -21,6 +21,8 @@ use super::{
     RenderPassContext, WgpuNativeWorkStats, WgpuRenderError,
 };
 
+mod admission;
+pub(super) use admission::AttachmentBudget;
 mod array;
 pub use array::{gl_safe_d2_array_layers, is_gl_cube_ambiguous_d2_array};
 mod bc;
@@ -31,9 +33,7 @@ mod mesh;
 pub use mesh::{GpuMesh, GpuMeshCache, GpuMeshIndexBuffer, GpuMeshUpload};
 mod mip_streaming;
 
-use mip_streaming::{
-    MipStreamingState, resolve_array_mip_plan, resolve_mip_plan, texture_mip_chain_bytes,
-};
+use mip_streaming::{MipStreamingState, ResolvedMipPlan, resolve_array_mip_plan, resolve_mip_plan};
 
 const DEFAULT_STAGING_BYTES_PER_FRAME: usize = 16 * 1024 * 1024;
 
@@ -98,7 +98,7 @@ pub(super) struct ResidentImage {
     pub(super) revision: PhysicalImageRevision,
     pub(super) asset: ImageAsset,
     pub(super) resident_base_mip: u32,
-    pub(super) resident_bytes: u64,
+    reservation: super::GpuByteReservation,
     pub(super) streamable: bool,
     history: mip_streaming::ResidencyHistory,
 }
@@ -111,7 +111,7 @@ pub(super) struct ResidentArray {
     pub(super) revision: PhysicalImageRevision,
     pub(super) layers: Arc<[ImageAsset]>,
     pub(super) resident_base_mip: u32,
-    pub(super) resident_bytes: u64,
+    reservation: super::GpuByteReservation,
     pub(super) streamable: bool,
     history: mip_streaming::ResidencyHistory,
 }
@@ -135,6 +135,8 @@ pub struct GpuImageCache {
     arrays: CacheEntries<array::ImageArrayKey, ResidentArray>,
     white: Option<wgpu::TextureView>,
     pending: HashMap<UploadKey, StagedImage>,
+    sampled: super::GpuByteBudget,
+    pub(super) attachments: Option<AttachmentBudget>,
     strip: bc::StripDecoder,
     asset_source: Option<RuntimeAssetSource>,
     staging_bytes_per_frame: usize,
@@ -163,7 +165,9 @@ struct StagedImage {
     layers: Arc<[ImageAsset]>,
     texture: wgpu::Texture,
     base_mip: u32,
-    physical_extent: ImageExtent,
+    reservation: super::GpuByteReservation,
+    cost: admission::ImageUploadCost,
+    upload_end: u32,
     streamable: bool,
     /// Decoded prefix mip bytes keyed by `(layer_index, asset_level)` when `base_mip < tail_base_mip`.
     decoded_prefix: HashMap<(u32, u32), Vec<u8>>,
@@ -194,6 +198,11 @@ impl GpuImageCache {
             arrays: CacheEntries::new(capacity),
             white: None,
             pending: HashMap::new(),
+            sampled: super::GpuByteBudget::new(
+                nara_render_settings::RenderMemoryBudget::for_target()
+                    .resolved_sampled_image_budget_bytes(),
+            ),
+            attachments: None,
             strip: bc::StripDecoder::default(),
             asset_source: None,
             staging_bytes_per_frame: DEFAULT_STAGING_BYTES_PER_FRAME,
@@ -221,6 +230,11 @@ impl GpuImageCache {
     pub(super) fn set_staging_budget(&mut self, bytes: Option<usize>) {
         self.staging_bytes_per_frame = bytes.unwrap_or(DEFAULT_STAGING_BYTES_PER_FRAME);
         self.remaining = self.remaining.min(self.staging_bytes_per_frame);
+        self.pending
+            .retain(|_, staged| staged.cost.minimum_staging_bytes <= self.staging_bytes_per_frame);
+        self.streaming
+            .partial
+            .retain(|_, staged| staged.cost.minimum_staging_bytes <= self.staging_bytes_per_frame);
     }
 
     /// Charges each queue write's source bytes, including strip padding, to the source's
@@ -247,6 +261,7 @@ impl GpuImageCache {
         self.strip = bc::StripDecoder::default();
         self.streaming.blocking_image = None;
         self.streaming.pending_migrations.clear();
+        self.streaming.partial.clear();
         self.streaming.pending_migration_bytes = 0;
         self.streaming.demands.clear();
         self.streaming.array_demands.clear();
@@ -302,13 +317,18 @@ impl GpuImageCache {
     ) -> Result<wgpu::TextureView, WgpuRenderError> {
         self.check_upload_epoch(context)?;
         let hash = image.content_hash();
-        self.submit_mip_demand(ImageMipDemand::pinned(hash));
         if let Some(entry) = self.images.resident(&hash, frame) {
-            if entry.resident_base_mip == 0 {
-                return Ok(entry.view);
-            }
-            if let Some(pending_view) = self.pending_full_res_view(hash) {
-                return Ok(pending_view);
+            let view = if entry.resident_base_mip == 0 {
+                Some(entry.view)
+            } else if let Some(view) = self.pending_full_res_view(hash) {
+                Some(view)
+            } else {
+                self.check_full_res_promotion(&entry)?;
+                None
+            };
+            self.submit_mip_demand(ImageMipDemand::pinned(hash));
+            if let Some(view) = view {
+                return Ok(view);
             }
             self.streaming.blocking_image = Some(hash);
             if let Some(waker) = context.callbacks().redraw_waker() {
@@ -316,6 +336,7 @@ impl GpuImageCache {
             }
             return Err(WgpuRenderError::TargetsBusy);
         }
+        self.submit_mip_demand(ImageMipDemand::pinned(hash));
         let layers = std::slice::from_ref(image);
         match self.upload_entry(context, work, UploadKey::Image(hash), layers, frame, true)? {
             PublishedEntry::Image(entry) => {
@@ -401,103 +422,91 @@ impl GpuImageCache {
                 "wgpu's OpenGL backend cannot sample single-layer or cube-compatible 2D arrays",
             ))?,
         };
-        let pitch = self.start_upload_budget(first, plan.physical_extent, plan.format, frame)?;
-        let existing_pending = self
+        self.start_upload_frame(frame);
+        let mut staged = if let Some(staged) = self
             .pending
             .remove(&key)
-            .filter(|s| !force_full_res || s.base_mip == 0);
-        let (texture, mut progress, saved, base_mip, physical_extent, streamable, decoded_prefix) =
-            if let Some(s) = existing_pending {
-                (
-                    s.texture,
-                    s.progress,
-                    Some(s.layers),
-                    s.base_mip,
-                    s.physical_extent,
-                    s.streamable,
-                    s.decoded_prefix,
-                )
-            } else {
-                if self.remaining < pitch {
-                    return Err(WgpuRenderError::TargetsBusy);
-                }
-                self.make_pending_space(key, frame, capacity.max(1))?;
-                // Pre-decode any prefix mips finer than `tail_base_mip` before creating the GPU
-                // texture so decode/IO failures never leak a texture.
-                let mut decoded_prefix = HashMap::new();
-                for (layer_idx, layer) in layers.iter().enumerate() {
-                    let tail = layer.tail_base_mip();
-                    if plan.base_mip < tail {
-                        for level in plan.base_mip..tail {
-                            let bytes = layer
-                                .decode_mip(level)
-                                .map_err(|error| WgpuRenderError::Validation(error.to_string()))?;
-                            decoded_prefix.insert((layer_idx as u32, level), bytes);
-                        }
-                    }
-                }
-                let count = layers.len() as u32;
-                let mip_count = first.mip_level_count().saturating_sub(plan.base_mip).max(1);
-                let usage = if plan.streamable || first.mip_level_count() > 1 {
-                    wgpu::TextureUsages::TEXTURE_BINDING
-                        | wgpu::TextureUsages::COPY_DST
-                        | wgpu::TextureUsages::COPY_SRC
-                } else {
-                    wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST
-                };
-                let texture = create_image_texture_with_plan(
-                    context,
-                    work,
-                    self.label,
-                    plan.physical_extent,
-                    plan.format,
-                    mip_count,
-                    count,
-                    usage,
-                )?;
-                (
-                    texture,
-                    StripProgress::default(),
-                    None,
-                    plan.base_mip,
-                    plan.physical_extent,
-                    plan.streamable,
-                    decoded_prefix,
-                )
-            };
-        if !self.advance_strips(
-            &texture,
-            layers,
-            base_mip,
-            &decoded_prefix,
-            &mut progress,
-            work,
-        )? {
-            let layers = saved.unwrap_or_else(|| Arc::from(layers));
-            let staged = StagedImage {
-                layers,
-                texture,
-                base_mip,
-                physical_extent,
-                streamable,
-                decoded_prefix,
-                progress,
-                used_at: frame,
-            };
+            .filter(|s| !force_full_res || s.base_mip == 0)
+        {
+            self.check_staging(staged.cost)?;
+            staged
+        } else {
+            self.make_pending_space(key, frame, capacity.max(1))?;
+            self.allocate_upload(
+                context,
+                work,
+                Arc::from(layers),
+                &plan,
+                first.mip_level_count(),
+                false,
+            )?
+        };
+        staged.used_at = frame;
+        if !self.advance_strips(&mut staged, work)? {
             self.pending.insert(key, staged);
             return Err(WgpuRenderError::TargetsBusy);
         }
         self.check_upload_epoch(context)?;
-        let saved_layers = saved.unwrap_or_else(|| Arc::from(layers));
-        self.publish_entry(
-            key,
-            frame,
+        self.publish_entry(key, frame, staged)
+    }
+
+    fn allocate_upload(
+        &mut self,
+        context: &GpuContext,
+        work: &mut WgpuNativeWorkStats,
+        layers: Arc<[ImageAsset]>,
+        plan: &ResolvedMipPlan,
+        upload_end: u32,
+        shrinking_copy: bool,
+    ) -> Result<StagedImage, WgpuRenderError> {
+        let first = &layers[0];
+        let count = layers.len() as u32;
+        let cost = plan.upload_cost(first, count, upload_end)?;
+        self.check_staging(cost)?;
+        let reservation = self.reserve_image(cost, shrinking_copy)?;
+        if self.remaining < cost.minimum_staging_bytes {
+            return Err(WgpuRenderError::TargetsBusy);
+        }
+        let mut decoded_prefix = HashMap::new();
+        for (index, layer) in layers.iter().enumerate() {
+            for level in plan.base_mip..layer.tail_base_mip().min(upload_end) {
+                let bytes = layer
+                    .decode_mip(level)
+                    .map_err(|error| WgpuRenderError::Validation(error.to_string()))?;
+                decoded_prefix.insert((index as u32, level), bytes);
+            }
+        }
+        let mut usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+        if plan.streamable || first.mip_level_count() > 1 {
+            usage |= wgpu::TextureUsages::COPY_SRC;
+        }
+        let texture = create_image_texture_with_plan(
+            context,
+            work,
+            self.label,
+            plan.physical_extent,
+            plan.format,
+            first.mip_level_count() - plan.base_mip,
+            count,
+            usage,
+        )?;
+        if cost.decoded_fallback
+            && let Some(budget) = &mut self.attachments
+        {
+            budget.decoded += cost.resident_bytes;
+        }
+        Ok(StagedImage {
+            layers,
             texture,
-            saved_layers,
-            base_mip,
-            physical_extent,
-            streamable,
-        )
+            reservation,
+            cost,
+            upload_end,
+            base_mip: plan.base_mip,
+            streamable: plan.streamable,
+            decoded_prefix,
+            progress: StripProgress::default(),
+            used_at: self.staging_frame.unwrap_or_default(),
+        })
     }
 
     fn make_pending_space(
@@ -522,22 +531,20 @@ impl GpuImageCache {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn publish_entry(
         &mut self,
         key: UploadKey,
         frame: u64,
-        texture: wgpu::Texture,
-        layers: Arc<[ImageAsset]>,
-        base_mip: u32,
-        physical_extent: ImageExtent,
-        streamable: bool,
+        staged: StagedImage,
     ) -> Result<PublishedEntry, WgpuRenderError> {
-        let format = texture.format();
-        let mip_count = texture.mip_level_count();
-        let layer_count = texture.depth_or_array_layers();
-        let resident_bytes =
-            texture_mip_chain_bytes(physical_extent, format, mip_count, layer_count);
+        let StagedImage {
+            texture,
+            layers,
+            base_mip,
+            streamable,
+            reservation,
+            ..
+        } = staged;
         match key {
             UploadKey::Image(hash) => self
                 .images
@@ -550,7 +557,7 @@ impl GpuImageCache {
                         revision: PhysicalImageRevision::ZERO,
                         asset: layers[0].clone(),
                         resident_base_mip: base_mip,
-                        resident_bytes,
+                        reservation,
                         streamable,
                         history: mip_streaming::ResidencyHistory::new(frame),
                     })
@@ -567,7 +574,7 @@ impl GpuImageCache {
                         revision: PhysicalImageRevision::ZERO,
                         layers,
                         resident_base_mip: base_mip,
-                        resident_bytes,
+                        reservation,
                         streamable,
                         history: mip_streaming::ResidencyHistory::new(frame),
                     })
@@ -579,6 +586,7 @@ impl GpuImageCache {
     fn check_upload_epoch(&mut self, context: &GpuContext) -> Result<(), WgpuRenderError> {
         self.check_device(context).inspect_err(|_| {
             self.pending.clear();
+            self.streaming.partial.clear();
             self.rollback_pending_migrations();
             if self.unavailable.load(Ordering::Acquire) {
                 self.clear();
@@ -586,50 +594,31 @@ impl GpuImageCache {
         })
     }
 
-    fn start_upload_budget(
-        &mut self,
-        image: &ImageAsset,
-        base_extent: ImageExtent,
-        format: wgpu::TextureFormat,
-        frame: u64,
-    ) -> Result<usize, WgpuRenderError> {
+    fn start_upload_frame(&mut self, frame: u64) {
         if self.staging_frame.is_none_or(|previous| frame > previous) {
             self.staging_frame = Some(frame);
             self.remaining = self.staging_bytes_per_frame;
         }
-        let decode = !format.is_compressed() && !image.format().is_uncompressed();
-        if decode {
-            let channels = format.block_copy_size(None).expect("sampled color format") as usize;
-            let pitch = bc::aligned_pitch(base_extent.width as usize, channels)?;
-            if pitch > self.staging_bytes_per_frame {
-                return Err(WgpuRenderError::Capacity("block staging frame budget"));
-            }
-            return Ok(pitch);
-        }
-        let size = copy_extent(base_extent, format);
-        let (bw, _) = format.block_dimensions();
-        let block_bytes = format.block_copy_size(None).expect("sampled color format") as usize;
-        let pitch = (size.width / bw) as usize * block_bytes;
-        if pitch > self.staging_bytes_per_frame {
-            return Err(WgpuRenderError::Capacity("image staging frame budget"));
-        }
-        Ok(pitch)
     }
 
     fn advance_strips(
         &mut self,
-        texture: &wgpu::Texture,
-        layers: &[ImageAsset],
-        base_mip: u32,
-        decoded_prefix: &HashMap<(u32, u32), Vec<u8>>,
-        progress: &mut StripProgress,
+        staged: &mut StagedImage,
         work: &mut WgpuNativeWorkStats,
     ) -> Result<bool, WgpuRenderError> {
+        let StagedImage {
+            texture,
+            layers,
+            decoded_prefix,
+            progress,
+            ..
+        } = staged;
+        let base_mip = staged.base_mip;
         let format = texture.format();
         let (bw, bh) = format.block_dimensions();
         let block_bytes = format.block_copy_size(None).expect("color format");
         for (layer_offset, image) in layers.iter().enumerate().skip(progress.layer as usize) {
-            let total_local_mips = image.mip_level_count().saturating_sub(base_mip);
+            let total_local_mips = staged.upload_end.saturating_sub(base_mip);
             let decode = !format.is_compressed() && !image.format().is_uncompressed();
             while progress.level < total_local_mips {
                 let asset_level = base_mip + progress.level;
@@ -717,6 +706,7 @@ impl GpuImageCache {
     }
 
     fn advance_previous_frame(&mut self, work: &mut WgpuNativeWorkStats) {
+        self.prune_partial_migrations();
         let Some(previous) = self.staging_frame else {
             return;
         };
@@ -733,14 +723,7 @@ impl GpuImageCache {
         requested.sort_unstable_by_key(|key| key.order());
         for key in requested {
             let mut staged = self.pending.remove(&key).expect("pending image");
-            match self.advance_strips(
-                &staged.texture,
-                &staged.layers,
-                staged.base_mip,
-                &staged.decoded_prefix,
-                &mut staged.progress,
-                work,
-            ) {
+            match self.advance_strips(&mut staged, work) {
                 // A previous-frame hit may have claimed the last slot. Keep the completed
                 // texture until its requester can admit it against the new frame's usage.
                 Ok(true) if !self.unavailable.load(Ordering::Acquire) => {
@@ -749,15 +732,7 @@ impl GpuImageCache {
                         UploadKey::Array(_) => self.arrays.check_admission(previous).is_ok(),
                     };
                     if can_publish {
-                        let _ = self.publish_entry(
-                            key,
-                            previous,
-                            staged.texture,
-                            staged.layers,
-                            staged.base_mip,
-                            staged.physical_extent,
-                            staged.streamable,
-                        );
+                        let _ = self.publish_entry(key, previous, staged);
                     } else {
                         self.pending.insert(key, staged);
                     }

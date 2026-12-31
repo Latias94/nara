@@ -1,7 +1,7 @@
 use super::*;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum MigrationTarget {
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(in crate::gpu::cache) enum MigrationTarget {
     Image(ImageContentHash),
     Array(array::ImageArrayKey),
 }

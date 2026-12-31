@@ -235,10 +235,6 @@ pub struct GpuFrameResources {
     staged_targets: HashSet<RenderTarget>,
     persistent: HashMap<PersistentTextureKey, PersistentTextures>,
     pending_persistent: HashMap<PersistentTextureKey, PersistentTextures>,
-    // Base admission covers fields, outputs, producers and graph slots. Include
-    // all unique history requests on top, even those first made during recording.
-    submission_bytes: u64,
-    active_byte_limit: Option<u64>,
     idle_budget_bytes: u64,
     pressure: nara_core::MemoryPressureLevel,
     optional_history: HashSet<PersistentTextureKey>,
@@ -278,8 +274,6 @@ impl GpuFrameResources {
             staged_targets: HashSet::new(),
             persistent: HashMap::new(),
             pending_persistent: HashMap::new(),
-            submission_bytes: 0,
-            active_byte_limit: None,
             idle_budget_bytes: 0,
             pressure: Default::default(),
             optional_history: HashSet::new(),
@@ -569,8 +563,11 @@ impl GpuFrameResources {
         limit: Option<u64>,
     ) -> Result<(), WgpuRenderError> {
         Self::check_backing(bytes, limit)?;
-        self.submission_bytes = bytes;
-        self.active_byte_limit = limit;
+        self.images.attachments = limit.map(|limit| crate::gpu::cache::AttachmentBudget {
+            limit,
+            used: bytes,
+            ..Default::default()
+        });
         Ok(())
     }
 
@@ -623,15 +620,14 @@ impl GpuFrameResources {
             add(&mut self.planned_history, group)?;
         }
         let switching = self.history_world.is_some_and(|id| id != world);
-        self.history_pressure(&self.planned_history, switching)?;
+        let (mut history, _) = self.history_pressure(&self.planned_history, switching)?;
         for group in groups.filter(|g| g.optional) {
             self.history_scratch.clone_from(&self.planned_history);
             if self.pressure != nara_core::MemoryPressureLevel::Critical
                 && add(&mut self.history_scratch, group)?
-                && self
-                    .history_pressure(&self.history_scratch, switching)
-                    .is_ok()
+                && let Ok((bytes, _)) = self.history_pressure(&self.history_scratch, switching)
             {
+                history = bytes;
                 self.optional_history.extend(
                     group
                         .requests
@@ -645,6 +641,9 @@ impl GpuFrameResources {
                     .extend(group.requests.iter().map(|(key, _)| *key));
             }
         }
+        if let Some(budget) = &mut self.images.attachments {
+            budget.history = history;
+        }
         self.skipped_history
             .retain(|key| !self.planned_history.contains_key(key));
         Ok(())
@@ -656,10 +655,10 @@ impl GpuFrameResources {
         &self,
         plan: &HistoryPlan,
         switching: bool,
-    ) -> Result<Vec<PersistentTextureKey>, WgpuRenderError> {
+    ) -> Result<(u64, Vec<PersistentTextureKey>), WgpuRenderError> {
         let (active, limit) = self.persistent_textures.active_limits();
         // Keep planned originals available for rollback until the resize commits.
-        let mut bytes = self.submission_bytes;
+        let mut bytes = 0u64;
         let mut peak = plan.len();
         let mut needed = 0;
         for (key, desc) in plan {
@@ -672,7 +671,14 @@ impl GpuFrameResources {
             bytes = bytes.saturating_add(desc.backing_bytes(false).saturating_mul(2));
             needed += 2 * usize::from(!self.pending_persistent.contains_key(key));
         }
-        Self::check_backing(bytes, self.active_byte_limit)?;
+        if let Some(budget) = self.images.attachments {
+            Self::check_backing(
+                bytes
+                    .saturating_add(budget.used)
+                    .saturating_add(budget.decoded),
+                Some(budget.limit),
+            )?;
+        }
         if peak > limit / 2 {
             return Err(WgpuRenderError::Capacity(
                 "render submission history texture pairs",
@@ -680,7 +686,7 @@ impl GpuFrameResources {
         }
         let excess = (active + needed).saturating_sub(limit).div_ceil(2);
         if excess == 0 {
-            return Ok(Vec::new());
+            return Ok((bytes, Vec::new()));
         }
         let frontier = self
             .in_flight_history
@@ -704,7 +710,7 @@ impl GpuFrameResources {
         }
         victims.sort_unstable_by_key(|k| (self.persistent[k].last_written, k.view, k.slot));
         victims.truncate(excess);
-        Ok(victims)
+        Ok((bytes, victims))
     }
 
     pub(super) fn prepare_history_group(
@@ -740,7 +746,10 @@ impl GpuFrameResources {
                 ));
             }
         }
-        let victims = self.history_pressure(&combined, false)?;
+        let (history, victims) = self.history_pressure(&combined, false)?;
+        if let Some(budget) = &mut self.images.attachments {
+            budget.history = history;
+        }
         self.history_scratch = combined;
         for key in victims {
             self.persistent

@@ -13,6 +13,8 @@ use crate::UiDocument;
 
 #[cfg(all(not(target_family = "wasm"), feature = "world-ui"))]
 mod multiview;
+#[cfg(any(unix, windows))]
+mod pressure;
 #[cfg(not(target_family = "wasm"))]
 mod screen_overlay_resources;
 #[cfg(not(target_family = "wasm"))]
@@ -1787,6 +1789,37 @@ fn mounted_surfaces_share_the_atlas_limit_in_priority_order() {
             0
         );
     }
+}
+
+#[test]
+fn duplicate_atlas_owner_is_rejected_before_and_after_mount() {
+    use nara_render_core::{ViewDimension, gpu::RenderPassRegistry, graph::PassId};
+    let mut ui = Ui::default();
+    let mut registry = RenderPassRegistry::default();
+    registry
+        .register_overlay(PassId("primary"), ui.screen_overlay_pass())
+        .unwrap();
+    assert!(
+        registry
+            .register_overlay(PassId("duplicate"), ui.screen_overlay_pass())
+            .is_err()
+    );
+    ui.mount_overlay(
+        UiDocument::from_fretb(include_bytes!("../../fixtures/overlay_text.fretb"), "Hud").unwrap(),
+    );
+    assert!(
+        registry
+            .register_view_overlay(
+                ViewDimension::ThreeD,
+                PassId("other"),
+                ui.screen_overlay_pass()
+            )
+            .is_err()
+    );
+    registry.remove_overlay(PassId("primary")).unwrap();
+    registry
+        .register_overlay(PassId("replacement"), ui.screen_overlay_pass())
+        .unwrap();
 }
 
 #[test]

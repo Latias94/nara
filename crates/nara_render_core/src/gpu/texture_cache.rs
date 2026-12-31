@@ -62,6 +62,27 @@ pub(super) fn device_format_features(
 }
 
 impl PooledTextureDescriptor {
+    pub(super) fn attachment_only(self) -> bool {
+        use wgpu::TextureUsages as Usage;
+        self.dimension == wgpu::TextureDimension::D2
+            && self.size.depth_or_array_layers == 1
+            && self.mip_level_count == 1
+            && self.usage.contains(Usage::RENDER_ATTACHMENT)
+            && (Usage::RENDER_ATTACHMENT | Usage::TRANSIENT_ATTACHMENT).contains(self.usage)
+    }
+
+    /// Derive usage for a clear/discard attachment confined to one physical pass.
+    /// The hardware hint permits transient usage. Only Metal guarantees zero backing.
+    #[must_use]
+    pub fn transient_attachment_usage(self, transient_saves_memory: bool) -> wgpu::TextureUsages {
+        let transient = wgpu::TextureUsages::TRANSIENT_ATTACHMENT;
+        if transient_saves_memory && self.attachment_only() {
+            self.usage | transient
+        } else {
+            self.usage - transient
+        }
+    }
+
     pub(super) fn image_output(image: crate::RenderImagePacket) -> Self {
         Self::target(image.extent(), super::WgpuImageOutput::format_for(image))
     }
@@ -221,13 +242,7 @@ impl PooledTextureDescriptor {
                 "invalid pooled texture usage",
             ));
         }
-        if self.usage.contains(TextureUsages::TRANSIENT_ATTACHMENT)
-            && (self.dimension != D2
-                || self.mip_level_count != 1
-                || size.depth_or_array_layers != 1
-                || self.usage
-                    != TextureUsages::TRANSIENT_ATTACHMENT | TextureUsages::RENDER_ATTACHMENT)
-        {
+        if self.usage.contains(TextureUsages::TRANSIENT_ATTACHMENT) && !self.attachment_only() {
             return Err(WgpuRenderError::InvalidTarget(
                 "transient attachments require a single-mip, single-layer 2D render attachment",
             ));

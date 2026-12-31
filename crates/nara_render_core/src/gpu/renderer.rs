@@ -468,6 +468,31 @@ pub struct RenderMemoryPressure(pub nara_core::MemoryPressureLevel);
 
 use nara_core::MemoryPressureLevel;
 
+// Extraction borrows the world immutably. Keep the observed platform pressure
+// local to this renderer call, including nested extractions and early returns.
+thread_local! {
+    static EXTRACTION_PRESSURE: std::cell::Cell<Option<(nara_ecs::bevy_ecs::world::WorldId, MemoryPressureLevel)>> = const { std::cell::Cell::new(None) };
+}
+struct PressureScope(Option<(nara_ecs::bevy_ecs::world::WorldId, MemoryPressureLevel)>);
+impl Drop for PressureScope {
+    fn drop(&mut self) {
+        EXTRACTION_PRESSURE.set(self.0);
+    }
+}
+impl RenderMemoryPressure {
+    /// World and particle budgets for this extraction, including platform pressure.
+    pub fn budget(world: &World) -> RenderMemoryBudget {
+        let pressure = EXTRACTION_PRESSURE
+            .get()
+            .filter(|(id, _)| *id == world.id())
+            .map_or_else(
+                || world.get_resource::<Self>().copied().unwrap_or_default().0,
+                |(_, level)| level,
+            );
+        RenderMemoryBudget::effective(world).effective_for_pressure(pressure)
+    }
+}
+
 #[derive(Default)]
 struct PressureState {
     suspended: bool,
@@ -1007,6 +1032,7 @@ impl Renderer {
         let images = self.resources.images.mip_residency_stats();
         let sampled = images
             .active_bytes
+            .saturating_add(images.pending_upload_bytes)
             .saturating_add(images.pending_migration_bytes)
             .saturating_add(images.unretired_bytes);
         let ring = self.resources.uploads.active_bytes();

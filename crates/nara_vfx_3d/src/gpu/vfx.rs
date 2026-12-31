@@ -45,6 +45,22 @@ pub(super) struct GpuVfx {
     cursor: Option<DrawCursor>,
 }
 
+impl PipelineKey {
+    fn for_style(style: &VfxStyle, format: wgpu::TextureFormat, samples: u32, lit: bool) -> Self {
+        Self {
+            mask: false,
+            format,
+            samples,
+            blend: style.blend,
+            lit,
+            mesh: style
+                .mesh
+                .as_ref()
+                .map(|mesh| primitive_topology(mesh.topology())),
+        }
+    }
+}
+
 impl GpuVfx {
     pub(super) fn prewarm(
         &mut self,
@@ -168,6 +184,19 @@ impl GpuVfx {
             .is_some_and(|gpu| gpu.device != *context.device)
         {
             self.clear_caches();
+        }
+        if self.gpu.is_none() {
+            let style = &scene.styles[self.view.items[0].style];
+            let key = PipelineKey::for_style(
+                style,
+                color.format,
+                samples,
+                style.lit && lighting.is_some(),
+            );
+            key.admit(context.gpu_context().into())?;
+            if style.reactive {
+                key.mask().admit(context.gpu_context().into())?;
+            }
         }
         let gpu = self
             .gpu
@@ -366,17 +395,7 @@ impl DeviceVfx {
                 .count();
             let end = start + 1 + compatible;
             let lighting = inputs.lighting.filter(|_| style.lit);
-            let key = PipelineKey {
-                mask: false,
-                format,
-                samples,
-                blend: style.blend,
-                lit: lighting.is_some(),
-                mesh: style
-                    .mesh
-                    .as_ref()
-                    .map(|mesh| primitive_topology(mesh.topology())),
-            };
+            let key = PipelineKey::for_style(style, format, samples, lighting.is_some());
             if self.pipelines.cache.resident(&key, frame).is_none() {
                 key.admit(context.gpu_context().into())?;
             }

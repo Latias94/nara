@@ -1,4 +1,6 @@
-use nara_render_core::gpu::{GpuAllocationId, GpuByteBudget, RenderMemoryBudget};
+#[cfg(test)]
+use nara_render_core::gpu::RenderMemoryBudget;
+use nara_render_core::gpu::{GpuAllocationId, GpuByteBudget};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use nara_ecs::{Entity, World};
@@ -666,7 +668,8 @@ impl WaterGpu {
 
     pub(super) fn begin_frame(&mut self, world: &World) {
         self.frame = self.frame.saturating_add(1);
-        let limit = RenderMemoryBudget::effective(world).resolved_ocean_budget_bytes();
+        let limit = nara_render_core::gpu::RenderMemoryPressure::budget(world)
+            .resolved_ocean_budget_bytes();
         self.ocean_budget.set_limit(limit);
         let before = self.oceans.len();
         self.oceans.retain(|&entity, maps| {
@@ -1135,6 +1138,11 @@ mod tests {
         let compact = capture(&world);
         assert_eq!(compact.ocean_budget_bytes, 16 << 20);
         assert!(desktop.matches(compact));
+        use nara_core::MemoryPressureLevel::*;
+        for (pressure, mib) in [(Elevated, 8), (Critical, 4), (Nominal, 16)] {
+            world.insert_resource(nara_render_core::gpu::RenderMemoryPressure(pressure));
+            assert_eq!(capture(&world).ocean_budget_bytes, mib << 20);
+        }
         world
             .resource_mut::<RenderMemoryBudget>()
             .ocean_budget_bytes = Some(0);

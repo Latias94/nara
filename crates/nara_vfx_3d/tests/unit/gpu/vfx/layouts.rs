@@ -258,3 +258,84 @@ fn sparse_vertex_inputs_storage_access_and_non_vfx_bindings_are_checked() {
     entry.ty = BindingType::ExternalTexture;
     assert_eq!(manual_counts(&[&[entry]], ShaderStages::FRAGMENT), None);
 }
+
+#[test]
+fn particle_limits_include_sparse_bindings_stage_support_and_rank_scratch() {
+    use nara_render_core::gpu::{
+        PipelineRequirementViolation as Error, PipelineRequirementsExt, PipelineTarget,
+    };
+    use wgpu::{DownlevelFlags as Flags, Features, Limits};
+    let (compute, draw) = particle_layout_entries();
+    let mut req = PipelineTarget::Compute.requirements(&[&compute]);
+    let size = crate::shader::builtin::GPU_PARTICLES_CS_RANK_DEAD_WORKGROUP_SIZE;
+    req.workgroup_size = Some(size);
+    let shared = size[0] * 4 + 16;
+    req.workgroup_storage_bytes = Some(shared);
+    let flags = Flags::all();
+    let check = |limits: Limits, flags| req.check_against_device(&limits, flags, Features::empty());
+    check(Limits::default(), flags).unwrap();
+    assert_eq!(
+        check(Limits::default(), flags - Flags::COMPUTE_SHADERS),
+        Err(Error::Compute)
+    );
+    for limits in [
+        Limits {
+            max_compute_workgroup_storage_size: shared - 1,
+            ..Default::default()
+        },
+        Limits {
+            max_compute_workgroup_size_x: size[0] - 1,
+            ..Default::default()
+        },
+        Limits {
+            max_compute_invocations_per_workgroup: size.iter().product::<u32>() - 1,
+            ..Default::default()
+        },
+    ] {
+        assert!(check(limits, flags).is_err());
+    }
+    let target = PipelineTarget::Raster {
+        colors: &[wgpu::TextureFormat::Rgba16Float],
+        depth: None,
+        samples: 1,
+        vertex_buffers: 0,
+    };
+    let fog = [draw[4]];
+    let req = target.requirements(&[&fog]);
+    for cap in [8, 9] {
+        let limits = Limits {
+            max_bindings_per_bind_group: cap,
+            ..Default::default()
+        };
+        assert_eq!(
+            req.check_against_device(&limits, flags, Features::empty())
+                .is_ok(),
+            cap == 9
+        );
+    }
+    let req = target.requirements(&[
+        &nara_render_3d::scene_lighting_layout_entries(),
+        &draw_entries(false),
+    ]);
+    for (flag, expected) in [
+        (Flags::VERTEX_STORAGE, Error::VertexStorage),
+        (Flags::FRAGMENT_STORAGE, Error::FragmentStorage),
+    ] {
+        assert_eq!(
+            req.check_against_device(&Limits::default(), flags - flag, Features::empty()),
+            Err(expected)
+        );
+    }
+    let req = target.requirements(&[&pipeline::lit_layout(false)]);
+    assert!(matches!(
+        req.check_against_device(
+            &Limits {
+                max_bindings_per_bind_group: 3,
+                ..Default::default()
+            },
+            flags,
+            Features::empty()
+        ),
+        Err(Error::BindingIndex { index: 3, .. })
+    ));
+}

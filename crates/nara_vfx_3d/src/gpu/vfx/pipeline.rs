@@ -75,7 +75,7 @@ pub(super) struct Pipelines {
 }
 
 struct Variant {
-    lit: wgpu::BindGroupLayout,
+    lit: std::sync::OnceLock<wgpu::BindGroupLayout>,
     layout: wgpu::PipelineLayout,
     view: wgpu::BindGroupLayout,
 }
@@ -94,10 +94,7 @@ impl Variant {
         Self {
             layout,
             view,
-            lit: device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("lit CPU effects"),
-                entries: &lit_layout(multisampled),
-            }),
+            lit: Default::default(),
         }
     }
 }
@@ -177,7 +174,14 @@ impl Pipelines {
                                 Some(lighting.ok_or(WgpuRenderError::InvalidTarget(
                                     "missing lighting layout",
                                 ))?),
-                                Some(&variant.lit),
+                                Some(variant.lit.get_or_init(|| {
+                                    device.create_bind_group_layout(
+                                        &wgpu::BindGroupLayoutDescriptor {
+                                            label: Some("lit CPU effects"),
+                                            entries: &lit_layout(msaa),
+                                        },
+                                    )
+                                })),
                             ],
                             immediate_size: 0,
                         }),
@@ -256,7 +260,10 @@ impl Pipelines {
         bind_group(
             device,
             "lit CPU effects",
-            &self.variants[usize::from(depth.texture().sample_count() > 1)].lit,
+            self.variants[usize::from(depth.texture().sample_count() > 1)]
+                .lit
+                .get()
+                .expect("admitted lit pipeline"),
             &[
                 texture_binding(0, texture),
                 sampler_binding(1, sampler),

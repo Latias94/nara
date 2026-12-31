@@ -1,3 +1,5 @@
+#[cfg(test)]
+use nara_render_core::gpu::RenderMemoryBudget;
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex, PoisonError},
@@ -16,8 +18,8 @@ use nara_render_core::{
     RenderFramePacket, RenderPresentationStamp, RenderTarget, RenderViewId, ViewDimension,
     gpu::{
         GpuAllocationId, GpuByteBudget, GpuContext, GpuEpoch, MeteredAllocation, PassUploads,
-        RenderMemoryBudget, SubmissionPassContext, SubmissionPassPlan, ViewResourceMap,
-        WgpuRenderError, create_compute_pipeline,
+        SubmissionPassContext, SubmissionPassPlan, ViewResourceMap, WgpuRenderError,
+        create_compute_pipeline,
     },
 };
 use nara_render_data::RenderLayers;
@@ -798,7 +800,8 @@ impl FoliageTrailShared {
         self.trim_scratch();
         self.reset_plans();
         self.interactor_stats = WorldBudgetCount3d::default();
-        let limit = RenderMemoryBudget::effective(world).resolved_foliage_trail_budget_bytes();
+        let limit = nara_render_core::gpu::RenderMemoryPressure::budget(world)
+            .resolved_foliage_trail_budget_bytes();
         self.budget_limit = limit;
         if let Some(gpu) = &mut self.gpu {
             gpu.budget.set_limit(limit);
@@ -2396,7 +2399,7 @@ mod tests {
     #[test]
     fn unconfigured_trails_use_the_target_budget() {
         let SplitViewFixture {
-            world,
+            mut world,
             frame,
             fields,
             views,
@@ -2419,6 +2422,27 @@ mod tests {
             shared.budget_limit,
             RenderMemoryBudget::for_target().resolved_foliage_trail_budget_bytes()
         );
+        use nara_core::MemoryPressureLevel::*;
+        let mut budget = RenderMemoryBudget::desktop();
+        for (pressure, cap, expected) in [
+            (Elevated, 100, 50),
+            (Critical, 80, 20),
+            (Nominal, 80, 80),
+            (Critical, 0, 0),
+        ] {
+            budget.foliage_trail_budget_bytes = Some(cap);
+            world.insert_resource(budget);
+            world.insert_resource(nara_render_core::gpu::RenderMemoryPressure(pressure));
+            shared.extract_submission(
+                &world,
+                &[&frame],
+                &fields,
+                &views,
+                &reflections,
+                Some(frame.presentation_stamp()),
+            );
+            assert_eq!(shared.budget_limit, expected);
+        }
     }
 
     #[test]

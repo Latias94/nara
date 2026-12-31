@@ -2636,6 +2636,17 @@ fn live_particle_budget_trims_hidden_pools_before_visible_allocations() {
     world.insert_resource(budget);
     particles.extract(&world, &[]);
     assert_eq!(particles.gpu_limit, 4 << 20);
+    use nara_core::MemoryPressureLevel::*;
+    for (pressure, gpu, hidden) in [(Elevated, 2, 4), (Critical, 1, 0), (Nominal, 4, 8)] {
+        world.insert_resource(nara_render_core::gpu::RenderMemoryPressure(pressure));
+        particles.extract(&world, &[]);
+        assert_eq!(particles.gpu_limit, gpu << 20);
+        assert_eq!(
+            nara_render_core::gpu::RenderMemoryPressure::budget(&world)
+                .resolved_vfx_hidden_pool_budget_bytes(),
+            hidden << 20
+        );
+    }
     // One hidden pool fits in isolation, but visible allocations occupy half the cap.
     let mut evicted = Vec::new();
     retain_hidden(
@@ -3185,5 +3196,34 @@ mod gpu_particles_budget {
                 );
             });
         }
+    }
+}
+
+#[test]
+fn restricted_particle_initialization_fails_before_shader_layout_or_field_allocation() {
+    for (buffers, bindings) in [(1, 32), (2, 32), (8, 8), (8, 20)] {
+        let (device, _) = wgpu::Device::noop(&wgpu::DeviceDescriptor {
+            required_limits: wgpu::Limits {
+                max_storage_buffers_per_shader_stage: buffers,
+                max_bindings_per_bind_group: bindings,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let mut state = DeviceParticles::new(&device, None, 1 << 20);
+        assert!(matches!(
+            state.ensure_base((&device).into()),
+            Err(WgpuRenderError::PipelineRequirements { .. })
+        ));
+        if bindings == 8 {
+            assert!(matches!(
+                state.ensure_draw_group((&device).into(), false),
+                Err(WgpuRenderError::PipelineRequirements { .. })
+            ));
+        }
+        assert!(state.fog_layout.is_none() && state.draw_layout.is_none());
+        assert!(state.shader.get().is_none() && state.compute_layout.is_none());
+        assert!(state.fields.is_none());
+        assert_eq!(state.budget.used(), 0);
     }
 }
