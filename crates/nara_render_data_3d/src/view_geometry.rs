@@ -29,6 +29,16 @@ impl CameraGeometry3d {
         let depth_axis = (clip.row(3) - clip.row(2)).truncate().try_normalize()?;
         let eye = if origin.w == 0.0 {
             Vec4::ZERO
+        } else if let (Some(camera_pos), Some(rel_clip)) = (
+            mapping.camera_world_position(),
+            mapping.relative_world_to_clip_matrix(),
+        ) {
+            let rel_eye = rel_clip.inverse().z_axis;
+            if rel_eye.w == 0.0 {
+                Vec4::ZERO
+            } else {
+                (camera_pos + rel_eye.truncate() / rel_eye.w).extend(1.0)
+            }
         } else {
             origin / origin.w
         };
@@ -183,5 +193,24 @@ fn relative_clip_preserves_non_eye_translation() {
             let actual = geometry.relative_clip(origin) * local.extend(1.0);
             assert!(actual.abs_diff_eq(expected.as_vec4(), 1e-5));
         }
+    }
+}
+
+#[test]
+fn large_origin_perspective_eye_matches_camera_world_position_exactly() {
+    let mut off_axis = Mat4::from_cols(Vec4::X, Vec4::Y, -Vec4::W, Vec4::Z * 0.1);
+    off_axis.z_axis.x = 0.125;
+    for pos in [
+        Vec3::new(100_000.0, 0.0, 100_000.0),
+        Vec3::new(100_000.0078125, -250.25, 100_000.0),
+    ] {
+        let mapping = ViewMapping3d::from_camera(Mat4::from_translation(pos), off_axis).unwrap();
+        let geometry = CameraGeometry3d::new(mapping).unwrap();
+        assert_eq!(geometry.eye.w, 1.0);
+        assert_eq!(
+            geometry.eye.truncate().to_array().map(f32::to_bits),
+            pos.to_array().map(f32::to_bits)
+        );
+        assert_eq!(geometry.relative_origin(None), pos);
     }
 }

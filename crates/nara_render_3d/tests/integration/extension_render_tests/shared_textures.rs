@@ -139,7 +139,16 @@ fn cloud_shadow_shared_texture_attenuates_only_its_light_and_reaches_consumer() 
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn full_material_samples_wind_and_cloud_with_or_without_a_cloud_producer() {
-    let gpu = request_gpu();
+    let gpu = GpuContext::request_with_requirements(
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+        None,
+        nara_render_core::gpu::GpuDeviceRequirements {
+            contract: nara_render_settings::GpuShaderContract::PortableWebGpu,
+            required_limits: wgpu::Limits::default(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let limits = gpu.device().limits();
     assert_eq!(limits.max_sampled_textures_per_shader_stage, 16);
     assert_eq!(limits.max_samplers_per_shader_stage, 16);

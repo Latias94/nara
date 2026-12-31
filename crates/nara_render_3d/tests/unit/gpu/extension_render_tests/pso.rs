@@ -1078,7 +1078,10 @@ fn pso_manifest_candidate_failure_keeps_last_good_shader_and_uniforms() {
                 .unwrap();
             if rejected && samples == MsaaSamples::Off {
                 let report = pass.startup_prewarm_report().unwrap();
-                assert!(report.failed > 0 && report.resident > 0);
+                assert!(
+                    report.unsupported > 0 && report.resident > 0 && report.failed == 0,
+                    "{report:?}"
+                );
                 let stats = pass.frame_pso_stats();
                 assert_eq!(stats.stock_draw_misses, 0);
                 assert!(stats.creations_by_pass.is_empty(), "{stats:?}");
@@ -1087,7 +1090,7 @@ fn pso_manifest_candidate_failure_keeps_last_good_shader_and_uniforms() {
             assert_eq!(error.is_some(), rejected, "{error:?}");
             if rejected {
                 assert!(
-                    matches!(error, Some(WgpuRenderError::Validation(message)) if message.contains("14")),
+                    matches!(error, Some(WgpuRenderError::Device(message)) if message.contains("14")),
                     "{error:?}"
                 );
             }
