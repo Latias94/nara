@@ -2,8 +2,8 @@ import package::core::global_shader_params::GlobalShaderParams;
 import package::render2d::vertex_output::VertexOutput;
 @if(DISPLACED) import package::render2d::mesh_vertex::{MeshInput, project_mesh};
 @if(NORMAL_LIGHTING || FORWARD_LIGHTING) import package::render2d::illumination::{lighting_draw, nara_2d_surface_illumination, nara_mask_channel};
-@if(NORMAL_LIGHTING) import package::core::color::linear_to_srgb;
-@if(NORMAL_LIGHTING || FORWARD_LIGHTING) import package::render2d::atlas::atlas_texel_centers;
+import package::core::color::linear_to_srgb;
+import package::render2d::atlas::atlas_texel_centers;
 @if(NORMAL_LIGHTING && (SKINNED || DISPLACED || MESH_NORMALS)) import package::render2d::normal_basis::{axis_scale, tangent_frame};
 @if(NORMAL_LIGHTING && (SKINNED || DISPLACED || MESH_NORMALS)) import package::render2d::lighting_data::lighting;
 
@@ -154,9 +154,48 @@ fn nara_material_color(input: VertexOutput, replace_coverage: bool) -> vec4f {
 // Fragment-local viewport coordinates for custom hooks. Keep mesh UVs independent.
 @if(!STOCK_TEXTURE_ALPHA) var<private> nara_screen_uv: vec2f;
 
+// Coverage is data. Undo the sRGB transfer per texel before interpolating.
+fn glyph_encoded_texel(pos: vec2i, channel: u32) -> f32 {
+    let decoded = textureLoad(sprite_texture, pos, 0).rgb;
+    return round(linear_to_srgb(decoded)[channel] * 255.0) / 255.0;
+}
+
+fn glyph_encoded_sample(pos: vec2f, last: vec2f, channel: u32, nearest: bool) -> f32 {
+    if nearest { return glyph_encoded_texel(vec2i(floor(pos + 0.5)), channel); }
+    let lo = vec2i(floor(pos));
+    let hi = min(lo + 1, vec2i(last));
+    let t = fract(pos);
+    return mix(mix(glyph_encoded_texel(lo, channel), glyph_encoded_texel(vec2i(hi.x,lo.y), channel), t.x),
+               mix(glyph_encoded_texel(vec2i(lo.x,hi.y), channel), glyph_encoded_texel(hi, channel), t.x), t.y);
+}
+
 @if(!TWO_COLOR)
 fn nara_material_color(input: VertexOutput, replace_coverage: bool) -> vec4<f32> {
     var sampled = textureSample(sprite_texture, sprite_sampler, input.uv);
+    let uv_width = max(fwidth(input.uv), vec2f(1e-6));
+    if input.cutoff < 0.0 {
+        let bits = u32(-input.cutoff) - 1u;
+        let channel = bits & 3u;
+        let extent = vec2f(textureDimensions(sprite_texture));
+        // Never interpolate coverage from an adjacent glyph, including at 8x zoom.
+        let bounds = input.surface_atlas_bounds;
+        let centers = atlas_texel_centers(select(vec4f(0.0, 0.0, 1.0, 1.0), bounds, all(bounds.zw > bounds.xy)), extent);
+        let pos = clamp(input.uv * extent - 0.5, centers.xy, centers.zw);
+        var sd: f32;
+        if (bits & 4u) != 0u {
+            let filter_bit = select(8u, 16u, any(uv_width * extent > vec2f(1.0)));
+            sd = glyph_encoded_sample(pos, centers.zw, channel, (bits & filter_bit) != 0u);
+        } else {
+            sd = textureSampleLevel(sprite_texture, sprite_sampler, (pos + 0.5) / extent, 0.0)[channel];
+        }
+        let range_q6 = bits >> 5u;
+        if range_q6 != 0u {
+            let unit_range = vec2f(f32(range_q6) / 64.0) / extent;
+            let screen_px_range = max(0.5 * dot(unit_range, 1.0 / uv_width), 1.0);
+            sd = clamp(screen_px_range * (sd - 0.5) + 0.5, 0.0, 1.0);
+        }
+        sampled = vec4f(1.0, 1.0, 1.0, sd);
+    }
     @if(STOCK_TEXTURE_ALPHA) if nara_premultiplied_texture {
         if replace_coverage {
             sampled = vec4(select(vec3f(0.0), sampled.rgb / max(sampled.a, 1e-20), sampled.a > 0.0), sampled.a);

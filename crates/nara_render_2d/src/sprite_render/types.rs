@@ -18,9 +18,22 @@ use nara_render_data::RenderLayers;
 
 use super::tile_chunks::ExtractedTilemap;
 
+/// Index into this immutable packet's atlas pages and per-draw coverage data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GlyphDraw {
+    pub(crate) page: usize,
+    pub(crate) crisp: bool,
+    pub(crate) shading: Option<GlyphShading>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct GlyphShading {
+    pub channel: u8,
+    pub range_q6: u16,
+    pub srgb: bool,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExtractedSpriteKind {
-    PixelCrispGlyph,
+    Glyph(GlyphDraw),
     Sprite,
     TilemapCell { coord: TileCoord, tile: TileIndex },
     Trail,
@@ -37,7 +50,7 @@ impl SpriteBatchKind {
     #[must_use]
     pub const fn from_extracted(kind: ExtractedSpriteKind) -> Self {
         match kind {
-            ExtractedSpriteKind::Sprite | ExtractedSpriteKind::PixelCrispGlyph => Self::Sprite,
+            ExtractedSpriteKind::Sprite | ExtractedSpriteKind::Glyph(_) => Self::Sprite,
             ExtractedSpriteKind::TilemapCell { .. } => Self::Tilemap,
             ExtractedSpriteKind::Trail => Self::Trail,
         }
@@ -176,6 +189,7 @@ impl ExtractedSprites {
 
 #[derive(Debug, Default, Clone)]
 pub(super) struct SpriteSnapshot {
+    pub(super) glyphs: super::extract::GlyphFrame,
     sprites: Vec<ExtractedSprite>,
     pub(super) surfaces: Arc<HashMap<Entity, super::surface::CapturedSurface2d>>,
     pub(super) tilemap_surfaces: Arc<HashMap<Entity, super::surface::CapturedSurface2d>>,
@@ -217,6 +231,7 @@ impl SpriteSnapshot {
     pub(super) fn clear(&mut self) {
         self.needs_texture_checks = false;
         self.sprites.clear();
+        self.glyphs.clear();
         if let Some(surfaces) = Arc::get_mut(&mut self.surfaces) {
             surfaces.clear();
         } else if !self.surfaces.is_empty() {
@@ -545,6 +560,7 @@ impl From<PreparedImageSnapshot> for PreparedTexture2d {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SpriteMaterialKey {
+    pub(crate) glyph: Option<GlyphDraw>,
     pub sampler: SamplerDescriptor,
     pub alpha_mode: AlphaMode,
 }
@@ -553,6 +569,7 @@ impl SpriteMaterialKey {
     #[must_use]
     pub fn from_material(material: &SpriteMaterial) -> Self {
         Self {
+            glyph: None,
             sampler: material.sampler,
             alpha_mode: material.alpha_mode,
         }
@@ -767,6 +784,10 @@ pub struct SpriteBatches {
 }
 
 impl SpriteBatches {
+    #[cfg(feature = "wgpu")]
+    pub(crate) fn glyphs(&self) -> Option<&super::extract::GlyphFrame> {
+        self.snapshot.as_ref().map(|s| &s.glyphs)
+    }
     pub(crate) fn new() -> Self {
         Self::default()
     }

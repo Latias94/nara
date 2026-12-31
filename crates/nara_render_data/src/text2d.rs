@@ -1,5 +1,5 @@
 //! Axis-aligned glyph layout in local +Y-up scene coordinates.
-use crate::TextureRegion;
+use crate::{GlyphRasterLane, TextureRegion};
 use nara_asset::{
     Handle,
     image::{ImageAsset, SamplerDescriptor},
@@ -8,17 +8,7 @@ use nara_core::{Color, Vec2};
 use nara_scene::spatial::Transform;
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum GlyphRasterLane {
-    HintedCoverage,
-    SignedDistanceField {
-        distance_range_px: f32,
-        padding_px: f32,
-    },
-    PixelCrisp,
-    BitmapFont,
-}
-
+use nara_asset::bmfont::{BitmapAtlasInput, BitmapGlyphRecord, MAX_PAGES};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GlyphChannelMask(u8);
 
@@ -29,18 +19,17 @@ impl GlyphChannelMask {
     pub const ALPHA: Self = Self(8);
     pub const RGBA: Self = Self(15);
     pub const fn from_bmfont_bits(bits: u8) -> Option<Self> {
-        if bits <= 15 { Some(Self(bits)) } else { None }
+        if matches!(bits, 1 | 2 | 4 | 8 | 15) {
+            Some(Self(bits))
+        } else {
+            None
+        }
     }
     pub const fn bits(self) -> u8 {
         self.0
     }
     pub const fn is_single_channel(self) -> bool {
         self.0.is_power_of_two()
-    }
-    /// Linear RGBA weights, normalized over the selected channels.
-    pub fn channel_weights(self) -> [f32; 4] {
-        let count = self.0.count_ones().max(1) as f32;
-        [4, 2, 1, 8].map(|bit| f32::from(self.0 & bit != 0) / count)
     }
 }
 
@@ -64,7 +53,12 @@ pub struct FontAtlas2d {
     pub missing_glyph: Option<GlyphMetrics2d>,
     pub kernings: BTreeMap<(char, char), f32>,
     pub image: Handle<ImageAsset>,
-    pub sampler: SamplerDescriptor,
+    /// PixelCrisp temporarily forces nearest. Other lanes honor this value.
+    pub sampler_override: Option<SamplerDescriptor>,
+    /// Descriptor dimensions, checked against each resident BMFont page.
+    pub bitmap_dimensions: Option<[u16; 2]>,
+    /// Runtime-generated pages are subject to the dynamic residency budget.
+    pub dynamic: bool,
     pub px_size: f32,
     pub line_height: f32,
     pub ascent: f32,
@@ -83,15 +77,13 @@ pub enum BitmapFontAdapterError {
     Glyph(Option<u32>),
     #[error("invalid Unicode scalar {0}")]
     Scalar(u32),
+    #[error("non-contiguous or duplicate bitmap page ID")]
+    PageOrder,
+    #[error("duplicate glyph {0:?}")]
+    Duplicate(Option<u32>),
+    #[error("unsupported bitmap channel selection {mask} for glyph {id:?}")]
+    Channel { id: Option<u32>, mask: u8 },
 }
-
-type BitmapGlyphRecord = (Option<u32>, u8, u8, [f32; 4], [f32; 2], [u16; 2], i16);
-type BitmapAtlasInput<'a> = (
-    usize,
-    [u16; 3],
-    Box<dyn Iterator<Item = BitmapGlyphRecord> + 'a>,
-    &'a BTreeMap<(u32, u32), i16>,
-);
 
 impl FontAtlas2d {
     pub fn new(image: Handle<ImageAsset>, px_size: f32, line_height: f32, ascent: f32) -> Self {
@@ -101,21 +93,28 @@ impl FontAtlas2d {
             px_size,
             line_height,
             ascent,
-            sampler: SamplerDescriptor::LINEAR_CLAMP,
+            sampler_override: None,
+            bitmap_dimensions: None,
+            dynamic: false,
             glyphs: BTreeMap::new(),
             missing_glyph: None,
             kernings: BTreeMap::new(),
-            lane: GlyphRasterLane::HintedCoverage,
+            lane: GlyphRasterLane::UnhintedCoverage,
         }
     }
 
     #[must_use]
     pub fn with_raster_lane(mut self, lane: GlyphRasterLane) -> Self {
         self.lane = lane;
-        if lane == GlyphRasterLane::PixelCrisp {
-            self.sampler = SamplerDescriptor::NEAREST_CLAMP;
-        }
         self
+    }
+    pub fn sampler(&self) -> SamplerDescriptor {
+        if self.lane == GlyphRasterLane::PixelCrisp {
+            SamplerDescriptor::NEAREST_CLAMP
+        } else {
+            self.sampler_override
+                .unwrap_or(SamplerDescriptor::LINEAR_CLAMP)
+        }
     }
 
     pub fn page_image(&self, page: u8) -> Option<Handle<ImageAsset>> {
@@ -133,28 +132,80 @@ impl FontAtlas2d {
         sampler: SamplerDescriptor,
     ) -> Result<Self, BitmapFontAdapterError> {
         use BitmapFontAdapterError as Error;
-        let (expected, [size, height, baseline], records, kernings) = metrics.into();
+        let BitmapAtlasInput {
+            pages,
+            dimensions,
+            nominal_size: size,
+            line_height: height,
+            baseline,
+            packed,
+            channels,
+            glyphs: records,
+            kernings,
+        } = metrics.into();
+        let expected = pages.len();
+        if expected > MAX_PAGES
+            || pages
+                .iter()
+                .enumerate()
+                .any(|(i, p)| usize::from(p.id) != i)
+        {
+            return Err(Error::PageOrder);
+        }
         if expected != page_images.len() {
             return Err(Error::PageCount {
                 expected,
                 actual: page_images.len(),
             });
         }
-        if size == 0 || height == 0 || expected == 0 {
+        if size == 0 || height == 0 || expected == 0 || dimensions.contains(&0) {
             return Err(Error::Dimensions);
         }
         let scalar = |id| char::from_u32(id).ok_or(Error::Scalar(id));
         let mut atlas = Self::new(page_images[0], size.into(), height.into(), baseline.into())
             .with_raster_lane(GlyphRasterLane::BitmapFont);
         atlas.pages = page_images.to_vec();
-        atlas.sampler = sampler;
-        for (id, page, bits, [x, y, right, bottom], bearing, extent, advance) in records {
+        atlas.sampler_override = Some(sampler);
+        atlas.bitmap_dimensions = Some(dimensions);
+        for BitmapGlyphRecord {
+            scalar: id,
+            page,
+            mask: bits,
+            uv: [x, y, right, bottom],
+            bearing,
+            extent,
+            advance,
+        } in records
+        {
+            // Single planes must contain glyph data. RGBA is only unambiguous on
+            // an unpacked page without separate or combined outline planes.
+            let valid = match bits {
+                15 => {
+                    !packed
+                        && channels.iter().all(|v| matches!(v, 0 | 3 | 4))
+                        && channels.contains(&0)
+                }
+                1 | 2 | 4 | 8 => channels[3 - bits.trailing_zeros() as usize] == 0,
+                _ => false,
+            };
+            if !valid || channels.iter().any(|v| *v > 4) {
+                return Err(Error::Channel { id, mask: bits });
+            }
             if atlas.page_image(page).is_none() {
                 return Err(Error::Page { id, page });
             }
             if ![x, y, right, bottom]
                 .into_iter()
                 .all(|v| (0.0..=1.0).contains(&v))
+                || !bearing.iter().all(|v| v.is_finite())
+                || [(right - x), (bottom - y)]
+                    .into_iter()
+                    .zip(dimensions)
+                    .zip(extent)
+                    .any(|((uv, dim), px)| {
+                        (uv * f32::from(dim) - f32::from(px)).abs() > 0.01
+                            || (px == 0) != (uv == 0.)
+                    })
                 || right < x
                 || bottom < y
             {
@@ -169,9 +220,11 @@ impl FontAtlas2d {
                 advance: advance.into(),
             };
             if let Some(id) = id {
-                atlas.glyphs.insert(scalar(id)?, metrics);
-            } else {
-                atlas.missing_glyph = Some(metrics);
+                if atlas.glyphs.insert(scalar(id)?, metrics).is_some() {
+                    return Err(Error::Duplicate(Some(id)));
+                }
+            } else if atlas.missing_glyph.replace(metrics).is_some() {
+                return Err(Error::Duplicate(None));
             }
         }
         for (&(first, second), &amount) in kernings {
@@ -266,6 +319,10 @@ pub struct PositionedGlyph2d {
     pub lane: GlyphRasterLane,
     pub channel_mask: GlyphChannelMask,
     pub character: char,
+    /// Resolved atlas and glyph, including replacement and missing glyphs.
+    pub atlas_index: usize,
+    pub glyph_id: u32,
+    pub page: u8,
     pub image: Handle<ImageAsset>,
     pub sampler: SamplerDescriptor,
     pub center: Vec2,
@@ -293,21 +350,24 @@ pub fn layout_text_2d_with_fallbacks(
     fallbacks: &[&FontAtlas2d],
 ) -> TextLayout2d {
     let mut layout = TextLayout2d::default();
-    layout.layout_with_fallbacks(text, font, fallbacks);
+    layout.layout_with_fallbacks(text, font, fallbacks, |_| true);
     layout
 }
 
 impl TextLayout2d {
     /// Reuses the glyph allocation. Align each line about its own origin, then place the block.
     pub fn layout(&mut self, text: &Text2d, font: &FontAtlas2d) {
-        self.layout_with_fallbacks(text, font, &[]);
+        self.layout_with_fallbacks(text, font, &[], |_| true);
     }
 
+    /// Resolve exact matches on available pages before trying replacements.
+    /// Pure-data callers can use the free layout functions to accept every indexed page.
     pub fn layout_with_fallbacks(
         &mut self,
         text: &Text2d,
         font: &FontAtlas2d,
         fallbacks: &[&FontAtlas2d],
+        available: impl Fn(Handle<ImageAsset>) -> bool,
     ) {
         self.glyphs.clear();
         self.min = Vec2::ZERO;
@@ -334,6 +394,7 @@ impl TextLayout2d {
         let mut y = 0.;
         let fonts = FontChain {
             primary: font,
+            available: &available,
             fallbacks,
             size: text.font_size,
         };
@@ -398,14 +459,13 @@ impl TextLayout2d {
                             {
                                 self.glyphs.push(PositionedGlyph2d {
                                     character: g.character,
+                                    atlas_index: g.atlas_index,
+                                    glyph_id: g.key.map_or(u32::MAX, u32::from),
+                                    page: m.page,
                                     image,
                                     lane: g.atlas.lane,
                                     channel_mask: m.channel_mask,
-                                    sampler: if g.atlas.lane == GlyphRasterLane::PixelCrisp {
-                                        SamplerDescriptor::NEAREST_CLAMP
-                                    } else {
-                                        g.atlas.sampler
-                                    },
+                                    sampler: g.atlas.sampler(),
                                     center: Vec2::new(x + g.offset, y)
                                         + m.bearing * g.scale
                                         + size * Vec2::new(0.5, -0.5),
@@ -451,6 +511,7 @@ impl TextLayout2d {
 
 struct FontChain<'a> {
     primary: &'a FontAtlas2d,
+    available: &'a dyn Fn(Handle<ImageAsset>) -> bool,
     fallbacks: &'a [&'a FontAtlas2d],
     size: f32,
 }
@@ -459,6 +520,7 @@ struct FontChain<'a> {
 struct ResolvedGlyph<'a> {
     character: char,
     key: Option<char>,
+    atlas_index: usize,
     atlas: &'a FontAtlas2d,
     metrics: &'a GlyphMetrics2d,
     scale: f32,
@@ -482,15 +544,19 @@ impl<'a> FontChain<'a> {
         let lookup = |key: Option<char>| {
             std::iter::once(self.primary)
                 .chain(self.fallbacks.iter().copied())
-                .find_map(|atlas| {
+                .enumerate()
+                .find_map(|(atlas_index, atlas)| {
                     let scale = self.size / atlas.px_size;
                     let metrics = match key {
                         Some(c) => atlas.glyphs.get(&c),
                         None => atlas.missing_glyph.as_ref(),
                     }?;
-                    atlas.page_image(metrics.page)?;
+                    atlas
+                        .page_image(metrics.page)
+                        .filter(|&image| (self.available)(image))?;
                     (scale.is_finite() && scale > 0.).then_some(ResolvedGlyph {
                         character: ch,
+                        atlas_index,
                         key,
                         atlas,
                         metrics,
@@ -535,7 +601,7 @@ struct Cluster<'a> {
 fn resolve_pairs(clusters: &mut [Cluster<'_>], glyphs: &[ResolvedGlyph<'_>]) {
     for i in 1..clusters.len() {
         let (prev, current) = (&clusters[i - 1], &clusters[i]);
-        if prev.level != current.level || prev.space || current.space {
+        if prev.level != current.level {
             continue;
         }
         let (left, right) = if current.level % 2 == 1 {
@@ -656,7 +722,7 @@ fn wrap(row: &[Cluster<'_>], limit: f32) -> (usize, usize) {
     let mut ink = 0;
     for (i, c) in row.iter().enumerate() {
         if c.space {
-            width += c.width;
+            width += c.width + if i > 0 { c.kern_before } else { 0. };
             continue;
         }
         if ink > 0 && (ink < i || c.cjk || row[i - 1].cjk) {
@@ -669,22 +735,39 @@ fn wrap(row: &[Cluster<'_>], limit: f32) -> (usize, usize) {
             if let Some(boundary) = boundary {
                 return boundary;
             }
-            // A number wider than the measure overhangs as a unit.
-            if !c.text.starts_with(char::is_numeric)
-                || !row[i - 1].text.starts_with(char::is_numeric)
-            {
-                return (i, i);
-            }
+            return (i, i);
         }
         width += c.width;
         ink = i + 1;
     }
-    (row.len(), row.len())
+    if width > limit && ink > 0 {
+        (ink, row.len())
+    } else {
+        (row.len(), row.len())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn space_and_digit_pairs_obey_the_measure() {
+        let (mut f, _) = FontAtlas2d::bitmap_ascii().unwrap();
+        f.kernings
+            .extend([(('A', ' '), 3.), ((' ', 'V'), -1.), (('1', '2'), 3.)]);
+        let mut text = Text2d {
+            font_size: 8.,
+            ..Text2d::new("A V")
+        };
+        let layout = layout_text_2d(&text, &f);
+        assert_eq!(layout.max.x, 20.);
+        assert_eq!(layout.glyphs[1].center.x - layout.glyphs[0].center.x, 14.);
+        text.max_width = Some(12.);
+        for input in ["A V", "A ", "12"] {
+            text.text = input.into();
+            assert_eq!(layout_text_2d(&text, &f).max.x, 6.);
+        }
+    }
     #[test]
     fn kerning_tracks_visual_pairs_inside_runs_and_resets_at_wraps_and_fallbacks() {
         let (mut font, _) = FontAtlas2d::bitmap_ascii().unwrap();
@@ -739,7 +822,7 @@ mod tests {
         text.font_size = 8.;
         text.max_width = Some(12.);
         let mut layout = TextLayout2d::default();
-        layout.layout_with_fallbacks(&text, &primary, &[&fallback]);
+        layout.layout_with_fallbacks(&text, &primary, &[&fallback], |_| true);
         let g = &layout.glyphs;
         assert_eq!(g.len(), 9);
         assert_eq!(g[0].image, primary.image);

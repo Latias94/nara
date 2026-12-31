@@ -147,40 +147,56 @@ impl BitmapFontMetrics {
     }
 }
 
-/// Borrowed atlas input for consumers that only depend on the asset facade.
-/// Each record carries the scalar (None for -1), page, channels, UV corners,
-/// Y-up bearing, pixel extent and advance. Neither table is copied.
-pub type BitmapGlyphRecord = (Option<u32>, u8, u8, [f32; 4], [f32; 2], [u16; 2], i16);
-pub type BitmapAtlasInput<'a> = (
-    usize,
-    [u16; 3],
-    Box<dyn Iterator<Item = BitmapGlyphRecord> + 'a>,
-    &'a BTreeMap<(u32, u32), i16>,
-);
+/// Borrowed page topology and normalized records for runtime atlas admission.
+pub struct BitmapAtlasInput<'a> {
+    pub pages: &'a [BmFontPage],
+    pub dimensions: [u16; 2],
+    pub nominal_size: u16,
+    pub line_height: u16,
+    pub baseline: u16,
+    pub packed: bool,
+    /// Alpha, red, green, blue, in descriptor order.
+    pub channels: [u8; 4],
+    pub glyphs: Box<dyn Iterator<Item = BitmapGlyphRecord> + 'a>,
+    pub kernings: &'a BTreeMap<(u32, u32), i16>,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct BitmapGlyphRecord {
+    pub scalar: Option<u32>,
+    pub page: u8,
+    pub mask: u8,
+    pub uv: [f32; 4],
+    pub bearing: [f32; 2],
+    pub extent: [u16; 2],
+    pub advance: i16,
+}
 impl<'a> From<&'a BitmapFontMetrics> for BitmapAtlasInput<'a> {
-    fn from(metrics: &'a BitmapFontMetrics) -> Self {
-        let records = metrics
+    fn from(m: &'a BitmapFontMetrics) -> Self {
+        let records = m
             .glyphs
-            .iter()
-            .map(|(&id, g)| (Some(id), g))
-            .chain(metrics.missing_glyph.iter().map(|g| (None, g)))
-            .map(|(id, g)| {
-                (
-                    id,
-                    g.page,
-                    g.chnl,
-                    metrics.uv_rect(g),
-                    metrics.glyph_bearing_y_up(g),
-                    [g.width, g.height],
-                    g.xadvance,
-                )
+            .values()
+            .map(|g| (Some(g.id), g))
+            .chain(m.missing_glyph.iter().map(|g| (None, g)))
+            .map(|(scalar, g)| BitmapGlyphRecord {
+                scalar,
+                page: g.page,
+                mask: g.chnl,
+                uv: m.uv_rect(g),
+                bearing: m.glyph_bearing_y_up(g),
+                extent: [g.width, g.height],
+                advance: g.xadvance,
             });
-        (
-            metrics.pages.len(),
-            [metrics.nominal_size, metrics.line_height, metrics.baseline],
-            Box::new(records),
-            &metrics.kernings,
-        )
+        Self {
+            pages: &m.pages,
+            dimensions: [m.scale_w, m.scale_h],
+            nominal_size: m.nominal_size,
+            line_height: m.line_height,
+            baseline: m.baseline,
+            packed: m.packed,
+            channels: m.channels.map(|c| c as u8),
+            glyphs: Box::new(records),
+            kernings: &m.kernings,
+        }
     }
 }
 

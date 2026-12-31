@@ -974,6 +974,7 @@ fn prepared_image_snapshot() -> PreparedImageSnapshot {
 
 fn material_key() -> SpriteMaterialKey {
     SpriteMaterialKey {
+        glyph: None,
         sampler: SamplerDescriptor::default(),
         alpha_mode: AlphaMode::Blend(nara_asset::BlendMode::Straight),
     }

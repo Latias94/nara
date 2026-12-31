@@ -34,7 +34,9 @@ pub fn build_font_atlas_2d(
         px_size,
         (metrics.ascent - metrics.descent + metrics.leading).max(1.),
         metrics.ascent,
-    );
+    )
+    .with_raster_lane(nara_render_data::GlyphRasterLane::UnhintedCoverage);
+    atlas.dynamic = true;
     let mut pixels = Vec::new();
     let (mut x, mut y, mut bottom) = (1, 1, 1);
     let stride = (px_size.ceil() as usize * 16)
@@ -220,8 +222,44 @@ fn rasterizes_embedded_face_with_coverage_and_padding() {
     assert_eq!(key.0, *instance.id().as_bytes());
     assert_eq!(
         atlas.lane,
-        nara_render_data::GlyphRasterLane::HintedCoverage
+        nara_render_data::GlyphRasterLane::UnhintedCoverage
     );
+    use nara_asset::image::SamplerDescriptor;
+    use nara_render_data::GlyphRasterLane as Lane;
+    let (small, bitmap) = build_font_atlas_2d(&face, 9., ['H']).unwrap();
+    assert_eq!(small.lane, Lane::UnhintedCoverage);
+    let h = small.glyphs[&'H'];
+    let stride = bitmap.extent().width as usize;
+    let start = (h.region.min.y * bitmap.extent().height as f32).round() as usize * stride
+        + (h.region.min.x * stride as f32).round() as usize;
+    let alpha = |x: usize, y: usize| bitmap.pixels()[4 * (start + y * stride + x) + 3];
+    let rows: Vec<Vec<u8>> = (0..h.size.y as usize)
+        .map(|y| (0..h.size.x as usize).map(|x| alpha(x, y)).collect())
+        .collect();
+    assert!(rows.iter().any(|r| r.iter().all(|&a| a > 0)), "{rows:?}");
+    assert!(
+        rows.iter()
+            .any(|r| r[r.len() / 2] == 0 && r.iter().filter(|&&a| a > 0).count() >= 2),
+        "{rows:?}"
+    );
+    assert!(rows.iter().flatten().any(|v| (1..255).contains(v)));
+    for lane in [
+        Lane::HintedCoverage,
+        Lane::sdf(4., 1.).unwrap(),
+        Lane::UnhintedCoverage,
+    ] {
+        let mut crisp = small.clone().with_raster_lane(Lane::PixelCrisp);
+        assert_eq!(crisp.sampler(), SamplerDescriptor::NEAREST_CLAMP);
+        assert_eq!(
+            crisp.clone().with_raster_lane(lane).sampler(),
+            SamplerDescriptor::LINEAR_CLAMP
+        );
+        crisp.sampler_override = Some(SamplerDescriptor::NEAREST_CLAMP);
+        assert_eq!(
+            crisp.with_raster_lane(lane).sampler(),
+            SamplerDescriptor::NEAREST_CLAMP
+        );
+    }
     let h = atlas.glyphs[&'H'];
     assert!(h.advance > 0. && h.size.y > 10. && h.region.is_valid_uv());
     assert!(atlas.glyphs[&' '].advance > 0.);
@@ -319,6 +357,58 @@ chars count=5
                 FontAtlas2d::from_bmfont(&metrics, &pages[..1], sampler),
                 Err(BitmapFontAdapterError::PageCount { .. })
             ));
+            use nara_asset::bmfont::{BitmapAtlasInput, BmFontChannel};
+            let admit = |m: &nara_asset::bmfont::BitmapFontMetrics| {
+                FontAtlas2d::from_bmfont(m, &pages, sampler)
+            };
+            for mask in [0, 6, 15] {
+                let mut bad = metrics.clone();
+                bad.glyphs.get_mut(&65).unwrap().chnl = mask;
+                assert!(matches!(
+                    admit(&bad),
+                    Err(BitmapFontAdapterError::Channel { .. })
+                ));
+            }
+            let mut bad = metrics.clone();
+            bad.packed = false;
+            bad.glyphs.get_mut(&65).unwrap().chnl = 15;
+            assert_eq!(admit(&bad).unwrap().glyphs[&'A'].channel_mask, Mask::RGBA);
+            bad = metrics.clone();
+            bad.channels[1] = BmFontChannel::Outline;
+            assert!(matches!(
+                admit(&bad),
+                Err(BitmapFontAdapterError::Channel { .. })
+            ));
+            bad = metrics.clone();
+            bad.pages.swap(0, 1);
+            assert_eq!(admit(&bad), Err(BitmapFontAdapterError::PageOrder));
+            bad.pages[0].id = 0;
+            assert_eq!(admit(&bad), Err(BitmapFontAdapterError::PageOrder));
+            let first = BitmapAtlasInput::from(&metrics).glyphs.next().unwrap();
+            for scalar in [Some(65), None] {
+                let mut record = first;
+                record.scalar = scalar;
+                let mut view = BitmapAtlasInput::from(&metrics);
+                view.glyphs = Box::new([record, record].into_iter());
+                assert_eq!(
+                    FontAtlas2d::from_bmfont(view, &pages, sampler),
+                    Err(BitmapFontAdapterError::Duplicate(scalar))
+                );
+            }
+            for zero in [true, false] {
+                let mut record = first;
+                if zero {
+                    record.uv[2] = record.uv[0];
+                } else {
+                    record.bearing[1] = f32::NAN;
+                }
+                let mut view = BitmapAtlasInput::from(&metrics);
+                view.glyphs = Box::new(std::iter::once(record));
+                assert!(matches!(
+                    FontAtlas2d::from_bmfont(view, &pages, sampler),
+                    Err(BitmapFontAdapterError::Glyph(_))
+                ));
+            }
             metrics.missing_glyph.as_mut().unwrap().page = 2;
             assert!(matches!(
                 FontAtlas2d::from_bmfont(&metrics, &pages, sampler),
@@ -334,7 +424,7 @@ chars count=5
             metrics.scale_w = 0;
             assert!(matches!(
                 FontAtlas2d::from_bmfont(&metrics, &pages, sampler),
-                Err(BitmapFontAdapterError::Glyph(_))
+                Err(BitmapFontAdapterError::Dimensions)
             ));
             atlas
         });

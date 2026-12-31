@@ -17,6 +17,7 @@ fn fallback_large_split_copies_only_each_selected_instance() {
         layer: 0,
         sort_key: 0,
         material: SpriteMaterialKey {
+            glyph: None,
             sampler: SamplerDescriptor::NEAREST_CLAMP,
             alpha_mode: AlphaMode::Blend(nara_asset::BlendMode::Straight),
         },
