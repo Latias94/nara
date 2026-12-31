@@ -43,6 +43,7 @@ pub use material_animation::{
 };
 pub mod dynamic_mesh2d;
 pub use dynamic_mesh2d::*;
+mod glyph_residency;
 pub mod mesh2d;
 mod multi_mesh_2d;
 #[doc(hidden)]
@@ -52,6 +53,7 @@ mod projection3d;
 mod skeleton2d;
 mod sprite;
 mod text2d;
+pub use glyph_residency::*;
 mod tile_animation;
 pub use text2d::*;
 pub use tile_animation::*;

@@ -2083,3 +2083,461 @@ fn split_screen_pipelined_2d_keeps_each_cameras_grading_and_overlay() {
     runner.finish().unwrap();
     assert_eq!(draws.load(Ordering::Relaxed), 18);
 }
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn text_and_packed_bmfont_pages_render_exact_coverage_in_all_lanes() {
+    use nara_asset::image::SamplerDescriptor;
+    use nara_render_data::{
+        FontAtlas2d, GlyphChannelMask as Mask, GlyphMetrics2d, GlyphRasterLane::*, Text2d,
+    };
+    let (mut app, packet) = fixture();
+    let world = app.world_mut().unwrap();
+    world.spawn(
+        camera(packet, Color::BLACK)
+            .try_with_projection(nara_render_data::CameraProjection::Orthographic {
+                height: HEIGHT as f32,
+                zoom: 1.,
+                near: 0.1,
+                far: 1000.,
+            })
+            .unwrap(),
+    );
+    // R/G on page zero, B/A on page one. All four share identical UVs.
+    let rows = [
+        [30, 17, 17, 30, 20, 18, 17],
+        [14, 17, 16, 23, 17, 17, 14],
+        [30, 17, 17, 30, 17, 17, 30],
+        [14, 17, 17, 31, 17, 17, 17],
+    ];
+    let ink = |glyph: usize, x: u32, y: u32| rows[glyph][y as usize] & (16 >> x) != 0;
+    let pages = [0, 1].map(|page| {
+        let mut pixels = Vec::new();
+        for y in 0..7 {
+            for x in 0..5 {
+                for g in 0..4 {
+                    pixels.push(if g / 2 == page && ink(g, x, y) {
+                        255
+                    } else {
+                        0
+                    });
+                }
+            }
+        }
+        add_asset(
+            world,
+            ImageAsset::new(
+                ImageExtent::new(5, 7),
+                ImageFormat::Rgba8,
+                ImageColorSpace::Srgb,
+                pixels,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    });
+    let mut font = FontAtlas2d::new(pages[0], 8., 8., 7.);
+    font.pages = pages.to_vec();
+    for (i, (ch, mask)) in "RGBA"
+        .chars()
+        .zip([Mask::RED, Mask::GREEN, Mask::BLUE, Mask::ALPHA])
+        .enumerate()
+    {
+        font.glyphs.insert(
+            ch,
+            GlyphMetrics2d {
+                page: (i / 2) as u8,
+                channel_mask: mask,
+                region: TextureRegion::new(Vec2::ZERO, Vec2::ONE),
+                size: Vec2::new(5., 7.),
+                advance: 7.,
+                bearing: Vec2::new(0., 7.),
+            },
+        );
+    }
+    for (i, lane) in [
+        PixelCrisp,
+        BitmapFont,
+        HintedCoverage,
+        nara_render_data::GlyphRasterLane::sdf(4., 0.).unwrap(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut atlas = font.clone().with_raster_lane(lane);
+        if lane != PixelCrisp {
+            atlas.sampler_override = Some(SamplerDescriptor::NEAREST_CLAMP);
+        }
+        let handle = add_asset(world, atlas).unwrap();
+        let dx = if i == 0 { 0.41 } else { 0. };
+        world.spawn((
+            Text2d {
+                font: Some(handle),
+                font_size: 40.,
+                ..Text2d::new("RGBA")
+            },
+            Transform::from_xy(-65. + dx, 51. - 46. * i as f32),
+        ));
+    }
+    let mut runner = start(app, packet);
+    let frame = runner.step_frames(5, STEP).unwrap();
+    capture(&runner, &frame, "packed-glyphs.png");
+    let pixels = runner.readback_primary(&frame).unwrap();
+    for row in 0..4 {
+        for g in 0..4 {
+            for y in 0..35 {
+                for x in 0..30 {
+                    let expected = if x < 25 && ink(g, x / 5, y / 5) {
+                        255
+                    } else {
+                        0
+                    };
+                    assert_eq!(
+                        pixel(&pixels, 63 + 35 * g as u32 + x, 10 + 46 * row + y),
+                        [expected, expected, expected, 255],
+                        "row {row}, glyph {g}, ({x},{y})"
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn glyph_camera(packet: RenderImagePacket) -> Camera {
+    camera(packet, Color::BLACK)
+        .try_with_projection(nara_render_data::CameraProjection::Orthographic {
+            height: HEIGHT as f32,
+            zoom: 1.,
+            near: 0.1,
+            far: 1000.,
+        })
+        .unwrap()
+}
+fn test_glyph(
+    image: Handle<ImageAsset>,
+    size: Vec2,
+    mask: nara_render_data::GlyphChannelMask,
+) -> nara_render_data::FontAtlas2d {
+    use nara_render_data::{FontAtlas2d, GlyphMetrics2d};
+    let mut atlas = FontAtlas2d::new(image, 8., 8., 0.);
+    atlas.glyphs.insert(
+        'X',
+        GlyphMetrics2d {
+            page: 0,
+            channel_mask: mask,
+            region: TextureRegion::new(Vec2::ZERO, Vec2::ONE),
+            size,
+            advance: size.x,
+            bearing: Vec2::ZERO,
+        },
+    );
+    atlas
+}
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn text_and_screen_space_sdf_ramp_at_native_and_eightfold_scale() {
+    use nara_render_data::{GlyphChannelMask, GlyphRasterLane, Text2d};
+    let (mut app, packet) = fixture();
+    let world = app.world_mut().unwrap();
+    world.spawn(glyph_camera(packet));
+    let ramp: Vec<_> = (0..17)
+        .map(|x| [0, 0, 0, (x * 16).min(255) as u8])
+        .collect();
+    let image = texture(world, &ramp);
+    for (i, lane) in [
+        GlyphRasterLane::sdf(16., 2.).unwrap(),
+        GlyphRasterLane::BitmapFont,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let atlas =
+            test_glyph(image, Vec2::new(17., 1.), GlyphChannelMask::ALPHA).with_raster_lane(lane);
+        let font = Some(add_asset(world, atlas).unwrap());
+        for (dx, scale) in [(0., 1.), (0.5, 8.)] {
+            world.spawn((
+                Text2d {
+                    font,
+                    font_size: 8. * scale,
+                    ..Text2d::new("X")
+                },
+                Transform::from_xy(-96. + dx, 64. - i as f32 * 72. - 4. * scale),
+            ));
+        }
+    }
+    let mut runner = start(app, packet);
+    let frame = runner.step_frames(3, STEP).unwrap();
+    capture(&runner, &frame, "glyph-sdf-ramp.png");
+    let pixels = runner.readback_primary(&frame).unwrap();
+    for (width, y) in [(17, 36), (136, 68)] {
+        let row = |y| {
+            (0..width)
+                .map(|x| pixel(&pixels, 32 + x, y)[0])
+                .collect::<Vec<_>>()
+        };
+        let sharp = row(y);
+        let raw = row(y + 72);
+        let transition = |r: &[u8]| r.iter().filter(|&&v| (12..245).contains(&v)).count();
+        assert!(transition(&raw) > width as usize / 2, "{raw:?}");
+        assert!((1..=2).contains(&transition(&sharp)), "{sharp:?}");
+        let mid = width as usize / 2;
+        assert!(sharp[mid - 1] < 16 && sharp[mid + 1] > 248, "{sharp:?}");
+        // The ramp midpoint is byte 128, i.e. 0.5/255 above the edge.
+        let zoom = width as f32 / 17.;
+        let expected = srgb(0.5 + 16. * zoom * 0.5 / 255.);
+        assert!(sharp[mid].abs_diff(expected) <= 3, "{sharp:?}");
+    }
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn text_and_fractional_planes_survive_critical_pressure_and_broken_neighbor() {
+    use nara_render_2d::sprite_render::SpriteRenderStats;
+    use nara_render_data::{
+        GlyphChannelMask as Mask, GlyphRasterLane, GlyphResidencyCache, Text2d,
+    };
+    let (mut app, packet) = fixture();
+    let world = app.world_mut().unwrap();
+    world.spawn(glyph_camera(packet));
+    let cache = world.resource::<GlyphResidencyCache>().clone();
+    for (row, space) in [ImageColorSpace::Srgb, ImageColorSpace::Linear]
+        .into_iter()
+        .enumerate()
+    {
+        let image = add_asset(
+            world,
+            ImageAsset::new(
+                ImageExtent::new(4, 1),
+                ImageFormat::Rgba8,
+                space,
+                (0..4)
+                    .flat_map(|i| {
+                        let mut p = [0, 255, 27, 231];
+                        p[i] = 128;
+                        p
+                    })
+                    .collect(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut atlas = test_glyph(image, Vec2::splat(24.), Mask::RED)
+            .with_raster_lane(GlyphRasterLane::BitmapFont);
+        let base = atlas.glyphs[&'X'];
+        for (i, (ch, channel_mask)) in "RGBA"
+            .chars()
+            .zip([Mask::RED, Mask::GREEN, Mask::BLUE, Mask::ALPHA])
+            .enumerate()
+        {
+            atlas.glyphs.insert(
+                ch,
+                nara_render_data::GlyphMetrics2d {
+                    channel_mask,
+                    region: TextureRegion::new(Vec2::new(i as f32 * 0.25, 0.), Vec2::new(0.25, 1.)),
+                    ..base
+                },
+            );
+        }
+        let font = Some(add_asset(world, atlas).unwrap());
+        world.spawn((
+            Text2d {
+                font,
+                font_size: 8.,
+                ..Text2d::new("RGBA")
+            },
+            Transform::from_xy(-48., 64. - 40. * row as f32),
+        ));
+    }
+    let broken = texture(world, &[[255; 4]]);
+    let mut atlas = test_glyph(broken, Vec2::splat(24.), Mask::RED);
+    atlas.bitmap_dimensions = Some([2, 2]);
+    let font = Some(add_asset(world, atlas).unwrap());
+    let entity = world
+        .spawn(Text2d {
+            font,
+            ..Text2d::new("X")
+        })
+        .id();
+    world.spawn((
+        Sprite::from_color(Vec2::splat(24.), RED),
+        Transform::from_xy(0., -48.),
+    ));
+    let mut runner = start(app, packet);
+    let first = runner.step_frames(5, STEP).unwrap();
+    assert_eq!(first.report.work.issued_texture_write_calls, 0);
+    drop(first);
+    // Exercise sustained CPU pressure without triggering the renderer's global
+    // target and buffer purge. Keep the zero steady GPU allocation assertion on.
+    let ledger = nara_core::MemoryLedger::default();
+    let _reservation = ledger.record_unbounded(
+        nara_core::MemoryDomain::CpuImageDecode,
+        ledger.profile().cpu_linear_cap_bytes(),
+    );
+    assert_eq!(
+        ledger.pressure(nara_core::MemoryDomainClass::CpuLinear),
+        nara_core::MemoryPressureLevel::Critical
+    );
+    let steady = cache.metrics();
+    assert_eq!(steady.resident_bytes, 32);
+    edit(&mut runner, |world| {
+        let stats = world.resource::<SpriteRenderStats>().text_layout;
+        let error = stats.last_error.unwrap();
+        assert_eq!(
+            (error.entity, error.image, error.format),
+            (entity, broken, Some(ImageFormat::Rgba8))
+        );
+        assert_eq!(stats.skipped_texts, 1);
+        world.insert_resource(nara_asset::MemoryLedgerResource(ledger));
+    });
+    let frame = runner.step_frames(5, STEP).unwrap();
+    assert_eq!(frame.report.work.issued_texture_write_calls, 0);
+    capture(&runner, &frame, "glyph-planes.png");
+    let pixels = runner.readback_primary(&frame).unwrap();
+    for y in [44, 84] {
+        for x in 80..176 {
+            let v = srgb(128. / 255.);
+            rgba_eq(pixel(&pixels, x, y), [v, v, v, 255], 1);
+        }
+    }
+    rgba_eq(pixel(&pixels, 128, 144), [255, 0, 0, 255], 1);
+    let after = cache.metrics();
+    assert_eq!(after.upload_bytes, steady.upload_bytes);
+    assert_eq!(after.resident_bytes, 32);
+    assert_eq!(after.lane(GlyphRasterLane::BitmapFont).misses, 2);
+    assert!(
+        after.lane(GlyphRasterLane::BitmapFont).hits
+            > steady.lane(GlyphRasterLane::BitmapFont).hits
+    );
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn text_and_real_submission_holds_dynamic_page_until_completion_and_recovery() {
+    use nara_core::MemoryPressureLevel;
+    use nara_render_core::{
+        ViewPipelineId,
+        gpu::{FeaturePipeline, GeometryFeatureSpec, RenderPassRegistry, RenderPhase},
+    };
+    use nara_render_data::{GlyphChannelMask, GlyphRasterLane, GlyphResidencyCache, Text2d};
+    let (mut app, packet) = fixture();
+    let world = app.world_mut().unwrap();
+    world.spawn(glyph_camera(packet));
+    let cache = GlyphResidencyCache::new(8);
+    world.insert_resource(cache.clone());
+    let image = texture(world, &[[255; 4]]);
+    let mut atlas = test_glyph(image, Vec2::splat(24.), GlyphChannelMask::RED);
+    atlas.dynamic = true;
+    let font = Some(add_asset(world, atlas).unwrap());
+    world.spawn(Text2d {
+        font,
+        ..Text2d::new("XX")
+    });
+    // A second view in this encoder observes the first view before queue submission,
+    // even on adapters that immediately complete submitted work.
+    let pipeline = ViewPipelineId::new("test.pressure");
+    let mut features = FeaturePipeline::default();
+    let observer = cache.clone();
+    features
+        .geometry(
+            GeometryFeatureSpec::new("test.trim", RenderPhase::Opaque),
+            move |_, _| {
+                observer.apply_memory_pressure(MemoryPressureLevel::Critical);
+                let m = observer.metrics();
+                assert_eq!(m.pinned_bytes, 4);
+                assert_eq!(m.resident_bytes, 4);
+                assert!(m.active_submissions > 0);
+                Ok(())
+            },
+        )
+        .unwrap();
+    world
+        .non_send_mut::<RenderPassRegistry>()
+        .register_view_pass(pipeline, features)
+        .unwrap();
+    world.spawn((glyph_camera(packet).with_order(2), pipeline));
+    let mut runner = start(app, packet);
+    let frame = runner.step_frames(2, STEP).unwrap();
+    runner.readback_primary(&frame).unwrap();
+    drop(frame);
+    let m = cache.metrics();
+    let lane = m.lane(GlyphRasterLane::UnhintedCoverage);
+    assert!(lane.hits > 0 && lane.misses > 0);
+    assert_eq!(m.peak_pinned_bytes, 4);
+    assert!(m.retired_submissions > 0 && m.evictions > 0);
+    assert_eq!((m.active_submissions, m.resident_bytes), (0, 0));
+    let old_epoch = runner.renderer().context().epoch();
+    let replacement = OffscreenRunner::request_gpu_for_passes(
+        Some(if cfg!(target_os = "macos") {
+            wgpu::Backends::METAL
+        } else {
+            wgpu::Backends::VULKAN
+        }),
+        None,
+        runner.renderer().passes(),
+    )
+    .unwrap();
+    assert_ne!(old_epoch, replacement.epoch());
+    runner.renderer_mut().replace_lost_device(replacement);
+    assert!(cache.generation() > m.generation);
+    let frame = runner.step_frames(1, STEP).unwrap();
+    runner.readback_primary(&frame).unwrap();
+    drop(frame);
+    assert!(cache.metrics().upload_bytes > m.upload_bytes);
+    let generation = cache.generation();
+    drop(runner);
+    assert!(cache.generation() > generation);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn text_and_bc7_float_and_srgb_planes_filter_in_coverage_space() {
+    use nara_render_data::{GlyphChannelMask as Mask, Text2d};
+    let (mut app, packet) = fixture();
+    let world = app.world_mut().unwrap();
+    world.spawn(glyph_camera(packet));
+    // BC7 mode 6, identical 7-bit red endpoints, P bits and indices all zero.
+    let block = (64u128 | (64 << 7) | (64 << 14)).to_le_bytes();
+    let images = [
+        ImageAsset::new(
+            ImageExtent::new(4, 4),
+            ImageFormat::Bc7,
+            ImageColorSpace::Srgb,
+            block.to_vec(),
+        )
+        .unwrap(),
+        ImageAsset::new(
+            ImageExtent::new(1, 1),
+            ImageFormat::Rgba16Float,
+            ImageColorSpace::Linear,
+            vec![0, 0x38, 0, 0, 0, 0, 0, 0],
+        )
+        .unwrap(),
+        ImageAsset::new(
+            ImageExtent::new(2, 1),
+            ImageFormat::Rgba8,
+            ImageColorSpace::Srgb,
+            vec![0, 0, 0, 0, 255, 0, 0, 0],
+        )
+        .unwrap(),
+    ];
+    for (i, image) in images.into_iter().enumerate() {
+        let handle = add_asset(world, image).unwrap();
+        let atlas = test_glyph(handle, Vec2::splat(25.), Mask::RED);
+        let font = Some(add_asset(world, atlas).unwrap());
+        world.spawn((
+            Text2d {
+                font,
+                font_size: 8.,
+                ..Text2d::new("X")
+            },
+            Transform::from_xy(-48. + 36. * i as f32, 12.),
+        ));
+    }
+    let mut runner = start(app, packet);
+    let frame = runner.step_frames(5, STEP).unwrap();
+    capture(&runner, &frame, "glyph-formats.png");
+    let pixels = runner.readback_primary(&frame).unwrap();
+    for x in [92, 128, 164] {
+        rgba_eq(pixel(&pixels, x, 96), [188, 188, 188, 255], 1);
+    }
+}

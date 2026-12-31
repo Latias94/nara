@@ -1,7 +1,7 @@
 use crate::{FontAtlas2d, GlyphMetrics2d, TextureRegion};
 use nara_asset::{
     allocate_anonymous_handle,
-    image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat, SamplerDescriptor},
+    image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat},
 };
 use nara_core::Vec2;
 
@@ -127,6 +127,8 @@ impl FontAtlas2d {
             glyphs.insert(
                 (32 + i as u8) as char,
                 GlyphMetrics2d {
+                    page: 0,
+                    channel_mask: crate::GlyphChannelMask::RGBA,
                     region,
                     size: if i == 0 { Vec2::ZERO } else { size },
                     advance: 6.,
@@ -143,12 +145,9 @@ impl FontAtlas2d {
         .expect("fixed RGBA bitmap dimensions");
         Ok((
             Self {
-                image: allocate_anonymous_handle()?,
-                sampler: SamplerDescriptor::NEAREST_CLAMP,
-                px_size: 8.,
-                ascent: 7.,
-                line_height: 8.,
                 glyphs,
+                ..Self::new(allocate_anonymous_handle()?, 8., 8., 7.)
+                    .with_raster_lane(crate::GlyphRasterLane::PixelCrisp)
             },
             image,
         ))

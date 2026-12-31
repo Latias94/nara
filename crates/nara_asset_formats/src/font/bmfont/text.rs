@@ -203,7 +203,7 @@ impl<'a> Cursor<'a> {
             let (line, rest) = self.rest.split_once('\n').unwrap_or((self.rest, ""));
             self.rest = rest;
             let mut row = Cursor {
-                rest: line,
+                rest: line.trim_end_matches('\r'),
                 xml: false,
             };
             row.expect(tag)?;

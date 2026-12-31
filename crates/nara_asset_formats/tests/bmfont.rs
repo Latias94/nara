@@ -59,6 +59,10 @@ fn binary_with_missing(count: usize) -> Vec<u8> {
 #[test]
 fn all_encodings_produce_identical_metrics_and_coordinates() {
     let metrics = BitmapFontMetrics::parse(TEXT.as_bytes()).unwrap();
+    assert_eq!(
+        metrics,
+        parse_bmfont(TEXT.replace('\n', "\r\n").as_bytes()).unwrap()
+    );
     assert_eq!(metrics, parse_bmfont(XML.as_bytes()).unwrap());
     assert_eq!(metrics, parse_bmfont(&binary()).unwrap());
     assert_eq!(metrics.face_name, "Test \"A\" & B");

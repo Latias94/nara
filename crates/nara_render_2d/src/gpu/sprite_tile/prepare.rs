@@ -36,7 +36,11 @@ pub(super) struct PreparedView {
     pub(super) immediates: Option<WgpuTileView>,
 }
 
+#[path = "glyphs.rs"]
+mod glyphs;
+
 pub(super) struct NativeScene {
+    glyphs: glyphs::DeviceGlyphs,
     pub(super) gi_pending: std::collections::HashMap<
         (
             nara_render_core::RenderTarget,
@@ -334,6 +338,19 @@ impl SpriteTilePass {
 
         let mesh_buffers = capture.auxiliary.prepare_transforms(ctx)?;
         native.reset_cutoffs();
+        let skipped = capture
+            .sprites
+            .glyphs()
+            .filter(|frame| !frame.pages.is_empty())
+            .map(|frame| {
+                let pages = staging
+                    .views
+                    .iter()
+                    .flat_map(|view| &view.batches)
+                    .filter_map(|draw| batch_for(draw).material.glyph.map(|glyph| glyph.page));
+                native.glyphs.record(ctx, frame, pages)
+            })
+            .unwrap_or_default();
         let mut mesh_instance = 0u32;
         for (index, ((view, geometry), lighting)) in views
             .iter()
@@ -356,6 +373,13 @@ impl SpriteTilePass {
             // intermediate draw or merge allocation, even in a frame with meshes elsewhere.
             for draw in &geometry.batches {
                 let batch = batch_for(draw);
+                if batch
+                    .material
+                    .glyph
+                    .is_some_and(|glyph| skipped.contains(&glyph.page))
+                {
+                    continue;
+                }
                 let normal_mapped = lighting.normal_mapped(batch);
                 let buffer: &wgpu::Buffer = if let Some(chunk) = &batch.tile_chunk {
                     let encoding = normal_mapped.then(|| normal_encoding(&batch.normal_map));
@@ -574,6 +598,7 @@ impl NativeScene {
             let cutoff_mode = CutoffMode::for_backend(backend);
             let default_span = cutoff_mode.span(Projection::Clip);
             Self {
+                glyphs: Default::default(),
                 gi_pending: Default::default(),
                 gpu: gpu.clone(),
                 backend,
@@ -716,7 +741,26 @@ impl NativeScene {
             geometry.lighting_offset,
         )?;
         Ok(Draw {
-            cutoff_offset: self.push_cutoff(key),
+            cutoff_offset: if let Some(shading) = batch.material.glyph.and_then(|draw| draw.shading)
+            {
+                // A flat draw constant. Nonnegative values remain ordinary alpha cutoffs.
+                // Negative integral tags fit exactly in f32 (16 range bits + 5 flags).
+                use nara_asset::image::FilterMode;
+                let sampler = batch.material.sampler;
+                let bits = (u32::from(shading.range_q6) << 5)
+                    | u32::from(shading.channel)
+                    | (u32::from(shading.srgb) << 2)
+                    | (u32::from(sampler.mag_filter == FilterMode::Nearest) << 3)
+                    | (u32::from(sampler.min_filter == FilterMode::Nearest) << 4);
+                let start = self.cutoff_values.len();
+                self.cutoff_values.resize(
+                    start + self.cutoff_mode.span(key.projection),
+                    -((bits + 1) as f32),
+                );
+                start as u64 * 4
+            } else {
+                self.push_cutoff(key)
+            },
             source: DrawSource::Sprite(geometry.position),
             pipeline: color,
             coverage_pipeline: coverage,

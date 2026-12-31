@@ -45,6 +45,7 @@ pub use nara_asset_core::{
 pub use nara_asset_core::{
     AssetRecord, AssetReferenceResolver, ProjectAssetDatabase, authoring_refs,
 };
+pub use nara_asset_formats::bmfont;
 pub use nara_asset_formats::{
     AlphaMode, AssetResolution, AssetResolutionState, AssetSlot, BlendMode, CookedSpine2d,
     CookedSpineError, CookedSpinePage, RenderImage2d, TextureRef,

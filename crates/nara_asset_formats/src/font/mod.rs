@@ -328,6 +328,12 @@ pub type Tag4 = [u8; 4];
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FontInstanceId([u8; 32]);
 
+impl From<FontInstanceId> for [u8; 32] {
+    fn from(id: FontInstanceId) -> Self {
+        id.0
+    }
+}
+
 impl FontInstanceId {
     pub const fn as_bytes(&self) -> &[u8; 32] {
         &self.0

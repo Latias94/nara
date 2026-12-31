@@ -47,7 +47,9 @@ pub(crate) use crate::sprite_render::types::{
     SpriteBatches, SpriteInstance, SpriteMaterialKey, TextureUvRect,
 };
 use crate::trail::record_trails;
-pub use extract::{Text2dLayoutCache, Text2dLayoutStats};
+#[cfg(feature = "wgpu")]
+pub(crate) use extract::GlyphFrame;
+pub use extract::{GlyphDiagnostic, Text2dLayoutCache, Text2dLayoutStats};
 
 /// Read-only packet and geometry integration used by the first-party backend and Editor.
 #[doc(hidden)]
@@ -86,6 +88,7 @@ impl Plugin for SpriteRenderPlugin {
             SPRITE_RENDER_PLUGIN_ID,
         )?;
         register_sprite_material_loader(app)?;
+        app.init_resource::<nara_render_data::GlyphResidencyCache>()?;
         app.init_resource::<nara_asset::Assets<nara_render_data::FontAtlas2d>>()?;
         app.world_mut()?
             .register_component::<nara_render_data::Text2d>();

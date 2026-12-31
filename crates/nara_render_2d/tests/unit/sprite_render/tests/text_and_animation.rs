@@ -262,6 +262,13 @@ fn moving_text_reuses_local_quads_and_invalidates_on_content_and_atlas_changes()
         quads[1].material.texture,
         Some(nara_asset::TextureRef::handle(fallback_image))
     );
+    let images = &mut *app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<Assets<ImageAsset>>();
+    let reloaded = images.get(fallback_image).unwrap().clone();
+    images.insert(fallback_image, reloaded);
+    assert_eq!(step(&mut app), (0, 1));
     for i in 1..=10 {
         app.world_mut()
             .unwrap()
@@ -297,4 +304,228 @@ fn moving_text_reuses_local_quads_and_invalidates_on_content_and_atlas_changes()
         .unwrap()
         .font = Some(handle);
     assert_eq!(step(&mut app), (0, 1));
+}
+
+#[test]
+fn layout_cache_tracks_residency_generation_and_trims_under_pressure() {
+    use nara_render_data::GlyphResidencyCache;
+    let mut app = sprite_app();
+    let world = app.world_mut().unwrap();
+    world.insert_resource(GlyphResidencyCache::new(64));
+    world.spawn(camera());
+    world.spawn(Text2d::new("first"));
+    world.spawn(Text2d::new("second"));
+    let step = |app: &mut App| {
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let stats = app.world().resource::<SpriteRenderStats>().text_layout;
+        (stats.cache_hits, stats.cache_misses)
+    };
+    assert_eq!(step(&mut app), (0, 2));
+    assert_eq!(step(&mut app), (2, 0));
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<GlyphResidencyCache>()
+        .invalidate_for_device_recovery();
+    assert_eq!(step(&mut app), (0, 2));
+    #[cfg(feature = "wgpu")]
+    {
+        use nara_core::MemoryPressureLevel::*;
+        use nara_render_core::gpu::RenderMemoryPressure;
+        app.world_mut()
+            .unwrap()
+            .insert_resource(RenderMemoryPressure(Elevated));
+        assert_eq!(step(&mut app), (2, 0));
+        assert_eq!(step(&mut app), (1, 1));
+        app.world_mut()
+            .unwrap()
+            .insert_resource(RenderMemoryPressure(Critical));
+        assert_eq!(step(&mut app), (1, 1));
+        assert_eq!(step(&mut app), (0, 2));
+    }
+}
+
+#[test]
+fn pixel_crisp_snaps_projected_edges_and_preserves_odd_pixel_centers() {
+    let mut app = sprite_app();
+    let world = app.world_mut().unwrap();
+    world.spawn(camera());
+    world.spawn((
+        Text2d {
+            font_size: 8.,
+            ..Text2d::new("A")
+        },
+        Transform::from_xy(0.35, -0.75),
+    ));
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let item = &app.world().resource::<QueuedSpriteItems>().as_slice()[0];
+    assert_eq!(
+        item.material.sampler,
+        nara_asset::image::SamplerDescriptor::NEAREST_CLAMP
+    );
+    let quad = item.instance;
+    assert_eq!(quad.center * 64., Vec2::splat(2.5));
+    assert_eq!(
+        (quad.center - quad.x_axis + quad.y_axis) * 64.,
+        Vec2::new(0., 6.)
+    );
+}
+
+#[test]
+fn resident_fallback_precedes_missing_primary_page_and_returns_on_reload() {
+    use nara_render_data::FontAtlas2d;
+    let mut app = sprite_app();
+    let w = app.world_mut().unwrap();
+    w.spawn(camera());
+    let (a, img) = FontAtlas2d::bitmap_ascii().unwrap();
+    let (b, bimg) = FontAtlas2d::bitmap_ascii().unwrap();
+    let (primary, fallback) = (a.image, b.image);
+    let [ha, hb] = std::array::from_fn(|_| nara_asset::allocate_anonymous_handle().unwrap());
+    w.resource_mut::<Assets<FontAtlas2d>>().insert(ha, a);
+    w.resource_mut::<Assets<FontAtlas2d>>().insert(hb, b);
+    w.resource_mut::<Assets<ImageAsset>>()
+        .insert(fallback, bimg);
+    w.spawn(Text2d {
+        font: Some(ha),
+        fallback_fonts: vec![hb],
+        ..Text2d::new("A")
+    });
+    for image in [fallback, primary] {
+        if image == primary {
+            app.world_mut()
+                .unwrap()
+                .resource_mut::<Assets<ImageAsset>>()
+                .insert(primary, img.clone());
+        }
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let sprites = app.world().resource::<ExtractedSprites>();
+        assert_eq!(
+            sprites.as_slice()[0].material.texture,
+            Some(nara_asset::TextureRef::handle(image))
+        );
+        assert_eq!(
+            app.world()
+                .resource::<SpriteRenderStats>()
+                .text_layout
+                .cache_misses,
+            1
+        );
+    }
+}
+
+#[test]
+fn platform_critical_trims_layout_and_dynamic_pages_without_render_override() {
+    use nara_render_data::{FontAtlas2d, GlyphResidencyCache};
+    let mut app = sprite_app();
+    let w = app.world_mut().unwrap();
+    w.spawn(camera());
+    let (mut atlas, image) = FontAtlas2d::bitmap_ascii().unwrap();
+    atlas.dynamic = true;
+    let bytes = image.pixels().len() as u64;
+    w.insert_resource(GlyphResidencyCache::new(bytes * 2));
+    let handle = nara_asset::allocate_anonymous_handle().unwrap();
+    w.resource_mut::<Assets<ImageAsset>>()
+        .insert(atlas.image, image);
+    w.resource_mut::<Assets<FontAtlas2d>>()
+        .insert(handle, atlas);
+    let e = w
+        .spawn(Text2d {
+            font: Some(handle),
+            ..Text2d::new("A")
+        })
+        .id();
+    w.spawn(Text2d::new("B"));
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let w = app.world_mut().unwrap();
+    w.despawn(e);
+    w.insert_resource(nara_window::PlatformServiceState {
+        memory_pressure: nara_window::MemoryPressureLevel::Critical,
+        ..Default::default()
+    });
+    for _ in 0..3 {
+        app.update_with_delta(Duration::ZERO).unwrap();
+    }
+    assert_eq!(
+        app.world()
+            .resource::<GlyphResidencyCache>()
+            .metrics()
+            .evictions,
+        1
+    );
+    assert_eq!(
+        app.world()
+            .resource::<SpriteRenderStats>()
+            .text_layout
+            .cache_misses,
+        1
+    );
+}
+
+#[test]
+fn crisp_run_has_stable_integer_advance_across_viewports_and_anchors() {
+    use nara_render_data::Text2dAnchor;
+    for (width, x) in [(800, -0.5), (1920, -2.5), (801, -0.5)] {
+        for anchor in [Text2dAnchor::BaselineLeft, Text2dAnchor::Center] {
+            let mut app = sprite_app();
+            let w = app.world_mut().unwrap();
+            let mut view = camera();
+            view.viewport = ViewportRect::new(0, 0, width, 128);
+            w.spawn(view);
+            w.spawn((
+                Text2d {
+                    font_size: 8.,
+                    anchor,
+                    ..Text2d::new("AB")
+                },
+                Transform::from_xy(x, 0.),
+            ));
+            app.update_with_delta(Duration::ZERO).unwrap();
+            let items = app.world().resource::<QueuedSpriteItems>().as_slice();
+            let edge = |i: usize| {
+                let q = items[i].instance;
+                (q.center.x - q.x_axis.x + 1.) * width as f32 * 0.5
+            };
+            assert!(
+                (edge(1) - edge(0) - 6.).abs() < 0.001,
+                "{width}: {}, {}",
+                edge(0),
+                edge(1)
+            );
+        }
+    }
+}
+
+#[test]
+fn replacing_font_slot_invalidates_registered_page_even_without_image_change() {
+    use nara_render_data::{FontAtlas2d, GlyphRasterLane, GlyphResidencyCache};
+    let mut app = sprite_app();
+    let w = app.world_mut().unwrap();
+    w.spawn(camera());
+    let (atlas, image) = FontAtlas2d::bitmap_ascii().unwrap();
+    let bytes = image.pixels().len() as u64;
+    let handle = nara_asset::allocate_anonymous_handle().unwrap();
+    w.resource_mut::<Assets<ImageAsset>>()
+        .insert(atlas.image, image);
+    w.resource_mut::<Assets<FontAtlas2d>>()
+        .insert(handle, atlas.clone());
+    w.spawn(Text2d {
+        font: Some(handle),
+        ..Text2d::new("AA")
+    });
+    let cache = w.resource::<GlyphResidencyCache>().clone();
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let before = cache.metrics();
+    assert_eq!(before.resident_bytes, bytes);
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<Assets<FontAtlas2d>>()
+        .insert(handle, atlas.with_raster_lane(GlyphRasterLane::BitmapFont));
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let after = cache.metrics();
+    assert!(after.generation > before.generation);
+    assert_eq!(after.resident_bytes, bytes);
+    assert_eq!(after.lane(GlyphRasterLane::PixelCrisp).resident_bytes, 0);
+    assert_eq!(
+        after.lane(GlyphRasterLane::BitmapFont).resident_bytes,
+        bytes
+    );
 }

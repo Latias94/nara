@@ -147,6 +147,59 @@ impl BitmapFontMetrics {
     }
 }
 
+/// Borrowed page topology and normalized records for runtime atlas admission.
+pub struct BitmapAtlasInput<'a> {
+    pub pages: &'a [BmFontPage],
+    pub dimensions: [u16; 2],
+    pub nominal_size: u16,
+    pub line_height: u16,
+    pub baseline: u16,
+    pub packed: bool,
+    /// Alpha, red, green, blue, in descriptor order.
+    pub channels: [u8; 4],
+    pub glyphs: Box<dyn Iterator<Item = BitmapGlyphRecord> + 'a>,
+    pub kernings: &'a BTreeMap<(u32, u32), i16>,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct BitmapGlyphRecord {
+    pub scalar: Option<u32>,
+    pub page: u8,
+    pub mask: u8,
+    pub uv: [f32; 4],
+    pub bearing: [f32; 2],
+    pub extent: [u16; 2],
+    pub advance: i16,
+}
+impl<'a> From<&'a BitmapFontMetrics> for BitmapAtlasInput<'a> {
+    fn from(m: &'a BitmapFontMetrics) -> Self {
+        let records = m
+            .glyphs
+            .values()
+            .map(|g| (Some(g.id), g))
+            .chain(m.missing_glyph.iter().map(|g| (None, g)))
+            .map(|(scalar, g)| BitmapGlyphRecord {
+                scalar,
+                page: g.page,
+                mask: g.chnl,
+                uv: m.uv_rect(g),
+                bearing: m.glyph_bearing_y_up(g),
+                extent: [g.width, g.height],
+                advance: g.xadvance,
+            });
+        Self {
+            pages: &m.pages,
+            dimensions: [m.scale_w, m.scale_h],
+            nominal_size: m.nominal_size,
+            line_height: m.line_height,
+            baseline: m.baseline,
+            packed: m.packed,
+            channels: m.channels.map(|c| c as u8),
+            glyphs: Box::new(records),
+            kernings: &m.kernings,
+        }
+    }
+}
+
 struct Header<'a> {
     face: &'a str,
     size: i16,

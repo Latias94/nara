@@ -35,7 +35,14 @@ pub(super) struct SpriteViews<'w, 's> {
     scene: Option<Res<'w, super::scene::ExtractedScene2d>>,
 }
 
+#[derive(Clone, Copy)]
+struct CrispOrigin {
+    entity: Entity,
+    first_corner: Vec2,
+    snapped_px: Vec2,
+}
 struct SpriteView {
+    crisp: std::cell::Cell<Option<CrispOrigin>>,
     index: usize,
     view: ExtractedView,
     mapping: ViewMapping2d,
@@ -52,6 +59,7 @@ impl SpriteView {
             return None;
         }
         Some(Self {
+            crisp: Default::default(),
             index,
             view: *view,
             mapping,
@@ -172,6 +180,9 @@ fn queue_for_views(
         ) else {
             continue;
         };
+        if let super::ExtractedSpriteKind::Glyph(draw) = sprite.kind {
+            material.key.glyph = Some(draw);
+        }
         if let Some(surface) = extracted.surfaces.get(&sprite.entity) {
             material.normal_map = surface.normal_state(material.normal_map);
         }
@@ -307,7 +318,47 @@ fn queue_item(
     world_sort_y: f32,
 ) -> Option<QueuedSpriteItem> {
     let mapping = view.mapping;
-    let instance = project_sprite(mapping, sprite, placement, view.parallax);
+    let mut instance = project_sprite(mapping, sprite, placement, view.parallax);
+    if let super::ExtractedSpriteKind::Glyph(draw) = sprite.kind
+        && draw.crisp
+        && instance.x_axis.y == 0.
+        && instance.y_axis.x == 0.
+    {
+        // Glyphs from one entity are contiguous. Anchor the run at its first top-left
+        // corner. Differences between corners stay integral at supported pixel scales,
+        // even when a centered line starts half a pixel from the entity origin.
+        let viewport = view.view.viewport;
+        let half = Vec2::new(
+            viewport.physical_width as f32,
+            viewport.physical_height as f32,
+        ) * 0.5;
+        let offset = sprite.center_from_entity.unwrap_or_default();
+        let corner = offset - sprite.world_x_axis + sprite.world_y_axis;
+        let run = view
+            .crisp
+            .get()
+            .filter(|run| run.entity == sprite.entity)
+            .unwrap_or_else(|| {
+                let origin = placement.map_or(sprite.world_center - offset, |pose| pose.presented);
+                let first_px = mapping.world_to_clip(origin + corner) * half + half;
+                let run = CrispOrigin {
+                    entity: sprite.entity,
+                    first_corner: corner,
+                    snapped_px: first_px.round(),
+                };
+                view.crisp.set(Some(run));
+                run
+            });
+        let relative = mapping.world_vector_to_clip(corner - run.first_corner) * half;
+        // Non-integer scales keep their fractional advances.
+        let delta = if relative.abs_diff_eq(relative.round(), 0.001) {
+            relative.round()
+        } else {
+            relative
+        };
+        instance.center =
+            (run.snapped_px - half + delta) / half + instance.x_axis - instance.y_axis;
+    }
     if !clip_quad_may_intersect(&instance, Vec2::ZERO) {
         return None;
     }
@@ -651,6 +702,7 @@ impl SpriteBatches {
             scene.has_parallax(),
             |entity, mapping| scene.placement(entity, mapping),
         );
+        queued.snapshot = self.snapshot.clone();
         let mut batches = Self::default();
         finish_batches(&mut queued, &mut batches, &mut BatchUsage::default());
         batches

@@ -3,7 +3,8 @@ use std::{cmp::Reverse, sync::Arc};
 mod effects;
 mod text;
 use effects::{extract_particles, extract_trail};
-pub use text::{Text2dLayoutCache, Text2dLayoutStats};
+pub(crate) use text::GlyphFrame;
+pub use text::{GlyphDiagnostic, Text2dLayoutCache, Text2dLayoutStats};
 
 use crate::inclusive_query::InclusiveQuery;
 use crate::lighting::Unlit2d;
@@ -47,6 +48,8 @@ pub(crate) struct ExtractedSpriteScratch {
     pending: Vec<Entity>,
     tile_chunks: TileChunkCache,
     layouts: Text2dLayoutCache,
+    glyphs: text::GlyphRegistry,
+    pressure_cursor: u64,
 }
 
 #[derive(QueryData)]
@@ -220,6 +223,12 @@ pub(crate) struct SpriteAssets<'w> {
     server: Option<Res<'w, AssetServer>>,
     fonts: Option<Res<'w, Assets<FontAtlas2d>>>,
     bitmap: Option<Res<'w, BitmapFont>>,
+    residency: Res<'w, nara_render_data::GlyphResidencyCache>,
+    lifecycle: Option<Res<'w, nara_window::LifecycleStateMachine>>,
+    platform: Option<Res<'w, nara_window::PlatformServiceState>>,
+    ledger: Option<Res<'w, nara_asset::MemoryLedgerResource>>,
+    #[cfg(feature = "wgpu")]
+    pressure: Option<Res<'w, nara_render_core::gpu::RenderMemoryPressure>>,
     clock: Option<Res<'w, crate::tilemap::TileAnimationClock>>,
     tilesets: Option<Res<'w, Assets<TileSet>>>,
     states: Option<Res<'w, AssetStates>>,
@@ -257,9 +266,7 @@ pub(crate) fn extract_sprites(
         hierarchy: InclusiveQuery(hierarchy),
         orders,
     } = sources;
-    let capture_image = |handle| {
-        PreparedImageSnapshot::capture(handle, assets.images.as_deref()?, assets.states.as_deref()?)
-    };
+    let capture_image = |handle| assets.capture(handle);
     let capture_map = |scratch: &mut super::types::SpriteSnapshot,
                        slot: &nara_asset::AssetSlot<ImageAsset>| {
         scratch
@@ -282,11 +289,14 @@ pub(crate) fn extract_sprites(
     scratch.branches.clear();
     scratch.pending.clear();
 
+    let pressure = assets.pressure(&mut scratch.pressure_cursor);
+    scratch.glyphs.begin(&assets, pressure);
     if !needs_sprites(assets.views.as_deref(), assets.headless.is_some()) {
         publish(&mut extracted, &mut scratch.sprites);
         *stats = SpriteRenderStats::default();
         scratch.tile_chunks = TileChunkCache::default();
         scratch.layouts.clear();
+
         return Ok(());
     }
     // With only roots, entity index alone defines extraction order. Avoid building
@@ -421,27 +431,39 @@ pub(crate) fn extract_sprites(
                     &assets,
                     &mut scratch.stats.text_layout,
                 );
-                for glyph in &layout.glyphs {
-                    scratch.sprites.pin_image(glyph.image, capture_image);
-                    let mut sprite = Sprite::from_image(glyph.image, glyph.size);
-                    sprite.material.tint = text.color;
-                    sprite.material.sampler = glyph.sampler;
-                    sprite.layer = text.layer;
-                    sprite.sort_key = text.sort_key;
-                    sprite.texture_region = Some(glyph.region);
-                    let Some(mut quad) = extract_sprite(
-                        entity,
-                        &sprite,
-                        glyph.center,
-                        style,
-                        scratch.sprites.len() as u64,
-                    ) else {
-                        continue;
-                    };
-                    quad.pickable = pickable;
-                    scratch.sprites.push(quad);
-                    scratch.stats.extracted_sprites =
-                        scratch.stats.extracted_sprites.saturating_add(1);
+                if let Err(error) = scratch.glyphs.prepare(
+                    entity,
+                    text,
+                    font,
+                    layout,
+                    &assets,
+                    &mut scratch.sprites,
+                ) {
+                    scratch.stats.text_layout.skipped_texts += 1;
+                    scratch.stats.text_layout.last_error = Some(error);
+                } else {
+                    for (glyph, &draw) in layout.glyphs.iter().zip(&scratch.glyphs.draws) {
+                        let mut sprite = Sprite::from_image(glyph.image, glyph.size);
+                        sprite.material.tint = text.color;
+                        sprite.material.sampler = glyph.sampler;
+                        sprite.layer = text.layer;
+                        sprite.sort_key = text.sort_key;
+                        sprite.texture_region = Some(glyph.region);
+                        let Some(mut quad) = extract_sprite(
+                            entity,
+                            &sprite,
+                            glyph.center,
+                            style,
+                            scratch.sprites.len() as u64,
+                        ) else {
+                            continue;
+                        };
+                        quad.kind = ExtractedSpriteKind::Glyph(draw);
+                        quad.pickable = pickable;
+                        scratch.sprites.push(quad);
+                        scratch.stats.extracted_sprites =
+                            scratch.stats.extracted_sprites.saturating_add(1);
+                    }
                 }
             }
         }
@@ -573,6 +595,8 @@ pub(crate) fn extract_sprites(
             .get(entity)
             .is_ok_and(|source| source.text.is_some())
     });
+    scratch.layouts.apply_memory_pressure(pressure);
+
     scratch.tile_chunks.retain(|entity, instance, revision| {
         sources.get(entity).is_ok_and(|source| {
             source.tilemap.is_some_and(|map| {
