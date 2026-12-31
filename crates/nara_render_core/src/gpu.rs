@@ -99,7 +99,8 @@ pub use device::{
     SharedGpuErrorObserver, default_memory_hints_for_tier, device_capability_limits,
     recommended_budget_preset, resolve_device_limits, resolve_device_limits_for_contract,
     resolve_device_limits_from_parts, storage_access_supported,
-    supports_safe_multi_draw_indirect_count, validate_custom_pipeline,
+    supports_safe_multi_draw_indirect_count, texture_capabilities_from_features,
+    validate_custom_pipeline,
 };
 #[cfg(not(target_family = "wasm"))]
 pub use device::{GpuEnvConfig, NativeDeviceBundle, request_native_device_raw};

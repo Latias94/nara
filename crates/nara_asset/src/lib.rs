@@ -34,7 +34,7 @@ pub use nara_asset_core::{
     AssetResidencyEntry, AssetResidencyPolicy, AssetResidencyStats, AssetSlotRevision,
     AssetSourceKind, AssetSourcePath, AssetState, AssetStateError, AssetVersion, Assets,
     CUSTOM_TAG_BIT, CustomEntryKindError, Handle, ImportedProductId, LoadState, NpakEntryKind,
-    ProductCompression, allocate_anonymous_handle, classification::*, dependency,
+    ProductCompression, allocate_anonymous_handle, classification::*, dependency, texture::*,
 };
 #[cfg(feature = "runtime")]
 pub use nara_asset_core::{

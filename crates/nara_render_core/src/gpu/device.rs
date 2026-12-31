@@ -733,6 +733,12 @@ impl GpuContext {
         self.binding.capabilities
     }
 
+    /// Returns the texture compression capabilities actually enabled on this device.
+    #[must_use]
+    pub fn texture_capabilities(&self) -> nara_asset::TextureCapabilities {
+        texture_capabilities_from_features(self.device().features())
+    }
+
     /// Checks attachment and color resolve support on the opened device.
     #[must_use]
     pub fn supports_msaa_4x(&self, formats: &[wgpu::TextureFormat]) -> bool {
@@ -1473,5 +1479,17 @@ fn power_preference(force_fallback_adapter: bool) -> wgpu::PowerPreference {
         wgpu::PowerPreference::None
     } else {
         wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::HighPerformance)
+    }
+}
+
+/// Maps enabled `wgpu::Features` to GPU-free [`nara_asset::TextureCapabilities`].
+#[must_use]
+pub fn texture_capabilities_from_features(
+    features: wgpu::Features,
+) -> nara_asset::TextureCapabilities {
+    nara_asset::TextureCapabilities {
+        bc: features.contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
+        astc: features.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC),
+        etc2: features.contains(wgpu::Features::TEXTURE_COMPRESSION_ETC2),
     }
 }

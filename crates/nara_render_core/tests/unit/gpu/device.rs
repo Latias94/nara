@@ -1143,3 +1143,76 @@ fn compute_dimensions_shared_bytes_and_ray_limits_are_stage_local() {
     }]]);
     assert_eq!(check(&vertex_return, &limits), Err(V::VertexReturn));
 }
+
+#[test]
+fn texture_capabilities_follow_enabled_wgpu_features() {
+    use nara_asset::{TextureCapabilities, TexturePackage, select_compatible_package};
+    use wgpu::Features;
+
+    assert_eq!(
+        texture_capabilities_from_features(Features::empty()),
+        TextureCapabilities::default()
+    );
+    let mobile = texture_capabilities_from_features(
+        Features::TEXTURE_COMPRESSION_ASTC | Features::TEXTURE_COMPRESSION_ETC2,
+    );
+    assert_eq!(
+        mobile,
+        TextureCapabilities {
+            bc: false,
+            astc: true,
+            etc2: true,
+        }
+    );
+    let desktop = texture_capabilities_from_features(Features::TEXTURE_COMPRESSION_BC);
+    assert_eq!(
+        desktop,
+        TextureCapabilities {
+            bc: true,
+            astc: false,
+            etc2: false,
+        }
+    );
+
+    let candidates = [
+        TexturePackage {
+            required: TextureCapabilities {
+                bc: true,
+                astc: false,
+                etc2: false,
+            },
+            kind: nara_asset::TexturePackageKind::NpakArchive,
+            archive_digest: "11".repeat(32),
+            source: "desktop-bc",
+        },
+        TexturePackage {
+            required: TextureCapabilities {
+                bc: false,
+                astc: true,
+                etc2: false,
+            },
+            kind: nara_asset::TexturePackageKind::NpakArchive,
+            archive_digest: "22".repeat(32),
+            source: "mobile-astc",
+        },
+        TexturePackage {
+            required: TextureCapabilities::default(),
+            kind: nara_asset::TexturePackageKind::NpakArchive,
+            archive_digest: "33".repeat(32),
+            source: "fallback-rgba8",
+        },
+    ];
+    assert_eq!(
+        select_compatible_package(&candidates, desktop).map(|pkg| pkg.source),
+        Some("desktop-bc")
+    );
+    assert_eq!(
+        select_compatible_package(&candidates, mobile).map(|pkg| pkg.source),
+        Some("mobile-astc")
+    );
+    assert_eq!(
+        select_compatible_package(&candidates, TextureCapabilities::default())
+            .map(|pkg| pkg.source),
+        Some("fallback-rgba8")
+    );
+}
