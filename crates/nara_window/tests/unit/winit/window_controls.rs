@@ -3,6 +3,13 @@ use super::*;
 #[test]
 fn initial_attributes_apply_desktop_properties_and_physical_limits() {
     let defaults = window_attributes(&Window::default(), true);
+    #[cfg(any(target_os = "ios", target_os = "android", target_arch = "wasm32"))]
+    assert_eq!(defaults.inner_size, None);
+    #[cfg(not(any(target_os = "ios", target_os = "android", target_arch = "wasm32")))]
+    assert_eq!(
+        defaults.inner_size,
+        Some(PhysicalSize::new(1280, 720).into())
+    );
     assert!(defaults.decorations);
     assert!(defaults.resizable);
     assert!(!defaults.transparent);

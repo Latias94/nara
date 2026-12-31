@@ -539,6 +539,33 @@ mod drawable {
                 }
             }
         }
+        #[cfg(test)]
+        pub(super) fn probe(
+            surface: DesktopSurface,
+            gpu: &GpuContext,
+            view: wgpu::TextureView,
+            held: Arc<()>,
+        ) -> Self {
+            let present = Arc::new(AtomicBool::new(false));
+            let requested = present.clone();
+            Self {
+                view,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                mode: wgpu::PresentMode::Fifo,
+                permit: surface.probe_permit(gpu),
+                resume: Box::pin(async move {
+                    assert!(!requested.load(Ordering::Acquire));
+                    drop(held);
+                    Presented {
+                        surface,
+                        result: Ok(None),
+                        wait: 0,
+                    }
+                }),
+                present,
+            }
+        }
+
         pub fn finish(self, present: bool) -> Presented {
             drop(self.view);
             self.present.store(present, Ordering::Release);
@@ -758,10 +785,24 @@ impl DesktopPresentationDriver {
         let Some(worker) = &mut self.worker else {
             return Ok(());
         };
-        let Some(mut reply) = worker.flush_and_sync().map_err(desktop_error)? else {
+        let Some(reply) = worker.flush_and_sync().map_err(desktop_error)? else {
             return Ok(());
         };
-        let state = self.pending.take().expect("outstanding presentation");
+        self.finish_reply(world, handles, reply, true)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn finish_reply(
+        &mut self,
+        world: &mut World,
+        handles: &BackendWindowHandles,
+        mut reply: crate::pipelined::CompletedPipelinedFrame<SurfaceReplies>,
+        allow_present: bool,
+    ) -> Result<(), AppRunError> {
+        let state = self
+            .pending
+            .take()
+            .ok_or_else(|| desktop_error("missing pending presentation"))?;
         let mut wait = 0;
         let mut outcomes = Vec::new();
         self.renderer = Some(reply.renderer);
@@ -778,18 +819,60 @@ impl DesktopPresentationDriver {
             let mode = drawable.mode;
             let permit = drawable.permit;
             let done = finish_drawable(&reply.output, target, |present| {
-                drawable
-                    .finish(present && handles.is_surface_target_active(permit.surface().window))
+                drawable.finish(
+                    allow_present
+                        && present
+                        && handles.is_surface_target_active(permit.surface().window),
+                )
             });
             let id = done.surface.window;
             self.surfaces.entry(id).or_default().surface = Some(done.surface);
             wait += done.wait;
             outcomes.push((id, extent, (mode, permit, done.result)));
         }
+        if !allow_present && let Err(error) = reply.output {
+            return Err(desktop_error(error));
+        }
         if !self.finish_draw(world, handles, state, Some(reply.output), outcomes, wait)? {
             self.last_frame = None;
         }
         Ok(())
+    }
+
+    /// Join independently of World access. If the scope is closed, dropping the
+    /// unread reply discards its views, frames and surfaces before returning.
+    #[cfg(not(target_family = "wasm"))]
+    fn shutdown_worker(
+        &mut self,
+        runtime: &mut RuntimeInstance,
+        handles: &BackendWindowHandles,
+    ) -> Result<(), AppRunError> {
+        let reply = self
+            .worker
+            .take()
+            .map(|worker| worker.shutdown())
+            .transpose()
+            .map(Option::flatten);
+        let result = match reply {
+            Err(error) => Err(desktop_error(error)),
+            Ok(None) => Ok(()),
+            Ok(Some(reply)) if runtime.state() == RuntimeState::Stopped => {
+                reply.output.map(drop).map_err(desktop_error)
+            }
+            Ok(Some(reply)) => runtime
+                .with_driver_scope(|scope| {
+                    scope.with_world_mut(|world| self.finish_reply(world, handles, reply, false))
+                })
+                .map_err(desktop_error)
+                .and_then(|outcome| {
+                    outcome.output?;
+                    outcome.post_operation_fault.map_or(Ok(()), |fault| {
+                        Err(AppRunError::managed_runtime_fault(&fault))
+                    })
+                }),
+        };
+        self.pending = None;
+        result
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -2457,13 +2540,13 @@ impl WinitPresentationDriver for DesktopPresentationDriver {
         // Admission is already closed. Finish the original extraction while its World
         // is available, discarding every drawable even on a successful submission.
         let resume = runtime.resume_simulation_report().resume_serial;
-        let mut result = if runtime.state() == RuntimeState::Stopped {
+        let worker = self.shutdown_worker(runtime, handles);
+        let cleanup = if runtime.state() == RuntimeState::Stopped {
             Ok(())
         } else {
             runtime
                 .with_driver_scope(|scope| {
                     scope.with_world_mut(|world| {
-                        let flushed = self.flush_and_sync(world, handles);
                         if let Some(renderer) = self.renderer.as_mut() {
                             crate::sync_host_pressure(
                                 renderer,
@@ -2483,7 +2566,7 @@ impl WinitPresentationDriver for DesktopPresentationDriver {
                                 return self.recover_device(world, handles);
                             }
                         }
-                        flushed
+                        Ok(())
                     })
                 })
                 .map_err(desktop_error)
@@ -2494,10 +2577,10 @@ impl WinitPresentationDriver for DesktopPresentationDriver {
                     })
                 })
         };
-        // A faulted/closed scope may refuse the flush. Joining drops even an unread
-        // completion (including its borrowed surface frames) before the owner audit.
-        self.worker.take();
-        self.pending = None;
+        let mut result = match (worker, cleanup) {
+            (Err(first), Err(second)) => Err(AppRunError::runner_teardown(first, second)),
+            (worker, cleanup) => worker.and(cleanup),
+        };
         self.last_frame = None;
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         if let Some(receiver) = self.surface_retirement.take()
@@ -2535,24 +2618,17 @@ impl WinitPresentationDriver for DesktopPresentationDriver {
         _now: Instant,
     ) -> Result<bool, AppRunError> {
         #[cfg(not(target_family = "wasm"))]
-        if self.pending.is_some() {
-            runtime
-                .with_driver_scope(|scope| {
-                    scope.with_world_mut(|world| self.flush_and_sync(world, handles))
-                })
-                .map_err(desktop_error)?
-                .output?;
-        }
-        #[cfg(not(target_family = "wasm"))]
-        self.worker.take();
+        let worker = self.shutdown_worker(runtime, handles);
+        #[cfg(target_family = "wasm")]
+        let worker = Ok(());
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         let mut completion = match self.retirement_pending() {
-            Ok(true) => return Ok(false),
-            Ok(false) => Ok(()),
+            Ok(true) => return worker.map(|()| false),
+            Ok(false) => worker,
             Err(error) => Err(error),
         };
         #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-        let mut completion = Ok(());
+        let mut completion = worker;
         #[cfg(target_arch = "wasm32")]
         self.web.cancel_device_request();
         if let Some(renderer) = &mut self.renderer {

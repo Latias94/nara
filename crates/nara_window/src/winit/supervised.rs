@@ -8,7 +8,8 @@ use std::{
 
 use nara_app::{
     App, FixedTime, RealTime, RuntimeControl, RuntimeControlRequestResult, RuntimeControlStatus,
-    RuntimeControlTicket, RuntimeInstance, RuntimeState,
+    RuntimeControlTicket, RuntimeDriverScope, RuntimeInstance, RuntimeScopeError,
+    RuntimeScopeOutcome, RuntimeState,
 };
 use nara_dev_protocol::dev_channel::{DevChannelClient, TOPIC_BRIDGE, TOPIC_CONTROL};
 pub use nara_dev_protocol::dev_channel::{
@@ -24,6 +25,78 @@ use super::{
 mod bridge;
 use bridge::BridgeDispatch;
 pub use bridge::{LiveBoundary, LiveBridgePlugin, LiveSamplePhase};
+
+pub(super) struct BridgeState {
+    pub(super) phase: LiveSamplePhase,
+    control_gen: u64,
+    pub(super) control_ticket: Option<RuntimeControlTicket>,
+}
+
+impl Default for BridgeState {
+    fn default() -> Self {
+        Self {
+            phase: LiveSamplePhase::PreFixed,
+            control_gen: 0,
+            control_ticket: None,
+        }
+    }
+}
+
+impl super::WinitApp {
+    pub(super) fn bridge_fixed_tick(&self) -> u64 {
+        self.runtime
+            .world()
+            .get_resource::<nara_app::FixedTime>()
+            .map_or(0, nara_app::FixedTime::tick)
+    }
+
+    pub(super) fn sync_bridge_control(&mut self) {
+        if let Some(ticket) = self.bridge.control_ticket {
+            match self.runtime.control_status(ticket) {
+                Some(RuntimeControlStatus::Pending) => {}
+                Some(RuntimeControlStatus::Applied) => {
+                    self.bridge.control_gen += 1;
+                    self.bridge.control_ticket = None;
+                }
+                _ => self.bridge.control_ticket = None,
+            }
+        }
+    }
+}
+
+impl WinitSession {
+    fn bridge_phase(&self) -> LiveSamplePhase {
+        self.app
+            .as_ref()
+            .map_or(LiveSamplePhase::PreFixed, |app| app.bridge.phase)
+    }
+
+    fn bridge_control(&mut self) -> (u64, bool) {
+        let app = self.app.as_mut().expect("live session owns its Runtime");
+        app.sync_bridge_control();
+        (app.bridge.control_gen, app.bridge.control_ticket.is_some())
+    }
+
+    fn with_bridge_scope<R>(
+        &mut self,
+        operation: impl FnOnce(&mut RuntimeDriverScope<'_>) -> R,
+    ) -> Result<RuntimeScopeOutcome<R>, RuntimeScopeError> {
+        let app = self.app.as_mut().expect("live session owns its Runtime");
+        if app.shutdown.is_started() {
+            return Err(RuntimeScopeError::Unavailable {
+                state: app.runtime.state(),
+            });
+        }
+        app.runtime.with_driver_scope(operation)
+    }
+
+    fn bridge_world_changed(&mut self) {
+        self.app
+            .as_mut()
+            .expect("live session owns its Runtime")
+            .request_frame();
+    }
+}
 
 const FINAL_REPLY_TIMEOUT: Duration = Duration::from_secs(1);
 

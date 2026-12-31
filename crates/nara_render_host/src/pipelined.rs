@@ -89,10 +89,12 @@ impl<T: Send + 'static> SingleFlight<T> {
     }
 }
 impl<T> SingleFlight<T> {
-    fn join(&mut self) {
+    fn stop(&mut self) -> thread::Result<()> {
         self.sender.take();
-        if let Some(worker) = self.thread.take()
-            && let Err(payload) = worker.join()
+        self.thread.take().map_or(Ok(()), JoinHandle::join)
+    }
+    fn join(&mut self) {
+        if let Err(payload) = self.stop()
             && !thread::panicking()
         {
             std::panic::resume_unwind(payload);
@@ -154,6 +156,19 @@ impl<T: Send + 'static> PipelinedRenderWorker<T> {
     ) -> Result<Option<CompletedPipelinedFrame<T>>, WgpuRenderError> {
         Ok(self.slot.drain()?.map(Reply::unpack))
     }
+    /// One outstanding job and a one-slot reply channel guarantee that the
+    /// worker can exit before we receive its final reply. A panic during teardown
+    /// must not unwind past the owner's remaining surface releases.
+    #[cfg(feature = "winit")]
+    pub(crate) fn shutdown(
+        mut self,
+    ) -> Result<Option<CompletedPipelinedFrame<T>>, WgpuRenderError> {
+        self.slot
+            .stop()
+            .map_err(|_| WgpuRenderError::DeviceUnavailable)?;
+        self.flush_and_sync()
+    }
+
     pub(crate) fn submit_with_present(
         &mut self,
         renderer: Renderer,

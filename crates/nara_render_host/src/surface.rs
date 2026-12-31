@@ -409,6 +409,15 @@ impl DesktopSurface {
         self.lease.invalidate_presentation();
     }
 
+    #[cfg(all(test, feature = "winit", not(target_family = "wasm")))]
+    pub(crate) fn probe_permit(&self, gpu: &GpuContext) -> nara_window::PresentationPermit {
+        self.lease
+            .acquire_permit(self.lease.ready().unwrap().stamp, gpu.epoch().nonzero())
+            .unwrap()
+    }
+
+    /// The owned source inside the WGPU surface acknowledges physical release on
+    /// drop. Only verify the lease after that destructor has completed.
     pub fn release(self) -> Result<(), WindowTargetError> {
         let Self { handle, lease, .. } = self;
         drop(handle);

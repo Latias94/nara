@@ -79,6 +79,8 @@ impl WinitEventLoop {
             needs_drain: false,
             #[cfg(not(target_os = "ios"))]
             handoff_deadline: None,
+            #[cfg(not(target_os = "ios"))]
+            handoff_warnings: Vec::new(),
             next_wake_id: 1,
         }
     }
@@ -120,12 +122,11 @@ impl WinitEventLoop {
         let deadline = *self
             .handoff_deadline
             .get_or_insert_with(|| now.checked_add(budget).unwrap_or(now));
-        let mut drain = WinitHandoffDrain {
-            resumed: &mut self.resumed,
-            received_event: false,
+        let mut drain = WinitHandoffDrain::new(
+            &mut self.resumed,
+            &mut self.handoff_warnings,
             session_wake_id,
-            maintenance_wake: None,
-        };
+        );
         let status = self
             .event_loop
             .pump_app_events(Some(Duration::ZERO), &mut drain);
@@ -190,11 +191,29 @@ impl std::fmt::Debug for WinitEventLoop {
     target_os = "netbsd",
     target_os = "openbsd"
 ))]
-struct WinitHandoffDrain<'a> {
+pub(super) struct WinitHandoffDrain<'a> {
     resumed: &'a mut bool,
+    warnings: &'a mut Vec<Instant>,
     received_event: bool,
     session_wake_id: Option<SessionWakeId>,
     maintenance_wake: Option<SessionWakeId>,
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
+impl<'a> WinitHandoffDrain<'a> {
+    pub(super) fn new(
+        resumed: &'a mut bool,
+        warnings: &'a mut Vec<Instant>,
+        session_wake_id: Option<SessionWakeId>,
+    ) -> Self {
+        Self {
+            resumed,
+            warnings,
+            received_event: false,
+            session_wake_id,
+            maintenance_wake: None,
+        }
+    }
 }
 
 #[cfg(any(
@@ -210,6 +229,10 @@ struct WinitHandoffDrain<'a> {
 impl ApplicationHandler<WinitUserEvent> for WinitHandoffDrain<'_> {
     fn resumed(&mut self, _event_loop: &ActiveEventLoop) {
         *self.resumed = true;
+    }
+
+    fn memory_warning(&mut self, _event_loop: &ActiveEventLoop) {
+        self.warnings.push(Instant::now());
     }
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {

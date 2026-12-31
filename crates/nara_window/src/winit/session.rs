@@ -23,8 +23,6 @@ use winit::{event_loop::ControlFlow, platform::pump_events::PumpStatus};
 use super::EventLoopDirective;
 use crate::backend::WindowTargetPhase;
 
-#[cfg(all(feature = "supervised-play", any(unix, windows)))]
-use super::supervised;
 use super::{
     RUNTIME_CLOSE_POLL_INTERVAL, WinitApp, WinitControlFlow, WinitEventLoop, WinitMaintenanceWake,
     WinitRetiredSession, WinitRunProgress, WinitSession, WinitShutdownState,
@@ -101,44 +99,6 @@ impl WinitSession {
             .expect("live session owns its Runtime")
             .runtime
             .restore_fixed_timeline(snapshot)
-    }
-
-    #[cfg(all(feature = "supervised-play", any(unix, windows)))]
-    pub(super) fn bridge_phase(&self) -> supervised::LiveSamplePhase {
-        self.app
-            .as_ref()
-            .map_or(supervised::LiveSamplePhase::PreFixed, |app| {
-                app.bridge_phase
-            })
-    }
-
-    #[cfg(all(feature = "supervised-play", any(unix, windows)))]
-    pub(super) fn bridge_control(&mut self) -> (u64, bool) {
-        let app = self.app.as_mut().expect("live session owns its Runtime");
-        app.sync_bridge_control();
-        (app.bridge_control_gen, app.bridge_control_ticket.is_some())
-    }
-
-    #[cfg(all(feature = "supervised-play", any(unix, windows)))]
-    pub(super) fn with_bridge_scope<R>(
-        &mut self,
-        operation: impl FnOnce(&mut RuntimeDriverScope<'_>) -> R,
-    ) -> Result<RuntimeScopeOutcome<R>, RuntimeScopeError> {
-        let app = self.app.as_mut().expect("live session owns its Runtime");
-        if app.shutdown.is_started() {
-            return Err(RuntimeScopeError::Unavailable {
-                state: app.runtime.state(),
-            });
-        }
-        app.runtime.with_driver_scope(operation)
-    }
-
-    #[cfg(all(feature = "supervised-play", any(unix, windows)))]
-    pub(super) fn bridge_world_changed(&mut self) {
-        self.app
-            .as_mut()
-            .expect("live session owns its Runtime")
-            .request_frame();
     }
 
     #[must_use]
@@ -404,7 +364,10 @@ impl WinitSession {
                     app.record_primary_failure(AppRunError::runner(
                         "winit exited before controlled retirement",
                     ));
-                    app.begin_shutdown_transition(Instant::now());
+                }
+                // Some platforms can return an error without calling exiting.
+                if !app.cleanup_incomplete {
+                    app.finish_os_shutdown();
                 }
             }
             false
@@ -499,6 +462,11 @@ impl WinitSession {
                 return false;
             }
             let timeout = app.prepare_native_pump(event_loop.resumed, first_native_pump, max_wait);
+            if let Err(error) = app.replay_memory_warnings(&mut event_loop.handoff_warnings) {
+                app.record_primary_failure(error);
+                app.begin_shutdown_transition(Instant::now());
+                return false;
+            }
             let status = event_loop.pump(timeout, app);
             if !app.boundary_serviced {
                 let now = Instant::now();
@@ -587,6 +555,17 @@ impl Drop for WinitSession {
 }
 
 impl WinitApp {
+    #[cfg(not(target_os = "ios"))]
+    pub(super) fn replay_memory_warnings(
+        &mut self,
+        warnings: &mut Vec<Instant>,
+    ) -> Result<(), AppRunError> {
+        for at in warnings.drain(..) {
+            self.deliver_memory_warning(at)?;
+        }
+        Ok(())
+    }
+
     #[cfg(any(test, not(target_os = "ios")))]
     pub(super) fn prepare_native_pump(
         &mut self,

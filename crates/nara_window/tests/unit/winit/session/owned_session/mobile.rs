@@ -28,9 +28,26 @@ impl WinitPresentationDriver for WorkerDriver {
             handles.verify_suspended(),
             Err(WindowTargetError::SurfaceOwnerStillActive { .. })
         ));
-        assert!(handles.resume_surfaces().is_err());
         drop(self.worker.take().unwrap().join().unwrap());
         handles.verify_suspended().unwrap();
+        // Exercise the interval after the release audit but before the OS callback returns.
+        let clone = handles.clone();
+        std::thread::spawn(move || {
+            let id = WindowId::PRIMARY;
+            clone.set_surface_available(id, true);
+            assert!(!clone.can_attach_surface(id));
+            assert!(clone.acquire_surface(id).is_err());
+            let mut second_runner =
+                crate::backend::NativeSurfaceAuthority::for_runner(clone.clone());
+            second_runner.suspend_surfaces(None);
+            assert_eq!(
+                second_runner.resume_surfaces(),
+                Err(WindowTargetError::SuspendedByAnotherRunner)
+            );
+            clone.verify_suspended().unwrap();
+        })
+        .join()
+        .unwrap();
         if self.fail {
             return Err(AppRunError::runner("suspend failed after worker drain"));
         }
@@ -160,12 +177,9 @@ fn ungraded_warnings_escalate_in_real_time_and_clear_in_arrival_order() {
                 .unwrap();
         }
         let now = Instant::now();
-        let send = |app: &mut App, seconds| {
-            crate::platform_services::native_memory_warning(
-                app.world_mut().unwrap(),
-                now + Duration::from_secs(seconds),
-            )
-            .unwrap()
+        let send = |app: &mut App, elapsed| {
+            crate::platform_services::native_memory_warning(app.world_mut().unwrap(), now + elapsed)
+                .unwrap()
         };
         let check = |app: &mut App, expected| {
             app.update_with_delta(Duration::ZERO).unwrap();
@@ -183,14 +197,21 @@ fn ungraded_warnings_escalate_in_real_time_and_clear_in_arrival_order() {
                 Some(expected)
             );
         };
-        send(&mut app, 0);
-        check(&mut app, Warning);
-        send(&mut app, 6);
-        send(&mut app, 7);
-        check(&mut app, Critical);
-        crate::push_memory_warning(app.world_mut().unwrap(), Normal).unwrap();
-        send(&mut app, 8);
-        check(&mut app, Warning);
+        let pulse = |app: &mut App, elapsed, expected| {
+            send(app, elapsed);
+            check(app, expected);
+        };
+        let seconds = Duration::from_secs;
+        pulse(&mut app, Duration::ZERO, Warning);
+        pulse(&mut app, seconds(5), Critical);
+        pulse(&mut app, seconds(10), Critical);
+        pulse(&mut app, seconds(14), Critical);
+        for gap in [seconds(5) + Duration::from_nanos(1), seconds(6)] {
+            crate::push_memory_warning(app.world_mut().unwrap(), Normal).unwrap();
+            check(&mut app, Normal);
+            pulse(&mut app, Duration::ZERO, Warning);
+            pulse(&mut app, gap, Warning);
+        }
         use crate::PlatformLifecycleEvent::*;
         crate::push_platform_lifecycle_event(app.world_mut().unwrap(), EnteringBackground).unwrap();
         check(&mut app, Critical);
@@ -211,8 +232,13 @@ fn ungraded_warnings_escalate_in_real_time_and_clear_in_arrival_order() {
                 .cache_trims_since(cursor),
             (cursor + 2, Some(Normal), Critical)
         );
-        send(&mut app, 9);
-        check(&mut app, Warning);
+        pulse(&mut app, seconds(7), Warning);
+        crate::push_platform_lifecycle_event(app.world_mut().unwrap(), Suspended).unwrap();
+        check(&mut app, Critical);
+        pulse(&mut app, seconds(8), Critical);
+        crate::push_platform_lifecycle_event(app.world_mut().unwrap(), Resumed).unwrap();
+        check(&mut app, Normal);
+        pulse(&mut app, seconds(9), Warning);
         crate::push_memory_warning(app.world_mut().unwrap(), Normal).unwrap();
         check(&mut app, Normal);
     }

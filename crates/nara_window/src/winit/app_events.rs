@@ -74,7 +74,7 @@ impl WinitApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if resumed {
-            self.backend_windows
+            self.surface_authority
                 .resume_surfaces()
                 .map_err(window_target_registration_error)?;
         }
@@ -162,7 +162,7 @@ impl WinitApp {
         if !self.native_resumed && self.backend_windows.verify_suspended().is_ok() {
             return Ok(());
         }
-        self.backend_windows
+        self.surface_authority
             .suspend_surfaces(self.runtime.world().get_resource());
         let input = self.update_suspended_input();
         self.native_resumed = false;
@@ -219,13 +219,7 @@ impl WinitApp {
             } else {
                 (None, fullscreen)
             };
-            let attributes = attributes
-                .with_inner_size(PhysicalSize::new(
-                    window.resolution.physical_width,
-                    window.resolution.physical_height,
-                ))
-                .with_fullscreen(initial);
-            (attributes, deferred)
+            (attributes.with_fullscreen(initial), deferred)
         };
         #[cfg(target_arch = "wasm32")]
         let (attributes, deferred_fullscreen) = (
@@ -246,14 +240,6 @@ impl WinitApp {
             .insert(platform_window.id(), window_id);
         self.platform_windows
             .insert(window_id, platform_window.clone());
-        self.backend_windows
-            .insert_with_resolution(
-                window_id,
-                WindowHandleProvider::new(platform_window.clone()),
-                window.resolution,
-            )
-            .map_err(window_target_registration_error)?;
-        self.owned_window_ids.insert(window_id);
         self.window_controls = Some(NativeWindowControls::new(
             window,
             entity,
@@ -261,6 +247,23 @@ impl WinitApp {
             platform_window.scale_factor(),
         ));
         let resize_sync = WindowResizeSync::new(window);
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        let initial_resolution = window.resolution;
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        let initial_resolution = {
+            let size = platform_window.outer_size();
+            let resolution = WindowResolution::new(size.width, size.height)
+                .with_scale_factor(platform_window.scale_factor());
+            self.mobile_geometry(window_id, resolution, None)
+        };
+        self.backend_windows
+            .insert_with_resolution(
+                window_id,
+                WindowHandleProvider::new(platform_window.clone()),
+                initial_resolution,
+            )
+            .map_err(window_target_registration_error)?;
+        self.owned_window_ids.insert(window_id);
         self.with_driver_scope(|scope| {
             scope.with_world_mut(|world| world.insert_resource(resize_sync));
             push_window_driver_event(scope, WindowEvent::Created { window_id })
@@ -276,6 +279,7 @@ impl WinitApp {
                 .get_non_send::<crate::accessibility::Host>()
             {
                 let weak = Arc::downgrade(&platform_window);
+                self.accessibility_windows.insert(window_id);
                 host.0.created(
                     window_id,
                     platform_window.as_ref(),
@@ -288,6 +292,9 @@ impl WinitApp {
                 host.0.resumed(window_id, self.native_resumed);
             }
             self.apply_focus_driver_event(window_id, platform_window.has_focus())?;
+            #[cfg(any(target_os = "ios", target_os = "android"))]
+            self.publish_resize_from(window_id, initial_resolution, None)?;
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
             self.handle_mapped_window_event(
                 window_id,
                 WinitWindowEvent::Resized(platform_window.inner_size()),
@@ -359,14 +366,6 @@ impl WinitApp {
                 })?;
             }
             WinitWindowEvent::Resized(size) => {
-                // UIKit resize callbacks may describe the entire view. Only inner_size
-                // has the safe-area contract used for rendering and pointer geometry.
-                #[cfg(target_os = "ios")]
-                let size = self
-                    .platform_windows
-                    .get(&window_id)
-                    .filter(|_| size.width != 0 && size.height != 0)
-                    .map_or(size, |window| window.inner_size());
                 self.handle_window_resize(window_id, size)?;
             }
             WinitWindowEvent::Moved(_) => self.refresh_monitors(window_id)?,
@@ -542,20 +541,25 @@ impl WinitApp {
         if let Some(padding) = requested {
             controls.padding = padding;
         }
-        #[cfg(target_os = "android")]
-        let content = self.platform_windows.get(&id).map(|window| {
-            use winit::platform::android::WindowExtAndroid;
-            let rect = window.content_rect();
-            [rect.left, rect.top, rect.right, rect.bottom]
-        });
-        #[cfg(target_os = "ios")]
-        let content = None;
-        let previous = self
-            .backend_windows
-            .surface_lifecycle(id)
-            .map(|s| s.resolution.safe_area_insets)
-            .unwrap_or_default();
-        super::safe_area::mobile_resolution(resolution, content, previous, controls.padding)
+        let system = &mut controls.last_system_safe_area;
+        if let Some(window) = self.platform_windows.get(&id) {
+            #[cfg(target_os = "android")]
+            {
+                use winit::platform::android::WindowExtAndroid;
+                let rect = window.content_rect();
+                system.android(resolution, [rect.left, rect.top, rect.right, rect.bottom]);
+            }
+            #[cfg(target_os = "ios")]
+            if let (Ok(outer), Ok(inner)) = (window.outer_position(), window.inner_position()) {
+                system.ios(
+                    resolution.physical_extent(),
+                    outer.into(),
+                    window.inner_size().into(),
+                    inner.into(),
+                );
+            }
+        }
+        system.apply(resolution, controls.padding)
     }
 
     pub(super) fn handle_window_resize(
@@ -567,6 +571,11 @@ impl WinitApp {
             .platform_windows
             .get(&window_id)
             .map_or(1.0, |window| window.scale_factor());
+        #[cfg(target_os = "ios")]
+        let size = self
+            .platform_windows
+            .get(&window_id)
+            .map_or(size, |window| window.outer_size());
         let resolution =
             WindowResolution::new(size.width, size.height).with_scale_factor(scale_factor);
         let world = self.runtime.world();
@@ -613,11 +622,23 @@ impl WinitApp {
         window_id: WindowId,
         resolution: WindowResolution,
     ) -> Result<(), AppRunError> {
+        let previous = self
+            .backend_windows
+            .surface_lifecycle(window_id)
+            .map(|state| state.resolution);
+        self.publish_resize_from(window_id, resolution, previous)
+    }
+
+    fn publish_resize_from(
+        &mut self,
+        window_id: WindowId,
+        resolution: WindowResolution,
+        previous: Option<WindowResolution>,
+    ) -> Result<(), AppRunError> {
         let logical_size = nara_core::Vec2::new(
             resolution.physical_width as f32 / resolution.scale_factor as f32,
             resolution.physical_height as f32 / resolution.scale_factor as f32,
         );
-        let previous = self.backend_windows.surface_lifecycle(window_id);
         self.with_driver_scope(|scope| {
             push_window_driver_event(
                 scope,
@@ -628,9 +649,7 @@ impl WinitApp {
             )
         })?;
         #[cfg(not(target_arch = "wasm32"))]
-        if !resolution.is_zero_sized()
-            && previous.is_some_and(|state| state.resolution.is_zero_sized())
-        {
+        if !resolution.is_zero_sized() && previous.is_some_and(|size| size.is_zero_sized()) {
             self.with_driver_scope(|scope| {
                 push_window_driver_event(
                     scope,
@@ -642,7 +661,7 @@ impl WinitApp {
             })?;
         }
         self.sync_surface_input()?;
-        if previous.is_none_or(|state| state.resolution != resolution) {
+        if previous != Some(resolution) {
             self.submit_input(
                 window_id,
                 InputEdgeKind::Window(InputWindowEvent::Resized { logical_size }),
@@ -795,6 +814,18 @@ impl WinitApp {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn deliver_memory_warning(&mut self, at: Instant) -> Result<(), AppRunError> {
+        if self.is_healthy_live() {
+            self.with_driver_scope(|scope| {
+                scope.with_world_mut(|world| {
+                    crate::platform_services::native_memory_warning(world, at)
+                })
+            })?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn fail(&mut self, event_loop: &ActiveEventLoop, error: AppRunError) {
         self.record_primary_failure(error);
         self.begin_shutdown(event_loop);
@@ -839,13 +870,7 @@ impl ApplicationHandler<WinitUserEvent> for WinitApp {
     }
 
     fn memory_warning(&mut self, event_loop: &ActiveEventLoop) {
-        if self.is_healthy_live()
-            && let Err(error) = self.with_driver_scope(|scope| {
-                scope.with_world_mut(|world| {
-                    crate::platform_services::native_memory_warning(world, Instant::now())
-                })
-            })
-        {
+        if let Err(error) = self.deliver_memory_warning(Instant::now()) {
             self.fail(event_loop, error);
         }
     }
@@ -914,19 +939,19 @@ impl ApplicationHandler<WinitUserEvent> for WinitApp {
             && self.is_healthy_live()
             && let Some(id) = self.window_controls.as_ref().map(|controls| controls.id)
             && let Some(native) = self.platform_windows.get(&id)
-            && let Err(error) = self.handle_window_resize(id, native.inner_size())
+            && let Err(error) = self.handle_window_resize(id, native.outer_size())
         {
             self.fail(event_loop, error);
             return;
         }
-        let now = Instant::now();
-        let directive = self.service_boundary_transition(now);
-        if self.os_owned && self.retirement_drive_incomplete(now) {
-            self.cleanup_incomplete = true;
-            apply_event_loop_directive(event_loop, super::EventLoopDirective::Exit, true);
-            return;
-        }
+        let directive = self.about_to_wait_transition(Instant::now());
         apply_event_loop_directive(event_loop, directive, self.os_owned);
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        if self.os_owned {
+            self.finish_os_shutdown();
+        }
     }
 }
 

@@ -207,7 +207,7 @@ impl WindowSurfaceLease {
         revision: Option<u64>,
     ) -> Option<crate::PresentationPermit> {
         let mut registry = self.authority.lock();
-        if registry.suspended {
+        if registry.suspensions != 0 {
             return None;
         }
         let entry = registry.entries.get_mut(&self.window_id)?;
@@ -244,7 +244,7 @@ impl WindowSurfaceLease {
         stamp: WindowPresentationStamp,
     ) -> Option<PresentationReceipt> {
         let mut registry = self.authority.lock();
-        if registry.suspended {
+        if registry.suspensions != 0 {
             return None;
         }
         let entry = registry.entries.get_mut(&self.window_id)?;
@@ -396,6 +396,8 @@ pub enum WindowTargetError {
     SurfaceAlreadyActive { window_id: WindowId },
     #[error("surface retirement requires suspended admission")]
     AdmissionOpen,
+    #[error("another native runner owns surface suspension")]
+    SuspendedByAnotherRunner,
     #[error("window target {window_id:?} still has an active native surface owner")]
     SurfaceOwnerStillActive { window_id: WindowId },
     #[error("window target {window_id:?} surface binding is stale")]
@@ -583,7 +585,7 @@ impl BackendWindowEntry {
 
 #[derive(Default)]
 struct BackendWindowRegistry {
-    suspended: bool,
+    suspensions: usize,
     entries: BTreeMap<WindowId, BackendWindowEntry>,
     events: Vec<WindowEvent>,
 }
@@ -598,6 +600,72 @@ struct BackendWindowRegistry {
 #[derive(Clone, Default, Resource)]
 pub struct BackendWindowHandles {
     registry: Arc<Mutex<BackendWindowRegistry>>,
+}
+
+/// Move-only admission control for a native runner. Default constructs a fresh registry.
+/// Share only [Self::handles] with the World and presentation driver. Dropping the
+/// runner while suspended leaves admission closed.
+#[derive(Default)]
+pub struct NativeSurfaceAuthority {
+    handles: BackendWindowHandles,
+    owns_suspension: bool,
+}
+
+impl NativeSurfaceAuthority {
+    #[cfg(all(feature = "winit", not(target_arch = "wasm32")))]
+    pub(crate) fn for_runner(handles: BackendWindowHandles) -> Self {
+        Self {
+            handles,
+            owns_suspension: false,
+        }
+    }
+
+    pub fn handles(&self) -> &BackendWindowHandles {
+        &self.handles
+    }
+
+    /// Fence every target in this authority, including detached owners and windows
+    /// registered during suspension. Never hold the registry while waiting for a present.
+    pub fn suspend_surfaces(&mut self, lifecycle: Option<&crate::LifecycleStateMachine>) {
+        let operations = {
+            let mut registry = self.handles.lock();
+            if self.owns_suspension {
+                return;
+            }
+            // Independent runners cannot clear each other's fences, even if a
+            // caller installs another runner's registry in a new World.
+            registry.suspensions += 1;
+            self.owns_suspension = true;
+            registry
+                .entries
+                .values()
+                .map(|entry| entry.operations.clone())
+                .collect::<Vec<_>>()
+        };
+        let _guards: Vec<_> = operations.iter().map(|op| lock_operations(op)).collect();
+        for (&id, entry) in &mut self.handles.lock().entries {
+            if let Some(machine) = lifecycle {
+                machine.invalidate_native_surface(id, entry.incarnation);
+            }
+            entry.detach_binding();
+            entry.owner.invalidate();
+            entry.presented = None;
+        }
+    }
+
+    /// Preserve independent detach, occlusion and retirement decisions across a pause.
+    pub fn resume_surfaces(&mut self) -> Result<(), WindowTargetError> {
+        let mut registry = self.handles.lock();
+        if self.owns_suspension {
+            BackendWindowHandles::audit_suspension(&registry)?;
+            self.owns_suspension = false;
+            registry.suspensions -= 1;
+        }
+        if registry.suspensions != 0 {
+            return Err(WindowTargetError::SuspendedByAnotherRunner);
+        }
+        Ok(())
+    }
 }
 
 impl fmt::Debug for BackendWindowHandles {
@@ -662,7 +730,7 @@ impl BackendWindowHandles {
     #[must_use]
     pub fn is_surface_target_active(&self, window_id: WindowId) -> bool {
         let registry = self.lock();
-        !registry.suspended
+        registry.suspensions == 0
             && registry.entries.get(&window_id).is_some_and(|entry| {
                 entry.phase == WindowTargetPhase::Active
                     && entry.fault.is_none()
@@ -674,7 +742,7 @@ impl BackendWindowHandles {
     pub fn surface_lifecycle(&self, window_id: WindowId) -> Option<WindowSurfaceLifecycle> {
         let registry = self.lock();
         let mut current = registry.entries.get(&window_id)?.lifecycle(window_id);
-        if registry.suspended && current.state != WindowSurfaceState::Closing {
+        if registry.suspensions != 0 && current.state != WindowSurfaceState::Closing {
             current.state = WindowSurfaceState::SurfaceDetached;
         }
         Some(current)
@@ -682,7 +750,7 @@ impl BackendWindowHandles {
 
     pub fn can_attach_surface(&self, window_id: WindowId) -> bool {
         let registry = self.lock();
-        !registry.suspended
+        registry.suspensions == 0
             && registry.entries.get(&window_id).is_some_and(|entry| {
                 entry.phase == WindowTargetPhase::Active
                     && entry.native_available
@@ -874,29 +942,6 @@ impl BackendWindowHandles {
         std::mem::take(&mut self.lock().events)
     }
 
-    /// Fence every target in this authority, including detached owners and windows
-    /// registered during suspension. Never hold the registry while waiting for a present.
-    pub fn suspend_surfaces(&self, lifecycle: Option<&crate::LifecycleStateMachine>) {
-        let operations = {
-            let mut registry = self.lock();
-            registry.suspended = true;
-            registry
-                .entries
-                .values()
-                .map(|entry| entry.operations.clone())
-                .collect::<Vec<_>>()
-        };
-        let _guards: Vec<_> = operations.iter().map(|op| lock_operations(op)).collect();
-        for (&id, entry) in &mut self.lock().entries {
-            if let Some(machine) = lifecycle {
-                machine.invalidate_native_surface(id, entry.incarnation);
-            }
-            entry.detach_binding();
-            entry.owner.invalidate();
-            entry.presented = None;
-        }
-    }
-
     /// Verify physical release, not just logical detachment. A suspended registry
     /// cannot admit another owner between this check and the end of the callback.
     pub fn verify_suspended(&self) -> Result<(), WindowTargetError> {
@@ -904,23 +949,13 @@ impl BackendWindowHandles {
     }
 
     fn audit_suspension(registry: &BackendWindowRegistry) -> Result<(), WindowTargetError> {
-        if !registry.suspended {
+        if registry.suspensions == 0 {
             return Err(WindowTargetError::AdmissionOpen);
         }
         for (&window_id, entry) in &registry.entries {
             if entry.surface_owned {
                 return Err(WindowTargetError::SurfaceOwnerStillActive { window_id });
             }
-        }
-        Ok(())
-    }
-
-    /// Preserve independent detach, occlusion and retirement decisions across a pause.
-    pub fn resume_surfaces(&self) -> Result<(), WindowTargetError> {
-        let mut registry = self.lock();
-        if registry.suspended {
-            Self::audit_suspension(&registry)?;
-            registry.suspended = false;
         }
         Ok(())
     }
@@ -1023,7 +1058,7 @@ impl BackendWindowHandles {
         window_id: WindowId,
     ) -> Result<WindowSurfaceBinding, WindowTargetError> {
         let mut registry = self.lock();
-        if registry.suspended {
+        if registry.suspensions != 0 {
             return Err(WindowTargetError::SurfaceUnavailable { window_id });
         }
         let entry = registry

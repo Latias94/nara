@@ -43,7 +43,18 @@ mod safe_area;
 #[cfg(not(target_arch = "wasm32"))]
 mod session;
 mod shutdown;
-#[cfg(all(feature = "supervised-play", any(unix, windows)))]
+#[cfg(all(
+    feature = "supervised-play",
+    any(
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    )
+))]
 pub mod supervised;
 #[cfg(target_arch = "wasm32")]
 mod web;
@@ -80,14 +91,9 @@ use nara_app::{
 };
 #[cfg(all(test, not(target_arch = "wasm32")))]
 use nara_app::{
-    RuntimeControlRejection, RuntimeTimeContinuation, RuntimeTimeContinuationError,
-    RuntimeTimeContinuationRejection,
+    RuntimeControlRejection, RuntimeControlStatus, RuntimeControlTicket, RuntimeTimeContinuation,
+    RuntimeTimeContinuationError, RuntimeTimeContinuationRejection,
 };
-#[cfg(any(
-    all(feature = "supervised-play", any(unix, windows)),
-    all(test, not(target_arch = "wasm32"))
-))]
-use nara_app::{RuntimeControlStatus, RuntimeControlTicket};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 use nara_ecs::{Entity, Messages};
 use nara_input::{InputEdgeKind, InputWindowEvent, MouseButton};
@@ -243,6 +249,8 @@ pub struct WinitEventLoop {
     needs_drain: bool,
     #[cfg(not(target_os = "ios"))]
     handoff_deadline: Option<Instant>,
+    #[cfg(not(target_os = "ios"))]
+    handoff_warnings: Vec<Instant>,
     next_wake_id: u64,
 }
 
@@ -307,12 +315,11 @@ struct WinitApp {
     last_frame: Instant,
     frame_requested: bool,
     paused_frame_complete: bool,
-    #[cfg(all(feature = "supervised-play", any(unix, windows)))]
-    bridge_phase: supervised::LiveSamplePhase,
-    #[cfg(all(feature = "supervised-play", any(unix, windows)))]
-    bridge_control_gen: u64,
-    #[cfg(all(feature = "supervised-play", any(unix, windows)))]
-    bridge_control_ticket: Option<RuntimeControlTicket>,
+    #[cfg(all(
+        feature = "supervised-play",
+        not(any(target_os = "ios", target_os = "android", target_arch = "wasm32"))
+    ))]
+    bridge: supervised::BridgeState,
     initial_visibility: bool,
     window_controls: Option<NativeWindowControls>,
     #[cfg(target_arch = "wasm32")]
@@ -324,6 +331,8 @@ struct WinitApp {
     presentation_failure: Option<AppRunError>,
     runtime_close_failure: Option<AppRunError>,
     native_retirement_failure: Option<AppRunError>,
+    #[cfg(not(target_arch = "wasm32"))]
+    surface_authority: crate::backend::NativeSurfaceAuthority,
     backend_windows: BackendWindowHandles,
     shutdown: WinitShutdownState,
     control_flow: WinitControlFlow,
@@ -339,6 +348,9 @@ struct WinitApp {
     runtime_close_incomplete_observed: bool,
     #[cfg(not(target_arch = "wasm32"))]
     os_owned: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    retirement_grace: bool,
+    accessibility_windows: BTreeSet<WindowId>,
     native_resumed: bool,
     input_windows: HashMap<WindowId, input_events::WindowInput>,
     event_proxy: Option<EventLoopProxy<WinitUserEvent>>,
@@ -373,12 +385,11 @@ impl WinitApp {
             last_frame: Instant::now(),
             frame_requested: true,
             paused_frame_complete: false,
-            #[cfg(all(feature = "supervised-play", any(unix, windows)))]
-            bridge_phase: supervised::LiveSamplePhase::PreFixed,
-            #[cfg(all(feature = "supervised-play", any(unix, windows)))]
-            bridge_control_gen: 0,
-            #[cfg(all(feature = "supervised-play", any(unix, windows)))]
-            bridge_control_ticket: None,
+            #[cfg(all(
+                feature = "supervised-play",
+                not(any(target_os = "ios", target_os = "android", target_arch = "wasm32"))
+            ))]
+            bridge: supervised::BridgeState::default(),
             initial_visibility: true,
             window_controls: None,
             #[cfg(target_arch = "wasm32")]
@@ -390,6 +401,10 @@ impl WinitApp {
             presentation_failure: None,
             runtime_close_failure: None,
             native_retirement_failure: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            surface_authority: crate::backend::NativeSurfaceAuthority::for_runner(
+                backend_windows.clone(),
+            ),
             backend_windows,
             shutdown: WinitShutdownState::Running,
             control_flow,
@@ -405,6 +420,9 @@ impl WinitApp {
             runtime_close_incomplete_observed: false,
             #[cfg(not(target_arch = "wasm32"))]
             os_owned: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            retirement_grace: false,
+            accessibility_windows: BTreeSet::new(),
             native_resumed: false,
             input_windows: HashMap::new(),
             event_proxy: None,
@@ -474,21 +492,27 @@ impl WinitApp {
     fn run_frame_transition(&mut self, delta: Duration) -> EventLoopDirective {
         self.frame_requested = false;
         self.paused_frame_complete = false;
-        #[cfg(all(feature = "supervised-play", any(unix, windows)))]
+        #[cfg(all(
+            feature = "supervised-play",
+            not(any(target_os = "ios", target_os = "android", target_arch = "wasm32"))
+        ))]
         let before_tick = self.bridge_fixed_tick();
         if let Err(error) = self.sync_surface_input() {
             self.record_primary_failure(error);
             return self.begin_shutdown_transition(Instant::now());
         }
         let outcome = self.runtime.drive_elapsed(delta);
-        #[cfg(all(feature = "supervised-play", any(unix, windows)))]
+        #[cfg(all(
+            feature = "supervised-play",
+            not(any(target_os = "ios", target_os = "android", target_arch = "wasm32"))
+        ))]
         {
             self.sync_bridge_control();
             if outcome
                 .as_ref()
                 .is_ok_and(|outcome| outcome.frame().is_some())
             {
-                self.bridge_phase = if self.bridge_fixed_tick() != before_tick {
+                self.bridge.phase = if self.bridge_fixed_tick() != before_tick {
                     supervised::LiveSamplePhase::PostFixed
                 } else {
                     supervised::LiveSamplePhase::PreFixed
@@ -626,7 +650,10 @@ impl WinitApp {
         {
             machine.advance_clock(now);
         }
-        #[cfg(all(feature = "supervised-play", any(unix, windows)))]
+        #[cfg(all(
+            feature = "supervised-play",
+            not(any(target_os = "ios", target_os = "android", target_arch = "wasm32"))
+        ))]
         let before = self
             .owned_window_ids
             .iter()
@@ -644,7 +671,10 @@ impl WinitApp {
                 {
                     progress.include_recovery(machine, machine.clock_origin().unwrap_or(now));
                 }
-                #[cfg(all(feature = "supervised-play", any(unix, windows)))]
+                #[cfg(all(
+                    feature = "supervised-play",
+                    not(any(target_os = "ios", target_os = "android", target_arch = "wasm32"))
+                ))]
                 {
                     let mut presented = false;
                     let mut new_presentation = false;
@@ -654,11 +684,11 @@ impl WinitApp {
                         new_presentation |= current.is_some() && current != previous;
                     }
                     if new_presentation {
-                        self.bridge_phase = supervised::LiveSamplePhase::PostPresent;
+                        self.bridge.phase = supervised::LiveSamplePhase::PostPresent;
                     } else if !presented
-                        && self.bridge_phase == supervised::LiveSamplePhase::PostPresent
+                        && self.bridge.phase == supervised::LiveSamplePhase::PostPresent
                     {
-                        self.bridge_phase = supervised::LiveSamplePhase::PreFixed;
+                        self.bridge.phase = supervised::LiveSamplePhase::PreFixed;
                     }
                 }
                 self.presentation_next_wake = progress.next_wake;
@@ -726,38 +756,22 @@ impl WinitApp {
     }
 
     fn request_runtime_control(&mut self, control: RuntimeControl) -> RuntimeControlRequestResult {
-        #[cfg(all(feature = "supervised-play", any(unix, windows)))]
+        #[cfg(all(
+            feature = "supervised-play",
+            not(any(target_os = "ios", target_os = "android", target_arch = "wasm32"))
+        ))]
         self.sync_bridge_control();
         let result = self.runtime.request_control(control);
-        #[cfg(all(feature = "supervised-play", any(unix, windows)))]
+        #[cfg(all(
+            feature = "supervised-play",
+            not(any(target_os = "ios", target_os = "android", target_arch = "wasm32"))
+        ))]
         if let RuntimeControlRequestResult::Accepted(ticket) = result
             && control != RuntimeControl::RetryClose
         {
-            self.bridge_control_ticket = Some(ticket);
+            self.bridge.control_ticket = Some(ticket);
         }
         result
-    }
-
-    #[cfg(all(feature = "supervised-play", any(unix, windows)))]
-    fn bridge_fixed_tick(&self) -> u64 {
-        self.runtime
-            .world()
-            .get_resource::<nara_app::FixedTime>()
-            .map_or(0, nara_app::FixedTime::tick)
-    }
-
-    #[cfg(all(feature = "supervised-play", any(unix, windows)))]
-    fn sync_bridge_control(&mut self) {
-        if let Some(ticket) = self.bridge_control_ticket {
-            match self.runtime.control_status(ticket) {
-                Some(RuntimeControlStatus::Pending) => {}
-                Some(RuntimeControlStatus::Applied) => {
-                    self.bridge_control_gen += 1;
-                    self.bridge_control_ticket = None;
-                }
-                _ => self.bridge_control_ticket = None,
-            }
-        }
     }
 }
 

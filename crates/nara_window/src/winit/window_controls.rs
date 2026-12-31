@@ -31,6 +31,8 @@ pub(super) struct NativeWindowControls {
     pub(super) close_pending: bool,
     #[cfg(any(target_os = "android", target_os = "ios"))]
     pub(super) padding: crate::WindowSafeAreaInsets,
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub(super) last_system_safe_area: super::safe_area::SystemSafeArea,
     requested_mode: WindowMode,
     pending_mode: Option<ModeRequest>,
     properties: AppliedWindowProperties,
@@ -67,6 +69,8 @@ impl NativeWindowControls {
             close_pending: false,
             #[cfg(any(target_os = "android", target_os = "ios"))]
             padding: window.resolution.safe_area_insets,
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            last_system_safe_area: Default::default(),
             requested_mode: window.mode,
             pending_mode: deferred_fullscreen.map(ModeRequest::Startup),
             properties: AppliedWindowProperties::new(window, scale_factor),
@@ -576,6 +580,12 @@ pub(super) fn window_attributes(window: &Window, visible: bool) -> WindowAttribu
         .with_visible(visible)
         .with_active(visible);
     let limits = WindowSizeLimits::from(window);
+    // UIKit and Android own the native bounds. The web canvas supplies its own extent.
+    #[cfg(not(any(target_os = "ios", target_os = "android", target_arch = "wasm32")))]
+    {
+        attributes.inner_size =
+            Some(PhysicalSize::<u32>::from(window.resolution.physical_extent()).into());
+    }
     attributes.min_inner_size = limits.min.map(Into::into);
     attributes.max_inner_size = limits.max.map(Into::into);
     attributes

@@ -21,7 +21,12 @@ impl rwh::HasWindowHandle for NoopWindow {
 #[test]
 fn noop_suspension_drops_the_entire_cohort_and_recovers_the_device_and_pressure_floor() {
     let mut runtime = desktop_runtime(None, false);
-    let handles = runtime.world().resource::<BackendWindowHandles>().clone();
+    let mut authority = nara_window::backend::NativeSurfaceAuthority::default();
+    let handles = authority.handles().clone();
+    let shared = handles.clone();
+    runtime
+        .apply_command(move |world: &mut World| world.insert_resource(shared))
+        .unwrap();
     let mut driver = DesktopPresentationDriver::default();
     let now = Instant::now();
     let ids = [WindowId::PRIMARY, WindowId::new(42)];
@@ -86,7 +91,7 @@ fn noop_suspension_drops_the_entire_cohort_and_recovers_the_device_and_pressure_
         if cycle == 2 {
             machine.record(Event::DeviceLost { epoch }).unwrap();
         }
-        handles.suspend_surfaces(Some(machine));
+        authority.suspend_surfaces(Some(machine));
         assert!(handles.verify_suspended().is_err());
         machine.record(Event::ApplicationSuspended).unwrap();
         runtime.suspend_simulation().unwrap();
@@ -116,7 +121,7 @@ fn noop_suspension_drops_the_entire_cohort_and_recovers_the_device_and_pressure_
                 Phase::Backoff
             );
         }
-        handles.resume_surfaces().unwrap();
+        authority.resume_surfaces().unwrap();
         runtime.resume_simulation(Duration::from_secs(1)).unwrap();
         let machine = runtime.world().resource::<Lifecycle>();
         machine.record(Event::ApplicationResumed).unwrap();
@@ -181,11 +186,38 @@ fn noop_suspension_drops_the_entire_cohort_and_recovers_the_device_and_pressure_
     assert!(driver.retire(&mut runtime, &handles, &ids, now).unwrap());
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerCase {
+    Healthy,
+    StaleExtraction,
+    DeviceLost,
+    Panic,
+    Stopped,
+}
+
 #[test]
 fn suspend_reclaims_the_in_flight_renderer_and_clears_pending_frame_state() {
+    for case in [
+        WorkerCase::Healthy,
+        WorkerCase::StaleExtraction,
+        WorkerCase::DeviceLost,
+        WorkerCase::Panic,
+        WorkerCase::Stopped,
+    ] {
+        suspend_worker(case);
+    }
+}
+
+fn suspend_worker(case: WorkerCase) {
     let mut runtime = desktop_runtime(None, false);
-    let handles = runtime.world().resource::<BackendWindowHandles>().clone();
-    let mut renderer = test_renderer();
+    let mut authority = nara_window::backend::NativeSurfaceAuthority::default();
+    let handles = authority.handles().clone();
+    let shared = handles.clone();
+    runtime
+        .apply_command(move |world: &mut World| world.insert_resource(shared))
+        .unwrap();
+    let instance = noop_instance();
+    let mut renderer = Renderer::new(GpuContext::request(instance.clone(), None).unwrap());
     let window = Window::new("worker", WindowResolution::new(16, 16));
     let views = ExtractedViews::default();
     let mut builder = RenderFrameBuilder::new(
@@ -195,7 +227,25 @@ fn suspend_reclaims_the_in_flight_renderer_and_clears_pending_frame_state() {
     );
     builder.add_window(&window, true);
     let frame = builder.build().unwrap();
+    let target = frame
+        .packet(RenderTarget::Window(window.id))
+        .unwrap()
+        .target();
     let view = test_attachment(&renderer);
+    handles
+        .insert_with_resolution(
+            window.id,
+            WindowHandleProvider::new(Arc::new(NoopWindow(1))),
+            window.resolution,
+        )
+        .unwrap();
+    let surface = DesktopSurface::new(&instance, &handles, window.id).unwrap();
+    let stamp = handles.surface_lifecycle(window.id).unwrap().stamp;
+    let held = Arc::new(());
+    let probe = Arc::downgrade(&held);
+    // NOOP never yields swapchain textures. Use its real surface and render
+    // attachment with a discard-only continuation in the production reply.
+    let drawable = drawable::Drawable::probe(surface, renderer.context(), view.clone(), held);
     runtime
         .apply_command(|world: &mut World| {
             world.insert_resource(nara_render_settings::RenderThreadingConfig::new(
@@ -206,13 +256,31 @@ fn suspend_reclaims_the_in_flight_renderer_and_clears_pending_frame_state() {
     let job = renderer
         .extract_pipelined_frame(runtime.world(), &frame, &[(window.id, attachment(&view))])
         .unwrap();
+    if matches!(case, WorkerCase::StaleExtraction | WorkerCase::DeviceLost) {
+        renderer.cancel_extraction();
+        renderer = test_renderer();
+    }
+    if case == WorkerCase::DeviceLost {
+        // An error in the final reply must survive successful device retirement.
+        let machine = runtime.world().resource::<Lifecycle>();
+        let epoch = renderer.context().epoch().nonzero();
+        machine.record(Event::DeviceAvailable { epoch }).unwrap();
+        machine.record(Event::DeviceLost { epoch }).unwrap();
+        assert_eq!(machine.gpu().phase, Phase::WaitingForRetirement);
+    }
     let mut worker = crate::pipelined::PipelinedRenderWorker::new().unwrap();
-    let (done, completion) = std::sync::mpsc::channel();
+    // A sent reply alone does not prove that the render thread has exited.
+    thread_local! {
+        static THREAD_LIFETIME: std::cell::OnceCell<Arc<()>> = const { std::cell::OnceCell::new() };
+    }
+    let lifetime = Arc::new(());
+    let worker_alive = Arc::downgrade(&lifetime);
     assert!(
         worker
             .submit_with_present(renderer, job, move |_, _| {
-                done.send(()).unwrap();
-                vec![]
+                THREAD_LIFETIME.with(|slot| slot.set(lifetime).unwrap());
+                assert_ne!(case, WorkerCase::Panic, "injected worker failure");
+                vec![(target, target.extent(), drawable)]
             })
             .unwrap()
             .is_none()
@@ -222,7 +290,7 @@ fn suspend_reclaims_the_in_flight_renderer_and_clears_pending_frame_state() {
         pending: Some(DrawState {
             frame,
             index: 1,
-            eligible: Default::default(),
+            eligible: [(window.id, stamp)].into(),
             images: Default::default(),
             image_packets: Default::default(),
             configured: vec![],
@@ -234,15 +302,48 @@ fn suspend_reclaims_the_in_flight_renderer_and_clears_pending_frame_state() {
         ..Default::default()
     };
     assert_eq!(driver.in_flight_depth(), 1);
-    handles.suspend_surfaces(runtime.world().get_resource());
-    runtime.suspend_simulation().unwrap();
-    driver
-        .suspend(&mut runtime, &handles, Instant::now())
-        .unwrap();
-    completion.try_recv().unwrap();
+    authority.suspend_surfaces(runtime.world().get_resource());
+    if case == WorkerCase::Stopped {
+        runtime.request_control(nara_app::RuntimeControl::Stop);
+        for _ in 0..8 {
+            if runtime.state() == RuntimeState::Stopped {
+                break;
+            }
+            runtime.drive(Duration::ZERO).unwrap();
+        }
+        assert_eq!(runtime.state(), RuntimeState::Stopped);
+    } else {
+        runtime.suspend_simulation().unwrap();
+    }
+    let result = driver.suspend(&mut runtime, &handles, Instant::now());
+    assert_eq!(
+        result.is_err(),
+        matches!(
+            case,
+            WorkerCase::StaleExtraction | WorkerCase::DeviceLost | WorkerCase::Panic
+        ),
+        "{case:?}: {result:?}"
+    );
+    assert!(probe.upgrade().is_none());
+    handles.verify_suspended().unwrap();
+    assert!(driver.surfaces.values().all(|slot| slot.surface.is_none()));
+    assert!(worker_alive.upgrade().is_none());
     assert_eq!(driver.in_flight_depth(), 0);
     assert!(driver.worker_thread_id().is_none());
     assert!(driver.pending.is_none());
+    if case == WorkerCase::DeviceLost {
+        assert_eq!(
+            runtime.world().resource::<Lifecycle>().gpu().phase,
+            Phase::Backoff
+        );
+    }
+    if matches!(
+        case,
+        WorkerCase::Panic | WorkerCase::Stopped | WorkerCase::DeviceLost
+    ) {
+        assert!(driver.renderer.is_none());
+        return;
+    }
     assert_eq!(
         driver
             .renderer
@@ -251,5 +352,4 @@ fn suspend_reclaims_the_in_flight_renderer_and_clears_pending_frame_state() {
             .effective_memory_pressure(),
         Critical
     );
-    handles.verify_suspended().unwrap();
 }
