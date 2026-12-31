@@ -316,7 +316,8 @@ impl Ui {
         seat: InputSeatId,
     ) -> UiCausalSnapshot {
         let surfaces = self.surfaces.borrow();
-        if surfaces.is_empty() {
+        let game_surfaces = surfaces.iter().filter(|(_, s)| !s.is_internal_world_hud());
+        if game_surfaces.clone().next().is_none() {
             return UiCausalSnapshot::unavailable();
         }
         let mut s = UiCausalSnapshot {
@@ -325,7 +326,9 @@ impl Ui {
             ..Default::default()
         };
         if let Some(&(id, focus)) = self.causal.menus.get(&(window, seat))
-            && surfaces.contains_key(&id)
+            && surfaces
+                .get(&id)
+                .is_some_and(|s| !s.is_internal_world_hud())
         {
             s.surface_id = Some(id.raw());
             s.focus = focus;
@@ -334,7 +337,7 @@ impl Ui {
         let seat = SeatId(s.seat);
         let mut selected = None;
         let mut best = 0;
-        for (&id, surface) in surfaces.iter() {
+        for (&id, surface) in game_surfaces.clone() {
             let doc = &surface.document;
             let tree = doc.tree();
             let visible = surface.world.visible;
@@ -365,7 +368,7 @@ impl Ui {
             return s;
         };
         for (&key, entry) in
-            std::iter::once((&id, surface)).chain(surfaces.iter().filter(|(key, entry)| {
+            std::iter::once((&id, surface)).chain(game_surfaces.filter(|(key, entry)| {
                 **key != id
                     && !filter.is_some_and(|w| entry.presented.is_some_and(|p| p.window != w))
             }))
@@ -467,12 +470,15 @@ impl Ui {
             }
             decision
         } else if s.focus.trapped
-            && let Some((other, node)) = surfaces.values().find_map(|other| {
-                Some((
-                    other,
-                    other.document.tree().node_for_semantics_id(target_id)?,
-                ))
-            })
+            && let Some((other, node)) = surfaces
+                .values()
+                .filter(|s| !s.is_internal_world_hud())
+                .find_map(|other| {
+                    Some((
+                        other,
+                        other.document.tree().node_for_semantics_id(target_id)?,
+                    ))
+                })
         {
             let mut decision = other.document.decision(target_id, Some(node));
             decision.reason = UiWhyReason::ModalScope;
@@ -496,7 +502,12 @@ pub(crate) fn publish(ui: nara_ecs::NonSend<Ui>, mut state: nara_ecs::ResMut<UiC
     let mut version = DefaultHasher::new();
     ui.causal.revision.hash(&mut version);
     let seat = SeatId(ui.causal.snapshot.seat);
-    for (id, surface) in ui.surfaces.borrow().iter() {
+    for (id, surface) in ui
+        .surfaces
+        .borrow()
+        .iter()
+        .filter(|(_, s)| !s.is_internal_world_hud())
+    {
         let doc = &surface.document;
         let obs = &doc.inner.observation;
         (

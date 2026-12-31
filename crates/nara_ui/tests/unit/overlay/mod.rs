@@ -1946,3 +1946,60 @@ fn rotating_frame_bindings_preserves_static_validation() {
         assert_eq!(doc.frame_image("color.png"), Some(handle));
     }
 }
+
+#[test]
+fn captured_window_layout_tracks_source_dpi_and_insets_without_presenting() {
+    let mut world = World::new();
+    let mut resolution = WindowResolution::new(320, 160);
+    resolution.scale_factor = 2.;
+    resolution.safe_area_insets = WindowSafeAreaInsets::new(16., 12., 0., 0.).unwrap();
+    let id = WindowId::new(42);
+    let entity = world
+        .spawn(Window {
+            id,
+            resolution,
+            ..Default::default()
+        })
+        .id();
+    world.spawn(Window::default());
+    let mut views = ExtractedViews::default();
+    views.push(ExtractedView {
+        target: RenderTarget::Window(id),
+        ..view(Mat4::IDENTITY)
+    });
+    let image = RenderImagePacket::new(
+        RenderImage2d::allocate_handle().unwrap(),
+        Extent2d::new(320, 160).unwrap(),
+    )
+    .unwrap();
+    let packet = build_render_frame_packet_for_source(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        None,
+        [world.get::<Window>(entity).unwrap()],
+        &views,
+        None,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    let captured = packet.with_image_target(image).unwrap();
+    assert!(captured.presentation_window().is_none());
+    let mut overlay = FretOverlay::new(&Ui::default(), OverlayKind::Screen);
+    overlay.prepare(&world, &captured);
+    assert_eq!(overlay.layout_resolution(&captured), Some(resolution));
+    world
+        .get_mut::<Window>(entity)
+        .unwrap()
+        .resolution
+        .scale_factor = 1.5;
+    overlay.prepare(&world, &captured);
+    assert_eq!(
+        overlay.layout_resolution(&captured).unwrap().scale_factor,
+        1.5
+    );
+    assert_eq!(overlay.layout_resolution(&packet), Some(resolution));
+    world.despawn(entity);
+    overlay.prepare(&world, &captured);
+    assert_eq!(overlay.layout_resolution(&captured), None);
+}

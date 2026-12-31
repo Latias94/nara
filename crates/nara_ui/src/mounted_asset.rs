@@ -348,7 +348,7 @@ pub(crate) fn install(app: &mut App) -> Result<&mut App, PluginError> {
         CoreStage::Extract,
         patch_bundles
             .after(nara_render_core::view::RenderExtractSet::PublishSceneResources)
-            .before(crate::binding::UiBindingSet),
+            .before(crate::WorldHudSyncSet),
     )
 }
 

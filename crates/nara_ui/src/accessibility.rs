@@ -103,7 +103,8 @@ fn project(
         projection.generation = generation;
         let mut children = Vec::new();
         for (&id, surface) in surfaces.iter() {
-            if surface.world.visible
+            if !surface.is_internal_world_hud()
+                && surface.world.visible
                 && window_for(surface.mode, primary) == Some(window)
                 && let Some(scale) = surface.document.accessibility_scale()
             {
@@ -221,10 +222,11 @@ fn dispatch(
             continue;
         };
         let mut surfaces = ui.surfaces.borrow_mut();
-        let Some(surface) = surfaces
-            .get_mut(&id)
-            .filter(|s| s.world.visible && window_for(s.mode, primary) == Some(event.window))
-        else {
+        let Some(surface) = surfaces.get_mut(&id).filter(|s| {
+            !s.is_internal_world_hud()
+                && s.world.visible
+                && window_for(s.mode, primary) == Some(event.window)
+        }) else {
             continue;
         };
         let (action, data) = match event.action {
