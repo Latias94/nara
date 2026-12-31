@@ -351,6 +351,10 @@ pub(crate) struct TickScratch {
     sync_scratch: Option<Box<TickScratch>>,
     #[cfg(feature = "authoring")]
     preview_weights: Option<HashMap<usize, [(usize, f64); 3]>>,
+    #[cfg(feature = "authoring")]
+    preview_stack: Vec<(usize, f64)>,
+    #[cfg(feature = "authoring")]
+    preview_sources: Vec<f64>,
     entities: Vec<Entity>,
     nodes: Vec<NodeState>,
     parameters: Vec<Option<AnimParam>>,

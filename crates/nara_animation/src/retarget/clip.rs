@@ -307,7 +307,7 @@ fn encode_skeleton_and_rest(
         out.floats(joint.local_transform.to_cols_array());
         out.floats(joint.inverse_bind.to_cols_array());
         out.floats(bind.translation.to_array());
-        out.floats(bind.rotation.to_array());
+        out.quat(bind.rotation.to_array());
         out.floats(bind.scale.to_array());
     }
 }

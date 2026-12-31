@@ -32,6 +32,7 @@ pub(super) struct FrameScratch {
     slots: HashMap<SharedPaletteCacheKey, usize>,
     unique: Vec<(usize, CrowdLodTier)>,
     jobs: Vec<EvalJob>,
+    batch: Vec<Option<BatchClip<'static>>>,
     retained: Vec<(usize, StaggerHistoryMeta, usize)>,
     eviction: Vec<(u64, SharedPaletteCacheKey)>,
     inserts: Vec<(SharedPaletteCacheKey, CachedPaletteEntry)>,
@@ -101,6 +102,7 @@ impl SkinnedCrowdEvaluator {
             slots,
             unique,
             jobs,
+            batch,
             retained,
             eviction,
             inserts,
@@ -209,16 +211,11 @@ impl SkinnedCrowdEvaluator {
                 full,
             });
         }
-        evaluate_jobs(
-            &self.layout,
-            &self.fast_lane_template,
-            &mut self.workers,
-            &self.clips,
-            self.policy.scale_inheritance,
-            jobs,
-            &mut matrices,
-            parallel,
-        )?;
+        // Reborrow the empty slots for this frame. No clip references survive the call.
+        let mut views = std::mem::take(batch);
+        let result = self.evaluate_jobs(jobs, &mut matrices, parallel, &mut views);
+        *batch = recycle_batch(views);
+        result?;
 
         // Rank misses before copying palettes so even a cold batch only stages the cache budget.
         let limit = self.policy.max_shared_cache_entries;
@@ -309,106 +306,123 @@ struct BatchClip<'a> {
     binding: ClipBindingRef<'a>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn evaluate_jobs(
-    layout: &CompiledSkinLayout,
-    template: &SkeletalLodFastLane,
-    workers: &mut Vec<SkeletalLodFastLane>,
-    clips: &[RegisteredClip],
-    scale: ScaleInheritance,
-    jobs: &[EvalJob],
-    outputs: &mut [Mat4],
-    use_parallel: bool,
-) -> Result<(), CrowdEvalError> {
-    if jobs.is_empty() {
-        return Ok(());
-    }
-    let mut batch = HashMap::new();
-    for job in jobs {
-        let index = job.clip_index;
-        if !batch.contains_key(&index) {
-            batch.try_reserve(1).map_err(capacity)?;
-            let asset = &*clips
-                .get(index)
-                .ok_or(CrowdEvalError::MatrixCapacity)?
-                .asset;
-            let binding = layout.resolve_clip_binding(asset.joint_count()).ok_or(
-                CrowdEvalError::ClipBindingMismatch {
-                    clip_index: index,
-                    clip_joints: asset.joint_count(),
-                },
-            )?;
-            batch.insert(
-                index,
-                BatchClip {
+// In-place collection on the pinned toolchain reuses the allocation while changing
+// the element lifetime. Clearing first avoids rewriting every slot on release.
+fn recycle_batch(mut views: Vec<Option<BatchClip<'_>>>) -> Vec<Option<BatchClip<'static>>> {
+    views.clear();
+    views.into_iter().map(|_| None).collect()
+}
+
+impl SkinnedCrowdEvaluator {
+    fn evaluate_jobs<'a>(
+        &'a mut self,
+        jobs: &[EvalJob],
+        outputs: &mut [Mat4],
+        use_parallel: bool,
+        batch: &mut Vec<Option<BatchClip<'a>>>,
+    ) -> Result<(), CrowdEvalError> {
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        let layout = &self.layout;
+        let template = &self.fast_lane_template;
+        let workers = &mut self.workers;
+        let clips = &self.clips;
+        let scale = self.policy.scale_inheritance;
+        batch.try_reserve_exact(clips.len()).map_err(capacity)?;
+        batch.resize_with(clips.len(), || None);
+        for job in jobs {
+            let index = job.clip_index;
+            let slot = batch.get_mut(index).ok_or(CrowdEvalError::MatrixCapacity)?;
+            if slot.is_none() {
+                let asset = &*clips[index].asset;
+                let binding = layout.resolve_clip_binding(asset.joint_count()).ok_or(
+                    CrowdEvalError::ClipBindingMismatch {
+                        clip_index: index,
+                        clip_joints: asset.joint_count(),
+                    },
+                )?;
+                *slot = Some(BatchClip {
                     asset,
                     view: asset.view(),
                     binding,
-                },
-            );
-        }
-    }
-    let width = layout.palette_len();
-    let run = |worker: &mut SkeletalLodFastLane,
-               chunk: &[EvalJob],
-               base: usize,
-               out: &mut [Mat4]|
-     -> Result<(), CrowdEvalError> {
-        for &job in chunk {
-            let EvalJob {
-                slot,
-                clip_index: index,
-                seconds,
-                full,
-            } = job;
-            let clip = batch.get(&index).ok_or(CrowdEvalError::MatrixCapacity)?;
-            let start = (slot - base) * width;
-            worker.evaluate_view(
-                &clip.view,
-                clip.asset.sample_time(seconds)?,
-                clip.binding,
-                Affine3A::IDENTITY,
-                Affine3A::IDENTITY,
-                scale,
-                full,
-                &mut out[start..start + width],
-            )?;
-        }
-        Ok(())
-    };
-    // Jobs are ordered by output slot, with gaps for cache hits and stagger reuse.
-    // Split at slot boundaries so each worker writes directly to its final range.
-    let chunks = jobs.len().div_ceil(EVAL_CHUNK_SIZE);
-    #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-    if use_parallel && chunks >= 2 {
-        let pool = nara_app::tasks::compute_pool();
-        let count = chunks.min(pool.thread_num().max(1));
-        if workers.len() < count {
-            workers.resize_with(count, || template.clone());
-        }
-        let results: Vec<Result<(), CrowdEvalError>> = pool.scope(|scope| {
-            let mut rest = outputs;
-            let mut base = 0;
-            for (worker, chunk) in workers
-                .iter_mut()
-                .zip(jobs.chunks(jobs.len().div_ceil(count)))
-            {
-                let Some(last) = chunk.last() else { continue };
-                let end = last.slot + 1;
-                let (out, tail) = rest.split_at_mut((end - base) * width);
-                scope.spawn(async move { run(worker, chunk, base, out) });
-                rest = tail;
-                base = end;
+                });
             }
-        });
-        for result in results {
-            result?;
         }
-        return Ok(());
+        let width = layout.palette_len();
+        let run = |worker: &mut SkeletalLodFastLane,
+                   chunk: &[EvalJob],
+                   base: usize,
+                   out: &mut [Mat4]|
+         -> Result<(), CrowdEvalError> {
+            for &job in chunk {
+                let EvalJob {
+                    slot,
+                    clip_index: index,
+                    seconds,
+                    full,
+                } = job;
+                let clip = batch[index]
+                    .as_ref()
+                    .ok_or(CrowdEvalError::MatrixCapacity)?;
+                let start = (slot - base) * width;
+                worker.evaluate_view(
+                    &clip.view,
+                    clip.asset.sample_time(seconds)?,
+                    clip.binding,
+                    Affine3A::IDENTITY,
+                    Affine3A::IDENTITY,
+                    scale,
+                    full,
+                    &mut out[start..start + width],
+                )?;
+            }
+            Ok(())
+        };
+        // Jobs are ordered by output slot, with gaps for cache hits and stagger reuse.
+        // Split at slot boundaries so each worker writes directly to its final range.
+        let chunks = jobs.len().div_ceil(EVAL_CHUNK_SIZE);
+        #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+        if use_parallel && chunks >= 2 {
+            let pool = nara_app::tasks::compute_pool();
+            let count = chunks.min(pool.thread_num().max(1));
+            if workers.len() < count {
+                workers.resize_with(count, || template.clone());
+            }
+            let results: Vec<Result<(), CrowdEvalError>> = pool.scope(|scope| {
+                let mut rest = outputs;
+                let mut base = 0;
+                for (worker, chunk) in workers
+                    .iter_mut()
+                    .zip(jobs.chunks(jobs.len().div_ceil(count)))
+                {
+                    let Some(last) = chunk.last() else { continue };
+                    let end = last.slot + 1;
+                    let (out, tail) = rest.split_at_mut((end - base) * width);
+                    scope.spawn(async move { run(worker, chunk, base, out) });
+                    rest = tail;
+                    base = end;
+                }
+            });
+            for result in results {
+                result?;
+            }
+            return Ok(());
+        }
+        let _ = (chunks, use_parallel);
+        if workers.is_empty() {
+            workers.push(template.clone());
+        }
+        run(&mut workers[0], jobs, 0, outputs)
     }
-    let _ = (chunks, use_parallel);
-    if workers.is_empty() {
-        workers.push(template.clone());
-    }
-    run(&mut workers[0], jobs, 0, outputs)
+}
+
+#[test]
+fn recycling_clip_views_preserves_dense_storage() {
+    let mut batch = Vec::new();
+    batch.resize_with(64, || None);
+    let storage = batch.as_ptr();
+    let empty = recycle_batch(batch);
+    assert!(empty.is_empty());
+    assert_eq!(empty.as_ptr(), storage);
 }

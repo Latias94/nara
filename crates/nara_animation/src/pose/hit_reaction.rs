@@ -7,10 +7,42 @@ use afterpose::{
     },
 };
 use nara_app::VirtualTime;
+use nara_ecs::DetectChangesMut;
+
+pub(super) fn collect_socket_dependencies(world: &mut World, sockets: &mut BTreeSet<Entity>) {
+    let mut visited = nara_ecs::bevy_ecs::entity::EntityHashSet::default();
+    for (owner, reaction) in world.query::<(Entity, &HitReaction3d)>().iter(world) {
+        if !reaction.enabled || reaction.joints.len() > chain::MAX_NODES {
+            continue;
+        }
+        // A forest can have several roots. Walk each shared ancestor just once.
+        for joint in &reaction.joints {
+            let mut cursor = joint.resolve(world, owner);
+            while let Some(entity) = cursor {
+                if !visited.insert(entity) {
+                    break;
+                }
+                if socket::owns_pose(world, entity) {
+                    sockets.insert(entity);
+                }
+                cursor = world.get::<ChildOf>(entity).map(ChildOf::parent);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct HitScratch {
+    owners: Vec<Entity>,
+    resolution: ForestScratch,
+    pending: Vec<crate::HitImpulse3d>,
+    base_rots: Vec<Quat>,
+    writeback: Vec<(Entity, Quat, Quat)>,
+}
 
 /// Parent-before-child joints form a forest. Only roots may have unlisted
 /// ancestors: a relay between two listed joints cannot be represented by this rig.
-#[derive(PartialEq)]
+#[derive(Default, PartialEq)]
 struct Forest {
     joints: Vec<Entity>,
     parents: Vec<Option<u16>>,
@@ -20,8 +52,16 @@ struct Forest {
     ancestors: Vec<(Entity, Option<Entity>, bool)>,
 }
 
-impl Forest {
-    fn resolve(world: &World, owner: Entity, settings: &HitReaction3d) -> Option<Self> {
+#[derive(Default)]
+struct ForestScratch {
+    forest: Forest,
+    indices: EntityHashMap<usize>,
+    completed: EntityHashMap<Option<Entity>>,
+    visited: nara_ecs::bevy_ecs::entity::EntityHashSet,
+}
+
+impl ForestScratch {
+    fn resolve(&mut self, world: &World, owner: Entity, settings: &HitReaction3d) -> Option<()> {
         let count = settings.joints.len();
         if !settings.enabled
             || count == 0
@@ -30,8 +70,27 @@ impl Forest {
         {
             return None;
         }
-        let mut indices = EntityHashMap::with_capacity(count);
-        let mut joints = Vec::with_capacity(count);
+        let Self {
+            forest,
+            indices,
+            completed,
+            visited,
+        } = self;
+        let Forest {
+            joints,
+            parents,
+            direct,
+            frames,
+            ancestors,
+        } = forest;
+        indices.clear();
+        completed.clear();
+        visited.clear();
+        joints.clear();
+        parents.clear();
+        direct.clear();
+        frames.clear();
+        ancestors.clear();
         for j in &settings.joints {
             let e = j.resolve(world, owner)?;
             joint(world, e)?;
@@ -40,12 +99,6 @@ impl Forest {
             }
             joints.push(e);
         }
-        let mut parents = Vec::with_capacity(count);
-        let mut direct = Vec::with_capacity(count);
-        let mut frames = Vec::with_capacity(count);
-        let mut ancestors = Vec::new();
-        let mut completed = EntityHashMap::default();
-        let mut visited = nara_ecs::bevy_ecs::entity::EntityHashSet::default();
         for (i, &e) in joints.iter().enumerate() {
             let mut cursor = world.get::<ChildOf>(e).map(ChildOf::parent);
             direct.push(cursor);
@@ -86,15 +139,11 @@ impl Forest {
             }
             frames.push(frame);
         }
-        Some(Self {
-            joints,
-            parents,
-            frames,
-            direct,
-            ancestors,
-        })
+        Some(())
     }
+}
 
+impl Forest {
     fn parent_frame(&self, world: &World, index: usize) -> Affine3A {
         self.frames[index]
             .and_then(|e| world.get::<GlobalTransform>(e))
@@ -110,6 +159,7 @@ pub(super) struct HitReactionEntry {
     skeleton: Skeleton,
     ids: Vec<BoneId>,
     state: HitReactionState,
+    pose: Pose,
 }
 
 impl HitReactionEntry {
@@ -154,6 +204,7 @@ impl HitReactionEntry {
             config,
             roots,
             joint_indices,
+            pose: Pose::from_rest(&skeleton),
             skeleton,
             ids: remap.old_to_new.to_vec(),
             state,
@@ -162,50 +213,60 @@ impl HitReactionEntry {
 }
 
 pub(super) fn solve_all(world: &mut World) -> Result<(), BevyError> {
+    let mut work = std::mem::take(&mut world.resource_mut::<PoseState>().hit_work);
+    let result = solve(world, &mut work);
+    world.resource_mut::<PoseState>().hit_work = work;
+    result
+}
+
+fn solve(world: &mut World, work: &mut HitScratch) -> Result<(), BevyError> {
     let dt = world
         .get_resource::<VirtualTime>()
         .map_or(0.0, |t| t.delta.as_secs_f32())
         .max(0.0);
 
-    let owners: Vec<_> = query_including_disabled::<Entity, nara_ecs::With<HitReaction3d>>(world)
-        .iter(world)
-        .collect();
-
+    let HitScratch {
+        owners,
+        pending,
+        base_rots,
+        writeback,
+        resolution,
+    } = work;
+    owners.clear();
+    owners.extend(
+        query_including_disabled::<Entity, nara_ecs::With<HitReaction3d>>(world).iter(world),
+    );
     world.resource_scope(|world, mut pose_state: nara_ecs::Mut<PoseState>| {
         let pose_state = &mut *pose_state;
-        if let Some(component) = world.component_id::<HitReaction3d>()
-            && let Some(removed) = world.removed_components().get(component)
-        {
-            if pose_state.removed_hit_reaction.missed_messages(removed) != 0 {
-                pose_state.hit_reactions.clear();
-            }
-            for removal in pose_state.removed_hit_reaction.read(removed).cloned() {
-                pose_state.hit_reactions.remove(&Entity::from(removal));
-            }
+        if crate::drain_removed(world, &mut pose_state.removed_hit_reaction, |entity| {
+            pose_state.hit_reactions.remove(&entity);
+        }) {
+            pose_state.hit_reactions.clear();
         }
         pose_state.hit_reactions.retain(|&owner, _| {
             world.get::<Disabled>(owner).is_none() && world.get::<HitReaction3d>(owner).is_some()
         });
 
-        for owner in owners {
+        for &owner in owners.iter() {
             // An impulse belongs to this display tick, including invalid or disabled ticks.
             let mut component = world.get_mut::<HitReaction3d>(owner).unwrap();
-            let pending = if component.pending_impulses.is_empty() {
-                Vec::new()
-            } else {
-                std::mem::take(&mut component.pending_impulses)
-            };
+            pending.clear();
+            pending.append(&mut component.bypass_change_detection().pending_impulses);
             let component = world.get::<HitReaction3d>(owner).unwrap();
-            let Some(forest) = Forest::resolve(world, owner, component) else {
+            if resolution.resolve(world, owner, component).is_none() {
                 pose_state.hit_reactions.remove(&owner);
                 continue;
-            };
+            }
             if pose_state
                 .hit_reactions
                 .get(&owner)
-                .is_none_or(|entry| !entry.matches(&forest, component))
+                .is_none_or(|entry| !entry.matches(&resolution.forest, component))
             {
-                let Some(entry) = HitReactionEntry::build(world, forest, component) else {
+                let Some(entry) = HitReactionEntry::build(
+                    world,
+                    std::mem::take(&mut resolution.forest),
+                    component,
+                ) else {
                     pose_state.hit_reactions.remove(&owner);
                     continue;
                 };
@@ -218,9 +279,9 @@ pub(super) fn solve_all(world: &mut World) -> Result<(), BevyError> {
             }
 
             let root_parent = entry.forest.parent_frame(world, 0);
-            let mut pose = Pose::from_rest(&entry.skeleton);
+            let pose = &mut entry.pose;
             pose.set_root(root_parent);
-            let mut base_rots = Vec::with_capacity(resolved_joints.len());
+            base_rots.clear();
             for (idx, (&entity, &bone)) in resolved_joints.iter().zip(&entry.ids).enumerate() {
                 let local = *world.get::<Transform>(entity).unwrap();
                 base_rots.push(local.rotation);
@@ -240,13 +301,13 @@ pub(super) fn solve_all(world: &mut World) -> Result<(), BevyError> {
             pose.refresh_all(&entry.skeleton);
 
             let cfg = &entry.config;
-            for impulse in pending {
+            for impulse in pending.drain(..) {
                 if let Some(target_e) = impulse.bone.resolve(world, owner)
                     && let Some(&pos) = entry.joint_indices.get(&target_e)
                 {
                     apply_hit_impulse(
                         &entry.skeleton,
-                        &mut pose,
+                        pose,
                         cfg,
                         &mut entry.state,
                         HitImpulse {
@@ -257,17 +318,20 @@ pub(super) fn solve_all(world: &mut World) -> Result<(), BevyError> {
                 }
             }
 
-            if step_hit_reaction(&entry.skeleton, &mut pose, cfg, &mut entry.state, dt) {
+            if step_hit_reaction(&entry.skeleton, pose, cfg, &mut entry.state, dt) {
                 let mut changed = false;
-                let mut writeback = Vec::with_capacity(resolved_joints.len());
+                writeback.clear();
                 for (idx, ((&entity, &bone), base)) in resolved_joints
                     .iter()
                     .zip(&entry.ids)
-                    .zip(base_rots)
+                    .zip(base_rots.iter().copied())
                     .enumerate()
                 {
                     let mut solved = pose.local(bone).rotation.normalize();
-                    if idx > 0 && entry.forest.parents[idx].is_none() {
+                    if idx > 0
+                        && entry.forest.parents[idx].is_none()
+                        && socket::invertible(root_parent)
+                    {
                         let own_parent = entry.forest.parent_frame(world, idx);
                         let rp_rot =
                             socket::extract_rotation(root_parent).unwrap_or(Quat::IDENTITY);
@@ -278,8 +342,8 @@ pub(super) fn solve_all(world: &mut World) -> Result<(), BevyError> {
                         writeback.push((entity, base, solved));
                     }
                 }
-                let roots_to_propagate = entry.roots.clone();
-                for (entity, base, solved) in writeback {
+
+                for (entity, base, solved) in writeback.drain(..) {
                     pose_state.remember_rotation(entity, base, solved);
                     if base != solved {
                         set_rotation(world, entity, solved);
@@ -287,7 +351,11 @@ pub(super) fn solve_all(world: &mut World) -> Result<(), BevyError> {
                     }
                 }
                 if changed {
-                    nara_scene::spatial::propagate_dirty_entities(world, &roots_to_propagate)?;
+                    pose_state.secondary_motion_changed = true;
+                    nara_scene::spatial::propagate_dirty_entities(
+                        world,
+                        &pose_state.hit_reactions[&owner].roots,
+                    )?;
                 }
             }
         }

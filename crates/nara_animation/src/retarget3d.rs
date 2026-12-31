@@ -455,11 +455,10 @@ impl AnimationRetargetMap {
         };
 
         // Validate the compiled `afterpose::retarget::RetargetMap` up front at bind time.
-        let map = RetargetMap::build(&src_skeleton, &tgt_skeleton, &config)
+        RetargetMap::build(&src_skeleton, &tgt_skeleton, &config)
             .map_err(|_| AnimationRetargetError::InvalidRootBasis)?;
 
         Ok(BoundAnimationRetargetMap {
-            scratch: Arc::new(std::sync::Mutex::new(RetargetScratch::new(&map))),
             source_len: src_joints.len(),
             target_len: tgt_joints.len(),
             src_skeleton: Arc::new(src_skeleton),
@@ -478,7 +477,6 @@ impl AnimationRetargetMap {
 /// `afterpose::retarget`.
 #[derive(Clone, Debug)]
 pub struct BoundAnimationRetargetMap {
-    scratch: Arc<std::sync::Mutex<RetargetScratch>>,
     source_len: usize,
     target_len: usize,
     src_skeleton: Arc<AfterSkeleton>,
@@ -575,13 +573,7 @@ impl BoundAnimationRetargetMap {
         source: &AfterPose,
         target: &mut AfterPose,
     ) -> Result<(), AnimationRetargetError> {
-        let map = RetargetMap::build(&self.src_skeleton, &self.tgt_skeleton, &self.config)
-            .map_err(|_| AnimationRetargetError::InvalidRootBasis)?;
-        let mut scratch = self
-            .scratch
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.retarget_afterpose_with_map(&map, source, target, &mut scratch)
+        self.session()?.retarget_afterpose(source, target)
     }
 
     fn retarget_afterpose_with_map(
@@ -846,8 +838,8 @@ impl BoundBone {
 
         // Pull back desired model orientation through target parent matrix + target static relay,
         // matching afterpose::retarget::local_rotation's signed-scale basis pullback.
-        let tgt_parent_mat = tgt_parent_mat * Mat3::from(target_frame.affine.matrix3);
-        let tgt_parent_d = tgt_parent_mat.as_dmat3();
+        let tgt_relay_parent_mat = tgt_parent_mat * Mat3::from(target_frame.affine.matrix3);
+        let tgt_parent_d = tgt_relay_parent_mat.as_dmat3();
         if !tgt_parent_d.is_finite() || tgt_parent_d.determinant() == 0.0 {
             return None;
         }

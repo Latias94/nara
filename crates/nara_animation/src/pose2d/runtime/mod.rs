@@ -170,16 +170,10 @@ fn restore(world: &mut World) {
             cache.rotations.clear();
             world.resource_mut::<SpringBone2dState>().reset_all();
         }
-        if let Some(events) = world
-            .component_id::<Transform>()
-            .and_then(|id| world.removed_components().get(id))
-        {
-            if cache.removed.missed_messages(events) > 0 {
-                cache.rotations.clear();
-            }
-            for removed in cache.removed.read(events).cloned() {
-                cache.rotations.remove(&Entity::from(removed));
-            }
+        if crate::drain_removed(world, &mut cache.removed, |entity| {
+            cache.rotations.remove(&entity);
+        }) {
+            cache.rotations.clear();
         }
         for (entity, (base, output)) in cache.rotations.drain() {
             if let Some(mut local) = world.get_mut::<Transform>(entity)

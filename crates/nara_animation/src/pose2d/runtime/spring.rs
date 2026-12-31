@@ -52,28 +52,15 @@ impl SpringBone2dState {
         }
     }
     fn invalidate(&mut self, world: &World) {
-        if let Some(events) = world
-            .component_id::<SpringBone2d>()
-            .and_then(|id| world.removed_components().get(id))
-        {
-            if self.removed.missed_messages(events) > 0 {
-                self.reset_all();
-            }
-            for event in self.removed.read(events).cloned() {
-                self.histories.remove(&Entity::from(event));
-            }
+        if crate::drain_removed(world, &mut self.removed, |entity| {
+            self.histories.remove(&entity);
+        }) {
+            self.reset_all();
         }
-        if let Some(events) = world
-            .component_id::<Transform>()
-            .and_then(|id| world.removed_components().get(id))
-        {
-            if self.transforms.missed_messages(events) > 0 {
-                self.reset_all();
-            }
-            for event in self.transforms.read(events).cloned() {
-                let removed = Entity::from(event);
-                self.histories.retain(|_, h| !h.path.contains(&removed));
-            }
+        if crate::drain_removed(world, &mut self.transforms, |removed| {
+            self.histories.retain(|_, h| !h.path.contains(&removed));
+        }) {
+            self.reset_all();
         }
         self.histories.retain(|&e, _| {
             world.get::<Disabled>(e).is_none()
@@ -203,23 +190,42 @@ fn simulate(
     Some(())
 }
 
+#[derive(Default)]
+pub(super) struct SpringScratch {
+    path: Vec<Entity>,
+    order: Vec<(usize, (nara_scene_data::EntityOrderKey, Entity))>,
+    colliders: Vec<(Entity, Collider)>,
+    selected: Vec<Collider>,
+    indices: Vec<usize>,
+    angles: Vec<f32>,
+    chain: Chain,
+}
+
 pub(super) fn solve(
     world: &mut World,
     owners: &mut QueryState<(Entity, &SpringBone2d)>,
     shapes: &mut QueryState<(Entity, &SpringCollider2d)>,
-    mut angles: nara_ecs::Local<Vec<f32>>,
+    mut work: nara_ecs::Local<SpringScratch>,
 ) {
     let _fp = verim::fp_guard::DeterministicFpGuard::enter();
     world.resource_scope(|world, mut state: Mut<SpringBone2dState>| {
         state.invalidate(world);
-        let mut path = Vec::new();
-        let mut order = Vec::new();
+        let SpringScratch {
+            path,
+            order,
+            colliders,
+            selected,
+            indices,
+            angles,
+            chain,
+        } = &mut *work;
+        order.clear();
         for (owner, s) in owners.iter(world) {
             if !s.enabled {
                 continue;
             }
             if let Some(root) = s.joints.first().and_then(|j| j.resolve(world, owner))
-                && hierarchy_into(world, root, &mut path)
+                && hierarchy_into(world, root, path)
             {
                 order.push((path.len(), crate::animation_order(world, owner)));
             } else {
@@ -231,34 +237,47 @@ pub(super) fn solve(
         }
         order.sort_unstable();
         let dt = world.resource::<VirtualTime>().delta;
-        let mut colliders: Vec<_> = shapes
-            .iter(world)
-            .filter_map(|(e, &shape)| Some((e, Collider::new(world, e, shape)?)))
-            .collect();
+        colliders.clear();
+        colliders.extend(
+            shapes
+                .iter(world)
+                .filter_map(|(e, &shape)| Some((e, Collider::new(world, e, shape)?))),
+        );
         colliders.sort_unstable_by_key(|&(e, _)| crate::animation_order(world, e));
-        let mut selected = Vec::new();
-        for (_, (_, owner)) in order {
+        for &(_, (_, owner)) in order.iter() {
             let Some(s) = world.get::<SpringBone2d>(owner) else {
                 continue;
             };
-            let Some(chain) = Chain::resolve(world, owner, &s.joints, s.tip_length) else {
+            if chain
+                .resolve_into(world, owner, &s.joints, s.tip_length)
+                .is_none()
+            {
                 state.reset(owner);
                 continue;
             };
             selected.clear();
-            for &(entity, c) in &colliders {
-                if s.colliders.is_empty()
-                    || s.colliders
-                        .iter()
-                        .any(|r| r.resolve(world, owner) == Some(entity))
-                {
-                    selected.push(c);
+            if s.colliders.is_empty() {
+                selected.extend(colliders.iter().map(|&(_, c)| c));
+            } else {
+                indices.clear();
+                for reference in &s.colliders {
+                    if let Some(entity) = reference.resolve(world, owner)
+                        && let Ok(i) = colliders.binary_search_by_key(
+                            &crate::animation_order(world, entity),
+                            |&(e, _)| crate::animation_order(world, e),
+                        )
+                    {
+                        indices.push(i);
+                    }
                 }
+                indices.sort_unstable();
+                indices.dedup();
+                selected.extend(indices.iter().map(|&i| colliders[i].1));
             }
             let history = state.histories.entry(owner).or_default();
-            if simulate(world, s, &chain, history, dt, &selected, &mut angles).is_some() {
+            if simulate(world, s, chain, history, dt, selected, angles).is_some() {
                 world.resource_scope(|world, mut cache: Mut<PoseCache>| {
-                    cache.apply(world, &chain, &angles, 1.)
+                    cache.apply(world, chain, angles, 1.)
                 });
             } else {
                 state.reset(owner);

@@ -15,7 +15,7 @@ impl PendingStep {
                 intervals,
                 restore_on_stop,
             } = data
-                && let Some(target) = resolve_target(world, self.entity, target)
+                && let Some(target) = self.target(target)
             {
                 if let Some(start) = self.initial_activation {
                     let (start, active) = match start {
@@ -97,7 +97,7 @@ impl PendingStep {
             }
             (TimelineTrack::AudioCue { markers }, CrossingKind::Marker(index)) => {
                 let marker = markers[index].clone();
-                let target = resolve_target(world, entity, &marker.target);
+                let target = self.target(&marker.target);
                 TimelineOutput::AudioCue(TimelineAudioCueEvent {
                     entity,
                     timeline,
@@ -107,7 +107,7 @@ impl PendingStep {
             }
             (TimelineTrack::CameraCut { markers }, CrossingKind::Marker(index)) => {
                 let marker = markers[index].clone();
-                let camera = resolve_target(world, entity, &marker.camera);
+                let camera = self.target(&marker.camera);
                 TimelineOutput::CameraCut(TimelineCameraCutEvent {
                     entity,
                     timeline,
@@ -117,7 +117,7 @@ impl PendingStep {
                 })
             }
             (TimelineTrack::Activation { target, .. }, CrossingKind::Activation(active)) => {
-                if let Some(target) = resolve_target(world, entity, target) {
+                if let Some(target) = self.target(target) {
                     self.emit_activation(
                         world,
                         crossing.track,

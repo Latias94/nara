@@ -502,8 +502,48 @@ impl Pose {
             weight,
             mask,
             #[cfg(feature = "skeletal-3d")]
-            None,
+            SkeletalLayer::default(),
             fields,
         )
+    }
+}
+
+#[cfg(feature = "skeletal-3d")]
+#[test]
+fn skeletal_blending_clears_recycled_references_outside_additive_layers() {
+    use afterpose::Transform as Local;
+    let mut scratch = PoseScratch::default();
+    let rest = std::sync::Arc::<[Local]>::from([Local::IDENTITY]);
+    for additive in [true, false, true] {
+        let mut inputs = [1., 3.].map(|x| {
+            let mut pose = scratch.take();
+            let mut output = scratch.take_skeletal(rest.clone());
+            let mut local = Local::IDENTITY;
+            local.translation.x = x;
+            output.locals = vec![local];
+            output.scalars = vec![x];
+            output.ref_locals.clear();
+            output.ref_scalars.clear();
+            if additive {
+                output.ref_locals.push(local);
+                output.ref_scalars.push(x + 2.);
+            }
+            pose.skeletal = Some(output);
+            (0.5, pose)
+        });
+        let output = scratch.blend_skeletal(&mut inputs).unwrap().unwrap();
+        assert_eq!(output.locals[0].translation.x, 2.);
+        assert_eq!(output.scalars, [2.]);
+        if additive {
+            assert_eq!(output.ref_locals[0].translation.x, 2.);
+            assert_eq!(output.ref_scalars, [4.]);
+        } else {
+            assert!(output.ref_locals.is_empty());
+            assert!(output.ref_scalars.is_empty());
+        }
+        scratch.recycle_skeletal(output);
+        for (_, pose) in inputs {
+            scratch.recycle(pose);
+        }
     }
 }

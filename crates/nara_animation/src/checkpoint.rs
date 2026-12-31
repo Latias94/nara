@@ -165,3 +165,13 @@ thread_local! {
 #[cfg(test)]
 #[path = "../tests/unit/animation/checkpoint.rs"]
 mod tests;
+
+pub(crate) fn encode_property_error(out: &mut FixedBytes<'_>, err: &crate::PropertyAnimationError) {
+    if let crate::PropertyAnimationError::CompetingRotationTracks { entity } = err {
+        out.tag(1);
+        out.entity(*entity);
+    } else {
+        out.tag(0);
+        out.text(&err.to_string());
+    }
+}

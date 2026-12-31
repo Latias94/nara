@@ -63,7 +63,9 @@ impl nara_app::FixedCheckpoint for TimelinePlayer {
         out.f32(self.speed);
         out.tag(self.loop_mode as u8);
         out.flag(self.sampling);
-        out.flag(self.revision.is_some());
+        out.option(self.revision, |out, (handle, revision)| {
+            out.flag(handle == self.timeline && assets(w).slot_revision(handle) == revision);
+        });
         out.option(self.cursor, |o, c| {
             o.f64(c.time);
             o.flag(c.ping_forward);

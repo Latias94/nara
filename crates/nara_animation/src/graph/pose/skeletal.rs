@@ -29,6 +29,7 @@ impl PoseScratch {
             return Ok(None);
         };
         let count = first.locals.len();
+        let mut need_reference = !first.ref_locals.is_empty() || !first.ref_scalars.is_empty();
         let mut total = weight;
         let mut scalar_count = first.scalars.len();
         let mut single = true;
@@ -39,6 +40,7 @@ impl PoseScratch {
                     pose.locals.len()
                 )));
             }
+            need_reference |= !pose.ref_scalars.is_empty();
             single = false;
             total += w;
             scalar_count = scalar_count.max(pose.scalars.len());
@@ -75,6 +77,9 @@ impl PoseScratch {
         let error = |e: prepose::BlendError| AnimationGraphError::SkeletalSample(e.to_string());
         for (reference, out) in [(false, &mut output.locals), (true, &mut output.ref_locals)] {
             out.clear();
+            if reference && !need_reference {
+                continue;
+            }
             if count == 0 {
                 continue;
             }
@@ -115,6 +120,9 @@ impl PoseScratch {
             (true, &mut output.ref_scalars),
         ] {
             out.clear();
+            if reference && !need_reference {
+                continue;
+            }
             out.resize(scalar_count, 0.);
             for (w, pose) in layers() {
                 let src = if reference {

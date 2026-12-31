@@ -136,7 +136,7 @@ fn unique_match(mut matches: impl Iterator<Item = Entity>) -> Option<Entity> {
 
 #[derive(Default)]
 pub(super) struct SocketPoses {
-    owned: BTreeMap<Entity, SpatialAffineOverride>,
+    owned: BTreeMap<Entity, (SpatialAffineOverride, Tick)>,
 }
 
 impl SocketPoses {
@@ -166,17 +166,23 @@ impl SocketPoses {
 fn remove_owned_override(
     world: &mut World,
     entity: Entity,
-    mut owned: SpatialAffineOverride,
+    (mut owned, written_at): (SpatialAffineOverride, Tick),
 ) -> bool {
-    let Some(current) = world.get::<SpatialAffineOverride>(entity) else {
+    let Some(current) = world
+        .get_entity(entity)
+        .ok()
+        .and_then(|row| row.get_ref::<SpatialAffineOverride>())
+    else {
         return false;
     };
-    if current != &owned
+    if *current != owned
         && let Some(event) = world.get_resource::<nara_scene::WorldOriginRebaseEvent>()
     {
         owned.0.translation -= event.delta.as_dvec3();
+    } else if current.last_changed() != written_at {
+        return false;
     }
-    current == &owned
+    *current == owned
         && world
             .entity_mut(entity)
             .take::<SpatialAffineOverride>()
@@ -287,7 +293,13 @@ pub(super) fn sync_socket(
             world.entity_mut(entity).insert(exact);
             changed = true;
         }
-        state.socket_poses.owned.insert(entity, exact);
+        if let Some(written) = world.entity(entity).get_ref::<SpatialAffineOverride>() {
+            state
+                .socket_poses
+                .owned
+                .insert(entity, (exact, written.last_changed()));
+            world.increment_change_tick();
+        }
     } else {
         changed |= state.socket_poses.clear(world, entity);
     }

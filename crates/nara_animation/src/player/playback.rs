@@ -477,15 +477,34 @@ impl nara_app::FixedCheckpoint for super::AnimationPlayer {
         }
     }
     fn capture_related_restore(w: &World, owners: &[Entity]) -> nara_app::FixedComponentRestore {
+        let requests = crate::checkpoint::save_components::<super::AnimationRequest>(w, owners);
         let targets =
             crate::checkpoint::save_components::<crate::AnimationTargetEntities>(w, owners);
-        Box::new(move |world, phase, _| {
+        Box::new(move |world, phase, extra| {
+            // A source may have created its first fixed player after capture. Its
+            // hydration cache must disappear together with that generated player.
+            if phase == nara_app::FixedRestorePhase::Prune {
+                for &owner in extra {
+                    if let Ok(mut row) = world.get_entity_mut(owner)
+                        && !row.contains::<super::AnimationPlayer>()
+                    {
+                        row.remove::<super::AnimationRequest>();
+                    }
+                }
+            }
             targets(world, phase);
+            requests(world, phase);
             Ok(())
         })
     }
     fn encode(&self, w: &World, e: Entity, out: &mut nara_app::FixedBytes<'_>) {
         crate::checkpoint::encode_targets(w, e, out);
+        out.option(w.get::<super::AnimationRequest>(e), |out, request| {
+            out.option(request.applied_clip, |out, handle| {
+                crate::checkpoint::clip(w, handle, out);
+                out.flag(handle == self.clip());
+            });
+        });
         out.f32(self.speed);
         for b in [
             self.playing,
@@ -493,11 +512,19 @@ impl nara_app::FixedCheckpoint for super::AnimationPlayer {
             self.sampling,
             self.generated_by_source,
             self.following_source,
-            self.asset_revision.is_some(),
         ] {
             out.flag(b);
         }
-        out.option(self.error.as_ref(), |out, e| out.text(&e.to_string()));
+        out.option(self.asset_revision, |out, revision| {
+            out.flag(
+                w.get_resource::<Assets<PropertyAnimationClip>>()
+                    .is_some_and(|a| a.slot_revision(self.clip()) == revision),
+            );
+        });
+        out.option(
+            self.error.as_ref(),
+            crate::checkpoint::encode_property_error,
+        );
         let clip = |out: &mut nara_app::FixedBytes<'_>, s: &ClipState| {
             crate::checkpoint::clip(w, s.clip, out);
             out.duration(s.elapsed);

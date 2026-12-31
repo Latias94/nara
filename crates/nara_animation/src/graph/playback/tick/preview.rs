@@ -1,7 +1,7 @@
 use super::*;
 use crate::graph::{StateEditId, definition::Weight, preview::*};
 
-/// Same preparation and property commit as a game tick. Divert both event queues before
+/// Same preparation and property commit as a game tick. Divert all event queues before
 /// commit, retaining the evaluator's sub-tick crossing times without emitting any messages.
 pub(in crate::graph) fn preview_tick(
     world: &mut World,
@@ -48,6 +48,7 @@ pub(in crate::graph) fn preview_tick(
     }
     out.markers[states_start..].reverse();
     out.markers[start..].sort_by_key(|m| m.timestamp);
+    scratch.notify_state_events.clear();
     commit(world, owner, tick, scratch);
     let player = world
         .get::<AnimationGraphPlayer>(owner)
@@ -68,7 +69,10 @@ pub(in crate::graph) fn preview_tick(
     out.states.clear();
     out.transitions.clear();
     out.samples.clear();
-    let mut pending = vec![(data.root(), 1.0)];
+    let pending = &mut scratch.preview_stack;
+    pending.clear();
+    pending.push((data.root(), 1.0));
+    let sources = &mut scratch.preview_sources;
     while let Some((slot, parent)) = pending.pop() {
         match &data.nodes[slot].kind {
             Node::Machine(machine) => {
@@ -82,14 +86,14 @@ pub(in crate::graph) fn preview_tick(
                         progress,
                     });
                 }
+                sources.clear();
+                sources.resize(machine.states.len(), 0.);
+                for &(i, w) in &state.fade.sources {
+                    sources[i] = w;
+                }
                 for (i, s) in machine.states.iter().enumerate() {
                     let current = i == state.current;
-                    let from = state
-                        .fade
-                        .sources
-                        .iter()
-                        .find(|(idx, _)| *idx == i)
-                        .map_or(0., |(_, w)| *w);
+                    let from = sources[i];
                     let weight =
                         parent * (from * (1. - progress) + if current { progress } else { 0. });
                     if current || weight > 0. {
