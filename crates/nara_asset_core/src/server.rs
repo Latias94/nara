@@ -97,6 +97,83 @@ pub enum AssetError {
     },
 }
 
+// Copy handles only locate a claim. They cannot keep a procedural asset alive.
+type LiveClaims = HashMap<AssetHandleId, std::sync::Weak<AnonymousClaim>>;
+fn live_claims() -> std::sync::MutexGuard<'static, LiveClaims> {
+    static LIVE: std::sync::LazyLock<std::sync::Mutex<LiveClaims>> =
+        std::sync::LazyLock::new(Default::default);
+    LIVE.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub(crate) fn is_live(id: AssetHandleId) -> bool {
+    !id.is_server_anonymous()
+        || live_claims()
+            .get(&id)
+            .is_some_and(|claim| claim.strong_count() != 0)
+}
+
+#[derive(Debug)]
+struct AnonymousClaim(AssetHandleId);
+
+impl Drop for AnonymousClaim {
+    fn drop(&mut self) {
+        live_claims().remove(&self.0);
+    }
+}
+
+// Snapshots copy declarations, never the authority to retire them.
+#[derive(Debug, Default)]
+struct OwnedClaims(HashMap<AssetHandleId, std::sync::Arc<AnonymousClaim>>);
+
+impl Clone for OwnedClaims {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+// A preview may reserve new products on a catalogue snapshot before publishing its batch.
+// Only sibling catalogues see those declarations. The allocating snapshot owns their lifetime.
+#[cfg(feature = "runtime")]
+#[derive(Debug, Default)]
+struct ProductReservations {
+    shared: std::sync::Arc<std::sync::Mutex<HashMap<AssetHandleId, ProductDeclaration>>>,
+    owned: Vec<AssetHandleId>,
+}
+
+#[cfg(feature = "runtime")]
+#[derive(Debug, Clone, Copy)]
+struct ProductDeclaration {
+    product: AssetProductRef,
+    ty: TypeId,
+    name: &'static str,
+}
+
+#[cfg(feature = "runtime")]
+impl Clone for ProductReservations {
+    fn clone(&self) -> Self {
+        Self {
+            shared: self.shared.clone(),
+            owned: Vec::new(),
+        }
+    }
+}
+
+#[cfg(feature = "runtime")]
+impl Drop for ProductReservations {
+    fn drop(&mut self) {
+        if !self.owned.is_empty() {
+            let mut shared = self
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for id in &self.owned {
+                shared.remove(id);
+            }
+        }
+    }
+}
+
 /// Weak runtime identities and type claims for complete products, source paths and anonymous assets.
 ///
 /// Source paths alias only their source's primary product. Concrete content owners may reserve
@@ -109,6 +186,9 @@ pub struct AssetServer {
     reverse_paths: HashMap<AssetHandleId, AssetSourcePath>,
     products: HashMap<AssetProductRef, AssetHandleId>,
     reverse_products: HashMap<AssetHandleId, AssetProductRef>,
+    anonymous: OwnedClaims,
+    #[cfg(feature = "runtime")]
+    reservations: ProductReservations,
     type_claims: HashMap<AssetHandleId, (TypeId, &'static str)>,
     dependencies: AssetDependencyGraph,
     leases: AssetLeaseRegistry,
@@ -169,6 +249,9 @@ impl AssetServer {
             reverse_paths: HashMap::new(),
             products: HashMap::new(),
             reverse_products: HashMap::new(),
+            anonymous: OwnedClaims::default(),
+            #[cfg(feature = "runtime")]
+            reservations: ProductReservations::default(),
             type_claims: HashMap::new(),
             dependencies: AssetDependencyGraph::default(),
             leases: AssetLeaseRegistry::default(),
@@ -241,8 +324,70 @@ impl AssetServer {
         &mut self,
         reference: AssetProductRef,
     ) -> Result<Handle<T>, AssetError> {
+        #[cfg(feature = "runtime")]
+        let staged = std::sync::Arc::strong_count(&self.reservations.shared) > 1
+            && !self.products.contains_key(&reference);
         let id = self.reserve_product_id(reference)?;
-        self.claim(id)
+        let handle = self.claim(id)?;
+        #[cfg(feature = "runtime")]
+        if staged {
+            let declaration = ProductDeclaration {
+                product: reference,
+                ty: TypeId::of::<T>(),
+                name: std::any::type_name::<T>(),
+            };
+            self.reservations
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(id, declaration);
+            self.reservations.owned.push(id);
+        }
+        Ok(handle)
+    }
+
+    /// Adopt new product declarations from live catalogue snapshots at the batch boundary.
+    /// Check the entire set before reserving an epoch or changing any local binding.
+    #[cfg(feature = "runtime")]
+    pub fn admit_batch_products(
+        &mut self,
+        pending: &[(AssetHandleId, TypeId)],
+        removing: bool,
+    ) -> Result<Option<crate::AssetRemovalEpoch>, crate::AssetStateError> {
+        use crate::AssetStateError;
+        let mut additions = HashMap::new();
+        if !pending.is_empty() {
+            let shared = self
+                .reservations
+                .shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for &(id, ty) in pending {
+                let &declaration = shared
+                    .get(&id)
+                    .ok_or(AssetStateError::UnknownAsset { id })?;
+                if declaration.ty != ty {
+                    return Err(AssetStateError::TypeMismatch { id });
+                }
+                if self.products.contains_key(&declaration.product)
+                    || additions
+                        .insert(declaration.product, (id, declaration))
+                        .is_some()
+                {
+                    return Err(AssetStateError::StaleCommit { id });
+                }
+            }
+        }
+        let epoch = removing
+            .then(crate::AssetStates::reserve_removal_epoch)
+            .transpose()?;
+        for (product, (id, declaration)) in additions {
+            self.products.insert(product, id);
+            self.reverse_products.insert(id, product);
+            self.type_claims
+                .insert(id, (declaration.ty, declaration.name));
+        }
+        Ok(epoch)
     }
 
     fn reserve_product_id(
@@ -377,13 +522,22 @@ impl AssetServer {
         Ok(())
     }
 
+    /// Only the allocating server can publish a batch or retire this procedural identity.
+    pub fn owns_anonymous(&self, id: AssetHandleId) -> bool {
+        self.anonymous.0.contains_key(&id)
+    }
+
     pub(crate) fn release_anonymous(&mut self, id: AssetHandleId) {
         debug_assert!(self.product(id).is_none() && self.path(id).is_none());
         self.type_claims.remove(&id);
+        self.anonymous.0.remove(&id);
     }
 
     pub fn reserve_anonymous<T: 'static>(&mut self) -> Result<Handle<T>, AssetError> {
-        let id = AssetHandleId::allocate_anonymous()?;
+        let id = AssetHandleId::allocate_managed()?;
+        let claim = std::sync::Arc::new(AnonymousClaim(id));
+        live_claims().insert(id, std::sync::Arc::downgrade(&claim));
+        self.anonymous.0.insert(id, claim);
         self.type_claims
             .insert(id, (TypeId::of::<T>(), std::any::type_name::<T>()));
         Ok(Handle::new(id))
@@ -410,13 +564,17 @@ impl AssetServer {
     pub fn get_handle<T: 'static>(&self, id: AssetHandleId) -> Option<Handle<T>> {
         self.type_claims
             .get(&id)
+            .filter(|_| is_live(id))
             .filter(|(asset_type, _)| *asset_type == TypeId::of::<T>())
             .map(|_| Handle::new(id))
     }
 
     #[cfg(feature = "runtime")]
     pub fn claimed_type(&self, id: AssetHandleId) -> Option<TypeId> {
-        self.type_claims.get(&id).map(|(asset_type, _)| *asset_type)
+        self.type_claims
+            .get(&id)
+            .filter(|_| is_live(id))
+            .map(|(asset_type, _)| *asset_type)
     }
 
     /// Returns an already reserved product with its existing exact Rust type claim.
@@ -471,7 +629,7 @@ impl AssetServer {
         let known = self.reverse_paths.contains_key(&id)
             || self.reverse_products.contains_key(&id)
             || self.type_claims.contains_key(&id);
-        if !known {
+        if !known || !is_live(id) {
             return Err(AssetError::UnknownAssetHandleId(id));
         }
         if let Some((existing, existing_name)) = self.type_claims.get(&id)

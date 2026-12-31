@@ -94,6 +94,12 @@ impl<T> Hash for Handle<T> {
 pub struct AssetSlotRevision(RevisionIdentity);
 
 impl AssetSlotRevision {
+    /// Whether the snapshot captured a value, including snapshots of empty slots.
+    #[must_use]
+    pub fn is_resident(&self) -> bool {
+        self.0.is_resident()
+    }
+
     /// Whether the value has been replaced or mutably accessed in this slot generation.
     #[must_use]
     pub fn was_modified(&self) -> bool {
@@ -128,6 +134,7 @@ struct Slot<T> {
 #[cfg_attr(feature = "runtime", derive(nara_ecs::Resource))]
 pub struct Assets<T: Asset> {
     values: HashMap<AssetHandleId, Slot<T>>,
+    deletions: HashMap<AssetHandleId, NonZeroU64>,
     identity: NonZeroU64,
     changes: RevisionCounter,
     #[cfg(feature = "hot-reload")]
@@ -147,6 +154,7 @@ impl<T: Asset> Default for Assets<T> {
     fn default() -> Self {
         Self {
             values: HashMap::new(),
+            deletions: HashMap::new(),
             identity: allocate_revision_id(),
             changes: RevisionCounter::default(),
             #[cfg(feature = "hot-reload")]
@@ -177,7 +185,15 @@ impl<T: Asset> Assets<T> {
         self.reload_preview.remove(&handle.id())
     }
 
+    /// Returns the previous value. Retired procedural handles reject the write and return None.
     pub fn insert(&mut self, handle: Handle<T>, value: T) -> Option<T> {
+        if !crate::server::is_live(handle.id()) {
+            return None;
+        }
+        self.insert_live(handle, value)
+    }
+
+    fn insert_live(&mut self, handle: Handle<T>, value: T) -> Option<T> {
         self.changes.advance();
         match self.values.entry(handle.id()) {
             Entry::Occupied(mut entry) => {
@@ -186,6 +202,7 @@ impl<T: Asset> Assets<T> {
                 Some(std::mem::replace(&mut slot.value, value))
             }
             Entry::Vacant(entry) => {
+                self.deletions.remove(&handle.id());
                 entry.insert(Slot {
                     value,
                     revision: RevisionCounter::default(),
@@ -221,7 +238,7 @@ impl<T: Asset> Assets<T> {
         let handle = ticket.handle();
         let id = handle.id();
         let version = ticket.version();
-        let previous = self.insert(handle, value);
+        let previous = self.insert_live(handle, value);
         let kind = if previous.is_some() {
             AssetEventKind::Modified
         } else {
@@ -277,6 +294,9 @@ impl<T: Asset> Assets<T> {
 
     #[must_use]
     pub fn get(&self, handle: Handle<T>) -> Option<&T> {
+        if !crate::server::is_live(handle.id()) {
+            return None;
+        }
         #[cfg(feature = "hot-reload")]
         if let Some(candidate) = self.reload_preview.get(&handle.id()) {
             return Some(candidate);
@@ -286,7 +306,7 @@ impl<T: Asset> Assets<T> {
 
     #[must_use]
     pub fn contains_id(&self, id: AssetHandleId) -> bool {
-        self.values.contains_key(&id)
+        self.values.contains_key(&id) && crate::server::is_live(id)
     }
 
     /// Returns whether the handle has a resident value in this store.
@@ -296,6 +316,9 @@ impl<T: Asset> Assets<T> {
     }
 
     pub fn get_mut(&mut self, handle: Handle<T>) -> Option<&mut T> {
+        if !crate::server::is_live(handle.id()) {
+            return None;
+        }
         let slot = self.values.get_mut(&handle.id())?;
         self.changes.advance();
         slot.revision.advance();
@@ -328,6 +351,7 @@ impl<T: Asset> Assets<T> {
     pub fn remove(&mut self, handle: Handle<T>) -> Option<T> {
         let slot = self.values.remove(&handle.id())?;
         self.changes.advance();
+        self.deletions.insert(handle.id(), allocate_revision_id());
         Some(slot.value)
     }
 
@@ -351,7 +375,8 @@ impl<T: Asset> Assets<T> {
     ) -> Result<Option<T>, AssetStateError> {
         let id = handle.id();
         let server = server.identities_mut();
-        if server.get_handle::<T>(id).is_none()
+        if !server.owns_anonymous(id)
+            || server.get_handle::<T>(id).is_none()
             || server.product(id).is_some()
             || server.path(id).is_some()
             || states.state(id).is_some_and(|state| {
@@ -370,6 +395,7 @@ impl<T: Asset> Assets<T> {
         } else {
             None
         };
+        self.deletions.remove(&id);
         server.release_anonymous(id);
         states.forget_retired(id);
         Ok(value)
@@ -378,10 +404,13 @@ impl<T: Asset> Assets<T> {
     /// Returns the latest revision at a slot. Re-insertion creates a fresh revision.
     #[must_use]
     pub fn slot_revision(&self, handle: Handle<T>) -> AssetSlotRevision {
-        AssetSlotRevision(RevisionIdentity::capture(
-            self.identity,
-            self.values.get(&handle.id()).map(|slot| &slot.revision),
-        ))
+        if let Some(revision) = self.slot_revision_by_id(handle.id()) {
+            return revision;
+        }
+        AssetSlotRevision(match self.deletions.get(&handle.id()) {
+            Some(&deletion) => RevisionIdentity::vacant(self.identity, deletion),
+            None => RevisionIdentity::capture(self.identity, None),
+        })
     }
 
     /// Returns the latest revision at an existing slot by untyped handle identity.

@@ -66,6 +66,7 @@ mod preview {
     fn imports(
         produce: impl Fn(AssetId) -> ImportedBundle + Send + Sync + 'static,
     ) -> (ProjectImports, Arc<AtomicUsize>) {
+        crate::cook::advance_lock_clock(Duration::ZERO);
         let calls = Arc::new(AtomicUsize::new(0));
         let count = calls.clone();
         let mut registry = ImporterRegistry::new();
@@ -87,12 +88,17 @@ mod preview {
     ) -> Result<ImportedBundle, ProjectImportError> {
         let meta = meta();
         let ctx = ImportContext::new(&meta, "host");
+        let identity = crate::importer::ImportIdentity::resolve(
+            imports.registry.resolve(&meta).unwrap(),
+            &ctx,
+        )
+        .unwrap();
         imports
             .import(
                 AssetProductRef::primary(ctx.source_id()),
                 b"source",
                 &ctx,
-                root,
+                root.map(|path| (path, &identity)),
             )
             .map(|(bundle, _)| bundle)
     }
@@ -119,8 +125,8 @@ mod preview {
     fn slow_import_outlives_lock_budget_and_is_published_once() {
         let dir = tempfile::tempdir().unwrap();
         let (imports, calls) = imports(|id| {
-            // Exercise the real preview lock budget, including the post-import check.
-            std::thread::sleep(Duration::from_millis(550));
+            // Advance past the preview lock budget, including the post-import check.
+            crate::cook::advance_lock_clock(Duration::from_millis(550));
             small(id)
         });
         for _ in 0..2 {
@@ -244,7 +250,7 @@ mod preview {
             .best_effort()
             .with_shared_ddc(SharedDdcConfig::read_write(shared));
         let (imports, calls) = imports(|id| {
-            std::thread::sleep(Duration::from_millis(50));
+            crate::cook::advance_lock_clock(Duration::from_millis(50));
             small(id)
         });
         let mut stop = || false;

@@ -239,8 +239,16 @@ impl ProjectMount {
                     std::slice::from_ref(root),
                     &self.scan_options,
                 )
-                .map(|report| {
+                .and_then(|mut report| {
                     use crate::{AssetDatabaseError, AssetScanError};
+                    // Missing pairs and malformed metadata are observable. I/O failures are not.
+                    if let Some(index) = report
+                        .errors
+                        .iter()
+                        .position(|error| matches!(error, AssetScanError::Io { .. }))
+                    {
+                        return Err(report.errors.swap_remove(index));
+                    }
                     let conflicts = report
                         .errors
                         .into_iter()
@@ -275,12 +283,12 @@ impl ProjectMount {
                         }
                         changed
                     });
-                    ProjectCatalogueUpdate {
+                    Ok(ProjectCatalogueUpdate {
                         database: report.database,
                         conflicts: Arc::new(conflicts),
                         changed,
                         ignore_rules: Some(report.ignore_rules),
-                    }
+                    })
                 })
             })
             .transpose()

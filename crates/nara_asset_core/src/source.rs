@@ -6,6 +6,9 @@ use nara_core::{
     vfs::{AssetSource, VfsPath},
 };
 
+/// Maximum size of a UUID-addressed source read without a stricter importer budget.
+pub const DEFAULT_SOURCE_LIMIT: usize = 256 * 1024 * 1024;
+
 /// Returns the canonical lower-case, hyphenated UUID path at the source root.
 #[must_use]
 pub fn asset_id_path(id: AssetId) -> VfsPath {

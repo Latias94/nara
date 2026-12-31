@@ -796,6 +796,14 @@ pub(super) trait ErasedLoader: Send + Sync {
         &self,
         world: &World,
         handle: AssetHandleId,
+    ) -> Option<crate::AssetSlotRevision> {
+        self.slot_snapshot(world, handle)
+            .filter(crate::AssetSlotRevision::is_resident)
+    }
+    fn slot_snapshot(
+        &self,
+        world: &World,
+        handle: AssetHandleId,
     ) -> Option<crate::AssetSlotRevision>;
 }
 
@@ -943,7 +951,7 @@ impl<L: AssetLoader> ErasedLoader for L {
             .map_err(|source| context.loader_error(context.reference, source))
     }
 
-    fn slot_revision(
+    fn slot_snapshot(
         &self,
         world: &World,
         handle: AssetHandleId,
@@ -952,8 +960,6 @@ impl<L: AssetLoader> ErasedLoader for L {
             .get_resource::<AssetServer>()?
             .get_handle::<L::Asset>(handle)?;
         let assets = world.get_resource::<Assets<L::Asset>>()?;
-        assets
-            .contains(handle)
-            .then(|| assets.slot_revision(handle))
+        Some(assets.slot_revision(handle))
     }
 }

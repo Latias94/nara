@@ -266,34 +266,42 @@ impl<T: Asset> PreparedAsset<T> {
         world.init_resource::<Assets<T>>();
         // Reinsertion can run a newer publication. Keep this insertion's slot identity.
         world.flush();
-        let committed = world.resource_scope(|world, mut assets: nara_ecs::Mut<Assets<T>>| {
-            let (mut states, mut events) = crate::plugin::publication_resources(world);
-            assets
-                .commit_prepared(ticket, self.value, &mut states, &mut events)
-                .map(|previous| (previous, assets.slot_revision(handle)))
-        });
-        let (previous, slot) = match committed {
-            Ok(committed) => committed,
-            // A lifecycle hook already published a newer value.
-            Err(AssetStateError::StaleCommit { .. }) => return Ok(()),
-            Err(error) => return Err(error.into()),
-        };
-        if world
-            .get_resource::<Assets<T>>()
-            .is_none_or(|assets| assets.slot_revision(handle) != slot)
-        {
+        if crate::plugin::superseded(world, &ticket)? {
             return Ok(());
         }
-        world
-            .resource_mut::<AssetStates>()
-            .set_dependencies(handle.id(), self.dependencies);
-        if let Some(mut server) = world.get_resource_mut::<AssetServer>()
-            && let Some(owner) = server.product(handle.id())
-        {
-            server.set_dependencies(owner, self.dependency_edges);
+        let version = ticket.version();
+        let (previous, slot) =
+            world.resource_scope(|world, mut assets: nara_ecs::Mut<Assets<T>>| {
+                crate::plugin::with_publication(world, Some(&mut assets), |publication| {
+                    publication.replace(
+                        ticket,
+                        self.value,
+                        crate::plugin::Dependencies {
+                            products: self.dependencies,
+                            edges: self.dependency_edges,
+                        },
+                    )
+                })
+                .map(|previous| (previous, assets.slot_revision(handle)))
+            })?;
+        if !crate::plugin::published_at_least(world, handle, version) {
+            return Err(AssetStateError::StaleCommit { id: handle.id() }.into());
+        }
+        if world.resource::<Assets<T>>().slot_revision(handle) != slot {
+            return Ok(());
         }
         #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
-        record_project_import_observations(world, handle.id(), self.project, false);
+        if world
+            .resource::<AssetStates>()
+            .state(handle.id())
+            .is_some_and(|state| {
+                world.get_resource::<AssetServer>().is_none_or(|server| {
+                    server.runtime_source_generation() == state.published_source_generation()
+                })
+            })
+        {
+            record_project_import_observations(world, handle.id(), self.project, false);
+        }
         drop(previous);
         Ok(())
     }
@@ -326,7 +334,13 @@ use crate::source::ProjectImportInputs;
 #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
 #[derive(Default, nara_ecs::Resource)]
 pub(crate) struct PublishedProjectImports {
-    entries: BTreeMap<AssetHandleId, (Option<AssetSlotRevision>, Arc<ProjectImportObservations>)>,
+    entries: BTreeMap<
+        AssetHandleId,
+        (
+            Option<AssetSlotRevision>,
+            Arc<project_reload::WatchedInputs>,
+        ),
+    >,
     removal_epoch: u64,
     next_prune: Option<std::time::Instant>,
 }
@@ -372,6 +386,7 @@ struct Request {
     handle: AssetHandleId,
     asset_type: TypeId,
     requested_at: u64,
+    source_generation: u64,
     mode: RequestMode,
 }
 
@@ -381,6 +396,7 @@ pub(crate) struct RuntimeLoading {
     source_generation: u64,
     registry: AssetLoaderRegistry,
     requests: BTreeMap<AssetHandleId, Request>,
+    managed_only: BTreeMap<AssetHandleId, AssetProductRef>,
     rejected_links: std::collections::HashMap<(TypeId, AssetProductRef, NpakEntryKind), AssetError>,
 }
 
@@ -449,6 +465,7 @@ pub fn set_runtime_asset_source(
     world: &mut World,
     mut source: RuntimeAssetSource,
 ) -> Result<(), AssetLoadError> {
+    managed::prune(world);
     let memory_ledger = world
         .get_resource::<crate::MemoryLedgerResource>()
         .map(|resource| resource.ledger().clone());
@@ -477,6 +494,10 @@ pub fn set_runtime_asset_source(
     };
     server.runtime.source = Some(source.clone());
     server.runtime.source_generation = server.runtime.source_generation.wrapping_add(1);
+    let generation = server.runtime.source_generation;
+    for request in server.runtime.requests.values_mut() {
+        request.source_generation = generation;
+    }
     server.runtime.rejected_links.clear();
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
     {
@@ -505,6 +526,7 @@ pub fn set_runtime_asset_source(
                         handle,
                         asset_type,
                         requested_at: AssetStates::removal_epoch(),
+                        source_generation: generation,
                         mode: RequestMode::Refresh,
                     },
                 );
@@ -598,21 +620,7 @@ pub fn evict_runtime_asset<T: Asset>(
     {
         return Ok(None);
     }
-    let leases = server.leases().clone();
-    let ticket = world.resource::<AssetStates>().prepare_commit(handle)?;
-    let epoch = AssetStates::reserve_removal_epoch()?;
-    let Some(removed) =
-        leases.take_unleased(reference, &mut world.resource_mut::<Assets<T>>(), handle)
-    else {
-        return Ok(None);
-    };
-    let (mut states, mut events) = crate::plugin::publication_resources(world);
-    states.commit_removal(ticket, epoch, &mut events)?;
-    world
-        .resource_mut::<AssetServer>()
-        .dependency_graph_mut()
-        .remove_owner(reference);
-    Ok(Some(removed))
+    Ok(crate::plugin::evict(world, handle)?)
 }
 
 /// Checks that a runtime load still has a usable state and a value in its typed asset storage.
@@ -685,6 +693,7 @@ fn update_loads(world: &mut World) {
 }
 
 fn publish_loads(world: &mut World) {
+    managed::prune(world);
     #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
     pending::publish_ready(world);
     let (source, requests, registry) = {
@@ -700,10 +709,7 @@ fn publish_loads(world: &mut World) {
         (source, requests, registry)
     };
     for request in requests.into_values() {
-        if !world
-            .resource::<AssetStates>()
-            .request_is_current(request.handle, request.requested_at)
-        {
+        if !request.current_or_requeue(world) {
             continue;
         }
         #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
@@ -735,29 +741,49 @@ fn publish_loads(world: &mut World) {
         #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
         pending::spawn(world, request, source.clone(), loader, registry.clone());
         #[cfg(not(all(feature = "tasks", not(target_arch = "wasm32"))))]
-        finish_async(
-            world,
-            request.handle,
-            loader.0.read(request, &source, &registry),
-        );
+        finish_async(world, request, loader.0.read(request, &source, &registry));
     }
 }
 
-fn finish_async(world: &mut World, handle: AssetHandleId, outcome: LoadOutcome<DecodedAsset>) {
-    if let Err(error) = finish(world, handle, outcome)
-        && !matches!(error, AssetLoadError::NotResident { .. })
+impl Request {
+    fn current_or_requeue(self, world: &mut World) -> bool {
+        if !world
+            .resource::<AssetStates>()
+            .request_is_current(self.handle, self.requested_at)
+        {
+            return false;
+        }
+        if self.source_generation != world.resource::<AssetServer>().runtime_source_generation() {
+            pending::requeue(world, self);
+            return false;
+        }
+        true
+    }
+}
+
+fn finish_async(world: &mut World, request: Request, outcome: LoadOutcome<DecodedAsset>) {
+    if let Err(error) = finish(world, request, outcome)
+        && !matches!(
+            error,
+            AssetLoadError::NotResident { .. }
+                | AssetLoadError::Publish(AssetStateError::StaleCommit { .. })
+        )
     {
         world
             .resource_mut::<AssetStates>()
-            .record_load_error(handle, error.into_inner_load());
+            .record_load_error(request.handle, error.into_inner_load());
     }
 }
 
 fn finish(
     world: &mut World,
-    handle: AssetHandleId,
+    request: Request,
     outcome: LoadOutcome<DecodedAsset>,
 ) -> Result<(), AssetLoadError> {
+    let handle = request.handle;
+    if !request.current_or_requeue(world) {
+        return Err(AssetStateError::StaleCommit { id: handle }.into());
+    }
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
     let result = match &outcome.project {
         Some(project) => project.check_current().and(outcome.result),
@@ -766,6 +792,9 @@ fn finish(
     #[cfg(not(all(feature = "authoring", feature = "hot-reload", any(unix, windows))))]
     let result = outcome.result;
     let result = result.and_then(|publish| publish(world));
+    if result.is_err() && !request.current_or_requeue(world) {
+        return Err(AssetStateError::StaleCommit { id: handle }.into());
+    }
     if let Err(AssetLoadError::NotResident { reference }) = &result
         && publication_states(world).is_ok()
     {

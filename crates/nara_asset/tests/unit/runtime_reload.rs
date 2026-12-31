@@ -218,7 +218,7 @@ fn path_independent_uncached_import_reads_by_id_and_refreshes_unchanged_source()
 
     let mut registry = ImporterRegistry::new();
     registry.register(Uncached(AtomicU8::new(0))).unwrap();
-    let (_directory, _entry, source) = project(registry, b"unchanged");
+    let (directory, _entry, source) = project(registry, b"unchanged");
     let id = ENTRY.parse().unwrap();
     assert_eq!(source.backend().read_asset(id, None).unwrap(), b"external1");
     assert_eq!(source.backend().read_asset(id, None).unwrap(), b"external2");
@@ -242,6 +242,23 @@ fn path_independent_uncached_import_reads_by_id_and_refreshes_unchanged_source()
             Some(AssetVersion::from_raw(version))
         );
     }
+    let companion = directory.path().join("assets/companion.bin");
+    let sidecar = companion.with_extension("bin.meta");
+    let original = fs::read(&sidecar).unwrap();
+    fs::write(
+        &sidecar,
+        format!(r#"(id: "{ENTRY}", importer: "nara.raw", settings: ())"#),
+    )
+    .unwrap();
+    assert!(source.backend().read_asset(id, None).is_err());
+    fs::write(sidecar, original).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(companion)
+        .unwrap()
+        .set_len(256 * 1024 * 1024 + 1)
+        .unwrap();
+    assert!(source.backend().read_asset(id, None).is_err());
 }
 
 #[test]
@@ -412,6 +429,7 @@ fn equivalent_project_reload_commits_observations_with_the_batch_and_checks_depe
         Arc::clone(
             &world.resource::<PublishedProjectImports>().entries[&primary.id()]
                 .1
+                .published
                 .imports[&id],
         )
     };
@@ -448,6 +466,7 @@ fn equivalent_project_reload_commits_observations_with_the_batch_and_checks_depe
         &updated_inputs,
         &world.resource::<PublishedProjectImports>().entries[&auxiliary.id()]
             .1
+            .published
             .imports[&id]
     ));
     assert_eq!(
@@ -1226,4 +1245,169 @@ fn queued_initial_retry_rechecks_publication_after_a_failed_compound_reload() {
         assert!(matches!(state.load_state(), LoadState::Failed { .. }));
         assert_eq!(state.usable_version(), Some(AssetVersion::from_raw(1)));
     }
+}
+
+#[test]
+fn optional_catalogue_inputs_follow_add_remove_and_reregistration() {
+    struct Optional;
+    impl AssetImporter for Optional {
+        fn id(&self) -> &str {
+            IMPORTER
+        }
+        fn version(&self) -> &str {
+            "1"
+        }
+        fn cache_settings_fingerprint(
+            &self,
+            ctx: &ImportContext<'_>,
+        ) -> Result<Option<u64>, ImportError> {
+            let registered = ctx
+                .dependency_io()
+                .unwrap()
+                .catalog_paths()
+                .any(|path| path.as_str().ends_with("_normal.png"));
+            Ok(Some(u64::from(registered)))
+        }
+        fn import(&self, _: &[u8], ctx: &ImportContext<'_>) -> Result<ImportedBundle, ImportError> {
+            let io = ctx.dependency_io().unwrap();
+            let bytes = if io
+                .is_registered("page_normal.png")
+                .map_err(ImportError::adapter)?
+            {
+                io.read_path("page_normal.png", 128)
+                    .map_err(ImportError::adapter)?
+            } else {
+                b"missing".to_vec()
+            };
+            Ok(ImportedBundle::primary_only(
+                ctx.source_id(),
+                NpakEntryKind::Raw,
+                bytes,
+                vec![],
+            ))
+        }
+    }
+    let mut registry = ImporterRegistry::new();
+    registry.register(Optional).unwrap();
+    let (_directory, entry, source) = project(registry, b"unchanged");
+    let id = ENTRY.parse().unwrap();
+    let mut app = manual_reload_app(&source, BytesLoader);
+    let world = app.world_mut().unwrap();
+    let handle = load_asset_sync::<Vec<u8>>(world, id).unwrap();
+    let normal = entry.with_file_name("page_normal.png");
+    let sidecar = normal.with_extension("png.meta");
+    assert_eq!(
+        world.resource::<Assets<Vec<u8>>>().get(handle).unwrap(),
+        b"missing"
+    );
+    for (suffix, expected) in [(3, "first"), (0, "missing"), (4, "second"), (5, "third")] {
+        if suffix == 0 {
+            fs::remove_file(&normal).unwrap();
+            fs::remove_file(&sidecar).unwrap();
+        } else {
+            fs::write(&normal, expected).unwrap();
+            fs::write(&sidecar,format!(r#"(id: "0193a100-1111-7000-8000-00000000000{suffix}", importer: "nara.raw", settings: ())"#)).unwrap();
+        }
+        let paths = [crate::AssetSourcePath::new("assets/page_normal.png").unwrap()].into();
+        let update = source
+            .read_project_catalogue(Some(&paths))
+            .unwrap()
+            .unwrap();
+        assert!(resident_project_import_sources(world, update.changed.as_ref()).contains(&id));
+        source.publish_project_catalogue(update);
+        refresh_project_import(world, &source, id).unwrap();
+        assert_eq!(
+            world.resource::<Assets<Vec<u8>>>().get(handle).unwrap(),
+            expected.as_bytes()
+        );
+        assert_eq!(
+            source.backend().read_asset(id, None).unwrap(),
+            expected.as_bytes()
+        );
+    }
+}
+
+#[test]
+fn rejected_candidate_recovers_when_only_its_missing_companion_appears() {
+    let mut registry = ImporterRegistry::new();
+    registry
+        .register_adapter(IMPORTER, "1", |bytes, ctx| {
+            let io = ctx.dependency_io().unwrap();
+            let value = if bytes == b"old" {
+                io.read_path("companion.bin", 128)
+                    .map_err(ImportError::adapter)?
+            } else if io
+                .is_registered("normal.bin")
+                .map_err(ImportError::adapter)?
+            {
+                io.read_path("normal.bin", 128)
+                    .map_err(ImportError::adapter)?
+            } else {
+                b"reject".to_vec()
+            };
+            Ok(ImportedBundle::primary_only(
+                ctx.source_id(),
+                NpakEntryKind::Raw,
+                value,
+                vec![],
+            ))
+        })
+        .unwrap();
+    let (_directory, entry, source) = project(registry, b"old");
+    let id = ENTRY.parse().unwrap();
+    let mut app = manual_reload_app(&source, BytesLoader);
+    let world = app.world_mut().unwrap();
+    let handle = load_asset_sync::<Vec<u8>>(world, id).unwrap();
+    #[derive(nara_ecs::Resource)]
+    struct Consumer(Handle<Vec<u8>>);
+    world.insert_resource(Consumer(handle));
+    world.insert_resource(crate::ProjectReloadValidation::new(
+        |_| vec![],
+        |world, batch| {
+            if batch.inspect(world, |world| {
+                world
+                    .resource::<Assets<Vec<u8>>>()
+                    .get(world.resource::<Consumer>().0)
+                    .unwrap()
+                    == b"reject"
+            }) {
+                return Err(io::Error::other("consumer rejected candidate").into());
+            }
+            Ok(None)
+        },
+    ));
+    fs::write(&entry, b"needs normal").unwrap();
+    let error = refresh_project_import(world, &source, id).unwrap_err();
+    assert!(error.to_string().contains("consumer rejected"));
+    assert_eq!(
+        world.resource::<Assets<Vec<u8>>>().get(handle).unwrap(),
+        b"external"
+    );
+    let old = [crate::source::ProjectInput::Source(
+        COMPANION.parse().unwrap(),
+    )]
+    .into();
+    assert!(resident_project_import_sources(world, Some(&old)).contains(&id));
+    fs::write(entry.with_file_name("normal.bin"), b"accepted").unwrap();
+    fs::write(
+        entry.with_file_name("normal.bin.meta"),
+        r#"(id: "0193a100-1111-7000-8000-000000000003", importer: "nara.raw", settings: ())"#,
+    )
+    .unwrap();
+    let paths = [crate::AssetSourcePath::new("assets/normal.bin").unwrap()].into();
+    let update = source
+        .read_project_catalogue(Some(&paths))
+        .unwrap()
+        .unwrap();
+    let affected = resident_project_import_sources(world, update.changed.as_ref());
+    assert_eq!(affected, [id].into());
+    source.publish_project_catalogue(update);
+    for affected_id in affected {
+        refresh_project_import(world, &source, affected_id).unwrap();
+    }
+    assert_eq!(
+        world.resource::<Assets<Vec<u8>>>().get(handle).unwrap(),
+        b"accepted"
+    );
+    assert!(!resident_project_import_sources(world, Some(&old)).contains(&id));
 }
