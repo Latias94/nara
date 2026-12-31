@@ -1,5 +1,6 @@
 //! A single poller owns the transport. Arena sees fast traffic and lifecycle only.
 use crate::NetError;
+use reelback_core::wire_tags::WIRE_TAG_ARENA_INPUT_BUNDLE;
 use reelback_core::*;
 use std::collections::BTreeSet;
 
@@ -139,8 +140,13 @@ impl<D: TransportDriver> TransportDriver for ArenaDemux<D> {
         }
         result
     }
-    fn try_send(&mut self, s: SessionId, m: OutboundMessage) -> Result<(), RejectedMessage> {
-        self.driver.try_send(s, m)
+    fn try_send(
+        &mut self,
+        s: SessionId,
+        m: OutboundMessage,
+        now: Timestamp,
+    ) -> Result<(), RejectedMessage> {
+        self.driver.try_send(s, m, now)
     }
     fn disconnect(&mut self, s: SessionId, r: DisconnectReason) {
         self.retire(s);
@@ -152,8 +158,8 @@ impl<D: TransportDriver> TransportDriver for ArenaDemux<D> {
     fn capabilities(&self, s: SessionId) -> Option<TransportCapabilities> {
         self.driver.capabilities(s)
     }
-    fn telemetry(&self, s: SessionId) -> Option<TransportTelemetry> {
-        self.driver.telemetry(s)
+    fn telemetry(&self, s: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
+        self.driver.telemetry(s, now)
     }
     fn flush(&mut self, t: Timestamp) {
         self.driver.flush(t)
@@ -176,9 +182,7 @@ mod prediction {
     };
     /// Host-specific admission, settlement and rollback poison checks. Called before
     /// the room captures its first frame and after every successful local commit.
-    pub trait ArenaBackend:
-        EffectfulBackend<SettledHostEffect> + RollbackBackend<Error = NetError>
-    {
+    pub trait ArenaBackend: RollbackBackend<Effect = SettledHostEffect, Error = NetError> {
         fn register_host(
             &mut self,
             _: &HostManifest,
@@ -214,21 +218,26 @@ mod prediction {
         fn finish_step_capture(&mut self, _: BeforeFrame, _: u64, _: Option<CompletedTick>) {}
         fn update_step_settlement(&mut self, _: Option<CompletedTick>) {}
     }
-    type Room<S, D, P> = ArenaRoom<ArenaDemux<D>, S, P, SettledHostEffect>;
-    pub struct ArenaPoll<E> {
-        pub events: Vec<ArenaRoomEvent<E>>,
+    type Room<S, D, P> = ArenaRoom<
+        ArenaDemux<D>,
+        <S as RollbackBackend>::Snapshot,
+        <S as RollbackBackend>::Input,
+        SettledHostEffect,
+        P,
+    >;
+    pub struct ArenaPoll {
+        pub events: Vec<ArenaRoomEvent>,
         pub control: Vec<InboundMessage>,
         pub bulk: Vec<InboundMessage>,
         pub outcome: PollOutcome,
         pub committed: Option<CompletedTick>,
         pub total_replay_steps: u64,
-        pub reconciled_before_abort: bool,
     }
     /// Disconnected slots remain reserved. Stop until the same player rebinds
     /// or install a negotiated checkpoint with explicit delay bridge inputs.
     pub struct ArenaHost<
         S: RollbackBackend<Input = I>,
-        I: InputCodec<I> + Clone + PartialEq,
+        I: InputCodec + Clone + PartialEq,
         D: TransportDriver,
         P: InputPredictor<I> = RepeatLastInputPredictor,
     > {
@@ -242,7 +251,7 @@ mod prediction {
     }
     impl<
         S: RollbackBackend<Input = I>,
-        I: InputCodec<I> + Clone + PartialEq,
+        I: InputCodec + Clone + PartialEq,
         D: TransportDriver,
         P: InputPredictor<I>,
     > Drop for ArenaHost<S, I, D, P>
@@ -259,7 +268,7 @@ mod prediction {
     impl<S, I, D, P> ArenaHost<S, I, D, P>
     where
         S: ArenaBackend + RollbackBackend<Input = I>,
-        I: InputCodec<I> + Clone + PartialEq,
+        I: InputCodec + Clone + PartialEq,
         D: TransportDriver,
         P: InputPredictor<I>,
     {
@@ -272,10 +281,7 @@ mod prediction {
             manifest: HostManifest,
             mtu: usize,
         ) -> Result<Self, NetError> {
-            if config.mode != SessionMode::DeterministicRollback
-                || manifest.mode != NetMode::Arena
-                || manifest.seed != config.match_seed
-                || manifest.max_seats as usize != config.player_count
+            if manifest.mode != NetMode::Arena || manifest.max_seats as usize != config.player_count
             {
                 return Err(NetError::ManifestMismatch("arena roster".into()));
             }
@@ -294,13 +300,13 @@ mod prediction {
             }
             let mut settlement = SettlementCoordinator::new(AuthorityDomain::ArenaCommitted, 0);
             sim.register_host(&manifest, &mut settlement)?;
-            let mut session = RollbackSession::new(config, default.clone()).map_err(transport)?;
-            if let Err(e) = session.initialize_from_host(&mut sim) {
+            let mut session = DeterministicSession::new(config, default).map_err(transport)?;
+            if let Err(e) = session.initialize(&mut sim, manifest.seed) {
                 session.close(&mut sim);
                 return Err(transport(e));
             }
             Ok(Self {
-                room: Some(ArenaRoom::new(driver, session, predictor, default, 3)),
+                room: Some(ArenaRoom::new(driver, session, predictor, 3)),
                 sim,
                 settlement,
                 manifest,
@@ -309,7 +315,7 @@ mod prediction {
                 mtu,
             })
         }
-        pub fn session(&self) -> &RollbackSession<S::Snapshot, I, SettledHostEffect> {
+        pub fn session(&self) -> &DeterministicSession<S::Snapshot, I, SettledHostEffect> {
             self.room.as_ref().expect("open until drop").session()
         }
         pub fn close(self) {
@@ -320,11 +326,12 @@ mod prediction {
             let s = room.session();
             if delay < s.input_delay()
                 || delay > s.config().max_input_delay
-                || s.local_sent_history().contains_key(
-                    &s.current_frame()
+                || s.local_input(
+                    s.current_frame()
                         .checked_add(s.input_delay().into())
                         .ok_or(NetError::TimelineOverflow("delay"))?,
                 )
+                .is_some()
             {
                 return Err(NetError::InvalidConfig(
                     "invalid delay or frozen local input",
@@ -341,18 +348,11 @@ mod prediction {
             (!self.poisoned && !self.sim.needs_resync() && !self.sim.checkpoint_tainted())
                 .then_some(&self.sim)
         }
-        pub fn poll(&mut self, now: Timestamp, budget: PollBudget) -> ArenaPoll<NetError> {
+        pub fn poll(&mut self, now: Timestamp, budget: PollBudget) -> ArenaPoll {
             let room = self.room.as_mut().expect("open until drop");
             let mut events = vec![];
             let outcome = room.poll(now, budget, &mut events);
-            let mut reconciled_before_abort = false;
-            for e in &events {
-                if let ArenaRoomEvent::RollbackAborted(a) = e {
-                    self.poisoned |= matches!(a.disposition, AbortDisposition::WorldMutated { .. });
-                    reconciled_before_abort |= a.reconciled_before_abort.is_some()
-                }
-            }
-            let committed = room.session().frontier().committed;
+            let committed = room.session().frontier().committed();
             self.sim.update_step_settlement(committed);
             ArenaPoll {
                 events,
@@ -361,7 +361,6 @@ mod prediction {
                 outcome,
                 committed,
                 total_replay_steps: room.session().total_replay_steps(),
-                reconciled_before_abort,
             }
         }
         pub fn bind_peer_player(
@@ -392,6 +391,7 @@ mod prediction {
             &mut self,
             id: SessionId,
             m: OutboundMessage,
+            now: Timestamp,
         ) -> Result<(), RejectedMessage> {
             if m.lane != Lane::ReliableOrdered {
                 return Err(RejectedMessage {
@@ -403,7 +403,7 @@ mod prediction {
                 .as_mut()
                 .expect("open until drop")
                 .driver_mut()
-                .try_send(id, m)
+                .try_send(id, m, now)
         }
         fn preflight(&mut self, input: &I) -> Result<(), NetError> {
             let room = self.room.as_mut().expect("open until drop");
@@ -438,7 +438,9 @@ mod prediction {
                 .checked_add(s.input_delay() as u64)
                 .ok_or(NetError::TimelineOverflow("arena delay"))?;
             if self.sim.needs_resync() {
-                return Err(NetError::Arena(ArenaRoomError::NeedsResync));
+                return Err(NetError::Arena(Box::new(ArenaRoomError::NeedsResync(
+                    ResyncReason::SnapshotUnreachable,
+                ))));
             }
             if self.poisoned
                 || self.sim.checkpoint_tainted()
@@ -448,8 +450,7 @@ mod prediction {
             }
             let input = room
                 .session()
-                .local_sent_history()
-                .get(&target)
+                .local_input(target)
                 .cloned()
                 .unwrap_or_else(input);
             self.preflight(&input)?;
@@ -459,7 +460,7 @@ mod prediction {
                 .sim
                 .begin_step_capture(room.session().basis(), before)
                 .then(|| room.session().total_replay_steps());
-            let result = room.advance_local_frame_effectful(&mut self.sim, input.clone(), now);
+            let result = room.advance_local_frame(&mut self.sim, input.clone(), now);
             if let Some(prior_replay) = replay {
                 let session = room.session();
                 // Reelback commits a correction before attempting the live step. The replay
@@ -468,7 +469,7 @@ mod prediction {
                 self.sim.finish_step_capture(
                     session.current_frame(),
                     session.total_replay_steps() - prior_replay,
-                    session.frontier().committed,
+                    session.frontier().committed(),
                 );
             }
             // A send error can follow a committed step. Never consume a wait or retry.
@@ -484,9 +485,18 @@ mod prediction {
             }
             self.poisoned |= room.session().status() == SessionStatus::Poisoned;
             if self.sim.needs_resync() {
-                return Err(NetError::Arena(ArenaRoomError::NeedsResync));
+                return Err(NetError::Arena(Box::new(ArenaRoomError::NeedsResync(
+                    ResyncReason::SnapshotUnreachable,
+                ))));
             }
-            result.map_err(NetError::Arena)
+            result.map_err(|error| match error {
+                ArenaRoomError::RollbackAborted(abort) => {
+                    self.poisoned |=
+                        matches!(abort.disposition, AbortDisposition::WorldMutated { .. });
+                    NetError::Rollback(Box::new(abort))
+                }
+                other => NetError::Arena(Box::new(other)),
+            })
         }
         pub fn settle(
             &mut self,
@@ -500,7 +510,7 @@ mod prediction {
             let room = self.room.as_mut().expect("open until drop");
             let world = world(&mut self.sim)?;
             self.settlement.reconcile_after_restore(world, generation)?;
-            if let Some(t) = room.session().frontier().committed {
+            if let Some(t) = room.session().frontier().committed() {
                 self.settlement.drive(
                     world,
                     Some(AuthorityDomain::ArenaCommitted),
@@ -599,7 +609,7 @@ mod prediction {
                 s.config(),
                 s.input_delay(),
                 s.basis(),
-                s.frontier().committed,
+                s.frontier().committed(),
             )?;
             for (_, input) in &policy.bridge {
                 self.preflight(input)?;
@@ -611,7 +621,6 @@ mod prediction {
                 bytes,
                 Some(policy.anchor),
                 CheckpointDelayPolicy::BridgeInputs(&policy.bridge),
-                &mut NoopTelemetrySink,
             );
             self.poisoned |= room.session().status() == SessionStatus::Poisoned;
             let frame = result.map_err(crate::rooms::settlement::aborted)?;

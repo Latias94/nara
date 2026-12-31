@@ -3,7 +3,7 @@ use super::{
     fixture::*,
 };
 use nara_net::{
-    drivers::{UdpClientDriver, UdpPsk, UdpServerDriver},
+    drivers::{UdpClientDriver, UdpPsk, UdpServerDriver, UdpServerKeypair},
     participant::SettledHostEffect,
     reelback_core::*,
     sync_test::SyncLog,
@@ -26,6 +26,7 @@ pub fn loopback(
     // The duel wraps its metered driver in the single FramedEndpoint.
     let server = UdpServerDriver::bind(
         (std::net::Ipv4Addr::LOCALHOST, 0),
+        UdpServerKeypair::generate().unwrap(),
         psk(),
         auth,
         Default::default(),
@@ -34,6 +35,7 @@ pub fn loopback(
     .unwrap();
     let client = UdpClientDriver::connect(
         server.local_addr().unwrap(),
+        server.public_key(),
         psk(),
         manifest().auth_payload(b"duel").unwrap(),
         Default::default(),
@@ -43,7 +45,7 @@ pub fn loopback(
     let start = Instant::now();
     duel(
         factory,
-        [Box::new(server), Box::new(client)],
+        [Box::new(server), Box::new(ClientAsDriver::new(client))],
         checkpoint,
         false,
         || {

@@ -2,7 +2,7 @@
 use super::*;
 use crate::{PhysicsWorld3d, backend::WorldInner3d};
 use baryx_3d::PhysicsError as NativeError;
-use reelback_baryx::{BaryxError, BaryxHost3d, BaryxSimDriver3d, BaryxSnapshot3d};
+use reelback_baryx::{BaryxError, BaryxHost3d, BaryxSimDriver, BaryxSnapshot3d, BaryxStep, Dim3d};
 use reelback_core::{
     BeforeFrame, CompletedTick, EntityKey, NonDestructiveOutcome, NonDestructiveReconcile,
     PortableCheckpoint, ReconcileKinematics, RollbackBackend,
@@ -15,61 +15,40 @@ pub type NaraBaryxHost3d = BaryxHost3d<NaraBaryxDriver3d>;
 pub struct NaraBaryxDriver3d {
     dt: f32,
     owner: Arc<()>,
-    portable: std::sync::Mutex<Vec<u8>>,
     #[cfg(test)]
     fail_step: bool,
     capacity: Option<CapacityParityDescriptor>,
 }
-impl BaryxSimDriver3d for NaraBaryxDriver3d {
+impl BaryxSimDriver<Dim3d> for NaraBaryxDriver3d {
     type Input = ();
-    type ExtraSnapshot = ();
+    type Effect = ();
     fn step_world(
-        &mut self,
-        world: &mut World3d,
-        _: &BTreeMap<EntityKey, BodyId>,
+        &self,
+        step: &mut BaryxStep<'_, Dim3d>,
         frame: BeforeFrame,
         dt: f32,
         _: &[()],
-    ) -> Result<(), NativeError> {
-        let next = frame
-            .0
-            .checked_add(1)
-            .ok_or(NativeError::InvalidParameter)?;
-        if dt != self.dt || world.step_index() != frame.0 {
-            return Err(NativeError::InvalidParameter);
+        _: &mut reelback_core::StepContext<'_, ()>,
+    ) -> Result<(), BaryxError> {
+        // The host checks both frame boundaries. Nara also forbids tick wraparound.
+        if dt != self.dt || frame.get() == u64::MAX {
+            return Err(NativeError::InvalidParameter.into());
         }
-        world.step(dt)?;
+        step.world_mut().step(dt)?;
         #[cfg(test)]
         if self.fail_step {
-            return Err(NativeError::InvalidParameter);
-        }
-        if world.step_index() != next {
-            return Err(NativeError::InvalidParameter);
+            return Err(NativeError::InvalidParameter.into());
         }
         Ok(())
     }
-    fn capture_extra(&self, slot: &mut Option<()>) {
-        *slot = Some(());
-    }
-    fn restore_extra(&mut self, _: &()) -> Result<(), NativeError> {
-        Ok(())
-    }
-    fn encode_extra(&self, out: &mut Vec<u8>) -> Result<(), BaryxError> {
-        out.extend_from_slice(
-            &self
-                .portable
-                .lock()
-                .map_err(|_| BaryxError::MalformedCheckpointFrame)?,
-        );
-        Ok(())
-    }
-    fn decode_extra(&mut self, data: &[u8]) -> Result<(), BaryxError> {
-        *self
-            .portable
-            .get_mut()
-            .map_err(|_| BaryxError::MalformedCheckpointFrame)? = data.to_vec();
-        Ok(())
-    }
+}
+
+pub(super) fn step_host(host: &mut NaraBaryxHost3d) -> Result<(), BaryxError> {
+    let frame = host.tick()?;
+    let mut effects = reelback_core::ConfirmedEffectQueue::default();
+    let mut ctx =
+        reelback_core::StepContext::new(frame, reelback_core::SimulationPass::Live, &mut effects);
+    host.step(frame, &[], &mut ctx)
 }
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum WheelId {
@@ -442,7 +421,6 @@ impl PhysicsWorld3d {
         let driver = NaraBaryxDriver3d {
             owner: Arc::new(()),
             dt,
-            portable: Default::default(),
             #[cfg(test)]
             fail_step: false,
             capacity: None,
@@ -478,8 +456,8 @@ impl PhysicsWorld3d {
         self.network_backend_mut()?
             .storage
             .host_mut()?
-            .set_determinism_log_enabled(enabled)
-            .map_err(network_error)
+            .set_determinism_log_enabled(enabled);
+        Ok(())
     }
     pub fn networked_step_result(&self) -> Result<(), PhysicsError3d> {
         self.network_backend()?.failure.map_or(Ok(()), Err)
@@ -798,17 +776,21 @@ impl PhysicsWorld3d {
             hard_rollback_rot_rad: policy.rotation_snap_threshold,
             ..Default::default()
         };
-        match classify_reconcile_zone(true, asleep, distance, angle, speed, &limits) {
+        let sample = reelback_core::ReconcileSample {
+            is_locally_owned: true,
+            local_sleeping: asleep,
+            authoritative_sleeping: target.authoritative_sleeping,
+            pos_err_m: distance,
+            rot_err_rad: angle,
+            lin_vel_err_mps: speed,
+            ang_vel_err_rad_s: angular,
+        };
+        match classify_reconcile_zone(&sample, &limits) {
             ReconcileZone::HardRollback | ReconcileZone::PredictiveInterpolate => {
                 return Ok(RequiresHardRollback);
             }
-            ReconcileZone::SkipNoOp
-                if angular <= limits.deadband_vel_mps
-                    && asleep == target.authoritative_sleeping =>
-            {
-                return Ok(SkippedNoOp);
-            }
-            ReconcileZone::SkipNoOp | ReconcileZone::SoftReconcile => {}
+            ReconcileZone::SkipNoOp => return Ok(SkippedNoOp),
+            ReconcileZone::SoftReconcile => {}
         }
         // The committed mirror cannot establish a current parent world transform.
         if entry.motion == RigidBodyMode::KinematicPosition

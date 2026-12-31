@@ -193,15 +193,15 @@ nara_vfx_3d = { version = "0.1.0", path = "crates/nara_vfx_3d", default-features
 nara_window = { version = "0.1.0", path = "crates/nara_window" }
 nara_world_3d = { version = "0.1.0", path = "crates/nara_world_3d", default-features = false }
 
-afterpose = { version = "0.4.0", default-features = false }
-afterpose-baryx = { version = "0.4.0", default-features = false }
-afterpose-baozi = { version = "0.4.0", default-features = false }
+afterpose = { version = "0.6.0", default-features = false }
+afterpose-baryx = { version = "0.6.0", default-features = false }
+afterpose-baozi = { version = "0.6.0", default-features = false }
 anyhow = "1"
 baozi = { version = "0.4.0", default-features = false }
-baryx-2d = { version = "0.5.0", default-features = false }
-baryx-3d = { version = "0.5.0", default-features = false }
-baryx-character = { version = "0.5.0", default-features = false }
-baryx-vhacd = { version = "0.5.0", default-features = false }
+baryx-2d = { version = "0.7.0", default-features = false }
+baryx-3d = { version = "0.7.0", default-features = false }
+baryx-character = { version = "0.7.0", default-features = false }
+baryx-vhacd = { version = "0.7.0", default-features = false }
 bevy_ecs = { version = "=0.20.1", default-features = false, features = ["std"] }
 bevy_platform = { version = "=0.20.1", default-features = false }
 bevy_tasks = { version = "=0.20.1", default-features = false }
@@ -244,15 +244,15 @@ prepose-baozi = { version = "0.4.1", default-features = false }
 prepose-cook = { version = "0.4.1", default-features = false }
 quick-xml = "0.43"
 raw-window-handle = "0.6"
-reelback = { version = "0.1.0", default-features = false }
-reelback-baryx = { version = "0.1.0", default-features = false }
-reelback-core = { version = "0.1.0", default-features = false }
-reelback-relay = { version = "0.1.0", default-features = false }
-reelback-trace = { version = "0.1.0", default-features = false }
-reelback-udp = { version = "0.1.0", default-features = false }
-reelback-webtransport-native = { version = "0.1.0", default-features = false }
-reelback-webtransport-web = { version = "0.1.0", default-features = false }
-reelback-ws = { version = "0.1.0", default-features = false }
+reelback = { version = "0.2.0", default-features = false }
+reelback-baryx = { version = "0.2.0", default-features = false }
+reelback-core = { version = "0.2.0", default-features = false }
+reelback-relay = { version = "0.2.0", default-features = false }
+reelback-trace = { version = "0.2.0", default-features = false }
+reelback-udp = { version = "0.2.0", default-features = false }
+reelback-webtransport-native = { version = "0.2.0", default-features = false }
+reelback-webtransport-web = { version = "0.2.0", default-features = false }
+reelback-ws = { version = "0.2.0", default-features = false }
 ron = "0.12.3"
 rstar = "=0.14.0"
 rtrb = "0.4.1"

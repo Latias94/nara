@@ -149,7 +149,7 @@ fn is_valid_collider_shape(shape: &ColliderShape) -> bool {
     }
 }
 
-/// Resolves external colliders into world/simulation space using `afterpose 0.4.0`'s exact
+/// Resolves external colliders into world/simulation space using `afterpose`'s exact
 /// [`SpringColliderConfig::resolve`] geometry (minimum-stretch / Gershgorin scale for
 /// containment shapes and inverse-transpose normalized normals for oblique planes, cleanly
 /// skipping singular or non-finite transforms without producing NaN).

@@ -14,9 +14,7 @@ use nara_ecs::{
 use nara_scene_data::spatial::{OriginExempt, Transform};
 use reelback_core::{
     CompletedTick, EntityKey, NetworkEntityId, ScopeId, ServerRoom,
-    wire::{
-        ComponentId, ComponentSchema, FieldKind, SchemaTable, ViewMask, validate_component_words,
-    },
+    wire::{ComponentId, ComponentSchema, FieldKind, SchemaTable, ViewMask},
 };
 use std::{
     any::TypeId,
@@ -81,9 +79,11 @@ impl EcsProjections {
                 "invalid ECS projection or duplicate binding",
             ));
         }
-        validate_component_words(&schema, &vec![0; schema.word_count()]).map_err(|_| {
-            NetError::InvalidConfig("ECS schema cannot encode the all-zero removal sentinel")
-        })?;
+        schema
+            .validate_words(&vec![0; schema.word_count()])
+            .map_err(|_| {
+                NetError::InvalidConfig("ECS schema cannot encode the all-zero removal sentinel")
+            })?;
         let id = self.registry.register::<T>(schema, ViewMask::ALL)?;
         self.ops.insert(
             id,
@@ -126,7 +126,8 @@ impl EcsProjections {
             .table()
             .get(id)
             .ok_or(NetError::Malformed("unknown ECS projection"))?;
-        validate_component_words(schema, words)
+        schema
+            .validate_words(words)
             .map_err(|_| NetError::Malformed("invalid projection words"))?;
         ComponentPresence::decode(words, schema.word_count() - 1)
     }

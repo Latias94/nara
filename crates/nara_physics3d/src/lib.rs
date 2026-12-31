@@ -159,7 +159,7 @@ pub const RAPIER_PHYSICS_PROVENANCE: nara_physics::PhysicsProvenance =
     nara_physics::PhysicsProvenance::rapier("rapier3d", rapier3d::VERSION, "dim3");
 #[cfg(feature = "baryx")]
 pub const BARYX_PHYSICS_PROVENANCE: nara_physics::PhysicsProvenance =
-    nara_physics::PhysicsProvenance::baryx("baryx-3d", "0.5.0", "dim3");
+    nara_physics::PhysicsProvenance::baryx("baryx-3d", "0.7.0", "dim3");
 #[cfg(feature = "rapier")]
 pub const PHYSICS_PROVENANCE: nara_physics::PhysicsProvenance = RAPIER_PHYSICS_PROVENANCE;
 #[cfg(all(not(feature = "rapier"), feature = "baryx"))]

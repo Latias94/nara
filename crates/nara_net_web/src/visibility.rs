@@ -6,7 +6,7 @@ use std::{
     rc::{Rc, Weak},
 };
 
-pub(crate) trait Visible: TransportDriver {
+pub(crate) trait Visible: ClientTransport {
     fn visibility(&mut self, hidden: bool, now: Timestamp);
     fn resync(&mut self) -> bool;
 }
@@ -89,7 +89,7 @@ impl BrowserVisibility {
         self.active()
             .is_some_and(|active| active.take_foreground_resync_needed())
     }
-    pub(crate) fn bind(&self, driver: impl Visible + 'static) -> Box<dyn TransportDriver> {
+    pub(crate) fn bind(&self, driver: impl Visible + 'static) -> Box<dyn ClientTransport> {
         let driver: Rc<RefCell<dyn Visible>> = Rc::new(RefCell::new(driver));
         let handle = BrowserVisibilityHandle {
             driver: Rc::downgrade(&driver),
@@ -105,32 +105,36 @@ impl BrowserVisibility {
     }
 }
 struct Attempt(Rc<RefCell<dyn Visible>>);
-impl TransportDriver for Attempt {
-    fn poll(
+impl ClientTransport for Attempt {
+    fn poll_client(
         &mut self,
         now: Timestamp,
-        events: &mut Vec<TransportEvent>,
+        events: &mut Vec<ClientTransportEvent>,
         budget: PollBudget,
     ) -> PollOutcome {
-        self.0.borrow_mut().poll(now, events, budget)
+        self.0.borrow_mut().poll_client(now, events, budget)
     }
-    fn try_send(&mut self, id: SessionId, message: OutboundMessage) -> Result<(), RejectedMessage> {
-        self.0.borrow_mut().try_send(id, message)
+    fn try_send(
+        &mut self,
+        message: OutboundMessage,
+        now: Timestamp,
+    ) -> Result<(), RejectedMessage> {
+        self.0.borrow_mut().try_send(message, now)
     }
-    fn disconnect(&mut self, id: SessionId, reason: DisconnectReason) {
-        self.0.borrow_mut().disconnect(id, reason)
+    fn disconnect(&mut self, reason: DisconnectReason) {
+        self.0.borrow_mut().disconnect(reason)
     }
     fn flush(&mut self, now: Timestamp) {
         self.0.borrow_mut().flush(now)
     }
-    fn capabilities(&self, id: SessionId) -> Option<TransportCapabilities> {
-        self.0.borrow().capabilities(id)
+    fn capabilities(&self) -> Option<TransportCapabilities> {
+        self.0.borrow().capabilities()
     }
-    fn payload_limits(&self, id: SessionId) -> Option<PayloadLimits> {
-        self.0.borrow().payload_limits(id)
+    fn payload_limits(&self) -> Option<PayloadLimits> {
+        self.0.borrow().payload_limits()
     }
-    fn telemetry(&self, id: SessionId) -> Option<TransportTelemetry> {
-        self.0.borrow().telemetry(id)
+    fn telemetry(&self, now: Timestamp) -> Option<TransportTelemetry> {
+        self.0.borrow().telemetry(now)
     }
 }
 
@@ -140,27 +144,32 @@ mod tests {
     use nara_net::drivers::FramedEndpoint;
 
     impl Visible for InMemoryClientDriver {
-        fn visibility(&mut self, hidden: bool, _: Timestamp) {
-            self.try_send(
-                self.session_id(),
-                OutboundMessage::reliable_ordered(vec![hidden as u8]),
-            )
-            .unwrap();
+        fn visibility(&mut self, hidden: bool, now: Timestamp) {
+            self.try_send(OutboundMessage::reliable_ordered(vec![hidden as u8]), now)
+                .unwrap();
         }
         fn resync(&mut self) -> bool {
-            poll(self, 0)
+            let mut events = vec![];
+            let _ = self.poll_client(Timestamp::ZERO, &mut events, PollBudget::default());
+            events
                 .iter()
-                .any(|event| matches!(event, TransportEvent::Message(_)))
+                .any(|event| matches!(event, ClientTransportEvent::Message { .. }))
         }
     }
     #[test]
     fn handle_visibility_survives_rebind_and_old_writer_is_retired() {
-        let server = InMemoryServerDriver::new(Default::default(), SequentialAuthHook::default());
+        let mut server =
+            InMemoryServerDriver::new(Default::default(), SequentialAuthHook::default());
         let page = BrowserVisibility::default();
-        let _old_driver = page.bind(server.connect_local_client(vec![]));
+        let mut connect = || {
+            let client = server.connect_local_client(vec![]);
+            assert!(poll(&mut server, 0).iter().any(|e| matches!(e, TransportEvent::Connected { session, .. } if *session == client.session_id())));
+            page.bind(client)
+        };
+        let _old_driver = connect();
         let old = page.active().unwrap();
         old.set_visibility(true, Timestamp(7));
-        let _new_driver = page.bind(server.connect_local_client(vec![]));
+        let _new_driver = connect();
         assert!(!old.is_active());
         old.set_visibility(false, Timestamp(9));
         assert_eq!(page.0.borrow().hidden_since, Some(Timestamp(7)));
@@ -183,7 +192,11 @@ mod tests {
         poll(&mut server, 0);
         let mut notify = || {
             server
-                .try_send(id, OutboundMessage::reliable_ordered(vec![1]))
+                .try_send(
+                    id,
+                    OutboundMessage::reliable_ordered(vec![1]),
+                    Timestamp::ZERO,
+                )
                 .unwrap();
             server.flush(Timestamp::ZERO);
         };
@@ -223,13 +236,14 @@ mod tests {
         let connector = server.connector();
         let visibility = BrowserVisibility::default();
         let dials = Cell::new(0);
-        let fallback = FallbackTransportDriver::new(specs(), ReconnectPolicy::default(), |index| {
-            assert_eq!(index, 0, "must not dial WS");
-            dials.set(dials.get() + 1);
-            Ok(visibility.bind(connector.connect_local_client(vec![])))
-        })
-        .unwrap();
-        let mut endpoint = FramedEndpoint::wrap(fallback, Default::default());
+        let fallback =
+            FallbackTransportDriver::new(specs(), ReconnectPolicy::default(), |index: usize| {
+                assert_eq!(index, 0, "must not dial WS");
+                dials.set(dials.get() + 1);
+                Ok(visibility.bind(connector.connect_local_client(vec![])))
+            })
+            .unwrap();
+        let mut endpoint = FramedEndpoint::wrap(ClientAsDriver::new(fallback), Default::default());
         // Keep the synchronous in-memory handshake queued until the deadline.
         let _ = endpoint.poll(
             Timestamp::ZERO,
@@ -244,7 +258,7 @@ mod tests {
         assert!(matches!(
             poll(&mut endpoint, 6).as_slice(),
             [TransportEvent::Disconnected {
-                reason: DisconnectReason::AuthRejected(401),
+                reason: DisconnectReason::AuthRejected(AuthRejectReason::Custom(401)),
                 ..
             }]
         ));
@@ -259,12 +273,13 @@ mod tests {
         let mut ws = InMemoryServerDriver::new(Default::default(), SequentialAuthHook::default());
         let connectors = [wt.connector(), ws.connector()];
         let page = BrowserVisibility::default();
-        let fallback =
-            FallbackTransportDriver::new(specs(), ReconnectPolicy::no_reconnect(), |index| {
-                Ok(page.bind(connectors[index].connect_local_client(vec![])))
-            })
-            .unwrap();
-        let mut endpoint = FramedEndpoint::wrap(fallback, Default::default());
+        let fallback = FallbackTransportDriver::new(
+            specs(),
+            ReconnectPolicy::no_reconnect(),
+            |index: usize| Ok(page.bind(connectors[index].connect_local_client(vec![]))),
+        )
+        .unwrap();
+        let mut endpoint = FramedEndpoint::wrap(ClientAsDriver::new(fallback), Default::default());
         // Keep the synchronous in-memory handshake queued until the deadline.
         let _ = endpoint.poll(
             Timestamp::ZERO,
@@ -290,7 +305,7 @@ mod tests {
         assert!(!page.take_foreground_resync_needed());
         endpoint.flush(Timestamp(8000));
         assert!(
-            matches!(poll(&mut ws,8).as_slice(),[TransportEvent::Message(m)] if m.payload==[1])
+            matches!(poll(&mut ws,8).as_slice(),[TransportEvent::Message(m)] if m.payload.as_ref()==[1])
         );
         drop(endpoint);
         assert!(!current.is_active());
@@ -318,7 +333,7 @@ mod tests {
             Ok(page.bind(driver))
         })
         .unwrap();
-        let mut endpoint = FramedEndpoint::wrap(fallback, Default::default());
+        let mut endpoint = FramedEndpoint::wrap(ClientAsDriver::new(fallback), Default::default());
         let connected = |events: Vec<TransportEvent>| {
             events
                 .into_iter()
@@ -328,8 +343,9 @@ mod tests {
                 })
                 .unwrap()
         };
-        let first = connected(poll(&mut endpoint, 0));
+        assert!(poll(&mut endpoint, 0).is_empty());
         let inner = connected(poll(&mut servers[0], 0));
+        let first = connected(poll(&mut endpoint, 0));
         let attempt = page.active().unwrap();
         let anchor = BulkAnchor {
             transfer_id: 42,
@@ -344,8 +360,9 @@ mod tests {
         );
         assert!(!attempt.is_active());
         assert_eq!(endpoint.queued_bulk_bytes(None), 0);
-        let second = connected(poll(&mut endpoint, 3));
+        assert!(poll(&mut endpoint, 3).is_empty());
         assert_eq!(connected(poll(&mut servers[1], 3)), inner);
+        let second = connected(poll(&mut endpoint, 3));
         assert_ne!(second, first);
         assert!(endpoint.queue_bulk(first, anchor, bytes.clone()).is_err());
         endpoint.queue_bulk(second, anchor, bytes).unwrap();

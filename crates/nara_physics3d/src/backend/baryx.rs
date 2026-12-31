@@ -1227,7 +1227,7 @@ impl BaryxWorld3d {
         // Capture trusted ceilings alongside the snapshot. Restoring never derives a budget
         // from a potentially damaged frame. The generation pools include retired slots.
         let [bodies, shapes, joints, _] = stat_reader(bytes)
-            .and_then(|mut r| stat_pools(&mut r))
+            .and_then(|(mut r, _)| stat_pools(&mut r))
             .ok_or(PhysicsError3d::CheckpointFailed)?;
         limits.max_total_bytes = limits.max_total_bytes.max(bytes.len());
         limits.max_bodies = limits.max_bodies.max(bodies);
@@ -1540,6 +1540,13 @@ impl BaryxWorld3d {
                     sleep_timer,
                     entry.vehicle_quiet_time,
                 ]);
+                out.floats(
+                    native_caches
+                        .sleep_drift
+                        .get(&entry.body_id)
+                        .copied()
+                        .unwrap_or_default(),
+                );
                 out.floats(entry.cached_local_com.to_array());
                 out.floats([
                     entry.cached_local_inertia.xx,
@@ -1868,8 +1875,19 @@ impl BaryxWorld3d {
         filter.include_sensors || !col.sensor
     }
 
-    fn query_filter(&self, filter: PhysicsQueryFilter3d) -> QueryFilter3d {
-        let mut qf = QueryFilter3d {
+    fn query_filter<'a>(
+        &self,
+        filter: PhysicsQueryFilter3d,
+        excluded: &'a mut [BodyId; 4],
+    ) -> QueryFilter3d<'a> {
+        let mut count = 0;
+        for entity in filter.exclude_entities.into_iter().flatten() {
+            if let Some(body) = self.bodies.get(&entity) {
+                excluded[count] = body.body_id;
+                count += 1;
+            }
+        }
+        QueryFilter3d {
             collision: filter.groups.map_or(CollisionFilter::ALL, to_bx_filter),
             sensor_mode: if filter.include_sensors {
                 SensorMode::Include
@@ -1880,13 +1898,8 @@ impl BaryxWorld3d {
                 .exclude
                 .and_then(|e| self.bodies.get(&e).map(|b| b.body_id)),
             ..QueryFilter3d::ALL
-        };
-        let mut excluded = [None; 4];
-        for (slot, entity) in excluded.iter_mut().zip(filter.exclude_entities) {
-            *slot = entity.and_then(|e| self.bodies.get(&e).map(|b| b.body_id));
         }
-        qf.excluded_bodies = excluded;
-        qf
+        .exclude_bodies(&excluded[..count])
     }
 
     fn compare_hits(
@@ -1988,7 +2001,8 @@ impl BaryxWorld3d {
         include: impl Fn(Entity) -> bool,
     ) -> Result<Option<RayHit3d>, PhysicsError3d> {
         let (ray, _dir) = Self::validate_ray_3d(origin, direction, max_distance)?;
-        let qf = self.query_filter(filter);
+        let mut excluded = [BodyId::default(); 4];
+        let qf = self.query_filter(filter, &mut excluded);
         let mut best: Option<RayHit3d> = None;
         self.storage
             .world()
@@ -2059,7 +2073,8 @@ impl BaryxWorld3d {
         filter: PhysicsQueryFilter3d,
     ) -> Result<Vec<RayHit3d>, PhysicsError3d> {
         let (ray, _dir) = Self::validate_ray_3d(origin, direction, max_distance)?;
-        let qf = self.query_filter(filter);
+        let mut excluded = [BodyId::default(); 4];
+        let qf = self.query_filter(filter, &mut excluded);
         let mut per_entity: EntityHashMap<RayHit3d> = EntityHashMap::default();
         self.storage
             .world()
@@ -2123,7 +2138,8 @@ impl BaryxWorld3d {
         if !point.is_finite() {
             return Err(PhysicsError3d::InvalidQueryPoint);
         }
-        let qf = self.query_filter(filter);
+        let mut excluded = [BodyId::default(); 4];
+        let qf = self.query_filter(filter, &mut excluded);
         let bx_pt = to_bx_vec3(point);
         let mut best: Option<PointProjection3d> = None;
         if let Some(first) = self
@@ -2274,7 +2290,8 @@ impl BaryxWorld3d {
         if !point.is_finite() {
             return Err(PhysicsError3d::InvalidQueryPoint);
         }
-        let qf = self.query_filter(filter);
+        let mut excluded = [BodyId::default(); 4];
+        let qf = self.query_filter(filter, &mut excluded);
         let bx_pt = to_bx_vec3(point);
         let mut shapes = Vec::new();
         self.storage
@@ -2345,7 +2362,8 @@ impl BaryxWorld3d {
             p: to_bx_vec3(destination),
             q: tf.q,
         })?;
-        let qf = self.query_filter(filter);
+        let mut excluded = [BodyId::default(); 4];
+        let qf = self.query_filter(filter, &mut excluded);
         let start_tf = compose_tf3(tf, bx_shape.local_offset);
         let start_pose = BodyPose3d::new(start_tf.p, start_tf.q);
         let bx_disp = to_bx_vec3(displacement);
@@ -2532,7 +2550,8 @@ impl BaryxWorld3d {
         }
         hits.clear();
         let query_aabb = Aabb3::new(to_bx_vec3(min), to_bx_vec3(max));
-        let qf = self.query_filter(filter);
+        let mut excluded = [BodyId::default(); 4];
+        let qf = self.query_filter(filter, &mut excluded);
         let mut shapes = Vec::new();
         self.storage
             .world()
@@ -2579,7 +2598,8 @@ impl BaryxWorld3d {
         let tf = to_bx_tf3(pose)?;
         bx_shape.validate_pose(tf)?;
         hits.clear();
-        let qf = self.query_filter(filter);
+        let mut excluded = [BodyId::default(); 4];
+        let qf = self.query_filter(filter, &mut excluded);
         let query_tf = compose_tf3(tf, bx_shape.local_offset);
         let mut shapes = Vec::new();
         self.storage
@@ -2835,9 +2855,10 @@ impl BaryxWorld3d {
 
         let config = bx_char.config;
         let up = bx_char.up;
+        let mut excluded = [BodyId::default(); 4];
         let qf = QueryFilter3d {
             sensor_mode: SensorMode::Exclude,
-            ..self.query_filter(filter)
+            ..self.query_filter(filter, &mut excluded)
         };
         let dt = if seconds > 1.0e-6 {
             seconds
@@ -2909,7 +2930,11 @@ impl BaryxWorld3d {
                 char_settings.stick_to_floor_step_down = config
                     .snap_to_ground
                     .map_or(BxVec3::ZERO, |d| to_bx_vec3(-up * d));
-                char_settings.filter = seg_qf;
+                // Character settings outlive a query. Enforce the borrowed exclusions in the listener.
+                char_settings.filter = QueryFilter3d {
+                    excluded_bodies: &[],
+                    ..seg_qf
+                };
 
                 let mut virtual_char = CharacterVirtual3d::new(char_settings, seg_tf.p)
                     .map_err(|_| PhysicsError3d::InvalidPose)?;
@@ -2922,7 +2947,13 @@ impl BaryxWorld3d {
 
                 let mut listener = EntityFilterListener {
                     body_entities: &self.body_entities,
-                    include: &seg_include,
+                    include: &|entity| {
+                        seg_include(entity)
+                            && self
+                                .bodies
+                                .get(&entity)
+                                .is_none_or(|b| !seg_qf.excluded_bodies.contains(&b.body_id))
+                    },
                 };
                 let mut commands = CommandBuffer3d::default();
                 let update_settings = UpdateSettings {
@@ -2947,8 +2978,8 @@ impl BaryxWorld3d {
             let exclude_dynamic_autostep =
                 want_autostep && config.autostep.is_some_and(|s| !s.include_dynamic_bodies);
 
-            let mut virtual_char = if exclude_dynamic_autostep {
-                let mut no_step = exec_virtual(false)?;
+            let virtual_char = if exclude_dynamic_autostep {
+                let no_step = exec_virtual(false)?;
                 let has_non_dynamic_block = no_step.active_contacts().iter().any(|c| {
                     if c.is_sensor || !c.had_collision {
                         return false;
@@ -2966,7 +2997,7 @@ impl BaryxWorld3d {
                         .is_some_and(|entry| entry.motion != RigidBodyMode::Dynamic)
                 });
                 if has_non_dynamic_block {
-                    let mut stepped = exec_virtual(true)?;
+                    let stepped = exec_virtual(true)?;
                     let no_step_end = from_bx_vec3(no_step.position());
                     let step_end = from_bx_vec3(stepped.position());
                     let climbed = (step_end - no_step_end).dot(up) > 1.0e-3;
@@ -3120,16 +3151,12 @@ impl BaryxWorld3d {
                     q: tf.q,
                 })?;
                 let mut obstacles_qf = qf;
+                let mut obstacles = [BodyId::default(); 5];
                 if let Some(support_entry) = self.bodies.get(&support_entity) {
-                    if obstacles_qf.exclude_body.is_none() {
-                        obstacles_qf.exclude_body = Some(support_entry.body_id);
-                    } else if let Some(slot) = obstacles_qf
-                        .excluded_bodies
-                        .iter_mut()
-                        .find(|slot| slot.is_none())
-                    {
-                        *slot = Some(support_entry.body_id);
-                    }
+                    let n = qf.excluded_bodies.len();
+                    obstacles[..n].copy_from_slice(qf.excluded_bodies);
+                    obstacles[n] = support_entry.body_id;
+                    obstacles_qf = qf.exclude_bodies(&obstacles[..=n]);
                 }
                 let obstacles_include = |e: Entity| e != support_entity && include(e);
                 let (carried_t, carried_s) = run_segment(
@@ -3860,7 +3887,6 @@ impl BaryxWorld3d {
                                     sid,
                                     material.friction,
                                     material.restitution,
-                                    0.0,
                                     0.0,
                                 )
                                 .map_err(|_| PhysicsError3d::InvalidMaterial)?;
@@ -5224,23 +5250,22 @@ impl BaryxWorld3d {
         messages: &mut PhysicsMessages3d<'_>,
     ) {
         let mut transitions = std::mem::take(&mut self.pending_rebase_contacts);
-        let substeps = self.storage.world().config().substeps.max(1) as f32;
 
         #[derive(Clone, Copy)]
         struct PairTelemetry3d {
             best_point: Vec3,
             best_normal: Vec3,
             best_pen: f32,
-            /// Sum of per-substep normal impulses from the final substep across active manifolds.
-            substep_total_n: f32,
-            /// Strongest single contact point normal impulse from the final substep.
-            substep_max_n: f32,
-            /// Vector sum of per-substep normal impulses (`sum(m_substep_n * normal)`).
-            substep_vec_n: Vec3,
+            /// Sum of full-step normal impulses across active manifolds.
+            total_n: f32,
+            /// Strongest single contact point normal impulse over the step.
+            max_n: f32,
+            /// Vector sum of full-step normal impulses.
+            vec_n: Vec3,
             /// Peak single-substep normal impulse reported by `ContactEventKind::Hit`.
             hit_peak_n: f32,
             /// Sum of last-substep friction vector magnitudes across manifolds.
-            substep_total_t: f32,
+            total_t: f32,
             /// Geometry for Begin/End fallback even if impulse is zero.
             has_manifold: bool,
         }
@@ -5310,23 +5335,23 @@ impl BaryxWorld3d {
                 best_point,
                 best_normal: normal,
                 best_pen,
-                substep_total_n: 0.0,
-                substep_max_n: 0.0,
-                substep_vec_n: Vec3::ZERO,
+                total_n: 0.0,
+                max_n: 0.0,
+                vec_n: Vec3::ZERO,
                 hit_peak_n: 0.0,
-                substep_total_t: 0.0,
+                total_t: 0.0,
                 has_manifold: true,
             });
-            if !entry.has_manifold || m_max_n > entry.substep_max_n {
+            if !entry.has_manifold || m_max_n > entry.max_n {
                 entry.best_point = best_point;
                 entry.best_normal = normal;
                 entry.best_pen = entry.best_pen.max(best_pen);
-                entry.substep_max_n = m_max_n;
+                entry.max_n = m_max_n;
                 entry.has_manifold = true;
             }
-            entry.substep_total_n += m_total_n;
-            entry.substep_vec_n += normal * m_total_n;
-            entry.substep_total_t += m_total_t;
+            entry.total_n += m_total_n;
+            entry.vec_n += normal * m_total_n;
+            entry.total_t += m_total_t;
         });
 
         let events = self.storage.world().events();
@@ -5419,11 +5444,11 @@ impl BaryxWorld3d {
                             best_point: point,
                             best_normal: normal,
                             best_pen: penetration,
-                            substep_total_n: 0.0,
-                            substep_max_n: 0.0,
-                            substep_vec_n: Vec3::ZERO,
+                            total_n: 0.0,
+                            max_n: 0.0,
+                            vec_n: Vec3::ZERO,
                             hit_peak_n: 0.0,
-                            substep_total_t: 0.0,
+                            total_t: 0.0,
                             has_manifold: false,
                         });
                         entry.hit_peak_n = entry.hit_peak_n.max(normal_impulse);
@@ -5566,25 +5591,20 @@ impl BaryxWorld3d {
             force_pairs
                 .sort_unstable_by_key(|&((a, b), _)| (self.entity_order(a), self.entity_order(b)));
             for ((a, b), t) in force_pairs {
-                let steady_total_n = t.substep_total_n * substeps;
-                let steady_max_n = t.substep_max_n * substeps;
-                let steady_vec_n = t.substep_vec_n * substeps;
-                let (total_n, max_n, total_impulse_vec) = if t.hit_peak_n > steady_total_n {
-                    let vec_n = if t.substep_total_n > 0.0 {
-                        t.substep_vec_n * (t.hit_peak_n / t.substep_total_n)
+                let (total_n, max_n, total_impulse_vec) = if t.hit_peak_n > t.total_n {
+                    let vec_n = if t.total_n > 0.0 {
+                        t.vec_n * (t.hit_peak_n / t.total_n)
                     } else {
                         t.best_normal * t.hit_peak_n
                     };
-                    let peak_max = if t.substep_total_n > 0.0
-                        && (t.substep_total_n - t.substep_max_n).abs() > 1.0e-6
-                    {
-                        t.substep_max_n * (t.hit_peak_n / t.substep_total_n)
+                    let peak_max = if t.total_n > 0.0 && (t.total_n - t.max_n).abs() > 1.0e-6 {
+                        t.max_n * (t.hit_peak_n / t.total_n)
                     } else {
                         t.hit_peak_n
                     };
                     (t.hit_peak_n, peak_max, vec_n)
                 } else {
-                    (steady_total_n, steady_max_n, steady_vec_n)
+                    (t.total_n, t.max_n, t.vec_n)
                 };
                 if max_n > 0.0 {
                     messages.impacts.write(ImpactEvent3d {
@@ -5594,8 +5614,8 @@ impl BaryxWorld3d {
                         normal: t.best_normal,
                         total_normal_impulse: total_n,
                         max_normal_impulse: max_n,
-                        total_tangent_impulse: t.substep_total_t,
-                        // Baryx 3D 0.3 retains grouped final-substep friction only; do not report
+                        total_tangent_impulse: t.total_t,
+                        // Baryx 3D retains grouped final-substep friction only; do not report
                         // it as per-substep accumulated scalar tangent impulse.
                         tangent_impulse_is_accumulated: false,
                     });
@@ -5954,9 +5974,7 @@ impl BaryxWorld3d {
                     }
                     #[cfg(feature = "reelback")]
                     BaryxStorage::Networked(h) => {
-                        use reelback_core::{BeforeFrame, RollbackBackend};
-
-                        if let Err(e) = h.step(BeforeFrame(h.world().step_index()), &[]) {
+                        if let Err(e) = network::step_host(h) {
                             self.failure = Some(network::network_error(e));
                             return;
                         }
@@ -7248,6 +7266,7 @@ struct NativeContactPair {
 #[derive(Default)]
 struct NativeSolverCaches {
     body_sleep: HashMap<BodyId, f32>,
+    sleep_drift: HashMap<BodyId, [f32; 9]>,
     joint_caches: HashMap<JointId, NativeJointCache>,
     contact_warms: Vec<NativeContactPair>,
 }
@@ -7277,7 +7296,7 @@ fn stat_pools(r: &mut BinaryReader<'_>) -> Option<[usize; 4]> {
     r.u32().ok()?;
     Some([skip_pool(r)?, skip_pool(r)?, skip_pool(r)?, skip_pool(r)?])
 }
-fn stat_reader(bytes: &[u8]) -> Option<BinaryReader<'_>> {
+fn stat_reader(bytes: &[u8]) -> Option<(BinaryReader<'_>, BinaryReader<'_>)> {
     let frame = decode_frame(
         bytes,
         WorldKind::World3d,
@@ -7289,36 +7308,45 @@ fn stat_reader(bytes: &[u8]) -> Option<BinaryReader<'_>> {
     .ok()?;
     let mut r = BinaryReader::new(frame.payload);
     let mut stat = None;
-    for (tag, version) in [
-        (b"META", 1),
-        (b"STAT", 2),
-        (b"SHAP", 1),
-        (b"OUTP", 1),
-        (b"EEXT", 1),
+    let mut drift = BinaryReader::new(&[]);
+    for tag in [
+        b"META", b"STAT", b"SHAP", b"OUTP", b"SOL3", b"SLP3", b"MATL",
     ] {
-        if r.bytes(4).ok()? != tag || r.u16().ok()? != version || r.u16().ok()? != 0 {
+        let optional = matches!(tag, b"SOL3" | b"SLP3" | b"MATL");
+        if optional && !frame.payload[r.position()..].starts_with(tag) {
+            continue;
+        }
+        if r.bytes(4).ok()? != tag || r.u16().ok()? != 1 || r.u16().ok()? != 0 {
             return None;
         }
         let len = read_len(&mut r)?;
         let section = r.bytes(len).ok()?;
+        if optional && section.is_empty() {
+            return None;
+        }
         if tag == b"STAT" {
             stat = Some(BinaryReader::new(section));
+        } else if tag == b"SLP3" {
+            drift = BinaryReader::new(section);
         }
     }
     if r.remaining() != 0 {
         return None;
     }
-    stat
+    Some((stat?, drift))
 }
 fn solver_caches(bytes: &[u8]) -> Result<NativeSolverCaches, nara_app::FixedDigestError> {
     stat_reader(bytes)
-        .and_then(|mut r| parse_baryx_stat_v2_caches(&mut r))
+        .and_then(|(mut r, drift)| parse_baryx_stat_v1_caches(&mut r, drift))
         .ok_or_else(|| {
-            nara_app::FixedDigestError::Encoding("malformed Baryx 3D STAT v2 solver cache".into())
+            nara_app::FixedDigestError::Encoding("malformed Baryx 3D STAT v1 solver cache".into())
         })
 }
 
-fn parse_baryx_stat_v2_caches(r: &mut BinaryReader<'_>) -> Option<NativeSolverCaches> {
+fn parse_baryx_stat_v1_caches(
+    r: &mut BinaryReader<'_>,
+    mut drift: BinaryReader<'_>,
+) -> Option<NativeSolverCaches> {
     fn read_f32_3(r: &mut BinaryReader<'_>) -> Option<[f32; 3]> {
         Some([
             r.finite_f32().ok()?,
@@ -7343,7 +7371,7 @@ fn parse_baryx_stat_v2_caches(r: &mut BinaryReader<'_>) -> Option<NativeSolverCa
     fn read_body_sim(
         r: &mut BinaryReader<'_>,
         body_sleep: &mut HashMap<BodyId, f32>,
-    ) -> Option<()> {
+    ) -> Option<BodyId> {
         let id_raw = r.u64().ok()?;
         let id = BodyId::from_raw((id_raw >> 32) as u32, id_raw as u32);
         // pos(24) + rot(16) + center(12) + inv_mass(4) + inertia(24) = 80
@@ -7365,7 +7393,7 @@ fn parse_baryx_stat_v2_caches(r: &mut BinaryReader<'_>) -> Option<NativeSolverCa
         if body_sleep.insert(id, sleep).is_some() {
             return None;
         }
-        Some(())
+        Some(id)
     }
     fn read_link(
         r: &mut BinaryReader<'_>,
@@ -7539,14 +7567,20 @@ fn parse_baryx_stat_v2_caches(r: &mut BinaryReader<'_>) -> Option<NativeSolverCa
     if ns != shape_slots || ns > r.remaining() / 19 {
         return None;
     }
+    let mut live_shapes = 0;
     for _ in 0..ns {
         r.bytes(16).ok()?; // id + owner
         if read_flag(r)? {
             r.bytes(8).ok()?;
         }
         if read_flag(r)? {
-            // local_transform(28) + 6*f32(24) + combine rules(2) + filter(8) + flags(2) + user data(8)
-            r.bytes(72).ok()?;
+            live_shapes += 1;
+            // Local transform, material coefficients, combine rules, filter and sensor.
+            r.bytes(63).ok()?;
+            if r.u8().ok()? & 0x80 != 0 {
+                r.u16().ok()?;
+            } // fallback material
+            r.u64().ok()?; // user data
             if r.u32().ok()? == u32::MAX {
                 skip_inline_shape(r)?;
             }
@@ -7570,10 +7604,32 @@ fn parse_baryx_stat_v2_caches(r: &mut BinaryReader<'_>) -> Option<NativeSolverCa
     }
     // awake_set
     let awake_n = usize::try_from(r.u64().ok()?).ok()?;
-    for _ in 0..awake_n {
+    // SLP3 indexes the dense awake set. Canonicalize those indices by body identity.
+    let mut sleep_drift = HashMap::new();
+    let mut next = if drift.remaining() != 0 {
+        Some(read_len(&mut drift)?)
+    } else {
+        None
+    };
+    for index in 0..awake_n {
         let _idx = r.u32().ok()?;
-        read_body_sim(r, &mut body_sleep)?;
+        let id = read_body_sim(r, &mut body_sleep)?;
+        if next == Some(index) {
+            let mut values = [0.; 9];
+            for value in &mut values {
+                *value = drift.finite_f32().ok()?;
+            }
+            sleep_drift.insert(id, values);
+            next = if drift.remaining() != 0 {
+                Some(read_len(&mut drift)?)
+            } else {
+                None
+            };
+        }
         r.bytes(24).ok()?; // lin_vel + ang_vel
+    }
+    if next.is_some() {
+        return None;
     }
     // sleeping_directory
     let dir_n = usize::try_from(r.u64().ok()?).ok()?;
@@ -7643,14 +7699,21 @@ fn parse_baryx_stat_v2_caches(r: &mut BinaryReader<'_>) -> Option<NativeSolverCa
     if read_len(r)? != 0 {
         return None;
     }
-    if r.remaining() != 0 && (r.bytes(4).ok()? != b"MATL" || skip_records(r, 28)? == 0) {
-        return None;
+    if read_flag(r)? {
+        let mut seen = vec![false; live_shapes];
+        for _ in 0..live_shapes {
+            let rank = (r.u32().ok()? as usize).checked_sub(1)?;
+            if std::mem::replace(seen.get_mut(rank)?, true) {
+                return None;
+            }
+        }
     }
     if r.remaining() != 0 {
         return None;
     }
     Some(NativeSolverCaches {
         body_sleep,
+        sleep_drift,
         joint_caches,
         contact_warms,
     })
@@ -7969,7 +8032,7 @@ mod unit_tests {
     }
 
     #[test]
-    fn stat_v2_consumes_tapered_cylinder_empty_and_path_motor() {
+    fn stat_v1_consumes_tapered_cylinder_empty_and_path_motor() {
         use baryx_3d::{
             EmptyShape3d, PathConstraint3d, PathConstraintPathHermite3d, PathHermitePoint3d,
             PathMotor3d, TaperedCylinder3d,
@@ -8013,7 +8076,7 @@ mod unit_tests {
     }
 
     #[test]
-    fn stat_v2_rejects_trailing_bytes_with_valid_frame_checksum() {
+    fn stat_v1_rejects_trailing_bytes_with_valid_frame_checksum() {
         use baryx_3d::foundation::binary::encode_frame;
         let bytes = BaryxWorld3d::default().encode_binary_state().unwrap();
         let frame = decode_frame(&bytes, WorldKind::World3d, BinaryLimits::default()).unwrap();
@@ -8349,7 +8412,7 @@ mod unit_tests {
         let baryx = baryx_ref(physics);
         let caches = baryx
             .extract_native_solver_caches()
-            .expect("STAT v2 parser must decode native solver caches");
+            .expect("STAT v1 parser must decode native solver caches");
         let resting_id = baryx.bodies[&resting].body_id;
         assert!(
             caches.body_sleep.contains_key(&resting_id),

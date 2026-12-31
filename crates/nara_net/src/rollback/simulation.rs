@@ -15,9 +15,8 @@ use nara_app::{AppExit, AppFrameOutcome, FixedEventLog};
 use nara_ecs::{Message, Resource, World, bevy_ecs::message::Messages};
 use nara_input::{InputSeatId, RecordedActions};
 use reelback_core::{
-    AdvanceOutcome, BeforeFrame, ChecksumBasis, CompletedTick, EffectfulBackend, EntityKey,
-    InputPredictor, ReconcileOutcome, RollbackBackend, RollbackSession, SimulationPass,
-    StepContext, TelemetrySink,
+    AdvanceOutcome, BeforeFrame, ChecksumBasis, CompletedTick, DeterministicSession, EntityKey,
+    InputPredictor, ReconcileOutcome, RollbackBackend, SimulationPass, StepContext, TelemetrySink,
 };
 use std::{
     any::{Any, TypeId, type_name},
@@ -554,7 +553,7 @@ impl<I: NetworkInput> NaraSimulation<I> {
             .checked_add(1)
             .ok_or(NetError::TimelineOverflow("observed step"))?;
         let capturing = self.begin_step_capture(basis, frame);
-        let result = self.step(frame, inputs).and_then(|()| {
+        let result = self.step_standalone(frame, inputs).and_then(|()| {
             if self.tick()? != next {
                 return Err(NetError::InvalidConfig(
                     "unexpected simulation frame after step",
@@ -579,18 +578,18 @@ impl<I: NetworkInput> NaraSimulation<I> {
     /// Advances a raw Reelback session while capturing both committed transactions when present.
     pub fn advance_session(
         &mut self,
-        session: &mut RollbackSession<NaraSnapshot, I, NaraEffect>,
+        session: &mut DeterministicSession<NaraSnapshot, I, NaraEffect>,
         predictor: &impl InputPredictor<I>,
         telemetry: &mut impl TelemetrySink,
     ) -> Result<AdvanceOutcome, NetError> {
         let capturing = self.begin_step_capture(session.basis(), session.current_frame());
         let prior_replay = session.total_replay_steps();
-        let result = session.execute_advance_effectful(self, predictor, telemetry);
+        let result = session.execute_advance(self, predictor, telemetry);
         if capturing {
             self.finish_step_capture(
                 session.current_frame(),
                 session.total_replay_steps() - prior_replay,
-                session.frontier().committed,
+                session.frontier().committed(),
             );
         }
         result.map_err(|abort| NetError::Rollback(Box::new(abort)))
@@ -599,12 +598,12 @@ impl<I: NetworkInput> NaraSimulation<I> {
     /// Corrects a raw Reelback session while capturing every successfully replayed tick.
     pub fn reconcile_session(
         &mut self,
-        session: &mut RollbackSession<NaraSnapshot, I, NaraEffect>,
+        session: &mut DeterministicSession<NaraSnapshot, I, NaraEffect>,
         predictor: &impl InputPredictor<I>,
         telemetry: &mut impl TelemetrySink,
     ) -> Result<ReconcileOutcome, NetError> {
         let capturing = self.begin_step_capture(session.basis(), session.current_frame());
-        let result = session.execute_reconcile_effectful(self, predictor, telemetry);
+        let result = session.execute_reconcile(self, predictor, telemetry);
         if capturing {
             let replayed = match result {
                 Ok(ReconcileOutcome::Replayed { replayed_steps, .. }) => u64::from(replayed_steps),
@@ -613,7 +612,7 @@ impl<I: NetworkInput> NaraSimulation<I> {
             self.finish_step_capture(
                 session.current_frame(),
                 replayed,
-                session.frontier().committed,
+                session.frontier().committed(),
             );
         }
         result.map_err(|abort| NetError::Rollback(Box::new(abort)))
@@ -706,6 +705,10 @@ impl<I: NetworkInput> NaraSimulation<I> {
         self.pending
             .push(QuantizedHostMessage { type_tag, payload });
         Ok(())
+    }
+    /// Advance without a session or an effect journal, e.g. during checkpoint catch-up.
+    pub fn step_standalone(&mut self, frame: BeforeFrame, inputs: &[I]) -> Result<(), NetError> {
+        self.step_internal(frame, inputs, None)
     }
     fn step_internal(
         &mut self,
@@ -820,7 +823,7 @@ impl<I: NetworkInput> NaraSimulation<I> {
                 completed_tick: frame.after_step(),
                 nara_tick: tick,
                 restore_generation: self.generation,
-                pass: context.map_or(SimulationPass::Live, |context| context.pass),
+                pass: context.map_or(SimulationPass::Live, |context| context.pass()),
             };
             let observation = capture
                 .observer
@@ -993,6 +996,7 @@ impl<I: NetworkInput> NaraSimulation<I> {
 }
 impl<I: NetworkInput> RollbackBackend for NaraSimulation<I> {
     type Error = NetError;
+    type Effect = NaraEffect;
     type Snapshot = NaraSnapshot;
     type Input = I;
     fn tick(&self) -> Result<BeforeFrame, NetError> {
@@ -1056,8 +1060,13 @@ impl<I: NetworkInput> RollbackBackend for NaraSimulation<I> {
         }
         self.release_retired();
     }
-    fn step(&mut self, frame: BeforeFrame, inputs: &[I]) -> Result<(), NetError> {
-        self.step_internal(frame, inputs, None)
+    fn step(
+        &mut self,
+        frame: BeforeFrame,
+        inputs: &[I],
+        context: &mut StepContext<'_, NaraEffect>,
+    ) -> Result<(), NetError> {
+        self.step_internal(frame, inputs, Some(context))
     }
     fn state_digest(&self) -> Result<[u8; 32], NetError> {
         let current_tick = self.runner.tick()?;
@@ -1083,16 +1092,6 @@ impl<I: NetworkInput> RollbackBackend for NaraSimulation<I> {
             }
         }
         self.runner.canonical_digest()
-    }
-}
-impl<I: NetworkInput> EffectfulBackend<NaraEffect> for NaraSimulation<I> {
-    fn step_with_context(
-        &mut self,
-        frame: BeforeFrame,
-        inputs: &[I],
-        context: &mut StepContext<'_, NaraEffect>,
-    ) -> Result<(), NetError> {
-        self.step_internal(frame, inputs, Some(context))
     }
 }
 
@@ -1175,7 +1174,7 @@ impl<D: reelback_core::TransportDriver, P: reelback_core::InputPredictor<Quantiz
         let target = before
             .checked_add(delay.into())
             .ok_or(NetError::TimelineOverflow("local delay"))?;
-        let input = match s.local_sent_history().get(&target) {
+        let input = match s.local_input(target) {
             Some(f) => f.clone(),
             None => self
                 .simulation_mut()

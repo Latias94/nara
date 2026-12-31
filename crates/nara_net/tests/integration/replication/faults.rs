@@ -24,12 +24,14 @@ fn simulated_link_replicates_deltas_interest_and_generations_through_packet_faul
     let net = SimNetwork::new(0x9281);
     let tx = net.create_endpoint();
     let rx = net.create_endpoint();
-    let _ = net.connect_pair(&tx, &rx, profile(), profile());
+    let (_, client_session) = net
+        .try_connect_pair(&tx, &rx, profile(), profile())
+        .unwrap();
     let mut table = SchemaTable::new();
     let component = table.register(health()).unwrap();
     let local = manifest(&table, &InternedStringTable::new(1, 32));
     let mut server = ServerRoom::new(table.clone(), Default::default());
-    server.add_driver(Box::new(tx));
+    server.mount_driver(tx);
     let grid = SpatialGridInterest::new(SpatialGridConfig {
         cell_size: 8,
         max_entities: 4,
@@ -37,7 +39,11 @@ fn simulated_link_replicates_deltas_interest_and_generations_through_packet_faul
     })
     .unwrap();
     let mut host = AuthorityServerHost::new(server, grid, 16, 16, local.clone()).unwrap();
-    let mut client = ClientRoom::new(rx, table, Default::default());
+    let mut client = ClientRoom::new(
+        reelback_core::SingleSessionClient::new(rx, client_session),
+        table,
+        Default::default(),
+    );
     let old = key(8, 1);
     let replacement = key(8, 2);
     let mut admitted = false;
@@ -47,8 +53,9 @@ fn simulated_link_replicates_deltas_interest_and_generations_through_packet_faul
     let mut saw_repair = false;
     let mut saw_removal = false;
     let mut last_rev = 0;
+    let mut initial_rev = None;
     let mut seen = vec![];
-    for t in 0..260 {
+    for t in 0..360 {
         let tick = CompletedTick(t);
         let now = Timestamp::from_millis(t * 16);
         let mut se = vec![];
@@ -88,10 +95,8 @@ fn simulated_link_replicates_deltas_interest_and_generations_through_packet_faul
                         .unwrap();
                     admitted = true;
                 }
-                ClientRoomEvent::EntitySpawned {
-                    entity, spawn_gen, ..
-                } => {
-                    spawns.push((entity, spawn_gen));
+                ClientRoomEvent::EntitySpawned { entity, stamp, .. } => {
+                    spawns.push((entity, stamp.spawn_gen));
                     last_rev = 0;
                 }
                 ClientRoomEvent::EntityDespawned { entity, .. } => exits.push(entity),
@@ -105,9 +110,10 @@ fn simulated_link_replicates_deltas_interest_and_generations_through_packet_faul
                     assert!(admitted);
                     assert!(rev >= last_rev);
                     last_rev = rev;
+                    initial_rev.get_or_insert(rev);
                     assert_eq!(spawns.last().unwrap().0, entity);
                     saw_delta |= encoding != StateEncoding::Full;
-                    saw_repair |= t > 45 && t < 85 && encoding == StateEncoding::Full;
+                    saw_repair |= t > 145 && t < 185 && encoding == StateEncoding::Full;
                     saw_removal |= words == [0, 0];
                     seen.push(entity);
                 }
@@ -117,22 +123,32 @@ fn simulated_link_replicates_deltas_interest_and_generations_through_packet_faul
                 _ => {}
             }
         }
-        if t == 45 {
-            assert!(client.evict_local_baseline(old, component));
+        if t == 145 {
+            // Exercise actual ring eviction before requesting a full repair.
+            assert!(
+                client
+                    .component_words_at_rev(old, component, initial_rev.unwrap())
+                    .is_none()
+            );
+            assert!(
+                client
+                    .component_words_at_rev(old, component, last_rev)
+                    .is_some()
+            );
             assert!(client.request_baseline_resync(old, component));
         }
-        if t == 160 {
+        if t == 260 {
             host.grid.remove_entity(old);
             host.room.despawn_entity(old);
         }
-        if admitted && !(160..180).contains(&t) {
-            let k = if t < 160 { old } else { replacement };
-            let x = if (85..105).contains(&t) { 200 } else { 4 };
+        if admitted && !(260..280).contains(&t) {
+            let k = if t < 260 { old } else { replacement };
+            let x = if (185..205).contains(&t) { 200 } else { 4 };
             host.grid.upsert_entity(k, SpatialPos::xz(x, 0)).unwrap();
-            let words = if (130..155).contains(&t) {
+            let words = if (230..255).contains(&t) {
                 [0, 0]
             } else {
-                [1, 300 - t.min(220) as u32]
+                [1, 400 - t.min(320) as u32]
             };
             host.room
                 .upsert_component(k, component, tick, &words, false)
@@ -179,7 +195,7 @@ fn simnet_delivers_real_duplicates_reordering_loss_and_ordered_recovery() {
     let net = SimNetwork::new(0x9281);
     let mut a = net.create_endpoint();
     let mut b = net.create_endpoint();
-    let (sid, _) = net.connect_pair(&a, &b, profile(), profile());
+    let (sid, _) = net.try_connect_pair(&a, &b, profile(), profile()).unwrap();
     let _ = a.poll(Timestamp::ZERO, &mut vec![], PollBudget::default());
     let _ = b.poll(Timestamp::ZERO, &mut vec![], PollBudget::default());
     let mut received = BTreeSet::new();
@@ -190,11 +206,11 @@ fn simnet_delivers_real_duplicates_reordering_loss_and_ordered_recovery() {
     for i in 1..=160u8 {
         let now = Timestamp::from_millis(i.into());
         if i <= 100 {
-            a.try_send(sid, OutboundMessage::fast_snapshot(vec![i], None))
+            a.try_send(sid, OutboundMessage::fast_snapshot(vec![i], None), now)
                 .unwrap();
         }
         if (101..=105).contains(&i) {
-            a.try_send(sid, OutboundMessage::reliable_ordered(vec![i]))
+            a.try_send(sid, OutboundMessage::reliable_ordered(vec![i]), now)
                 .unwrap();
         }
         a.flush(now);

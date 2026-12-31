@@ -375,7 +375,7 @@ fn a_delta_must_leave_a_recoverable_snapshot_after_loss_of_the_only_baseline() {
     assert_eq!(peer.on_state_ack(batch, 1), 1);
     let wide = [(k, e), (other, extra)];
     // The existing actor is unchanged, so an ACKed peer needs only the three
-    // new records. Even their standard (uncompressed prefix) batch fits.
+    // new records. Even their worst-case compact prefix batch fits.
     let mut roomy = ServerRoom::new(net.registry.table().clone(), Default::default());
     let mut publisher = ProjectionSource::default();
     publisher
@@ -388,7 +388,7 @@ fn a_delta_must_leave_a_recoverable_snapshot_after_loss_of_the_only_baseline() {
             4096,
         )
         .unwrap();
-    let delta_cost = reelback_core::STATE_BATCH_HEADER_BYTES
+    let delta_cost = reelback_core::wire_tags::STATE_BATCH_HEADER_BYTES
         + roomy
             .schemas()
             .schemas()
@@ -396,7 +396,7 @@ fn a_delta_must_leave_a_recoverable_snapshot_after_loss_of_the_only_baseline() {
             .map(|schema| {
                 let (bytes, meta) = encode(&peer, &roomy, other, schema.id());
                 assert!(meta.is_full);
-                reelback_core::STATE_RECORD_PREFIX_BYTES + bytes.len()
+                reelback_core::wire_tags::COMPACT_STATE_RECORD_MAX_PREFIX_BYTES + bytes.len()
             })
             .sum::<usize>();
     assert!(delta_cost <= budget);
@@ -414,16 +414,20 @@ fn a_delta_must_leave_a_recoverable_snapshot_after_loss_of_the_only_baseline() {
             .latest_words(other, health().id())
             .is_none()
     );
+    // An explicit send of unchanged state uses a full record. Exercise a real
+    // delta, then restore the value before recovering the lost baseline.
+    net.world.entity_mut(e).insert(Health { value: 11 });
     net.publish(2, &[(k, e)], budget).unwrap();
     let (bytes, delta) = encode(&peer, &net.room, k, health().id());
     assert!(!delta.is_full);
     assert!(
         bytes.len()
-            + reelback_core::STATE_RECORD_PREFIX_BYTES
-            + reelback_core::STATE_BATCH_HEADER_BYTES
+            + reelback_core::wire_tags::COMPACT_STATE_RECORD_MAX_PREFIX_BYTES
+            + reelback_core::wire_tags::STATE_BATCH_HEADER_BYTES
             <= budget
     );
     peer.on_baseline_missing(k, health().id());
+    net.world.entity_mut(e).insert(Health { value: 10 });
     net.publish(3, &[(k, e)], budget).unwrap();
     assert!(encode(&peer, &net.room, k, health().id()).1.is_full);
     let recovery = net.visible([(k, 1)]);
@@ -759,7 +763,6 @@ fn large_shadow_recovers_only_the_connection_visible_set() {
             CompletedTick(1),
             ScopeId::DEFAULT,
             &ScopeEpochTracker::new(),
-            &mut reelback_core::ConfirmationCutTracker::new(),
         )
         .unwrap();
     assert_eq!(

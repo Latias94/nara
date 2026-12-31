@@ -1,14 +1,17 @@
 //! Authenticated non-blocking UDP. The endpoint is also a room driver.
 use super::*;
 use reelback_core::*;
-pub use reelback_udp::{UdpClientDriver, UdpConfig, UdpPsk, UdpServerDriver};
+pub use reelback_udp::{
+    UdpClientDriver, UdpConfig, UdpPsk, UdpPublicKey, UdpServerDriver, UdpServerKeypair,
+};
 use std::net::{SocketAddr, ToSocketAddrs};
 
 pub type NaraUdpServer<A> = FramedEndpoint<UdpServerDriver<A>>;
-pub type NaraUdpClient = FramedEndpoint<UdpClientDriver>;
+pub type NaraUdpClient = FramedEndpoint<ClientAsDriver<UdpClientDriver>>;
 impl<A: AuthHook> NaraUdpServer<A> {
     pub fn bind(
         addr: impl ToSocketAddrs,
+        keypair: UdpServerKeypair,
         psk: UdpPsk,
         auth: A,
         config: UdpConfig,
@@ -16,9 +19,12 @@ impl<A: AuthHook> NaraUdpServer<A> {
         limits: BulkTransferLimits,
     ) -> std::io::Result<Self> {
         Ok(Self::wrap(
-            UdpServerDriver::bind(addr, psk, auth, config, now)?,
+            UdpServerDriver::bind(addr, keypair, psk, auth, config, now)?,
             limits,
         ))
+    }
+    pub fn public_key(&self) -> UdpPublicKey {
+        self.driver.public_key()
     }
     pub fn active_sessions(&self) -> usize {
         self.driver.active_session_count()
@@ -36,6 +42,7 @@ impl NaraUdpClient {
 
     pub fn connect(
         addr: SocketAddr,
+        server_key: UdpPublicKey,
         psk: UdpPsk,
         auth: Vec<u8>,
         config: UdpConfig,
@@ -43,12 +50,14 @@ impl NaraUdpClient {
         limits: BulkTransferLimits,
     ) -> std::io::Result<Self> {
         Ok(Self::wrap(
-            UdpClientDriver::connect(addr, psk, auth, config, now)?,
+            ClientAsDriver::new(UdpClientDriver::connect(
+                addr, server_key, psk, auth, config, now,
+            )?),
             limits,
         ))
     }
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
-        self.driver.local_addr()
+        self.driver.inner().local_addr()
     }
 }
 #[cfg(test)]
@@ -68,6 +77,7 @@ mod tests {
     fn server() -> NaraUdpServer<impl AuthHook> {
         NaraUdpServer::bind(
             (std::net::Ipv4Addr::LOCALHOST, 0),
+            UdpServerKeypair::generate().unwrap(),
             UdpPsk::new([4; 32]),
             |payload: &[u8]| {
                 if payload == b"ticket" {
@@ -82,9 +92,10 @@ mod tests {
         )
         .unwrap()
     }
-    fn client(addr: SocketAddr, k: u8) -> NaraUdpClient {
+    fn client(addr: SocketAddr, key: UdpPublicKey, k: u8) -> NaraUdpClient {
         NaraUdpClient::connect(
             addr,
+            key,
             UdpPsk::new([k; 32]),
             b"ticket".to_vec(),
             UdpConfig::default(),
@@ -96,7 +107,7 @@ mod tests {
     #[test]
     fn wrong_key_never_connects() {
         let mut s = server();
-        let mut c = client(s.local_addr().unwrap(), 5);
+        let mut c = client(s.local_addr().unwrap(), s.public_key(), 5);
         for i in 0..80 {
             let t = Timestamp::from_millis(i * 100);
             for e in pump(&mut c, t).into_iter().chain(pump(&mut s, t)) {
@@ -109,7 +120,7 @@ mod tests {
     fn authenticated_loopback() {
         let mut s = server();
         let addr = s.local_addr().unwrap();
-        let mut c = client(addr, 4);
+        let mut c = client(addr, s.public_key(), 4);
         let started = Instant::now();
         let data = vec![53; 350 * 1024];
         let mut parts = None;
@@ -129,6 +140,9 @@ mod tests {
                         assert_eq!(peer_id, Some(PeerId(3)))
                     }
                     TransportEvent::Message(m) => match m.lane {
+                        lane @ (Lane::UnreliableLatest
+                        | Lane::ReliableUnordered
+                        | Lane::ReliableOrderedGameplay) => panic!("unexpected lane {lane:?}"),
                         Lane::ReliableBulk => {
                             if let Some(x) = s.receive_chunk(&m).unwrap() {
                                 assert_eq!(x.bytes, data);
@@ -172,10 +186,10 @@ mod tests {
                             session,
                             OutboundMessage {
                                 lane,
-                                payload,
+                                payload: payload.into(),
                                 deadline: None,
-                                is_replaceable_snapshot: false,
                             },
+                            t,
                         )
                         .unwrap()
                     }

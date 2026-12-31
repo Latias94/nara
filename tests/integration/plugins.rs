@@ -392,7 +392,7 @@ fn headless_2d_rollback_covers_input_physics_and_navigation() {
     let mut slot = None;
     simulation.capture(&mut slot).unwrap();
     simulation
-        .step(BeforeFrame(0), &[QuantizedInputFrame::default()])
+        .step_standalone(BeforeFrame(0), &[QuantizedInputFrame::default()])
         .unwrap();
     assert_eq!(simulation.tick().unwrap(), BeforeFrame(1));
     simulation.restore(slot.as_ref().unwrap()).unwrap();

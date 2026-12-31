@@ -115,7 +115,7 @@ their owner's codecs. NPAK kind tags and payload magics are separate namespaces.
 
 | Format | Owner and framing |
 | --- | --- |
-| Reelback 0.1.0 | nara_net uses Reelback room framing, typed wire schemas and the application records below. |
+| Reelback 0.2.0 | nara_net uses Reelback room framing, typed wire schemas and the application records below. |
 | `NDC1` | nara_dev_protocol local development handshake followed by length-prefixed frames with sequence, flags, topic and up to 4 MiB of payload. |
 
 [Runtime batch v1 and live bridge v1](adr/ADR-009-modular-plugins-and-runtime-seams.md#runtime-batch-v1-and-live-bridge-v1)
@@ -133,7 +133,7 @@ Session protocols require matching peers and carry no save migration guarantee.
 
 DW-5 native and portable core covers authenticated native UDP, simulated links and portable
 records. Browser transports and 8–64 player interoperability have separate exit criteria.
-The native endpoints use Reelback UDP with a pre-shared key and application authentication.
+The native endpoints use Reelback UDP with a pinned server public key, a pre-shared key and application authentication.
 One poller routes fast input and state, reliable ordered control and reliable bulk transfers.
 Peer state belongs to a generational session. Reconnection requires fresh admission and baselines.
 
@@ -176,12 +176,12 @@ available path budget after room framing. Retry the same sample on backpressure.
 
 ### Authoritative replication
 
-Reelback state batches use a 14-byte header with tag `0x53` (standard) or `0x54` (compact),
-u8 record count (at most 64), u32 batch ID and u64 completed tick. The standard 47-byte
-record prefix contains a nonzero u64 network ID and u32 incarnation (together an `EntityKey`),
-u64 spawn generation, u64 component ID, u64 base and current revisions, u8 view mask and
-u16 payload size. Reelback owns bit packing, compact indices, ACK masks and full, field-mask
-or residual payloads. Only acknowledged, resident baselines can support deltas. Missing
+Reelback 0.2 state batches use a 14-byte header with tag `0x54`, a u8 record count,
+u32 batch ID and u64 completed tick. A record identifies an entity by session slot or by
+its full network ID, incarnation and spawn generation. Variable-length integers encode the
+schema and apply group, current revision, optional baseline distance and payload length.
+Reelback owns bit packing, ACK masks and full, field-mask or residual payloads.
+Only acknowledged, resident baselines can support deltas. Missing
 baselines require full repair. Clear old baselines on scope exit.
 
 The [complete ECS projection](../../crates/nara_net/src/schema/ecs.rs) uses fixed-width
@@ -204,11 +204,15 @@ supports eight scopes and 32 retained cuts per scope. Overflow requires resynchr
 [`NARA_PORTABLE_V1`](../../crates/nara_net/src/portable.rs) starts with `NARANET1`,
 manifest and canonical state digests, validated fixed clock, match and authority domain,
 delivery watermark, checksum basis, RNG state and running prefix. Sorted identities include
-incarnation, spawn generation, authority epoch and optional predicted spawn key. Sorted
-participant sections use a u8-length ID and u32-length payload. A final BLAKE3 digest covers
+incarnation, spawn generation, authority epoch and optional prediction key (tag 2, owner, input
+tick and local sequence). Sorted participant sections use a u8-length ID and u32-length payload. A final BLAKE3 digest covers
 all preceding bytes. Defaults allow 65,536 identities, 128 sections, 5 MiB per section and
 8 MiB total. Verify the match, delivery boundary, participant set, frame and state digest in
 a candidate application before publication. Reject tainted worlds.
+
+A networked physics section carries the native Reelback Baryx checkpoint, the Nara
+companion data and the native byte length as a trailing little-endian u32. The companion
+starts with the full state digest. The combined payload must fit the host envelope limit.
 
 The built-in `nara.fixed.v1` section carries fixed actions, buffered presses, world origin,
 spawn counter and entity rows in stable identity order. Rows store network keys or authored

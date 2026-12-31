@@ -140,7 +140,16 @@ impl SyncTest {
                     let boundary = (sim.tick()?, sim.state_digest()?);
                     sim.capture(&mut slot)?;
                     for row in batch {
-                        sim.step(sim.tick()?, row)?
+                        let f = sim.tick()?;
+                        sim.step(
+                            f,
+                            row,
+                            &mut StepContext::new(
+                                f,
+                                SimulationPass::Live,
+                                &mut ConfirmedEffectQueue::new(),
+                            ),
+                        )?
                     }
                     sim.restore(slot.as_ref().ok_or(SyncFailure::Coverage)?)?;
                     if (sim.tick()?, sim.state_digest()?) != boundary {
@@ -152,7 +161,16 @@ impl SyncTest {
                 }
                 for row in batch {
                     let f = sim.tick()?;
-                    sim.step(f, row)?;
+                    let pass = if replay {
+                        SimulationPass::Replay
+                    } else {
+                        SimulationPass::Live
+                    };
+                    sim.step(
+                        f,
+                        row,
+                        &mut StepContext::new(f, pass, &mut ConfirmedEffectQueue::new()),
+                    )?;
                     if f.checked_add(1) != Some(sim.tick()?) {
                         return Err(SyncFailure::Coverage);
                     }
@@ -183,7 +201,7 @@ mod chaos {
         ) -> Result<SyncReport, SyncFailure>
         where
             S: RollbackBackend<Error = NetError>,
-            S::Input: InputCodec<S::Input> + Default,
+            S::Input: InputCodec + Default,
         {
             self.run_chaos_with(factory, inputs, &RepeatLastInputPredictor)
         }
@@ -195,12 +213,11 @@ mod chaos {
         ) -> Result<SyncReport, SyncFailure>
         where
             S: RollbackBackend<Error = NetError>,
-            S::Input: InputCodec<S::Input> + Default,
+            S::Input: InputCodec + Default,
         {
             let mut report = self.run(&mut factory, inputs)?;
             let mut sim = factory();
             let cfg = RollbackConfig {
-                mode: SessionMode::DeterministicRollback,
                 player_count: 2,
                 local_player: 0,
                 max_prediction: 12,
@@ -209,14 +226,14 @@ mod chaos {
                 snapshot_capacity: 32,
                 input_capacity: 64,
                 settled_log_capacity: self.ticks,
-                digest_interval: 1,
-                match_seed: self.seed,
+                digest_interval: std::num::NonZeroU32::new(1),
                 desync_policy: DesyncPolicy::Halt,
             };
             let mut session =
-                RollbackSession::<_, _, ()>::new(cfg, S::Input::default()).map_err(fail)?;
+                DeterministicSession::<_, _, S::Effect>::new(cfg, S::Input::default())
+                    .map_err(fail)?;
             let result = (|| {
-                let start = session.initialize_from_host(&mut sim).map_err(fail)?;
+                let start = session.initialize(&mut sim, self.seed).map_err(fail)?;
                 let net = SimNetwork::new(self.seed);
                 let mut tx = net.create_endpoint();
                 let mut rx = net.create_endpoint();
@@ -229,7 +246,9 @@ mod chaos {
                     reorder_extra_delay_us: 35000,
                     ..LinkProfile::lan()
                 };
-                let (s, _) = net.connect_pair(&tx, &rx, link, LinkProfile::lan());
+                let (s, _) = net
+                    .try_connect_pair(&tx, &rx, link, LinkProfile::lan())
+                    .map_err(fail)?;
                 let mut confirmed = vec![false; self.ticks];
                 let mut first = 0;
                 for step in 0..self.ticks.saturating_mul(16).saturating_add(100) {
@@ -243,7 +262,7 @@ mod chaos {
                             if !confirmed[i] {
                                 let input = S::Input::decode_input(r.0).map_err(fail)?;
                                 session
-                                    .try_receive_remote_input(
+                                    .receive_remote_input(
                                         1,
                                         start.checked_add(i as u64).ok_or(SyncFailure::Coverage)?,
                                         input,
@@ -275,15 +294,12 @@ mod chaos {
                         }
                         let mut bytes = (i as u64).to_le_bytes().to_vec();
                         S::Input::encode_input(&inputs[i][1], &mut bytes).map_err(fail)?;
-                        tx.try_send(s, OutboundMessage::fast_input(bytes, None))
+                        tx.try_send(s, OutboundMessage::fast_input(bytes, None), now)
                             .map_err(fail)?
                     }
                     tx.flush(now);
                     if local < self.ticks {
-                        if !session
-                            .local_sent_history()
-                            .contains_key(&session.current_frame())
-                        {
+                        if session.local_input(session.current_frame()).is_none() {
                             session
                                 .submit_local_input(inputs[local][0].clone())
                                 .map_err(fail)?;
@@ -327,6 +343,7 @@ mod tests {
     }
     impl RollbackBackend for Counter {
         type Snapshot = (u64, u64);
+        type Effect = ();
         type Error = NetError;
         type Input = u32;
         fn tick(&self) -> Result<BeforeFrame, NetError> {
@@ -343,7 +360,12 @@ mod tests {
             }
             Ok(())
         }
-        fn step(&mut self, f: BeforeFrame, i: &[u32]) -> Result<(), NetError> {
+        fn step(
+            &mut self,
+            f: BeforeFrame,
+            i: &[u32],
+            _: &mut StepContext<'_, ()>,
+        ) -> Result<(), NetError> {
             assert_eq!(f.get(), self.tick);
             if self.corrupt_restore {
                 self.value = 0;

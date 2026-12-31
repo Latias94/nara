@@ -27,7 +27,7 @@ impl<I: NetworkInput, D: TransportDriver, P: InputPredictor<I>>
 impl<S, I, D, P> ArenaHost<S, I, D, P>
 where
     S: ArenaBackend + RollbackBackend<Input = I>,
-    I: InputCodec<I> + Clone + PartialEq,
+    I: InputCodec + Clone + PartialEq,
     D: TransportDriver,
     P: InputPredictor<I>,
 {
@@ -37,7 +37,7 @@ where
         &mut self,
         frame: &mut RollbackFrame,
         mut clock: impl FnMut() -> Timestamp,
-    ) -> Option<ArenaPoll<NetError>> {
+    ) -> Option<ArenaPoll> {
         let budget = frame.take_poll()?;
         let result = self.poll(clock(), budget);
         let (events, bytes) = self.demux().poll_cost;
@@ -78,7 +78,7 @@ pub(super) struct Checkpoint {
 impl<S, I, D, P> ArenaHost<S, I, FramedEndpoint<D>, P>
 where
     S: ArenaBackend + RollbackBackend<Input = I>,
-    I: InputCodec<I> + Clone + PartialEq,
+    I: InputCodec + Clone + PartialEq,
     D: TransportDriver,
     P: InputPredictor<I>,
 {

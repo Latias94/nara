@@ -1,9 +1,8 @@
 use crate::NetError;
 use reelback::wire::{
     ComponentId, ComponentSchema, FieldDesc, FieldKind, SchemaFingerprint, SchemaTable, ViewMask,
-    validate_component_words_for_view,
 };
-use reelback_core::{EntityKey, SpawnKey};
+use reelback_core::{EntityKey, PredictionKey};
 use std::{any::TypeId, collections::BTreeMap};
 
 /// Interpolate a scalar shadow without subtracting opposite-sign extrema.
@@ -24,19 +23,31 @@ pub struct ScalarGrid {
     min: f32,
     max: f32,
     steps: u32,
+    range_tag: [u8; 16],
 }
 impl ScalarGrid {
     pub fn new(min: f32, max: f32, steps: u32) -> Result<Self, NetError> {
         if !min.is_finite() || !max.is_finite() || min >= max || steps == 0 {
             return Err(NetError::InvalidConfig("invalid scalar grid"));
         }
+        let min = min + 0.;
+        let max = max + 0.;
+        // Reelback borrows semantic tags for the lifetime of the static schema.
+        let range = ((min.to_bits() as u64) << 32) | max.to_bits() as u64;
+        let mut range_tag = [0; 16];
+        let mut i = 0;
+        while i < 16 {
+            range_tag[i] = b"0123456789abcdef"[((range >> (60 - i * 4)) & 15) as usize];
+            i += 1;
+        }
         Ok(Self {
-            min: min + 0.,
-            max: max + 0.,
+            range_tag,
+            min,
+            max,
             steps,
         })
     }
-    pub const fn field(self, name: &'static str) -> FieldDesc {
+    pub fn field(&'static self, name: &'static str) -> FieldDesc {
         FieldDesc::new(
             name,
             FieldKind::BoundedU32 {
@@ -44,7 +55,7 @@ impl ScalarGrid {
                 max: self.steps,
             },
         )
-        .with_semantic_tag(((self.min.to_bits() as u64) << 32) | self.max.to_bits() as u64)
+        .with_semantic_tag(std::str::from_utf8(&self.range_tag).expect("hexadecimal grid bounds"))
     }
     pub fn encode(self, value: f32) -> Result<u32, NetError> {
         if !(self.min..=self.max).contains(&value) {
@@ -67,7 +78,7 @@ impl ScalarGrid {
 pub struct EntityIdentityRecord {
     pub entity: EntityKey,
     pub spawn_gen: u64,
-    pub spawn_key: Option<SpawnKey>,
+    pub spawn_key: Option<PredictionKey>,
     pub authority_epoch: u32,
 }
 impl EntityIdentityRecord {
@@ -109,10 +120,7 @@ impl NetProjectionRegistry {
             fingerprint: schema.fingerprint(),
             views,
         };
-        if !views.is_valid()
-            || views == ViewMask::NONE
-            || self.mappings.get(&id).is_some_and(|p| p != &entry)
-        {
+        if views.is_empty() || self.mappings.get(&id).is_some_and(|p| p != &entry) {
             return Err(NetError::InvalidConfig("conflicting projection"));
         }
         self.table
@@ -140,9 +148,8 @@ impl NetProjectionRegistry {
             words,
         } = update;
         if TypeId::of::<T>() != p.type_id
-            || !previous.is_valid()
-            || authorized.0 & !p.views.0 != 0
-            || delivered.0 & !authorized.0 != 0
+            || !p.views.contains(authorized)
+            || !authorized.contains(delivered)
         {
             return Err(NetError::Malformed("projection type or view mismatch"));
         }
@@ -150,7 +157,8 @@ impl NetProjectionRegistry {
             .table
             .get(id)
             .ok_or(NetError::Malformed("unknown schema"))?;
-        validate_component_words_for_view(schema, words, delivered)
+        schema
+            .validate_words_for_view(words, delivered)
             .map_err(|_| NetError::Malformed("invalid shadow, request baseline"))?;
         let mut candidate = value.clone();
         for (i, f) in schema.fields().iter().enumerate() {

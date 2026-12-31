@@ -62,7 +62,7 @@ fn candidate_import_restores_both_message_queues_and_keeps_preplan_rescue_valid(
     let mut target = portable();
     source.queue_fixed_message(Command(17)).unwrap();
     let input = source.local_frame(Default::default()).unwrap();
-    source.step(BeforeFrame(0), &[input]).unwrap();
+    source.step_standalone(BeforeFrame(0), &[input]).unwrap();
     let world = source.runner_mut().app_mut().world_mut().unwrap();
     world.resource_mut::<Messages<Command>>().write(Command(19));
     world.resource_mut::<NetworkBindings>().next_spawn = 7;
@@ -158,7 +158,7 @@ fn failed_capture_returns_every_temporary_slot_and_preflight_precedes_restore() 
     mode.store(1, Ordering::Relaxed);
     assert!(sim.capture(&mut slot).is_err());
     assert_eq!(count.load(Ordering::Relaxed), 2);
-    sim.step(BeforeFrame(0), &[]).unwrap();
+    sim.step_standalone(BeforeFrame(0), &[]).unwrap();
     mode.store(2, Ordering::Relaxed);
     assert!(sim.restore(slot.as_ref().unwrap()).is_err());
     assert_eq!(sim.tick().unwrap(), BeforeFrame(1));
@@ -174,7 +174,7 @@ fn failed_capture_returns_every_temporary_slot_and_preflight_precedes_restore() 
             .contains("Runner ready = true")
     );
     assert!(sim.capture(&mut None).is_err());
-    assert!(sim.step(BeforeFrame(0), &[]).is_err());
+    assert!(sim.step_standalone(BeforeFrame(0), &[]).is_err());
     assert!(sim.state_digest().is_err());
     mode.store(0, Ordering::Relaxed);
     sim.restore(slot.as_ref().unwrap()).unwrap();
@@ -242,7 +242,7 @@ fn direct_handoff_is_atomic_and_retired_slots_can_be_dropped() {
     let mut source = portable();
     let mut stale = vec![];
     source.encode_checkpoint(&mut stale).unwrap();
-    source.step(BeforeFrame(0), &[]).unwrap();
+    source.step_standalone(BeforeFrame(0), &[]).unwrap();
     let mut bytes = vec![];
     let mut anchor = source.setup.as_ref().unwrap().state.anchor;
     anchor.running_prefix = [9; 32];
@@ -299,7 +299,7 @@ fn bad_message_tail_never_injects_the_valid_prefix() {
     let mut input = sim.local_frame(Default::default()).unwrap();
     input.host_messages.push(input.host_messages[0].clone());
     input.host_messages[1].payload.push(0);
-    assert!(sim.step(BeforeFrame(0), &[input]).is_err());
+    assert!(sim.step_standalone(BeforeFrame(0), &[input]).is_err());
     assert_eq!(before, sim.state_digest().unwrap());
 }
 #[test]
@@ -366,7 +366,7 @@ fn retiring_preflight_failure_keeps_the_published_world() {
     sim.capture(&mut slot).unwrap();
     let mut bytes = vec![];
     let mut next = portable();
-    next.step(BeforeFrame(0), &[]).unwrap();
+    next.step_standalone(BeforeFrame(0), &[]).unwrap();
     next.encode_checkpoint(&mut bytes).unwrap();
     sim.runner_mut()
         .app_mut()
@@ -419,7 +419,7 @@ fn closed_tick_gate_preserves_messages_and_boundary_for_retry() {
     sim.queue_fixed_message(Command(53)).unwrap();
     let input = sim.local_frame(Default::default()).unwrap();
     assert!(matches!(
-        sim.step(BeforeFrame(0), std::slice::from_ref(&input)),
+        sim.step_standalone(BeforeFrame(0), std::slice::from_ref(&input)),
         Err(NetError::FixedTickBlocked)
     ));
     assert_eq!(sim.tick().unwrap(), BeforeFrame(0));
@@ -435,7 +435,7 @@ fn closed_tick_gate_preserves_messages_and_boundary_for_retry() {
         .world_mut()
         .unwrap()
         .remove_resource::<Closed>();
-    sim.step(BeforeFrame(0), &[input]).unwrap();
+    sim.step_standalone(BeforeFrame(0), &[input]).unwrap();
     let commands = sim
         .runner()
         .app()

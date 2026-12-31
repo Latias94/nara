@@ -1,16 +1,16 @@
 //! Native WebSocket on the caller's Tokio runtime.
-use super::{BulkTransferLimits, FramedEndpoint, native::NativeServer};
-use reelback_core::{AuthHook, SessionId};
+use super::{BulkTransferLimits, FramedEndpoint};
+use reelback_core::{AuthHook, ClientAsDriver, SessionId};
 pub use reelback_ws::{
     WebSocketClientDriver, WebSocketConfig, WebSocketError, WebSocketServerDriver,
 };
 use std::net::SocketAddr;
 use tokio::runtime::Handle;
 
-pub type NaraWsServer<A> = FramedEndpoint<NativeServer<WebSocketServerDriver, A>>;
-pub type NaraWsClient = FramedEndpoint<WebSocketClientDriver>;
-impl<A: AuthHook + Send + 'static> NaraWsServer<A> {
-    pub fn bind(
+pub type NaraWsServer = FramedEndpoint<WebSocketServerDriver>;
+pub type NaraWsClient = FramedEndpoint<ClientAsDriver<WebSocketClientDriver>>;
+impl NaraWsServer {
+    pub fn bind<A: AuthHook + Send + 'static>(
         addr: SocketAddr,
         auth: A,
         config: WebSocketConfig,
@@ -18,10 +18,10 @@ impl<A: AuthHook + Send + 'static> NaraWsServer<A> {
         limits: BulkTransferLimits,
     ) -> Result<Self, WebSocketError> {
         let driver = WebSocketServerDriver::bind(addr, config, auth, rt)?;
-        Ok(Self::wrap(NativeServer::new(driver), limits))
+        Ok(Self::wrap(driver, limits))
     }
     pub fn local_addr(&self) -> SocketAddr {
-        self.driver.0.local_addr()
+        self.driver.local_addr()
     }
 }
 impl NaraWsClient {
@@ -33,7 +33,12 @@ impl NaraWsClient {
         limits: BulkTransferLimits,
     ) -> Result<Self, WebSocketError> {
         Ok(Self::wrap(
-            WebSocketClientDriver::connect(url.into(), auth, config, rt)?,
+            ClientAsDriver::new(WebSocketClientDriver::connect(
+                url.into(),
+                auth,
+                config,
+                rt,
+            )?),
             limits,
         ))
     }

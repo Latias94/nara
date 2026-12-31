@@ -1,4 +1,4 @@
-//! Versioned continuation data inside the Host extra section. The candidate App
+//! Versioned continuation data following the native host checkpoint. The candidate App
 //! supplies authored collider and joint definitions, indexed by stable keys.
 use super::*;
 use PhysicsError2d::CheckpointFailed as Invalid;
@@ -220,19 +220,16 @@ impl PhysicsWorld2d {
         let b = self.network_backend()?;
         let extra = b.encode_extra(digest)?;
         let h = b.storage.host().ok_or(Invalid)?;
-        // Stage the extra section only for this synchronous Host encode. Never
-        // hold the lock across the callback or overwrite another reader's export.
-        {
-            let mut section = h.driver().portable.lock().map_err(|_| Invalid)?;
-            if !section.is_empty() {
-                return Err(Invalid);
-            }
-            *section = extra;
-        }
+        // Keep the ECS companion outside the stateless host. Concurrent exports
+        // share no staging buffer and the entire checkpoint retains the host limit.
         let mut out = Vec::new();
-        let result = h.encode_checkpoint(&mut out);
-        *h.driver().portable.lock().map_err(|_| Invalid)? = Vec::new();
-        result.map_err(network_error)?;
+        h.encode_checkpoint(&mut out).map_err(network_error)?;
+        let native_len = u32::try_from(out.len()).map_err(|_| Invalid)?;
+        if out.len() + extra.len() + 4 > reelback_baryx::DEFAULT_MAX_CHECKPOINT_ENVELOPE_BYTES {
+            return Err(Invalid);
+        }
+        out.extend_from_slice(&extra);
+        out.extend(native_len.to_le_bytes());
         Ok(out)
     }
     /// Import into a candidate with matching registered entities and synchronized
@@ -244,9 +241,15 @@ impl PhysicsWorld2d {
         let b = candidate.network_backend_mut()?;
         b.install(self.network_backend()?.companion());
         let h = b.storage.host_mut()?;
-        let frame = h.decode_checkpoint(data).map_err(network_error)?;
-        let extra = std::mem::take(h.driver_mut().portable.get_mut().map_err(|_| Invalid)?);
-        let expected = b.decode_extra(&extra)?;
+        if data.len() > reelback_baryx::DEFAULT_MAX_CHECKPOINT_ENVELOPE_BYTES {
+            return Err(Invalid);
+        }
+        let (payload, len) = data.split_last_chunk::<4>().ok_or(Invalid)?;
+        let (native, extra) = payload
+            .split_at_checked(u32::from_le_bytes(*len) as usize)
+            .ok_or(Invalid)?;
+        let frame = h.decode_checkpoint(native).map_err(network_error)?;
+        let expected = b.decode_extra(extra)?;
         if candidate.networked_full_digest()? != expected {
             return Err(Invalid);
         }

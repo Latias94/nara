@@ -122,7 +122,11 @@ async fn exchange(
                     session = Some(id);
                     client.queue_bulk(id, anchor, data.clone()).unwrap();
                     client
-                        .try_send(id, OutboundMessage::reliable_ordered(b"control".to_vec()))
+                        .try_send(
+                            id,
+                            OutboundMessage::reliable_ordered(b"control".to_vec()),
+                            now,
+                        )
                         .unwrap();
                 }
                 TransportEvent::Disconnected { reason, .. } => panic!("{reason:?}"),
@@ -142,7 +146,7 @@ async fn exchange(
                 }
             }
             if sent < if pressure { 16 } else { 1 } {
-                match client.try_send(id, OutboundMessage::fast_input(vec![sent], None)) {
+                match client.try_send(id, OutboundMessage::fast_input(vec![sent], None), now) {
                     Ok(()) => sent += 1,
                     Err(e) => assert_eq!(e.error, SendError::WouldBlock),
                 }
@@ -157,6 +161,9 @@ async fn exchange(
                 }
                 TransportEvent::Disconnected { reason, .. } => panic!("{reason:?}"),
                 TransportEvent::Message(m) => match m.lane {
+                    lane @ (Lane::UnreliableLatest
+                    | Lane::ReliableUnordered
+                    | Lane::ReliableOrderedGameplay) => panic!("unexpected lane {lane:?}"),
                     Lane::ReliableOrdered => {
                         assert_eq!(m.payload, b"control");
                         ordered = true;
@@ -206,7 +213,7 @@ async fn ws_authenticated_loopback_three_lanes() {
 async fn ws_rejected_auth_never_enters_room() {
     assert_eq!(
         rejected(ws(b"bad")).await,
-        DisconnectReason::AuthRejected(401)
+        DisconnectReason::AuthRejected(AuthRejectReason::Custom(401))
     );
 }
 #[cfg(feature = "ws")]

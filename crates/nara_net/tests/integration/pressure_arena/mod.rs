@@ -61,7 +61,7 @@ fn pressure_synctest_360_ticks_and_tick_137_negative_divergence() {
         let i = origin.0 + relative;
         control
             .inner
-            .step(BeforeFrame(i), &script(relative))
+            .step_standalone(BeforeFrame(i), &script(relative))
             .unwrap();
         for (j, sim) in [&mut good, &mut bad].into_iter().enumerate() {
             if i == 136 && j == 1 {
@@ -70,7 +70,9 @@ fn pressure_synctest_360_ticks_and_tick_137_negative_divergence() {
                     .set_gravity(nara_core::Vec3::NEG_Y)
                     .unwrap();
             }
-            sim.inner.step(BeforeFrame(i), &script(relative)).unwrap();
+            sim.inner
+                .step_standalone(BeforeFrame(i), &script(relative))
+                .unwrap();
             logs[j].push((CompletedTick(i), sim.state_digest().unwrap()));
         }
         let [a, b, reference] = [&good, &bad, &control].map(|sim| {
@@ -82,17 +84,18 @@ fn pressure_synctest_360_ticks_and_tick_137_negative_divergence() {
         let step = i + 1;
         assert_eq!(a.world().step_index(), step);
         assert_eq!(b.world().step_index(), step);
-        SyncTest::verify_diagnostics(step, a, reference).unwrap();
+        // Baryx advances the world to i + 1. Reelback labels its stages with completed tick i.
+        SyncTest::verify_diagnostics(i, a, reference).unwrap();
         if i < 136 {
-            SyncTest::verify_diagnostics(step, a, b).unwrap();
+            SyncTest::verify_diagnostics(i, a, b).unwrap();
         }
         if i == 136 {
             assert_eq!(b.stage_digests().len(), 6);
             for (stage, d) in b.stage_digests().iter().enumerate() {
-                assert_eq!((d.stage_id, d.step_index), (stage as u8, step));
+                assert_eq!((d.stage_id, d.step_index), (stage as u8, i));
             }
             assert!(matches!(
-                SyncTest::verify_diagnostics(step, a, b),
+                SyncTest::verify_diagnostics(i, a, b),
                 Err(SyncFailure::Stage { .. })
             ));
         }

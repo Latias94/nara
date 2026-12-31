@@ -43,7 +43,7 @@ fn baryx_2d_provenance_and_backend_selection() {
     assert_eq!(physics.backend(), PhysicsBackend::Baryx);
     let prov = physics.provenance();
     assert_eq!(prov.engine, "baryx-2d");
-    assert_eq!(prov.version, "0.5.0");
+    assert_eq!(prov.version, "0.7.0");
     assert_eq!(prov.features[0], "dim2");
     assert!(physics.baryx_state_digest().is_some());
     assert!(physics.encode_baryx_binary_state().is_some());
@@ -1245,6 +1245,47 @@ fn baryx_2d_compound_partial_subshape_exit_keeps_contact_and_sensor_active() {
             assert!(evs[0].matches_pair(host, visitor));
         }
     }
+}
+
+#[test]
+fn baryx_2d_kinematic_contact_closes_when_both_bodies_become_static() {
+    let mut app = baryx_app();
+    let world = app.world_mut().unwrap();
+    let a = world
+        .spawn((
+            RigidBody2d::Static,
+            Collider2d::circle(0.5),
+            Transform::IDENTITY,
+        ))
+        .id();
+    let b = world
+        .spawn((
+            RigidBody2d::KinematicPosition,
+            Collider2d::circle(0.5),
+            Transform::from_xy(0.5, 0.0),
+        ))
+        .id();
+    app.step_fixed(STEP).unwrap();
+    assert_eq!(
+        app.world()
+            .resource::<PhysicsWorld2d>()
+            .contacts_with(a)
+            .len(),
+        1
+    );
+    let world = app.world_mut().unwrap();
+    world.resource_mut::<Messages<CollisionEvent2d>>().clear();
+    world.entity_mut(b).insert(RigidBody2d::Static);
+    app.step_fixed(STEP).unwrap();
+    let world = app.world();
+    let physics = world.resource::<PhysicsWorld2d>();
+    assert!(physics.contacts_with(a).is_empty());
+    assert!(physics.contact_manifolds(a, b).is_empty());
+    let mut cursor = MessageCursor::default();
+    let mut events = cursor.read(world.resource::<Messages<CollisionEvent2d>>());
+    let stopped = events.next().unwrap();
+    assert!(matches!(stopped, CollisionEvent2d::Stopped { .. }) && stopped.matches_pair(a, b));
+    assert!(events.next().is_none());
 }
 
 #[test]

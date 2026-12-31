@@ -2,8 +2,8 @@
 use crate::{NetError, schema::Reader};
 use reelback_core::*;
 use reelback_relay::{
-    AuthorityStatus, MAX_RELAY_STATE_PAYLOAD, RelayClient, RelayClientError, RelayClientEvent,
-    RoomRelayServer,
+    AuthorityStatus, MAX_RELAY_STATE_PAYLOAD, RelayClient, RelayClientEvent, RelayConfig,
+    RelayError, RoomRelayServer, TopologyBarrier,
 };
 use std::collections::BTreeMap;
 pub struct RelayServerHost {
@@ -80,7 +80,7 @@ pub struct RelayClientHost<D> {
     bootstrapping: bool,
     settlement_epoch: Option<u32>,
 }
-impl<D: TransportDriver> RelayClientHost<D> {
+impl<D: ClientTransport> RelayClientHost<D> {
     pub fn new(driver: D, recovery_period: u64) -> Self {
         Self {
             client: RelayClient::new(driver),
@@ -101,7 +101,7 @@ impl<D: TransportDriver> RelayClientHost<D> {
     pub fn client(&self) -> &RelayClient<D> {
         &self.client
     }
-    pub fn register(&mut self, e: EntityKey, pos: [f32; 3]) -> Result<(), RelayClientError> {
+    pub fn register(&mut self, e: EntityKey, pos: [f32; 3]) -> Result<(), RelayError> {
         self.client.register_entity(e, pos)
     }
     pub fn ownership(&self, e: EntityKey) -> EntityOwnership {
@@ -115,7 +115,7 @@ impl<D: TransportDriver> RelayClientHost<D> {
             AuthorityStatus::Unknown => EntityOwnership::Unknown,
         }
     }
-    pub fn release(&mut self, e: EntityKey) -> Result<(), RelayClientError> {
+    pub fn release(&mut self, e: EntityKey) -> Result<(), RelayError> {
         self.client.release_authority(e)?;
         if self
             .client
@@ -126,8 +126,8 @@ impl<D: TransportDriver> RelayClientHost<D> {
         }
         Ok(())
     }
-    pub fn request_lease(&mut self, e: EntityKey, hops: u8) -> Result<(), RelayClientError> {
-        self.client.request_guest_lease(e, hops)?;
+    pub fn request_lease(&mut self, e: EntityKey, hops: u8) -> Result<(), RelayError> {
+        self.client.request_lease(e, hops)?;
         if !self.client.has_state_authority(e) {
             self.migrating.entry(e).or_insert(self.now);
         }
@@ -312,7 +312,7 @@ impl<D: TransportDriver> RelayClientHost<D> {
                 {
                     match self.client.send_state_update(e, s.position, &s.bytes) {
                         Ok(()) => s.last_sent_at = t,
-                        Err(RelayClientError::Send(SendError::WouldBlock)) => {
+                        Err(RelayError::Send(SendError::WouldBlock)) => {
                             self.recovery_cursor = Some(e);
                             break 'poll;
                         }
@@ -349,12 +349,14 @@ fn recovery_after_loss_and_freeze_on_migration() {
             let _ = guest
                 .client
                 .driver_mut()
-                .poll(now, &mut dropped, Default::default());
-            assert!(
-                dropped.iter().any(
-                    |e| matches!(e,TransportEvent::Message(m) if m.lane==Lane::UnreliableFast)
-                )
-            );
+                .poll_client(now, &mut dropped, Default::default());
+            assert!(dropped.iter().any(|e| matches!(
+                e,
+                ClientTransportEvent::Message {
+                    lane: Lane::UnreliableFast,
+                    ..
+                }
+            )));
         } else {
             guest.poll(now, t, Default::default()).unwrap();
         }
@@ -407,7 +409,7 @@ fn renewal_rejection_and_owner_promotion_preserve_recovery() {
         let frame = BeforeFrame(i);
         if i == 19 {
             driver.disconnect(
-                peers[0].client().session_id().unwrap(),
+                peers[0].client().driver().session_id(),
                 DisconnectReason::LocalClose(0),
             );
         }

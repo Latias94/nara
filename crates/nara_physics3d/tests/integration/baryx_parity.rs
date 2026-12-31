@@ -42,7 +42,7 @@ fn baryx_3d_provenance_and_backend_selection() {
     assert_eq!(world.backend(), PhysicsBackend::Baryx);
     let prov = world.provenance();
     assert_eq!(prov.engine, "baryx-3d");
-    assert_eq!(prov.version, "0.5.0");
+    assert_eq!(prov.version, "0.7.0");
     assert_eq!(prov.features[0], "dim3");
     assert!(world.baryx_state_digest().is_some());
     let bytes = world.encode_baryx_binary_state().unwrap();
@@ -1388,13 +1388,20 @@ fn baryx_3d_body_without_sleeping_component_writes_back_on_natural_sleep_tick() 
             RigidBody3d::Dynamic,
             Collider3d::Sphere { radius: 0.5 },
             Transform::IDENTITY,
+            // Undamped drift can exceed Baryx's displacement window even below the speed threshold.
+            Damping3d {
+                linear: 0.5,
+                angular: 0.0,
+            },
             Velocity3d {
                 linear: Vec3::new(0.01, 0.0, 0.0),
                 angular: Vec3::ZERO,
             },
         ))
         .id();
-    for _ in 0..90 {
+    app.step_fixed(STEP).unwrap();
+    assert!(app.world().get::<Velocity3d>(body).unwrap().linear.x > 0.0);
+    for _ in 1..90 {
         app.step_fixed(STEP).unwrap();
     }
     let committed_pose = app

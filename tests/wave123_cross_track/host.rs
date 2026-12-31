@@ -22,7 +22,7 @@ use nara_net::{
     },
     reelback_core::{
         AdvanceOutcome, ArenaRoomEvent, BeforeFrame, CheckpointAnchor, ChecksumBasis,
-        CompletedTick, DesyncPolicy, RollbackConfig, SessionId, SessionMode, Timestamp,
+        CompletedTick, DesyncPolicy, RollbackConfig, SessionId, Timestamp,
     },
     rollback::{
         DesyncForensicsReport, ForensicsConfig, NaraSimulation, PortableSetup, RollbackFrameBudget,
@@ -90,7 +90,6 @@ fn host(
         NaraInputPredictor,
         QuantizedInputFrame::default(),
         RollbackConfig {
-            mode: SessionMode::DeterministicRollback,
             player_count: 3,
             local_player: seat,
             max_prediction: if predict { 12 } else { 0 },
@@ -99,8 +98,7 @@ fn host(
             snapshot_capacity: 64,
             input_capacity: 512,
             settled_log_capacity: 512,
-            digest_interval: 1,
-            match_seed: SEED,
+            digest_interval: std::num::NonZeroU32::new(1),
             desync_policy: DesyncPolicy::DetectAndReport,
         },
         manifest(),
@@ -498,10 +496,10 @@ impl Relay {
             if seat == 1 {
                 for event in poll.events {
                     if let ArenaRoomEvent::RemoteInputReceived {
-                        player_idx, frame, ..
+                        player_slot, frame, ..
                     } = event
                     {
-                        let highest = &mut self.last_arrival[player_idx];
+                        let highest = &mut self.last_arrival[usize::from(player_slot.0)];
                         self.out_of_order |= highest.is_some_and(|highest| frame < highest);
                         *highest = (*highest).max(Some(frame));
                     }
@@ -552,7 +550,7 @@ impl Relay {
                 }
             }
             if seat > 0
-                && let Some(committed) = peer.session().frontier().committed
+                && let Some(committed) = peer.session().frontier().committed()
                 && let Some(audio) = self.audio[seat].as_mut()
             {
                 audio.settle(committed.0);
@@ -955,7 +953,7 @@ pub fn run_three_seat_proof() {
         if relay
             .peers
             .iter()
-            .all(|peer| peer.session().frontier().committed == Some(CompletedTick(TICKS - 1)))
+            .all(|peer| peer.session().frontier().committed() == Some(CompletedTick(TICKS - 1)))
         {
             break;
         }
@@ -983,7 +981,7 @@ pub fn run_three_seat_proof() {
         relay.peers.iter().all(|peer| peer
             .session()
             .frontier()
-            .committed
+            .committed()
             .is_some_and(|tick| tick >= CompletedTick(TICKS - 1))),
         "tail {:?}",
         relay

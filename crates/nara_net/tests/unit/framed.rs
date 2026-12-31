@@ -160,7 +160,7 @@ fn would_block_retries_identical_bytes_and_cancel_releases_arc() {
         },
         SequentialAuthHook::default(),
     );
-    let c = server.connect_local_client(vec![]);
+    let c = ClientAsDriver::new(server.connect_local_client(vec![]));
     let id = c.session_id();
     let mut c = FramedEndpoint::wrap(
         c,

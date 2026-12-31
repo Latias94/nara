@@ -27,6 +27,14 @@ pub struct Sim {
     pub origin: u64,
 }
 impl Sim {
+    pub fn step_standalone(
+        &mut self,
+        frame: BeforeFrame,
+        inputs: &[Input],
+    ) -> Result<(), NetError> {
+        self.inner
+            .step_standalone(BeforeFrame(self.origin + frame.0), inputs)
+    }
     pub fn new(r: RollbackWorldRunner) -> Result<Self, NetError> {
         Ok(Self {
             origin: r.tick()?,
@@ -35,6 +43,7 @@ impl Sim {
     }
 }
 impl RollbackBackend for Sim {
+    type Effect = NaraEffect;
     type Input = Input;
     type Snapshot = NaraSnapshot;
     type Error = NetError;
@@ -53,21 +62,16 @@ impl RollbackBackend for Sim {
     fn state_digest(&self) -> Result<[u8; 32], NetError> {
         self.inner.state_digest()
     }
-    fn step(&mut self, f: BeforeFrame, i: &[Input]) -> Result<(), NetError> {
-        self.inner.step(BeforeFrame(self.origin + f.0), i)
-    }
-}
-impl EffectfulBackend<NaraEffect> for Sim {
-    fn step_with_context(
+    fn step(
         &mut self,
         f: BeforeFrame,
         i: &[Input],
         ctx: &mut StepContext<'_, NaraEffect>,
     ) -> Result<(), NetError> {
-        self.inner
-            .step_with_context(BeforeFrame(self.origin + f.0), i, ctx)
+        self.inner.step(BeforeFrame(self.origin + f.0), i, ctx)
     }
 }
+
 impl ArenaBackend for Sim {
     fn register_host(
         &mut self,

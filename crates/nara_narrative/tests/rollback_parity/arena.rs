@@ -12,10 +12,9 @@ use nara_net::{
     input::{NaraInputPredictor, QuantizedActionEdge, QuantizedActionValue, QuantizedInputFrame},
     nara_input::{ActionPhase, InputPlugin},
     reelback_core::{
-        AbortDisposition, AdvanceOutcome, ArenaRoomEvent, BeforeFrame, DesyncPolicy,
+        AbortDisposition, AdvanceOutcome, BeforeFrame, ClientAsDriver, DesyncPolicy,
         InMemoryClientDriver, InMemoryServerDriver, RollbackAbortReason, RollbackBackend,
-        RollbackConfig, SequentialAuthHook, SessionMode, Timestamp, TransportDriver,
-        wire::SchemaTable,
+        RollbackConfig, SequentialAuthHook, Timestamp, TransportDriver, wire::SchemaTable,
     },
     rollback::{NaraEffect, NaraSimulation, RollbackWorldRunner},
     rooms::ArenaHost,
@@ -93,7 +92,7 @@ fn fixed_command_message_preserves_graph_identity_and_arguments() {
     };
     sim.queue_fixed_message(command.clone()).unwrap();
     let input = sim.local_frame(Default::default()).unwrap();
-    sim.step(BeforeFrame(0), std::slice::from_ref(&input))
+    sim.step_standalone(BeforeFrame(0), std::slice::from_ref(&input))
         .unwrap();
     sim.commit_local(&input).unwrap();
     assert_eq!(
@@ -113,7 +112,6 @@ fn host<D: TransportDriver>(
     exit_flag: &'static str,
 ) -> ReactorHost<D> {
     let config = RollbackConfig {
-        mode: SessionMode::DeterministicRollback,
         player_count: 2,
         local_player,
         max_prediction: 10,
@@ -122,8 +120,7 @@ fn host<D: TransportDriver>(
         snapshot_capacity: 16,
         input_capacity: 32,
         settled_log_capacity: 128,
-        digest_interval: 1,
-        match_seed: manifest.seed,
+        digest_interval: std::num::NonZeroU32::new(1),
         desync_policy: DesyncPolicy::Halt,
     };
     ArenaHost::new(
@@ -167,7 +164,7 @@ fn settle<D: TransportDriver>(host: &mut ReactorHost<D>) -> Vec<NaraEffect> {
 }
 
 fn confirm_commands<D: TransportDriver>(host: &mut ReactorHost<D>) -> Vec<String> {
-    let through = settled_to_nara_tick(host.session().frontier().committed.unwrap()).unwrap();
+    let through = settled_to_nara_tick(host.session().frontier().committed().unwrap()).unwrap();
     world_mut(host)
         .resource_mut::<NarrativeConfirmedEffects>()
         .confirm_through(through)
@@ -178,7 +175,7 @@ fn confirm_commands<D: TransportDriver>(host: &mut ReactorHost<D>) -> Vec<String
 
 struct Peers {
     delayed: ReactorHost<InMemoryServerDriver>,
-    direct: ReactorHost<InMemoryClientDriver>,
+    direct: ReactorHost<ClientAsDriver<InMemoryClientDriver>>,
 }
 
 impl Peers {
@@ -186,6 +183,8 @@ impl Peers {
         let server = InMemoryServerDriver::new(Default::default(), SequentialAuthHook::default());
         let client = server.connect_local_client(Vec::new());
         let id = client.session_id();
+        let client = ClientAsDriver::new(client);
+        let direct_id = client.session_id();
         let manifest = HostManifest {
             mode: NetMode::Arena,
             fixed_dt_nanos: STEP.as_nanos() as u64,
@@ -206,7 +205,7 @@ impl Peers {
         delayed.poll(Timestamp(0), Default::default());
         direct.poll(Timestamp(0), Default::default());
         delayed.bind_peer_player(id, 0, &manifest).unwrap();
-        direct.bind_peer_player(id, 1, &manifest).unwrap();
+        direct.bind_peer_player(direct_id, 1, &manifest).unwrap();
         let mut peers = Self { delayed, direct };
         for tick in 1..=105 {
             peers.step(tick);
@@ -214,7 +213,7 @@ impl Peers {
         assert_eq!(peers.direct.session().total_replay_steps(), 0);
         assert_eq!(peers.delayed.session().current_frame(), BeforeFrame(105));
         assert_eq!(
-            settled_to_nara_tick(peers.delayed.session().frontier().committed.unwrap()).unwrap(),
+            settled_to_nara_tick(peers.delayed.session().frontier().committed().unwrap()).unwrap(),
             99
         );
         assert!(confirm_commands(&mut peers.delayed).is_empty());
@@ -293,20 +292,10 @@ fn replay_abort_rescues_pending_branch_and_retry_revokes_predicted_exit() {
     world_mut(delayed).insert_resource(FailReplay);
     let now = Timestamp(106);
     delayed.poll(now, Default::default());
-    assert!(
-        delayed
-            .advance(QuantizedInputFrame::default(), now)
-            .is_err()
-    );
-    let poll = delayed.poll(now, Default::default());
-    let abort = poll
-        .events
-        .into_iter()
-        .find_map(|event| match event {
-            ArenaRoomEvent::RollbackAborted(abort) => Some(abort),
-            _ => None,
-        })
-        .expect("replay aborted");
+    let Err(NetError::Rollback(abort)) = delayed.advance(QuantizedInputFrame::default(), now)
+    else {
+        panic!("expected replay abort");
+    };
     assert!(matches!(
         abort.reason,
         RollbackAbortReason::Backend(NetError::InvalidConfig("injected replay failure"))

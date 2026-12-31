@@ -1,4 +1,4 @@
-# ADR-016: `reelback 0.1.0` Multiplayer Unification & Deterministic Vertical Slice (DW-5 Native & Portable Core)
+# ADR-016: `reelback 0.2.0` Multiplayer Unification & Deterministic Vertical Slice (DW-5 Native & Portable Core)
 
 - **Status**: Accepted
 - **Date**: 2026-12-28
@@ -8,7 +8,7 @@
 Nara previously maintained bespoke pre-1.0 networking (`nara.net.v1`, `NRBK`, custom UDP, `SimTransport`,
 and a standalone rollback session) that duplicated transport framing, rollback rings, snapshot delta
 compression, and interest management while lacking a single-world Baryx CoW bridge, AI settlement
-coordination, and three-mode topologies. With `reelback = "=0.1.0"` published on crates.io, Nara must
+coordination, and three-mode topologies. With `reelback = "0.2.0"` published on crates.io, Nara must
 replace its bespoke netcode cleanly without `legacy-*` shims, dual rollback histories, shipping profile
 leakage, `root src/` growth (`1,500 / 1,500`), or MCP `tools/list` regression (`< 8,192 B`).
 
@@ -54,12 +54,12 @@ leakage, `root src/` growth (`1,500 / 1,500`), or MCP `tools/list` regression (`
 
 ### Three-Mode Topologies, Presentation Isolation, Headless MCP Telemetry & Vertical Slice
 
-- **Mode A (`ArenaHost`)**: Single-poller demux over `ArenaRoom` + `EffectfulBackend` + `HostManifest`
+- **Mode A (`ArenaHost`)**: Single-poller demux over `ArenaRoom` + `RollbackBackend` + `HostManifest`
   handshake + `SettlementCoordinator` + RAII `into_session().close(&mut sim)`.
 - **Mode B (`AuthorityServerHost`/`AuthorityClientHost`)**: `ServerRoom`/`ClientRoom` + bounded
-  `AuthorityCutV1` (1–64 shards, 32-cut cap resync escalation) + `SessionMode::AuthoritativeState`
-  `RollbackSession` + `execute_authoritative_reconcile_effectful` (`reconcile_effects`) +
-  `drain_invalidated_authoritative_patches` -> `tracker.rewind_to` + squared-radius `SpatialGridInterest`
+  `AuthorityCutV1` (1–64 shards, 32-cut cap resync escalation) + `AuthoritativeSession`
+  + `execute_authoritative_reconcile` (`EffectReconcile::Custom`) +
+  `drain_invalidated_authoritative_patches` -> `AuthorityClientHost::rewind` + squared-radius `SpatialGridInterest`
   + rollback-safe `Quarantine`.
 - **Mode C (`RelayServerHost`/`RelayClientHost`)**: Independent relay host loop over `reelback-relay`
   with 1,016 B usable fast-lane payload, lease renewal/migration safety, topology-barrier write/AI

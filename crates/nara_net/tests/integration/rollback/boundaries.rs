@@ -20,12 +20,10 @@ fn app_with_input() -> App {
 }
 
 fn drain_exit(session: &mut crate::scenario::Scenario) -> Option<(u64, nara_app::AppFrameOutcome)> {
-    let through = session.core.frontier().committed?;
-    let mut effects = session.core.effects_mut().drain_confirmed(through);
-    assert!(effects.len() <= 1);
-    effects
-        .pop()
-        .map(|(id, e)| (id.frame.get() + 1, e.exit_outcome().unwrap()))
+    let mut effects = session.core.drain_confirmed_effects();
+    let exit = effects.next();
+    assert!(effects.next().is_none());
+    exit.map(|(id, e)| (id.frame.get() + 1, e.exit_outcome().unwrap()))
 }
 fn session(app: App) -> crate::scenario::Scenario {
     crate::scenario::Scenario::start(config(), RollbackWorldRunner::new(app).unwrap()).unwrap()
@@ -883,7 +881,7 @@ fn stop_replay(app: &mut App) {
 
 #[test]
 fn delayed_clear_acknowledges_only_the_frozen_submission() {
-    use reelback_core::{BeforeFrame, RollbackBackend};
+    use reelback_core::BeforeFrame;
     for delay in [0u8, 1, 3] {
         let mut app = app_with_input();
         app.add_plugins(FixedInputReplayPlugin).unwrap();
@@ -898,7 +896,10 @@ fn delayed_clear_acknowledges_only_the_frozen_submission() {
         } else {
             Default::default()
         };
-        session.sim.step(BeforeFrame(0), &[active]).unwrap();
+        session
+            .sim
+            .step_standalone(BeforeFrame(0), &[active])
+            .unwrap();
         assert!(
             session
                 .sim
@@ -921,14 +922,14 @@ fn delayed_clear_acknowledges_only_the_frozen_submission() {
         );
         session
             .sim
-            .step(BeforeFrame(1), &[Default::default()])
+            .step_standalone(BeforeFrame(1), &[Default::default()])
             .unwrap();
         stop_replay(session.app_mut());
         let second = session.sim.sample_local(delay, &[LOCAL]).unwrap();
         stop_replay(session.app_mut());
         session
             .sim
-            .step(BeforeFrame(2), &[Default::default()])
+            .step_standalone(BeforeFrame(2), &[Default::default()])
             .unwrap();
         session
             .sim
@@ -946,7 +947,7 @@ fn delayed_clear_acknowledges_only_the_frozen_submission() {
 #[test]
 fn player_clear_leaves_another_seats_press_buffered() {
     use nara_net::input::QuantizedInputFrame as Frame;
-    use reelback_core::{BeforeFrame, RollbackBackend};
+    use reelback_core::BeforeFrame;
     let mut app = app_with_input();
     app.insert_resource(ActionBuffer::default().with_window("jump", STEP * 8))
         .unwrap();
@@ -960,7 +961,7 @@ fn player_clear_leaves_another_seats_press_buffered() {
         )
         .unwrap()
     });
-    s.sim.step(BeforeFrame(0), &both).unwrap();
+    s.sim.step_standalone(BeforeFrame(0), &both).unwrap();
     assert_eq!(buffered(&s).len(), 2);
     let mut clear = Frame {
         replay_buffer_clear: true,
@@ -968,12 +969,12 @@ fn player_clear_leaves_another_seats_press_buffered() {
     };
     assert!(
         s.sim
-            .step(BeforeFrame(1), &[clear.clone(), Frame::default()])
+            .step_standalone(BeforeFrame(1), &[clear.clone(), Frame::default()])
             .is_err()
     );
     clear.buffer_discards.push(LOCAL.get());
     s.sim
-        .step(BeforeFrame(1), &[clear, Frame::default()])
+        .step_standalone(BeforeFrame(1), &[clear, Frame::default()])
         .unwrap();
     let snapshot = s.app().world().resource::<ActionBuffer>().snapshot();
     assert_eq!(
@@ -998,16 +999,20 @@ fn non_arena_reset_replays_exact_empty_seats_at_delayed_boundary() {
             frozen.buffer_discards,
             seats.iter().map(|seat| seat.get()).collect::<Vec<_>>()
         );
-        sim.sim.step(BeforeFrame(0), &[Default::default()]).unwrap();
+        sim.sim
+            .step_standalone(BeforeFrame(0), &[Default::default()])
+            .unwrap();
         sim.sim
             .commit_local_at(&frozen, REMOTE, BeforeFrame(2))
             .unwrap();
-        sim.sim.step(BeforeFrame(1), &[Default::default()]).unwrap();
+        sim.sim
+            .step_standalone(BeforeFrame(1), &[Default::default()])
+            .unwrap();
         let mut anchor = None;
         sim.sim.capture(&mut anchor).unwrap();
         for _ in 0..2 {
             sim.sim
-                .step(BeforeFrame(2), std::slice::from_ref(&frozen))
+                .step_standalone(BeforeFrame(2), std::slice::from_ref(&frozen))
                 .unwrap();
             let reset = sim
                 .sim

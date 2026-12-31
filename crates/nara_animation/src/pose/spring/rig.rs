@@ -372,7 +372,7 @@ pub(super) fn prepare<'a>(
             node.hit_radius = spring.radius.max(0.0);
             node.gravity_dir = g_dir;
             node.gravity_accel = g_len;
-            // Afterpose 0.4 projects each joint in its solved parent space.
+            // Afterpose projects each joint in its solved parent space.
             node.limit = limit;
             nodes.push(node);
         }

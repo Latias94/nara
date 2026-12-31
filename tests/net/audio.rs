@@ -40,11 +40,11 @@ fn finished_virtual_one_shot_can_rewind_in_a_real_runner() {
     );
     let mut simulation = NaraSimulation::<QuantizedInputFrame>::new(runner).unwrap();
     let inputs = [QuantizedInputFrame::default()];
-    simulation.step(BeforeFrame(0), &inputs).unwrap();
+    simulation.step_standalone(BeforeFrame(0), &inputs).unwrap();
     let mut checkpoint = None;
     simulation.capture(&mut checkpoint).unwrap();
     let before = simulation.state_digest().unwrap();
-    simulation.step(BeforeFrame(1), &inputs).unwrap();
+    simulation.step_standalone(BeforeFrame(1), &inputs).unwrap();
     assert!(
         simulation
             .runner()
@@ -70,7 +70,7 @@ fn finished_virtual_one_shot_can_rewind_in_a_real_runner() {
             .unwrap()
             .is_playing()
     );
-    simulation.step(BeforeFrame(1), &inputs).unwrap();
+    simulation.step_standalone(BeforeFrame(1), &inputs).unwrap();
     assert_eq!(simulation.state_digest().unwrap(), after);
 }
 

@@ -159,6 +159,14 @@ fn portable_cross_app_continues() {
                 .import_portable_networked(&bytes[..bytes.len() - 1])
                 .is_err()
         );
+        let mut corrupt = bytes.clone();
+        let native = u32::from_le_bytes(*bytes.last_chunk().unwrap()) as usize;
+        corrupt[native] ^= 1;
+        assert!(receiver.import_portable_networked(&corrupt).is_err());
+        assert_eq!(receiver.networked_full_digest().unwrap(), digest);
+        corrupt.copy_from_slice(&bytes);
+        *corrupt.last_chunk_mut().unwrap() = u32::MAX.to_le_bytes();
+        assert!(receiver.import_portable_networked(&corrupt).is_err());
         assert_eq!(receiver.networked_full_digest().unwrap(), digest);
     }
     a.step_fixed(DT).unwrap();

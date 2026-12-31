@@ -1,7 +1,7 @@
 //! Procedural presentation poses evaluated after animation and spatial propagation.
 //!
 //! All 3D IK, look-at, node constraint, motion warping, hit reaction, and spring bone
-//! solvers delegate to `afterpose 0.4.0`'s deterministic solvers.
+//! solvers delegate to `afterpose`'s deterministic solvers.
 
 mod chain;
 mod fabrik;

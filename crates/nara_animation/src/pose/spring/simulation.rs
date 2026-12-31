@@ -149,7 +149,7 @@ pub(super) fn simulate(
     );
 
     // Pre-resolve active colliders once per chain into `work.resolved_colliders` (zero alloc
-    // in steady state) using `afterpose 0.4.0`'s exact scale and oblique plane math.
+    // in steady state) using `afterpose`'s exact scale and oblique plane math.
     resolve_external_colliders(&work.colliders, &mut work.resolved_colliders);
 
     // The native solver owns joint projection. Check the final ECS affine because relay

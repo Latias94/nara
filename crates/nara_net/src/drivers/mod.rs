@@ -7,11 +7,6 @@ pub mod udp;
 pub use udp::*;
 pub mod framed;
 pub use framed::{BulkSendStatus, FramedEndpoint};
-#[cfg(all(
-    any(feature = "ws", feature = "webtransport"),
-    not(target_family = "wasm")
-))]
-mod native;
 #[cfg(all(feature = "ws", not(target_family = "wasm")))]
 pub mod ws;
 #[cfg(all(feature = "ws", not(target_family = "wasm")))]

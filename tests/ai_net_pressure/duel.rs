@@ -1,6 +1,7 @@
 //! Drive two effectful rollback sessions on absolute Nara ticks. Each side retains
 //! its own journal and admits remote inputs only after transport delivery.
 use super::{fixture::*, simulation, verify};
+use nara_net::reelback_core::wire_tags::WIRE_TAG_ARENA_INPUT_BUNDLE;
 use nara_net::{
     input::{NaraInputPredictor, QUANTIZED_INPUT_LAYOUT_VERSION},
     participant::SettledHostEffect,
@@ -15,7 +16,6 @@ use nara_net::{
 };
 pub fn config(player: usize) -> RollbackConfig {
     RollbackConfig {
-        mode: SessionMode::DeterministicRollback,
         player_count: 2,
         local_player: player,
         max_prediction: 12,
@@ -24,8 +24,7 @@ pub fn config(player: usize) -> RollbackConfig {
         snapshot_capacity: 32,
         input_capacity: 64,
         settled_log_capacity: 384,
-        digest_interval: 1,
-        match_seed: SEED,
+        digest_interval: std::num::NonZeroU32::new(1),
         desync_policy: DesyncPolicy::Halt,
     }
 }
@@ -73,7 +72,7 @@ impl TransportDriver for Meter {
         // No forward input remains to carry ArenaRoom redundancy after the final tick.
         if std::mem::take(&mut self.counts.borrow_mut().repair) {
             for (s, m) in self.tail.clone() {
-                self.try_send(s, m).unwrap();
+                self.try_send(s, m, now).unwrap();
             }
         }
         let first = out.len();
@@ -86,7 +85,7 @@ impl TransportDriver for Meter {
                 && m.lane == Lane::UnreliableFast
             {
                 let id = u64::from_le_bytes(m.payload[..8].try_into().unwrap());
-                m.payload.drain(..8);
+                m.payload = m.payload.try_slice(8..m.payload.len()).unwrap();
                 let mut c = self.counts.borrow_mut();
                 if !c.received.insert(id) {
                     c.duplicated += 1;
@@ -97,9 +96,14 @@ impl TransportDriver for Meter {
         }
         result
     }
-    fn try_send(&mut self, s: SessionId, mut m: OutboundMessage) -> Result<(), RejectedMessage> {
+    fn try_send(
+        &mut self,
+        s: SessionId,
+        mut m: OutboundMessage,
+        now: Timestamp,
+    ) -> Result<(), RejectedMessage> {
         if m.lane != Lane::UnreliableFast {
-            return self.driver.try_send(s, m);
+            return self.driver.try_send(s, m, now);
         }
         if m.payload.first() == Some(&WIRE_TAG_ARENA_INPUT_BUNDLE) {
             if self.tail.len() == 12 {
@@ -108,9 +112,15 @@ impl TransportDriver for Meter {
             self.tail.push_back((s, m.clone()));
         }
         let mut c = self.counts.borrow_mut();
-        m.payload.splice(..0, c.sent.to_le_bytes());
-        self.driver.try_send(s, m).map_err(|mut r| {
-            r.message.payload.drain(..8);
+        let mut payload = Vec::from(c.sent.to_le_bytes());
+        payload.extend_from_slice(&m.payload);
+        m.payload = payload.into();
+        self.driver.try_send(s, m, now).map_err(|mut r| {
+            r.message.payload = r
+                .message
+                .payload
+                .try_slice(8..r.message.payload.len())
+                .unwrap();
             r
         })?;
         c.sent += 1;
@@ -124,8 +134,8 @@ impl TransportDriver for Meter {
         p.max_unreliable_payload -= 8;
         Some(p)
     }
-    fn telemetry(&self, s: SessionId) -> Option<TransportTelemetry> {
-        self.driver.telemetry(s)
+    fn telemetry(&self, s: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
+        self.driver.telemetry(s, now)
     }
     fn disconnect(&mut self, s: SessionId, r: DisconnectReason) {
         self.driver.disconnect(s, r)
@@ -169,7 +179,7 @@ impl Peer {
         let poll = self.host.poll(now, Default::default());
         for event in poll.events {
             match event {
-                ArenaRoomEvent::PeerConnected { session_id } => {
+                ArenaRoomEvent::PeerConnected { session_id, .. } => {
                     self.host
                         .bind_peer_player(
                             session_id,
@@ -322,7 +332,7 @@ pub fn chaos() {
 }
 #[cfg(not(target_family = "wasm"))]
 pub fn loopback() {
-    use nara_net::drivers::{NaraUdpClient, NaraUdpServer, UdpPsk};
+    use nara_net::drivers::{NaraUdpClient, NaraUdpServer, UdpPsk, UdpServerKeypair};
     use std::time::{Duration, Instant};
     let psk = || UdpPsk::new([17; 32]);
     let auth = manifest()
@@ -336,6 +346,7 @@ pub fn loopback() {
         .unwrap();
     let server = NaraUdpServer::bind(
         (std::net::Ipv4Addr::LOCALHOST, 0),
+        UdpServerKeypair::generate().unwrap(),
         psk(),
         auth,
         Default::default(),
@@ -345,6 +356,7 @@ pub fn loopback() {
     .unwrap();
     let client = NaraUdpClient::connect(
         server.local_addr().unwrap(),
+        server.public_key(),
         psk(),
         manifest().auth_payload(b"duel").unwrap(),
         Default::default(),

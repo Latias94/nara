@@ -6,8 +6,8 @@ pub enum NetError {
     #[error("fixed tick blocked until settlement")]
     FixedTickBlocked,
     #[cfg(feature = "rollback")]
-    #[error("arena advance failed ({0:?}), poll for any pending rollback abort")]
-    Arena(reelback_core::ArenaRoomError),
+    #[error("arena advance failed ({0:?})")]
+    Arena(Box<reelback_core::ArenaRoomError<NetError>>),
     #[cfg(feature = "rollback")]
     #[error("rollback abort: {0:?}")]
     Rollback(Box<reelback_core::RollbackAbort<NetError>>),

@@ -29,7 +29,14 @@ fn server(config: UdpConfig) -> Server {
         }
     }
     Server::wrap(
-        UdpServerCore::new(UdpPsk::new([4; 32]), [5; 32], authenticate, config, START),
+        UdpServerCore::new(
+            UdpServerKeypair::from_secret_bytes([7; 32]),
+            UdpPsk::new([4; 32]),
+            [5; 32],
+            authenticate,
+            config,
+            START,
+        ),
         Default::default(),
     )
 }
@@ -44,7 +51,7 @@ fn poll(driver: &mut impl TransportDriver, now: Timestamp) -> Vec<TransportEvent
 struct Peer {
     addr: UdpPeerAddr,
     remote: SessionId,
-    client: FramedEndpoint<UdpClientCore>,
+    client: FramedEndpoint<ClientAsDriver<UdpClientCore>>,
 }
 
 impl Peer {
@@ -55,17 +62,28 @@ impl Peer {
         now: Timestamp,
     ) -> Result<Self, DisconnectReason> {
         let addr = UdpPeerAddr::Virtual(u64::from(id));
-        let core = UdpClientCore::try_new(HOST, UdpPsk::new([4; 32]), [id; 24], vec![id], cfg, now)
-            .unwrap();
-        let mut client = FramedEndpoint::wrap(core, Default::default());
+        let core = UdpClientCore::new(
+            HOST,
+            UdpServerKeypair::from_secret_bytes([7; 32]).public_key(),
+            UdpPsk::new([4; 32]),
+            [id; 32],
+            vec![id],
+            cfg,
+            now,
+        )
+        .unwrap();
+        let mut client = FramedEndpoint::wrap(ClientAsDriver::new(core), Default::default());
         // Hello, cookie response, and key confirmation each take one round trip.
         for _ in 0..3 {
-            let packet = client.driver.pop_outbound().unwrap();
+            let packet = client.driver.inner_mut().pop_outbound().unwrap();
             assert_eq!(packet.peer, HOST);
             s.driver.receive_datagram(addr, &packet.payload, now);
             let response = s.driver.pop_outbound().unwrap();
             assert_eq!(response.peer, addr);
-            client.driver.receive_datagram(HOST, &response.payload, now);
+            client
+                .driver
+                .inner_mut()
+                .receive_datagram(HOST, &response.payload, now);
         }
         match poll(&mut client, now).as_slice() {
             [TransportEvent::Disconnected { reason, .. }] => return Err(*reason),
@@ -83,7 +101,6 @@ impl Peer {
         }
         let events = poll(s, now);
         let [
-            TransportEvent::Connecting { .. },
             TransportEvent::Connected {
                 session, peer_id, ..
             },
@@ -104,15 +121,15 @@ impl Peer {
     }
 
     fn send(&mut self, msg: OutboundMessage, now: Timestamp) -> Vec<u8> {
-        self.client.try_send(self.local(), msg).unwrap();
+        self.client.try_send(self.local(), msg, now).unwrap();
         self.client.flush(now);
-        let packet = self.client.driver.pop_outbound().unwrap();
-        assert!(self.client.driver.pop_outbound().is_none());
+        let packet = self.client.driver.inner_mut().pop_outbound().unwrap();
+        assert!(self.client.driver.inner_mut().pop_outbound().is_none());
         packet.payload
     }
 
     fn ordered(&self) -> LaneTelemetry {
-        self.client.telemetry(self.local()).unwrap().lanes[Lane::ReliableOrdered.index()]
+        self.client.telemetry(self.local(), START).unwrap().lanes[Lane::ReliableOrdered.index()]
     }
 
     fn receive_acks(&mut self, s: &mut Server, now: Timestamp) {
@@ -120,6 +137,7 @@ impl Peer {
             assert_eq!(packet.peer, self.addr);
             self.client
                 .driver
+                .inner_mut()
                 .receive_datagram(HOST, &packet.payload, now);
         }
         assert!(poll(&mut self.client, now).is_empty());
@@ -148,7 +166,7 @@ fn missing_first_packet_retransmits_and_selective_acks_retire_the_rest() {
         [1, 2, 3].map(|i| p.send(OutboundMessage::reliable_ordered(vec![i]), START));
     let blocked = p
         .client
-        .try_send(p.local(), OutboundMessage::reliable_ordered(vec![4]))
+        .try_send(p.local(), OutboundMessage::reliable_ordered(vec![4]), START)
         .unwrap_err();
     assert_eq!(blocked.error, SendError::WouldBlock);
     assert_eq!(blocked.message.payload, [4]);
@@ -162,7 +180,7 @@ fn missing_first_packet_retransmits_and_selective_acks_retire_the_rest() {
     assert_eq!(p.ordered().software_retransmits, 0);
     p.client.flush(RETRY);
     assert!(p.ordered().software_retransmits > 0);
-    let retry = p.client.driver.pop_outbound().unwrap();
+    let retry = p.client.driver.inner_mut().pop_outbound().unwrap();
     s.driver.receive_datagram(p.addr, &retry.payload, RETRY);
     assert_eq!(
         delivered(&mut s, &p, Lane::ReliableOrdered, RETRY),
@@ -172,14 +190,14 @@ fn missing_first_packet_retransmits_and_selective_acks_retire_the_rest() {
     assert!(!s.driver.drain_outbound().is_empty());
     let later = Timestamp::from_millis(2500);
     p.client.flush(later);
-    let repeated = p.client.driver.pop_outbound().unwrap();
+    let repeated = p.client.driver.inner_mut().pop_outbound().unwrap();
     s.driver.receive_datagram(p.addr, &repeated.payload, later);
     assert!(poll(&mut s, later).is_empty());
     p.receive_acks(&mut s, later);
     assert_eq!(p.ordered().queued_messages, 0);
     assert!(
         p.client
-            .telemetry(p.local())
+            .telemetry(p.local(), RETRY)
             .unwrap()
             .smoothed_rtt_us
             .is_some()
@@ -213,7 +231,7 @@ fn malformed_headers_truncation_and_oversize_are_rejected() {
     let mut s = server(config());
     let mut p = Peer::join(&mut s, 1, config(), START).unwrap();
     let good = p.send(OutboundMessage::reliable_ordered(vec![7]), START);
-    let before = s.telemetry(p.remote).unwrap().rx_bytes;
+    let before = s.telemetry(p.remote, START).unwrap().rx_bytes;
     for len in [0, 1, reelback_udp::DATA_HEADER_BYTES - 1, good.len() - 1] {
         s.driver.receive_datagram(p.addr, &good[..len], START);
     }
@@ -226,7 +244,7 @@ fn malformed_headers_truncation_and_oversize_are_rejected() {
     oversized.resize(config().max_datagram_bytes + 1, 0);
     s.driver.receive_datagram(p.addr, &oversized, START);
     assert!(poll(&mut s, START).is_empty());
-    assert_eq!(s.telemetry(p.remote).unwrap().rx_bytes, before);
+    assert_eq!(s.telemetry(p.remote, START).unwrap().rx_bytes, before);
     s.driver.receive_datagram(p.addr, &good, START);
     assert_eq!(delivered(&mut s, &p, Lane::ReliableOrdered, START), [7]);
 }
@@ -253,7 +271,7 @@ fn ordered_window_pressure_never_acks_discarded_payloads_across_application_wrap
     p.receive_acks(&mut s, START);
     assert_eq!(p.ordered().queued_messages, 1);
     p.client.flush(RETRY);
-    let retry = p.client.driver.pop_outbound().unwrap();
+    let retry = p.client.driver.inner_mut().pop_outbound().unwrap();
     s.driver.receive_datagram(p.addr, &retry.payload, RETRY);
     events.extend(poll(&mut s, RETRY));
     let values: Vec<_> = events
@@ -262,7 +280,7 @@ fn ordered_window_pressure_never_acks_discarded_payloads_across_application_wrap
             let TransportEvent::Message(m) = e else {
                 panic!("unexpected event {e:?}")
             };
-            u32::from_le_bytes(m.payload.try_into().unwrap())
+            u32::from_le_bytes(m.payload.as_slice().try_into().unwrap())
         })
         .collect();
     assert_eq!(values, [u32::MAX, 0]);
@@ -279,13 +297,15 @@ fn server_isolates_peers_caps_admission_and_evicts_only_idle_sessions() {
     });
     assert!(matches!(
         Peer::join(&mut s, 0, config(), START),
-        Err(DisconnectReason::AuthRejected(401))
+        Err(DisconnectReason::AuthRejected(AuthRejectReason::Custom(
+            401
+        )))
     ));
     let a = Peer::join(&mut s, 1, config(), START).unwrap();
     let mut b = Peer::join(&mut s, 2, config(), START).unwrap();
     assert!(matches!(
         Peer::join(&mut s, 3, config(), START),
-        Err(DisconnectReason::AuthRejected(503))
+        Err(DisconnectReason::ServerFull)
     ));
     let halfway = Timestamp::from_millis(50);
     let input = b.send(OutboundMessage::fast_input(vec![2], None), halfway);
@@ -298,9 +318,9 @@ fn server_isolates_peers_caps_admission_and_evicts_only_idle_sessions() {
     let c = Peer::join(&mut s, 4, config(), now).unwrap();
     assert_ne!(a.remote, c.remote);
     assert_eq!(s.driver.active_session_count(), 2);
-    assert!(s.telemetry(b.remote).is_some());
+    assert!(s.telemetry(b.remote, now).is_some());
     assert_eq!(
-        s.try_send(a.remote, OutboundMessage::reliable_ordered(vec![9]))
+        s.try_send(a.remote, OutboundMessage::reliable_ordered(vec![9]), now)
             .unwrap_err()
             .error,
         SendError::NotConnected
@@ -331,7 +351,7 @@ fn udp_advertises_and_enforces_negotiated_payload_budgets() {
             (OutboundMessage::reliable_ordered(vec![1; 2049]), 2048),
             (OutboundMessage::reliable_bulk(vec![1; 2049]), 2048),
         ] {
-            let rejection = s.try_send(p.remote, message).unwrap_err();
+            let rejection = s.try_send(p.remote, message, START).unwrap_err();
             assert_eq!(
                 rejection.error,
                 SendError::TooLarge {
@@ -348,8 +368,8 @@ fn udp_advertises_and_enforces_negotiated_payload_budgets() {
 fn stalled_peer_keeps_pending_delivery_without_starving_healthy_peer() {
     let mut cfg = config();
     cfg.reliable.max_queued_messages = 1;
-    // Emit the entire first bulk part in one virtual instant.
-    cfg.congestion.burst_overage_packets = 8;
+    // Isolate queue backpressure from pacing at a single virtual instant.
+    cfg.congestion.enabled = false;
     let mut s = server(cfg);
     let mut slow = Peer::join(&mut s, 1, config(), START).unwrap();
     let mut healthy = Peer::join(&mut s, 2, config(), START).unwrap();
@@ -370,8 +390,12 @@ fn stalled_peer_keeps_pending_delivery_without_starving_healthy_peer() {
         Err(SendError::WouldBlock)
     );
     assert_eq!(chunks.peek(), Some(&pending));
-    s.try_send(healthy.remote, OutboundMessage::reliable_ordered(vec![8]))
-        .unwrap();
+    s.try_send(
+        healthy.remote,
+        OutboundMessage::reliable_ordered(vec![8]),
+        START,
+    )
+    .unwrap();
     s.flush(START);
     let mut withheld = Vec::new();
     for packet in s.driver.drain_outbound() {
@@ -382,27 +406,30 @@ fn stalled_peer_keeps_pending_delivery_without_starving_healthy_peer() {
             healthy
                 .client
                 .driver
+                .inner_mut()
                 .receive_datagram(HOST, &packet.payload, START);
         }
     }
     assert!(
         matches!(poll(&mut healthy.client, START).as_slice(), [TransportEvent::Message(m)] if m.payload == [8])
     );
-    for packet in healthy.client.driver.drain_outbound() {
+    for packet in healthy.client.driver.inner_mut().drain_outbound() {
         s.driver
             .receive_datagram(healthy.addr, &packet.payload, START);
     }
     assert_eq!(
-        s.telemetry(healthy.remote).unwrap().lanes[Lane::ReliableOrdered.index()].queued_messages,
+        s.telemetry(healthy.remote, START).unwrap().lanes[Lane::ReliableOrdered.index()]
+            .queued_messages,
         0
     );
     assert_eq!(
-        s.telemetry(slow.remote).unwrap().lanes[Lane::ReliableBulk.index()].queued_messages,
+        s.telemetry(slow.remote, START).unwrap().lanes[Lane::ReliableBulk.index()].queued_messages,
         1
     );
     for packet in withheld {
         slow.client
             .driver
+            .inner_mut()
             .receive_datagram(HOST, &packet.payload, START);
     }
     for event in poll(&mut slow.client, START) {
@@ -412,7 +439,7 @@ fn stalled_peer_keeps_pending_delivery_without_starving_healthy_peer() {
         assert!(slow.client.receive_chunk(&m).unwrap().is_none());
     }
     assert_eq!(slow.client.bulk_in_flight_bytes(None), snapshot.len());
-    for packet in slow.client.driver.drain_outbound() {
+    for packet in slow.client.driver.inner_mut().drain_outbound() {
         s.driver.receive_datagram(slow.addr, &packet.payload, START);
     }
     assert_eq!(

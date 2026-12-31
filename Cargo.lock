@@ -150,9 +150,9 @@ dependencies = [
 
 [[package]]
 name = "afterpose"
-version = "0.4.0"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "291e577d91901236d37ce1f37a76e1a0e686bd7f0f40c86abafa74ee26863763"
+checksum = "96458019f1b64ba9f805150cbca2f10e464f340e46af3be7c47a9447208d37cc"
 dependencies = [
  "glam 0.34.3",
  "libm",
@@ -160,9 +160,9 @@ dependencies = [
 
 [[package]]
 name = "afterpose-baozi"
-version = "0.4.0"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12de3c4c62f1613895a715209f4a840b5b394658936867e681b49c9bf984330f"
+checksum = "2f69218813826a45ee23412e864372f7369da962d63be364cb3de5b9fd457e51"
 dependencies = [
  "afterpose",
  "baozi",
@@ -171,9 +171,9 @@ dependencies = [
 
 [[package]]
 name = "afterpose-baryx"
-version = "0.4.0"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "888bdb8700a3d743e56c12c9590ff0658dd69501b190936adebf9d1023acb2d1"
+checksum = "3901d7b14df297066895b10f5a4066ba73fe1e06fb108c547113fcbb6aa8a2dd"
 dependencies = [
  "afterpose",
  "baryx-3d",
@@ -404,6 +404,9 @@ name = "arrayvec"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
+dependencies = [
+ "zeroize",
+]
 
 [[package]]
 name = "as-raw-xcb-connection"
@@ -746,9 +749,9 @@ dependencies = [
 
 [[package]]
 name = "baryx-2d"
-version = "0.5.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "35023450304b266693f171348db1c04a59e5c12cedd2f9433c0ec6b263e7410e"
+checksum = "df5aad18cbbfe64846a98d8c9ba9447af3b98c92dcf8f13c75c794c81f3b797c"
 dependencies = [
  "baryx-core",
  "baryx-foundation",
@@ -757,9 +760,9 @@ dependencies = [
 
 [[package]]
 name = "baryx-3d"
-version = "0.5.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fdd307f276159456ec5c8efb88ad9a99bf7b4f728e06cc1814fac5d30b71affd"
+checksum = "e5033b6b4a5dc8e47650c7f48fb08fbcd608054add31082ddf4db654eaff320c"
 dependencies = [
  "baryx-core",
  "baryx-foundation",
@@ -768,9 +771,9 @@ dependencies = [
 
 [[package]]
 name = "baryx-character"
-version = "0.5.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c6ea1bca09df13eddfb93e2d500f963121182d69c2136c2af29975db6b5e620e"
+checksum = "fa528c4dd4a413275fdc1dfddf501b9ba6f7222fa63f1af9835155ff2750c622"
 dependencies = [
  "baryx-2d",
  "baryx-3d",
@@ -782,18 +785,18 @@ dependencies = [
 
 [[package]]
 name = "baryx-core"
-version = "0.5.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc040b426e4561a02cf508c7db442b56bbaa27a495aef541acfe487e4ddd2758"
+checksum = "f728fd0b6f2b80c54e87982d966a10f52ae3e4770024cf633a68d70bdb60236e"
 dependencies = [
  "baryx-foundation",
 ]
 
 [[package]]
 name = "baryx-foundation"
-version = "0.5.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7c354ac80a77cfe7381bfeccdf375cf0e6c22aaa3f1bcf05680c23885946522d"
+checksum = "48af30a7bd63b43ca0253f84514d57504694f849786c36c190d565545704feae"
 dependencies = [
  "blake3",
  "verim",
@@ -801,27 +804,27 @@ dependencies = [
 
 [[package]]
 name = "baryx-geom2d"
-version = "0.5.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63227f5f44154f26ca058d59593dfe8e8454f2f03517ce31a98ded772c042253"
+checksum = "a83dd25d8ea42cf69de219a74327d01b809199b0160e41f6be665ce31f6f237d"
 dependencies = [
  "baryx-foundation",
 ]
 
 [[package]]
 name = "baryx-geom3d"
-version = "0.5.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a11675c4bf23da0cb459847d9ac35fcbeaf82594751c4d6ce4ba705b8ae9281"
+checksum = "2f8312e39651e01d13c118341112758ff0340a99068271b295d0a239d284d585"
 dependencies = [
  "baryx-foundation",
 ]
 
 [[package]]
 name = "baryx-vhacd"
-version = "0.5.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2602333e6a29f4317cfb29dfecaa30d603f016e1d9249b8ded86162134348047"
+checksum = "22ee33e6458955f9528bedd4ea899aa039a74bb8848b4a5d44525142b3817a98"
 dependencies = [
  "baryx-foundation",
  "baryx-geom3d",
@@ -1087,6 +1090,7 @@ dependencies = [
  "constant_time_eq",
  "cpufeatures",
  "rayon-core",
+ "zeroize",
 ]
 
 [[package]]
@@ -1715,6 +1719,32 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
+name = "curve25519-dalek"
+version = "5.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c9d0676e79dd3ef3a892be92b0f85c903a7a26b8ddd51f6af3eee884bfcdb57"
+dependencies = [
+ "cfg-if",
+ "cpufeatures",
+ "curve25519-dalek-derive",
+ "fiat-crypto",
+ "rustc_version",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "curve25519-dalek-derive"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f46882e17999c6cc590af592290432be3bce0428cb0d5f8b6715e4dc7b383eb3"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "dasp_sample"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2120,6 +2150,12 @@ checksum = "1e6853b52649d4ac5c0bd02320cddc5ba956bdb407c4b75a2c6b75bf51500f8c"
 dependencies = [
  "simd-adler32",
 ]
+
+[[package]]
+name = "fiat-crypto"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
 name = "find-msvc-tools"
@@ -6953,9 +6989,9 @@ dependencies = [
 
 [[package]]
 name = "reelback"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "71ebd21212ac7b3a8f83989e082c0ade639a4f55f61e868529d11f4effb8a6f8"
+checksum = "fbe34393b2c0059299fc98c3ff8a8efb743e080808089de4b2e5884f2cd161b3"
 dependencies = [
  "reelback-baryx",
  "reelback-core",
@@ -6965,9 +7001,9 @@ dependencies = [
 
 [[package]]
 name = "reelback-baryx"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ba1c2d477c537bcb79f226f1477179249e5860a5aa1fd7cb7fb1a1d4f4900071"
+checksum = "1603e57aa3ce6241de9a3e29b09aef075dcc787465eaa7a8aac297d6feed8a41"
 dependencies = [
  "baryx-2d",
  "baryx-3d",
@@ -6975,25 +7011,35 @@ dependencies = [
  "baryx-foundation",
  "blake3",
  "reelback-core",
- "reelback-wire",
  "verim",
 ]
 
 [[package]]
 name = "reelback-core"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2b27ad734ad7971ccb61c314a385bf6bee57ebc68b8ec02926f9d116ed363c6"
+checksum = "ef7c62497c5f9304f060bb7aada9e751cb5bdd87128b3c63418daf431883d489"
 dependencies = [
  "blake3",
+ "bytes",
  "reelback-wire",
 ]
 
 [[package]]
-name = "reelback-relay"
-version = "0.1.0"
+name = "reelback-driver-tokio"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f6f88871787cece5ae8a4af6097a548eb6804eb84e04e60bc555ce5eac492f33"
+checksum = "2fd4e1bbe1103990bf53c0824c68ae0ea39e6403302b70418c202b1f7daf90ac"
+dependencies = [
+ "reelback-core",
+ "tokio",
+]
+
+[[package]]
+name = "reelback-relay"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "872bc85968878c06e095f35e9f84592aa3c3261ee2b6873ae0f7afe16c1467e4"
 dependencies = [
  "reelback-core",
  "reelback-wire",
@@ -7001,19 +7047,18 @@ dependencies = [
 
 [[package]]
 name = "reelback-simnet"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3694f4ba33117efb732dede2b7f954c51f821ac28c98948e32a50fb20ce51037"
+checksum = "5721782a594bf847f633d7fac95c7676219553f7120aefaf8bb1f303df69e0c0"
 dependencies = [
  "reelback-core",
- "reelback-wire",
 ]
 
 [[package]]
 name = "reelback-trace"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f9cb02172ca6961f64739e273d085a096df064a0dface9d2bb3e63294c58920f"
+checksum = "207330f0b1f27128718a742e51945108b2566198e5f3deb453cb645ec0f4fdf6"
 dependencies = [
  "blake3",
  "reelback-core",
@@ -7022,9 +7067,9 @@ dependencies = [
 
 [[package]]
 name = "reelback-udp"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8340b225ee8b768861d9c17eb03973c6b77a1f582dbd7924f250e288703cdf92"
+checksum = "e010362e7d744be871f9a1090b0cf6f9329146a961d66c85b440c2661bc74317"
 dependencies = [
  "blake3",
  "chacha20poly1305",
@@ -7032,16 +7077,18 @@ dependencies = [
  "reelback-core",
  "reelback-wire",
  "subtle",
+ "x25519-dalek",
  "zeroize",
 ]
 
 [[package]]
 name = "reelback-webtransport-native"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2aca564e52cb23d60df79547c206b9158d43a0ee9a0c65caa6c6048d0bf9bf7e"
+checksum = "303ceb2c0d012ea9302a3f0812f0d27df13506d6e38e557948d277cc43023f67"
 dependencies = [
  "reelback-core",
+ "reelback-driver-tokio",
  "reelback-wire",
  "tokio",
  "wtransport",
@@ -7049,9 +7096,9 @@ dependencies = [
 
 [[package]]
 name = "reelback-webtransport-web"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e6f15c8fad8ef9e8a1571e336b3a978a23d901c176c1d11df95ee8afc27d403"
+checksum = "c7a9411680c48e7975abaf7c74029118ea88e9b58d47e3e377196542a04af0b8"
 dependencies = [
  "js-sys",
  "reelback-core",
@@ -7062,9 +7109,9 @@ dependencies = [
 
 [[package]]
 name = "reelback-wire"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dae17183a87045bba18b142df09713fd76914ffdbf6be59b6b9a033aac019e30"
+checksum = "50920c3c689b23922f5aa9b99535cb2b62f843fce9d50ea5b048bc088d46e5de"
 dependencies = [
  "blake3",
  "verim",
@@ -7072,17 +7119,16 @@ dependencies = [
 
 [[package]]
 name = "reelback-ws"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca4141cec0fd85dc12490f59522c76cb570d7592a780d624c869c3dd3625c371"
+checksum = "d7b97101a6fa262fcb61b8e7c66f009eb3a230bd7d936de4dc6e601c17e3ba6c"
 dependencies = [
  "futures-util",
  "reelback-core",
+ "reelback-driver-tokio",
  "reelback-wire",
- "rustls",
  "tokio",
  "tokio-tungstenite",
- "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -8240,16 +8286,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tokio-rustls"
-version = "0.26.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db"
-dependencies = [
- "rustls",
- "tokio",
-]
-
-[[package]]
 name = "tokio-tungstenite"
 version = "0.30.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8257,12 +8293,8 @@ checksum = "17a073bfed563fa236697a068031408a93cd9522e08abf9933ead3e73411bd71"
 dependencies = [
  "futures-util",
  "log",
- "rustls",
- "rustls-pki-types",
  "tokio",
- "tokio-rustls",
  "tungstenite",
- "webpki-roots 0.26.11",
 ]
 
 [[package]]
@@ -8401,8 +8433,6 @@ dependencies = [
  "httparse",
  "log",
  "rand",
- "rustls",
- "rustls-pki-types",
  "sha1",
  "thiserror 2.0.24",
 ]
@@ -8858,24 +8888,6 @@ checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "webpki-roots"
-version = "0.26.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "521bc38abb08001b01866da9f51eb7c5d647a19260e00054a8c7fd5f9e57f7a9"
-dependencies = [
- "webpki-roots 1.0.12",
-]
-
-[[package]]
-name = "webpki-roots"
-version = "1.0.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
-dependencies = [
- "rustls-pki-types",
 ]
 
 [[package]]
@@ -9790,6 +9802,17 @@ name = "x11rb-protocol"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "acf4d1bc32aa46eec18caa634ec3cf4c05bfa151f12b93b510b15190f69a1ca8"
+
+[[package]]
+name = "x25519-dalek"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e7e8131a03190127fb2263afc72b322ecadae46b6ff8c6f399ff5d02f5559af6"
+dependencies = [
+ "curve25519-dalek",
+ "rand_core",
+ "zeroize",
+]
 
 [[package]]
 name = "x509-parser"

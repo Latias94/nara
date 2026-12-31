@@ -71,11 +71,11 @@ fn encode(
 fn decode(table: &SchemaTable, id: ComponentId, bytes: &[u8], base: Option<&[u32]>) -> Vec<u32> {
     let mut reader = BitReader::new(bytes);
     let mut words = vec![0; table.get(id).unwrap().word_count()];
-    PeerReplicationState::decode_component_from_wire(
+    reelback_core::decode_component_record(
         table,
         id,
         ViewMask::ALL,
-        base,
+        base.map(|words| (words, ViewMask::ALL)),
         &mut reader,
         &mut BudgetTracker::new(Default::default()),
         &mut words,
@@ -256,7 +256,9 @@ fn quaternion_wire_quantization_is_canonical_and_bounded() {
 fn wide_float_ranges_keep_exact_endpoints_and_reject_out_of_range_samples() {
     use nara_net::schema::{ScalarGrid, interpolate_scalar};
     let (min, max) = (-1e20_f32, 1.0_f32);
-    let grid = ScalarGrid::new(min, max, 256).unwrap();
+    static GRID: std::sync::LazyLock<ScalarGrid> =
+        std::sync::LazyLock::new(|| ScalarGrid::new(-1e20, 1., 256).unwrap());
+    let grid = &GRID;
     assert_eq!(grid.encode(min).unwrap(), 0);
     assert_eq!(grid.encode(max).unwrap(), 256);
     assert!(grid.encode(max.next_up()).is_err());
@@ -265,7 +267,9 @@ fn wide_float_ranges_keep_exact_endpoints_and_reject_out_of_range_samples() {
     assert_eq!(grid.decode(0).unwrap(), min);
     assert_eq!(grid.decode(256).unwrap(), max);
     assert!(grid.decode(257).is_err());
-    let unit = ScalarGrid::new(-1., 1., 256).unwrap();
+    static UNIT: std::sync::LazyLock<ScalarGrid> =
+        std::sync::LazyLock::new(|| ScalarGrid::new(-1., 1., 256).unwrap());
+    let unit = &UNIT;
     assert_ne!(grid.field("x"), unit.field("x"));
     assert_eq!(unit.decode(unit.encode(0.25).unwrap()).unwrap(), 0.25);
     assert!(unit.encode(1.01).is_err());

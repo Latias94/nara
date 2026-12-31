@@ -5,6 +5,7 @@ use nara_net::{
     reelback_core::*,
     rooms::{EntityOwnership, RelayClientHost, RelayServerHost, SettlementCoordinator},
 };
+use reelback_relay::{RelayConfig, RelayError};
 
 pub fn run(
     mut sim: Sim,
@@ -49,7 +50,7 @@ pub fn run(
         let frame = BeforeFrame(i);
         if i == 180 {
             driver.disconnect(
-                peers[0].client().session_id().unwrap(),
+                peers[0].client().driver().session_id(),
                 DisconnectReason::LocalClose(0),
             );
         }
