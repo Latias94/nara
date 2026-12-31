@@ -68,6 +68,7 @@ impl DeviceGlyphs {
             epoch: ctx.epoch.get(),
             serial: NEXT.fetch_add(1, Ordering::Relaxed),
         };
+        let mut rejected = Vec::new();
         let mut store = cache.lock();
         store.attach_device(self.epoch);
         for index in active {
@@ -75,18 +76,19 @@ impl DeviceGlyphs {
             // Pressure can change between extraction and this encoder. Never
             // draw an unleased page, even for a retained camera packet.
             if let Err(error) = page.pin(&mut store, id) {
-                skipped.insert(index);
-                nara_app::diagnostics::emit_diagnostic_to_tracing(&nara_core::Diagnostic {
-                    severity: nara_core::DiagnosticSeverity::Warning,
-                    code: Some("render2d.glyph-admission".into()),
-                    message: format!(
-                        "Glyph page {index} rejected during submission {id:?}: {error}"
-                    ),
-                    location: None,
-                });
+                rejected.push((index, error));
             }
         }
         drop(store);
+        for (index, error) in rejected {
+            skipped.insert(index);
+            nara_app::diagnostics::emit_diagnostic_to_tracing(&nara_core::Diagnostic {
+                severity: nara_core::DiagnosticSeverity::Warning,
+                code: Some("render2d.glyph-admission".into()),
+                message: format!("Glyph page {index} rejected during submission {id:?}: {error}"),
+                location: None,
+            });
+        }
         self.pending.retain(|lease| lease.strong_count() != 0);
         let lease = Arc::new(Lease {
             cache: cache.clone(),

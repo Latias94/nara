@@ -244,12 +244,21 @@ pub fn blend_color_grading_resolved(
     for (lut, weight) in [None, primary, secondary].into_iter().zip(weights) {
         add(lut, r * weight);
     }
-    masses.sort_by(|a, b| b.1.total_cmp(&a.1));
     if masses.len() > 2 {
         diagnostics.lut_truncations += 1;
     }
-    let (first, x) = masses[0];
-    let (second, y) = masses.get(1).copied().unwrap_or((None, 0.));
+    // Only the two largest masses are sampled. Strict comparisons preserve
+    // the input priority of equal weights, including the identity transform.
+    let (mut first, mut x) = (None, 0.);
+    let (mut second, mut y) = (None, 0.);
+    for (lut, weight) in masses {
+        if weight > x {
+            (second, y) = (first, x);
+            (first, x) = (lut, weight);
+        } else if weight > y {
+            (second, y) = (lut, weight);
+        }
+    }
     out.lut = first.or(second).cloned();
     out.secondary_lut = first.and(second).cloned();
     out.lut_identity_mix = y > 0. && out.secondary_lut.is_none();

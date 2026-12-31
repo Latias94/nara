@@ -189,7 +189,23 @@ impl GlyphResidencyCache {
     }
     /// Keep lookup, admission and pinning atomic with respect to GPU completions.
     pub fn lock(&self) -> std::sync::MutexGuard<'_, GlyphPageStore> {
-        self.0.lock().expect("glyph residency lock poisoned")
+        loop {
+            let mut store = match self.0.lock() {
+                Ok(store) => return store,
+                Err(error) => error.into_inner(),
+            };
+            // An interrupted admission or retirement may leave the indices and leases
+            // inconsistent. Fence old references and callbacks before accepting new pages.
+            let mut empty = GlyphPageStore::new(store.budget);
+            empty.limit = store.limit;
+            empty.device_epoch = store.device_epoch;
+            empty.clock = store.clock;
+            empty.metrics.generation = store.generation().wrapping_add(1);
+            let retired = std::mem::replace(&mut *store, empty);
+            self.0.clear_poison();
+            drop(store);
+            drop(retired);
+        }
     }
     pub fn same_store(&self, other: &Self) -> bool {
         std::sync::Arc::ptr_eq(&self.0, &other.0)
@@ -524,6 +540,39 @@ mod tests {
     fn ticket(serial: u64) -> GlyphSubmissionId {
         GlyphSubmissionId { epoch: 1, serial }
     }
+    #[test]
+    #[cfg(panic = "unwind")]
+    fn poison_invalidates_pages_and_late_retirements_but_preserves_limits() {
+        let cache = GlyphResidencyCache::new(100);
+        let glyph = key(1, PixelCrisp);
+        cache.apply_memory_pressure(Elevated);
+        let page = cache.lock().insert_dynamic_page(&[glyph], 40).unwrap();
+        cache.pin_page_for_submission(page, ticket(1)).unwrap();
+        assert!(
+            std::panic::catch_unwind(|| {
+                let mut store = cache.lock();
+                store.pages.clear();
+                panic!("interrupted retirement");
+            })
+            .is_err()
+        );
+        let mut store = cache.lock();
+        assert!(!cache.0.is_poisoned());
+        assert_ne!(store.generation(), page.generation);
+        assert!(!store.validate(page));
+        assert!(store.reference(&glyph).is_none());
+        assert_eq!(store.metrics().active_submissions, 0);
+        assert_eq!(
+            store.insert_dynamic_page(&[glyph], 51),
+            Err(GlyphResidencyError::Budget)
+        );
+        let fresh = store.insert_dynamic_page(&[glyph], 40).unwrap();
+        store.pin_page_for_submission(fresh, ticket(2)).unwrap();
+        store.retire_submission(ticket(1));
+        assert_eq!(store.metrics().pinned_bytes, 40);
+        assert!(store.validate(fresh));
+    }
+
     #[test]
     fn late_device_drop_cannot_invalidate_a_new_renderer() {
         let cache = GlyphResidencyCache::new(100);

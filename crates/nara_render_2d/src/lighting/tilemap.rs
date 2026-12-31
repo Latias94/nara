@@ -282,16 +282,7 @@ impl TilemapOccluder2d {
         let Some(affine) = crate::projected_affine(global) else {
             return Vec::new();
         };
-        let mut cache = match self.cache.lock() {
-            Ok(guard) => guard,
-            Err(err) => {
-                let mut guard = err.into_inner();
-                guard.log = None;
-                guard.chunks.clear();
-                self.cache.clear_poison();
-                guard
-            }
-        };
+        let mut cache = crate::lock_or_reset(&self.cache);
         let shape = TilemapOccluderSource2d {
             inset: self.inset.max(0.0),
             corner_chamfer: self.corner_chamfer.max(0.0),
@@ -824,7 +815,7 @@ mod tests {
         assert_eq!(occluder.capture(&map, &GlobalTransform::IDENTITY).len(), 1);
 
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut cache = occluder.cache.lock().unwrap();
+            let mut cache = crate::lock_or_reset(&occluder.cache);
             cache.chunks.clear();
             panic!("simulated mid-update poison");
         }));

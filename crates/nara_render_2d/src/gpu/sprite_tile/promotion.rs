@@ -178,9 +178,7 @@ struct DiagnosticQueue {
 
 impl MaterialDrawDiagnostics2d {
     fn lock(&self) -> std::sync::MutexGuard<'_, DiagnosticQueue> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        crate::lock_or_reset(&self.0)
     }
 
     /// Drains currently available diagnostics without affecting deduplication.

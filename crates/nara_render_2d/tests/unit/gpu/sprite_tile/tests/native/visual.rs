@@ -177,6 +177,29 @@ fn native_sliced_sprites_mirror_borders_and_add_alpha_weighted_color() {
 }
 
 #[test]
+#[cfg(panic = "unwind")]
+#[ignore = "requires a native WGPU adapter"]
+fn poisoned_particle_device_is_skipped_and_replaced_on_attach() {
+    use crate::gpu::sprite_tile::ParticleDevice;
+    let harness = NativeSceneTest::new();
+    let gpu = harness.renderer.context();
+    let mut app = sprite_scene(&harness, Color::BLACK);
+    let world = app.world_mut().unwrap();
+    let mut device = ParticleDevice::default();
+    device.attach(world, gpu);
+    assert!(device.prepared().is_some());
+    let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut state = device.prepared().unwrap();
+        state.skip = Some(nara_render_core::gpu::WgpuRenderError::GpuBoundaryBusy);
+        panic!("interrupted GPU job");
+    }));
+    assert!(interrupted.is_err());
+    assert!(device.prepared().is_none());
+    device.attach(world, gpu);
+    assert!(device.prepared().is_some_and(|state| state.skip.is_none()));
+}
+
+#[test]
 #[ignore = "requires a native WGPU adapter"]
 fn native_particles_extract_after_fixed_step_and_add_to_the_target() {
     let mut harness = NativeSceneTest::new();

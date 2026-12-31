@@ -218,7 +218,25 @@ impl TilemapMutationLog {
         self.source
     }
     pub fn snapshot(&self) -> MutexGuard<'_, TilemapSnapshot> {
-        self.state.lock().unwrap_or_else(|err| err.into_inner())
+        loop {
+            let mut state = match self.state.lock() {
+                Ok(state) => return state,
+                Err(error) => error.into_inner(),
+            };
+            // Logical cells and raw collisions can be edited independently. Neither
+            // plane can reconstruct the other after an interrupted mutation. Publish
+            // an empty epoch until the owner restores a checkpoint or repopulates it.
+            let empty = TilemapSnapshot {
+                tile_size: state.tile_size,
+                epoch: state.epoch.wrapping_add(1),
+                nav_rebuild: true,
+                ..Default::default()
+            };
+            let retired = std::mem::replace(&mut *state, empty);
+            self.state.clear_poison();
+            drop(state);
+            drop(retired);
+        }
     }
     /// Register a presentation cache rebuilder without depending on a specific renderer.
     pub fn with_restore_handler(mut self, handler: RestoreHandler) -> Self {
@@ -230,13 +248,13 @@ impl TilemapMutationLog {
         self.snapshot().clone()
     }
     pub fn restore(&self, saved: &TilemapSnapshot) {
-        let mut state = self.snapshot();
-        let epoch = state.epoch.wrapping_add(1);
-        *state = saved.clone();
-        state.epoch = epoch;
+        let mut restored = saved.clone();
         // Navigation is an external product. Its contents may be from a discarded
         // timeline even when saved.pending is empty and the revision matches.
-        state.nav_rebuild = true;
+        restored.nav_rebuild = true;
+        let mut state = self.snapshot();
+        restored.epoch = state.epoch.wrapping_add(1);
+        std::mem::swap(&mut *state, &mut restored);
     }
     /// Rebind the original handle and synchronize any resident presentation owner.
     pub fn restore_entity(&self, world: &mut World, entity: Entity, saved: &TilemapSnapshot) {
@@ -442,4 +460,38 @@ impl TilemapSnapshot {
         };
         *report = stats;
     }
+}
+
+#[cfg(all(test, panic = "unwind"))]
+#[test]
+fn interrupted_tile_edit_fences_consumers_and_accepts_checkpoint_restore() {
+    let log = TilemapMutationLog::new(Vec2::splat(16.0));
+    let solid = TileDefinition {
+        solid: true,
+        ..Default::default()
+    };
+    log.record((1, 2), solid);
+    let saved = log.checkpoint();
+    let reader = log.clone();
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut state = log.snapshot();
+            state.record((3, 4), solid);
+            state.commit(TilemapConsumer::Lighting, 2);
+            panic!("interrupted tile edit");
+        }))
+        .is_err()
+    );
+    let clean = reader.checkpoint();
+    assert!(!log.state.is_poisoned());
+    assert_ne!(clean.epoch(), saved.epoch());
+    assert!(clean.nav_rebuild_required());
+    assert_eq!(clean.tile_size(), saved.tile_size());
+    assert_eq!(clean.collision_chunk_count(), 0);
+    assert_eq!(clean.revisions(), TilemapSyncRevisions::default());
+    log.restore(&saved);
+    let restored = reader.snapshot();
+    assert_ne!(restored.epoch(), clean.epoch());
+    assert!(restored.solid((1, 2)));
+    assert!(!restored.solid((3, 4)));
 }

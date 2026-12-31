@@ -326,10 +326,16 @@ impl GeometryQueue {
         frame: &RenderFramePacket,
         sprites: &SpriteBatches,
         canvas: &mut CanvasViews,
-        particles: &[ExtractedEmitter],
+        device: &super::ParticleDevice,
     ) -> Result<(), WgpuRenderError> {
         self.clear();
-        self.particles.extend_from_slice(particles);
+        if let Some(prepared) = device.prepared() {
+            if let Some(error) = &prepared.error {
+                return Err(error.clone());
+            }
+            self.particles.extend_from_slice(&prepared.emitters);
+        }
+        let particles = &self.particles;
         let (meshes, multi_meshes) = Self::extracted(world);
         let dynamic = world.get_resource::<DynamicScene>();
         if dynamic.is_none_or(|s| s.meshes.is_empty())

@@ -2,6 +2,12 @@
 use super::*;
 
 impl CapturedTarget2d {
+    pub(super) fn needs_hdr(&self) -> bool {
+        self.view_lighting
+            .iter()
+            .any(|lighting| lighting.hdr && lighting.snapshot.is_some())
+    }
+
     pub(super) fn capture_geometry(
         &mut self,
         world: &World,
@@ -17,24 +23,12 @@ impl CapturedTarget2d {
             |batches| batches.for_packet(scene, effects, frame),
         );
         self.canvas.capture(scene, effects, frame, &self.sprites);
-        {
-            let particles = device.prepared();
-            self.geometry_error = particles
-                .as_ref()
-                .and_then(|particles| particles.error.clone());
-            if let Err(error) = self.auxiliary.capture(
-                world,
-                scene,
-                frame,
-                &self.sprites,
-                &mut self.canvas,
-                particles
-                    .as_ref()
-                    .map_or(&[], |particles| particles.emitters.as_slice()),
-            ) {
-                self.auxiliary.clear();
-                self.geometry_error = Some(error);
-            }
+        self.geometry_error = self
+            .auxiliary
+            .capture(world, scene, frame, &self.sprites, &mut self.canvas, device)
+            .err();
+        if self.geometry_error.is_some() {
+            self.auxiliary.clear();
         }
         self.canvas.plan(frame, &self.sprites);
     }
@@ -162,6 +156,10 @@ impl CapturedTarget2d {
 }
 
 impl SpriteTilePass {
+    pub(super) fn active_capture(&self) -> Option<&CapturedTarget2d> {
+        self.captures.get(&self.active_target?)
+    }
+
     fn publish_gi(&mut self, world: &World, frame: &RenderFramePacket) {
         let target = frame.target().logical_id();
         if let Some(native) = &mut self.native

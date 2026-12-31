@@ -140,13 +140,13 @@ fn queue_for_views(
     has_parallax: bool,
     mut resolve: impl FnMut(Entity, ViewMapping2d) -> Option<ParallaxPlacement>,
 ) {
-    let mut placement = |view, entity, mapping| {
-        if !has_parallax {
+    let mut placement = |view: &SpriteView, entity| {
+        if !has_parallax || !view.parallax {
             return None;
         }
         *placements
-            .entry((view, entity))
-            .or_insert_with(|| resolve(entity, mapping))
+            .entry((view.view.id, entity))
+            .or_insert_with(|| resolve(entity, view.mapping))
     };
     queued.clear();
     queued.surfaces = extracted.surfaces.clone();
@@ -190,19 +190,14 @@ fn queue_for_views(
             .iter()
             .filter(|view| view.layers.intersects(sprite.layers))
         {
-            let mut place = |entity| {
-                view.parallax
-                    .then(|| placement(view.view.id, entity, view.mapping))
-                    .flatten()
-            };
-            let pose = place(sprite.entity);
+            let pose = placement(view, sprite.entity);
             let world_sort_y = sprite
                 .sort_y_from_entity
                 .and_then(|(anchor, offset)| {
                     let pose = if anchor == sprite.entity {
                         pose
                     } else {
-                        place(anchor)
+                        placement(view, anchor)
                     }?;
                     Some(pose.presented.y + offset)
                 })
@@ -258,10 +253,7 @@ fn queue_for_views(
             .iter()
             .filter(|view| view.layers.intersects(map.layers))
         {
-            let pose = view
-                .parallax
-                .then(|| placement(view.view.id, map.entity, view.mapping))
-                .flatten();
+            let pose = placement(view, map.entity);
             for chunk in map.chunks.entries.values() {
                 #[cfg(feature = "wgpu")]
                 if queued.canvas_order.enabled

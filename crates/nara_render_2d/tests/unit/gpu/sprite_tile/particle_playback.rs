@@ -199,7 +199,7 @@ fn bounded_backlog_preserves_the_initial_one_shot_burst() {
 
 #[test]
 fn discarded_target_releases_a_paused_reset_for_the_next_target() {
-    use std::{cell::RefCell, rc::Rc};
+    use std::sync::{Arc, Mutex};
 
     use nara_render_core::{
         Extent2d, ExtractedViews, RenderFrameBuilder, RenderFrameSourceGeneration, RenderImage2d,
@@ -236,15 +236,16 @@ fn discarded_target_releases_a_paused_reset_for_the_next_target() {
     simulation.uniforms.clear();
     live.enqueue((time(2), 0), &settings, Some(Affine2::IDENTITY), 7);
     live.restart();
-    let playback = Rc::new(RefCell::new(live));
+    let playback = Arc::new(Mutex::new(live));
     let reset = playback
-        .borrow()
+        .lock()
+        .unwrap()
         .plan(None, 0, &mut simulation.uniforms)
         .unwrap();
     assert!(reset.reset);
     assert!(simulation.uniforms.is_empty());
     simulation.target = Some(pick_key(first));
-    simulation.advanced.push((Rc::clone(&playback), reset));
+    simulation.advanced.push((Arc::clone(&playback), reset));
 
     simulation.discard_target(sibling);
     assert_eq!(simulation.target, Some(pick_key(first)));
@@ -253,14 +254,15 @@ fn discarded_target_releases_a_paused_reset_for_the_next_target() {
     assert!(simulation.advanced.is_empty());
 
     let retry = playback
-        .borrow()
+        .lock()
+        .unwrap()
         .plan(None, 0, &mut simulation.uniforms)
         .unwrap();
     assert!(retry.reset);
     simulation.target = Some(pick_key(sibling));
-    simulation.advanced.push((Rc::clone(&playback), retry));
+    simulation.advanced.push((Arc::clone(&playback), retry));
     simulation.finish(true);
-    let mut playback = playback.borrow_mut();
+    let mut playback = playback.lock().unwrap();
     assert!(
         playback
             .plan(Some(2), 0, &mut simulation.uniforms)
@@ -364,4 +366,44 @@ fn particle_limits_reject_missing_capabilities_before_gpu_creation() {
     limits.max_storage_buffer_binding_size += 1;
     limits.max_compute_workgroups_per_dimension = 1;
     assert!(check(true, flags, &limits).is_err());
+}
+
+#[test]
+#[cfg(panic = "unwind")]
+fn poisoned_playback_retires_buffers_and_ignores_a_late_commit() {
+    use super::super::{Job, Resident, SimulationFrame, WgpuRenderError};
+    let mut resident = Resident {
+        ready: Some(Job::Ready(Err(WgpuRenderError::GpuBoundaryBusy))),
+        ..Default::default()
+    };
+    let old = resident.playback.clone();
+    let mut frame = SimulationFrame::default();
+    let recorded = {
+        let mut live = old.lock().unwrap();
+        live.restart();
+        live.plan(None, 0, &mut frame.uniforms).unwrap()
+    };
+    frame.advanced.push((old.clone(), recorded));
+    assert!(
+        std::panic::catch_unwind(|| {
+            let _guard = old.lock().unwrap();
+            panic!("interrupted playback");
+        })
+        .is_err()
+    );
+    resident.recover_playback();
+    assert!(resident.ready.is_none());
+    assert!(!std::sync::Arc::ptr_eq(&old, &resident.playback));
+    resident.playback.lock().unwrap().restart();
+    frame.finish(true);
+    assert!(frame.advanced.is_empty());
+    assert!(
+        resident
+            .playback
+            .lock()
+            .unwrap()
+            .plan(None, 0, &mut frame.uniforms)
+            .unwrap()
+            .reset
+    );
 }

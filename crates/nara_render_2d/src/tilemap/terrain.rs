@@ -38,6 +38,7 @@ impl TerrainRefresh {
                 z_order_offset: 0,
             });
         }
+        // Equal offsets retain authored painter order.
         layers.sort_by_key(|def| def.z_order_offset);
         if let Some(bounds) = bounds
             && layers
