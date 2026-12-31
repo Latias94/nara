@@ -1,15 +1,6 @@
 //! Preview and atomically apply source schema migrations before prefab expansion.
 
-mod camera;
-pub use camera::{
-    CameraBindingSnapshot, CameraSourceMigrationError, camera_binding_snapshot,
-    camera_track_destination, migrate_camera_sources, migrate_camera_sources_with_bindings,
-};
 mod registry;
-mod spatial;
-pub use spatial::{
-    SpatialSourceMigrationError, migrate_spatial_sources, spatial_track_destinations,
-};
 
 use std::collections::{BTreeMap, BTreeSet};
 

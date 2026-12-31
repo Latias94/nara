@@ -633,55 +633,6 @@ fn camera_native_none_restores_on_cut_reload_and_graph_removal_without_registry(
     }
 }
 
-#[cfg(feature = "authoring")]
-#[test]
-fn shared_camera_clip_requires_matching_original_instance_columns() {
-    use nara_scene_data::authoring::{RawRon, SceneComponent, SceneEntity, UnknownComponent};
-    let uuid = EntityUuid::try_from_uuid(uuid::Uuid::from_u128(39)).unwrap();
-    let instance = |name: &str| {
-        let mut row = SceneEntity::new(uuid, "camera");
-        let id = ComponentTypeId::new(name);
-        row.components.insert(
-            id.clone(),
-            SceneComponent::Unknown(UnknownComponent {
-                type_id: id,
-                version: nara_reflect::ComponentSchemaVersion::ONE,
-                raw: RawRon::from_ron("()").unwrap(),
-            }),
-        );
-        row
-    };
-    let flat = instance("nara.Camera2dSource");
-    let pbr = instance("nara.Camera3dSource");
-    for target in [None, Some(uuid)] {
-        let track = PropertyTrack::new(
-            target,
-            ComponentTypeId::new("nara.Camera2dSource"),
-            "active".parse().unwrap(),
-            vec![PropertyKeyframe::new(
-                ms(0),
-                Value::Bool(true),
-                Easing::Linear,
-            )],
-        )
-        .unwrap();
-        let clip = clip(100, Once, [track], &[]);
-        assert!(clip.migrate_camera_tracks().is_err());
-        assert!(
-            clip.migrate_camera_tracks_with_bindings(|_| vec![&flat, &pbr])
-                .is_err()
-        );
-        let migrated = clip
-            .migrate_camera_tracks_with_bindings(|id| {
-                assert_eq!(id, target);
-                vec![&flat]
-            })
-            .unwrap();
-        assert_eq!(migrated.tracks()[0].path.to_string(), "enabled");
-        assert_eq!(clip.tracks()[0].path.to_string(), "active");
-    }
-}
-
 #[test]
 fn deep_code_first_input_drains_iteratively_and_nested_group_is_rejected() {
     let mut app = app();
