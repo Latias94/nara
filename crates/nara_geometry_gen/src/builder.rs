@@ -92,6 +92,23 @@ pub(crate) fn face(corners: [Vertex3d; 3]) -> Result<DVec3> {
         .ok_or(Invalid("degenerate or non-finite face"))
 }
 
+// A collapsed UV chart contributes neither a split nor a signed-zero handedness.
+pub(crate) fn face_tangent([a, b, c]: [Vertex3d; 3]) -> Option<(DVec3, f64)> {
+    let det = crate::triangle::orient2d(a.uv, b.uv, c.uv);
+    if det == 0. {
+        return None;
+    }
+    let derivative = [0, 1, 2].map(|axis| {
+        let point = |v: Vertex3d| Vec2::new(v.position[axis], v.uv.y);
+        crate::triangle::orient2d(point(a), point(b), point(c))
+    });
+    let sign = det.signum();
+    Some((
+        DVec3::from_array(derivative).normalize_or_zero() * sign,
+        sign,
+    ))
+}
+
 pub(crate) fn orthogonal(n: Vec3, tangent: Vec3) -> Vec3 {
     let t = n.cross(tangent).cross(n);
     t.try_normalize()
@@ -321,23 +338,19 @@ impl MeshBuilder3d {
     }
 
     pub fn transform(&mut self, m: Mat4) -> Result<()> {
+        let det = crate::triangle::checked_affine_determinant(&m)
+            .ok_or(Invalid("expected an invertible affine transform"))?;
         let wide = m.as_dmat4();
-        let det = wide.determinant();
-        if !m.is_finite() || m.row(3) != Vec4::W || det == 0.0 {
-            return Err(Invalid("expected an invertible affine transform"));
-        }
         let mut aux = self.normalized_aux()?;
         if m == Mat4::IDENTITY {
             self.aux = aux;
             return Ok(());
         }
-        let normals = wide.inverse().transpose();
-        let normal = |n: Vec3| {
-            normals
-                .transform_vector3(n.as_dvec3())
-                .normalize()
-                .as_vec3()
-        };
+        // The cofactor matrix is det * inverse-transpose. Normalization
+        // removes its scale, so avoid dividing by a second, rounded determinant.
+        let [x, y, z] = [wide.x_axis, wide.y_axis, wide.z_axis].map(|v| v.truncate());
+        let normals = glam::DMat3::from_cols(y.cross(z), z.cross(x), x.cross(y));
+        let normal = |n: Vec3| ((normals * n.as_dvec3()).normalize() * det.signum()).as_vec3();
         let mut vertices = try_copy(&self.vertices)?;
         for v in &mut vertices {
             v.position = wide.transform_point3(v.position.as_dvec3()).as_vec3();
@@ -590,20 +603,10 @@ impl MeshBuilder3d {
         sums.try_reserve_exact(self.vertices.len())?;
         sums.resize(self.vertices.len(), (DVec3::ZERO, 1.0));
         for tri in indices.as_chunks_mut::<3>().0 {
-            let [a, b, c] = self.triangle(tri);
-            let det = crate::triangle::orient2d(a.uv, b.uv, c.uv);
-            if det == 0. {
+            let Some((tangent, sign)) = face_tangent(self.triangle(tri)) else {
                 continue;
-            }
-            let side = usize::from(det < 0.);
-            // Only the sign survives normalization. A collapsed chart above
-            // contributes neither a split nor a signed-zero handedness.
-            let sign = det.signum();
-            let derivative = [0, 1, 2].map(|axis| {
-                let point = |v: Vertex3d| Vec2::new(v.position[axis], v.uv.y);
-                crate::triangle::orient2d(point(a), point(b), point(c))
-            });
-            let tangent = DVec3::from_array(derivative).normalize_or_zero() * sign;
+            };
+            let side = usize::from(sign < 0.);
             for index in tri {
                 let chart = &mut charts[*index as usize];
                 *index = if let Some(existing) = chart[side] {

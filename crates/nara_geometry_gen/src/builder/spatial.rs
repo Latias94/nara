@@ -1,4 +1,7 @@
-use std::{collections::HashMap, ops::Range};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+};
 
 use nara_core::{Vec3, Vec4};
 
@@ -54,6 +57,10 @@ impl IncidentGroups {
     }
 }
 
+// Conservative scratch charges include the remap, incident rows, bucket
+// links, all output streams, and slack for hash table load and rounding.
+const MAX_WELD_BYTES: usize = 256 * 1024 * 1024;
+
 impl MeshBuilder3d {
     /// Welds nearby vertices only when all other streams and incident material groups agree.
     /// The lowest eligible source index wins. A weld that collapses a triangle is rejected
@@ -61,6 +68,7 @@ impl MeshBuilder3d {
     pub fn weld_vertices(&mut self, tolerance: f32) -> Result<usize, GeometryGenError> {
         self.weld_with_budget(tolerance, 32 * 1024 * 1024)
     }
+    /// Limits exact candidate comparisons independently of the temporary storage cap.
     pub fn weld_with_budget(
         &mut self,
         tolerance: f32,
@@ -71,13 +79,31 @@ impl MeshBuilder3d {
                 "weld tolerance must be positive and finite",
             ));
         }
+        let count = self.vertices.len();
+        let bytes = count
+            .saturating_mul(320)
+            .saturating_add(self.indices.len().saturating_mul(12))
+            .saturating_add(self.seams.len().saturating_mul(48))
+            .saturating_add(256);
+        if bytes > MAX_WELD_BYTES {
+            return Err(GeometryGenError::Capacity("weld temporary bytes"));
+        }
         let tolerance = f64::from(tolerance);
         let groups = IncidentGroups::new(self)?;
-        let mut seen_signatures = std::collections::HashSet::new();
-        let mut bins = HashMap::<(u64, [i64; 3]), Vec<usize>>::new();
-        let mut remap = Vec::with_capacity(self.vertices.len());
+        let mut seen_signatures = HashSet::new();
+        // Store one head per bin and one link per representative. Even a
+        // highly concentrated bin never allocates during insertion.
+        let mut bins = HashMap::new();
+        let mut next = Vec::<Option<usize>>::new();
+        let mut remap = Vec::new();
         let mut vertices = Vec::new();
         let mut representatives = Vec::<u32>::new();
+        seen_signatures.try_reserve(count)?;
+        bins.try_reserve(count)?;
+        next.try_reserve_exact(count)?;
+        remap.try_reserve_exact(count)?;
+        vertices.try_reserve_exact(count)?;
+        representatives.try_reserve_exact(count)?;
         for (index, &vertex) in self.vertices.iter().enumerate() {
             let grid = (vertex.position.as_dvec3() / tolerance).floor();
             if grid.abs().max_element() >= (1i64 << 52) as f64 {
@@ -93,11 +119,10 @@ impl MeshBuilder3d {
                 for neighbor_x in cell_x - 1..=cell_x + 1 {
                     for neighbor_y in cell_y - 1..=cell_y + 1 {
                         for neighbor_z in cell_z - 1..=cell_z + 1 {
-                            for &candidate in bins
+                            let head = bins
                                 .get(&(signature, [neighbor_x, neighbor_y, neighbor_z]))
-                                .into_iter()
-                                .flatten()
-                            {
+                                .copied();
+                            for candidate in std::iter::successors(head, |&i| next[i]) {
                                 comparisons = comparisons
                                     .checked_sub(1)
                                     .ok_or(GeometryGenError::Capacity("weld comparisons"))?;
@@ -139,31 +164,37 @@ impl MeshBuilder3d {
                 let slot = vertices.len();
                 vertices.push(vertex);
                 representatives.push(index as u32);
-                bins.entry((signature, [cell_x, cell_y, cell_z]))
-                    .or_default()
-                    .push(slot);
+                next.push(bins.insert((signature, [cell_x, cell_y, cell_z]), slot));
                 slot
             }));
         }
         let removed = self.vertices.len() - vertices.len();
         if removed > 0 {
             let mapped = |i: u32| remap[i as usize] as u32;
-            let indices: Vec<_> = self.indices.iter().copied().map(mapped).collect();
+            let mut indices = Vec::new();
+            indices.try_reserve_exact(self.indices.len())?;
+            indices.extend(self.indices.iter().copied().map(mapped));
             validate_triangles(&vertices, &indices)?;
-            let aux = gather(&self.aux, &representatives)?;
-            let uv1 = gather(&self.uv1, &representatives)?;
-            self.tangents = gather(&self.tangents, &representatives)?;
-            self.aux = aux;
-            self.uv1 = uv1;
-            self.vertices = vertices;
-            self.indices = indices;
-            let mut seen_seams = std::collections::HashSet::new();
-            self.seams = self
-                .seams
-                .iter()
-                .map(|&(a, b)| (mapped(a), mapped(b)))
-                .filter(|&(a, b)| a != b && seen_seams.insert((a, b)))
-                .collect();
+            let mut seen_seams = HashSet::new();
+            let mut seams = Vec::new();
+            seen_seams.try_reserve(self.seams.len())?;
+            seams.try_reserve_exact(self.seams.len())?;
+            for &(a, b) in &self.seams {
+                let pair = (mapped(a), mapped(b));
+                if pair.0 != pair.1 && seen_seams.insert(pair) {
+                    seams.push(pair);
+                }
+            }
+            let staged = Self {
+                vertices,
+                indices,
+                seams,
+                aux: gather(&self.aux, &representatives)?,
+                uv1: gather(&self.uv1, &representatives)?,
+                tangents: gather(&self.tangents, &representatives)?,
+                face_groups: super::try_copy(&self.face_groups)?,
+            };
+            *self = staged;
         }
         Ok(removed)
     }
@@ -517,7 +548,16 @@ fn closest_triangle(point: Vec3, triangle: [Vec3; 3]) -> ([f64; 3], f64) {
         } else {
             (-vertices[start].dot(edge) / length).clamp(0.0, 1.0)
         };
-        let distance_sq = (vertices[start] + fraction * edge).length_squared();
+        let closest = if fraction <= 0. {
+            vertices[start]
+        } else if fraction >= 1. {
+            vertices[end]
+        } else if fraction <= 0.5 {
+            vertices[start] + fraction * edge
+        } else {
+            vertices[end] - (1. - fraction) * edge
+        };
+        let distance_sq = closest.length_squared();
         if distance_sq < best.1 {
             let mut weights = [0.0; 3];
             weights[start] = 1.0 - fraction;
@@ -526,4 +566,69 @@ fn closest_triangle(point: Vec3, triangle: [Vec3; 3]) -> ([f64; 3], f64) {
         }
     }
     best
+}
+
+#[test]
+fn closest_proxy_keeps_small_endpoint_of_long_edge() {
+    let far = Vec3::X * (1_u64 << 60) as f32;
+    let near = [Vec3::ZERO, Vec3::X, Vec3::Y].map(|p| p + Vec3::Z * 0.5);
+    let mut long = [far, Vec3::X, Vec3::X + Vec3::Y];
+    for _ in 0..2 {
+        assert_eq!(closest_triangle(Vec3::ZERO, long).1, 1.);
+        let index = TriangleIndex::new(vec![long, near]).unwrap();
+        assert_eq!(index.closest(Vec3::ZERO, &mut 3).unwrap().0, 1);
+        long.reverse();
+    }
+}
+
+#[test]
+fn distinct_signatures_still_pay_for_weld_storage() {
+    let mut mesh = MeshBuilder3d::new();
+    mesh.vertices = (0..crate::MAX_VERTICES)
+        .map(|i| super::Vertex3d {
+            position: Vec3::ZERO,
+            normal: Vec3::Z,
+            uv: nara_core::Vec2::X * i as f32,
+            color: None,
+        })
+        .collect();
+    assert!(matches!(
+        mesh.weld_with_budget(0.1, 0),
+        Err(GeometryGenError::Capacity("weld temporary bytes"))
+    ));
+    assert_eq!(mesh.vertices.len(), crate::MAX_VERTICES);
+    assert!(
+        mesh.vertices
+            .iter()
+            .enumerate()
+            .all(|(i, v)| v.uv.x == i as f32)
+    );
+}
+
+#[test]
+fn rejected_weld_preserves_all_streams_and_seams() {
+    use nara_core::Vec2;
+    let mut mesh = MeshBuilder3d::new();
+    for p in [Vec3::ZERO, Vec3::X, Vec3::Y] {
+        mesh.push_vertex(p, Vec3::Z, Vec2::ZERO, Some(Vec4::ONE))
+            .unwrap();
+    }
+    mesh.push_triangle(0, 1, 2).unwrap();
+    mesh.face_groups[0] = 7;
+    mesh.seams.push((0, 1));
+    mesh.set_uv1(|_, _| Vec2::ONE);
+    mesh.set_auxiliary(|_, _, _, _, row| row);
+    mesh.recompute_tangents().unwrap();
+    let before = mesh.clone();
+    assert!(matches!(
+        mesh.weld_vertices(1.),
+        Err(GeometryGenError::DegenerateTriangle(0))
+    ));
+    assert_eq!(mesh.vertices, before.vertices);
+    assert_eq!(mesh.indices, before.indices);
+    assert_eq!(mesh.aux, before.aux);
+    assert_eq!(mesh.uv1, before.uv1);
+    assert_eq!(mesh.tangents, before.tangents);
+    assert_eq!(mesh.face_groups, before.face_groups);
+    assert_eq!(mesh.seams, before.seams);
 }

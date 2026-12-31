@@ -1,7 +1,7 @@
 //! Area-weighted sampling with bounded rejection and deterministic ordering.
 use crate::{
     Invalid, MAX_VERTICES, MeshBuilder3d, Result,
-    builder::{face_cross, orthogonal},
+    builder::{face_cross, face_tangent, orthogonal},
 };
 use glam::DVec3;
 use nara_core::{Vec2, Vec3};
@@ -158,15 +158,7 @@ pub fn scatter_on_surface(
             continue;
         }
         let uv = (a.uv.as_dvec2() * u + b.uv.as_dvec2() * v + c.uv.as_dvec2() * w).as_vec2();
-        let (e, f) = (
-            b.position.as_dvec3() - a.position.as_dvec3(),
-            c.position.as_dvec3() - a.position.as_dvec3(),
-        );
-        let (s, t) = (
-            b.uv.as_dvec2() - a.uv.as_dvec2(),
-            c.uv.as_dvec2() - a.uv.as_dvec2(),
-        );
-        let direction = (e * t.y - f * s.y) * s.perp_dot(t).signum();
+        let direction = face_tangent([a, b, c]).map_or(DVec3::ZERO, |(t, _)| t);
         let tangent = orthogonal(normal, direction.normalize_or_zero().as_vec3());
         result.push(SurfaceSample {
             position,

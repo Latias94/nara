@@ -1,9 +1,9 @@
 //! Multi-slot pure-CPU 3D mesh assembly, compaction, sockets, and GLB export.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use nara_asset_formats::model::{GlbExportMaterial, GlbExportMesh, MeshAsset, export_scene_to_glb};
-use nara_core::{Aabb3d, Affine3A, Mat4, Vec4};
+use nara_core::{Aabb3d, Affine3A, Mat4};
 
 use crate::builder::{BuiltMesh3d, MeshBuilder3d, budget, gather};
 use crate::{GeometryGenError, Invalid, Result};
@@ -317,7 +317,7 @@ impl MeshAssembly3d {
         for ordinal in 0..submesh_count {
             let slot = slot_for_submesh(ordinal)?;
             let slot_index = self.checked_slot_index(slot)?;
-            target_slots.push((slot, slot_index));
+            target_slots.push((slot_index, ordinal));
         }
 
         let mut partitions: Vec<Vec<u32>> = Vec::new();
@@ -330,24 +330,35 @@ impl MeshAssembly3d {
             partition.extend_from_slice(tri);
         }
 
-        // Stage only touched slots, even in assemblies with many empty slots.
-        let mut staged_parts = BTreeMap::<usize, MeshBuilder3d>::new();
+        // Group touched slots without allocating tree nodes. The ordinal
+        // preserves source order when several submeshes share a slot.
+        target_slots.sort_unstable();
+        let mut staged_parts = Vec::new();
+        staged_parts.try_reserve_exact(submesh_count.min(self.slots.len()))?;
         let mut scratch = PartitionScratch::new(&imported)?;
         let mut totals = self.totals;
-        for ((slot, slot_index), indices) in target_slots.into_iter().zip(partitions) {
-            if indices.is_empty() {
-                continue;
+        for group in target_slots.chunk_by(|a, b| a.0 == b.0) {
+            let slot_index = group[0].0;
+            let mut builder = MeshBuilder3d::new();
+            for &(_, ordinal) in group {
+                let indices = &partitions[ordinal];
+                if indices.is_empty() {
+                    continue;
+                }
+                let mut compacted =
+                    scratch.compact(&imported, indices, self.slots[slot_index].id.raw())?;
+                compacted.transform(transform.into())?;
+                compacted.ensure_tangents()?;
+                totals.include(&compacted)?;
+                let streams = builder.reserve_append(&compacted)?;
+                builder.append_reserved(compacted, streams);
             }
-            let mut compacted = scratch.compact(&imported, &indices, slot.raw())?;
-            compacted.transform(transform.into())?;
-            compacted.ensure_tangents()?;
-            totals.include(&compacted)?;
-            let builder = staged_parts.entry(slot_index).or_default();
-            let streams = builder.reserve_append(&compacted)?;
-            builder.append_reserved(compacted, streams);
+            if !builder.indices.is_empty() {
+                staged_parts.push((slot_index, builder));
+            }
         }
         let mut reserved = Vec::new();
-        reserved.try_reserve_exact(submesh_count.min(self.slots.len()))?;
+        reserved.try_reserve_exact(staged_parts.len())?;
         for (slot_index, part) in staged_parts {
             let streams = self.slots[slot_index].builder.reserve_append(&part)?;
             reserved.push((slot_index, part, streams));
@@ -564,11 +575,8 @@ fn validate_name(name: &str, message: &'static str) -> Result<()> {
 
 fn validate_affine(transform: Affine3A) -> Result<Mat4> {
     let matrix: Mat4 = transform.into();
-    let wide = matrix.as_dmat4();
-    let det = wide.determinant();
-    if !matrix.is_finite() || matrix.row(3) != Vec4::W || !det.is_finite() || det == 0.0 {
-        return Err(Invalid("expected an invertible finite affine transform"));
-    }
+    crate::triangle::checked_affine_determinant(&matrix)
+        .ok_or(Invalid("expected an invertible finite affine transform"))?;
     Ok(matrix)
 }
 
@@ -719,4 +727,28 @@ fn late_merge_capacity_failure_keeps_slots_sockets_and_counts() {
             indices: 24
         }
     );
+}
+
+#[test]
+fn late_submesh_capacity_failure_keeps_prepopulated_slots() {
+    let mut source = MeshAssembly3d::new();
+    let quad = crate::quad(nara_core::Vec2::ONE).unwrap();
+    for name in ["left", "right", "top"] {
+        let id = source.add_slot(AssemblySlotDesc::new(name)).unwrap();
+        source.add_mesh(id, &quad, Affine3A::IDENTITY).unwrap();
+    }
+    let mesh = source.build_combined().unwrap().mesh;
+    let mut target = MeshAssembly3d::new();
+    let [first, _, last] = ["first", "empty", "last"]
+        .map(|name| target.add_slot(AssemblySlotDesc::new(name)).unwrap());
+    target.add_mesh(last, &quad, Affine3A::IDENTITY).unwrap();
+    let before = target.build_parts().unwrap();
+    target.totals.vertices = crate::MAX_VERTICES - 8;
+    let counts = target.totals;
+    assert!(matches!(
+        target.add_mesh_by_submesh(&mesh, Affine3A::IDENTITY, |i| Ok([last, first, last][i])),
+        Err(GeometryGenError::Capacity("runtime mesh"))
+    ));
+    assert_eq!(target.totals, counts);
+    assert_eq!(target.build_parts().unwrap(), before);
 }
