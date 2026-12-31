@@ -570,8 +570,6 @@ const COOK_JOURNAL: JournalSpec<'static> = JournalSpec {
     public_backups: false,
     record_next_digests: true,
 };
-#[cfg(test)]
-const JOURNAL_BYTES: u64 = 4 + ROLLBACK_FILES.len() as u64 * (32 + 33);
 
 /// Opens one coherent Cook generation under a shared reader lock. Open every required
 /// file inside `read`. Open file handles can outlive the lock.

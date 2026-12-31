@@ -57,6 +57,14 @@ impl FrameTime {
         real_delta: Duration,
         drive: FrameDrive,
     ) -> Result<Self, TimeFrameError> {
+        Self::plan_sample(world, real_delta, drive, false)
+    }
+    pub(crate) fn plan_sample(
+        world: &World,
+        real_delta: Duration,
+        drive: FrameDrive,
+        sampled: bool,
+    ) -> Result<Self, TimeFrameError> {
         let settings = get::<RuntimeTimeSettings>(world)?;
         let mut fixed = *get::<FixedTime>(world)?;
         let clamped = real_delta.min(settings.max_delta);
@@ -138,7 +146,10 @@ impl FrameTime {
         } else {
             real_delta
         };
-        let mut real = get::<RealTime>(world)?.advance(real_delta)?;
+        let mut real = *get::<RealTime>(world)?;
+        if !sampled {
+            real = real.advance(real_delta)?;
+        }
         let mut virtual_time = get::<VirtualTime>(world)?.advance(virtual_delta)?;
         // Validate the whole batch above, but only publish the first step for intent.
         // Further elapsed time is published as the driver enters each fixed tick.
@@ -146,8 +157,21 @@ impl FrameTime {
             && steps > 1
         {
             let remaining = step * (steps - 1);
-            real.delta -= remaining;
-            real.elapsed -= remaining;
+            if sampled {
+                // TaskUpdate may have installed a different real clock. Recheck the
+                // remaining batch against it before admitting any simulation tick.
+                for elapsed in [real.elapsed, real.delta] {
+                    elapsed
+                        .checked_add(remaining)
+                        .ok_or(TimeFrameError::RealElapsedOverflow {
+                            elapsed,
+                            delta: remaining,
+                        })?;
+                }
+            } else {
+                real.delta -= remaining;
+                real.elapsed -= remaining;
+            }
             virtual_time.delta -= remaining;
             virtual_time.elapsed -= remaining;
         }
@@ -168,16 +192,25 @@ impl FrameTime {
         })
     }
 
+    pub(crate) fn sample_services(&self, world: &mut World) -> Result<(), TimeFrameError> {
+        *get_mut::<RealTime>(world)? = self.real;
+        Ok(())
+    }
     pub(crate) const fn is_exact(&self) -> bool {
         self.exact_step.is_some()
     }
 
-    pub(crate) fn start(&self, world: &mut World, started_at: Instant, historical: bool) {
+    pub(crate) fn start(
+        &self,
+        world: &mut World,
+        started_at: Instant,
+        historical: bool,
+    ) -> Result<(), TimeFrameError> {
         if self.resuming {
-            return;
+            return Ok(());
         }
-        *world.resource_mut::<RealTime>() = self.real;
-        *world.resource_mut::<VirtualTime>() = self.virtual_time;
+        *get_mut::<RealTime>(world)? = self.real;
+        *get_mut::<VirtualTime>(world)? = self.virtual_time;
         if let Some(remainder) = self.presentation_remainder {
             if let Some(mut slot) = world.get_resource_mut::<PresentationTimeRemainder>() {
                 slot.0 = remainder;
@@ -186,7 +219,7 @@ impl FrameTime {
             }
         }
         if !self.presentation {
-            *world.resource_mut::<FixedTime>() = self.fixed;
+            *get_mut::<FixedTime>(world)? = self.fixed;
         }
         if self.exact_step.is_none() {
             world.insert_resource(FrameExecutionStart {
@@ -195,6 +228,7 @@ impl FrameTime {
                 historical,
             });
         }
+        Ok(())
     }
 
     pub(crate) fn advance_fixed(&mut self, world: &mut World) -> Result<(), TimeFrameError> {

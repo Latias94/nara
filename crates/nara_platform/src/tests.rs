@@ -42,7 +42,7 @@ fn zero_provider_and_invalid_registration() {
         fn provider(&self) -> String {
             "bad".into()
         }
-        fn account_clock(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+        fn account_clock(&self) -> crate::AccountClock {
             Default::default()
         }
         fn capabilities(&self) -> PlatformCapabilities {
@@ -775,22 +775,22 @@ fn account_switch_and_host_drop_revoke_without_another_poll() {
 
 #[test]
 fn clock_change_during_validation_replaces_all_account_state() {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    };
     #[derive(Default)]
-    struct Changing(Arc<AtomicU64>, std::cell::Cell<bool>);
+    struct Changing(AccountClock, std::cell::Cell<bool>);
     impl PlatformAdapter for Changing {
         fn provider(&self) -> String {
             "store".into()
         }
-        fn account_clock(&self) -> Arc<AtomicU64> {
+        fn account_clock(&self) -> AccountClock {
             self.0.clone()
         }
         fn capabilities(&self) -> PlatformCapabilities {
             if self.1.replace(false) {
-                self.0.fetch_add(1, Ordering::Release);
+                self.0.switch(|_| {});
+                return PlatformCapabilities {
+                    identity: CapabilityStatus::Available,
+                    ..Default::default()
+                };
             }
             Default::default()
         }
@@ -824,4 +824,74 @@ fn clock_change_during_validation_replaces_all_account_state() {
     assert!(
         matches!(take(&mut host).as_slice(),[PlatformEvent::JoinRequested(join)] if join.is_current() && join.account_generation==1)
     );
+}
+
+#[test]
+fn projected_completion_revoked_even_without_another_projection() {
+    for project in [false, true] {
+        let (mut host, sdk, mut q) = fixture(4);
+        let id = q.try_push("store", 0, PlatformCommand::Refresh).unwrap();
+        host.dispatch_commands(&mut q, 1);
+        pump(&mut host);
+        let mut ingress = PlatformIngress::default();
+        host.stage_ingress(&mut ingress);
+        assert_eq!(ingress.depth(), 1);
+        sdk.switch_account();
+        if project {
+            pump(&mut host);
+            host.stage_ingress(&mut ingress);
+        }
+        assert!(
+            matches!(ingress.drain().next(),Some(PlatformEvent::Completed(actual,Err(PlatformError::StaleAccount))) if actual==id)
+        );
+    }
+}
+#[test]
+fn dispatch_binds_after_service_lookup() {
+    struct Switching(MockPlatformAdapter, bool);
+    impl PlatformEventSource for Switching {
+        fn poll(
+            &mut self,
+            _: PlatformPollBudget,
+            _: &mut PlatformEventSink<'_>,
+        ) -> Result<(), PlatformError> {
+            Ok(())
+        }
+    }
+    impl PlatformAdapter for Switching {
+        fn provider(&self) -> String {
+            "store".into()
+        }
+        fn account_clock(&self) -> AccountClock {
+            self.0.account_clock()
+        }
+        fn capabilities(&self) -> PlatformCapabilities {
+            if self.1 {
+                self.0.switch_account();
+            }
+            PlatformCapabilities {
+                achievements: CapabilityStatus::Available,
+                ..Default::default()
+            }
+        }
+        fn achievements(&mut self) -> Option<&mut dyn AchievementService> {
+            if !self.1 {
+                self.0.switch_account();
+            }
+            Some(&mut self.0)
+        }
+    }
+    for switch_in_capabilities in [false, true] {
+        let mut adapter = Switching(MockPlatformAdapter::new("store"), switch_in_capabilities);
+        let command = PlatformCommand::Unlock(key());
+        let id = PlatformCommands::default()
+            .try_push("store", 0, command.clone())
+            .unwrap();
+        assert_eq!(
+            command.dispatch(id, &mut adapter),
+            Err(PlatformError::StaleAccount)
+        );
+        assert_eq!(adapter.0.physical_attempts(), 0);
+        assert_eq!(adapter.0.logical_unlocks(&key()), 0);
+    }
 }

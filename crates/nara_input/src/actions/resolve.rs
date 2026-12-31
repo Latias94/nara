@@ -208,6 +208,9 @@ impl ActionState {
             self.last_barrier = self.last_barrier.max(b.sequence);
             discarded.insert(b.seat);
         }
+        if let Some(pending) = &mut self.edges.pending {
+            pending.events.retain(|e|!matches!(e,PendingEvent::Pulse{key,sequence,..} if maps.get(key.seat).is_none() && key.context.as_str()==ActionContext::GAMEPLAY_NAME && *sequence<=maps.retired_through.0));
+        }
         if changed.is_empty() && discarded.is_empty() {
             return;
         }
@@ -475,9 +478,17 @@ impl ActionState {
         let ControlSample {
             seat,
             control,
-            sample,
+            mut sample,
             consumed,
         } = input;
+        if maps.policy_blocks(seat) {
+            self.pressed_controls.remove(&(seat, control));
+            if !control.binding.is_relative() {
+                self.suppressed.insert((seat, control));
+            } else {
+                return;
+            }
+        }
         if self.suppressed.contains(&(seat, control)) {
             if matches!(
                 sample,
@@ -487,6 +498,18 @@ impl ActionState {
                 self.suppressed.remove(&(seat, control));
             }
             return;
+        }
+        // A fresh axis can carry a still-suppressed companion in a paired sample.
+        if let CalibratedSample::Axis(_, Some(other)) = &mut sample
+            && self.suppressed.contains(&(
+                seat,
+                Control {
+                    binding: other.input,
+                    ..control
+                },
+            ))
+        {
+            other.value = AxisValue::ZERO;
         }
         match sample {
             CalibratedSample::Button(ButtonTransitionPhase::Pressed) if !consumed => {

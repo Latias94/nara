@@ -49,7 +49,7 @@ pub struct ActionMaps {
     pub(crate) navigation: crate::navigation::NavigationBindings,
     pub(crate) barriers: BTreeMap<InputSeatId, InputCancellationBarrier>,
     context_revision: crate::BindingRevision,
-    retired_through: crate::BindingRevision,
+    pub(crate) retired_through: crate::BindingRevision,
     seat_revisions: BTreeMap<InputSeatId, crate::BindingRevision>,
 }
 
@@ -564,7 +564,7 @@ impl ActionMaps {
 
     // The primary seat belongs to the local host. During network play the
     // other seats can be supplied by peers on the same fixed timeline.
-    fn policy_blocks(&self, seat: InputSeatId) -> bool {
+    pub(crate) fn policy_blocks(&self, seat: InputSeatId) -> bool {
         self.input_block.is_some_and(|mode| {
             mode != nara_app::SessionPauseMode::MultiplayerKeepSim || seat == InputSeatId::PRIMARY
         })

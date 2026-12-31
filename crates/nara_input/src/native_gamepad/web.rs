@@ -51,6 +51,7 @@ struct Snapshot {
 
 pub(super) struct Backend {
     navigator: Navigator,
+    changes: ConnectionEvents,
     cursor: u32,
     effects: BTreeMap<DeviceId, Effect>,
     current: BTreeMap<DeviceId, Snapshot>,
@@ -67,6 +68,7 @@ impl Backend {
             .map_err(|_| "Navigator.getGamepads is unavailable")?;
         Ok(Self {
             navigator,
+            changes: ConnectionEvents::install()?,
             cursor: 0,
             effects: BTreeMap::new(),
             current: BTreeMap::new(),
@@ -75,10 +77,11 @@ impl Backend {
     }
 
     pub(super) fn begin_poll(&mut self) {
-        self.current.clear();
         let Ok(devices) = self.navigator.get_gamepads() else {
             return;
         };
+        self.current.clear();
+        let mut changes = self.changes.generations.borrow_mut();
         self.current.extend(
             devices
                 .iter()
@@ -91,6 +94,7 @@ impl Backend {
                         Snapshot {
                             name: pad.id(),
                             fingerprint: Fingerprint {
+                                generation: changes.get(&pad.index()).copied().unwrap_or_default(),
                                 timestamp: pad.timestamp(),
                                 buttons: pad.buttons().length(),
                                 axes: pad.axes().length(),
@@ -101,6 +105,7 @@ impl Backend {
                     )
                 }),
         );
+        changes.retain(|id, _| self.current.contains_key(id));
         for (id, previous) in &mut self.emitted {
             if let Some(current) = self.current.get(id)
                 && previous.name == current.name
@@ -116,10 +121,14 @@ impl Backend {
         self.current.iter().map(|(&id, pad)| device_info(id, pad))
     }
 
-    pub(super) fn next_event(
-        &mut self,
-        accepts_input: impl Fn(DeviceId) -> bool,
-    ) -> Option<BackendEvent> {
+    pub(super) fn collect(&mut self, pending: &mut super::dispatcher::Dispatcher, _budget: usize) {
+        // Drain all observed transitions before the next snapshot overwrites them.
+        pending.collect_from(
+            MAX_DEVICES * (2 + super::sampling::BUTTONS.len() + 8),
+            || self.next_event(),
+        );
+    }
+    fn next_event(&mut self) -> Option<BackendEvent> {
         // Browser indices can be reused by another controller. Retire the old connection first.
         let disconnected = self.emitted.iter().find_map(|(&id, previous)| {
             self.current
@@ -145,14 +154,13 @@ impl Backend {
                 return Some(BackendEvent::Connected(device_info(id, pad)));
             }
         }
-        // Keep the latest browser snapshot only. Unsent axes coalesce in place.
+        // Compare against the last observation, independent of delivery.
         let (id, urgent) = select_device(
             &mut self.cursor,
             self.current.iter().filter_map(|(&id, pad)| {
                 let old = self.emitted.get(&id)?;
-                accepts_input(id)
-                    .then(|| old.samples.priority(&pad.samples))
-                    .flatten()
+                old.samples
+                    .priority(&pad.samples)
                     .map(|priority| (id, priority))
             }),
         )?;
@@ -162,12 +170,6 @@ impl Backend {
             .samples
             .next_change(&self.current[&id].samples, urgent)?;
         Some(BackendEvent::Input(id, kind))
-    }
-
-    pub(super) fn reset_samples(&mut self, id: DeviceId) {
-        if let Some(pad) = self.emitted.get_mut(&id) {
-            pad.samples = Samples::default();
-        }
     }
 }
 
@@ -183,10 +185,56 @@ fn device_info(id: DeviceId, snapshot: &Snapshot) -> DeviceInfo {
 }
 use super::{GamepadDevice, rumble::Pulse};
 use crate::HapticCapability as Capability;
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 use wasm_bindgen::{JsValue, closure::Closure};
 use web_sys::js_sys::{Function, Object, Reflect};
 
+// One listener per connection event. Removal precedes dropping the JS callbacks.
+struct ConnectionEvents {
+    generations: Rc<RefCell<BTreeMap<u32, u64>>>,
+    listeners: Vec<(&'static str, Closure<dyn FnMut(JsValue)>)>,
+    window: web_sys::Window,
+}
+impl ConnectionEvents {
+    fn install() -> Result<Self, String> {
+        let window = web_sys::window().ok_or("missing browser window")?;
+        let mut events = Self {
+            window,
+            generations: Default::default(),
+            listeners: Vec::new(),
+        };
+        for name in ["gamepadconnected", "gamepaddisconnected"] {
+            let generations = events.generations.clone();
+            let callback = Closure::<dyn FnMut(JsValue)>::new(move |event: JsValue| {
+                if let Ok(value) = Reflect::get(&event, &"gamepad".into())
+                    && let Ok(pad) = value.dyn_into::<Gamepad>()
+                {
+                    let mut generations = generations.borrow_mut();
+                    let generation = generations.entry(pad.index()).or_default();
+                    *generation = generation.wrapping_add(1);
+                }
+            });
+            events
+                .window
+                .add_event_listener_with_callback(name, callback.as_ref().unchecked_ref())
+                .map_err(|_| "gamepad event registration failed")?;
+            events.listeners.push((name, callback));
+        }
+        Ok(events)
+    }
+}
+impl Drop for ConnectionEvents {
+    fn drop(&mut self) {
+        for (name, callback) in &self.listeners {
+            let _ = self
+                .window
+                .remove_event_listener_with_callback(name, callback.as_ref().unchecked_ref());
+        }
+    }
+}
 fn failure(error: JsValue) -> Capability {
     match Reflect::get(&error, &"name".into())
         .ok()
@@ -226,17 +274,37 @@ fn actuator(pad: &Gamepad) -> Result<JsValue, Capability> {
 struct Effect {
     connection: u64,
     actuator: JsValue,
-    status: Rc<Cell<Capability>>,
-    playing: bool,
+    status: Capability,
+    motor: super::sampling::Motor,
+    completion: Rc<Cell<Option<Result<(), Capability>>>>,
     retry: Retry,
 }
 impl Effect {
     fn send(&mut self, pulse: Option<Pulse>) {
         // Each command gets a new cell. A stale rejection can only reach its own generation.
-        self.status = Rc::new(Cell::new(Capability::Available));
-        self.playing = pulse.is_some();
+        self.completion = Default::default();
+        self.motor.submit(pulse.is_some());
         if let Err(error) = self.try_send(pulse) {
-            self.status.set(error);
+            self.completion.set(Some(Err(error)));
+        }
+        self.settle();
+    }
+    fn settle(&mut self) {
+        if let Some(result) = self.completion.take() {
+            self.motor.settle(result.is_ok());
+            self.status = match result {
+                Err(Capability::Failed) if self.motor.needs_reset() => {
+                    Capability::TemporarilyUnavailable
+                }
+                Err(error) => error,
+                Ok(()) => Capability::Available,
+            };
+        }
+    }
+    fn stop(&mut self) {
+        self.settle();
+        if self.motor.request_stop() && self.status == Capability::Available {
+            self.send(None);
         }
     }
     fn try_send(&self, pulse: Option<Pulse>) -> Result<(), Capability> {
@@ -262,29 +330,42 @@ impl Effect {
         }
         .map_err(failure)?;
         if result.is_object() {
-            let status = Rc::downgrade(&self.status);
-            let reject = Closure::<dyn FnMut(JsValue)>::new(move |error| {
-                if let Some(current) = status.upgrade() {
-                    current.set(failure(error));
+            let pending = Rc::downgrade(&self.completion);
+            let resolve = Closure::<dyn FnMut(JsValue)>::new(move |value: JsValue| {
+                if let Some(cell) = pending.upgrade() {
+                    cell.set(Some(if value.as_string().as_deref() == Some("preempted") {
+                        Err(Capability::TemporarilyUnavailable)
+                    } else {
+                        Ok(())
+                    }));
                 }
             });
-            method(&result, "catch")?
-                .call1(&result, &reject.into_js_value())
+            let pending = Rc::downgrade(&self.completion);
+            let reject = Closure::<dyn FnMut(JsValue)>::new(move |error| {
+                if let Some(cell) = pending.upgrade() {
+                    cell.set(Some(Err(failure(error))));
+                }
+            });
+            method(&result, "then")?
+                .call2(&result, &resolve.into_js_value(), &reject.into_js_value())
                 .map_err(failure)?;
+        } else {
+            self.completion.set(Some(Ok(())));
         }
         Ok(())
     }
 }
 impl Backend {
-    pub(super) fn capability(&mut self, d: &GamepadDevice) -> Capability {
+    pub(super) fn capability(&mut self, d: &GamepadDevice, live: bool) -> Capability {
         let Some(snapshot) = self.emitted.get(&d.native) else {
             return Capability::Unknown;
         };
         if let Some(effect) = self.effects.get_mut(&d.native)
             && effect.connection == d.id()
         {
-            let status = effect.status.get();
-            if !effect.retry.due(status) {
+            effect.settle();
+            let status = effect.status;
+            if !live || !effect.retry.due(status) {
                 return status;
             }
             // Re-probe on a bounded poll cadence, with a new command cell so
@@ -292,11 +373,14 @@ impl Backend {
             match actuator(&snapshot.pad) {
                 Ok(actuator) => {
                     effect.actuator = actuator;
-                    effect.status = Rc::new(Cell::new(Capability::Available));
+                    effect.status = Capability::Available;
+                    if effect.motor.needs_reset() {
+                        effect.send(None);
+                    }
                 }
-                Err(error) => effect.status = Rc::new(Cell::new(error)),
+                Err(error) => effect.status = error,
             }
-            return effect.status.get();
+            return effect.status;
         }
         let actuator = match actuator(&snapshot.pad) {
             Ok(a) => a,
@@ -307,8 +391,9 @@ impl Backend {
             Effect {
                 connection: d.id(),
                 actuator,
-                status: Rc::new(Cell::new(Capability::Available)),
-                playing: false,
+                status: Capability::Available,
+                motor: Default::default(),
+                completion: Default::default(),
                 retry: Retry::default(),
             },
         );
@@ -325,19 +410,16 @@ impl Backend {
     pub(super) fn stop_rumble(&mut self, d: &GamepadDevice) {
         if let Some(effect) = self.effects.get_mut(&d.native)
             && effect.connection == d.id()
-            && effect.playing
         {
-            effect.send(None);
+            effect.stop();
         }
     }
     pub(super) fn retire(&mut self, d: &GamepadDevice) {
         self.effects.remove(&d.native);
     }
     pub(super) fn begin_stop_output(&mut self) {
-        for effect in self.effects.values_mut().filter(|e| e.playing) {
-            if effect.status.get() == Capability::Available {
-                effect.send(None);
-            }
+        for effect in self.effects.values_mut() {
+            effect.stop();
         }
     }
 }

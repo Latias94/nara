@@ -224,18 +224,68 @@ pub(super) mod profile {
     #[cfg(feature = "timestamp-support")]
     pub fn passes(timings: &GpuPassTimings) -> Vec<nara_telemetry::ProfilePassTiming> {
         let scopes = timings.scopes().flat();
-        // The profiler stores the scope tree in preorder with stable parent indices.
-        scopes
-            .iter()
-            .filter_map(|scope| {
-                Some(nara_telemetry::ProfilePassTiming {
-                    name: scope.label.into(),
-                    parent: scope.parent.map(|p| scopes[usize::from(p)].label.into()),
-                    depth: u32::from(scope.depth),
-                    gpu_ns: scope.gpu_duration?.as_nanos().try_into().ok()?,
-                })
+        scope_paths(
+            scopes
+                .iter()
+                .map(|s| (s.label, s.parent.map(usize::from), u32::from(s.depth))),
+        )
+        .into_iter()
+        .zip(scopes)
+        .filter_map(|(path, scope)| {
+            let path = path?;
+            Some(nara_telemetry::ProfilePassTiming {
+                parent: path.iter().rev().nth(1).map(|p| p.0.clone()),
+                name: scope.label.into(),
+                path,
+                depth: u32::from(scope.depth),
+                gpu_ns: scope.gpu_duration?.as_nanos().try_into().ok()?,
             })
-            .collect()
+        })
+        .collect()
+    }
+    #[cfg(feature = "timestamp-support")]
+    type ScopePath = Vec<(String, usize)>;
+    #[cfg(feature = "timestamp-support")]
+    fn scope_paths<'a>(
+        scopes: impl Iterator<Item = (&'a str, Option<usize>, u32)>,
+    ) -> Vec<Option<ScopePath>> {
+        let mut paths: Vec<Option<ScopePath>> = Vec::new();
+        let mut occurrences = std::collections::BTreeMap::new();
+        for (name, parent, depth) in scopes {
+            let prefix = match parent {
+                None => Some(Vec::new()),
+                Some(i) => paths.get(i).cloned().flatten(),
+            };
+            paths.push(
+                prefix
+                    .filter(|p| p.len() == depth as usize)
+                    .map(|mut path| {
+                        let n = occurrences.entry((parent, name)).or_insert(0);
+                        path.push((name.to_owned(), *n));
+                        *n += 1;
+                        path
+                    }),
+            );
+        }
+        paths
+    }
+    #[cfg(feature = "timestamp-support")]
+    #[test]
+    fn unmeasured_parents_still_count_and_invalid_depths_do_not_inherit_paths() {
+        let paths = scope_paths(
+            [
+                ("View", None, 0),
+                ("Draw", Some(0), 1),
+                ("View", None, 0),
+                ("Draw", Some(2), 1),
+                ("Jump", Some(0), 3),
+                ("Missing", Some(90), 1),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(paths[1], Some(vec![("View".into(), 0), ("Draw".into(), 0)]));
+        assert_eq!(paths[3], Some(vec![("View".into(), 1), ("Draw".into(), 0)]));
+        assert_eq!(paths[4..], [None, None]);
     }
 
     impl GpuTelemetry {

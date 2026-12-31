@@ -499,6 +499,11 @@ fn overlay_blocks_held_and_new_live_actions_but_not_recorded_input() {
     assert!(state.for_seat(TWO).just_pressed("jump"));
     assert!(state.just_released("jump"));
     assert!(!state.pressed("other"));
+    let live = app.world().resource::<ActionState>();
+    assert!(!live.pressed("other"));
+    assert!(!live.just_pressed("other"));
+    assert!(!live.pressed("jump"));
+    assert!(live.for_seat(TWO).pressed("jump"));
     let state = step(&mut app);
     assert!(!state.pressed("jump"));
     assert!(state.for_seat(TWO).pressed("jump"));
@@ -506,4 +511,58 @@ fn overlay_blocks_held_and_new_live_actions_but_not_recorded_input() {
         .unwrap()
         .insert_resource(crate::FixedInputOverride::new(4, recorded.clone()).unwrap());
     assert_eq!(step(&mut app).snapshot(), recorded);
+}
+
+#[test]
+fn overlay_fences_unlayered_live_controls_until_neutral() {
+    use nara_app::{PauseOwnerId, PausePolicy, PauseReason, PauseReasonSet, SessionPauseMode};
+    let mut app = fixture();
+    let axis = |app: &mut App, v| {
+        app.world_mut()
+            .unwrap()
+            .write_message(InputEdge::primary(InputEdgeKind::Gamepad {
+                gamepad: 1,
+                kind: GamepadInputKind::Axis {
+                    axis: GamepadAxis::LeftStickY,
+                    value: AxisValue::new(v).unwrap(),
+                },
+            }))
+            .unwrap();
+    };
+    let world = app.world_mut().unwrap();
+    world.resource_mut::<PausePolicy>().mode = SessionPauseMode::MultiplayerKeepSim;
+    world
+        .resource_mut::<PauseReasonSet>()
+        .acquire(PauseReason::PlatformOverlay, PauseOwnerId(1));
+    world
+        .write_message(InputEdge::primary(InputEdgeKind::MouseMotion {
+            pointer: InputPointerId::PRIMARY,
+            delta: Vec2::new(0.5, 0.),
+        }))
+        .unwrap();
+    axis(&mut app, 1.);
+    key(&mut app, ONE, KeyCode::Enter, Pressed);
+    app.update_with_delta(std::time::Duration::ZERO).unwrap();
+    let live = app.world().resource::<ActionState>();
+    assert!(!live.pressed("other"));
+    assert_eq!(live.axis("look"), 0.);
+    assert_eq!(live.axis("pan"), 0.);
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<PauseReasonSet>()
+        .release(PauseReason::PlatformOverlay, PauseOwnerId(1));
+    axis(&mut app, 0.7);
+    step(&mut app);
+    let live = app.world().resource::<ActionState>();
+    assert!(!live.pressed("other"));
+    assert_eq!(live.axis("pan"), 0.);
+    axis(&mut app, 0.);
+    key(&mut app, ONE, KeyCode::Enter, Released);
+    step(&mut app);
+    axis(&mut app, 1.);
+    key(&mut app, ONE, KeyCode::Enter, Pressed);
+    step(&mut app);
+    let live = app.world().resource::<ActionState>();
+    assert!(live.pressed("other"));
+    assert!(live.axis("pan") > 0.);
 }

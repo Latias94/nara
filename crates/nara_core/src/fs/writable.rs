@@ -55,12 +55,7 @@ impl SafeDir {
             }
             result => result?,
         };
-        Ok(Self {
-            #[cfg(feature = "journal-fs")]
-            publication: Default::default(),
-            handle,
-            list: true,
-        })
+        Ok(Self { handle, list: true })
     }
 
     /// Opens a regular lock file beneath this directory. The file is never truncated.
@@ -176,13 +171,23 @@ impl SafeDir {
     /// Atomically writes `bytes` to direct child `name` via a staged temporary file, flushing file
     /// contents and directory entries without following symlinks or reparse points.
     pub fn write_atomic(&self, name: &str, bytes: &[u8], public: bool) -> io::Result<()> {
+        self.write_with_sync(name, bytes, public, Self::sync_entries)
+    }
+
+    fn write_with_sync(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        public: bool,
+        sync: impl FnOnce(&Self) -> io::Result<()>,
+    ) -> io::Result<()> {
         use std::io::Write;
         check_name(name)?;
         let mut staged = self.stage_file(public)?;
         staged.file().write_all(bytes)?;
         staged.file().sync_all()?;
         staged.publish(name, true)?;
-        self.sync_entries()
+        sync(self).map_err(crate::vfs::CommitPhase::published)
     }
 }
 
@@ -253,43 +258,31 @@ impl StagedFile<'_> {
         self.publish_in(self.directory, name, replace)
     }
 
-    // A validated stage may have been opened through an equivalent directory
-    // handle. Enroll it with the handle owning the transaction.
     pub(super) fn publish_in(
         &mut self,
         directory: &SafeDir,
         name: &str,
         replace: bool,
     ) -> io::Result<()> {
+        self.publish_verified(directory, name, replace, Self::verify)
+    }
+
+    fn publish_verified(
+        &mut self,
+        directory: &SafeDir,
+        name: &str,
+        replace: bool,
+        verify: impl FnOnce(&Self) -> io::Result<()>,
+    ) -> io::Result<()> {
         self.verify()?;
-        #[cfg(feature = "journal-fs")]
-        let record = !self.published;
-        #[cfg(feature = "journal-fs")]
-        let replace = if record {
-            super::journal::prepare_publish(directory, name, Some(&mut self.file), replace)?
-        } else {
-            replace
-        };
         directory.publish_staging(self.owner(), &self.name, name, replace)?;
         self.name = name.to_owned();
         self.published = true;
-        self.verify()?;
-        #[cfg(feature = "journal-fs")]
-        if record {
-            super::journal::complete_publish(directory, name)?;
-        }
-        Ok(())
+        verify(self).map_err(crate::vfs::CommitPhase::published)
     }
 
     /// Removes the opened file by identity.
     pub fn remove(self) -> io::Result<()> {
-        #[cfg(feature = "journal-fs")]
-        if self.published {
-            self.verify()?;
-            super::journal::prepare_publish(self.directory, &self.name, None, true)?;
-            self.directory.remove_staging(self.owner(), &self.name)?;
-            return super::journal::complete_publish(self.directory, &self.name);
-        }
         self.remove_verified()
     }
 
@@ -317,6 +310,34 @@ mod tests {
     use super::*;
     use std::fs;
 
+    #[test]
+    fn failed_post_rename_verification_and_directory_sync_keep_publication_phase() {
+        use crate::vfs::CommitPhase;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = SafeDir::open_root(tmp.path()).unwrap();
+        let mut staged = dir.stage_file(false).unwrap();
+        let verify = staged
+            .publish_verified(&dir, "verified", false, |_| {
+                Err(io::ErrorKind::PermissionDenied.into())
+            })
+            .unwrap_err();
+        let sync = dir
+            .write_with_sync("synced", b"new", false, |_| {
+                Err(io::ErrorKind::StorageFull.into())
+            })
+            .unwrap_err();
+        assert_eq!(verify.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(sync.kind(), io::ErrorKind::StorageFull);
+        for error in [verify, sync] {
+            assert_eq!(
+                CommitPhase::from_error(&error),
+                CommitPhase::PublishedDurabilityUnconfirmed
+            );
+            assert!(error.get_ref().unwrap().source().is_some());
+        }
+        assert!(tmp.path().join("verified").exists());
+        assert_eq!(fs::read(tmp.path().join("synced")).unwrap(), b"new");
+    }
     #[test]
     fn durable_children_can_be_reopened_and_reject_non_directories() {
         let temp = tempfile::tempdir().unwrap();

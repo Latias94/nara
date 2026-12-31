@@ -42,23 +42,45 @@ impl OverlayStateTable {
         }
     }
 }
+pub(crate) struct StagedEvent {
+    pub event: PlatformEvent,
+    pub account: Option<std::sync::Weak<crate::lobby::Account>>,
+}
+impl StagedEvent {
+    fn validate(&mut self) -> bool {
+        match &mut self.event {
+            PlatformEvent::Completed(id, result) => {
+                if let Some(credential) = &self.account
+                    && !credential.upgrade().is_some_and(|a| {
+                        a.provider == id.provider_id
+                            && a.generation == id.account_generation
+                            && a.clock.generation() == a.generation
+                    })
+                {
+                    *result = Err(PlatformError::StaleAccount);
+                }
+                true
+            }
+            PlatformEvent::JoinRequested(invite) => invite.is_current(),
+        }
+    }
+}
 #[derive(Resource, Default)]
 pub struct PlatformIngress {
     pub overlays: OverlayStateTable,
-    pub(crate) events: VecDeque<PlatformEvent>,
+    pub(crate) events: VecDeque<StagedEvent>,
 }
 impl PlatformIngress {
     pub fn depth(&self) -> usize {
         self.events.len()
     }
     pub fn drain(&mut self) -> impl Iterator<Item = PlatformEvent> + '_ {
-        self.events.drain(..).filter(Self::current)
+        self.events
+            .drain(..)
+            .filter_map(|mut staged| staged.validate().then_some(staged.event))
     }
-    fn current(event: &PlatformEvent) -> bool {
-        !matches!(event,PlatformEvent::JoinRequested(invite) if !invite.is_current())
-    }
-    pub(crate) fn prune_invites(&mut self) {
-        self.events.retain(Self::current);
+    pub(crate) fn validate(&mut self) {
+        self.events.retain_mut(StagedEvent::validate);
     }
 }
 /// The sink binds callbacks to one provider. Supply the generation captured at submission.
@@ -148,14 +170,14 @@ impl PlatformEventSink<'_> {
         if self.queues.full() {
             return Err(PlatformError::QueueFull);
         }
-        self.queues
-            .ingress
-            .events
-            .push_back(PlatformEvent::JoinRequested(StagedJoin {
+        self.queues.ingress.events.push_back(StagedEvent {
+            account: None,
+            event: PlatformEvent::JoinRequested(StagedJoin {
                 account_generation: generation,
                 account: std::sync::Arc::downgrade(&self.queues.accounts[self.provider]),
                 request,
-            }));
+            }),
+        });
         Ok(())
     }
 }

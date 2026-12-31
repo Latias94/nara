@@ -9,6 +9,7 @@ pub struct FixedClockParts {
     pub max_debt_steps: NonZeroU32,
     pub catch_up_policy: FixedCatchUpPolicy,
     pub pending: Duration,
+    pub unfinished_steps: u32,
     pub scaled_remainder: ScaledTimeRemainder,
     pub delta: Duration,
     pub elapsed: Duration,
@@ -43,6 +44,7 @@ impl FixedClockSnapshot {
             max_debt_steps: self.0.max_debt_steps,
             catch_up_policy: self.0.catch_up_policy,
             pending: self.0.pending,
+            unfinished_steps: self.0.unfinished,
             scaled_remainder: self.0.scaled_remainder,
             delta: self.0.delta,
             elapsed: self.0.elapsed,
@@ -90,42 +92,30 @@ impl FixedClockSnapshot {
                 "uncapped fixed clock cannot report discarded frame time",
             ));
         }
+        let whole = parts.pending.as_nanos() / parts.timestep.as_nanos();
+        let unfinished = u128::from(parts.unfinished_steps);
+        // An interrupted admitted batch can precede one newly admitted batch.
+        let batch = u128::from(parts.max_steps_per_frame.get());
+        if unfinished > whole
+            || unfinished > 2 * batch
+            || match parts.catch_up_policy {
+                FixedCatchUpPolicy::DiscardExcess => unfinished != 0,
+                FixedCatchUpPolicy::PreserveDebt => {
+                    whole - unfinished > u128::from(parts.max_debt_steps.get())
+                }
+            }
+        {
+            return Err(FixedCheckpointError::InvalidClockSnapshot(
+                "invalid unfinished steps or retained debt",
+            ));
+        }
         Ok(Self(FixedTime {
             timestep: parts.timestep,
             max_steps_per_frame: parts.max_steps_per_frame,
             max_debt_steps: parts.max_debt_steps,
             catch_up_policy: parts.catch_up_policy,
             pending: parts.pending,
-            unfinished: if parts.catch_up_policy == FixedCatchUpPolicy::PreserveDebt {
-                // Portable clock parts carry the total duration. Rebuild the
-                // unconsumed frame reservation before classifying settled debt.
-                let whole = parts.pending.as_nanos() / parts.timestep.as_nanos();
-                let interrupted = if parts.steps_this_frame > 0
-                    && !parts.capped_this_frame
-                    && parts.delta == parts.timestep
-                {
-                    whole.min(u128::from(
-                        parts
-                            .max_steps_per_frame
-                            .get()
-                            .saturating_sub(parts.steps_this_frame),
-                    ))
-                } else {
-                    0
-                };
-                u32::try_from(
-                    whole
-                        .saturating_sub(u128::from(parts.max_debt_steps.get()))
-                        .max(interrupted),
-                )
-                .map_err(|_| {
-                    FixedCheckpointError::InvalidClockSnapshot(
-                        "interrupted batch exceeds tick range",
-                    )
-                })?
-            } else {
-                0
-            },
+            unfinished: parts.unfinished_steps,
             scaled_remainder: parts.scaled_remainder,
             delta: parts.delta,
             elapsed: parts.elapsed,
@@ -211,6 +201,35 @@ mod tests {
             assert!(FixedClockSnapshot::try_from_parts(invalid).is_err());
         }
         FixedClockSnapshot::try_from_parts(idle).unwrap();
+        let policy = FixedClockParts {
+            catch_up_policy: FixedCatchUpPolicy::PreserveDebt,
+            max_debt_steps: NonZeroU32::MIN,
+            max_steps_per_frame: NonZeroU32::MIN,
+            ..idle
+        };
+        for invalid in [
+            FixedClockParts {
+                unfinished_steps: 1,
+                ..policy
+            },
+            FixedClockParts {
+                pending: policy.timestep * 2,
+                ..policy
+            },
+            FixedClockParts {
+                pending: policy.timestep * 3,
+                unfinished_steps: 3,
+                ..policy
+            },
+            FixedClockParts {
+                pending: policy.timestep,
+                unfinished_steps: 1,
+                catch_up_policy: FixedCatchUpPolicy::DiscardExcess,
+                ..policy
+            },
+        ] {
+            assert!(FixedClockSnapshot::try_from_parts(invalid).is_err());
+        }
         app.step_fixed_simulation(Duration::from_millis(7)).unwrap();
         FixedClockSnapshot::try_from_parts(app.capture_fixed_clock().unwrap().parts()).unwrap();
 

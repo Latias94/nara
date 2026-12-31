@@ -18,7 +18,7 @@ pub trait LobbyService {
 pub(crate) struct Account {
     pub provider: String,
     pub generation: u64,
-    pub clock: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub clock: crate::AccountClock,
 }
 /// A provider-scoped invite whose account can be revoked after ECS projection.
 #[derive(Clone)]
@@ -35,7 +35,7 @@ impl StagedJoin {
         self.account.upgrade().is_some_and(|a| {
             a.provider == self.request.provider
                 && a.generation == self.account_generation
-                && a.clock.load(std::sync::atomic::Ordering::Acquire) == a.generation
+                && a.clock.generation() == a.generation
         })
     }
 }

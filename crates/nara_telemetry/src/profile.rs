@@ -24,6 +24,7 @@ pub enum ProfileTicketAlignment {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfilePassTiming {
+    pub path: Vec<(String, usize)>,
     pub name: String,
     pub parent: Option<String>,
     pub depth: u32,
@@ -365,6 +366,7 @@ impl ProfileDelta {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProfilePassDelta {
+    pub path: Vec<(String, usize)>,
     pub name: String,
     pub parent: Option<String>,
     pub depth: u32,
@@ -405,28 +407,34 @@ impl ProfileDiffV1 {
 fn pass_deltas(a: &[ProfilePassTiming], b: &[ProfilePassTiming]) -> Vec<ProfilePassDelta> {
     let mut pairs = BTreeMap::new();
     for (side, passes) in [a, b].into_iter().enumerate() {
-        let mut counts = BTreeMap::new();
-        let mut path = Vec::new();
         for pass in passes {
-            path.truncate(pass.depth as usize);
-            let key = (path.clone(), pass.depth, &pass.parent, &pass.name);
-            let occurrence = counts.entry(key.clone()).or_insert(0);
-            path.push((&pass.name, *occurrence));
-            pairs.entry((key, *occurrence)).or_insert([None; 2])[side] = Some(pass.gpu_ns);
-            *occurrence += 1;
+            let Some((leaf, _)) = pass.path.last() else {
+                continue;
+            };
+            if pass.path.len() != pass.depth as usize + 1
+                || leaf != &pass.name
+                || pass.path.iter().rev().nth(1).map(|p| &p.0) != pass.parent.as_ref()
+            {
+                continue;
+            }
+            pairs.entry(&pass.path).or_insert([None; 2])[side] = Some(pass.gpu_ns);
         }
     }
     pairs
         .into_iter()
-        .map(|(((_, depth, parent, name), occurrence), [old, new])| {
+        .map(|(path, [old, new])| {
+            let (name, occurrence) = path.last().unwrap();
+            let parent = path.iter().rev().nth(1).map(|p| p.0.clone());
+            let depth = (path.len() - 1) as u32;
             let mut gpu_ns = ProfileDelta::new(old, new);
             // Both frames were measured. Added/removed scopes contribute their entire cost.
             gpu_ns.delta = Some(i128::from(new.unwrap_or(0)) - i128::from(old.unwrap_or(0)));
             ProfilePassDelta {
                 name: name.clone(),
-                parent: parent.clone(),
+                path: path.clone(),
+                parent,
                 depth,
-                occurrence,
+                occurrence: *occurrence,
                 gpu_ns,
             }
         })
@@ -504,6 +512,10 @@ fn sibling_reordering_preserves_draw_scope() {
                 .into_iter()
                 .enumerate()
                 .map(move |(depth, (name, parent))| ProfilePassTiming {
+                    path: [root, "Lighting", "Draw"][..=depth]
+                        .iter()
+                        .map(|s| (s.to_string(), 0))
+                        .collect(),
                     name: name.into(),
                     parent: parent.map(String::from),
                     depth: depth as u32,
@@ -514,5 +526,8 @@ fn sibling_reordering_preserves_draw_scope() {
     };
     let deltas = pass_deltas(&tree([("A", 10), ("B", 90)]), &tree([("B", 90), ("A", 10)]));
     assert_eq!(deltas.len(), 6);
+    let draws: Vec<_> = deltas.iter().filter(|d| d.name == "Draw").collect();
+    assert_eq!(draws.len(), 2);
+    assert_ne!(draws[0].path, draws[1].path);
     assert!(deltas.iter().all(|d| d.gpu_ns.delta == Some(0)));
 }

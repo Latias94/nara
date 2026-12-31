@@ -12,8 +12,6 @@ use ownership::Ownership;
 mod record;
 pub use record::RecoveryConflict;
 use record::*;
-pub(super) use record::{Publication, complete_publish, prepare_publish};
-use std::sync::{Arc, Mutex};
 
 /// Static descriptor for a multi-file journaled directory commit.
 #[derive(Clone, Copy, Debug)]
@@ -78,10 +76,18 @@ pub struct PendingJournal<'dir, 'spec> {
     directory: &'dir SafeDir,
     spec: JournalSpec<'spec>,
     previous: Vec<Option<blake3::Hash>>,
-    publication: Arc<Mutex<Publication>>,
+    slots: Vec<Slot>,
+    state: JournalState,
     journal: StagedFile<'dir>,
     owner: Ownership,
     _lock: File,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JournalState {
+    Active,
+    RollbackRequired,
+    RolledBack,
 }
 
 impl<'dir, 'spec> JournaledDirCommit<'dir, 'spec> {
@@ -132,6 +138,10 @@ impl<'dir, 'spec> JournaledDirCommit<'dir, 'spec> {
         let owner = owner.ok_or_else(|| map_io(JournalOp::ReadJournal, None, invalid()))?;
         let slots = read_journal(journal.file(), &self.spec, &owner)
             .map_err(|error| map_io(JournalOp::ReadJournal, None, error))?;
+        for (i, slot) in slots.iter().enumerate() {
+            recover_quarantine(self.directory, self.spec.entries[i].0, i, slot)
+                .map_err(|e| map_io(JournalOp::RestoreTarget, Some(i), e))?;
+        }
         if !self.spec.record_next_digests
             || !matches_publication(self.directory, &self.spec, &slots)
                 .map_err(|e| map_io(JournalOp::ReadJournal, None, e))?
@@ -251,7 +261,7 @@ impl<'dir, 'spec> JournaledDirCommit<'dir, 'spec> {
             .collect();
         let mut journal = Ownership::stage(self.directory, &mut log, previous.len(), false)
             .map_err(|error| map_io(JournalOp::StageJournal, None, error))?;
-        write_journal(journal.file(), &self.spec, &slots)
+        write_journal(journal.file(), &self.spec, &mut slots)
             .and_then(|()| journal.file().sync_all())
             .map_err(|error| map_io(JournalOp::WriteJournal, None, error))?;
         // Backups must be durable before any publication begins.
@@ -261,10 +271,9 @@ impl<'dir, 'spec> JournaledDirCommit<'dir, 'spec> {
             .and_then(|()| self.spec.validate_files(self.directory))
             .map_err(|error| map_io(JournalOp::PublishJournal, None, error))?;
         sync(self.directory).map_err(|error| map_io(JournalOp::SyncDirectory, None, error))?;
-        let publication = Publication::attach(self.directory, &self.spec, journal.file(), slots)
-            .map_err(|e| map_io(JournalOp::WriteJournal, None, e))?;
         Ok(PendingJournal {
-            publication,
+            slots,
+            state: JournalState::Active,
             directory: self.directory,
             spec: self.spec,
             previous,
@@ -327,19 +336,17 @@ impl<'dir, 'spec> JournaledDirCommit<'dir, 'spec> {
             };
             next.push(digest);
         }
-        let pending = self.begin(Some(&next))?;
+        let mut pending = self.begin(Some(&next))?;
         let result = staged
             .into_iter()
-            .zip(self.spec.entries)
-            .zip(pending.previous())
-            .try_for_each(|((file, &(name, _)), prior)| match file {
-                Some(mut file) => file.publish_in(self.directory, name, prior.is_some()),
-                None => remove_if_present(self.directory, name),
+            .enumerate()
+            .try_for_each(|(i, file)| match file {
+                Some(mut file) => pending.publish(i, &mut file, pending.previous()[i].is_some()),
+                None => pending.remove(i),
             })
             .and_then(|()| {
                 self.spec.validate_files(self.directory)?;
-                let publication = pending.publication.lock().map_err(|_| invalid())?;
-                if matches_publication(self.directory, &self.spec, &publication.slots)? {
+                if matches_publication(self.directory, &self.spec, &pending.slots)? {
                     Ok(())
                 } else {
                     Err(io::Error::other(
@@ -371,13 +378,13 @@ impl PendingJournal<'_, '_> {
     }
 
     /// Validates all backups and restores every slot to its pre-commit state.
-    pub fn rollback_planned(&self) -> io::Result<()> {
+    pub fn rollback_planned(&mut self) -> io::Result<()> {
         self.rollback_with(None, |_, _, e| e)
     }
 
     /// Verify the entire transaction before restoring the prefix in reverse order.
     pub fn rollback_prefix_with<E>(
-        &self,
+        &mut self,
         count: usize,
         mut map_io: impl FnMut(JournalOp, Option<usize>, io::Error) -> E,
     ) -> Result<(), E> {
@@ -385,26 +392,21 @@ impl PendingJournal<'_, '_> {
     }
 
     fn rollback_with<E>(
-        &self,
+        &mut self,
         reverse_prefix: Option<usize>,
         mut map_io: impl FnMut(JournalOp, Option<usize>, io::Error) -> E,
     ) -> Result<(), E> {
-        // Repair reservation may itself stage a file in this directory.
-        // Release the enrollment lock before doing any recovery I/O.
-        let slots = self
-            .publication
-            .lock()
-            .map_err(|_| map_io(JournalOp::ReadJournal, None, invalid()))?
-            .slots
-            .clone();
+        self.state = JournalState::RollbackRequired;
         rollback(
             self.directory,
             &self.spec,
-            &slots,
+            &self.slots,
             &self.owner,
             reverse_prefix,
             &mut map_io,
-        )
+        )?;
+        self.state = JournalState::RolledBack;
+        Ok(())
     }
 
     /// Syncs directory entries, removes the durable journal marker, and cleans up backup copies.
@@ -426,7 +428,17 @@ impl PendingJournal<'_, '_> {
         self,
         mut map_io: impl FnMut(JournalOp, Option<usize>, io::Error) -> E,
     ) -> Result<JournalOutcome<E>, E> {
-        drop(self.publication);
+        if self.state == JournalState::RollbackRequired {
+            return Err(map_io(
+                JournalOp::RemoveJournal,
+                None,
+                io::Error::other("transaction requires rollback"),
+            ));
+        }
+        if self.state == JournalState::Active && self.slots.iter().any(Slot::mutated) {
+            verify_commit(self.directory, &self.spec, &self.slots)
+                .map_err(|e| map_io(JournalOp::ReadJournal, None, e))?;
+        }
         finish_commit_with(
             self.directory,
             &self.spec,
@@ -512,12 +524,7 @@ pub fn create_authored_directory(parent: &SafeDir, name: &str) -> io::Result<Saf
         }
         // SAFETY: FILE_CREATE succeeded and returned a unique owned directory handle.
         let handle = File::from(unsafe { OwnedHandle::from_raw_handle(handle) });
-        SafeDir {
-            #[cfg(feature = "journal-fs")]
-            publication: Default::default(),
-            handle,
-            list: true,
-        }
+        SafeDir { handle, list: true }
     };
     parent.sync_entries()?;
     Ok(child)
@@ -666,12 +673,16 @@ mod tests {
                     dir.write_atomic("a.bin", b"old", false).unwrap();
                 }
                 dir.write_atomic("b.bin", b"before", false).unwrap();
-                let pending = journal
+                let mut pending = journal
                     .begin(Some(&[Some(blake3::hash(b"ours")), None]))
                     .unwrap();
-                stage_bytes(&dir, b"new").publish("b.bin", true).unwrap();
+                pending
+                    .publish(1, &mut stage_bytes(&dir, b"new"), true)
+                    .unwrap();
                 if publish {
-                    stage_bytes(&dir, b"ours").publish("a.bin", prior).unwrap();
+                    pending
+                        .publish(0, &mut stage_bytes(&dir, b"ours"), prior)
+                        .unwrap();
                 }
                 drop(pending);
                 fs::write(tmp.path().join("a.bin"), b"foreign").unwrap();
@@ -696,11 +707,13 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = SafeDir::open_root(tmp.path()).unwrap();
         let journal = JournaledDirCommit::new(&dir, SPEC);
-        let pending = journal
+        let mut pending = journal
             .begin(Some(&[Some(blake3::hash(b"same")), None]))
             .unwrap();
         let mut stage = stage_bytes(&dir, b"same");
-        prepare_publish(&dir, "a.bin", Some(stage.file()), false).unwrap();
+        pending
+            .record_intent(0, Some(stage.file()), &mut |_| Ok(()))
+            .unwrap();
         fs::write(tmp.path().join("a.bin"), b"same").unwrap();
         assert_eq!(
             dir.publish_staging(
@@ -787,12 +800,14 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let dir = SafeDir::open_root(tmp.path()).unwrap();
             let journal = JournaledDirCommit::new(&dir, SPEC);
-            let pending = journal
+            let mut pending = journal
                 .begin(Some(&[Some(blake3::hash(b"new")), None]))
                 .unwrap();
-            stage_bytes(&dir, b"new").publish("a.bin", false).unwrap();
+            pending
+                .publish(0, &mut stage_bytes(&dir, b"new"), false)
+                .unwrap();
             let mut n = 0;
-            drop(pending.publication);
+
             let err = finish_commit_with(&dir, &SPEC, pending.journal, &mut |_, _, e| e, |d| {
                 n += 1;
                 if n == fail {
@@ -815,10 +830,12 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = SafeDir::open_root(tmp.path()).unwrap();
         let journal = JournaledDirCommit::new(&dir, SPEC);
-        let pending = journal
+        let mut pending = journal
             .begin(Some(&[Some(blake3::hash(b"new")), None]))
             .unwrap();
-        stage_bytes(&dir, b"new").publish("a.bin", true).unwrap();
+        pending
+            .publish(0, &mut stage_bytes(&dir, b"new"), true)
+            .unwrap();
         fs::create_dir(tmp.path().join(".a.bak")).unwrap();
         let outcome = pending
             .finish_outcome_with(|op, index, _| (op, index))
@@ -838,11 +855,11 @@ mod tests {
         let dir = SafeDir::open_root(tmp.path()).unwrap();
         let journal = JournaledDirCommit::new(&dir, SPEC);
         {
-            let _interrupted = journal
+            let mut pending = journal
                 .begin(Some(&[Some(blake3::hash(b"published")), None]))
                 .unwrap();
-            stage_bytes(&dir, b"published")
-                .publish("a.bin", true)
+            pending
+                .publish(0, &mut stage_bytes(&dir, b"published"), true)
                 .unwrap();
         }
         let blocker = tmp.path().join(".b.bak");
@@ -893,9 +910,9 @@ mod tests {
         assert_eq!(fs::read(tmp.path().join("b.bin")).unwrap(), b"v1-b");
 
         let next = [Some(blake3::hash(b"v2-a")), Some(blake3::hash(b"v2-b"))];
-        let pending = journal.begin(Some(&next)).unwrap();
+        let mut pending = journal.begin(Some(&next)).unwrap();
         let mut partial = stage_bytes(&dir, b"v2-a");
-        partial.publish("a.bin", true).unwrap();
+        pending.publish(0, &mut partial, true).unwrap();
         drop(pending);
 
         assert!(journal.has_pending().unwrap());
@@ -922,9 +939,9 @@ mod tests {
             .unwrap();
 
         let next_v2 = [Some(blake3::hash(b"v2-a")), Some(blake3::hash(b"v2-b"))];
-        let pending = journal.begin(Some(&next_v2)).unwrap();
+        let mut pending = journal.begin(Some(&next_v2)).unwrap();
         let mut partial = stage_bytes(&dir, b"v2-a");
-        partial.publish("a.bin", true).unwrap();
+        pending.publish(0, &mut partial, true).unwrap();
         drop(pending);
 
         assert!(journal.has_pending().unwrap());
@@ -981,7 +998,7 @@ mod tests {
         let contender = JournaledDirCommit::new(&other, SPEC);
         let journal = JournaledDirCommit::new(&dir, SPEC);
         dir.write_atomic("a.bin", b"old", false).unwrap();
-        let pending = journal
+        let mut pending = journal
             .begin_with(
                 Some(&[None, None]),
                 |_, _| {
@@ -991,7 +1008,9 @@ mod tests {
                 |_, _, e| e,
             )
             .unwrap();
-        dir.write_atomic("a.bin", b"partial", false).unwrap();
+        pending
+            .publish(0, &mut stage_bytes(&dir, b"partial"), true)
+            .unwrap();
         assert!(contender.recover().is_err());
         assert!(contender.begin(Some(&[None, None])).is_err());
         assert_eq!(fs::read(tmp.path().join(".a.bak")).unwrap(), b"old");
@@ -1254,9 +1273,9 @@ mod tests {
             let dir = SafeDir::open_root(tmp.path()).unwrap();
             let journal = JournaledDirCommit::new(&dir, SPEC);
             dir.write_atomic("a.bin", b"old", false).unwrap();
-            let pending = journal.begin(Some(&[None, None])).unwrap();
-            stage_bytes(&dir, b"partial")
-                .publish("a.bin", true)
+            let mut pending = journal.begin(Some(&[None, None])).unwrap();
+            pending
+                .publish(0, &mut stage_bytes(&dir, b"partial"), true)
                 .unwrap();
             drop(pending);
             let backup = tmp.path().join(".a.bak");

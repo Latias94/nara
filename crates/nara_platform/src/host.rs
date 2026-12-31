@@ -47,9 +47,13 @@ impl Queues {
         result: Result<PlatformResponse, PlatformError>,
     ) {
         if self.flights.remove(&id).is_some() {
-            self.ingress
-                .events
-                .push_back(PlatformEvent::Completed(id, result))
+            self.ingress.events.push_back(StagedEvent {
+                account: self
+                    .accounts
+                    .get(&id.provider_id)
+                    .map(std::sync::Arc::downgrade),
+                event: PlatformEvent::Completed(id, result),
+            })
         } else {
             self.stats.duplicate_callbacks += 1
         }
@@ -75,16 +79,7 @@ impl Queues {
     fn switch(&mut self, provider: &str) {
         self.accounts.remove(provider);
         self.ingress.overlays.reset(provider);
-        for event in &mut self.ingress.events {
-            if let PlatformEvent::Completed(id, result) = event
-                && id.provider_id == provider
-            {
-                *result = Err(PlatformError::StaleAccount);
-            }
-        }
-        self.ingress.events.retain(|event| {
-            !matches!(event, PlatformEvent::JoinRequested(request) if request.provider == provider)
-        });
+        self.ingress.validate();
         let ids: Vec<_> = self
             .flights
             .keys()
@@ -175,8 +170,8 @@ impl PlatformHost {
                 );
             }
         }
-        self.queues.ingress.prune_invites();
-        into.prune_invites();
+        self.queues.ingress.validate();
+        into.validate();
         into.overlays.clone_from(&self.queues.ingress.overlays);
         let count = self
             .queues

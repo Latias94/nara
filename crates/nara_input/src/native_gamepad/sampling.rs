@@ -80,12 +80,14 @@ pub(super) fn select_device(
 #[derive(Clone, Copy)]
 pub(super) struct Fingerprint {
     pub timestamp: f64,
+    pub generation: u64,
     pub buttons: u32,
     pub axes: u32,
 }
 impl Fingerprint {
     pub(super) fn continues(self, next: Self) -> bool {
-        self.buttons == next.buttons
+        self.generation == next.generation
+            && self.buttons == next.buttons
             && self.axes == next.axes
             && !(self.timestamp.is_finite()
                 && next.timestamp.is_finite()
@@ -106,6 +108,38 @@ impl Retry {
         }
         self.0 = 0;
         true
+    }
+}
+
+/// A submitted play may be active even before its Promise settles. A reset
+/// can only clear that uncertainty when the current command succeeds.
+#[derive(Default)]
+pub(super) struct Motor {
+    desired: bool,
+    in_flight: Option<bool>,
+    confirmed: bool,
+    uncertain: bool,
+}
+impl Motor {
+    pub(super) fn submit(&mut self, playing: bool) {
+        self.desired = playing;
+        self.in_flight = Some(playing);
+        self.uncertain |= playing;
+    }
+    pub(super) fn settle(&mut self, success: bool) {
+        if let Some(playing) = self.in_flight.take()
+            && success
+        {
+            self.confirmed = playing;
+            self.uncertain = false;
+        }
+    }
+    pub(super) fn request_stop(&mut self) -> bool {
+        self.desired = false;
+        self.needs_reset()
+    }
+    pub(super) fn needs_reset(&self) -> bool {
+        !self.desired && self.in_flight != Some(false) && (self.uncertain || self.confirmed)
     }
 }
 #[cfg(test)]
@@ -145,6 +179,7 @@ mod tests {
     #[test]
     fn layout_or_timestamp_reset_retires_a_reused_index() {
         let old = Fingerprint {
+            generation: 1,
             timestamp: 8.,
             buttons: 17,
             axes: 4,
@@ -156,6 +191,11 @@ mod tests {
         for next in [
             Fingerprint {
                 timestamp: 1.,
+                ..old
+            },
+            Fingerprint {
+                generation: 2,
+                timestamp: 10.,
                 ..old
             },
             Fingerprint { buttons: 19, ..old },
@@ -176,5 +216,28 @@ mod tests {
         for _ in 0..60 {
             assert!(!retry.due(HapticCapability::PermissionDenied));
         }
+    }
+}
+
+#[test]
+fn reset_is_owed_until_confirmation_even_if_play_is_in_flight() {
+    for confirmed in [false, true] {
+        let mut motor = Motor::default();
+        motor.submit(true);
+        if confirmed {
+            motor.settle(true);
+        }
+        assert!(motor.request_stop());
+        motor.submit(false);
+        assert!(!motor.request_stop());
+        motor.settle(false);
+        let mut delay = Retry::default();
+        for n in 1..=30 {
+            assert!(motor.needs_reset());
+            assert_eq!(delay.due(HapticCapability::TemporarilyUnavailable), n == 30);
+        }
+        motor.submit(false);
+        motor.settle(true);
+        assert!(!motor.request_stop());
     }
 }

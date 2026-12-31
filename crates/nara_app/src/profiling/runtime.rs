@@ -533,24 +533,28 @@ mod tests {
             .unwrap();
         app.add_systems(CoreStage::Update, || {}).unwrap();
         app.update_with_delta(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        let assert_spans = |app: &App| {
+            let t = app.world().resource::<RuntimeTelemetry>();
+            assert!(!t.names.is_empty());
+            let key = t.frame.unwrap();
+            assert!(t.spans.iter().all(|s| s.frame_sequence == key.sequence));
+            assert!(
+                t.spans
+                    .iter()
+                    .filter(|s| s.context_id == 1 && s.flags == 1)
+                    .count()
+                    >= 2
+            );
+            assert!(t.spans.iter().any(|s| s.context_id == 0 && s.flags == 1));
+        };
+        assert_spans(&app);
         let first = app.world().resource::<RuntimeTelemetry>().pool.clone();
         app.world_mut()
             .unwrap()
             .insert_resource(RuntimeTelemetry::default());
         app.update_with_delta(FixedTime::DEFAULT_TIMESTEP).unwrap();
         first.drain(|_| panic!("span published to retired recorder"));
-        let t = app.world().resource::<RuntimeTelemetry>();
-        assert!(!t.names.is_empty());
-        let key = t.frame.unwrap();
-        assert!(t.spans.iter().all(|s| s.frame_sequence == key.sequence));
-        assert!(
-            t.spans
-                .iter()
-                .filter(|s| s.context_id == 1 && s.flags == 1)
-                .count()
-                >= 2
-        );
-        assert!(t.spans.iter().any(|s| s.context_id == 0 && s.flags == 1));
+        assert_spans(&app);
     }
 }
 
@@ -601,6 +605,20 @@ mod regression {
         let t = world.resource::<RuntimeTelemetry>();
         assert_eq!(t.expired_steps, 1);
         assert_eq!(t.steps[1].attempt, 1);
+    }
+    #[test]
+    fn gpu_less_closed_session_rejects_its_first_late_ticket() {
+        let mut t = RuntimeTelemetry::default();
+        t.history.push_back(FrameSample::default());
+        t.retire_gpu_through(0, u64::MAX);
+        assert!(!t.register_gpu(
+            1,
+            FrameKey::default(),
+            SubmissionTicket {
+                epoch: 1,
+                serial: 1
+            }
+        ));
     }
     #[test]
     fn live_old_device_survives_short_lived_device_churn() {

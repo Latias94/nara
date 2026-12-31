@@ -80,7 +80,7 @@ pub struct ScopedTaskQueue<T, K = ()> {
     generation: u64,
     next_id: u64,
     capacity: usize,
-    poll_budget: usize,
+    poll_budget: std::num::NonZeroUsize,
     last_polls: usize,
     in_flight: VecDeque<(Request<K>, Task<T>)>,
     // Results leave through &mut self, so even Send-only values can travel through a Resource.
@@ -93,7 +93,7 @@ impl<T, K> Default for ScopedTaskQueue<T, K> {
             generation: 0,
             next_id: 0,
             capacity: 1024,
-            poll_budget: 64,
+            poll_budget: std::num::NonZeroUsize::new(64).unwrap(),
             last_polls: 0,
             in_flight: VecDeque::new(),
             ready: VecDeque::new(),
@@ -102,47 +102,7 @@ impl<T, K> Default for ScopedTaskQueue<T, K> {
 }
 
 impl<T: ConditionalSend + 'static, K> ScopedTaskQueue<T, K> {
-    /// Builds the future immediately and schedules it on the async compute pool.
-    ///
-    /// # Panics
-    /// Panics on saturation. Use try_spawn_compute for fallible admission.
-    pub fn spawn_compute<Fut>(&mut self, build: impl FnOnce(CancellationToken) -> Fut) -> TaskId
-    where
-        Fut: ConditionalSendFuture<Output = T> + 'static,
-    {
-        self.try_spawn_compute(build)
-            .expect("task capacity exhausted")
-    }
-
-    /// Builds the future immediately and schedules it on the I/O pool.
-    ///
-    /// # Panics
-    /// Panics on saturation. Use try_spawn_io for fallible admission.
-    pub fn spawn_io<Fut>(&mut self, build: impl FnOnce(CancellationToken) -> Fut) -> TaskId
-    where
-        Fut: ConditionalSendFuture<Output = T> + 'static,
-    {
-        self.try_spawn_io(build).expect("task capacity exhausted")
-    }
-
-    /// Cancels any previous request for this key, including an undelivered result.
-    ///
-    /// # Panics
-    /// Panics on saturation. Use try_spawn_keyed for fallible admission.
-    pub fn spawn_keyed<Fut>(
-        &mut self,
-        pool: TaskPoolKind,
-        key: K,
-        build: impl FnOnce(CancellationToken) -> Fut,
-    ) -> TaskId
-    where
-        K: Eq,
-        Fut: ConditionalSendFuture<Output = T> + 'static,
-    {
-        self.try_spawn_keyed(pool, key, build)
-            .expect("task capacity exhausted")
-    }
-    pub fn try_spawn_compute<Fut>(
+    pub fn spawn_compute<Fut>(
         &mut self,
         build: impl FnOnce(CancellationToken) -> Fut,
     ) -> Result<TaskId, TaskCapacityError>
@@ -151,7 +111,7 @@ impl<T: ConditionalSend + 'static, K> ScopedTaskQueue<T, K> {
     {
         self.spawn(TaskPoolKind::AsyncCompute, None, build)
     }
-    pub fn try_spawn_io<Fut>(
+    pub fn spawn_io<Fut>(
         &mut self,
         build: impl FnOnce(CancellationToken) -> Fut,
     ) -> Result<TaskId, TaskCapacityError>
@@ -160,7 +120,7 @@ impl<T: ConditionalSend + 'static, K> ScopedTaskQueue<T, K> {
     {
         self.spawn(TaskPoolKind::Io, None, build)
     }
-    pub fn try_spawn_keyed<Fut>(
+    pub fn spawn_keyed<Fut>(
         &mut self,
         pool: TaskPoolKind,
         key: K,
@@ -215,7 +175,7 @@ impl<T, K> ScopedTaskQueue<T, K> {
         Self::default()
     }
 
-    pub fn with_limits(capacity: usize, poll_budget: usize) -> Self {
+    pub fn with_limits(capacity: usize, poll_budget: std::num::NonZeroUsize) -> Self {
         let mut queue = Self::new();
         queue.capacity = capacity;
         queue.poll_budget = poll_budget;
@@ -247,7 +207,7 @@ impl<T, K> ScopedTaskQueue<T, K> {
 
     /// Rotates pending handles to the back, polling at most one budget. Earlier pending requests never block later results.
     pub fn poll_ready(&mut self) {
-        self.last_polls = self.poll_budget.min(self.in_flight.len());
+        self.last_polls = self.poll_budget.get().min(self.in_flight.len());
         for _ in 0..self.last_polls {
             let (request, mut task) = self.in_flight.pop_front().expect("one entry per poll");
             if request.generation != self.generation || request.token.is_cancelled() {
@@ -329,9 +289,9 @@ impl<T, K> Drop for ScopedTaskQueue<T, K> {
 
 #[test]
 fn bounded_rotation_and_combined_admission() {
-    let mut q = ScopedTaskQueue::<()>::with_limits(3, 1);
+    let mut q = ScopedTaskQueue::<()>::with_limits(3, std::num::NonZeroUsize::MIN);
     let ids: Vec<_> = (0..3)
-        .map(|_| q.try_spawn_compute(|_| std::future::pending()).unwrap())
+        .map(|_| q.spawn_compute(|_| std::future::pending()).unwrap())
         .collect();
     assert!(q.drain_ready(0).is_empty());
     assert_eq!(q.backlog().last_polls, 0);
@@ -343,7 +303,7 @@ fn bounded_rotation_and_combined_admission() {
     let (r, _) = q.in_flight.pop_front().unwrap();
     q.ready.push_back((r, SyncCell::new(())));
     assert_eq!(
-        q.try_spawn_io(|_| std::future::ready(())),
+        q.spawn_io(|_| std::future::ready(())),
         Err(TaskCapacityError { capacity: 3 })
     );
 }

@@ -110,15 +110,7 @@ impl GpuEpochs {
         if self.retired(key) || (key.1 != u64::MAX && !self.live.contains(&key)) {
             return;
         }
-        if key.1 == u64::MAX
-            && self.live.range((key.0, 0)..=key).next().is_none()
-            && self.retired.range((key.0, 0)..=key).next().is_none()
-            && self
-                .first_interval
-                .is_none_or(|(start, _)| start.0 != key.0)
-        {
-            return;
-        }
+        // MAX is an explicit session close, even before its first submission.
         if let Some((start, end)) = self.first_interval.take() {
             self.retired.insert(start, end);
         }
@@ -363,4 +355,18 @@ fn retirement_preserves_holes_and_complete_session_closure() {
     assert!(!epochs.admit((1, 8), 4));
     assert!(epochs.admit((2, 1), 4));
     assert!(epochs.admit((0, 7), 4));
+}
+
+#[test]
+fn empty_session_closure_is_permanent_but_device_gaps_remain_open() {
+    let mut epochs = GpuEpochs::default();
+    epochs.retire((3, 7));
+    assert!(epochs.admit((3, 7), 4));
+    for session in 4..4096 {
+        epochs.retire((session, u64::MAX));
+    }
+    assert!(!epochs.admit((4, 1), 4));
+    assert!(!epochs.admit((4095, 9), 4));
+    assert!(epochs.admit((3, 6), 4));
+    assert!(epochs.retired.len() <= 1);
 }

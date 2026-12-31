@@ -95,24 +95,47 @@ pub(in crate::fs) fn remove_cache_entry(
     expected: FileEntry,
     staging: bool,
 ) -> io::Result<bool> {
-    if staging {
-        let file = cache_file(parent, name, FileAccess::Read)?;
-        if file.try_lock().is_err() || cache_entry(parent, name)? != expected {
-            return Ok(false);
-        }
-        remove_staging(parent, &file, name)?;
-    } else {
-        if cache_entry(parent, name)? != expected {
-            return Ok(false);
-        }
-        unlinkat(parent, name, AtFlags::empty())?;
+    let file = cache_file(parent, name, FileAccess::Read)?;
+    if (staging && file.try_lock().is_err()) || cache_entry(parent, name)? != expected {
+        return Ok(false);
     }
+    remove_staging(parent, &file, name)?;
     Ok(true)
 }
 
 pub(in crate::fs) fn remove_staging(parent: &File, file: &File, name: &str) -> io::Result<()> {
-    verify_staging(parent, file, name)?;
-    Ok(unlinkat(parent, name, AtFlags::empty())?)
+    // Only unlink a private quarantine entry. A rename by another writer
+    // between open and retirement must never authorize deleting its file.
+    let mut nonce = [0; 16];
+    getrandom::fill(&mut nonce).map_err(io::Error::other)?;
+    let quarantine = format!(".nara-retire-{:032x}", u128::from_ne_bytes(nonce));
+    renameat_with(
+        parent,
+        name,
+        parent,
+        quarantine.as_str(),
+        RenameFlags::NOREPLACE,
+    )?;
+    if let Err(error) = unlink_quarantine(parent, file, &quarantine) {
+        let _ = renameat_with(
+            parent,
+            quarantine.as_str(),
+            parent,
+            name,
+            RenameFlags::NOREPLACE,
+        );
+        return Err(error);
+    }
+    Ok(())
+}
+
+pub(in crate::fs) fn unlink_quarantine(
+    parent: &File,
+    file: &File,
+    quarantine: &str,
+) -> io::Result<()> {
+    verify_staging(parent, file, quarantine)?;
+    Ok(unlinkat(parent, quarantine, AtFlags::empty())?)
 }
 
 pub(in crate::fs) fn publish_staging(

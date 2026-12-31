@@ -285,13 +285,13 @@ impl AchievementOutbox {
     }
     /// Recover a moved or dropped writer for the same operation without starting
     /// another write. A retained handle always excludes a second writer.
-    pub fn recover_writer(&self, operation_id: u128) -> Result<OutboxCommit, OutboxError> {
+    pub fn recover_writer(&mut self, operation_id: u128) -> Result<OutboxCommit, OutboxError> {
         let batch = self
             .active
-            .as_ref()
+            .as_mut()
             .filter(|batch| batch.operation_id == operation_id)
             .ok_or(OutboxError::StaleReceipt)?;
-        if Arc::strong_count(batch) != 1 {
+        if Arc::get_mut(batch).is_none() {
             return Err(OutboxError::Busy);
         }
         Ok(OutboxCommit::Ready(PreparedWrite(batch.clone())))

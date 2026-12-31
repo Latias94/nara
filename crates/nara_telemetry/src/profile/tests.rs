@@ -9,8 +9,14 @@ fn cpu(serial: u64) -> ProfileSnapshotV1 {
     s.cpu_total_ns = Measured(serial * 1_000_000);
     s
 }
+fn repeated_draw(gpu_ns: u64) -> ProfilePassTiming {
+    let mut timing = pass("draw", gpu_ns);
+    timing.path[1].1 = 1;
+    timing
+}
 fn pass(name: &str, gpu_ns: u64) -> ProfilePassTiming {
     ProfilePassTiming {
+        path: vec![("frame".into(), 0), (name.into(), 0)],
         name: name.into(),
         parent: Some("frame".into()),
         depth: 1,
@@ -82,7 +88,7 @@ fn diff_preserves_repeated_added_removed_and_unmeasured_scopes() {
     history.record_gpu(
         ticket(2),
         8,
-        vec![pass("draw", 4), pass("draw", 2), pass("old", 1)],
+        vec![pass("draw", 4), repeated_draw(2), pass("old", 1)],
     );
     let mut a = history.latest_matched().unwrap();
     a.submission.direct_draw_calls = 3;
@@ -99,7 +105,7 @@ fn diff_preserves_repeated_added_removed_and_unmeasured_scopes() {
     b.gpu_ticket = Some(ticket(1));
     b.alignment = ProfileTicketAlignment::Matched;
     b.gpu_total_ns = Measured(4);
-    b.passes = vec![pass("draw", 2), pass("draw", 1), pass("new", 1)];
+    b.passes = vec![pass("draw", 2), repeated_draw(1), pass("new", 1)];
     let diff = diff_profile_snapshots(&a, &b);
     assert_eq!(diff.cpu_total_ns.delta_ms(), Some(-1.0));
     assert_eq!(diff.gpu_total_ns.speedup, Some(2.0));
