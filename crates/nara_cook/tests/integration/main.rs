@@ -14,6 +14,8 @@ mod authored_hot_reload;
 mod baozi_delivery;
 #[cfg(all(feature = "2d", feature = "3d"))]
 mod delivery_material_uv;
+#[cfg(unix)]
+mod external_companions;
 #[cfg(feature = "baozi-importer")]
 #[cfg(all(feature = "2d", feature = "3d"))]
 mod geometry_cook;
@@ -188,4 +190,28 @@ fn source_inspection_skips_binary_leaf_but_cook_still_validates_it() {
         "{:?}",
         report.diagnostics
     );
+}
+
+#[cfg(feature = "web-export")]
+#[test]
+fn web_segment_budget_can_be_matched_by_delivery_callers() {
+    use nara_asset::cooked::SegmentId;
+    use nara_cook::delivery::{DeliveryError, WebSegmentBudgetError, WebSegmentLimit};
+    let error = DeliveryError::from(std::io::Error::new(
+        std::io::ErrorKind::FileTooLarge,
+        WebSegmentBudgetError {
+            segment: SegmentId(1),
+            budget: WebSegmentLimit::Decode,
+            bytes: 2,
+            limit: 1,
+            largest: "fixture".into(),
+        },
+    ));
+    assert!(matches!(
+        error.web_segment_budget(),
+        Some(WebSegmentBudgetError {
+            budget: WebSegmentLimit::Decode,
+            ..
+        })
+    ));
 }

@@ -368,11 +368,7 @@ impl<'a> LdtkLowerer<'a> {
         }
         let rule = self
             .config
-            .match_rule(full_name, &entity.identifier)
-            .or_else(|| {
-                self.config
-                    .match_rule(&layer.identifier, &entity.identifier)
-            });
+            .match_rule_in_layers(&[full_name, &layer.identifier], &entity.identifier);
         let Some(rule) = rule else {
             return self
                 .scene

@@ -114,18 +114,34 @@ fn has_standard_library(libdir: &Path) -> io::Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     };
+    let mut candidates = Vec::new();
+    let mut read_error = None;
     for entry in entries {
-        let entry = entry?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                read_error.get_or_insert(error);
+                continue;
+            }
+        };
         let name = entry.file_name();
         let name = name.as_encoded_bytes();
-        if name.starts_with(b"libstd-")
-            && name.ends_with(b".rlib")
-            && entry.path().metadata()?.is_file()
-        {
-            return Ok(true);
+        if name.starts_with(b"libstd-") && name.ends_with(b".rlib") {
+            candidates.push(entry.path());
         }
     }
-    Ok(false)
+    candidates.sort_unstable();
+    let mut candidate_error = None;
+    for path in candidates {
+        match path.metadata() {
+            Ok(meta) if meta.is_file() => return Ok(true),
+            Ok(_) => {}
+            Err(error) => {
+                candidate_error.get_or_insert(error);
+            }
+        }
+    }
+    candidate_error.or(read_error).map_or(Ok(false), Err)
 }
 
 fn dependency_version(
@@ -276,4 +292,20 @@ fn target_probe_distinguishes_missing_libraries_from_io_errors() {
     fs::write(&lib, b"fixture").unwrap();
     assert!(has_standard_library(root.path()).unwrap());
     assert!(has_standard_library(&lib).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn target_probe_prefers_valid_library_to_broken_siblings() {
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    symlink("libstd-1.rlib", dir.join("libstd-1.rlib")).unwrap();
+    symlink("missing", dir.join("libstd-0.rlib")).unwrap();
+    assert_eq!(
+        has_standard_library(dir).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    fs::write(dir.join("libstd-2.rlib"), b"fixture").unwrap();
+    assert!(has_standard_library(dir).unwrap());
 }

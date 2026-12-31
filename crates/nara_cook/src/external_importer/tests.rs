@@ -582,3 +582,44 @@ fn diagnostic_snapshots_are_independent_of_tool_completion_order() {
         .unwrap();
     assert_eq!(run.diagnostics(), [first, last]);
 }
+
+#[test]
+fn same_bundle_typed_links_reject_raw_sheets_before_nic1() {
+    let id = "0193a100-1111-7000-8000-000000000051".parse().unwrap();
+    let primary = AssetProductRef::primary(id);
+    let sheet = AssetProductRef::named(id, "sheet").unwrap();
+    let bytes = crate::import_2d::import_aseprite_json(
+        br#"{
+        "frames":[{"filename":"walk","frame":{"x":0,"y":0,"w":2,"h":2},"duration":50}],
+        "meta":{"size":{"w":2,"h":2}}
+    }"#,
+    )
+    .unwrap()
+    .animation
+    .encode_cooked()
+    .unwrap();
+    let kind = NpakEntryKind::SpriteAnimation;
+    let evidence = admit_payload(primary, kind, &bytes, &[sheet]).unwrap();
+    let bundle = ImportedBundle::new(
+        ImportedProduct::new(primary, kind, bytes, vec![sheet]),
+        vec![ImportedProduct::new(
+            sheet,
+            NpakEntryKind::Raw,
+            vec![1],
+            vec![],
+        )],
+    )
+    .unwrap();
+    let mut links = BTreeMap::from([(primary, evidence)]);
+    for deferred in [false, true] {
+        if deferred {
+            let refs = &mut links.get_mut(&primary).unwrap().refs;
+            refs.deferred_typed.append(&mut refs.required_typed);
+        }
+        assert!(matches!(
+            validate_bundle_internal_graph(&bundle, &links),
+            Err(ExternalToolError::InvalidProductPayload { product, reason, .. })
+                if product == primary && reason.contains("Image") && reason.contains("Raw")
+        ));
+    }
+}

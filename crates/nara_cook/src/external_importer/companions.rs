@@ -88,14 +88,24 @@ fn resolve_companion_project_path(dep_io: &ImportDependencyIo, relative: &str) -
     })
 }
 
-#[derive(PartialEq, Eq)]
 struct FileSnapshot {
     identity: FileIdentity,
     modified: SystemTime,
-    content: hash::Hash,
+    len: u64,
+    content: Option<hash::Hash>,
 }
 
-#[derive(PartialEq, Eq)]
+impl FileSnapshot {
+    fn matches_observation(&self, observed: &Self) -> bool {
+        self.identity == observed.identity
+            && self.modified == observed.modified
+            && self.len == observed.len
+            && self
+                .content
+                .is_none_or(|digest| Some(digest) == observed.content)
+    }
+}
+
 pub(super) struct PreSpawnCompanionSnapshot {
     source: FileSnapshot,
     sidecar: FileSnapshot,
@@ -104,13 +114,17 @@ pub(super) struct PreSpawnCompanionSnapshot {
 fn fingerprint(file: fs::File, limit: u64, remaining: &mut u64) -> io::Result<FileSnapshot> {
     let meta = file.metadata()?;
     let len = meta.len();
+    let mut snapshot = FileSnapshot {
+        identity: FileIdentity::of(&file)?,
+        modified: meta.modified()?,
+        len,
+        content: None,
+    };
     if len > limit || len > *remaining {
-        return Err(io::ErrorKind::FileTooLarge.into());
+        return Ok(snapshot);
     }
     // Charge attempted reads too. A short read must never refund a speculative scan.
     *remaining -= len;
-    let identity = FileIdentity::of(&file)?;
-    let modified = meta.modified()?;
     let mut hash = hash::Hasher::new();
     if io::copy(&mut file.take(len + 1), &mut hash)? != len {
         return Err(io::Error::new(
@@ -118,11 +132,8 @@ fn fingerprint(file: fs::File, limit: u64, remaining: &mut u64) -> io::Result<Fi
             "companion length changed during read",
         ));
     }
-    Ok(FileSnapshot {
-        identity,
-        modified,
-        content: hash.finalize(),
-    })
+    snapshot.content = Some(hash.finalize());
+    Ok(snapshot)
 }
 
 fn snapshot(
@@ -147,8 +158,8 @@ pub(super) fn capture_pre_spawn_companions(
     project_root: &CanonicalPath,
     dep_io: &ImportDependencyIo,
 ) -> BTreeMap<String, PreSpawnCompanionSnapshot> {
-    // The tool has not declared its inputs yet. Missing evidence disables caching only
-    // if the tool later declares that path. Unrelated files never block an import.
+    // Bound speculative opens as well as hashing. Within the file budget, keep
+    // metadata even when source or sidecar bytes exceed the remaining hash budget.
     let mut snapshots = BTreeMap::new();
     let Ok(root) = SafeDir::open_for_lookup(project_root.as_path()) else {
         return snapshots;
@@ -181,20 +192,22 @@ fn verify_companion_stability(
     let limit = observed_bytes.len() as u64;
     let mut remaining = limit + MAX_META_BYTES as u64;
     let current = snapshot(root, project_rel, limit, &mut remaining)?;
-    if current.source.content != hash::hash_bytes(observed_bytes) {
+    if current.source.content != Some(hash::hash_bytes(observed_bytes)) {
         return Err(ExternalToolError::Invalid(
             "companion dependency changed during import".into(),
         ));
     }
-    if current.sidecar.content != hash::hash_bytes(observed_meta.as_ron().as_bytes()) {
+    if current.sidecar.content != Some(hash::hash_bytes(observed_meta.as_ron().as_bytes())) {
         return Err(ExternalToolError::Invalid(
             "companion sidecar changed during import".into(),
         ));
     }
-    // A missing preflight hash (including a budget miss) cannot be replaced by an old
-    // timestamp. Equal timestamps are also ambiguous on coarse-grained filesystems.
-    if pre_snapshot != Some(&current)
-        || current.source.modified >= exec_started
+    // The declared reads above are always hashed. Beyond the speculative scan,
+    // require both timestamps to predate execution, even on coarse filesystems.
+    if pre_snapshot.is_some_and(|pre| {
+        !pre.source.matches_observation(&current.source)
+            || !pre.sidecar.matches_observation(&current.sidecar)
+    }) || current.source.modified >= exec_started
         || current.sidecar.modified >= exec_started
     {
         dep_io.invalidate_observations();
@@ -208,7 +221,7 @@ mod tests {
     use nara_asset::{AssetPathScope, AssetSourcePath};
 
     #[test]
-    fn only_complete_pre_spawn_evidence_allows_cache_reuse() {
+    fn budget_misses_require_old_timestamps_and_all_available_evidence_to_match() {
         let dir = tempfile::tempdir().unwrap();
         let meta = AssetMeta::from_ron(
             r#"AssetMeta(id:"0193a100-1111-7000-8000-000000000002",importer:"nara.raw",settings:())"#,
@@ -224,13 +237,25 @@ mod tests {
         )
         .unwrap();
         let mut budget = 5;
-        assert!(snapshot(&root, "words.bin", 5, &mut budget).is_err());
+        let partial = snapshot(&root, "words.bin", 5, &mut budget).unwrap();
+        assert!(partial.source.content.is_some());
+        assert!(partial.sidecar.content.is_none());
         assert_eq!(budget, 0);
         let mut budget = 5 + meta.as_ron().len() as u64;
         let pre = snapshot(&root, "words.bin", 5, &mut budget).unwrap();
         assert_eq!(budget, 0);
+        let mut metadata_only = snapshot(&root, "words.bin", 0, &mut 0).unwrap();
+        assert!(metadata_only.source.content.is_none());
+        metadata_only.source.len += 1;
         let started = pre.source.modified.max(pre.sidecar.modified) + Duration::from_secs(1);
-        for evidence in [Some(&pre), None] {
+        for (evidence, start, valid) in [
+            (Some(&pre), started, true),
+            (Some(&partial), started, true),
+            (Some(&metadata_only), started, false),
+            (None, started, true),
+            (None, pre.source.modified, false),
+            (None, pre.sidecar.modified, false),
+        ] {
             let (result, manifest) = io.observe_dependencies(|source| {
                 verify_companion_stability(
                     &root,
@@ -238,14 +263,21 @@ mod tests {
                     b"alpha",
                     &meta,
                     evidence,
-                    started,
+                    start,
                     &source,
                 )
             });
             result.unwrap();
-            assert_eq!(manifest.is_some(), evidence.is_some());
+            assert_eq!(manifest.is_some(), valid);
         }
         fs::write(dir.path().join("words.bin"), b"bravo").unwrap();
+        // Same length, identity and timestamp still require a captured hash to agree.
+        fs::File::options()
+            .write(true)
+            .open(dir.path().join("words.bin"))
+            .unwrap()
+            .set_modified(pre.source.modified)
+            .unwrap();
         let (result, manifest) = io.observe_dependencies(|source| {
             verify_companion_stability(
                 &root,

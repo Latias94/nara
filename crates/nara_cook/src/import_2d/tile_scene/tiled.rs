@@ -320,6 +320,11 @@ impl TiledLowerer<'_> {
             if let Some(rule) = rule {
                 row.set(&self.scene.semantic_tags(rule.role, &rule.tags, &[])?)
                     .map_err(ImportError::adapter)?;
+                // The spline origin is a spawn marker. Trigger and blocker tags
+                // describe visual paths only, so they never count as colliders.
+                if rule.role == SemanticRole::Spawn {
+                    self.scene.record_role(rule.role);
+                }
             }
             if !effective_visible {
                 row.set(&Visibility::Hidden).map_err(ImportError::adapter)?;
