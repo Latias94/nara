@@ -284,3 +284,35 @@ pub(super) fn exercise_trusted_delivery() {
             })
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn delivery_rejects_non_unicode_canonical_roots_before_publication() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join(invalid_path());
+    fs::create_dir(&root).unwrap();
+    project(
+        &root,
+        "[delivery]\nscenes = ['0193f300-657f-7000-8000-000000000101']\n",
+    );
+    std::os::unix::fs::symlink(&root, tmp.path().join("alias")).unwrap();
+    let before = directory_contents(&root);
+    for args in [
+        &["-p", "alias", "build"][..],
+        &["-p", "alias", "export", "--trusted"],
+        &["-p", ".", "export", "--trusted", "--out", "alias/dist"],
+    ] {
+        let output = cli(tmp.path()).args(args).arg("--json").bounded_output();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        let report = payload(&output, false);
+        assert_eq!(report["receipt"]["applied"], false);
+        assert_eq!(report["receipt"]["retry_safe"], true);
+        assert!(
+            report["diagnostics"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("UTF-8")
+        );
+        assert_eq!(directory_contents(&root), before);
+    }
+}

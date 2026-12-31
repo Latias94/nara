@@ -17,7 +17,7 @@ pub(super) fn help(path: &[String]) -> Result<Command, ParseError> {
     ))
 }
 
-fn path_base(path: &str, id: &str) -> Option<&'static str> {
+pub(super) fn path_base(path: &str, id: &str) -> Option<&'static str> {
     match id {
         "project" | "engine_path" | "out" | "trace_out" | "profile_out" | "helper" | "log"
         | "expected" | "actual" | "golden" | "input" | "budget_file" | "budget_report"

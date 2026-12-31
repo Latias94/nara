@@ -84,10 +84,17 @@ fn main() -> ExitCode {
         b"reference fixture"
     );
     if path("--out").ends_with("wait.png") {
-        std::fs::write(path("--out").with_extension("ready"), b"ready").unwrap();
-        loop {
-            thread::park();
+        // A detached helper can outlive a killed CLI. Release the lock on exit so
+        // tests can check cleanup without probing a potentially reused PID.
+        let lock = std::fs::File::create(path("--out").with_extension("lock")).unwrap();
+        lock.lock().unwrap();
+        let ready = path("--out").with_extension("ready");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        std::fs::write(&ready, b"ready").unwrap();
+        while ready.is_file() && std::time::Instant::now() < deadline {
+            thread::park_timeout(std::time::Duration::from_millis(50));
         }
+        return ExitCode::FAILURE;
     }
     if path("--out").ends_with("incomplete.png") {
         println!(r#"{{"schema_version":1,"ok":true,"diagnostics":[]}}"#);

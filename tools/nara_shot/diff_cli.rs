@@ -37,6 +37,18 @@ pub fn run(
     options: Options,
     output: crate::args::OutputFormat,
 ) -> Result<ExitCode, VisualDiffError> {
+    // The heatmap path is the only filesystem path serialized in VisualDiffReport.
+    if output.machine()
+        && options
+            .out
+            .as_ref()
+            .is_some_and(|path| path.to_str().is_none())
+    {
+        return Err(VisualDiffError::InvalidOutput(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--out requires a UTF-8 path for machine output",
+        )));
+    }
     let report = assert_png_matches(
         &options.actual,
         &options.golden,

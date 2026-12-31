@@ -30,6 +30,7 @@ pub(crate) enum Format {
 }
 #[derive(Default, Debug)]
 pub(crate) struct Global {
+    pub(super) console_drain: std::cell::Cell<super::DrainStatus>,
     pub project: Option<PathBuf>,
     pub trusted: bool,
     pub format: Format,
@@ -813,9 +814,46 @@ fn infer_package(destination: &std::path::Path) -> Result<String, String> {
     }
 }
 
-fn make_global(a: GlobalArgs) -> Global {
-    Global {
-        project: Some(absolute(a.project)),
+impl CliCommand {
+    fn uses_project(&self) -> bool {
+        match self {
+            Self::Help(_)
+            | Self::Completions { .. }
+            | Self::New(_)
+            | Self::Find(_)
+            | Self::Explain { .. }
+            | Self::Ui { .. }
+            | Self::ProbeWorker
+            | Self::Asset {
+                command: AssetCommand::ShaderScaffold { .. },
+            }
+            | Self::Replay {
+                command: ReplayCommand::Compare { .. },
+            } => false,
+            #[cfg(feature = "delivery")]
+            Self::Capture {
+                command: CaptureCommand::Diff { .. },
+            } => false,
+            #[cfg(feature = "delivery")]
+            Self::Capture {
+                command: CaptureCommand::Budget { input, .. },
+            } => !input
+                .archive
+                .as_ref()
+                .is_some_and(|path| path.is_absolute()),
+            _ => true,
+        }
+    }
+}
+
+fn make_global(a: GlobalArgs, uses_project: bool) -> Result<Global, ParseError> {
+    let project = uses_project.then(|| absolute(a.project));
+    if project.as_ref().is_some_and(|p| p.to_str().is_none()) {
+        return Err(ParseError::Usage("project requires a UTF-8 path".into()));
+    }
+    Ok(Global {
+        console_drain: Default::default(),
+        project,
         trusted: a.trusted,
         format: if a.json {
             Format::Json
@@ -835,7 +873,7 @@ fn make_global(a: GlobalArgs) -> Global {
         quiet: a.quiet,
         verbose: a.verbose,
         deny_warnings: a.deny_warnings,
-    }
+    })
 }
 fn project(g: &Global) -> PathBuf {
     g.project.clone().unwrap_or_else(|| PathBuf::from("."))
@@ -884,18 +922,25 @@ pub(super) enum ParseError {
 }
 // Inspect clap's typed paths, including nested subcommands and environment defaults.
 // Game arguments are opaque OsStrings and need not be Unicode.
-fn validate_paths(matches: &clap::ArgMatches) -> Result<(), ParseError> {
+fn validate_paths(matches: &clap::ArgMatches, command: &str) -> Result<(), ParseError> {
     for id in matches.ids() {
         if let Ok(Some(paths)) = matches.try_get_many::<PathBuf>(id.as_str()) {
             for path in paths {
-                if absolute(path.clone()).to_str().is_none() {
+                // Only caller-relative arguments inherit the working directory. The
+                // project (including its implicit default) is resolved once in make_global.
+                if path.to_str().is_none()
+                    || (id != "project"
+                        && discovery::path_base(command, id.as_str()) == Some("cwd")
+                        && absolute(path.clone()).to_str().is_none())
+                {
                     return Err(ParseError::Usage(format!("{id} requires a UTF-8 path")));
                 }
             }
         }
     }
-    if let Some((_, subcommand)) = matches.subcommand() {
-        validate_paths(subcommand)?;
+    if let Some((name, subcommand)) = matches.subcommand() {
+        let path = format!("{command} {name}");
+        validate_paths(subcommand, path.trim_start())?;
     }
     Ok(())
 }
@@ -915,7 +960,7 @@ pub(super) fn parse_with(
                 ParseError::Display(e.to_string())
             }
         })?;
-    validate_paths(&matches)?;
+    validate_paths(&matches, "")?;
     let parsed =
         Cli::from_arg_matches_mut(&mut matches).map_err(|e| ParseError::Usage(e.to_string()))?;
     // clap evaluates conflicts within each command level. Recheck propagated globals.
@@ -925,13 +970,13 @@ pub(super) fn parse_with(
     if parsed.global.quiet && parsed.global.verbose {
         return Err(ParseError::Usage("--quiet conflicts with --verbose".into()));
     }
-    *out = make_global(parsed.global);
+    let command = parsed
+        .command
+        .unwrap_or(CliCommand::Help(HelpArgs { path: vec![] }));
+    *out = make_global(parsed.global, command.uses_project())?;
     let g = &*out;
     let p = project(g);
-    let c = match parsed
-        .command
-        .unwrap_or(CliCommand::Help(HelpArgs { path: vec![] }))
-    {
+    let c = match command {
         CliCommand::Help(a) => discovery::help(&a.path)?,
         CliCommand::Completions { shell } => Command::Completions(match shell {
             Shell::Bash => clap_complete::Shell::Bash,

@@ -120,26 +120,29 @@ impl Report {
             }
             writeln!(out, "{data}")?;
         } else {
-            let color = g
-                .color
-                .unwrap_or_else(|| io::stderr().is_terminal() && env::var_os("NO_COLOR").is_none());
-            for d in ds {
-                diagnostic(err, root, d, g.format, color)?;
-            }
-            if suppressed > 0 {
-                writeln!(err, "note: {suppressed} diagnostics suppressed")?;
-            }
-            if code != 0 && g.format == Format::Human {
-                if errors == 0 && warnings > 0 && g.deny_warnings {
-                    writeln!(
-                        err,
-                        "error: {warnings} warning(s) denied by --deny-warnings"
-                    )?;
-                } else {
-                    writeln!(
-                        err,
-                        "error: aborting due to {errors} previous error(s); {warnings} warning(s)"
-                    )?;
+            // A detached console writer may still hold the stderr lock indefinitely.
+            if g.console_drain.get() == DrainStatus::Completed {
+                let color = g.color.unwrap_or_else(|| {
+                    io::stderr().is_terminal() && env::var_os("NO_COLOR").is_none()
+                });
+                for d in ds {
+                    diagnostic(err, root, d, g.format, color)?;
+                }
+                if suppressed > 0 {
+                    writeln!(err, "note: {suppressed} diagnostics suppressed")?;
+                }
+                if code != 0 && g.format == Format::Human {
+                    if errors == 0 && warnings > 0 && g.deny_warnings {
+                        writeln!(
+                            err,
+                            "error: {warnings} warning(s) denied by --deny-warnings"
+                        )?;
+                    } else {
+                        writeln!(
+                            err,
+                            "error: aborting due to {errors} previous error(s); {warnings} warning(s)"
+                        )?;
+                    }
                 }
             }
             if !g.quiet {

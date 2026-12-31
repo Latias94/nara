@@ -124,3 +124,44 @@ fn diff_io_errors_and_invalid_outputs_keep_their_class_in_both_formats() {
         }
     }
 }
+
+#[test]
+fn machine_diff_rejects_non_unicode_heatmap_before_reading_or_writing() {
+    use std::{ffi::OsString, fs};
+    #[cfg(unix)]
+    let mut name = {
+        use std::os::unix::ffi::OsStringExt;
+        OsString::from_vec(vec![0xff])
+    };
+    #[cfg(windows)]
+    let mut name = {
+        use std::os::windows::ffi::OsStringExt;
+        OsString::from_wide(&[0xd800])
+    };
+    name.push(".png");
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join(name);
+    fs::write(&out, b"original").unwrap();
+    RgbaImage::new(2, 2)
+        .save(dir.path().join("input.png"))
+        .unwrap();
+    for format in [&["--json"][..], &["--format", "json-lines"]] {
+        for actual in ["input.png", "missing.png"] {
+            let output = Command::new(env!("CARGO_BIN_EXE_nara-shot"))
+                .current_dir(dir.path())
+                .args(["diff", actual, "input.png", "--out"])
+                .arg(&out)
+                .args(format)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(2), "{output:?}");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let summary: serde_json::Value =
+                serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+            assert_eq!(summary["exit_code"], 2);
+            assert_eq!(summary["failure_kind"], "usage");
+            assert!(stdout.contains("UTF-8"));
+            assert_eq!(fs::read(&out).unwrap(), b"original");
+        }
+    }
+}

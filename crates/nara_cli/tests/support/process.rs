@@ -20,7 +20,7 @@ fn drain(mut pipe: impl Read + Send + 'static) -> Drain {
 }
 
 pub(super) struct Process {
-    child: Child,
+    child: Option<Child>,
     stdout: Option<Drain>,
     stderr: Option<Drain>,
 }
@@ -34,13 +34,13 @@ impl Process {
             .spawn()
             .unwrap();
         let mut process = Self {
-            child,
+            child: Some(child),
             stdout: None,
             stderr: None,
         };
-        process.stdout = process.child.stdout.take().map(drain);
+        process.stdout = process.child().stdout.take().map(drain);
         if read_stderr {
-            process.stderr = process.child.stderr.take().map(drain);
+            process.stderr = process.child().stderr.take().map(drain);
         }
         process
     }
@@ -49,12 +49,16 @@ impl Process {
         Self::start(command, false)
     }
 
-    fn poll(&self, deadline: Instant, stage: &str) {
+    fn child(&mut self) -> &mut Child {
+        self.child.as_mut().expect("child owned until drop")
+    }
+
+    fn poll(&mut self, deadline: Instant, stage: &str) {
         let remaining = deadline.saturating_duration_since(Instant::now());
         assert!(
             !remaining.is_zero(),
             "child {} timed out waiting for {stage}",
-            self.child.id()
+            self.child().id()
         );
         thread::park_timeout(remaining.min(Duration::from_millis(5)));
     }
@@ -62,7 +66,7 @@ impl Process {
     pub(super) fn finish(mut self, timeout: Duration) -> Output {
         let deadline = Instant::now() + timeout;
         let status = loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
+            if let Some(status) = self.child().try_wait().unwrap() {
                 break status;
             }
             self.poll(deadline, "exit");
@@ -71,7 +75,7 @@ impl Process {
         let stderr = self
             .stderr
             .take()
-            .unwrap_or_else(|| drain(self.child.stderr.take().unwrap()));
+            .unwrap_or_else(|| drain(self.child().stderr.take().unwrap()));
         let read = |rx: Drain| {
             rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .expect("child pipe did not close")
@@ -87,9 +91,42 @@ impl Process {
 
 impl Drop for Process {
     fn drop(&mut self) {
-        if !matches!(self.child.try_wait(), Ok(Some(_))) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        let id = child.id();
+        if let Err(error) = child.kill() {
+            eprintln!("failed to terminate child {id}: {error}");
+        }
+        let deadline = Instant::now() + Duration::from_millis(250);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => (),
+                Err(error) => {
+                    eprintln!("failed to poll child {id}: {error}");
+                    break;
+                }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            thread::park_timeout(remaining.min(Duration::from_millis(5)));
+        }
+        eprintln!("child {id} still unreaped, handing off to background reaper");
+        if let Err(error) = thread::Builder::new()
+            .name("test-child-reaper".into())
+            .spawn(move || {
+                if let Err(error) = child.wait() {
+                    eprintln!("failed to reap child {id}: {error}");
+                }
+            })
+        {
+            eprintln!("failed to start reaper for child {id}: {error}");
         }
     }
 }

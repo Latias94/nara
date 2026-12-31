@@ -7,11 +7,11 @@ use super::{UiBindable, UiValue};
 /// Field operations shared by derived bindings and their nested leaves.
 pub trait UiField {
     /// An empty child denotes a leaf only when there was no separator.
-    fn split_path(path: &str) -> Option<(&str, &str)>
-    where
-        Self: Sized,
-    {
-        if path.split('.').any(str::is_empty) {
+    fn split_path(path: &str) -> Option<(&str, &str)> {
+        if path
+            .split('.')
+            .any(|segment| segment.is_empty() || segment.chars().any(char::is_whitespace))
+        {
             return None;
         }
         Some(path.split_once('.').unwrap_or((path, "")))
@@ -26,7 +26,7 @@ pub trait UiField {
     fn write(&mut self, child: &str, value: &UiValue) -> bool;
 }
 
-impl<T: UiBindable> UiField for T {
+impl<T: UiBindable + ?Sized> UiField for T {
     fn collect_paths(name: &'static str, paths: &mut Vec<Cow<'static, str>>) {
         paths.extend(
             T::ui_fields()
@@ -36,11 +36,14 @@ impl<T: UiBindable> UiField for T {
     }
 
     fn read(&self, child: &str) -> Option<UiValue> {
+        if child.is_empty() {
+            return None;
+        }
         self.ui_field(child)
     }
 
     fn write(&mut self, child: &str, value: &UiValue) -> bool {
-        self.set_ui_field(child, value)
+        !child.is_empty() && self.set_ui_field(child, value)
     }
 }
 
@@ -186,5 +189,76 @@ mod tests {
         assert_eq!(Model::ui_fields(), ["hud.score", "hud.rank"]);
         assert!(model.set_ui_field("hud.score", &UiValue::I64(12)));
         assert_eq!(model.ui_field("hud.score"), Some(UiValue::I64(12)));
+    }
+}
+
+#[cfg(test)]
+mod nested_tests {
+    use super::{UiBindable, UiValue};
+
+    #[derive(UiBindable)]
+    struct Score<T: ?Sized> {
+        score: i32,
+        #[ui(skip)]
+        tail: T,
+    }
+
+    #[test]
+    fn skipped_slice_tail_does_not_require_a_sized_model() {
+        let mut model = Score {
+            score: 7,
+            tail: [1u8, 2],
+        };
+        let model: &mut Score<[u8]> = &mut model;
+        assert_eq!(Score::<[u8]>::ui_fields(), ["score"]);
+        assert_eq!(model.ui_field("score"), Some(UiValue::I64(7)));
+        assert!(model.set_ui_field("score", &UiValue::I64(9)));
+        assert_eq!(model.score, 9);
+        assert_eq!(&model.tail, &[1, 2]);
+    }
+
+    struct ScalarSlider(i64);
+
+    impl UiBindable for ScalarSlider {
+        const FIELDS: &'static [&'static str] = &["gain"];
+
+        fn ui_field(&self, _: &str) -> Option<UiValue> {
+            Some(UiValue::I64(self.0))
+        }
+
+        fn set_ui_field(&mut self, _: &str, value: &UiValue) -> bool {
+            let UiValue::I64(gain) = value else {
+                return false;
+            };
+            self.0 = *gain;
+            true
+        }
+    }
+
+    #[derive(UiBindable)]
+    struct Mixer {
+        slider: ScalarSlider,
+    }
+
+    #[test]
+    fn invalid_paths_never_reach_permissive_nested_bindings() {
+        let mut mixer = Mixer {
+            slider: ScalarSlider(7),
+        };
+        for path in [
+            "slider",
+            "slider.",
+            "slider. gain",
+            "slider.gain\t",
+            "slider.ga\u{2003}in",
+            "slider.gain. x",
+            "slider..gain",
+        ] {
+            assert_eq!(mixer.ui_field(path), None, "{path:?}");
+            assert!(!mixer.set_ui_field(path, &UiValue::I64(9)), "{path:?}");
+            assert_eq!(mixer.slider.0, 7);
+        }
+        assert!(mixer.set_ui_field("slider.gain", &UiValue::I64(9)));
+        assert_eq!(mixer.ui_field("slider.gain"), Some(UiValue::I64(9)));
     }
 }

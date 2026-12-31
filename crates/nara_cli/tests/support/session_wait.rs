@@ -36,7 +36,8 @@ fn wait_error_survives_stderr_backpressure() {
 }
 
 fn exercise_wait_failure() {
-    let console = WorkflowConsole::start(&Global::default()).unwrap();
+    let global = Global::default();
+    let console = WorkflowConsole::start(&global).unwrap();
     let mut stdin = None;
     let mut child = SupervisedProcess::spawn_with_stdin(
         &env::current_dir().unwrap(),
