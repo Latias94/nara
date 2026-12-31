@@ -3,6 +3,7 @@ use std::{
     ops::{Add, Mul, Sub},
 };
 
+use nara_app::FixedBytes;
 use nara_ecs::Entity;
 use nara_reflect::SchemaValue;
 
@@ -135,6 +136,22 @@ impl AreaOverlaps {
         }
         std::mem::swap(&mut self.previous, &mut self.sampled);
         self.sampled.clear();
+    }
+
+    /// Encodes all active overlaps whose entities are tracked by `out` in canonical entity order.
+    pub fn encode_tracked(&self, out: &mut FixedBytes<'_>) {
+        let mut pairs: Vec<_> = self
+            .previous
+            .iter()
+            .copied()
+            .filter(|&(a, b)| out.order(a) != u64::MAX && out.order(b) != u64::MAX)
+            .collect();
+        pairs.sort_unstable_by_key(|&(a, b)| (out.order(a), out.order(b)));
+        out.len_prefix(pairs.len());
+        for (a, b) in pairs {
+            out.entity(a);
+            out.entity(b);
+        }
     }
 }
 

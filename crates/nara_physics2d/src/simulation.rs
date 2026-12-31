@@ -37,6 +37,8 @@ mod events;
 pub(crate) use events::RapierEvents;
 
 mod stepping;
+#[cfg(feature = "baryx")]
+pub(crate) use stepping::StepQueries;
 pub(crate) use stepping::{
     DisabledBodies, DropThroughs, registration_order, step_physics, write_back_dynamic_state,
 };
@@ -490,15 +492,6 @@ impl PhysicsWorld2d {
             WorldInner2d::Rapier(world) => world.error_entities(),
             #[cfg(feature = "baryx")]
             WorldInner2d::Baryx(world) => world.error_entities(),
-        }
-    }
-
-    pub(crate) fn has_body(&self, entity: Entity) -> bool {
-        match &self.inner {
-            #[cfg(feature = "rapier")]
-            WorldInner2d::Rapier(world) => world.has_body(entity),
-            #[cfg(feature = "baryx")]
-            WorldInner2d::Baryx(world) => world.has_body(entity),
         }
     }
 

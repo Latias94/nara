@@ -1,6 +1,7 @@
 use crate::ContactPair;
+use nara_app::FixedBytes;
 use nara_ecs::{Entity, Message};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Rank stateless hits and character supports without consulting allocation order.
 /// Treat signed zero as a tie and prefer the most upward-facing support.
@@ -195,6 +196,167 @@ impl<V: Copy> ContactLifecycle<V> {
     }
 }
 
+/// Deterministic multi-shape refcounted entity contact tracker.
+///
+/// Tracks which shape pairs keep each canonical `(entity_lo, entity_hi, is_sensor)` contact
+/// alive so compound colliders emit a single enter on `0 -> 1` and a single exit on `1 -> 0`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveShapePairs<S: Ord>(BTreeMap<(Entity, Entity, bool), BTreeSet<S>>);
+
+impl<S: Ord> Default for ActiveShapePairs<S> {
+    fn default() -> Self {
+        Self(BTreeMap::new())
+    }
+}
+
+impl<S: Ord> ActiveShapePairs<S> {
+    /// Records an active shape pair. Returns `true` when the entity pair transitions `0 -> 1`.
+    pub fn begin_pair(&mut self, a: Entity, b: Entity, is_sensor: bool, shape_pair: S) -> bool {
+        let (lo, hi) = canonical_entity_pair(a, b);
+        let set = self.0.entry((lo, hi, is_sensor)).or_default();
+        let was_empty = set.is_empty();
+        set.insert(shape_pair);
+        was_empty
+    }
+
+    /// Removes a shape pair. Returns `true` when the entity pair transitions `1 -> 0`.
+    pub fn end_pair(&mut self, a: Entity, b: Entity, is_sensor: bool, shape_pair: &S) -> bool {
+        let (lo, hi) = canonical_entity_pair(a, b);
+        let key = (lo, hi, is_sensor);
+        let Some(set) = self.0.get_mut(&key) else {
+            return false;
+        };
+        if !set.remove(shape_pair) {
+            return false;
+        }
+        if set.is_empty() {
+            self.0.remove(&key);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Replaces the entire active shape-pair set for one canonical entity pair.
+    pub fn replace_pairs(&mut self, a: Entity, b: Entity, is_sensor: bool, pairs: BTreeSet<S>) {
+        let (lo, hi) = canonical_entity_pair(a, b);
+        let key = (lo, hi, is_sensor);
+        if pairs.is_empty() {
+            self.0.remove(&key);
+        } else {
+            self.0.insert(key, pairs);
+        }
+    }
+
+    /// Removes every tracked pair involving `entity` (optionally filtered by sensor flag)
+    /// and returns the closed `(entity_lo, entity_hi, is_sensor)` keys in deterministic order.
+    pub fn remove_entity_pairs(
+        &mut self,
+        entity: Entity,
+        filter_sensor: Option<bool>,
+    ) -> Vec<(Entity, Entity, bool)> {
+        let keys: Vec<_> = self
+            .0
+            .keys()
+            .copied()
+            .filter(|&(a, b, sensor)| {
+                (a == entity || b == entity) && filter_sensor.is_none_or(|want| sensor == want)
+            })
+            .collect();
+        for key in &keys {
+            self.0.remove(key);
+        }
+        keys
+    }
+
+    #[must_use]
+    pub fn is_active(&self, a: Entity, b: Entity, is_sensor: bool) -> bool {
+        let (lo, hi) = canonical_entity_pair(a, b);
+        self.0.contains_key(&(lo, hi, is_sensor))
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&(Entity, Entity, bool), &BTreeSet<S>)> {
+        self.0.iter()
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    #[must_use]
+    pub fn map(&self) -> &BTreeMap<(Entity, Entity, bool), BTreeSet<S>> {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// Encodes queued contact transitions (filtered to tracked entities, stably sorted by pair order).
+pub fn encode_contact_transitions<V: Copy, const N: usize>(
+    transitions: &[(ContactPair<V>, bool)],
+    out: &mut FixedBytes<'_>,
+    to_array: impl Fn(V) -> [f32; N],
+) {
+    let mut tracked: Vec<_> = transitions
+        .iter()
+        .filter(|(pair, _)| out.order(pair.a) != u64::MAX && out.order(pair.b) != u64::MAX)
+        .collect();
+    tracked.sort_by_key(|(pair, _)| (out.order(pair.a), out.order(pair.b), pair.is_sensor));
+    out.len_prefix(tracked.len());
+    for (pair, started) in tracked {
+        out.entity(pair.a);
+        out.entity(pair.b);
+        out.flag(*started);
+        out.flag(pair.is_sensor);
+        out.floats(to_array(pair.point));
+        out.floats(to_array(pair.normal));
+        out.f32(pair.penetration);
+    }
+}
+
+/// Encodes active entity-level contacts (filtered to tracked entities, normalized in entity order).
+pub fn encode_active_contacts<V: Copy, const N: usize>(
+    contacts: &ContactLifecycle<V>,
+    out: &mut FixedBytes<'_>,
+    to_array: impl Fn(V) -> [f32; N],
+) {
+    let mut active: Vec<_> = contacts
+        .values()
+        .filter_map(|pair| {
+            let oa = out.order(pair.a);
+            let ob = out.order(pair.b);
+            if oa == u64::MAX || ob == u64::MAX {
+                return None;
+            }
+            let (lo, hi, sign) = if oa <= ob {
+                (oa, ob, 1.0_f32)
+            } else {
+                (ob, oa, -1.0_f32)
+            };
+            Some(((lo, hi, pair.is_sensor), *pair, sign))
+        })
+        .collect();
+    active.sort_unstable_by_key(|(key, ..)| *key);
+    out.len_prefix(active.len());
+    for ((lo, hi, is_sensor), pair, sign) in active {
+        out.u64(lo);
+        out.u64(hi);
+        out.flag(is_sensor);
+        out.floats(to_array(pair.point));
+        let normal = to_array(pair.normal).map(|c| c * sign);
+        out.floats(normal);
+        out.f32(pair.penetration);
+    }
+}
+
 #[test]
 fn repeated_starts_keep_entry_geometry_and_reversed_exits_are_idempotent() {
     let mut world = nara_ecs::World::new();
@@ -294,4 +456,86 @@ fn force_order_survives_appended_reversed_callbacks() {
         assert_eq!(force.total_force, -(i as f32 + 1.));
         assert_eq!(normal, force.total_force);
     }
+}
+
+#[test]
+fn active_shape_pairs_refcounts_compound_transitions_and_closes_deterministically() {
+    let mut world = nara_ecs::World::new();
+    let mut ids: [Entity; 3] = std::array::from_fn(|_| world.spawn_empty().id());
+    ids.sort_unstable();
+    let [a, b, c] = ids;
+    let mut tracker = ActiveShapePairs::<(u32, u32)>::default();
+    assert!(tracker.begin_pair(b, a, false, (1, 2)));
+    assert!(!tracker.begin_pair(a, b, false, (1, 3)));
+    assert!(tracker.begin_pair(a, b, true, (1, 2)));
+    assert!(tracker.begin_pair(a, c, false, (2, 4)));
+    assert!(!tracker.end_pair(a, b, false, &(1, 2)));
+    assert!(tracker.is_active(b, a, false));
+    assert!(tracker.end_pair(b, a, false, &(1, 3)));
+    assert!(!tracker.is_active(a, b, false));
+    assert!(tracker.is_active(a, b, true));
+
+    let closed_solids = tracker.remove_entity_pairs(a, Some(false));
+    assert_eq!(closed_solids, vec![(a, c, false)]);
+    assert!(tracker.is_active(a, b, true));
+    let closed_rest = tracker.remove_entity_pairs(a, None);
+    assert_eq!(closed_rest, vec![(a, b, true)]);
+    assert!(tracker.is_empty());
+}
+
+#[test]
+fn canonical_contact_encoders_filter_untracked_and_normalize_direction() {
+    let mut world = nara_ecs::World::new();
+    let a = world.spawn_empty().id();
+    let b = world.spawn_empty().id();
+    let untracked = world.spawn_empty().id();
+    let ordinal = |e: Entity| {
+        if e == a {
+            Some(0)
+        } else if e == b {
+            Some(1)
+        } else {
+            None
+        }
+    };
+    let mut lifecycle_ab = ContactLifecycle::default();
+    lifecycle_ab.transition(
+        ContactPair {
+            a,
+            b,
+            point: [1.0_f32, 2.0],
+            normal: [0.0_f32, 1.0],
+            penetration: 0.25,
+            is_sensor: false,
+        },
+        true,
+    );
+    lifecycle_ab.transition(
+        ContactPair {
+            a,
+            b: untracked,
+            point: [0.0, 0.0],
+            normal: [1.0, 0.0],
+            penetration: 0.1,
+            is_sensor: false,
+        },
+        true,
+    );
+    let mut lifecycle_ba = ContactLifecycle::default();
+    lifecycle_ba.transition(
+        ContactPair {
+            a: b,
+            b: a,
+            point: [1.0_f32, 2.0],
+            normal: [0.0_f32, -1.0],
+            penetration: 0.25,
+            is_sensor: false,
+        },
+        true,
+    );
+    let mut bytes_ab = FixedBytes::new(&ordinal);
+    encode_active_contacts(&lifecycle_ab, &mut bytes_ab, |v| v);
+    let mut bytes_ba = FixedBytes::new(&ordinal);
+    encode_active_contacts(&lifecycle_ba, &mut bytes_ba, |v| v);
+    assert_eq!(bytes_ab.finish(), bytes_ba.finish());
 }

@@ -337,13 +337,7 @@ impl BodyEdits<'_, '_> {
         // A rejected native transaction leaves unchanged ECS inputs pending for retry.
         #[cfg(feature = "baryx")]
         match &physics.inner {
-            crate::backend::WorldInner3d::Baryx(world) => dirty.extend(
-                world
-                    .errors
-                    .keys()
-                    .filter(|entity| world.bodies.contains_key(*entity))
-                    .copied(),
-            ),
+            crate::backend::WorldInner3d::Baryx(world) => dirty.extend(world.retry_entities()),
             #[cfg(feature = "rapier")]
             crate::backend::WorldInner3d::Rapier(_) => {}
         }
