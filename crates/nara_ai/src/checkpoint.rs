@@ -302,24 +302,7 @@ impl AiRuntime {
             else {
                 return Ok(());
             };
-            let result = (|| -> Result<(), AiError> {
-                #[cfg(feature = "spatial")]
-                if let Some(f) = &mut slot.fields {
-                    let s = self.spatial.as_mut().ok_or(AiError::InvalidSnapshot)?;
-                    s.grid.recycle(&mut f.grid)?;
-                    s.flow.recycle(&mut f.flow)?;
-                }
-                #[cfg(feature = "crowd")]
-                if let Some(snapshot) = &mut slot.crowd {
-                    self.crowd
-                        .as_mut()
-                        .ok_or(AiError::InvalidSnapshot)?
-                        .world
-                        .recycle(snapshot)?;
-                }
-                slot.core.mark_recycled();
-                Ok(())
-            })();
+            let result = self.recycle_slot(&mut slot);
             if let Err(error) = result {
                 self.pool
                     .returns
@@ -331,6 +314,25 @@ impl AiRuntime {
             slot.host.deferred = Deferred::default();
             self.pool.free.push(slot);
         }
+    }
+
+    fn recycle_slot(&mut self, slot: &mut Slot) -> Result<(), AiError> {
+        #[cfg(feature = "spatial")]
+        if let Some(f) = &mut slot.fields {
+            let s = self.spatial.as_mut().ok_or(AiError::InvalidSnapshot)?;
+            s.grid.recycle(&mut f.grid)?;
+            s.flow.recycle(&mut f.flow)?;
+        }
+        #[cfg(feature = "crowd")]
+        if let Some(snapshot) = &mut slot.crowd {
+            self.crowd
+                .as_mut()
+                .ok_or(AiError::InvalidSnapshot)?
+                .world
+                .recycle(snapshot)?;
+        }
+        slot.core.mark_recycled();
+        Ok(())
     }
 
     pub fn checkpoint(&self) -> Result<Arc<AiSnapshotLease>, AiError> {
