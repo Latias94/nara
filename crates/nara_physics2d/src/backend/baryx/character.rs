@@ -24,7 +24,7 @@ pub(super) struct CharacterSweepCtx2d<'a> {
     pub(super) shape: &'a BaryxShape2d,
     config: PlatformerConfig,
     pub(super) up: Vec2,
-    pub(super) qf: QueryFilter2d,
+    pub(super) qf: QueryFilter2d<'a>,
     pub(super) filter: SweepFilter,
     pub(super) pass: Option<&'a OneWayPassThrough2d>,
     pub(super) exclude_body: Option<BodyId>,
@@ -115,9 +115,10 @@ impl BaryxWorld2d {
         let bx_shape = self.to_world_baryx_shape(&BaryxShape2d::from_collider(shape)?);
         let tf = self.to_world_tf(origin)?;
         let travel_m = travel * self.inv_ppm();
+        let mut excluded = [BodyId::default(); 4];
         let qf = QueryFilter2d {
             sensor_mode: SensorMode::Exclude,
-            ..self.query_filter(filter.query)
+            ..self.query_filter(filter.query, &mut excluded)
         };
         let dist = travel_m.length();
         if dist <= 0.0 {
@@ -268,9 +269,10 @@ impl BaryxWorld2d {
         let margin = config.margin;
 
         let seconds = delta.as_secs_f32();
+        let mut excluded = [BodyId::default(); 4];
         let qf = QueryFilter2d {
             sensor_mode: SensorMode::Exclude,
-            ..self.query_filter(filter.query)
+            ..self.query_filter(filter.query, &mut excluded)
         };
 
         let ctx = CharacterSweepCtx2d {
@@ -652,7 +654,10 @@ impl BaryxWorld2d {
                     .world_mut()
                     .set_body_transform(entry.body_id, tf)
             );
-            self.storage.world_mut().sync_queries();
+            self.storage
+                .world_mut()
+                .sync_queries()
+                .map_err(|_| PhysicsError2d::InvalidPose)?;
         }
         Ok(())
     }

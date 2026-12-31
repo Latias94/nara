@@ -46,11 +46,7 @@ fn canonical(
 }
 
 // Reframe a native snapshot after changing only the cache field under test.
-fn edit_constraints(
-    bytes: &[u8],
-    edit: impl FnOnce(&mut Vec<u8>),
-    durations: Option<&[u8]>,
-) -> Vec<u8> {
+fn edit_constraints(bytes: &[u8], edit: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
     use baryx_2d::foundation::binary::{
         BinaryLimits, BinaryReader, WorldKind, append_section, decode_frame, encode_frame,
     };
@@ -67,12 +63,7 @@ fn edit_constraints(
         if tag == u32::from_le_bytes(*b"CNST") {
             edit.take().unwrap()(&mut data);
         }
-        if tag != u32::from_le_bytes(*b"HST2") || durations.is_none() {
-            append_section(&mut payload, tag, version, &data).unwrap();
-        }
-    }
-    if let Some(h) = durations {
-        append_section(&mut payload, u32::from_le_bytes(*b"HST2"), 1, h).unwrap();
+        append_section(&mut payload, tag, version, &data).unwrap();
     }
     let mut result = Vec::new();
     encode_frame(
@@ -131,21 +122,16 @@ fn canonical_digest_includes_second_joint_and_spring_trailer() {
     let capped = digest(b);
     assert_ne!(spring, capped);
     let raw = b.encode_binary_state().unwrap();
-    let mut h = vec![0; 16];
-    h.extend(1u64.to_le_bytes());
-    h.extend(jid.index.to_le_bytes());
-    h.extend(0.003f32.to_le_bytes());
-    let changed = edit_constraints(&raw, |_| {}, Some(&h));
+    let changed = edit_constraints(&raw, |data| {
+        let offset = 8 + (64 + 38) + (55 + 38);
+        data[offset..offset + 4].copy_from_slice(&0.003f32.to_le_bytes());
+    });
     assert_ne!(capped, canonical(b, &entities, &changed).unwrap());
     // A capped revolute joint has an extra 17 bytes before its spring impulse.
-    let changed = edit_constraints(
-        &raw,
-        |data| {
-            let offset = 8 + 2 * (60 + 38) + 17 - 4;
-            data[offset..offset + 4].copy_from_slice(&0.125f32.to_le_bytes());
-        },
-        None,
-    );
+    let changed = edit_constraints(&raw, |data| {
+        let offset = 8 + 2 * (64 + 38) + 17 - 4;
+        data[offset..offset + 4].copy_from_slice(&0.125f32.to_le_bytes());
+    });
     assert_ne!(capped, canonical(b, &entities, &changed).unwrap());
 }
 
@@ -178,35 +164,32 @@ fn canonical_digest_includes_active_sleeping_durations_and_one_way_latches() {
         let raw = b.encode_binary_state().unwrap();
         let encode = |bytes: &[u8]| canonical(b, &[floor, ball], bytes).unwrap();
         let before = encode(&raw);
-        let mut h = Vec::new();
-        for group in 0..3 {
-            if group == usize::from(step == 179) {
-                h.extend(1u64.to_le_bytes());
-                h.extend(0u32.to_le_bytes());
-                h.extend(0.003f32.to_le_bytes());
-            } else {
-                h.extend(0u64.to_le_bytes());
-            }
-        }
-        let changed = edit_constraints(&raw, |_| {}, Some(&h));
+        let changed = edit_constraints(&raw, |data| {
+            let at = 8 + 8 * usize::from(step == 179);
+            assert_eq!(&data[at..at + 8], &1u64.to_le_bytes());
+            let duration = at + 8 + 160;
+            data[duration..duration + 4].copy_from_slice(&0.003f32.to_le_bytes());
+        });
         assert_ne!(before, encode(&changed));
         let mut ids: Vec<_> = b.state.shape_entities.keys().map(|s| s.raw()).collect();
         ids.sort_unstable();
-        let latched = edit_constraints(
-            &raw,
-            |data| {
-                // Zero joints, one active or sleeping contact, then the latch count.
-                let at = 8 + 8 + 160 + 8;
-                assert_eq!(&data[at..at + 8], &[0; 8]);
-                data[at] = 1;
-                let mut latch = Vec::from(ids[0].to_le_bytes());
-                latch.extend(ids[1].to_le_bytes());
-                latch.extend(1u32.to_le_bytes());
-                data.splice(at + 8..at + 8, latch);
-            },
-            None,
-        );
+        let latched = edit_constraints(&raw, |data| {
+            // Zero joints, one active or sleeping contact, then the latch count.
+            let at = 8 + 8 + 164 + 8;
+            assert_eq!(&data[at..at + 8], &[0; 8]);
+            data[at] = 1;
+            let mut latch = Vec::from(ids[0].to_le_bytes());
+            latch.extend(ids[1].to_le_bytes());
+            latch.extend(1u32.to_le_bytes());
+            data.splice(at + 8..at + 8, latch);
+        });
         assert_ne!(before, encode(&latched));
+        let wide = edit_constraints(&latched, |data| {
+            data.extend(b"EXT2");
+            data.extend(0u64.to_le_bytes()); // no pending sleep transitions
+            data.extend(1u32.to_le_bytes()); // upper half of the latch
+        });
+        assert_ne!(encode(&latched), encode(&wide));
     }
 }
 
@@ -215,9 +198,9 @@ fn malformed_native_state_fails_the_canonical_digest() {
     let b = BaryxWorld2d::new();
     let raw = b.encode_binary_state().unwrap();
     for bad in [
-        edit_constraints(&raw, |d| d.push(0), None),
-        edit_constraints(&raw, |d| d[..8].fill(255), None),
-        edit_constraints(&raw, |_| {}, Some(&[0; 24])),
+        edit_constraints(&raw, |d| d.push(0)),
+        edit_constraints(&raw, |d| d[..8].fill(255)),
+        edit_constraints(&raw, |d| d.extend_from_slice(b"EXT2\0\0\0\0\0\0\0\0")),
     ] {
         assert!(matches!(
             canonical(&b, &[], &bad),

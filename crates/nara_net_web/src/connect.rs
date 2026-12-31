@@ -22,8 +22,8 @@ impl<const WS: bool> Visible for BrowserDriver<WS> {
         self.take_foreground_resync_needed()
     }
 }
-type Factory = Box<dyn FnMut(usize) -> Result<Box<dyn TransportDriver>, DisconnectReason>>;
-pub type BrowserEndpoint = FramedEndpoint<FallbackTransportDriver<Factory>>;
+type Factory = Box<dyn FnMut(usize) -> Result<Box<dyn ClientTransport>, DisconnectReason>>;
+pub type BrowserEndpoint = FramedEndpoint<ClientAsDriver<FallbackTransportDriver<Factory>>>;
 
 /// Dial lazily on first poll. Only Reelback chooses the next candidate and
 /// maps its private session into the outer generation used by NBK1.
@@ -72,8 +72,11 @@ pub fn connect(
             )
             .map(|driver| attempts.bind(driver)),
         }
-        .map_err(|_| DisconnectReason::TransportFault(500))
+        .map_err(|_| DisconnectReason::TransportFault(TransportFaultKind::ConnectFailed))
     });
     let fallback = FallbackTransportDriver::new(candidates, config.reconnect, dial)?;
-    Ok((FramedEndpoint::wrap(fallback, config.limits), page))
+    Ok((
+        FramedEndpoint::wrap(ClientAsDriver::new(fallback), config.limits),
+        page,
+    ))
 }

@@ -229,7 +229,7 @@ impl BaryxWorld2d {
         area_events: &mut Vec<PhysicsAreaEvent2d>,
     ) -> Vec<(Entity, PhysicsArea2d)> {
         // Ensure query BVH is synced before areas & drop-throughs.
-        self.storage.world_mut().sync_queries();
+        checked_native!(self, self.storage.world_mut().sync_queries().map(|_| ()));
 
         // Apply physics areas and sync substep-equivalent damping/gravity only when changed
         // (avoids calling `set_body_damping` every tick, which would reset Baryx sleep timers).
@@ -411,14 +411,13 @@ impl BaryxWorld2d {
                     let _ = if use_hooks {
                         w.step_with_hooks(dt, &InlineScheduler, &hooks)
                     } else {
-                        w.step_default(dt)
+                        w.step(dt)
                     };
                 }
                 #[cfg(feature = "reelback")]
                 BaryxStorage::Networked(h) => {
-                    use reelback_core::{BeforeFrame, RollbackBackend};
                     h.driver_mut().hooks = use_hooks.then(|| std::mem::take(&mut hooks));
-                    let result = h.step(BeforeFrame(h.world().step_index()), &[]);
+                    let result = network::step_host(h);
                     if let Some(used) = h.driver_mut().hooks.take() {
                         hooks = used;
                     }
@@ -429,7 +428,7 @@ impl BaryxWorld2d {
             }
         }
         self.scratch.hooks = hooks;
-        self.storage.world_mut().sync_queries();
+        checked_native!(self, self.storage.world_mut().sync_queries().map(|_| ()));
     }
 
     fn post_step_reconcile(
@@ -602,7 +601,7 @@ impl BaryxWorld2d {
             }
         }
         if !self.state.bodies.is_empty() {
-            self.storage.world_mut().sync_queries();
+            checked_native!(self, self.storage.world_mut().sync_queries().map(|_| ()));
         }
 
         if !active_areas.is_empty() {
@@ -618,6 +617,13 @@ impl BaryxWorld2d {
         warnings: &mut RejectionWarnings,
         messages: &mut PhysicsMessages2d<'_>,
     ) {
+        #[cfg(feature = "reelback")]
+        if self.failure.is_some() {
+            return;
+        }
+        let ignored = std::mem::take(&mut self.scratch.hooks.explicit_ignored);
+        self.refresh_contacts(None, &ignored);
+        self.scratch.hooks.explicit_ignored = ignored;
         // No more fallible native writes before ECS publication.
         #[cfg(feature = "reelback")]
         if self.failure.is_some() {

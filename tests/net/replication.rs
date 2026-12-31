@@ -7,9 +7,9 @@ use nara::{
             encode_sim_f32,
         },
         reelback_core::{
-            ClientRoom, ClientRoomEvent, CompletedTick, EntityKey, InMemoryServerDriver,
-            NoopTelemetrySink, PriorityCandidate, ScopedEntityPhase, SequentialAuthHook,
-            ServerRoom, Timestamp, TransportDriver,
+            ClientRoom, ClientRoomEvent, ClientTransport, CompletedTick, EntityKey,
+            InMemoryServerDriver, NoopTelemetrySink, PriorityCandidate, ScopedEntityPhase,
+            SequentialAuthHook, ServerRoom, SingleSessionClient, Timestamp, TransportDriver,
         },
         schema::{FieldChange, NetProjectionRegistry, ShadowUpdate},
     },
@@ -19,7 +19,7 @@ use nara::{
 #[cfg_attr(feature = "net-ecs", derive(nara::ecs::Component))]
 struct Pose(Vec2);
 
-fn memory_pair() -> (InMemoryServerDriver, impl TransportDriver) {
+fn memory_pair() -> (InMemoryServerDriver, impl ClientTransport) {
     let server = InMemoryServerDriver::new(Default::default(), SequentialAuthHook::default());
     let client = server.connect_local_client(vec![]);
     (server, client)
@@ -32,7 +32,7 @@ fn virtual_clock() -> impl Iterator<Item = Timestamp> {
 // Wait for both the reliable spawn ACK and the state baseline ACK before reading the projection.
 fn exchange(
     server: &mut ServerRoom,
-    driver: impl TransportDriver,
+    driver: impl ClientTransport,
     key: EntityKey,
     component: ComponentId,
     clock: impl Iterator<Item = Timestamp>,
@@ -67,11 +67,12 @@ fn exchange(
                 ClientRoomEvent::InGameConfirmed => confirmed = true,
                 ClientRoomEvent::EntitySpawned {
                     entity,
-                    spawn_gen,
+                    stamp,
                     view,
+                    ..
                 } => {
                     assert_eq!((entity, view), (key, ViewMask::ALL));
-                    assert_eq!(spawned.replace(spawn_gen), None);
+                    assert_eq!(spawned.replace(stamp.spawn_gen), None);
                 }
                 ClientRoomEvent::Disconnected { reason } => {
                     panic!("disconnected during replication: {reason:?}")
@@ -109,7 +110,7 @@ fn exchange(
 
 fn verify_pose(
     server_driver: impl TransportDriver + 'static,
-    client: impl TransportDriver,
+    client: impl ClientTransport,
     clock: impl Iterator<Item = Timestamp>,
 ) {
     static FIELDS: [FieldDesc; 2] = [
@@ -124,7 +125,7 @@ fn verify_pose(
         )
         .unwrap();
     let mut server = ServerRoom::new(registry.table().clone(), Default::default());
-    server.add_driver(Box::new(server_driver));
+    server.mount_driver(server_driver);
     let key = EntityKey::try_from_raw(7, 1).unwrap();
     let expected = Vec2::new(-2.0, 4.0);
     let words = expected.to_array().map(|v| encode_sim_f32(v).unwrap());
@@ -168,23 +169,28 @@ fn simnet_replication_uses_only_the_facade() {
     let network = SimNetwork::new(112);
     let server = network.create_endpoint();
     let client = network.create_endpoint();
-    network
+    let (_, id) = network
         .try_connect_pair(&server, &client, LinkProfile::lan(), LinkProfile::lan())
         .unwrap();
-    verify_pose(server, client, virtual_clock());
+    verify_pose(
+        server,
+        SingleSessionClient::new(client, id),
+        virtual_clock(),
+    );
 }
 
 #[cfg(all(feature = "net-udp", not(target_family = "wasm")))]
 #[test]
 fn authenticated_udp_replication_uses_only_the_facade() {
     use nara::net::{
-        drivers::{NaraUdpClient, NaraUdpServer, UdpPsk},
+        drivers::{NaraUdpClient, NaraUdpServer, UdpPsk, UdpServerKeypair},
         reelback_core::PeerId,
     };
     use std::time::{Duration, Instant};
     let psk = || UdpPsk::new([42; 32]);
     let server = NaraUdpServer::bind(
         (std::net::Ipv4Addr::LOCALHOST, 0),
+        UdpServerKeypair::generate().unwrap(),
         psk(),
         |ticket: &[u8]| {
             if ticket == b"pose" {
@@ -200,6 +206,7 @@ fn authenticated_udp_replication_uses_only_the_facade() {
     .unwrap();
     let client = NaraUdpClient::connect(
         server.local_addr().unwrap(),
+        server.public_key(),
         psk(),
         b"pose".to_vec(),
         Default::default(),
@@ -214,7 +221,8 @@ fn authenticated_udp_replication_uses_only_the_facade() {
         (elapsed < Duration::from_secs(5))
             .then(|| Timestamp::from_micros(elapsed.as_micros() as u64))
     });
-    verify_pose(server, client, clock);
+    let id = client.session_id();
+    verify_pose(server, SingleSessionClient::new(client, id), clock);
 }
 
 #[cfg(feature = "net-ecs")]
@@ -253,7 +261,7 @@ fn ecs_replication_uses_only_the_facade() {
     let projections = Arc::new(projections);
     let (driver, client) = memory_pair();
     let mut server = ServerRoom::new(projections.table().clone(), Default::default());
-    server.add_driver(Box::new(driver));
+    server.mount_driver(driver);
     let mut source = ProjectionSource::default();
     let key = EntityKey::try_from_raw(7, 1).unwrap();
     let mut host = World::new();

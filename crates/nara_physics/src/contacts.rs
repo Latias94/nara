@@ -269,10 +269,15 @@ impl<S: Ord> ActiveShapePairs<S> {
         keys
     }
 
+    /// Returns the active subshape pairs regardless of the caller's entity order.
+    pub fn pairs(&self, a: Entity, b: Entity, is_sensor: bool) -> Option<&BTreeSet<S>> {
+        let (lo, hi) = canonical_entity_pair(a, b);
+        self.0.get(&(lo, hi, is_sensor))
+    }
+
     #[must_use]
     pub fn is_active(&self, a: Entity, b: Entity, is_sensor: bool) -> bool {
-        let (lo, hi) = canonical_entity_pair(a, b);
-        self.0.contains_key(&(lo, hi, is_sensor))
+        self.pairs(a, b, is_sensor).is_some()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&(Entity, Entity, bool), &BTreeSet<S>)> {
@@ -471,6 +476,8 @@ fn active_shape_pairs_refcounts_compound_transitions_and_closes_deterministicall
     assert!(tracker.begin_pair(a, c, false, (2, 4)));
     assert!(!tracker.end_pair(a, b, false, &(1, 2)));
     assert!(tracker.is_active(b, a, false));
+    assert_eq!(tracker.pairs(b, a, false), Some(&BTreeSet::from([(1, 3)])));
+    assert_eq!(tracker.pairs(a, b, true), Some(&BTreeSet::from([(1, 2)])));
     assert!(tracker.end_pair(b, a, false, &(1, 3)));
     assert!(!tracker.is_active(a, b, false));
     assert!(tracker.is_active(a, b, true));

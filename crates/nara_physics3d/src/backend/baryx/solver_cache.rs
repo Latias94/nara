@@ -35,6 +35,7 @@ pub(super) struct NativeContactPair {
 #[derive(Default)]
 pub(super) struct NativeSolverCaches {
     pub(super) body_sleep: HashMap<BodyId, f32>,
+    pub(super) sleep_drift: HashMap<BodyId, [f32; 9]>,
     pub(super) joint_caches: HashMap<JointId, NativeJointCache>,
     pub(super) contact_warms: Vec<NativeContactPair>,
 }
@@ -64,7 +65,7 @@ pub(super) fn stat_pools(r: &mut BinaryReader<'_>) -> Option<[usize; 4]> {
     r.u32().ok()?;
     Some([skip_pool(r)?, skip_pool(r)?, skip_pool(r)?, skip_pool(r)?])
 }
-pub(super) fn stat_reader(bytes: &[u8]) -> Option<BinaryReader<'_>> {
+pub(super) fn stat_reader(bytes: &[u8]) -> Option<(BinaryReader<'_>, BinaryReader<'_>)> {
     let frame = decode_frame(
         bytes,
         WorldKind::World3d,
@@ -76,38 +77,47 @@ pub(super) fn stat_reader(bytes: &[u8]) -> Option<BinaryReader<'_>> {
     .ok()?;
     let mut r = BinaryReader::new(frame.payload);
     let mut stat = None;
-    for (tag, version) in [
-        (b"META", 1),
-        (b"STAT", 2),
-        (b"SHAP", 1),
-        (b"OUTP", 1),
-        (b"EEXT", 1),
+    let mut drift = BinaryReader::new(&[]);
+    for tag in [
+        b"META", b"STAT", b"SHAP", b"OUTP", b"SOL3", b"SLP3", b"MATL",
     ] {
-        if r.bytes(4).ok()? != tag || r.u16().ok()? != version || r.u16().ok()? != 0 {
+        let optional = matches!(tag, b"SOL3" | b"SLP3" | b"MATL");
+        if optional && !frame.payload[r.position()..].starts_with(tag) {
+            continue;
+        }
+        if r.bytes(4).ok()? != tag || r.u16().ok()? != 1 || r.u16().ok()? != 0 {
             return None;
         }
         let len = read_len(&mut r)?;
         let section = r.bytes(len).ok()?;
+        if optional && section.is_empty() {
+            return None;
+        }
         if tag == b"STAT" {
             stat = Some(BinaryReader::new(section));
+        } else if tag == b"SLP3" {
+            drift = BinaryReader::new(section);
         }
     }
     if r.remaining() != 0 {
         return None;
     }
-    stat
+    Some((stat?, drift))
 }
 pub(super) fn solver_caches(
     bytes: &[u8],
 ) -> Result<NativeSolverCaches, nara_app::FixedDigestError> {
     stat_reader(bytes)
-        .and_then(|mut r| parse_baryx_stat_v2_caches(&mut r))
+        .and_then(|(mut r, drift)| parse_baryx_stat_v1_caches(&mut r, drift))
         .ok_or_else(|| {
-            nara_app::FixedDigestError::Encoding("malformed Baryx 3D STAT v2 solver cache".into())
+            nara_app::FixedDigestError::Encoding("malformed Baryx 3D STAT v1 solver cache".into())
         })
 }
 
-pub(super) fn parse_baryx_stat_v2_caches(r: &mut BinaryReader<'_>) -> Option<NativeSolverCaches> {
+fn parse_baryx_stat_v1_caches(
+    r: &mut BinaryReader<'_>,
+    mut drift: BinaryReader<'_>,
+) -> Option<NativeSolverCaches> {
     fn read_f32_3(r: &mut BinaryReader<'_>) -> Option<[f32; 3]> {
         Some([
             r.finite_f32().ok()?,
@@ -115,7 +125,6 @@ pub(super) fn parse_baryx_stat_v2_caches(r: &mut BinaryReader<'_>) -> Option<Nat
             r.finite_f32().ok()?,
         ])
     }
-
     fn skip_inline_shape(r: &mut BinaryReader<'_>) -> Option<()> {
         match r.u32().ok()? {
             0 => r.bytes(16).ok()?,  // Sphere: vec3 + f32
@@ -130,11 +139,10 @@ pub(super) fn parse_baryx_stat_v2_caches(r: &mut BinaryReader<'_>) -> Option<Nat
         };
         Some(())
     }
-
     fn read_body_sim(
         r: &mut BinaryReader<'_>,
         body_sleep: &mut HashMap<BodyId, f32>,
-    ) -> Option<()> {
+    ) -> Option<BodyId> {
         let id_raw = r.u64().ok()?;
         let id = BodyId::from_raw((id_raw >> 32) as u32, id_raw as u32);
         // pos(24) + rot(16) + center(12) + inv_mass(4) + inertia(24) = 80
@@ -156,9 +164,8 @@ pub(super) fn parse_baryx_stat_v2_caches(r: &mut BinaryReader<'_>) -> Option<Nat
         if body_sleep.insert(id, sleep).is_some() {
             return None;
         }
-        Some(())
+        Some(id)
     }
-
     fn read_link(
         r: &mut BinaryReader<'_>,
         joint_caches: &mut HashMap<JointId, NativeJointCache>,
@@ -255,7 +262,6 @@ pub(super) fn parse_baryx_stat_v2_caches(r: &mut BinaryReader<'_>) -> Option<Nat
         }
         Some(())
     }
-
     fn read_contacts(
         r: &mut BinaryReader<'_>,
         contact_warms: &mut Vec<NativeContactPair>,
@@ -332,14 +338,20 @@ pub(super) fn parse_baryx_stat_v2_caches(r: &mut BinaryReader<'_>) -> Option<Nat
     if ns != shape_slots || ns > r.remaining() / 19 {
         return None;
     }
+    let mut live_shapes = 0;
     for _ in 0..ns {
         r.bytes(16).ok()?; // id + owner
         if read_flag(r)? {
             r.bytes(8).ok()?;
         }
         if read_flag(r)? {
-            // local_transform(28) + 6*f32(24) + combine rules(2) + filter(8) + flags(2) + user data(8)
-            r.bytes(72).ok()?;
+            live_shapes += 1;
+            // Local transform, material coefficients, combine rules, filter and sensor.
+            r.bytes(63).ok()?;
+            if r.u8().ok()? & 0x80 != 0 {
+                r.u16().ok()?;
+            } // fallback material
+            r.u64().ok()?; // user data
             if r.u32().ok()? == u32::MAX {
                 skip_inline_shape(r)?;
             }
@@ -363,10 +375,32 @@ pub(super) fn parse_baryx_stat_v2_caches(r: &mut BinaryReader<'_>) -> Option<Nat
     }
     // awake_set
     let awake_n = usize::try_from(r.u64().ok()?).ok()?;
-    for _ in 0..awake_n {
+    // SLP3 indexes the dense awake set. Canonicalize those indices by body identity.
+    let mut sleep_drift = HashMap::new();
+    let mut next = if drift.remaining() != 0 {
+        Some(read_len(&mut drift)?)
+    } else {
+        None
+    };
+    for index in 0..awake_n {
         let _idx = r.u32().ok()?;
-        read_body_sim(r, &mut body_sleep)?;
+        let id = read_body_sim(r, &mut body_sleep)?;
+        if next == Some(index) {
+            let mut values = [0.; 9];
+            for value in &mut values {
+                *value = drift.finite_f32().ok()?;
+            }
+            sleep_drift.insert(id, values);
+            next = if drift.remaining() != 0 {
+                Some(read_len(&mut drift)?)
+            } else {
+                None
+            };
+        }
         r.bytes(24).ok()?; // lin_vel + ang_vel
+    }
+    if next.is_some() {
+        return None;
     }
     // sleeping_directory
     let dir_n = usize::try_from(r.u64().ok()?).ok()?;
@@ -436,14 +470,21 @@ pub(super) fn parse_baryx_stat_v2_caches(r: &mut BinaryReader<'_>) -> Option<Nat
     if read_len(r)? != 0 {
         return None;
     }
-    if r.remaining() != 0 && (r.bytes(4).ok()? != b"MATL" || skip_records(r, 28)? == 0) {
-        return None;
+    if read_flag(r)? {
+        let mut seen = vec![false; live_shapes];
+        for _ in 0..live_shapes {
+            let rank = (r.u32().ok()? as usize).checked_sub(1)?;
+            if std::mem::replace(seen.get_mut(rank)?, true) {
+                return None;
+            }
+        }
     }
     if r.remaining() != 0 {
         return None;
     }
     Some(NativeSolverCaches {
         body_sleep,
+        sleep_drift,
         joint_caches,
         contact_warms,
     })

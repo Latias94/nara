@@ -246,29 +246,28 @@ impl BaryxWorld2d {
                     entry.cached_local_com = Vec2::ZERO;
                     entry.cached_inertia = 0.0;
                 } else if let Some(col) = entry.collider.as_mut() {
-                    if col.sensor != input.sensor || col.groups != groups {
+                    if col.sensor != input.sensor {
                         for mounted in &col.shapes {
-                            let mut desc = world
-                                .shape(mounted.id)
-                                .ok_or(PhysicsError2d::InvalidCollider)?;
-                            desc.is_sensor = input.sensor;
-                            desc.filter = to_bx_filter(groups);
-                            desc.friction = material.friction;
-                            desc.restitution = material.restitution;
                             world
-                                .replace_shape(mounted.id, desc)
+                                .set_shape_sensor(mounted.id, input.sensor)
                                 .map_err(|_| PhysicsError2d::InvalidCollider)?;
                         }
-                        // `replace_shape` recomputes native body mass on dynamic bodies, wiping custom overrides.
                         mass_changed = true;
-                    } else if col.material != material {
+                    }
+                    if col.groups != groups {
+                        for mounted in &col.shapes {
+                            world
+                                .set_shape_filter(mounted.id, to_bx_filter(groups))
+                                .map_err(|_| PhysicsError2d::InvalidCollider)?;
+                        }
+                    }
+                    if col.material != material {
                         for mounted in &col.shapes {
                             world
                                 .set_shape_material(
                                     mounted.id,
                                     material.friction,
                                     material.restitution,
-                                    0.0,
                                     0.0,
                                 )
                                 .map_err(|_| PhysicsError2d::InvalidMaterial)?;

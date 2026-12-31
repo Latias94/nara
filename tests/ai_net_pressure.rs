@@ -150,7 +150,8 @@ fn direct() -> (SyncLog, Vec<SettledHostEffect>) {
     let mut expected = vec![];
     let mut samples = vec![];
     for f in 0..TICKS {
-        sim.step(BeforeFrame(origin.0 + f), &script(f)).unwrap();
+        sim.step_standalone(BeforeFrame(origin.0 + f), &script(f))
+            .unwrap();
         samples.push((CompletedTick(origin.0 + f), sim.state_digest().unwrap()));
         let rt = world(&sim).resource::<AiRuntime>();
         assert!(rt.effects().is_empty());
@@ -240,7 +241,8 @@ fn ai_crowd_input_diverges_at_tick_137() {
                 .unwrap();
         }
         for (j, p) in peers.iter_mut().enumerate() {
-            p.step(BeforeFrame(i), &script(relative)).unwrap();
+            p.step_standalone(BeforeFrame(i), &script(relative))
+                .unwrap();
             let d = p.state_digest().unwrap();
             let t = CompletedTick(i);
             logs[j].samples.push((t, d));
@@ -285,7 +287,8 @@ fn different_confirmation_delays_preserve_every_ai_digest() {
     let origin = peers[0].1.tick().unwrap().0;
     for frame in 0..TICKS {
         for (delay, sim, c, queue, out) in &mut peers {
-            sim.step(sim.tick().unwrap(), &script(frame)).unwrap();
+            sim.step_standalone(sim.tick().unwrap(), &script(frame))
+                .unwrap();
             let through = if frame == TICKS - 1 {
                 Some(frame)
             } else {

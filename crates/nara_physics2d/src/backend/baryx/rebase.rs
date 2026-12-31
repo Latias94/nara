@@ -38,6 +38,30 @@ impl BaryxWorld2d {
         let adjusted =
             self.translate_rebased_bodies(event, poses, roots, inputs, &entities, &pre_poses);
         self.restore_rebase_sleep(&entities, &pre_poses);
+        let delta = -event.delta;
+        let translate = |entity, point: Vec2| {
+            poses
+                .translate_position(entity, point.extend(0.0), delta)
+                .truncate()
+        };
+        let translate_contact = |first_entity, second_entity, point: Vec2| {
+            let first = translate(first_entity, point);
+            let second = translate(second_entity, point);
+            if first == second {
+                first
+            } else {
+                first * 0.5 + second * 0.5
+            }
+        };
+
+        for pair in self.state.active_contacts.values_mut() {
+            pair.point = translate_contact(pair.a, pair.b, pair.point);
+        }
+        for (pair, _) in &mut self.state.pending_rebase_contacts {
+            pair.point = translate_contact(pair.a, pair.b, pair.point);
+        }
+        // Refresh can fail on a stale query epoch. Keep it inside the rollback boundary.
+        self.refresh_contacts(Some(&adjusted), &BTreeSet::new());
         #[cfg(feature = "reelback")]
         {
             self.finish_rebase(backup);
@@ -45,8 +69,7 @@ impl BaryxWorld2d {
                 return;
             }
         }
-        self.translate_rebase_outputs(event, poses, inputs, contacts, impacts);
-        self.refresh_rebase_contacts(&adjusted);
+        Self::translate_rebase_outputs(inputs, contacts, impacts, translate, translate_contact);
     }
 
     fn capture_rebase_poses(&self) -> EntityHashMap<(Transform2, bool)> {
@@ -202,39 +225,16 @@ impl BaryxWorld2d {
                 );
             }
         }
-        self.storage.world_mut().sync_queries();
+        checked_native!(self, self.storage.world_mut().sync_queries().map(|_| ()));
     }
 
     fn translate_rebase_outputs(
-        &mut self,
-        event: &WorldOriginRebaseEvent,
-        poses: &WorldOriginRebasePoses3d,
         inputs: &mut RebaseInputs,
         contacts: &mut Messages<ContactEvent2d>,
         impacts: &mut Messages<ImpactEvent2d>,
+        translate: impl Fn(Entity, Vec2) -> Vec2,
+        translate_contact: impl Fn(Entity, Entity, Vec2) -> Vec2,
     ) {
-        let delta = -event.delta;
-        let translate = |entity, point: Vec2| {
-            poses
-                .translate_position(entity, point.extend(0.0), delta)
-                .truncate()
-        };
-        let translate_contact = |first_entity, second_entity, point: Vec2| {
-            let first = translate(first_entity, point);
-            let second = translate(second_entity, point);
-            if first == second {
-                first
-            } else {
-                first * 0.5 + second * 0.5
-            }
-        };
-
-        for pair in self.state.active_contacts.values_mut() {
-            pair.point = translate_contact(pair.a, pair.b, pair.point);
-        }
-        for (pair, _) in &mut self.state.pending_rebase_contacts {
-            pair.point = translate_contact(pair.a, pair.b, pair.point);
-        }
         for contact in MessageCursor::default().read_mut(contacts) {
             contact.point = translate_contact(contact.a, contact.b, contact.point);
         }
@@ -288,35 +288,69 @@ impl BaryxWorld2d {
             .sort_by_key(|(pair, _)| (order(pair.a), order(pair.b), pair.is_sensor));
     }
 
-    pub(super) fn refresh_rebase_contacts(&mut self, adjusted: &[Entity]) {
+    pub(super) fn refresh_contacts(
+        &mut self,
+        rebase: Option<&[Entity]>,
+        ignored: &BTreeSet<(Entity, Entity)>,
+    ) {
+        let adjusted = rebase.unwrap_or_default();
         let adjusted_set: EntityHashSet = adjusted.iter().copied().collect();
-        let solid_slop = self.storage.world().config().linear_slop;
+        // Probe for overlaps involving adjusted/exempt bodies, sensors, or kinematics.
+        let mut probe_entities: EntityHashSet = adjusted.iter().copied().collect();
+        for (&entity, entry) in &self.state.bodies {
+            if entry.parked
+                || (rebase.is_none() && entry.collider.as_ref().is_none_or(|c| c.sensor))
+            {
+                continue;
+            }
+            if (rebase.is_some() && entry.collider.as_ref().is_some_and(|c| c.sensor))
+                || matches!(
+                    entry.motion,
+                    RigidBodyMode::KinematicPosition | RigidBodyMode::KinematicVelocity
+                )
+            {
+                probe_entities.insert(entity);
+            }
+        }
+        if rebase.is_none() && probe_entities.is_empty() {
+            return;
+        }
 
-        // 1. Re-validate active contacts that changed relative domain (adjusted/exempt <-> shifted)
-        // or involve sensors. Uniformly shifted solid pairs keep their solver-managed resting state.
-        let active_snapshot: Vec<ContactPair<Vec2>> =
-            self.state.active_contacts.values().copied().collect();
+        // Recheck kinematic solids each step. A rebase also invalidates sensor and
+        // cross-domain contacts, but uniformly shifted solids retain their resting state.
         let mut stale = Vec::new();
-        for pair in active_snapshot {
-            if !pair.is_sensor && !adjusted_set.contains(&pair.a) && !adjusted_set.contains(&pair.b)
+        let mut updated_active = Vec::new();
+        for &pair in self.state.active_contacts.values() {
+            if rebase.is_none() {
+                if pair.is_sensor || !self.state.kinematic_solid_pair(pair.a, pair.b) {
+                    continue;
+                }
+            } else if !pair.is_sensor
+                && !adjusted_set.contains(&pair.a)
+                && !adjusted_set.contains(&pair.b)
             {
                 continue;
             }
             let still_allowed = self.pair_groups_and_joints_allow(pair.a, pair.b);
-            let slop = if pair.is_sensor { 0.0 } else { solid_slop };
-            let still_overlapping = still_allowed
-                .then(|| self.collide_entity_pair(pair.a, pair.b, slop))
-                .flatten();
-            if let Some((_, _, _, shape_pairs)) = still_overlapping {
-                self.state.active_shape_pairs.replace_pairs(
-                    pair.a,
-                    pair.b,
-                    pair.is_sensor,
-                    shape_pairs.into_iter().collect(),
-                );
+            if let Some(contact) = still_allowed
+                .then(|| self.collide_entity_pair(pair.a, pair.b, pair.is_sensor, ignored))
+                .flatten()
+            {
+                updated_active.push(contact);
             } else {
                 stale.push(pair);
             }
+        }
+        for (pair, shape_pairs) in updated_active {
+            self.state.active_shape_pairs.replace_pairs(
+                pair.a,
+                pair.b,
+                pair.is_sensor,
+                shape_pairs.into_iter().collect(),
+            );
+            self.state
+                .pending_rebase_contacts
+                .extend(self.state.active_contacts.transition(pair, true));
         }
         stale.sort_unstable_by_key(|pair| {
             (
@@ -337,21 +371,6 @@ impl BaryxWorld2d {
                 .extend(self.state.active_contacts.transition(pair, false));
         }
 
-        // 2. Discover newly formed overlaps involving adjusted/exempt bodies, sensors, or kinematics.
-        let mut probe_entities: EntityHashSet = adjusted.iter().copied().collect();
-        for (&entity, entry) in &self.state.bodies {
-            if entry.parked {
-                continue;
-            }
-            if entry.collider.as_ref().is_some_and(|c| c.sensor)
-                || matches!(
-                    entry.motion,
-                    RigidBodyMode::KinematicPosition | RigidBodyMode::KinematicVelocity
-                )
-            {
-                probe_entities.insert(entity);
-            }
-        }
         type RebaseOverlapMap =
             HashMap<(Entity, Entity, bool), (ContactPair<Vec2>, Vec<ShapePairKey2d>)>;
         let mut discovered: RebaseOverlapMap = HashMap::new();
@@ -375,7 +394,10 @@ impl BaryxWorld2d {
                 ..QueryFilter2d::ALL
             };
             let mut candidates = Vec::new();
-            self.storage.world().query_aabb(bounds, qf, &mut candidates);
+            checked_native!(
+                self,
+                self.storage.world().query_aabb(bounds, qf, &mut candidates)
+            );
             let mut visited = EntityHashSet::default();
             for sid in candidates {
                 let Some(&other) = self.state.shape_entities.get(&sid) else {
@@ -402,47 +424,27 @@ impl BaryxWorld2d {
                     (other, entity)
                 };
                 let is_sensor = self.is_sensor_entity(a) || self.is_sensor_entity(b);
+                if rebase.is_none()
+                    && (is_sensor
+                        || !self.state.kinematic_solid_pair(a, b)
+                        || self.state.active_shape_pairs.is_active(a, b, false))
+                {
+                    continue;
+                }
                 if discovered.contains_key(&(a, b, is_sensor))
                     || !self.pair_groups_and_joints_allow(a, b)
                 {
                     continue;
                 }
-                // Do not fabricate solid contacts against one-way platforms (their pass-through
-                // side depends on motion/approach direction tracked during stepping).
+                // Only the solver may establish a new dynamic one-way latch.
                 if !is_sensor
-                    && (self
-                        .state
-                        .bodies
-                        .get(&a)
-                        .and_then(|e| e.collider.as_ref())
-                        .is_some_and(|c| c.one_way.is_some())
-                        || self
-                            .state
-                            .bodies
-                            .get(&b)
-                            .and_then(|e| e.collider.as_ref())
-                            .is_some_and(|c| c.one_way.is_some()))
+                    && !self.state.kinematic_solid_pair(a, b)
+                    && (self.is_one_way_entity(a) || self.is_one_way_entity(b))
                 {
                     continue;
                 }
-                let slop = if is_sensor { 0.0 } else { solid_slop };
-                if let Some((point, normal, penetration, shape_pairs)) =
-                    self.collide_entity_pair(a, b, slop)
-                {
-                    discovered.insert(
-                        (a, b, is_sensor),
-                        (
-                            ContactPair {
-                                a,
-                                b,
-                                point,
-                                normal,
-                                penetration,
-                                is_sensor,
-                            },
-                            shape_pairs,
-                        ),
-                    );
+                if let Some(contact) = self.collide_entity_pair(a, b, is_sensor, ignored) {
+                    discovered.insert((a, b, is_sensor), contact);
                 }
             }
         }

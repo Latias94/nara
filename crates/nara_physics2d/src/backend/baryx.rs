@@ -1,4 +1,4 @@
-//! Native `baryx-2d` 0.5.0 backend for `nara_physics2d`.
+//! Native `baryx-2d` backend for `nara_physics2d`.
 
 use std::{
     cmp::Reverse,
@@ -207,7 +207,9 @@ impl BaryxWorld2d {
         let mut world = World2d::new();
         let gravity = Vec2::new(0.0, -GRAVITY_METERS_PER_SECOND_SQUARED);
         let _ = world.set_gravity(to_bx_vec2(gravity));
-        world.sync_queries();
+        world
+            .sync_queries()
+            .expect("empty world has a valid query epoch");
         Self {
             storage: BaryxStorage::Standalone(world),
             #[cfg(feature = "reelback")]
@@ -333,7 +335,9 @@ impl BaryxWorld2d {
                 if let Ok(mut scaled) =
                     World2d::try_with_config(world_gravity, SolverConfig::default())
                 {
-                    scaled.sync_queries();
+                    scaled
+                        .sync_queries()
+                        .expect("empty world has a valid query epoch");
                     *self.storage.world_mut() = scaled;
                 }
             } else {

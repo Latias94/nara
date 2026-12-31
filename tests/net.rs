@@ -32,8 +32,9 @@ mod rollback {
         net::{
             input::{NaraInputPredictor, QuantizedInputFrame},
             reelback_core::{
-                AdvanceOutcome, BeforeFrame, CompletedTick, DesyncPolicy, NoopTelemetrySink,
-                ReconcileOutcome, RollbackBackend, RollbackConfig, RollbackSession, SessionMode,
+                AdvanceOutcome, BeforeFrame, CompletedTick, DesyncPolicy, DeterministicSession,
+                InsertInputOutcome, NoopTelemetrySink, ReconcileOutcome, RollbackBackend,
+                RollbackConfig,
             },
             rollback::{NaraEffect, NaraSimulation, NaraSnapshot, RollbackWorldRunner},
         },
@@ -73,7 +74,7 @@ mod rollback {
 
     // The local player submits an empty bundle. The remote player owns the primary seat.
     pub(super) struct Peer {
-        session: RollbackSession<NaraSnapshot, QuantizedInputFrame, NaraEffect>,
+        session: DeterministicSession<NaraSnapshot, QuantizedInputFrame, NaraEffect>,
         simulation: NaraSimulation<QuantizedInputFrame>,
     }
 
@@ -84,7 +85,6 @@ mod rollback {
             let mut simulation =
                 NaraSimulation::new(RollbackWorldRunner::new(app).unwrap()).unwrap();
             let config = RollbackConfig {
-                mode: SessionMode::DeterministicRollback,
                 player_count: 2,
                 local_player: 0,
                 max_prediction: 8,
@@ -93,13 +93,13 @@ mod rollback {
                 snapshot_capacity: 16,
                 input_capacity: 16,
                 settled_log_capacity: 16,
-                digest_interval: 1,
-                match_seed: 1,
+                digest_interval: std::num::NonZeroU32::new(1),
                 desync_policy: DesyncPolicy::Halt,
             };
-            let mut session = RollbackSession::new(config, QuantizedInputFrame::default()).unwrap();
+            let mut session =
+                DeterministicSession::new(config, QuantizedInputFrame::default()).unwrap();
             assert_eq!(
-                session.initialize_from_host(&mut simulation).unwrap(),
+                session.initialize(&mut simulation, 1).unwrap(),
                 BeforeFrame(0)
             );
             Self {
@@ -118,13 +118,11 @@ mod rollback {
                 .submit_local_input(QuantizedInputFrame::default())
                 .unwrap();
             if let Some(input) = remote {
-                self.session
-                    .try_receive_remote_input(1, frame, input)
-                    .unwrap();
+                self.session.receive_remote_input(1, frame, input).unwrap();
             }
             let outcome = self
                 .session
-                .execute_advance_effectful(
+                .execute_advance(
                     &mut self.simulation,
                     &NaraInputPredictor,
                     &mut NoopTelemetrySink,
@@ -150,10 +148,13 @@ mod rollback {
             steps: u32,
         ) {
             let generation = self.simulation.restore_generation();
-            assert!(self.session.receive_remote_input(1, frame, input));
+            assert_eq!(
+                self.session.receive_remote_input(1, frame, input).unwrap(),
+                InsertInputOutcome::Inserted { mispredicted: true }
+            );
             assert_eq!(
                 self.session
-                    .execute_reconcile_effectful(
+                    .execute_reconcile(
                         &mut self.simulation,
                         &NaraInputPredictor,
                         &mut NoopTelemetrySink
@@ -171,7 +172,7 @@ mod rollback {
 
         pub(super) fn assert_settled_like(&self, direct: &Self, last: CompletedTick) {
             for peer in [self, direct] {
-                assert_eq!(peer.session.frontier().committed, Some(last));
+                assert_eq!(peer.session.frontier().committed(), Some(last));
                 assert_eq!(peer.session.current_frame(), BeforeFrame(last.get() + 1));
                 assert_eq!(
                     peer.simulation.state_digest().unwrap(),

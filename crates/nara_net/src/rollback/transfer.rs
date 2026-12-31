@@ -2,7 +2,7 @@ use super::{CanonicalDigest, NaraSimulation, RollbackRng, RollbackWorldRunner, S
 use crate::{
     NetError,
     input::NetworkInput,
-    portable::{NARA_PORTABLE_V1, PortableEnvelope, PortableEnvelopeLimits, PortableState},
+    portable::{PortableEnvelope, PortableEnvelopeLimits, PortableState},
     schema::{EntityIdentityRecord, HostManifest},
 };
 use nara_app::FixedClockSnapshot;
@@ -38,12 +38,9 @@ impl NetworkBindings {
             d.push_u32(i.authority_epoch);
             d.push_bool(i.spawn_key.is_some());
             if let Some(k) = i.spawn_key {
-                d.push_u32(k.owner_session.index);
-                d.push_u32(k.owner_session.generation);
-                d.push_u32(k.input_command_id);
-                d.push_u32(k.emitter_id.into());
-                d.push_u32(k.emission_ordinal.into());
-                d.push_u64(k.archetype_schema_id.0);
+                d.push_u32(k.owner.0);
+                d.push_u64(k.input_tick.get());
+                d.push_u32(k.local_seq.into());
             }
         }
         Ok(())
@@ -117,9 +114,6 @@ impl<I: NetworkInput> NaraSimulation<I> {
 }
 impl<I: NetworkInput> PortableCheckpoint for NaraSimulation<I> {
     type Error = NetError;
-    fn checkpoint_format_tag(&self) -> &'static [u8] {
-        NARA_PORTABLE_V1
-    }
     fn encode_checkpoint(&self, out: &mut Vec<u8>) -> Result<BeforeFrame, NetError> {
         self.encode_at(out, None)
     }
@@ -402,8 +396,8 @@ mod tests {
             factory: Box::new(|_| Ok(runner(true))),
         })
         .unwrap();
-        sim.step(BeforeFrame(0), &[]).unwrap();
-        sim.step(BeforeFrame(1), &[]).unwrap();
+        sim.step_standalone(BeforeFrame(0), &[]).unwrap();
+        sim.step_standalone(BeforeFrame(1), &[]).unwrap();
         let digest = sim.state_digest().unwrap();
         let before = PortableSetup::entity_map(sim.runner().app().world()).unwrap();
         let mut bytes = vec![];

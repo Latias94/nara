@@ -69,17 +69,21 @@ impl PhysicsWorld3d {
             hard_rollback_rot_rad: policy.rotation_snap_threshold,
             ..Default::default()
         };
-        match classify_reconcile_zone(true, asleep, distance, angle, speed, &limits) {
+        let sample = reelback_core::ReconcileSample {
+            is_locally_owned: true,
+            local_sleeping: asleep,
+            authoritative_sleeping: target.authoritative_sleeping,
+            pos_err_m: distance,
+            rot_err_rad: angle,
+            lin_vel_err_mps: speed,
+            ang_vel_err_rad_s: angular,
+        };
+        match classify_reconcile_zone(&sample, &limits) {
             ReconcileZone::HardRollback | ReconcileZone::PredictiveInterpolate => {
                 return Ok(RequiresHardRollback);
             }
-            ReconcileZone::SkipNoOp
-                if angular <= limits.deadband_vel_mps
-                    && asleep == target.authoritative_sleeping =>
-            {
-                return Ok(SkippedNoOp);
-            }
-            ReconcileZone::SkipNoOp | ReconcileZone::SoftReconcile => {}
+            ReconcileZone::SkipNoOp => return Ok(SkippedNoOp),
+            ReconcileZone::SoftReconcile => {}
         }
         // The committed mirror cannot establish a current parent world transform.
         if entry.motion == RigidBodyMode::KinematicPosition

@@ -6,7 +6,7 @@ use nara_ecs::{ChildOf, Children};
 use nara_scene_data::spatial::{
     RenderOrder2d, SpatialAffineOverride, hierarchy_into, is_origin_exempt,
 };
-use reelback_core::{EntityMap, EntityResolver, QuarantineTable, ScopeEpochTracker};
+use reelback_core::{QuarantineTable, ScopeEpochTracker};
 use std::{collections::HashSet, sync::Arc};
 
 #[derive(Component)]
@@ -38,7 +38,8 @@ pub struct ReplicaScope {
     tick: Option<CompletedTick>,
 
     current: Rows,
-    handles: EntityMap<Entity>,
+    handles: BTreeMap<EntityKey, Entity>,
+    keys: BTreeMap<Entity, EntityKey>,
     slots: IdentitySlots<(u32, u64)>,
     quarantine: QuarantineTable,
     promoted: BTreeMap<Entity, BTreeSet<ComponentId>>,
@@ -53,7 +54,8 @@ impl ReplicaScope {
             tick: None,
 
             current: BTreeMap::new(),
-            handles: EntityMap::new(),
+            handles: BTreeMap::new(),
+            keys: BTreeMap::new(),
             slots: Default::default(),
             quarantine: QuarantineTable::new(),
             promoted: BTreeMap::new(),
@@ -64,18 +66,19 @@ impl ReplicaScope {
     }
     pub fn entity(&self, key: EntityKey) -> Option<Entity> {
         self.current.get(&key)?;
-        self.handles.resolve(key).copied()
+        self.handles.get(&key).copied()
     }
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (EntityKey, Entity)> + '_ {
         self.current.keys().map(|&k| (k, self.handle(k)))
     }
     pub fn key(&self, entity: Entity) -> Option<EntityKey> {
-        self.handles
-            .network_key(&entity)
+        self.keys
+            .get(&entity)
+            .copied()
             .filter(|k| self.current.contains_key(k))
     }
     fn handle(&self, key: EntityKey) -> Entity {
-        *self.handles.resolve(key).expect("bound replica")
+        *self.handles.get(&key).expect("bound replica")
     }
 
     /// Only complete, structurally confirmed cuts may change the world. A failed
@@ -257,7 +260,8 @@ impl ReplicaScope {
             child.remove::<ChildOf>();
         }
         for key in retire {
-            let entity = self.handles.unbind(*key).expect("validated replica");
+            let entity = self.handles.remove(key).expect("validated replica");
+            self.keys.remove(&entity);
             self.promoted.remove(&entity);
             if world.entities().contains_spawned(entity) {
                 world.despawn(entity);
@@ -268,13 +272,15 @@ impl ReplicaScope {
     fn commit(&mut self, world: &mut World, rows: &Rows, edits: StagedEdits) {
         self.commit_retirements(world, edits.detach, &edits.retire);
         for (key, writes) in edits.apply {
-            let id = if let Some(&id) = self.handles.resolve(key) {
+            let id = if let Some(&id) = self.handles.get(&key) {
                 id
             } else {
                 let id = world.spawn_empty().id();
-                self.handles
-                    .bind(key, id)
-                    .expect("freshly allocated replica");
+                self.handles.insert(key, id);
+                assert!(
+                    self.keys.insert(id, key).is_none(),
+                    "freshly allocated replica"
+                );
                 id
             };
             if let Some(retained) = self.promoted.get_mut(&id) {
@@ -328,7 +334,7 @@ impl ReplicaScope {
                 for &child in children.iter() {
                     if !retired.contains(&child) {
                         let mut promotion = stage_promotion(world, child)?;
-                        if let Some(key) = self.handles.network_key(&child) {
+                        if let Some(key) = self.keys.get(&child).copied() {
                             promotion.retain_local_components(
                                 world,
                                 &self.registry,
@@ -357,7 +363,7 @@ impl ReplicaScope {
                 .current
                 .get(&id)
                 .filter(|v| v.spawn_gen == after.spawn_gen);
-            let entity = self.handles.resolve(id).copied();
+            let entity = self.handles.get(&id).copied();
             let mut origin = entity
                 .map(|entity| {
                     projected_domains

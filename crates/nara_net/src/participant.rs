@@ -70,7 +70,7 @@ pub trait PortableParticipant: Send + Sync + 'static {
 /// Authority domain controlling when irreversible host effects may settle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AuthorityDomain {
-    /// Mode A peer-to-peer rollback: settles strictly from `session.frontier().committed`.
+    /// Mode A peer-to-peer rollback: settles strictly from `session.frontier().committed()`.
     ArenaCommitted,
     /// Mode B authoritative server: settles immediately at authoritative simulation ticks.
     AuthoritativeServer,

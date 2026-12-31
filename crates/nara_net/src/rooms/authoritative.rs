@@ -173,7 +173,6 @@ impl AuthorityCutV1 {
             || self.entries.iter().any(|e| {
                 e.spawn_gen == 0
                     || e.words.len() > 4096
-                    || !e.view.is_valid()
                     || e.view == ViewMask::NONE
                     || self.members.binary_search(&e.entity).is_err()
             })
@@ -181,15 +180,6 @@ impl AuthorityCutV1 {
             return Err(invalid("invalid cut layout"));
         }
         Ok(())
-    }
-    fn part(&self) -> ConfirmationCutPart {
-        ConfirmationCutPart {
-            scope: self.scope,
-            tick: self.tick,
-            required_structural_epoch: self.required_structural_epoch,
-            part_index: self.part_index,
-            expected_parts: self.expected_parts,
-        }
     }
     pub fn encode(&self) -> Result<Vec<u8>, NetError> {
         let mut o = Vec::with_capacity(self.encoded_len()?);
@@ -208,7 +198,7 @@ impl AuthorityCutV1 {
             for v in [e.spawn_gen, e.component.0, e.revision] {
                 o.extend(v.to_le_bytes())
             }
-            o.push(e.view.0);
+            o.push(e.view.bits());
             o.extend((e.words.len() as u16).to_le_bytes());
             for w in &e.words {
                 o.extend(w.to_le_bytes())
@@ -244,7 +234,7 @@ impl AuthorityCutV1 {
                 spawn_gen: r.u64()?,
                 component: ComponentId(r.u64()?),
                 revision: r.u64()?,
-                view: ViewMask(r.u8()?),
+                view: ViewMask::from_bits(r.u8()?).ok_or_else(|| invalid("reserved view bits"))?,
                 words: vec![],
             };
             let len = r.u16()?;
@@ -428,7 +418,6 @@ impl CutQueue {
         tick: CompletedTick,
         scope: ScopeId,
         epochs: &ScopeEpochTracker,
-        tracker: &mut ConfirmationCutTracker,
     ) -> Option<&[AuthorityCutV1]> {
         if self.resync {
             return None;
@@ -440,20 +429,16 @@ impl CutQueue {
         {
             return None;
         }
-        for p in &g.parts {
-            tracker.record_part(p.part(), epochs);
-        }
-        (tracker.materialized_tick(scope) == Some(tick)).then_some(&g.parts)
+        // Admission fills each index once and publishes the group only when complete.
+        Some(&g.parts)
     }
     pub fn verified(
         &self,
         tick: CompletedTick,
         scope: ScopeId,
         epochs: &ScopeEpochTracker,
-        tracker: &mut ConfirmationCutTracker,
     ) -> Option<VerifiedCut<'_>> {
-        self.materialize(tick, scope, epochs, tracker)
-            .map(VerifiedCut)
+        self.materialize(tick, scope, epochs).map(VerifiedCut)
     }
     pub fn retire_through(&mut self, t: CompletedTick) {
         self.groups.retain(|k, _| k.0 > t)
@@ -602,7 +587,7 @@ impl AuthorityServerHost {
                 if next.0 != prev.0 {
                     return false;
                 }
-                prev.1.0 &= next.1.0;
+                prev.1 = prev.1.intersection(next.1);
                 true
             });
             let limits = self
@@ -678,7 +663,6 @@ mod tests {
     fn epoch_and_parts_required() {
         let mut q = CutQueue::default();
         let mut e = ScopeEpochTracker::new();
-        let mut t = ConfirmationCutTracker::new();
         let c = cut(0);
         q.insert(AuthorityCutV1 {
             part_index: 1,
@@ -686,8 +670,8 @@ mod tests {
         })
         .unwrap();
         assert!(q.insert(c.clone()).unwrap());
-        assert!(q.materialize(c.tick, c.scope, &e, &mut t).is_none());
+        assert!(q.materialize(c.tick, c.scope, &e).is_none());
         e.advance_to(c.scope, 1);
-        assert_eq!(q.materialize(c.tick, c.scope, &e, &mut t).unwrap().len(), 2)
+        assert_eq!(q.materialize(c.tick, c.scope, &e).unwrap().len(), 2)
     }
 }

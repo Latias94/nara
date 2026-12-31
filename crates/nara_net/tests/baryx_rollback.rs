@@ -179,8 +179,8 @@ macro_rules! tests {
             let (mut target, _) = fixture(true);
             source.enable_portable(setup()).unwrap();
             target.enable_portable(setup()).unwrap();
-            source.step(BeforeFrame(0), &[]).unwrap();
-            source.step(BeforeFrame(1), &[]).unwrap();
+            source.step_standalone(BeforeFrame(0), &[]).unwrap();
+            source.step_standalone(BeforeFrame(1), &[]).unwrap();
             let original = all_streams(&mut source, true);
             let mut bytes = Vec::new();
             source.encode_checkpoint(&mut bytes).unwrap();
@@ -219,8 +219,8 @@ macro_rules! tests {
                 target.state_digest().unwrap()
             );
             for frame in 2..4 {
-                source.step(BeforeFrame(frame), &[]).unwrap();
-                target.step(BeforeFrame(frame), &[]).unwrap();
+                source.step_standalone(BeforeFrame(frame), &[]).unwrap();
+                target.step_standalone(BeforeFrame(frame), &[]).unwrap();
                 assert_eq!(
                     source.state_digest().unwrap(),
                     target.state_digest().unwrap()
@@ -253,7 +253,7 @@ macro_rules! tests {
             assert_ne!(a, b);
             source.enable_portable(setup()).unwrap();
             target.enable_portable(setup()).unwrap();
-            source.step(BeforeFrame(0), &[]).unwrap();
+            source.step_standalone(BeforeFrame(0), &[]).unwrap();
             let mut left = advance(&mut source, a, 1.);
             assert_eq!(left.0, 1.);
             assert_ne!(left.1, 0);
@@ -269,8 +269,8 @@ macro_rules! tests {
                 left = advance(&mut source, a, left.0);
                 right = advance(&mut target, b, right.0);
                 assert_eq!(left, right);
-                source.step(BeforeFrame(tick), &[]).unwrap();
-                target.step(BeforeFrame(tick), &[]).unwrap();
+                source.step_standalone(BeforeFrame(tick), &[]).unwrap();
+                target.step_standalone(BeforeFrame(tick), &[]).unwrap();
                 assert_eq!(
                     source.runner().canonical_digest().unwrap(),
                     target.runner().canonical_digest().unwrap()
@@ -323,8 +323,8 @@ macro_rules! tests {
             let (mut target, _) = fixture(true);
             source.enable_portable(setup()).unwrap();
             target.enable_portable(setup()).unwrap();
-            source.step(BeforeFrame(0), &[]).unwrap();
-            source.step(BeforeFrame(1), &[]).unwrap();
+            source.step_standalone(BeforeFrame(0), &[]).unwrap();
+            source.step_standalone(BeforeFrame(1), &[]).unwrap();
             let mut bytes = Vec::new();
             assert_eq!(
                 source.encode_checkpoint(&mut bytes).unwrap(),
@@ -346,8 +346,8 @@ macro_rules! tests {
                 source.state_digest().unwrap(),
                 target.state_digest().unwrap()
             );
-            source.step(BeforeFrame(2), &[]).unwrap();
-            target.step(BeforeFrame(2), &[]).unwrap();
+            source.step_standalone(BeforeFrame(2), &[]).unwrap();
+            target.step_standalone(BeforeFrame(2), &[]).unwrap();
             assert_eq!(
                 source.state_digest().unwrap(),
                 target.state_digest().unwrap()
@@ -359,8 +359,8 @@ macro_rules! tests {
             let (mut left, ids) = fixture(false);
             let (mut right, _) = fixture(true);
             for frame in 0..2 {
-                left.step(BeforeFrame(frame), &[]).unwrap();
-                right.step(BeforeFrame(frame), &[]).unwrap();
+                left.step_standalone(BeforeFrame(frame), &[]).unwrap();
+                right.step_standalone(BeforeFrame(frame), &[]).unwrap();
                 assert_eq!(left.state_digest().unwrap(), right.state_digest().unwrap());
             }
             let mut slot = None;
@@ -376,12 +376,12 @@ macro_rules! tests {
                 .set_networked_teleport_epoch(ids[0], key(0), 9)
                 .unwrap();
             assert_ne!(original, left.state_digest().unwrap());
-            left.step(BeforeFrame(2), &[]).unwrap();
+            left.step_standalone(BeforeFrame(2), &[]).unwrap();
             left.restore(slot.as_ref().unwrap()).unwrap();
             assert_eq!(left.tick().unwrap(), BeforeFrame(2));
             assert_eq!(left.state_digest().unwrap(), original);
-            left.step(BeforeFrame(2), &[]).unwrap();
-            right.step(BeforeFrame(2), &[]).unwrap();
+            left.step_standalone(BeforeFrame(2), &[]).unwrap();
+            right.step_standalone(BeforeFrame(2), &[]).unwrap();
             assert_eq!(left.state_digest().unwrap(), right.state_digest().unwrap());
             left.capture(&mut slot).unwrap();
             left.recycle_slot(&mut slot);
@@ -402,7 +402,7 @@ macro_rules! tests {
             let (mut sim, _) = fixture(false);
             let mut slot = None;
             sim.capture(&mut slot).unwrap();
-            sim.step(BeforeFrame(0), &[]).unwrap();
+            sim.step_standalone(BeforeFrame(0), &[]).unwrap();
             let replacement = $physics::new_networked_baryx(DT.as_secs_f32()).unwrap();
             sim.runner_mut()
                 .app_mut()
@@ -451,15 +451,15 @@ macro_rules! tests {
                 .resource_mut::<Messages<$event>>()
                 .write(event);
             assert_ne!(left.state_digest().unwrap(), right.state_digest().unwrap());
-            left.step(BeforeFrame(0), &[]).unwrap();
-            right.step(BeforeFrame(0), &[]).unwrap();
+            left.step_standalone(BeforeFrame(0), &[]).unwrap();
+            right.step_standalone(BeforeFrame(0), &[]).unwrap();
             let world = left.runner_mut().app_mut().world_mut().unwrap();
             assert_eq!(world.resource::<FixedEventLog<$event>>().at(1), &[event]);
             world.resource_mut::<Messages<$event>>().clear();
             assert_ne!(left.state_digest().unwrap(), right.state_digest().unwrap());
             let mut slot = None;
             left.capture(&mut slot).unwrap();
-            left.step(BeforeFrame(1), &[]).unwrap();
+            left.step_standalone(BeforeFrame(1), &[]).unwrap();
             left.restore(slot.as_ref().unwrap()).unwrap();
             assert_eq!(
                 left.runner()

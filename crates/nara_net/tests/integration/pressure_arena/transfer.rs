@@ -28,7 +28,7 @@ fn portable() -> Sim {
 pub fn checkpoint() -> Vec<u8> {
     let mut sim = portable();
     for i in 0..120 {
-        sim.step(BeforeFrame(i), &script(i)).unwrap();
+        sim.step_standalone(BeforeFrame(i), &script(i)).unwrap();
     }
     let mut bytes = vec![];
     assert_eq!(
@@ -45,7 +45,8 @@ pub fn catch_up(log: &SyncLog, bytes: &[u8]) {
     );
     for tick in 120..=TICKS {
         if tick > 120 {
-            join.step(BeforeFrame(tick - 1), &script(tick - 1)).unwrap();
+            join.step_standalone(BeforeFrame(tick - 1), &script(tick - 1))
+                .unwrap();
         }
         assert_eq!(
             join.state_digest().unwrap(),

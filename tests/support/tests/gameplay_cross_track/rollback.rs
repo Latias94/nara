@@ -10,8 +10,8 @@ use nara_net::{
     input::{NaraInputPredictor, QuantizedInputFrame as Frame},
     participant::PortableParticipant,
     reelback_core::{
-        AdvanceOutcome, BeforeFrame, CompletedTick, DesyncPolicy, EntityKey, NoopTelemetrySink,
-        ReconcileOutcome, RollbackBackend, RollbackConfig, RollbackSession, SessionMode,
+        AdvanceOutcome, BeforeFrame, CompletedTick, DesyncPolicy, DeterministicSession, EntityKey,
+        NoopTelemetrySink, ReconcileOutcome, RollbackBackend, RollbackConfig,
     },
     rollback::{NaraEffect, NaraSimulation, NaraSnapshot, RollbackWorldRunner, StagedEffects},
 };
@@ -303,7 +303,6 @@ fn correction(fail: bool) {
         .unwrap();
     let mut sim = Sim::new(runner(app).unwrap()).unwrap();
     let config = RollbackConfig {
-        mode: SessionMode::DeterministicRollback,
         player_count: 2,
         local_player: 0,
         max_prediction: 8,
@@ -312,30 +311,30 @@ fn correction(fail: bool) {
         snapshot_capacity: 16,
         input_capacity: 16,
         settled_log_capacity: 16,
-        digest_interval: 1,
-        match_seed: 1,
+        digest_interval: std::num::NonZeroU32::new(1),
         desync_policy: DesyncPolicy::Halt,
     };
     let mut session =
-        RollbackSession::<NaraSnapshot, Frame, NaraEffect>::new(config, Frame::default()).unwrap();
-    session.initialize_from_host(&mut sim).unwrap();
+        DeterministicSession::<NaraSnapshot, Frame, NaraEffect>::new(config, Frame::default())
+            .unwrap();
+    session.initialize(&mut sim, 1).unwrap();
     let mut host = Host::default();
     for t in 0..=5 {
         let (frame, _) = session.submit_local_input(Frame::default()).unwrap();
         if t == 0 {
             session
-                .try_receive_remote_input(1, frame, Frame::default())
+                .receive_remote_input(1, frame, Frame::default())
                 .unwrap();
         }
         let advance = session
-            .execute_advance_effectful(&mut sim, &NaraInputPredictor, &mut NoopTelemetrySink)
+            .execute_advance(&mut sim, &NaraInputPredictor, &mut NoopTelemetrySink)
             .unwrap();
         assert!(
             matches!(advance, AdvanceOutcome::Advanced { stepped_frame, replayed_steps: 0, .. } if stepped_frame == BeforeFrame(t))
         );
         host.publish(&mut sim, t, t);
     }
-    let horizon = session.frontier().committed.unwrap();
+    let horizon = session.frontier().committed().unwrap();
     assert_eq!(horizon, CompletedTick(0));
     let starts = host.settle(horizon);
     assert_eq!(starts.len(), 2);
@@ -353,11 +352,10 @@ fn correction(fail: bool) {
     sim.capture(&mut saved).unwrap();
     for t in 1..=5 {
         session
-            .try_receive_remote_input(1, BeforeFrame(t), late(t, fail))
+            .receive_remote_input(1, BeforeFrame(t), late(t, fail))
             .unwrap();
     }
-    let result =
-        session.execute_reconcile_effectful(&mut sim, &NaraInputPredictor, &mut NoopTelemetrySink);
+    let result = session.execute_reconcile(&mut sim, &NaraInputPredictor, &mut NoopTelemetrySink);
     if fail {
         assert!(result.is_err());
         let partial = std::mem::take(
@@ -476,7 +474,7 @@ fn correction(fail: bool) {
             };
             assert!(host.presenter.0.contains(&(action, k)));
         }
-        let confirmed = session.frontier().committed.unwrap();
+        let confirmed = session.frontier().committed().unwrap();
         assert_eq!(confirmed, CompletedTick(5));
         let rewards = host.settle(confirmed);
         assert_eq!(rewards.len(), 1);

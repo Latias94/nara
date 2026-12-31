@@ -151,7 +151,8 @@ fn simulation(asset: TimelineAsset, reverse: bool) -> (Sim, Entity, Entity) {
     assert!(runner.coverage_audit().is_same_world_ready());
     let mut sim = Sim::new(runner).unwrap();
     for frame in 0..100 {
-        sim.step(BeforeFrame(frame), &[Frame::default()]).unwrap();
+        sim.step_standalone(BeforeFrame(frame), &[Frame::default()])
+            .unwrap();
     }
     (sim, owner, actor)
 }
@@ -227,7 +228,7 @@ fn branch(
             104 if fail => pressed("fail"),
             _ => Frame::default(),
         };
-        sim.step(BeforeFrame(tick - 1), &[input])?;
+        sim.step_standalone(BeforeFrame(tick - 1), &[input])?;
         let w = sim.runner().app().world();
         let player = w.get::<TimelinePlayer>(owner).unwrap();
         assert!(player.error().is_none(), "{:?}", player.error());
@@ -455,7 +456,8 @@ fn oversized_timeline_tick_discards_the_entire_audio_batch() {
     )
     .unwrap();
     let (mut sim, _, _) = simulation(asset, false);
-    sim.step(BeforeFrame(100), &[Frame::default()]).unwrap();
+    sim.step_standalone(BeforeFrame(100), &[Frame::default()])
+        .unwrap();
     let outputs = sim.runner().app().world().resource::<TimelineOutputs>();
     let clip = allocate_anonymous_handle().unwrap();
     let cues: Vec<_> = outputs

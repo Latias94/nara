@@ -21,6 +21,10 @@ use nara_net::{
     rooms::ArenaHost,
     schema::{HostManifest, NetMode},
 };
+use reelback_core::wire_tags::{
+    WIRE_TAG_ARENA_ACK_PING, WIRE_TAG_ARENA_CLOCK_SYNC, WIRE_TAG_ARENA_DIGEST,
+    WIRE_TAG_ARENA_INPUT_ACK, WIRE_TAG_ARENA_INPUT_BUNDLE,
+};
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
 const LOCAL: InputSeatId = InputSeatId::PRIMARY;
@@ -54,7 +58,6 @@ fn manifest() -> HostManifest {
 
 fn config() -> RollbackConfig {
     RollbackConfig {
-        mode: SessionMode::DeterministicRollback,
         player_count: 2,
         local_player: 0,
         max_prediction: 12,
@@ -63,8 +66,7 @@ fn config() -> RollbackConfig {
         snapshot_capacity: 13,
         input_capacity: 32,
         settled_log_capacity: 64,
-        digest_interval: 1,
-        match_seed: manifest().seed,
+        digest_interval: std::num::NonZeroU32::new(1),
         desync_policy: DesyncPolicy::Halt,
     }
 }
@@ -161,6 +163,8 @@ struct Trace {
     ack_len: usize,
     acks_sent: usize,
     prefixes: Vec<(CompletedTick, [u8; 32])>,
+    drop_next_bundle: bool,
+    authenticated_peer: Option<PeerId>,
     reverse: bool,
     latest_only: bool,
     #[cfg(all(feature = "udp", not(target_family = "wasm")))]
@@ -186,7 +190,14 @@ impl TransportDriver for Tap {
             incoming.reverse();
         }
         let mut delivered = false;
-        for event in incoming {
+        for mut event in incoming {
+            // SimNet does not authenticate endpoints. Model the transport's authenticated
+            // identity independently from the short-lived session id.
+            if let TransportEvent::Connected { peer_id, .. } = &mut event
+                && trace.authenticated_peer.is_some()
+            {
+                *peer_id = trace.authenticated_peer;
+            }
             if let TransportEvent::Message(m) = &event
                 && m.lane == Lane::UnreliableFast
             {
@@ -194,7 +205,7 @@ impl TransportDriver for Tap {
                 {
                     trace.rtt = self
                         .inner
-                        .telemetry(m.session)
+                        .telemetry(m.session, now)
                         .and_then(|stats| stats.smoothed_rtt_us);
                 }
                 let bytes = &m.payload;
@@ -204,7 +215,7 @@ impl TransportDriver for Tap {
                             continue;
                         }
                         delivered = true;
-                        trace.received.push(bytes.clone());
+                        trace.received.push(bytes.to_vec());
                     }
                     WIRE_TAG_ARENA_INPUT_ACK => {
                         let FastAckMessage::InputAck {
@@ -221,7 +232,9 @@ impl TransportDriver for Tap {
                             CompletedTick(u64::from_le_bytes(bytes[2..10].try_into().unwrap()));
                         trace.prefixes.push((tick, bytes[18..].try_into().unwrap()));
                     }
-                    _ => panic!("unexpected arena tag"),
+                    WIRE_TAG_ARENA_ACK_PING => assert_eq!(bytes.len(), 6),
+                    WIRE_TAG_ARENA_CLOCK_SYNC => assert_eq!(bytes.len(), 42),
+                    tag => panic!("unexpected arena tag {tag:#x}"),
                 }
             }
             events.push(event);
@@ -232,6 +245,7 @@ impl TransportDriver for Tap {
         &mut self,
         session: SessionId,
         message: OutboundMessage,
+        now: Timestamp,
     ) -> Result<(), RejectedMessage> {
         if message.payload.first() == Some(&WIRE_TAG_ARENA_INPUT_ACK) {
             self.trace.borrow_mut().acks_sent += 1;
@@ -242,9 +256,13 @@ impl TransportDriver for Tap {
                 message.payload.len()
                     <= self.payload_limits(session).unwrap().max_unreliable_payload
             );
-            self.trace.borrow_mut().sent.push(message.payload.clone());
+            let mut trace = self.trace.borrow_mut();
+            trace.sent.push(message.payload.to_vec());
+            if std::mem::take(&mut trace.drop_next_bundle) {
+                return Ok(());
+            }
         }
-        self.inner.try_send(session, message)
+        self.inner.try_send(session, message, now)
     }
     fn capabilities(&self, s: SessionId) -> Option<TransportCapabilities> {
         self.inner.capabilities(s)
@@ -252,8 +270,8 @@ impl TransportDriver for Tap {
     fn payload_limits(&self, s: SessionId) -> Option<PayloadLimits> {
         self.inner.payload_limits(s)
     }
-    fn telemetry(&self, s: SessionId) -> Option<TransportTelemetry> {
-        self.inner.telemetry(s)
+    fn telemetry(&self, s: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
+        self.inner.telemetry(s, now)
     }
     fn flush(&mut self, t: Timestamp) {
         self.inner.flush(t);
@@ -300,7 +318,7 @@ impl Peer {
         let poll = self.host.poll(now, PollBudget::default());
         for event in poll.events {
             match event {
-                ArenaRoomEvent::PeerConnected { session_id } => {
+                ArenaRoomEvent::PeerConnected { session_id, .. } => {
                     let remote = 1 - self.host.session().config().local_player;
                     self.host
                         .bind_peer_player(session_id, remote, &manifest())
@@ -341,7 +359,7 @@ impl Peer {
     }
     fn assert_verified(&self, frame: u64) {
         let entry = self.settled(frame);
-        assert!(self.host.session().frontier().committed >= Some(entry.tick));
+        assert!(self.host.session().frontier().committed() >= Some(entry.tick));
         assert!(self.ack() >= Some(BeforeFrame(frame)));
         assert!(
             self.trace
@@ -376,6 +394,8 @@ impl Pair {
             b,
             now: Timestamp(0),
         };
+        pair.left.trace.borrow_mut().authenticated_peer = Some(PeerId(2));
+        pair.right.trace.borrow_mut().authenticated_peer = Some(PeerId(1));
         pair.pump(1);
         pair
     }
@@ -419,7 +439,7 @@ impl Pair {
 // A direct backend has no prediction history. Feed it the same quantized bundles
 // and compare against each sampled, settled frame on both network peers.
 fn reference_step(sim: &mut Simulation, frame: u64, remote: &Input) -> [u8; 32] {
-    sim.step(BeforeFrame(frame), &[Input::default(), remote.clone()])
+    sim.step_standalone(BeforeFrame(frame), &[Input::default(), remote.clone()])
         .unwrap();
     sim.state_digest().unwrap()
 }
@@ -427,7 +447,7 @@ fn reference_step(sim: &mut Simulation, frame: u64, remote: &Input) -> [u8; 32] 
 #[cfg(all(feature = "udp", not(target_family = "wasm")))]
 #[test]
 fn loopback_udp_sessions_verify_the_same_confirmed_frames_without_transport_polling() {
-    use nara_net::drivers::{NaraUdpClient, NaraUdpServer, UdpConfig, UdpPsk};
+    use nara_net::drivers::{NaraUdpClient, NaraUdpServer, UdpConfig, UdpPsk, UdpServerKeypair};
     use std::time::Instant;
     let psk = || UdpPsk::new([7; 32]);
     // Fast-lane ACKs do not measure RTT. Probe on the room's 1 ms poll cadence.
@@ -446,6 +466,7 @@ fn loopback_udp_sessions_verify_the_same_confirmed_frames_without_transport_poll
         .unwrap();
     let server = NaraUdpServer::bind(
         (std::net::Ipv4Addr::LOCALHOST, 0),
+        UdpServerKeypair::generate().unwrap(),
         psk(),
         auth,
         udp.clone(),
@@ -455,6 +476,7 @@ fn loopback_udp_sessions_verify_the_same_confirmed_frames_without_transport_poll
     .unwrap();
     let client = NaraUdpClient::connect(
         server.local_addr().unwrap(),
+        server.public_key(),
         psk(),
         manifest().auth_payload(b"arena").unwrap(),
         udp,
@@ -568,7 +590,11 @@ fn lossy_reordered_link_converges_and_retires_acks() {
     let mut lost = false;
     for (driver, peer) in [(&pair.a, &pair.left), (&pair.b, &pair.right)] {
         let id = peer.session_id.unwrap();
-        lost |= driver.telemetry(id).unwrap().max_consecutive_lost_run > 0;
+        lost |= driver
+            .telemetry(id, pair.now)
+            .unwrap()
+            .max_consecutive_lost_run
+            > 0;
         assert!(pair.net.set_link_profile(driver, id, CLEAN));
     }
     assert!(lost);
@@ -576,7 +602,7 @@ fn lossy_reordered_link_converges_and_retires_acks() {
     for _ in 0..10 {
         pair.step(Input::default(), Input::default());
         if [&pair.left, &pair.right].iter().all(|p| {
-            p.host.session().frontier().committed >= Some(CompletedTick(41))
+            p.host.session().frontier().committed() >= Some(CompletedTick(41))
                 && p.ack() >= Some(BeforeFrame(41))
         }) {
             break;
@@ -587,7 +613,7 @@ fn lossy_reordered_link_converges_and_retires_acks() {
     let mut duplicated = false;
     for peer in [&pair.left, &pair.right] {
         assert!(peer.ack() >= Some(BeforeFrame(41)));
-        assert!(peer.host.session().frontier().committed >= Some(CompletedTick(41)));
+        assert!(peer.host.session().frontier().committed() >= Some(CompletedTick(41)));
         assert!(peer.desync.is_none());
         for (frame, digest) in expected.iter().enumerate() {
             assert_eq!(peer.settled(frame as u64).state_digest, *digest);
@@ -672,14 +698,21 @@ fn wire_preserves_transient_axis_baseline_and_pulse_through_rollback() {
     assert_eq!(sim.sample_local(0, &[LOCAL]).unwrap(), pulse);
     let mut reference = simulation();
     reference
-        .step(BeforeFrame(0), &[pulse.clone(), input.clone()])
+        .step_standalone(BeforeFrame(0), &[pulse.clone(), input.clone()])
         .unwrap();
     pair.mtu(49);
     assert!(matches!(
         pair.left.host.advance_live(&[LOCAL], pair.now),
         Err(NetError::MtuExceeded { .. })
     ));
-    assert!(pair.left.host.session().local_sent_history().is_empty());
+    assert!(
+        (0..pair.left.host.session().config().input_capacity).all(|f| pair
+            .left
+            .host
+            .session()
+            .local_input(BeforeFrame(f as u64))
+            .is_none())
+    );
     pair.mtu(MTU);
     assert!(matches!(
         pair.left.host.advance_live(&[LOCAL], pair.now).unwrap(),
@@ -689,7 +722,12 @@ fn wire_preserves_transient_axis_baseline_and_pulse_through_rollback() {
         }
     ));
     assert_eq!(
-        pair.left.host.session().local_sent_history()[&BeforeFrame(0)],
+        pair.left
+            .host
+            .session()
+            .local_input(BeforeFrame(0))
+            .unwrap()
+            .clone(),
         pulse
     );
     pair.right.advance(input, pair.now);
@@ -731,7 +769,7 @@ fn reliable_periodic_digest_reports_first_mismatching_sample() {
             ..CLEAN
         },
         RollbackConfig {
-            digest_interval: 2,
+            digest_interval: std::num::NonZeroU32::new(2),
             ..config()
         },
     );
@@ -765,6 +803,90 @@ fn reliable_periodic_digest_reports_first_mismatching_sample() {
 }
 
 #[test]
+fn reconnect_after_pruning_requires_matching_history_and_resumes_both_players() {
+    let mut pair = Pair::clean();
+    for _ in 0..16 {
+        pair.step(held(LOCAL, "move"), held(REMOTE, "move"));
+    }
+    for peer in [&pair.left, &pair.right] {
+        assert_eq!(peer.ack(), Some(BeforeFrame(15)));
+        assert!(peer.host.session().local_input(BeforeFrame(0)).is_none());
+    }
+    // Advancing settles frame 15. Lose both frame-16 bundles just before disconnect.
+    pair.left.trace.borrow_mut().drop_next_bundle = true;
+    pair.right.trace.borrow_mut().drop_next_bundle = true;
+    pair.step(Input::default(), Input::default());
+    let first_missing = BeforeFrame(16);
+    let anchor = |p: &Peer, tick| CheckpointAnchor {
+        basis: p.host.session().basis(),
+        running_prefix: p.settled(tick).cumulative_prefix,
+    };
+    let left = anchor(&pair.left, 15);
+    let right = anchor(&pair.right, 15);
+    let stale = anchor(&pair.right, 0);
+    pair.a
+        .abort_disconnect(pair.left.session_id.unwrap(), DisconnectReason::TimedOut);
+    pair.now = pair.now.saturating_add_micros(1000);
+    for peer in [&mut pair.left, &mut pair.right] {
+        let poll = peer.host.poll(pair.now, PollBudget::default());
+        assert!(
+            poll.events
+                .iter()
+                .any(|e| matches!(e, ArenaRoomEvent::PeerDisconnected { .. }))
+        );
+        assert!(peer.host.advance(Input::default(), pair.now).is_err());
+    }
+    let (a, b) = pair
+        .net
+        .try_connect_pair(&pair.a, &pair.b, CLEAN, CLEAN)
+        .unwrap();
+    for (peer, id) in [(&mut pair.left, a), (&mut pair.right, b)] {
+        assert_ne!(peer.session_id.replace(id), Some(id));
+        let poll = peer.host.poll(pair.now, PollBudget::default());
+        assert!(poll.events.iter().any(
+            |e| matches!(e, ArenaRoomEvent::PeerConnected { session_id, .. } if *session_id == id)
+        ));
+    }
+    let host = &mut pair.left.host;
+    let mut incompatible = manifest();
+    incompatible.seed += 1;
+    assert!(matches!(
+        host.rebind_reconnecting_peer(a, 1, &incompatible, first_missing, right),
+        Err(NetError::ManifestMismatch(_))
+    ));
+    let gap = |result| {
+        assert!(
+            matches!(result, Err(NetError::Arena(e)) if matches!(*e, ArenaRoomError::NeedsResync(ResyncReason::InputGap)))
+        )
+    };
+    gap(host.bind_peer_player(a, 1, &manifest()));
+    gap(host.rebind_reconnecting_peer(a, 1, &manifest(), BeforeFrame(1), stale));
+    let mut wrong = right;
+    wrong.basis.token ^= 1;
+    gap(host.rebind_reconnecting_peer(a, 1, &manifest(), first_missing, wrong));
+    gap(host.rebind_reconnecting_peer(a, 1, &manifest(), first_missing, stale));
+    gap(host.rebind_reconnecting_peer(a, 1, &manifest(), BeforeFrame(17), right));
+    assert!(host.advance(Input::default(), pair.now).is_err());
+    host.rebind_reconnecting_peer(a, 1, &manifest(), first_missing, right)
+        .unwrap();
+    pair.right
+        .host
+        .rebind_reconnecting_peer(b, 0, &manifest(), first_missing, left)
+        .unwrap();
+    for _ in 17..=48 {
+        pair.step(Input::default(), Input::default());
+    }
+    pair.pump(3);
+    for peer in [&pair.left, &pair.right] {
+        peer.assert_verified(47);
+    }
+    assert_eq!(
+        pair.left.settled(47).cumulative_prefix,
+        pair.right.settled(47).cumulative_prefix
+    );
+}
+
+#[test]
 fn malformed_version_and_seat_partition_do_not_retire_inputs() {
     let mut pair = Pair::clean();
     let id = pair.left.session_id.unwrap();
@@ -781,8 +903,16 @@ fn malformed_version_and_seat_partition_do_not_retire_inputs() {
             .advance(held(REMOTE, "move"), pair.now)
             .is_err()
     );
-    assert!(pair.left.host.session().local_sent_history().is_empty());
-    let input = held(LOCAL, "move");
+    assert!(
+        (0..pair.left.host.session().config().input_capacity).all(|f| pair
+            .left
+            .host
+            .session()
+            .local_input(BeforeFrame(f as u64))
+            .is_none())
+    );
+    let input = sized_input(650);
+    pair.left.trace.borrow_mut().drop_next_bundle = true;
     pair.left.advance(input.clone(), pair.now);
     // Feed the receiver a valid frame from its own player, then the remote
     // player's packet with an unknown input layout. Neither may create an ACK.
@@ -799,6 +929,7 @@ fn malformed_version_and_seat_partition_do_not_retire_inputs() {
             .try_send(
                 pair.right.session_id.unwrap(),
                 OutboundMessage::fast_input(packet, None),
+                pair.now,
             )
             .unwrap();
         pair.b.flush(pair.now);
@@ -807,15 +938,22 @@ fn malformed_version_and_seat_partition_do_not_retire_inputs() {
         assert_eq!(pair.left.trace.borrow().acks_sent, 0);
         assert_eq!(pair.left.ack(), None);
         let session = pair.left.host.session();
-        assert_eq!(
-            session.local_sent_history().get(&BeforeFrame(0)),
-            Some(&input)
-        );
-        assert_eq!(session.frontier().committed, None);
+        assert_eq!(session.local_input(BeforeFrame(0)), Some(&input));
+        assert_eq!(session.frontier().committed(), None);
         assert_eq!(session.current_frame(), BeforeFrame(1));
         assert_eq!(session.pending_rollback_frame(), None);
     }
     assert_eq!(pair.left.trace.borrow().received.len(), 3);
+    assert!(pair.right.trace.borrow().received.is_empty());
+    let sent = pair.left.trace.borrow().sent.len();
+    // Two different inputs cannot both fit in one datagram. The oldest gap wins.
+    pair.left.advance(sized_input(750), pair.now);
+    let retransmit = pair.left.trace.borrow().sent[sent].clone();
+    assert_eq!(records(&retransmit), [(BeforeFrame(0), input)]);
+    assert_eq!(
+        &retransmit[MODE_A_INPUT_HEADER_BYTES..],
+        &pair.left.trace.borrow().sent[0][MODE_A_INPUT_HEADER_BYTES..]
+    );
     pair.right.advance(held(REMOTE, "move"), pair.now);
     pair.pump(2);
     assert_eq!(pair.left.inserted, [BeforeFrame(0)]);
@@ -832,22 +970,18 @@ fn delayed_inputs_start_after_neutral_prefix_and_confirm_across_window_wrap() {
         snapshot_capacity: 5,
         input_capacity: 7,
         settled_log_capacity: 16,
-        digest_interval: 2,
+        digest_interval: std::num::NonZeroU32::new(2),
         ..config()
     };
     // Reelback retains at least 16 samples. Tick zero is the first sample.
-    let interval = u64::from(cfg.digest_interval);
+    let interval = u64::from(cfg.digest_interval.unwrap().get());
     let wrap_tick = cfg.settled_log_capacity as u64 * interval;
     let mut pair = Pair::new(33, CLEAN, cfg);
     let jump = held(LOCAL, "jump");
     for frame in 0..=wrap_tick {
         pair.step(jump.clone(), Input::default());
         assert_eq!(
-            pair.left
-                .host
-                .session()
-                .local_sent_history()
-                .get(&BeforeFrame(frame + 2)),
+            pair.left.host.session().local_input(BeforeFrame(frame + 2)),
             Some(&jump)
         );
         for peer in [&pair.left, &pair.right] {
@@ -855,7 +989,7 @@ fn delayed_inputs_start_after_neutral_prefix_and_confirm_across_window_wrap() {
             assert_eq!(peer.fixed().pressed("jump"), frame >= 2);
             if frame > 0 {
                 assert_eq!(
-                    peer.host.session().frontier().committed,
+                    peer.host.session().frontier().committed(),
                     Some(CompletedTick(frame))
                 );
                 peer.assert_verified(frame / interval * interval);
@@ -885,8 +1019,8 @@ fn rollback_splits_at_frame_boundaries_and_retries_after_a_budget_error() {
             .left
             .host
             .session()
-            .local_sent_history()
-            .contains_key(&BeforeFrame(1))
+            .local_input(BeforeFrame(1))
+            .is_some()
     );
     pair.mtu(size);
     pair.left.advance(input.clone(), pair.now);
@@ -910,7 +1044,14 @@ fn oversized_submit_does_not_consume_the_tick_or_block_inputs_and_acks() {
     let mut pair = Pair::clean();
     pair.reject_oversize(sized_input(MTU + 1), MTU);
     assert_eq!(pair.left.host.session().current_frame(), BeforeFrame(0));
-    assert!(pair.left.host.session().local_sent_history().is_empty());
+    assert!(
+        (0..pair.left.host.session().config().input_capacity).all(|f| pair
+            .left
+            .host
+            .session()
+            .local_input(BeforeFrame(f as u64))
+            .is_none())
+    );
     assert!(pair.left.trace.borrow().sent.is_empty());
     for frame in 0..3 {
         pair.step(held(LOCAL, "move"), Input::default());
@@ -945,8 +1086,8 @@ fn submit_reserves_both_watermarks_across_the_ack_varint_boundary() {
             .left
             .host
             .session()
-            .local_sent_history()
-            .contains_key(&BeforeFrame(127))
+            .local_input(BeforeFrame(127))
+            .is_some()
     );
     pair.mtu(required);
     for frame in [127, 128] {

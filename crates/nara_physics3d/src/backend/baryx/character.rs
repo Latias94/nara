@@ -4,7 +4,7 @@ type GroundHit = (Entity, Vec3, f32, Vec3);
 struct CharacterSweep<'a> {
     bx_char: &'a BaryxCharacter3d,
     query_view: baryx_3d::QueryView3d<'a>,
-    qf: QueryFilter3d,
+    qf: QueryFilter3d<'a>,
     seconds: f32,
     dt: f32,
     push: Option<CharacterPush>,
@@ -161,8 +161,13 @@ impl BaryxWorld3d {
         (filter, settings): (PhysicsQueryFilter3d, Option<CharacterPush>),
         include: impl Fn(Entity) -> bool,
     ) -> Result<(CharacterMovement3d, Vec<PendingCharacterPush<Vec3>>), PhysicsError3d> {
+        let mut excluded = [BodyId::default(); 4];
+        let qf = QueryFilter3d {
+            sensor_mode: SensorMode::Exclude,
+            ..self.query_filter(filter, &mut excluded)
+        };
         let mut sweep =
-            self.validate_character_sweep(character, pose, displacement, delta, filter, settings)?;
+            self.validate_character_sweep(character, pose, displacement, delta, qf, settings)?;
         let primary = self.sweep_primary_motion(&mut sweep, pose, displacement, &include)?;
         self.apply_moving_platform_carry(&mut sweep, primary, &include)?;
         Ok((sweep.movement, sweep.pushes))
@@ -174,7 +179,7 @@ impl BaryxWorld3d {
         pose: PhysicsPose3d,
         displacement: Vec3,
         delta: Duration,
-        filter: PhysicsQueryFilter3d,
+        qf: QueryFilter3d<'a>,
         settings: Option<CharacterPush>,
     ) -> Result<CharacterSweep<'a>, PhysicsError3d> {
         let bx_char = character.baryx_controller()?;
@@ -203,10 +208,6 @@ impl BaryxWorld3d {
             return Err(PhysicsError3d::InvalidDisplacement);
         }
 
-        let qf = QueryFilter3d {
-            sensor_mode: SensorMode::Exclude,
-            ..self.query_filter(filter)
-        };
         let dt = if seconds > 1.0e-6 {
             seconds
         } else {
@@ -296,7 +297,11 @@ impl BaryxWorld3d {
             char_settings.stick_to_floor_step_down = config
                 .snap_to_ground
                 .map_or(BxVec3::ZERO, |d| to_bx_vec3(-up * d));
-            char_settings.filter = seg_qf;
+            // Character settings outlive a query. Enforce the borrowed exclusions in the listener.
+            char_settings.filter = QueryFilter3d {
+                excluded_bodies: &[],
+                ..seg_qf
+            };
 
             let mut virtual_char = CharacterVirtual3d::new(char_settings, seg_tf.p)
                 .map_err(|_| PhysicsError3d::InvalidPose)?;
@@ -309,7 +314,14 @@ impl BaryxWorld3d {
 
             let mut listener = EntityFilterListener {
                 body_entities: &self.state.body_entities,
-                include: &seg_include,
+                include: &|entity| {
+                    seg_include(entity)
+                        && self
+                            .state
+                            .bodies
+                            .get(&entity)
+                            .is_none_or(|b| !seg_qf.excluded_bodies.contains(&b.body_id))
+                },
             };
             let mut commands = CommandBuffer3d::default();
             let update_settings = UpdateSettings {
@@ -334,8 +346,8 @@ impl BaryxWorld3d {
         let exclude_dynamic_autostep =
             want_autostep && config.autostep.is_some_and(|s| !s.include_dynamic_bodies);
 
-        let mut virtual_char = if exclude_dynamic_autostep {
-            let mut no_step = exec_virtual(false)?;
+        let virtual_char = if exclude_dynamic_autostep {
+            let no_step = exec_virtual(false)?;
             let has_non_dynamic_block = no_step.active_contacts().iter().any(|c| {
                 if c.is_sensor || !c.had_collision {
                     return false;
@@ -354,7 +366,7 @@ impl BaryxWorld3d {
                     .is_some_and(|entry| entry.motion != RigidBodyMode::Dynamic)
             });
             if has_non_dynamic_block {
-                let mut stepped = exec_virtual(true)?;
+                let stepped = exec_virtual(true)?;
                 let no_step_end = from_bx_vec3(no_step.position());
                 let step_end = from_bx_vec3(stepped.position());
                 let climbed = (step_end - no_step_end).dot(up) > 1.0e-3;
@@ -561,16 +573,12 @@ impl BaryxWorld3d {
                     q: to_bx_quat(end.rotation),
                 })?;
                 let mut obstacles_qf = qf;
+                let mut obstacles = [BodyId::default(); 5];
                 if let Some(support_entry) = self.state.bodies.get(&support_entity) {
-                    if obstacles_qf.exclude_body.is_none() {
-                        obstacles_qf.exclude_body = Some(support_entry.body_id);
-                    } else if let Some(slot) = obstacles_qf
-                        .excluded_bodies
-                        .iter_mut()
-                        .find(|slot| slot.is_none())
-                    {
-                        *slot = Some(support_entry.body_id);
-                    }
+                    let n = qf.excluded_bodies.len();
+                    obstacles[..n].copy_from_slice(qf.excluded_bodies);
+                    obstacles[n] = support_entry.body_id;
+                    obstacles_qf = qf.exclude_bodies(&obstacles[..=n]);
                 }
                 let obstacles_include = |e: Entity| e != support_entity && include(e);
                 let (carried_t, carried_s) = self.run_virtual_segment(

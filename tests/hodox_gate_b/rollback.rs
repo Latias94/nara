@@ -412,7 +412,7 @@ fn step(s: &mut Sim, f: u64) {
     )
     .unwrap();
     let input = QuantizedInputFrame::from_recorded_actions(&actions, false, vec![]).unwrap();
-    s.step(BeforeFrame(f - 1), &[input]).unwrap();
+    s.step_standalone(BeforeFrame(f - 1), &[input]).unwrap();
 }
 fn grid(s: &Sim) -> &TiledNavMesh3d {
     s.runner().app().world().resource()
@@ -522,11 +522,11 @@ pub(super) fn qualify() {
     let mut slot = None;
     s.capture(&mut slot).unwrap();
     let mut checkpoint = vec![];
-    assert_eq!(s.checkpoint_format_tag(), NARA_PORTABLE_V1);
     assert_eq!(
         s.encode_checkpoint(&mut checkpoint).unwrap(),
         BeforeFrame(42)
     );
+    assert_eq!(checkpoint.first_chunk::<8>(), Some(NARA_PORTABLE_V1));
     for magic in [b"HODXCP\x02\0", b"KRISIXCP"] {
         assert!(checkpoint.windows(8).any(|v| v == magic));
     }

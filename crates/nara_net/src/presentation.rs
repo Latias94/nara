@@ -2,7 +2,7 @@
 use nara_core::{Quat, Vec2, Vec3};
 use reelback_core::{
     CompletedTick, EntityInterpTrack, EntityKey, InterpConfig, InterpOutput, InterpTransformSample,
-    PresentationSmoother,
+    PresentationSmoother, RenderTime,
 };
 #[derive(Clone, Copy, Debug)]
 pub struct Pose3d {
@@ -58,7 +58,6 @@ pub struct VisualSmoothing3d {
     epoch: VisualEpoch,
     last: Option<u64>,
     offset: PresentationSmoother,
-    rotation: Quat,
     remote: EntityInterpTrack,
     config: InterpConfig,
     extrapolation_ticks: f32,
@@ -72,7 +71,6 @@ impl VisualSmoothing3d {
             epoch,
             last: None,
             offset: Default::default(),
-            rotation: Quat::IDENTITY,
             remote: EntityInterpTrack::new(config.ring_capacity),
             config,
             extrapolation_ticks,
@@ -124,23 +122,36 @@ impl VisualSmoothing3d {
             return false;
         }
         self.last = Some(d.transaction);
-        let delta = a.position - b.position;
-        let accumulated = Vec3::from_array(self.offset.visual_offset) + delta;
-        self.offset.on_simulation_correction(delta.to_array());
-        self.rotation = if accumulated.length() > self.offset.teleport_snap_m {
-            Quat::IDENTITY
-        } else {
-            (self.rotation * a.rotation.normalize() * b.rotation.normalize().inverse()).normalize()
-        };
+        let rendered =
+            a.position.as_dvec3() + Vec3::from_array(self.offset.visual_offset).as_dvec3();
+        let jump = (rendered - b.position.as_dvec3()).as_vec3();
+        if jump.length_squared() > self.offset.teleport_snap_m.powi(2) {
+            self.offset.visual_offset = [0.; 3];
+            self.offset.visual_rot_offset = Quat::IDENTITY.to_array();
+            return true;
+        }
+        self.offset.on_post_replay_jump(
+            a.position.as_dvec3().to_array(),
+            a.rotation.to_array(),
+            b.position.as_dvec3().to_array(),
+            b.rotation.to_array(),
+        );
         true
     }
     pub fn sample(&mut self, sim: Pose3d, velocity: Vec3, dt: f32) -> Pose3d {
         self.offset.step_visual(dt, velocity.to_array());
-        let weight = 1. - (-self.offset.base_decay_rate * dt.max(0.)).exp();
-        self.rotation = self.rotation.slerp(Quat::IDENTITY, weight);
+        // Preserve the exact simulation pose on a snap, including its quaternion bits.
+        if self.offset.visual_offset == [0.; 3]
+            && self.offset.visual_rot_offset == Quat::IDENTITY.to_array()
+        {
+            return sim;
+        }
+        let (position, rotation) = self
+            .offset
+            .apply_to_pose(sim.position.as_dvec3().to_array(), sim.rotation.to_array());
         Pose3d {
-            position: sim.position + Vec3::from_array(self.offset.visual_offset),
-            rotation: self.rotation * sim.rotation,
+            position: Vec3::from_array(position.map(|v| v as f32)),
+            rotation: Quat::from_array(rotation),
         }
     }
     pub fn push_remote(&mut self, s: InterpTransformSample) -> bool {
@@ -154,7 +165,6 @@ impl VisualSmoothing3d {
             }
             self.epoch.teleport_epoch = s.teleport_epoch;
             self.offset = Default::default();
-            self.rotation = Quat::IDENTITY;
             self.remote = candidate;
             return true;
         }
@@ -175,8 +185,14 @@ impl VisualSmoothing3d {
             std::cmp::Ordering::Equal => fraction.min(self.extrapolation_ticks.fract()),
             std::cmp::Ordering::Greater => self.extrapolation_ticks.fract(),
         };
-        self.remote
-            .sample_at(tick.min(ceiling), fraction, dt, &self.config)
+        self.remote.sample(
+            RenderTime {
+                whole: CompletedTick(tick.min(ceiling)),
+                fraction,
+            },
+            dt,
+            &self.config,
+        )
     }
 }
 pub struct VisualSmoothing2d(VisualSmoothing3d);
@@ -216,6 +232,43 @@ impl VisualSmoothing2d {
         self.0.remote(tick, fraction, dt)
     }
 }
+#[test]
+fn same_epoch_teleport_snaps_the_entire_rendered_pose() {
+    let epoch = VisualEpoch {
+        entity: EntityKey::try_from_raw(1, 1).unwrap(),
+        teleport_epoch: 0,
+        resync_generation: 0,
+    };
+    for residual in [0., 2.] {
+        let mut track = VisualSmoothing3d::new(epoch);
+        let start = Pose3d {
+            position: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+        };
+        let old = Pose3d {
+            position: Vec3::X * residual,
+            ..start
+        };
+        let corrected = Pose3d {
+            position: Vec3::X * 4.,
+            rotation: Quat::from_rotation_z(0.5),
+        };
+        let delta = |transaction, a, b| ReconcileDelta {
+            epoch,
+            transaction,
+            old: (CompletedTick(3), a),
+            corrected: (CompletedTick(3), b),
+        };
+        assert!(track.consume_reconcile_delta(delta(1, start, old)));
+        let teleport = delta(2, old, corrected);
+        assert!(track.consume_reconcile_delta(teleport));
+        let sampled = track.sample(corrected, Vec3::ZERO, 0.);
+        assert_eq!(sampled.position, corrected.position);
+        assert_eq!(sampled.rotation, corrected.rotation);
+        assert!(!track.consume_reconcile_delta(teleport));
+    }
+}
+
 #[test]
 fn sampling_is_presentation_only() {
     let epoch = VisualEpoch {

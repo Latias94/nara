@@ -9,7 +9,7 @@ use reelback::wire::SchemaTable;
 use reelback_core::{
     BeforeFrame, CompletedTick, TelemetryEvent, TelemetrySink, TransportTelemetry,
 };
-use reelback_trace::{TraceCategory, TraceRecorder, TraceTickFrame};
+use reelback_trace::{TraceCategory, TraceFrameMetrics, TraceRecorder, TraceTickFrame};
 
 #[derive(Clone, Copy, Debug)]
 pub struct NetTraceConfig {
@@ -139,9 +139,6 @@ impl NetTraceRecorder {
             TelemetryEvent::DesyncDetected { .. } => {
                 s.desync_count = s.desync_count.saturating_add(1)
             }
-            TelemetryEvent::ReconciliationApplied { woke_body } => {
-                increment(&mut s.physics_wakes, u64::from(woke_body))
-            }
             _ => {}
         }
     }
@@ -163,9 +160,9 @@ impl NetTraceRecorder {
                 TraceCategory::Reconcile,
                 6,
                 u64::from(hard_rollback),
-                0,
+                u64::from(woke_body),
             );
-            self.record_telemetry_event(TelemetryEvent::ReconciliationApplied { woke_body });
+            increment(&mut s.physics_wakes, u64::from(woke_body));
         }
     }
 
@@ -199,6 +196,14 @@ impl NetTraceRecorder {
                 std::cmp::Reverse(c.bytes_sent.saturating_add(c.bytes_received)),
                 c.component_id,
             )
+        });
+        let wakes = sample
+            .physics_wakes
+            .unwrap_or_default()
+            .saturating_sub(self.latest.physics_wakes.unwrap_or_default());
+        self.trace.set_frame_metrics(TraceFrameMetrics {
+            reconcile_wakes: u32::try_from(wakes).unwrap_or(u32::MAX),
+            ..Default::default()
         });
         self.latest = sample;
         self.trace.finish_tick()
@@ -267,7 +272,10 @@ mod tests {
         r.begin_tick_at(CompletedTick(2), 500);
         r.record_telemetry_event(event);
         r.record_rollback(BeforeFrame(0), 3);
-        r.on_event(TelemetryEvent::BudgetDrop { lane: 0, bytes: 5 });
+        r.on_event(TelemetryEvent::BudgetDrop {
+            lane: reelback_core::Lane::UnreliableFast,
+            bytes: 5,
+        });
         let frame = r.finish_tick().unwrap();
         assert_eq!(frame.timestamp_us, 500);
         assert_eq!(frame.events.len(), 3);
@@ -357,7 +365,8 @@ mod tests {
             [2, 1, 3]
         );
         r.begin_tick(11);
-        r.finish_tick();
+        assert_eq!(r.finish_tick().unwrap().reconcile_wakes, 0);
+        assert_eq!(r.snapshot().physics_wakes, Some(1));
         assert_eq!(r.snapshot().rtt_ms, None);
         assert_eq!(r.snapshot().ai_settled_effects, Some(3));
     }

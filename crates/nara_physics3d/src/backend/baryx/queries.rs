@@ -39,8 +39,19 @@ impl BaryxWorld3d {
         }
     }
 
-    pub(super) fn query_filter(&self, filter: PhysicsQueryFilter3d) -> QueryFilter3d {
-        let mut qf = QueryFilter3d {
+    pub(super) fn query_filter<'a>(
+        &self,
+        filter: PhysicsQueryFilter3d,
+        excluded: &'a mut [BodyId; 4],
+    ) -> QueryFilter3d<'a> {
+        let mut count = 0;
+        for entity in filter.exclude_entities.into_iter().flatten() {
+            if let Some(body) = self.state.bodies.get(&entity) {
+                excluded[count] = body.body_id;
+                count += 1;
+            }
+        }
+        QueryFilter3d {
             collision: filter.groups.map_or(CollisionFilter::ALL, to_bx_filter),
             sensor_mode: if filter.include_sensors {
                 SensorMode::Include
@@ -51,13 +62,8 @@ impl BaryxWorld3d {
                 .exclude
                 .and_then(|e| self.state.bodies.get(&e).map(|b| b.body_id)),
             ..QueryFilter3d::ALL
-        };
-        let mut excluded = [None; 4];
-        for (slot, entity) in excluded.iter_mut().zip(filter.exclude_entities) {
-            *slot = entity.and_then(|e| self.state.bodies.get(&e).map(|b| b.body_id));
         }
-        qf.excluded_bodies = excluded;
-        qf
+        .exclude_bodies(&excluded[..count])
     }
 
     pub(super) fn compare_hits(
@@ -150,7 +156,8 @@ impl BaryxWorld3d {
         include: impl Fn(Entity) -> bool,
     ) -> Result<Option<RayHit3d>, PhysicsError3d> {
         let (ray, _dir) = Self::validate_ray_3d(origin, direction, max_distance)?;
-        let qf = self.query_filter(filter);
+        let mut excluded = [BodyId::default(); 4];
+        let qf = self.query_filter(filter, &mut excluded);
         let mut best: Option<RayHit3d> = None;
         self.storage
             .world()
@@ -214,7 +221,8 @@ impl BaryxWorld3d {
         filter: PhysicsQueryFilter3d,
     ) -> Result<Vec<RayHit3d>, PhysicsError3d> {
         let (ray, _dir) = Self::validate_ray_3d(origin, direction, max_distance)?;
-        let qf = self.query_filter(filter);
+        let mut excluded = [BodyId::default(); 4];
+        let qf = self.query_filter(filter, &mut excluded);
         let mut per_entity: EntityHashMap<RayHit3d> = EntityHashMap::default();
         self.storage
             .world()
@@ -277,7 +285,8 @@ impl BaryxWorld3d {
         if !point.is_finite() {
             return Err(PhysicsError3d::InvalidQueryPoint);
         }
-        let qf = self.query_filter(filter);
+        let mut excluded = [BodyId::default(); 4];
+        let qf = self.query_filter(filter, &mut excluded);
         let bx_pt = to_bx_vec3(point);
         let mut best: Option<PointProjection3d> = None;
         if let Some(first) = self
@@ -397,7 +406,8 @@ impl BaryxWorld3d {
         if !point.is_finite() {
             return Err(PhysicsError3d::InvalidQueryPoint);
         }
-        let qf = self.query_filter(filter);
+        let mut excluded = [BodyId::default(); 4];
+        let qf = self.query_filter(filter, &mut excluded);
         let bx_pt = to_bx_vec3(point);
         let mut shapes = Vec::new();
         self.storage
@@ -458,7 +468,8 @@ impl BaryxWorld3d {
             p: to_bx_vec3(destination),
             q: tf.q,
         })?;
-        let qf = self.query_filter(filter);
+        let mut excluded = [BodyId::default(); 4];
+        let qf = self.query_filter(filter, &mut excluded);
         let start_tf = compose_tf3(tf, bx_shape.local_offset);
         let start_pose = BodyPose3d::new(start_tf.p, start_tf.q);
         let bx_disp = to_bx_vec3(displacement);
@@ -609,7 +620,8 @@ impl BaryxWorld3d {
         }
         hits.clear();
         let query_aabb = Aabb3::new(to_bx_vec3(min), to_bx_vec3(max));
-        let qf = self.query_filter(filter);
+        let mut excluded = [BodyId::default(); 4];
+        let qf = self.query_filter(filter, &mut excluded);
         let mut shapes = Vec::new();
         self.storage
             .world()
@@ -655,7 +667,8 @@ impl BaryxWorld3d {
         let tf = to_bx_tf3(pose)?;
         bx_shape.validate_pose(tf)?;
         hits.clear();
-        let qf = self.query_filter(filter);
+        let mut excluded = [BodyId::default(); 4];
+        let qf = self.query_filter(filter, &mut excluded);
         let query_tf = compose_tf3(tf, bx_shape.local_offset);
         let mut shapes = Vec::new();
         self.storage

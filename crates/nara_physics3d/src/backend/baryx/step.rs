@@ -335,9 +335,7 @@ impl BaryxWorld3d {
                 }
                 #[cfg(feature = "reelback")]
                 BaryxStorage::Networked(h) => {
-                    use reelback_core::{BeforeFrame, RollbackBackend};
-
-                    if let Err(e) = h.step(BeforeFrame(h.world().step_index()), &[]) {
+                    if let Err(e) = network::step_host(h) {
                         self.failure.get_or_insert(network::network_error(e));
                         return;
                     }

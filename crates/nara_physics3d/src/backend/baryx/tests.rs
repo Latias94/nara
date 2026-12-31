@@ -62,7 +62,7 @@ fn afterpose_queries_the_live_backend() {
 }
 
 #[test]
-fn stat_v2_consumes_tapered_cylinder_empty_and_path_motor() {
+fn stat_v1_consumes_tapered_cylinder_empty_and_path_motor() {
     use baryx_3d::{
         EmptyShape3d, PathConstraint3d, PathConstraintPathHermite3d, PathHermitePoint3d,
         PathMotor3d, TaperedCylinder3d,
@@ -106,7 +106,7 @@ fn stat_v2_consumes_tapered_cylinder_empty_and_path_motor() {
 }
 
 #[test]
-fn stat_v2_rejects_trailing_bytes_with_valid_frame_checksum() {
+fn stat_v1_rejects_trailing_bytes_with_valid_frame_checksum() {
     use baryx_3d::foundation::binary::encode_frame;
     let bytes = BaryxWorld3d::default().encode_binary_state().unwrap();
     let frame = decode_frame(&bytes, WorldKind::World3d, BinaryLimits::default()).unwrap();
@@ -443,7 +443,7 @@ fn baryx_native_solver_cache_parser_extracts_sleep_contact_and_joint_caches() {
     let baryx = baryx_ref(physics);
     let caches = baryx
         .extract_native_solver_caches()
-        .expect("STAT v2 parser must decode native solver caches");
+        .expect("STAT v1 parser must decode native solver caches");
     let resting_id = baryx.state.bodies[&resting].body_id;
     assert!(
         caches.body_sleep.contains_key(&resting_id),

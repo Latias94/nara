@@ -271,7 +271,6 @@ impl BaryxWorld3d {
                                     material.friction,
                                     material.restitution,
                                     0.0,
-                                    0.0,
                                 )
                                 .map_err(|_| PhysicsError3d::InvalidMaterial)?;
                         }

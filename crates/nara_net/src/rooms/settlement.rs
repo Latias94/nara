@@ -121,12 +121,12 @@ impl SettlementCoordinator {
         )
         .map(|_| ())
     }
-    pub(super) fn drive(
+    pub(super) fn drive<I: IntoIterator<Item = (EffectId, SettledHostEffect)>>(
         &mut self,
         world: &mut World,
         owner: Option<AuthorityDomain>,
         boundary: SettlementBoundary,
-        drain: impl FnOnce() -> Vec<(EffectId, SettledHostEffect)>,
+        drain: impl FnOnce() -> I,
         mut publish: impl FnMut(&[SettledHostEffect]) -> Result<(), NetError>,
     ) -> Result<SettlementProgress, NetError> {
         let through = boundary.completed_fixed_tick;
@@ -380,7 +380,7 @@ fn retry_then_advance_preserves_partial_delivery() {
             &mut world,
             Some(d),
             boundary(8),
-            || panic!(),
+            || -> Vec<_> { panic!() },
             |batch| {
                 assert_eq!(batch[0].payload, [7]);
                 Ok(())

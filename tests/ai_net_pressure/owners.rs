@@ -43,7 +43,7 @@ impl Owner {
     }
     fn tick(&mut self, i: u64, permission: Option<AuthorityDomain>) {
         let frame = self.sim.tick().unwrap();
-        self.sim.step(frame, &script(i)).unwrap();
+        self.sim.step_standalone(frame, &script(i)).unwrap();
         self.log
             .samples
             .push((frame.after_step(), self.sim.state_digest().unwrap()));
@@ -84,6 +84,7 @@ struct Replica {
     corrections: usize,
 }
 impl RollbackBackend for Replica {
+    type Effect = SettledHostEffect;
     type Input = u32;
     type Snapshot = NaraSnapshot;
     type Error = NetError;
@@ -102,20 +103,16 @@ impl RollbackBackend for Replica {
     fn state_digest(&self) -> Result<[u8; 32], NetError> {
         self.sim.state_digest()
     }
-    fn step(&mut self, f: BeforeFrame, _: &[u32]) -> Result<(), NetError> {
-        self.sim.step(f, &[])
-    }
-}
-impl EffectfulBackend<SettledHostEffect> for Replica {
-    fn step_with_context(
+    fn step(
         &mut self,
         f: BeforeFrame,
-        inputs: &[u32],
-        _: &mut StepContext<'_, SettledHostEffect>,
+        _: &[u32],
+        ctx: &mut StepContext<'_, SettledHostEffect>,
     ) -> Result<(), NetError> {
-        self.step(f, inputs)
+        self.sim.step(f, &[], ctx)
     }
 }
+
 impl AuthoritySimulation for Replica {
     fn is_checkpoint_tainted(&self) -> bool {
         self.sim.is_tainted()
@@ -155,11 +152,17 @@ impl Link {
             schema.clone(),
             Default::default(),
         );
-        let mut client =
-            AuthorityClientHost::new(room, replica, super::duel::config(0), 0, &[ScopeId(1)])
-                .unwrap();
+        let mut client = AuthorityClientHost::new(
+            room,
+            replica,
+            super::duel::config(0),
+            SEED,
+            0,
+            &[ScopeId(1)],
+        )
+        .unwrap();
         let mut room = ServerRoom::new(schema, Default::default());
-        room.add_driver(Box::new(driver));
+        room.mount_driver(driver);
         let grid = SpatialGridInterest::new(SpatialGridConfig {
             cell_size: 20,
             max_entities: 4,
@@ -333,7 +336,7 @@ pub fn authoritative(sim: Sim, ids: &[Entity]) -> (SyncLog, Vec<SettledHostEffec
             });
         }
         link.deliver(&mut client, cut);
-        assert_eq!(client.prediction().frontier().committed, Some(tick));
+        assert_eq!(client.prediction().frontier().committed(), Some(tick));
         let replica = &client.simulation().unwrap().sim;
         if visible {
             assert_eq!(motion(replica, local[AGENT]), motion_words);
@@ -377,18 +380,24 @@ struct ObserverPath {
     drop_state: bool,
     lost: usize,
 }
-impl TransportDriver for ObserverPath {
-    fn poll(
+impl ClientTransport for ObserverPath {
+    fn poll_client(
         &mut self,
         now: Timestamp,
-        out: &mut Vec<TransportEvent>,
+        out: &mut Vec<ClientTransportEvent>,
         budget: PollBudget,
     ) -> PollOutcome {
         let mut events = vec![];
-        let result = self.driver.poll(now, &mut events, budget);
+        let result = self.driver.poll_client(now, &mut events, budget);
         for event in events {
             if self.drop_state
-                && matches!(&event,TransportEvent::Message(m) if m.lane==Lane::UnreliableFast)
+                && matches!(
+                    &event,
+                    ClientTransportEvent::Message {
+                        lane: Lane::UnreliableFast,
+                        ..
+                    }
+                )
             {
                 self.lost += 1;
             } else {
@@ -397,20 +406,20 @@ impl TransportDriver for ObserverPath {
         }
         result
     }
-    fn try_send(&mut self, id: SessionId, m: OutboundMessage) -> Result<(), RejectedMessage> {
-        self.driver.try_send(id, m)
+    fn try_send(&mut self, m: OutboundMessage, now: Timestamp) -> Result<(), RejectedMessage> {
+        self.driver.try_send(m, now)
     }
-    fn disconnect(&mut self, id: SessionId, r: DisconnectReason) {
-        self.driver.disconnect(id, r)
+    fn disconnect(&mut self, r: DisconnectReason) {
+        self.driver.disconnect(r)
     }
-    fn capabilities(&self, id: SessionId) -> Option<TransportCapabilities> {
-        self.driver.capabilities(id)
+    fn capabilities(&self) -> Option<TransportCapabilities> {
+        self.driver.capabilities()
     }
-    fn payload_limits(&self, id: SessionId) -> Option<PayloadLimits> {
-        self.driver.payload_limits(id)
+    fn payload_limits(&self) -> Option<PayloadLimits> {
+        self.driver.payload_limits()
     }
-    fn telemetry(&self, id: SessionId) -> Option<TransportTelemetry> {
-        self.driver.telemetry(id)
+    fn telemetry(&self, now: Timestamp) -> Option<TransportTelemetry> {
+        self.driver.telemetry(now)
     }
     fn flush(&mut self, t: Timestamp) {
         self.driver.flush(t)
@@ -441,7 +450,7 @@ pub fn relay(sim: Sim, agent: Entity) -> (SyncLog, Vec<SettledHostEffect>) {
         let frame = BeforeFrame(origin + step.saturating_sub(10));
         if step == 190 {
             driver.disconnect(
-                peers[0].client().session_id().unwrap(),
+                peers[0].client().driver().driver.session_id(),
                 DisconnectReason::LocalClose(0),
             );
         }

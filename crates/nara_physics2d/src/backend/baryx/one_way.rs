@@ -4,19 +4,18 @@ pub(super) fn one_way_world_outward(body_tf: Transform2, ow: OneWayCollider2d) -
     from_bx_vec2(body_tf.q.rotate(to_bx_vec2(ow.normal.normalize_or_zero()))).normalize_or_zero()
 }
 
+// Owner, body transform, shape transform, geometry, platform policy.
+pub(super) type OneWayShape = (
+    Entity,
+    Transform2,
+    Transform2,
+    Shape2d,
+    Option<OneWayCollider2d>,
+);
+
 #[derive(Default)]
 pub(super) struct BaryxOneWayHooks {
-    // (owner_entity, body_world_tf, shape_world_tf, shape_geom, one_way)
-    pub(super) shapes: HashMap<
-        ShapeId,
-        (
-            Entity,
-            Transform2,
-            Transform2,
-            Shape2d,
-            Option<OneWayCollider2d>,
-        ),
-    >,
+    pub(super) shapes: HashMap<ShapeId, OneWayShape>,
     pub(super) body_vels: HashMap<BodyId, (Vec2, f32, Vec2)>,
     pub(super) explicit_ignored: BTreeSet<(Entity, Entity)>,
     pub(super) inv_ppm: f32,
@@ -35,16 +34,35 @@ impl BaryxOneWayHooks {
         &self,
         pair: ContactContext2d,
         out: &mut SolverContact2d,
-        latch: &mut u32,
+        latch: &mut u64,
         allow_latch: bool,
     ) {
         let (Some(info_a), Some(info_b)) = (self.shapes.get(&pair.a.0), self.shapes.get(&pair.b.0))
         else {
             return;
         };
-        if info_a.4.is_none() && info_b.4.is_none() {
-            return;
+        if Self::suppresses(
+            pair,
+            [info_a, info_b],
+            latch,
+            allow_latch,
+            self.inv_ppm,
+            &self.explicit_ignored,
+            |body, point| self.velocity_at(body, point),
+        ) {
+            out.enabled = false;
         }
+    }
+
+    pub(super) fn suppresses(
+        pair: ContactContext2d,
+        [info_a, info_b]: [&OneWayShape; 2],
+        latch: &mut u64,
+        allow_latch: bool,
+        inv_ppm: f32,
+        ignored: &BTreeSet<(Entity, Entity)>,
+        velocity_at: impl Fn(BodyId, Vec2) -> Vec2,
+    ) -> bool {
         let mut suppress = false;
         for (plat_info, plat_body, mov_info, mov_body, sign) in [
             (info_a, pair.a.1, info_b, pair.b.1, 1.0_f32),
@@ -55,7 +73,7 @@ impl BaryxOneWayHooks {
             };
             let plat_ent = plat_info.0;
             let mov_ent = mov_info.0;
-            if self.explicit_ignored.contains(&(mov_ent, plat_ent)) || *latch == 2 {
+            if ignored.contains(&(mov_ent, plat_ent)) || *latch == 2 {
                 if allow_latch {
                     *latch = 2;
                 }
@@ -91,7 +109,7 @@ impl BaryxOneWayHooks {
                     .first()
                     .map_or(from_bx_vec2(mov_info.2.p), |p| from_bx_vec2(p.point));
                 let rel_speed =
-                    (self.velocity_at(mov_body, pt) - self.velocity_at(plat_body, pt)).dot(outward);
+                    (velocity_at(mov_body, pt) - velocity_at(plat_body, pt)).dot(outward);
                 if rel_speed > 1.0e-5 {
                     if allow_latch {
                         *latch = 0;
@@ -103,7 +121,7 @@ impl BaryxOneWayHooks {
 
             let mov_bounds = mov_info.3.compute_aabb(mov_info.2);
             let mov_center = from_bx_vec2((mov_bounds.min + mov_bounds.max) * 0.5);
-            let surf_tol = ow.surface_tolerance * self.inv_ppm;
+            let surf_tol = ow.surface_tolerance * inv_ppm;
             let mut front = false;
             let mut approaching = false;
             if faces {
@@ -111,8 +129,8 @@ impl BaryxOneWayHooks {
                     let plat_top = shape_support_point_2d(&plat_info.3, plat_info.2, outward);
                     if (mov_center - plat_top).dot(outward) >= -surf_tol {
                         front = true;
-                        let rel_speed = (self.velocity_at(mov_body, plat_top)
-                            - self.velocity_at(plat_body, plat_top))
+                        let rel_speed = (velocity_at(mov_body, plat_top)
+                            - velocity_at(plat_body, plat_top))
                         .dot(outward);
                         approaching = rel_speed <= 1.0e-5;
                     }
@@ -124,8 +142,8 @@ impl BaryxOneWayHooks {
                             || p.separation >= -surf_tol
                         {
                             front = true;
-                            let rel_speed = (self.velocity_at(mov_body, plat_pt)
-                                - self.velocity_at(plat_body, plat_pt))
+                            let rel_speed = (velocity_at(mov_body, plat_pt)
+                                - velocity_at(plat_body, plat_pt))
                             .dot(outward);
                             approaching |= rel_speed <= 1.0e-5;
                         }
@@ -145,9 +163,7 @@ impl BaryxOneWayHooks {
                 suppress = true;
             }
         }
-        if suppress {
-            out.enabled = false;
-        }
+        suppress
     }
 }
 
@@ -163,7 +179,7 @@ impl PhysicsHooks2d for BaryxOneWayHooks {
         &self,
         pair: ContactContext2d,
         out: &mut SolverContact2d,
-        latch: &mut u32,
+        latch: &mut u64,
     ) {
         self.evaluate_pair(pair, out, latch, true);
     }
@@ -221,10 +237,6 @@ impl BaryxWorld2d {
         let (Some(ca), Some(cb)) = (ea.collider.as_ref(), eb.collider.as_ref()) else {
             return false;
         };
-        // `baryx-2d` never tracks or emits sensor-sensor pairs.
-        if ca.sensor && cb.sensor {
-            return false;
-        }
         let Some(tf_a) = self.storage.world().body_transform(ea.body_id) else {
             return false;
         };
@@ -457,7 +469,10 @@ impl BaryxWorld2d {
             max: BxVec2::new(b0.max.x.max(b1.max.x) + pad, b0.max.y.max(b1.max.y) + pad),
         };
         let mut candidates = Vec::new();
-        self.storage.world().query_aabb(search, qf, &mut candidates);
+        self.storage
+            .world()
+            .query_aabb(search, qf, &mut candidates)
+            .ok()?;
         let mut best: Option<BaryxGroundHit2d> = None;
 
         for sid in candidates {
@@ -673,9 +688,10 @@ impl BaryxWorld2d {
             self.state.one_way_passages.remove(&owner);
             return;
         };
+        let mut excluded = [BodyId::default(); 4];
         let qf = QueryFilter2d {
             sensor_mode: SensorMode::Exclude,
-            ..self.query_filter(filter.query)
+            ..self.query_filter(filter.query, &mut excluded)
         };
         let mut active: BTreeMap<Entity, BaryxCharPassage> = BTreeMap::new();
         let mut exited: BTreeSet<(Entity, Entity)> = BTreeSet::new();

@@ -4,7 +4,7 @@ use nara::net::{
     reelback::simnet::{LinkProfile, SimDriver, SimNetwork},
     reelback_core::{
         AdvanceOutcome, ArenaRoomEvent, DesyncPolicy, OutboundMessage, RollbackConfig, SessionId,
-        SessionMode, Timestamp,
+        Timestamp,
     },
     timeline::{nara_tick_as_completed_tick, next_nara_tick, settled_to_nara_tick},
 };
@@ -32,7 +32,6 @@ fn peer(driver: SimDriver, local_player: usize, manifest: HostManifest) -> DemoR
         NaraInputPredictor,
         QuantizedInputFrame::default(),
         RollbackConfig {
-            mode: SessionMode::DeterministicRollback,
             player_count: 2,
             local_player,
             max_prediction: if local_player == 1 { 0 } else { WINDOW },
@@ -41,8 +40,7 @@ fn peer(driver: SimDriver, local_player: usize, manifest: HostManifest) -> DemoR
             snapshot_capacity: usize::from(WINDOW) + 1,
             input_capacity: usize::from(WINDOW) * 2,
             settled_log_capacity: usize::from(WINDOW) * 2,
-            digest_interval: 1,
-            match_seed: SEED,
+            digest_interval: std::num::NonZeroU32::new(1),
             desync_policy: DesyncPolicy::Halt,
         },
         manifest,
@@ -85,9 +83,6 @@ fn poll(peer: &mut Peer, now: Timestamp) -> Result<(), NetError> {
     for event in report.events {
         match event {
             ArenaRoomEvent::RemoteInputReceived { .. } => (),
-            ArenaRoomEvent::RollbackAborted(abort) => {
-                return Err(NetError::Rollback(Box::new(abort)));
-            }
             other => {
                 return Err(NetError::Transport(format!(
                     "unexpected arena event: {other:?}"
@@ -99,19 +94,6 @@ fn poll(peer: &mut Peer, now: Timestamp) -> Result<(), NetError> {
         return Err(NetError::InvalidConfig("arena poll budget exhausted"));
     }
     Ok(())
-}
-
-fn advance_peer(
-    peer: &mut Peer,
-    input: QuantizedInputFrame,
-    now: Timestamp,
-) -> Result<AdvanceOutcome, NetError> {
-    let result = peer.advance(input, now);
-    if result.is_err() {
-        // A failed backend step reports the complete abort on the next poll.
-        poll(peer, now)?;
-    }
-    result
 }
 
 pub struct Match {
@@ -169,12 +151,16 @@ impl Match {
         let now = Timestamp::ZERO;
         for (host, id) in [(&mut a, session), (&mut b, return_path)] {
             let connected = host.poll(now, Default::default());
-            if !matches!(connected.events.as_slice(), [ArenaRoomEvent::PeerConnected { session_id }] if *session_id == id)
+            if !matches!(connected.events.as_slice(), [ArenaRoomEvent::PeerConnected { session_id, .. }] if *session_id == id)
             {
                 return Err("SimNet connection failed".into());
             }
-            host.send_control(id, OutboundMessage::reliable_ordered(manifest.encode()?))
-                .map_err(|e| NetError::Transport(format!("manifest: {:?}", e.error)))?;
+            host.send_control(
+                id,
+                OutboundMessage::reliable_ordered(manifest.encode()?),
+                now,
+            )
+            .map_err(|e| NetError::Transport(format!("manifest: {:?}", e.error)))?;
         }
         // A flushes first. B receives A's manifest and flushes its own in the same poll.
         poll(&mut a, now)?;
@@ -273,7 +259,7 @@ impl Match {
         let now = self.now;
         // The lockstep peer sends first. Its retry reuses the same frozen frame once
         // the predicting peer's input arrives over the zero-latency return path.
-        if advance_peer(&mut self.a, remote.clone(), now)? != AdvanceOutcome::WaitingForInputs {
+        if self.a.advance(remote.clone(), now)? != AdvanceOutcome::WaitingForInputs {
             return Err(NetError::InvalidConfig(
                 "reference advanced before local input",
             ));
@@ -284,13 +270,13 @@ impl Match {
             replayed_steps,
             committed,
             ..
-        } = advance_peer(&mut self.b, local, now)?
+        } = self.b.advance(local, now)?
         else {
             return Err(NetError::InvalidConfig("arena exceeded prediction window"));
         };
         poll(&mut self.a, now)?;
         if !matches!(
-            advance_peer(&mut self.a, remote, now)?,
+            self.a.advance(remote, now)?,
             AdvanceOutcome::Advanced {
                 replayed_steps: 0,
                 ..

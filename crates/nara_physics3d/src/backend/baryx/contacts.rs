@@ -26,16 +26,16 @@ struct PairTelemetry3d {
     best_point: Vec3,
     best_normal: Vec3,
     best_pen: f32,
-    /// Sum of per-substep normal impulses from the final substep across active manifolds.
-    substep_total_n: f32,
-    /// Strongest single contact point normal impulse from the final substep.
-    substep_max_n: f32,
-    /// Vector sum of per-substep normal impulses (`sum(m_substep_n * normal)`).
-    substep_vec_n: Vec3,
+    /// Sum of full-step normal impulses across active manifolds.
+    total_n: f32,
+    /// Strongest single contact point normal impulse over the step.
+    max_n: f32,
+    /// Vector sum of full-step normal impulses.
+    vec_n: Vec3,
     /// Peak single-substep normal impulse reported by `ContactEventKind::Hit`.
     hit_peak_n: f32,
     /// Sum of last-substep friction vector magnitudes across manifolds.
-    substep_total_t: f32,
+    total_t: f32,
     /// Geometry for Begin/End fallback even if impulse is zero.
     has_manifold: bool,
 }
@@ -497,23 +497,23 @@ impl BaryxWorld3d {
                 best_point,
                 best_normal: normal,
                 best_pen,
-                substep_total_n: 0.0,
-                substep_max_n: 0.0,
-                substep_vec_n: Vec3::ZERO,
+                total_n: 0.0,
+                max_n: 0.0,
+                vec_n: Vec3::ZERO,
                 hit_peak_n: 0.0,
-                substep_total_t: 0.0,
+                total_t: 0.0,
                 has_manifold: true,
             });
-            if !entry.has_manifold || m_max_n > entry.substep_max_n {
+            if !entry.has_manifold || m_max_n > entry.max_n {
                 entry.best_point = best_point;
                 entry.best_normal = normal;
                 entry.best_pen = entry.best_pen.max(best_pen);
-                entry.substep_max_n = m_max_n;
+                entry.max_n = m_max_n;
                 entry.has_manifold = true;
             }
-            entry.substep_total_n += m_total_n;
-            entry.substep_vec_n += normal * m_total_n;
-            entry.substep_total_t += m_total_t;
+            entry.total_n += m_total_n;
+            entry.vec_n += normal * m_total_n;
+            entry.total_t += m_total_t;
         }
     }
 
@@ -524,7 +524,6 @@ impl BaryxWorld3d {
         scratch: &mut ContactScratch,
     ) {
         let mut transitions = std::mem::take(&mut self.state.pending_rebase_contacts);
-        let substeps = self.storage.world().config().substeps.max(1) as f32;
         let ordered_transitions =
             nara_physics::drain_contact_transitions(&mut transitions, |entity| {
                 self.entity_order(entity)
@@ -539,25 +538,20 @@ impl BaryxWorld3d {
             force_pairs
                 .sort_unstable_by_key(|&((a, b), _)| (self.entity_order(a), self.entity_order(b)));
             for ((a, b), t) in force_pairs.drain(..) {
-                let steady_total_n = t.substep_total_n * substeps;
-                let steady_max_n = t.substep_max_n * substeps;
-                let steady_vec_n = t.substep_vec_n * substeps;
-                let (total_n, max_n, total_impulse_vec) = if t.hit_peak_n > steady_total_n {
-                    let vec_n = if t.substep_total_n > 0.0 {
-                        t.substep_vec_n * (t.hit_peak_n / t.substep_total_n)
+                let (total_n, max_n, total_impulse_vec) = if t.hit_peak_n > t.total_n {
+                    let vec_n = if t.total_n > 0.0 {
+                        t.vec_n * (t.hit_peak_n / t.total_n)
                     } else {
                         t.best_normal * t.hit_peak_n
                     };
-                    let peak_max = if t.substep_total_n > 0.0
-                        && (t.substep_total_n - t.substep_max_n).abs() > 1.0e-6
-                    {
-                        t.substep_max_n * (t.hit_peak_n / t.substep_total_n)
+                    let peak_max = if t.total_n > 0.0 && (t.total_n - t.max_n).abs() > 1.0e-6 {
+                        t.max_n * (t.hit_peak_n / t.total_n)
                     } else {
                         t.hit_peak_n
                     };
                     (t.hit_peak_n, peak_max, vec_n)
                 } else {
-                    (steady_total_n, steady_max_n, steady_vec_n)
+                    (t.total_n, t.max_n, t.vec_n)
                 };
                 if max_n > 0.0 {
                     messages.impacts.write(ImpactEvent3d {
@@ -567,8 +561,8 @@ impl BaryxWorld3d {
                         normal: t.best_normal,
                         total_normal_impulse: total_n,
                         max_normal_impulse: max_n,
-                        total_tangent_impulse: t.substep_total_t,
-                        // Baryx 3D 0.3 retains grouped final-substep friction only; do not report
+                        total_tangent_impulse: t.total_t,
+                        // Baryx 3D retains grouped final-substep friction only; do not report
                         // it as per-substep accumulated scalar tangent impulse.
                         tangent_impulse_is_accumulated: false,
                     });
@@ -719,11 +713,11 @@ impl BaryxWorldState3d {
                             best_point: point,
                             best_normal: normal,
                             best_pen: penetration,
-                            substep_total_n: 0.0,
-                            substep_max_n: 0.0,
-                            substep_vec_n: Vec3::ZERO,
+                            total_n: 0.0,
+                            max_n: 0.0,
+                            vec_n: Vec3::ZERO,
                             hit_peak_n: 0.0,
-                            substep_total_t: 0.0,
+                            total_t: 0.0,
                             has_manifold: false,
                         });
                         entry.hit_peak_n = entry.hit_peak_n.max(normal_impulse);

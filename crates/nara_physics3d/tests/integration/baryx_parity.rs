@@ -42,7 +42,7 @@ fn baryx_3d_provenance_and_backend_selection() {
     assert_eq!(world.backend(), PhysicsBackend::Baryx);
     let prov = world.provenance();
     assert_eq!(prov.engine, "baryx-3d");
-    assert_eq!(prov.version, "0.5.0");
+    assert_eq!(prov.version, "0.7.0");
     assert_eq!(prov.features[0], "dim3");
     assert!(world.baryx_state_digest().is_some());
     let bytes = world.encode_baryx_binary_state().unwrap();
@@ -615,6 +615,93 @@ fn baryx_3d_vehicle_forward_neg_z_steering_and_suspension() {
     assert!(
         right_pose.translation.z < -0.5 && right_pose.translation.x > 0.15,
         "expected right turn (-Z, +X), got {right_pose:?}"
+    );
+}
+
+#[test]
+fn baryx_3d_two_sensors_survive_uniform_rebase_and_cross_instance_restore() {
+    fn scene(x: f32) -> (App, Entity, Entity) {
+        let mut app = baryx_app();
+        let world = app.world_mut().unwrap();
+        world
+            .resource_mut::<PhysicsWorld3d>()
+            .set_gravity(Vec3::ZERO)
+            .unwrap();
+        let mut spawn = |mode: RigidBody3d, x| {
+            world
+                .spawn((
+                    mode,
+                    Sensor3d,
+                    Collider3d::Sphere { radius: 1.0 },
+                    Transform::from_xyz(x, 0.0, 0.0),
+                ))
+                .id()
+        };
+        let a = spawn(RigidBody3d::Static, x);
+        let b = spawn(RigidBody3d::Dynamic, x + 1.0);
+        (app, a, b)
+    }
+    let (mut app, a, b) = scene(130.0);
+    let check = |app: &App| {
+        let physics = app.world().resource::<PhysicsWorld3d>();
+        for entity in [a, b] {
+            let contacts = physics.contacts_with(entity);
+            assert_eq!(contacts.len(), 1);
+            assert!(contacts[0].is_sensor);
+        }
+        assert!(physics.contact_manifolds(a, b).is_empty());
+        let center = physics.body_pose(a).unwrap().translation;
+        for include_sensors in [false, true] {
+            let filter = PhysicsQueryFilter3d {
+                include_sensors,
+                exclude: Some(a),
+                ..Default::default()
+            };
+            let hits = physics.overlap_sphere(center, 0.5, filter).unwrap();
+            if include_sensors {
+                assert_eq!(hits, [b]);
+            } else {
+                assert!(hits.is_empty());
+            }
+        }
+    };
+    app.step_fixed(STEP).unwrap();
+    check(&app);
+    let mut cursor = nara_ecs::MessageCursor::default();
+    let mut events = cursor.read(app.world().resource::<Messages<SensorEvent3d>>());
+    assert!(matches!(events.next(), Some(SensorEvent3d::Entered { .. })));
+    assert!(events.next().is_none());
+    trigger_rebase(&mut app, Vec3::X * 128.0);
+    check(&app);
+    app.step_fixed(STEP).unwrap();
+    check(&app);
+    assert_eq!(
+        cursor
+            .read(app.world().resource::<Messages<SensorEvent3d>>())
+            .count(),
+        0
+    );
+    let cp = app
+        .world()
+        .resource::<PhysicsWorld3d>()
+        .try_capture_checkpoint()
+        .unwrap();
+    let (mut restored, c, d) = scene(2.0);
+    assert_eq!((a, b), (c, d));
+    restored
+        .world_mut()
+        .unwrap()
+        .resource_mut::<PhysicsWorld3d>()
+        .try_restore_checkpoint(&cp)
+        .unwrap();
+    check(&restored);
+    restored.step_fixed(STEP).unwrap();
+    check(&restored);
+    assert!(
+        restored
+            .world()
+            .resource::<Messages<SensorEvent3d>>()
+            .is_empty()
     );
 }
 
@@ -1388,13 +1475,20 @@ fn baryx_3d_body_without_sleeping_component_writes_back_on_natural_sleep_tick() 
             RigidBody3d::Dynamic,
             Collider3d::Sphere { radius: 0.5 },
             Transform::IDENTITY,
+            // Undamped drift can exceed Baryx's displacement window even below the speed threshold.
+            Damping3d {
+                linear: 0.5,
+                angular: 0.0,
+            },
             Velocity3d {
                 linear: Vec3::new(0.01, 0.0, 0.0),
                 angular: Vec3::ZERO,
             },
         ))
         .id();
-    for _ in 0..90 {
+    app.step_fixed(STEP).unwrap();
+    assert!(app.world().get::<Velocity3d>(body).unwrap().linear.x > 0.0);
+    for _ in 1..90 {
         app.step_fixed(STEP).unwrap();
     }
     let committed_pose = app

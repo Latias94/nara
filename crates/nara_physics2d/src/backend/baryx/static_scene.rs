@@ -45,7 +45,9 @@ impl BaryxStaticScene2d {
             }
             id_shapes.insert(id, (tf, collider.is_sensor(), collider.is_enabled()));
         }
-        world.sync_queries();
+        world
+            .sync_queries()
+            .map_err(|_| CollisionError::InvalidGeometry("invalid query state"))?;
         Ok(Self {
             world,
             shape_ids,
@@ -58,7 +60,7 @@ impl BaryxStaticScene2d {
         self.total_colliders
     }
 
-    fn static_filter(filter: StaticQueryFilter<'_>) -> QueryFilter2d {
+    fn static_filter(filter: StaticQueryFilter<'_>) -> QueryFilter2d<'static> {
         QueryFilter2d {
             sensor_mode: if filter.include_sensors {
                 SensorMode::Include
@@ -197,7 +199,9 @@ impl BaryxStaticScene2d {
             max: BxVec2::new(ray.origin.x.max(end.x), ray.origin.y.max(end.y)),
         };
         let mut candidates = Vec::new();
-        self.world.query_aabb(aabb, qf, &mut candidates);
+        self.world
+            .query_aabb(aabb, qf, &mut candidates)
+            .map_err(|_| CollisionError::InvalidGeometry("invalid query state"))?;
         for sid in candidates {
             let Some(&id) = self.shape_ids.get(&sid) else {
                 continue;

@@ -1,4 +1,4 @@
-//! Read the solver fields absent from the public 0.5.0 manifold/body views.
+//! Read the solver fields for canonical entity order, including per-contact substep durations.
 use super::{BxVec2, Rot2, ShapeKey2d, Transform2};
 use baryx_2d::PhysicsError::BinaryMalformed as Invalid;
 use baryx_2d::{
@@ -11,7 +11,8 @@ type Parse<T> = Result<T, PhysicsError>;
 pub(super) struct Body {
     pub prev_transform: Transform2,
     pub sleep_time: f32,
-    pub teleported: bool,
+    pub motion_flags: u8,
+    pub sleep_drift: [f32; 4],
     pub unstepped_start_asleep: bool,
 }
 pub(super) struct Joint {
@@ -27,7 +28,7 @@ pub(super) struct Caches {
     pub joints: Vec<Joint>,
     pub active: Vec<f32>,
     pub sleeping: Vec<f32>,
-    pub latches: Vec<(ShapeKey2d, ShapeKey2d, u32)>,
+    pub latches: Vec<(ShapeKey2d, ShapeKey2d, u64)>,
     pub prev_h: f32,
 }
 
@@ -77,10 +78,11 @@ pub(super) fn parse(bytes: &[u8]) -> Parse<Caches> {
         }
         check(live == counts[index])?;
     }
-    check(!flag(&mut meta)?)?; // f32 world has no floating origin
+    let flags = meta.u8()?;
+    check(matches!(flags, 0 | 2))?; // f32 world has no floating origin
     meta.u32()?;
     let mut caches = Caches::default();
-    if meta.remaining() > 0 {
+    if flags == 2 {
         caches.prev_h = meta.finite_f32()?;
         check(caches.prev_h > 0.)?;
     }
@@ -93,17 +95,23 @@ pub(super) fn parse(bytes: &[u8]) -> Parse<Caches> {
         counts[2],
         &mut caches,
     )?;
-    for tag in [b"ISLS", b"OUTP", b"EEXT"] {
+    for tag in [b"ISLS", b"OUTP"] {
         section(&mut payload, tag)?;
     }
-    for tag in [b"JCP2", b"CUST", b"HST2"] {
+    for tag in [b"JCP2", b"CUST", b"SLP2"] {
         if payload.remaining() == 0 {
             break;
         }
         if frame.payload[payload.position()..].starts_with(tag) {
-            let tail = section(&mut payload, tag)?;
-            if tag == b"HST2" {
-                overrides(tail, &mut caches)?;
+            let mut tail = section(&mut payload, tag)?;
+            check(tail.remaining() > 0)?;
+            if tag == b"SLP2" {
+                while tail.remaining() > 0 {
+                    let body = caches.bodies.get_mut(tail.u32()? as usize).ok_or(Invalid)?;
+                    for value in &mut body.sleep_drift {
+                        *value = tail.finite_f32()?;
+                    }
+                }
             }
         }
     }
@@ -123,10 +131,13 @@ fn bodies(mut r: Reader<'_>, slots: usize, c: &mut Caches) -> Parse<()> {
         b.bytes(68)?;
         let sleep_time = b.finite_f32()?;
         b.bytes(10)?;
+        let motion_flags = b.u8()?;
+        check(motion_flags <= 3)?;
         c.bodies.push(Body {
             prev_transform: Transform2 { p, q },
             sleep_time,
-            teleported: flag(&mut b)?,
+            motion_flags,
+            sleep_drift: [0.; 4],
             unstepped_start_asleep: false,
         });
     }
@@ -144,7 +155,7 @@ fn bodies(mut r: Reader<'_>, slots: usize, c: &mut Caches) -> Parse<()> {
     }
     check(!flag(&mut r)? && r.remaining() == 0)
 }
-fn joint(r: &mut Reader<'_>, last_h: f32) -> Parse<Joint> {
+fn joint(r: &mut Reader<'_>) -> Parse<Joint> {
     let alive = flag(r)?;
     r.bytes(16)?;
     let size = match r.u8()? {
@@ -164,6 +175,7 @@ fn joint(r: &mut Reader<'_>, last_h: f32) -> Parse<Joint> {
     for v in &mut impulses {
         *v = r.finite_f32()?;
     }
+    let last_h = duration(r)?;
     let spring = if flag(r)? {
         let params = [r.finite_f32()?, r.finite_f32()?, r.finite_f32()?];
         let effort = flag(r)?.then(|| r.finite_f32()).transpose()?;
@@ -180,16 +192,21 @@ fn joint(r: &mut Reader<'_>, last_h: f32) -> Parse<Joint> {
     })
 }
 fn constraints(mut r: Reader<'_>, slots: usize, live: usize, c: &mut Caches) -> Parse<()> {
-    check(len(&mut r)? == slots && slots <= r.remaining() / 60)?;
+    check(len(&mut r)? == slots && slots <= r.remaining() / 64)?;
     for _ in 0..slots {
-        c.joints.push(joint(&mut r, c.prev_h)?);
+        c.joints.push(joint(&mut r)?);
     }
     check(c.joints.iter().filter(|j| j.alive).count() == live)?;
-    c.active.resize(skip(&mut r, 160)?, c.prev_h);
-    c.sleeping.resize(skip(&mut r, 160)?, c.prev_h);
+    for stream in [&mut c.active, &mut c.sleeping] {
+        for _ in 0..len(&mut r)? {
+            r.bytes(160)?; // contact and manifold, followed by its own last_h
+            stream.push(duration(&mut r)?);
+        }
+    }
     let key = |raw: u64| ((raw >> 32) as u32, raw as u32);
     for _ in 0..len(&mut r)? {
-        c.latches.push((key(r.u64()?), key(r.u64()?), r.u32()?));
+        c.latches
+            .push((key(r.u64()?), key(r.u64()?), u64::from(r.u32()?)));
     }
     for _ in 0..len(&mut r)? {
         // one-way passages
@@ -201,31 +218,26 @@ fn constraints(mut r: Reader<'_>, slots: usize, live: usize, c: &mut Caches) -> 
     }
     skip(&mut r, 32)?; // pending contact events
     skip(&mut r, 33)?; // pending sensor events
+    if r.remaining() != 0 {
+        check(r.bytes(4)? == b"EXT2")?;
+        let pending = skip(&mut r, 8)?;
+        let mut wide = false;
+        if r.remaining() != 0 {
+            for (_, _, value) in &mut c.latches {
+                let high = r.u32()?;
+                wide |= high != 0;
+                *value |= u64::from(high) << 32;
+            }
+            check(wide)?;
+        }
+        check(pending != 0 || wide)?;
+    }
     check(r.remaining() == 0)
 }
-fn overrides(mut r: Reader<'_>, c: &mut Caches) -> Parse<()> {
-    let mut any = false;
-    for stream in 0..3 {
-        let mut prev = None;
-        for _ in 0..len(&mut r)? {
-            let i = r.u32()? as usize;
-            let h = r.finite_f32()?;
-            check(prev.is_none_or(|p| p < i) && h > 0. && h != c.prev_h)?;
-            let target = match stream {
-                0 => c.active.get_mut(i),
-                1 => c.sleeping.get_mut(i),
-                _ => c
-                    .joints
-                    .get_mut(i)
-                    .filter(|j| j.alive)
-                    .map(|j| &mut j.last_h),
-            };
-            *target.ok_or(Invalid)? = h;
-            prev = Some(i);
-            any = true;
-        }
-    }
-    check(any && r.remaining() == 0)
+fn duration(r: &mut Reader<'_>) -> Parse<f32> {
+    let h = r.finite_f32()?;
+    check(h >= 0.)?;
+    Ok(h)
 }
 
 #[cfg(test)]
@@ -242,11 +254,11 @@ mod tests {
             bytes.push(tag);
             bytes.resize(bytes.len() + width + 17, 0);
             bytes.extend(f32::from(tag).to_le_bytes());
-            bytes.extend([0; 21]); // four more impulses, no spring and a zero spring impulse
+            bytes.extend([0; 25]); // four more impulses, duration, no spring and a zero spring impulse
         }
         let mut r = Reader::new(&bytes);
         for tag in 5..=8 {
-            assert_eq!(joint(&mut r, 0.).unwrap().impulses[0], tag as f32);
+            assert_eq!(joint(&mut r).unwrap().impulses[0], tag as f32);
         }
         assert_eq!(r.remaining(), 0);
     }

@@ -17,7 +17,7 @@ pub fn sample(hz: u64) -> Vec<[u8; 32]> {
     let mut samples = 0;
     let mut smoothed = false;
     for i in 0..TICKS {
-        sim.step(BeforeFrame(i), &script(i)).unwrap();
+        sim.step_standalone(BeforeFrame(i), &script(i)).unwrap();
         let w = world(&sim);
         let tf = w.get::<Transform>(e).unwrap();
         let v = w.get::<Velocity3d>(e).unwrap().linear;

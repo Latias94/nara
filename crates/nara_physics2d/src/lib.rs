@@ -194,11 +194,10 @@ pub const PHYSICS_2D_PLUGIN_ID: PluginId = PluginId::new("nara.physics2d");
 pub const PHYSICS_PROVENANCE: nara_physics::PhysicsProvenance =
     nara_physics::PhysicsProvenance::rapier("rapier2d", rapier2d::VERSION, "dim2");
 #[cfg(all(not(feature = "rapier"), feature = "baryx"))]
-pub const PHYSICS_PROVENANCE: nara_physics::PhysicsProvenance =
-    nara_physics::PhysicsProvenance::baryx("baryx-2d", "0.5.0", "dim2");
+pub const PHYSICS_PROVENANCE: nara_physics::PhysicsProvenance = BARYX_PHYSICS_PROVENANCE;
 #[cfg(feature = "baryx")]
 pub const BARYX_PHYSICS_PROVENANCE: nara_physics::PhysicsProvenance =
-    nara_physics::PhysicsProvenance::baryx("baryx-2d", "0.5.0", "dim2");
+    nara_physics::PhysicsProvenance::baryx("baryx-2d", "0.7.0", "dim2");
 #[cfg(feature = "rapier")]
 const _: () = assert!(rapier2d::math::SIMD_WIDTH == 4);
 #[cfg(any(feature = "rapier", feature = "baryx"))]

@@ -214,7 +214,7 @@ fn simulation() -> Sim {
 fn original() -> Sim {
     let mut s = simulation();
     for f in 0..5 {
-        s.step(BeforeFrame(f), &[Frame::default(), Frame::default()])
+        s.step_standalone(BeforeFrame(f), &[Frame::default(), Frame::default()])
             .unwrap();
     }
     s
@@ -306,8 +306,8 @@ fn sourced_effects_respawn_and_reordered_late_join_stay_exact_for_600_ticks() {
     };
     for row in &inputs {
         let f = joined.tick().unwrap();
-        live.step(f, row).unwrap();
-        joined.step(f, row).unwrap();
+        live.step_standalone(f, row).unwrap();
+        joined.step_standalone(f, row).unwrap();
         assert_eq!(state(&live), state(&joined), "late join diverged at {f:?}");
         log.samples
             .push((f.after_step(), joined.state_digest().unwrap()));

@@ -49,7 +49,7 @@ impl BaryxWorld3d {
         // Capture trusted ceilings alongside the snapshot. Restoring never derives a budget
         // from a potentially damaged frame. The generation pools include retired slots.
         let [bodies, shapes, joints, _] = stat_reader(bytes)
-            .and_then(|mut r| stat_pools(&mut r))
+            .and_then(|(mut r, _)| stat_pools(&mut r))
             .ok_or(PhysicsError3d::CheckpointFailed)?;
         limits.max_total_bytes = limits.max_total_bytes.max(bytes.len());
         limits.max_bodies = limits.max_bodies.max(bodies);
@@ -282,6 +282,13 @@ impl BaryxWorld3d {
                     sleep_timer,
                     entry.vehicle_quiet_time,
                 ]);
+                out.floats(
+                    native_caches
+                        .sleep_drift
+                        .get(&entry.body_id)
+                        .copied()
+                        .unwrap_or_default(),
+                );
                 out.floats(entry.cached_local_com.to_array());
                 out.floats([
                     entry.cached_local_inertia.xx,

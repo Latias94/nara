@@ -7,8 +7,8 @@ use nara_input::*;
 use nara_net::{
     input::{NaraInputPredictor, QuantizedInputFrame as Frame},
     reelback_core::{
-        AdvanceOutcome, CompletedTick, DesyncPolicy, NoopTelemetrySink, RollbackConfig,
-        RollbackSession, SessionMode,
+        AdvanceOutcome, CompletedTick, DesyncPolicy, DeterministicSession, NoopTelemetrySink,
+        RollbackConfig,
     },
     rollback::{NaraEffect, NaraSimulation, NaraSnapshot, RollbackWorldRunner},
 };
@@ -23,16 +23,15 @@ pub const DESCRIPTOR: &str = "private-arena-join-descriptor";
 // actual per-seat samples produced at each local fixed boundary.
 struct Peer {
     sim: NaraSimulation<Frame>,
-    session: RollbackSession<NaraSnapshot, Frame, NaraEffect>,
+    session: DeterministicSession<NaraSnapshot, Frame, NaraEffect>,
 }
 impl Peer {
     fn new() -> Self {
         let mut app = App::new();
         app.add_plugin(InputPlugin).unwrap();
         let mut sim = NaraSimulation::new(RollbackWorldRunner::new(app).unwrap()).unwrap();
-        let mut session = RollbackSession::new(
+        let mut session = DeterministicSession::new(
             RollbackConfig {
-                mode: SessionMode::DeterministicRollback,
                 player_count: 2,
                 local_player: 0,
                 max_prediction: 8,
@@ -41,14 +40,13 @@ impl Peer {
                 snapshot_capacity: 16,
                 input_capacity: 16,
                 settled_log_capacity: 16,
-                digest_interval: 1,
-                match_seed: 742,
+                digest_interval: std::num::NonZeroU32::new(1),
                 desync_policy: DesyncPolicy::Halt,
             },
             Frame::default(),
         )
         .unwrap();
-        session.initialize_from_host(&mut sim).unwrap();
+        session.initialize(&mut sim, 742).unwrap();
         Self { sim, session }
     }
     fn settle(&mut self, input: &FixedActionState, index: u64) {
@@ -60,21 +58,15 @@ impl Peer {
         let remote = encode(REMOTE);
         assert_eq!(remote.held.len(), 1);
         let (frame, _) = self.session.submit_local_input(local).unwrap();
-        self.session
-            .try_receive_remote_input(1, frame, remote)
-            .unwrap();
+        self.session.receive_remote_input(1, frame, remote).unwrap();
         assert!(matches!(
             self.session
-                .execute_advance_effectful(
-                    &mut self.sim,
-                    &NaraInputPredictor,
-                    &mut NoopTelemetrySink
-                )
+                .execute_advance(&mut self.sim, &NaraInputPredictor, &mut NoopTelemetrySink)
                 .unwrap(),
             AdvanceOutcome::Advanced { .. }
         ));
         assert_eq!(
-            self.session.frontier().committed,
+            self.session.frontier().committed(),
             Some(CompletedTick(index))
         );
         let peer = self

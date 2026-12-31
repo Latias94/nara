@@ -32,9 +32,9 @@ checksum = "5a7de6b57eacbfc41e2b56113b8ddc1e884ec7f65c10f8613d90923444f195bc"
 
 [[package]]
 name = "afterpose"
-version = "0.4.0"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "291e577d91901236d37ce1f37a76e1a0e686bd7f0f40c86abafa74ee26863763"
+checksum = "96458019f1b64ba9f805150cbca2f10e464f340e46af3be7c47a9447208d37cc"
 dependencies = [
  "glam 0.34.4",
  "libm",

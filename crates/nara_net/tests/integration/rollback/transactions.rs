@@ -278,7 +278,7 @@ fn confirming_a_batch_rejects_overflow_in_each_merged_input_field() {
                     .resolve_for_sim(i, at, &NaraInputPredictor, &empty)
                     .unwrap()
             });
-            sim.step(at, &inputs).unwrap();
+            sim.step_standalone(at, &inputs).unwrap();
         }
         assert_eq!(
             sim.runner()
@@ -327,7 +327,7 @@ fn late_confirmation_checks_predictions_at_sparse_future_ticks_before_replaying(
                 .resolve_for_sim(i, frame, &NaraInputPredictor, &empty)
                 .unwrap()
         });
-        sim.step(frame, &inputs).unwrap();
+        sim.step_standalone(frame, &inputs).unwrap();
     };
     let mut slot = None;
     sim.capture(&mut slot).unwrap();

@@ -500,6 +500,7 @@ impl BaryxWorld2d {
             needs_recreate,
             remount,
             old_sensor,
+            type_changed,
             shape_changed,
             created,
             ..
@@ -515,9 +516,16 @@ impl BaryxWorld2d {
         } else if remount && old_sensor.is_some() {
             self.close_contacts_for(entity);
         } else if let Some(sensor) = old_sensor
-            && sensor != input.sensor
+            && (type_changed || sensor != input.sensor)
         {
-            self.close_contacts_for_category(entity, sensor);
+            let old_motion = self.state.bodies[&entity].motion;
+            let motion = plan.body.motion;
+            self.close_contacts_matching(entity, |other, is_sensor| {
+                let other_motion = other.motion;
+                let new_sensor = input.sensor || other.collider.as_ref().is_some_and(|c| c.sensor);
+                contacts::contact_source(old_motion, other_motion, is_sensor)
+                    != contacts::contact_source(motion, other_motion, new_sensor)
+            });
         }
         if shape_changed {
             for passages in self.state.one_way_passages.values_mut() {
@@ -772,12 +780,16 @@ impl BaryxWorld2d {
             entry.user_force = Vec2::ZERO;
             entry.user_torque = 0.0;
             entry.last_velocity = None;
-            checked_native!(
-                self,
-                self.storage
-                    .world_mut()
-                    .set_body_velocity(entry.body_id, BxVec2::ZERO, 0.0)
-            );
+            if entry.motion != RigidBodyMode::Static
+                && self.storage.world().is_body_enabled(entry.body_id) == Some(true)
+            {
+                checked_native!(
+                    self,
+                    self.storage
+                        .world_mut()
+                        .set_body_velocity(entry.body_id, BxVec2::ZERO, 0.0)
+                );
+            }
             // All dynamic bodies are created with Baryx's default sleep capability.
             if entry.motion == RigidBodyMode::Dynamic
                 && self.storage.world().is_body_enabled(entry.body_id) == Some(true)

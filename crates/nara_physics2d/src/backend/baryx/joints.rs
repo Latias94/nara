@@ -484,6 +484,10 @@ impl BaryxWorld2d {
             hertz,
             damping_ratio,
             collide_connected: joint.contacts_enabled,
+            break_force: None,
+            break_torque: None,
+            break_impulse: None,
+            limit_spring: None,
             user_data: 0,
         };
         let joint_id = self

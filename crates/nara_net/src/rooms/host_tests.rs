@@ -1,5 +1,6 @@
 use super::*;
 use crate::{NetError, participant::SettledHostEffect};
+use reelback_core::wire_tags::WIRE_TAG_ARENA_INPUT_BUNDLE;
 use reelback_core::*;
 use std::sync::{
     Arc,
@@ -7,7 +8,6 @@ use std::sync::{
 };
 fn config() -> RollbackConfig {
     RollbackConfig {
-        mode: SessionMode::DeterministicRollback,
         player_count: 2,
         local_player: 0,
         max_prediction: 6,
@@ -16,8 +16,7 @@ fn config() -> RollbackConfig {
         snapshot_capacity: 16,
         input_capacity: 24,
         settled_log_capacity: 32,
-        digest_interval: 1,
-        match_seed: 5,
+        digest_interval: std::num::NonZeroU32::new(1),
         desync_policy: DesyncPolicy::Halt,
     }
 }
@@ -31,6 +30,7 @@ struct Sim {
 }
 impl ArenaBackend for Sim {}
 impl RollbackBackend for Sim {
+    type Effect = SettledHostEffect;
     type Snapshot = (u64, u32);
     type Error = NetError;
     type Input = u32;
@@ -53,24 +53,15 @@ impl RollbackBackend for Sim {
             self.slots.fetch_sub(1, Ordering::Relaxed);
         }
     }
-    fn step(&mut self, f: BeforeFrame, i: &[u32]) -> Result<(), NetError> {
-        assert_eq!(self.frame, f.get());
-        self.frame += 1;
-        self.value += i[0] + i[1];
-        Ok(())
-    }
-    fn state_digest(&self) -> Result<[u8; 32], NetError> {
-        Ok(*blake3::hash(&self.value.to_le_bytes()).as_bytes())
-    }
-}
-impl EffectfulBackend<SettledHostEffect> for Sim {
-    fn step_with_context(
+    fn step(
         &mut self,
         f: BeforeFrame,
         i: &[u32],
         ctx: &mut StepContext<'_, SettledHostEffect>,
     ) -> Result<(), NetError> {
-        self.step(f, i)?;
+        assert_eq!(self.frame, f.get());
+        self.frame += 1;
+        self.value += i[0] + i[1];
         ctx.emit(
             EntityKey::try_from_raw(1, 0).unwrap(),
             0,
@@ -83,7 +74,11 @@ impl EffectfulBackend<SettledHostEffect> for Sim {
         );
         Ok(())
     }
+    fn state_digest(&self) -> Result<[u8; 32], NetError> {
+        Ok(*blake3::hash(&self.value.to_le_bytes()).as_bytes())
+    }
 }
+
 impl AuthoritySimulation for Sim {
     fn needs_correction(&self, _: BeforeFrame, c: &[AuthorityCutV1]) -> Result<bool, NetError> {
         Ok(c[0].scope == ScopeId(1))
@@ -124,9 +119,15 @@ fn reapply_invalidated_patches_and_prune_effects() {
         wire::SchemaTable::new(),
         Default::default(),
     );
-    let mut h =
-        AuthorityClientHost::offline(room, Sim::default(), config(), 0, &[ScopeId(1), ScopeId(2)])
-            .unwrap();
+    let mut h = AuthorityClientHost::offline(
+        room,
+        Sim::default(),
+        config(),
+        5,
+        0,
+        &[ScopeId(1), ScopeId(2)],
+    )
+    .unwrap();
     let predictor = RepeatLastInputPredictor;
     for _ in 0..3 {
         h.advance(1, &predictor).unwrap();
@@ -137,7 +138,7 @@ fn reapply_invalidated_patches_and_prune_effects() {
             .unwrap();
     }
     h.reconcile(&predictor).unwrap();
-    assert_eq!(h.prediction().frontier().committed, None);
+    assert_eq!(h.prediction().frontier().committed(), None);
     assert_eq!(h.simulation().unwrap().patches, [1, 2]);
     assert_eq!(h.prediction().effects().pending_len(), 1);
     let mut shard = part(0, 2);
@@ -162,13 +163,16 @@ fn reapply_invalidated_patches_and_prune_effects() {
     assert!(h.receive_cut(shard).unwrap());
     h.receive_cut(part(1, 2)).unwrap();
     h.reconcile(&predictor).unwrap();
-    assert_eq!(h.prediction().frontier().committed, Some(CompletedTick(1)));
+    assert_eq!(
+        h.prediction().frontier().committed(),
+        Some(CompletedTick(1))
+    );
     assert_eq!(h.simulation().unwrap().value, 109);
 }
 #[test]
 fn arena_checks_mtu_before_recording_and_recycles() {
     let mut server = memory();
-    let driver = server.connect_local_client(vec![]);
+    let driver = ClientAsDriver::new(server.connect_local_client(vec![]));
     let id = driver.session_id();
     let sim = Sim::default();
     let slots = sim.slots.clone();
@@ -188,7 +192,11 @@ fn arena_checks_mtu_before_recording_and_recycles() {
     let _ = host.poll(now, Default::default());
     host.bind_peer_player(id, 1, &m).unwrap();
     server
-        .try_send(id, OutboundMessage::reliable_ordered(m.encode().unwrap()))
+        .try_send(
+            id,
+            OutboundMessage::reliable_ordered(m.encode().unwrap()),
+            now,
+        )
         .unwrap();
     server.flush(now);
     assert!(server.set_payload_limits(
@@ -209,7 +217,11 @@ fn arena_checks_mtu_before_recording_and_recycles() {
     host.advance(1, now).unwrap();
     assert_eq!(host.simulation().unwrap().value, 1);
     server
-        .try_send(id, OutboundMessage::reliable_ordered(m.encode().unwrap()))
+        .try_send(
+            id,
+            OutboundMessage::reliable_ordered(m.encode().unwrap()),
+            now,
+        )
         .unwrap();
     server.flush(now);
     server.disconnect(id, DisconnectReason::LocalClose(0));
@@ -243,14 +255,14 @@ fn mode_b_manifest_barrier_and_grid() {
         Default::default(),
     );
     let mut client =
-        AuthorityClientHost::new(room, Sim::default(), config(), 0, &[ScopeId(1)]).unwrap();
+        AuthorityClientHost::new(room, Sim::default(), config(), 5, 0, &[ScopeId(1)]).unwrap();
     assert!(client.advance(1, &RepeatLastInputPredictor).is_err());
     assert!(client.receive_cut(part(0, 1)).is_err());
     assert!(client.receive_remote(1, BeforeFrame(0), 7).is_err());
     assert!(client.reconcile(&RepeatLastInputPredictor).is_err());
     assert!(client.settle(0, |_| panic!(), |_| panic!()).is_err());
     let mut room = ServerRoom::new(table, Default::default());
-    room.add_driver(Box::new(driver));
+    room.mount_driver(driver);
     let mut grid = SpatialGridInterest::new(SpatialGridConfig {
         cell_size: 20,
         max_entities: 4,
@@ -264,6 +276,8 @@ fn mode_b_manifest_barrier_and_grid() {
     let mut checked = false;
     let mut visible = false;
     let mut sent = false;
+    // Poll appends to the buffer. An earlier Connected event must not reset admission.
+    let mut client_events = Vec::new();
     for i in 1..=10 {
         let now = Timestamp::from_millis(i * 16);
         let mut events = vec![];
@@ -300,9 +314,11 @@ fn mode_b_manifest_barrier_and_grid() {
                 &mut NoopTelemetrySink,
             )
             .unwrap();
-        let mut events = vec![];
-        let _ = client.room.poll(now, Default::default(), &mut events);
-        for ev in events {
+        let start = client_events.len();
+        let _ = client
+            .room
+            .poll(now, Default::default(), &mut client_events);
+        for ev in &client_events[start..] {
             match ev {
                 ClientRoomEvent::Connected { .. } => client.room.signal_in_game().unwrap(),
                 ClientRoomEvent::InGameConfirmed => {
@@ -318,7 +334,7 @@ fn mode_b_manifest_barrier_and_grid() {
                     client.send_manifest(&manifest).unwrap()
                 }
                 ClientRoomEvent::AppMessageReceived { payload, .. } => {
-                    client.receive_control(&manifest, &payload).unwrap();
+                    client.receive_control(&manifest, payload).unwrap();
                     if payload.starts_with(b"NAC1") {
                         client.send_input(CompletedTick(i), &[1]).unwrap();
                         checked = true
@@ -333,7 +349,7 @@ fn mode_b_manifest_barrier_and_grid() {
     client.advance(1, &predict).unwrap();
     client.reconcile(&predict).unwrap();
     assert_eq!(
-        client.prediction().frontier().committed,
+        client.prediction().frontier().committed(),
         Some(CompletedTick(0))
     );
     client.epochs.advance_to(ScopeId(1), 10);
@@ -342,7 +358,7 @@ fn mode_b_manifest_barrier_and_grid() {
     let mut future = part(1, 1);
     future.expected_parts = 2;
     client.receive_cut(future).unwrap();
-    let old = client.room.session_id().unwrap();
+    let old = client.room.driver().session_id();
     let next = memory();
     let table = wire::SchemaTable::new();
     client.replace_room(ClientRoom::new(
@@ -351,7 +367,7 @@ fn mode_b_manifest_barrier_and_grid() {
         Default::default(),
     ));
     let mut room = ServerRoom::new(table, Default::default());
-    room.add_driver(Box::new(next));
+    room.mount_driver(next);
     for i in 11..30 {
         let now = Timestamp::from_millis(i * 16);
         let _ = room.poll(now, Default::default(), &mut vec![]);
@@ -366,13 +382,13 @@ fn mode_b_manifest_barrier_and_grid() {
             break;
         }
     }
-    assert_eq!(client.room.session_id().unwrap(), old);
+    assert_eq!(client.room.driver().session_id(), old);
     assert_eq!(client.prediction_state(), PredictionState::NeedsBaseline);
     let reply = manifest.encode().unwrap();
     assert!(client.receive_control(&manifest, &reply).is_err());
     assert!(client.advance(1, &predict).is_err());
     assert!(client.settle(0, |_| panic!(), |_| panic!()).is_err());
-    assert_eq!(client.prediction().frontier().committed, None);
+    assert_eq!(client.prediction().frontier().committed(), None);
     assert_eq!(client.epochs.epoch(ScopeId(1)), 0);
     assert_eq!(client.settlement.delivered_through(), 0);
     assert!(!client.quarantine.is_quarantined(e));
@@ -486,7 +502,7 @@ fn failed_reactivation_requires_resync() {
         Default::default(),
     );
     let mut h =
-        AuthorityClientHost::offline(room, Sim::default(), config(), 0, &[ScopeId(1)]).unwrap();
+        AuthorityClientHost::offline(room, Sim::default(), config(), 5, 0, &[ScopeId(1)]).unwrap();
     let e = part(0, 1).members[0];
     h.advance(1, &RepeatLastInputPredictor).unwrap();
     h.quarantine_exit(e, CompletedTick(0), |_, _| Ok(()))
@@ -535,7 +551,7 @@ fn invalid_spawn_and_path_budget() {
 fn rejected_seats_leave_the_same_arena_frame_open_for_valid_inputs() {
     use crate::input::{NaraInputPredictor, QuantizedInputFrame};
     let mut server = memory();
-    let driver = server.connect_local_client(vec![]);
+    let driver = ClientAsDriver::new(server.connect_local_client(vec![]));
     let id = driver.session_id();
     let manifest = crate::schema::manifest::fixture();
     let mut host = ArenaHost::new(
@@ -557,7 +573,10 @@ fn rejected_seats_leave_the_same_arena_frame_open_for_valid_inputs() {
         ..Default::default()
     };
     assert!(host.advance(discard(1), now).is_err());
-    assert!(host.session().local_sent_history().is_empty());
+    assert!(
+        (0..host.session().config().input_capacity)
+            .all(|f| host.session().local_input(BeforeFrame(f as u64)).is_none())
+    );
     host.advance(discard(0), now).unwrap();
 
     // Reuse the real bundle header and epoch. First echo the local seat as
@@ -570,7 +589,7 @@ fn rejected_seats_leave_the_same_arena_frame_open_for_valid_inputs() {
             TransportEvent::Message(m)
                 if m.payload.first() == Some(&WIRE_TAG_ARENA_INPUT_BUNDLE) =>
             {
-                Some(m.payload)
+                Some(m.payload.into_vec())
             }
             _ => None,
         })
@@ -581,7 +600,7 @@ fn rejected_seats_leave_the_same_arena_frame_open_for_valid_inputs() {
         QuantizedInputFrame::encode_input(&discard(seat), &mut bytes).unwrap();
         bundle[crate::input::MODE_A_INPUT_HEADER_BYTES..].copy_from_slice(&bytes);
         server
-            .try_send(id, OutboundMessage::fast_input(bundle.clone(), None))
+            .try_send(id, OutboundMessage::fast_input(bundle.clone(), None), now)
             .unwrap();
         server.flush(now);
         let poll = host.poll(now, Default::default());
@@ -589,7 +608,7 @@ fn rejected_seats_leave_the_same_arena_frame_open_for_valid_inputs() {
             poll.events.iter().any(|event| matches!(
                 event,
                 ArenaRoomEvent::RemoteInputReceived {
-                    player_idx: 1,
+                    player_slot: PlayerSlot(1),
                     frame: BeforeFrame(0),
                     ..
                 }
@@ -606,7 +625,10 @@ fn rejected_seats_leave_the_same_arena_frame_open_for_valid_inputs() {
     host.advance_paced(&mut frame, || clock.next().unwrap(), Default::default)
         .unwrap()
         .unwrap();
-    assert_eq!(host.session().frontier().committed, Some(CompletedTick(0)));
+    assert_eq!(
+        host.session().frontier().committed(),
+        Some(CompletedTick(0))
+    );
     assert_eq!(frame.metrics().live_steps, 1);
     assert_eq!(frame.metrics().replay_steps, 1);
     assert_eq!(frame.metrics().replay_overruns, 1);
@@ -624,8 +646,7 @@ fn invalid_prediction_requires_explicit_arena_resync() {
     impl InputPredictor<QuantizedInputFrame> for WrongSeat {
         fn predict(
             &self,
-            _: usize,
-            _: BeforeFrame,
+            _: PredictionContext,
             _: Option<&QuantizedInputFrame>,
             _: &QuantizedInputFrame,
         ) -> QuantizedInputFrame {
@@ -636,7 +657,7 @@ fn invalid_prediction_requires_explicit_arena_resync() {
         }
     }
     let mut server = memory();
-    let driver = server.connect_local_client(vec![]);
+    let driver = ClientAsDriver::new(server.connect_local_client(vec![]));
     let id = driver.session_id();
     let m = crate::schema::manifest::fixture();
     let mut host = ArenaHost::new(
@@ -656,7 +677,7 @@ fn invalid_prediction_requires_explicit_arena_resync() {
     for _ in 0..2 {
         assert!(matches!(
             host.advance(Default::default(), now),
-            Err(NetError::Arena(ArenaRoomError::NeedsResync))
+            Err(NetError::Arena(error)) if matches!(*error, ArenaRoomError::NeedsResync(ResyncReason::SnapshotUnreachable))
         ));
         assert!(host.simulation().is_none());
     }
@@ -677,6 +698,7 @@ fn mode_b_history_loss_and_queue_overflow_require_baselines() {
             ..Default::default()
         },
         config(),
+        5,
         0,
         &[ScopeId(1)],
     )
@@ -769,14 +791,15 @@ fn frozen_prediction_drains_only_committed_effects_before_replacement() {
             Default::default(),
         );
         let mut host =
-            AuthorityClientHost::offline(room, Sim::default(), config(), 0, &[ScopeId(2)]).unwrap();
+            AuthorityClientHost::offline(room, Sim::default(), config(), 5, 0, &[ScopeId(2)])
+                .unwrap();
         for _ in 0..2 {
             host.advance(1, &RepeatLastInputPredictor).unwrap();
         }
         host.receive_cut(part(0, 2)).unwrap();
         host.reconcile(&RepeatLastInputPredictor).unwrap();
         assert_eq!(
-            host.prediction().frontier().committed,
+            host.prediction().frontier().committed(),
             Some(CompletedTick(0))
         );
         if retry {
@@ -853,6 +876,7 @@ fn baseline_reconciles_even_when_both_worlds_start_at_generation_zero() {
             ..Default::default()
         },
         config(),
+        5,
         0,
         &[ScopeId(1)],
     )
@@ -879,7 +903,7 @@ fn arena_cached_cut_survives_prediction_and_resumes_with_verified_watermark() {
         rollback::{RollbackFrameBudget, contract_tests::portable_for},
     };
     let server = memory();
-    let client = server.connect_local_client(vec![]);
+    let client = ClientAsDriver::new(server.connect_local_client(vec![]));
     let id = client.session_id();
     let m = crate::schema::manifest::fixture();
     let mut host = ArenaHost::new(
@@ -919,10 +943,10 @@ fn arena_cached_cut_survives_prediction_and_resumes_with_verified_watermark() {
         (frame, anchor)
     );
     assert!(
-        host.send_control(id, OutboundMessage::reliable_bulk(vec![0]))
+        host.send_control(id, OutboundMessage::reliable_bulk(vec![0]), now)
             .is_err()
     );
-    host.send_control(id, OutboundMessage::reliable_ordered(vec![1]))
+    host.send_control(id, OutboundMessage::reliable_ordered(vec![1]), now)
         .unwrap();
     let budget = RollbackFrameBudget {
         max_bulk_chunks: 1,
@@ -996,7 +1020,7 @@ fn arena_cached_cut_survives_prediction_and_resumes_with_verified_watermark() {
 fn waiting_across_display_frames_consumes_each_edge_once() {
     use crate::rollback::RollbackFrameBudget;
     let server = memory();
-    let client = server.connect_local_client(vec![]);
+    let client = ClientAsDriver::new(server.connect_local_client(vec![]));
     let id = client.session_id();
     let m = crate::schema::manifest::fixture();
     let mut host = ArenaHost::new(
@@ -1060,7 +1084,7 @@ fn waiting_across_display_frames_consumes_each_edge_once() {
 fn waiting_frame_keeps_bounded_network_progress_without_retrying_inputs() {
     use crate::rollback::RollbackFrameBudget;
     let mut server = memory();
-    let client = server.connect_local_client(vec![]);
+    let client = ClientAsDriver::new(server.connect_local_client(vec![]));
     let id = client.session_id();
     let m = crate::schema::manifest::fixture();
     let mut host = ArenaHost::new(
@@ -1099,7 +1123,7 @@ fn waiting_frame_keeps_bounded_network_progress_without_retrying_inputs() {
     );
     for i in 0..2 {
         server
-            .try_send(id, OutboundMessage::reliable_ordered(vec![i; 2]))
+            .try_send(id, OutboundMessage::reliable_ordered(vec![i; 2]), now)
             .unwrap();
     }
     server.flush(now);

@@ -37,11 +37,14 @@ impl BaryxWorld2d {
             return Err(PhysicsError2d::CheckpointFailed);
         }
         let mut snapshot = World2dSnapshot::default();
-        self.storage.world().capture_snapshot(&mut snapshot);
+        self.storage
+            .world()
+            .capture_snapshot_read_only(&mut snapshot)
+            .map_err(|_| PhysicsError2d::CheckpointFailed)?;
         let expected_digest = self
             .storage
             .world()
-            .canonical_digest(DigestMode::ExactInternal)
+            .state_digest(DigestMode::ExactInternal)
             .map_err(|_| PhysicsError2d::CheckpointFailed)?;
         Ok(BaryxCheckpoint2d {
             snapshot,
@@ -67,9 +70,11 @@ impl BaryxWorld2d {
         staged
             .restore_snapshot(&cp.snapshot)
             .map_err(|_| PhysicsError2d::CheckpointFailed)?;
-        staged.sync_queries();
+        staged
+            .sync_queries()
+            .map_err(|_| PhysicsError2d::CheckpointFailed)?;
         let restored_digest = staged
-            .canonical_digest(DigestMode::ExactInternal)
+            .state_digest(DigestMode::ExactInternal)
             .map_err(|_| PhysicsError2d::CheckpointFailed)?;
         if restored_digest != cp.expected_digest {
             return Err(PhysicsError2d::CheckpointFailed);
@@ -105,7 +110,7 @@ impl BaryxWorld2d {
     pub(crate) fn state_digest(&self) -> Result<[u8; 32], PhysicsError2d> {
         self.storage
             .world()
-            .canonical_digest(DigestMode::ExactInternal)
+            .state_digest(DigestMode::ExactInternal)
             .map_err(|_| PhysicsError2d::InvalidPose)
     }
 
@@ -207,7 +212,7 @@ impl BaryxWorld2d {
         }
 
         // Native solver contact latches (explicit & natural one-way states), mapped canonically.
-        let mut latches: Vec<(u64, u32, u64, u32, u32)> = Vec::new();
+        let mut latches: Vec<(u64, u32, u64, u32, u64)> = Vec::new();
         for &(sa, sb, value) in &internals.latches {
             let (Some(&ka), Some(&kb)) = (shape_key_map.get(&sa), shape_key_map.get(&sb)) else {
                 continue;
@@ -222,7 +227,7 @@ impl BaryxWorld2d {
             out.u64(u64::from(pa));
             out.u64(eb);
             out.u64(u64::from(pb));
-            out.u64(u64::from(value));
+            out.u64(value);
         }
     }
 
@@ -385,7 +390,8 @@ impl BaryxWorld2d {
                     if let Some(body_internal) = internals.bodies.get(entry.body_id.index as usize)
                     {
                         out.f32(body_internal.sleep_time);
-                        out.flag(body_internal.teleported);
+                        out.tag(body_internal.motion_flags);
+                        out.floats(body_internal.sleep_drift);
                         out.flag(body_internal.unstepped_start_asleep);
                         let prev_pose = self.from_world_tf(body_internal.prev_transform);
                         encode_pose(out, prev_pose);

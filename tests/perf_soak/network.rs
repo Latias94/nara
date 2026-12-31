@@ -2,7 +2,7 @@
 
 use super::{Bench, Instant, benchmark, measure_allocs};
 use nara_net::{
-    drivers::{NaraUdpClient, NaraUdpServer, UdpConfig, UdpPsk},
+    drivers::{NaraUdpClient, NaraUdpServer, UdpConfig, UdpPsk, UdpServerKeypair},
     reelback_core::{
         DisconnectReason, Lane, LaneTelemetry, OutboundMessage, PeerId, PollBudget, SendError,
         SessionId, Timestamp, TransportDriver, TransportEvent,
@@ -56,8 +56,8 @@ fn poll<'a>(
     events.drain(..)
 }
 
-fn ordered(driver: &impl TransportDriver, id: SessionId) -> LaneTelemetry {
-    driver.telemetry(id).unwrap().lanes[Lane::ReliableOrdered.index()]
+fn ordered(driver: &impl TransportDriver, id: SessionId, now: Timestamp) -> LaneTelemetry {
+    driver.telemetry(id, now).unwrap().lanes[Lane::ReliableOrdered.index()]
 }
 
 fn payload(index: usize, sequence: usize) -> [u8; BYTES] {
@@ -84,6 +84,7 @@ fn connect(hub: &mut Server, now: &mut Timestamp, events: &mut Vec<TransportEven
         .map(|id| Peer {
             client: NaraUdpClient::connect(
                 addr,
+                hub.public_key(),
                 UdpPsk::new(KEY),
                 vec![id as u8],
                 config(),
@@ -98,7 +99,6 @@ fn connect(hub: &mut Server, now: &mut Timestamp, events: &mut Vec<TransportEven
     until(now, |t| {
         for event in poll(hub, t, events) {
             match event {
-                TransportEvent::Connecting { .. } => {}
                 TransportEvent::Connected {
                     session,
                     peer_id: Some(PeerId(id)),
@@ -145,6 +145,7 @@ fn exchange(
                 .try_send(
                     id,
                     OutboundMessage::reliable_ordered(payload(i, seq).to_vec()),
+                    *now,
                 )
                 .unwrap();
         }
@@ -162,7 +163,7 @@ fn exchange(
             assert_eq!(m.lane, Lane::ReliableOrdered);
             assert_eq!(m.payload, payload(i, requests[i]));
             requests[i] += 1;
-            hub.try_send(m.session, OutboundMessage::reliable_ordered(m.payload))
+            hub.try_send(m.session, OutboundMessage::reliable_ordered(m.payload), t)
                 .unwrap();
         }
         hub.flush(t);
@@ -179,8 +180,8 @@ fn exchange(
         }
         replies == [BURST; CLIENTS]
             && peers.iter().all(|p| {
-                ordered(hub, p.remote()).queued_messages == 0
-                    && ordered(&p.client, p.client.session_id()).queued_messages == 0
+                ordered(hub, p.remote(), t).queued_messages == 0
+                    && ordered(&p.client, p.client.session_id(), t).queued_messages == 0
             })
     });
     assert_eq!(requests, [BURST; CLIENTS]);
@@ -195,11 +196,12 @@ fn stall_one_peer(
 ) {
     let slow = peers[0].remote();
     let before = hub.backpressure_count();
-    let previous_retries = ordered(hub, slow).software_retransmits;
+    let previous_retries = ordered(hub, slow, *now).software_retransmits;
     for seq in 0..BURST {
         hub.try_send(
             slow,
             OutboundMessage::reliable_ordered(payload(0, seq).to_vec()),
+            *now,
         )
         .unwrap();
     }
@@ -207,6 +209,7 @@ fn stall_one_peer(
         .try_send(
             slow,
             OutboundMessage::reliable_ordered(payload(0, BURST).to_vec()),
+            *now,
         )
         .unwrap_err();
     assert_eq!(rejected.error, SendError::WouldBlock);
@@ -215,6 +218,7 @@ fn stall_one_peer(
         hub.try_send(
             p.remote(),
             OutboundMessage::reliable_ordered(payload(i, 0).to_vec()),
+            *now,
         )
         .unwrap();
     }
@@ -236,12 +240,12 @@ fn stall_one_peer(
         received[1..] == [1; CLIENTS - 1]
             && peers[1..]
                 .iter()
-                .all(|p| ordered(hub, p.remote()).queued_messages == 0)
+                .all(|p| ordered(hub, p.remote(), t).queued_messages == 0)
     });
-    assert_eq!(ordered(hub, slow).queued_messages, BURST);
+    assert_eq!(ordered(hub, slow, *now).queued_messages, BURST);
     *now = now.saturating_add_micros(config().reliable.max_rto_us);
     hub.flush(*now);
-    assert!(ordered(hub, slow).software_retransmits > previous_retries);
+    assert!(ordered(hub, slow, *now).software_retransmits > previous_retries);
     let mut retry = Some(rejected.message);
     until(now, |t| {
         for event in poll(&mut peers[0].client, t, events) {
@@ -252,12 +256,12 @@ fn stall_one_peer(
             received[0] += 1;
         }
         assert!(poll(hub, t, events).next().is_none());
-        if ordered(hub, slow).queued_messages == 0
+        if ordered(hub, slow, t).queued_messages == 0
             && let Some(message) = retry.take()
         {
-            hub.try_send(slow, message).unwrap();
+            hub.try_send(slow, message, t).unwrap();
         }
-        received[0] == BURST + 1 && ordered(hub, slow).queued_messages == 0
+        received[0] == BURST + 1 && ordered(hub, slow, t).queued_messages == 0
     });
 }
 
@@ -270,6 +274,7 @@ fn workload(bench: &mut Bench) {
     let mut now = Timestamp::ZERO;
     let mut hub = Server::bind(
         (Ipv4Addr::LOCALHOST, 0),
+        UdpServerKeypair::generate().unwrap(),
         UdpPsk::new(KEY),
         authenticate,
         config(),
@@ -304,14 +309,15 @@ fn workload(bench: &mut Bench) {
             hub.try_send(
                 p.remote(),
                 OutboundMessage::reliable_ordered(vec![4; BYTES]),
+                now,
             )
             .unwrap();
         }
         hub.flush(now);
         for p in &peers {
-            assert_eq!(ordered(&hub, p.remote()).unacked_bytes, Some(BYTES));
+            assert_eq!(ordered(&hub, p.remote(), now).unacked_bytes, Some(BYTES));
             hub.disconnect(p.remote(), DisconnectReason::LocalClose(1));
-            assert!(hub.telemetry(p.remote()).is_none());
+            assert!(hub.telemetry(p.remote(), now).is_none());
         }
         assert_eq!(hub.active_sessions(), 0);
         assert_eq!(hub.bulk_in_flight_bytes(None), 0);

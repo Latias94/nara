@@ -6,14 +6,14 @@ use nara_input::*;
 use nara_net::{
     input::{NaraInputPredictor, QuantizedInputFrame as Frame},
     reelback_core::{
-        AdvanceOutcome, BeforeFrame, CompletedTick, DesyncPolicy, EntityKey, NoopTelemetrySink,
-        ReconcileOutcome, RollbackConfig, RollbackSession, SessionMode,
+        AdvanceOutcome, BeforeFrame, CompletedTick, DesyncPolicy, DeterministicSession, EntityKey,
+        NoopTelemetrySink, ReconcileOutcome, RollbackConfig,
     },
     rollback::{NaraEffect, NaraSimulation, NaraSnapshot, RollbackWorldRunner, StagedEffects},
 };
 use std::time::Duration;
 
-type Session = RollbackSession<NaraSnapshot, Frame, NaraEffect>;
+type Session = DeterministicSession<NaraSnapshot, Frame, NaraEffect>;
 type Simulation = NaraSimulation<Frame>;
 
 // Ephemeral output scratch, deliberately excluded from simulation checkpoints.
@@ -55,7 +55,6 @@ fn session() -> (Simulation, Session) {
     .unwrap();
     let mut sim = Simulation::new(RollbackWorldRunner::new(app).unwrap()).unwrap();
     let config = RollbackConfig {
-        mode: SessionMode::DeterministicRollback,
         player_count: 2,
         local_player: 0,
         max_prediction: 8,
@@ -64,12 +63,11 @@ fn session() -> (Simulation, Session) {
         snapshot_capacity: 16,
         input_capacity: 16,
         settled_log_capacity: 16,
-        digest_interval: 1,
-        match_seed: 1,
+        digest_interval: std::num::NonZeroU32::new(1),
         desync_policy: DesyncPolicy::Halt,
     };
     let mut session = Session::new(config, Frame::default()).unwrap();
-    session.initialize_from_host(&mut sim).unwrap();
+    session.initialize(&mut sim, 1).unwrap();
     (sim, session)
 }
 
@@ -189,7 +187,7 @@ impl Presentation {
         session: &mut Session,
         clips: &Assets<AudioClip>,
     ) -> Result<(), AudioRollbackError> {
-        let committed = session.frontier().committed.unwrap();
+        let committed = session.frontier().committed().unwrap();
         // Preserve the journal on an audio failure so the same watermark can be retried.
         self.ledger
             .settle_confirmed(committed.get() + 1, &mut self.mixer, clips)?;
@@ -200,7 +198,7 @@ impl Presentation {
             .unwrap()
             .resource_mut::<HapticsMixer>();
         haptics.end_replay_fence();
-        for (_, effect) in session.effects_mut().drain_confirmed(committed) {
+        for (_, effect) in session.drain_confirmed_effects() {
             assert_eq!(effect.source, "rumble");
             assert_eq!(effect.settled_nara_tick, 105);
             let id = ConfirmedHapticId {
@@ -241,14 +239,10 @@ fn run(fail: bool) {
         let (frame, _) = session.submit_local_input(Frame::default()).unwrap();
         if tick <= 100 {
             session
-                .try_receive_remote_input(1, frame, Frame::default())
+                .receive_remote_input(1, frame, Frame::default())
                 .unwrap();
         }
-        let result = session.execute_advance_effectful(
-            &mut sim,
-            &NaraInputPredictor,
-            &mut NoopTelemetrySink,
-        );
+        let result = session.execute_advance(&mut sim, &NaraInputPredictor, &mut NoopTelemetrySink);
         let interval = match &result {
             Ok(AdvanceOutcome::Advanced {
                 stepped_frame,
@@ -275,8 +269,8 @@ fn run(fail: bool) {
             render(&mut control);
         }
     }
-    assert_eq!(session.frontier().committed, Some(CompletedTick(99)));
-    assert_eq!(session.effects_mut().pending_len(), 2);
+    assert_eq!(session.frontier().committed(), Some(CompletedTick(99)));
+    assert_eq!(session.effects().pending_len(), 2);
     assert_eq!(host.ledger.physical_starts(key(105)), 0);
     let before = host.ledger.snapshot();
     for frame in 100..105 {
@@ -297,15 +291,14 @@ fn run(fail: bool) {
         )
         .unwrap();
         session
-            .try_receive_remote_input(
+            .receive_remote_input(
                 1,
                 BeforeFrame(frame),
                 Frame::from_recorded_actions(&actions, false, vec![]).unwrap(),
             )
             .unwrap();
     }
-    let result =
-        session.execute_reconcile_effectful(&mut sim, &NaraInputPredictor, &mut NoopTelemetrySink);
+    let result = session.execute_reconcile(&mut sim, &NaraInputPredictor, &mut NoopTelemetrySink);
     let replay = match &result {
         Ok(ReconcileOutcome::Replayed {
             restore_frame,
@@ -335,7 +328,7 @@ fn run(fail: bool) {
     if fail {
         assert!(result.is_err());
         assert_eq!(host.ledger.snapshot(), before);
-        assert_eq!(session.effects_mut().pending_len(), 2);
+        assert_eq!(session.effects().pending_len(), 2);
         assert!(sim.runner().app().world().resource::<Batch>().0.is_empty());
         session.close(&mut sim);
         return;
@@ -346,8 +339,8 @@ fn run(fail: bool) {
         host.ledger.begin_replay_batch(101, 105, 0),
         Err(AudioRollbackError::InvalidBatch)
     ));
-    assert_eq!(session.frontier().committed, Some(CompletedTick(104)));
-    assert_eq!(session.effects_mut().pending_len(), 1);
+    assert_eq!(session.frontier().committed(), Some(CompletedTick(104)));
+    assert_eq!(session.effects().pending_len(), 1);
     for tick in 101..=104 {
         assert_eq!(host.ledger.physical_starts(key(tick)), 1);
     }

@@ -13,11 +13,11 @@ use nara_net::{
     sync_test::{SyncLog, SyncTest},
     telemetry::{self, recorder::NetTraceRecorder},
 };
+use reelback_core::wire_tags::WIRE_TAG_ARENA_INPUT_BUNDLE;
 use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
 
 pub fn config(player: usize) -> RollbackConfig {
     RollbackConfig {
-        mode: SessionMode::DeterministicRollback,
         player_count: 2,
         local_player: player,
         max_prediction: 12,
@@ -26,8 +26,7 @@ pub fn config(player: usize) -> RollbackConfig {
         snapshot_capacity: 32,
         input_capacity: 64,
         settled_log_capacity: 384,
-        digest_interval: 1,
-        match_seed: SEED,
+        digest_interval: std::num::NonZeroU32::new(1),
         desync_policy: DesyncPolicy::Halt,
     }
 }
@@ -73,7 +72,7 @@ impl TransportDriver for Meter {
         // No forward input remains to carry ArenaRoom redundancy after the final tick.
         if std::mem::take(&mut self.counts.borrow_mut().repair) {
             for (s, m) in self.tail.clone() {
-                self.try_send(s, m).unwrap();
+                self.try_send(s, m, now).unwrap();
             }
         }
         let first = out.len();
@@ -83,7 +82,7 @@ impl TransportDriver for Meter {
                 && m.lane == Lane::UnreliableFast
             {
                 let id = u64::from_le_bytes(m.payload[..8].try_into().unwrap());
-                m.payload.drain(..8);
+                m.payload = m.payload.try_slice(8..m.payload.len()).unwrap();
                 let mut c = self.counts.borrow_mut();
                 if !c.received.insert(id) {
                     c.duplicated += 1;
@@ -94,9 +93,14 @@ impl TransportDriver for Meter {
         }
         result
     }
-    fn try_send(&mut self, s: SessionId, mut m: OutboundMessage) -> Result<(), RejectedMessage> {
+    fn try_send(
+        &mut self,
+        s: SessionId,
+        mut m: OutboundMessage,
+        now: Timestamp,
+    ) -> Result<(), RejectedMessage> {
         if m.lane != Lane::UnreliableFast {
-            return self.driver.try_send(s, m);
+            return self.driver.try_send(s, m, now);
         }
         if m.payload.first() == Some(&WIRE_TAG_ARENA_INPUT_BUNDLE) {
             if self.tail.len() == 12 {
@@ -105,9 +109,15 @@ impl TransportDriver for Meter {
             self.tail.push_back((s, m.clone()));
         }
         let mut c = self.counts.borrow_mut();
-        m.payload.splice(..0, c.sent.to_le_bytes());
-        self.driver.try_send(s, m).map_err(|mut r| {
-            r.message.payload.drain(..8);
+        let mut payload = Vec::from(c.sent.to_le_bytes());
+        payload.extend_from_slice(&m.payload);
+        m.payload = payload.into();
+        self.driver.try_send(s, m, now).map_err(|mut r| {
+            r.message.payload = r
+                .message
+                .payload
+                .try_slice(8..r.message.payload.len())
+                .unwrap();
             r
         })?;
         c.sent += 1;
@@ -121,8 +131,8 @@ impl TransportDriver for Meter {
         p.max_unreliable_payload -= 8;
         Some(p)
     }
-    fn telemetry(&self, s: SessionId) -> Option<TransportTelemetry> {
-        self.driver.telemetry(s)
+    fn telemetry(&self, s: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
+        self.driver.telemetry(s, now)
     }
     fn disconnect(&mut self, s: SessionId, r: DisconnectReason) {
         self.driver.disconnect(s, r)
@@ -176,7 +186,7 @@ impl Peer {
         let poll = self.host.poll(now, PollBudget::default());
         for e in poll.events {
             match e {
-                ArenaRoomEvent::PeerConnected { session_id } => {
+                ArenaRoomEvent::PeerConnected { session_id, .. } => {
                     let remote = 1 - self.host.session().config().local_player;
                     self.host
                         .bind_peer_player(session_id, remote, &manifest())
@@ -200,7 +210,7 @@ impl Peer {
         }
         for m in poll.control {
             assert_eq!(m.lane, Lane::ReliableOrdered);
-            self.ordered.push(m.payload);
+            self.ordered.push(m.payload.into_vec());
         }
         for m in poll.bulk {
             if let Some(snapshot) = self.host.receive_bulk(&m).unwrap() {
@@ -222,7 +232,7 @@ impl Peer {
             result.unwrap();
             return false;
         }
-        let committed = s.frontier().committed;
+        let committed = s.frontier().committed();
         self.trace.begin_tick(frame);
         self.trace.record_session(
             telemetry::NetMode::ModeAArena,
@@ -354,7 +364,7 @@ pub fn duel(
             for i in [1, 2] {
                 pair[0]
                     .host
-                    .send_control(id, OutboundMessage::reliable_ordered(vec![i]))
+                    .send_control(id, OutboundMessage::reliable_ordered(vec![i]), now)
                     .unwrap();
             }
             if !checkpoint.is_empty() {
@@ -475,7 +485,7 @@ pub fn duel(
 #[test]
 fn controlled_divergence_reaches_trace_and_observation() {
     let driver = InMemoryServerDriver::new(Default::default(), SequentialAuthHook::default());
-    let client = driver.connect_local_client(vec![]);
+    let client = ClientAsDriver::new(driver.connect_local_client(vec![]));
     let mut bad = super::simulation();
     world_mut(&mut bad)
         .resource_mut::<nara_net::rollback::NetworkBindings>()
@@ -510,7 +520,12 @@ fn controlled_divergence_reaches_trace_and_observation() {
         .iter()
         .flat_map(|frame| &frame.events)
         .filter(|event| {
-            event.category == reelback_trace::TraceCategory::Rollback && event.kind == 4
+            matches!(
+                event,
+                reelback_trace::TraceEventPayload::Builtin(
+                    reelback_trace::BuiltinTraceEvent::DesyncDetected { .. }
+                )
+            )
         })
         .count();
     assert_eq!(records as u64, p.desyncs);

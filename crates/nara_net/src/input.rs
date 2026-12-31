@@ -16,7 +16,7 @@ use nara_input::{
     RecordedActions,
 };
 use reelback_core::{
-    InputCodec, InputPredictor,
+    InputCodec, InputPredictor, PredictionContext,
     timeline::BeforeFrame,
     wire::{DecodeError, EncodeError},
 };
@@ -250,9 +250,7 @@ impl Default for QuantizedInputFrame {
 }
 
 /// Marker trait for game-defined or default deterministic network input frames.
-pub trait NetworkInput:
-    Clone + PartialEq + Default + InputCodec<Self> + Send + Sync + 'static
-{
+pub trait NetworkInput: Clone + PartialEq + Default + InputCodec + Send + Sync + 'static {
     fn layout_version() -> u16;
     fn quantization_version() -> u16 {
         1
@@ -476,7 +474,7 @@ impl QuantizedInputFrame {
         let Some(first) = pending.first().map(|entry| entry.1) else {
             return Ok(());
         };
-        // A u16 span covers every Reelback 0.1 session window and bounds the
+        // A u16 span covers every Reelback session window and bounds the
         // scan even if a caller passes an untrusted far-future frame number.
         if u16::try_from(through.get().saturating_sub(first.get())).is_err()
             || queues.iter().any(|q| q.floor_frame() > first)
@@ -524,7 +522,15 @@ impl QuantizedInputFrame {
                     if at == frame {
                         proposed.clone()
                     } else {
-                        NaraInputPredictor.predict(player, frame, Some(proposed), &default)
+                        NaraInputPredictor.predict(
+                            PredictionContext {
+                                player,
+                                target_frame: frame,
+                                last_confirmed_frame: Some(at),
+                            },
+                            Some(proposed),
+                            &default,
+                        )
                     }
                 } else {
                     queue
@@ -663,8 +669,7 @@ pub struct NaraInputPredictor;
 impl InputPredictor<QuantizedInputFrame> for NaraInputPredictor {
     fn predict(
         &self,
-        _player: usize,
-        _frame: BeforeFrame,
+        _ctx: PredictionContext,
         last_confirmed: Option<&QuantizedInputFrame>,
         default_input: &QuantizedInputFrame,
     ) -> QuantizedInputFrame {
@@ -689,7 +694,7 @@ impl InputPredictor<QuantizedInputFrame> for NaraInputPredictor {
 
 // --- Static binary InputCodec for QuantizedInputFrame (strictly consumes all bytes) ---
 
-impl InputCodec<QuantizedInputFrame> for QuantizedInputFrame {
+impl InputCodec for QuantizedInputFrame {
     fn encode_input(input: &Self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
         if input.validate().is_err() {
             return Err(EncodeError::ValueOutOfRange);
@@ -1076,14 +1081,25 @@ mod tests {
         assert!(QuantizedInputFrame::decode_input(&wire).is_err());
 
         let predicted = NaraInputPredictor.predict(
-            0,
-            BeforeFrame(5),
+            PredictionContext {
+                player: 0,
+                target_frame: BeforeFrame(5),
+                last_confirmed_frame: Some(BeforeFrame(4)),
+            },
             Some(&frame),
             &QuantizedInputFrame::default(),
         );
         for tick in 0..3 {
             assert_eq!(
-                NaraInputPredictor.predict(0, BeforeFrame(tick), None, &frame),
+                NaraInputPredictor.predict(
+                    PredictionContext {
+                        player: 0,
+                        target_frame: BeforeFrame(tick),
+                        last_confirmed_frame: None
+                    },
+                    None,
+                    &frame
+                ),
                 predicted
             );
         }

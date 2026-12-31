@@ -231,7 +231,8 @@ fn complex_world_has_identical_roots_and_a_single_participant_encode_per_pass() 
     let mut slot = None;
     sim.capture(&mut slot).unwrap();
     for (frame, inputs) in tape::<12>().iter().enumerate() {
-        sim.step(BeforeFrame(frame as u64), inputs).unwrap();
+        sim.step_standalone(BeforeFrame(frame as u64), inputs)
+            .unwrap();
         let prior = encodes.load(Ordering::Relaxed);
         let breakdown = sim.canonical_digest_with_leaves().unwrap();
         assert_eq!(encodes.load(Ordering::Relaxed), prior + 1);
@@ -295,7 +296,8 @@ fn solver_and_component_digests_keep_canonical_root_parity() {
     let mut sim = NaraSimulation::<Input>::new(RollbackWorldRunner::new(app).unwrap()).unwrap();
     let mut before = sim.canonical_digest_with_leaves().unwrap();
     for frame in 0..4 {
-        sim.step(BeforeFrame(frame), &[Input::default()]).unwrap();
+        sim.step_standalone(BeforeFrame(frame), &[Input::default()])
+            .unwrap();
         let after = sim.canonical_digest_with_leaves().unwrap();
         assert_eq!(after.root, sim.state_digest().unwrap());
         assert_ne!(after.physics.unwrap(), before.physics.unwrap());
@@ -604,9 +606,9 @@ mod arena {
         schema::{HostManifest, NetMode},
     };
     use reelback_core::{
-        AbortDisposition, AdvanceOutcome, ArenaRoomError, ArenaRoomEvent, CheckpointDelayPolicy,
-        DesyncPolicy, NoopTelemetrySink, ReconcileOutcome, RollbackAbortReason, RollbackConfig,
-        RollbackSession, Timestamp,
+        AbortDisposition, AdvanceOutcome, ArenaRoomEvent, CheckpointDelayPolicy, DesyncPolicy,
+        DeterministicSession, NoopTelemetrySink, ReconcileOutcome, RollbackAbortReason,
+        RollbackConfig, Timestamp,
     };
 
     const STEP: Duration = Duration::from_millis(16);
@@ -714,7 +716,6 @@ mod arena {
             NaraInputPredictor,
             Input::default(),
             RollbackConfig {
-                match_seed: manifest.seed,
                 local_player: local,
                 desync_policy: DesyncPolicy::DetectAndReport,
                 ..config
@@ -725,10 +726,10 @@ mod arena {
         .unwrap()
     }
 
-    fn pump(host: &mut Host, now: Timestamp) -> Vec<ArenaRoomEvent<NetError>> {
+    fn pump(host: &mut Host, now: Timestamp) -> Vec<ArenaRoomEvent> {
         let events = host.poll(now, Default::default()).events;
         for event in &events {
-            if let ArenaRoomEvent::PeerConnected { session_id } = event {
+            if let ArenaRoomEvent::PeerConnected { session_id, .. } = event {
                 host.bind_peer_player(
                     *session_id,
                     1 - host.session().config().local_player,
@@ -761,7 +762,7 @@ mod arena {
             let net = SimNetwork::new(6);
             let left = net.create_endpoint();
             let right = net.create_endpoint();
-            net.connect_pair(&left, &right, CLEAN, CLEAN);
+            net.try_connect_pair(&left, &right, CLEAN, CLEAN).unwrap();
             let mut local = host(cue_simulation(), left, 2, 0);
             let mut remote = host(cue_simulation(), right, 2, 1);
             let now = Timestamp(10);
@@ -814,7 +815,7 @@ mod arena {
             if matches!(fault, Fault::ReplayStep) {
                 assert!(matches!(
                     outcome,
-                    Err(NetError::Arena(ArenaRoomError::RollbackAborted))
+                    Err(NetError::Rollback(ref abort)) if abort.reconciled_before_abort.is_none()
                 ));
                 assert_eq!(local.session().total_replay_steps(), 0);
                 assert_eq!(local.session().current_frame(), BeforeFrame(4));
@@ -834,11 +835,6 @@ mod arena {
                         .cloned()
                         .collect::<Vec<_>>(),
                     old.records().cloned().collect::<Vec<_>>()
-                );
-                assert!(
-                    !local
-                        .poll(Timestamp(21), Default::default())
-                        .reconciled_before_abort
                 );
                 continue;
             }
@@ -891,16 +887,18 @@ mod arena {
                     })
                 ));
             } else {
+                let Err(NetError::Rollback(abort)) = outcome else {
+                    panic!("expected a rollback abort")
+                };
+                assert!(abort.reconciled_before_abort.is_some());
                 assert!(matches!(
-                    outcome,
-                    Err(NetError::Arena(ArenaRoomError::RollbackAborted))
+                    abort.reconciled_before_abort,
+                    Some(ReconcileOutcome::Replayed {
+                        restore_frame: BeforeFrame(0),
+                        replayed_steps: 4,
+                        ..
+                    })
                 ));
-                let report = local.poll(Timestamp(21), Default::default());
-                assert!(report.reconciled_before_abort);
-                assert!(report.events.iter().any(|event| matches!(event,
-                    ArenaRoomEvent::RollbackAborted(abort) if matches!(abort.reconciled_before_abort,
-                        Some(ReconcileOutcome::Replayed { restore_frame: BeforeFrame(0), replayed_steps: 4, .. }))
-                )));
                 assert!(
                     local
                         .drain_step_observations::<Vec<u64>>()
@@ -916,7 +914,7 @@ mod arena {
         let net = SimNetwork::new(8);
         let left = net.create_endpoint();
         let right = net.create_endpoint();
-        net.connect_pair(&left, &right, CLEAN, CLEAN);
+        net.try_connect_pair(&left, &right, CLEAN, CLEAN).unwrap();
         let mut local = host(cue_simulation(), left, 2, 0);
         let mut remote_sim = cue_simulation();
         *remote_sim
@@ -1037,15 +1035,9 @@ mod arena {
         rescued.set_step_observer(|_, tick| tick.nara_tick);
         rescued.enable_forensics(ForensicsConfig::default());
         let (_, config) = crate::scenario::setup(STEP, 1, 12, 0);
-        let mut session = RollbackSession::new(
-            RollbackConfig {
-                match_seed: manifest(1).seed,
-                ..config
-            },
-            Input::default(),
-        )
-        .unwrap();
-        session.initialize_from_host(&mut rescued).unwrap();
+        let mut session =
+            DeterministicSession::new(RollbackConfig { ..config }, Input::default()).unwrap();
+        session.initialize(&mut rescued, manifest(1).seed).unwrap();
         session.submit_local_input(Input::default()).unwrap();
         rescued
             .advance_session(&mut session, &NaraInputPredictor, &mut NoopTelemetrySink)
@@ -1181,6 +1173,8 @@ mod arena {
         let a = build(ForensicsConfig::default(), 10, 1);
         let c = build(ForensicsConfig::default(), 10, 1);
         let notice = reelback_core::DesyncReport {
+            peer: reelback_core::PeerId(1),
+            last_matched_tick: None,
             detected_tick: CompletedTick(10),
             first_divergent_tick: None,
             local_digest: [1; 32],

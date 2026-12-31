@@ -98,7 +98,7 @@ fn raw_reelback_session_observation_batches_reuse_the_protocol_digest() {
     for frame in 0..3 {
         scenario
             .core
-            .try_receive_remote_input(1, BeforeFrame(frame), remote.clone())
+            .receive_remote_input(1, BeforeFrame(frame), remote.clone())
             .unwrap();
     }
     let outcome = scenario
@@ -626,7 +626,7 @@ fn delayed_inputs_start_neutral_and_queue_memory_advances_with_the_window() {
     assert_eq!(
         session
             .core
-            .execute_advance_effectful(
+            .execute_advance(
                 &mut session.sim,
                 &NaraInputPredictor,
                 &mut NoopTelemetrySink
@@ -638,13 +638,13 @@ fn delayed_inputs_start_neutral_and_queue_memory_advances_with_the_window() {
     assert_eq!(
         session
             .core
-            .try_receive_remote_input(1, BeforeFrame(1), Default::default()),
+            .receive_remote_input(1, BeforeFrame(1), Default::default()),
         Err(RemoteInputError::Committed)
     );
     assert_eq!(
         session
             .core
-            .try_receive_remote_input(1, BeforeFrame(30), Default::default()),
+            .receive_remote_input(1, BeforeFrame(30), Default::default()),
         Err(RemoteInputError::OutOfWindow)
     );
     session

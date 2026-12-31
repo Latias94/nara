@@ -6,7 +6,7 @@ use crate::{
 };
 use nara_app::{App, FixedCatchUpPolicy, FixedClockParts, FixedClockSnapshot, ScaledTimeRemainder};
 use reelback_core::{
-    BeforeFrame, CheckpointAnchor, ChecksumBasis, SessionId, SpawnKey, wire::ComponentId,
+    BeforeFrame, CheckpointAnchor, ChecksumBasis, CompletedTick, PeerId, PredictionKey,
 };
 use std::{num::NonZeroU32, time::Duration};
 pub const NARA_PORTABLE_V1: &[u8; 8] = b"NARANET1";
@@ -219,18 +219,14 @@ impl PortableEnvelope {
             put_entity(&mut o, i.entity);
             o.extend(i.spawn_gen.to_le_bytes());
             o.extend(i.authority_epoch.to_le_bytes());
-            o.push(i.spawn_key.is_some() as u8);
+            // Tag 2 identifies a peer action independently of transport reconnections.
             if let Some(k) = i.spawn_key {
-                for v in [
-                    k.owner_session.index,
-                    k.owner_session.generation,
-                    k.input_command_id,
-                ] {
-                    o.extend(v.to_le_bytes())
-                }
-                o.extend(k.emitter_id.to_le_bytes());
-                o.extend(k.emission_ordinal.to_le_bytes());
-                o.extend(k.archetype_schema_id.0.to_le_bytes())
+                o.push(2);
+                o.extend(k.owner.0.to_le_bytes());
+                o.extend(k.input_tick.get().to_le_bytes());
+                o.extend(k.local_seq.to_le_bytes());
+            } else {
+                o.push(0);
             }
             if o.len() > l.total_bytes {
                 return Err(bad());
@@ -297,12 +293,10 @@ impl PortableEnvelope {
                 authority_epoch: r.u32()?,
                 spawn_key: match r.u8()? {
                     0 => None,
-                    1 => Some(SpawnKey {
-                        owner_session: SessionId::new(r.u32()?, r.u32()?),
-                        input_command_id: r.u32()?,
-                        emitter_id: r.u16()?,
-                        emission_ordinal: r.u16()?,
-                        archetype_schema_id: ComponentId(r.u64()?),
+                    2 => Some(PredictionKey {
+                        owner: PeerId(r.u32()?),
+                        input_tick: CompletedTick(r.u64()?),
+                        local_seq: r.u16()?,
                     }),
                     _ => return Err(bad()),
                 },
@@ -463,12 +457,10 @@ fn participant_failure_and_bounds_prevent_publication() {
         identities: vec![EntityIdentityRecord {
             entity: reelback_core::EntityKey::try_from_raw(1, 2).unwrap(),
             spawn_gen: 3,
-            spawn_key: Some(SpawnKey {
-                owner_session: SessionId::new(4, 5),
-                input_command_id: 6,
-                emitter_id: 7,
-                emission_ordinal: 8,
-                archetype_schema_id: ComponentId(9),
+            spawn_key: Some(PredictionKey {
+                owner: PeerId(4),
+                input_tick: CompletedTick(1 << 40),
+                local_seq: 8,
             }),
             authority_epoch: 10,
         }],

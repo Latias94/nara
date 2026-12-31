@@ -1007,15 +1007,15 @@ class NetworkBoundaryTests(unittest.TestCase):
         if "--all-features" in args:
             return self.core | {"nara_net", "nara_physics2d", "nara_physics3d", "reelback-baryx",
                                 "reelback-relay", "reelback-simnet", "reelback-trace"} | (
-                set() if wasm else {"reelback-udp", "reelback-ws", "reelback-webtransport-native"})
+                set() if wasm else {"reelback-driver-tokio", "reelback-udp", "reelback-ws", "reelback-webtransport-native"})
         if "--features" not in args:
             return {"nara_net", "nara_reflect"}
         features = args[args.index("--features") + 1]
         dependencies = self.core | {"nara_net"}
         if features == "ws":
-            return dependencies | (set() if wasm else {"reelback-ws", "tokio", "tokio-tungstenite"})
+            return dependencies | (set() if wasm else {"reelback-ws", "reelback-driver-tokio", "tokio", "tokio-tungstenite", "rustls", "webpki-roots"})
         if features == "webtransport":
-            return dependencies | (set() if wasm else {"reelback-webtransport-native", "tokio", "wtransport", "quinn"})
+            return dependencies | (set() if wasm else {"reelback-webtransport-native", "reelback-driver-tokio", "tokio", "wtransport", "quinn"})
         if features != "rooms":
             dependencies.add("nara_ecs")
         if "rollback" in features:
@@ -1026,6 +1026,8 @@ class NetworkBoundaryTests(unittest.TestCase):
         return dependencies
 
     def facade_graph(self, *args):
+        if args[1] == "nara_net":
+            return {"reelback-ws": {"webpki-roots"}}
         selection = args[args.index("--features") + 1]
         return dict.fromkeys(("nara", "nara_core", "nara_reflect", "nara_ecs", "nara_app",
                               "nara_input", "nara_physics2d", "nara_physics3d",
@@ -1052,7 +1054,8 @@ class NetworkBoundaryTests(unittest.TestCase):
                 expected.add((("--no-default-features", "--features", "ws", *target), "normal,build"))
                 expected.add((("--no-default-features", "--features", "webtransport", *target), "normal,build"))
         self.assertEqual(net_calls, expected)
-        self.assertEqual({call.args[4:] for call in features.call_args_list}, {
+        features.assert_any_call("-p", "nara_net", "--no-default-features", "--features", "ws")
+        self.assertEqual({call.args[4:] for call in features.call_args_list if call.args[1] == "nara"}, {
             (selection, *target) for selection in self.facade_features for target in self.targets
         })
         self.assertEqual({call.args[2:] for call in graph.call_args_list
@@ -1092,7 +1095,7 @@ class NetworkBoundaryTests(unittest.TestCase):
                 self.assert_mutation_rejected(call.args, dependency)
 
     def test_network_transport_isolation_and_driver_presence(self):
-        native = ("reelback-udp", "reelback-ws", "reelback-webtransport-native", "reelback-webrtc", "reelback-steam")
+        native = ("reelback-driver-tokio", "reelback-udp", "reelback-ws", "reelback-webtransport-native", "reelback-webrtc", "reelback-steam")
         for target in self.targets[:2]:
             all_features = ("-p", "nara_net", "--all-features", *target)
             for name in (*self.core, "reelback-baryx", "reelback-relay", "reelback-simnet", "reelback-trace"):
@@ -1101,7 +1104,7 @@ class NetworkBoundaryTests(unittest.TestCase):
                 for name in (*native, "tokio", "wtransport", "quinn", "tokio-tungstenite"):
                     self.assert_mutation_rejected(all_features, name)
             else:
-                for name in ("reelback-udp", "reelback-ws", "reelback-webtransport-native"):
+                for name in ("reelback-driver-tokio", "reelback-udp", "reelback-ws", "reelback-webtransport-native"):
                     self.assert_mutation_rejected(all_features, name, remove=True)
             for dimension in ("2d", "3d"):
                 options = ("-p", "nara", "--no-default-features", "--features", f"full-{dimension},net-rollback", *target)
@@ -1123,6 +1126,15 @@ class NetworkBoundaryTests(unittest.TestCase):
                 for name in (*native, "tokio", "tokio-tungstenite", "wtransport", "quinn", "quinn-proto",
                              "quinn-udp", "tungstenite", "str0m"):
                     self.assert_mutation_rejected(options, name)
+
+    def test_native_ws_requires_driver_roots_and_tls_packages(self):
+        args = ("-p", "nara_net", "--no-default-features", "--features", "ws")
+        for package in ("rustls", "webpki-roots"):
+            self.assert_mutation_rejected(args, package, remove=True)
+        with (patch.object(check_boundaries, "packages", side_effect=self.graph),
+              patch.object(check_boundaries, "resolved_features", return_value={"reelback-ws": set()}),
+              self.assertRaisesRegex(SystemExit, "reelback-ws/webpki-roots")):
+            check_boundaries.check_network_boundaries()
 
     def test_facade_rejects_missing_or_excess_net_features_and_web_sys(self):
         for selection, problem in (
@@ -1185,7 +1197,9 @@ class NetworkLockfileTests(unittest.TestCase):
         for path in check_boundaries.LOCKFILES:
             with Path(path).open("rb") as stream:
                 entries = check_boundaries.tomllib.load(stream)["package"]
-            names = set(check_boundaries.COMMON_PINS)
+            names = set(check_boundaries.COMMON_PINS) | {"afterpose"}
+            if path in ("Cargo.lock", "reference-game-3d/Cargo.lock"):
+                names.add("afterpose-baozi")
             if path == "Cargo.lock":
                 reelback_family = {e["name"] for e in entries if e["name"].startswith("reelback")}
                 baryx_family = {e["name"] for e in entries if e["name"].startswith("baryx-")}
@@ -1210,12 +1224,12 @@ class NetworkLockfileTests(unittest.TestCase):
             with Path(path).open("rb") as stream:
                 entries = check_boundaries.tomllib.load(stream)["package"]
             check_boundaries.check_registry_identities(path, entries)
-            for name, version in (("reelback", "0.1.0"), ("reelback-core", "0.1.0"), ("reelback-trace", "0.1.0"),
-                                  ("reelback-future", "0.1.0"), ("spine2d", "0.6.0"), ("spine2d-wgpu", "0.6.0")):
+            for name, version in (("reelback", "0.2.0"), ("reelback-core", "0.2.0"), ("reelback-trace", "0.2.0"),
+                                  ("reelback-future", "0.2.0"), ("spine2d", "0.6.0"), ("spine2d-wgpu", "0.6.0")):
                 extra = {"name": name, "version": version, "source": check_boundaries.REGISTRY_SOURCE}
                 with self.subTest(path=path, name=name), self.assertRaisesRegex(SystemExit, name):
                     check_boundaries.check_registry_identities(path, entries + [extra])
-            for name, version in (("baryx-2d", "0.5.0"), ("afterpose-baryx", "0.4.0")):
+            for name, version in (("baryx-2d", "0.7.0"), ("afterpose-baryx", "0.6.0")):
                 extra = {"name": name, "version": version, "source": check_boundaries.REGISTRY_SOURCE}
                 check_boundaries.check_registry_identities(path, entries + [extra])
                 with self.subTest(path=path, name=name), self.assertRaisesRegex(SystemExit, name):

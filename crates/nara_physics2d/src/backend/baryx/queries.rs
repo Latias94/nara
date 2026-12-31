@@ -1,12 +1,24 @@
 use super::*;
 
 impl BaryxWorld2d {
-    pub(super) fn query_filter(&self, filter: PhysicsQueryFilter2d) -> QueryFilter2d {
-        let body_id = |entity: Entity| self.state.bodies.get(&entity).map(|b| b.body_id);
+    pub(super) fn query_filter<'a>(
+        &self,
+        filter: PhysicsQueryFilter2d,
+        excluded: &'a mut [BodyId; 4],
+    ) -> QueryFilter2d<'a> {
+        let mut count = 0;
+        for entity in filter.exclude_entities.into_iter().flatten() {
+            if let Some(body) = self.state.bodies.get(&entity) {
+                excluded[count] = body.body_id;
+                count += 1;
+            }
+        }
         QueryFilter2d {
             collision: filter.groups.map_or(CollisionFilter::ALL, to_bx_filter),
-            exclude_body: filter.exclude.and_then(body_id),
-            excluded_bodies: filter.exclude_entities.map(|e| e.and_then(body_id)),
+            exclude_body: filter
+                .exclude
+                .and_then(|e| self.state.bodies.get(&e))
+                .map(|b| b.body_id),
             sensor_mode: if filter.include_sensors {
                 SensorMode::Include
             } else {
@@ -14,6 +26,7 @@ impl BaryxWorld2d {
             },
             ..QueryFilter2d::ALL
         }
+        .exclude_bodies(&excluded[..count])
     }
 
     fn compare_hits(
@@ -70,7 +83,8 @@ impl BaryxWorld2d {
         include: impl Fn(Entity) -> bool,
     ) -> Result<Option<RayHit2d>, PhysicsError2d> {
         let ray = self.world_ray_2d(origin, direction, max_distance)?;
-        let qf = self.query_filter(filter);
+        let mut excluded = [BodyId::default(); 4];
+        let qf = self.query_filter(filter, &mut excluded);
         let first = self
             .storage
             .world()
@@ -79,7 +93,8 @@ impl BaryxWorld2d {
                     .body_entities
                     .get(&body_id)
                     .is_some_and(|&e| filter.includes_entity(e) && include(e))
-            });
+            })
+            .map_err(|_| PhysicsError2d::InvalidRay)?;
         let check_zero_mask = filter.groups.is_none() && !self.state.zero_mask_entities.is_empty();
         if first.is_none() && !check_zero_mask {
             return Ok(None);
@@ -87,7 +102,7 @@ impl BaryxWorld2d {
 
         // Restrict the second BVH walk to possible ties, allowing for rounding at the endpoint.
         let ray = first.map_or(ray, |hit| Ray2d {
-            max_t: hit.t.next_up().min(ray.max_t),
+            max_t: (hit.t as f32).next_up().min(ray.max_t),
             ..ray
         });
         let mut best: Option<RayHit2d> = None;
@@ -107,7 +122,7 @@ impl BaryxWorld2d {
                 qf,
                 &|e| filter.includes_entity(e) && include(e),
                 &mut consider,
-            );
+            )?;
         }
         self.collect_zero_mask_ray_hits(ray, filter, &include, consider);
         Ok(best)
@@ -122,7 +137,8 @@ impl BaryxWorld2d {
         include: impl Fn(Entity) -> bool,
     ) -> Result<bool, PhysicsError2d> {
         let ray = self.world_ray_2d(origin, direction, max_distance)?;
-        let qf = self.query_filter(filter);
+        let mut excluded = [BodyId::default(); 4];
+        let qf = self.query_filter(filter, &mut excluded);
         if self
             .storage
             .world()
@@ -132,7 +148,8 @@ impl BaryxWorld2d {
                     .get(&body_id)
                     .is_some_and(|&e| filter.includes_entity(e) && include(e))
             })
-            .is_some_and(|hit| hit.t <= ray.max_t)
+            .map_err(|_| PhysicsError2d::InvalidRay)?
+            .is_some_and(|hit| hit.t <= f64::from(ray.max_t))
         {
             return Ok(true);
         }
@@ -150,7 +167,8 @@ impl BaryxWorld2d {
         filter: PhysicsQueryFilter2d,
     ) -> Result<Vec<RayHit2d>, PhysicsError2d> {
         let ray = self.world_ray_2d(origin, direction, max_distance)?;
-        let qf = self.query_filter(filter);
+        let mut excluded = [BodyId::default(); 4];
+        let qf = self.query_filter(filter, &mut excluded);
         let mut per_entity = HashMap::<Entity, RayHit2d>::new();
 
         let mut consider = |hit: RayHit2d| {
@@ -163,7 +181,7 @@ impl BaryxWorld2d {
                 })
                 .or_insert(hit);
         };
-        self.collect_ray_hits(ray, qf, &|e| filter.includes_entity(e), &mut consider);
+        self.collect_ray_hits(ray, qf, &|e| filter.includes_entity(e), &mut consider)?;
         self.collect_zero_mask_ray_hits(ray, filter, &|_| true, consider);
         let mut hits: Vec<RayHit2d> = per_entity.into_values().collect();
         hits.sort_unstable_by(|a, b| self.compare_hits(a.distance, a.entity, b.distance, b.entity));
@@ -247,7 +265,7 @@ impl BaryxWorld2d {
         qf: QueryFilter2d,
         include: &dyn Fn(Entity) -> bool,
         mut visit: impl FnMut(RayHit2d),
-    ) {
+    ) -> Result<(), PhysicsError2d> {
         // Compute ray AABB to visit every candidate shape cleanly.
         let end = ray.origin + ray.dir * ray.max_t;
         let aabb = Aabb2 {
@@ -255,7 +273,10 @@ impl BaryxWorld2d {
             max: BxVec2::new(ray.origin.x.max(end.x), ray.origin.y.max(end.y)),
         };
         let mut candidates = Vec::new();
-        self.storage.world().query_aabb(aabb, qf, &mut candidates);
+        self.storage
+            .world()
+            .query_aabb(aabb, qf, &mut candidates)
+            .map_err(|_| PhysicsError2d::InvalidPose)?;
 
         for sid in candidates {
             let Some(&entity) = self.state.shape_entities.get(&sid) else {
@@ -279,6 +300,7 @@ impl BaryxWorld2d {
                 visit(hit);
             }
         }
+        Ok(())
     }
 
     pub(crate) fn colliders_at_point(
@@ -289,10 +311,14 @@ impl BaryxWorld2d {
         if !point.is_finite() {
             return Err(PhysicsError2d::InvalidQueryPoint);
         }
-        let qf = self.query_filter(filter);
+        let mut excluded = [BodyId::default(); 4];
+        let qf = self.query_filter(filter, &mut excluded);
         let bx_pt = self.to_world_vec(point);
         let mut shapes = Vec::new();
-        self.storage.world().overlap_point(bx_pt, qf, &mut shapes);
+        self.storage
+            .world()
+            .overlap_point(bx_pt, qf, &mut shapes)
+            .map_err(|_| PhysicsError2d::InvalidPose)?;
         let mut entities: Vec<Entity> = shapes
             .into_iter()
             .filter_map(|sid| self.state.shape_entities.get(&sid).copied())
@@ -318,7 +344,12 @@ impl BaryxWorld2d {
         if !point.is_finite() {
             return Err(PhysicsError2d::InvalidQueryPoint);
         }
-        self.project_filtered_point(point, solid, filter, self.query_filter(filter))
+        self.project_filtered_point(
+            point,
+            solid,
+            filter,
+            self.query_filter(filter, &mut [BodyId::default(); 4]),
+        )
     }
 
     pub(super) fn project_filtered_point(
@@ -332,7 +363,7 @@ impl BaryxWorld2d {
         let first = self
             .storage
             .world()
-            .project_point(bx_pt, qf)
+            .project_point(bx_pt, f32::INFINITY, qf)
             .map_err(|_| PhysicsError2d::InvalidQueryPoint)?;
         let check_zero_mask = filter.groups.is_none() && !self.state.zero_mask_entities.is_empty();
         if first.is_none() && !check_zero_mask {
@@ -347,14 +378,17 @@ impl BaryxWorld2d {
                 .get(&first.shape)
                 .is_none_or(|&e| !filter.includes_entity(e))
             {
-                self.storage.world().query_aabb(
-                    Aabb2::new(
-                        BxVec2::new(f32::MIN, f32::MIN),
-                        BxVec2::new(f32::MAX, f32::MAX),
-                    ),
-                    qf,
-                    &mut candidates,
-                );
+                self.storage
+                    .world()
+                    .query_aabb(
+                        Aabb2::new(
+                            BxVec2::new(f32::MIN, f32::MIN),
+                            BxVec2::new(f32::MAX, f32::MAX),
+                        ),
+                        qf,
+                        &mut candidates,
+                    )
+                    .map_err(|_| PhysicsError2d::InvalidPose)?;
             } else {
                 let search_r = if solid && first.inside {
                     1.0e-3
@@ -365,7 +399,10 @@ impl BaryxWorld2d {
                     BxVec2::new(bx_pt.x - search_r, bx_pt.y - search_r),
                     BxVec2::new(bx_pt.x + search_r, bx_pt.y + search_r),
                 );
-                self.storage.world().query_aabb(bounds, qf, &mut candidates);
+                self.storage
+                    .world()
+                    .query_aabb(bounds, qf, &mut candidates)
+                    .map_err(|_| PhysicsError2d::InvalidPose)?;
                 if !candidates.contains(&first.shape) {
                     candidates.push(first.shape);
                 }
@@ -443,7 +480,8 @@ impl BaryxWorld2d {
         let world_shape = self.to_world_baryx_shape(bx_shape);
         let tf = self.to_world_tf(pose)?;
         let disp = self.to_world_vec(displacement);
-        let qf = self.query_filter(filter);
+        let mut excluded = [BodyId::default(); 4];
+        let qf = self.query_filter(filter, &mut excluded);
         let mut best: Option<ShapeHit2d> = None;
         for part in &world_shape.parts {
             let (cast_part, _skin) = castable_shape_2d(part);
@@ -553,13 +591,17 @@ impl BaryxWorld2d {
             return Err(PhysicsError2d::InvalidQueryBounds);
         }
         hits.clear();
-        let qf = self.query_filter(filter);
+        let mut excluded = [BodyId::default(); 4];
+        let qf = self.query_filter(filter, &mut excluded);
         let bounds = Aabb2 {
             min: self.to_world_vec(min),
             max: self.to_world_vec(max),
         };
         let mut shapes = Vec::new();
-        self.storage.world().query_aabb(bounds, qf, &mut shapes);
+        self.storage
+            .world()
+            .query_aabb(bounds, qf, &mut shapes)
+            .map_err(|_| PhysicsError2d::InvalidPose)?;
         for sid in shapes {
             let Some(&entity) = self.state.shape_entities.get(&sid) else {
                 continue;
@@ -595,7 +637,8 @@ impl BaryxWorld2d {
         let world_shape = self.to_world_baryx_shape(bx_shape);
         let tf = self.to_world_tf(pose)?;
         hits.clear();
-        let qf = self.query_filter(filter);
+        let mut excluded = [BodyId::default(); 4];
+        let qf = self.query_filter(filter, &mut excluded);
         let mut shapes = Vec::new();
         for part in &world_shape.parts {
             shapes.clear();

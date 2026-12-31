@@ -32,7 +32,7 @@ impl Delivery {
         }
     }
     pub fn step(&mut self, sim: &mut Sim, i: u64, owner: Option<AuthorityDomain>) {
-        sim.step(BeforeFrame(i), &script(i)).unwrap();
+        sim.step_standalone(BeforeFrame(i), &script(i)).unwrap();
         let pos = world(sim)
             .resource::<PhysicsWorld3d>()
             .networked_host()
@@ -99,6 +99,7 @@ struct Projection {
     applied: Vec<u64>,
 }
 impl RollbackBackend for Projection {
+    type Effect = SettledHostEffect;
     type Input = u32;
     type Snapshot = (u64, [u32; 3]);
     type Error = NetError;
@@ -123,23 +124,19 @@ impl RollbackBackend for Projection {
         }
         Ok(d)
     }
-    fn step(&mut self, f: BeforeFrame, inputs: &[u32]) -> Result<(), NetError> {
+    fn step(
+        &mut self,
+        f: BeforeFrame,
+        inputs: &[u32],
+        _ctx: &mut StepContext<'_, SettledHostEffect>,
+    ) -> Result<(), NetError> {
         assert_eq!(f.0, self.frame);
         self.frame += 1;
         self.xyz[0] = self.xyz[0].wrapping_add(inputs[0] + inputs[1]);
         Ok(())
     }
 }
-impl EffectfulBackend<SettledHostEffect> for Projection {
-    fn step_with_context(
-        &mut self,
-        f: BeforeFrame,
-        i: &[u32],
-        _: &mut StepContext<'_, SettledHostEffect>,
-    ) -> Result<(), NetError> {
-        self.step(f, i)
-    }
-}
+
 impl AuthoritySimulation for Projection {
     fn needs_correction(&self, b: BeforeFrame, c: &[AuthorityCutV1]) -> Result<bool, NetError> {
         assert_eq!(b.0, self.frame);
@@ -228,12 +225,13 @@ impl Link {
             room,
             Projection::default(),
             config(0),
+            SEED,
             0,
             &[ScopeId(1), ScopeId(2)],
         )
         .unwrap();
         let mut room = ServerRoom::new(schema, Default::default());
-        room.add_driver(Box::new(driver));
+        room.mount_driver(driver);
         let grid = SpatialGridInterest::new(SpatialGridConfig {
             cell_size: 20,
             max_entities: 4,
@@ -324,7 +322,7 @@ pub fn run(mut sim: Sim, ids: &[Entity]) -> Vec<SettledHostEffect> {
     let mut wakes = 0;
     for i in 0..TICKS {
         delivery.step(&mut sim, i, Some(domain));
-        replica.step(BeforeFrame(i), &script(i)).unwrap();
+        replica.step_standalone(BeforeFrame(i), &script(i)).unwrap();
         let w = world_mut(&mut sim);
         let xyz = w
             .get::<Transform>(ids[PLAYER])
@@ -335,7 +333,7 @@ pub fn run(mut sim: Sim, ids: &[Entity]) -> Vec<SettledHostEffect> {
         let predictor = RepeatLastInputPredictor;
         client.advance(1, &predictor).unwrap();
         link.deliver(&mut client, cut(i, 1, xyz));
-        assert!(client.prediction().frontier().committed < Some(CompletedTick(i)));
+        assert!(client.prediction().frontier().committed() < Some(CompletedTick(i)));
         if i == 0 {
             assert_eq!(client.simulation().unwrap().applied, [1]);
             client
@@ -362,7 +360,7 @@ pub fn run(mut sim: Sim, ids: &[Entity]) -> Vec<SettledHostEffect> {
         }
         link.deliver(&mut client, cut(i, 2, xyz));
         assert_eq!(
-            client.prediction().frontier().committed,
+            client.prediction().frontier().committed(),
             Some(CompletedTick(i))
         );
         assert_eq!(client.simulation().unwrap().xyz, xyz);

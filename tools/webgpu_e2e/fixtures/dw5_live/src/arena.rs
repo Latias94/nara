@@ -135,7 +135,6 @@ pub fn room<D: TransportDriver>(driver: D, local_player: usize) -> Room<D> {
     })
     .unwrap();
     let cfg = RollbackConfig {
-        mode: SessionMode::DeterministicRollback,
         player_count: 2,
         local_player,
         max_prediction: 12,
@@ -144,8 +143,7 @@ pub fn room<D: TransportDriver>(driver: D, local_player: usize) -> Room<D> {
         snapshot_capacity: 32,
         input_capacity: 64,
         settled_log_capacity: 384,
-        digest_interval: 1,
-        match_seed: manifest().seed,
+        digest_interval: std::num::NonZeroU32::new(1),
         desync_policy: DesyncPolicy::Halt,
     };
     ArenaHost::new(
@@ -185,6 +183,7 @@ pub fn send<D: TransportDriver>(room: &mut Room<D>, id: SessionId, msg: Control,
     room.send_control(
         id,
         OutboundMessage::reliable_ordered(serde_json::to_vec(&msg).unwrap()),
+        now,
     )
     .unwrap();
     room.flush(now);

@@ -171,8 +171,8 @@ impl<D: TransportDriver> FramedEndpoint<D> {
             return Ok(BulkSendStatus::UnknownTransfer);
         };
         let message = OutboundMessage::reliable_bulk(std::mem::take(payload));
-        if let Err(rejected) = self.try_send(session, message) {
-            *payload = rejected.message.payload;
+        if let Err(rejected) = self.try_send(session, message, self.now) {
+            *payload = rejected.message.payload.into_vec();
             return Err(rejected.error);
         }
         parts.next();
@@ -222,8 +222,13 @@ impl<D: TransportDriver> TransportDriver for FramedEndpoint<D> {
         }
         result
     }
-    fn try_send(&mut self, s: SessionId, m: OutboundMessage) -> Result<(), RejectedMessage> {
-        self.driver.try_send(s, m).inspect_err(|r| {
+    fn try_send(
+        &mut self,
+        s: SessionId,
+        m: OutboundMessage,
+        now: Timestamp,
+    ) -> Result<(), RejectedMessage> {
+        self.driver.try_send(s, m, now).inspect_err(|r| {
             if r.error == SendError::WouldBlock {
                 self.blocked = self.blocked.saturating_add(1)
             }
@@ -239,8 +244,8 @@ impl<D: TransportDriver> TransportDriver for FramedEndpoint<D> {
     fn capabilities(&self, s: SessionId) -> Option<TransportCapabilities> {
         self.driver.capabilities(s)
     }
-    fn telemetry(&self, s: SessionId) -> Option<TransportTelemetry> {
-        self.driver.telemetry(s)
+    fn telemetry(&self, s: SessionId, now: Timestamp) -> Option<TransportTelemetry> {
+        self.driver.telemetry(s, now)
     }
     fn flush(&mut self, t: Timestamp) {
         self.driver.flush(t)

@@ -74,7 +74,7 @@ NET_HOST_PACKAGES = (
     r"^(?:wgpu(?:-.*)?|winit|fret(?:-.*)?|dockspace(?:-.*)?|nara_editor.*|"
     r"nara_window|nara_render_.*|nara_ui|nara_audio)$|" + NET_BROWSER_ONLY
 )
-NET_NATIVE_ONLY = r"^reelback-(?:udp|ws|webtransport-native|webrtc|steam)$"
+NET_NATIVE_ONLY = r"^reelback-(?:driver-tokio|udp|ws|webtransport-native|webrtc|steam)$"
 NET_RUNTIME_PACKAGES = r"^(?:tokio|tokio-tungstenite|wtransport|quinn|quinn-proto|quinn-udp|tungstenite|str0m)$"
 NET_CORE = ("reelback", "reelback-core", "reelback-wire")
 WASM_TARGET = ("--target", "wasm32-unknown-unknown")
@@ -368,7 +368,7 @@ def check_network_boundaries():
             "--all-features", *target, edges="normal,build,dev",
             required=(*NET_CORE, "nara_physics2d", "nara_physics3d", "reelback-trace", "reelback-relay",
                       "reelback-simnet", "reelback-baryx",
-                      *(() if wasm else ("reelback-udp", "reelback-ws", "reelback-webtransport-native"))),
+                      *(() if wasm else ("reelback-driver-tokio", "reelback-udp", "reelback-ws", "reelback-webtransport-native"))),
         )
         if "all" not in target:
             ws_bans = NET_HOST_PACKAGES + (
@@ -379,8 +379,12 @@ def check_network_boundaries():
             check_dependencies(
                 "nara_net", re.compile(ws_bans),
                 "--no-default-features", "--features", "ws", *target,
-                required=(*NET_CORE, *(() if wasm else ("reelback-ws", "tokio", "tokio-tungstenite"))),
+                required=(*NET_CORE, *(() if wasm else ("reelback-ws", "reelback-driver-tokio", "tokio", "tokio-tungstenite", "rustls", "webpki-roots"))),
             )
+            if not wasm:
+                features = resolved_features("-p", "nara_net", "--no-default-features", "--features", "ws", *target)
+                if "webpki-roots" not in features.get("reelback-ws", ()):
+                    raise SystemExit("native nara_net/ws requires reelback-ws/webpki-roots")
             wt_bans = NET_HOST_PACKAGES + (
                 f"|{NET_NATIVE_ONLY}|{NET_RUNTIME_PACKAGES}"
                 if wasm
@@ -389,7 +393,7 @@ def check_network_boundaries():
             check_dependencies(
                 "nara_net", re.compile(wt_bans),
                 "--no-default-features", "--features", "webtransport", *target,
-                required=(*NET_CORE, *(() if wasm else ("reelback-webtransport-native", "tokio", "wtransport", "quinn"))),
+                required=(*NET_CORE, *(() if wasm else ("reelback-webtransport-native", "reelback-driver-tokio", "tokio", "wtransport", "quinn"))),
             )
             web_bans = (
                 f"{NET_NATIVE_ONLY}|{NET_RUNTIME_PACKAGES}"
@@ -1498,9 +1502,12 @@ COMMON_PINS = {
     "wgpu": "30.0.2", "verim": "0.4.3", "wasm-bindgen": "0.2.131",
     "wasm-bindgen-futures": "0.4.81", "web-sys": "0.3.108", "js-sys": "0.3.108", "rtrb": "0.4.1",
 }
+REELBACK_VERSION = "0.2.0"
+BARYX_VERSION = "0.7.0"
+AFTERPOSE_VERSION = "0.6.0"
 REELBACK_PACKAGES = (
     *NET_CORE, "reelback-baryx", "reelback-relay", "reelback-simnet", "reelback-trace",
-    "reelback-udp", "reelback-ws", "reelback-webtransport-native", "reelback-webtransport-web",
+    "reelback-driver-tokio", "reelback-udp", "reelback-ws", "reelback-webtransport-native", "reelback-webtransport-web",
 )
 BARYX_PACKAGES = ("baryx-2d", "baryx-3d", "baryx-character", "baryx-core", "baryx-foundation",
                   "baryx-geom2d", "baryx-geom3d", "baryx-vhacd")
@@ -1509,25 +1516,28 @@ BARYX_PACKAGES = ("baryx-2d", "baryx-3d", "baryx-character", "baryx-core", "bary
 def check_registry_identities(path, entries):
     identities = defaultdict(list)
     pins = COMMON_PINS.copy()
+    pins["afterpose"] = AFTERPOSE_VERSION
+    if path in ("Cargo.lock", "reference-game-3d/Cargo.lock"):
+        pins["afterpose-baozi"] = AFTERPOSE_VERSION
     if path == "Cargo.lock":
-        pins.update(dict.fromkeys(REELBACK_PACKAGES, "0.1.0"))
-        pins.update(dict.fromkeys(BARYX_PACKAGES, "0.5.0"))
-        pins["afterpose-baryx"] = "0.4.0"
+        pins.update(dict.fromkeys(REELBACK_PACKAGES, REELBACK_VERSION))
+        pins.update(dict.fromkeys(BARYX_PACKAGES, BARYX_VERSION))
+        pins["afterpose-baryx"] = AFTERPOSE_VERSION
         pins["spine2d"] = "0.7.1"
     for entry in entries:
         name = entry["name"]
         if name.startswith("reelback"):
             if path != "Cargo.lock":
                 raise SystemExit(f"{path} resolves forbidden package {name}")
-            pins[name] = "0.1.0"
+            pins[name] = REELBACK_VERSION
         elif name == "spine2d" or name.startswith("spine2d-"):
             if path != "Cargo.lock":
                 raise SystemExit(f"{path} resolves forbidden package {name}")
             pins[name] = pins["spine2d"]
         elif name.startswith("baryx-"):
-            pins[name] = "0.5.0"
-        elif name == "afterpose-baryx":
-            pins[name] = "0.4.0"
+            pins[name] = BARYX_VERSION
+        elif name.startswith("afterpose-"):
+            pins[name] = AFTERPOSE_VERSION
         if name in pins:
             identities[name].append((entry["version"], entry.get("source")))
     for name, version in pins.items():
@@ -2605,10 +2615,10 @@ GAMEPLAY_BANS = re.compile(
 )
 # Audited external identities include Hodox 0.3, hodox-grid for 2D and allocation-counter for host tests.
 GAMEPLAY_LOCKS = {
-    "Cargo.lock": (811, "b2c9e997679436cec56d00e3f5bedaa4a4b7ff4f61f1a01c92057e07302f2498"),
+    "Cargo.lock": (816, "fc5df9c14af1440015db382be4fcb5c2ac0389af56ab4b5e9c5a888d73894bef"),
     # 2D Cook uses quick-xml 0.43 for Tiled data. Wayland's scanner still requires 0.41.
-    "reference-game/Cargo.lock": (533, "91dad3d7ada00887357c0d98b051a423dee6656507e29a8f1ebda8ed733a9786"),
-    "reference-game-3d/Cargo.lock": (552, "90a1eb05ad443a1c0e4592a247a25e8b3314773a99ef374cb9d1db041c9aa9dc"),
+    "reference-game/Cargo.lock": (533, "c5d426db8fb5d4d77f157521e7afd7d8721bdb51c15a883f4a9bd14aba218ead"),
+    "reference-game-3d/Cargo.lock": (552, "4d133f3cb26e30d5f7f621ea305fe2b19a74c4e18ad2368a479235b5a7e8fe78"),
 }
 
 

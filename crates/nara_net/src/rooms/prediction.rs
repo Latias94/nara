@@ -2,7 +2,7 @@ use super::*;
 use crate::{participant::SettledHostEffect, timeline::completed_next_before};
 /// Compare against the retained prediction at the supplied post-step boundary.
 pub trait AuthoritySimulation:
-    EffectfulBackend<SettledHostEffect> + RollbackBackend<Error = NetError>
+    RollbackBackend<Effect = SettledHostEffect, Error = NetError>
 {
     /// Override for custom input codecs with their negotiated versions.
     fn verify_input(manifest: &crate::schema::HostManifest) -> Result<(), NetError> {
@@ -27,20 +27,8 @@ pub trait AuthoritySimulation:
         effects.clear()
     }
 }
-struct Patch<'a>(&'a [AuthorityCutV1]);
-impl<S: AuthoritySimulation> AuthoritativePatch<S, SettledHostEffect> for Patch<'_> {
-    fn apply_after_step(&mut self, t: CompletedTick, sim: &mut S) -> Result<(), NetError> {
-        if sim.tick()? != completed_next_before(t)? {
-            return Err(invalid("wrong patch boundary"));
-        }
-        sim.apply_projection(self.0)
-    }
-    fn reconcile_effects(&mut self, e: &mut AuthoritativeEffects<'_, SettledHostEffect>) {
-        S::correct_effects(self.0, e)
-    }
-}
 use crate::rooms::settlement::aborted;
-type Prediction<S> = RollbackSession<
+type Prediction<S> = AuthoritativeSession<
     <S as RollbackBackend>::Snapshot,
     <S as RollbackBackend>::Input,
     SettledHostEffect,
@@ -57,11 +45,11 @@ pub enum PredictionState {
 use std::sync::Arc;
 
 /// Tracks connection identity even when independent servers reuse a SessionId.
-pub struct PredictionRoom<D: TransportDriver> {
+pub struct PredictionRoom<D: ClientTransport> {
     inner: ClientRoom<D>,
     connection: Arc<()>,
 }
-impl<D: TransportDriver> From<ClientRoom<D>> for PredictionRoom<D> {
+impl<D: ClientTransport> From<ClientRoom<D>> for PredictionRoom<D> {
     fn from(inner: ClientRoom<D>) -> Self {
         Self {
             inner,
@@ -69,21 +57,22 @@ impl<D: TransportDriver> From<ClientRoom<D>> for PredictionRoom<D> {
         }
     }
 }
-impl<D: TransportDriver> std::ops::Deref for PredictionRoom<D> {
+impl<D: ClientTransport> std::ops::Deref for PredictionRoom<D> {
     type Target = ClientRoom<D>;
     fn deref(&self) -> &Self::Target {
         &self.inner
     }
 }
-impl<D: TransportDriver> PredictionRoom<D> {
+impl<D: ClientTransport> PredictionRoom<D> {
     pub fn poll(
         &mut self,
         now: Timestamp,
         budget: PollBudget,
         events: &mut Vec<ClientRoomEvent>,
     ) -> PollOutcome {
+        let start = events.len();
         let outcome = self.inner.poll(now, budget, events);
-        if events
+        if events[start..]
             .iter()
             .any(|e| matches!(e, ClientRoomEvent::Connected { .. }))
         {
@@ -96,11 +85,11 @@ impl<D: TransportDriver> PredictionRoom<D> {
     }
 }
 
-pub struct AuthorityClientHost<S: AuthoritySimulation, D: TransportDriver> {
+pub struct AuthorityClientHost<S: AuthoritySimulation, D: ClientTransport> {
     pub room: PredictionRoom<D>,
     connection: Arc<()>,
-    admitted: Option<SessionId>,
-    session: Option<SessionId>,
+    admitted: bool,
+    connected: bool,
     state: PredictionState,
     default_input: S::Input,
     #[cfg(test)]
@@ -108,57 +97,59 @@ pub struct AuthorityClientHost<S: AuthoritySimulation, D: TransportDriver> {
     pub settlement: crate::rooms::SettlementCoordinator,
     simulation: S,
     prediction: Prediction<S>,
+    submitted: Option<BeforeFrame>,
+    match_seed: u64,
     scopes: BTreeSet<ScopeId>,
     queue: CutQueue,
     applied: BTreeSet<Key>,
-    tracker: ConfirmationCutTracker,
     pub epochs: ScopeEpochTracker,
     pub quarantine: QuarantineTable,
 }
-impl<S: AuthoritySimulation, D: TransportDriver> Drop for AuthorityClientHost<S, D> {
+impl<S: AuthoritySimulation, D: ClientTransport> Drop for AuthorityClientHost<S, D> {
     fn drop(&mut self) {
         self.prediction.close(&mut self.simulation)
     }
 }
-impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
+impl<S: AuthoritySimulation, D: ClientTransport> AuthorityClientHost<S, D> {
     pub fn new(
         room: ClientRoom<D>,
         mut simulation: S,
-        mut cfg: RollbackConfig,
+        cfg: RollbackConfig,
+        match_seed: u64,
         default: S::Input,
         required: &[ScopeId],
     ) -> Result<Self, NetError> {
         if required.is_empty() || required.len() > MAX_SCOPES {
             return Err(invalid("scope count"));
         }
-        cfg.mode = SessionMode::AuthoritativeState;
-        let mut prediction =
-            RollbackSession::new(cfg, default.clone()).map_err(|_| invalid("prediction config"))?;
-        if let Err(e) = prediction.initialize_from_host(&mut simulation) {
+        let mut prediction = AuthoritativeSession::new(cfg, default.clone())
+            .map_err(|_| invalid("prediction config"))?;
+        if let Err(e) = prediction.initialize(&mut simulation, match_seed) {
             prediction.close(&mut simulation);
             return Err(invalid(&format!("{e:?}")));
         }
-        prediction.set_required_mode_b_scopes(required);
+        prediction.set_required_scopes(required, &mut NoopTelemetrySink);
         let room = PredictionRoom::from(room);
         Ok(Self {
             connection: room.connection.clone(),
-            session: room.session_id(),
+            connected: room.is_connected(),
             state: PredictionState::Readmitting,
             default_input: default,
             #[cfg(test)]
             offline: false,
             room,
-            admitted: None,
+            admitted: false,
             settlement: crate::rooms::SettlementCoordinator::new(
                 crate::participant::AuthorityDomain::AuthoritativeClientAllScopes,
                 0,
             ),
             simulation,
             prediction,
+            submitted: None,
+            match_seed,
             scopes: required.iter().copied().collect(),
             queue: Default::default(),
             applied: Default::default(),
-            tracker: ConfirmationCutTracker::new(),
             epochs: ScopeEpochTracker::new(),
             quarantine: QuarantineTable::new(),
         })
@@ -168,10 +159,11 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
         room: ClientRoom<D>,
         simulation: S,
         cfg: RollbackConfig,
+        match_seed: u64,
         default: S::Input,
         required: &[ScopeId],
     ) -> Result<Self, NetError> {
-        let mut host = Self::new(room, simulation, cfg, default, required)?;
+        let mut host = Self::new(room, simulation, cfg, match_seed, default, required)?;
         host.offline = true;
         host.state = PredictionState::Normal;
         Ok(host)
@@ -181,48 +173,49 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
         self.room = room.into();
     }
     fn connection_changed(&self) -> bool {
-        self.session != self.room.session_id()
+        self.connected != self.room.is_connected()
             || !Arc::ptr_eq(&self.connection, &self.room.connection)
     }
     fn prefix_delivered(&self) -> Result<bool, NetError> {
         let committed = self
             .prediction
             .frontier()
-            .committed
+            .committed()
             .map(crate::timeline::settled_to_nara_tick)
             .transpose()?;
         Ok(!self.settlement.has_pending()
             && committed.is_none_or(|t| t == self.settlement.delivered_through()))
     }
-    fn sync_session(&mut self) -> Result<SessionId, NetError> {
-        let current = self.room.session_id();
+    fn sync_session(&mut self) -> Result<(), NetError> {
+        let current = self.room.is_connected();
         if self.connection_changed() {
-            if self.session.is_some() {
+            if self.connected {
                 if !self.prefix_delivered()? {
                     return Err(invalid("settle committed prefix before reconnect"));
                 }
                 self.settlement.reset_session()?;
-                self.admitted = None;
+                self.admitted = false;
                 self.state = PredictionState::NeedsBaseline;
                 self.prediction.close(&mut self.simulation);
-                self.prediction =
-                    RollbackSession::new(*self.prediction.config(), self.default_input.clone())
-                        .map_err(|_| invalid("prediction reset"))?;
+                self.prediction = AuthoritativeSession::new(
+                    *self.prediction.config(),
+                    self.default_input.clone(),
+                )
+                .map_err(|_| invalid("prediction reset"))?;
                 self.queue = CutQueue::default();
                 self.applied.clear();
-                self.tracker = ConfirmationCutTracker::new();
                 self.epochs = ScopeEpochTracker::new();
                 self.quarantine = QuarantineTable::new();
             }
             self.connection = self.room.connection.clone();
-            self.session = current;
+            self.connected = current;
         }
-        current
-            .filter(|_| self.room.stage() == PeerStage::InGame)
+        (current && self.room.stage() == PeerStage::InGame)
+            .then_some(())
             .ok_or_else(|| invalid("not in game"))
     }
     pub fn prediction_state(&self) -> PredictionState {
-        if self.connection_changed() && self.session.is_some() {
+        if self.connection_changed() && self.connected {
             return PredictionState::NeedsBaseline;
         }
         if self.state == PredictionState::Normal
@@ -253,23 +246,27 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
         {
             return Err(invalid("unexpected or unsafe baseline"));
         }
-        let mut next = RollbackSession::new(*self.prediction.config(), self.default_input.clone())
-            .map_err(|_| invalid("baseline config"))?;
-        if next.initialize_from_host(&mut simulation).is_err() {
+        let mut next =
+            AuthoritativeSession::new(*self.prediction.config(), self.default_input.clone())
+                .map_err(|_| invalid("baseline config"))?;
+        if next.initialize(&mut simulation, self.match_seed).is_err() {
             next.close(&mut simulation);
             return Err(invalid("baseline initialization"));
         }
-        next.set_required_mode_b_scopes(&self.scopes.iter().copied().collect::<Vec<_>>());
+        next.set_required_scopes(
+            &self.scopes.iter().copied().collect::<Vec<_>>(),
+            &mut NoopTelemetrySink,
+        );
         self.prediction.close(&mut self.simulation);
         self.settlement.invalidate_restore_generation();
         self.queue = CutQueue::default();
         self.applied.clear();
-        self.tracker = ConfirmationCutTracker::new();
         self.epochs = ScopeEpochTracker::new();
         self.quarantine = QuarantineTable::new();
-        self.admitted = None;
+        self.admitted = false;
         self.simulation = simulation;
         self.prediction = next;
+        self.submitted = None;
         self.state = if offline {
             PredictionState::Normal
         } else {
@@ -282,15 +279,15 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
         if self.offline && self.prediction_state() == PredictionState::Normal {
             return Ok(());
         }
-        let session = self.sync_session()?;
-        if self.admitted != Some(session) || self.prediction_state() != PredictionState::Normal {
+        self.sync_session()?;
+        if !self.admitted || self.prediction_state() != PredictionState::Normal {
             return Err(invalid("manifest or fresh baseline required"));
         }
         Ok(())
     }
     pub fn simulation(&self) -> Option<&S> {
         (self.prediction_state() == PredictionState::Normal
-            && self.session == self.room.session_id())
+            && self.connected == self.room.is_connected())
         .then_some(&self.simulation)
     }
     pub fn prediction(&self) -> &Prediction<S> {
@@ -304,7 +301,7 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
         if self
             .prediction
             .frontier()
-            .committed
+            .committed()
             .is_some_and(|t| c.tick <= t)
         {
             return Ok(false);
@@ -327,7 +324,7 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
     ) -> Result<(), NetError> {
         self.require_admission()?;
         self.prediction
-            .try_receive_remote_input(player, frame, input)
+            .receive_remote_input(player, frame, input)
             .map_err(|_| invalid("remote input window"))?;
         Ok(())
     }
@@ -348,7 +345,7 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
         S::verify_input(m)?;
         if m.mode != crate::schema::NetMode::Authoritative
             || m.schema_fingerprint != self.room.schemas().fingerprint()
-            || m.seed != self.prediction.config().match_seed
+            || m.seed != self.match_seed
         {
             return Err(NetError::ManifestMismatch("prediction config".into()));
         }
@@ -359,7 +356,7 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
         local: &crate::schema::HostManifest,
         bytes: &[u8],
     ) -> Result<(), NetError> {
-        let session = self.sync_session()?;
+        self.sync_session()?;
         if !matches!(
             self.prediction_state(),
             PredictionState::Normal | PredictionState::Readmitting
@@ -369,10 +366,10 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
         if bytes.starts_with(b"NHM1") {
             self.check_manifest(local)?;
             local.verify_compatible(&crate::schema::HostManifest::decode(bytes)?)?;
-            self.admitted = Some(session);
+            self.admitted = true;
             self.state = PredictionState::Normal;
         } else {
-            if self.admitted != Some(session) {
+            if !self.admitted {
                 return Err(invalid("manifest not confirmed"));
             }
             self.receive_cut(AuthorityCutV1::decode(bytes)?)?;
@@ -389,7 +386,7 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
         if self.prediction_state() == PredictionState::NeedsBaseline {
             if self.simulation.is_checkpoint_tainted()
                 || self.prediction.status() == SessionStatus::Poisoned
-                || self.prediction.frontier().committed.is_none()
+                || self.prediction.frontier().committed().is_none()
                 || self.prefix_delivered()?
             {
                 return Err(invalid("no recoverable committed prefix"));
@@ -399,15 +396,17 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
         }
         let w = world(&mut self.simulation)?;
         self.settlement.reconcile_after_restore(w, generation)?;
-        if let Some(t) = self.prediction.frontier().committed {
-            self.settlement.settle(
+        if let Some(t) = self.prediction.frontier().committed() {
+            self.settlement.drive(
                 w,
                 Some(crate::participant::AuthorityDomain::AuthoritativeClientAllScopes),
-                t,
-                generation,
-                self.prediction.effects_mut(),
+                nara_app::SettlementBoundary {
+                    completed_fixed_tick: crate::timeline::settled_to_nara_tick(t)?,
+                    restore_generation: generation,
+                },
+                || self.prediction.drain_confirmed_effects(),
                 publish,
-            )?
+            )?;
         }
         Ok(())
     }
@@ -436,7 +435,6 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
                 return Err(invalid("missing patch, resync required"));
             }
         }
-        self.tracker.rewind_to(restore);
         for &(entity, _) in self.quarantine.stage_rollback_cancellations(restore) {
             if enable(&mut self.simulation, entity).is_err() {
                 self.quarantine.discard_staged_cancellations();
@@ -465,12 +463,12 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
         let mut sink = NoopTelemetrySink;
         if let ReconcileOutcome::Replayed { restore_frame, .. } = self
             .prediction
-            .execute_reconcile_effectful(&mut self.simulation, predictor, &mut sink)
+            .execute_reconcile(&mut self.simulation, predictor, &mut sink)
             .map_err(aborted)?
         {
             self.rewind(restore_frame, &mut enable)?
         }
-        let start = self.prediction.frontier().committed.map_or(
+        let start = self.prediction.frontier().committed().map_or(
             Ok(self.prediction.basis().origin_frame),
             completed_next_before,
         )?;
@@ -493,36 +491,40 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
                 self.state = PredictionState::NeedsBaseline;
                 return Err(invalid("queued cut outside history, resync required"));
             }
-            let Some(parts) = self
-                .queue
-                .materialize(tick, scope, &self.epochs, &mut self.tracker)
-            else {
+            let Some(parts) = self.queue.materialize(tick, scope, &self.epochs) else {
                 continue;
             };
             if self.simulation.needs_correction(boundary, parts)? {
                 self.prediction
-                    .execute_authoritative_reconcile_effectful(
+                    .execute_authoritative_reconcile(
                         &mut self.simulation,
                         scope,
                         tick,
-                        Patch(parts),
+                        |tick, sim| {
+                            if sim.tick()? != completed_next_before(tick)? {
+                                return Err(invalid("wrong patch boundary"));
+                            }
+                            sim.apply_projection(parts)
+                        },
+                        EffectReconcile::Custom(&mut |effects| S::correct_effects(parts, effects)),
                         predictor,
                         &mut sink,
                     )
                     .map_err(aborted)?;
                 self.rewind(boundary, &mut enable)?
-            } else if !self
-                .prediction
-                .record_authoritative_cut_for_scope(scope, tick)
-                || !self
-                    .prediction
-                    .confirm_authoritative_reconciled_for_scope(scope, tick, None)
+            } else if !self.prediction.record_authoritative_cut(scope, tick)
+                || !self.prediction.confirm_authoritative_reconciled(
+                    scope,
+                    tick,
+                    AuthoritativeDigest::Unchanged,
+                    &mut sink,
+                )
             {
                 return Err(invalid("confirmation rejected"));
             }
             self.applied.insert((tick, scope));
         }
-        if let Some(t) = self.prediction.frontier().committed {
+        if let Some(t) = self.prediction.frontier().committed() {
             self.applied.retain(|k| k.0 > t);
             self.queue.retire_through(t)
         }
@@ -539,11 +541,13 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
             .current_frame()
             .checked_add(s.input_delay() as u64)
             .ok_or_else(|| invalid("frame overflow"))?;
-        if !s.local_sent_history().contains_key(&target) {
-            s.submit_local_input(input)
+        if self.submitted != Some(target) {
+            let (frame, _) = s
+                .submit_local_input(input)
                 .map_err(|_| invalid("submit input"))?;
+            self.submitted = Some(frame);
         }
-        s.execute_advance_effectful(&mut self.simulation, predictor, &mut NoopTelemetrySink)
+        s.execute_advance(&mut self.simulation, predictor, &mut NoopTelemetrySink)
             .map_err(aborted)
     }
     /// The callback disables all local interaction (including physics) before
@@ -576,7 +580,7 @@ impl<S: AuthoritySimulation, D: TransportDriver> AuthorityClientHost<S, D> {
         mut safe_release: impl FnMut(&mut S, EntityKey) -> Result<bool, NetError>,
     ) -> Result<(), NetError> {
         self.require_admission()?;
-        if let Some(t) = self.prediction.frontier().committed {
+        if let Some(t) = self.prediction.frontier().committed() {
             for (e, exit) in self.quarantine.eligible_for_reclaim(t) {
                 if safe_release(&mut self.simulation, e)? {
                     self.quarantine.confirm_reclaimed(e, exit);
