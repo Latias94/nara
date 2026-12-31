@@ -38,6 +38,8 @@ fn late_and_duplicate_frames_keep_their_tickets_without_replacing_latest() {
                     submitted_at,
                     scopes: GpuScopeTimings {
                         scopes: Arc::from([]),
+                        empty_scopes: 0,
+                        incomplete_scopes: 0,
                         frame_index,
                         submitted_at,
                     },
@@ -122,7 +124,9 @@ mod native {
 
     fn wait(renderer: &mut Renderer, report: &RenderReport) {
         wait_for_submission(renderer.context(), &report.ticket, Duration::from_secs(5));
-        renderer.poll_gpu().unwrap();
+        renderer
+            .wait_for_pending_timings(Duration::from_secs(5))
+            .unwrap();
     }
 
     #[cfg(not(feature = "gpu-resource-stats"))]
@@ -200,7 +204,7 @@ mod native {
         drop(owner);
         wait_for_submission(&context, &submission, Duration::from_secs(5));
         let owner = context.owner().unwrap();
-        profiler.collect_with_context(&context, &owner, false);
+        let _ = profiler.collect_with_context(&context, &owner);
         let (frame, passes) = profiler.for_submission(submission.ticket()).unwrap();
         assert_eq!(frame.duration, Duration::ZERO);
         let scopes = passes.unwrap().scopes().flat();
@@ -893,6 +897,8 @@ fn continuous_gpu_lag_and_timestamp_only_publish_completed_tickets() {
                         submitted_at: TraceInstant::now(),
                         scopes: GpuScopeTimings {
                             scopes: Arc::from([]),
+                            empty_scopes: 0,
+                            incomplete_scopes: 0,
                             frame_index: frame.frame_index,
                             submitted_at: TraceInstant::now(),
                         },
@@ -941,6 +947,8 @@ fn dropped_and_invalid_children_only_invalidate_their_own_parent() {
     let sample = GpuScopeTimings {
         frame_index: 7,
         submitted_at: now,
+        empty_scopes: 0,
+        incomplete_scopes: 0,
         scopes: Arc::from([
             scope(0, None, 0, Some(Duration::from_nanos(100))),
             scope(1, Some(0), 1, Some(Duration::from_nanos(10))),
@@ -1009,16 +1017,19 @@ fn samples(owners: &[u16]) -> Vec<PassSample> {
 #[test]
 fn pass_boundary_rollup_includes_gaps_direct_passes_and_grandchildren() {
     let mut scopes = scope_tree(&[None, Some(0), Some(1), Some(2), Some(1), Some(0)]);
-    let mut floor = 0;
-    let duration = roll_up_passes(
+    let mut floor = TickFloor::Unseen;
+    let rolled = roll_up_passes(
         &ticks(&[(20, 24), (10, 12), (40, 55), (80, 90)]),
         &samples(&[2, 1, 3, 5]),
         &mut scopes,
         &mut floor,
         1.0,
-    );
-    assert_eq!(floor, 90);
-    assert_eq!(duration, Some(Duration::from_nanos(80)));
+    )
+    .unwrap();
+    assert_eq!(floor, TickFloor::Monotonic(90));
+    assert_eq!(rolled.duration, Duration::from_nanos(80));
+    assert_eq!(rolled.empty_scopes, 1u128 << 4);
+    assert_eq!(rolled.incomplete_scopes, 0);
     for (i, start, len) in [
         (0, 0, 80),
         (1, 0, 45),
@@ -1036,20 +1047,43 @@ fn pass_boundary_rollup_includes_gaps_direct_passes_and_grandchildren() {
         (scopes[4].gpu_start_offset, scopes[4].gpu_duration),
         (None, None)
     );
+    #[cfg(feature = "gpu-resource-stats")]
+    {
+        let timings = GpuScopeTimings {
+            scopes: scopes.into(),
+            empty_scopes: rolled.empty_scopes,
+            incomplete_scopes: rolled.incomplete_scopes,
+            frame_index: 1,
+            submitted_at: TraceInstant::now(),
+        };
+        let tree = timings.pass_tree(
+            Default::default(),
+            nara_telemetry::SubmissionTicket {
+                epoch: 1,
+                serial: 1,
+            },
+            nara_telemetry::Measurement::Measured(80),
+        );
+        // Empty 0-pass scope 4 must not pollute parent 1 or tree.complete.
+        assert!(tree.complete);
+        assert_eq!(tree.exclusive_ns(1), Some(10));
+        assert_eq!(tree.exclusive_ns(0), Some(25));
+    }
 }
 
 #[test]
 fn pass_boundary_rounds_shared_endpoints_at_24_mhz() {
     let mut scopes = scope_tree(&[None, Some(0), Some(1)]);
     let period = 1e9 / 24e6;
-    let duration = roll_up_passes(
+    let rolled = roll_up_passes(
         &ticks(&[(100, 101), (101, 102)]),
         &samples(&[1, 2]),
         &mut scopes,
-        &mut 0,
+        &mut TickFloor::Unseen,
         period,
     )
     .unwrap();
+    let duration = rolled.duration;
     assert_eq!(duration, Duration::from_nanos(83));
     assert_eq!(scopes[2].gpu_start_offset, Some(Duration::from_nanos(42)));
     assert_eq!(scopes[2].gpu_duration, Some(Duration::from_nanos(41)));
@@ -1063,7 +1097,7 @@ fn pass_boundary_rounds_shared_endpoints_at_24_mhz() {
 
 #[test]
 fn pass_boundary_filters_invalid_pairs_and_preserves_the_floor_on_total_failure() {
-    let mut floor = 0;
+    let mut floor = TickFloor::Unseen;
     let mut scopes = scope_tree(&[None, Some(0), Some(0)]);
     let invalid = [
         (u64::MAX, 33),
@@ -1073,16 +1107,17 @@ fn pass_boundary_filters_invalid_pairs_and_preserves_the_floor_on_total_failure(
     ];
     let mut data = ticks(&invalid);
     data.extend(ticks(&[(10, 13)]));
-    assert_eq!(
-        roll_up_passes(
-            &data,
-            &samples(&[1, 1, 1, 1, 2]),
-            &mut scopes,
-            &mut floor,
-            1.0
-        ),
-        Some(Duration::from_nanos(3))
-    );
+    let rolled = roll_up_passes(
+        &data,
+        &samples(&[1, 1, 1, 1, 2]),
+        &mut scopes,
+        &mut floor,
+        1.0,
+    )
+    .unwrap();
+    assert_eq!(rolled.duration, Duration::from_nanos(3));
+    assert_ne!(rolled.incomplete_scopes & (1u128 << 1), 0);
+    assert_ne!(rolled.incomplete_scopes & (1u128 << 0), 0);
     assert_eq!(scopes[1].gpu_duration, None);
     assert_eq!(scopes[2].gpu_duration, Some(Duration::from_nanos(3)));
     assert_eq!(
@@ -1095,44 +1130,52 @@ fn pass_boundary_filters_invalid_pairs_and_preserves_the_floor_on_total_failure(
         ),
         None
     );
-    assert_eq!(floor, 13);
+    assert_eq!(floor, TickFloor::Monotonic(13));
 }
 
 #[test]
 fn pass_boundary_rejects_stale_slot_samples_but_keeps_zero_ticks_and_wraps() {
-    let mut floor = 0;
+    let mut floor = TickFloor::Unseen;
     let owners = samples(&[1, 2, 3]);
-    for (pairs, expected) in [
-        ([(0, 0); 3], [Some(0), Some(0), Some(0)]),
-        ([(2, 7), (7, 7), (0, 0)], [Some(5), Some(0), None]),
-        ([(2, 7), (7, 7), (9, 10)], [None, None, Some(1)]),
-        ([(2, 7), (7, 7), (9, 10)], [None, None, None]),
+    for (pairs, expected, expected_duration) in [
+        ([(0, 0); 3], [Some(0), Some(0), Some(0)], Some(0)),
+        ([(2, 7), (7, 7), (0, 0)], [Some(5), Some(0), None], Some(5)),
+        // Stale (7, 7) on all-elided reuse must be rejected once floor is Monotonic(7).
+        ([(2, 7), (7, 7), (0, 0)], [None, None, None], None),
+        // Fresh pass starting on exact floor tick (7, 8) is kept alongside (9, 10).
+        ([(2, 7), (7, 8), (9, 10)], [None, Some(1), Some(1)], Some(3)),
+        ([(2, 7), (7, 8), (9, 10)], [None, None, None], None),
     ] {
         let mut scopes = scope_tree(&[None, Some(0), Some(0), Some(0)]);
-        let duration = roll_up_passes(&ticks(&pairs), &owners, &mut scopes, &mut floor, 1.0);
+        let rolled = roll_up_passes(&ticks(&pairs), &owners, &mut scopes, &mut floor, 1.0);
         assert_eq!(
-            duration,
-            expected
-                .iter()
-                .copied()
-                .flatten()
-                .max()
-                .map(Duration::from_nanos)
+            rolled.map(|r| r.duration),
+            expected_duration.map(Duration::from_nanos)
         );
         for (s, len) in scopes[1..].iter().zip(expected) {
             assert_eq!(s.gpu_duration, len.map(Duration::from_nanos));
         }
     }
-    floor = u64::MAX - 3;
-    let unscoped = PassSample {
-        scope: None,
-        pass_index: 0,
-    };
-    assert_eq!(
-        roll_up_passes(&ticks(&[(2, 6)]), &[unscoped], &mut [], &mut floor, 1.0),
-        Some(Duration::from_nanos(4))
-    );
-    assert_eq!(floor, 6);
+    // Multi-sample wrap across u64::MAX -> 0 (including a stale sample at floor and a pass spanning wrap).
+    let mut wrap_floor = TickFloor::Monotonic(u64::MAX - 3);
+    let mut wrap_scopes = scope_tree(&[None, Some(0), Some(0), Some(0)]);
+    let rolled = roll_up_passes(
+        &ticks(&[
+            (u64::MAX - 3, u64::MAX - 3), // stale equal to floor -> rejected
+            (u64::MAX - 2, 1),            // spans wrap (4 ticks: MAX-2, MAX-1, MAX, 0 -> 1) -> kept
+            (2, 6),                       // post-wrap (4 ticks) -> kept
+        ]),
+        &owners,
+        &mut wrap_scopes,
+        &mut wrap_floor,
+        1.0,
+    )
+    .unwrap();
+    assert_eq!(rolled.duration, Duration::from_nanos(9));
+    assert_eq!(wrap_scopes[1].gpu_duration, None);
+    assert_eq!(wrap_scopes[2].gpu_duration, Some(Duration::from_nanos(4)));
+    assert_eq!(wrap_scopes[3].gpu_duration, Some(Duration::from_nanos(4)));
+    assert_eq!(wrap_floor, TickFloor::Monotonic(6));
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -1275,16 +1318,17 @@ mod recording {
                 frame.pass_samples[0].pass_index,
                 frame.pass_samples[1].pass_index
             );
-            let duration = roll_up_passes(
+            let rolled = roll_up_passes(
                 &ticks(&[(5, 8), (12, 18)]),
                 &frame.pass_samples,
                 &mut frame.scopes,
-                &mut 0,
+                &mut TickFloor::Unseen,
                 1.0,
-            );
-            assert_eq!(duration, Some(Duration::from_nanos(13)));
-            assert_eq!(frame.scopes[0].gpu_duration, duration);
-            assert_eq!(frame.scopes[1].gpu_duration, duration);
+            )
+            .unwrap();
+            assert_eq!(rolled.duration, Duration::from_nanos(13));
+            assert_eq!(frame.scopes[0].gpu_duration, Some(rolled.duration));
+            assert_eq!(frame.scopes[1].gpu_duration, Some(rolled.duration));
             if profile_subpasses {
                 assert_eq!(frame.scopes[2].label, "first");
                 assert_eq!(frame.scopes[3].label, "second");

@@ -964,6 +964,29 @@ impl Renderer {
 
     /// Services completion callbacks and returns any recorded device error without waiting.
     pub fn poll_gpu(&mut self) -> Result<wgpu::PollStatus, WgpuRenderError> {
+        self.poll_gpu_inner().map(|(status, _)| status)
+    }
+
+    /// Services completion callbacks and, on adapters with deferred timestamp resolves
+    /// (such as Apple Silicon Metal), waits up to `timeout` for pending resolve blits so
+    /// synchronous callers (offscreen runners, tests) can observe timings immediately while
+    /// keeping [`Self::poll_gpu`] strictly non-blocking.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn wait_for_pending_timings(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> Result<(), WgpuRenderError> {
+        let (_, resolve_index) = self.poll_gpu_inner()?;
+        if let Some(index) = resolve_index {
+            super::poll_gpu(&self.context, Some(index), timeout)?;
+            self.poll_gpu()?;
+        }
+        Ok(())
+    }
+
+    fn poll_gpu_inner(
+        &mut self,
+    ) -> Result<(wgpu::PollStatus, Option<wgpu::SubmissionIndex>), WgpuRenderError> {
         let result = (|| {
             let owner = self.context.owner()?;
             let status = self.context.poll_owned(&owner)?;
@@ -977,20 +1000,20 @@ impl Renderer {
             }
             self.context.check_signal(&mut self.error_cursor)?;
             #[cfg(feature = "timestamp-support")]
-            {
+            let resolve_index = {
                 let epoch = self.context.epoch();
-                if let Some(timing) = &mut self.timing {
-                    timing.collect_with_context(
-                        &self.context,
-                        &owner,
-                        matches!(status, wgpu::PollStatus::QueueEmpty),
-                    );
-                }
+                let index = self
+                    .timing
+                    .as_mut()
+                    .and_then(|timing| timing.collect_with_context(&self.context, &owner));
                 if let Some(counters) = &mut self.counters {
                     counters.collect(epoch);
                 }
-            }
-            Ok(status)
+                index
+            };
+            #[cfg(not(feature = "timestamp-support"))]
+            let resolve_index = None;
+            Ok((status, resolve_index))
         })();
         if result.as_ref().is_err_and(invalidates_gpu_caches) {
             self.discard_caches();

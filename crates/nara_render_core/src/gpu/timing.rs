@@ -8,7 +8,7 @@ use std::{
 };
 
 use nara_app::profiling::{ChromeTraceRecorder, GpuTraceSpan, TraceInstant};
-#[cfg(test)]
+#[cfg(all(test, not(target_family = "wasm")))]
 use std::num::NonZeroU32;
 
 use crate::{
@@ -20,7 +20,7 @@ use super::{
     WgpuRenderError, work::GpuBoundary,
 };
 
-const SLOT_COUNT: usize = 3;
+const SLOT_COUNT: usize = 4;
 const COMPLETED_TIMING_LIMIT: usize = 32;
 pub const MAX_PROFILED_SCOPES: usize = 128;
 const ENCODER_QUERY_COUNT: u32 = 2 * MAX_PROFILED_SCOPES as u32;
@@ -88,6 +88,8 @@ impl GpuPassTimings {
             .collect();
         let mut indices = vec![None; self.scopes.flat().len()];
         let mut kept = Vec::new();
+        let mut empty_scopes = 0u128;
+        let mut incomplete_scopes = 0u128;
         for &scope in self.scopes.flat() {
             if !scope.target.is_none_or(&keep) {
                 continue;
@@ -99,7 +101,15 @@ impl GpuPassTimings {
                 },
                 None => None,
             };
+            let old_bit = 1u128 << scope.index;
             let index = kept.len() as u16;
+            let new_bit = 1u128 << index;
+            if self.scopes.empty_scopes & old_bit != 0 {
+                empty_scopes |= new_bit;
+            }
+            if self.scopes.incomplete_scopes & old_bit != 0 {
+                incomplete_scopes |= new_bit;
+            }
             indices[usize::from(scope.index)] = Some(index);
             kept.push(GpuTimingScope {
                 index,
@@ -108,6 +118,8 @@ impl GpuPassTimings {
             });
         }
         self.scopes.scopes = kept.into();
+        self.scopes.empty_scopes = empty_scopes;
+        self.scopes.incomplete_scopes = incomplete_scopes;
     }
 
     /// Converts just the compiled graph nodes to trace events.
@@ -140,6 +152,11 @@ pub struct GpuTimingScope {
 #[derive(Debug, Clone)]
 pub struct GpuScopeTimings {
     scopes: Arc<[GpuTimingScope]>,
+    /// Bit `i` is set when scope `i` and all its descendants executed zero GPU passes
+    /// in `PassBoundary` mode, so `gpu_duration == None` is expected rather than missing.
+    empty_scopes: u128,
+    /// Bit `i` is set when scope `i` had GPU passes whose timestamps failed or were dropped.
+    incomplete_scopes: u128,
     frame_index: u64,
     submitted_at: TraceInstant,
 }
@@ -156,9 +173,13 @@ impl GpuScopeTimings {
         use nara_telemetry::{ClockAlignment, GpuPassTree, GpuScope};
         let mut dropped_scopes = 0u32;
         let mut missing = std::collections::HashSet::new();
+        let mut has_missing_measured = false;
         let mut scopes = Vec::with_capacity(self.scopes.len());
         for s in self.flat() {
             dropped_scopes = dropped_scopes.saturating_add(s.dropped_children);
+            let bit = 1u128 << s.index;
+            let is_empty = self.empty_scopes & bit != 0;
+            let is_incomplete = self.incomplete_scopes & bit != 0 || s.dropped_children != 0;
             let nanos = |d: Duration| u64::try_from(d.as_nanos()).ok();
             let interval = s
                 .gpu_start_offset
@@ -167,8 +188,11 @@ impl GpuScopeTimings {
             let Some((start_ns, duration_ns)) =
                 interval.filter(|(start, duration)| start.checked_add(*duration).is_some())
             else {
-                if let Some(parent) = s.parent {
-                    missing.insert(parent);
+                if !is_empty {
+                    has_missing_measured = true;
+                    if let Some(parent) = s.parent {
+                        missing.insert(parent);
+                    }
                 }
                 continue;
             };
@@ -178,7 +202,7 @@ impl GpuScopeTimings {
                 name: s.label.into(),
                 start_ns,
                 duration_ns,
-                has_missing_children: s.dropped_children != 0,
+                has_missing_children: is_incomplete,
             });
         }
         for scope in &mut scopes {
@@ -188,7 +212,7 @@ impl GpuScopeTimings {
             ticket,
             frame_key,
             gpu_duration_ns,
-            complete: dropped_scopes == 0 && scopes.len() == self.scopes.len(),
+            complete: dropped_scopes == 0 && !has_missing_measured && self.incomplete_scopes == 0,
             scopes,
             alignment: ClockAlignment::EstimatedSubmission,
             dropped_scopes,
@@ -262,10 +286,19 @@ pub struct GpuTimestampProfiler {
     epoch: GpuEpoch,
     slots: [Slot; SLOT_COUNT],
     write_mode: TimestampWriteMode,
+    defers_resolve: bool,
+    query_count: u32,
     sample_period_ns: f64,
     completed: CompletedTimings,
     failures: VecDeque<SubmissionTicket>,
     overflow: VecDeque<(SubmissionTicket, u32)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TickFloor {
+    Unseen,
+    ZeroOnly,
+    Monotonic(u64),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -369,11 +402,22 @@ impl CompletedTimings {
 struct Slot {
     queries: wgpu::QuerySet,
     next_pass: Arc<AtomicU32>,
-    last_max_tick: u64,
+    tick_floor: TickFloor,
     pass_samples: Vec<PassSample>,
     resolved: wgpu::Buffer,
     readback: GpuMapBuffer,
     pending: Option<PendingSlot>,
+}
+
+impl Slot {
+    fn rebuild_queries(&mut self, device: &wgpu::Device, count: u32) {
+        self.queries = device.create_query_set(&wgpu::QuerySetDescriptor {
+            label: Some("nara_gpu_frame_time"),
+            ty: wgpu::QueryType::Timestamp,
+            count,
+        });
+        self.tick_floor = TickFloor::Unseen;
+    }
 }
 
 enum PendingSlot {
@@ -386,13 +430,19 @@ enum PendingSlot {
         scopes: Vec<GpuTimingScope>,
     },
     AwaitingReadback(PendingTiming),
+    /// Submission is still running on the GPU after mapping failed; keep slot busy until done.
+    Retiring {
+        submission: GpuSubmission,
+        reset_queries: bool,
+    },
 }
 
 impl PendingSlot {
-    fn ticket(&self) -> SubmissionTicket {
+    fn ticket(&self) -> Option<SubmissionTicket> {
         match self {
-            Self::AwaitingFrame { submission, .. } => submission.ticket(),
-            Self::AwaitingReadback(pending) => pending.ticket,
+            Self::AwaitingFrame { submission, .. } => Some(submission.ticket()),
+            Self::AwaitingReadback(pending) => Some(pending.ticket),
+            Self::Retiring { .. } => None,
         }
     }
 }
@@ -403,6 +453,8 @@ struct PendingTiming {
     frame_index: u64,
     submitted_at: TraceInstant,
     map: GpuMap,
+    #[cfg(not(target_family = "wasm"))]
+    resolve_index: Option<wgpu::SubmissionIndex>,
     scopes: Vec<GpuTimingScope>,
 }
 
@@ -722,19 +774,21 @@ impl GpuTimestampProfiler {
         } else {
             TimestampWriteMode::PassBoundary
         };
-        let count = match write_mode {
+        let defers_resolve = write_mode == TimestampWriteMode::PassBoundary
+            && context.adapter().get_info().backend == wgpu::Backend::Metal;
+        let query_count = match write_mode {
             TimestampWriteMode::Encoder => ENCODER_QUERY_COUNT,
             TimestampWriteMode::PassBoundary => PASS_BOUNDARY_QUERY_COUNT,
         };
-        let size = QUERY_SIZE * u64::from(count);
+        let size = QUERY_SIZE * u64::from(query_count);
         let slots = std::array::from_fn(|_| Slot {
             next_pass: Arc::new(AtomicU32::new(0)),
-            last_max_tick: 0,
+            tick_floor: TickFloor::Unseen,
             pass_samples: Vec::new(),
             queries: device.create_query_set(&wgpu::QuerySetDescriptor {
                 label: Some("nara_gpu_frame_time"),
                 ty: wgpu::QueryType::Timestamp,
-                count,
+                count: query_count,
             }),
             resolved: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("nara_gpu_time_resolved"),
@@ -754,6 +808,8 @@ impl GpuTimestampProfiler {
             epoch: context.epoch(),
             slots,
             write_mode,
+            defers_resolve,
+            query_count,
             sample_period_ns,
             completed: CompletedTimings::default(),
             failures: VecDeque::new(),
@@ -793,12 +849,13 @@ impl GpuTimestampProfiler {
         Some(recording)
     }
 
-    /// Adapters without `TIMESTAMP_QUERY_INSIDE_ENCODERS` (notably Apple Silicon Metal)
-    /// drain hardware counter samples asynchronously relative to blit `resolveCounters`
-    /// within the same submission. Deferring resolve until the sampling submission's
-    /// completion callback has fired guarantees all counter samples are flushed.
+    /// Apple Silicon Metal drains hardware counter samples asynchronously relative to
+    /// blit `resolveCounters` within the same submission. Deferring resolve until the
+    /// sampling submission's completion callback has fired guarantees all samples are
+    /// flushed, while non-Metal adapters (such as Browser WebGPU or Vulkan pass-only)
+    /// resolve inline without a second submission.
     pub(super) fn defers_resolve(&self) -> bool {
-        matches!(self.write_mode, TimestampWriteMode::PassBoundary)
+        self.defers_resolve
     }
 
     pub(super) fn resolve_recording(
@@ -806,8 +863,11 @@ impl GpuTimestampProfiler {
         recording: &TimestampRecording,
         encoder: &mut wgpu::CommandEncoder,
     ) {
-        let slot = &self.slots[recording.index];
         let count = recording.used_queries();
+        if count == 0 {
+            return;
+        }
+        let slot = &self.slots[recording.index];
         Self::encode_resolve(slot, count, encoder);
     }
 
@@ -844,10 +904,10 @@ impl GpuTimestampProfiler {
         self.overflow
             .push_back((ticket.ticket(), recording.dropped));
         let defers_resolve = self.defers_resolve();
+        let count = recording.used_queries();
         let slot = &mut self.slots[recording.index];
-        if defers_resolve {
-            let count = recording.used_queries();
-            slot.pass_samples = recording.pass_samples;
+        slot.pass_samples = recording.pass_samples;
+        if defers_resolve || count == 0 {
             slot.pending = Some(PendingSlot::AwaitingFrame {
                 submission: ticket.clone(),
                 count,
@@ -867,9 +927,15 @@ impl GpuTimestampProfiler {
                 frame_index: packet.frame_index(),
                 submitted_at,
                 map,
+                #[cfg(not(target_family = "wasm"))]
+                resolve_index: None,
                 scopes: recording.scopes,
             }));
         } else {
+            slot.pending = Some(PendingSlot::Retiring {
+                submission: ticket.clone(),
+                reset_queries: self.write_mode == TimestampWriteMode::PassBoundary && count > 0,
+            });
             self.record_failure(ticket.ticket());
         }
     }
@@ -884,7 +950,7 @@ impl GpuTimestampProfiler {
         } else if self
             .slots
             .iter()
-            .any(|s| s.pending.as_ref().is_some_and(|p| p.ticket() == ticket))
+            .any(|s| s.pending.as_ref().and_then(PendingSlot::ticket) == Some(ticket))
         {
             Pending
         } else if self.overflow.iter().any(|(id, _)| *id == ticket) {
@@ -901,26 +967,39 @@ impl GpuTimestampProfiler {
             .map_or(0, |v| v.1)
     }
 
+    /// Advances non-blocking timing state transitions (retiring failed slots, encoding
+    /// deferred Metal resolve blits for completed frames, and reading completed maps).
+    /// Never blocks; returns the latest pending resolve submission index so callers with
+    /// an explicit sync barrier can wait on it without polluting [`Renderer::poll_gpu`].
     pub(super) fn collect_with_context(
         &mut self,
         context: &GpuContext,
         owner: &GpuBoundary<'_>,
-        queue_idle: bool,
-    ) {
+    ) -> Option<wgpu::SubmissionIndex> {
         let epoch = context.epoch();
         if self.epoch != epoch {
-            return;
+            return None;
         }
-        #[cfg(not(target_family = "wasm"))]
-        let mut last_resolve_index = None;
         let mut failed_tickets = Vec::new();
         for slot in &mut self.slots {
-            let status = match &slot.pending {
-                Some(PendingSlot::AwaitingFrame { submission, .. }) => submission.status(),
+            match &slot.pending {
+                Some(PendingSlot::Retiring { submission, .. }) => {
+                    if submission.status() == GpuWorkStatus::Pending {
+                        continue;
+                    }
+                    if let Some(PendingSlot::Retiring { reset_queries, .. }) = slot.pending.take()
+                        && reset_queries
+                    {
+                        slot.rebuild_queries(context.device(), self.query_count);
+                    }
+                    continue;
+                }
+                Some(PendingSlot::AwaitingFrame { submission, .. }) => {
+                    if submission.status() == GpuWorkStatus::Pending {
+                        continue;
+                    }
+                }
                 _ => continue,
-            };
-            if status == GpuWorkStatus::Pending {
-                continue;
             }
             let Some(PendingSlot::AwaitingFrame {
                 submission,
@@ -933,11 +1012,18 @@ impl GpuTimestampProfiler {
             else {
                 continue;
             };
-            if status != GpuWorkStatus::Complete {
+            if submission.status() != GpuWorkStatus::Complete {
+                if self.write_mode == TimestampWriteMode::PassBoundary && count > 0 {
+                    slot.rebuild_queries(context.device(), self.query_count);
+                }
                 failed_tickets.push(submission.ticket());
                 continue;
             }
             if count == 0 {
+                let mut empty_scopes = 0u128;
+                for scope in scopes.iter().skip(1) {
+                    empty_scopes |= 1u128 << scope.index;
+                }
                 if let Some(root) = scopes.first_mut() {
                     root.gpu_start_offset = Some(Duration::ZERO);
                     root.gpu_duration = Some(Duration::ZERO);
@@ -949,7 +1035,7 @@ impl GpuTimestampProfiler {
                 };
                 self.completed.publish(
                     submission.ticket(),
-                    complete_timing(frame, submitted_at, scopes),
+                    complete_timing(frame, submitted_at, scopes, empty_scopes, 0),
                 );
                 continue;
             }
@@ -958,6 +1044,9 @@ impl GpuTimestampProfiler {
             let Ok((resolve_submission, raw_index)) =
                 context.submit_owned(owner, [encoder.finish()], Vec::new())
             else {
+                if self.write_mode == TimestampWriteMode::PassBoundary {
+                    slot.rebuild_queries(context.device(), self.query_count);
+                }
                 failed_tickets.push(submission.ticket());
                 continue;
             };
@@ -967,46 +1056,53 @@ impl GpuTimestampProfiler {
                 &slot.readback,
                 wgpu::MapMode::Read,
             ) {
-                #[cfg(not(target_family = "wasm"))]
-                {
-                    last_resolve_index = Some(raw_index);
-                }
-                #[cfg(target_family = "wasm")]
-                let _ = raw_index;
                 slot.pending = Some(PendingSlot::AwaitingReadback(PendingTiming {
                     ticket: submission.ticket(),
                     source,
                     frame_index,
                     submitted_at,
                     map,
+                    #[cfg(not(target_family = "wasm"))]
+                    resolve_index: Some(raw_index),
                     scopes,
                 }));
+                #[cfg(target_family = "wasm")]
+                let _ = raw_index;
             } else {
+                slot.pending = Some(PendingSlot::Retiring {
+                    submission: resolve_submission,
+                    reset_queries: self.write_mode == TimestampWriteMode::PassBoundary,
+                });
                 failed_tickets.push(submission.ticket());
             }
         }
         for ticket in failed_tickets {
             self.record_failure(ticket);
         }
-        // When the caller already drained the queue (e.g. offscreen step or test wait),
-        // finish the resolve blit immediately so timings are visible right away
-        // without blocking async streaming frames when the queue is busy.
+        self.collect_inner(epoch, Some(context.device()));
         #[cfg(not(target_family = "wasm"))]
-        if queue_idle && let Some(index) = last_resolve_index {
-            let _ = context.device().poll(wgpu::PollType::Wait {
-                submission_index: Some(index),
-                timeout: Some(Duration::from_millis(50)),
-            });
-            let _ = context.poll_owned(owner);
+        {
+            self.slots
+                .iter()
+                .filter_map(|slot| match &slot.pending {
+                    Some(PendingSlot::AwaitingReadback(pending)) => pending.resolve_index.clone(),
+                    _ => None,
+                })
+                .last()
         }
         #[cfg(target_family = "wasm")]
-        let _ = queue_idle;
-        self.collect(epoch);
+        None
     }
+
     pub fn collect(&mut self, epoch: GpuEpoch) {
+        self.collect_inner(epoch, None);
+    }
+
+    fn collect_inner(&mut self, epoch: GpuEpoch, device: Option<&wgpu::Device>) {
         if self.epoch != epoch {
             return;
         }
+        let mut failed_tickets = Vec::new();
         for slot in &mut self.slots {
             let ready = matches!(
                 &slot.pending,
@@ -1021,14 +1117,21 @@ impl GpuTimestampProfiler {
             };
             let period = self.sample_period_ns;
             let sample = read_mapped(&slot.readback, &pending.map, epoch, |data| {
-                let duration = match self.write_mode {
-                    TimestampWriteMode::PassBoundary => roll_up_passes(
-                        data,
-                        &slot.pass_samples,
-                        &mut pending.scopes,
-                        &mut slot.last_max_tick,
-                        period,
-                    )?,
+                let (duration, empty_scopes, incomplete_scopes) = match self.write_mode {
+                    TimestampWriteMode::PassBoundary => {
+                        let rolled = roll_up_passes(
+                            data,
+                            &slot.pass_samples,
+                            &mut pending.scopes,
+                            &mut slot.tick_floor,
+                            period,
+                        )?;
+                        (
+                            rolled.duration,
+                            rolled.empty_scopes,
+                            rolled.incomplete_scopes,
+                        )
+                    }
                     TimestampWriteMode::Encoder => {
                         let origin = timestamp(data, 0)?;
                         let duration = elapsed(origin, timestamp(data, 1)?, period)?;
@@ -1038,7 +1141,7 @@ impl GpuTimestampProfiler {
                                 set_interval(scope, origin, pair, period);
                             }
                         }
-                        duration
+                        (duration, 0, 0)
                     }
                 };
                 let frame = GpuFrameTiming {
@@ -1046,16 +1149,27 @@ impl GpuTimestampProfiler {
                     frame_index: pending.frame_index,
                     duration,
                 };
-                Some(complete_timing(frame, pending.submitted_at, pending.scopes))
+                Some(complete_timing(
+                    frame,
+                    pending.submitted_at,
+                    pending.scopes,
+                    empty_scopes,
+                    incomplete_scopes,
+                ))
             });
             if let Some(sample) = sample {
                 self.completed.publish(pending.ticket, sample);
             } else {
-                if self.failures.len() == COMPLETED_TIMING_LIMIT {
-                    self.failures.pop_front();
+                if self.write_mode == TimestampWriteMode::PassBoundary
+                    && let Some(device) = device
+                {
+                    slot.rebuild_queries(device, self.query_count);
                 }
-                self.failures.push_back(pending.ticket);
+                failed_tickets.push(pending.ticket);
             }
+        }
+        for ticket in failed_tickets {
+            self.record_failure(ticket);
         }
     }
 
@@ -1094,6 +1208,8 @@ fn complete_timing(
     frame: GpuFrameTiming,
     submitted_at: TraceInstant,
     scopes: Vec<GpuTimingScope>,
+    empty_scopes: u128,
+    incomplete_scopes: u128,
 ) -> CompletedTiming {
     let passes = (!scopes.is_empty()).then(|| {
         let passes = scopes
@@ -1116,6 +1232,8 @@ fn complete_timing(
             submitted_at,
             scopes: GpuScopeTimings {
                 scopes: scopes.into(),
+                empty_scopes,
+                incomplete_scopes,
                 frame_index: frame.frame_index,
                 submitted_at,
             },
@@ -1123,6 +1241,8 @@ fn complete_timing(
     });
     CompletedTiming { frame, passes }
 }
+
+const WRAP_HALF: u64 = 1u64 << 63;
 
 fn set_interval(scope: &mut GpuTimingScope, origin: u64, (start, end): (u64, u64), period: f64) {
     // Round shared endpoints once relative to the frame, including on 24 MHz clocks.
@@ -1132,55 +1252,194 @@ fn set_interval(scope: &mut GpuTimingScope, origin: u64, (start, end): (u64, u64
         .and_then(|offset| elapsed(origin, end, period)?.checked_sub(offset));
 }
 
-fn include(bounds: &mut Option<(u64, u64)>, (start, end): (u64, u64)) {
+fn include_rel(bounds: &mut Option<(u64, u64)>, (start, end): (u64, u64)) {
     let (min, max) = bounds.get_or_insert((start, end));
     *min = (*min).min(start);
     *max = (*max).max(end);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RollupResult {
+    duration: Duration,
+    empty_scopes: u128,
+    incomplete_scopes: u128,
 }
 
 fn roll_up_passes(
     data: &[u8],
     samples: &[PassSample],
     scopes: &mut [GpuTimingScope],
-    last_max_tick: &mut u64,
+    tick_floor: &mut TickFloor,
     period: f64,
-) -> Option<Duration> {
-    // Metal does not reset counter samples. An elided pass may return the
-    // previous use of this slot. Keep equal ticks on all-zero software devices.
-    let floor = *last_max_tick;
-    let valid = samples.iter().filter_map(|sample| {
+) -> Option<RollupResult> {
+    // Track which scopes actually launched GPU passes vs remained empty, so empty
+    // scopes under PassBoundary do not falsely invalidate parent exclusive_ns().
+    let mut had_pass_mask = 0u128;
+    let mut failed_pass_mask = 0u128;
+    let mut raw_valid: Vec<(Option<u16>, u64, u64)> = Vec::with_capacity(samples.len());
+    for sample in samples {
+        let bit = sample.scope.map_or(0, |i| 1u128 << i);
+        had_pass_mask |= bit;
         let i = 2 * sample.pass_index as usize;
-        let start = timestamp(data, i)?;
-        let end = timestamp(data, i + 1)?;
-        if end < start || (start < floor && floor.wrapping_sub(start) < (1u64 << 63)) {
-            return None;
-        }
-        Some((sample.scope, (start, end)))
-    });
-    let has_fresh = valid.clone().any(|(_, (start, _))| start > floor);
-    let mut frame_bounds = None;
-    let mut bounds = [None; MAX_PROFILED_SCOPES];
-    for (scope, pair) in valid {
-        if has_fresh && pair.0 <= floor {
-            continue;
-        }
-        include(&mut frame_bounds, pair);
-        if let Some(i) = scope {
-            include(&mut bounds[usize::from(i)], pair);
-        }
-    }
-    let (origin, end) = frame_bounds?;
-    *last_max_tick = end;
-    for idx in (0..scopes.len()).rev() {
-        let Some(pair) = bounds[idx] else {
+        let Some((start, end)) = timestamp(data, i).zip(timestamp(data, i + 1)) else {
+            failed_pass_mask |= bit;
             continue;
         };
-        set_interval(&mut scopes[idx], origin, pair, period);
-        if let Some(parent) = scopes[idx].parent {
-            include(&mut bounds[usize::from(parent)], pair);
+        let span = end.wrapping_sub(start);
+        if span >= WRAP_HALF {
+            failed_pass_mask |= bit;
+            continue;
+        }
+        raw_valid.push((sample.scope, start, end));
+    }
+
+    // Metal does not reset counter samples. Compute all bounds in wrap-safe relative
+    // ticks so multi-sample frames crossing u64::MAX -> 0 and monotonic slot reuse work
+    // cleanly without false positives or false negatives.
+    let (ref_origin, rel_samples, next_floor) = match *tick_floor {
+        TickFloor::Unseen | TickFloor::ZeroOnly => {
+            let has_nonzero = raw_valid.iter().any(|&(_, s, e)| s != 0 || e != 0);
+            if !has_nonzero {
+                if raw_valid.is_empty() {
+                    return None;
+                }
+                let rel = raw_valid
+                    .iter()
+                    .map(|&(scope, _, _)| (scope, 0u64, 0u64))
+                    .collect::<Vec<_>>();
+                (0u64, rel, TickFloor::ZeroOnly)
+            } else {
+                let mut filtered = Vec::with_capacity(raw_valid.len());
+                for (scope, start, end) in raw_valid {
+                    if start == 0 && end == 0 {
+                        if let Some(i) = scope {
+                            failed_pass_mask |= 1u128 << i;
+                        }
+                        continue;
+                    }
+                    filtered.push((scope, start, end));
+                }
+                // Pick the wrap-safe earliest start across filtered passes as ref_origin.
+                let anchor = filtered[0].1;
+                let mut min_delta = 0i64;
+                for &(_, start, _) in &filtered {
+                    let delta = start.wrapping_sub(anchor) as i64;
+                    min_delta = min_delta.min(delta);
+                }
+                let ref_origin = anchor.wrapping_add(min_delta as u64);
+                let mut rel = Vec::with_capacity(filtered.len());
+                let mut max_end_off = 0u64;
+                for (scope, start, end) in filtered {
+                    let start_off = start.wrapping_sub(ref_origin);
+                    let end_off = end.wrapping_sub(ref_origin);
+                    if start_off >= WRAP_HALF || end_off < start_off || end_off >= WRAP_HALF {
+                        if let Some(i) = scope {
+                            failed_pass_mask |= 1u128 << i;
+                        }
+                        continue;
+                    }
+                    max_end_off = max_end_off.max(end_off);
+                    rel.push((scope, start_off, end_off));
+                }
+                if rel.is_empty() {
+                    return None;
+                }
+                (
+                    ref_origin,
+                    rel,
+                    TickFloor::Monotonic(ref_origin.wrapping_add(max_end_off)),
+                )
+            }
+        }
+        TickFloor::Monotonic(floor) => {
+            // Fresh samples must satisfy start >= floor and end > floor in wrap-safe order.
+            // This rejects stale (floor, floor) slots while accepting fresh (floor, floor + 1).
+            let mut rel = Vec::with_capacity(raw_valid.len());
+            let mut max_end_off = 0u64;
+            for (scope, start, end) in raw_valid {
+                let start_off = start.wrapping_sub(floor);
+                let end_off = end.wrapping_sub(floor);
+                if start_off >= WRAP_HALF
+                    || end_off == 0
+                    || end_off >= WRAP_HALF
+                    || end_off < start_off
+                {
+                    if let Some(i) = scope {
+                        failed_pass_mask |= 1u128 << i;
+                    }
+                    continue;
+                }
+                max_end_off = max_end_off.max(end_off);
+                rel.push((scope, start_off, end_off));
+            }
+            if rel.is_empty() {
+                return None;
+            }
+            (
+                floor,
+                rel,
+                TickFloor::Monotonic(floor.wrapping_add(max_end_off)),
+            )
+        }
+    };
+
+    let mut frame_bounds = None;
+    let mut bounds = [None; MAX_PROFILED_SCOPES];
+    for &(scope, start_off, end_off) in &rel_samples {
+        include_rel(&mut frame_bounds, (start_off, end_off));
+        if let Some(i) = scope {
+            include_rel(&mut bounds[usize::from(i)], (start_off, end_off));
         }
     }
-    elapsed(origin, end, period)
+    let (frame_start_off, frame_end_off) = frame_bounds?;
+    let origin = ref_origin.wrapping_add(frame_start_off);
+    let end = ref_origin.wrapping_add(frame_end_off);
+    *tick_floor = next_floor;
+
+    // Propagate pass presence, failure/drop incompleteness, and bounds bottom-up.
+    let mut incomplete_scopes = failed_pass_mask;
+    for idx in (0..scopes.len()).rev() {
+        let bit = 1u128 << idx;
+        if scopes[idx].dropped_children != 0 {
+            incomplete_scopes |= bit;
+            // In PassBoundary mode, a dropped pass in a child means its rolled-up interval
+            // may omit work, so mark its parent incomplete too to protect exclusive_ns().
+            if let Some(parent) = scopes[idx].parent {
+                incomplete_scopes |= 1u128 << parent;
+            }
+        }
+        if let Some((start_off, end_off)) = bounds[idx] {
+            let abs_pair = (
+                ref_origin.wrapping_add(start_off),
+                ref_origin.wrapping_add(end_off),
+            );
+            set_interval(&mut scopes[idx], origin, abs_pair, period);
+            if let Some(parent) = scopes[idx].parent {
+                include_rel(&mut bounds[usize::from(parent)], (start_off, end_off));
+            }
+        }
+        if let Some(parent) = scopes[idx].parent {
+            let pbit = 1u128 << parent;
+            if had_pass_mask & bit != 0 {
+                had_pass_mask |= pbit;
+            }
+            if failed_pass_mask & bit != 0 {
+                incomplete_scopes |= pbit;
+            }
+        }
+    }
+    let mut empty_scopes = 0u128;
+    for idx in 0..scopes.len() {
+        let bit = 1u128 << idx;
+        if had_pass_mask & bit == 0 && scopes[idx].dropped_children == 0 {
+            empty_scopes |= bit;
+        }
+    }
+    Some(RollupResult {
+        duration: elapsed(origin, end, period)?,
+        empty_scopes,
+        incomplete_scopes,
+    })
 }
 
 fn timestamp(bytes: &[u8], index: usize) -> Option<u64> {
@@ -1195,7 +1454,10 @@ fn timestamp(bytes: &[u8], index: usize) -> Option<u64> {
 }
 
 fn elapsed(start: u64, end: u64, period_ns: f64) -> Option<Duration> {
-    let ticks = end.checked_sub(start)?;
+    let ticks = end.wrapping_sub(start);
+    if ticks >= WRAP_HALF {
+        return None;
+    }
     Duration::try_from_secs_f64(ticks as f64 * period_ns * 1e-9).ok()
 }
 

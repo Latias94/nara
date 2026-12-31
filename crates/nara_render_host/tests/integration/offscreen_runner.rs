@@ -300,12 +300,8 @@ fn vulkan_runner_adopts_startup_and_frame_boundary_registrations() {
 
     impl RenderPass for Paint {
         fn execute(&mut self, context: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
-            begin_color_pass(
-                context.encoder,
-                context.target.view,
-                "late paint",
-                wgpu::LoadOp::Clear(self.0),
-            );
+            let view = context.target.view;
+            begin_color_pass(context, view, "late paint", wgpu::LoadOp::Clear(self.0));
             Ok(())
         }
     }
@@ -379,9 +375,10 @@ fn verify_incomplete_submissions(gpu: GpuContext) {
             if context.frame.target() == RenderFrameTarget::Image(self.0) && self.1.get() {
                 return Err(WgpuRenderError::TargetsBusy);
             }
+            let view = context.target.view;
             begin_color_pass(
-                context.encoder,
-                context.target.view,
+                context,
+                view,
                 "test busy",
                 wgpu::LoadOp::Clear(wgpu::Color::GREEN),
             );
@@ -504,9 +501,10 @@ fn check_offscreen_runner(gpu: GpuContext) {
                     ..wgpu::Color::BLACK
                 }
             };
+            let view = context.target.view;
             drop(begin_color_pass(
-                context.encoder,
-                context.target.view,
+                context,
+                view,
                 "offscreen probe",
                 wgpu::LoadOp::Clear(color),
             ));
@@ -842,7 +840,7 @@ fn vulkan_budget_counts_active_and_idle_history_textures() {
                 context.acquire_persistent_texture(self.view, HISTORY.0, self.descriptor, false)?;
             let current = history.current.clone();
             drop(begin_color_pass(
-                context.encoder,
+                context,
                 &current,
                 HISTORY.0,
                 wgpu::LoadOp::Clear(wgpu::Color::BLACK),
@@ -1030,9 +1028,10 @@ fn vulkan_runner_collects_nested_scopes_only_after_warmup() {
         fn execute(&mut self, ctx: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
             ctx.record_scope("nara.test.outer", |ctx| {
                 ctx.record_scope("nara.test.inner", |ctx| {
+                    let view = ctx.target.view;
                     drop(begin_color_pass(
-                        ctx.encoder,
-                        ctx.target.view,
+                        ctx,
+                        view,
                         "nara.render_core.scope_test",
                         wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                     ));
@@ -1218,9 +1217,10 @@ fn vulkan_runner_flushes_and_reuses_persistent_pipeline_cache() {
                 }
                 .create(context.device)
             });
+            let view = context.target.view;
             let mut pass = begin_color_pass(
-                context.encoder,
-                context.target.view,
+                context,
+                view,
                 "cache_probe_pass",
                 wgpu::LoadOp::Clear(wgpu::Color::BLACK),
             );
@@ -1436,9 +1436,10 @@ fn exercise_pipelined_frames(gpu: GpuContext, rasterizes: bool) {
                 }
                 self.draws.fetch_add(1, Ordering::Relaxed);
             }
+            let view = context.target.view;
             drop(begin_color_pass(
-                context.encoder,
-                context.target.view,
+                context,
+                view,
                 "nara_pipelined_paint",
                 wgpu::LoadOp::Clear(wgpu::Color::GREEN),
             ));

@@ -162,7 +162,9 @@ fn parallel_views_preserve_rgba_and_timestamp_scopes() {
             Extent2d::new(10, 4).unwrap(),
         );
         crate::gpu::wait_for_submission(gpu, &report.ticket, Duration::from_secs(5));
-        renderer.poll_gpu().unwrap();
+        renderer
+            .wait_for_pending_timings(Duration::from_secs(5))
+            .unwrap();
         #[cfg(not(feature = "gpu-timestamps"))]
         let scopes: Vec<(&str, Option<u16>)> = Vec::new();
         #[cfg(feature = "gpu-timestamps")]

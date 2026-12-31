@@ -1000,7 +1000,10 @@ impl OffscreenRunner {
             Some(output.report.submission.clone()),
             self.config.gpu_timeout,
         )
-        .and_then(|_| self.renderer.poll_gpu().map(drop));
+        .and_then(|_| {
+            self.renderer
+                .wait_for_pending_timings(self.config.gpu_timeout)
+        });
         self.complete(frame, output, elapsed, completion)
     }
 

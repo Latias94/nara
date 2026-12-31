@@ -264,15 +264,16 @@ fn debug_draw_plugin_records_its_lines_in_manual_window_and_image_submissions() 
 #[ignore = "requires a native WGPU adapter"]
 fn native_gpu_timing_carries_the_completed_frame_identity() {
     let mut renderer = gpu();
-    let features =
-        wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+    let features = wgpu::Features::TIMESTAMP_QUERY;
     if !renderer.context().device().features().contains(features) {
         return;
     }
     let (_, input, _) = frame(false);
     let (_, report) = renderer.render_to_image(&World::new(), &input).unwrap();
     crate::gpu::wait_for_submission(renderer.context(), &report.ticket, Duration::from_secs(5));
-    renderer.poll_gpu().unwrap();
+    renderer
+        .wait_for_pending_timings(Duration::from_secs(5))
+        .unwrap();
     let timing = renderer.latest_gpu_timing().unwrap();
     assert_eq!(timing.source, input.packet().source_generation());
     assert_eq!(timing.frame_index, input.packet().frame_index());
@@ -291,7 +292,9 @@ fn diagnostics_report_compiled_passes_and_supported_timestamp_samples() {
     world.insert_resource(diagnostics);
     let (_, report) = renderer.render_to_image(&world, &input).unwrap();
     crate::gpu::wait_for_submission(renderer.context(), &report.ticket, Duration::from_secs(5));
-    renderer.poll_gpu().unwrap();
+    renderer
+        .wait_for_pending_timings(Duration::from_secs(5))
+        .unwrap();
 
     let mut diagnostics = world.resource_mut::<nara_render_core::gpu::RenderDiagnostics>();
     diagnostics.presented(&renderer, input.packet(), &report);
@@ -309,20 +312,29 @@ fn diagnostics_report_compiled_passes_and_supported_timestamp_samples() {
         .context()
         .device()
         .features()
-        .contains(wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
+        .contains(wgpu::Features::TIMESTAMP_QUERY)
     {
         let sampled = diagnostics.latest_pass_timings().unwrap();
         assert_eq!(sampled.frame.frame_index, frame.frame_index);
         assert_eq!(sampled.frame.source, frame.source);
         assert_eq!(sampled.passes.len(), frame.passes.len());
+        let canvas = sampled
+            .passes
+            .iter()
+            .find(|timing| timing.id == PassId("nara.canvas"))
+            .unwrap();
+        assert_eq!(canvas.target, frame.target);
+        assert!(
+            canvas
+                .duration
+                .is_some_and(|duration| duration <= sampled.frame.duration)
+        );
         for (timing, id) in sampled.passes.iter().zip(frame.passes.iter()) {
             assert_eq!(timing.id, *id);
             assert_eq!(timing.target, frame.target);
-            assert!(
-                timing
-                    .duration
-                    .is_some_and(|duration| duration <= sampled.frame.duration)
-            );
+            if let Some(duration) = timing.duration {
+                assert!(duration <= sampled.frame.duration);
+            }
         }
     }
     diagnostics.set_enabled(false);

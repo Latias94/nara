@@ -713,6 +713,9 @@ impl RenderPass for FretOverlay {
                 } else {
                     BackdropSource::Clear(wgpu::Color::TRANSPARENT)
                 };
+                // Note: external `fret-wgpu` layer prepasses (backdrop blur, isolated layers)
+                // encode directly onto the raw command encoder and are currently outside
+                // `PassBoundary` timestamp attribution; the final composite pass below is timed.
                 gpu.renderer
                     .prepare_layers_with(
                         state,
