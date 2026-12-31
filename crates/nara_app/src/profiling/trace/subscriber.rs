@@ -1,4 +1,4 @@
-use std::{collections::HashMap, fmt};
+use std::{collections::HashMap, fmt, sync::Arc};
 
 use tracing::{
     Event, Metadata, Subscriber,
@@ -17,14 +17,15 @@ pub(super) struct SpanState {
 struct Span {
     metadata: &'static Metadata<'static>,
     references: usize,
-    fields: Fields,
+    fields: Arc<Fields>,
     // An installed system span can be entered repeatedly and from different threads.
     entries: Vec<(u32, u64)>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Fields(Vec<(&'static str, SpanValue)>);
 
+#[derive(Clone)]
 enum SpanValue {
     Text(String),
     Bool(bool),
@@ -99,7 +100,7 @@ impl Subscriber for ChromeTraceRecorder {
             Span {
                 metadata: attributes.metadata(),
                 references: 1,
-                fields,
+                fields: Arc::new(fields),
                 entries: Vec::new(),
             },
         );
@@ -111,7 +112,7 @@ impl Subscriber for ChromeTraceRecorder {
         values.record(&mut recorded);
         if let Some(span) = lock(&self.0.spans).spans.get_mut(&id.into_u64()) {
             for (key, value) in recorded.0 {
-                span.fields.set(key, value);
+                Arc::make_mut(&mut span.fields).set(key, value);
             }
         }
     }
@@ -135,15 +136,17 @@ impl Subscriber for ChromeTraceRecorder {
             && let Some(index) = span.entries.iter().rposition(|(thread, _)| *thread == tid)
         {
             let (_, start) = span.entries.remove(index);
-            let args = span
-                .fields
+            let metadata = span.metadata;
+            let fields = Arc::clone(&span.fields);
+            drop(state);
+            let args = fields
                 .0
                 .iter()
                 .map(|(key, value)| (*key, value.as_trace()))
                 .collect::<Vec<_>>();
             self.record_cpu_span(
-                span.metadata.name(),
-                span.metadata.target(),
+                metadata.name(),
+                metadata.target(),
                 start,
                 end.saturating_sub(start),
                 &args,
@@ -165,6 +168,11 @@ impl Subscriber for ChromeTraceRecorder {
             return false;
         };
         span.references -= 1;
-        span.references == 0 && state.spans.remove(&id).is_some()
+        if span.references != 0 {
+            return false;
+        }
+        let removed = state.spans.remove(&id);
+        drop(state);
+        removed.is_some()
     }
 }

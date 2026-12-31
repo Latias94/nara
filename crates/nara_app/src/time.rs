@@ -173,7 +173,7 @@ pub enum TimeSettingsError {
     ZeroMaxFixedStepsPerFrame,
     #[error("maximum fixed debt steps must be non-zero")]
     ZeroMaxFixedDebtSteps,
-    #[error("fixed clock settings cannot change during a fixed frame")]
+    #[error("fixed clock settings conflict with an active frame or retained work")]
     FixedFrameActive,
 }
 
@@ -414,7 +414,7 @@ pub enum FixedCatchUpPolicy {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FixedFrame {
-    Elapsed,
+    Elapsed { admitted: u32 },
     Exact { step: Duration, count: NonZeroU32 },
 }
 
@@ -498,9 +498,18 @@ impl FixedTime {
         Ok(self)
     }
 
-    pub fn with_catch_up_policy(mut self, policy: FixedCatchUpPolicy) -> Self {
-        self.catch_up_policy = policy;
-        self
+    /// Keeps the original clock if the new policy conflicts with work already admitted.
+    /// Use [Self::try_with_catch_up_policy] to handle a rejected change explicitly.
+    pub fn with_catch_up_policy(self, policy: FixedCatchUpPolicy) -> Self {
+        self.try_with_catch_up_policy(policy).unwrap_or(self)
+    }
+
+    pub fn try_with_catch_up_policy(
+        mut self,
+        policy: FixedCatchUpPolicy,
+    ) -> Result<Self, TimeSettingsError> {
+        self.set_catch_up_policy(policy)?;
+        Ok(self)
     }
 
     pub const fn timestep(&self) -> Duration {
@@ -576,41 +585,53 @@ impl FixedTime {
     }
 
     pub fn set_timestep(&mut self, timestep: Duration) -> Result<(), TimeSettingsError> {
-        self.ensure_inactive()?;
-        if timestep.is_zero() {
-            return Err(TimeSettingsError::ZeroFixedTimestep);
-        }
-        self.timestep = timestep;
-        Ok(())
+        self.reconfigure(|clock| {
+            if timestep.is_zero() {
+                return Err(TimeSettingsError::ZeroFixedTimestep);
+            }
+            clock.timestep = timestep;
+            Ok(())
+        })
     }
 
     pub fn set_max_steps_per_frame(&mut self, steps: u32) -> Result<(), TimeSettingsError> {
-        self.ensure_inactive()?;
-        self.max_steps_per_frame =
-            NonZeroU32::new(steps).ok_or(TimeSettingsError::ZeroMaxFixedStepsPerFrame)?;
-        Ok(())
+        self.reconfigure(|clock| {
+            clock.max_steps_per_frame =
+                NonZeroU32::new(steps).ok_or(TimeSettingsError::ZeroMaxFixedStepsPerFrame)?;
+            Ok(())
+        })
     }
 
     pub fn set_max_debt_steps(&mut self, steps: u32) -> Result<(), TimeSettingsError> {
-        self.ensure_inactive()?;
-        self.max_debt_steps =
-            NonZeroU32::new(steps).ok_or(TimeSettingsError::ZeroMaxFixedDebtSteps)?;
-        Ok(())
+        self.reconfigure(|clock| {
+            clock.max_debt_steps =
+                NonZeroU32::new(steps).ok_or(TimeSettingsError::ZeroMaxFixedDebtSteps)?;
+            Ok(())
+        })
     }
 
     pub fn set_catch_up_policy(
         &mut self,
         policy: FixedCatchUpPolicy,
     ) -> Result<(), TimeSettingsError> {
-        self.ensure_inactive()?;
-        self.catch_up_policy = policy;
-        Ok(())
+        self.reconfigure(|clock| {
+            clock.catch_up_policy = policy;
+            Ok(())
+        })
     }
 
-    fn ensure_inactive(&self) -> Result<(), TimeSettingsError> {
+    fn reconfigure(
+        &mut self,
+        change: impl FnOnce(&mut Self) -> Result<(), TimeSettingsError>,
+    ) -> Result<(), TimeSettingsError> {
         if self.active_frame.is_some() || self.unfinished > 0 {
             return Err(TimeSettingsError::FixedFrameActive);
         }
+        let mut candidate = *self;
+        change(&mut candidate)?;
+        // The new policy must still be able to represent all retained work.
+        FixedClockSnapshot::capture(&candidate).map_err(|_| TimeSettingsError::FixedFrameActive)?;
+        *self = candidate;
         Ok(())
     }
 
@@ -641,8 +662,8 @@ impl FixedTime {
         enabled: bool,
         limit: u32,
     ) -> Result<u32, FixedTimeError> {
-        self.reset_frame(FixedFrame::Elapsed);
         if !enabled {
+            self.reset_frame(FixedFrame::Elapsed { admitted: 0 });
             return Ok(0);
         }
         self.pending =
@@ -683,6 +704,7 @@ impl FixedTime {
                     max_debt_steps,
                 })?;
         }
+        self.reset_frame(FixedFrame::Elapsed { admitted: steps });
         Ok(steps)
     }
 
@@ -708,7 +730,10 @@ impl FixedTime {
     }
 
     fn finish_frame(&mut self, exact_step: bool) {
-        if !exact_step && self.steps_this_frame == self.max_steps_per_frame() {
+        if self.steps_this_frame == 0 {
+            // A gate or exit can interrupt a bounded resume after planning but before tick one.
+            self.capped_this_frame = false;
+        } else if !exact_step && self.steps_this_frame == self.max_steps_per_frame() {
             let remainder = self.remainder();
             self.capped_this_frame = self.pending > remainder;
             if self.capped_this_frame && self.catch_up_policy == FixedCatchUpPolicy::DiscardExcess {

@@ -1023,3 +1023,107 @@ fn update_display_frame_advances_presentation_without_mutating_fixed_clock() {
         changed_after_first
     );
 }
+
+#[test]
+fn later_finalizer_cannot_remove_an_earlier_fixed_component() {
+    #[derive(Component, Clone)]
+    struct Late;
+    impl FixedCheckpoint for Late {
+        const KEY: &'static str = "test.z";
+        fn same_fixed_state(&self, _: &Self) -> bool {
+            true
+        }
+        fn encode(&self, _: &World, _: Entity, _: &mut FixedBytes<'_>) {}
+        fn capture_related_restore(_: &World, owners: &[Entity]) -> FixedComponentRestore {
+            let owner = owners[0];
+            Box::new(move |world, phase, _| {
+                if phase == FixedRestorePhase::Finalize {
+                    world.entity_mut(owner).remove::<Required>();
+                }
+                Ok(())
+            })
+        }
+    }
+    let mut app = App::new();
+    app.register_fixed_checkpoint::<Late>()
+        .unwrap()
+        .register_fixed_checkpoint::<Required>()
+        .unwrap();
+    let owner = app.world_mut().unwrap().spawn((Required(42), Late)).id();
+    let generation = app
+        .world()
+        .get_resource::<crate::FixedRestoreGeneration>()
+        .copied();
+    let snapshot = app.capture_fixed_timeline().unwrap();
+    assert_eq!(
+        app.restore_fixed_timeline(&snapshot),
+        Err(FixedCheckpointError::ComponentRestoreMismatch {
+            entity: owner,
+            component: type_name::<Required>()
+        })
+    );
+    assert!(app.is_checkpoint_tainted());
+    assert_eq!(
+        app.world()
+            .get_resource::<crate::FixedRestoreGeneration>()
+            .copied(),
+        generation
+    );
+}
+
+#[test]
+fn verification_distinguishes_missing_optional_rows_from_lost_fixed_scope() {
+    #[derive(Component, Clone)]
+    struct Mixed(bool);
+    impl FixedCheckpoint for Mixed {
+        const KEY: &'static str = "test.mixed";
+        fn fixed(&self) -> bool {
+            self.0
+        }
+        fn same_fixed_state(&self, saved: &Self) -> bool {
+            self.0 == saved.0
+        }
+        fn encode(&self, _: &World, _: Entity, out: &mut FixedBytes<'_>) {
+            out.flag(self.0);
+        }
+        fn restore_missing(&self) -> Option<Self> {
+            None
+        }
+        fn prune(&mut self) -> bool {
+            self.0 = false;
+            true
+        }
+        fn capture_related_restore(_: &World, owners: &[Entity]) -> FixedComponentRestore {
+            let owner = owners[0];
+            Box::new(move |world, phase, _| {
+                if phase == FixedRestorePhase::Finalize
+                    && let Some(mut row) = world.get_mut::<Mixed>(owner)
+                {
+                    row.0 = false;
+                }
+                Ok(())
+            })
+        }
+    }
+    let mut app = App::new();
+    app.register_fixed_checkpoint::<Mixed>().unwrap();
+    let owner = app.world_mut().unwrap().spawn(Mixed(true)).id();
+    let saved = app.capture_fixed_timeline().unwrap();
+    let extra = app.world_mut().unwrap().spawn(Mixed(true)).id();
+    app.world_mut().unwrap().entity_mut(owner).remove::<Mixed>();
+    app.restore_fixed_timeline(&saved).unwrap();
+    assert!(app.world().get::<Mixed>(owner).is_none());
+    assert!(!app.world().get::<Mixed>(extra).unwrap().fixed());
+    app.world_mut()
+        .unwrap()
+        .entity_mut(owner)
+        .insert(Mixed(true));
+    assert_eq!(
+        app.restore_fixed_timeline(&saved),
+        Err(FixedCheckpointError::ComponentRestoreMismatch {
+            entity: owner,
+            component: type_name::<Mixed>()
+        })
+    );
+    assert!(app.is_checkpoint_tainted());
+}

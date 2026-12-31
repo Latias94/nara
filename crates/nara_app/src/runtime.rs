@@ -423,7 +423,18 @@ impl RuntimeInstance {
         &mut self,
         snapshot: &crate::FixedTimelineSnapshot,
     ) -> Result<(), crate::FixedCheckpointError> {
-        self.app.restore_fixed_timeline(snapshot)
+        self.app.restore_fixed_timeline(snapshot)?;
+        self.last_frame = None;
+        crate::pause::project(&mut self.app.world);
+        if self.state().is_live() {
+            self.state = if self.world().resource::<RuntimeTimeSettings>().paused() {
+                RuntimeState::Paused
+            } else {
+                RuntimeState::Running
+            };
+        }
+        self.publish_simulation();
+        Ok(())
     }
 
     pub fn fault(&self) -> Option<&RuntimeFault> {
@@ -741,7 +752,21 @@ impl RuntimeInstance {
                                 true,
                             )
                         });
-                    let frame = self.finish_control(ticket, result)?;
+                    let frame = match result {
+                        Ok(frame) if frame.status.fixed_steps != 1 => {
+                            // Services can request exit even when the gate never opened.
+                            if frame.exit.is_some() {
+                                self.set_status(
+                                    ticket,
+                                    RuntimeControlStatus::Failed(RuntimeControlFailure::Cancelled),
+                                );
+                            } else {
+                                self.pending = Some((ticket, control));
+                            }
+                            frame
+                        }
+                        completed => self.finish_control(ticket, completed)?,
+                    };
                     return Ok(RuntimeDriveOutcome {
                         state: self.state,
                         frame: Some((RuntimeFrameKind::ExactFixedTick, frame)),

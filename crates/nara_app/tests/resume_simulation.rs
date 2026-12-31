@@ -419,3 +419,276 @@ fn same_frame_resume_cannot_spend_elapsed_admission_twice() {
         app.world().resource::<VirtualTime>()
     );
 }
+
+#[test]
+fn interrupted_policy_change_cannot_discard_reserved_ticks() {
+    let mut app = overloaded(ms(10), FixedCatchUpPolicy::PreserveDebt);
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<FixedTime>()
+        .set_max_debt_steps(1)
+        .unwrap();
+    app.add_fixed_tick_gate(|world| {
+        let frame = world.resource::<RealTime>().frame;
+        frame > 2 || world.resource::<FixedTime>().tick() < frame.max(1)
+    });
+    for delta in [ms(60), ms(50)] {
+        assert_eq!(app.update_with_delta(delta).unwrap().status.fixed_steps, 1);
+    }
+    let before = *app.world().resource::<FixedTime>();
+    assert_eq!(before.unfinished_steps(), 8);
+    assert_eq!(
+        before.try_with_catch_up_policy(FixedCatchUpPolicy::DiscardExcess),
+        Err(TimeSettingsError::FixedFrameActive)
+    );
+    let changed = before.with_catch_up_policy(FixedCatchUpPolicy::DiscardExcess);
+    app.world_mut().unwrap().insert_resource(changed);
+    let status = app.update_with_delta(Duration::ZERO).unwrap().status;
+    assert_eq!(changed, before);
+    assert_eq!(status.fixed_steps, 5);
+    let parts = app.capture_fixed_clock().unwrap().parts();
+    assert_eq!(parts.unfinished_steps, 3);
+    assert!(parts.pending >= parts.timestep * parts.unfinished_steps);
+    assert_eq!(status.fixed_debt, ms(10));
+    FixedClockSnapshot::try_from_parts(parts).unwrap();
+}
+
+#[test]
+fn debt_reconfiguration_preserves_portable_clock() {
+    let mut app = overloaded(ms(10), FixedCatchUpPolicy::PreserveDebt);
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<FixedTime>()
+        .set_max_debt_steps(4)
+        .unwrap();
+    assert_eq!(
+        app.update_with_delta(ms(95)).unwrap().status.fixed_debt,
+        ms(40)
+    );
+    let original = app.capture_fixed_clock().unwrap();
+    for shrink_step in [false, true] {
+        let mut clock = app.world_mut().unwrap().resource_mut::<FixedTime>();
+        let result = if shrink_step {
+            clock.set_timestep(ms(1))
+        } else {
+            clock.set_max_debt_steps(1)
+        };
+        let snapshot = app.capture_fixed_clock().unwrap();
+        assert_eq!(
+            FixedClockSnapshot::try_from_parts(snapshot.parts()).unwrap(),
+            original
+        );
+        assert!(result.is_err());
+    }
+}
+
+#[test]
+fn blocked_step_ticket_survives_until_commit_or_stop() {
+    for stop in [false, true] {
+        let mut app = App::new();
+        app.add_fixed_tick_gate(|world| world.resource::<RealTime>().frame >= 3);
+        let mut r = RuntimeInstance::start(app).unwrap();
+        r.request_control(RuntimeControl::Pause);
+        drive(&mut r, ms(0));
+        let RuntimeControlRequestResult::Accepted(ticket) =
+            r.request_control(RuntimeControl::StepFixedTick)
+        else {
+            panic!()
+        };
+        assert_eq!(drive(&mut r, ms(10)).fixed_steps, 0);
+        assert_eq!(
+            r.control_status(ticket),
+            Some(RuntimeControlStatus::Pending)
+        );
+        assert_eq!(r.pending_control(), Some(RuntimeControl::StepFixedTick));
+        if stop {
+            assert!(matches!(
+                r.request_control(RuntimeControl::Stop),
+                RuntimeControlRequestResult::Accepted(_)
+            ));
+            assert_eq!(
+                r.control_status(ticket),
+                Some(RuntimeControlStatus::Failed(
+                    RuntimeControlFailure::SupersededByStop
+                ))
+            );
+            assert_eq!(
+                r.drive(Duration::ZERO).unwrap().state(),
+                RuntimeState::Stopping
+            );
+        } else {
+            assert_eq!(drive(&mut r, ms(10)).fixed_steps, 1);
+            assert_eq!(
+                r.control_status(ticket),
+                Some(RuntimeControlStatus::Applied)
+            );
+            assert_eq!(r.pending_control(), None);
+        }
+    }
+}
+
+#[test]
+fn timeline_restore_immediately_projects_managed_pause() {
+    for paused in [false, true] {
+        let mut r = runtime(Freeze, 1.0);
+        if paused {
+            r.request_control(RuntimeControl::Pause);
+        }
+        drive(&mut r, ms(0));
+        let snapshot = r.capture_fixed_timeline().unwrap();
+        let control = if paused {
+            RuntimeControl::Resume
+        } else {
+            RuntimeControl::Pause
+        };
+        r.request_control(control);
+        drive(&mut r, ms(0));
+        assert_ne!(r.state() == RuntimeState::Paused, paused);
+        r.restore_fixed_timeline(&snapshot).unwrap();
+        assert_eq!(
+            r.state(),
+            if paused {
+                RuntimeState::Paused
+            } else {
+                RuntimeState::Running
+            }
+        );
+        assert_eq!(
+            r.world()
+                .resource::<EffectivePauseState>()
+                .simulation_paused,
+            paused
+        );
+        let availability = if paused {
+            SimulationAvailability::UserPaused
+        } else {
+            SimulationAvailability::Active
+        };
+        assert_eq!(r.simulation_availability(), availability);
+        assert_eq!(
+            *r.world().resource::<SimulationAvailability>(),
+            availability
+        );
+        if paused {
+            assert!(matches!(
+                r.capture_time_continuation(),
+                Err(RuntimeTimeContinuationError::Rejected(
+                    RuntimeTimeContinuationRejection::IncompletePausedFrame
+                ))
+            ));
+        }
+        assert!(matches!(
+            r.request_control(control),
+            RuntimeControlRequestResult::Accepted(_)
+        ));
+    }
+}
+
+#[test]
+fn bounded_resume_blocked_after_admission_has_a_portable_zero_step_clock() {
+    let mut app = overloaded(ms(10), FixedCatchUpPolicy::PreserveDebt);
+    app.insert_resource(ResumeSimulationSettings {
+        policy: BoundedCatchUp,
+        max_steps: NonZeroU32::new(2).unwrap(),
+        ..Default::default()
+    })
+    .unwrap();
+    // The gate opens for planning, then closes before the first resumed tick.
+    app.add_fixed_tick_gate(|world| world.resource::<RealTime>().frame < 2);
+    let mut r = RuntimeInstance::start(app).unwrap();
+    drive(&mut r, ms(95));
+    resume(&mut r, DAY);
+    let status = drive(&mut r, DAY);
+    assert_eq!(status.fixed_steps, 0);
+    assert_eq!(status.fixed_tick, 5);
+    r.capture_fixed_timeline().unwrap();
+    assert!(!status.fixed_steps_capped);
+}
+
+#[test]
+fn blocked_step_delivers_service_exit_without_retrying_the_ticket() {
+    let mut app = App::new();
+    app.add_fixed_tick_gate(|_| false);
+    app.add_systems(CoreStage::TaskUpdate, |world: &mut nara_ecs::World| {
+        if world.resource::<RealTime>().frame == 2 {
+            world.resource_mut::<AppExitRequests>().request_exit();
+        }
+    })
+    .unwrap();
+    let mut r = RuntimeInstance::start(app).unwrap();
+    r.request_control(RuntimeControl::Pause);
+    drive(&mut r, ms(0));
+    let RuntimeControlRequestResult::Accepted(ticket) =
+        r.request_control(RuntimeControl::StepFixedTick)
+    else {
+        panic!()
+    };
+    let outcome = r.drive_elapsed(ms(10)).unwrap();
+    let frame = outcome.frame().unwrap();
+    assert_eq!(frame.status.fixed_steps, 0);
+    assert_eq!(frame.exit, Some(AppExit::Requested));
+    assert_eq!(r.pending_control(), None);
+    assert_eq!(
+        r.control_status(ticket),
+        Some(RuntimeControlStatus::Failed(
+            RuntimeControlFailure::Cancelled
+        ))
+    );
+}
+
+#[test]
+fn timeline_restore_preserves_host_availability_and_faults() {
+    let mut r = runtime(ExternalAuthoritativeTime, 1.0);
+    let saved = r.capture_fixed_timeline().unwrap();
+    r.suspend_simulation().unwrap();
+    for expected in [
+        SimulationAvailability::Suspended,
+        SimulationAvailability::AwaitingAuthority,
+    ] {
+        r.restore_fixed_timeline(&saved).unwrap();
+        assert_eq!(r.simulation_availability(), expected);
+        assert_eq!(*r.world().resource::<SimulationAvailability>(), expected);
+        if expected == SimulationAvailability::Suspended {
+            r.resume_simulation(DAY).unwrap();
+        }
+    }
+    r.fault_reporter()
+        .report(RuntimeFault::engine(RuntimeFaultKind::AppFrame, "test"));
+    r.restore_fixed_timeline(&saved).unwrap();
+    assert_eq!(r.state(), RuntimeState::Faulted);
+    assert_eq!(r.simulation_availability(), SimulationAvailability::Closing);
+    r.request_control(RuntimeControl::Stop);
+    assert_eq!(
+        r.drive(Duration::ZERO).unwrap().state(),
+        RuntimeState::Stopping
+    );
+    r.restore_fixed_timeline(&saved).unwrap();
+    assert_eq!(r.state(), RuntimeState::Stopping);
+    assert_eq!(r.simulation_availability(), SimulationAvailability::Closing);
+}
+
+#[test]
+fn switching_to_preserve_rejects_retained_work_above_the_debt_cap() {
+    let app = App::new();
+    let mut parts = app.capture_fixed_clock().unwrap().parts();
+    parts.max_debt_steps = NonZeroU32::MIN;
+    parts.pending = parts.timestep * 2;
+    let original = *FixedClockSnapshot::try_from_parts(parts).unwrap().time();
+    let mut clock = original;
+    assert!(
+        clock
+            .set_catch_up_policy(FixedCatchUpPolicy::PreserveDebt)
+            .is_err()
+    );
+    assert_eq!(clock, original);
+    assert_eq!(
+        clock.with_catch_up_policy(FixedCatchUpPolicy::PreserveDebt),
+        original
+    );
+    clock.set_max_debt_steps(2).unwrap();
+    assert!(
+        clock
+            .try_with_catch_up_policy(FixedCatchUpPolicy::PreserveDebt)
+            .is_ok()
+    );
+}

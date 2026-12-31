@@ -1,6 +1,7 @@
 use std::{
     collections::VecDeque,
     io::{self, Write as IoWrite},
+    mem::size_of_val,
     sync::{Arc, Mutex, MutexGuard},
 };
 
@@ -35,17 +36,51 @@ struct Recorder {
     origin: Instant,
     max_events: usize,
     max_export_bytes: usize,
+    max_resident_bytes: usize,
     events: Mutex<EventRing>,
     #[cfg(feature = "profiling")]
     spans: Mutex<subscriber::SpanState>,
 }
 
+#[cfg(not(feature = "telemetry"))]
+type Record = str;
+#[cfg(feature = "telemetry")]
+type Record = nara_telemetry::TraceEvent;
+
+#[derive(Clone)]
+struct RecordedEvent {
+    record: Arc<Record>,
+    bytes: usize,
+}
+
+impl RecordedEvent {
+    fn new(record: Arc<Record>) -> Self {
+        // Charge the ring entry, Arc counters, payload and owned heap capacities.
+        let bytes = size_of::<Self>() + 2 * size_of::<usize>() + size_of_val(&*record);
+        #[cfg(feature = "telemetry")]
+        let bytes = bytes
+            + record.name.capacity()
+            + record.cat.capacity()
+            + record.args.capacity() * size_of::<(String, nara_telemetry::Argument)>()
+            + record
+                .args
+                .iter()
+                .map(|(key, value)| {
+                    key.capacity()
+                        + match value {
+                            nara_telemetry::Argument::Text(text) => text.capacity(),
+                            _ => 0,
+                        }
+                })
+                .sum::<usize>();
+        Self { record, bytes }
+    }
+}
+
 #[derive(Default, Clone)]
 struct EventRing {
-    #[cfg(not(feature = "telemetry"))]
-    events: VecDeque<Arc<str>>,
-    #[cfg(feature = "telemetry")]
-    events: VecDeque<Arc<nara_telemetry::TraceEvent>>,
+    events: VecDeque<RecordedEvent>,
+    resident_bytes: usize,
     dropped: u64,
 }
 
@@ -63,8 +98,19 @@ impl ChromeTraceRecorder {
 
     /// Limits completed records and the complete serialized document (including JSON framing).
     pub fn with_limits(max_events: usize, max_export_bytes: usize) -> Self {
+        Self::with_budgets(max_events, max_export_bytes, 64 * 1024 * 1024)
+    }
+
+    /// Sets independent limits for record count, serialized output and resident event storage.
+    /// The resident budget defaults to 64 MiB. An oversized event is dropped without eviction.
+    pub fn with_budgets(
+        max_events: usize,
+        max_export_bytes: usize,
+        max_resident_bytes: usize,
+    ) -> Self {
         Self(Arc::new(Recorder {
             max_export_bytes,
+            max_resident_bytes,
             origin: Instant::now(),
             max_events,
             events: Mutex::default(),
@@ -221,12 +267,27 @@ impl ChromeTraceRecorder {
                     .collect(),
             })
         };
-        let mut ring = lock(&self.0.events);
-        if ring.events.len() == cap {
-            ring.events.pop_front();
+        let event = RecordedEvent::new(record);
+        let Some(remaining) = self.0.max_resident_bytes.checked_sub(event.bytes) else {
+            let mut ring = lock(&self.0.events);
             ring.dropped = ring.dropped.saturating_add(1);
+            return;
+        };
+        let mut evicted = Vec::new();
+        let mut ring = lock(&self.0.events);
+        while ring.events.len() >= cap || ring.resident_bytes > remaining {
+            let oldest = ring
+                .events
+                .pop_front()
+                .expect("new event fits an empty ring");
+            ring.resident_bytes -= oldest.bytes;
+            ring.dropped = ring.dropped.saturating_add(1);
+            evicted.push(oldest);
         }
-        ring.events.push_back(record);
+        ring.resident_bytes += event.bytes;
+        ring.events.push_back(event);
+        drop(ring);
+        drop(evicted);
     }
 }
 
@@ -386,7 +447,7 @@ impl EventRing {
             use nara_telemetry::TelemetrySink;
             let mut sink = nara_telemetry::ChromeTrace::new(&mut out)?;
             for event in events {
-                sink.consume(event)?;
+                sink.consume(&event.record)?;
             }
             sink.finish()
         }
@@ -397,10 +458,53 @@ impl EventRing {
                 if i != 0 {
                     out.write_all(b",")?;
                 }
-                out.write_all(event.as_bytes())?;
+                out.write_all(event.record.as_bytes())?;
             }
             out.write_all(br#"],"displayTimeUnit":"ms"}"#)?;
             out.flush()
         }
     }
+}
+
+#[test]
+fn resident_trace_bytes_bound_large_arguments_before_event_capacity() {
+    let recorder = ChromeTraceRecorder::default();
+    let text = "x".repeat(64 * 1024);
+    for i in 0..1025 {
+        recorder.record_counter("large", "test", i, &[("text", TraceValue::Text(&text))]);
+    }
+    assert!(recorder.dropped_events() > 0);
+}
+
+#[test]
+fn resident_budget_evicts_multiple_records_and_rejects_oversized_events() {
+    let recorder = ChromeTraceRecorder::with_budgets(100, usize::MAX, 4096);
+    for i in 0..6 {
+        recorder.record_counter(
+            "old",
+            "test",
+            i,
+            &[("arg", TraceValue::Text(&"a".repeat(256)))],
+        );
+    }
+    assert_eq!(recorder.dropped_events(), 0);
+    recorder.record_counter(
+        "latest",
+        "test",
+        7,
+        &[("arg", TraceValue::Text(&"b".repeat(3500)))],
+    );
+    let evicted = recorder.dropped_events();
+    assert!(evicted > 1);
+    assert!(lock(&recorder.0.events).resident_bytes <= 4096);
+    let retained = recorder.to_chrome_trace_json().unwrap();
+    assert!(retained.contains("latest"));
+    recorder.record_counter(
+        "too large",
+        "test",
+        8,
+        &[("arg", TraceValue::Text(&"c".repeat(4096)))],
+    );
+    assert_eq!(recorder.dropped_events(), evicted + 1);
+    assert_eq!(recorder.to_chrome_trace_json().unwrap(), retained);
 }
