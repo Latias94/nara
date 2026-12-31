@@ -1,7 +1,9 @@
 //! Expand authored prefab instances without source discovery or filesystem access.
 
 mod address;
+mod budget;
 mod expansion;
+pub(crate) use expansion::edit_layer::SparseEditLayerMut;
 mod reconcile;
 mod variant;
 pub use reconcile::{
@@ -25,7 +27,7 @@ pub use address::{
 pub use expansion::{TemplateEntityBinding, TemplateMountBindings};
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fmt::Display,
 };
 
@@ -78,17 +80,38 @@ pub struct ComponentProvenance {
 
 /// Interned provenance table shared across entities of an [`ExpandedScene`] so snapshots avoid
 /// duplicating ancestor chains per entity.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct PrefabProvenanceTable {
     pub chains: Vec<Vec<PrefabGraphEdge>>,
+    #[serde(skip)]
+    index: HashMap<Vec<PrefabGraphEdge>, PrefabChainId>,
 }
+
+impl PartialEq for PrefabProvenanceTable {
+    fn eq(&self, other: &Self) -> bool {
+        self.chains == other.chains
+    }
+}
+impl Eq for PrefabProvenanceTable {}
 
 impl PrefabProvenanceTable {
     pub fn intern(&mut self, chain: Vec<PrefabGraphEdge>) -> PrefabChainId {
-        if let Some(index) = self.chains.iter().position(|existing| existing == &chain) {
-            return PrefabChainId(index as u32);
+        let id_for = |index| {
+            PrefabChainId(u32::try_from(index).expect("chain count is bounded by expanded rows"))
+        };
+        if self.index.len() != self.chains.len() {
+            self.index = self
+                .chains
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (c.clone(), id_for(i)))
+                .collect();
         }
-        let id = PrefabChainId(self.chains.len() as u32);
+        if let Some(&id) = self.index.get(&chain) {
+            return id;
+        }
+        let id = id_for(self.chains.len());
+        self.index.insert(chain.clone(), id);
         self.chains.push(chain);
         id
     }
@@ -498,6 +521,7 @@ pub fn expand_prefabs_with_cache<E: Display>(
     load: impl FnMut(AssetId) -> Result<SceneDocument, E>,
     on_dependency: impl FnMut(AssetId),
 ) -> Result<ExpandedScene, PrefabError> {
+    cache.begin_request();
     expansion::expand(
         source,
         schemas,
@@ -543,6 +567,7 @@ pub fn expand_prefabs_for_editor_with_cache<E: Display>(
     load: impl FnMut(AssetId) -> Result<SceneDocument, E>,
     on_dependency: impl FnMut(AssetId),
 ) -> Result<ExpandedScene, PrefabError> {
+    cache.begin_request();
     expansion::expand(
         source,
         schemas,
@@ -692,16 +717,7 @@ fn expand_template_with<E: Display>(
     mut on_dependency: impl FnMut(AssetId),
     mode: expansion::Mode,
 ) -> Result<(EntityUuid, ExpandedScene, TemplateMountBindings), PrefabError> {
-    // Ensure stale cached copies of the template being cooked are never reused if its in-memory
-    // `source` changed.
-    cache.invalidate(prefab);
-    let mut wrapped_load = |asset: AssetId| {
-        if asset == prefab {
-            Ok(source.clone())
-        } else {
-            load(asset)
-        }
-    };
+    let cache = &mut cache.overlay(prefab, source, schemas)?;
     let mut wrapped_dep = |asset: AssetId| {
         if asset != prefab {
             on_dependency(asset);
@@ -710,10 +726,9 @@ fn expand_template_with<E: Display>(
     let resolved = cache.resolve(
         prefab,
         schemas,
-        mode,
-        options,
+        (mode, options),
         &expansion::PrefabGraphStack::default(),
-        &mut wrapped_load,
+        &mut load,
         &mut wrapped_dep,
     )?;
     let root = resolved.root;
@@ -722,6 +737,7 @@ fn expand_template_with<E: Display>(
     mount.prefab = Some(super::PrefabInstance::new(prefab));
     scene.entities.push(mount);
     let mut bindings = TemplateMountBindings::default();
+    bindings.budget = cache.budget();
     let mut expanded = expansion::expand(
         &scene,
         schemas,
@@ -729,7 +745,7 @@ fn expand_template_with<E: Display>(
         options,
         cache,
         Some(&mut bindings),
-        wrapped_load,
+        load,
         wrapped_dep,
     )?;
     expanded.prefab_dependencies.remove(&prefab);
@@ -753,6 +769,8 @@ fn format_cycle_edges(edges: &[PrefabGraphEdge]) -> String {
 
 #[derive(Debug, Error)]
 pub enum PrefabError {
+    #[error("prefab content exceeds {limit} bytes")]
+    ContentByteLimit { limit: usize },
     #[error(transparent)]
     Variant(Box<PrefabVariantError>),
     #[error("could not load prefab asset {asset}: {message}")]

@@ -1,4 +1,77 @@
 use super::*;
+use nara_asset::{
+    AssetHandleId, AssetSlotRevision, AssetStates, AssetVersion, runtime_asset_slot_revision,
+};
+
+// A handle can stay resident while its slot or any transitive dependency is replaced.
+pub(super) struct TemplateVersion {
+    complete: bool,
+    graph_revision: u64,
+    edges: Vec<(AssetProductRef, Vec<nara_asset::AssetDependencyEdge>)>,
+    generation: u64,
+    slots: Vec<(
+        AssetHandleId,
+        Option<AssetSlotRevision>,
+        Option<AssetVersion>,
+    )>,
+}
+impl TemplateVersion {
+    fn capture(
+        world: &World,
+        handle: Handle<SceneAsset>,
+        deps: &SceneDependencies,
+        complete: bool,
+    ) -> Arc<Self> {
+        let states = world.resource::<AssetStates>();
+        let graph = world.resource::<AssetServer>().dependency_graph();
+        Arc::new(Self {
+            complete,
+            graph_revision: graph.revision(),
+            edges: deps
+                .expanded_products()
+                .map(|product| {
+                    (
+                        product,
+                        graph
+                            .dependencies_of(product)
+                            .iter()
+                            .copied()
+                            .filter(|edge| edge.kind.is_required())
+                            .collect(),
+                    )
+                })
+                .collect(),
+            generation: world.resource::<AssetServer>().runtime_source_generation(),
+            slots: std::iter::once(handle.id())
+                .chain(deps.resident_handles())
+                .map(|id| {
+                    (
+                        id,
+                        runtime_asset_slot_revision(world, id),
+                        states.version(id),
+                    )
+                })
+                .collect(),
+        })
+    }
+    pub(super) fn current(&self, world: &World) -> bool {
+        let states = world.resource::<AssetStates>();
+        let server = world.resource::<AssetServer>();
+        let graph = server.dependency_graph();
+        self.generation == server.runtime_source_generation()
+            && (self.graph_revision == graph.revision()
+                || self.edges.iter().all(|(product, edges)| {
+                    edges.iter().eq(graph
+                        .dependencies_of(*product)
+                        .iter()
+                        .filter(|edge| edge.kind.is_required()))
+                }))
+            && self.slots.iter().all(|(id, revision, version)| {
+                states.version(*id) == *version
+                    && runtime_asset_slot_revision(world, *id) == *revision
+            })
+    }
+}
 
 pub(in crate::runtime) fn update_scenes(world: &mut World) {
     world.resource_scope(|world, mut manager: Mut<SceneManager>| {
@@ -59,6 +132,30 @@ pub(in crate::runtime) fn update_scenes(world: &mut World) {
             ActivationKind::Additive
         };
 
+        if request.region.is_some()
+            && request
+                .versions
+                .values()
+                .any(|version| !version.current(world))
+        {
+            if request.validated {
+                fail(
+                    world,
+                    instance,
+                    scene_id,
+                    &request,
+                    &SceneError::ActivationCancelled { scene_id },
+                );
+                continue;
+            }
+            reset_region_publish_gate(&mut request);
+            request.versions.clear();
+            request.prepare = None;
+            request.prepared = None;
+            request.scene = None;
+            request.preload = None;
+            request.prefetches = Default::default();
+        }
         // 1. Advance asset & dependency loading if off-world preparation hasn't started yet.
         if request.prepare.is_none() {
             let progress = if request.preload.is_some() {
@@ -70,6 +167,15 @@ pub(in crate::runtime) fn update_scenes(world: &mut World) {
             };
             match progress {
                 Ok(Progress::Loading(state)) => {
+                    if request.region.is_some()
+                        && let (Some(handle), Some((_, deps))) =
+                            (request.scene, request.prepared.as_ref())
+                    {
+                        request.versions.insert(
+                            scene_id,
+                            TemplateVersion::capture(world, handle, deps, false),
+                        );
+                    }
                     let mut manager = world.resource_mut::<SceneManager>();
                     if let Some(entry) = manager.instances.get_mut(&instance) {
                         entry.state = state;
@@ -80,6 +186,15 @@ pub(in crate::runtime) fn update_scenes(world: &mut World) {
                 Ok(Progress::Ready(asset)) => {
                     match begin_offworld_prepare(world, &asset, &request) {
                         Ok(prepare) => {
+                            if request.region.is_some()
+                                && let (Some(handle), Some((_, deps))) =
+                                    (request.scene, request.prepared.as_ref())
+                            {
+                                request.versions.insert(
+                                    scene_id,
+                                    TemplateVersion::capture(world, handle, deps, true),
+                                );
+                            }
                             request.planned_revision = world
                                 .get_resource::<PartitionChunkLedger>()
                                 .map(PartitionChunkLedger::stamp);
@@ -133,6 +248,14 @@ enum PrepareAdvance {
     Cancelled,
 }
 
+fn reset_region_publish_gate(request: &mut PendingScene) {
+    // Active participant barriers preserve their current ACK across template/structure replans;
+    // only an ungated PrePublish needs clearing so re-prepare does not trip !is_publish_pending.
+    if request.publish_attempt.is_none() {
+        request.pre_publish_emitted = false;
+    }
+}
+
 fn cancel_unpublished_request(
     world: &mut World,
     instance: SceneInstanceId,
@@ -141,7 +264,7 @@ fn cancel_unpublished_request(
     if let Some(region) = request.region {
         let key = SceneActivationKey::new(region, instance, request.generation);
         if let Some(mut gate) = world.get_resource_mut::<SceneActivationGate>() {
-            gate.cancel_publish(key);
+            gate.finish_visit(key, request.publish_attempt);
         }
         if request.pre_publish_emitted {
             emit_lifecycle(
@@ -206,7 +329,7 @@ fn begin_offworld_prepare(
     request: &PendingScene,
 ) -> Result<PendingPrepare, SceneError> {
     let native = world.resource::<SceneRegistry>().native_registry()?;
-    let (suppressed, suppressed_despawned, suppressed_migrated) = request
+    let (suppressed, _, _) = request
         .region
         .and_then(|region| {
             world
@@ -221,11 +344,7 @@ fn begin_offworld_prepare(
         suppressed,
         None,
     )?;
-    Ok(PendingPrepare::Decoding {
-        decoder,
-        suppressed_despawned,
-        suppressed_migrated,
-    })
+    Ok(PendingPrepare::Decoding { decoder })
 }
 
 fn decode_step(
@@ -281,18 +400,18 @@ fn advance_offworld_prepare(
     if request.region.is_some() && revision != request.planned_revision {
         let structure = RegionStructure::capture(world, request.region);
         if request.structure != structure {
+            if request.validated {
+                return Err(SceneError::ActivationCancelled { scene_id });
+            }
+            reset_region_publish_gate(request);
+            request.versions.retain(|&id, _| id == scene_id);
             request.prepare = Some(begin_offworld_prepare(world, &asset, request)?);
             request.structure = structure;
         }
         request.planned_revision = revision;
     }
     // Phase A: Off-world incremental column/row decode.
-    if let Some(PendingPrepare::Decoding {
-        decoder,
-        suppressed_despawned,
-        suppressed_migrated,
-    }) = request.prepare.as_mut()
-    {
+    if let Some(PendingPrepare::Decoding { decoder }) = request.prepare.as_mut() {
         if !budget.has_decode_budget() {
             let (decoded_columns, total_columns, decoded_rows, total_rows) = decoder.progress();
             return Ok(PrepareAdvance::KeepPending(SceneLoadState::Preparing {
@@ -319,8 +438,6 @@ fn advance_offworld_prepare(
                 }));
             }
             IncrementalPrepareStep::Complete { mut prepared, .. } => {
-                let suppressed_despawned = *suppressed_despawned;
-                let suppressed_migrated = *suppressed_migrated;
                 spawn::offset_roots(&mut prepared, request.options.transform)?;
                 world
                     .resource::<SceneRegistry>()
@@ -350,6 +467,7 @@ fn advance_offworld_prepare(
                     dependencies,
                 )?;
                 if let Some(validate) = request.validate.take() {
+                    request.validated = true;
                     validate(&prepared)
                         .map_err(|message| SceneError::ValidationFailed { scene_id, message })?;
                 }
@@ -364,15 +482,12 @@ fn advance_offworld_prepare(
                 if inbound.is_empty() {
                     request.prepare = Some(PendingPrepare::ReadyToPublish {
                         prepared,
-                        suppressed_despawned,
-                        suppressed_migrated,
                         inbound_spawns: Vec::new(),
                     });
                 } else {
                     request.prepare = Some(PendingPrepare::LoadingInboundTemplates {
                         prepared,
-                        suppressed_despawned,
-                        suppressed_migrated,
+                        template_scenes: inbound.iter().map(|r| r.template_scene).collect(),
                         inbound,
                         template_handles: BTreeMap::new(),
                         template_pins: BTreeMap::new(),
@@ -392,16 +507,7 @@ fn advance_offworld_prepare(
         request.prepare,
         Some(PendingPrepare::LoadingInboundTemplates { .. })
     ) {
-        let ready = advance_inbound_templates(
-            world,
-            scene_id,
-            &asset,
-            request.options,
-            request.preload_source.as_ref(),
-            &mut request.prefetches,
-            &mut request.prepare,
-            budget,
-        )?;
+        let ready = advance_inbound_templates(world, scene_id, &asset, request, budget)?;
         if !ready {
             let (done, total) = match request.prepare.as_ref() {
                 Some(PendingPrepare::LoadingInboundTemplates {
@@ -446,22 +552,27 @@ fn advance_offworld_prepare(
                     .get_resource_mut::<SceneActivationGate>()
                     .is_some_and(|mut gate| gate.prepare_publish(key));
                 if gated {
+                    let attempt = world
+                        .resource::<SceneActivationGate>()
+                        .publish_attempt(key)
+                        .ok_or(SceneError::ActivationCancelled { scene_id })?;
+                    request.publish_attempt = Some(attempt);
                     world
                         .resource_mut::<SceneManager>()
                         .instances
                         .get_mut(&instance)
-                        .expect("reserved instance")
-                        .gated = true;
+                        .ok_or(SceneError::ActivationCancelled { scene_id })?
+                        .publish_attempt = Some(attempt);
                     return Ok(PrepareAdvance::KeepPending(SceneLoadState::PendingPublish));
                 }
             } else if let Some(gate) = world.get_resource::<SceneActivationGate>() {
                 if gate.is_aborted(key) {
-                    world
-                        .resource_mut::<SceneActivationGate>()
-                        .cancel_publish(key);
                     return Err(SceneError::ActivationCancelled { scene_id });
                 }
-                if !gate.is_publish_pending(key) {
+                if gate.publish_attempt(key)
+                    != world.resource::<SceneManager>().instances[&instance].publish_attempt
+                    || !gate.is_publish_pending(key)
+                {
                     return Err(SceneError::ActivationCancelled { scene_id });
                 }
                 if !gate.is_publish_acked(key) {
@@ -472,8 +583,6 @@ fn advance_offworld_prepare(
 
         let Some(PendingPrepare::ReadyToPublish {
             prepared,
-            suppressed_despawned,
-            suppressed_migrated,
             inbound_spawns,
         }) = request.prepare.take()
         else {
@@ -503,8 +612,6 @@ fn advance_offworld_prepare(
                 kind,
                 preload: request.preload.as_ref(),
                 retain_on_failure: true,
-                suppressed_despawned,
-                suppressed_migrated,
                 inbound_spawns,
                 apply_live_origin: true,
                 authored_world_space: request.authored_world_space,
@@ -554,19 +661,20 @@ pub(super) fn template_cursor(
     )?)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn advance_inbound_templates(
     world: &mut World,
     scene_id: AssetId,
     self_asset: &SceneAsset,
-    options: SceneInstantiateOptions,
-    preload_source: Option<&RuntimeAssetSource>,
-    prefetches: &mut Prefetches,
-    prepare_slot: &mut Option<PendingPrepare>,
+    request: &mut PendingScene,
     budget: &mut StepBudgetTracker,
 ) -> Result<bool, SceneError> {
+    let options = request.options;
+    let preload_source = request.preload_source.as_ref();
+    let prefetches = &mut request.prefetches;
+    let prepare_slot = &mut request.prepare;
     let Some(PendingPrepare::LoadingInboundTemplates {
         inbound,
+        template_scenes,
         template_handles,
         template_pins,
         template_deps,
@@ -579,16 +687,25 @@ fn advance_inbound_templates(
         return Ok(true);
     };
 
-    let template_scenes: BTreeSet<AssetId> = inbound.iter().map(|r| r.template_scene).collect();
     let mut all_ready = true;
-    for &template_id in &template_scenes {
+    for &template_id in template_scenes.iter() {
         if template_id == scene_id {
             continue;
         }
         let root = AssetProductRef::primary(template_id);
-        template_pins
-            .entry(template_id)
-            .or_insert_with(|| world.resource::<AssetServer>().acquire_lease(root));
+        if template_deps.contains_key(&template_id)
+            && request
+                .versions
+                .get(&template_id)
+                .is_some_and(|version| version.complete)
+        {
+            continue;
+        }
+        if !template_deps.contains_key(&template_id) {
+            template_pins
+                .entry(template_id)
+                .or_insert_with(|| world.resource::<AssetServer>().acquire_lease(root));
+        }
         let requested_now = !template_handles.contains_key(&template_id);
         let handle = match template_handles.get(&template_id).copied() {
             Some(handle) => handle,
@@ -648,6 +765,10 @@ fn advance_inbound_templates(
         } else {
             deps.validate_ready(world)?;
         }
+        request.versions.insert(
+            template_id,
+            TemplateVersion::capture(world, handle, deps, loaded == total),
+        );
     }
 
     if !all_ready {
@@ -714,7 +835,15 @@ fn advance_inbound_templates(
                 template_asset.asset_dependencies().to_vec(),
             )
         };
+        let version = request
+            .versions
+            .get(&record.template_scene)
+            .cloned()
+            .ok_or(SceneError::PreloadStale {
+                scene_id: record.template_scene,
+            })?;
         inbound_spawns.push(PreparedInboundSpawn {
+            version,
             record: record.clone(),
             prepared: prepared_subtree,
             lease,
@@ -725,8 +854,6 @@ fn advance_inbound_templates(
     *prefetches = Default::default();
     let Some(PendingPrepare::LoadingInboundTemplates {
         prepared,
-        suppressed_despawned,
-        suppressed_migrated,
         inbound_spawns,
         ..
     }) = prepare_slot.take()
@@ -735,8 +862,6 @@ fn advance_inbound_templates(
     };
     *prepare_slot = Some(PendingPrepare::ReadyToPublish {
         prepared,
-        suppressed_despawned,
-        suppressed_migrated,
         inbound_spawns,
     });
     Ok(true)
@@ -813,8 +938,6 @@ pub(super) fn instantiate_pending(
             kind,
             preload: request.preload.as_ref(),
             retain_on_failure,
-            suppressed_despawned: 0,
-            suppressed_migrated: 0,
             inbound_spawns: Vec::new(),
             apply_live_origin: false,
             authored_world_space: request.authored_world_space,
@@ -854,7 +977,7 @@ fn fail(
     if let Some(region) = request.region {
         let key = SceneActivationKey::new(region, instance, request.generation);
         if let Some(mut gate) = world.get_resource_mut::<SceneActivationGate>() {
-            gate.cancel_publish(key);
+            gate.finish_visit(key, request.publish_attempt);
         }
         if still_present {
             emit_lifecycle(

@@ -41,7 +41,8 @@ pub struct ShapeHit3d {
     pub normal: Vec3,
 }
 
-/// A validated shape that can be reused across fixed-step collision queries.
+/// A validated convex probe that can be reused across fixed-step collision queries.
+/// Triangle meshes and heightfields are supported as scene targets only.
 #[derive(Clone, Debug)]
 pub struct PreparedShape3d {
     pub(crate) inner: PreparedShape3dInner,
@@ -49,6 +50,9 @@ pub struct PreparedShape3d {
 
 impl PreparedShape3d {
     pub fn new(shape: &Collider3d) -> Result<Self, PhysicsError3d> {
+        if shape.is_concave() {
+            return Err(PhysicsError3d::ConcaveQueryShape);
+        }
         Ok(Self {
             inner: PreparedShape3dInner::new(shape)?,
         })
@@ -448,7 +452,7 @@ mod rapier_query {
             let ray = validate_ray(origin, direction, max_distance)?;
             Ok(self.with_queries_matching(filter, include, |query| {
                 query
-                    .cast_ray(&ray, max_distance.next_up(), true)
+                    .cast_ray(&ray, max_distance.next_up().min(f32::MAX), true)
                     .is_some_and(|(_, distance)| distance <= max_distance)
             }))
         }
@@ -464,14 +468,19 @@ mod rapier_query {
             let ray = validate_ray(origin, direction, max_distance)?;
             Ok(self.with_queries_matching(filter, include, |query| {
                 let (_, nearest) = query
-                    .cast_ray_and_get_normal(&ray, max_distance.next_up(), true)
+                    .cast_ray_and_get_normal(&ray, max_distance.next_up().min(f32::MAX), true)
                     .filter(|(_, hit)| hit.time_of_impact <= max_distance)?;
                 query
-                    .intersect_ray(ray, nearest.time_of_impact.next_up(), true)
+                    .intersect_ray(ray, nearest.time_of_impact.next_up().min(f32::MAX), true)
                     .filter(|(_, _, hit)| hit.time_of_impact <= nearest.time_of_impact)
                     .filter_map(|(handle, _, hit)| self.ray_hit(&ray, handle, hit))
                     .min_by(nara_physics::HitRank::by(|h: &RayHit3d| {
-                        nara_physics::HitRank::query(h.distance, self.entity_order(h.entity))
+                        nara_physics::HitRank {
+                            distance: h.distance,
+                            quality: h.normal.dot(Vec3::Y),
+                            order: (self.entity_order(h.entity), h.entity),
+                            part: 0,
+                        }
                     }))
             }))
         }
@@ -486,13 +495,18 @@ mod rapier_query {
             let ray = validate_ray(origin, direction, max_distance)?;
             let mut hits: Vec<_> = self.with_queries(filter, |query| {
                 query
-                    .intersect_ray(ray, max_distance.next_up(), true)
+                    .intersect_ray(ray, max_distance.next_up().min(f32::MAX), true)
                     .filter(|(_, _, hit)| hit.time_of_impact <= max_distance)
                     .filter_map(|(handle, _, hit)| self.ray_hit(&ray, handle, hit))
                     .collect()
             });
             hits.sort_unstable_by(nara_physics::HitRank::by(|h: &RayHit3d| {
-                nara_physics::HitRank::query(h.distance, self.entity_order(h.entity))
+                nara_physics::HitRank {
+                    distance: h.distance,
+                    quality: h.normal.dot(Vec3::Y),
+                    order: (self.entity_order(h.entity), h.entity),
+                    part: 0,
+                }
             }));
             Ok(hits)
         }
@@ -523,7 +537,7 @@ mod rapier_query {
                     .filter_map(|(handle, _)| self.collider_entity(handle))
                     .collect()
             });
-            hits.sort_unstable_by_key(|&entity| self.entity_order(entity));
+            hits.sort_unstable_by_key(|&entity| (self.entity_order(entity), entity));
             Ok(hits)
         }
 
@@ -545,7 +559,7 @@ mod rapier_query {
                 })
             };
             let nearest = make_hit(handle, projection)?;
-            let margin = Vector::splat(nearest.distance.next_up());
+            let margin = Vector::splat(nearest.distance.next_up().min(f32::MAX));
             let candidates = query
                 .intersect_aabb_conservative(Aabb::new(origin - margin, origin + margin))
                 .filter(|(candidate, _)| *candidate != handle)
@@ -558,7 +572,7 @@ mod rapier_query {
                     )
                 });
             Some(nara_physics::nearest_hit(nearest, candidates, |h| {
-                nara_physics::HitRank::query(h.distance, self.entity_order(h.entity))
+                nara_physics::HitRank::query(h.distance, (self.entity_order(h.entity), h.entity))
             }))
         }
 
@@ -584,7 +598,7 @@ mod rapier_query {
             filter: PhysicsQueryFilter3d,
             include: impl Fn(Entity) -> bool,
         ) -> Result<Option<ShapeHit3d>, PhysicsError3d> {
-            let rapier = &shape.inner.rapier;
+            let rapier = &shape.inner.pair.rapier;
             let pose = validate_sweep(rapier, pose, displacement)?;
             Ok(self.with_queries_matching(filter, include, |query| {
                 self.nearest_shape_hit(query, rapier, &pose, native_vector(displacement))
@@ -625,7 +639,7 @@ mod rapier_query {
             let rank = |entity, hit: &ShapeCastHit| nara_physics::HitRank {
                 distance: hit.time_of_impact,
                 quality: hit.normal1.dot(up),
-                order: self.entity_order(entity),
+                order: (self.entity_order(entity), entity),
                 part: hit.subshape1,
             };
             let mut best = (handle, first);
@@ -685,9 +699,7 @@ mod rapier_query {
             filter: PhysicsQueryFilter3d,
             hits: &mut Vec<Entity>,
         ) -> Result<(), PhysicsError3d> {
-            if !min.is_finite() || !max.is_finite() || !min.cmple(max).all() {
-                return Err(PhysicsError3d::InvalidQueryBounds);
-            }
+            super::validate_aabb_bounds(min, max)?;
             let bounds = Aabb::new(native_vector(min), native_vector(max));
             hits.clear();
             self.with_queries(filter, |query| {
@@ -712,7 +724,7 @@ mod rapier_query {
             filter: PhysicsQueryFilter3d,
             hits: &mut Vec<Entity>,
         ) -> Result<(), PhysicsError3d> {
-            let rapier = &shape.inner.rapier;
+            let rapier = &shape.inner.pair.rapier;
             let pose = pose.native()?;
             validate_shape_pose(rapier, &pose)?;
             hits.clear();
@@ -723,7 +735,7 @@ mod rapier_query {
                         .filter_map(|(handle, _)| self.collider_entity(handle)),
                 );
             });
-            hits.sort_unstable_by_key(|&entity| self.entity_order(entity));
+            hits.sort_unstable_by_key(|&entity| (self.entity_order(entity), entity));
             Ok(())
         }
 
@@ -733,7 +745,7 @@ mod rapier_query {
             pose: PhysicsPose3d,
             filter: PhysicsQueryFilter3d,
         ) -> Result<bool, PhysicsError3d> {
-            let rapier = &shape.inner.rapier;
+            let rapier = &shape.inner.pair.rapier;
             let pose = pose.native()?;
             validate_shape_pose(rapier, &pose)?;
             Ok(self.with_queries(filter, |query| {
@@ -817,5 +829,17 @@ mod rapier_query {
         end.translation = native_vector(destination);
         validate_shape_pose(shape, &end)?;
         Ok(pose)
+    }
+}
+
+pub(crate) fn validate_aabb_bounds(min: Vec3, max: Vec3) -> Result<(), PhysicsError3d> {
+    if min.is_finite()
+        && max.is_finite()
+        && min.cmple(max).all()
+        && (max - min).length_squared().is_finite()
+    {
+        Ok(())
+    } else {
+        Err(PhysicsError3d::InvalidQueryBounds)
     }
 }

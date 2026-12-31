@@ -321,6 +321,10 @@ impl AssetLoader for NavMesh3dLoader {
 }
 
 #[cfg(feature = "2d")]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, nara_ecs::SystemSet)]
+struct SolveNavigation2d;
+
+#[cfg(feature = "2d")]
 #[derive(nara_ecs::Resource)]
 #[require(nara_app::FixedCheckpointRequirement("NavSteeringState2d"))]
 struct Nav2dRollbackGuard;
@@ -351,7 +355,7 @@ impl Plugin for Nav2dPlugin {
                     CoreStage::FixedUpdate,
                     query2d::refresh_bound_mesh
                         .after(origin2d::sync_navigation)
-                        .before(steering2d::update)
+                        .before(SolveNavigation2d)
                         .in_set(Nav2dUpdateSet),
                 )?;
         }
@@ -363,7 +367,7 @@ impl Plugin for Nav2dPlugin {
             CoreStage::FixedUpdate,
             grid2d::sync_tilemap_grids
                 .in_set(Nav2dUpdateSet)
-                .before(steering2d::update),
+                .before(SolveNavigation2d),
         )?;
         let steering = (
             ParamBuilder,
@@ -406,7 +410,10 @@ impl Plugin for Nav2dPlugin {
             )?
             .add_systems(
                 CoreStage::FixedUpdate,
-                (origin2d::sync_navigation, steering)
+                (
+                    origin2d::sync_navigation,
+                    steering.in_set(SolveNavigation2d),
+                )
                     .chain()
                     .in_set(Nav2dUpdateSet),
             )?;

@@ -113,6 +113,14 @@ impl BaryxWorld3d {
                 // Sphere), detach incompatible old shapes FIRST, then migrate native body type, and
                 // only commit wrapper `motion` after native migration succeeds.
                 if type_changed {
+                    // Baryx only accepts bullet edits on a dynamic body. Remove
+                    // the swept proxy before migrating away from that body type.
+                    if entry.ccd && !ccd_enabled {
+                        world
+                            .set_body_bullet(body_id, false)
+                            .map_err(|_| PhysicsError3d::InvalidPose)?;
+                        entry.ccd = false;
+                    }
                     if (replacement.is_some() || !has_collider)
                         && let Some(old) = entry.collider.take()
                     {
@@ -159,7 +167,7 @@ impl BaryxWorld3d {
                                 .map_err(|_| PhysicsError3d::InvalidPose)?;
                         }
                     }
-                    if entry.ccd != ccd_enabled && body_type == BodyType::Dynamic {
+                    if entry.ccd != ccd_enabled {
                         world
                             .set_body_bullet(body_id, ccd_enabled)
                             .map_err(|_| PhysicsError3d::InvalidPose)?;

@@ -12,6 +12,37 @@ use nara_reflect::{
 };
 use std::collections::{HashMap, HashSet};
 
+pub(in super::super) struct KeyedListDescriptor<'a> {
+    pub list: &'a ComponentValueShape,
+    pub item: &'a ComponentValueShape,
+    pub members: &'a [nara_reflect::ComponentShapeMember],
+    pub key: &'a nara_reflect::ComponentShapeMember,
+}
+impl<'a> KeyedListDescriptor<'a> {
+    pub fn new(mut list: &'a ComponentValueShape) -> Option<Self> {
+        while let ComponentValueShape::Optional { value } = list {
+            list = value;
+        }
+        let ComponentValueShape::KeyedList { item, key } = list else {
+            return None;
+        };
+        let ComponentValueShape::Record { members } = item.as_ref() else {
+            return None;
+        };
+        let key = members.iter().find(|m| m.id.as_ref() == Some(key))?;
+        Some(Self {
+            list,
+            item,
+            members,
+            key,
+        })
+    }
+    pub fn key_of(&self, val: &ComponentValue) -> Option<ComponentPropertyKey> {
+        val.get(&self.key.name)
+            .and_then(|v| ComponentPropertyKey::from_value(v.into()))
+    }
+}
+
 /// The base precedes both edits. A supplied result follows both edits in the same namespace.
 /// Without either snapshot only order-independent transformations are legal.
 pub fn compose_keyed_list_patches(
@@ -21,25 +52,17 @@ pub fn compose_keyed_list_patches(
     base: Option<&ComponentValue>,
     resulting_list: Option<&ComponentValue>,
 ) -> Result<KeyedListPatch, KeyedListPatchError> {
-    let mut unwrapped = list_shape;
-    while let ComponentValueShape::Optional { value } = unwrapped {
-        unwrapped = value;
-    }
-    let ComponentValueShape::KeyedList { item, key } = unwrapped else {
-        return Err(KeyedListPatchError::NotKeyedList);
-    };
-    let ComponentValueShape::Record { members } = item.as_ref() else {
-        return Err(KeyedListPatchError::NotKeyedList);
-    };
-    let key_member = members
-        .iter()
-        .find(|m| m.id.as_ref() == Some(key))
-        .ok_or(KeyedListPatchError::NotKeyedList)?;
-    let key_of = |val: &ComponentValue| {
-        val.get(&key_member.name)
-            .and_then(|v| ComponentPropertyKey::from_value(v.into()))
-    };
-
+    let descriptor =
+        KeyedListDescriptor::new(list_shape).ok_or(KeyedListPatchError::NotKeyedList)?;
+    let KeyedListDescriptor {
+        list: unwrapped,
+        members,
+        key: key_member,
+        item,
+    } = descriptor;
+    validate_structure(first, unwrapped)?;
+    validate_structure(second, unwrapped)?;
+    let key_of = |val: &ComponentValue| descriptor.key_of(val);
     let mut merged = first.clone();
 
     let sequential = base
@@ -326,14 +349,7 @@ pub fn compose_keyed_list_patches(
         }
     }
 
-    let ops = merged.op_count();
-    if ops > MAX_KEYED_LIST_PATCH_OPS {
-        return Err(KeyedListPatchError::OperationLimitExceeded {
-            ops,
-            limit: MAX_KEYED_LIST_PATCH_OPS,
-        });
-    }
-
+    validate_structure(&merged, unwrapped)?;
     if let (Some(base), Some(expected)) = (base, target) {
         let replay = merged.validate_and_apply(base, unwrapped)?;
         if !same_representation(&replay, expected) {
@@ -466,13 +482,11 @@ pub fn reconcile_keyed_list_patch(
             merged_patch: patch.clone(),
         }
     };
-    let ComponentValueShape::KeyedList { item, .. } = list_shape else {
+    let Some(descriptor) = KeyedListDescriptor::new(list_shape) else {
         return incompatible();
     };
-    let item_shape = item.as_ref();
-    let Some(key_member) = extract_key_member(list_shape) else {
-        return incompatible();
-    };
+    let item_shape = descriptor.item;
+    let key_member = descriptor.key.name.as_str();
     if validate_structure(patch, list_shape).is_err() {
         return incompatible();
     }
@@ -841,23 +855,6 @@ pub fn reconcile_keyed_list_patch(
     }
 }
 
-pub(in super::super) fn extract_key_member(list_shape: &ComponentValueShape) -> Option<&str> {
-    let mut unwrapped = list_shape;
-    while let ComponentValueShape::Optional { value } = unwrapped {
-        unwrapped = value;
-    }
-    let ComponentValueShape::KeyedList { item, key } = unwrapped else {
-        return None;
-    };
-    let ComponentValueShape::Record { members } = item.as_ref() else {
-        return None;
-    };
-    members
-        .iter()
-        .find(|m| m.id.as_ref() == Some(key))
-        .map(|m| m.name.as_str())
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(in super::super) fn emit_patch_conflicts_with_reason(
     entity: EntityUuid,
@@ -996,7 +993,8 @@ pub(super) fn validate_structure(
     shape: &ComponentValueShape,
 ) -> Result<(), KeyedListPatchError> {
     use KeyedListPatchError as Error;
-    let member = extract_key_member(shape).ok_or(Error::NotKeyedList)?;
+    let descriptor = KeyedListDescriptor::new(shape).ok_or(Error::NotKeyedList)?;
+    let member = descriptor.key.name.as_str();
     let ops = patch.op_count().max(patch.patch.len());
     if ops > MAX_KEYED_LIST_PATCH_OPS {
         return Err(Error::OperationLimitExceeded {
@@ -1025,10 +1023,12 @@ pub(super) fn validate_structure(
     };
     let mut inserted = HashSet::new();
     for ins in &patch.insert {
-        let key = ins
-            .value
-            .get(member)
-            .and_then(|v| ComponentPropertyKey::from_value(v.into()))
+        descriptor
+            .item
+            .validate_value(&ins.value)
+            .map_err(|e| Error::Validation(e.to_string()))?;
+        let key = descriptor
+            .key_of(&ins.value)
             .ok_or_else(|| Error::Validation(format!("missing key {member}")))?;
         check_anchor(&key, &ins.anchor)?;
         if !inserted.insert(key.clone()) {
@@ -1044,7 +1044,7 @@ pub(super) fn validate_structure(
     }
     for (key, fields) in &patch.patch {
         check_key(key)?;
-        for path in fields.keys() {
+        for (path, value) in fields {
             if path.is_empty() {
                 return Err(Error::EmptyPatchFieldPath { key: key.clone() });
             }
@@ -1055,6 +1055,15 @@ pub(super) fn validate_structure(
                     member: member.into(),
                 });
             }
+            match nested_shape(descriptor.item, path.segments()) {
+                Some(ValueShape::Declared(shape)) => shape
+                    .validate_value(value)
+                    .map_err(|e| Error::Validation(e.to_string()))?,
+                Some(ValueShape::Dynamic) => value
+                    .validate()
+                    .map_err(|e| Error::Validation(e.to_string()))?,
+                None => return Err(Error::Validation(format!("unknown item field {path}"))),
+            }
         }
     }
     Ok(())
@@ -1064,22 +1073,6 @@ const CONFLICT_PREVIEW_BYTES: usize = 4 * 1024 * 1024;
 
 // Conflict previews are optional. Charge nested allocations before cloning any value.
 fn preview(value: &ComponentValue, budget: &mut usize) -> Option<ComponentValue> {
-    fn charge(v: &ComponentValue, left: usize) -> Option<usize> {
-        let left = left.checked_sub(size_of::<ComponentValue>())?;
-        match v {
-            ComponentValue::String(s) => left.checked_sub(s.len()),
-            ComponentValue::Bytes(b) => left.checked_sub(b.len()),
-            ComponentValue::PackedU16(b) => left.checked_sub(size_of_val(b.as_slice())),
-            ComponentValue::PackedU32(b) => left.checked_sub(size_of_val(b.as_slice())),
-            ComponentValue::PackedI32(b) => left.checked_sub(size_of_val(b.as_slice())),
-            ComponentValue::PackedF32(b) => left.checked_sub(size_of_val(b.as_slice())),
-            ComponentValue::List(items) => items.iter().try_fold(left, |n, v| charge(v, n)),
-            ComponentValue::Map(m) => m.iter().try_fold(left, |n, (k, v)| {
-                charge(v, n.checked_sub(k.len() + size_of::<String>())?)
-            }),
-            _ => Some(left),
-        }
-    }
-    *budget = charge(value, *budget)?;
+    *budget = budget.checked_sub(value.retained_bytes())?;
     Some(value.clone())
 }

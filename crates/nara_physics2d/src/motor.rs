@@ -173,6 +173,10 @@ pub(super) fn drive_characters(
     mut warnings: Local<RejectionWarnings>,
     mut derived: Local<EntityHashMap<DerivedController>>,
 ) {
+    let seconds = time.delta().as_secs_f32();
+    if !crate::positive_finite(seconds) {
+        return;
+    }
     warnings.0.retain(|entity| entities.contains(*entity));
     derived.retain(|&entity, _| entities.contains(entity));
     physics.retain_posture_residuals(|entity| entities.contains(entity));
@@ -192,7 +196,7 @@ pub(super) fn drive_characters(
         }
         let before = *input.transform;
         let mut base = physics.motor_base(entity, &before);
-        let filter = crate::query::SweepFilter {
+        let filter = crate::query::QueryPolicy {
             owner: Some(entity),
             push: input.push.copied().filter(|p| p.push_dynamic_bodies),
             query: PhysicsQueryFilter2d {
@@ -200,43 +204,36 @@ pub(super) fn drive_characters(
                 ..input.motor.filter
             },
         };
-        let displacement = input.motor.velocity * time.delta().as_secs_f32();
+        let displacement = input.motor.velocity * seconds;
         let movement = if crate::simulation::reserves_pose_3d(input.body_3d) {
             Err(PhysicsError2d::ConflictingPoseWriters)
         } else if !before.xy().is_finite() || !before.rotation.is_finite() {
             Err(PhysicsError2d::InvalidPose)
         } else {
-            adjust_posture(
-                &mut input,
-                &mut physics,
-                entity,
-                &mut base,
-                time.delta().as_secs_f32(),
-                filter,
-            )
-            .and_then(|()| controller(&input, &mut derived, entity))
-            .and_then(|controller| match controller {
-                Sweep::Platformer(controller) => physics
-                    .sweep_platformer_with_pass(
-                        controller,
-                        base,
-                        displacement,
-                        time.delta(),
-                        filter,
-                        input.pass,
-                    )
-                    .map(CharacterMovement2d::Platformer),
-                Sweep::TopDown(controller) => physics
-                    .sweep_top_down_with_pass(
-                        controller,
-                        base,
-                        displacement,
-                        time.delta(),
-                        filter,
-                        input.pass,
-                    )
-                    .map(CharacterMovement2d::TopDown),
-            })
+            adjust_posture(&mut input, &mut physics, entity, &mut base, seconds, filter)
+                .and_then(|()| controller(&input, &mut derived, entity))
+                .and_then(|controller| match controller {
+                    Sweep::Platformer(controller) => physics
+                        .sweep_platformer_with_pass(
+                            controller,
+                            base,
+                            displacement,
+                            time.delta(),
+                            filter,
+                            input.pass,
+                        )
+                        .map(CharacterMovement2d::Platformer),
+                    Sweep::TopDown(controller) => physics
+                        .sweep_top_down_with_pass(
+                            controller,
+                            base,
+                            displacement,
+                            time.delta(),
+                            filter,
+                            input.pass,
+                        )
+                        .map(CharacterMovement2d::TopDown),
+                })
         };
         match movement {
             Ok(movement) => {
@@ -256,9 +253,7 @@ pub(super) fn drive_characters(
         }
         let result = CharacterState2d {
             movement: Some(movement),
-            velocity: movement.map_or(Vec2::ZERO, |movement| {
-                movement.translation() / time.delta().as_secs_f32()
-            }),
+            velocity: movement.map_or(Vec2::ZERO, |movement| movement.translation() / seconds),
         };
         if *input.result != result {
             *input.result = result;
@@ -318,7 +313,7 @@ fn adjust_posture(
     entity: Entity,
     base: &mut PhysicsPose2d,
     seconds: f32,
-    filter: crate::query::SweepFilter,
+    filter: crate::query::QueryPolicy,
 ) -> Result<(), PhysicsError2d> {
     let config = match motor_mode(input) {
         CharacterMotorMode2d::Platformer(config) => config,
@@ -345,20 +340,21 @@ fn adjust_posture(
         .ok_or(PhysicsError2d::MissingCharacterCollider)?;
     let origin = base.validate()?;
     let up = Vec2::from_angle(origin.rotation).perp();
-    let expected = (config.up / config.up.abs().max_element())
-        .try_normalize()
+    let expected = crate::character::normalized_direction(config.up)
         .ok_or(PhysicsError2d::InvalidCharacterUp)?;
     if (up - expected).length_squared() > 1.0e-8 {
         return Err(PhysicsError2d::InvalidCharacterPosture);
     }
-    let (half, radius) = match collider {
-        Collider2d::Box { half_extents } => (half_extents.y, 0.0),
+    let mut resized = collider.clone();
+    let (height, radius) = match &mut resized {
+        Collider2d::Box { half_extents } => (&mut half_extents.y, 0.0),
         Collider2d::CapsuleY {
             half_height,
             radius,
-        } => (*half_height, *radius),
+        } => (half_height, *radius),
         _ => return Err(PhysicsError2d::InvalidCharacterPosture),
     };
+    let half = *height;
     let step = posture
         .adjustment(half, radius, seconds)
         .ok_or(PhysicsError2d::InvalidCharacterPosture)?;
@@ -377,12 +373,7 @@ fn adjust_posture(
         posture.commit_adjustment(step, false);
         return Ok(());
     }
-    let mut resized = collider.clone();
-    match &mut resized {
-        Collider2d::Box { half_extents } => half_extents.y = next_half,
-        Collider2d::CapsuleY { half_height, .. } => *half_height = next_half,
-        _ => unreachable!(),
-    }
+    *height = next_half;
     // Accumulate only the sub-ULP part of each resize. Ordinary movement and
     // platform carry remain authoritative in the published transform.
     let mut residual = physics.posture_residual(entity);

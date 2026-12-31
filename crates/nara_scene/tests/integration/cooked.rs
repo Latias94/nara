@@ -972,13 +972,34 @@ fn orientation_planes_and_collider_variants_round_trip_through_ron_and_cook() {
     assert_eq!(grid.orientation(4), (true, false, 3));
     plane.set(5, true, false, 0);
     assert!(plane.validate_for(&map).is_err());
+    assert!(
+        parsed.entities[0]
+            .set(&ColliderGeometrySource {
+                shape: ColliderShapeSource::Segment {
+                    a: Vec2::X,
+                    b: Vec2::X,
+                },
+            })
+            .is_err()
+    );
     parsed.entities[0]
-        .set(&ColliderGeometrySource {
-            shape: ColliderShapeSource::Segment {
-                a: Vec2::X,
-                b: Vec2::X,
-            },
-        })
+        .components
+        .get_mut(&nara_reflect::ComponentTypeId::new(
+            ColliderGeometrySource::COMPONENT_ID,
+        ))
+        .unwrap()
+        .value_mut()
+        .unwrap()
+        .set_path(
+            &"shape".parse().unwrap(),
+            nara_reflect::ComponentValue::map([(
+                "Segment",
+                nara_reflect::ComponentValue::map([
+                    ("a", nara_reflect::SchemaValue::encode(&Vec2::X).unwrap()),
+                    ("b", nara_reflect::SchemaValue::encode(&Vec2::X).unwrap()),
+                ]),
+            )]),
+        )
         .unwrap();
     assert!(cook_flattened_scene(&parsed, &catalog()).is_err());
 }

@@ -19,6 +19,8 @@ pub const CELLS: usize = COLUMNS * ROWS * SLICES;
 const HEADER_WORDS: usize = CELLS + 1;
 const ROUNDING_SLACK: f64 = 2.0e-6;
 
+const _: () = assert!(size_of::<ClusterView>() == 48);
+
 /// Uniform layout consumed by the stock `Cluster` shader helpers.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -71,8 +73,8 @@ impl ClusterGrid {
                 pixels: [
                     viewport.physical_x as f32,
                     viewport.physical_y as f32,
-                    COLUMNS as f32 / viewport.physical_width as f32,
-                    ROWS as f32 / viewport.physical_height as f32,
+                    COLUMNS as f32 / viewport.physical_width.max(1) as f32,
+                    ROWS as f32 / viewport.physical_height.max(1) as f32,
                 ],
                 near: camera.near_center.extend(unit).to_array(),
                 depth: camera.depth_axis.extend(scale).to_array(),
@@ -86,6 +88,9 @@ impl ClusterGrid {
 
     /// Finds the cells overlapped by a world-space bounding sphere.
     pub fn sphere(&self, center: Vec3, radius: f32) -> Option<ClusterSpan> {
+        if !center.is_finite() || !radius.is_finite() || radius < 0.0 {
+            return None;
+        }
         let center = center.as_dvec3();
         let radius = f64::from(radius);
         let near_center = self.camera.near_center.as_dvec3();
@@ -126,7 +131,7 @@ impl ClusterGrid {
             .enumerate()
             .filter_map(move |(index, (center, radius))| {
                 let span = self.sphere(center, radius)?;
-                Some(((offset + index) as u32, span))
+                Some((u32::try_from(offset.checked_add(index)?).ok()?, span))
             })
     }
 

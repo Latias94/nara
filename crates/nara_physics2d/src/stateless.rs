@@ -83,3 +83,23 @@ pub enum CollisionError {
     #[error(transparent)]
     Physics(#[from] PhysicsError2d),
 }
+
+/// Both solvers must provide finite witnesses and a usable separating direction.
+pub(crate) fn checked_contact(
+    id: StaticColliderId,
+    point: nara_core::Vec2,
+    query_point: nara_core::Vec2,
+    normal: nara_core::Vec2,
+    clearance: f32,
+) -> Option<StaticShapeContact<nara_core::Vec2>> {
+    if !point.is_finite() || !query_point.is_finite() || !clearance.is_finite() {
+        return None;
+    }
+    Some(StaticShapeContact::new(
+        id,
+        point,
+        query_point,
+        normal.try_normalize()?,
+        clearance,
+    ))
+}

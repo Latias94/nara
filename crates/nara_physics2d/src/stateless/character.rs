@@ -76,7 +76,10 @@ impl StatelessTopDownCharacter {
             return Err(CollisionError::InvalidPose);
         }
         let seconds = delta.as_secs_f32();
-        if !desired.is_finite() || !seconds.is_finite() {
+        if !nara_physics::has_finite_squared_length(desired.to_array())
+            || !(pose.translation + desired).is_finite()
+            || !seconds.is_finite()
+        {
             return Err(CollisionError::InvalidMovement);
         }
         scene.move_top_down_character(self, pose, desired, delta)

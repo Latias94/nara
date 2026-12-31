@@ -265,6 +265,7 @@ pub enum StreamingVolumeShape3d {
     derive(nara_reflect::Schema),
     schema(
         id = "nara.StreamingVolume3d",
+        validate = Self::validate,
         version = 1,
         group = "Large World",
         default,
@@ -278,6 +279,27 @@ pub struct StreamingVolume3d {
     pub exit_margin: f32,
     #[cfg_attr(feature = "schema", schema(asset_demand = deferred))]
     pub scenes: Vec<AssetId>,
+}
+
+#[cfg(feature = "schema")]
+impl StreamingVolume3d {
+    fn validate(&self) -> Result<(), nara_reflect::ComponentCodecError> {
+        if !self.exit_margin.is_finite()
+            || self.exit_margin < 0.0
+            || match self.shape {
+                StreamingVolumeShape3d::Sphere { radius } => !radius.is_finite() || radius < 0.0,
+                StreamingVolumeShape3d::Box { bounds } => {
+                    Aabb3d::new(bounds.min(), bounds.max()).is_none()
+                }
+            }
+        {
+            return Err(nara_reflect::ComponentCodecError::invalid_field(
+                "shape",
+                "a finite volume and non-negative radius and exit margin",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Default for StreamingVolume3d {

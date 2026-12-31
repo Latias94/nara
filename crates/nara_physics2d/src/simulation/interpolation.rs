@@ -2,11 +2,11 @@ use std::f32::consts::{PI, TAU};
 
 use nara_app::{FixedTime, RenderTime};
 use nara_core::Quat;
-use nara_ecs::{Has, Mut, Query, Res, ResMut, World};
+use nara_ecs::{DetectChanges, DetectChangesMut, Entity, Has, Mut, Query, Res, ResMut, World};
 use nara_physics::{PhysicsInterpolation, PhysicsInterpolationSettings};
 use nara_scene::spatial::Transform;
 
-use super::{MotorTarget, PhysicsWorld2d, WorldInner2d};
+use super::{MotorTarget, PhysicsWorld2d, TransformWrite, WorldInner2d};
 use crate::{PhysicsPose2d, Teleport2d};
 
 #[derive(Clone)]
@@ -84,15 +84,142 @@ pub(crate) fn same_planar_pose(left: &Transform, right: &Transform) -> bool {
     left.xy() == right.xy() && same_rotation(left.rotation, right.rotation)
 }
 
+pub(crate) struct BodyPoseMut<'a> {
+    pub(crate) local_target: &'a mut PhysicsPose2d,
+    pub(crate) parent_axes: &'a mut Option<nara_core::Affine2>,
+    pub(crate) pose: &'a mut PreviousPhysicsPose2d,
+    pub(crate) accepted: &'a mut Transform,
+    pub(crate) written: &'a mut Option<TransformWrite>,
+}
+pub(crate) trait InterpolatedBody {
+    fn interpolation(&mut self) -> BodyPoseMut<'_>;
+}
+pub(crate) struct InterpolationSet<'a, T> {
+    pub(crate) bodies: &'a mut nara_ecs::bevy_ecs::entity::EntityHashMap<T>,
+    pub(crate) visual: &'a mut Vec<Entity>,
+    pub(crate) moving: &'a [Entity],
+}
+#[cfg(feature = "rapier")]
+impl InterpolatedBody for crate::backend::rapier::BodyEntry {
+    fn interpolation(&mut self) -> BodyPoseMut<'_> {
+        BodyPoseMut {
+            local_target: &mut self.local_target,
+            parent_axes: &mut self.parent_axes,
+            pose: &mut self.pose,
+            accepted: &mut self.accepted,
+            written: &mut self.written,
+        }
+    }
+}
+#[cfg(feature = "rapier")]
+impl crate::backend::rapier::RapierWorld2d {
+    fn interpolation(&mut self) -> InterpolationSet<'_, crate::backend::rapier::BodyEntry> {
+        InterpolationSet {
+            bodies: &mut self.bodies,
+            visual: &mut self.visual_bodies,
+            moving: &self.moving_bodies,
+        }
+    }
+}
+impl<T: InterpolatedBody> InterpolationSet<'_, T> {
+    fn restore(&mut self, world: &mut World) {
+        if self.visual.is_empty() {
+            return;
+        }
+        for entity in self.visual.drain(..) {
+            let Some(entry) = self.bodies.get_mut(&entity) else {
+                continue;
+            };
+            let entry = entry.interpolation();
+            let (Some(visual), Ok(mut actor)) =
+                (entry.pose.visual.take(), world.get_entity_mut(entity))
+            else {
+                continue;
+            };
+            if actor.contains::<Teleport2d>() {
+                continue;
+            }
+            let Some(mut transform) = actor.get_mut::<Transform>() else {
+                continue;
+            };
+            let mut restored = *transform;
+            if restored.translation.x == visual.translation.x {
+                restored.translation.x = entry.accepted.translation.x;
+            }
+            if restored.translation.y == visual.translation.y {
+                restored.translation.y = entry.accepted.translation.y;
+            }
+            if same_rotation(restored.rotation, visual.rotation) {
+                restored.rotation = entry.accepted.rotation;
+            }
+            let wrote = transform.set_if_neq(restored);
+            if same_planar_pose(&restored, entry.accepted) {
+                *entry.accepted = restored;
+                if wrote {
+                    *entry.written = Some(TransformWrite {
+                        snapshot: restored,
+                        tick: transform.last_changed(),
+                    });
+                }
+            }
+        }
+    }
+
+    fn interpolate(
+        &mut self,
+        time: &RenderTime,
+        fixed: &FixedTime,
+        settings: &PhysicsInterpolationSettings,
+        transforms: &mut Query<(
+            &mut Transform,
+            Option<&PhysicsInterpolation>,
+            nara_ecs::Has<Teleport2d>,
+        )>,
+    ) {
+        self.visual.clear();
+        for &entity in self.moving {
+            let Some(entry) = self.bodies.get_mut(&entity) else {
+                continue;
+            };
+            let entry = entry.interpolation();
+            if let Ok((mut transform, mode, teleported)) = transforms.get_mut(entity) {
+                let last = entry.pose.visual.unwrap_or(*entry.accepted);
+                if teleported {
+                    entry.pose.visual = None;
+                } else if same_planar_pose(&transform, &last) {
+                    let mode = mode.copied().unwrap_or(settings.default_mode);
+                    let visual = entry
+                        .pose
+                        .sample(mode, time.interpolation_alpha(), fixed.tick());
+                    let mut snapshot = *transform;
+                    visual.write_transform(&mut snapshot);
+                    if visual.rotation == entry.pose.current.rotation {
+                        snapshot.rotation = entry.accepted.rotation;
+                    }
+                    if visual.translation == entry.pose.current.translation {
+                        snapshot.set_xy(entry.accepted.xy());
+                    }
+                    transform.set_if_neq(snapshot);
+                    entry.pose.visual =
+                        (!same_planar_pose(&snapshot, entry.accepted)).then_some(snapshot);
+                }
+            }
+            if entry.pose.visual.is_some() {
+                self.visual.push(entity);
+            }
+        }
+    }
+}
+
 /// Hand fixed-step gameplay the authoritative local transform. Preserve user writes made
 /// since the last render frame, including geometric Z and all scale axes.
 pub(crate) fn restore_physics_transforms(world: &mut World) {
     world.resource_scope(
         |world, mut physics: Mut<PhysicsWorld2d>| match &mut physics.inner {
             #[cfg(feature = "rapier")]
-            WorldInner2d::Rapier(inner) => inner.restore_physics_transforms(world),
+            WorldInner2d::Rapier(inner) => inner.interpolation().restore(world),
             #[cfg(feature = "baryx")]
-            WorldInner2d::Baryx(inner) => inner.restore_physics_transforms(world),
+            WorldInner2d::Baryx(inner) => inner.interpolation().restore(world),
         },
     );
 }
@@ -111,11 +238,15 @@ pub(crate) fn interpolate_physics_transforms(
     match &mut physics.inner {
         #[cfg(feature = "rapier")]
         WorldInner2d::Rapier(inner) => {
-            inner.interpolate_physics_transforms(&time, &fixed, &settings, &mut transforms);
+            inner
+                .interpolation()
+                .interpolate(&time, &fixed, &settings, &mut transforms);
         }
         #[cfg(feature = "baryx")]
         WorldInner2d::Baryx(inner) => {
-            inner.interpolate_physics_transforms(&time, &fixed, &settings, &mut transforms);
+            inner
+                .interpolation()
+                .interpolate(&time, &fixed, &settings, &mut transforms);
         }
     }
 }

@@ -87,11 +87,9 @@ impl SceneAsset {
         bytes: Arc<[u8]>,
         inspect: impl FnOnce(&CookedScene<'_>) -> Result<(), E>,
     ) -> Result<Self, E> {
-        let cooked = CookedScene::parse(&bytes)?;
-        inspect(&cooked)?;
         Ok(Self {
             product: None,
-            layout: Arc::new(crate::cooked::SceneLayout::new(Arc::clone(&bytes), cooked)?),
+            layout: Arc::new(crate::cooked::SceneLayout::parse(bytes, inspect)?),
         })
     }
 
@@ -118,7 +116,7 @@ pub struct SceneAssetLoader {
     dependency_kinds: SharedDependencyKinds,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct SceneCodecs {
     native: Option<Arc<CookedRegistry>>,
     #[cfg(feature = "cook")]
@@ -516,18 +514,13 @@ fn register_native<'a>(
         .get_resource::<SceneRegistry>()
         .ok_or(SceneError::MissingPlugin)?;
     let shared = Arc::clone(&registry.loader.codecs);
-    let mut guard = shared
-        .write()
-        .map_err(|_| SceneAssetError::SchemaUnavailable)?;
-    let codecs = &mut *guard;
-    let native = codecs
-        .native
-        .as_mut()
-        .ok_or(SceneAssetError::SchemaUnavailable)?;
-    if native.contains_registration(descriptor) {
-        return Ok(app);
-    }
-    let registration = native.prepare_registration(descriptor)?;
+    let current = registry.loader.native_registry()?;
+    let registration = if current.contains_registration(descriptor) {
+        None
+    } else {
+        Some(current.prepare_registration(descriptor)?)
+    };
+    drop(current);
     let matching_schema = nara_reflect::component_registry(app.world())
         .and_then(|catalog| catalog.get(descriptor.component))
         .is_some_and(|registered| {
@@ -538,28 +531,53 @@ fn register_native<'a>(
         register(app)?;
     }
     let world = app.world_mut()?;
+    // A registration callback may itself register another component. Build from its
+    // latest published snapshot and leave the write lock free of external work.
+    let mut next = shared
+        .read()
+        .map_err(|_| SceneAssetError::SchemaUnavailable)?
+        .clone();
+    let native = next
+        .native
+        .as_mut()
+        .ok_or(SceneAssetError::SchemaUnavailable)?;
+    let mut changed = false;
+    if let Some(registration) = registration
+        && !native.contains_registration(descriptor)
+    {
+        Arc::make_mut(native).insert_registration(registration)?;
+        changed = true;
+    }
     #[cfg(feature = "cook")]
     {
         let registered = nara_reflect::component_registry(world)
             .ok_or(nara_reflect::SchemaRegistrationError::MissingRegistry)?;
-        let published = codecs.authoring.components().len();
-        if registered.components().len() == published + 1
-            && codecs.authoring.get(descriptor.component).is_none()
-        {
-            Arc::make_mut(&mut codecs.authoring)
-                .extend_from_catalog(registered, [descriptor.component]);
-        } else if registered.components().len() > published {
-            // Include schemas registered independently since the last publication.
-            Arc::make_mut(&mut codecs.authoring).extend_from_catalog(
-                registered,
-                registered
-                    .components()
-                    .iter()
-                    .map(|schema| schema.id().as_str()),
-            );
+        if registered.fingerprint() != next.authoring.fingerprint() {
+            next.authoring = Arc::new(registered.clone());
+            changed = true;
         }
     }
-    Arc::make_mut(native).insert_registration(registration);
+    if !changed {
+        return Ok(app);
+    }
+    fn swap_snapshot<T>(current: &mut Arc<T>, next: &mut Arc<T>) {
+        if let (Some(current), Some(next)) = (Arc::get_mut(current), Arc::get_mut(next)) {
+            std::mem::swap(current, next);
+        } else {
+            std::mem::swap(current, next);
+        }
+    }
+    {
+        let mut guard = shared
+            .write()
+            .map_err(|_| SceneAssetError::SchemaUnavailable)?;
+        if let (Some(current), Some(new)) = (&mut guard.native, &mut next.native) {
+            swap_snapshot(current, new);
+        }
+        #[cfg(feature = "cook")]
+        swap_snapshot(&mut guard.authoring, &mut next.authoring);
+    }
+    drop(next);
     world.resource_mut::<SceneRegistry>().set_changed();
     Ok(app)
 }
@@ -699,6 +717,27 @@ mod tests {
     #[derive(Component, Schema)]
     #[schema(id = "test.SceneConflict", version = 2)]
     struct Conflicting;
+
+    #[test]
+    fn registration_callbacks_can_read_and_extend_the_registry() {
+        let mut app = App::new();
+        app.add_plugins((ComponentRegistryPlugin, AssetPlugin, ScenePlugin))
+            .unwrap();
+        register_native(&mut app, &ComponentRegistration::of::<First>(), |app| {
+            let registry = app.world().resource::<SceneRegistry>();
+            assert!(registry.loader.codecs.try_write().is_ok());
+            app.register_scene_component::<Second>().unwrap();
+            app.register_schema::<First>()
+        })
+        .unwrap();
+        let snapshot = app
+            .world()
+            .resource::<SceneRegistry>()
+            .native_registry()
+            .unwrap();
+        assert!(snapshot.contains::<First>());
+        assert!(snapshot.contains::<Second>());
+    }
 
     #[test]
     fn scene_registry_changes_only_when_a_new_codec_is_published() {

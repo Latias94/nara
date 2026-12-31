@@ -1,7 +1,10 @@
 use super::*;
 
 pub(super) fn one_way_world_outward(body_tf: Transform2, ow: OneWayCollider2d) -> Vec2 {
-    from_bx_vec2(body_tf.q.rotate(to_bx_vec2(ow.normal.normalize_or_zero()))).normalize_or_zero()
+    let Ok(surface) = ow.surface() else {
+        return Vec2::ZERO;
+    };
+    from_bx_vec2(body_tf.q.rotate(to_bx_vec2(surface.normal))).normalize_or_zero()
 }
 
 // Owner, body transform, shape transform, geometry, platform policy.
@@ -17,8 +20,38 @@ pub(super) type OneWayShape = (
 pub(super) struct BaryxOneWayHooks {
     pub(super) shapes: HashMap<ShapeId, OneWayShape>,
     pub(super) body_vels: HashMap<BodyId, (Vec2, f32, Vec2)>,
-    pub(super) explicit_ignored: BTreeSet<(Entity, Entity)>,
+    pub(super) ignored: DropThroughPolicy,
     pub(super) inv_ppm: f32,
+}
+
+/// Solver callbacks cannot borrow ECS queries. Store timed requests once per mover.
+#[derive(Default)]
+pub(super) struct DropThroughPolicy {
+    timed: EntityHashSet,
+    pairs: BTreeSet<(Entity, Entity)>,
+}
+
+impl DropThroughPolicy {
+    pub(super) fn reset(&mut self, passages: &BTreeSet<(Entity, Entity)>) {
+        self.timed.clear();
+        self.pairs.clone_from(passages);
+    }
+
+    pub(super) fn register(&mut self, mover: Entity, pass: &OneWayPassThrough2d) {
+        if pass.remaining_seconds.is_finite() && pass.remaining_seconds > 0.0 {
+            self.timed.insert(mover);
+        } else {
+            self.pairs.extend(
+                pass.ignored_platforms
+                    .iter()
+                    .map(|&platform| (mover, platform)),
+            );
+        }
+    }
+
+    pub(super) fn ignores(&self, mover: Entity, platform: Entity) -> bool {
+        self.timed.contains(&mover) || self.pairs.contains(&(mover, platform))
+    }
 }
 
 impl BaryxOneWayHooks {
@@ -47,7 +80,7 @@ impl BaryxOneWayHooks {
             latch,
             allow_latch,
             self.inv_ppm,
-            &self.explicit_ignored,
+            |a, b| self.ignored.ignores(a, b),
             |body, point| self.velocity_at(body, point),
         ) {
             out.enabled = false;
@@ -60,7 +93,7 @@ impl BaryxOneWayHooks {
         latch: &mut u64,
         allow_latch: bool,
         inv_ppm: f32,
-        ignored: &BTreeSet<(Entity, Entity)>,
+        ignored: impl Fn(Entity, Entity) -> bool,
         velocity_at: impl Fn(BodyId, Vec2) -> Vec2,
     ) -> bool {
         let mut suppress = false;
@@ -73,7 +106,7 @@ impl BaryxOneWayHooks {
             };
             let plat_ent = plat_info.0;
             let mov_ent = mov_info.0;
-            if ignored.contains(&(mov_ent, plat_ent)) || *latch == 2 {
+            if ignored(mov_ent, plat_ent) || *latch == 2 {
                 if allow_latch {
                     *latch = 2;
                 }
@@ -191,6 +224,65 @@ pub(super) struct BaryxCharPassage {
     pub(super) natural: BTreeSet<usize>,
 }
 
+// Interpolate both body pivots. A fixture's local offset rotates about the pivot,
+// including when a platform turns without changing its world position.
+#[derive(Clone, Copy)]
+struct RelativeSweep {
+    start: Transform2,
+    end: Transform2,
+}
+
+impl RelativeSweep {
+    fn crossed(self, shape: &ShapeDesc2d, platform: Self, target: &ShapeDesc2d) -> bool {
+        let (query, _) = castable_shape_2d(&shape.shape);
+        let relative = (self.end.p - self.start.p) - (platform.end.p - platform.start.p);
+        let offset = baryx_2d::DVec2::new(
+            f64::from(platform.start.p.x) - f64::from(self.start.p.x),
+            f64::from(platform.start.p.y) - f64::from(self.start.p.y),
+        );
+        // Baryx takes arms expressed in each fixture's frame, not in body axes.
+        let local = shape.local_transform;
+        let other = target.local_transform;
+        baryx_2d::geom::cast_relative_2d(
+            &query,
+            Transform2 {
+                p: self.start.p,
+                q: self.start.q * local.q,
+            },
+            local.q.inv_rotate(local.p),
+            relative,
+            shortest_angle_diff(self.start.q, self.end.q),
+            &target.shape,
+            offset,
+            platform.start.q * other.q,
+            other.q.inv_rotate(other.p),
+            shortest_angle_diff(platform.start.q, platform.end.q),
+            1.0,
+            64,
+        )
+        .is_some_and(|hit| {
+            matches!(
+                hit.status,
+                ShapeCastStatus2d::Hit | ShapeCastStatus2d::InitialOverlap
+            ) && hit.fraction < 1.0
+                && collide_shapes_2d(
+                    &query,
+                    compose_tf2(self.end, local),
+                    &target.shape,
+                    compose_tf2(platform.end, other),
+                    1.0e-3,
+                )
+                .points()
+                .is_empty()
+        })
+    }
+}
+
+struct PassageBody<'a> {
+    pose: Transform2,
+    parts: &'a [super::sync::BaryxMountedShape],
+}
+
 impl BaryxWorld2d {
     pub(super) fn retire_one_way_platform_state(
         solver_passages: &mut BTreeSet<(Entity, Entity)>,
@@ -198,16 +290,12 @@ impl BaryxWorld2d {
         one_way_exits: &mut BTreeSet<(Entity, Entity)>,
         platform: Entity,
     ) {
-        let mut solver_ended = Vec::new();
-        solver_passages.retain(|&(owner, plat)| {
-            if plat == platform {
-                solver_ended.push((owner, plat));
-                false
-            } else {
-                true
+        solver_passages.retain(|&pair| {
+            if pair.1 == platform {
+                one_way_exits.insert(pair);
             }
+            pair.1 != platform
         });
-        one_way_exits.extend(solver_ended);
         for (&owner, platforms) in one_way_passages.iter_mut() {
             if let Some(p) = platforms.remove(&platform)
                 && p.explicit
@@ -227,44 +315,56 @@ impl BaryxWorld2d {
         );
     }
 
-    pub(super) fn entities_overlap_2d(&self, a: Entity, b: Entity) -> bool {
-        let (Some(ea), Some(eb)) = (self.state.bodies.get(&a), self.state.bodies.get(&b)) else {
-            return false;
-        };
-        if ea.parked || eb.parked {
-            return false;
+    fn solver_passage_pair(&self, body: Entity, platform: Entity) -> Option<[PassageBody<'_>; 2]> {
+        let mover = self.state.bodies.get(&body)?;
+        let target = self.state.bodies.get(&platform)?;
+        let a = mover.collider.as_ref()?;
+        let b = target.collider.as_ref()?;
+        if mover.parked
+            || target.parked
+            || a.sensor
+            || b.sensor
+            || b.one_way.is_none()
+            || !a.groups.interacts_with(b.groups)
+        {
+            return None;
         }
-        let (Some(ca), Some(cb)) = (ea.collider.as_ref(), eb.collider.as_ref()) else {
+        let world = self.storage.world();
+        Some([
+            PassageBody {
+                pose: world.body_transform(mover.body_id)?,
+                parts: &a.shapes,
+            },
+            PassageBody {
+                pose: world.body_transform(target.body_id)?,
+                parts: &b.shapes,
+            },
+        ])
+    }
+
+    pub(super) fn entities_overlap_2d(&self, body: Entity, platform: Entity) -> bool {
+        let Some([a, b]) = self.solver_passage_pair(body, platform) else {
             return false;
         };
-        let Some(tf_a) = self.storage.world().body_transform(ea.body_id) else {
-            return false;
-        };
-        let qf = QueryFilter2d {
-            sensor_mode: SensorMode::Include,
-            ..QueryFilter2d::ALL
-        };
-        let mut hits = Vec::new();
-        for mounted_a in &ca.shapes {
-            let Some(desc_a) = self.storage.world().shape(mounted_a.id) else {
-                continue;
+        let world = self.storage.world();
+        a.parts.iter().any(|part| {
+            let Some(query) = world.shape(part.id) else {
+                return false;
             };
-            hits.clear();
-            let world_a = compose_tf2(tf_a, desc_a.local_transform);
-            let (query_shape, _) = castable_shape_2d(&desc_a.shape);
-            if self
-                .storage
-                .world()
-                .overlap_shape(&query_shape, world_a, qf, &mut hits)
-                .is_ok()
-                && hits
-                    .iter()
-                    .any(|sid| cb.shapes.iter().any(|m| m.id == *sid))
-            {
-                return true;
-            }
-        }
-        false
+            let (base, _) = castable_shape_2d(&query.shape);
+            let pose = compose_tf2(a.pose, query.local_transform);
+            b.parts.iter().any(|part| {
+                world.shape(part.id).is_some_and(|fixture| {
+                    baryx_2d::geom::overlap_shape_2d(
+                        &base,
+                        pose,
+                        &fixture.shape,
+                        compose_tf2(b.pose, fixture.local_transform),
+                        SimdMode::Auto,
+                    )
+                })
+            })
+        })
     }
 
     pub(super) fn entity_crossed_platform_2d(
@@ -273,141 +373,108 @@ impl BaryxWorld2d {
         platform: Entity,
         pre_tf: Transform2,
     ) -> bool {
-        let (Some(eb), Some(ep)) = (
-            self.state.bodies.get(&body),
-            self.state.bodies.get(&platform),
-        ) else {
+        let Some([cb, cp]) = self.solver_passage_pair(body, platform) else {
             return false;
         };
-        if eb.parked || ep.parked {
-            return false;
-        }
-        let Some(cb) = eb.collider.as_ref() else {
-            return false;
+        let world = self.storage.world();
+        let motion = RelativeSweep {
+            start: pre_tf,
+            end: cb.pose,
         };
-        let Some(post_tf) = self.storage.world().body_transform(eb.body_id) else {
-            return false;
-        };
-        let delta = post_tf.p - pre_tf.p;
-        if delta.x * delta.x + delta.y * delta.y <= 0.0 {
-            return false;
-        }
-        let qf = QueryFilter2d {
-            sensor_mode: SensorMode::Exclude,
-            ..QueryFilter2d::ALL
-        };
-        for mounted in &cb.shapes {
-            let Some(desc) = self.storage.world().shape(mounted.id) else {
-                continue;
+        cp.parts.iter().any(|mounted| {
+            // These are the exact poses seen by the pre-solve hooks before integration.
+            let Some(&(_, start, ..)) = self.scratch.hooks.shapes.get(&mounted.id) else {
+                return false;
             };
-            let (cast_shape, _) = castable_shape_2d(&desc.shape);
-            let start = compose_tf2(pre_tf, desc.local_transform);
-            if let Ok(Some(hit)) =
-                self.storage
-                    .world()
-                    .cast_shape_with_collector(&cast_shape, start, delta, qf, |h| {
-                        h.body == ep.body_id
-                            && matches!(
-                                h.status,
-                                ShapeCastStatus2d::Hit | ShapeCastStatus2d::InitialOverlap
-                            )
-                    })
-                && hit.fraction < 1.0 - 1.0e-3
-            {
-                // Verify we are actually past the platform and not merely arriving tangent at t≈1.
-                let end = compose_tf2(post_tf, desc.local_transform);
-                let mut end_contacts = Vec::new();
-                let still_touching = self
-                    .storage
-                    .world()
-                    .collide_shape(&cast_shape, end, 1.0e-3, qf, &mut end_contacts)
-                    .is_ok()
-                    && end_contacts.iter().any(|c| c.body == ep.body_id);
-                if !still_touching {
-                    return true;
-                }
-            }
-        }
-        false
+            let Some(target) = world.shape(mounted.id) else {
+                return false;
+            };
+            let platform = RelativeSweep {
+                start,
+                end: cp.pose,
+            };
+            cb.parts.iter().any(|body_part| {
+                world
+                    .shape(body_part.id)
+                    .is_some_and(|shape| motion.crossed(&shape, platform, &target))
+            })
+        })
     }
 
     // ---- Character Controllers (Top-Down & Platformer) ----
 
+    #[cfg(test)]
+    pub(crate) fn has_character_passage(&self, entity: Entity) -> bool {
+        self.state.one_way_passages.contains_key(&entity)
+    }
+
     pub(super) fn is_one_way_entity(&self, entity: Entity) -> bool {
-        self.state
-            .bodies
-            .get(&entity)
-            .and_then(|e| e.collider.as_ref())
-            .is_some_and(|c| c.one_way.is_some())
+        self.state.one_way_platforms.contains(&entity)
     }
 
     pub(super) fn has_one_way_surfaces(&self) -> bool {
-        self.state
-            .bodies
-            .values()
-            .any(|e| !e.parked && e.collider.as_ref().is_some_and(|c| c.one_way.is_some()))
+        !self.state.one_way_platforms.is_empty()
     }
 
-    pub(super) fn shape_overlaps_body_2d(
+    // Direct checks bypass the BVH, so apply the caller's complete filter before
+    // testing a named platform (including an overlap at the start of a drop).
+    fn shape_overlaps_body_2d(
         &self,
         shape: &BaryxShape2d,
         tf: Transform2,
-        target_body: BodyId,
+        filter: crate::query::QueryPolicy,
+        platform: Entity,
         target_shape: Option<ShapeId>,
     ) -> bool {
-        let qf = QueryFilter2d {
-            sensor_mode: SensorMode::Exclude,
-            ..QueryFilter2d::ALL
+        let Some(entry) = filter.baryx_target(self, platform) else {
+            return false;
         };
-        let mut hits = Vec::new();
-        for part in &shape.parts {
-            let (qpart, _) = castable_shape_2d(part);
-            hits.clear();
-            if self
-                .storage
-                .world()
-                .overlap_shape(&qpart, tf, qf, &mut hits)
-                .is_ok()
-            {
-                for &sid in &hits {
-                    if let Some(ts) = target_shape {
-                        if sid == ts {
-                            return true;
-                        }
-                    } else if self
-                        .state
-                        .shape_entities
-                        .get(&sid)
-                        .and_then(|e| self.state.bodies.get(e))
-                        .is_some_and(|b| b.body_id == target_body)
-                    {
-                        return true;
-                    }
-                }
+        let Some(col) = &entry.collider else {
+            return false;
+        };
+        let world = self.storage.world();
+        let Some(body_tf) = world.body_transform(entry.body_id) else {
+            return false;
+        };
+        col.shapes.iter().any(|part| {
+            if target_shape.is_some_and(|id| id != part.id) {
+                return false;
             }
-        }
-        false
+            let Some(target) = world.shape(part.id) else {
+                return false;
+            };
+            let target_tf = compose_tf2(body_tf, target.local_transform);
+            shape.parts.iter().any(|part| {
+                let (base, _) = castable_shape_2d(part);
+                baryx_2d::geom::overlap_shape_2d(
+                    &base,
+                    tf,
+                    &target.shape,
+                    target_tf,
+                    SimdMode::Auto,
+                )
+            })
+        })
     }
 
     pub(super) fn shape_ignores_one_way_sweep(
         &self,
-        owner: Option<Entity>,
+        filter: crate::query::QueryPolicy,
         pass: Option<&OneWayPassThrough2d>,
         platform: Entity,
-        platform_body: BodyId,
         shape: &BaryxShape2d,
         pose: Transform2,
     ) -> bool {
         if pass.is_some_and(|p| p.ignores(platform)) {
             return true;
         }
-        owner.is_some_and(|e| {
+        filter.owner.is_some_and(|e| {
             self.state
                 .one_way_passages
                 .get(&e)
                 .and_then(|m| m.get(&platform))
                 .is_some_and(|p| {
-                    p.explicit && self.shape_overlaps_body_2d(shape, pose, platform_body, None)
+                    p.explicit && self.shape_overlaps_body_2d(shape, pose, filter, platform, None)
                 })
         })
     }
@@ -442,9 +509,6 @@ impl BaryxWorld2d {
             qf,
             filter,
             pass,
-            exclude_body,
-            exclude_dynamic,
-            only_body,
             ..
         } = ctx;
         if !ctx.one_way || max_toi <= 0.0 {
@@ -455,13 +519,13 @@ impl BaryxWorld2d {
             return None;
         }
         let motion_eps = dir_len * ONE_WAY_EPSILON;
-        let eps = margin.min(ONE_WAY_EPSILON);
+        let eps = ctx.config.one_way_epsilon(1.0);
         let end_tf = Transform2 {
             p: tf.p + to_bx_vec2(direction * max_toi),
             q: tf.q,
         };
-        let b0 = shape.compute_aabb(tf);
-        let b1 = shape.compute_aabb(end_tf);
+        let b0 = shape.bounds_at(tf).ok()?;
+        let b1 = shape.bounds_at(end_tf).ok()?;
         let pad = margin + eps + 1.0e-3;
         let inv_ppm = self.inv_ppm();
         let search = Aabb2 {
@@ -473,41 +537,26 @@ impl BaryxWorld2d {
             .world()
             .query_aabb(search, qf, &mut candidates)
             .ok()?;
+        candidates.extend(
+            self.zero_mask_shapes(filter.query)
+                .map(|(_, sid, _, _)| sid),
+        );
         let mut best: Option<BaryxGroundHit2d> = None;
 
         for sid in candidates {
             let Some(&entity) = self.state.shape_entities.get(&sid) else {
                 continue;
             };
-            if filter.owner == Some(entity) || !filter.query.includes_entity(entity) {
-                continue;
-            }
-            let Some(entry) = self.state.bodies.get(&entity) else {
+            let Some(entry) = ctx.target(self, entity) else {
                 continue;
             };
-            if entry.parked || exclude_body == Some(entry.body_id) {
-                continue;
-            }
-            if only_body.is_some_and(|b| b != entry.body_id) {
-                continue;
-            }
-            if exclude_dynamic && entry.motion == RigidBodyMode::Dynamic {
-                continue;
-            }
             let Some(col) = entry.collider.as_ref() else {
                 continue;
             };
             let Some(ow) = col.one_way else {
                 continue;
             };
-            if self.shape_ignores_one_way_sweep(
-                filter.owner,
-                pass,
-                entity,
-                entry.body_id,
-                shape,
-                tf,
-            ) {
+            if self.shape_ignores_one_way_sweep(filter, pass, entity, shape, tf) {
                 continue;
             }
             let part_index = col
@@ -516,7 +565,7 @@ impl BaryxWorld2d {
                 .find(|m| m.id == sid)
                 .map_or(0, |m| m.part_index);
             if self.shape_ignores_one_way_part(filter.owner, entity, part_index)
-                && self.shape_overlaps_body_2d(shape, tf, entry.body_id, Some(sid))
+                && self.shape_overlaps_body_2d(shape, tf, filter, entity, Some(sid))
             {
                 continue;
             }
@@ -540,138 +589,80 @@ impl BaryxWorld2d {
             }
 
             let surf_tol = ow.surface_tolerance * inv_ppm;
-            // Check shallow initial overlap against this one-way part using surface_tolerance.
-            let mut candidate_hit: Option<BaryxGroundHit2d> = None;
-            let mut overlap_blocked = false;
-            if height < -eps {
-                let mut contacts = Vec::new();
-                for char_part in &shape.parts {
-                    let (base_part, _) = castable_shape_2d(char_part);
-                    contacts.clear();
-                    if self
-                        .storage
-                        .world()
-                        .collide_shape(&base_part, tf, 0.0, qf, &mut contacts)
-                        .is_ok()
-                        && let Some(c) = contacts
-                            .iter()
-                            .find(|c| c.shape == sid && c.separation <= 0.0)
-                    {
-                        if c.separation < -surf_tol {
-                            overlap_blocked = true;
-                            break;
-                        }
-                        let n = from_bx_vec2(c.contact_normal).normalize_or_zero();
-                        if n != Vec2::ZERO {
-                            candidate_hit = Some(BaryxGroundHit2d {
-                                entity,
-                                body_id: entry.body_id,
-                                shape_id: sid,
-                                toi: 0.0,
-                                normal: n,
-                                point: from_bx_vec2(c.witness_target),
-                                rise_to_top: (margin - height).max(0.0),
-                                outward,
-                            });
-                        }
-                    }
+            // The BVH already selected the target. Test just that fixture so masked
+            // targets and compound parts use identical overlap and sweep geometry.
+            let disp = to_bx_vec2(direction * max_toi);
+            let mut candidate = None;
+            for part in &shape.parts {
+                let (base, _) = castable_shape_2d(part);
+                let initial = collide_shapes_2d(&base, tf, &shape_desc.shape, part_world_tf, 0.0);
+                let deepest = initial
+                    .points()
+                    .iter()
+                    .min_by(|a, b| a.separation.total_cmp(&b.separation));
+                if deepest.is_some_and(|point| point.separation < -surf_tol) {
+                    candidate = None;
+                    break;
                 }
-            }
-            if overlap_blocked {
-                continue;
-            }
-            if candidate_hit.is_none() {
-                let disp = to_bx_vec2(direction * max_toi);
-                for char_part in &shape.parts {
-                    let inflated = Self::inflated_shape_2d(char_part, margin);
-                    if let Ok(Some(h)) = self.storage.world().cast_shape_with_collector(
+                let (toi, normal, point) = if height < -eps
+                    && let Some(point) = deepest
+                {
+                    (
+                        0.,
+                        -initial.normal,
+                        part_world_tf.p + part_world_tf.q.rotate(point.local_anchor_b),
+                    )
+                } else {
+                    let inflated = Self::inflated_shape_2d(part, margin);
+                    let Some(hit) = cast_shape_2d(
                         &inflated,
                         tf,
                         disp,
-                        qf,
-                        |h| {
-                            h.shape == sid
-                                && matches!(
-                                    h.status,
-                                    ShapeCastStatus2d::Hit
-                                        | ShapeCastStatus2d::InitialOverlap
-                                        | ShapeCastStatus2d::ZeroMotion
-                                )
-                        },
-                    ) {
-                        let toi = (h.fraction * max_toi).clamp(0.0, max_toi);
-                        let mut n = from_bx_vec2(h.surface_normal).normalize_or_zero();
-                        if n == Vec2::ZERO {
-                            let hit_tf = Transform2 {
-                                p: tf.p + to_bx_vec2(direction * toi),
-                                q: tf.q,
-                            };
-                            let (base_part, _) = castable_shape_2d(char_part);
-                            let mut contacts = Vec::new();
-                            if self
-                                .storage
-                                .world()
-                                .collide_shape(
-                                    &base_part,
-                                    hit_tf,
-                                    margin + 2.0e-3,
-                                    qf,
-                                    &mut contacts,
-                                )
-                                .is_ok()
-                                && let Some(c) = contacts.iter().find(|c| c.shape == sid)
-                            {
-                                n = from_bx_vec2(c.contact_normal).normalize_or_zero();
-                            }
-                        }
-                        // If inflated cast started overlapping (within margin), double check that raw
-                        // shapes aren't penetrating deeper than surface_tolerance!
-                        if matches!(h.status, ShapeCastStatus2d::InitialOverlap) {
-                            let (base_part, _) = castable_shape_2d(char_part);
-                            let mut contacts = Vec::new();
-                            if self
-                                .storage
-                                .world()
-                                .collide_shape(&base_part, tf, 0.0, qf, &mut contacts)
-                                .is_ok()
-                                && contacts
-                                    .iter()
-                                    .any(|c| c.shape == sid && c.separation < -surf_tol)
-                            {
-                                continue;
-                            }
-                        }
-                        if n != Vec2::ZERO {
-                            let rise = (margin - height - direction.dot(outward) * toi).max(0.0);
-                            let hit = BaryxGroundHit2d {
-                                entity,
-                                body_id: entry.body_id,
-                                shape_id: sid,
-                                toi,
-                                normal: n,
-                                point: from_bx_vec2(h.witness_target),
-                                rise_to_top: rise,
-                                outward,
-                            };
-                            if candidate_hit.is_none_or(|prev| hit.toi < prev.toi) {
-                                candidate_hit = Some(hit);
-                            }
-                        }
-                    }
+                        &shape_desc.shape,
+                        part_world_tf,
+                        1.,
+                        SimdMode::Auto,
+                    )
+                    .filter(|hit| {
+                        matches!(
+                            hit.status,
+                            ShapeCastStatus2d::Hit
+                                | ShapeCastStatus2d::InitialOverlap
+                                | ShapeCastStatus2d::ZeroMotion
+                        )
+                    }) else {
+                        continue;
+                    };
+                    let normal = if hit.surface_normal == BxVec2::ZERO {
+                        hit.contact_normal
+                    } else {
+                        hit.surface_normal
+                    };
+                    (hit.fraction * max_toi, normal, hit.witness_target)
+                };
+                let Some(normal) = from_bx_vec2(normal).try_normalize() else {
+                    continue;
+                };
+                if normal.dot(outward) < FRAC_1_SQRT_2
+                    || normal.dot(direction) >= -motion_eps
+                    || (require_ground_normal && normal.dot(up) < GROUND_DOT)
+                {
+                    continue;
                 }
+                let hit = BaryxGroundHit2d {
+                    entity,
+                    body_id: entry.body_id,
+                    shape_id: sid,
+                    toi,
+                    normal,
+                    point: from_bx_vec2(point),
+                    rise_to_top: (ctx.config.margin - height - direction.dot(outward) * toi)
+                        .max(0.),
+                    outward,
+                };
+                candidate = self.nearer_ground(up, candidate, Some(hit));
             }
-            if let Some(hit) = candidate_hit
-                && hit.normal.dot(outward) >= FRAC_1_SQRT_2
-                && hit.normal.dot(direction) < -motion_eps
-                && (!require_ground_normal || hit.normal.dot(up) >= GROUND_DOT)
-                && best.is_none_or(|old| {
-                    self.character_hit_rank(hit.entity, hit.shape_id, hit.toi)
-                        .compare(&self.character_hit_rank(old.entity, old.shape_id, old.toi))
-                        .is_lt()
-                })
-            {
-                best = Some(hit);
-            }
+            best = self.nearer_ground(up, best, candidate);
         }
         best
     }
@@ -680,7 +671,7 @@ impl BaryxWorld2d {
         &mut self,
         shape: &BaryxShape2d,
         path: &[Transform2],
-        filter: crate::query::SweepFilter,
+        filter: crate::query::QueryPolicy,
         pass: Option<&OneWayPassThrough2d>,
     ) {
         let Some(owner) = filter.owner else { return };
@@ -689,10 +680,7 @@ impl BaryxWorld2d {
             return;
         };
         let mut excluded = [BodyId::default(); 4];
-        let qf = QueryFilter2d {
-            sensor_mode: SensorMode::Exclude,
-            ..self.query_filter(filter.query, &mut excluded)
-        };
+        let qf = self.query_filter(filter.query, &mut excluded);
         let mut active: BTreeMap<Entity, BaryxCharPassage> = BTreeMap::new();
         let mut exited: BTreeSet<(Entity, Entity)> = BTreeSet::new();
 
@@ -710,16 +698,23 @@ impl BaryxWorld2d {
                 overlap_shapes.extend(buf);
             }
         }
+        for (entity, sid, target, target_tf) in self.zero_mask_shapes(filter.query) {
+            if self.is_one_way_entity(entity)
+                && shape.parts.iter().any(|part| {
+                    let (base, _) = castable_shape_2d(part);
+                    baryx_2d::geom::overlap_shape_2d(&base, end, &target, target_tf, SimdMode::Auto)
+                })
+            {
+                overlap_shapes.push(sid);
+            }
+        }
         overlap_shapes.sort_unstable_by_key(|s| (s.index, s.generation));
         overlap_shapes.dedup();
         for sid in overlap_shapes {
             let Some(&platform) = self.state.shape_entities.get(&sid) else {
                 continue;
             };
-            if platform == owner || !filter.query.includes_entity(platform) {
-                continue;
-            }
-            let Some(entry) = self.state.bodies.get(&platform) else {
+            let Some(entry) = filter.baryx_target(self, platform) else {
                 continue;
             };
             let Some(col) = entry.collider.as_ref() else {
@@ -728,14 +723,7 @@ impl BaryxWorld2d {
             let Some(ow) = col.one_way else {
                 continue;
             };
-            let explicit = self.shape_ignores_one_way_sweep(
-                Some(owner),
-                pass,
-                platform,
-                entry.body_id,
-                shape,
-                start,
-            );
+            let explicit = self.shape_ignores_one_way_sweep(filter, pass, platform, shape, start);
             let part_idx = col
                 .shapes
                 .iter()
@@ -746,7 +734,7 @@ impl BaryxWorld2d {
                 passage.explicit = true;
             } else {
                 let latched = self.shape_ignores_one_way_part(Some(owner), platform, part_idx)
-                    && self.shape_overlaps_body_2d(shape, start, entry.body_id, Some(sid));
+                    && self.shape_overlaps_body_2d(shape, start, filter, platform, Some(sid));
                 let body_tf = self
                     .storage
                     .world()
@@ -754,28 +742,23 @@ impl BaryxWorld2d {
                     .unwrap_or_default();
                 let outward = one_way_world_outward(body_tf, ow);
                 let surf_tol = ow.surface_tolerance * self.inv_ppm();
-                let mut started_supported = false;
-                for char_part in &shape.parts {
-                    let (qpart, _) = castable_shape_2d(char_part);
-                    let mut contacts = Vec::new();
-                    if self
-                        .storage
-                        .world()
-                        .collide_shape(&qpart, start, surf_tol, qf, &mut contacts)
-                        .is_ok()
-                        && contacts.iter().any(|c| {
-                            c.shape == sid
-                                && from_bx_vec2(c.contact_normal)
-                                    .normalize_or_zero()
-                                    .dot(outward)
-                                    >= FRAC_1_SQRT_2
-                                && c.separation >= -surf_tol
-                        })
-                    {
-                        started_supported = true;
-                        break;
-                    }
-                }
+                let Some(target) = self.storage.world().shape(sid) else {
+                    continue;
+                };
+                let target_tf = compose_tf2(body_tf, target.local_transform);
+                let started_supported = shape.parts.iter().any(|part| {
+                    let (base, _) = castable_shape_2d(part);
+                    let contact =
+                        collide_shapes_2d(&base, start, &target.shape, target_tf, surf_tol);
+                    (-from_bx_vec2(contact.normal))
+                        .normalize_or_zero()
+                        .dot(outward)
+                        >= FRAC_1_SQRT_2
+                        && contact
+                            .points()
+                            .iter()
+                            .any(|point| point.separation >= -surf_tol)
+                });
                 if latched || !started_supported {
                     passage.natural.insert(part_idx);
                 }
@@ -788,28 +771,44 @@ impl BaryxWorld2d {
                 if active.contains_key(&platform) {
                     continue;
                 }
-                let Some(entry) = self.state.bodies.get(&platform) else {
+                let Some(entry) = filter.baryx_target(self, platform) else {
                     continue;
                 };
-                if entry.collider.as_ref().is_none_or(|c| c.one_way.is_none()) {
+                let Some(col) = entry.collider.as_ref().filter(|col| col.one_way.is_some()) else {
                     continue;
-                }
-                let crossed = self.shape_overlaps_body_2d(shape, start, entry.body_id, None)
-                    || path.windows(2).any(|w| {
-                        let d = w[1].p - w[0].p;
-                        if d.x * d.x + d.y * d.y <= 0.0 {
+                };
+                let world = self.storage.world();
+                let Some(body_tf) = world.body_transform(entry.body_id) else {
+                    continue;
+                };
+                let crossed = self.shape_overlaps_body_2d(shape, start, filter, platform, None)
+                    || col.shapes.iter().any(|mounted| {
+                        let Some(target) = world.shape(mounted.id) else {
                             return false;
-                        }
-                        shape.parts.iter().any(|part| {
-                            let (qpart, _) = castable_shape_2d(part);
-                            self.storage
-                                .world()
-                                .cast_shape_with_collector(&qpart, w[0], d, qf, |h| {
-                                    h.body == entry.body_id
+                        };
+                        let target_tf = compose_tf2(body_tf, target.local_transform);
+                        path.windows(2).any(|segment| {
+                            let delta = segment[1].p - segment[0].p;
+                            delta != BxVec2::ZERO
+                                && shape.parts.iter().any(|part| {
+                                    let (base, _) = castable_shape_2d(part);
+                                    cast_shape_2d(
+                                        &base,
+                                        segment[0],
+                                        delta,
+                                        &target.shape,
+                                        target_tf,
+                                        1.,
+                                        SimdMode::Auto,
+                                    )
+                                    .is_some_and(|hit| {
+                                        matches!(
+                                            hit.status,
+                                            ShapeCastStatus2d::Hit
+                                                | ShapeCastStatus2d::InitialOverlap
+                                        )
+                                    })
                                 })
-                                .ok()
-                                .flatten()
-                                .is_some()
                         })
                     });
                 if crossed {
@@ -828,5 +827,51 @@ impl BaryxWorld2d {
         if !active.is_empty() {
             self.state.one_way_passages.insert(owner, active);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pose(y: f32, angle: f32) -> Transform2 {
+        Transform2 {
+            p: BxVec2::new(0., y),
+            q: Rot2::from_radians(angle),
+        }
+    }
+
+    #[test]
+    fn crossing_requires_relative_motion_and_tracks_both_rotating_fixtures() {
+        let ball = ShapeDesc2d::new(Shape2d::Circle(Circle2d {
+            center: BxVec2::ZERO,
+            radius: 0.15,
+        }));
+        let mut platform = ShapeDesc2d::new(Shape2d::Box(Box2d {
+            half_extents: BxVec2::new(1., 0.1),
+        }));
+        let stationary = RelativeSweep {
+            start: pose(0., 0.),
+            end: pose(0., 0.),
+        };
+        let rising = RelativeSweep {
+            start: pose(-1., 0.),
+            end: pose(1., 0.),
+        };
+        assert!(stationary.crossed(&ball, rising, &platform));
+        let following = RelativeSweep {
+            start: pose(0., 0.),
+            end: pose(2., 0.),
+        };
+        assert!(!following.crossed(&ball, rising, &platform));
+        let turn = RelativeSweep {
+            start: pose(0., -1.),
+            end: pose(0., 1.),
+        };
+        platform.local_transform.p = BxVec2::new(0.75, 0.);
+        let mut offset_ball = ball;
+        offset_ball.local_transform.p = BxVec2::new(0.75, 0.);
+        assert!(stationary.crossed(&offset_ball, turn, &platform));
+        assert!(turn.crossed(&offset_ball, stationary, &platform));
     }
 }

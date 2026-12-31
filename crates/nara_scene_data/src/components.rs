@@ -27,17 +27,14 @@ mod camera;
 mod physics3d;
 mod render3d;
 mod sprite3d;
-#[cfg(feature = "cook")]
-mod validate;
-pub use crate::spline::{Spline2d, Spline3d};
 mod vfx3d;
+
+pub use crate::spline::{Spline2d, Spline3d};
 pub use asset_links::{Links3d, SceneAssetLinkVisitor, SceneAssetLinks};
 pub use camera::*;
 pub use physics3d::*;
 pub use render3d::*;
 pub use sprite3d::*;
-#[cfg(feature = "cook")]
-pub use validate::validate_builtin_component;
 pub use vfx3d::*;
 
 /// A source quad with linear tint and optional stable texture and material references.
@@ -45,6 +42,7 @@ pub use vfx3d::*;
 #[schema(
     crate = "nara_reflect",
     id = "nara.SpriteSource",
+    validate = Self::validate,
     version = 1,
     default,
     alias = "Sprite",
@@ -91,7 +89,35 @@ pub struct SpriteSource {
     pub additive: bool,
 }
 
+fn valid_uv_rect(r: Vec4) -> bool {
+    r.is_finite()
+        && r.x >= 0.0
+        && r.y >= 0.0
+        && r.z > 0.0
+        && r.w > 0.0
+        && r.x + r.z <= 1.0
+        && r.y + r.w <= 1.0
+}
+
 impl SpriteSource {
+    fn validate(&self) -> Result<(), nara_reflect::ComponentCodecError> {
+        if self.anchor.is_some_and(|v| !v.is_finite())
+            || self.y_sort_offset.is_some_and(|v| !v.is_finite())
+        {
+            return Err(nara_reflect::ComponentCodecError::invalid_field(
+                "anchor",
+                "finite sprite anchors",
+            ));
+        }
+        if self.source_rect.is_some_and(|r| !valid_uv_rect(r)) {
+            return Err(nara_reflect::ComponentCodecError::invalid_field(
+                "source_rect",
+                "a positive UV rectangle within the atlas",
+            ));
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub const fn tint(&self) -> Color {
         self.tint
@@ -530,6 +556,7 @@ pub enum TilemapSourceError {
 #[schema(
     crate = "nara_reflect",
     id = "nara.ColliderSource",
+    validate = Self::validate,
     version = 1,
     default,
     alias = "Collider 2D",
@@ -545,6 +572,16 @@ pub struct ColliderSource {
     pub radius: Option<f32>,
 }
 
+impl ColliderSource {
+    fn validate(&self) -> Result<(), ComponentCodecError> {
+        ColliderShapeSource::from(*self).validate()
+    }
+}
+impl ColliderGeometrySource {
+    fn validate(&self) -> Result<(), ComponentCodecError> {
+        self.shape.validate()
+    }
+}
 impl Default for ColliderSource {
     fn default() -> Self {
         Self {
@@ -560,6 +597,7 @@ impl Default for ColliderSource {
 #[schema(
     crate = "nara_reflect",
     id = "nara.ColliderGeometrySource",
+    validate = Self::validate,
     version = 1,
     alias = "Collider Geometry 2D",
     component_capabilities(scene, inspect, edit),
@@ -901,6 +939,28 @@ macro_rules! builtin_components {
             crate::spatial::wind3d::WorldWind3d => initial,
         }
     };
+}
+
+/// Runs the owning schema validator for built-ins. Project components use their own catalog.
+#[cfg(feature = "cook")]
+pub fn validate_builtin_component(
+    id: &str,
+    value: ComponentValueRef<'_>,
+) -> Result<(), ComponentCodecError> {
+    if id == TilemapSource::COMPONENT_ID {
+        return TilemapSource::decode_component(value)?
+            .validate()
+            .map_err(|error| ComponentCodecError::Message(error.to_string()));
+    }
+    macro_rules! validate {
+        ($($component:ty => $kind:ident),* $(,)?) => {
+            match id {
+                $(<$component>::COMPONENT_ID => validate_component_value(<$component>::cached_type_schema()?.as_ref(), value),)*
+                _ => Ok(()),
+            }
+        };
+    }
+    builtin_components!(validate)
 }
 
 /// Built-in metadata with complete creation values for a source document inspector.

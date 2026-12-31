@@ -306,7 +306,12 @@ trait Bridge: Resource<Mutability = nara_ecs::bevy_ecs::component::Mutable> + Si
                             .is_some_and(|&g| g >= k.generation)
                     {
                         if matches!(mode, Decision::Prepare) {
-                            world.resource_mut::<SceneActivationGate>().abort(k);
+                            let mut gate = world.resource_mut::<SceneActivationGate>();
+                            if let Some(attempt) = attempt {
+                                gate.abort_attempt(k, attempt);
+                            } else {
+                                gate.abort(k);
+                            }
                         }
                         continue;
                     }
@@ -325,9 +330,12 @@ trait Bridge: Resource<Mutability = nara_ecs::bevy_ecs::component::Mutable> + Si
                         Ok(coords) => {
                             self.flow().pending = Some((k, attempt, coords));
                             if matches!(mode, Decision::Prepare) {
-                                world
-                                    .resource_mut::<SceneActivationGate>()
-                                    .ack_publish(k, Self::PARTICIPANT);
+                                let mut gate = world.resource_mut::<SceneActivationGate>();
+                                if let Some(attempt) = attempt {
+                                    gate.ack_publish_attempt(k, attempt, Self::PARTICIPANT);
+                                } else {
+                                    gate.ack_publish(k, Self::PARTICIPANT);
+                                }
                             } else if !self.finish(world, k, true) {
                                 self.flow().waiting.push((
                                     Event {
@@ -338,7 +346,14 @@ trait Bridge: Resource<Mutability = nara_ecs::bevy_ecs::component::Mutable> + Si
                                 ));
                             }
                         }
-                        Err(_) => world.resource_mut::<SceneActivationGate>().abort(k),
+                        Err(_) => {
+                            let mut gate = world.resource_mut::<SceneActivationGate>();
+                            if let Some(attempt) = attempt {
+                                gate.abort_attempt(k, attempt);
+                            } else {
+                                gate.abort(k);
+                            }
+                        }
                     }
                 }
                 Phase::Ready => {

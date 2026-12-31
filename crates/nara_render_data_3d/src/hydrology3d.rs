@@ -5,7 +5,13 @@ use nara_ecs::{Component, Resource};
 use nara_reflect::{Schema, SchemaValue};
 use nara_scene::{EnvironmentFrame3d, WorldWind3d};
 
+use crate::sanitize::{clamp_finite, nonneg_finite};
 use crate::world3d::horizontal;
+
+const SUBDIVISIONS: usize = 16;
+const GRID_SIDE: usize = 32;
+// Bound index amplification even for rivers folded back over the entire grid.
+const MAX_LOCAL_CELLS: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, SchemaValue)]
 pub struct RiverControlPoint3d {
@@ -35,6 +41,7 @@ impl Default for RiverControlPoint3d {
     }
 }
 
+/// Control points are absolute world positions. A river has no local transform requirement.
 #[derive(Clone, Debug, PartialEq, Component, Schema)]
 #[schema(
     id = "nara.River3d",
@@ -143,10 +150,21 @@ impl River3d {
     }
 
     fn stations_relative(&self, anchor: Vec3) -> Option<Vec<RiverControlPoint3d>> {
-        let steps = self.points.len().checked_sub(1)?.checked_mul(16)?;
-        (0..=steps)
-            .map(|i| self.sample_relative(i as f32 / 16.0, anchor))
-            .collect()
+        let count = self.station_count()?;
+        let mut stations = Vec::new();
+        stations.try_reserve_exact(count).ok()?;
+        for i in 0..count {
+            stations.push(self.sample_relative(i as f32 / SUBDIVISIONS as f32, anchor)?);
+        }
+        Some(stations)
+    }
+
+    fn station_count(&self) -> Option<usize> {
+        let spans = self.points.len().checked_sub(1)?;
+        if spans == 0 {
+            return None;
+        }
+        spans.checked_mul(SUBDIVISIONS)?.checked_add(1)
     }
 }
 
@@ -157,12 +175,38 @@ pub struct WaterPhase3d {
     pub ripple: f64,
 }
 
+#[cfg(feature = "runtime")]
+impl nara_app::FixedResourceCheckpoint for WaterPhase3d {
+    const KEY: &'static str = "nara.WaterPhase3d";
+    fn optional() -> bool {
+        true
+    }
+    fn capture(
+        &self,
+        _: &nara_ecs::World,
+    ) -> Result<nara_app::FixedCapturedResource, nara_app::FixedCheckpointError> {
+        Ok(crate::capture_resource(*self))
+    }
+    fn encode(&self, _: &nara_ecs::World, out: &mut nara_app::FixedBytes<'_>) {
+        self.encode_phase(out);
+    }
+}
+
 impl WaterPhase3d {
+    #[cfg(feature = "runtime")]
+    fn encode_phase(&self, out: &mut nara_app::FixedBytes<'_>) {
+        out.f64(self.flow);
+        out.f64(self.ripple);
+    }
+
     pub fn advance(&mut self, seconds: f64, flow_rate: f64, ripple_rate: f64) {
         if seconds.is_finite() && seconds > 0.0 && flow_rate.is_finite() && ripple_rate.is_finite()
         {
-            self.flow += seconds * flow_rate;
-            self.ripple += seconds * ripple_rate;
+            let flow = self.flow + seconds * flow_rate;
+            let ripple = self.ripple + seconds * ripple_rate;
+            if flow.is_finite() && ripple.is_finite() {
+                *self = Self { flow, ripple };
+            }
         }
     }
 
@@ -173,8 +217,8 @@ impl WaterPhase3d {
 }
 
 pub fn freeze_potential(frame: EnvironmentFrame3d) -> f32 {
-    ((-frame.temperature_c / 12.0).clamp(0.0, 1.0) * frame.surface_targets.frost.clamp(0.0, 1.0))
-        .max(0.0)
+    clamp_finite(-frame.temperature_c / 12.0, 0.0, 1.0)
+        * clamp_finite(frame.surface_targets.frost, 0.0, 1.0)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -200,9 +244,15 @@ impl HydrologySample3d {
     }
 
     pub fn apply_freeze(&mut self, potential: f32, bias: f32) {
+        let potential = clamp_finite(potential, 0.0, 1.0);
+        let bias = clamp_finite(bias, 0.0, 1.0);
+        self.depth = nonneg_finite(self.depth);
+        if !self.flow_velocity.is_finite() {
+            self.flow_velocity = Vec2::ZERO;
+        }
         let stillness = (1.0 - self.flow_velocity.length() / 1.2).clamp(0.0, 1.0);
         let shallow = (1.0 - self.depth / 0.85).clamp(0.0, 1.0);
-        let cold = potential * stillness * shallow * (0.7 + 0.3 * bias.clamp(0.0, 1.0));
+        let cold = potential * stillness * shallow * (0.7 + 0.3 * bias);
         self.ice_coverage = ((cold - 0.15) / 0.55).clamp(0.0, 1.0);
         self.ice_thickness = (0.22 * self.ice_coverage).min(self.depth);
         self.flow_velocity *= (1.0 - 0.6 * potential) * (1.0 - self.ice_coverage);
@@ -262,10 +312,51 @@ impl HydrologyWaterBody3d {
         }
     }
 
-    fn sample_frozen(self, world: [f64; 3], potential: f32) -> Option<(HydrologySample3d, f32)> {
+    /// Prepare this body once for repeated physics probes. The public input stays Copy.
+    pub fn prepare(mut self) -> Option<PreparedHydrologyWaterBody3d> {
+        // Bounds and bank distances use the same unsigned footprint.
+        self.water.size = self.water.size.abs();
+        if !self.water.has_surface()
+            || !self.seconds.is_finite()
+            || !self.origin_offset.into_iter().all(f64::is_finite)
+        {
+            return None;
+        }
+        Some(PreparedHydrologyWaterBody3d {
+            surface: self
+                .water
+                .prepare_surface(self.world_from_local, self.wind)?,
+            body: self,
+            bounds: self.mean_bounds(),
+        })
+    }
+
+    pub fn evaluate(
+        &self,
+        world: [f64; 3],
+    ) -> Option<(HydrologySample3d, crate::WaterSurfaceSample)> {
+        self.prepare()?.evaluate(world)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PreparedHydrologyWaterBody3d {
+    body: HydrologyWaterBody3d,
+    surface: crate::WaterSurfaceEvaluator,
+    bounds: [[f64; 2]; 2],
+}
+
+impl WaterSurfaceQuery for PreparedHydrologyWaterBody3d {
+    fn sample_water(&self, world: [f64; 3]) -> Option<HydrologySample3d> {
+        self.evaluate(world).map(|(sample, _)| sample)
+    }
+}
+
+impl PreparedHydrologyWaterBody3d {
+    fn sample_frozen(&self, world: [f64; 3], potential: f32) -> Option<(HydrologySample3d, f32)> {
         let frozen = (potential > 0.0)
             .then(|| {
-                let mut mean = self.calm().sample_water(world)?;
+                let mut mean = self.body.calm().sample_water(world)?;
                 mean.apply_freeze(potential, 0.5);
                 (mean.ice_thickness > 0.0).then_some(mean)
             })
@@ -279,7 +370,7 @@ impl HydrologyWaterBody3d {
         let transmission = sample.wave_transmission();
         let mut vertical_speed = 0.0;
         if let Some((_, wave)) = self.evaluate_wave(world) {
-            let animated_y = f64::from(wave.height) + self.origin_offset[1];
+            let animated_y = f64::from(wave.height) + self.body.origin_offset[1];
             sample.surface_y += (animated_y - sample.surface_y) * f64::from(transmission);
             sample.flow_velocity += Vec2::new(wave.velocity.x, wave.velocity.z)
                 * ((1.0 - 0.6 * potential) * transmission);
@@ -297,25 +388,32 @@ impl HydrologyWaterBody3d {
         world: [f64; 3],
     ) -> Option<(HydrologySample3d, crate::WaterSurfaceSample)> {
         let (local, wave) = self.evaluate_wave(world)?;
-        let surface_y = f64::from(wave.height) + self.origin_offset[1];
-        let distance = self.water.size * 0.5 - local.abs();
-        let x = horizontal(self.world_from_local.transform_vector3(Vec3::X));
-        let z = horizontal(self.world_from_local.transform_vector3(Vec3::Z));
-        let width_scale = x.perp_dot(z).abs() / Vec2::new(z.length(), x.length());
+        let surface_y = f64::from(wave.height) + self.body.origin_offset[1];
+        let distance = self.body.water.size * 0.5 - local.abs();
+        let x = horizontal(self.body.world_from_local.transform_vector3(Vec3::X));
+        let z = horizontal(self.body.world_from_local.transform_vector3(Vec3::Z));
+        let axes = Vec2::new(z.length(), x.length());
+        if !surface_y.is_finite() || !axes.is_finite() || axes.min_element() <= 0.0 {
+            return None;
+        }
+        let width_scale = x.perp_dot(z).abs() / axes;
+        if !width_scale.is_finite() || width_scale.min_element() <= 0.0 {
+            return None;
+        }
         let bank = (distance * width_scale).min_element();
-        if !self.water.infinite_ocean && bank < 0.0 {
+        if !self.body.water.infinite_ocean && (!bank.is_finite() || bank < 0.0) {
             return None;
         }
         Some((
             HydrologySample3d {
                 submerged: world[1] <= surface_y,
                 surface_y,
-                depth: if self.water.infinite_ocean {
+                depth: if self.body.water.infinite_ocean {
                     64.0
                 } else {
                     bank.clamp(0.0, 4.0)
                 },
-                bank_distance: if self.water.infinite_ocean {
+                bank_distance: if self.body.water.infinite_ocean {
                     f32::INFINITY
                 } else {
                     bank
@@ -327,13 +425,12 @@ impl HydrologyWaterBody3d {
         ))
     }
     fn evaluate_wave(&self, world: [f64; 3]) -> Option<(Vec2, crate::WaterSurfaceSample)> {
-        if !self.water.has_surface() {
+        if !world.into_iter().all(f64::is_finite) {
             return None;
         }
-        let [x, _, z] = self.origin_offset;
+        let [x, _, z] = self.body.origin_offset;
         let xz = Vec2::new((world[0] - x) as f32, (world[2] - z) as f32);
-        self.water
-            .evaluate_surface(self.world_from_local, xz, self.seconds, self.wind)
+        self.surface.evaluate(xz, self.body.seconds)
     }
 }
 
@@ -369,13 +466,12 @@ pub struct HydrologyField3d {
     segments: Vec<RiverSegment>,
     anchors: Vec<[f64; 3]>,
     river_layers: nara_render_data::RenderLayers,
-    bodies: Vec<HydrologyWaterBody3d>,
+    bodies: Vec<PreparedHydrologyWaterBody3d>,
     exclusions: Vec<(crate::WaterExclusion3d, Affine3A)>,
     exclusion_stats: WorldBudgetCount3d,
     exclusion_origin: [f64; 3],
     channel_layers: Vec<nara_render_data::RenderLayers>,
-    mean_bounds: Vec<[[f64; 2]; 2]>,
-    cells: Vec<Vec<usize>>,
+    index: Option<RiverIndex>,
     min: [f64; 2],
     max: [f64; 2],
     resolution: usize,
@@ -396,14 +492,21 @@ impl HydrologyField3d {
         self.anchors.clear();
         self.river_layers = nara_render_data::RenderLayers::NONE;
         self.bodies.clear();
-        self.bodies.extend(bodies);
-        self.mean_bounds.clear();
-        self.mean_bounds
-            .extend(self.bodies.iter().map(HydrologyWaterBody3d::mean_bounds));
+        self.bodies
+            .extend(bodies.into_iter().filter_map(HydrologyWaterBody3d::prepare));
         self.potential = freeze_potential(frame);
         self.min = [f64::INFINITY; 2];
         self.max = [f64::NEG_INFINITY; 2];
         for river in rivers {
+            let Some(count) = river.station_count() else {
+                continue;
+            };
+            if self.segments.try_reserve(count - 1).is_err()
+                || self.anchors.try_reserve(1).is_err()
+                || self.channel_layers.try_reserve(1).is_err()
+            {
+                continue;
+            }
             let Some((anchor, points)) = river.local_stations() else {
                 continue;
             };
@@ -424,20 +527,16 @@ impl HydrologyField3d {
                 self.river_layers = self.river_layers.union(river.render_layers);
             }
         }
-        self.resolution = if self.segments.is_empty() { 0 } else { 32 };
-        self.cells
-            .resize_with(self.resolution * self.resolution, Vec::new);
-        self.cells.iter_mut().for_each(Vec::clear);
-        for (index, &segment) in self.segments.iter().enumerate() {
-            let [min, max] = segment.world_bounds(self.anchors[segment.river]);
-            let [x0, z0] = self.cell(min);
-            let [x1, z1] = self.cell(max);
-            for z in z0..=z1 {
-                for x in x0..=x1 {
-                    self.cells[z * self.resolution + x].push(index);
-                }
-            }
+        self.resolution = if self.segments.is_empty() {
+            0
+        } else {
+            GRID_SIDE
+        };
+        if self.segments.capacity() > self.segments.len().saturating_mul(4) {
+            self.segments.shrink_to_fit();
         }
+        let index = self.index.take().unwrap_or_default();
+        self.index = index.build(self);
     }
 
     /// Replace the exclusions after rebuilding. Each inverse maps rebased world space to local.
@@ -515,7 +614,22 @@ impl HydrologyField3d {
     }
 
     pub fn sample_river(&self, world: [f64; 3]) -> Option<HydrologySample3d> {
-        self.sample_channel(world, self.excluded_layers(world))
+        if !world.into_iter().all(f64::is_finite) {
+            return None;
+        }
+        self.frozen_channel(world, self.excluded_layers(world))
+    }
+
+    fn frozen_channel(
+        &self,
+        world: [f64; 3],
+        excluded: nara_render_data::RenderLayers,
+    ) -> Option<HydrologySample3d> {
+        let mut sample = self.sample_channel(world, excluded)?;
+        sample.surface_y +=
+            f64::from(sample.ice_thickness) * f64::from(HydrologySample3d::ICE_FREEBOARD_RATIO);
+        sample.submerged = world[1] <= sample.surface_y;
+        Some(sample)
     }
 
     fn sample_channel(
@@ -529,8 +643,22 @@ impl HydrologyField3d {
             return None;
         }
         let [x, z] = self.cell(point);
-        let mut nearest: Option<(f32, HydrologySample3d)> = None;
-        for &index in &self.cells[z * self.resolution + x] {
+        let Some(index) = &self.index else {
+            return self.nearest(world, excluded, 0..self.segments.len());
+        };
+        let cell = &index.cells[z * self.resolution + x];
+        self.nearest(world, excluded, cell.iter().chain(&index.overflow).copied())
+    }
+
+    fn nearest(
+        &self,
+        world: [f64; 3],
+        excluded: nara_render_data::RenderLayers,
+        candidates: impl Iterator<Item = usize>,
+    ) -> Option<HydrologySample3d> {
+        let point = [world[0], world[2]];
+        let mut nearest: Option<(f32, usize, HydrologySample3d)> = None;
+        for index in candidates {
             let segment = self.segments[index];
             if self.channel_layers[segment.river].intersects(excluded) {
                 continue;
@@ -558,7 +686,10 @@ impl HydrologyField3d {
             let distance = (offset - t * segment.delta).length();
             let lerp = |a: f32, b: f32| (1.0 - t) * a + t * b;
             let width = lerp(a.half_width, b.half_width).max(0.01);
-            if distance > width || nearest.is_some_and(|(best, _)| distance >= best) {
+            if !distance.is_finite()
+                || distance > width
+                || nearest.is_some_and(|(best, ordinal, _)| (distance, index) >= (best, ordinal))
+            {
                 continue;
             }
             let across = distance / width;
@@ -578,9 +709,9 @@ impl HydrologyField3d {
                 self.potential,
                 lerp(a.shoreline_ice_bias, b.shoreline_ice_bias),
             );
-            nearest = Some((distance, sample));
+            nearest = Some((distance, index, sample));
         }
-        nearest.map(|(_, sample)| sample)
+        nearest.map(|(_, _, sample)| sample)
     }
 
     /// Evaluates the calm column used to construct the renderer's hydrology field.
@@ -591,14 +722,14 @@ impl HydrologyField3d {
         let excluded = self.excluded_layers(world);
         self.bodies
             .iter()
-            .zip(&self.mean_bounds)
-            .filter(|(body, _)| !body.water.render_layers.intersects(excluded))
-            .filter_map(|(body, &[min, max])| {
+            .filter(|body| !body.body.water.render_layers.intersects(excluded))
+            .filter_map(|body| {
+                let [min, max] = body.bounds;
                 if world[0] < min[0] || world[0] > max[0] || world[2] < min[1] || world[2] > max[1]
                 {
                     return None;
                 }
-                let mut sample = body.calm().sample_water(world)?;
+                let mut sample = body.body.calm().sample_water(world)?;
                 sample.apply_freeze(self.potential, 0.5);
                 Some(sample)
             })
@@ -612,15 +743,12 @@ impl HydrologyField3d {
             return None;
         }
         let excluded = self.excluded_layers(world);
-        let river = self.sample_channel(world, excluded).map(|mut sample| {
-            sample.surface_y +=
-                f64::from(sample.ice_thickness) * f64::from(HydrologySample3d::ICE_FREEBOARD_RATIO);
-            sample.submerged = world[1] <= sample.surface_y;
-            (sample, 0.0)
-        });
+        let river = self
+            .frozen_channel(world, excluded)
+            .map(|sample| (sample, 0.0));
         self.bodies
             .iter()
-            .filter(|body| !body.water.render_layers.intersects(excluded))
+            .filter(|body| !body.body.water.render_layers.intersects(excluded))
             .filter_map(|body| body.sample_frozen(world, self.potential))
             .chain(river)
             .max_by(|(a, _), (b, _)| a.surface_y.total_cmp(&b.surface_y))
@@ -671,5 +799,135 @@ impl RiverSegment {
             min,
             max,
         })
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct RiverIndex {
+    cells: Vec<Vec<usize>>,
+    overflow: Vec<usize>,
+}
+
+impl RiverIndex {
+    // Preflight exact bucket lengths. A failed allocation falls back to a direct scan.
+    fn build(mut self, field: &HydrologyField3d) -> Option<Self> {
+        let side = field.resolution;
+        let cells = side.checked_mul(side)?;
+        field.segments.len().checked_mul(MAX_LOCAL_CELLS)?;
+        let mut counts = [0usize; GRID_SIDE * GRID_SIDE + 1];
+        let buckets = |segment: &RiverSegment| {
+            let [min, max] = segment.world_bounds(field.anchors[segment.river]);
+            let [x0, z0] = field.cell(min);
+            let [x1, z1] = field.cell(max);
+            // Both dimensions are bounded by GRID_SIDE. The last bucket is global.
+            let wide = (x1 - x0 + 1) * (z1 - z0 + 1) > MAX_LOCAL_CELLS;
+            let local = (z0..=z1).flat_map(move |z| (x0..=x1).map(move |x| z * side + x));
+            local
+                .take(if wide { 0 } else { MAX_LOCAL_CELLS })
+                .chain(wide.then_some(cells))
+        };
+        for segment in &field.segments {
+            for bucket in buckets(segment) {
+                counts[bucket] += 1;
+            }
+        }
+        self.cells
+            .try_reserve_exact(cells.saturating_sub(self.cells.len()))
+            .ok()?;
+        self.cells.resize_with(cells, Vec::new);
+        for (bucket, count) in self
+            .cells
+            .iter_mut()
+            .chain([&mut self.overflow])
+            .zip(counts)
+        {
+            bucket.clear();
+            if bucket.capacity() > count.saturating_mul(4) {
+                *bucket = Vec::new();
+            }
+            bucket.try_reserve_exact(count).ok()?;
+        }
+        for (index, segment) in field.segments.iter().enumerate() {
+            for bucket in buckets(segment) {
+                self.cells
+                    .get_mut(bucket)
+                    .unwrap_or(&mut self.overflow)
+                    .push(index);
+            }
+        }
+        Some(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folded_wide_river_has_linear_storage_and_matches_direct_scan() {
+        let river = River3d {
+            points: (0..=8192)
+                .map(|i| RiverControlPoint3d {
+                    position: Vec3::new((i % 2) as f32, (i % 5) as f32, (i % 3) as f32),
+                    half_width: 100.0,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut field = HydrologyField3d::default();
+        field.rebuild([&river], [], EnvironmentFrame3d::default());
+        let index = field.index.as_ref().unwrap();
+        assert_eq!(index.overflow.len(), 8192 * SUBDIVISIONS);
+        assert_eq!(index.cells.iter().map(Vec::capacity).sum::<usize>(), 0);
+        assert_eq!(index.overflow.capacity(), index.overflow.len());
+        for world in [[0.0; 3], [0.5, 0.0, 1.0], [-12.0, 1.0, 5.0], [110.0; 3]] {
+            let excluded = field.excluded_layers(world);
+            assert_eq!(
+                field.sample_channel(world, excluded),
+                field.nearest(world, excluded, 0..field.segments.len())
+            );
+        }
+        field.rebuild([&River3d::default()], [], EnvironmentFrame3d::default());
+        assert!(field.index.unwrap().overflow.capacity() <= SUBDIVISIONS);
+    }
+
+    #[test]
+    fn mixed_buckets_preserve_source_order_for_equal_distances() {
+        let mut wide = River3d::default();
+        for point in &mut wide.points {
+            point.half_width = 100.0;
+            point.position.y = 1.0;
+        }
+        let narrow = River3d::default();
+        let mut field = HydrologyField3d::default();
+        for rivers in [[&wide, &narrow], [&narrow, &wide]] {
+            field.rebuild(rivers, [], EnvironmentFrame3d::default());
+            let index = field.index.as_ref().unwrap();
+            assert_eq!(index.overflow.len(), SUBDIVISIONS);
+            assert!(index.cells.iter().any(|cell| !cell.is_empty()));
+            let point = [0.0, 0.0, 4.0];
+            let expected =
+                field.nearest(point, field.excluded_layers(point), 0..field.segments.len());
+            assert_eq!(field.sample_river(point), expected);
+            assert_eq!(
+                expected.unwrap().surface_y,
+                f64::from(rivers[0].points[0].position.y)
+            );
+        }
+    }
+
+    #[test]
+    fn freeze_and_phase_reject_nonfinite_inputs_and_overflow() {
+        let mut phase = WaterPhase3d::default();
+        phase.advance(f64::MAX, 1.0, 2.0);
+        assert_eq!(phase, WaterPhase3d::default());
+        let mut sample = HydrologySample3d {
+            flow_velocity: Vec2::X,
+            depth: 2.0,
+            ..Default::default()
+        };
+        sample.apply_freeze(10.0, f32::NAN);
+        assert!(sample.flow_velocity.x > 0.0 && sample.ice_coverage.is_finite());
     }
 }

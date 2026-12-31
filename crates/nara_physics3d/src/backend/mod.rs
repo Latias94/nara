@@ -64,145 +64,145 @@ impl WorldInner3d {
     }
 }
 
+/// Single-backend builds validate eagerly. With both engines enabled, only
+/// materialize the secondary representation on the first Baryx query.
 #[derive(Clone, Debug)]
-pub(crate) struct PreparedShape3dInner {
-    #[allow(dead_code)]
-    pub(crate) source: Collider3d,
+pub(crate) struct BackendPair<R, B> {
     #[cfg(feature = "rapier")]
-    pub(crate) rapier: rapier3d::prelude::SharedShape,
-    #[cfg(all(feature = "baryx", not(feature = "rapier")))]
-    pub(crate) baryx: baryx::BaryxShape3d,
+    pub(crate) rapier: R,
     #[cfg(all(feature = "baryx", feature = "rapier"))]
-    pub(crate) baryx: std::sync::OnceLock<Result<baryx::BaryxShape3d, PhysicsError3d>>,
+    baryx: std::sync::Arc<std::sync::OnceLock<Result<B, PhysicsError3d>>>,
+    #[cfg(not(feature = "rapier"))]
+    pub(crate) baryx: B,
+    marker: std::marker::PhantomData<(R, B)>,
 }
-
-impl PreparedShape3dInner {
-    pub(crate) fn new(shape: &Collider3d) -> Result<Self, PhysicsError3d> {
-        #[cfg(feature = "rapier")]
-        let rapier = shape.native_shape()?;
-        #[cfg(all(feature = "baryx", not(feature = "rapier")))]
-        let baryx = baryx::BaryxShape3d::from_collider(shape)?;
-        Ok(Self {
-            source: shape.clone(),
+impl<R, B> BackendPair<R, B> {
+    pub(crate) fn new(
+        #[cfg(feature = "rapier")] rapier: R,
+        #[cfg(not(feature = "rapier"))] baryx: B,
+    ) -> Self {
+        Self {
             #[cfg(feature = "rapier")]
             rapier,
-            #[cfg(all(feature = "baryx", not(feature = "rapier")))]
+            #[cfg(not(feature = "rapier"))]
             baryx,
             #[cfg(all(feature = "baryx", feature = "rapier"))]
-            baryx: std::sync::OnceLock::new(),
-        })
-    }
-
-    #[cfg(feature = "baryx")]
-    pub(crate) fn baryx_shape(&self) -> Result<&baryx::BaryxShape3d, PhysicsError3d> {
-        #[cfg(not(feature = "rapier"))]
-        {
-            Ok(&self.baryx)
+            baryx: Default::default(),
+            marker: std::marker::PhantomData,
         }
+    }
+    #[cfg(feature = "baryx")]
+    pub(crate) fn baryx(
+        &self,
+        init: impl FnOnce() -> Result<B, PhysicsError3d>,
+    ) -> Result<&B, PhysicsError3d> {
         #[cfg(feature = "rapier")]
         {
             self.baryx
-                .get_or_init(|| baryx::BaryxShape3d::from_collider(&self.source))
+                .get_or_init(init)
                 .as_ref()
                 .map_err(|&error| error)
+        }
+        #[cfg(not(feature = "rapier"))]
+        {
+            let _ = init;
+            Ok(&self.baryx)
         }
     }
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct CompoundCollider3dInner {
-    #[cfg(feature = "rapier")]
-    pub(crate) rapier: rapier3d::prelude::SharedShape,
-    #[cfg(all(feature = "baryx", not(feature = "rapier")))]
-    pub(crate) baryx: baryx::BaryxCompound3d,
-    #[cfg(all(feature = "baryx", feature = "rapier"))]
-    pub(crate) baryx: std::sync::OnceLock<Result<baryx::BaryxCompound3d, PhysicsError3d>>,
-}
+#[cfg(feature = "rapier")]
+type RapierShape = rapier3d::prelude::SharedShape;
+#[cfg(not(feature = "rapier"))]
+type RapierShape = ();
+#[cfg(feature = "rapier")]
+type RapierController = crate::character::RapierCharacter3d;
+#[cfg(not(feature = "rapier"))]
+type RapierController = ();
+#[cfg(feature = "baryx")]
+use baryx::{BaryxCharacter3d, BaryxCompound3d, BaryxShape3d};
+#[cfg(not(feature = "baryx"))]
+type BaryxShape3d = ();
+#[cfg(not(feature = "baryx"))]
+type BaryxCompound3d = ();
+#[cfg(not(feature = "baryx"))]
+type BaryxCharacter3d = ();
+#[cfg(feature = "baryx")]
+type StaticParts = Vec<(baryx_3d::Transform3, baryx_3d::Shape3d)>;
+#[cfg(not(feature = "baryx"))]
+type StaticParts = ();
+pub(crate) type StaticShapePair = BackendPair<RapierShape, StaticParts>;
 
-impl CompoundCollider3dInner {
-    pub(crate) fn new(parts: &[(PhysicsPose3d, Collider3d)]) -> Result<Self, PhysicsError3d> {
-        #[cfg(feature = "rapier")]
-        let rapier = crate::collider::build_rapier_compound(parts)?;
-        #[cfg(all(feature = "baryx", not(feature = "rapier")))]
-        let baryx = baryx::BaryxCompound3d::from_parts(parts)?;
+#[derive(Clone, Debug)]
+pub(crate) struct PreparedShape3dInner {
+    #[cfg(feature = "baryx")]
+    pub(crate) source: Collider3d,
+    pub(crate) pair: BackendPair<RapierShape, BaryxShape3d>,
+}
+impl PreparedShape3dInner {
+    pub(crate) fn new(shape: &Collider3d) -> Result<Self, PhysicsError3d> {
         Ok(Self {
-            #[cfg(feature = "rapier")]
-            rapier,
-            #[cfg(all(feature = "baryx", not(feature = "rapier")))]
-            baryx,
-            #[cfg(all(feature = "baryx", feature = "rapier"))]
-            baryx: std::sync::OnceLock::new(),
+            #[cfg(feature = "baryx")]
+            source: shape.clone(),
+            pair: BackendPair::new(
+                #[cfg(feature = "rapier")]
+                shape.native_shape()?,
+                #[cfg(not(feature = "rapier"))]
+                BaryxShape3d::from_collider(shape)?,
+            ),
         })
     }
+    #[cfg(feature = "baryx")]
+    pub(crate) fn baryx_shape(&self) -> Result<&BaryxShape3d, PhysicsError3d> {
+        self.pair
+            .baryx(|| BaryxShape3d::from_collider(&self.source))
+    }
+}
 
+#[derive(Clone, Debug)]
+pub(crate) struct CompoundCollider3dInner(pub(crate) BackendPair<RapierShape, BaryxCompound3d>);
+impl CompoundCollider3dInner {
+    pub(crate) fn new(parts: &[(PhysicsPose3d, Collider3d)]) -> Result<Self, PhysicsError3d> {
+        Ok(Self(BackendPair::new(
+            #[cfg(feature = "rapier")]
+            crate::collider::build_rapier_compound(parts)?,
+            #[cfg(not(feature = "rapier"))]
+            BaryxCompound3d::from_parts(parts)?,
+        )))
+    }
     #[cfg(feature = "baryx")]
     pub(crate) fn baryx_compound(
         &self,
         parts: &[(PhysicsPose3d, Collider3d)],
-    ) -> Result<&baryx::BaryxCompound3d, PhysicsError3d> {
-        #[cfg(not(feature = "rapier"))]
-        {
-            let _ = parts;
-            Ok(&self.baryx)
-        }
-        #[cfg(feature = "rapier")]
-        {
-            self.baryx
-                .get_or_init(|| baryx::BaryxCompound3d::from_parts(parts))
-                .as_ref()
-                .map_err(|&error| error)
-        }
+    ) -> Result<&BaryxCompound3d, PhysicsError3d> {
+        self.0.baryx(|| BaryxCompound3d::from_parts(parts))
     }
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct CharacterController3dInner {
-    #[cfg(feature = "rapier")]
-    pub(crate) rapier: crate::character::RapierCharacter3d,
-    #[cfg(all(feature = "baryx", not(feature = "rapier")))]
-    pub(crate) baryx: baryx::BaryxCharacter3d,
-    #[cfg(all(feature = "baryx", feature = "rapier"))]
-    pub(crate) baryx: std::sync::OnceLock<Result<baryx::BaryxCharacter3d, PhysicsError3d>>,
-}
-
+pub(crate) struct CharacterController3dInner(
+    pub(crate) BackendPair<RapierController, BaryxCharacter3d>,
+);
 impl CharacterController3dInner {
     pub(crate) fn new(
         shape: &Collider3d,
         config: CharacterConfig3d,
         up: nara_core::Vec3,
     ) -> Result<Self, PhysicsError3d> {
-        #[cfg(feature = "rapier")]
-        let rapier = crate::character::RapierCharacter3d::new(shape, config, up)?;
-        #[cfg(all(feature = "baryx", not(feature = "rapier")))]
-        let baryx = baryx::BaryxCharacter3d::new(shape, config, up)?;
-        Ok(Self {
+        Ok(Self(BackendPair::new(
             #[cfg(feature = "rapier")]
-            rapier,
-            #[cfg(all(feature = "baryx", not(feature = "rapier")))]
-            baryx,
-            #[cfg(all(feature = "baryx", feature = "rapier"))]
-            baryx: std::sync::OnceLock::new(),
-        })
+            RapierController::new(shape, config, up)?,
+            #[cfg(not(feature = "rapier"))]
+            BaryxCharacter3d::new(shape, config, up)?,
+        )))
     }
-
     #[cfg(feature = "baryx")]
     pub(crate) fn baryx_controller(
         &self,
         shape: &Collider3d,
         config: CharacterConfig3d,
         up: nara_core::Vec3,
-    ) -> Result<&baryx::BaryxCharacter3d, PhysicsError3d> {
-        #[cfg(not(feature = "rapier"))]
-        {
-            let _ = (shape, config, up);
-            Ok(&self.baryx)
-        }
-        #[cfg(feature = "rapier")]
-        {
-            self.baryx
-                .get_or_init(|| baryx::BaryxCharacter3d::new(shape, config, up))
-                .as_ref()
-                .map_err(|&error| error)
-        }
+    ) -> Result<&BaryxCharacter3d, PhysicsError3d> {
+        self.0.baryx(|| BaryxCharacter3d::new(shape, config, up))
     }
 }

@@ -313,6 +313,4 @@ nara_reflect::__schema_postcard_methods! {
     }
 }
 
-fn finite(value: f32, fallback: f32) -> f32 {
-    if value.is_finite() { value } else { fallback }
-}
+use crate::sanitize::finite_or as finite;

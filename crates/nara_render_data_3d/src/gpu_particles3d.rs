@@ -133,15 +133,7 @@ impl GpuParticleWorldInteraction3d {
     }
 }
 
-fn nonnegative_field(field: &'static str, value: f32) -> Result<(), ComponentCodecError> {
-    if !value.is_finite() || value < 0.0 {
-        return Err(ComponentCodecError::invalid_field(
-            field,
-            "a finite nonnegative number",
-        ));
-    }
-    Ok(())
-}
+use crate::validation::nonnegative_field;
 
 /// World-space GPU particle simulation. The emitter's affine transform places spawn positions;
 /// its orientation rotates initial velocities. Gravity is world-space.
@@ -254,6 +246,44 @@ impl GpuParticleEmitter3d {
     }
 
     pub fn validate(&self) -> Result<(), ComponentCodecError> {
+        use crate::validation::{color, require, unit};
+        unit("collision_friction", self.collision_friction)?;
+        require(
+            "lifetime_range",
+            self.lifetime_range.is_finite()
+                && self.lifetime_range.x > 0.0
+                && self.lifetime_range.x <= self.lifetime_range.y,
+            "ordered positive finite lifetimes",
+        )?;
+        let shape_valid = match self.spawn_shape {
+            GpuParticleSpawnShape3d::Point => true,
+            GpuParticleSpawnShape3d::Box { half_extents } => {
+                half_extents.is_finite() && half_extents.min_element() >= 0.0
+            }
+            GpuParticleSpawnShape3d::Sphere { radius } => radius.is_finite() && radius >= 0.0,
+            GpuParticleSpawnShape3d::Ring {
+                inner_radius,
+                outer_radius,
+            } => outer_radius.is_finite() && (0.0..=outer_radius).contains(&inner_radius),
+        };
+        require(
+            "spawn_shape",
+            shape_valid,
+            "finite nonnegative dimensions and ordered radii",
+        )?;
+        require(
+            "initial_velocity",
+            self.initial_velocity.is_finite(),
+            "a finite velocity",
+        )?;
+        require("gravity", self.gravity.is_finite(), "a finite acceleration")?;
+        require(
+            "velocity_spread",
+            self.velocity_spread.is_finite() && self.velocity_spread.min_element() >= 0.0,
+            "finite nonnegative spreads",
+        )?;
+        color("start_color", self.start_color)?;
+        color("end_color", self.end_color)?;
         self.renderer.validate()?;
         self.world_interaction.validate()?;
         if !self.mesh_scale.is_finite() || self.mesh_scale.min_element() <= 0.0 {
@@ -275,6 +305,12 @@ impl GpuParticleEmitter3d {
             ));
         }
         for (field, value) in [
+            ("spawn_rate", self.spawn_rate),
+            ("drag", self.drag),
+            ("start_size", self.start_size),
+            ("end_size", self.end_size),
+            ("restitution", self.restitution),
+            ("soft_depth", self.soft_depth),
             ("aerodynamic_drag", self.aerodynamic_drag),
             ("flutter_lift", self.flutter_lift),
             ("curl_turbulence_strength", self.curl_turbulence_strength),

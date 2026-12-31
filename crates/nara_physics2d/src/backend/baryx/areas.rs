@@ -1,9 +1,26 @@
 use super::*;
+use crate::area::effects::{AreaEffect, AreaEffectResolver, AreaSample};
+
+#[derive(Default)]
+pub(super) struct AreaScratch {
+    pub(super) active: Vec<(Entity, PhysicsArea2d)>,
+    pub(super) overrides: EntityHashMap<(f32, f32, f32)>,
+    hits: Vec<(Entity, usize)>,
+    overlaps: Vec<ShapeId>,
+    seen: EntityHashSet,
+    departed: Vec<Entity>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct AppliedArea {
+    pub(super) effect: AreaEffect,
+    pub(super) resting: f32,
+}
 
 #[derive(Clone, Default)]
 pub(super) struct BaryxAreaState {
     pub(super) overlaps: AreaOverlaps,
-    pub(super) applied: BTreeMap<Entity, (f32, f32, f32, Vec2)>,
+    pub(super) applied: BTreeMap<Entity, AppliedArea>,
     pub(super) errors: BTreeMap<Entity, PhysicsError2d>,
 }
 
@@ -13,7 +30,8 @@ impl BaryxWorld2d {
         inputs: &Query<(Entity, &PhysicsArea2d)>,
     ) -> Vec<(Entity, PhysicsArea2d)> {
         self.state.areas.errors.clear();
-        let mut active = Vec::new();
+        let mut active = std::mem::take(&mut self.scratch.areas.active);
+        active.clear();
         for (entity, settings) in inputs.iter() {
             if !settings.is_valid() {
                 self.state
@@ -40,7 +58,11 @@ impl BaryxWorld2d {
             }
         }
         active.sort_unstable_by_key(|(entity, settings)| {
-            (Reverse(settings.priority), self.body_order_key(*entity))
+            (
+                Reverse(settings.priority),
+                self.body_order_key(*entity),
+                *entity,
+            )
         });
         active
     }
@@ -49,21 +71,14 @@ impl BaryxWorld2d {
         &mut self,
         active: &[(Entity, PhysicsArea2d)],
         messages: &mut Vec<PhysicsAreaEvent2d>,
-    ) -> EntityHashMap<(f32, f32, f32)> {
-        if active.is_empty() {
-            self.wake_departed_bodies(|_| false);
-            self.state.areas.applied.clear();
-            if self.state.areas.overlaps.pairs().next().is_some() {
-                self.sample_areas(active, messages, None);
-            }
-            return EntityHashMap::default();
+    ) {
+        self.scratch.areas.overrides.clear();
+        let mut hits = std::mem::take(&mut self.scratch.areas.hits);
+        hits.clear();
+        if !active.is_empty() || self.state.areas.overlaps.pairs().next().is_some() {
+            self.sample_areas(active, messages, Some(&mut hits));
         }
-        let mut hits: Vec<(Entity, usize)> = Vec::new();
-        self.sample_areas(active, messages, Some(&mut hits));
         hits.sort_unstable_by_key(|&(body, area_idx)| (self.body_order_key(body), body, area_idx));
-
-        let mut overrides = EntityHashMap::default();
-        let mut next_applied = BTreeMap::new();
         for group in hits.chunk_by(|a, b| a.0 == b.0) {
             let body_entity = group[0].0;
             let Some(entry) = self.state.bodies.get(&body_entity) else {
@@ -76,131 +91,153 @@ impl BaryxWorld2d {
             let Some(body_tf) = self.storage.world().body_transform(body_id) else {
                 continue;
             };
-            let world_com = (self.from_world_vec(body_tf.p)
-                + from_bx_vec2(body_tf.q.rotate(to_bx_vec2(entry.cached_local_com))))
-            .as_dvec2();
-            let body_bounds = self.body_world_aabb(entry, body_tf);
-            let unit_area = entry.collider.as_ref().map_or(0., |c| c.unit_mass);
-            let mut gravity = AreaProperty::default();
-            let mut linear = AreaProperty::default();
-            let mut angular = AreaProperty::default();
-            let mut wind = Vec2::ZERO.as_dvec2();
-            let mut fluid_effects = FluidEffects::default();
-
-            for &(_, area_idx) in group {
-                let (area_entity, settings) = active[area_idx];
-                let Some(area_entry) = self.state.bodies.get(&area_entity) else {
-                    continue;
-                };
-                let Some(area_tf) = self.storage.world().body_transform(area_entry.body_id) else {
-                    continue;
-                };
-                if gravity.accepts(settings.gravity_mode)
-                    && (settings.gravity.is_some() || settings.point_gravity.is_some())
-                {
-                    let mut accel = settings.gravity.unwrap_or_default().as_dvec2();
-                    if let Some(point) = settings.point_gravity {
-                        let right = from_bx_vec2(area_tf.q.rotate(BxVec2::X)).as_dvec2();
-                        let offset = point.center_offset.as_dvec2();
-                        let center = self.from_world_vec(area_tf.p).as_dvec2()
-                            + right * offset.x
-                            + right.perp() * offset.y;
-                        let dir = center - world_com;
-                        let dist = dir.length();
-                        if dist > 0.0 {
-                            accel += dir / dist
-                                * point_acceleration(
-                                    point.strength,
-                                    point.unit_distance,
-                                    point.min_distance,
-                                    dist,
-                                );
-                        }
-                    }
-                    gravity.contribute(settings.gravity_mode, accel);
-                }
-                if let Some(d) = settings.linear_damping {
-                    linear.contribute(settings.linear_damping_mode, f64::from(d));
-                }
-                if let Some(d) = settings.angular_damping {
-                    angular.contribute(settings.angular_damping_mode, f64::from(d));
-                }
-                wind += settings.wind_acceleration.as_dvec2();
-                if let Some(fluid) = settings.buoyancy {
-                    let surface = fluid
-                        .surface_y
-                        .unwrap_or_else(|| self.body_world_aabb(area_entry, area_tf).max.y);
-                    let fraction =
-                        submerged_fraction(body_bounds.min.y, body_bounds.max.y, surface);
-                    fluid_effects.contribute(
-                        fraction,
-                        fluid.fluid_density,
-                        fluid.linear_drag,
-                        fluid.angular_drag,
-                    );
-                }
-            }
-
-            let authored_scale = entry.gravity_scale;
-            let (authored_lin, authored_ang) = entry.damping;
-            let baseline = self.state.gravity.as_dvec2() * f64::from(authored_scale);
-            let resolved = gravity.resolve(baseline);
-            let body_mass = f64::from(entry.cached_mass);
-            let mut extra_force = (resolved.unwrap_or_default() + wind) * body_mass;
-            extra_force =
-                fluid_effects.apply_buoyancy(extra_force, resolved.unwrap_or(baseline), || {
-                    f64::from(unit_area)
-                });
-            let [lin_damp, ang_damp] =
-                fluid_effects.resolve_damping(linear, angular, [authored_lin, authored_ang]);
-            let next_scale = if resolved.is_some() {
-                0.0
-            } else {
-                authored_scale
+            let bounds = self.body_world_aabb(entry, body_tf);
+            let resolver = AreaEffectResolver {
+                center: self.from_world_vec(body_tf.p)
+                    + from_bx_vec2(body_tf.q.rotate(to_bx_vec2(entry.cached_local_com))),
+                vertical_bounds: [bounds.min.y, bounds.max.y],
+                mass: entry.cached_mass,
+                gravity: self.state.gravity,
+                gravity_scale: entry.gravity_scale,
+                damping: [entry.damping.0, entry.damping.1],
+                authored_force: entry.user_force,
             };
-            let force_vec = extra_force.as_vec2();
-            if !force_vec.is_finite() || !lin_damp.is_finite() || !ang_damp.is_finite() {
+            let samples = group.iter().filter_map(|&(_, area_idx)| {
+                let (entity, settings) = &active[area_idx];
+                let area = self.state.bodies.get(entity)?;
+                let tf = self.storage.world().body_transform(area.body_id)?;
+                Some(AreaSample::new(
+                    settings,
+                    self.from_world_vec(tf.p),
+                    from_bx_vec2(tf.q.rotate(BxVec2::X)),
+                    || self.body_world_aabb(area, tf).max.y,
+                ))
+            });
+            let Some(effect) = resolver.resolve(samples, || {
+                entry.collider.as_ref().map_or(0.0, |c| c.unit_mass)
+            }) else {
                 self.state
                     .areas
                     .errors
                     .insert(body_entity, PhysicsError2d::InvalidAreaEffect);
                 continue;
-            }
-            let effect = (next_scale, lin_damp, ang_damp, force_vec);
-            if next_scale != authored_scale
-                || lin_damp != authored_lin
-                || ang_damp != authored_ang
-                || force_vec != Vec2::ZERO
+            };
+            let [linear, angular] = effect.damping;
+            let force = effect.extra_force;
+            if effect.gravity_scale == entry.gravity_scale
+                && (linear, angular) == entry.damping
+                && force == Vec2::ZERO
             {
-                if force_vec != Vec2::ZERO {
-                    checked_native!(
-                        self,
-                        self.storage.world_mut().apply_force(
-                            body_id,
-                            to_bx_vec2(force_vec * self.state.pixels_per_meter.recip())
-                        )
-                    );
-                }
-                overrides.insert(body_entity, (next_scale, lin_damp, ang_damp));
-                next_applied.insert(body_entity, effect);
+                continue;
             }
+            let previous = self.state.areas.applied.get(&body_entity);
+            let changed = previous.is_none_or(|applied| applied.effect != effect);
+            let world = self.storage.world();
+            let mut awake = world.is_body_awake(body_id) == Some(true);
+            let mut resting = 0.;
+            if force != Vec2::ZERO && awake && !changed {
+                // Baryx 0.7 resets the sleep timer even on an awake body. Accumulate
+                // only intervals the solver itself qualified as resting, and bound
+                // slow drift across the full sleep window.
+                let config = world.config();
+                let elapsed = world.body_sleep_time(body_id).unwrap_or_default();
+                if elapsed > 0.
+                    && world.body_velocity(body_id).is_some_and(|(v, w)| {
+                        let extent = (bounds.max - bounds.min).length() * self.inv_ppm();
+                        (v.length() + w.abs() * extent) * config.sleep_time_threshold
+                            <= config.linear_slop
+                    })
+                {
+                    resting = previous.map_or(0., |p| p.resting) + elapsed;
+                    if resting >= config.sleep_time_threshold {
+                        resting = 0.;
+                        if self.only_static_support(body_entity) {
+                            checked_native!(
+                                self,
+                                self.storage.world_mut().set_body_sleeping(body_id, true)
+                            );
+                            awake = self.storage.world().is_body_awake(body_id) == Some(true);
+                        }
+                    }
+                }
+            }
+            if force != Vec2::ZERO && (changed || awake) {
+                // Native forces accumulate in meters. Check for overflow again after scaling.
+                let native_force = self.to_world_vec(force);
+                if !(self.to_world_vec(entry.user_force) + native_force).is_finite() {
+                    self.state
+                        .areas
+                        .errors
+                        .insert(body_entity, PhysicsError2d::InvalidAreaEffect);
+                    continue;
+                }
+                checked_native!(
+                    self,
+                    self.storage.world_mut().apply_force(body_id, native_force)
+                );
+            } else if changed && !awake {
+                checked_native!(self, self.storage.world_mut().wake_body(body_id));
+            }
+            self.scratch
+                .areas
+                .overrides
+                .insert(body_entity, (effect.gravity_scale, linear, angular));
+            self.state
+                .areas
+                .applied
+                .insert(body_entity, AppliedArea { effect, resting });
         }
-
-        self.wake_departed_bodies(|e| next_applied.contains_key(e));
-        self.state.areas.applied = next_applied;
-        overrides
+        self.scratch.areas.hits = hits;
+        self.wake_departed_bodies();
     }
 
-    fn wake_departed_bodies(&mut self, still_active: impl Fn(&Entity) -> bool) {
-        if self.state.areas.applied.is_empty() {
-            return;
+    // Manual sleep parks a whole native island. Never park a moving neighbor.
+    fn only_static_support(&self, body: Entity) -> bool {
+        if self
+            .state
+            .joints
+            .values()
+            .any(|j| j.spec.first == body || j.spec.second == body)
+        {
+            return false;
         }
-        for entity in &self.scratch.ordered {
-            if self.state.areas.applied.contains_key(entity)
-                && !still_active(entity)
-                && let Some(entry) = self.state.bodies.get(entity)
+        let mut supported = false;
+        for pair in self.state.active_contacts.values() {
+            if pair.is_sensor || (pair.a != body && pair.b != body) {
+                continue;
+            }
+            let other = if pair.a == body { pair.b } else { pair.a };
+            if self
+                .state
+                .bodies
+                .get(&other)
+                .is_none_or(|b| b.motion != RigidBodyMode::Static)
+            {
+                return false;
+            }
+            supported = true;
+        }
+        supported
+    }
+
+    fn wake_departed_bodies(&mut self) {
+        let scratch = &mut self.scratch.areas;
+        scratch.departed.clear();
+        self.state.areas.applied.retain(|&entity, _| {
+            let keep = scratch.overrides.contains_key(&entity);
+            if !keep {
+                scratch.departed.push(entity);
+            }
+            keep
+        });
+        scratch
+            .departed
+            .sort_unstable_by_key(|&entity| (self.state.body_order_key(entity), entity));
+        for entity in scratch.departed.drain(..) {
+            if let Some(entry) = self.state.bodies.get(&entity)
                 && !entry.parked
                 && entry.motion == RigidBodyMode::Dynamic
+                && self.storage.world().is_body_awake(entry.body_id) == Some(false)
             {
                 checked_native!(self, self.storage.world_mut().wake_body(entry.body_id));
             }
@@ -213,7 +250,8 @@ impl BaryxWorld2d {
         messages: &mut Vec<PhysicsAreaEvent2d>,
         mut hits: Option<&mut Vec<(Entity, usize)>>,
     ) {
-        let mut overlap_buf = Vec::new();
+        let overlap_buf = &mut self.scratch.areas.overlaps;
+        let seen_bodies = &mut self.scratch.areas.seen;
         for (idx, &(area_entity, settings)) in areas.iter().enumerate() {
             let Some(area_entry) = self.state.bodies.get(&area_entity) else {
                 continue;
@@ -230,11 +268,11 @@ impl BaryxWorld2d {
             let filter = QueryFilter2d {
                 collision: to_bx_filter(area_col.groups),
                 exclude_body: Some(area_entry.body_id),
-                sensor_mode: SensorMode::Exclude,
+                sensor_mode: SensorMode::Include,
                 body_types: 1 << (BodyType::Dynamic as u8),
                 ..QueryFilter2d::ALL
             };
-            let mut seen_bodies = EntityHashSet::default();
+            seen_bodies.clear();
             for mounted in &area_col.shapes {
                 let Some(desc) = self.storage.world().shape(mounted.id) else {
                     continue;
@@ -244,16 +282,19 @@ impl BaryxWorld2d {
                 let query =
                     self.storage
                         .world()
-                        .overlap_shape(&desc.shape, tf, filter, &mut overlap_buf);
+                        .overlap_shape(&desc.shape, tf, filter, overlap_buf);
                 checked_native!(self, query);
                 if query.is_ok() {
-                    for &hit_sid in &overlap_buf {
+                    for &hit_sid in overlap_buf.iter() {
                         let Some(&body_entity) = self.state.shape_entities.get(&hit_sid) else {
                             continue;
                         };
                         let Some(body_entry) = self.state.bodies.get(&body_entity) else {
                             continue;
                         };
+                        if body_entry.parked || body_entry.motion != RigidBodyMode::Dynamic {
+                            continue;
+                        }
                         let body_layers = body_entry
                             .collider
                             .as_ref()

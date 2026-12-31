@@ -32,12 +32,7 @@ const BRANCH_CHUNK_SIZE: usize = 64;
 /// Installs the shared change cursors. Repeated registration is safe.
 pub fn register_spatial(world: &mut World) {
     if !world.contains_resource::<DirtySpatial>() {
-        let mut parents = query_including_disabled::<Entity, With<ChildOf>>(world);
-        let entities = parents.iter(world).collect();
-        world.insert_resource(DirtySpatial {
-            entities,
-            ..Default::default()
-        });
+        reset_spatial_cursors(world);
         world.add_observer(
             |inserted: On<Insert<ChildOf>>, mut dirty: ResMut<DirtySpatial>| {
                 dirty.entities.insert(inserted.entity);
@@ -49,6 +44,21 @@ pub fn register_spatial(world: &mut World) {
         let count = orders.iter(world).len();
         world.insert_resource(ActiveRenderOrders(count));
     }
+}
+
+/// Discard forward change cursors without reinstalling hierarchy observers.
+pub(super) fn restore_spatial(world: &mut World) -> Result<(), nara_ecs::error::BevyError> {
+    reset_spatial_cursors(world);
+    world.run_system_cached(propagate_spatial)?;
+    Ok(())
+}
+
+fn reset_spatial_cursors(world: &mut World) {
+    let mut parents = query_including_disabled::<Entity, With<ChildOf>>(world);
+    world.insert_resource(DirtySpatial {
+        entities: parents.iter(world).collect(),
+        ..Default::default()
+    });
 }
 
 /// Whether the last publication found a usable parent chain for this live entity.

@@ -35,6 +35,7 @@ pub struct StaticTransform;
     schema(
         crate = "nara_reflect",
         id = "nara.Transform",
+        validate = Self::validate,
         version = 1,
         default,
         authoring_initial,
@@ -49,6 +50,19 @@ pub struct Transform {
     /// An orientation normalized when composing the transform. Zero represents identity.
     pub rotation: Quat,
     pub scale: Vec3,
+}
+
+#[cfg(feature = "schema")]
+impl Transform {
+    fn validate(&self) -> Result<(), nara_reflect::ComponentCodecError> {
+        if !self.translation.is_finite() || !self.rotation.is_finite() || !self.scale.is_finite() {
+            return Err(nara_reflect::ComponentCodecError::invalid_field(
+                "translation",
+                "finite translation, rotation and scale",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Transform {

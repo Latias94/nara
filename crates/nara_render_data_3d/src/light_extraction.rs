@@ -8,10 +8,9 @@ use bytemuck::{Pod, Zeroable};
 
 use crate::atmosphere3d::{DayNightMoonLight, DayNightSunLight};
 use crate::{AreaLight3d, LightCookie3d};
-use nara_asset::{
-    AssetResolver,
-    image::{ImageAsset, ImageFlags, ImageFormat},
-};
+use nara_asset::image::ImageAsset;
+#[cfg(test)]
+use nara_asset::image::ImageFormat;
 use nara_core::{Color, Diagnostic, DiagnosticSeverity, Vec3, Vec4};
 use nara_ecs::{Entity, EntityRef, Resource, World, bevy_ecs::entity::EntityHashSet};
 use nara_render_data::{CameraPresentationPoses, RenderLayers};
@@ -134,7 +133,7 @@ pub struct SceneLights {
     point_query: CachedQuery<LightQuery<PointLight>>,
     spot_query: CachedQuery<LightQuery<SpotLight>>,
     area_query: CachedQuery<LightQuery<AreaLight3d>>,
-    ambient: Vec<(RenderLayers, Vec3)>,
+    ambient: Vec<(Entity, RenderLayers, Vec3)>,
     directional: Vec<CapturedLight>,
     local: Vec<CapturedLight>,
 }
@@ -150,15 +149,12 @@ impl CookieWarnings {
         warned: Option<&CookieWarnings>,
         report: &impl Fn(&Diagnostic),
     ) -> Option<&'a ImageAsset> {
-        if !(cookie.intensity > 0.0 && cookie.intensity <= 1.0)
-            || !cookie.uv_scale.is_finite()
-            || !cookie.uv_offset.is_finite()
-        {
-            return None;
-        }
-        let image = AssetResolver::resolve(world, cookie.texture.as_ref()).value?;
-        if image.format() == ImageFormat::Rgba8 && !image.flags().contains(ImageFlags::NORMAL_MAP) {
+        let image = cookie.resolve_candidate(world)?;
+        if crate::lighting3d::is_cookie_image(image) {
             return Some(image);
+        }
+        if crate::lighting3d::is_cookie_image_format(image) {
+            return None;
         }
         if warned.is_none_or(|warnings| {
             warnings
@@ -278,7 +274,7 @@ impl SceneLights {
             if visible(&entity)
                 && let Some(radiance) = radiance(light.color, light.intensity)
             {
-                self.ambient.push((layers(&entity), radiance));
+                self.ambient.push((entity.id(), layers(&entity), radiance));
             }
         }
         let capture =
@@ -403,11 +399,15 @@ impl SceneLights {
                 });
             }
         }
+        self.local
+            .sort_unstable_by_key(|light| (light.entity.to_bits(), light.data.kind));
+        self.ambient
+            .sort_unstable_by_key(|(entity, _, _)| entity.to_bits());
     }
 
     pub fn for_layers(&self, layers: RenderLayers) -> ViewLights {
         let mut view = ViewLights::EMPTY;
-        for &(light_layers, radiance) in &self.ambient {
+        for &(_, light_layers, radiance) in &self.ambient {
             if layers.intersects(light_layers) {
                 view.ambient = (view.ambient + radiance).min(Vec3::splat(f32::MAX));
             }
@@ -496,11 +496,14 @@ impl ViewLights {
         region: impl Fn(nara_asset::image::ImageContentHash) -> Option<crate::CookieAtlasRegion>,
     ) {
         for (index, _, image) in &self.cookies {
+            let Some(light) = data.get_mut(*index) else {
+                continue;
+            };
             if let Some(region) = region(image.content_hash()) {
-                data[*index].cookie_rect = region.rect;
-                data[*index].cookie_layer = region.layer + 1;
+                light.cookie_rect = region.rect;
+                light.cookie_layer = region.layer.saturating_add(1);
             } else {
-                data[*index].shadow_filter[3] = 0.0;
+                light.shadow_filter[3] = 0.0;
             }
         }
     }
@@ -512,7 +515,7 @@ impl ViewLights {
         self.cookies
             .iter()
             .filter_map(move |(index, entity, image)| {
-                let (center, radius) = self.data[*index].sphere();
+                let (center, radius) = self.data.get(*index)?.sphere();
                 (*index < self.directional_count || sees(center, radius))
                     .then_some((*entity, image))
             })
@@ -560,7 +563,7 @@ fn radiance(color: Color, intensity: f32) -> Option<Vec3> {
     if !intensity.is_finite() || intensity <= 0.0 {
         return None;
     }
-    let radiance = Vec3::new(color.r, color.g, color.b).max(Vec3::ZERO) * intensity;
+    let radiance = crate::sanitize::finite_rgb(Vec3::new(color.r, color.g, color.b)) * intensity;
     (radiance.is_finite() && radiance.max_element() > 0.0).then_some(radiance)
 }
 
@@ -610,5 +613,74 @@ mod hdr_cookie_guard_tests {
             Some("render3d.light_cookie.image_format")
         );
         assert!(warned[0].message.contains("Rgba16Float"));
+    }
+
+    #[test]
+    fn non_resident_normal_map_cookie_still_emits_format_warning() {
+        use nara_asset::image::{
+            ImageContentHash, ImageFlags, ImageMipLoadError, ImageMipProvider,
+            StreamableImageDescriptor,
+        };
+        use std::sync::Arc;
+
+        struct NoopProvider;
+        impl ImageMipProvider for NoopProvider {
+            fn load_mip(&self, level: u32) -> Result<Vec<u8>, ImageMipLoadError> {
+                Err(ImageMipLoadError::Io(std::io::Error::other(format!(
+                    "unexpected mip {level}"
+                ))))
+            }
+        }
+
+        let extent = ImageExtent::new(16, 16);
+        let mip_count = extent.mip_level_count();
+        let tail_base_mip = 2;
+        let mut tail = Vec::new();
+        for level in tail_base_mip..mip_count {
+            let ext = extent.mip_extent(level).unwrap();
+            tail.resize(tail.len() + ext.pixel_count() as usize * 4, 128);
+        }
+        let normal_map = ImageAsset::from_streamable(
+            StreamableImageDescriptor::new(
+                extent,
+                ImageFormat::Rgba8,
+                ImageColorSpace::Linear,
+                ImageFlags::NORMAL_MAP,
+                mip_count,
+                tail_base_mip,
+                ImageContentHash::for_streamable(
+                    extent,
+                    ImageFormat::Rgba8,
+                    ImageColorSpace::Linear,
+                    ImageFlags::NORMAL_MAP,
+                    mip_count,
+                    [7; 32],
+                    b"normal-cookie",
+                ),
+                tail,
+                Arc::new(NoopProvider),
+            )
+            .unwrap(),
+        );
+        let mut world = World::new();
+        world.spawn((
+            DirectionalLight::default(),
+            LightCookie3d::from_image(normal_map),
+            GlobalTransform::IDENTITY,
+        ));
+        let diagnostics = Mutex::new(Vec::new());
+        let mut lights = SceneLights::default();
+        lights.capture(
+            &world,
+            ShadowConfig3d::default(),
+            |diag| diagnostics.lock().unwrap().push(diag.clone()),
+            |_, _| [0; 4],
+        );
+        let warned = diagnostics.into_inner().unwrap();
+        assert_eq!(warned.len(), 1);
+        assert_eq!(
+            warned[0].code.as_deref(),
+            Some("render3d.light_cookie.image_format")
+        );
     }
 }

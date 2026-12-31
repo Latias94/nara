@@ -57,7 +57,7 @@ pub(crate) struct OneWayPhysicsHooks<'a> {
 
 struct OneWayPair<'a> {
     key: SolverPair,
-    surface: OneWaySurface,
+    surface: NormalizedOneWaySurface,
     platform: &'a Collider,
     body: &'a Collider,
 }
@@ -94,8 +94,8 @@ impl OneWayPair<'_> {
             .dot(self.surface.normal(self.platform.position()))
     }
 
-    fn ccd_allows(&self, solver: &mut SolverPassages, bodies: &RigidBodySet) -> bool {
-        if solver.explicit_latched(self) {
+    fn ccd_allows(&self, state: &OneWayState, bodies: &RigidBodySet) -> bool {
+        if state.explicit_latched(self) {
             return false;
         }
         let (platform_start, platform_end) = ColliderSweep::from_collider(self.platform, bodies);
@@ -110,18 +110,18 @@ impl OneWayPair<'_> {
         };
         let key = self.subshapes(hit.subshape1, hit.subshape2);
         let at_impact = platform.position_at_time(hit.time_of_impact);
-        if !OneWaySurface::faces(
+        if !NormalizedOneWaySurface::faces(
             at_impact.rotation * hit.normal1,
             self.surface.normal(&at_impact),
         ) {
             // Narrow phase already classified existing overlaps. For a new passage,
             // confirm that these parts intersect once CCD commits the motion.
             if !self.intersects_subshapes(key) {
-                solver.pending_natural.insert(key);
+                state.lock_solver().pending_natural.insert(key);
             }
             return false;
         }
-        !solver.natural_latched(self, key)
+        !state.natural_latched(self, key)
     }
 }
 
@@ -207,32 +207,40 @@ pub(super) fn cast_motion(
     .flatten()
 }
 
-impl SolverPassages {
-    fn explicit_latched(&mut self, pair: &OneWayPair<'_>) -> bool {
-        let Some(&entities) = self.explicit.get(&pair.key) else {
-            return false;
-        };
-        if pair.intersects() {
-            true
-        } else {
-            self.explicit.remove(&pair.key);
-            self.exits.insert(entities);
-            false
-        }
+impl OneWayState {
+    fn lock_solver(&self) -> std::sync::MutexGuard<'_, SolverPassages> {
+        self.solver.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn natural_latched(&mut self, pair: &OneWayPair<'_>, key: SubshapePair) -> bool {
-        if !self.natural.contains(&key) {
+    // The collider snapshots are immutable throughout each hook. Check membership first,
+    // run Parry without holding the passage lock, then retire only a still-live latch.
+    fn explicit_latched(&self, pair: &OneWayPair<'_>) -> bool {
+        if !self.lock_solver().explicit.contains_key(&pair.key) {
+            return false;
+        }
+        if pair.intersects() {
+            return true;
+        }
+        let mut solver = self.lock_solver();
+        if let Some(entities) = solver.explicit.remove(&pair.key) {
+            solver.exits.insert(entities);
+        }
+        false
+    }
+
+    fn natural_latched(&self, pair: &OneWayPair<'_>, key: SubshapePair) -> bool {
+        if !self.lock_solver().natural.contains(&key) {
             return false;
         }
         if pair.intersects_subshapes(key) {
-            true
-        } else {
-            self.natural.remove(&key);
-            false
+            return true;
         }
+        self.lock_solver().natural.remove(&key);
+        false
     }
+}
 
+impl SolverPassages {
     fn request(&mut self, pair: &OneWayPair<'_>, touching: bool) {
         let tracked = if touching {
             &mut self.explicit
@@ -281,11 +289,6 @@ impl PhysicsHooks for OneWayPhysicsHooks<'_> {
         {
             return Some(SolverFlags::default());
         }
-        let mut solver = self
-            .state
-            .solver
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
         let mut accepts = true;
         for (platform, body) in [
             (context.collider1, context.collider2),
@@ -296,18 +299,21 @@ impl PhysicsHooks for OneWayPhysicsHooks<'_> {
             };
             if let Some(pass) = self.requested(&pair) {
                 let touching = pair.intersects();
-                solver.request(&pair, touching);
-                if !touching && pass.ignored_platforms.contains(&owner(pair.platform)) {
-                    solver.swept_explicit.entry(pair.key).or_insert_with(|| {
+                let sweep = (!touching && pass.ignored_platforms.contains(&owner(pair.platform)))
+                    .then(|| {
                         (
                             ColliderSweep::from_collider(pair.platform, context.bodies).0,
                             ColliderSweep::from_collider(pair.body, context.bodies).0,
                         )
                     });
+                let mut solver = self.state.lock_solver();
+                solver.request(&pair, touching);
+                if let Some(sweep) = sweep {
+                    solver.swept_explicit.entry(pair.key).or_insert(sweep);
                 }
                 accepts = false;
             } else {
-                accepts &= pair.ccd_allows(&mut solver, context.bodies);
+                accepts &= pair.ccd_allows(self.state, context.bodies);
             }
         }
         accepts.then(SolverFlags::default)
@@ -318,11 +324,6 @@ impl PhysicsHooks for OneWayPhysicsHooks<'_> {
         if rigid.solver_contacts.is_empty() {
             return;
         }
-        let mut solver = self
-            .state
-            .solver
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
         let mut suppress = false;
         let touching = rigid.manifold.points.iter().any(|hit| hit.dist <= 0.0);
         // Rapier's manifold normal points from collider1 to collider2.
@@ -346,21 +347,21 @@ impl PhysicsHooks for OneWayPhysicsHooks<'_> {
                 continue;
             };
             let requested = self.requested(&pair).is_some();
-            let explicitly_latched = solver.explicit_latched(&pair);
+            let explicitly_latched = self.state.explicit_latched(&pair);
             if requested || explicitly_latched {
                 if requested {
-                    solver.request(&pair, touching);
+                    self.state.lock_solver().request(&pair, touching);
                 }
                 suppress = true;
                 continue;
             }
             let key = pair.subshapes(platform_part, body_part);
-            if solver.natural_latched(&pair, key) {
+            if self.state.natural_latched(&pair, key) {
                 suppress = true;
                 continue;
             }
             let normal = pair.surface.normal(pair.platform.position());
-            let faces = OneWaySurface::faces(*rigid.normal * sign, normal);
+            let faces = NormalizedOneWaySurface::faces(*rigid.normal * sign, normal);
             let center = with_part(pair.body, body_part, |pose, shape| {
                 shape.compute_aabb(pose).center()
             })
@@ -380,6 +381,7 @@ impl PhysicsHooks for OneWayPhysicsHooks<'_> {
                 }
             }
             if !front {
+                let mut solver = self.state.lock_solver();
                 let tracked = if touching {
                     &mut solver.natural
                 } else {

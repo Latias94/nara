@@ -36,6 +36,8 @@ pub(crate) struct Column<'a> {
     pub(crate) type_hash: u64,
     pub(crate) schema_hash: [u8; 32],
     pub(crate) row_count: usize,
+    #[cfg(feature = "runtime")]
+    pub(super) remaining_at_start: usize,
     data: &'a [u8],
 }
 
@@ -261,15 +263,16 @@ impl<'a> Reader<'a> {
         }
         self.expect_minimum(count, COLUMN_HEADER_LEN)?;
         let mut columns = reserved::<Column<'a>>(count)?;
-        let retired = ["nara.Transform2d", "nara.Transform3d"].map(|id| (type_hash(id), id));
-        let cameras = RETIRED_CAMERAS.map(|id| (type_hash(id), id));
+        static RETIRED: std::sync::LazyLock<BTreeMap<u64, &'static str>> =
+            std::sync::LazyLock::new(|| {
+                let retired =
+                    ["nara.Transform2d", "nara.Transform3d"].map(|id| (type_hash(id), id));
+                let cameras = RETIRED_CAMERAS.map(|id| (type_hash(id), id));
+                retired.into_iter().chain(cameras).collect()
+            });
         for _ in 0..count {
             let type_hash = u64::from_le_bytes(self.read_array()?);
-            if let Some(&(_, component)) = retired
-                .iter()
-                .chain(&cameras)
-                .find(|(hash, _)| *hash == type_hash)
-            {
+            if let Some(&component) = RETIRED.get(&type_hash) {
                 return Err(CookedSceneError::RetiredComponent { component });
             }
             if columns
@@ -295,6 +298,8 @@ impl<'a> Reader<'a> {
                 type_hash,
                 schema_hash,
                 row_count,
+                #[cfg(feature = "runtime")]
+                remaining_at_start: self.0.remaining(),
                 data: self.take(byte_len)?,
             };
             column.read_rows(entity_count, |_, _| Ok(()))?;

@@ -2010,3 +2010,86 @@ pub(super) fn assert_camera_rejected(
             .is_none()
     );
 }
+
+#[test]
+fn builder_admits_missing_schema_columns_before_asset_validation_and_pinning() {
+    use nara_scene::{
+        PersistentPlacement, PersistentPlacementId, PersistentWorldMember, PrefabSpawnBuilder,
+        RegionId,
+    };
+    let cooked = cook_single(document(PREFAB, vec![row(1, "Root", None)]), &catalog());
+    let mut app = app(nested_source(cooked));
+    nara_scene::register_scene_dependency_kinds::<AnimationSource>(&mut app, |source, visit| {
+        visit(
+            "clip",
+            nara_asset::AssetProductRef::primary(source.clip),
+            NpakEntryKind::PropertyAnimation,
+        );
+    })
+    .unwrap();
+    let placement = PersistentPlacementId::new(RegionId::new(asset(500), [0; 3]), entity(1));
+    let world = app.world_mut().unwrap();
+    for builder in [
+        PrefabSpawnBuilder::new(asset(PREFAB)).with_component(PersistentPlacement(placement)),
+        PrefabSpawnBuilder::new(asset(PREFAB)).with_component(PersistentWorldMember { placement }),
+    ] {
+        assert!(matches!(
+            builder.spawn(world),
+            Err(SceneError::InvalidPrefabOverride(_))
+        ));
+    }
+    let spawn =
+        |clip| PrefabSpawnBuilder::new(asset(PREFAB)).with_component(AnimationSource { clip });
+    assert!(spawn(asset(PREFAB)).spawn(world).is_err());
+    let outcome = spawn(asset(CLIP)).spawn(world).unwrap();
+    assert_eq!(
+        world.get::<AnimationSource>(outcome.root).unwrap().clip,
+        asset(CLIP)
+    );
+    assert!(
+        world
+            .resource::<SceneManager>()
+            .asset_lease(outcome.instance)
+            .unwrap()
+            .products()
+            .contains(&nara_asset::AssetProductRef::primary(asset(CLIP)))
+    );
+}
+
+#[test]
+fn replacing_a_published_prefab_link_pins_only_the_effective_clip() {
+    use nara_asset::AssetProductRef;
+    let mut root = row(ROOT, "Root", None);
+    root.set(&AnimationSource { clip: asset(CLIP) }).unwrap();
+    let cooked = cook_single(document(PREFAB, vec![root]), &catalog());
+    let replacement = asset(999);
+    let mut app = app(cooked_source([
+        (asset(PREFAB), NpakEntryKind::Prefab, cooked.bytes),
+        (asset(CLIP), NpakEntryKind::PropertyAnimation, vec![1]),
+        (replacement, NpakEntryKind::PropertyAnimation, vec![2]),
+    ]));
+    nara_scene::register_scene_dependency_kinds::<AnimationSource>(&mut app, |source, visit| {
+        visit(
+            "clip",
+            AssetProductRef::primary(source.clip),
+            NpakEntryKind::PropertyAnimation,
+        );
+    })
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    let outcome = nara_scene::PrefabSpawnBuilder::new(asset(PREFAB))
+        .with_component(AnimationSource { clip: replacement })
+        .spawn(world)
+        .unwrap();
+    let products = world
+        .resource::<SceneManager>()
+        .asset_lease(outcome.instance)
+        .unwrap()
+        .products();
+    assert!(products.contains(&AssetProductRef::primary(replacement)));
+    assert!(!products.contains(&AssetProductRef::primary(asset(CLIP))));
+    assert_eq!(
+        world.get::<AnimationSource>(outcome.root).unwrap().clip,
+        replacement
+    );
+}

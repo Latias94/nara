@@ -1,6 +1,6 @@
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex},
 };
 
 use nara_reflect::runtime_wire::encode_postcard_to_writer;
@@ -19,6 +19,7 @@ pub(super) struct ActionCache {
     pending: BTreeSet<u64>,
     committed: VecDeque<Committed>,
     retained: usize,
+    faulted: bool,
 }
 
 #[derive(Debug)]
@@ -63,11 +64,10 @@ struct Pending {
 
 impl Drop for Pending {
     fn drop(&mut self) {
-        self.cache
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pending
-            .remove(&self.id);
+        if let Ok(mut state) = self.cache.lock() {
+            state.faulted |= std::thread::panicking();
+            state.pending.remove(&self.id);
+        }
     }
 }
 
@@ -94,7 +94,12 @@ pub(super) fn invoke(
         encode_postcard_to_writer(&(action.as_str(), &args), &mut hash)
             .map_err(|_| RuntimeBridgeError::InvalidActionArguments)?;
         let digest = hash.finalize();
-        let mut state = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = cache
+            .lock()
+            .map_err(|_| RuntimeBridgeError::ActionCacheFault)?;
+        if state.faulted {
+            return Err(RuntimeBridgeError::ActionCacheFault);
+        }
         if let Some(old) = state.committed.iter().find(|record| record.id == id) {
             if old.digest != digest {
                 return Err(RuntimeBridgeError::OperationConflict { operation_id: id });
@@ -128,7 +133,7 @@ pub(super) fn invoke(
         pending
             .cache
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .map_err(|_| RuntimeBridgeError::ActionCacheFault)?
             .insert(record);
     }
     Ok(result)
@@ -167,4 +172,33 @@ fn confirm(
     let fits = measure(Some(&receipt));
     debug_assert!(fits, "fixed receipt was reserved before invocation");
     receipt
+}
+
+#[cfg(all(test, panic = "unwind"))]
+#[test]
+fn poisoned_action_receipts_close_the_idempotency_window() {
+    let mut world = World::new();
+    RuntimeBridgeSession::open(&mut world, Default::default()).unwrap();
+    let cache = RuntimeBridgeSession::current(&world)
+        .unwrap()
+        .actions
+        .clone();
+    assert!(
+        std::panic::catch_unwind(|| {
+            let _guard = cache.lock().unwrap();
+            panic!("interrupted receipt update");
+        })
+        .is_err()
+    );
+    for _ in 0..2 {
+        let result = invoke(
+            &mut world,
+            RuntimeActionId::new("test.action").unwrap(),
+            BTreeMap::new(),
+            Some(17),
+            &mut ResponseBudget(VALUE_BYTES),
+            &mut |_| true,
+        );
+        assert!(matches!(result, Err(RuntimeBridgeError::ActionCacheFault)));
+    }
 }

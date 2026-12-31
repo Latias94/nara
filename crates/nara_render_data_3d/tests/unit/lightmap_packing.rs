@@ -77,3 +77,21 @@ fn two_five_page_sets_fit_in_250_mib() {
     assert_eq!(placed, [Some((0, [0, 0])), Some((0, [0, 2048]))]);
     assert_eq!(array_bytes(size), 250 * 1024 * 1024);
 }
+
+#[test]
+fn oversized_primary_and_zero_layer_requests_do_not_corrupt_admission() {
+    let footprint = |layers| Footprint {
+        extent: ImageExtent::new(8, 8),
+        layers,
+    };
+    let (size, placements) = pack_prioritized(
+        &[footprint(0), footprint(1)],
+        usize::MAX,
+        8,
+        1,
+        64,
+        |_, _, n| n,
+    );
+    assert_eq!(size, [8, 8, 1]);
+    assert_eq!(placements, [None, Some((0, [0, 0]))]);
+}

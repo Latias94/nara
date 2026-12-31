@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use super::*;
 
 const MAX_POLYGON_VERTICES: usize = 8;
@@ -65,7 +67,7 @@ pub(super) fn segment_endpoints_survive(seg: &Segment2d, tf: Transform2) -> bool
         && b.is_finite()
         && d.x.is_finite()
         && d.y.is_finite()
-        && (d.x * d.x + d.y * d.y) > 0.0
+        && positive_finite(d.x * d.x + d.y * d.y)
 }
 
 pub(super) fn castable_shape_2d(part: &Shape2d) -> (Shape2d, f32) {
@@ -229,14 +231,15 @@ pub(super) fn to_bx_filter(groups: CollisionGroups2d) -> CollisionFilter {
 #[derive(Clone, Debug)]
 pub(crate) struct BaryxShape2d {
     pub(crate) parts: Vec<Shape2d>,
-    #[cfg(not(feature = "rapier"))]
+
+    scene_mass: (f32, Vec2, f32),
     pub(crate) hull_points: Option<Arc<[Vec2]>>,
 }
 
 impl BaryxShape2d {
     pub(crate) fn from_collider(collider: &Collider2d) -> Result<Self, PhysicsError2d> {
         let valid_edge = |a: Vec2, b: Vec2| positive_finite((b - a).length_squared());
-        #[cfg(not(feature = "rapier"))]
+
         let mut hull_points = None;
         let parts = match collider {
             Collider2d::Box { half_extents } => {
@@ -309,8 +312,7 @@ impl BaryxShape2d {
                     return Err(PhysicsError2d::InvalidCollider);
                 }
                 let hull = convex_hull_2d(points).ok_or(PhysicsError2d::InvalidCollider)?;
-                #[cfg(not(feature = "rapier"))]
-                {
+                if !cfg!(feature = "rapier") || hull.len() > MAX_POLYGON_VERTICES {
                     hull_points = Some(Arc::from(hull.as_slice()));
                 }
                 if hull.len() <= MAX_POLYGON_VERTICES {
@@ -347,88 +349,70 @@ impl BaryxShape2d {
                 }
             }
         };
+        Self::from_native_parts(parts, hull_points)
+    }
+
+    pub(crate) fn from_native_parts(
+        parts: Vec<Shape2d>,
+        hull_points: Option<Arc<[Vec2]>>,
+    ) -> Result<Self, PhysicsError2d> {
+        let scene_mass = unit_mass(parts.iter().map(|part| (Transform2::default(), part)))?;
         let shape = Self {
             parts,
-            #[cfg(not(feature = "rapier"))]
+            scene_mass,
             hull_points,
         };
         shape.validate_pose(Transform2::default())?;
         Ok(shape)
     }
 
+    /// Tight bounds for the broad phase. Admission validates every part first.
+    #[cfg(not(feature = "rapier"))]
     pub(crate) fn compute_aabb(&self, tf: Transform2) -> Aabb2 {
-        let mut min = BxVec2::new(f32::INFINITY, f32::INFINITY);
-        let mut max = BxVec2::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
-        for part in &self.parts {
-            let b = part.compute_aabb(tf);
-            min = BxVec2::new(min.x.min(b.min.x), min.y.min(b.min.y));
-            max = BxVec2::new(max.x.max(b.max.x), max.y.max(b.max.y));
-        }
-        Aabb2 { min, max }
+        self.parts.iter().fold(Aabb2::EMPTY, |bounds, part| {
+            bounds.union(part.compute_aabb(tf))
+        })
+    }
+
+    pub(crate) fn bounds_at(&self, tf: Transform2) -> Result<Aabb2, PhysicsError2d> {
+        checked_bounds(self.parts.iter().map(|part| (tf, part)))
     }
 
     pub(crate) fn validate_pose(&self, tf: Transform2) -> Result<(), PhysicsError2d> {
-        let bounds = self.compute_aabb(tf);
-        let extents = bounds.max - bounds.min;
-        for part in &self.parts {
-            match part {
-                Shape2d::Segment(seg) if !segment_endpoints_survive(seg, tf) => {
-                    return Err(PhysicsError2d::InvalidCollider);
-                }
-                Shape2d::ChainSegment(c)
-                    if !segment_endpoints_survive(&Segment2d { a: c.a, b: c.b }, tf) =>
-                {
-                    return Err(PhysicsError2d::InvalidCollider);
-                }
-                _ => {}
-            }
-        }
-        let line = self
-            .parts
-            .iter()
-            .all(|part| matches!(part, Shape2d::Segment(_) | Shape2d::ChainSegment(_)));
-        let center = (bounds.min + bounds.max) * 0.5;
-        if bounds.min.is_finite()
-            && bounds.max.is_finite()
-            && center.is_finite()
-            && nara_physics::has_finite_squared_length([extents.x, extents.y])
-            && (extents.x.min(extents.y) > 0.0 || (line && extents.x.max(extents.y) > 0.0))
-        {
-            Ok(())
-        } else {
-            Err(PhysicsError2d::InvalidCollider)
-        }
+        self.bounds_at(tf).map(|_| ())
     }
 
     pub(crate) fn unit_mass_properties(&self) -> (f32, Vec2, f32) {
-        let mut total_mass = 0.0f64;
-        let mut weighted_com = Vec2::ZERO.as_dvec2();
-        let mut total_inertia = 0.0f64;
-        for part in &self.parts {
-            if matches!(part, Shape2d::Segment(_) | Shape2d::ChainSegment(_)) {
-                continue;
-            }
-            let mp = part.mass_properties(1.0);
-            let m = f64::from(mp.mass);
-            if m > 0.0 {
-                let c = from_bx_vec2(mp.center).as_dvec2();
-                total_mass += m;
-                weighted_com += c * m;
-                total_inertia += f64::from(mp.inertia) + m * c.length_squared();
-            }
-        }
-        if total_mass <= 0.0 {
-            return (0.0, Vec2::ZERO, 0.0);
-        }
-        let com = weighted_com / total_mass;
-        let inertia = (total_inertia - total_mass * com.length_squared()).max(0.0);
-        (total_mass as f32, com.as_vec2(), inertia as f32)
+        self.scene_mass
+    }
+}
+
+/// Local scene bounds stay valid across body motion and origin shifts.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ColliderBounds(Aabb2);
+
+impl ColliderBounds {
+    pub(super) fn at(self, translation: Vec2, rotation: Rot2) -> (Vec2, Vec2) {
+        let basis = [Vec2::X, Vec2::Y].map(|axis| {
+            from_bx_vec2(rotation.rotate(to_bx_vec2(axis)))
+                .to_array()
+                .map(f64::from)
+        });
+        let (min, max) = nara_physics::transformed_aabb(
+            from_bx_vec2(self.0.min).to_array(),
+            from_bx_vec2(self.0.max).to_array(),
+            translation.to_array(),
+            basis,
+        );
+        (Vec2::from_array(min), Vec2::from_array(max))
     }
 }
 
 /// Validated `baryx-2d` representation of a [`crate::CompoundCollider2d`].
 #[derive(Clone, Debug)]
 pub(crate) struct BaryxCompound2d {
+    pub(super) bounds: ColliderBounds,
+    scene_mass: (f32, Vec2, f32),
     pub(crate) parts: Vec<(Transform2, Shape2d)>,
 }
 
@@ -441,7 +425,7 @@ impl BaryxCompound2d {
         for part in parts {
             let tf = to_bx_tf2(part.pose)?;
             let shape = BaryxShape2d::from_collider(&part.shape)?;
-            shape.validate_pose(tf)?;
+
             for sub in shape.parts {
                 expanded.push((tf, sub));
             }
@@ -449,94 +433,98 @@ impl BaryxCompound2d {
         if u32::try_from(expanded.len()).is_err() {
             return Err(PhysicsError2d::InvalidCollider);
         }
-        Ok(Self { parts: expanded })
+        let local = expanded.iter().map(|(tf, part)| (*tf, part));
+        let bounds = ColliderBounds(checked_bounds(local.clone())?);
+        let scene_mass = unit_mass(local)?;
+        Ok(Self {
+            parts: expanded,
+            bounds,
+            scene_mass,
+        })
     }
 
     pub(crate) fn validate_pose(&self, world: Transform2) -> Result<(), PhysicsError2d> {
-        let mut min = BxVec2::new(f32::INFINITY, f32::INFINITY);
-        let mut max = BxVec2::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
-        let mut all_lines = true;
-        for (local, part) in &self.parts {
-            let tf = compose_tf2(world, *local);
-            let is_line = matches!(part, Shape2d::Segment(_) | Shape2d::ChainSegment(_));
-            all_lines &= is_line;
-            match part {
-                Shape2d::Segment(seg) if !segment_endpoints_survive(seg, tf) => {
-                    return Err(PhysicsError2d::InvalidCollider);
-                }
-                Shape2d::ChainSegment(c)
-                    if !segment_endpoints_survive(&Segment2d { a: c.a, b: c.b }, tf) =>
-                {
-                    return Err(PhysicsError2d::InvalidCollider);
-                }
-                _ => {}
-            }
-            let b = part.compute_aabb(tf);
-            let ext = b.max - b.min;
-            let center = (b.min + b.max) * 0.5;
-            if !b.min.is_finite()
-                || !b.max.is_finite()
-                || !center.is_finite()
-                || !nara_physics::has_finite_squared_length([ext.x, ext.y])
-                || (!is_line && ext.x.min(ext.y) <= 0.0)
-                || (is_line && ext.x.max(ext.y) <= 0.0)
-            {
-                return Err(PhysicsError2d::InvalidCollider);
-            }
-            min = BxVec2::new(min.x.min(b.min.x), min.y.min(b.min.y));
-            max = BxVec2::new(max.x.max(b.max.x), max.y.max(b.max.y));
-        }
-        let extents = max - min;
-        let center = (min + max) * 0.5;
-        if min.is_finite()
-            && max.is_finite()
-            && center.is_finite()
-            && nara_physics::has_finite_squared_length([extents.x, extents.y])
-            && (extents.x.min(extents.y) > 0.0 || (all_lines && extents.x.max(extents.y) > 0.0))
-        {
-            Ok(())
-        } else {
-            Err(PhysicsError2d::InvalidCollider)
-        }
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn compute_aabb(&self, world: Transform2) -> Aabb2 {
-        let mut min = BxVec2::new(f32::INFINITY, f32::INFINITY);
-        let mut max = BxVec2::new(f32::NEG_INFINITY, f32::NEG_INFINITY);
-        for (local, part) in &self.parts {
-            let tf = compose_tf2(world, *local);
-            let b = part.compute_aabb(tf);
-            min = BxVec2::new(min.x.min(b.min.x), min.y.min(b.min.y));
-            max = BxVec2::new(max.x.max(b.max.x), max.y.max(b.max.y));
-        }
-        Aabb2 { min, max }
+        checked_bounds(
+            self.parts
+                .iter()
+                .map(|(local, part)| (compose_tf2(world, *local), part)),
+        )
+        .map(|_| ())
     }
 
     pub(crate) fn unit_mass_properties(&self) -> (f32, Vec2, f32) {
-        let mut total_mass = 0.0f64;
-        let mut weighted_com = Vec2::ZERO.as_dvec2();
-        let mut total_inertia = 0.0f64;
-        for (local, part) in &self.parts {
-            if matches!(part, Shape2d::Segment(_) | Shape2d::ChainSegment(_)) {
-                continue;
-            }
-            let mp = part.mass_properties(1.0);
-            let m = f64::from(mp.mass);
-            if m > 0.0 {
-                let local_c = local.p + local.q.rotate(mp.center);
-                let c = from_bx_vec2(local_c).as_dvec2();
-                total_mass += m;
-                weighted_com += c * m;
-                total_inertia += f64::from(mp.inertia) + m * c.length_squared();
-            }
+        self.scene_mass
+    }
+}
+
+fn validate_bounds(b: Aabb2, lines_only: bool) -> Result<(), PhysicsError2d> {
+    let ext = b.max - b.min;
+    if b.min.is_finite()
+        && b.max.is_finite()
+        && ((b.min + b.max) * 0.5).is_finite()
+        && nara_physics::has_finite_squared_length([ext.x, ext.y])
+        && (ext.x.min(ext.y) > 0.0
+            || (lines_only && ext.x.min(ext.y) >= 0.0 && ext.x.max(ext.y) > 0.0))
+    {
+        Ok(())
+    } else {
+        Err(PhysicsError2d::InvalidCollider)
+    }
+}
+
+fn checked_bounds<'a>(
+    parts: impl Iterator<Item = (Transform2, &'a Shape2d)>,
+) -> Result<Aabb2, PhysicsError2d> {
+    let mut bounds = Aabb2::EMPTY;
+    let mut lines_only = true;
+    for (tf, part) in parts {
+        let segment = match part {
+            Shape2d::Segment(seg) => Some(*seg),
+            Shape2d::ChainSegment(c) => Some(Segment2d { a: c.a, b: c.b }),
+            _ => None,
+        };
+        if segment.is_some_and(|seg| !segment_endpoints_survive(&seg, tf)) {
+            return Err(PhysicsError2d::InvalidCollider);
         }
-        if total_mass <= 0.0 {
-            return (0.0, Vec2::ZERO, 0.0);
+        let b = part.compute_aabb(tf);
+        validate_bounds(b, segment.is_some())?;
+        lines_only &= segment.is_some();
+        bounds = bounds.union(b);
+    }
+    validate_bounds(bounds, lines_only)?;
+    Ok(bounds)
+}
+
+/// Combine central moments about the running center. Subtracting two large
+/// moments about the origin loses the inertia of distant, small parts.
+fn unit_mass<'a>(
+    parts: impl Iterator<Item = (Transform2, &'a Shape2d)>,
+) -> Result<(f32, Vec2, f32), PhysicsError2d> {
+    let mut mass = 0.0_f64;
+    let mut center = Vec2::ZERO.as_dvec2();
+    let mut inertia = 0.0_f64;
+    for (tf, part) in parts {
+        if matches!(part, Shape2d::Segment(_) | Shape2d::ChainSegment(_)) {
+            continue;
         }
-        let com = weighted_com / total_mass;
-        let inertia = (total_inertia - total_mass * com.length_squared()).max(0.0);
-        (total_mass as f32, com.as_vec2(), inertia as f32)
+        let mp = part
+            .try_mass_properties(1.0)
+            .map_err(|_| PhysicsError2d::InvalidCollider)?;
+        let m = f64::from(mp.mass);
+        let offset = from_bx_vec2(tf.p + tf.q.rotate(mp.center)).as_dvec2() - center;
+        let ratio = m / (mass + m);
+        inertia += f64::from(mp.inertia) + offset.length_squared() * mass * ratio;
+        center += offset * ratio;
+        mass += m;
+    }
+    if mass == 0.0 {
+        return Ok((0.0, Vec2::ZERO, 0.0));
+    }
+    let (mass, center, inertia) = (mass as f32, center.as_vec2(), inertia as f32);
+    if positive_finite(mass) && center.is_finite() && positive_finite(inertia) {
+        Ok((mass, center, inertia))
+    } else {
+        Err(PhysicsError2d::InvalidCollider)
     }
 }
 
@@ -619,21 +607,14 @@ impl BaryxWorld2d {
                 .map(Shape2d::Capsule)
                 .unwrap_or_else(|_| castable_shape_2d(part).0),
             Shape2d::Box(b) => {
-                let pts = [
-                    BxVec2::new(-b.half_extents.x, -b.half_extents.y),
-                    BxVec2::new(b.half_extents.x, -b.half_extents.y),
-                    BxVec2::new(b.half_extents.x, b.half_extents.y),
-                    BxVec2::new(-b.half_extents.x, b.half_extents.y),
-                ];
-                ConvexPolygon2d::try_from_points(&pts, margin)
-                    .map(Shape2d::Polygon)
-                    .unwrap_or_else(|_| part.clone())
+                let mut polygon = b.to_polygon();
+                polygon.radius = margin;
+                Shape2d::Polygon(polygon)
             }
             Shape2d::Polygon(p) => {
-                let count = (p.count as usize).min(p.vertices.len());
-                ConvexPolygon2d::try_from_points(&p.vertices[..count], p.radius + margin)
-                    .map(Shape2d::Polygon)
-                    .unwrap_or_else(|_| part.clone())
+                let mut polygon = *p;
+                polygon.radius += margin;
+                Shape2d::Polygon(polygon)
             }
             Shape2d::Scaled(_) => part.clone(),
         }
@@ -659,13 +640,10 @@ impl BaryxWorld2d {
 
     #[inline]
     pub(super) fn to_world_tf(&self, pose: PhysicsPose2d) -> Result<Transform2, PhysicsError2d> {
-        if !pose.translation.is_finite() || !pose.rotation.is_finite() {
-            return Err(PhysicsError2d::InvalidPose);
-        }
-        Ok(Transform2 {
-            p: self.to_world_vec(pose.translation),
-            q: to_bx_rot2(pose.rotation),
-        })
+        to_bx_tf2(PhysicsPose2d::new(
+            pose.translation * self.inv_ppm(),
+            pose.rotation,
+        ))
     }
 
     #[inline]
@@ -675,20 +653,72 @@ impl BaryxWorld2d {
     }
 
     #[inline]
-    pub(super) fn to_world_baryx_shape(&self, shape: &BaryxShape2d) -> BaryxShape2d {
+    pub(super) fn to_world_baryx_shape<'a>(
+        &self,
+        shape: &'a BaryxShape2d,
+    ) -> Cow<'a, BaryxShape2d> {
         let factor = self.inv_ppm();
         if factor == 1.0 {
-            shape.clone()
-        } else {
-            BaryxShape2d {
-                parts: shape
-                    .parts
-                    .iter()
-                    .map(|p| scale_shape_2d(p, factor))
-                    .collect(),
-                #[cfg(not(feature = "rapier"))]
-                hull_points: shape.hull_points.clone(),
-            }
+            return Cow::Borrowed(shape);
         }
+        Cow::Owned(BaryxShape2d {
+            parts: shape
+                .parts
+                .iter()
+                .map(|p| scale_shape_2d(p, factor))
+                .collect(),
+            scene_mass: shape.scene_mass,
+            hull_points: shape.hull_points.clone(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unit_scale_borrows_prepared_geometry() {
+        let mut world = BaryxWorld2d::new();
+        let shape = BaryxShape2d::from_collider(&Collider2d::circle(1.0)).unwrap();
+        assert!(matches!(
+            world.to_world_baryx_shape(&shape),
+            Cow::Borrowed(_)
+        ));
+        world.state.pixels_per_meter = 2.0;
+        assert!(matches!(world.to_world_baryx_shape(&shape), Cow::Owned(_)));
+    }
+
+    #[test]
+    fn invalid_solid_moments_do_not_turn_into_massless_lines() {
+        for radius in [1.0e-13, 1.0e12] {
+            assert!(matches!(
+                BaryxShape2d::from_collider(&Collider2d::circle(radius)),
+                Err(PhysicsError2d::InvalidCollider)
+            ));
+        }
+        let part = CompoundPart2d {
+            pose: PhysicsPose2d::IDENTITY,
+            shape: Collider2d::circle(2.5e9),
+        };
+        BaryxShape2d::from_collider(&part.shape).unwrap();
+        assert!(matches!(
+            BaryxCompound2d::from_parts(&vec![part; 8]),
+            Err(PhysicsError2d::InvalidCollider)
+        ));
+    }
+
+    #[test]
+    fn aggregate_line_bounds_must_be_representable_even_for_valid_parts() {
+        let line = |x| CompoundPart2d {
+            pose: PhysicsPose2d::new(Vec2::X * x, 0.0),
+            shape: Collider2d::segment(Vec2::NEG_Y, Vec2::Y),
+        };
+        let valid = BaryxCompound2d::from_parts(&[line(-5.0), line(5.0)]).unwrap();
+        assert_eq!(valid.unit_mass_properties(), (0.0, Vec2::ZERO, 0.0));
+        assert!(matches!(
+            BaryxCompound2d::from_parts(&[line(-1.0e19), line(1.0e19)]),
+            Err(PhysicsError2d::InvalidCollider)
+        ));
     }
 }

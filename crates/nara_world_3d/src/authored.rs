@@ -200,7 +200,7 @@ fn hydrate_terrains(world: &mut World, heightfields: &mut Heightfields, request_
         &mut heightfields.1,
         request_missing,
         |entry| entry.used_by_terrain = true,
-        |source: &Terrain3dSource| source.validate().ok().and(source.heightfield),
+        |source: &Terrain3dSource| source.heightfield,
         |asset, source, _| Terrain3d::from_source(asset, source),
     );
 }

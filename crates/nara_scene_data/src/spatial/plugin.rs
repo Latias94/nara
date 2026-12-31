@@ -168,6 +168,8 @@ impl Plugin for SpatialPlugin {
         register_schemas(app)?;
         install_publication(app)?;
         super::origin::install(app)?;
+        app.register_presentation_resource_checkpoint::<super::WindPhase3d>()?
+            .register_presentation_resource_checkpoint::<super::EnvironmentHistory3d>()?;
         use SpatialTaskSet::*;
         app.configure_sets(
             CoreStage::TaskUpdate,

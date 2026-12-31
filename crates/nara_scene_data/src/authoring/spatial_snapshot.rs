@@ -198,7 +198,10 @@ impl AuthoringSpatialSnapshot {
         source: Option<&SceneDocument>,
         schemas: &ComponentSchemaCatalog,
     ) -> Self {
-        let schemas = Schemas::new(schemas.components()).ok();
+        let (schemas, catalog_error) = match Schemas::new(schemas.components()) {
+            Ok(schemas) => (Some(schemas), None),
+            Err(error) => (None, Some(format!("schema catalog: {error}"))),
+        };
         let source_mounts: BTreeMap<_, _> = source
             .into_iter()
             .flat_map(|doc| &doc.entities)
@@ -267,6 +270,9 @@ impl AuthoringSpatialSnapshot {
                 .iter()
                 .map(|(diagnostic, _)| diagnostic.describe())
                 .collect();
+            if let Some(error) = &catalog_error {
+                unresolved.push(error.clone());
+            }
             let mut read_dependencies = BTreeSet::new();
             let chain = parent_chain(local, &rows, &mut read_dependencies)
                 .map_err(|reason| unresolved.push(reason))
@@ -673,10 +679,18 @@ fn component_revision<'a>(
     let value = match record {
         SceneComponent::Known { value, .. } => {
             // Use stable asset IDs and the same defaults and set ordering as source RON.
-            if let Some(canonical) = schemas
+            let canonical = schemas
                 .and_then(|schemas| schemas.matching(id, version))
-                .and_then(|schema| preserve_component(value, schema, &BTreeMap::new()).ok())
-            {
+                .and_then(
+                    |schema| match preserve_component(value, schema, &BTreeMap::new()) {
+                        Ok(raw) => Some(raw),
+                        Err(error) => {
+                            unresolved.push(format!("component {id}: {error}"));
+                            None
+                        }
+                    },
+                );
+            if let Some(canonical) = canonical {
                 ComponentRevision::Canonical(canonical.as_ron().to_owned())
             } else if let Ok(encoded) = ron::Options::default()
                 .with_recursion_limit(256)

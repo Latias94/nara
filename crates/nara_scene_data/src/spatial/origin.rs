@@ -1,8 +1,12 @@
 use nara_app::{App, CoreStage, PluginError, run_schedule_respecting_disabled_policy};
+use nara_app::{
+    FixedBytes, FixedCapturedResource, FixedCheckpointError, FixedResourceCheckpoint,
+    FixedRestorePhase,
+};
 use nara_core::Vec3;
 use nara_ecs::{
     Allow, Component, Disabled, Entity, Has, IntoScheduleConfigs, Local, Message, Query,
-    QueryState, Res, ResMut, Resource, ScheduleLabel, SystemParam, SystemSet, With, World,
+    QueryState, Res, ResMut, Resource, ScheduleLabel, SystemParam, SystemSet, With, Without, World,
     bevy_ecs::entity::{EntityHashMap, EntityHashSet},
     query_including_disabled,
 };
@@ -127,7 +131,11 @@ impl WorldOriginRebasePoses3d {
     /// The rounding error of the root's `f32` translation after subtracting `delta`.
     #[must_use]
     pub fn root_translation_rounding(&self, root: Entity, delta: Vec3) -> Vec3 {
-        self.translate_position(root, delta, -delta)
+        if self.exempt.contains(&root) {
+            Vec3::ZERO
+        } else {
+            self.translate_position(root, delta, -delta)
+        }
     }
 }
 
@@ -280,7 +288,14 @@ impl SpatialRoots<'_, '_> {
             let Some((parent, transform, exempt)) = lookup(node) else {
                 return false;
             };
-            if exempt || (transform != (node == entity)) || !visited.insert(node) {
+            if exempt || (transform != (node == entity)) {
+                return false;
+            }
+            // Most checkpointed transforms have no parent. They need no cycle set.
+            if parent.is_none() {
+                return true;
+            }
+            if !visited.insert(node) {
                 return false;
             }
             cursor = parent;
@@ -378,4 +393,158 @@ fn capture_rebased_positions(
         }
         before.is_finite() && after.is_finite()
     });
+}
+
+impl FixedResourceCheckpoint for WorldOriginOffset3d {
+    const KEY: &'static str = "nara.world-origin-3d.v1";
+    fn optional() -> bool {
+        true
+    }
+    fn capture(&self, world: &World) -> Result<FixedCapturedResource, FixedCheckpointError> {
+        let saved = *self;
+        // Subtracting a large delta is lossy. Keep both original translation representations.
+        let mut roots = EntityHashMap::default();
+        if let Some(mut query) = world.try_query_filtered::<(Entity, &Transform), Allow<Disabled>>()
+        {
+            for (entity, local) in query.iter(world) {
+                if SpatialRoots::contains_in(world, entity) {
+                    roots.insert(
+                        entity,
+                        (
+                            local.translation,
+                            world
+                                .get::<SpatialAffineOverride>(entity)
+                                .map(|a| a.0.translation),
+                        ),
+                    );
+                }
+            }
+        }
+        Ok(FixedCapturedResource {
+            preflight: None,
+            restore: Box::new(move |world, phase| {
+                if phase == FixedRestorePhase::Write && world.get_resource::<Self>() != Some(&saved)
+                {
+                    let live = world.get_resource::<Self>().copied().unwrap_or_default();
+                    let delta = glam::DVec3::from_array(live.accumulated_offset)
+                        - glam::DVec3::from_array(saved.accumulated_offset);
+                    let mut query = query_including_disabled::<Entity, With<Transform>>(world);
+                    let current: Vec<_> = query
+                        .iter(world)
+                        .filter(|&id| SpatialRoots::contains_in(world, id))
+                        .collect();
+                    for id in current {
+                        let prior = roots.get(&id);
+                        if let Some(mut local) = world.get_mut::<Transform>(id) {
+                            let expected_rebased =
+                                prior.map(|v| (v.0.as_dvec3() - delta).as_vec3());
+                            local.translation = match (prior, expected_rebased) {
+                                (Some(v), Some(expected)) if local.translation == expected => v.0,
+                                _ => (local.translation.as_dvec3() + delta).as_vec3(),
+                            };
+                        }
+                        if let Some(mut exact) = world.get_mut::<SpatialAffineOverride>(id) {
+                            let expected_rebased = prior.and_then(|v| v.1).map(|orig| orig - delta);
+                            exact.0.translation = match (prior.and_then(|v| v.1), expected_rebased)
+                            {
+                                (Some(orig), Some(expected)) if exact.0.translation == expected => {
+                                    orig
+                                }
+                                _ => exact.0.translation + delta,
+                            };
+                        }
+                    }
+                    let mut global_only_query = query_including_disabled::<
+                        Entity,
+                        (With<GlobalTransform>, Without<Transform>),
+                    >(world);
+                    let global_only: Vec<_> = global_only_query
+                        .iter(world)
+                        .filter(|&id| SpatialRoots::contains_in(world, id))
+                        .collect();
+                    for id in global_only {
+                        if let Some(mut global) = world.get_mut::<GlobalTransform>(id) {
+                            let mut affine = global.affine();
+                            affine.translation =
+                                (global.translation().as_dvec3() + delta).as_vec3().into();
+                            *global = GlobalTransform::from_affine(affine);
+                        }
+                    }
+                    world.insert_resource(saved);
+                }
+                if phase == FixedRestorePhase::Finalize {
+                    world.insert_resource(WorldOriginRebasePoses3d::default());
+                    super::propagation::restore_spatial(world).map_err(|_| {
+                        FixedCheckpointError::ResourceRestoreMismatch {
+                            resource: Self::KEY,
+                            reason: "spatial propagation failed",
+                        }
+                    })?;
+                }
+                Ok(())
+            }),
+        })
+    }
+    fn encode(&self, _: &World, out: &mut FixedBytes<'_>) {
+        for v in self.accumulated_offset {
+            out.f64(v);
+        }
+        out.u64(self.generation);
+        out.floats(self.last_delta.to_array());
+    }
+}
+
+#[test]
+fn rollback_across_rebase_restores_both_translation_representations() {
+    use crate::spatial::{EnvironmentHistory3d, SpatialPlugin, WindPhase3d, WorldWind3d};
+    let mut app = App::new();
+    app.add_plugin(SpatialPlugin).unwrap();
+    app.register_resource_checkpoint::<WorldOriginOffset3d>()
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let local = Transform::from_xyz(16_777_216., 1.25, 0.);
+    let exact = SpatialAffineOverride(glam::DAffine3::from_translation(glam::DVec3::new(
+        16_777_216.25,
+        1.25,
+        0.,
+    )));
+    let root = world.spawn((FloatingOrigin3d, local, exact)).id();
+    let exempt = world.spawn((Transform::default(), OriginExempt)).id();
+    let wind = WindPhase3d::at_time(&WorldWind3d::default(), 1.);
+    world.insert_resource(wind);
+    world.insert_resource(EnvironmentHistory3d::default());
+    world.run_system_cached(propagate_spatial).unwrap();
+    let before = *world.get::<GlobalTransform>(root).unwrap();
+    let offset = *world.resource::<WorldOriginOffset3d>();
+    let checkpoint = app.capture_fixed_timeline().unwrap();
+    app.update_with_delta(std::time::Duration::ZERO).unwrap();
+    let world = app.world_mut().unwrap();
+    let shifted = *world.resource::<WorldOriginOffset3d>();
+    assert_eq!(shifted.generation, 1);
+    assert_eq!(
+        world
+            .resource::<WorldOriginRebasePoses3d>()
+            .root_translation_rounding(exempt, shifted.last_delta),
+        Vec3::ZERO
+    );
+    world
+        .resource_mut::<WindPhase3d>()
+        .advance(&WorldWind3d::default(), 2.);
+    world.resource_mut::<EnvironmentHistory3d>().advance(2.);
+    app.restore_fixed_timeline(&checkpoint).unwrap();
+    let world = app.world();
+    assert_eq!(*world.resource::<WindPhase3d>(), wind);
+    assert_eq!(
+        *world.resource::<EnvironmentHistory3d>(),
+        EnvironmentHistory3d::default()
+    );
+    let restored = *world.resource::<WorldOriginOffset3d>();
+    assert_eq!(restored, offset);
+    assert_eq!(world.get::<Transform>(root), Some(&local));
+    assert_eq!(world.get::<SpatialAffineOverride>(root), Some(&exact));
+    assert_eq!(world.get::<GlobalTransform>(root), Some(&before));
+    assert_eq!(
+        restored.local_to_world_f64(world.get::<GlobalTransform>(root).unwrap().translation()),
+        offset.local_to_world_f64(before.translation())
+    );
 }

@@ -194,28 +194,30 @@ impl PartitionChunkLedger {
                 }
             }
         }
-        if self.try_record_placement_despawned(placement).is_err() {
+        let mut placements =
+            BTreeMap::from([(placement, prev_active.and_then(|active| active.instance))]);
+        for (id, child) in despawned_descendants {
+            let active = self.active_placements.get(&id);
+            if active.is_some_and(|a| a.entity != child) {
+                return false;
+            }
+            placements.insert(id, active.and_then(|a| a.instance));
+        }
+        if self
+            .transaction(placements.keys().copied(), None, |ledger| {
+                for &id in placements.keys() {
+                    ledger.try_record_placement_despawned(id)?;
+                }
+                Ok(())
+            })
+            .is_err()
+        {
             return false;
         }
-        for (child_placement, child_entity) in despawned_descendants {
-            if let Some(active) = self.active_placements.get(&child_placement).copied()
-                && active.entity == child_entity
-            {
-                self.active_placements.remove(&child_placement);
-                if let OwnershipTarget::Region(owner_region) = active.owner
-                    && let Some(owner_record) = self.regions.get_mut(&owner_region)
-                    && owner_record.live_entities.get(&child_placement.entity)
-                        == Some(&child_entity)
-                {
-                    owner_record.live_entities.remove(&child_placement.entity);
-                }
-            }
-        }
         if let Some(mut manager) = world.get_resource_mut::<SceneManager>() {
-            manager.release_migrated_placement_lease(
-                placement,
-                prev_active.and_then(|active| active.instance),
-            );
+            for (id, owner) in placements {
+                manager.release_migrated_placement_lease(id, owner);
+            }
         }
         live.is_some_and(|live_entity| world.despawn(live_entity))
     }

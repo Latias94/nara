@@ -1,3 +1,5 @@
+#[cfg(all(feature = "baryx", not(feature = "rapier")))]
+use crate::backend::baryx::BaryxCompound2d;
 use std::sync::{Arc, OnceLock};
 
 use nara_core::Vec2;
@@ -58,7 +60,7 @@ impl CompoundCollider2d {
             return Err(PhysicsError2d::InvalidCollider);
         }
         #[cfg(feature = "rapier")]
-        let rapier = {
+        let native = {
             let mut native = Vec::with_capacity(boxes.len());
             for part in boxes.iter() {
                 let shape = Collider2d::Box {
@@ -74,18 +76,14 @@ impl CompoundCollider2d {
             shape
         };
         #[cfg(not(feature = "rapier"))]
-        let derived_parts: Vec<CompoundPart2d> =
-            boxes.iter().copied().map(CompoundPart2d::from).collect();
-        #[cfg(feature = "rapier")]
-        let derived_parts: &[CompoundPart2d] = &[];
-        let inner = CompoundCollider2dInner::from_parts(
-            #[cfg(not(feature = "rapier"))]
-            &derived_parts,
-            #[cfg(feature = "rapier")]
-            derived_parts,
-            #[cfg(feature = "rapier")]
-            rapier,
-        )?;
+        let parts = boxes
+            .iter()
+            .copied()
+            .map(CompoundPart2d::from)
+            .collect::<Vec<_>>();
+        #[cfg(not(feature = "rapier"))]
+        let native = BaryxCompound2d::from_parts(&parts)?;
+        let inner = CompoundCollider2dInner::from_native((), native);
         Ok(Self {
             boxes,
             parts: OnceLock::new(),
@@ -119,7 +117,7 @@ impl CompoundCollider2d {
             massless &= part.shape.is_line();
         }
         #[cfg(feature = "rapier")]
-        let rapier = {
+        let native = {
             let mut native = Vec::with_capacity(parts.len());
             for part in parts.iter() {
                 let pose = part.pose.native()?;
@@ -147,11 +145,9 @@ impl CompoundCollider2d {
             }
             shape
         };
-        let inner = CompoundCollider2dInner::from_parts(
-            &parts,
-            #[cfg(feature = "rapier")]
-            rapier,
-        )?;
+        #[cfg(not(feature = "rapier"))]
+        let native = BaryxCompound2d::from_parts(&parts)?;
+        let inner = CompoundCollider2dInner::from_native((), native);
         Ok(Self {
             parts: OnceLock::from(parts),
             boxes,

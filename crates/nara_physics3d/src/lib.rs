@@ -569,6 +569,9 @@ impl Default for PhysicsPose3d {
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 #[cfg(any(feature = "rapier", feature = "baryx"))]
 pub enum PhysicsError3d {
+    #[cfg(feature = "baryx")]
+    #[error("Baryx simulation failed: {0:?}")]
+    SimulationFailed(baryx_3d::PhysicsError),
     #[cfg(feature = "reelback")]
     #[error("networked Baryx requires a unique, registered entity incarnation")]
     NetworkIdentity,
@@ -635,7 +638,7 @@ pub enum PhysicsError3d {
     InvalidRay,
     #[error("the shape displacement must have a finite length and endpoint")]
     InvalidDisplacement,
-    #[error("a character's shape must be convex")]
+    #[error("character and spatial query shapes must be convex")]
     ConcaveQueryShape,
     #[error("an ECS character needs a root position-based kinematic body")]
     InvalidCharacterBody,

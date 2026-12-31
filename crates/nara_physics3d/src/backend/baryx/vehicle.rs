@@ -29,82 +29,43 @@ impl BaryxWorld3d {
         pending.dedup();
         state.pending_wakes = pending;
     }
+}
 
-    fn connected_dynamic_island(
-        &self,
-        seed: Entity,
-        contact_adj: &EntityHashMap<Vec<Entity>>,
-    ) -> Vec<Entity> {
-        let mut visited = EntityHashSet::default();
-        let mut stack = Vec::new();
-        let mut island = Vec::new();
-        if self
-            .state
-            .bodies
-            .get(&seed)
-            .is_some_and(|e| e.motion == RigidBodyMode::Dynamic)
-        {
-            visited.insert(seed);
-            stack.push(seed);
+#[derive(Default)]
+pub(super) struct IslandScratch {
+    heads: EntityHashMap<usize>,
+    edges: Vec<(Entity, Option<usize>)>,
+    seeds: Vec<Entity>,
+    visited: EntityHashSet,
+    stack: Vec<Entity>,
+    members: Vec<Entity>,
+}
+impl IslandScratch {
+    fn connect(&mut self, a: Entity, b: Entity) {
+        for (from, to) in [(a, b), (b, a)] {
+            let next = self.heads.insert(from, self.edges.len());
+            self.edges.push((to, next));
         }
-        while let Some(cur) = stack.pop() {
-            island.push(cur);
-            for j in self.state.joints.values() {
-                let other = if j.spec.first == cur {
-                    Some(j.spec.second)
-                } else if j.spec.second == cur {
-                    Some(j.spec.first)
-                } else {
-                    None
-                };
-                if let Some(next) = other
-                    && self
-                        .state
-                        .bodies
-                        .get(&next)
-                        .is_some_and(|e| e.motion == RigidBodyMode::Dynamic)
-                    && visited.insert(next)
-                {
-                    stack.push(next);
-                }
+    }
+    fn collect(&mut self, seed: Entity, bodies: &EntityHashMap<BaryxBodyEntry>) {
+        self.members.clear();
+        self.stack.push(seed);
+        while let Some(e) = self.stack.pop() {
+            if !self.visited.insert(e)
+                || !bodies
+                    .get(&e)
+                    .is_some_and(|b| b.motion == RigidBodyMode::Dynamic)
+            {
+                continue;
             }
-            if let Some(neighbors) = contact_adj.get(&cur) {
-                for &next in neighbors {
-                    if self
-                        .state
-                        .bodies
-                        .get(&next)
-                        .is_some_and(|e| e.motion == RigidBodyMode::Dynamic)
-                        && visited.insert(next)
-                    {
-                        stack.push(next);
-                    }
-                }
-            }
-            for support in self.state.vehicle_supports.values() {
-                let Some((chassis, ground)) = support.coupled_bodies() else {
-                    continue;
-                };
-                let other = if chassis == cur {
-                    Some(ground)
-                } else if ground == cur {
-                    Some(chassis)
-                } else {
-                    None
-                };
-                if let Some(next) = other
-                    && self
-                        .state
-                        .bodies
-                        .get(&next)
-                        .is_some_and(|e| e.motion == RigidBodyMode::Dynamic)
-                    && visited.insert(next)
-                {
-                    stack.push(next);
-                }
+            self.members.push(e);
+            let mut edge = self.heads.get(&e).copied();
+            while let Some(i) = edge {
+                let (neighbor, next) = self.edges[i];
+                self.stack.push(neighbor);
+                edge = next;
             }
         }
-        island
     }
 }
 
@@ -339,11 +300,27 @@ impl BaryxWorld3d {
 
 impl BaryxWorld3d {
     pub(super) fn update_vehicle_sleep_islands(&mut self, dt: f32) {
-        // `apply_force` in baryx-3d resets `sim.sleep = 0` each tick, so track parked vehicle
-        // quiet time here and ONLY sleep when EVERY member of the connected dynamic island is
-        // quiet, sleepable, force-free, and un-woken (never freeze a coupled moving body!).
-        if dt > 0.0 && dt.is_finite() && !self.scratch.vehicle_wrenched_this_step.is_empty() {
-            let mut contact_adj: EntityHashMap<Vec<Entity>> = EntityHashMap::default();
+        // Native force submission resets Baryx's sleep timer even for a steady
+        // load. Count quiet time once per member of a connected dynamic island.
+        self.scratch
+            .vehicle_wrenched_this_step
+            .extend(self.scratch.step_area_forces.keys().copied());
+        if !self.scratch.vehicle_wrenched_this_step.is_empty() {
+            let mut graph = std::mem::take(&mut self.scratch.islands);
+            graph.heads.clear();
+            graph.edges.clear();
+            graph.visited.clear();
+            for j in self.state.joints.values() {
+                graph.connect(j.spec.first, j.spec.second);
+            }
+            for (a, b) in self
+                .state
+                .vehicle_supports
+                .values()
+                .filter_map(Support::coupled_bodies)
+            {
+                graph.connect(a, b);
+            }
             self.storage.world().visit_contact_manifolds(|sa, sb, _| {
                 let (Some(&ea), Some(&eb)) = (
                     self.state.shape_entities.get(&sa),
@@ -365,78 +342,84 @@ impl BaryxWorld3d {
                         .get(&eb)
                         .is_some_and(|e| e.motion == RigidBodyMode::Dynamic)
                 {
-                    contact_adj.entry(ea).or_default().push(eb);
-                    contact_adj.entry(eb).or_default().push(ea);
+                    graph.connect(ea, eb);
                 }
             });
-            let mut wrenched: Vec<Entity> =
-                self.scratch.vehicle_wrenched_this_step.drain().collect();
-            wrenched.sort_unstable_by_key(|&e| self.entity_order(e));
-            for entity in wrenched {
-                let island = self.connected_dynamic_island(entity, &contact_adj);
-                let island_ready = !island.is_empty()
-                    && island.iter().all(|&member| {
-                        if self.scratch.vehicle_woken_this_step.contains(&member)
-                            || self
-                                .scratch
-                                .step_area_forces
-                                .get(&member)
-                                .is_some_and(|f| *f != Vec3::ZERO)
-                        {
-                            return false;
-                        }
-                        let Some(entry) = self.state.bodies.get(&member) else {
-                            return false;
-                        };
-                        let can_sleep = entry.sleeping.is_none_or(|s| s.can_sleep);
-                        if !can_sleep
-                            || entry.user_force != Vec3::ZERO
-                            || entry.user_torque != Vec3::ZERO
-                        {
-                            return false;
-                        }
-                        if !self
-                            .storage
-                            .world()
-                            .is_body_awake(entry.body_id)
-                            .unwrap_or(false)
-                        {
-                            return true;
-                        }
-                        self.storage
-                            .world()
-                            .body_velocity(entry.body_id)
-                            .is_some_and(|(lin, ang)| lin.length() <= 0.05 && ang.length() <= 0.05)
-                    });
-                let awake = self.state.bodies.get(&entity).is_some_and(|e| {
+            graph.seeds.clear();
+            graph
+                .seeds
+                .extend(self.scratch.vehicle_wrenched_this_step.iter().copied());
+            graph
+                .seeds
+                .sort_unstable_by_key(|&e| (self.entity_order(e), e));
+            for i in 0..graph.seeds.len() {
+                graph.collect(graph.seeds[i], &self.state.bodies);
+                let island = &graph.members;
+                if island.is_empty() {
+                    continue;
+                }
+                let island_ready = island.iter().all(|&member| {
+                    if self.scratch.vehicle_woken_this_step.contains(&member) {
+                        return false;
+                    }
+                    let Some(entry) = self.state.bodies.get(&member) else {
+                        return false;
+                    };
+                    let can_sleep = entry.sleeping.is_none_or(|s| s.can_sleep);
+                    if !can_sleep
+                        || entry.user_force != Vec3::ZERO
+                        || entry.user_torque != Vec3::ZERO
+                    {
+                        return false;
+                    }
+                    if !self
+                        .storage
+                        .world()
+                        .is_body_awake(entry.body_id)
+                        .unwrap_or(false)
+                    {
+                        return true;
+                    }
                     self.storage
                         .world()
-                        .is_body_awake(e.body_id)
-                        .unwrap_or(false)
+                        .body_velocity(entry.body_id)
+                        .is_some_and(|(lin, ang)| lin.length() <= 0.05 && ang.length() <= 0.05)
                 });
-                if island_ready && awake {
-                    let should_sleep = if let Some(entry) = self.state.bodies.get_mut(&entity) {
-                        entry.vehicle_quiet_time += dt;
-                        entry.vehicle_quiet_time >= 0.5
-                    } else {
-                        false
-                    };
-                    if should_sleep {
-                        let body_id = self.state.bodies[&entity].body_id;
-                        let sleep = self.storage.world_mut().set_body_sleeping(body_id, true);
-                        checked_native!(self, sleep);
-                        if sleep.is_ok() {
-                            for member in island {
-                                if let Some(entry) = self.state.bodies.get_mut(&member) {
-                                    entry.vehicle_quiet_time = 0.0;
-                                }
-                            }
+                let mut ready = island_ready;
+                for &e in island {
+                    if !self.scratch.vehicle_wrenched_this_step.contains(&e) {
+                        continue;
+                    }
+                    if let Some(entry) = self.state.bodies.get_mut(&e) {
+                        if island_ready
+                            && self.storage.world().is_body_awake(entry.body_id) == Some(true)
+                        {
+                            entry.vehicle_quiet_time += dt;
+                            ready &= entry.vehicle_quiet_time >= 0.5;
+                        } else {
+                            entry.vehicle_quiet_time = 0.;
                         }
                     }
-                } else if let Some(entry) = self.state.bodies.get_mut(&entity) {
-                    entry.vehicle_quiet_time = 0.0;
+                }
+                if ready {
+                    for &e in island {
+                        if let Some(entry) = self.state.bodies.get_mut(&e) {
+                            if self.scratch.vehicle_wrenched_this_step.contains(&e)
+                                && self.storage.world().is_body_awake(entry.body_id) == Some(true)
+                            {
+                                checked_native!(
+                                    self,
+                                    self.storage
+                                        .world_mut()
+                                        .set_body_sleeping(entry.body_id, true)
+                                );
+                            }
+                            entry.vehicle_quiet_time = 0.;
+                        }
+                    }
                 }
             }
+            self.scratch.islands = graph;
             self.scratch.vehicle_woken_this_step.clear();
         }
     }

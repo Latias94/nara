@@ -183,6 +183,18 @@ impl MigratedInboundRecord {
         }
     }
 
+    pub(crate) fn checked_local_transform(
+        &self,
+        origin: WorldOriginOffset3d,
+        exempt: bool,
+    ) -> Result<Transform, PartitionLedgerError> {
+        let pose = self.local_transform(origin, exempt);
+        if !self.has_valid_pose() || !pose.translation.is_finite() {
+            return Err(PartitionLedgerError::InvalidPose);
+        }
+        Ok(pose)
+    }
+
     #[must_use]
     pub fn has_valid_pose(&self) -> bool {
         self.absolute_translation.is_finite()
@@ -318,6 +330,13 @@ impl ActivePlacement {
 }
 
 // A replacement resource can have the same numeric revision as the previous save.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LedgerStamp(u64, u64);
+impl LedgerStamp {
+    pub(crate) fn identity(self) -> u64 {
+        self.0
+    }
+}
 struct LedgerIdentity(u64);
 impl Default for LedgerIdentity {
     fn default() -> Self {
@@ -355,8 +374,74 @@ impl PartitionChunkLedger {
         self.revision
     }
 
-    pub(crate) fn stamp(&self) -> (u64, u64) {
-        (self.identity.0, self.revision)
+    pub(crate) fn stamp(&self) -> LedgerStamp {
+        LedgerStamp(self.identity.0, self.revision)
+    }
+
+    // Compound placement changes touch only the home, old owner and new owner.
+    // Checkpoint those map entries, keeping admission against the actual global limits.
+    fn transaction<T>(
+        &mut self,
+        placements: impl IntoIterator<Item = PersistentPlacementId>,
+        destination: Option<OwnershipTarget>,
+        apply: impl FnOnce(&mut Self) -> Result<T, PartitionLedgerError>,
+    ) -> Result<T, PartitionLedgerError> {
+        let stamp = self.stamp();
+        let usage = self.usage;
+        let mut absent = BTreeSet::new();
+        let mut regional = BTreeMap::new();
+        let mut global = BTreeMap::new();
+        for p in placements {
+            let active = self.active_placements.get(&p).copied();
+            let home = self.entity_state(p.home_region, p.entity).cloned();
+            let prior = match &home {
+                Some(ChunkEntityState::Migrated { destination }) => Some(*destination),
+                _ => None,
+            };
+            global.insert(p, (home, active, self.persistent_world.get(&p).cloned()));
+            for owner in [
+                Some(OwnershipTarget::Region(p.home_region)),
+                prior,
+                active.map(|a| a.owner),
+                destination,
+            ] {
+                if let Some(OwnershipTarget::Region(region)) = owner {
+                    if let Some(record) = self.regions.get(&region) {
+                        regional.entry((region, p)).or_insert_with(|| {
+                            (
+                                record.live_entities.get(&p.entity).copied(),
+                                record.inbound_entities.get(&p).cloned(),
+                            )
+                        });
+                    } else {
+                        absent.insert(region);
+                    }
+                }
+            }
+        }
+        let result = apply(self);
+        if result.is_err() {
+            self.identity.0 = stamp.0;
+            self.revision = stamp.1;
+            self.usage = usage;
+            for region in absent {
+                self.regions.remove(&region);
+            }
+            for (p, (home, active, inbound)) in global {
+                if let Some(record) = self.regions.get_mut(&p.home_region) {
+                    restore(&mut record.persisted_entities, p.entity, home);
+                }
+                restore(&mut self.active_placements, p, active);
+                restore(&mut self.persistent_world, p, inbound);
+            }
+            for ((region, p), (live, inbound)) in regional {
+                if let Some(record) = self.regions.get_mut(&region) {
+                    restore(&mut record.live_entities, p.entity, live);
+                    restore(&mut record.inbound_entities, p, inbound);
+                }
+            }
+        }
+        result
     }
 
     fn bump_revision(&mut self) {
@@ -367,5 +452,13 @@ impl PartitionChunkLedger {
             self.identity = LedgerIdentity::default();
             self.revision = 0;
         }
+    }
+}
+
+fn restore<K: Ord, V>(map: &mut BTreeMap<K, V>, key: K, previous: Option<V>) {
+    if let Some(value) = previous {
+        map.insert(key, value);
+    } else {
+        map.remove(&key);
     }
 }

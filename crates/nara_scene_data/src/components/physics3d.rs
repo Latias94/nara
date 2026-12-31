@@ -54,6 +54,7 @@ pub struct Sensor3d;
 #[schema(
     crate = "nara_reflect",
     id = "nara.Collider3dSource",
+    validate = Self::validate,
     version = 1,
     default,
     alias = "Collider 3D"

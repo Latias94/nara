@@ -289,3 +289,15 @@ fn full_view_tables_share_one_exact_byte_limit() {
         }
     }
 }
+
+#[test]
+fn invalid_spheres_are_never_assigned() {
+    let grid = grid(CameraProjection::default());
+    for (center, radius) in [
+        (Vec3::NAN, 1.),
+        (Vec3::NEG_Z, -1.),
+        (Vec3::ZERO, f32::INFINITY),
+    ] {
+        assert!(grid.sphere(center, radius).is_none());
+    }
+}

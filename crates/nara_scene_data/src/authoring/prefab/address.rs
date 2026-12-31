@@ -180,8 +180,23 @@ impl PrefabOverridePath {
         schemas: &ComponentSchemaCatalog,
         assets: &BTreeMap<String, SceneAssetRecord>,
     ) -> Result<ComponentValue, PrefabOverrideError> {
+        self.decode_budgeted(raw, schemas, assets, &super::budget::Budget::default())
+    }
+    pub(super) fn decode_budgeted(
+        &self,
+        raw: &RawRon,
+        schemas: &ComponentSchemaCatalog,
+        assets: &BTreeMap<String, SceneAssetRecord>,
+        budget: &super::budget::Budget,
+    ) -> Result<ComponentValue, PrefabOverrideError> {
         let mut replacement = decode_override_value(self, raw, schemas, assets)?;
+        budget
+            .charge(replacement.retained_bytes())
+            .map_err(|_| PrefabOverrideError::ContentByteLimit)?;
         if let Some(shape) = self.value_shape(schemas)? {
+            budget
+                .defaults(&shape, &replacement)
+                .map_err(|_| PrefabOverrideError::ContentByteLimit)?;
             shape.materialize_defaults(&mut replacement);
         }
         Ok(replacement)
@@ -211,17 +226,17 @@ impl PrefabOverridePath {
                 Box::new(KeyedListPatchError::NotKeyedList),
             ));
         };
-        let mut current = shape.as_ref();
-        while let ComponentValueShape::Optional { value } = current {
-            current = value;
-        }
-        let ComponentValueShape::KeyedList { item, .. } = current else {
-            return Err(PrefabOverrideError::KeyedListPatch(
+        let descriptor = keyed_list::KeyedListDescriptor::new(&shape).ok_or_else(|| {
+            PrefabOverrideError::KeyedListPatch(
                 address.to_owned(),
                 Box::new(KeyedListPatchError::NotKeyedList),
-            ));
-        };
-        Ok((current.clone(), item.as_ref().clone(), value_schema.depth))
+            )
+        })?;
+        Ok((
+            descriptor.list.clone(),
+            descriptor.item.clone(),
+            value_schema.depth,
+        ))
     }
 }
 
@@ -232,6 +247,23 @@ pub fn decode_keyed_list_patch(
     raw: &RawKeyedListPatch,
     schemas: &ComponentSchemaCatalog,
     assets: &BTreeMap<String, SceneAssetRecord>,
+) -> Result<(ComponentValueShape, KeyedListPatch), PrefabOverrideError> {
+    decode_budgeted_patch(
+        path,
+        address,
+        raw,
+        schemas,
+        assets,
+        &super::budget::Budget::default(),
+    )
+}
+pub(super) fn decode_budgeted_patch(
+    path: &PrefabOverridePath,
+    address: &str,
+    raw: &RawKeyedListPatch,
+    schemas: &ComponentSchemaCatalog,
+    assets: &BTreeMap<String, SceneAssetRecord>,
+    budget: &super::budget::Budget,
 ) -> Result<(ComponentValueShape, KeyedListPatch), PrefabOverrideError> {
     let patch_ops = raw
         .patch
@@ -258,6 +290,10 @@ pub fn decode_keyed_list_patch(
     let mut insert = Vec::with_capacity(raw.insert.len());
     for entry in &raw.insert {
         let mut value = compact::decode_value(&entry.value, &item_value_shape, depth + 1, assets)?;
+        budget
+            .charge(value.retained_bytes())
+            .and_then(|()| budget.defaults(&item_shape, &value))
+            .map_err(|_| PrefabOverrideError::ContentByteLimit)?;
         item_shape.materialize_defaults(&mut value);
         insert.push(KeyedListInsert {
             anchor: entry.anchor.clone(),
@@ -286,9 +322,17 @@ pub fn decode_keyed_list_patch(
                 assets,
             )?;
             if let ValueShape::Declared(declared) = &field_shape {
+                budget
+                    .defaults(declared, &value)
+                    .map_err(|_| PrefabOverrideError::ContentByteLimit)?;
                 declared.materialize_defaults(&mut value);
             }
-            fields.insert(field_path, value);
+            budget
+                .charge(value.retained_bytes())
+                .map_err(|_| PrefabOverrideError::ContentByteLimit)?;
+            if fields.insert(field_path, value).is_some() {
+                return Err(PrefabOverrideError::OverlappingField(raw_field.clone()));
+            }
         }
         patch.insert(target_key.clone(), fields);
     }
@@ -445,6 +489,8 @@ pub fn decode_override_value(
 
 #[derive(Debug, Error)]
 pub enum PrefabOverrideError {
+    #[error("prefab edit exceeds the content byte budget")]
+    ContentByteLimit,
     #[error("invalid field or child path")]
     InvalidPath,
     #[error("no component ID matches the override path")]

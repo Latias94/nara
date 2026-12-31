@@ -27,6 +27,8 @@ pub(crate) use areas::AreaInputs;
 #[cfg(feature = "rapier")]
 pub(crate) use areas::AreaState;
 #[cfg(feature = "baryx")]
+pub(crate) use areas::{AreaEffectResolver, AreaEffectTracker, BodyForces};
+#[cfg(feature = "baryx")]
 pub(crate) use bodies::BodyInputItem;
 pub(crate) use bodies::{BodyFilter, BodyInput};
 pub use checkpoint::PhysicsCheckpoint3d;
@@ -37,8 +39,10 @@ pub(crate) use hierarchy::{HierarchyPosition, SpatialAncestors, composed_pose, s
 pub(crate) use interpolation::{
     PreviousPhysicsPose3d, interpolate_physics_transforms, restore_physics_transforms,
 };
-pub(crate) use origin::{RebaseInputs, rebase_physics};
-pub(crate) use stepping::{BodyOutput, step_physics, write_back_dynamic_state};
+pub(crate) use origin::{OriginShift, RebaseInputs, rebase_physics};
+pub(crate) use stepping::{
+    BodyMirror, BodyOutput, ConsumedInputs, step_physics, write_back_dynamic_state,
+};
 
 // Keep the solver's runtime fallback in ECS index order, including slot reuse.
 pub(crate) fn registration_order(key: EntityOrderKey) -> (Option<u32>, EntityOrderKey) {
@@ -505,7 +509,7 @@ impl PhysicsWorld3d {
         }
     }
 
-    #[cfg(all(test, feature = "rapier"))]
+    #[cfg(test)]
     pub(crate) fn bodies_written_back_last_tick(&self) -> usize {
         match &self.inner {
             #[cfg(feature = "rapier")]
@@ -515,7 +519,7 @@ impl PhysicsWorld3d {
         }
     }
 
-    #[cfg(all(test, feature = "rapier"))]
+    #[cfg(test)]
     pub(crate) fn body_rows_scanned_last_tick(&self) -> usize {
         match &self.inner {
             #[cfg(feature = "rapier")]
@@ -549,4 +553,60 @@ impl PhysicsWorld3d {
 pub enum ColliderSpec {
     Primitive(Collider3d),
     Compound(CompoundCollider3d),
+}
+
+impl PhysicsWorld3d {
+    /// Opt a committed static compound into sphere seam filtering after each replacement.
+    pub fn enable_compound_seams(&mut self, entity: Entity) {
+        match &mut self.inner {
+            #[cfg(feature = "rapier")]
+            WorldInner3d::Rapier(world) => world.enable_compound_seams(entity),
+            #[cfg(feature = "baryx")]
+            WorldInner3d::Baryx(_) => {
+                let _ = entity;
+            }
+        }
+    }
+}
+
+pub(crate) fn static_geometry(
+    mut colliders: Vec<(Entity, &ColliderSpec, PhysicsPose3d)>,
+    order: impl Fn(Entity) -> EntityOrderKey,
+) -> Vec<ColliderGeometry3d<'_>> {
+    colliders.sort_unstable_by_key(|&(entity, _, _)| (order(entity), entity));
+    colliders
+        .into_iter()
+        .flat_map(|(entity, spec, pose)| {
+            let (primitive, parts) = match spec {
+                ColliderSpec::Primitive(shape) => (Some(shape), &[][..]),
+                ColliderSpec::Compound(compound) => (None, compound.parts()),
+            };
+            primitive
+                .into_iter()
+                .map(move |shape| ColliderGeometry3d {
+                    entity,
+                    part_index: 0,
+                    body: RigidBody3d::Static,
+                    shape,
+                    pose,
+                    sensor: false,
+                })
+                .chain(
+                    parts
+                        .iter()
+                        .enumerate()
+                        .map(move |(part_index, (local, shape))| ColliderGeometry3d {
+                            entity,
+                            part_index,
+                            body: RigidBody3d::Static,
+                            shape,
+                            pose: PhysicsPose3d::new(
+                                pose.translation + pose.rotation * local.translation,
+                                pose.rotation * crate::normalize_rotation(local.rotation),
+                            ),
+                            sensor: false,
+                        }),
+                )
+        })
+        .collect()
 }

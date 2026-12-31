@@ -1,10 +1,57 @@
 use super::*;
 
+struct StaticFixture {
+    pose: Transform2,
+    sensor: bool,
+    enabled: bool,
+    // Convex fan pieces share this outer boundary. Internal edges are never ray surfaces.
+    hull: Option<Arc<[Vec2]>>,
+}
+
+impl StaticFixture {
+    fn included(&self, id: StaticColliderId, filter: StaticQueryFilter<'_>) -> bool {
+        self.enabled && filter.includes(id, self.sensor)
+    }
+}
+
+/// Contact completeness is per authored collider. An invalid witness on one
+/// fixture prevents reporting a misleading best contact from another fixture.
+#[derive(Default)]
+struct StaticContacts(BTreeMap<StaticColliderId, Option<StaticShapeContact<Vec2>>>);
+
+impl StaticContacts {
+    fn record(&mut self, id: StaticColliderId, contact: Option<StaticShapeContact<Vec2>>) {
+        self.0
+            .entry(id)
+            .and_modify(|best| {
+                if let Some(previous) = best
+                    && contact.is_none_or(|candidate| {
+                        candidate.surface_clearance < previous.surface_clearance
+                    })
+                {
+                    *best = contact;
+                }
+            })
+            .or_insert(contact);
+    }
+
+    fn finish(self) -> StaticShapeContacts<Vec2> {
+        let mut results = StaticShapeContacts::default();
+        for (id, contact) in self.0 {
+            if let Some(hit) = contact {
+                results.contacts.push(hit);
+            } else {
+                results.unsupported_ids.push(id);
+            }
+        }
+        results
+    }
+}
+
 pub(crate) struct BaryxStaticScene2d {
     world: World2d,
     shape_ids: HashMap<ShapeId, StaticColliderId>,
-    id_shapes: HashMap<StaticColliderId, (Transform2, bool, bool)>,
-    total_colliders: usize,
+    fixtures: HashMap<StaticColliderId, StaticFixture>,
 }
 
 impl BaryxStaticScene2d {
@@ -13,13 +60,8 @@ impl BaryxStaticScene2d {
     ) -> Result<Self, CollisionError> {
         let mut world = World2d::new();
         let mut shape_ids = HashMap::new();
-        let mut id_shapes = HashMap::new();
-        let mut total_colliders = 0;
-
-        let mut ordered: Vec<_> = colliders.into_iter().collect();
-        ordered.sort_unstable_by_key(|(id, _)| *id);
-        for (id, collider) in ordered {
-            total_colliders += 1;
+        let mut fixtures = HashMap::new();
+        for (id, collider) in colliders {
             let tf = to_bx_tf2(*collider.position())?;
             let bx_shape = collider.shape().baryx_shape()?;
             bx_shape.validate_pose(tf)?;
@@ -31,7 +73,9 @@ impl BaryxStaticScene2d {
                 .create_body(desc)
                 .map_err(|_| CollisionError::InvalidGeometry("Invalid static collider pose"))?;
             if !collider.is_enabled() {
-                let _ = world.set_body_enabled(body_id, false);
+                world
+                    .set_body_enabled(body_id, false)
+                    .map_err(|_| CollisionError::InvalidGeometry("Invalid disabled collider"))?;
             }
 
             for part in &bx_shape.parts {
@@ -43,7 +87,19 @@ impl BaryxStaticScene2d {
                 })?;
                 shape_ids.insert(sid, id);
             }
-            id_shapes.insert(id, (tf, collider.is_sensor(), collider.is_enabled()));
+            fixtures.insert(
+                id,
+                StaticFixture {
+                    pose: tf,
+                    sensor: collider.is_sensor(),
+                    enabled: collider.is_enabled(),
+                    hull: if bx_shape.parts.len() > 1 {
+                        bx_shape.hull_points.clone()
+                    } else {
+                        None
+                    },
+                },
+            );
         }
         world
             .sync_queries()
@@ -51,13 +107,12 @@ impl BaryxStaticScene2d {
         Ok(Self {
             world,
             shape_ids,
-            id_shapes,
-            total_colliders,
+            fixtures,
         })
     }
 
     pub(crate) fn collider_count(&self) -> usize {
-        self.total_colliders
+        self.fixtures.len()
     }
 
     fn static_filter(filter: StaticQueryFilter<'_>) -> QueryFilter2d<'static> {
@@ -73,6 +128,7 @@ impl BaryxStaticScene2d {
 
     fn surface_ray_hit_for_shape(
         &self,
+        fixture: &StaticFixture,
         sid: ShapeId,
         id: StaticColliderId,
         ray: Ray2d,
@@ -81,12 +137,12 @@ impl BaryxStaticScene2d {
         let Some(desc) = self.world.shape(sid) else {
             return Ok(None);
         };
-        let tf = compose_tf2(self.id_shapes[&id].0, desc.local_transform);
+        let tf = compose_tf2(fixture.pose, desc.local_transform);
         let Some(hit) = raycast_shape_2d(&desc.shape, tf, ray) else {
             return Ok(None);
         };
         if solid || !point_in_shape_2d(&desc.shape, tf, ray.origin) {
-            if hit.t > ray.max_t {
+            if !(0.0..=ray.max_t).contains(&hit.t) {
                 return Ok(None);
             }
             let normal = from_bx_vec2(hit.normal)
@@ -116,7 +172,7 @@ impl BaryxStaticScene2d {
             return Ok(None);
         };
         let exit_t = span - back_hit.t;
-        if exit_t < 0.0 || exit_t > ray.max_t {
+        if !(0.0..=ray.max_t).contains(&exit_t) {
             return Ok(None);
         }
         let point = from_bx_vec2(ray.origin + ray.dir * exit_t);
@@ -202,17 +258,29 @@ impl BaryxStaticScene2d {
         self.world
             .query_aabb(aabb, qf, &mut candidates)
             .map_err(|_| CollisionError::InvalidGeometry("invalid query state"))?;
+        let mut tested_hulls = BTreeSet::new();
         for sid in candidates {
             let Some(&id) = self.shape_ids.get(&sid) else {
                 continue;
             };
-            let Some(&(_, is_sensor, is_enabled)) = self.id_shapes.get(&id) else {
+            let Some(fixture) = self.fixtures.get(&id) else {
                 continue;
             };
-            if !is_enabled || !filter.includes(id, is_sensor) || !include(id) {
+            if !fixture.included(id, filter) {
                 continue;
             }
-            if let Some(hit) = self.surface_ray_hit_for_shape(sid, id, ray, solid)? {
+            let hit = if let Some(hull) = &fixture.hull {
+                if !tested_hulls.insert(id) || !include(id) {
+                    continue;
+                }
+                hull_ray_hit(id, hull, fixture.pose, ray, solid)?
+            } else {
+                if !include(id) {
+                    continue;
+                }
+                self.surface_ray_hit_for_shape(fixture, sid, id, ray, solid)?
+            };
+            if let Some(hit) = hit {
                 visit(hit);
             }
         }
@@ -230,8 +298,7 @@ impl BaryxStaticScene2d {
             return Err(CollisionError::InvalidClearance);
         }
         let tf = to_bx_tf2(pose)?;
-        shape.validate_pose(tf)?;
-        let bounds = shape.compute_aabb(tf);
+        let bounds = shape.bounds_at(tf)?;
         let search = Aabb2 {
             min: bounds.min - BxVec2::splat(max_clearance),
             max: bounds.max + BxVec2::splat(max_clearance),
@@ -241,51 +308,37 @@ impl BaryxStaticScene2d {
         }
         let qf = Self::static_filter(filter);
         let mut raw_hits = Vec::new();
-        let mut per_id = HashMap::<StaticColliderId, StaticShapeContact<Vec2>>::new();
+        let mut contacts = StaticContacts::default();
+        let scale = (bounds.max - bounds.min).length();
+        let prediction = nara_physics::contact_prediction(max_clearance, scale);
         for part in &shape.parts {
             raw_hits.clear();
             self.world
-                .collide_shape(part, tf, max_clearance + 1.0e-4, qf, &mut raw_hits)
+                .collide_shape(part, tf, prediction, qf, &mut raw_hits)
                 .map_err(|_| CollisionError::InvalidClearance)?;
             for hit in &raw_hits {
                 let Some(&id) = self.shape_ids.get(&hit.shape) else {
                     continue;
                 };
-                let Some(&(_, is_sensor, is_enabled)) = self.id_shapes.get(&id) else {
-                    continue;
-                };
-                if !is_enabled || !filter.includes(id, is_sensor) {
+                if !self
+                    .fixtures
+                    .get(&id)
+                    .is_some_and(|fixture| fixture.included(id, filter))
+                    || hit.separation > max_clearance
+                {
                     continue;
                 }
-                if hit.separation > max_clearance {
-                    continue;
-                }
-                let normal = from_bx_vec2(hit.contact_normal)
-                    .try_normalize()
-                    .unwrap_or(Vec2::Y);
-                let contact = StaticShapeContact::new(
+                let contact = crate::stateless::checked_contact(
                     id,
                     from_bx_vec2(hit.witness_target),
                     from_bx_vec2(hit.witness_query),
-                    normal,
+                    from_bx_vec2(hit.contact_normal),
                     hit.separation,
                 );
-                per_id
-                    .entry(id)
-                    .and_modify(|prev| {
-                        if contact.surface_clearance < prev.surface_clearance {
-                            *prev = contact;
-                        }
-                    })
-                    .or_insert(contact);
+                contacts.record(id, contact);
             }
         }
-        let mut contacts: Vec<_> = per_id.into_values().collect();
-        contacts.sort_unstable_by_key(|c| c.id);
-        Ok(StaticShapeContacts {
-            contacts,
-            unsupported_ids: Vec::new(),
-        })
+        Ok(contacts.finish())
     }
 
     pub(crate) fn overlaps_shape(
@@ -295,25 +348,16 @@ impl BaryxStaticScene2d {
         filter: StaticQueryFilter<'_>,
     ) -> Result<bool, CollisionError> {
         let tf = to_bx_tf2(pose)?;
-        shape.validate_pose(tf)?;
-        let qf = Self::static_filter(filter);
-        let mut buf = Vec::new();
-        for part in &shape.parts {
-            buf.clear();
-            self.world
-                .overlap_shape(part, tf, qf, &mut buf)
-                .map_err(|_| CollisionError::InvalidGeometry("Invalid overlap shape"))?;
-            for &sid in &buf {
-                if let Some(&id) = self.shape_ids.get(&sid)
-                    && let Some(&(_, is_sensor, is_enabled)) = self.id_shapes.get(&id)
-                    && is_enabled
-                    && filter.includes(id, is_sensor)
-                {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
+        let query = queries::AnyHit::new(shape, tf)?;
+        Ok(
+            query.intersects(&self.world, Self::static_filter(filter), |sid| {
+                self.shape_ids.get(&sid).is_some_and(|&id| {
+                    self.fixtures
+                        .get(&id)
+                        .is_some_and(|fixture| fixture.included(id, filter))
+                })
+            })?,
+        )
     }
 
     pub(crate) fn move_top_down(
@@ -324,9 +368,11 @@ impl BaryxStaticScene2d {
         desired: Vec2,
     ) -> Result<CharacterMovement, CollisionError> {
         let tf = to_bx_tf2(pose).map_err(|_| CollisionError::InvalidPose)?;
-        if !desired.is_finite() {
-            return Err(CollisionError::InvalidMovement);
-        }
+        shape.validate_pose(tf)?;
+        shape.validate_pose(Transform2 {
+            p: tf.p + to_bx_vec2(desired),
+            q: tf.q,
+        })?;
         let qf = QueryFilter2d {
             sensor_mode: SensorMode::Exclude,
             ..QueryFilter2d::ALL
@@ -344,17 +390,16 @@ impl BaryxStaticScene2d {
                 p: tf.p + to_bx_vec2(translation),
                 q: tf.q,
             };
-            let cast_len = dist + margin;
-
+            // The margin is a normal clearance, independent of the approach angle.
             let mut hit: Option<WorldShapeCastHit2d<BxVec2>> = None;
             for part in &shape.parts {
-                let (part, _) = castable_shape_2d(part);
+                let inflated = BaryxWorld2d::inflated_shape_2d(part, margin);
                 let candidate = self
                     .world
                     .cast_shape_with_collector(
-                        &part,
+                        &inflated,
                         current_tf,
-                        to_bx_vec2(dir * cast_len),
+                        to_bx_vec2(remaining),
                         qf,
                         |h| {
                             matches!(
@@ -362,7 +407,8 @@ impl BaryxStaticScene2d {
                                 ShapeCastStatus2d::Hit
                                     | ShapeCastStatus2d::InitialOverlap
                                     | ShapeCastStatus2d::ZeroMotion
-                            )
+                            ) && (0.0..=1.0).contains(&h.fraction)
+                                && dir.dot(from_bx_vec2(h.contact_normal)) < -f32::EPSILON
                         },
                     )
                     .map_err(|_| CollisionError::InvalidMovement)?;
@@ -379,23 +425,79 @@ impl BaryxStaticScene2d {
                 translation += remaining;
                 break;
             };
-            let travel = (hit.fraction * cast_len - margin).max(0.0).min(dist);
-            translation += dir * travel;
-            remaining -= dir * travel;
+            let travel = remaining * hit.fraction;
+            translation += travel;
             collision_count += 1;
-            let normal = from_bx_vec2(hit.surface_normal).normalize_or_zero();
-            let into = remaining.dot(normal);
-            if normal != Vec2::ZERO && into < 0.0 {
-                remaining -= normal * into;
-            } else {
-                break;
-            }
+            remaining = crate::platformer::project_tangent(
+                remaining - travel,
+                from_bx_vec2(hit.contact_normal),
+            );
         }
         Ok(CharacterMovement {
             translation,
             collision_count,
         })
     }
+}
+
+/// Clip the ray against all outward half-spaces of the original CCW hull.
+/// Using the exit of a single fan piece would expose a partition diagonal.
+fn hull_ray_hit(
+    id: StaticColliderId,
+    hull: &[Vec2],
+    pose: Transform2,
+    ray: Ray2d,
+    solid: bool,
+) -> Result<Option<StaticRayHit<Vec2>>, CollisionError> {
+    let origin = from_bx_vec2(ray.origin).as_dvec2() - from_bx_vec2(pose.p).as_dvec2();
+    let direction = from_bx_vec2(ray.dir).as_dvec2();
+    let x = Vec2::new(pose.q.cos, pose.q.sin).as_dvec2();
+    let rotate = |p: Vec2| x * f64::from(p.x) + x.perp() * f64::from(p.y);
+    let mut enter = (f64::NEG_INFINITY, Vec2::ZERO);
+    let mut exit = (f64::INFINITY, Vec2::ZERO);
+    let mut inside = true;
+    for (&a, &b) in hull.iter().zip(hull.iter().cycle().skip(1)) {
+        let a = rotate(a);
+        let normal = -(rotate(b) - a).perp();
+        let gap = normal.dot(a - origin);
+        let speed = normal.dot(direction);
+        inside &= gap >= 0.0;
+        if speed == 0.0 {
+            if gap < 0.0 {
+                return Ok(None);
+            }
+            continue;
+        }
+        let t = gap / speed;
+        if speed < 0.0 && t > enter.0 {
+            enter = (t, normal.as_vec2());
+        } else if speed > 0.0 && t < exit.0 {
+            exit = (t, normal.as_vec2());
+        }
+        if enter.0 > exit.0 {
+            return Ok(None);
+        }
+    }
+    let (distance, normal) = if inside && solid {
+        (0.0, -from_bx_vec2(ray.dir))
+    } else if inside {
+        exit
+    } else {
+        enter
+    };
+    let distance = distance as f32 + 0.0;
+    if !(0.0..=ray.max_t).contains(&distance) {
+        return Ok(None);
+    }
+    let normal = normal
+        .try_normalize()
+        .ok_or(CollisionError::InvalidRayHit(id))?;
+    Ok(Some(StaticRayHit {
+        id,
+        distance,
+        point: from_bx_vec2(ray.origin + ray.dir * distance),
+        normal,
+    }))
 }
 
 #[cfg(not(feature = "rapier"))]
@@ -406,4 +508,25 @@ pub(crate) fn compute_static_aabb_2d(shape: &BaryxShape2d, pose: PhysicsPose2d) 
         mins: from_bx_vec2(b.min),
         maxs: from_bx_vec2(b.max),
     }
+}
+
+#[test]
+fn invalid_normals_mark_the_whole_collider_unsupported_in_either_order() {
+    let mut contacts = StaticContacts::default();
+    for (id, normal) in [
+        (7, Vec2::Y),
+        (7, Vec2::ZERO),
+        (1, Vec2::NAN),
+        (1, Vec2::X),
+        (3, Vec2::X),
+    ] {
+        contacts.record(
+            id,
+            crate::stateless::checked_contact(id, Vec2::ZERO, Vec2::ZERO, normal, 0.0),
+        );
+    }
+    let result = contacts.finish();
+    assert_eq!(result.unsupported_ids, [1, 7]);
+    assert_eq!(result.contacts.len(), 1);
+    assert_eq!(result.contacts[0].id, 3);
 }

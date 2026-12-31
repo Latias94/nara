@@ -85,18 +85,18 @@ impl ModelScene3d {
         assets.resolve(world, &self, LoadMode::Immediate)?;
         let model = PreparedModel::prepare(world, &self)?;
         let plan = plan_update(world, root, &model, &self, &assets)?;
-        world.entity_mut(root).insert(self.clone());
         publish(
             world,
             root,
             model,
             plan,
             Attempt {
-                request: self,
+                request: self.clone(),
                 assets: Arc::new(assets),
                 failed: false,
             },
-        );
+        )?;
+        world.entity_mut(root).insert(self);
         Ok(())
     }
 
@@ -310,10 +310,15 @@ impl ModelAnimations {
     /// remain available through `clips()` in source order.
     #[must_use]
     pub fn named(&self, name: &str) -> Option<Handle<PropertyAnimationClip>> {
-        self.0.iter().find_map(|(reference, handle)| {
+        if name.is_empty() {
+            return None;
+        }
+        let mut matches = self.0.iter().filter_map(|(reference, handle)| {
             (named_animation_product(reference.source_id(), name) == Some(*reference))
                 .then_some(*handle)
-        })
+        });
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
     }
 
     pub fn clips(&self) -> impl ExactSizeIterator<Item = Handle<PropertyAnimationClip>> + '_ {
@@ -390,7 +395,7 @@ struct Attempt {
     failed: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub(super) struct RootRenderProperties {
     lod: Option<LodGroup3d>,
     settings: Option<LodSettings3d>,
@@ -399,6 +404,15 @@ pub(super) struct RootRenderProperties {
     pub(super) not_shadow_receiver: bool,
 }
 
+impl PartialEq for RootRenderProperties {
+    fn eq(&self, other: &Self) -> bool {
+        self.lod == other.lod
+            && same_lod_settings(self.settings, other.settings)
+            && self.layers == other.layers
+            && self.not_shadow_caster == other.not_shadow_caster
+            && self.not_shadow_receiver == other.not_shadow_receiver
+    }
+}
 impl RootRenderProperties {
     pub(super) fn from_world(world: &World, root: Entity) -> Self {
         let Ok(entity) = world.get_entity(root) else {
@@ -626,7 +640,14 @@ fn refresh(world: &mut World) {
             failed: prepared.is_err(),
         };
         match prepared {
-            Ok(Some((model, plan))) => publish(world, entity, model, plan, attempt),
+            Ok(Some((model, plan))) => {
+                if let Err(error) = publish(world, entity, model, plan, attempt) {
+                    world
+                        .entity_mut(entity)
+                        .insert(ModelSceneFailure(error))
+                        .remove::<WaitingForProducts>();
+                }
+            }
             Ok(None) => {
                 world
                     .entity_mut(entity)
@@ -700,7 +721,7 @@ fn sync_owned_pose_buffer(
     prev_owned: Option<(Entity, Arc<nara_animation::CompiledSkinLayout>)>,
     next_layout: Option<Arc<nara_animation::CompiledSkinLayout>>,
 ) -> Option<(Entity, Arc<nara_animation::CompiledSkinLayout>)> {
-    let still_owned = prev_owned.as_ref().is_some_and(|(entity, prev_layout)| {
+    let prev_owned = prev_owned.filter(|(entity, prev_layout)| {
         world
             .get::<nara_animation::SkinPoseBuffer3d>(*entity)
             .is_some_and(|buf| Arc::ptr_eq(buf.layout_arc(), prev_layout))
@@ -708,8 +729,7 @@ fn sync_owned_pose_buffer(
     match next_layout {
         Some(layout) => {
             let target = animation_root?;
-            if still_owned {
-                let (prev_entity, prev_layout) = prev_owned.expect("still_owned implies Some");
+            if let Some((prev_entity, prev_layout)) = prev_owned {
                 if prev_entity == target {
                     // Topology is unchanged during patch; keep the live pose buffer intact.
                     return Some((prev_entity, prev_layout));
@@ -731,7 +751,7 @@ fn sync_owned_pose_buffer(
             }
         }
         None => {
-            if still_owned && let Some((prev_entity, _)) = prev_owned {
+            if let Some((prev_entity, _)) = prev_owned {
                 world
                     .entity_mut(prev_entity)
                     .remove::<nara_animation::SkinPoseBuffer3d>();
@@ -747,7 +767,7 @@ fn publish(
     model: PreparedModel,
     plan: UpdatePlan,
     attempt: Attempt,
-) {
+) -> Result<(), ModelSceneError> {
     let source = Arc::clone(&model.source);
     let request = attempt.request.clone();
     let assets = Arc::clone(&attempt.assets);
@@ -757,12 +777,16 @@ fn publish(
             .get::<ModelInstance3d>(root)
             .map(ModelInstance3d::animation_root);
         let (nodes, prev_owned) = {
-            let live = world.get::<OwnedModelHierarchy>(root).unwrap();
+            let live = world
+                .get::<OwnedModelHierarchy>(root)
+                .ok_or(ModelSceneError::MissingRoot(root))?;
             (live.nodes.clone(), live.owned_pose_buffer.clone())
         };
         let next_owned =
             sync_owned_pose_buffer(world, animation_root, &nodes, prev_owned, next_pose_layout);
-        let mut live = world.get_mut::<OwnedModelHierarchy>(root).unwrap();
+        let mut live = world
+            .get_mut::<OwnedModelHierarchy>(root)
+            .ok_or(ModelSceneError::MissingRoot(root))?;
         live.source = source;
         live.request = request;
         live.assets = assets;
@@ -771,9 +795,24 @@ fn publish(
             .entity_mut(root)
             .insert((attempt, plan.diff))
             .remove::<(ModelSceneFailure, WaitingForProducts)>();
-        return;
+        return Ok(());
     }
-    for &(child, _) in &plan.sockets {
+    let spawned = model.spawn(world, root)?;
+    let mut socket_targets = Vec::with_capacity(plan.sockets.len());
+    for &(child, id) in &plan.sockets {
+        let Some(target) = spawned.instance.node(id) else {
+            for &node in spawned.instance.nodes() {
+                if node != root && world.get_entity(node).is_ok() {
+                    world.despawn(node);
+                }
+            }
+            return Err(ModelSceneError::ReimportConflict(
+                ReimportConflict::MissingSocket(id),
+            ));
+        };
+        socket_targets.push((child, target));
+    }
+    for &(child, _) in &socket_targets {
         world
             .entity_mut(child)
             .remove::<nara_scene::spatial::ChildOf>();
@@ -787,11 +826,11 @@ fn publish(
         scene_pose_layout,
         root_properties,
         propagated,
-    } = model.spawn(world, root);
-    for (child, id) in plan.sockets {
-        world.entity_mut(child).insert(nara_scene::spatial::ChildOf(
-            instance.node(id).expect("validated socket"),
-        ));
+    } = spawned;
+    for (child, target) in socket_targets {
+        world
+            .entity_mut(child)
+            .insert(nara_scene::spatial::ChildOf(target));
     }
     let animation_root = instance.animation_root();
     let owned_pose_buffer = if let Some(layout) = scene_pose_layout
@@ -833,6 +872,7 @@ fn publish(
     } else {
         root_entity.remove::<ModelSkeletalClips3d>();
     }
+    Ok(())
 }
 
 type Removed<T> = nara_ecs::RemovedComponents<'static, 'static, T>;
@@ -859,10 +899,22 @@ type PropertyChanges = nara_ecs::bevy_ecs::system::SystemState<(
     Removed<LodSettings3d>,
 )>;
 
+fn same_lod_settings(a: Option<LodSettings3d>, b: Option<LodSettings3d>) -> bool {
+    a == b
+        || a.zip(b).is_some_and(|(a, b)| {
+            a.shadow_lod == b.shadow_lod
+                && a.transition_width.is_nan()
+                && b.transition_width.is_nan()
+        })
+}
+
 fn sync_render_properties(world: &mut World, changes: &mut PropertyChanges) {
     use nara_ecs::DetectChanges;
-    let (changed, mut layers, mut caster, mut receiver, mut lod, mut settings) =
-        changes.get(world).expect("model property readers");
+    let Ok((changed, mut layers, mut caster, mut receiver, mut lod, mut settings)) =
+        changes.get(world)
+    else {
+        return;
+    };
     let roots: Vec<_> = changed
         .iter()
         .chain(layers.read())
@@ -879,9 +931,9 @@ fn sync_render_properties(world: &mut World, changes: &mut PropertyChanges) {
         if ownership.root_properties == next {
             continue;
         }
-        let mut ownership = world
-            .get_mut::<OwnedModelHierarchy>(root)
-            .expect("live model root");
+        let Some(mut ownership) = world.get_mut::<OwnedModelHierarchy>(root) else {
+            continue;
+        };
         let mut propagated = std::mem::take(&mut ownership.propagated);
         let previous = std::mem::replace(&mut ownership.root_properties, next.clone());
         let desired_layers = (next.layers != RenderLayers::DEFAULT).then_some(next.layers);
@@ -910,8 +962,8 @@ fn sync_render_properties(world: &mut World, changes: &mut PropertyChanges) {
                     .map(|group| group.last_changed());
             }
             if entry.is_primitive
-                && previous.settings != next.settings
-                && child.get::<LodSettings3d>().copied() == previous.settings
+                && !same_lod_settings(previous.settings, next.settings)
+                && same_lod_settings(child.get::<LodSettings3d>().copied(), previous.settings)
             {
                 if let Some(settings) = next.settings {
                     child.insert(settings);

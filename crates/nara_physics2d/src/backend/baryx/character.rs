@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use super::*;
 
 fn scale_platformer_config(config: PlatformerConfig, factor: f32) -> PlatformerConfig {
@@ -16,16 +18,17 @@ fn scale_platformer_config(config: PlatformerConfig, factor: f32) -> PlatformerC
     }
 }
 
+mod query;
 mod sweep;
-use crate::query::SweepFilter;
+use crate::query::QueryPolicy;
 
 #[derive(Clone, Copy)]
 pub(super) struct CharacterSweepCtx2d<'a> {
     pub(super) shape: &'a BaryxShape2d,
-    config: PlatformerConfig,
+    pub(super) config: PlatformerConfig,
     pub(super) up: Vec2,
     pub(super) qf: QueryFilter2d<'a>,
-    pub(super) filter: SweepFilter,
+    pub(super) filter: QueryPolicy,
     pub(super) pass: Option<&'a OneWayPassThrough2d>,
     pub(super) exclude_body: Option<BodyId>,
     pub(super) only_body: Option<BodyId>,
@@ -56,13 +59,20 @@ struct CharacterMove<'a> {
     pose: PhysicsPose2d,
     displacement: Vec2,
     delta: Duration,
-    filter: SweepFilter,
+    filter: QueryPolicy,
     pass: Option<&'a OneWayPassThrough2d>,
 }
-type SweepOutput<M> = (
+struct CharacterCast<'a> {
+    shape: Cow<'a, BaryxShape2d>,
+    pose: Transform2,
+    displacement: Vec2,
+    config: PlatformerConfig,
+}
+
+type SweepOutput<'a, M> = (
     M,
     Vec<PendingCharacterPush<Vec2>>,
-    (BaryxShape2d, Vec<Transform2>),
+    (Cow<'a, BaryxShape2d>, Vec<Transform2>),
 );
 #[derive(Clone, Copy)]
 pub(super) struct BaryxGroundHit2d {
@@ -77,29 +87,16 @@ pub(super) struct BaryxGroundHit2d {
 }
 
 impl BaryxWorld2d {
-    pub(super) fn character_hit_rank(
+    pub(super) fn nearer_ground(
         &self,
-        entity: Entity,
-        shape: ShapeId,
-        distance: f32,
-    ) -> HitRank<(BodyOrder, Entity)> {
-        HitRank {
-            distance,
-            quality: 0.,
-            order: (self.body_order_key(entity), entity),
-            part: self.shape_part_index(shape),
-        }
-    }
-
-    fn nearer_ground(
-        &self,
+        up: Vec2,
         a: Option<BaryxGroundHit2d>,
         b: Option<BaryxGroundHit2d>,
     ) -> Option<BaryxGroundHit2d> {
         a.into_iter()
             .chain(b)
             .min_by(HitRank::by(|h: &BaryxGroundHit2d| {
-                self.character_hit_rank(h.entity, h.shape_id, h.toi)
+                self.shape_hit_rank(h.entity, h.shape_id, h.toi, h.normal.dot(up))
             }))
     }
 
@@ -108,27 +105,25 @@ impl BaryxWorld2d {
         shape: &Collider2d,
         origin: PhysicsPose2d,
         travel: Vec2,
-        mut filter: crate::query::SweepFilter,
+        config: PlatformerConfig,
+        mut filter: crate::query::QueryPolicy,
         pass: Option<&OneWayPassThrough2d>,
     ) -> Result<bool, PhysicsError2d> {
         filter.query.include_sensors = false;
-        let bx_shape = self.to_world_baryx_shape(&BaryxShape2d::from_collider(shape)?);
-        let tf = self.to_world_tf(origin)?;
-        let travel_m = travel * self.inv_ppm();
+        let scene_shape = BaryxShape2d::from_collider(shape)?;
+        let CharacterCast {
+            shape: bx_shape,
+            pose: tf,
+            displacement: travel_m,
+            config,
+        } = self.character_cast(&scene_shape, origin, travel, config)?;
         let mut excluded = [BodyId::default(); 4];
-        let qf = QueryFilter2d {
-            sensor_mode: SensorMode::Exclude,
-            ..self.query_filter(filter.query, &mut excluded)
-        };
+        let qf = self.query_filter(filter.query, &mut excluded);
         let dist = travel_m.length();
-        if dist <= 0.0 {
-            return Ok(false);
-        }
-        let dir = travel_m / dist;
         let ctx = CharacterSweepCtx2d {
             shape: &bx_shape,
-            config: PlatformerConfig::default(),
-            up: Vec2::Y,
+            config,
+            up: config.up,
             qf,
             filter,
             pass,
@@ -138,7 +133,17 @@ impl BaryxWorld2d {
             one_way: self.has_one_way_surfaces(),
             is_platformer: false,
         };
-        if self.cast_solid_2d(ctx, tf, dir, dist, 0.0)?.is_some() {
+        if dist == 0.0 {
+            let mut blocked = false;
+            ctx.solid_contacts(self, tf, 0., |_, _, _, separation| {
+                blocked |= separation <= 0.
+            })?;
+            return Ok(blocked);
+        }
+        if self
+            .cast_solid_2d(ctx, tf, travel_m / dist, dist, 0.0)?
+            .is_some()
+        {
             return Ok(true);
         }
         Ok(self
@@ -146,15 +151,15 @@ impl BaryxWorld2d {
             .is_some())
     }
 
-    pub(crate) fn move_top_down_character(
+    pub(crate) fn move_top_down_character<'a>(
         &self,
-        character: &TopDownCharacter,
+        character: &'a TopDownCharacter,
         pose: PhysicsPose2d,
         displacement: Vec2,
         delta: Duration,
-        filter: crate::query::SweepFilter,
+        filter: crate::query::QueryPolicy,
         pass: Option<&OneWayPassThrough2d>,
-    ) -> Result<SweepOutput<CharacterMovement>, PhysicsError2d> {
+    ) -> Result<SweepOutput<'a, CharacterMovement>, PhysicsError2d> {
         let config = PlatformerConfig {
             margin: character.margin,
             max_slope_climb_angle: PI,
@@ -189,7 +194,7 @@ impl BaryxWorld2d {
         pose: PhysicsPose2d,
         displacement: Vec2,
         delta: Duration,
-        filter: crate::query::SweepFilter,
+        filter: crate::query::QueryPolicy,
         pass: Option<&OneWayPassThrough2d>,
     ) -> Result<CharacterMovement, PhysicsError2d> {
         let (movement, pushes, (shape, path)) =
@@ -201,15 +206,15 @@ impl BaryxWorld2d {
         Ok(movement)
     }
 
-    pub(crate) fn move_platformer(
+    pub(crate) fn move_platformer<'a>(
         &self,
-        character: &PlatformerCharacter,
+        character: &'a PlatformerCharacter,
         pose: PhysicsPose2d,
         displacement: Vec2,
         delta: Duration,
-        filter: crate::query::SweepFilter,
+        filter: crate::query::QueryPolicy,
         pass: Option<&OneWayPassThrough2d>,
-    ) -> Result<SweepOutput<PlatformerMovement>, PhysicsError2d> {
+    ) -> Result<SweepOutput<'a, PlatformerMovement>, PhysicsError2d> {
         self.sweep_2d_character(
             character.inner.shape.baryx_shape()?,
             character.config,
@@ -230,7 +235,7 @@ impl BaryxWorld2d {
         pose: PhysicsPose2d,
         displacement: Vec2,
         delta: Duration,
-        filter: crate::query::SweepFilter,
+        filter: crate::query::QueryPolicy,
         pass: Option<&OneWayPassThrough2d>,
     ) -> Result<PlatformerMovement, PhysicsError2d> {
         let (movement, pushes, (shape, path)) =
@@ -242,13 +247,13 @@ impl BaryxWorld2d {
         Ok(movement)
     }
 
-    fn sweep_2d_character(
+    fn sweep_2d_character<'a>(
         &self,
-        shape: &BaryxShape2d,
+        shape: &'a BaryxShape2d,
         config: PlatformerConfig,
         request: CharacterMove<'_>,
         is_platformer: bool,
-    ) -> Result<SweepOutput<PlatformerMovement>, PhysicsError2d> {
+    ) -> Result<SweepOutput<'a, PlatformerMovement>, PhysicsError2d> {
         let CharacterMove {
             pose,
             displacement,
@@ -256,24 +261,27 @@ impl BaryxWorld2d {
             filter,
             pass,
         } = request;
-        Self::validate_character_motion(shape, pose, displacement)?;
+        let CharacterCast {
+            shape: world_shape,
+            pose: tf,
+            displacement,
+            config,
+        } = self.character_cast(shape, pose, displacement, config)?;
         let ppm = self.state.pixels_per_meter;
-        let inv_ppm = self.inv_ppm();
-        let world_shape = self.to_world_baryx_shape(shape);
         let shape = &world_shape;
-        let tf = self.to_world_tf(pose)?;
-        let displacement = displacement * inv_ppm;
-        let config = scale_platformer_config(config, inv_ppm);
 
-        let up = config.up.normalize_or_zero();
+        // Top-down movement has no support axis. Neutralize the quality component of
+        // HitRank for every sweep path, including one-way and zero-mask fixtures.
+        let up = if is_platformer {
+            config.up.normalize_or_zero()
+        } else {
+            Vec2::ZERO
+        };
         let margin = config.margin;
 
         let seconds = delta.as_secs_f32();
         let mut excluded = [BodyId::default(); 4];
-        let qf = QueryFilter2d {
-            sensor_mode: SensorMode::Exclude,
-            ..self.query_filter(filter.query, &mut excluded)
-        };
+        let qf = self.query_filter(filter.query, &mut excluded);
 
         let ctx = CharacterSweepCtx2d {
             shape,
@@ -292,7 +300,13 @@ impl BaryxWorld2d {
         if ctx.one_way && filter.owner.is_some() {
             acc.path.0 = Some(vec![tf]);
         }
-        let (depen, sweep_tf) = self.resolve_character_penetration(ctx, tf, &mut acc);
+        // Only the top-down controller performs implicit recovery. Platformer movement
+        // starts at the supplied pose and permits travel out of an existing overlap.
+        let (depen, sweep_tf) = if is_platformer {
+            (Vec2::ZERO, tf)
+        } else {
+            self.resolve_character_penetration(ctx, tf, &mut acc)?
+        };
         let starting_ground = if is_platformer {
             self.ground_hit_2d(ctx, sweep_tf, GROUND_PREDICTION, margin + NORMAL_NUDGE)
         } else {
@@ -318,31 +332,55 @@ impl BaryxWorld2d {
             ..
         } = acc;
         result.translation = translation * ppm;
-        for p in &mut pushes {
+        if !result.translation.is_finite() {
+            return Err(PhysicsError2d::InvalidDisplacement);
+        }
+        pushes.retain_mut(|p| {
             p.local_point *= ppm;
             p.velocity *= ppm;
-        }
+            p.local_point.is_finite() && p.velocity.length_squared().is_finite()
+        });
         Ok((result, pushes, (world_shape, path.0.unwrap_or_default())))
     }
 
-    fn validate_character_motion(
-        shape: &BaryxShape2d,
+    fn character_cast<'a>(
+        &self,
+        shape: &'a BaryxShape2d,
         pose: PhysicsPose2d,
         displacement: Vec2,
-    ) -> Result<(), PhysicsError2d> {
-        let scene_tf = to_bx_tf2(pose)?;
-        let destination = pose.translation + displacement;
-        if !nara_physics::has_finite_squared_length(displacement.to_array())
-            || !destination.is_finite()
-        {
-            return Err(PhysicsError2d::InvalidDisplacement);
+        config: PlatformerConfig,
+    ) -> Result<CharacterCast<'a>, PhysicsError2d> {
+        let validate = |shape: &BaryxShape2d, pose: Transform2, travel: Vec2| {
+            let end = pose.p + to_bx_vec2(travel);
+            if !nara_physics::has_finite_squared_length(travel.to_array()) || !end.is_finite() {
+                return Err(PhysicsError2d::InvalidDisplacement);
+            }
+            shape.validate_pose(pose)?;
+            shape.validate_pose(Transform2 { p: end, ..pose })
+        };
+        let scene_pose = to_bx_tf2(pose)?;
+        validate(shape, scene_pose, displacement)?;
+        let factor = self.inv_ppm();
+        let shape = self.to_world_baryx_shape(shape);
+        let displacement = displacement * factor;
+        let pose = if factor == 1.0 {
+            scene_pose
+        } else {
+            // Conversion can overflow even when both endpoints fit in scene units.
+            let native = self.to_world_tf(pose)?;
+            validate(&shape, native, displacement)?;
+            native
+        };
+        let config = scale_platformer_config(config, factor);
+        if !positive_finite(config.margin) {
+            return Err(PhysicsError2d::InvalidMargin);
         }
-        shape.validate_pose(scene_tf)?;
-        shape.validate_pose(Transform2 {
-            p: to_bx_vec2(destination),
-            q: scene_tf.q,
-        })?;
-        Ok(())
+        Ok(CharacterCast {
+            shape,
+            pose,
+            displacement,
+            config,
+        })
     }
 
     fn resolve_character_penetration(
@@ -350,71 +388,29 @@ impl BaryxWorld2d {
         ctx: CharacterSweepCtx2d<'_>,
         tf: Transform2,
         acc: &mut SweepAccum2d,
-    ) -> (Vec2, Transform2) {
-        let CharacterSweepCtx2d {
-            shape,
-            qf,
-            filter,
-            config,
-            is_platformer,
-            ..
-        } = ctx;
-        let margin = config.margin;
-        let length_unit = 1.;
-        // Resolve initial solid penetration before sweeping (critical for TopDown zero-displacement
-        // depenetration and overlapping obstacles).
+    ) -> Result<(Vec2, Transform2), PhysicsError2d> {
+        let margin = ctx.config.margin;
         let mut depen = Vec2::ZERO;
-        let depen_threshold = if is_platformer {
-            -1.0e-5 * length_unit
-        } else {
-            margin - 1.0e-5 * length_unit
-        };
-        let mut depen_contacts = Vec::new();
         for _ in 0..4 {
             let cur_tf = Transform2 {
                 p: tf.p + to_bx_vec2(depen),
                 q: tf.q,
             };
             let mut best_push = Vec2::ZERO;
-            let mut best_depth = 0.0_f32;
             let mut rank = None;
-            for part in &shape.parts {
-                let (base_part, _) = castable_shape_2d(part);
-                depen_contacts.clear();
-                if self
-                    .storage
-                    .world()
-                    .collide_shape(&base_part, cur_tf, margin, qf, &mut depen_contacts)
-                    .is_ok()
+            ctx.solid_contacts(self, cur_tf, margin, |entity, sid, normal, separation| {
+                let depth = margin - separation;
+                let Some(normal) = normal.try_normalize() else {
+                    return;
+                };
+                let candidate = self.shape_hit_rank(entity, sid, -depth, 0.);
+                if depth > SWEEP_MIN_STEP && rank.is_none_or(|old| candidate.compare(&old).is_lt())
                 {
-                    for c in &depen_contacts {
-                        if c.separation >= depen_threshold {
-                            continue;
-                        }
-                        let Some(&entity) = self.state.body_entities.get(&c.body) else {
-                            continue;
-                        };
-                        if filter.owner == Some(entity)
-                            || !filter.query.includes_entity(entity)
-                            || self.is_one_way_entity(entity)
-                        {
-                            continue;
-                        }
-                        let n = from_bx_vec2(c.contact_normal).normalize_or_zero();
-                        let depth = margin - c.separation;
-                        let candidate = self.character_hit_rank(entity, c.shape, -depth);
-                        if n != Vec2::ZERO
-                            && depth > 0.
-                            && rank.is_none_or(|old| candidate.compare(&old).is_lt())
-                        {
-                            rank = Some(candidate);
-                            best_depth = depth;
-                            best_push = n * depth;
-                        }
-                    }
+                    rank = Some(candidate);
+                    best_push = normal * depth;
                 }
-            }
-            if best_depth <= SWEEP_MIN_STEP * length_unit {
+            })?;
+            if rank.is_none() {
                 break;
             }
             depen += best_push;
@@ -427,7 +423,7 @@ impl BaryxWorld2d {
         if depen != Vec2::ZERO {
             acc.path.push(sweep_tf);
         }
-        (depen, sweep_tf)
+        Ok((depen, sweep_tf))
     }
 
     fn resolve_platformer_ground(
@@ -543,7 +539,7 @@ impl BaryxWorld2d {
                             probe_dist,
                             probe_margin,
                         );
-                        self.nearer_ground(obstacle_ground, support_ground)
+                        self.nearer_ground(up, obstacle_ground, support_ground)
                     };
                 }
             }
@@ -588,26 +584,38 @@ impl BaryxWorld2d {
             let Some(entry) = self.state.bodies.get(&target_entity) else {
                 continue;
             };
-            if entry.parked || entry.motion != RigidBodyMode::Dynamic || entry.cached_mass <= 0.0 {
+            if entry.parked
+                || entry.motion != RigidBodyMode::Dynamic
+                || entry
+                    .collider
+                    .as_ref()
+                    .is_none_or(|collider| collider.sensor)
+                || !positive_finite(entry.cached_mass)
+            {
                 continue;
             }
             let Some(tf) = self.storage.world().body_transform(entry.body_id) else {
                 continue;
             };
             let world_point = tf.p + tf.q.rotate(to_bx_vec2(local_point * inv_ppm));
-            let target_vel = self
+            let Some(target_vel) = self
                 .storage
                 .world()
                 .velocity_at_point(entry.body_id, world_point)
-                .map_or(Vec2::ZERO, |v| from_bx_vec2(v) * ppm);
+            else {
+                continue;
+            };
+            let target_vel = from_bx_vec2(target_vel) * ppm;
             let closing = (velocity - target_vel).dot(direction);
             let impulse = push.impulse(entry.cached_mass, closing);
-            if impulse > 0.0 {
+            let mut applied = Velocity2d::linear(direction * (impulse * inv_ppm));
+            entry.locked_axes.constrain_velocity(&mut applied);
+            if impulse > 0.0 && applied.linear.is_finite() && applied.linear != Vec2::ZERO {
                 checked_native!(
                     self,
                     self.storage
                         .world_mut()
-                        .apply_impulse(entry.body_id, to_bx_vec2(direction * (impulse * inv_ppm)))
+                        .apply_impulse(entry.body_id, to_bx_vec2(applied.linear))
                 );
             }
         }
@@ -682,5 +690,68 @@ impl BaryxWorld2d {
 
     pub(crate) fn remove_posture_residual(&mut self, entity: Entity) {
         self.state.posture_residuals.remove(&entity);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Physics2dPlugin, PhysicsWorld2d, RigidBody2d};
+    use nara_app::App;
+
+    #[test]
+    fn platformer_ties_prefer_the_configured_support_axis_before_entity_order() {
+        let mut app = App::new();
+        app.add_plugin(Physics2dPlugin::baryx()).unwrap();
+        let ecs = app.world_mut().unwrap();
+        ecs.resource_mut::<PhysicsWorld2d>()
+            .set_gravity(Vec2::ZERO)
+            .unwrap();
+        let [below, above] = [-0.6, 0.6].map(|y| {
+            ecs.spawn((
+                RigidBody2d::Dynamic,
+                Collider2d::circle(0.4),
+                Transform::from_xy(2., y),
+            ))
+            .id()
+        });
+        let dt = Duration::from_millis(16);
+        app.step_fixed(dt).unwrap();
+        let world = app
+            .world()
+            .resource::<PhysicsWorld2d>()
+            .inner
+            .as_baryx()
+            .expect("expected Baryx");
+        for (up, expected) in [(Vec2::Y, below), (Vec2::NEG_Y, above)] {
+            let character = PlatformerCharacter::new(
+                Collider2d::circle(0.6),
+                PlatformerConfig {
+                    up,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let filter = QueryPolicy {
+                query: Default::default(),
+                owner: None,
+                push: Some(crate::CharacterPush::default()),
+            };
+            let (_, pushes, _) = world
+                .move_platformer(
+                    &character,
+                    PhysicsPose2d::IDENTITY,
+                    Vec2::X * 4.,
+                    dt,
+                    filter,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(
+                pushes.first().map(|p| p.target_entity),
+                Some(expected),
+                "up={up:?}"
+            );
+        }
     }
 }

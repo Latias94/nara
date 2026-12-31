@@ -49,7 +49,7 @@ impl CameraGeometry3d {
             return relative;
         }
         let mut clip = rebase_projection(self.mapping.world_to_clip_matrix(), origin);
-        if self.eye.w != 0.0 {
+        if self.eye.w != 0.0 && origin == self.eye.truncate() {
             // The eye of a perspective camera is at homogeneous clip (0, 0, z, 0).
             // Recover that relationship after cancellation in the extracted f32 matrix.
             clip.w_axis = Vec4::new(0.0, 0.0, clip.w_axis.z, 0.0);
@@ -129,6 +129,9 @@ impl ViewJitter3d {
         let Some(settings) = settings.filter(|settings| settings.enabled) else {
             return Self::default();
         };
+        if viewport.physical_width == 0 || viewport.physical_height == 0 {
+            return Self::default();
+        }
         let count = settings.sample_count.clamp(1, 16);
         let scale = settings.finite_scale();
         let current_pixels = halton_2_3(frame_index, count) * scale;
@@ -157,5 +160,28 @@ impl ViewJitter3d {
             return unjittered_inverse;
         }
         unjittered_inverse * Mat4::from_translation((-self.current_ndc).extend(0.0))
+    }
+}
+
+#[test]
+fn relative_clip_preserves_non_eye_translation() {
+    let mut off_axis = Mat4::from_cols(Vec4::X, Vec4::Y, -Vec4::W, Vec4::Z * 0.1);
+    off_axis.z_axis.x = 0.125;
+    let ortho = Mat4::from_cols(
+        Vec4::X * 0.25,
+        Vec4::Y * 0.5,
+        Vec4::Z * 0.01,
+        Vec4::W + Vec4::Z,
+    );
+    for projection in [off_axis, ortho] {
+        for eye in [Vec3::ZERO, Vec3::new(1048576.0, 0.0, -32768.0)] {
+            let clip = projection * Mat4::from_translation(-eye);
+            let geometry = CameraGeometry3d::new(ViewMapping3d::new(clip).unwrap()).unwrap();
+            let origin = eye + Vec3::new(2.0, -1.0, -5.0);
+            let local = Vec3::new(0.5, 0.25, -1.0);
+            let expected = clip.as_dmat4() * (origin + local).as_dvec3().extend(1.0);
+            let actual = geometry.relative_clip(origin) * local.extend(1.0);
+            assert!(actual.abs_diff_eq(expected.as_vec4(), 1e-5));
+        }
     }
 }

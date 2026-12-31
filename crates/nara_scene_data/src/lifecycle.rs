@@ -19,6 +19,14 @@ use crate::spatial::{SpatialFixedSet, SpatialRestoreSet};
 #[derive(Resource, Default)]
 pub struct RetainExpiredFixedEntities;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+enum DespawnClock {
+    Virtual,
+    Real,
+    Fixed,
+}
+
 /// Despawns the entity automatically once its countdown expires.
 /// With [`RetainExpiredFixedEntities`], fixed expiry only marks the timer finished.
 ///
@@ -26,12 +34,14 @@ pub struct RetainExpiredFixedEntities;
 /// Call [`Self::with_fixed_time`] for lifetimes driven by fixed simulation ticks.
 /// Call [`Self::with_real_time`] for UI or menu lifetimes that should keep ticking while paused.
 #[derive(Component, Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub struct DespawnAfter {
     timer: Timer,
-    use_real_time: bool,
-    #[cfg_attr(feature = "serde", serde(default))]
-    use_fixed_time: bool,
+    clock: DespawnClock,
 }
 
 impl DespawnAfter {
@@ -39,8 +49,7 @@ impl DespawnAfter {
     pub const fn new(duration: Duration) -> Self {
         Self {
             timer: Timer::new(duration, TimerMode::Once),
-            use_real_time: false,
-            use_fixed_time: false,
+            clock: DespawnClock::Virtual,
         }
     }
 
@@ -48,39 +57,40 @@ impl DespawnAfter {
     pub fn from_seconds(seconds: f32) -> Self {
         Self {
             timer: Timer::from_seconds(seconds, TimerMode::Once),
-            use_real_time: false,
-            use_fixed_time: false,
+            clock: DespawnClock::Virtual,
         }
     }
 
     /// Selects real time when enabled. Disabling the selected real clock restores virtual time.
     #[must_use]
     pub const fn with_real_time(mut self, use_real_time: bool) -> Self {
-        self.use_real_time = use_real_time;
         if use_real_time {
-            self.use_fixed_time = false;
+            self.clock = DespawnClock::Real;
+        } else if self.uses_real_time() {
+            self.clock = DespawnClock::Virtual;
         }
         self
     }
 
     #[must_use]
     pub const fn uses_real_time(&self) -> bool {
-        self.use_real_time
+        matches!(self.clock, DespawnClock::Real)
     }
 
     /// Selects fixed time when enabled. Disabling the selected fixed clock restores virtual time.
     #[must_use]
     pub const fn with_fixed_time(mut self, use_fixed_time: bool) -> Self {
-        self.use_fixed_time = use_fixed_time;
         if use_fixed_time {
-            self.use_real_time = false;
+            self.clock = DespawnClock::Fixed;
+        } else if self.uses_fixed_time() {
+            self.clock = DespawnClock::Virtual;
         }
         self
     }
 
     #[must_use]
     pub const fn uses_fixed_time(&self) -> bool {
-        self.use_fixed_time && !self.use_real_time
+        matches!(self.clock, DespawnClock::Fixed)
     }
 
     #[must_use]
@@ -436,13 +446,33 @@ mod tests {
     fn lifetimes_deserialize_without_a_fixed_clock_field() {
         for real in [false, true] {
             let original = DespawnAfter::from_seconds(1.0).with_real_time(real);
-            let mut value = serde_json::to_value(&original).unwrap();
-            value.as_object_mut().unwrap().remove("use_fixed_time");
+            let value = serde_json::to_value(&original).unwrap();
+            assert!(value.get("use_fixed_time").is_none());
             assert_eq!(
                 serde_json::from_value::<DespawnAfter>(value).unwrap(),
                 original
             );
         }
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn lifetime_clock_is_exclusive() {
+        let fixed = DespawnAfter::from_seconds(1.0)
+            .with_real_time(true)
+            .with_fixed_time(true)
+            .with_real_time(false);
+        assert!(fixed.uses_fixed_time() && !fixed.uses_real_time());
+        let mut value = serde_json::to_value(&fixed).unwrap();
+        assert_eq!(
+            serde_json::from_value::<DespawnAfter>(value.clone()).unwrap(),
+            fixed
+        );
+        value["use_fixed_time"] = true.into();
+        value["use_real_time"] = true.into();
+        assert!(serde_json::from_value::<DespawnAfter>(value.clone()).is_err());
+        value.as_object_mut().unwrap().remove("clock");
+        assert!(serde_json::from_value::<DespawnAfter>(value).is_err());
     }
 
     #[test]

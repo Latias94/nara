@@ -228,12 +228,8 @@ impl LightmapAtlas3d {
             let Some(pixels) = image.try_resident_base_pixels() else {
                 return Err(LightmapAtlasError::NonResidentImage { layer });
             };
-            let linear: [u16; 256] = std::array::from_fn(|code| positive_half(code as f32 / 255.0));
-            let rgb = if image.color_space() == ImageColorSpace::Srgb {
-                std::array::from_fn(|code| positive_half(srgb_channel(code as f32 / 255.0)))
-            } else {
-                linear
-            };
+            let rgb = &channel_table(image.color_space()).half;
+            let linear = &channel_table(ImageColorSpace::Linear).half;
             pages.push(PackedU16(
                 pixels
                     .as_chunks::<4>()
@@ -330,8 +326,12 @@ impl LightmapAtlas3d {
         self.data.generation
     }
     /// Returns the already packed, linear RGBA16F texels in one atlas page.
+    /// Out-of-range layers have no texels.
     pub fn half_pixels(&self, layer: u32) -> &[[u16; 4]] {
-        self.data.pages[layer as usize].0.as_chunks::<4>().0
+        self.data
+            .pages
+            .get(layer as usize)
+            .map_or(&[], |page| page.0.as_chunks::<4>().0)
     }
 }
 impl std::fmt::Debug for LightmapAtlas3d {
@@ -444,25 +444,50 @@ fn validate_layer_count(layers: usize) -> Result<(), LightmapAtlasError> {
     }
 }
 
-fn srgb_channel(value: f32) -> f32 {
-    if value <= 0.04045 {
-        value / 12.92
-    } else {
-        ((value + 0.055) / 1.055).powf(2.4)
-    }
+pub(crate) struct ChannelTable {
+    pub linear: [f32; 256],
+    pub half: [u16; 256],
 }
 
-// Convert a validated nonnegative f32 to IEEE 754 binary16 with round-to-nearest-even.
+pub(crate) fn channel_table(space: ImageColorSpace) -> &'static ChannelTable {
+    static TABLES: std::sync::OnceLock<[ChannelTable; 2]> = std::sync::OnceLock::new();
+    let tables = TABLES.get_or_init(|| {
+        [false, true].map(|srgb| {
+            let linear = std::array::from_fn(|code| {
+                if srgb {
+                    Color::from_srgb_u8(code as u8, 0, 0, 255).r
+                } else {
+                    code as f32 / 255.0
+                }
+            });
+            ChannelTable {
+                linear,
+                half: linear.map(positive_half),
+            }
+        })
+    });
+    &tables[usize::from(space == ImageColorSpace::Srgb)]
+}
+
+/// Restrict tightly packed pixels to a checked row range on native and Wasm targets.
+pub(crate) fn pixel_rows<T>(
+    pixels: &[T],
+    width: u32,
+    height: u32,
+    rows: std::ops::Range<u32>,
+) -> &[T] {
+    let offset = |row: u32| (row.min(height) as usize).checked_mul(width as usize);
+    offset(rows.start)
+        .zip(offset(rows.end))
+        .and_then(|(start, end)| pixels.get(start..end))
+        .unwrap_or_default()
+}
+
+// Canonicalize negative zero and saturate before conversion to finite binary16.
 pub(crate) fn positive_half(value: f32) -> u16 {
-    const F32_HALF_MIN_NORMAL: u32 = 113 << 23;
-    let bits = value.to_bits() & 0x7fff_ffff;
-    if bits < F32_HALF_MIN_NORMAL {
-        // A binary16 subnormal is an integer multiple of 2^-24.
-        return (value * 16_777_216.0).round_ties_even() as u16;
-    }
-    let rebased = bits - (112 << 23);
-    let retained_lsb = (rebased >> 13) & 1;
-    ((rebased + 0x0fff + retained_lsb) >> 13) as u16
+    nara_asset::image::f32_to_f16(
+        crate::sanitize::clamp_finite(value, 0.0, nara_core::MAX_HALF_FLOAT).abs(),
+    )
 }
 
 /// A chart rectangle in normalized page coordinates, with a top-left origin.
@@ -731,6 +756,13 @@ pub struct IrradianceProbe3d {
 
 impl IrradianceProbe3d {
     fn validate_schema(&self) -> Result<(), ComponentCodecError> {
+        crate::validation::require(
+            "half_extents",
+            self.half_extents.is_finite() && self.half_extents.min_element() > 0.0,
+            "finite positive box half extents",
+        )?;
+        crate::validation::nonnegative_field("blend_distance", self.blend_distance)?;
+        crate::validation::nonnegative_field("intensity", self.intensity)?;
         if self
             .sh
             .coefficients
@@ -882,5 +914,54 @@ mod hdr_guard_tests {
             LightmapAtlasError::NonResidentImage { layer: 0 }
         );
         assert_eq!(provider.0.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[test]
+fn half_conversion_matches_reference_bits() {
+    fn srgb_channel(value: f32) -> f32 {
+        if value <= 0.04045 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    // Convert a validated nonnegative f32 to IEEE 754 binary16 with round-to-nearest-even.
+    fn reference_half(value: f32) -> u16 {
+        const F32_HALF_MIN_NORMAL: u32 = 113 << 23;
+        let bits = value.to_bits() & 0x7fff_ffff;
+        if bits < F32_HALF_MIN_NORMAL {
+            // A binary16 subnormal is an integer multiple of 2^-24.
+            return (value * 16_777_216.0).round_ties_even() as u16;
+        }
+        let rebased = bits - (112 << 23);
+        let retained_lsb = (rebased >> 13) & 1;
+        ((rebased + 0x0fff + retained_lsb) >> 13) as u16
+    }
+
+    assert_eq!(positive_half(f32::MAX), 0x7bff);
+    assert_eq!(positive_half(65536.0), 0x7bff);
+    let linear_table = &channel_table(ImageColorSpace::Linear).half;
+    let srgb_table = &channel_table(ImageColorSpace::Srgb).half;
+    for code in 0..=255u8 {
+        let linear = f32::from(code) / 255.0;
+        let srgb = nara_core::Color::from_srgb_u8(code, 0, 0, 255).r;
+        assert_eq!(srgb.to_bits(), srgb_channel(linear).to_bits());
+        assert_eq!(linear_table[code as usize], reference_half(linear));
+        assert_eq!(srgb_table[code as usize], reference_half(srgb));
+    }
+    for value in [
+        -0.0,
+        f32::from_bits(1),
+        2f32.powi(-25),
+        2f32.powi(-24),
+        3.0 * 2f32.powi(-25),
+        2f32.powi(-14),
+        1.0 + 2f32.powi(-11),
+        1.0 + 3.0 * 2f32.powi(-11),
+        nara_core::MAX_HALF_FLOAT,
+    ] {
+        assert_eq!(reference_half(value), positive_half(value));
     }
 }

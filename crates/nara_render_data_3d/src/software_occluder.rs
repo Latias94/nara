@@ -101,8 +101,11 @@ impl DepthProjection {
     }
 }
 impl SoftwareDepthBuffer {
+    pub(crate) fn dimensions(width: u32, height: u32) -> [u32; 2] {
+        [width, height].map(|v| v.clamp(1, 2048))
+    }
     pub fn new(width: u32, height: u32) -> Self {
-        let [width, height] = [width, height].map(|v| v.clamp(1, 2048) as usize);
+        let [width, height] = Self::dimensions(width, height).map(|v| v as usize);
         Self {
             width,
             height,

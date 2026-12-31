@@ -10,6 +10,8 @@ pub(super) struct BaryxMountedShape {
 #[derive(Clone)]
 pub(super) struct BaryxBodyCollider {
     pub(super) spec: ColliderSpec,
+    // Compounds already cache their expanded parts.
+    primitive: Option<Arc<BaryxShape2d>>,
     pub(super) unit_mass: f32,
     unit_com: Vec2,
     unit_inertia: f32,
@@ -26,6 +28,9 @@ pub(super) struct BaryxBodyEntry {
     pub(super) body_id: BodyId,
     pub(super) motion: RigidBodyMode,
     pub(super) parked: bool,
+    // Desired native position while the host keeps this body quarantined.
+    #[cfg(feature = "reelback")]
+    pub(super) deferred_position: Option<Vec2>,
     pub(super) sync_rolled_back: bool,
     pub(super) explicit_body: bool,
     pub(super) collider: Option<BaryxBodyCollider>,
@@ -85,7 +90,20 @@ fn edit_body<T>(
 }
 
 mod native;
-type NewColliderData2d = (ColliderSpec, Vec<(Transform2, Shape2d)>, (f32, Vec2, f32));
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ColliderChange {
+    Reuse,
+    Remove,
+    Mount,
+}
+
+struct NewColliderData2d {
+    spec: ColliderSpec,
+    primitive: Option<Arc<BaryxShape2d>>,
+    parts: Vec<(Transform2, Shape2d)>,
+    unit_mass: (f32, Vec2, f32),
+}
 
 #[derive(Clone, Copy)]
 struct ValidatedBody<'a> {
@@ -97,7 +115,7 @@ struct ValidatedBody<'a> {
     one_way: Option<OneWayCollider2d>,
 }
 
-struct BodySyncPlan<'a> {
+struct BodyTransitionPlan<'a> {
     body: ValidatedBody<'a>,
     edited: bool,
     resumed: bool,
@@ -109,14 +127,13 @@ struct BodySyncPlan<'a> {
     order: BodyOrder,
     world_target: PhysicsPose2d,
     initial_pose: PhysicsPose2d,
-    needs_recreate: bool,
+    locks: LockedAxes2d,
+    ccd: bool,
     created: bool,
-    has_collider: bool,
-    shape_changed: bool,
+    collider_change: ColliderChange,
     type_changed: bool,
     old_sensor: Option<bool>,
-    remount: bool,
-    edit: bool,
+    transactional: bool,
     resolved_mass: Option<(f32, Vec2, f32, f32)>,
     new_collider_data: Option<NewColliderData2d>,
     loads: BodyLoads,
@@ -132,7 +149,6 @@ struct BodyLoads {
 struct NativeEdit {
     staged: Option<BaryxBodyEntry>,
     retired_one_way_platform: bool,
-    recreated_awake: Option<bool>,
 }
 
 impl BaryxWorld2d {
@@ -142,11 +158,11 @@ impl BaryxWorld2d {
         default_mode: PhysicsInterpolation,
     ) -> Result<crate::dynamics::ConsumedImpulses, BodySyncError> {
         let body = Self::validate_body_input(&input)?;
-        let mut plan = self.plan_body_sync(&input, body, default_mode)?;
+        let mut plan = self.plan_body_transition(&input, body, default_mode)?;
         let edit = self.apply_native_body_edit(&input, &mut plan)?;
-        let recreated_awake = edit.recreated_awake;
+
         self.commit_body_wrapper_state(&input, &plan, edit);
-        Ok(self.sync_body_dynamics(&input, &plan, recreated_awake))
+        Ok(self.sync_body_dynamics(&input, &plan))
     }
 
     fn validate_body_input<'a>(
@@ -208,12 +224,7 @@ impl BaryxWorld2d {
         }
         let one_way = input.one_way.copied();
         if let Some(ow) = one_way {
-            let scale = ow.normal.abs().max_element();
-            if !ow.normal.is_finite() || scale == 0.0 || !nonnegative_finite(ow.surface_tolerance) {
-                return Err(BodySyncError::Invalid(
-                    PhysicsError2d::InvalidOneWayCollider,
-                ));
-            }
+            ow.surface()?;
         }
         if input.collider.is_some() && input.compound.is_some() {
             return Err(BodySyncError::Invalid(PhysicsError2d::ConflictingColliders));
@@ -277,12 +288,12 @@ impl BaryxWorld2d {
         })
     }
 
-    fn plan_body_sync<'a>(
+    fn plan_body_transition<'a>(
         &self,
         input: &BodyInputItem<'_, '_>,
         body: ValidatedBody<'a>,
         default_mode: PhysicsInterpolation,
-    ) -> Result<BodySyncPlan<'a>, BodySyncError> {
+    ) -> Result<BodyTransitionPlan<'a>, BodySyncError> {
         let ValidatedBody {
             local,
             motion,
@@ -366,72 +377,72 @@ impl BaryxWorld2d {
             local_target
         };
 
-        // Recreate body if `fixed_rotation` changed (World2d sets it in BodyDesc2d).
-        let needs_recreate = self
-            .state
-            .bodies
-            .get(&entity)
-            .is_some_and(|e| e.locked_axes.lock_rotation != locks.lock_rotation);
-
-        // Validate replacement collider (or re-validate existing collider after pose edit) before mutating world.
-        let prior_spec = if needs_recreate {
-            None
-        } else {
-            self.state
-                .bodies
-                .get(&entity)
-                .and_then(|e| e.collider.as_ref())
-                .map(|c| &c.spec)
-        };
-        let new_collider_data: Option<NewColliderData2d> = match (input.collider, input.compound) {
-            (Some(spec), None) if !matches!(prior_spec, Some(ColliderSpec::Primitive(prev)) if prev == spec) =>
-            {
-                let bx = BaryxShape2d::from_collider(spec)?;
-                bx.validate_pose(scene_pose_tf)?;
-                let unit_mass = bx.unit_mass_properties();
-                let parts = bx
-                    .parts
-                    .into_iter()
-                    .map(|s| (Transform2::default(), s))
-                    .collect();
-                Some((ColliderSpec::Primitive(spec.clone()), parts, unit_mass))
-            }
-            (None, Some(spec)) if !matches!(prior_spec, Some(ColliderSpec::Compound(prev)) if prev == spec) =>
-            {
-                let bx = spec.inner.baryx_compound(spec.parts())?;
-                bx.validate_pose(scene_pose_tf)?;
-                let unit_mass = bx.unit_mass_properties();
-                Some((
-                    ColliderSpec::Compound(spec.clone()),
-                    bx.parts.clone(),
-                    unit_mass,
-                ))
-            }
-            _ => {
-                if update_pose {
-                    if let Some(spec) = input.collider {
-                        BaryxShape2d::from_collider(spec)?.validate_pose(scene_pose_tf)?;
-                    } else if let Some(spec) = input.compound {
-                        spec.inner
-                            .baryx_compound(spec.parts())?
-                            .validate_pose(scene_pose_tf)?;
+        let ccd = body_type == BodyType::Dynamic && input.ccd;
+        let prior_collider = prior.and_then(|entry| entry.collider.as_ref());
+        let new_collider_data = match (input.collider, input.compound) {
+            (Some(spec), None) => {
+                let cached = prior_collider
+                    .filter(|col| matches!(&col.spec, ColliderSpec::Primitive(old) if old == spec))
+                    .and_then(|col| col.primitive.as_ref());
+                if let Some(shape) = cached {
+                    if update_pose {
+                        shape.validate_pose(scene_pose_tf)?;
                     }
+                    None
+                } else {
+                    let shape = BaryxShape2d::from_collider(spec)?;
+                    shape.validate_pose(scene_pose_tf)?;
+                    Some(NewColliderData2d {
+                        spec: ColliderSpec::Primitive(spec.clone()),
+                        parts: shape
+                            .parts
+                            .iter()
+                            .map(|part| (Transform2::default(), part.clone()))
+                            .collect(),
+                        unit_mass: shape.unit_mass_properties(),
+                        primitive: Some(Arc::new(shape)),
+                    })
                 }
-                None
             }
+            (None, Some(spec)) => {
+                // Only dynamic bodies mount zero-density castable lines instead of native segments.
+                let remount = prior_collider.zip(prior_motion).is_none_or(|(col, old)| {
+                    !matches!(&col.spec, ColliderSpec::Compound(prev) if prev == spec)
+                        || ((old == RigidBodyMode::Dynamic) != (motion == RigidBodyMode::Dynamic)
+                            && col.shapes.iter().any(|part| part.zero_density))
+                });
+                if remount || update_pose {
+                    let bx = spec.inner.baryx_compound(spec.parts())?;
+                    bx.validate_pose(scene_pose_tf)?;
+                    remount.then(|| NewColliderData2d {
+                        spec: ColliderSpec::Compound(spec.clone()),
+                        parts: bx.parts.clone(),
+                        unit_mass: bx.unit_mass_properties(),
+                        primitive: None,
+                    })
+                } else {
+                    None
+                }
+            }
+            _ => None,
         };
 
         // Pre-validate dynamic mass properties before mutating native state.
         let inv_ppm = 1.0 / self.state.pixels_per_meter;
-        let created = needs_recreate || prior.is_none();
+        let created = prior.is_none();
         let has_collider = input.collider.is_some() || input.compound.is_some();
-        let shape_changed = new_collider_data.is_some();
-        let prior_collider = prior.and_then(|e| e.collider.as_ref());
-        let type_changed = !created && prior.is_some_and(|e| e.motion != motion);
+        let collider_change = if new_collider_data.is_some() {
+            ColliderChange::Mount
+        } else if !has_collider && prior_collider.is_some() {
+            ColliderChange::Remove
+        } else {
+            ColliderChange::Reuse
+        };
+
+        let type_changed = prior.is_some_and(|e| e.motion != motion);
         let old_sensor = prior_collider.map(|c| c.sensor);
-        let remount = shape_changed || (!has_collider && prior_collider.is_some());
-        let edit = remount
-            || needs_recreate
+        let transactional = collider_change != ColliderChange::Reuse
+            || prior.is_some_and(|entry| entry.locked_axes != locks || entry.ccd != ccd)
             || resumed
             || type_changed
             || prior_collider.is_some_and(|c| {
@@ -443,7 +454,7 @@ impl BaryxWorld2d {
 
         let unit = new_collider_data
             .as_ref()
-            .map(|(_, _, unit)| *unit)
+            .map(|data| data.unit_mass)
             .or_else(|| {
                 prior_collider
                     .filter(|_| has_collider)
@@ -463,7 +474,7 @@ impl BaryxWorld2d {
         } else {
             BodyLoads::default()
         };
-        Ok(BodySyncPlan {
+        Ok(BodyTransitionPlan {
             body,
             new_collider_data,
             loads,
@@ -477,14 +488,13 @@ impl BaryxWorld2d {
             order,
             world_target,
             initial_pose,
-            needs_recreate,
+            locks,
+            ccd,
             created,
-            has_collider,
-            shape_changed,
+            collider_change,
             type_changed,
             old_sensor,
-            remount,
-            edit,
+            transactional,
             resolved_mass,
         })
     }
@@ -492,28 +502,23 @@ impl BaryxWorld2d {
     fn commit_body_wrapper_state(
         &mut self,
         input: &BodyInputItem<'_, '_>,
-        plan: &BodySyncPlan,
+        plan: &BodyTransitionPlan,
         edit: NativeEdit,
     ) {
         let entity = input.entity;
-        let BodySyncPlan {
-            needs_recreate,
-            remount,
+        let BodyTransitionPlan {
+            collider_change,
             old_sensor,
             type_changed,
-            shape_changed,
             created,
             ..
         } = *plan;
         let NativeEdit {
             staged,
             retired_one_way_platform,
-            ..
         } = edit;
         // Publish contact transitions and handle changes only after the native commit.
-        if needs_recreate {
-            self.retire_body_metadata(entity);
-        } else if remount && old_sensor.is_some() {
+        if collider_change != ColliderChange::Reuse && old_sensor.is_some() {
             self.close_contacts_for(entity);
         } else if let Some(sensor) = old_sensor
             && (type_changed || sensor != input.sensor)
@@ -527,7 +532,7 @@ impl BaryxWorld2d {
                     != contacts::contact_source(motion, other_motion, new_sensor)
             });
         }
-        if shape_changed {
+        if collider_change == ColliderChange::Mount {
             for passages in self.state.one_way_passages.values_mut() {
                 if let Some(p) = passages.get_mut(&entity) {
                     p.natural.clear();
@@ -539,7 +544,7 @@ impl BaryxWorld2d {
         if created {
             self.state.body_entities.insert(body_id, entity);
         }
-        if remount {
+        if collider_change != ColliderChange::Reuse {
             if let Some(old) = previous.and_then(|e| e.collider) {
                 for shape in old.shapes {
                     self.state.shape_entities.remove(&shape.id);
@@ -551,7 +556,7 @@ impl BaryxWorld2d {
                 }
             }
         }
-        self.sync_zero_mask(entity);
+        self.state.index_body(entity);
         if retired_one_way_platform {
             self.retire_one_way_platform(entity);
         }
@@ -560,24 +565,22 @@ impl BaryxWorld2d {
     fn sync_body_dynamics(
         &mut self,
         input: &BodyInputItem<'_, '_>,
-        plan: &BodySyncPlan,
-        recreated_awake: Option<bool>,
+        plan: &BodyTransitionPlan,
     ) -> crate::dynamics::ConsumedImpulses {
         let entity = input.entity;
         let body_id = self.state.bodies[&entity].body_id;
         let ValidatedBody {
             motion, body_type, ..
         } = plan.body;
-        let BodySyncPlan {
+        let BodyTransitionPlan {
             created,
             type_changed,
             resumed,
-            reposition,
+            locks,
             ..
         } = *plan;
-        let was_recreated = recreated_awake.is_some();
+
         let inv_ppm = self.inv_ppm();
-        let locks = input.dynamics.locked_axes_or_default();
         let damping = input.dynamics.damping_or_default();
         let gravity_scale = input.dynamics.gravity_scale_or_default();
         // Synchronize dynamics (velocities, damping, gravity scale, forces, impulses).
@@ -608,7 +611,7 @@ impl BaryxWorld2d {
                 angular: a,
             })
             .unwrap_or_default();
-        let last_vel = if (created && !was_recreated) || type_changed || resumed {
+        let last_vel = if created || type_changed || resumed {
             None
         } else {
             self.state.bodies[&entity].last_velocity
@@ -664,6 +667,8 @@ impl BaryxWorld2d {
             return crate::dynamics::ConsumedImpulses::default();
         }
 
+        // Compute torque from the full point impulse before projecting linear
+        // motion. A translation lock does not constrain the angular response.
         for (mut lin, angular_imp) in [
             impulse_at_point.map(|i| (i.impulse, plan.loads.point_impulse_torque)),
             impulse.map(|i| (i.impulse, i.torque_impulse)),
@@ -693,19 +698,6 @@ impl BaryxWorld2d {
                         .apply_angular_impulse(body_id, angular_imp * inv_ppm2)
                 );
             }
-        }
-        if recreated_awake == Some(false)
-            && !reposition
-            && desired_vel == Velocity2d::default()
-            && total_force == Vec2::ZERO
-            && total_torque == 0.0
-            && impulse.is_none()
-            && impulse_at_point.is_none()
-        {
-            checked_native!(
-                self,
-                self.storage.world_mut().set_body_sleeping(body_id, true)
-            );
         }
         crate::dynamics::ConsumedImpulses {
             center: impulse.is_some(),
@@ -753,23 +745,9 @@ impl BaryxWorld2d {
         Ok((m, com, inertia, world_inertia))
     }
 
-    pub(super) fn sync_zero_mask(&mut self, entity: Entity) {
-        let is_zero = self.state.bodies.get(&entity).is_some_and(|e| {
-            !e.parked
-                && e.collider
-                    .as_ref()
-                    .is_some_and(|c| is_zero_mask_groups(c.groups))
-        });
-        if is_zero {
-            self.state.zero_mask_entities.insert(entity);
-        } else {
-            self.state.zero_mask_entities.remove(&entity);
-        }
-    }
-
     pub(super) fn park_body(&mut self, entity: Entity) {
         self.close_contacts_for(entity);
-        self.state.zero_mask_entities.remove(&entity);
+        self.state.unindex_body(entity);
         self.state.one_way_passages.remove(&entity);
         self.state
             .solver_passages
@@ -834,7 +812,7 @@ impl BaryxWorld2d {
         self.state.moving_bodies.retain(|&e| e != entity);
         self.state.visual_bodies.retain(|&e| e != entity);
         self.close_contacts_for(entity);
-        self.state.zero_mask_entities.remove(&entity);
+        self.state.unindex_body(entity);
         self.state.posture_residuals.remove(&entity);
         self.state.one_way_passages.remove(&entity);
         self.state
@@ -850,5 +828,60 @@ impl BaryxWorld2d {
             }
         }
         Some(entry)
+    }
+}
+
+impl BaryxWorldState2d {
+    fn unindex_body(&mut self, entity: Entity) {
+        self.compound_entities.remove(&entity);
+        self.dynamic_bodies.remove(&entity);
+        self.kinematic_bodies.remove(&entity);
+        self.one_way_platforms.remove(&entity);
+        self.sensor_bodies.remove(&entity);
+        self.zero_mask_entities.remove(&entity);
+    }
+
+    pub(super) fn index_body(&mut self, entity: Entity) {
+        self.unindex_body(entity);
+        let Some(body) = self.bodies.get(&entity).filter(|body| !body.parked) else {
+            return;
+        };
+        match body.motion {
+            RigidBodyMode::Dynamic => {
+                self.dynamic_bodies.insert(entity);
+            }
+            RigidBodyMode::KinematicPosition | RigidBodyMode::KinematicVelocity => {
+                self.kinematic_bodies.insert(entity);
+            }
+            RigidBodyMode::Static => {}
+        }
+        if let Some(collider) = &body.collider {
+            if matches!(collider.spec, ColliderSpec::Compound(_)) {
+                self.compound_entities.insert(entity);
+            }
+            if collider.sensor {
+                self.sensor_bodies.insert(entity);
+            }
+            if collider.one_way.is_some() {
+                self.one_way_platforms.insert(entity);
+            }
+            if is_zero_mask_groups(collider.groups) {
+                self.zero_mask_entities.insert(entity);
+            }
+        }
+    }
+
+    #[cfg(feature = "reelback")]
+    pub(super) fn rebuild_indices(&mut self) {
+        self.compound_entities.clear();
+        self.dynamic_bodies.clear();
+        self.kinematic_bodies.clear();
+        self.one_way_platforms.clear();
+        self.sensor_bodies.clear();
+        self.zero_mask_entities.clear();
+        for entity in self.bodies.keys().copied().collect::<Vec<_>>() {
+            self.index_body(entity);
+        }
+        self.rebuild_joint_index();
     }
 }

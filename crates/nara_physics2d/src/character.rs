@@ -12,6 +12,15 @@ use rapier2d::{
 #[cfg(feature = "rapier")]
 use crate::{backend::rapier::RapierWorld2d, native_vector, scene_vector};
 
+/// Normalize authored directions without overflowing or underflowing their squared length.
+pub(crate) fn normalized_direction(direction: Vec2) -> Option<Vec2> {
+    let scale = direction.abs().max_element();
+    if !direction.is_finite() || scale == 0.0 {
+        return None;
+    }
+    (direction / scale).try_normalize()
+}
+
 /// The native controller's effective world displacement and number of collision callbacks.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CharacterMovement {
@@ -138,23 +147,24 @@ pub(crate) struct PendingPush {
 #[cfg(feature = "rapier")]
 impl RapierWorld2d {
     pub(crate) fn encode_pending_pushes(&self, out: &mut nara_app::FixedBytes<'_>) {
-        out.len_prefix(self.pending_pushes.len());
-        for pending in &self.pending_pushes {
-            out.option(
-                self.native.colliders.get(pending.handle),
-                |out, collider| {
-                    out.entity(nara_ecs::Entity::from_bits(collider.user_data as u64));
-                },
-            );
-            out.floats(pending.local_point.to_array());
-            out.floats(pending.direction.to_array());
-            out.floats(pending.velocity.to_array());
-            pending.push.encode_settings(out);
-        }
+        let pushes: Vec<_> = self
+            .pending_pushes
+            .iter()
+            .filter_map(|pending| {
+                Some(nara_physics::PendingCharacterPush {
+                    target_entity: self.collider_entity(pending.handle)?,
+                    local_point: pending.local_point,
+                    direction: pending.direction,
+                    velocity: pending.velocity,
+                    push: pending.push,
+                })
+            })
+            .collect();
+        nara_physics::encode_pending_pushes(&pushes, out, |v| v.to_array());
     }
 
     pub(crate) fn push_hits(&mut self, push: crate::CharacterPush, hits: &[PushHit]) {
-        let start = self.pending_pushes.len();
+        let mut pushed = std::collections::HashSet::new();
         for &PushHit {
             handle,
             normal,
@@ -162,12 +172,18 @@ impl RapierWorld2d {
             velocity,
         } in hits
         {
-            let collider = &self.native.colliders[handle];
+            let Some(collider) = self.native.colliders.get(handle) else {
+                continue;
+            };
             let Some(parent) = collider.parent() else {
                 continue;
             };
-            let body = &self.native.bodies[parent];
+            let Some(body) = self.native.bodies.get(parent) else {
+                continue;
+            };
             if collider.is_sensor()
+                || !collider.is_enabled()
+                || !body.is_enabled()
                 || !body.is_dynamic()
                 || !velocity.length_squared().is_finite()
                 || !point.is_finite()
@@ -180,13 +196,10 @@ impl RapierWorld2d {
             if velocity.dot(direction) <= 0.0 {
                 continue;
             }
-            if self.pending_pushes[start..]
-                .iter()
-                .any(|p| self.native.colliders[p.handle].parent() == Some(parent))
-            {
+            let local_point = body.position().inverse_transform_point(point);
+            if !local_point.is_finite() || !pushed.insert(parent) {
                 continue;
             }
-            let local_point = body.position().inverse_transform_point(point);
             self.pending_pushes.push(PendingPush {
                 handle,
                 local_point,
@@ -215,7 +228,9 @@ impl RapierWorld2d {
             let Some(parent) = collider.parent() else {
                 continue;
             };
-            let body = &mut self.native.bodies[parent];
+            let Some(body) = self.native.bodies.get_mut(parent) else {
+                continue;
+            };
             if !body.is_dynamic() || !body.is_enabled() {
                 continue;
             }

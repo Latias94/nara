@@ -55,6 +55,7 @@ impl AudioListenerPoses3d {
     schema(
         crate = "nara_reflect",
         id = "nara.SpatialAudio3d",
+        validate = Self::validate,
         version = 1,
         default,
         authoring_initial,
@@ -70,6 +71,19 @@ pub struct SpatialAudio3d {
     /// Scales the radial velocities used for Doppler. Zero preserves the player's base pitch.
     #[cfg_attr(feature = "schema", schema(range(min_inclusive = 0.0)))]
     pub doppler_factor: f32,
+}
+
+#[cfg(feature = "schema")]
+impl SpatialAudio3d {
+    fn validate(&self) -> Result<(), nara_reflect::ComponentCodecError> {
+        if self.max_distance <= self.min_distance {
+            return Err(nara_reflect::ComponentCodecError::invalid_field(
+                "max_distance",
+                "a distance greater than min_distance",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Default for SpatialAudio3d {

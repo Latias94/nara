@@ -195,7 +195,7 @@ impl AmbientCubeGrid3d {
 
     /// Encodes nonnegative linear irradiance divided by PI as an RGB9E5 word.
     pub fn pack_irradiance(rgb: Vec3) -> u32 {
-        let rgb = rgb.max(Vec3::ZERO).min(Vec3::splat(65_408.0));
+        let rgb = crate::sanitize::finite_rgb(rgb).min(Vec3::splat(65_408.0));
         let peak = rgb.max_element();
         let mut exponent = (peak.max(2f32.powi(-16)).log2().floor() as i32 + 16).clamp(0, 31);
         let mut unit = 2f32.powi(exponent - 24);
@@ -423,6 +423,38 @@ impl DdgiVolume3d {
     }
 
     fn validate_schema(&self) -> Result<(), ComponentCodecError> {
+        use crate::validation::{nonnegative_field, positive, require, unit};
+        positive("near.spacing", self.near.spacing)?;
+        positive("far.spacing", self.far.spacing)?;
+        require(
+            "far.spacing",
+            self.near.spacing <= self.far.spacing,
+            "spacing at least as large as the near cascade",
+        )?;
+        require(
+            "near.counts",
+            self.near.counts.min_element() > 0,
+            "nonempty probe axes",
+        )?;
+        require(
+            "far.counts",
+            self.far.counts.min_element() > 0,
+            "nonempty probe axes",
+        )?;
+        require(
+            "irradiance_oct_size",
+            self.irradiance_oct_size > 0,
+            "a nonempty irradiance map",
+        )?;
+        require(
+            "distance_oct_size",
+            self.distance_oct_size > 0,
+            "a nonempty distance map",
+        )?;
+        unit("hysteresis", self.hysteresis)?;
+        nonnegative_field("normal_bias", self.normal_bias)?;
+        nonnegative_field("view_bias", self.view_bias)?;
+        nonnegative_field("intensity", self.intensity)?;
         validate_interval(
             "adaptive_hysteresis_strength",
             self.adaptive_hysteresis_strength,
@@ -453,10 +485,4 @@ impl DdgiVolume3d {
     }
 }
 
-fn bounded(value: f32, min: f32, max: f32) -> f32 {
-    if value.is_finite() {
-        value.clamp(min, max)
-    } else {
-        min
-    }
-}
+use crate::sanitize::clamp_finite as bounded;

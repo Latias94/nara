@@ -46,13 +46,26 @@ pub(crate) fn register_structural_edits(world: &mut World) {
     );
 }
 
-fn observe_body_membership(world: &mut World) {
+fn observe_body_membership(
+    world: &mut World,
+    known: &mut Vec<nara_ecs::bevy_ecs::component::ComponentId>,
+) {
     let filters: Vec<_> = world
         .get_resource::<DefaultQueryFilters>()
         .into_iter()
         .flat_map(DefaultQueryFilters::disabling_ids)
+        .filter(|id| !known.contains(id))
         .collect();
     if !filters.is_empty() {
+        known.extend_from_slice(&filters);
+        // Components may already be present when registered as disabling.
+        let mut all = nara_ecs::query_including_disabled::<Entity, BodyFilter>(world);
+        world.resource_scope(|world, mut edits: Mut<StructuralEdits>| {
+            edits.membership.extend(
+                all.iter(world)
+                    .filter(|&e| filters.iter().any(|&id| world.entity(e).contains_id(id))),
+            );
+        });
         world.spawn(
             Observer::new(|event: On<AddEvent>, mut edits: ResMut<StructuralEdits>| {
                 edits.membership.insert(event.entity);
@@ -193,6 +206,7 @@ pub(crate) struct BodyEdits<'w, 's> {
 #[derive(Default, Resource)]
 pub(crate) struct DirtyBodies {
     dirty: EntityHashSet,
+    pub(crate) disabled: EntityHashSet,
     pending_branches: Vec<Entity>,
     visited: EntityHashSet,
     pub(crate) ordered: Vec<Entity>,
@@ -202,19 +216,36 @@ pub(crate) struct DirtyBodies {
 
 type UnfilteredEdits = SystemState<(BodyEdits<'static, 'static>, Res<'static, PhysicsWorld3d>)>;
 
-pub(crate) fn collect_body_edits(world: &mut World, mut state: Local<Option<UnfilteredEdits>>) {
+pub(crate) fn collect_body_edits(
+    world: &mut World,
+    mut state: Local<Option<UnfilteredEdits>>,
+    mut known: Local<Vec<nara_ecs::bevy_ecs::component::ComponentId>>,
+) {
+    if world
+        .get_resource::<DefaultQueryFilters>()
+        .is_some_and(|f| f.disabling_ids().count() != known.len())
+    {
+        observe_body_membership(world, &mut known);
+    }
     let state = state.get_or_insert_with(|| {
-        observe_body_membership(world);
         world
             .try_resource_scope(|world, _: Mut<DefaultQueryFilters>| SystemState::new(world))
             .unwrap_or_else(|| SystemState::new(world))
     });
-    world.resource_scope(
-        |world, mut work: Mut<DirtyBodies>| match state.get_mut(world) {
+    world.resource_scope(|world, mut work: Mut<DirtyBodies>| {
+        match state.get_mut(world) {
             Ok((mut edits, physics)) => edits.collect(&physics, &mut work),
             Err(_) => work.ordered.clear(),
-        },
-    );
+        }
+        let work = &mut *work;
+        work.disabled.clear();
+        work.disabled
+            .extend(work.ordered.iter().copied().filter(|&e| {
+                world
+                    .get_entity(e)
+                    .is_ok_and(|actor| known.iter().any(|&id| actor.contains_id(id)))
+            }));
+    });
 }
 
 impl BodyEdits<'_, '_> {

@@ -74,10 +74,22 @@ impl BaryxWorld3d {
         &self,
         filter: PhysicsQueryFilter3d,
         include: impl Fn(Entity) -> bool,
-        mut visit: impl FnMut(Entity, &Shape3d, Transform3),
+        mut visit: impl FnMut(Entity, &Shape3d, Transform3, u32),
     ) {
+        self.any_zero_mask_shape(filter, include, |e, shape, tf, part| {
+            visit(e, shape, tf, part);
+            false
+        });
+    }
+
+    fn any_zero_mask_shape(
+        &self,
+        filter: PhysicsQueryFilter3d,
+        include: impl Fn(Entity) -> bool,
+        mut matches: impl FnMut(Entity, &Shape3d, Transform3, u32) -> bool,
+    ) -> bool {
         if filter.groups.is_some() {
-            return;
+            return false;
         }
         for &entity in &self.state.zero_mask_entities {
             if filter.exclude == Some(entity) || filter.exclude_entities.contains(&Some(entity)) {
@@ -99,12 +111,20 @@ impl BaryxWorld3d {
                 p: pose.p,
                 q: pose.q,
             };
-            for &sid in &col.shapes {
-                if let Some(desc) = self.storage.world().shape(sid) {
-                    visit(entity, &desc.shape, compose_tf3(body, desc.local_transform));
+            for (part, &sid) in col.shapes.iter().enumerate() {
+                if let Some(desc) = self.storage.world().shape(sid)
+                    && matches(
+                        entity,
+                        &desc.shape,
+                        compose_tf3(body, desc.local_transform),
+                        part as u32,
+                    )
+                {
+                    return true;
                 }
             }
         }
+        false
     }
 
     pub(super) fn query_filter<'a>(
@@ -143,7 +163,7 @@ impl BaryxWorld3d {
     ) -> std::cmp::Ordering {
         (a_distance + 0.0)
             .total_cmp(&(b_distance + 0.0))
-            .then_with(|| self.entity_order(a).cmp(&self.entity_order(b)))
+            .then_with(|| (self.entity_order(a), a).cmp(&(self.entity_order(b), b)))
     }
 
     pub(super) fn validate_ray_3d(
@@ -175,9 +195,9 @@ impl BaryxWorld3d {
         filter: PhysicsQueryFilter3d,
         ray: Ray3d,
         include: impl Fn(Entity) -> bool,
-        mut visit: impl FnMut(RayHit3d),
-    ) {
-        self.visit_zero_mask_shapes(filter, include, |entity, shape, world_tf| {
+        mut visit: impl FnMut(RayHit3d, u32) -> bool,
+    ) -> bool {
+        self.any_zero_mask_shape(filter, include, |entity, shape, world_tf, part| {
             let candidate = if point_in_shape_3d(shape, world_tf, ray.origin) {
                 RayHit3d {
                     entity,
@@ -196,10 +216,10 @@ impl BaryxWorld3d {
                     normal: from_bx_vec3(hit.normal),
                 }
             } else {
-                return;
+                return false;
             };
-            visit(candidate);
-        });
+            visit(candidate, part)
+        })
     }
 
     pub(crate) fn intersects_ray_with_predicate(
@@ -210,9 +230,27 @@ impl BaryxWorld3d {
         filter: PhysicsQueryFilter3d,
         include: impl Fn(Entity) -> bool,
     ) -> Result<bool, PhysicsError3d> {
-        Ok(self
-            .cast_ray_with_predicate(origin, direction, max_distance, filter, include)?
-            .is_some())
+        let (ray, _) = Self::validate_ray_3d(origin, direction, max_distance)?;
+        let mut excluded = [BodyId::default(); 4];
+        let qf = self.query_filter(filter, &mut excluded);
+        let mut found = false;
+        self.storage
+            .world()
+            .cast_ray_with_control(ray, qf, |hit| {
+                if self
+                    .state
+                    .body_entities
+                    .get(&hit.body_id)
+                    .is_some_and(|&e| include(e))
+                {
+                    found = true;
+                    CastControl3d::Stop
+                } else {
+                    CastControl3d::Continue
+                }
+            })
+            .map_err(|_| PhysicsError3d::QueryUnavailable)?;
+        Ok(found || self.visit_zero_mask_ray_hits(filter, ray, include, |_, _| true))
     }
 
     pub(crate) fn cast_ray_with_predicate(
@@ -223,64 +261,82 @@ impl BaryxWorld3d {
         filter: PhysicsQueryFilter3d,
         include: impl Fn(Entity) -> bool,
     ) -> Result<Option<RayHit3d>, PhysicsError3d> {
-        let (ray, _dir) = Self::validate_ray_3d(origin, direction, max_distance)?;
+        let mut best = None;
+        self.visit_ray_hits(
+            origin,
+            direction,
+            max_distance,
+            filter,
+            include,
+            |h, rank| {
+                if best
+                    .as_ref()
+                    .is_none_or(|(_, prior)| rank.compare(prior).is_lt())
+                {
+                    best = Some((h, rank));
+                }
+            },
+        )?;
+        Ok(best.map(|(h, _)| h))
+    }
+    fn hit_rank(
+        &self,
+        e: Entity,
+        distance: f32,
+        normal: Vec3,
+        part: u32,
+    ) -> HitRank<(EntityOrderKey, Entity)> {
+        HitRank {
+            distance,
+            quality: normal.dot(Vec3::Y),
+            order: (self.entity_order(e), e),
+            part,
+        }
+    }
+    fn visit_ray_hits(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        max_distance: f32,
+        filter: PhysicsQueryFilter3d,
+        include: impl Fn(Entity) -> bool,
+        mut visit: impl FnMut(RayHit3d, HitRank<(EntityOrderKey, Entity)>),
+    ) -> Result<(), PhysicsError3d> {
+        let (ray, _) = Self::validate_ray_3d(origin, direction, max_distance)?;
         let mut excluded = [BodyId::default(); 4];
         let qf = self.query_filter(filter, &mut excluded);
-        let mut best: Option<RayHit3d> = None;
+        let mut record =
+            |h: RayHit3d, part| visit(h, self.hit_rank(h.entity, h.distance, h.normal, part));
         self.storage
             .world()
             .cast_ray_with_control(ray, qf, |hit| {
-                let Some(&entity) = self.state.body_entities.get(&hit.body_id) else {
-                    return CastControl3d::Continue;
-                };
-                if !include(entity) {
-                    return CastControl3d::Continue;
-                }
-                let dist = (hit.t as f32).max(0.0);
-                if dist > max_distance {
-                    return CastControl3d::Continue;
-                }
-                let candidate = RayHit3d {
-                    entity,
-                    distance: dist,
-                    point: from_bx_vec3(hit.point),
-                    normal: if hit.started_inside {
-                        Vec3::ZERO
-                    } else {
-                        from_bx_vec3(hit.normal)
-                    },
-                };
-                let better = best.is_none_or(|prior| {
-                    self.compare_hits(
-                        candidate.distance,
-                        candidate.entity,
-                        prior.distance,
-                        prior.entity,
-                    )
-                    .is_lt()
-                });
-                if better {
-                    best = Some(candidate);
+                if let Some(&entity) = self.state.body_entities.get(&hit.body_id)
+                    && include(entity)
+                    && hit.t as f32 <= max_distance
+                {
+                    record(
+                        RayHit3d {
+                            entity,
+                            distance: (hit.t as f32).max(0.),
+                            point: from_bx_vec3(hit.point),
+                            normal: if hit.started_inside {
+                                Vec3::ZERO
+                            } else {
+                                from_bx_vec3(hit.normal)
+                            },
+                        },
+                        self.shape_part_index(entity, hit.shape_id),
+                    );
                 }
                 CastControl3d::Continue
             })
             .map_err(|_| PhysicsError3d::QueryUnavailable)?;
-        self.visit_zero_mask_ray_hits(filter, ray, include, |candidate| {
-            if best.is_none_or(|prior| {
-                self.compare_hits(
-                    candidate.distance,
-                    candidate.entity,
-                    prior.distance,
-                    prior.entity,
-                )
-                .is_lt()
-            }) {
-                best = Some(candidate);
-            }
+        self.visit_zero_mask_ray_hits(filter, ray, include, |h, p| {
+            record(h, p);
+            false
         });
-        Ok(best)
+        Ok(())
     }
-
     pub(crate) fn cast_ray_all(
         &self,
         origin: Vec3,
@@ -288,60 +344,23 @@ impl BaryxWorld3d {
         max_distance: f32,
         filter: PhysicsQueryFilter3d,
     ) -> Result<Vec<RayHit3d>, PhysicsError3d> {
-        let (ray, _dir) = Self::validate_ray_3d(origin, direction, max_distance)?;
-        let mut excluded = [BodyId::default(); 4];
-        let qf = self.query_filter(filter, &mut excluded);
-        let mut per_entity: EntityHashMap<RayHit3d> = EntityHashMap::default();
-        self.storage
-            .world()
-            .cast_ray_with_control(ray, qf, |hit| {
-                let Some(&entity) = self.state.body_entities.get(&hit.body_id) else {
-                    return CastControl3d::Continue;
-                };
-                let dist = (hit.t as f32).max(0.0);
-                if dist > max_distance {
-                    return CastControl3d::Continue;
-                }
-                let candidate = RayHit3d {
-                    entity,
-                    distance: dist,
-                    point: from_bx_vec3(hit.point),
-                    normal: if hit.started_inside {
-                        Vec3::ZERO
-                    } else {
-                        from_bx_vec3(hit.normal)
-                    },
-                };
-                per_entity
-                    .entry(entity)
-                    .and_modify(|prior| {
-                        if candidate.distance < prior.distance {
-                            *prior = candidate;
-                        }
-                    })
-                    .or_insert(candidate);
-                CastControl3d::Continue
-            })
-            .map_err(|_| PhysicsError3d::QueryUnavailable)?;
-        self.visit_zero_mask_ray_hits(
+        let mut hits = EntityHashMap::default();
+        self.visit_ray_hits(
+            origin,
+            direction,
+            max_distance,
             filter,
-            ray,
             |_| true,
-            |candidate| {
-                let entity = candidate.entity;
-                per_entity
-                    .entry(entity)
-                    .and_modify(|prior| {
-                        if candidate.distance < prior.distance {
-                            *prior = candidate;
-                        }
-                    })
-                    .or_insert(candidate);
+            |h, rank| {
+                let prior = hits.entry(h.entity).or_insert((h, rank));
+                if rank.compare(&prior.1).is_lt() {
+                    *prior = (h, rank);
+                }
             },
-        );
-        let mut hits: Vec<RayHit3d> = per_entity.values().copied().collect();
-        hits.sort_unstable_by(|a, b| self.compare_hits(a.distance, a.entity, b.distance, b.entity));
-        Ok(hits)
+        )?;
+        let mut sorted: Vec<_> = hits.values().copied().collect();
+        sorted.sort_unstable_by(|a, b| a.1.compare(&b.1));
+        Ok(sorted.into_iter().map(|(h, _)| h).collect())
     }
 
     pub(crate) fn project_point(
@@ -357,19 +376,51 @@ impl BaryxWorld3d {
         let qf = self.query_filter(filter, &mut excluded);
         let bx_pt = to_bx_vec3(point);
         let mut best: Option<PointProjection3d> = None;
+        let mut consider = |entity, shape: &Shape3d, world_tf, radius: Option<f32>| {
+            // Convex projections bound distance to the surface, even inside.
+            let (projected, distance, is_inside) = if solid
+                && point_in_shape_3d(shape, world_tf, bx_pt)
+            {
+                (point, 0.0, true)
+            } else {
+                let search_r = radius.unwrap_or_else(|| {
+                    best.map_or(f32::MAX, |b| b.distance.next_up().min(f32::MAX))
+                });
+                let h = project_point_bounded_3d(shape, world_tf, bx_pt, search_r, SimdMode::Auto);
+                if !h.distance.is_finite() {
+                    return;
+                }
+                let p = from_bx_vec3(h.point);
+                (p, point.distance(p), h.inside)
+            };
+            if best.is_none_or(|prev| {
+                self.compare_hits(prev.distance, prev.entity, distance, entity)
+                    .is_gt()
+            }) {
+                best = Some(PointProjection3d {
+                    entity,
+                    point: projected,
+                    distance,
+                    is_inside,
+                });
+            }
+        };
         if let Some(first) = self
             .storage
             .world()
             .project_point(bx_pt, f32::MAX, qf)
-            .map_err(|_| PhysicsError3d::InvalidQueryPoint)?
+            .map_err(|_| PhysicsError3d::QueryUnavailable)?
         {
             let search_r = if solid && first.inside {
                 1.0e-3
             } else {
-                first.distance + 1.0e-3
+                first.distance.next_up().min(f32::MAX)
             };
             let pad = BxVec3::splat(search_r);
-            let bounds = Aabb3::new(bx_pt - pad, bx_pt + pad);
+            let bounds = Aabb3::new(
+                (bx_pt - pad).max(BxVec3::splat(-f32::MAX)),
+                (bx_pt + pad).min(BxVec3::splat(f32::MAX)),
+            );
             let mut candidates = Vec::new();
             self.storage
                 .world()
@@ -396,71 +447,14 @@ impl BaryxWorld3d {
                     q: body_pose.q,
                 };
                 let world_tf = compose_tf3(body_tf, desc.local_transform);
-                let h = project_point_bounded_3d(
-                    &desc.shape,
-                    world_tf,
-                    bx_pt,
-                    search_r,
-                    SimdMode::Auto,
-                );
-                if !h.distance.is_finite() {
-                    continue;
-                }
-                let (projected, distance) = if solid && h.inside {
-                    (point, 0.0)
-                } else {
-                    let p = from_bx_vec3(h.point);
-                    (p, point.distance(p))
-                };
-                let cand = PointProjection3d {
-                    entity,
-                    point: projected,
-                    distance,
-                    is_inside: h.inside,
-                };
-                best = Some(match best {
-                    Some(prev)
-                        if !self
-                            .compare_hits(prev.distance, prev.entity, cand.distance, cand.entity)
-                            .is_gt() =>
-                    {
-                        prev
-                    }
-                    _ => cand,
-                });
+                consider(entity, &desc.shape, world_tf, Some(search_r));
             }
         }
         self.visit_zero_mask_shapes(
             filter,
             |_| true,
-            |entity, shape, world_tf| {
-                let search_r = best.map_or(f32::MAX, |b| b.distance + 1.0e-3);
-                let h = project_point_bounded_3d(shape, world_tf, bx_pt, search_r, SimdMode::Auto);
-                if !h.distance.is_finite() {
-                    return;
-                }
-                let (projected, distance) = if solid && h.inside {
-                    (point, 0.0)
-                } else {
-                    let p = from_bx_vec3(h.point);
-                    (p, point.distance(p))
-                };
-                let cand = PointProjection3d {
-                    entity,
-                    point: projected,
-                    distance,
-                    is_inside: h.inside,
-                };
-                best = Some(match best {
-                    Some(prev)
-                        if !self
-                            .compare_hits(prev.distance, prev.entity, cand.distance, cand.entity)
-                            .is_gt() =>
-                    {
-                        prev
-                    }
-                    _ => cand,
-                });
+            |entity, shape, world_tf, _| {
+                consider(entity, shape, world_tf, None);
             },
         );
         Ok(best)
@@ -489,13 +483,13 @@ impl BaryxWorld3d {
         self.visit_zero_mask_shapes(
             filter,
             |_| true,
-            |entity, shape, world_tf| {
+            |entity, shape, world_tf, _| {
                 if point_in_shape_3d(shape, world_tf, bx_pt) {
                     entities.push(entity);
                 }
             },
         );
-        entities.sort_unstable_by_key(|&e| self.entity_order(e));
+        entities.sort_unstable_by_key(|&e| (self.entity_order(e), e));
         entities.dedup();
         Ok(entities)
     }
@@ -520,9 +514,6 @@ impl BaryxWorld3d {
         include: impl Fn(Entity) -> bool,
         accept_overlap: impl Fn(BxVec3) -> bool,
     ) -> Result<Option<ShapeHit3d>, PhysicsError3d> {
-        if shape.inner.source.is_concave() {
-            return Err(PhysicsError3d::ConcaveQueryShape);
-        }
         let bx_shape = shape.inner.baryx_shape()?;
         let tf = to_bx_tf3(pose)?;
         let destination = pose.translation + displacement;
@@ -547,7 +538,7 @@ impl BaryxWorld3d {
             _ => false,
         };
         let mut scratch = baryx_3d::ShapeCastScratch3d::default();
-        let mut raw_entity_min: EntityHashMap<f32> = EntityHashMap::default();
+        let mut raw_parts = HashMap::<ShapeId, f32>::new();
         // Accept/reject ONLY in the predicate; consume Baryx's final post-internal-edge-removal
         // winner returned by `cast_shape_with_scratch` and propagate native query errors.
         let native_hit = self
@@ -570,79 +561,67 @@ impl BaryxWorld3d {
                         return false;
                     }
                     let frac = hit.fraction.clamp(0.0, 1.0);
-                    raw_entity_min
-                        .entry(entity)
+                    raw_parts
+                        .entry(hit.shape)
                         .and_modify(|min| *min = min.min(frac))
                         .or_insert(frac);
                     true
                 },
             )
-            .map_err(|_| PhysicsError3d::InvalidDisplacement)?;
+            .map_err(|_| PhysicsError3d::QueryUnavailable)?;
 
-        let mut best: Option<ShapeHit3d> = native_hit.and_then(|hit| {
-            let entity = *self.state.body_entities.get(&hit.body)?;
-            Some(ShapeHit3d {
-                entity,
-                fraction: hit.fraction.clamp(0.0, 1.0),
-                point: from_bx_vec3(hit.witness_target),
-                normal: from_bx_vec3(hit.surface_normal),
-            })
-        });
-
-        // Deterministic entity-order tie-breaking without bypassing internal-edge elimination:
-        // if another accepted entity had a raw hit at <= winning fraction with lower order,
-        // re-run the native cast filtered to those tied higher-priority entities.
-        if let Some(winner) = best {
-            let winner_order = self.entity_order(winner.entity);
-            let tied_higher: EntityHashSet = raw_entity_min
-                .into_iter()
-                .filter_map(|(entity, frac)| {
-                    (entity != winner.entity
-                        && frac <= winner.fraction
-                        && self.entity_order(entity) < winner_order)
-                        .then_some(entity)
-                })
-                .collect();
-            if !tied_higher.is_empty() {
-                let mut candidates: Vec<Entity> = tied_higher.into_iter().collect();
-                candidates.sort_unstable_by_key(|&e| self.entity_order(e));
-                for candidate_entity in candidates {
-                    if let Ok(Some(hit)) = self.storage.world().cast_shape_with_scratch(
+        let mut best = None;
+        let mut record = |cand: ShapeHit3d, part| {
+            let rank = self.hit_rank(cand.entity, cand.fraction, cand.normal, part);
+            if best
+                .as_ref()
+                .is_none_or(|(_, prior)| rank.compare(prior).is_lt())
+            {
+                best = Some((cand, rank));
+            }
+        };
+        if let Some(winner) = native_hit {
+            let mut accept_native = |hit: WorldShapeCastHit3d| {
+                if let Some(&entity) = self.state.body_entities.get(&hit.body) {
+                    record(
+                        ShapeHit3d {
+                            entity,
+                            fraction: hit.fraction.clamp(0., 1.),
+                            point: from_bx_vec3(hit.witness_target),
+                            normal: from_bx_vec3(hit.surface_normal),
+                        },
+                        self.shape_part_index(entity, hit.shape),
+                    );
+                }
+            };
+            accept_native(winner);
+            // Only peel off tied winners. Leave unrelated neighbours in the welder.
+            raw_parts.remove(&winner.shape);
+            raw_parts.retain(|_, fraction| *fraction >= winner.fraction);
+            while raw_parts.values().any(|&f| f == winner.fraction) {
+                let Some(hit) = self
+                    .storage
+                    .world()
+                    .cast_shape_with_scratch(
                         &bx_shape.shape,
                         start_pose,
                         bx_disp,
                         qf,
                         &mut scratch,
-                        |hit| {
-                            accept(hit.status, hit.contact_normal)
-                                && self.state.body_entities.get(&hit.body)
-                                    == Some(&candidate_entity)
-                        },
-                    ) {
-                        let cand = ShapeHit3d {
-                            entity: candidate_entity,
-                            fraction: hit.fraction.clamp(0.0, 1.0),
-                            point: from_bx_vec3(hit.witness_target),
-                            normal: from_bx_vec3(hit.surface_normal),
-                        };
-                        if self
-                            .compare_hits(
-                                cand.fraction,
-                                cand.entity,
-                                winner.fraction,
-                                winner.entity,
-                            )
-                            .is_lt()
-                        {
-                            best = Some(cand);
-                            break;
-                        }
-                    }
+                        |h| raw_parts.contains_key(&h.shape) && accept(h.status, h.contact_normal),
+                    )
+                    .map_err(|_| PhysicsError3d::QueryUnavailable)?
+                else {
+                    break;
+                };
+                if hit.fraction != winner.fraction {
+                    break;
                 }
+                raw_parts.remove(&hit.shape);
+                accept_native(hit);
             }
         }
-
-        self.visit_zero_mask_shapes(filter, include, |entity, target, world_tf| {
+        self.visit_zero_mask_shapes(filter, include, |entity, target, world_tf, part| {
             if let Some(hit) = cast_shape_3d(
                 &bx_shape.shape,
                 start_tf,
@@ -659,15 +638,10 @@ impl BaryxWorld3d {
                     point: from_bx_vec3(hit.witness_target),
                     normal: from_bx_vec3(hit.surface_normal),
                 };
-                if best.is_none_or(|prior| {
-                    self.compare_hits(cand.fraction, cand.entity, prior.fraction, prior.entity)
-                        .is_lt()
-                }) {
-                    best = Some(cand);
-                }
+                record(cand, part);
             }
         });
-        Ok(best)
+        Ok(best.map(|(hit, _)| hit))
     }
 
     pub(crate) fn overlap_aabb_into(
@@ -677,15 +651,7 @@ impl BaryxWorld3d {
         filter: PhysicsQueryFilter3d,
         hits: &mut Vec<Entity>,
     ) -> Result<(), PhysicsError3d> {
-        if !min.is_finite()
-            || !max.is_finite()
-            || min.x > max.x
-            || min.y > max.y
-            || min.z > max.z
-            || !(max - min).length_squared().is_finite()
-        {
-            return Err(PhysicsError3d::InvalidQueryBounds);
-        }
+        crate::query::validate_aabb_bounds(min, max)?;
         hits.clear();
         let query_aabb = Aabb3::new(to_bx_vec3(min), to_bx_vec3(max));
         let mut excluded = [BodyId::default(); 4];
@@ -703,7 +669,7 @@ impl BaryxWorld3d {
         self.visit_zero_mask_shapes(
             filter,
             |_| true,
-            |entity, shape, tf| {
+            |entity, shape, tf, _| {
                 let bounds = shape.world_aabb(tf);
                 if bounds.min.x <= query_aabb.max.x
                     && bounds.max.x >= query_aabb.min.x
@@ -716,7 +682,23 @@ impl BaryxWorld3d {
                 }
             },
         );
-        hits.sort_unstable_by_key(|&e| self.entity_order(e));
+        for (&e, &bounds) in &self.state.compound_bounds {
+            let Some(body) = self.state.bodies.get(&e) else {
+                continue;
+            };
+            let Some(c) = body.collider.as_ref() else {
+                continue;
+            };
+            if filter.exclude != Some(e)
+                && !filter.exclude_entities.contains(&Some(e))
+                && (filter.include_sensors || !c.sensor)
+                && filter.groups.is_none_or(|g| g.interacts_with(c.groups))
+                && bounds.overlaps(self.collider_world_pose(body, c), min, max)
+            {
+                hits.push(e);
+            }
+        }
+        hits.sort_unstable_by_key(|&e| (self.entity_order(e), e));
         hits.dedup();
         Ok(())
     }
@@ -728,9 +710,6 @@ impl BaryxWorld3d {
         filter: PhysicsQueryFilter3d,
         hits: &mut Vec<Entity>,
     ) -> Result<(), PhysicsError3d> {
-        if shape.inner.source.is_concave() {
-            return Err(PhysicsError3d::ConcaveQueryShape);
-        }
         let bx_shape = shape.inner.baryx_shape()?;
         let tf = to_bx_tf3(pose)?;
         bx_shape.validate_pose(tf)?;
@@ -756,13 +735,13 @@ impl BaryxWorld3d {
         self.visit_zero_mask_shapes(
             filter,
             |_| true,
-            |entity, target, tf| {
+            |entity, target, tf, _| {
                 if overlap_shape_3d(&bx_shape.shape, query_tf, target, tf, SimdMode::Auto) {
                     hits.push(entity);
                 }
             },
         );
-        hits.sort_unstable_by_key(|&e| self.entity_order(e));
+        hits.sort_unstable_by_key(|&e| (self.entity_order(e), e));
         hits.dedup();
         Ok(())
     }
@@ -773,9 +752,40 @@ impl BaryxWorld3d {
         pose: PhysicsPose3d,
         filter: PhysicsQueryFilter3d,
     ) -> Result<bool, PhysicsError3d> {
-        let mut hits = Vec::new();
-        self.overlap_prepared_into(shape, pose, filter, &mut hits)?;
-        Ok(!hits.is_empty())
+        let bx = shape.inner.baryx_shape()?;
+        let tf = to_bx_tf3(pose)?;
+        bx.validate_pose(tf)?;
+        let tf = compose_tf3(tf, bx.local_offset);
+        let mut excluded = [BodyId::default(); 4];
+        let qf = self.query_filter(filter, &mut excluded);
+        let world = self.storage.world();
+        let mut candidates = Vec::new();
+        world
+            .query_aabb(bx.shape.world_aabb(tf), qf, &mut candidates)
+            .map_err(|_| PhysicsError3d::QueryUnavailable)?;
+        for sid in candidates {
+            let Some(body) = self
+                .state
+                .shape_entities
+                .get(&sid)
+                .and_then(|e| self.state.bodies.get(e))
+            else {
+                continue;
+            };
+            let target = world.shape(sid).ok_or(PhysicsError3d::QueryUnavailable)?;
+            let p = world
+                .body_transform(body.body_id)
+                .ok_or(PhysicsError3d::QueryUnavailable)?;
+            let target_tf = compose_tf3(Transform3 { p: p.p, q: p.q }, target.local_transform);
+            if overlap_shape_3d(&bx.shape, tf, &target.shape, target_tf, SimdMode::Auto) {
+                return Ok(true);
+            }
+        }
+        Ok(self.any_zero_mask_shape(
+            filter,
+            |_| true,
+            |_, target, other, _| overlap_shape_3d(&bx.shape, tf, target, other, SimdMode::Auto),
+        ))
     }
 
     pub(crate) fn posture_blocked(

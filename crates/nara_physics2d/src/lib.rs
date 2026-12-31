@@ -359,6 +359,7 @@ fn build_physics2d_plugin(
                 tilemap::retire_disabled_tilemap_colliders,
                 hydrate_grids,
                 propagate_physics_spatial,
+                simulation::refresh_membership,
                 simulation::step_physics,
                 simulation::write_back_dynamic_state,
                 propagate_physics_spatial,

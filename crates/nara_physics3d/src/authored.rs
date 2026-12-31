@@ -323,7 +323,7 @@ impl ColliderAssets<'_> {
             .into_values()
             .map(|set| set.map(|(asset, _)| asset))
             .collect::<Option<Vec<_>>>()?;
-        let frames = model_frames(model, Affine3A::from_mat3(residual));
+        let frames = model_frames(model, Affine3A::from_mat3(residual))?;
         let parts: Arc<[_]> = model
             .nodes()
             .iter()
@@ -354,29 +354,51 @@ impl ColliderAssets<'_> {
     }
 }
 
-fn model_frames(model: &ModelAsset, root: Affine3A) -> impl Iterator<Item = Affine3A> {
+fn model_frames(model: &ModelAsset, root: Affine3A) -> Option<Vec<Affine3A>> {
     let nodes = model.nodes();
-    let mut frames = vec![None; nodes.len()];
+    let mut frames = vec![root; nodes.len()];
+    for node in hierarchy_order(nodes.len(), |i| nodes.get(i)?.parent.map(|p| p as usize))? {
+        let local = &nodes[node];
+        let parent = local.parent.map_or(root, |i| frames[i as usize]);
+        frames[node] = parent * local.local_transform;
+    }
+    Some(frames)
+}
+
+/// Validate every chain before either hydration path publishes any entities.
+fn hierarchy_order(len: usize, parent: impl Fn(usize) -> Option<usize>) -> Option<Vec<usize>> {
+    let mut visited = vec![false; len];
+    let mut complete = vec![false; len];
+    let mut order = Vec::with_capacity(len);
     let mut path = Vec::new();
-    for index in 0..nodes.len() {
+    for index in 0..len {
         let mut next = Some(index);
-        let mut frame = root;
         while let Some(node) = next {
-            if let Some(known) = frames[node] {
-                frame = known;
+            if *complete.get(node)? {
                 break;
             }
+            if std::mem::replace(&mut visited[node], true) {
+                return None;
+            }
             path.push(node);
-            next = nodes[node].parent.map(|index| index as usize);
+            next = parent(node);
         }
         for node in path.drain(..).rev() {
-            frame *= nodes[node].local_transform;
-            frames[node] = Some(frame);
+            complete[node] = true;
+            order.push(node);
         }
     }
-    frames
-        .into_iter()
-        .map(|frame| frame.expect("validated model hierarchy"))
+    Some(order)
+}
+
+#[test]
+fn hierarchy_rejects_cycles_and_invalid_parents() {
+    assert_eq!(hierarchy_order(2, |i| Some(1 - i)), None);
+    assert_eq!(hierarchy_order(1, |_| Some(1)), None);
+    assert_eq!(
+        hierarchy_order(3, |i| (i != 2).then_some(2)),
+        Some(vec![2, 0, 1])
+    );
 }
 
 fn resident<'a, T: Asset>(

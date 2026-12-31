@@ -106,6 +106,7 @@ pub(super) struct MountContext<'a> {
 }
 
 pub(crate) struct LayerContext<'a> {
+    pub(in super::super) budget: &'a budget::Budget,
     pub schemas: &'a ComponentSchemaCatalog,
     pub assets: &'a BTreeMap<String, SceneAssetRecord>,
     pub asset: Option<AssetId>,
@@ -114,22 +115,29 @@ pub(crate) struct LayerContext<'a> {
     pub provenance: Option<&'a mut BTreeMap<String, Vec<FieldLayerContribution>>>,
 }
 impl LayerContext<'_> {
-    fn record(&mut self, path: &ComponentFieldPath, address: &str, patch: Option<&KeyedListPatch>) {
+    fn record(
+        &mut self,
+        path: &ComponentFieldPath,
+        address: &str,
+        patch: Option<&KeyedListPatch>,
+    ) -> Result<(), PrefabOverrideError> {
         let Some(fields) = self.provenance.as_deref_mut() else {
-            return;
+            return Ok(());
         };
         let mut add = |path: &ComponentFieldPath| {
-            fields
-                .entry(path.to_string())
-                .or_default()
-                .push(FieldLayerContribution {
-                    asset: self.asset,
-                    kind: self.kind,
-                    address: address.to_owned(),
-                    overridden: true,
-                })
+            let key = path.to_string();
+            self.budget
+                .charge(128 + key.len() + address.len())
+                .map_err(|_| PrefabOverrideError::ContentByteLimit)?;
+            fields.entry(key).or_default().push(FieldLayerContribution {
+                asset: self.asset,
+                kind: self.kind,
+                address: address.to_owned(),
+                overridden: true,
+            });
+            Ok::<_, PrefabOverrideError>(())
         };
-        add(path);
+        add(path)?;
         if let Some(patch) = patch {
             for (key, edits) in &patch.patch {
                 for field in edits.keys() {
@@ -139,10 +147,11 @@ impl LayerContext<'_> {
                             .cloned()
                             .chain([ComponentFieldPathSegment::key(key.clone())])
                             .chain(field.segments().iter().cloned()),
-                    ));
+                    ))?;
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -288,7 +297,7 @@ impl ComponentEdits<'_> {
             let invalid = |source| error(edit.address, source);
             let mut replacement = edit
                 .path
-                .decode_replacement(edit.raw, schemas, declaring_assets)
+                .decode_budgeted(edit.raw, schemas, declaring_assets, context.budget)
                 .map_err(invalid)?;
             if let Some(m) = mount.as_mut() {
                 #[cfg(feature = "cook")]
@@ -311,7 +320,9 @@ impl ComponentEdits<'_> {
                 value.set_path_with_schema(&concrete_path, replacement, schema)
             }
             .map_err(|error| invalid(error.into()))?;
-            context.record(edit.path.field(), edit.address, None);
+            context
+                .record(edit.path.field(), edit.address, None)
+                .map_err(invalid)?;
         }
         // Renames can create a second alias in the final namespace. Check both.
         let final_paths = overrides
@@ -338,19 +349,17 @@ impl ComponentEdits<'_> {
         }
         for (edit, concrete_list_path) in patches.iter().zip(lists) {
             let invalid = |source| error(edit.address, source);
-            let (list_shape, mut decoded) = decode_keyed_list_patch(
+            let (list_shape, mut decoded) = decode_budgeted_patch(
                 &edit.path,
                 edit.address,
                 edit.raw,
                 schemas,
                 declaring_assets,
+                context.budget,
             )
             .map_err(invalid)?;
             #[cfg(feature = "cook")]
-            let mut keyed_bindings: Vec<KeyedInsertBindings> = Vec::new();
-            #[cfg(feature = "cook")]
-            let mut patch_bindings: Vec<KeyedPatchBindings> = Vec::new();
-
+            let mut keyed_bindings = KeyedBindings::default();
             if let Some(m) = mount.as_mut() {
                 remap_keyed_list_patch(
                     &mut decoded,
@@ -358,14 +367,17 @@ impl ComponentEdits<'_> {
                     m.enclosing,
                     Some(m.prefab),
                     #[cfg(feature = "cook")]
-                    m.bindings.is_some(),
-                    #[cfg(feature = "cook")]
-                    &mut keyed_bindings,
-                    #[cfg(feature = "cook")]
-                    &mut patch_bindings,
-                );
+                    m.bindings.is_some().then_some(&mut keyed_bindings),
+                )
+                .map_err(&remap_error)?;
             }
 
+            if let Ok(current) = value.get_path(&concrete_list_path) {
+                context
+                    .budget
+                    .charge(current.retained_bytes().saturating_mul(2))
+                    .map_err(|_| invalid(PrefabOverrideError::ContentByteLimit))?;
+            }
             let current_list = value
                 .read_path(&concrete_list_path)
                 .map_err(|error| invalid(error.into()))?;
@@ -387,9 +399,8 @@ impl ComponentEdits<'_> {
                     &list_shape,
                     &current_list,
                     &patched,
-                    &decoded,
+                    target_id,
                     &keyed_bindings,
-                    &patch_bindings,
                 )
                 .map_err(&remap_error)?;
             }
@@ -397,7 +408,9 @@ impl ComponentEdits<'_> {
             value
                 .set_path(&concrete_list_path, patched)
                 .map_err(|error| invalid(error.into()))?;
-            context.record(edit.path.field(), edit.address, Some(&decoded));
+            context
+                .record(edit.path.field(), edit.address, Some(&decoded))
+                .map_err(invalid)?;
         }
         if let Err(source) = validate_component_value(schema, &*value) {
             if let Some(keys) = conflicting_list_keys(schema, value, &source)
@@ -474,19 +487,7 @@ fn conflicting_list_keys(
     let ValueShape::Declared(shape) = nested_shape(field.shape(), relative)? else {
         return None;
     };
-    let mut list_shape = shape.as_ref();
-    while let ComponentValueShape::Optional { value } = list_shape {
-        list_shape = value;
-    }
-    let ComponentValueShape::KeyedList { item, key } = list_shape else {
-        return None;
-    };
-    let ComponentValueShape::Record { members } = item.as_ref() else {
-        return None;
-    };
-    let member = members
-        .iter()
-        .find(|member| member.id.as_ref() == Some(key))?;
+    let member = KeyedListDescriptor::new(&shape)?.key;
     let list_path =
         ComponentFieldPath::new(field.path().segments().iter().chain(relative).cloned());
     let ComponentValue::List(items) = value.get_path(&list_path).ok()? else {

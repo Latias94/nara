@@ -432,18 +432,32 @@ pub fn capture_keyed_list_baseline(
     capture_override_baseline(parent_entity, path, schemas, assets)
 }
 
-pub use super::address::keyed_list::{KeyedListPatchReconcileItem, reconcile_keyed_list_patch};
 use super::address::keyed_list::{
-    emit_patch_conflicts_with_reason, extract_key_member, index_keyed_list,
+    KeyedListDescriptor, emit_patch_conflicts_with_reason, index_keyed_list,
 };
+pub use super::address::keyed_list::{KeyedListPatchReconcileItem, reconcile_keyed_list_patch};
 
+struct TargetIndex<'a> {
+    root: Option<&'a SceneEntity>,
+    rows: BTreeMap<EntityUuid, &'a SceneEntity>,
+}
+impl<'a> TargetIndex<'a> {
+    fn new(doc: &'a SceneDocument) -> Self {
+        let mut roots = doc.entities.iter().filter(|row| row.parent.is_none());
+        Self {
+            root: roots.next().filter(|_| roots.next().is_none()),
+            rows: index(doc),
+        }
+    }
+}
 enum ReconcileView<'a> {
-    Document(&'a SceneDocument, DocumentId),
+    Document(TargetIndex<'a>, DocumentId),
     Expanded {
         scene: &'a ExpandedScene,
         instance: EntityUuid,
     },
     ExpandedVariantBase {
+        index: TargetIndex<'a>,
         declaring_document: DocumentId,
         scene: &'a ExpandedScene,
     },
@@ -453,37 +467,47 @@ impl<'a> ReconcileView<'a> {
     fn resolve(&self, ids: &[EntityUuid]) -> Option<&'a SceneEntity> {
         match self {
             Self::Document(doc, _) => match ids {
-                [] => {
-                    let mut roots = doc.entities.iter().filter(|row| row.parent.is_none());
-                    roots.next().filter(|_| roots.next().is_none())
-                }
-                [id] => doc.entities.iter().find(|row| row.id == *id),
+                [] => doc.root,
+                [id] => doc.rows.get(id).copied(),
                 _ => None,
             },
             Self::Expanded { scene, instance } => scene.resolve_target(*instance, ids),
-            Self::ExpandedVariantBase { scene, .. } => {
-                let root = || {
-                    let mut roots = scene
-                        .document
-                        .entities
-                        .iter()
-                        .filter(|row| row.parent.is_none());
-                    roots.next().filter(|_| roots.next().is_none())
-                };
+            Self::ExpandedVariantBase { scene, index, .. } => {
+                let root = || index.root;
                 match ids {
                     [] => root(),
-                    [first] => scene
-                        .document
-                        .entities
-                        .binary_search_by_key(first, |row| row.id)
-                        .ok()
-                        .and_then(|idx| scene.document.entities.get(idx))
+                    [first] => index
+                        .rows
+                        .get(first)
+                        .copied()
                         .or_else(|| scene.resolve_target(root()?.id, ids)),
                     [first, rest @ ..] => scene
                         .resolve_target(*first, rest)
                         .or_else(|| scene.resolve_target(root()?.id, ids)),
                 }
             }
+        }
+    }
+
+    fn resolve_component_target<'s>(
+        &self,
+        path: &PrefabOverridePath,
+        schemas: &'s ComponentSchemaCatalog,
+    ) -> Result<(&'a ComponentValue, &'s nara_reflect::ComponentSchema), PrefabConflictReason> {
+        let target = self
+            .resolve(path.child_path())
+            .ok_or(PrefabConflictReason::EntityRemovedInBase)?;
+        let record = target
+            .components
+            .get(path.component())
+            .ok_or(PrefabConflictReason::ComponentRemovedInBase)?;
+        if let SceneComponent::Known { version, value } = record
+            && let Some(schema) = find_schema(schemas, path.component())
+            && schema.version() == *version
+        {
+            Ok((value, schema))
+        } else {
+            Err(PrefabConflictReason::UnknownBase)
         }
     }
 
@@ -503,19 +527,14 @@ impl<'a> ReconcileView<'a> {
             Self::Expanded { instance, .. } => {
                 return super::derive_path(*instance, ids).unwrap_or(*instance);
             }
-            Self::Document(doc, _) => *doc,
-            Self::ExpandedVariantBase { scene, .. } => &scene.document,
+            Self::Document(doc, _) | Self::ExpandedVariantBase { index: doc, .. } => doc,
         };
         // Preserve the stable display hint for a missing root, checked at compile time.
         const MISSING: EntityUuid = match EntityUuid::try_from_uuid(uuid::Uuid::from_u128(1)) {
             Ok(id) => id,
             Err(_) => panic!("non-nil fallback UUID"),
         };
-        let root = document
-            .entities
-            .iter()
-            .find(|row| row.parent.is_none())
-            .map_or(MISSING, |row| row.id);
+        let root = document.root.map_or(MISSING, |row| row.id);
         super::derive_path(root, ids).unwrap_or(root)
     }
 }
@@ -555,7 +574,7 @@ pub fn reconcile_prefab_variant(
     declaring_assets: &BTreeMap<String, SceneAssetRecord>,
 ) -> PrefabReconcileReport {
     reconcile_sparse_layer(
-        &ReconcileView::Document(new_base, declaring_document),
+        &ReconcileView::Document(TargetIndex::new(new_base), declaring_document),
         variant.into(),
         schemas,
         declaring_assets,
@@ -578,6 +597,7 @@ pub fn reconcile_prefab_variant_expanded(
 ) -> PrefabReconcileReport {
     reconcile_sparse_layer(
         &ReconcileView::ExpandedVariantBase {
+            index: TargetIndex::new(&new_base_expanded.document),
             declaring_document,
             scene: new_base_expanded,
         },
@@ -627,7 +647,7 @@ pub fn apply_reconcile_to_variant(
     resolutions: &BTreeMap<PrefabConflictKey, PrefabConflictResolution>,
 ) -> Result<PrefabReconcileReport, PrefabReconcileReport> {
     apply_reconcile_to_sparse_layer(
-        &ReconcileView::Document(new_base, declaring_document),
+        &ReconcileView::Document(TargetIndex::new(new_base), declaring_document),
         variant.into(),
         schemas,
         declaring_assets,
@@ -649,6 +669,7 @@ pub fn apply_reconcile_to_variant_expanded(
 ) -> Result<PrefabReconcileReport, PrefabReconcileReport> {
     apply_reconcile_to_sparse_layer(
         &ReconcileView::ExpandedVariantBase {
+            index: TargetIndex::new(&new_base_expanded.document),
             declaring_document,
             scene: new_base_expanded,
         },

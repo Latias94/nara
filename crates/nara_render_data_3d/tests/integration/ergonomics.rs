@@ -126,10 +126,12 @@ fn quality_toggles_only_the_requested_gi_and_occlusion_flags() {
             .with_radius(2.)
             .with_half_resolution(false)
             .with_quality_tier(tier);
-        assert_eq!(ambient.half_resolution, index < 2);
+        // The shared preset reserves full-resolution GTAO for Ultra.
+        let half_resolution = !matches!(tier, RenderQualityTier::Ultra);
+        assert_eq!(ambient.half_resolution, half_resolution);
         assert_eq!(
             GtaoSettings::for_quality_tier(tier).half_resolution,
-            index < 2
+            half_resolution
         );
         assert_eq!((ambient.radius, ambient.intensity), (2., 0.3));
         assert_eq!(SscsSettings::for_quality_tier(tier).enabled, index > 0);

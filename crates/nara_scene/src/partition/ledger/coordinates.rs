@@ -218,48 +218,30 @@ impl From<WorldPoint3d> for [f64; 3] {
 pub(crate) fn extract_local_origin_pose(
     world: &World,
     entity: Entity,
-) -> Option<(Transform, bool)> {
+) -> Result<(Transform, bool), PartitionLedgerError> {
     let mut path = Vec::new();
     if !hierarchy_into(world, entity, &mut path) {
-        return None;
+        return Err(PartitionLedgerError::InvalidPose);
     }
     let exempt = path
         .iter()
         .any(|&node| world.get::<OriginExempt>(node).is_some());
-    if path.len() == 1 {
-        if let Some(transform) = world.get::<Transform>(entity).copied() {
-            return Some((transform, exempt));
+    let mut affine = None;
+    for node in path.into_iter().rev() {
+        let parent = affine.unwrap_or(Affine3A::IDENTITY);
+        if let Some(exact) = world.get::<SpatialAffineOverride>(node) {
+            affine = Some((parent.as_daffine3() * exact.0).as_affine3a());
+        } else if let Some(local) = world.get::<Transform>(node) {
+            if !local.rotation.is_finite() || local.rotation.length_squared() == 0.0 {
+                return Err(PartitionLedgerError::InvalidPose);
+            }
+            affine = Some(parent * local.affine());
         }
-        let affine = world.get::<GlobalTransform>(entity)?.affine();
-        return Some((affine_to_transform(affine), exempt));
     }
-
-    let has_any_local = path
-        .iter()
-        .any(|&node| world.get::<Transform>(node).is_some());
-    let affine = if has_any_local {
-        path.iter().rev().fold(Affine3A::IDENTITY, |parent, &node| {
-            world.get::<Transform>(node).map_or(parent, |local| {
-                world.get::<SpatialAffineOverride>(node).map_or_else(
-                    || parent * local.affine(),
-                    |exact| (parent.as_daffine3() * exact.0).as_affine3a(),
-                )
-            })
-        })
-    } else {
-        world.get::<GlobalTransform>(entity)?.affine()
-    };
-    Some((affine_to_transform(affine), exempt))
-}
-
-fn affine_to_transform(affine: Affine3A) -> Transform {
-    if let Some(transform) = Transform::try_from_affine(affine) {
-        return transform;
-    }
-    let (scale, rotation, translation) = affine.to_scale_rotation_translation();
-    Transform {
-        translation,
-        rotation,
-        scale,
-    }
+    let affine = affine
+        .or_else(|| world.get::<GlobalTransform>(entity).map(|g| g.affine()))
+        .unwrap_or(Affine3A::IDENTITY);
+    Transform::try_from_affine(affine)
+        .map(|t| (t, exempt))
+        .ok_or(PartitionLedgerError::InvalidPose)
 }

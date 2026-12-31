@@ -2191,3 +2191,54 @@ fn tileset_slot_changes_replace_native_colliders_on_the_next_fixed_step() {
         }
     }
 }
+
+#[test]
+fn supported_body_sleeps_under_constant_area_force_until_it_changes() {
+    use nara_physics2d::PhysicsBackend;
+    let backends: &[PhysicsBackend] = &[
+        #[cfg(feature = "rapier")]
+        PhysicsBackend::Rapier,
+        #[cfg(feature = "baryx")]
+        PhysicsBackend::Baryx,
+    ];
+    for &backend in backends {
+        let mut app = App::new();
+        app.add_plugin(Physics2dPlugin::with_backend(backend))
+            .unwrap();
+        app.world_mut()
+            .unwrap()
+            .spawn((RigidBody2d::Static, PLATFORM, Transform::IDENTITY));
+        let field = area(
+            &mut app,
+            PhysicsArea2d {
+                wind_acceleration: Vec2::NEG_Y * 2.,
+                ..Default::default()
+            },
+            Vec2::ZERO,
+            Vec2::splat(3.),
+        );
+        let body = ball(&mut app, Vec2::Y * REST_HEIGHT, Vec2::ZERO);
+        let asleep = |app: &App| {
+            app.world()
+                .resource::<PhysicsWorld2d>()
+                .committed_bodies()
+                .into_iter()
+                .find(|s| s.entity == body)
+                .unwrap()
+                .sleeping
+        };
+        step(&mut app, 300);
+        for _ in 0..30 {
+            assert!(asleep(&app), "{backend:?} must stay asleep");
+            step(&mut app, 1);
+        }
+        app.world_mut()
+            .unwrap()
+            .get_mut::<PhysicsArea2d>(field)
+            .unwrap()
+            .wind_acceleration = Vec2::Y * 30.;
+        step(&mut app, 1);
+        assert!(!asleep(&app), "{backend:?} must wake when wind changes");
+        assert!(velocity(&app, body).linear.y > 0.);
+    }
+}

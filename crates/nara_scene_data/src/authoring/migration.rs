@@ -13,9 +13,11 @@ use nara_reflect::{
 use thiserror::Error;
 
 use super::{
-    CompactValueError, RawRon, SceneAssetRecord, SceneComponent, SceneDocument,
+    CompactValueError, OverrideBaseline, RawKeyedListPatch, RawRon, SceneAssetRecord,
+    SceneComponent, SceneDocument,
     prefab::{
-        PrefabOverrideError, PrefabOverridePath, decode_override_value, encode_override_value,
+        PrefabOverrideError, PrefabOverridePath, SparseEditLayerMut, decode_keyed_list_patch,
+        decode_override_value, encode_override_value,
     },
 };
 use crate::documents::authoring::compact;
@@ -231,6 +233,18 @@ struct OverrideReplacement {
     to: u32,
 }
 
+fn canonical_root(
+    path: &PrefabOverridePath,
+    root: Option<EntityUuid>,
+) -> Result<PrefabOverridePath, PrefabOverrideError> {
+    if let Some(root) = root
+        && path.child_path().is_empty()
+    {
+        return PrefabOverridePath::new([root], path.component().clone(), path.field().clone());
+    }
+    Ok(path.clone())
+}
+
 impl Preview<'_> {
     fn document(&mut self, document: &mut SceneDocument) {
         let id = document.id;
@@ -265,12 +279,7 @@ impl Preview<'_> {
                         .map(|row| row.id);
                 }
             }
-            self.overrides(
-                &format!("{id} variant"),
-                &mut variant.overrides,
-                &aliases,
-                root,
-            );
+            self.overrides(&format!("{id} variant"), variant.into(), &aliases, root);
             (&mut variant.added_children, &aliases)
         } else {
             (&mut document.entities, &document.assets)
@@ -281,7 +290,7 @@ impl Preview<'_> {
             if let Some(instance) = &mut row.prefab {
                 let location = format!("{location} instance");
                 self.components(&location, &mut instance.added_components, assets);
-                self.overrides(&location, &mut instance.overrides, assets, None);
+                self.overrides(&location, instance.into(), assets, None);
             }
         }
     }
@@ -398,40 +407,45 @@ impl Preview<'_> {
         Ok((target, from, to))
     }
 
+    fn migrated_address(
+        &self,
+        key: &str,
+        source: &PrefabOverridePath,
+        target: &PrefabOverridePath,
+    ) -> String {
+        if source == target
+            && PrefabOverridePath::parse(key, self.new)
+                .as_ref()
+                .is_ok_and(|p| p == target)
+        {
+            key.to_owned()
+        } else {
+            target.canonical_key(self.new)
+        }
+    }
+
     fn overrides(
         &mut self,
         scope: &str,
-        overrides: &mut BTreeMap<String, RawRon>,
+        layer: SparseEditLayerMut<'_>,
         assets: &Assets,
         root: Option<EntityUuid>,
     ) {
         let mut replacements = BTreeMap::new();
+        let mut baselines = BTreeMap::new();
+        let mut patches = BTreeMap::new();
+        let mut targets = BTreeMap::new();
         let mut paths = BTreeSet::new();
         let start = self.edits.len();
         let blocked = self.blocked.len();
-        for (key, raw) in overrides.iter() {
+        for (key, raw) in layer.overrides.iter() {
             let location = format!("{scope} {key}");
             match self.replacement(key, raw, assets) {
                 Ok(replacement) => {
-                    let target = if replacement.source == replacement.target
-                        && PrefabOverridePath::parse(key, self.new)
-                            .is_ok_and(|path| path == replacement.target)
-                    {
-                        key.clone()
-                    } else {
-                        replacement.target.canonical_key(self.new)
-                    };
-                    let mut address = replacement.target.clone();
-                    if let Some(root) = root
-                        && address.child_path().is_empty()
-                    {
-                        address = PrefabOverridePath::new(
-                            [root],
-                            address.component().clone(),
-                            address.field().clone(),
-                        )
-                        .expect("one root segment on a validated override path");
-                    }
+                    let target =
+                        self.migrated_address(key, &replacement.source, &replacement.target);
+                    let address =
+                        canonical_root(&replacement.target, root).expect("a single validated root");
                     if !paths.insert(address) || replacements.contains_key(&target) {
                         self.blocked.push(MigrationBlockedItem {
                             location,
@@ -449,9 +463,70 @@ impl Preview<'_> {
                             new_path: Some(replacement.target.field().clone()),
                         });
                     }
+                    targets.insert(
+                        canonical_root(&replacement.source, root).expect("a single validated root"),
+                        target.clone(),
+                    );
                     replacements.insert(target, replacement.raw);
                 }
                 Err(error) => self.blocked.push(MigrationBlockedItem { location, error }),
+            }
+        }
+        for (key, patch) in layer.keyed_list_patches.iter() {
+            let location = format!("{scope} patch {key}");
+            let result = self
+                .patch(key, patch, assets)
+                .and_then(|(source, target, from, to)| {
+                    let address = self.migrated_address(key, &source, &target);
+                    let identity = canonical_root(&target, root)?;
+                    if !paths.insert(identity) {
+                        return Err(MigrationError::OverrideCollision(address));
+                    }
+                    if *key != address || from != to {
+                        self.edits.push(MigrationEdit {
+                            location: location.clone(),
+                            component: source.component().clone(),
+                            from_version: from,
+                            to_version: to,
+                            old_path: Some(source.field().clone()),
+                            new_path: Some(target.field().clone()),
+                        });
+                    }
+                    targets.insert(canonical_root(&source, root)?, address.clone());
+                    patches.insert(address, patch.clone());
+                    Ok(())
+                });
+            if let Err(error) = result {
+                self.blocked.push(MigrationBlockedItem { location, error });
+            }
+        }
+        for (key, baseline) in layer.override_baselines.iter() {
+            let location = format!("{scope} baseline {key}");
+            let result =
+                self.baseline(key, baseline, assets)
+                    .and_then(|(source, target, updated)| {
+                        let address = targets
+                            .get(&canonical_root(&source, root)?)
+                            .cloned()
+                            .unwrap_or_else(|| self.migrated_address(key, &source, &target));
+                        if baselines.contains_key(&address) {
+                            return Err(MigrationError::OverrideCollision(address));
+                        }
+                        if address != *key || &updated != baseline {
+                            self.edits.push(MigrationEdit {
+                                location: location.clone(),
+                                component: source.component().clone(),
+                                from_version: baseline.schema_version.get(),
+                                to_version: updated.schema_version.get(),
+                                old_path: Some(source.field().clone()),
+                                new_path: Some(target.field().clone()),
+                            });
+                        }
+                        baselines.insert(address, updated);
+                        Ok(())
+                    });
+            if let Err(error) = result {
+                self.blocked.push(MigrationBlockedItem { location, error });
             }
         }
         let ordered: Vec<_> = paths.into_iter().collect();
@@ -471,10 +546,94 @@ impl Preview<'_> {
             }
         }
         if self.blocked.len() == blocked {
-            *overrides = replacements;
+            *layer.overrides = replacements;
+            *layer.override_baselines = baselines;
+            *layer.keyed_list_patches = patches;
         } else {
             self.edits.truncate(start);
         }
+    }
+
+    fn sparse_path(
+        &mut self,
+        key: &str,
+    ) -> Result<(PrefabOverridePath, PrefabOverridePath, u32, u32), MigrationError> {
+        let current = PrefabOverridePath::parse(key, self.new);
+        if let Ok(path) = &current
+            && let Some(schema) = self.new.get(path.component().as_str())
+            && self.input.path_versions.get(path.component()) == Some(&schema.version.get())
+        {
+            return Ok((
+                path.clone(),
+                path.clone(),
+                schema.version.get(),
+                schema.version.get(),
+            ));
+        }
+        let source = PrefabOverridePath::parse(key, self.old).or(current)?;
+        let (field, from, to) = self.destination(source.component(), source.field(), None)?;
+        let target = PrefabOverridePath::new(
+            source.child_path().iter().copied(),
+            source.component().clone(),
+            field,
+        )?;
+        Ok((source, target, from, to))
+    }
+
+    fn baseline(
+        &mut self,
+        key: &str,
+        baseline: &OverrideBaseline,
+        assets: &Assets,
+    ) -> Result<(PrefabOverridePath, PrefabOverridePath, OverrideBaseline), MigrationError> {
+        let (source, target, from, _) = self.sparse_path(key)?;
+        if baseline.schema_version.get() != from || baseline.removed == baseline.value.is_some() {
+            return Err(MigrationError::Message(format!(
+                "inconsistent baseline for {key}"
+            )));
+        }
+        let value = baseline
+            .value
+            .as_ref()
+            .map(|raw| self.replacement(key, raw, assets).map(|r| r.raw))
+            .transpose()?;
+        let schema_version = self.schema(target.component())?.version();
+        Ok((
+            source,
+            target,
+            OverrideBaseline {
+                value,
+                removed: baseline.removed,
+                schema_version,
+            },
+        ))
+    }
+
+    fn patch(
+        &mut self,
+        key: &str,
+        patch: &RawKeyedListPatch,
+        assets: &Assets,
+    ) -> Result<(PrefabOverridePath, PrefabOverridePath, u32, u32), MigrationError> {
+        let (source, target, from, to) = self.sparse_path(key)?;
+        let (new_shape, _) = decode_keyed_list_patch(&target, key, patch, self.new, assets)?;
+        if self.input.path_versions.get(source.component()) != Some(&to)
+            && self.old.get(source.component().as_str()).is_some()
+        {
+            let (old_shape, _) = decode_keyed_list_patch(&source, key, patch, self.old, assets)?;
+            // Whole-list transforms cannot be applied to sparse edits without their parent list.
+            let mut field = source.field().clone();
+            for step in self.registry.resolve(source.component(), from, to)? {
+                step.remap_sparse(source.component(), &mut field)?;
+            }
+            if old_shape != new_shape {
+                return Err(MigrationError::UnmappedField {
+                    type_id: source.component().clone(),
+                    path: source.field().clone(),
+                });
+            }
+        }
+        Ok((source, target, from, to))
     }
 
     fn replacement(
