@@ -689,7 +689,7 @@ impl RenderMemoryBudget {
     pub const DEFAULT_DESKTOP_SCALAR_ATLAS_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 
     /// Explicit high-retention desktop policy for reusing a full 4K MSAA working set.
-    /// The standard Desktop preset instead caps idle retention at 256 MiB.
+    /// The standard Desktop preset instead caps idle retention at 512 MiB.
     #[must_use]
     pub const fn desktop() -> Self {
         Self {

@@ -239,6 +239,7 @@ pub struct GpuFrameResources {
     // all unique history requests on top, even those first made during recording.
     submission_bytes: u64,
     active_byte_limit: Option<u64>,
+    idle_budget_bytes: u64,
     pressure: nara_core::MemoryPressureLevel,
     optional_history: HashSet<PersistentTextureKey>,
     planned_history: HistoryPlan,
@@ -279,6 +280,7 @@ impl GpuFrameResources {
             pending_persistent: HashMap::new(),
             submission_bytes: 0,
             active_byte_limit: None,
+            idle_budget_bytes: 0,
             pressure: Default::default(),
             optional_history: HashSet::new(),
             planned_history: HashMap::new(),
@@ -368,11 +370,16 @@ impl GpuFrameResources {
             nara_core::MemoryPressureLevel::Elevated => budget.for_surfaces(pixels) / 4,
             nara_core::MemoryPressureLevel::Critical => 0,
         };
-        let history_bytes = budget_bytes / 4;
+        self.idle_budget_bytes = budget_bytes;
+        self.sync_idle_budgets();
+    }
+
+    fn sync_idle_budgets(&self) {
+        let history_cap = self.idle_budget_bytes / 4;
+        self.persistent_textures.set_idle_budget_bytes(history_cap);
+        let history_used = self.persistent_textures.estimated_idle_bytes();
         self.textures
-            .set_idle_budget_bytes(budget_bytes - history_bytes);
-        self.persistent_textures
-            .set_idle_budget_bytes(history_bytes);
+            .set_idle_budget_bytes(self.idle_budget_bytes.saturating_sub(history_used));
     }
 
     #[cfg(test)]
@@ -478,6 +485,7 @@ impl GpuFrameResources {
         if submission.is_some() {
             self.textures.advance_frame();
             self.persistent_textures.advance_frame();
+            self.sync_idle_budgets();
         }
         self.planned_history.clear();
         self.skipped_history.clear();

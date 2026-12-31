@@ -1129,6 +1129,7 @@ impl OffscreenRunner {
         self.observe_device_loss();
         let mut validated = (|| {
             completion?;
+            frame.validate(&output)?;
             let primary = self
                 .primary
                 .map(|primary| {
@@ -1140,7 +1141,6 @@ impl OffscreenRunner {
                         .ok_or(OffscreenRunnerError::MissingImage(primary))
                 })
                 .transpose()?;
-            frame.validate(&output)?;
             Ok::<_, OffscreenRunnerError>(primary)
         })();
         if let Some(backing) = &mut self.window {
