@@ -320,7 +320,7 @@ impl PhysicsWorld3d {
             #[cfg(feature = "rapier")]
             WorldInner3d::Rapier(world) => world.posture_residuals.retain(|&e, _| keep(e)),
             #[cfg(feature = "baryx")]
-            WorldInner3d::Baryx(world) => world.posture_residuals.retain(|&e, _| keep(e)),
+            WorldInner3d::Baryx(world) => world.retain_posture_residuals(&mut keep),
         }
     }
 
@@ -331,9 +331,7 @@ impl PhysicsWorld3d {
                 world.posture_residuals.remove(&entity);
             }
             #[cfg(feature = "baryx")]
-            WorldInner3d::Baryx(world) => {
-                world.posture_residuals.remove(&entity);
-            }
+            WorldInner3d::Baryx(world) => world.remove_posture_residual(entity),
         }
     }
 
@@ -346,11 +344,7 @@ impl PhysicsWorld3d {
                 .copied()
                 .unwrap_or([0.0; 3]),
             #[cfg(feature = "baryx")]
-            WorldInner3d::Baryx(world) => world
-                .posture_residuals
-                .get(&entity)
-                .copied()
-                .unwrap_or([0.0; 3]),
+            WorldInner3d::Baryx(world) => world.posture_residual(entity),
         }
     }
 
@@ -361,9 +355,7 @@ impl PhysicsWorld3d {
                 world.posture_residuals.insert(entity, residual);
             }
             #[cfg(feature = "baryx")]
-            WorldInner3d::Baryx(world) => {
-                world.posture_residuals.insert(entity, residual);
-            }
+            WorldInner3d::Baryx(world) => world.set_posture_residual(entity, residual),
         }
     }
 
@@ -406,7 +398,7 @@ impl PhysicsWorld3d {
             #[cfg(feature = "rapier")]
             WorldInner3d::Rapier(world) => world.initialized,
             #[cfg(feature = "baryx")]
-            WorldInner3d::Baryx(world) => world.initialized,
+            WorldInner3d::Baryx(world) => world.is_initialized(),
         }
     }
 
@@ -415,7 +407,7 @@ impl PhysicsWorld3d {
             #[cfg(feature = "rapier")]
             WorldInner3d::Rapier(world) => world.reconcile_ecs,
             #[cfg(feature = "baryx")]
-            WorldInner3d::Baryx(world) => world.reconcile_ecs,
+            WorldInner3d::Baryx(world) => world.needs_reconcile_ecs(),
         }
     }
 
@@ -427,10 +419,7 @@ impl PhysicsWorld3d {
                 .get(&entity)
                 .map(|entry| entry.transform_written),
             #[cfg(feature = "baryx")]
-            WorldInner3d::Baryx(world) => world
-                .bodies
-                .get(&entity)
-                .map(|entry| entry.transform_written),
+            WorldInner3d::Baryx(world) => world.body_transform_written(entity),
         }
     }
 
@@ -442,10 +431,7 @@ impl PhysicsWorld3d {
                 .get(&entity)
                 .map(|entry| entry.velocity_written),
             #[cfg(feature = "baryx")]
-            WorldInner3d::Baryx(world) => world
-                .bodies
-                .get(&entity)
-                .map(|entry| entry.velocity_written),
+            WorldInner3d::Baryx(world) => world.body_velocity_written(entity),
         }
     }
 
@@ -457,10 +443,7 @@ impl PhysicsWorld3d {
                 .get(&entity)
                 .map(|entry| entry.sleeping_written),
             #[cfg(feature = "baryx")]
-            WorldInner3d::Baryx(world) => world
-                .bodies
-                .get(&entity)
-                .map(|entry| entry.sleeping_written),
+            WorldInner3d::Baryx(world) => world.body_sleeping_written(entity),
         }
     }
 
@@ -472,10 +455,7 @@ impl PhysicsWorld3d {
                 .get(&entity)
                 .map(|entry| world.native.bodies[entry.handle].is_dynamic()),
             #[cfg(feature = "baryx")]
-            WorldInner3d::Baryx(world) => world
-                .bodies
-                .get(&entity)
-                .map(|entry| entry.motion == nara_physics::RigidBodyMode::Dynamic),
+            WorldInner3d::Baryx(world) => world.body_is_dynamic(entity),
         }
     }
 
@@ -487,10 +467,7 @@ impl PhysicsWorld3d {
                 dirty.extend(world.errors.keys().copied());
             }
             #[cfg(feature = "baryx")]
-            WorldInner3d::Baryx(world) => {
-                dirty.extend(world.bodies.keys().copied());
-                dirty.extend(world.errors.keys().copied());
-            }
+            WorldInner3d::Baryx(world) => world.extend_registered_entities(dirty),
         }
     }
 
@@ -514,11 +491,7 @@ impl PhysicsWorld3d {
                 world.bodies.extend(original);
             }
             #[cfg(feature = "baryx")]
-            WorldInner3d::Baryx(world) => {
-                let original = std::mem::take(&mut world.bodies);
-                world.bodies.reserve(128);
-                world.bodies.extend(original);
-            }
+            WorldInner3d::Baryx(world) => world.rehash_bodies_for_test(),
         }
     }
 
@@ -528,7 +501,7 @@ impl PhysicsWorld3d {
             #[cfg(feature = "rapier")]
             WorldInner3d::Rapier(world) => world.bodies_synced_last_tick,
             #[cfg(feature = "baryx")]
-            WorldInner3d::Baryx(world) => world.bodies_synced_last_tick,
+            WorldInner3d::Baryx(world) => world.bodies_synced_last_tick(),
         }
     }
 
@@ -538,7 +511,7 @@ impl PhysicsWorld3d {
             #[cfg(feature = "rapier")]
             WorldInner3d::Rapier(world) => world.bodies_written_back_last_tick,
             #[cfg(feature = "baryx")]
-            WorldInner3d::Baryx(world) => world.bodies_written_back_last_tick,
+            WorldInner3d::Baryx(world) => world.bodies_written_back_last_tick(),
         }
     }
 
@@ -548,7 +521,7 @@ impl PhysicsWorld3d {
             #[cfg(feature = "rapier")]
             WorldInner3d::Rapier(world) => world.body_rows_scanned_last_tick,
             #[cfg(feature = "baryx")]
-            WorldInner3d::Baryx(world) => world.body_rows_scanned_last_tick,
+            WorldInner3d::Baryx(world) => world.body_rows_scanned_last_tick(),
         }
     }
 

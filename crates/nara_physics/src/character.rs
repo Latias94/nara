@@ -231,6 +231,54 @@ impl CharacterPush {
     }
 }
 
+/// Deferred dynamic-body push recorded during a character sweep and applied on the next step.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PendingCharacterPush<V> {
+    pub target_entity: Entity,
+    pub local_point: V,
+    pub direction: V,
+    pub velocity: V,
+    pub push: CharacterPush,
+}
+
+/// Encodes deferred character pushes (filtered to tracked targets and canonically sorted).
+pub fn encode_pending_pushes<V: Copy, const N: usize>(
+    pushes: &[PendingCharacterPush<V>],
+    out: &mut FixedBytes<'_>,
+    to_array: impl Fn(V) -> [f32; N],
+) {
+    let canon_vec = |v: V| to_array(v).map(crate::canon_f32_bits);
+    let mut tracked: Vec<_> = pushes
+        .iter()
+        .filter_map(|p| {
+            let ord = out.order(p.target_entity);
+            (ord != u64::MAX).then_some((
+                (
+                    ord,
+                    canon_vec(p.local_point),
+                    canon_vec(p.direction),
+                    canon_vec(p.velocity),
+                    p.push.push_dynamic_bodies,
+                    crate::canon_f32_bits(p.push.character_mass),
+                    p.push.max_push_mass.map(crate::canon_f32_bits),
+                    crate::canon_f32_bits(p.push.push_impulse_scale),
+                ),
+                ord,
+                p,
+            ))
+        })
+        .collect();
+    tracked.sort_unstable_by_key(|(key, ..)| *key);
+    out.len_prefix(tracked.len());
+    for (_, ord, pending) in tracked {
+        out.u64(ord);
+        out.floats(to_array(pending.local_point));
+        out.floats(to_array(pending.direction));
+        out.floats(to_array(pending.velocity));
+        pending.push.encode_settings(out);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -297,5 +345,46 @@ mod tests {
             assert_eq!(push.impulse(invalid, 1.0), 0.0);
             assert_eq!(push.impulse(1.0, invalid), 0.0);
         }
+    }
+
+    #[test]
+    fn pending_push_encoder_filters_untracked_and_is_order_invariant() {
+        let mut world = nara_ecs::World::new();
+        let a = world.spawn_empty().id();
+        let untracked = world.spawn_empty().id();
+        let ordinal = |e: Entity| (e == a).then_some(0);
+        let p1 = PendingCharacterPush {
+            target_entity: a,
+            local_point: [-0.0_f32, 1.0],
+            direction: [1.0, 0.0],
+            velocity: [2.0, 0.0],
+            push: CharacterPush::default(),
+        };
+        let p2 = PendingCharacterPush {
+            target_entity: a,
+            local_point: [0.0_f32, 2.0],
+            direction: [0.0, 1.0],
+            velocity: [0.0, 3.0],
+            push: CharacterPush::default(),
+        };
+        let p_ignored = PendingCharacterPush {
+            target_entity: untracked,
+            ..p1
+        };
+        let mut out_a = FixedBytes::new(&ordinal);
+        encode_pending_pushes(&[p2, p_ignored, p1], &mut out_a, |v| v);
+        let mut out_b = FixedBytes::new(&ordinal);
+        encode_pending_pushes(&[p1, p2], &mut out_b, |v| v);
+        assert_eq!(out_a.finish(), out_b.finish());
+        let (hz, zeta) = crate::spring_softness(0.5, 0.5, 100.0, 2.0, 1.0e-3);
+        assert!(hz > 0.01 && hz < 120.0);
+        assert!(zeta > 0.0 && zeta < 10.0);
+        let (tiny_hz, tiny_zeta) = crate::spring_softness(1000.0, 0.0, 1.0e-44, 0.0, 1.0e-3);
+        assert!(tiny_hz.is_finite() && tiny_zeta.is_finite() && tiny_zeta == 0.0);
+        assert_eq!(
+            crate::spring_softness(0.5, 0.5, 0.0, 0.0, 1.0e-3),
+            (0.01, 0.0)
+        );
+        assert_eq!(crate::canon_f32_bits(-0.0), crate::canon_f32_bits(0.0));
     }
 }

@@ -277,7 +277,7 @@ fn compound_rebuild_preserves_replicated_identity() {
     let p = app.world().resource::<PhysicsWorld3d>();
     let h = p.networked_host().unwrap();
     assert_eq!(h.body_id(key(0)), Some(id));
-    let shapes = &p.network_backend().unwrap().bodies[&e]
+    let shapes = &p.network_backend().unwrap().state.bodies[&e]
         .collider
         .as_ref()
         .unwrap()
@@ -381,7 +381,7 @@ fn ecs_retirement_auto_resumes_but_explicit_quarantine_waits_for_authorization()
         .network_backend()
         .unwrap();
     assert!(matches!(
-        b.bodies[&e].collider.as_ref().unwrap().spec,
+        b.state.bodies[&e].collider.as_ref().unwrap().spec,
         ColliderSpec::Primitive(Collider3d::Sphere { radius: 2. })
     ));
 }
@@ -540,7 +540,13 @@ fn reverse_spawn_matches_portable_bytes_and_simultaneous_quarantine_exits() {
         let ecs = app.world_mut().unwrap();
         let mut p = ecs.resource_mut::<PhysicsWorld3d>();
         assert_eq!(
-            p.network_backend().unwrap().areas.overlaps.pairs().count(),
+            p.network_backend()
+                .unwrap()
+                .state
+                .areas
+                .overlaps
+                .pairs()
+                .count(),
             3
         );
         let data = p.export_portable_networked().unwrap();
@@ -659,15 +665,19 @@ fn authored_wheel_support_round_trips_and_ground_quarantine_wakes_chassis() {
     let source = a.world().resource::<PhysicsWorld3d>();
     let data = source.export_portable_networked().unwrap();
     let mut p = b.world_mut().unwrap().resource_mut::<PhysicsWorld3d>();
-    p.network_backend_mut().unwrap().vehicle_supports.clear();
+    p.network_backend_mut()
+        .unwrap()
+        .state
+        .vehicle_supports
+        .clear();
     assert_ne!(
         source.networked_full_digest().unwrap(),
         p.networked_full_digest().unwrap()
     );
     p.import_portable_networked(&data).unwrap();
     let backend = p.network_backend_mut().unwrap();
-    assert_eq!(backend.vehicle_supports[&wheel].ground, Some(ids[1]));
-    let chassis = backend.bodies[&ids[0]].body_id;
+    assert_eq!(backend.state.vehicle_supports[&wheel].ground, Some(ids[1]));
+    let chassis = backend.state.bodies[&ids[0]].body_id;
     backend
         .storage
         .world_mut()
@@ -675,7 +685,7 @@ fn authored_wheel_support_round_trips_and_ground_quarantine_wakes_chassis() {
         .unwrap();
     p.quarantine_entity(ids[1], CompletedTick(2)).unwrap();
     assert_eq!(
-        p.network_backend().unwrap().network.pending_wakes,
+        p.network_backend().unwrap().state.pending_wakes,
         vec![ids[0]]
     );
     b.step_fixed(DT).unwrap();
@@ -685,7 +695,7 @@ fn authored_wheel_support_round_trips_and_ground_quarantine_wakes_chassis() {
         .network_backend()
         .unwrap();
     assert_eq!(backend.storage.world().is_body_awake(chassis), Some(true));
-    assert!(backend.network.pending_wakes.is_empty());
+    assert!(backend.state.pending_wakes.is_empty());
 }
 
 #[test]
@@ -752,8 +762,8 @@ fn cow_rescan_keeps_sleeping_body_and_mass_version() {
     let mut p = app.world_mut().unwrap().resource_mut::<PhysicsWorld3d>();
     let b = p.network_backend_mut().unwrap();
     let e = ids[0];
-    let id = b.bodies[&e].body_id;
-    let version = b.bodies[&e].mass_version;
+    let id = b.state.bodies[&e].body_id;
+    let version = b.state.bodies[&e].mass_version;
     b.storage.world_mut().set_body_sleeping(id, true).unwrap();
     let mut slot = None;
     p.capture_networked_into(&mut slot).unwrap();
@@ -765,7 +775,7 @@ fn cow_rescan_keeps_sleeping_body_and_mass_version() {
         .resource::<PhysicsWorld3d>()
         .network_backend()
         .unwrap();
-    assert_eq!(b.bodies[&e].mass_version, version);
+    assert_eq!(b.state.bodies[&e].mass_version, version);
     assert_eq!(b.storage.world().is_body_awake(id), Some(false));
 }
 

@@ -1350,6 +1350,20 @@ fn baryx_2d_two_sensors_survive_uniform_rebase_and_cross_instance_restore() {
             assert_eq!(contacts.len(), 1);
             assert!(contacts[0].is_sensor);
         }
+        let center = physics.body_pose(a).unwrap().translation;
+        for include_sensors in [false, true] {
+            let filter = PhysicsQueryFilter2d {
+                include_sensors,
+                exclude: Some(a),
+                ..Default::default()
+            };
+            let hits = physics.overlap_circle(center, 0.5, filter).unwrap();
+            if include_sensors {
+                assert_eq!(hits, [b]);
+            } else {
+                assert!(hits.is_empty());
+            }
+        }
         assert!(physics.contact_manifolds(a, b).is_empty());
     };
     app.step_fixed(STEP).unwrap();

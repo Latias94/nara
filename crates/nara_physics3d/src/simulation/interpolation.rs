@@ -142,7 +142,7 @@ pub(crate) fn restore_physics_transforms(world: &mut World) {
         #[cfg(feature = "rapier")]
         WorldInner3d::Rapier(w) => w.visual_bodies.is_empty(),
         #[cfg(feature = "baryx")]
-        WorldInner3d::Baryx(w) => w.visual_bodies.is_empty(),
+        WorldInner3d::Baryx(w) => !w.has_visual_bodies(),
     };
     if empty {
         return;
@@ -165,20 +165,9 @@ pub(crate) fn restore_physics_transforms(world: &mut World) {
                 }
             }
             #[cfg(feature = "baryx")]
-            WorldInner3d::Baryx(w) => {
-                for entity in w.visual_bodies.drain(..) {
-                    let Some(entry) = w.bodies.get_mut(&entity) else {
-                        continue;
-                    };
-                    restore_entry(
-                        world,
-                        entity,
-                        &mut entry.pose,
-                        &mut entry.transform_written,
-                        &mut w.written,
-                    );
-                }
-            }
+            WorldInner3d::Baryx(w) => w.restore_visual_bodies(|entity, pose, written, bodies| {
+                restore_entry(world, entity, pose, written, bodies)
+            }),
         },
     );
 }
@@ -248,23 +237,17 @@ pub(crate) fn interpolate_physics_transforms(
             }
         }
         #[cfg(feature = "baryx")]
-        WorldInner3d::Baryx(w) => {
-            w.visual_bodies.clear();
-            for &entity in &w.moving_bodies {
-                let Some(entry) = w.bodies.get_mut(&entity) else {
-                    continue;
-                };
-                interpolate_entry(
-                    entity,
-                    &mut entry.pose,
-                    &mut transforms,
-                    &settings,
-                    alpha,
-                    tick,
-                    &mut w.visual_bodies,
-                );
-            }
-        }
+        WorldInner3d::Baryx(w) => w.interpolate_moving_bodies(|entity, pose, visual| {
+            interpolate_entry(
+                entity,
+                pose,
+                &mut transforms,
+                &settings,
+                alpha,
+                tick,
+                visual,
+            )
+        }),
     }
 }
 
