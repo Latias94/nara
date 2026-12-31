@@ -232,3 +232,87 @@ fn stock_world_hud_draws_both_views_on_an_image_without_manual_binding() {
     }
     renderer.check_errors().unwrap();
 }
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn stock_world_hud_window_capture_preserves_physical_bar_at_double_dpi() {
+    let mut app = App::new();
+    app.add_plugins((AssetPlugin, InputPlugin, SpatialPlugin, UiPlugin))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let extent = Extent2d::new(320, 160).unwrap();
+    let mut resolution = WindowResolution::new(extent.width, extent.height);
+    resolution.scale_factor = 2.0;
+    let window = world
+        .spawn(Window {
+            resolution,
+            ..Default::default()
+        })
+        .id();
+    let mut views = ExtractedViews::default();
+    views.push(ExtractedView {
+        viewport: ViewportRect::from_extent(extent).unwrap(),
+        load: ViewLoadOp::Clear(Color::srgb(0.1, 0.17, 0.24)),
+        ..view(
+            nara_core::camera::rh::proj::directx::perspective_infinite_reverse(
+                std::f32::consts::FRAC_PI_2,
+                2.0,
+                0.1,
+            ),
+        )
+    });
+    world.insert_resource(views.clone());
+    world.spawn((
+        Transform::from_xyz(0.5, 0.0, -1.0),
+        WorldLabel::new("Sentinel"),
+        WorldBar {
+            value: 0.5,
+            offset: Vec3::NEG_Y * 0.3,
+            ..WorldBar::health()
+        },
+    ));
+    app.update_with_delta(Duration::ZERO).unwrap();
+    let [id] = app.world().non_send::<Ui>().surface_ids()[..] else {
+        panic!("expected stock HUD")
+    };
+    app.world_mut()
+        .unwrap()
+        .non_send_mut::<Ui>()
+        .document_mut(id)
+        .unwrap()
+        .set_language_profile(crate::UiLanguageProfile::new("ar"))
+        .unwrap();
+    let world = app.world();
+    let ui = world.non_send::<Ui>();
+    let window = world.get::<Window>(window).unwrap();
+    let image = RenderImagePacket::new(RenderImage2d::allocate_handle().unwrap(), extent).unwrap();
+    let packet = build_render_frame_packet_for_source(
+        RenderFrameSourceGeneration::try_acquire().unwrap(),
+        1,
+        Some(window.id),
+        [window],
+        &views,
+        None,
+        None,
+    )
+    .unwrap()
+    .unwrap()
+    .with_image_target(image)
+    .unwrap();
+    let gpu = ui_gpu();
+    let mut renderer = Renderer::new(gpu.clone());
+    ui.install_overlays(renderer.passes_mut()).unwrap();
+    renderer.passes_mut().prepare(world, &packet);
+    let (output, _) = renderer
+        .render_to_image(world, &RenderInput::capture(world, packet))
+        .unwrap();
+    let pixels = readback(&gpu, output.native_texture().unwrap(), extent);
+    if let Some(path) = std::env::var_os("NARA_CAPTURE_HUD_PNG") {
+        nara_render_host::write_rgba8_png(path, extent.width, extent.height, &pixels).unwrap();
+    }
+    let green = |x: usize| pixels[(104 * 320 + x) * 4 + 1];
+    assert!(green(162) < 80 && green(166) > 180 && green(198) > 180 && green(202) < 80);
+    assert_eq!(ui.document(id).unwrap().scale_factor(), 2.0);
+    assert!(ui.presentation(id).is_none());
+    renderer.check_errors().unwrap();
+}

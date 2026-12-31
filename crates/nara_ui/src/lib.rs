@@ -80,7 +80,7 @@ pub use document::{UiLanguageProfile, UiLocaleError, UiTextDirection};
 #[cfg(feature = "runtime")]
 pub use world_hud::{
     FloatingText, ProjectedWorldHud, ProjectedWorldHudItem, WorldBar, WorldHudContent,
-    WorldHudOverlayConfig, WorldHudOverlayMode, WorldLabel,
+    WorldHudOverlayConfig, WorldHudOverlayMode, WorldHudSyncSet, WorldLabel,
 };
 #[cfg(feature = "world-ui")]
 mod world_ui;
@@ -188,7 +188,7 @@ pub mod prelude {
         ProjectedWorldHudItem, Ui, UiActionEvent, UiBinding, UiDocument, UiDocumentAsset, UiId,
         UiMount, UiOverlay, UiOverlayError, UiOverlayStatus, UiPlugin, UiSafeAreaMode,
         UiSurfaceMode, UiValue, WorldBar, WorldHudContent, WorldHudOverlayConfig,
-        WorldHudOverlayMode, WorldLabel,
+        WorldHudOverlayMode, WorldHudSyncSet, WorldLabel,
         binding::{
             UiBindable, UiBindingAppExt, UiBindingResult, UiCommitError, UiEditPhase,
             UiLivePreviewMode, UiTransactionOutcome, cancel_all_live_edits,

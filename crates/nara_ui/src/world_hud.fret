@@ -18,10 +18,10 @@ extern readonly items: List<WorldHudRow>
 
 export component WorldHud() {
     stack(w: .fill, h: .fill, hit: .passthrough) {
-        stack(w: 100vw, h: 100vh, hit: .none) {
+        stack(w: 100vw, h: 100vh, hit: .none, direction: .ltr) {
             for item in items key item.id {
                 if (item.kind == "bar") {
-                    stack(hit: .none, anchor: .center,
+                    stack(hit: .none, anchor: .center, direction: .ltr,
                           offset_x: item.x * 1px - 50vw, offset_y: item.y * 1px - 50vh,
                           w: item.width * 1px, h: item.height * 1px, bg: item.background) {
                         frame(hit: .none, w: item.width * item.value * 1px,
@@ -32,10 +32,10 @@ export component WorldHud() {
                         offset_x: item.x * 1px - 50vw, offset_y: item.y * 1px - 50vh,
                         bg: #081320dc, radius: item.font_size * 1px,
                         pad_x: item.font_size * 0.55px, pad_y: item.font_size * 0.14px) {
-                        text(item.text, hit: .none, color: item.color, font_size: item.font_size * 1px)
+                        text(item.text, hit: .none, text_align: .center, color: item.color, font_size: item.font_size * 1px)
                     }
                 } else {
-                    text(item.text, hit: .none, anchor: .center,
+                    text(item.text, hit: .none, text_align: .center, anchor: .center,
                          offset_x: item.x * 1px - 50vw, offset_y: item.y * 1px - 50vh,
                          color: item.color, font_size: item.font_size * 1px)
                 }

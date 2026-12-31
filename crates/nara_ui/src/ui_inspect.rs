@@ -29,7 +29,9 @@ pub fn inspect_surface(ui: &Ui, id: UiId, max_nodes: usize) -> Option<UiInspectR
 pub fn inspect_all_surfaces(ui: &Ui, max_nodes: usize) -> UiInspectReport {
     let mut sweep = Sweep::report(max_nodes);
     for (&id, surface) in ui.surfaces.borrow().iter() {
-        sweep.visit(id, surface);
+        if !surface.is_internal_world_hud() {
+            sweep.visit(id, surface);
+        }
     }
     sweep.finish()
 }
@@ -41,7 +43,9 @@ pub fn observe_ui_summary(ui: &Ui) -> UiObserveSummary {
         ..Default::default()
     };
     for (&id, surface) in ui.surfaces.borrow().iter() {
-        sweep.visit(id, surface);
+        if !surface.is_internal_world_hud() {
+            sweep.visit(id, surface);
+        }
     }
     sweep.summary
 }

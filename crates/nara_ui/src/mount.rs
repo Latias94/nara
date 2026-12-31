@@ -26,6 +26,17 @@ impl UiBinding {
         }
     }
 
+    /// Bind only the specified camera's views and claim the whole surface target.
+    pub fn world_hud_for_camera(path: impl Into<String>, camera: Entity) -> Self {
+        Self {
+            prefix: path.into(),
+            fields: None,
+            install: Box::new(move |app, id, path, _| {
+                app.bind_world_hud_for_camera(id, path, camera).map(drop)
+            }),
+        }
+    }
+
     pub fn resource<R: Resource<Mutability = Mutable> + UiBindable>(
         prefix: impl Into<String>,
     ) -> Self {
@@ -133,10 +144,9 @@ impl UiMount {
             self.id,
             self.mode,
             &self.source,
-            self.bindings.iter().map(|b| match b.fields {
-                Some(fields) => (b.prefix.as_str(), fields()),
-                None => ("", vec![b.prefix.clone().into()]),
-            }),
+            self.bindings
+                .iter()
+                .map(|b| (b.prefix.as_str(), b.fields.map(|fields| fields()))),
         )?;
         for binding in self.bindings {
             (binding.install)(app, self.id, &binding.prefix, self.preview)?;

@@ -152,7 +152,8 @@ pub struct ProjectedWorldHud {
     generation: u64,
     items: Vec<ProjectedWorldHudItem>,
     target_rows: Mutex<TargetRows>,
-    ranges: HashMap<RenderViewId, std::ops::Range<usize>>,
+    ranges: HashMap<RenderViewId, ViewRange>,
+    next_view_key: u64,
     rows: Mutex<HashMap<RenderViewId, CachedRows>>,
     #[cfg(feature = "wgpu")]
     presented: Mutex<HashMap<RenderTarget, HudPresentation>>,
@@ -263,6 +264,25 @@ struct TargetRows {
 }
 
 #[derive(Debug)]
+struct ViewRange {
+    range: std::ops::Range<usize>,
+    // RenderViewId is opaque. Intern the full identity (including subview) while visible.
+    key: u64,
+}
+
+fn matching_views(
+    items: &[ProjectedWorldHudItem],
+    target: RenderTarget,
+    primary: Option<WindowId>,
+    camera: Option<Entity>,
+) -> impl Iterator<Item = &[ProjectedWorldHudItem]> {
+    items.chunk_by(|a, b| a.view == b.view).filter(move |run| {
+        resolve_target(run[0].target, primary) == target
+            && camera.is_none_or(|id| run[0].camera == id)
+    })
+}
+
+#[derive(Debug)]
 struct CachedRows {
     scale: f32,
     value: UiValue,
@@ -284,34 +304,42 @@ impl ProjectedWorldHud {
     pub fn items_for_view(&self, view: RenderViewId) -> &[ProjectedWorldHudItem] {
         self.ranges
             .get(&view)
-            .map_or(&[], |range| &self.items[range.clone()])
+            .map_or(&[], |view| &self.items[view.range.clone()])
     }
 
     fn publish(&mut self, next: &mut Vec<ProjectedWorldHudItem>) {
         self.generation += 1;
-        self.target_rows
+        let targets = self
+            .target_rows
             .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
-            .lists
-            .clear();
-        let cache = self
-            .rows
-            .get_mut()
-            .unwrap_or_else(|error| error.into_inner());
+            .unwrap_or_else(|e| e.into_inner());
+        // Compare ordered runs, including view additions, removals and retargeting.
+        let primary = targets.primary;
+        targets.lists.retain(|&(target, camera), _| {
+            matching_views(&self.items, target, primary, camera)
+                .eq(matching_views(next, target, primary, camera))
+        });
+        let cache = self.rows.get_mut().unwrap_or_else(|e| e.into_inner());
+        let mut start = 0;
         for run in next.chunk_by(|a, b| a.view == b.view) {
             let view = run[0].view;
-            if self
-                .ranges
-                .get(&view)
-                .is_none_or(|range| &self.items[range.clone()] != run)
-            {
+            let entry = self.ranges.entry(view).or_insert_with(|| {
+                self.next_view_key += 1;
+                ViewRange {
+                    range: 0..0,
+                    key: self.next_view_key,
+                }
+            });
+            if &self.items[entry.range.clone()] != run {
                 cache.remove(&view);
             }
+            entry.range = start..start + run.len();
+            start += run.len();
         }
-        self.ranges.clear();
-        for (index, item) in next.iter().enumerate() {
-            self.ranges.entry(item.view).or_insert(index..index).end = index + 1;
-        }
+        self.ranges.retain(|id, entry| {
+            next.get(entry.range.start)
+                .is_some_and(|item| item.view == *id)
+        });
         cache.retain(|view, _| self.ranges.contains_key(view));
         std::mem::swap(&mut self.items, next);
     }
@@ -334,7 +362,7 @@ impl ProjectedWorldHud {
         let rows = self
             .items_for_view(view)
             .iter()
-            .map(|item| item.row(Some(scale)))
+            .map(|item| item.row(RowSpace::View { scale }))
             .collect();
         let value = UiValue::List(rows);
         if matches!(&value, UiValue::List(rows) if !rows.is_empty()) {
@@ -369,20 +397,22 @@ impl ProjectedWorldHud {
         let target = resolve_target(target, primary);
         let mut cache = self.target_rows.lock().unwrap_or_else(|e| e.into_inner());
         if cache.primary != primary {
+            let old = resolve_target(RenderTarget::PrimaryWindow, cache.primary);
+            let new = resolve_target(RenderTarget::PrimaryWindow, primary);
+            cache
+                .lists
+                .retain(|&(target, _), _| target != old && target != new);
             cache.primary = primary;
-            cache.lists.clear();
         }
         if let Some(rows) = cache.lists.get(&(target, camera)) {
             return rows.clone();
         }
-        let rows: Arc<[_]> = self
-            .items
-            .iter()
-            .filter(|item| {
-                resolve_target(item.target, primary) == target
-                    && camera.is_none_or(|id| item.camera == id)
+        let rows: Arc<[_]> = matching_views(&self.items, target, primary, camera)
+            .flat_map(|run| {
+                let key = self.ranges[&run[0].view].key;
+                run.iter()
+                    .map(move |item| item.row(RowSpace::Target { key }))
             })
-            .map(|item| item.row(None))
             .collect();
         if !rows.is_empty() {
             cache
@@ -393,13 +423,21 @@ impl ProjectedWorldHud {
     }
 }
 
+enum RowSpace {
+    View { scale: f32 },
+    Target { key: u64 },
+}
+
 impl ProjectedWorldHudItem {
-    fn row(&self, custom_scale: Option<f32>) -> UiValue {
-        let scale = custom_scale.unwrap_or(self.pixels_per_point);
+    fn row(&self, space: RowSpace) -> UiValue {
+        let scale = match space {
+            RowSpace::View { scale } => scale,
+            RowSpace::Target { .. } => self.pixels_per_point,
+        };
         let pixels = |value: f32| UiValue::F64(f64::from(value) / f64::from(scale));
-        let position = |point: f32| match custom_scale {
-            Some(_) => pixels(point * self.pixels_per_point),
-            None => UiValue::F64(f64::from(point)),
+        let position = |point: f32| match space {
+            RowSpace::View { .. } => pixels(point * self.pixels_per_point),
+            RowSpace::Target { .. } => UiValue::F64(f64::from(point)),
         };
         let tint = |color: Color| {
             UiValue::Color(fret_render::Color::from_linear(
@@ -451,11 +489,11 @@ impl ProjectedWorldHudItem {
         UiValue::List(
             [
                 UiValue::Str(
-                    if custom_scale.is_some() {
-                        format!("{}-{kind}", self.entity.to_bits())
-                    } else {
-                        // The same entity can appear in multiple views of one keyed list.
-                        format!("{:?}-{}-{kind}", self.view, self.entity.to_bits())
+                    match space {
+                        RowSpace::Target { key } => {
+                            format!("{key:x}-{:x}-{kind}", self.entity.to_bits())
+                        }
+                        RowSpace::View { .. } => format!("{}-{kind}", self.entity.to_bits()),
                     }
                     .into(),
                 ),
@@ -498,6 +536,22 @@ impl Default for WorldHudOverlayConfig {
     }
 }
 
+// Changes on another target can advance the generation without changing this list.
+// Fret reports an equal write as unchanged, which is not a projection rejection.
+pub(crate) fn set_rows(
+    store: &mut fret_data::DataStore,
+    path: fret_core::PathId,
+    rows: UiValue,
+) -> bool {
+    let current = store.get(path);
+    if let (Some(UiValue::List(old)), UiValue::List(new)) = (current, &rows)
+        && Arc::ptr_eq(old, new)
+    {
+        return true;
+    }
+    current == Some(&rows) || store.set(path, rows)
+}
+
 #[derive(Resource, Default)]
 pub(crate) struct StockWorldHudOverlays {
     mounted: HashMap<RenderTarget, UiId>,
@@ -506,11 +560,6 @@ pub(crate) struct StockWorldHudOverlays {
 }
 
 impl StockWorldHudOverlays {
-    #[cfg(feature = "debug-hud")]
-    pub(crate) fn contains(&self, id: UiId) -> bool {
-        self.mounted.values().any(|&mounted| mounted == id)
-    }
-
     pub(crate) fn is_empty(&self) -> bool {
         self.mounted.is_empty()
     }
@@ -550,7 +599,7 @@ impl StockWorldHudOverlays {
                     RenderTarget::Image(image) => UiSurfaceMode::Offscreen(image),
                     _ => UiSurfaceMode::ScreenOverlay { target },
                 };
-                let id = ui.mount(self.document()?, mode);
+                let id = ui.mount_world_hud(self.document()?, mode);
                 ui.set_safe_area_mode(id, UiSafeAreaMode::IgnoreInsets);
                 ui.set_data_source(id, crate::UiDataSource::default().with_path("items"));
                 self.mounted.insert(target, id);
@@ -562,7 +611,7 @@ impl StockWorldHudOverlays {
             if changed && let Some(mut document) = ui.document_mut(id) {
                 let store = document.data_mut();
                 let items = store.path("items");
-                if !store.set(items, hud.overlay_rows_for_target(target, primary)) {
+                if !set_rows(store, items, hud.overlay_rows_for_target(target, primary)) {
                     tracing::warn!(?target, "Built-in world HUD rejected projected rows");
                 }
             }
@@ -572,10 +621,22 @@ impl StockWorldHudOverlays {
     }
 }
 
+/// Synchronizes world-marker surfaces after projection and before [UiBindingSet].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, nara_ecs::SystemSet)]
+pub struct WorldHudSyncSet;
+
 pub(crate) fn install(app: &mut App) -> Result<&mut App, PluginError> {
     app.init_resource::<ProjectedWorldHud>()?
         .init_resource::<WorldHudOverlayConfig>()?
         .init_resource::<StockWorldHudOverlays>()?
+        .configure_sets(
+            CoreStage::Extract,
+            WorldHudSyncSet.after(queue_world_hud).before(UiBindingSet),
+        )?
+        .configure_sets(
+            FrameCleanup,
+            WorldHudSyncSet.after(queue_world_hud).before(UiBindingSet),
+        )?
         .add_systems(
             CoreStage::PostUpdate,
             advance_floating_text.in_set(SpatialConsumerSet::FloatingText),
@@ -585,24 +646,18 @@ pub(crate) fn install(app: &mut App) -> Result<&mut App, PluginError> {
             queue_world_hud
                 .in_set(crate::UiExtractSet::SyncOverlays)
                 .in_set(SpatialExtractSet::PublishViews)
-                .after(RenderExtractSet::Views)
-                .before(UiBindingSet),
+                .after(RenderExtractSet::Views),
         )?
         .add_systems(
             CoreStage::Extract,
-            project_world_hud
-                .after(queue_world_hud)
-                .in_set(UiBindingSet),
+            project_world_hud.in_set(WorldHudSyncSet),
         )?
         .add_systems(
             FrameCleanup,
             (
-                queue_world_hud
-                    .before(UiBindingSet)
-                    .run_if(binding::is_exact_step),
+                queue_world_hud.run_if(binding::is_exact_step),
                 project_world_hud
-                    .after(queue_world_hud)
-                    .in_set(UiBindingSet)
+                    .in_set(WorldHudSyncSet)
                     .run_if(binding::needs_cleanup_projection),
             )
                 .in_set(FrameCleanupSet::Prepare),

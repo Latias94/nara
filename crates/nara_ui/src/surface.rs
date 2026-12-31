@@ -330,7 +330,23 @@ impl Ui {
         )
     }
 
-    pub(crate) fn mount_at(&mut self, id: UiId, mut document: UiDocument, mode: UiSurfaceMode) {
+    pub(crate) fn mount_at(&mut self, id: UiId, document: UiDocument, mode: UiSurfaceMode) {
+        self.mount_surface(id, document, mode, SurfaceRole::Game);
+    }
+
+    pub(crate) fn mount_world_hud(&mut self, document: UiDocument, mode: UiSurfaceMode) -> UiId {
+        let id = UiId::allocate();
+        self.mount_surface(id, document, mode, SurfaceRole::WorldHud);
+        id
+    }
+
+    fn mount_surface(
+        &mut self,
+        id: UiId,
+        mut document: UiDocument,
+        mode: UiSurfaceMode,
+        role: SurfaceRole,
+    ) {
         for font in &self.fallback_fonts {
             document.register_font_face(font);
         }
@@ -344,6 +360,7 @@ impl Ui {
         self.surfaces.borrow_mut().insert(
             id,
             Surface {
+                role,
                 document,
                 mode,
                 source_contract: Default::default(),
@@ -672,7 +689,21 @@ impl ScreenReceipt {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SurfaceRole {
+    Game,
+    WorldHud,
+}
+
+impl Surface {
+    /// Decorative markers have no interaction, diagnostic, or accessibility tree.
+    pub(crate) fn is_internal_world_hud(&self) -> bool {
+        self.role == SurfaceRole::WorldHud
+    }
+}
+
 pub(crate) struct Surface {
+    role: SurfaceRole,
     pub(crate) document: UiDocument,
     pub(crate) mode: UiSurfaceMode,
     pub(crate) source_contract: crate::UiDataSource,

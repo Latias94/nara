@@ -748,6 +748,8 @@ mod overlays {
     use nara_window::{PrimaryWindowId, Window, WindowResolution};
     use std::sync::Arc;
 
+    mod lifecycle;
+
     fn document() -> UiDocument {
         UiDocument::from_fretb(include_bytes!("../../src/world_hud.fretb"), "WorldHud").unwrap()
     }
@@ -874,7 +876,7 @@ mod overlays {
     }
 
     #[test]
-    fn stock_bar_is_centered_in_the_logical_viewport() {
+    fn stock_markers_keep_screen_coordinates_and_center_text_in_rtl() {
         use nara_ui::core::layout::ViewportMetrics;
         let mut app = app_with_view(mapping_2d());
         let world = app.world_mut().unwrap();
@@ -884,20 +886,60 @@ mod overlays {
             resolution,
             ..Default::default()
         });
-        world.spawn((GlobalTransform::IDENTITY, WorldBar::health()));
+        world.spawn((
+            GlobalTransform::IDENTITY,
+            WorldBar {
+                value: 0.25,
+                ..WorldBar::health()
+            },
+            WorldLabel::new("HHH\nH"),
+            FloatingText::new("888\n8"),
+        ));
         app.update_with_delta(Duration::ZERO).unwrap();
         let id = ids(&app)[0];
         let mut ui = app.world_mut().unwrap().non_send_mut::<Ui>();
         let mut doc = ui.document_mut(id).unwrap();
+        doc.set_language_profile(nara_ui::UiLanguageProfile::new("ar"))
+            .unwrap();
+        assert_eq!(
+            doc.language_profile().unwrap().resolved_direction(),
+            nara_ui::UiTextDirection::Rtl
+        );
         doc.prepare(ViewportMetrics::new([320., 200.]), 2., 0.)
             .unwrap();
         let tree = doc.tree();
         let mut nodes = vec![doc.root()];
         let mut bounds = Vec::new();
+        let mut texts = 0;
         while let Some(node) = nodes.pop() {
             nodes.extend_from_slice(tree.children(node));
             bounds.extend(tree.bounds(node));
+            if tree
+                .text_content(node)
+                .is_some_and(|text| text.as_str().contains('\n'))
+            {
+                let rect = tree.bounds(node).unwrap();
+                assert!((rect.x + rect.width / 2. - 55.).abs() < 0.51, "{rect:?}");
+                texts += 1;
+            }
         }
+        assert_eq!(texts, 2);
+        // In each marker the lone glyph must align with the middle glyph above it.
+        let glyphs = doc.draw_list().glyphs();
+        assert_eq!(glyphs.len(), 8, "{glyphs:?}");
+        for marker in glyphs.as_chunks::<4>().0 {
+            assert!(
+                marker[3].y > marker[1].y && (marker[3].x - marker[1].x).abs() < 0.51,
+                "{marker:?}"
+            );
+        }
+        // The quarter fill starts on the left, regardless of the locale.
+        assert!(
+            bounds
+                .iter()
+                .any(|r| (r.x - 37.).abs() < 0.51 && r.width == 9. && r.height == 3.),
+            "{bounds:?}"
+        );
         assert!(
             bounds.iter().any(|r| (r.x - 37.).abs() < 0.51
                 && (r.y - 33.5).abs() < 0.51
@@ -1029,9 +1071,16 @@ mod overlays {
                 id
             };
             assert!(app.bind_world_hud(id, "items").is_err());
-            let filtered = UiMount::screen(document()).mount(&mut app).unwrap();
-            app.bind_world_hud_for_camera(filtered, "items", camera)
-                .unwrap();
+            let filtered = if declarative {
+                UiMount::screen(document())
+                    .with_binding(UiBinding::world_hud_for_camera("items", camera))
+                    .mount(&mut app)
+                    .unwrap()
+            } else {
+                let id = UiMount::screen(document()).mount(&mut app).unwrap();
+                app.bind_world_hud_for_camera(id, "items", camera).unwrap();
+                id
+            };
             let strict = || ScheduleBuildSettings {
                 ambiguity_detection: LogLevel::Error,
                 ..Default::default()
