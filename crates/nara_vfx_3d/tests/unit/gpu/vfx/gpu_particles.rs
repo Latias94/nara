@@ -1872,7 +1872,11 @@ fn trail_probe(
     max_segments: u32,
 ) -> impl Fn(&[Particle]) -> Vec<[u32; 4]> + '_ {
     let device = gpu.device();
-    let mut state = DeviceParticles::new(device, None);
+    let mut state = DeviceParticles::new(
+        device,
+        None,
+        RenderMemoryBudget::default().resolved_vfx_gpu_budget_bytes(),
+    );
     let size = TrailSize::checked(
         crate::GpuParticleTrail3d {
             max_trails: slots,
@@ -2591,6 +2595,75 @@ fn first_event_queue_aborts_but_published_shared_stream_survives() {
 }
 
 #[test]
+fn live_particle_budget_trims_hidden_pools_before_visible_allocations() {
+    use nara_render_core::gpu::RenderBudgetPreset::*;
+    let mut world = World::new();
+    let mut particles = GpuParticles::default();
+    let mut hidden: Vec<_> = (0..9)
+        .map(|age| {
+            let entity = world.spawn_empty().id();
+            HiddenPool {
+                entity,
+                stream: entity,
+                age,
+                bytes: 4 << 20,
+                events: 0,
+            }
+        })
+        .collect();
+    for (preset, total, slots) in [
+        (Desktop, 256, 8),
+        (BalancedUma, 96, 4),
+        (CompactTbdr, 32, 1),
+    ] {
+        world.insert_resource(RenderMemoryBudget::for_preset(preset));
+        particles.extract(&world, &[]);
+        assert_eq!(particles.gpu_limit, total << 20);
+        let mut streams = Default::default();
+        retain_hidden(
+            &mut hidden,
+            &mut streams,
+            &RenderMemoryBudget::effective(&world),
+            36 << 20,
+            |_| {},
+        );
+        assert_eq!(streams.len(), slots);
+        hidden.retain(|pool| streams.contains(&pool.stream));
+    }
+    let mut budget = RenderMemoryBudget::effective(&world);
+    budget.vfx_hidden_pool_budget_bytes = Some(8 << 20);
+    budget.vfx_gpu_budget_bytes = Some(4 << 20);
+    world.insert_resource(budget);
+    particles.extract(&world, &[]);
+    assert_eq!(particles.gpu_limit, 4 << 20);
+    // One hidden pool fits in isolation, but visible allocations occupy half the cap.
+    let mut evicted = Vec::new();
+    retain_hidden(
+        &mut hidden,
+        &mut Default::default(),
+        &budget,
+        6 << 20,
+        |id| evicted.push(id),
+    );
+    assert_eq!(evicted, [hidden[0].entity]);
+    budget.vfx_gpu_budget_bytes = Some(3 << 20);
+    retain_hidden(&mut hidden, &mut Default::default(), &budget, 0, |id| {
+        evicted.push(id)
+    });
+    assert_eq!(evicted.len(), 2);
+    budget.vfx_gpu_budget_bytes = Some(32 << 20);
+    budget.vfx_hidden_pool_budget_bytes = Some(0);
+    retain_hidden(
+        &mut hidden,
+        &mut Default::default(),
+        &budget,
+        4 << 20,
+        |id| evicted.push(id),
+    );
+    assert_eq!(evicted.len(), 3);
+}
+
+#[test]
 fn hidden_eviction_is_order_independent_and_charges_a_family_once() {
     let mut world = World::new();
     let mut ids = std::array::from_fn::<_, 4, _>(|_| world.spawn_empty().id());
@@ -2605,7 +2678,13 @@ fn hidden_eviction_is_order_independent_and_charges_a_family_once() {
             events: 2 << 20,
         });
         let mut evicted = Vec::new();
-        retain_hidden(&mut hidden, &mut Default::default(), |id| evicted.push(id));
+        retain_hidden(
+            &mut hidden,
+            &mut Default::default(),
+            &RenderMemoryBudget::default(),
+            0,
+            |id| evicted.push(id),
+        );
         assert_eq!(evicted, [c, old]);
     }
 }
@@ -2632,14 +2711,13 @@ fn additive_pipeline_runs_survive_camera_distance_reversal() {
     }
 }
 
-fn budgeted_renderer(gpu: &GpuContext, limit: u64) -> Renderer {
-    let mut device = DeviceParticles::new(gpu.device(), None);
-    device.budget.set_limit(limit);
-    let mut pass = nara_render_3d::Gpu3dPass::default();
-    pass.register_feature(GpuParticles {
-        gpu: Some(device),
-        ..Default::default()
+fn budgeted_renderer(gpu: &GpuContext, world: &mut World, limit: u64) -> Renderer {
+    world.insert_resource(RenderMemoryBudget {
+        vfx_gpu_budget_bytes: Some(limit),
+        ..RenderMemoryBudget::effective(world)
     });
+    let mut pass = nara_render_3d::Gpu3dPass::default();
+    pass.register_feature(GpuParticles::default());
     let mut renderer = Renderer::new(gpu.clone());
     renderer
         .passes_mut()
@@ -2652,8 +2730,8 @@ fn budgeted_renderer(gpu: &GpuContext, limit: u64) -> Renderer {
 #[ignore = "requires a native Vulkan adapter"]
 fn gpu_particles_peak_sdf_resize_binds_neutral_then_retries_on_release() {
     let gpu = vulkan_without_bc();
-    let mut renderer = budgeted_renderer(&gpu, 600_000);
     let mut scene = BounceScene::new(MsaaSamples::Off, Vec3::ZERO);
+    let mut renderer = budgeted_renderer(&gpu, scene.app.world_mut().unwrap(), 600_000);
     let w = scene.app.world_mut().unwrap();
     w.despawn(scene.through);
     w.get_mut::<GpuParticleEmitter3d>(scene.bounce)
@@ -2721,8 +2799,12 @@ fn gpu_particles_peak_sdf_resize_binds_neutral_then_retries_on_release() {
 #[ignore = "requires a native Vulkan adapter"]
 fn gpu_particles_shrinking_pool_recovers_on_the_next_admission() {
     let gpu = vulkan_without_bc();
-    let mut renderer = budgeted_renderer(&gpu, EmitterGpu::storage_bytes(16384).unwrap() + 65536);
     let mut scene = BounceScene::new(MsaaSamples::Off, Vec3::ZERO);
+    let mut renderer = budgeted_renderer(
+        &gpu,
+        scene.app.world_mut().unwrap(),
+        EmitterGpu::storage_bytes(16384).unwrap() + 65536,
+    );
     let w = scene.app.world_mut().unwrap();
     w.despawn(scene.wall);
     w.despawn(scene.through);
@@ -2746,5 +2828,362 @@ fn gpu_particles_shrinking_pool_recovers_on_the_next_admission() {
         assert_eq!(red_particle_at(&gpu, &out, scene.images[0], 16), index != 1);
         drop(out);
         renderer.poll_gpu().unwrap();
+    }
+}
+
+mod gpu_particles_budget {
+    use super::*;
+    use nara_render_3d::ViewBlackboard;
+    use std::sync::Mutex;
+
+    #[derive(Clone, Default)]
+    struct Probe(Arc<Mutex<GpuParticles>>);
+
+    impl RenderFeature3d for Probe {
+        fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
+            self.0.lock().unwrap().descriptor()
+        }
+        fn inspect_demand(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+            self.0.lock().unwrap().inspect_demand(world, frames);
+        }
+        fn extract_inspected(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+            self.0.lock().unwrap().extract_inspected(world, frames);
+        }
+        fn is_active_for_view(&self, view: &ExtractedView) -> bool {
+            self.0.lock().unwrap().is_active_for_view(view)
+        }
+        fn prepare(
+            &mut self,
+            context: &mut RenderFeature3dPrepare<'_, '_>,
+            board: &mut ViewBlackboard<'_, '_>,
+        ) -> Result<(), WgpuRenderError> {
+            self.0.lock().unwrap().prepare(context, board)
+        }
+        fn draw(
+            &mut self,
+            pass: &mut wgpu::RenderPass<'_>,
+            board: &mut ViewBlackboard<'_, '_>,
+        ) -> Result<(), WgpuRenderError> {
+            self.0.lock().unwrap().draw(pass, board)
+        }
+        fn finish_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
+            self.0.lock().unwrap().finish_target(frame, submitted);
+        }
+        fn finish_frame_extraction(&mut self, submitted: bool) {
+            self.0.lock().unwrap().finish_frame_extraction(submitted);
+        }
+        fn clear_caches(&mut self) {
+            self.0.lock().unwrap().clear_caches();
+        }
+    }
+
+    struct Harness {
+        gpu: GpuContext,
+        renderer: Renderer,
+        probe: Probe,
+        frame: u64,
+    }
+    impl Harness {
+        fn new() -> Self {
+            let gpu = vulkan_without_bc();
+            let probe = Probe::default();
+            let mut pass = nara_render_3d::Gpu3dPass::default();
+            pass.register_feature(probe.clone());
+            let mut renderer = Renderer::new(gpu.clone());
+            renderer
+                .passes_mut()
+                .register_view_pass(nara_render_core::ViewPipelineId::RENDER_3D, pass)
+                .unwrap();
+            Self {
+                gpu,
+                renderer,
+                probe,
+                frame: 0,
+            }
+        }
+        fn draw(&mut self, scene: &mut BounceScene, limit: u64) -> usize {
+            scene
+                .app
+                .world_mut()
+                .unwrap()
+                .insert_resource(RenderMemoryBudget {
+                    vfx_gpu_budget_bytes: Some(limit),
+                    vfx_hidden_pool_budget_bytes: Some(4 << 20),
+                    ..RenderMemoryBudget::desktop()
+                });
+            let frame = scene.frame(self.frame, false);
+            self.frame += 1;
+            self.renderer
+                .render_frame(scene.app.world(), &frame, &[])
+                .unwrap();
+            self.probe.0.lock().unwrap().draws.len()
+        }
+        fn drain(&mut self) {
+            self.gpu
+                .device()
+                .poll(wgpu::PollType::wait_indefinitely())
+                .unwrap();
+            self.renderer.poll_gpu().unwrap();
+        }
+        fn inspect<T>(&self, read: impl FnOnce(&DeviceParticles) -> T) -> T {
+            read(self.probe.0.lock().unwrap().gpu.as_ref().unwrap())
+        }
+    }
+
+    fn single() -> BounceScene {
+        let mut scene = BounceScene::new(MsaaSamples::Off, Vec3::ZERO);
+        let world = scene.app.world_mut().unwrap();
+        world.despawn(scene.wall);
+        world.despawn(scene.through);
+        world
+            .get_mut::<GpuParticleEmitter3d>(scene.bounce)
+            .unwrap()
+            .collision_camera = None;
+        scene
+    }
+
+    #[test]
+    #[ignore = "requires a native Vulkan adapter"]
+    fn persistent_pool_retires_at_zero_and_rebuilds() {
+        let mut harness = Harness::new();
+        let mut scene = single();
+        let desktop = RenderMemoryBudget::desktop().resolved_vfx_gpu_budget_bytes();
+        scene
+            .app
+            .world_mut()
+            .unwrap()
+            .entity_mut(scene.bounce)
+            .insert(crate::GpuParticleTrail3d {
+                max_trails: 64,
+                samples_per_trail: 4,
+                ..Default::default()
+            });
+        assert_eq!(harness.draw(&mut scene, desktop), 2);
+        harness.inspect(|gpu| assert!(gpu.emitters[&scene.bounce].trail.is_some()));
+        assert_eq!(harness.draw(&mut scene, 0), 0);
+        harness.drain();
+        harness.inspect(|gpu| {
+            assert!(gpu.emitters.is_empty() && gpu.events.is_empty() && gpu.fields.is_none());
+            assert_eq!(gpu.budget.used(), 0);
+        });
+        assert_eq!(harness.draw(&mut scene, desktop), 2);
+    }
+
+    #[test]
+    #[ignore = "requires a native Vulkan adapter"]
+    fn cold_zero_and_tiny_limits_skip_fields_then_recover() {
+        for limit in [0, 1, interactions::FieldsGpu::MIN_BYTES - 1] {
+            let mut harness = Harness::new();
+            let mut scene = single();
+            assert_eq!(harness.draw(&mut scene, limit), 0);
+            harness.inspect(|gpu| {
+                assert!(gpu.fields.is_none());
+                assert_eq!(gpu.budget.used(), 0);
+            });
+            assert_eq!(harness.draw(&mut scene, 4 << 20), 1);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native Vulkan adapter"]
+    fn same_epoch_switch_keeps_outstanding_world_charges() {
+        let mut harness = Harness::new();
+        let mut a = single();
+        let mut b = single();
+        let limit = 4 << 20;
+        assert_eq!(harness.draw(&mut a, limit), 1);
+        // Pin the same reservation a queue ticket holds so this stays deterministic
+        // even on drivers which complete the previous frame during the next submit.
+        let ticket = harness.inspect(|gpu| gpu.budget.reserve(gpu.available()).unwrap());
+        let cap = ticket.bytes();
+        assert_eq!(harness.draw(&mut b, cap), 0);
+        harness.drain();
+        harness.inspect(|gpu| assert_eq!(gpu.budget.used(), cap));
+        drop(ticket);
+        harness.inspect(|gpu| assert_eq!(gpu.budget.used(), 0));
+        assert_eq!(harness.draw(&mut b, cap), 1);
+    }
+
+    #[test]
+    #[ignore = "requires a native Vulkan adapter"]
+    fn visible_admission_evicts_the_hidden_pool_immediately() {
+        let mut harness = Harness::new();
+        let mut scene = BounceScene::new(MsaaSamples::Off, Vec3::ZERO);
+        let world = scene.app.world_mut().unwrap();
+        let mut first = world.get_mut::<GpuParticleEmitter3d>(scene.bounce).unwrap();
+        first.max_particles = 26_000;
+        first.collision_camera = None;
+        world
+            .entity_mut(scene.through)
+            .insert(RenderLayers::layer(3));
+        assert_eq!(harness.draw(&mut scene, 4 << 20), 1);
+        harness.drain();
+        harness.inspect(|gpu| assert!(gpu.budget.used() > 2 << 20));
+        let world = scene.app.world_mut().unwrap();
+        world
+            .entity_mut(scene.bounce)
+            .insert(RenderLayers::layer(3));
+        world.entity_mut(scene.through).remove::<RenderLayers>();
+        assert_eq!(harness.draw(&mut scene, 4 << 20), 1);
+        harness.inspect(|gpu| {
+            assert!(!gpu.emitters.contains_key(&scene.bounce));
+            assert!(!gpu.events.contains_key(&scene.bounce));
+            assert!(gpu.emitters.contains_key(&scene.through));
+            assert!(gpu.budget.used() <= 4 << 20);
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a native Vulkan adapter"]
+    fn orphaned_events_do_not_evict_a_hidden_sibling() {
+        let mut harness = Harness::new();
+        let mut scene = BounceScene::new(MsaaSamples::Off, Vec3::ZERO);
+        let world = scene.app.world_mut().unwrap();
+        world
+            .get_mut::<GpuParticleEmitter3d>(scene.bounce)
+            .unwrap()
+            .collision_camera = None;
+        world
+            .entity_mut(scene.bounce)
+            .insert(crate::ParticleInteractions3d {
+                sub_emitters: vec![crate::SubEmitterRule3d {
+                    trigger: crate::SubEmitterTrigger3d::OnDeath,
+                    emitter: 0,
+                    spawn_count: 1,
+                    cooldown: 0.,
+                }],
+                ..Default::default()
+            });
+        assert_eq!(harness.draw(&mut scene, 8 << 20), 2);
+        harness.drain();
+        let cap = harness.inspect(|gpu| {
+            assert_eq!(gpu.events[&scene.bounce].capacity, 4096);
+            interactions::FieldsGpu::MIN_BYTES
+                + gpu.emitters[&scene.through].resident_bytes().unwrap()
+                + EventQueue::bytes(0)
+        });
+        let world = scene.app.world_mut().unwrap();
+        world.despawn(scene.bounce);
+        world
+            .entity_mut(scene.through)
+            .insert(RenderLayers::layer(3));
+        harness.draw(&mut scene, cap);
+        harness.inspect(|gpu| {
+            assert!(gpu.emitters.contains_key(&scene.through));
+            assert!(!gpu.events.contains_key(&scene.bounce));
+            assert_eq!(gpu.budget.used(), cap);
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a native Vulkan adapter"]
+    fn collision_history_respects_one_mib_at_1080p() {
+        let mut harness = Harness::new();
+        let mut scene = BounceScene::new(MsaaSamples::Off, Vec3::ZERO);
+        let world = scene.app.world_mut().unwrap();
+        world.despawn(scene.through);
+        world
+            .get_mut::<GpuParticleEmitter3d>(scene.bounce)
+            .unwrap()
+            .max_particles = 32;
+        let extent = Extent2d::new(1920, 1080).unwrap();
+        scene.images[0] = RenderImagePacket::new(scene.images[0].image(), extent).unwrap();
+        let mut views = ExtractedViews::default();
+        for mut view in scene.views.as_slice().iter().copied() {
+            if view.target == RenderTarget::Image(scene.images[0].image()) {
+                view.viewport = ViewportRect::from_extent(extent).unwrap();
+            }
+            views.push(view);
+        }
+        scene.views = views;
+        assert_eq!(harness.draw(&mut scene, 1 << 20), 1);
+        harness.inspect(|gpu| {
+            assert_eq!(gpu.collision.resident_bytes(), 0);
+            assert!(gpu.budget.used() <= 1 << 20);
+        });
+        assert_eq!(harness.draw(&mut scene, 16 << 20), 1);
+        harness.inspect(|gpu| {
+            assert_eq!(gpu.collision.resident_bytes(), 1920 * 1080 * 4);
+            assert!(gpu.budget.used() >= 1920 * 1080 * 4);
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a native Vulkan adapter"]
+    fn compact_mesh_copy_respects_one_mib_and_retries() {
+        let mut harness = Harness::new();
+        let mut scene = single();
+        let world = scene.app.world_mut().unwrap();
+        let mut emitter = world.get_mut::<GpuParticleEmitter3d>(scene.bounce).unwrap();
+        emitter.max_particles = 32;
+        emitter.renderer = GpuParticleRenderer3d::Mesh;
+        let mesh = MeshAsset::from_streams(
+            vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+            Indices::U32([0, 1, 2].repeat(100_001)),
+            MeshAttributes::default(),
+            MeshTopology::TriangleList,
+            vec![nara_asset::model::SubMeshRange {
+                first_index: 3,
+                index_count: 300_000,
+            }],
+        )
+        .unwrap();
+        world
+            .entity_mut(scene.bounce)
+            .insert(GpuParticleMesh3d(nara_asset::AssetSlot::inline(Arc::new(
+                mesh,
+            ))));
+        assert_eq!(harness.draw(&mut scene, 1 << 20), 0);
+        harness.inspect(|gpu| {
+            assert!(gpu.compact_indices.is_empty());
+            assert!(gpu.budget.used() <= 1 << 20);
+        });
+        assert_eq!(harness.draw(&mut scene, 2 << 20), 1);
+        harness.inspect(|gpu| {
+            assert_eq!(gpu.compact_indices.len(), 1);
+            assert!((1_200_000..=2 << 20).contains(&gpu.budget.used()));
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a native Vulkan adapter"]
+    fn nonzero_shrink_preserves_the_nearer_visible_pool_and_its_identity() {
+        let mut harness = Harness::new();
+        let mut scene = BounceScene::new(MsaaSamples::Off, Vec3::ZERO);
+        let world = scene.app.world_mut().unwrap();
+        world
+            .get_mut::<GpuParticleEmitter3d>(scene.bounce)
+            .unwrap()
+            .collision_camera = None;
+        world
+            .get_mut::<Transform>(scene.bounce)
+            .unwrap()
+            .translation
+            .z = -5.;
+        assert_eq!(harness.draw(&mut scene, 8 << 20), 2);
+        let kept = harness.inspect(|gpu| {
+            gpu.emitters[&scene.through]
+                .storage
+                .particles
+                .0
+                .allocation_id()
+                .unwrap()
+        });
+        for _ in 0..2 {
+            assert_eq!(harness.draw(&mut scene, 2 << 20), 1);
+            harness.drain();
+            harness.inspect(|gpu| {
+                assert!(gpu.budget.used() <= 2 << 20);
+                assert!(!gpu.emitters.contains_key(&scene.bounce));
+                assert_eq!(
+                    gpu.emitters[&scene.through]
+                        .storage
+                        .particles
+                        .0
+                        .allocation_id(),
+                    Some(kept)
+                );
+            });
+        }
     }
 }

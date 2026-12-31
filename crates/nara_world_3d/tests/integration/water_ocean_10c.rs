@@ -984,6 +984,53 @@ mod native {
 
     #[test]
     #[ignore = "requires a native Vulkan adapter"]
+    fn ocean_residency_obeys_first_frame_overrides_and_live_shrink() {
+        use nara_render_core::gpu::{RenderBudgetPreset::*, RenderMemoryBudget};
+        let mut test = Harness::new();
+        let mut world = World::new();
+        let camera = world.spawn(Camera::pbr_3d()).id();
+        let shot = Shot::new(Vec3::new(0.0, 11.0, 20.0), Vec3::ZERO);
+        let waters = [-4.0, 4.0].map(|x| {
+            world
+                .spawn((
+                    Water3d {
+                        size: Vec2::splat(8.0),
+                        wave_model: WaterWaveModel::FftSpectrum(OceanSpectrumConfig {
+                            resolution: 256,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    GlobalTransform::from_transform(Transform::from_xyz(x, 0.0, 0.0)),
+                ))
+                .id()
+        });
+        // Each three-cascade map costs just over 12 MiB.
+        for (preset, cap, expected) in [
+            (Desktop, Some(0), 0),
+            (Desktop, None, 2),
+            (CompactTbdr, None, 1),
+            (BalancedUma, None, 2),
+            (Desktop, Some(12 << 20), 0),
+            (CompactTbdr, Some(32 << 20), 2),
+        ] {
+            let mut budget = RenderMemoryBudget::for_preset(preset);
+            if cap.is_some() {
+                budget.ocean_budget_bytes = cap;
+            }
+            world.insert_resource(budget);
+            test.capture.lock().unwrap().check_residency = waters.to_vec();
+            test.draw(&mut world, camera, shot, 0.0);
+            let resident = test.take_capture().resident_oceans;
+            if expected == 1 {
+                assert_eq!(resident, [*waters.iter().max().unwrap()]);
+            }
+            assert_eq!(resident.len(), expected, "{preset:?} {cap:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a native Vulkan adapter"]
     fn three_cascades_displace_and_evolve_without_steady_allocations() {
         let mut test = Harness::new();
         let mut world = World::new();

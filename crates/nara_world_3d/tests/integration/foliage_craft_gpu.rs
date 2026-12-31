@@ -2079,7 +2079,30 @@ fn full_trail_budget_migrates_contacts_between_views_after_commit() {
             RenderLayers::layer(0),
         ))
         .id();
-    for (tick, expected) in [(1, (64, 64)), (2, (1, 0)), (3, (1, 1))] {
+    for (tick, expected) in [
+        (1, (64, 64)),
+        (2, (1, 0)),
+        (3, (1, 1)),
+        (4, (1, 0)),
+        (5, (64, 8)),
+        (6, (64, 1)),
+        (7, (64, 0)),
+        (8, (64, 8)),
+    ] {
+        use nara_render_core::gpu::{RenderBudgetPreset, RenderMemoryBudget};
+        if tick >= 4 {
+            let mut budget = RenderMemoryBudget::for_preset(RenderBudgetPreset::CompactTbdr);
+            budget.foliage_trail_budget_bytes = match tick {
+                4 => Some(0),
+                6 => Some(1 << 20),
+                7 => Some((1 << 20) - 1),
+                _ => budget.foliage_trail_budget_bytes,
+            };
+            world.insert_resource(budget);
+        }
+        if tick == 5 {
+            world.entity_mut(contact).insert(RenderLayers::layer(0));
+        }
         if tick == 2 {
             world.entity_mut(contact).insert(RenderLayers::layer(1));
         }

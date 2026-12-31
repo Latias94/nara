@@ -19,6 +19,26 @@ pub use cutscene::*;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const VIDEO: &str = include_str!(concat!(env!("OUT_DIR"), "/VIDEO.wgsl"));
 type Result<T> = std::result::Result<T, WgpuRenderError>;
+
+/// Match player queue depth to the upload ring. Encoded input uses a quarter,
+/// half or all of the platform packet and byte ceilings, independently of overrides.
+#[must_use]
+pub fn video_limits_for_budget(budget: &RenderMemoryBudget) -> VideoLimits {
+    let platform = VideoLimits::default();
+    let divisor = match budget.preset {
+        RenderBudgetPreset::CompactTbdr => 4,
+        RenderBudgetPreset::BalancedUma => 2,
+        RenderBudgetPreset::Desktop => 1,
+    };
+    VideoLimits {
+        max_decoded_frames: budget.resolved_video_upload_slots(),
+        decoded_bytes: usize::try_from(budget.resolved_video_decoded_budget_bytes())
+            .unwrap_or(usize::MAX),
+        max_encoded_packets: platform.max_encoded_packets / divisor,
+        encoded_bytes: platform.encoded_bytes / divisor,
+    }
+}
+
 /// No staging slot can replace the committed image. The current input is retained for retry.
 #[derive(Debug)]
 pub struct VideoUploadExhausted;
@@ -112,14 +132,16 @@ struct Upload {
     retries: u8,
     repaired: bool,
 }
-impl Upload {
-    fn new(
-        d: &wgpu::Device,
-        pipe: &wgpu::RenderPipeline,
-        c: &VideoStreamConfig,
-        stats: &mut VideoStats,
-    ) -> Result<Self> {
-        let mut size = 256u64;
+const VIDEO_UNIFORM_BYTES: u64 = 48;
+struct UploadLayout {
+    planes: Vec<wgpu::TextureDescriptor<'static>>,
+    staging: u64,
+    textures: u64,
+}
+impl UploadLayout {
+    fn new(c: &VideoStreamConfig) -> Result<Self> {
+        let mut staging = u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let mut textures = 0u64;
         let mut planes = vec![];
         for (i, (row, h)) in c
             .format
@@ -133,8 +155,15 @@ impl Upload {
                 (PixelFormat::Nv12, 1) => (wgpu::TextureFormat::Rg8Unorm, 2),
                 _ => (wgpu::TextureFormat::R8Unorm, 1),
             };
-            size += (row.next_multiple_of(256) * h) as u64;
-            planes.push(d.create_texture(&wgpu::TextureDescriptor {
+            let row_bytes = row as u64;
+            staging = staging.saturating_add(
+                row_bytes
+                    .checked_next_multiple_of(u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT))
+                    .ok_or(WgpuRenderError::Capacity("video pitch"))?
+                    .saturating_mul(h as u64),
+            );
+            textures = textures.saturating_add(row_bytes.saturating_mul(h as u64));
+            planes.push(wgpu::TextureDescriptor {
                 label: Some("video plane"),
                 size: wgpu::Extent3d {
                     width: (row / channels) as u32,
@@ -147,12 +176,37 @@ impl Upload {
                 format,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
-            }));
-            stats.created_texture_calls += 1;
+            });
         }
+        Ok(Self {
+            planes,
+            staging,
+            textures,
+        })
+    }
+    fn bytes(&self) -> u64 {
+        self.textures
+            .saturating_add(self.staging)
+            .saturating_add(VIDEO_UNIFORM_BYTES)
+    }
+}
+impl Upload {
+    fn new(
+        d: &wgpu::Device,
+        pipe: &wgpu::RenderPipeline,
+        layout: &UploadLayout,
+        stats: &mut VideoStats,
+    ) -> Result<Self> {
+        let size = layout.staging;
         if size > d.limits().max_buffer_size {
             return Err(WgpuRenderError::Capacity("video upload"));
         }
+        let planes: Vec<_> = layout
+            .planes
+            .iter()
+            .map(|desc| d.create_texture(desc))
+            .collect();
+        stats.created_texture_calls += planes.len() as u64;
         let staging = buffer(
             d,
             size,
@@ -161,7 +215,7 @@ impl Upload {
         );
         let uniform = buffer(
             d,
-            48,
+            VIDEO_UNIFORM_BYTES,
             wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             false,
         );
@@ -235,11 +289,13 @@ impl Upload {
             .get_mapped_range_mut(..)
             .map_err(|_| WgpuRenderError::TargetsBusy)?;
         mapped
-            .slice(..48)
+            .slice(..VIDEO_UNIFORM_BYTES as usize)
             .copy_from_slice(bytemuck::cast_slice(&params));
-        let mut base = 256;
+        let mut base = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
         for p in &planes.0 {
-            let pitch = p.row_bytes.next_multiple_of(256);
+            let pitch = p
+                .row_bytes
+                .next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
             for y in 0..p.rows {
                 mapped
                     .slice(base..base + p.row_bytes)
@@ -250,10 +306,12 @@ impl Upload {
         drop(mapped);
         self.status.set(UploadState::Mapping);
         self.staging.unmap();
-        encoder.copy_buffer_to_buffer(&self.staging, 0, &self.uniform, 0, 48);
-        let mut offset = 256;
+        encoder.copy_buffer_to_buffer(&self.staging, 0, &self.uniform, 0, VIDEO_UNIFORM_BYTES);
+        let mut offset = u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         for (p, t) in planes.0.iter().zip(&self.planes) {
-            let pitch = p.row_bytes.next_multiple_of(256);
+            let pitch = p
+                .row_bytes
+                .next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
             encoder.copy_buffer_to_texture(
                 wgpu::TexelCopyBufferInfo {
                     buffer: &self.staging,
@@ -367,6 +425,23 @@ impl Drop for VideoTexture {
     }
 }
 impl VideoTexture {
+    /// Allocate the upload ring with the same depth as the player queue.
+    pub fn for_budget(
+        config: VideoStreamConfig,
+        extent: [u32; 2],
+        generation: StreamGeneration,
+        budget: &RenderMemoryBudget,
+        external: bool,
+    ) -> Result<Self> {
+        Self::new(
+            config,
+            extent,
+            generation,
+            budget.resolved_video_upload_slots(),
+            external,
+        )
+    }
+
     pub fn observe(&self) -> VideoTextureObserver {
         VideoTextureObserver(Rc::downgrade(&self.state))
     }
@@ -589,14 +664,22 @@ impl PersistentImageProducer for VideoTexture {
         {
             return Err(WgpuRenderError::InvalidTarget("video target"));
         }
+        let build = s.input.is_some() && s.pool.as_ref().is_none_or(|p| p.epoch != c.epoch);
         let new_leases = if s.input.is_none() {
             usize::from(s.clear_pending || c.committed.is_none())
-        } else if s.pool.as_ref().is_none_or(|p| p.epoch != c.epoch) {
+        } else if build {
             s.count
         } else {
             usize::from(s.clear_pending)
         };
-        Ok(ImageProducerPlan::outputs(c.image, new_leases))
+        let mut plan = ImageProducerPlan::outputs(c.image, new_leases);
+        if build && !s.external {
+            let private = UploadLayout::new(&s.config)?
+                .bytes()
+                .saturating_mul(s.count as u64);
+            plan.new_lease_bytes = plan.new_lease_bytes.saturating_add(private);
+        }
+        Ok(plan)
     }
     fn record(&mut self, c: &mut ImageProducerContext<'_>) -> Result<ImageProduction> {
         self.producer = true;
@@ -622,13 +705,18 @@ impl PersistentImageProducer for VideoTexture {
                 s.stats.video_pipeline_creations += 1;
                 pipeline(c.device(), VIDEO, FORMAT)
             });
+            let layout = pipe
+                .as_ref()
+                .map(|_| UploadLayout::new(&s.config))
+                .transpose()?;
             let mut slots = vec![];
             let before = s.stats;
             for _ in 0..s.count {
                 let output = c.acquire_output(s.external)?;
                 let upload = pipe
                     .as_ref()
-                    .map(|p| Upload::new(c.device(), p, &s.config, &mut s.stats))
+                    .zip(layout.as_ref())
+                    .map(|(p, layout)| Upload::new(c.device(), p, layout, &mut s.stats))
                     .transpose()?;
                 slots.push(Slot { output, upload })
             }
@@ -777,6 +865,70 @@ impl PersistentImageProducer for VideoTexture {
         drop(s);
         drop(retired);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn video_player_and_texture_share_budget_limits() {
+    use RenderBudgetPreset::*;
+    let config = VideoStreamConfig {
+        codec: VideoCodec::Vp9,
+        coded_size: [2048, 2048], // 16 MiB per RGBA frame.
+        format: PixelFormat::Rgba8,
+        profile: 0,
+        bit_depth: 8,
+        codec_private: vec![],
+        color: Default::default(),
+    };
+    let platform = VideoLimits::default();
+    for (preset, mib, slots, divisor) in [
+        (CompactTbdr, 24, 2, 4),
+        (BalancedUma, 48, 3, 2),
+        (Desktop, 96, 3, 1),
+    ] {
+        let budget = RenderMemoryBudget::for_preset(preset);
+        let limits = video_limits_for_budget(&budget);
+        assert_eq!(limits.decoded_bytes, mib << 20);
+        assert_eq!(limits.max_decoded_frames, slots);
+        assert_eq!(
+            limits.max_encoded_packets,
+            platform.max_encoded_packets / divisor
+        );
+        assert_eq!(limits.encoded_bytes, platform.encoded_bytes / divisor);
+        let texture = VideoTexture::for_budget(
+            config.clone(),
+            config.coded_size,
+            StreamGeneration(1),
+            &budget,
+            false,
+        )
+        .unwrap();
+        assert_eq!(texture.state.borrow().count, slots);
+        let decoder = MockVideoDecoder {
+            output_window: 2,
+            ..Default::default()
+        };
+        let mut player = VideoPlayer::new(decoder, limits);
+        if preset == CompactTbdr {
+            assert_eq!(
+                player.open(config.clone()),
+                Err(VideoError::InsufficientOutputWindow { required: 2 })
+            );
+        } else {
+            player.open(config.clone()).unwrap();
+        }
+    }
+    let budget = RenderMemoryBudget {
+        video_decoded_budget_bytes: Some(12 << 20),
+        video_upload_slots: Some(2),
+        ..RenderMemoryBudget::desktop()
+    };
+    let limits = video_limits_for_budget(&budget);
+    assert_eq!(limits.decoded_bytes, 12 << 20);
+    assert_eq!(limits.max_decoded_frames, 2);
+    assert_eq!(limits.max_encoded_packets, platform.max_encoded_packets);
+    let mut player = VideoPlayer::new(MockVideoDecoder::default(), limits);
+    assert_eq!(player.open(config), Err(VideoError::Budget));
 }
 
 #[cfg(test)]

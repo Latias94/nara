@@ -148,6 +148,8 @@ impl FoamCompute {
 
 #[derive(Clone, Copy)]
 pub(super) struct FoamPose {
+    // Carry the extraction snapshot through the first draw, before a WaterGpu exists.
+    pub(super) ocean_budget_bytes: u64,
     axes: Mat3,
     root: Vec3,
     from_root: [f64; 3],
@@ -193,6 +195,8 @@ impl FoamPosePath {
         origin: WorldOriginOffset3d,
     ) -> FoamPose {
         let mut pose = FoamPose {
+            ocean_budget_bytes: nara_render_core::gpu::RenderMemoryBudget::effective(world)
+                .resolved_ocean_budget_bytes(),
             axes: Mat3::from(surface.world_from_local.matrix3),
             root: surface.world_from_local.translation.into(),
             from_root: [0.0; 3],

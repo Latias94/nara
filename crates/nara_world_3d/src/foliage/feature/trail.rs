@@ -16,8 +16,8 @@ use nara_render_core::{
     RenderFramePacket, RenderPresentationStamp, RenderTarget, RenderViewId, ViewDimension,
     gpu::{
         GpuAllocationId, GpuByteBudget, GpuContext, GpuEpoch, MeteredAllocation, PassUploads,
-        SubmissionPassContext, SubmissionPassPlan, ViewResourceMap, WgpuRenderError,
-        create_compute_pipeline,
+        RenderMemoryBudget, SubmissionPassContext, SubmissionPassPlan, ViewResourceMap,
+        WgpuRenderError, create_compute_pipeline,
     },
 };
 use nara_render_data::RenderLayers;
@@ -40,7 +40,6 @@ use super::ExtractedField;
 pub(super) const TRAIL_RESOLUTION: u32 = 256;
 pub(super) const MAX_TRAIL_INTERACTORS: usize = 256;
 const RING_BYTES: u64 = TRAIL_RESOLUTION as u64 * TRAIL_RESOLUTION as u64 * 16;
-const TRAIL_BUDGET: u64 = 64 << 20;
 // exp(-2.995732273553991) == 0.05: reaches 5% residual crush at `trail_recovery_seconds`.
 pub(super) const TRAIL_RECOVERY_DECAY_K: f64 = 2.995_732_273_553_991;
 // Exceeds IEEE-754 binary16 ULP across [0, 1] (~1/1024) by 4x so long recovery times never stall.
@@ -165,15 +164,21 @@ impl RingUsage {
 // Unseen history can use spare slots, but must not delay a newly visible field
 // until the idle timeout. In-flight charges alone never evict live history.
 fn retire_idle_rings(
+    limit: u64,
     ranked_bytes: u64,
     idle: impl Iterator<Item = (TrailRingKey, u64)>,
     pending: &mut HashSet<TrailRingKey>,
 ) {
-    let spare = ((TRAIL_BUDGET - ranked_bytes) / RING_BYTES) as usize;
+    let spare =
+        usize::try_from(limit.saturating_sub(ranked_bytes) / RING_BYTES).unwrap_or(usize::MAX);
     let mut idle: Vec<_> = idle.filter(|(key, _)| !pending.contains(key)).collect();
     if idle.len() > spare {
         idle.sort_unstable_by_key(|(key, age)| (*age, key.view, key.field, key.origin_exempt));
-        pending.extend(idle.iter().take(idle.len() - spare).map(|&(key, _)| key));
+        pending.extend(
+            idle.iter()
+                .take(idle.len().saturating_sub(spare))
+                .map(|&(key, _)| key),
+        );
     }
 }
 
@@ -412,7 +417,7 @@ struct TrailGpuState {
 }
 
 impl TrailGpuState {
-    fn new(gpu: &mut impl TrailEncodeTarget) -> Result<Self, WgpuRenderError> {
+    fn new(gpu: &mut impl TrailEncodeTarget, limit: u64) -> Result<Self, WgpuRenderError> {
         let device = gpu.device();
         let epoch = gpu.gpu_context().epoch();
         let entries = trail_compute_layout_entries();
@@ -473,7 +478,7 @@ impl TrailGpuState {
             uniform_buffer,
             interactor_buffer,
             rings: Default::default(),
-            budget: GpuByteBudget::new(TRAIL_BUDGET),
+            budget: GpuByteBudget::new(limit),
         })
     }
 }
@@ -599,6 +604,7 @@ struct RankedInteractor {
 
 #[derive(Default)]
 pub(super) struct FoliageTrailShared {
+    budget_limit: u64,
     storage_unavailable: bool,
     world: Option<WorldId>,
     submission: u64,
@@ -792,6 +798,11 @@ impl FoliageTrailShared {
         self.trim_scratch();
         self.reset_plans();
         self.interactor_stats = WorldBudgetCount3d::default();
+        let limit = RenderMemoryBudget::effective(world).resolved_foliage_trail_budget_bytes();
+        self.budget_limit = limit;
+        if let Some(gpu) = &mut self.gpu {
+            gpu.budget.set_limit(limit);
+        }
         if self.storage_unavailable {
             return;
         }
@@ -800,7 +811,12 @@ impl FoliageTrailShared {
                 field.surface.component.settings.trail_enabled.then_some(i)
             }),
         );
-        if self.trail_fields.is_empty() {
+        if self.trail_fields.is_empty()
+            && self
+                .gpu
+                .as_ref()
+                .is_none_or(|gpu| gpu.budget.used() <= limit)
+        {
             return;
         }
         self.trail_fields
@@ -904,9 +920,8 @@ impl FoliageTrailShared {
                 .then_with(|| (Some(a.1) < pivot, a.1).cmp(&(Some(b.1) < pivot, b.1)))
                 .then(fields[a.4].surface.entity.cmp(&fields[b.4].surface.entity))
         });
-        let mut remaining = self.gpu.as_ref().map_or(TRAIL_BUDGET, |g| {
-            g.budget.limit().saturating_sub(g.budget.used())
-        });
+        let mut remaining =
+            limit.saturating_sub(self.gpu.as_ref().map_or(0, |gpu| gpu.budget.used()));
         // Rank against the entire budget, including already resident patches. If a
         // better candidate cannot fit at peak, retire the displaced ring on commit
         // and admit its replacement once the submission releases the old charge.
@@ -999,7 +1014,7 @@ impl FoliageTrailShared {
             }
             let interactors = start..self.interactors.len();
             if !interactors.is_empty() {
-                if ranked_bytes == TRAIL_BUDGET {
+                if limit.saturating_sub(ranked_bytes) < RING_BYTES {
                     if existing_snapshot.is_some() {
                         self.pending_retirements.insert(key);
                     }
@@ -1012,7 +1027,7 @@ impl FoliageTrailShared {
                         self.interactors.truncate(start);
                         continue;
                     }
-                    remaining -= RING_BYTES;
+                    remaining = remaining.saturating_sub(RING_BYTES);
                 }
                 self.interactor_stats.record(0, interactors.len());
                 self.ring_keys.push(key);
@@ -1042,7 +1057,7 @@ impl FoliageTrailShared {
             );
         }
         for key in self.decaying.drain(..) {
-            if ranked_bytes < TRAIL_BUDGET {
+            if limit.saturating_sub(ranked_bytes) >= RING_BYTES {
                 ranked_bytes += RING_BYTES;
                 self.ring_keys.push(key);
             } else {
@@ -1050,15 +1065,16 @@ impl FoliageTrailShared {
                 self.pending_retirements.insert(key);
             }
         }
-        if ranked_bytes > self.ring_keys.len() as u64 * RING_BYTES
-            && let Some(gpu) = &self.gpu
+        if let Some(gpu) = &self.gpu
+            && (gpu.rings.len() as u64 > limit / RING_BYTES
+                || ranked_bytes > self.ring_keys.len() as u64 * RING_BYTES)
         {
             let idle = gpu
                 .rings
                 .iter()
                 .filter(|(key, _)| !self.plans.contains_key(*key))
                 .map(|(&key, ring)| (key, ring.usage.last_used_submission));
-            retire_idle_rings(ranked_bytes, idle, &mut self.pending_retirements);
+            retire_idle_rings(limit, ranked_bytes, idle, &mut self.pending_retirements);
         }
 
         self.ring_keys
@@ -1108,7 +1124,7 @@ impl FoliageTrailShared {
                 crate::shader::builtin::FOLIAGE_TRAIL_3D_CS_TRAIL_WORKGROUP_SIZE,
                 0,
             )?;
-            self.gpu = Some(TrailGpuState::new(target)?);
+            self.gpu = Some(TrailGpuState::new(target, self.budget_limit)?);
         }
         let submission = self.submission;
         for index in 0..self.ring_keys.len() {
@@ -2378,6 +2394,34 @@ mod tests {
     }
 
     #[test]
+    fn unconfigured_trails_use_the_target_budget() {
+        let SplitViewFixture {
+            world,
+            frame,
+            fields,
+            views,
+            reflections,
+        } = split_view_fixture();
+        assert_eq!(
+            RenderMemoryBudget::effective(&world),
+            RenderMemoryBudget::for_target()
+        );
+        let mut shared = FoliageTrailShared::default();
+        shared.extract_submission(
+            &world,
+            &[&frame],
+            &fields,
+            &views,
+            &reflections,
+            Some(frame.presentation_stamp()),
+        );
+        assert_eq!(
+            shared.budget_limit,
+            RenderMemoryBudget::for_target().resolved_foliage_trail_budget_bytes()
+        );
+    }
+
+    #[test]
     fn split_views_share_one_budget_and_skip_distant_patches() {
         let SplitViewFixture {
             mut world,
@@ -2386,6 +2430,7 @@ mod tests {
             views,
             reflections,
         } = split_view_fixture();
+        world.insert_resource(RenderMemoryBudget::for_preset(Desktop));
         for i in 0..70 {
             let entity = world.spawn_empty().id();
             let component = fields[0].surface.component.clone();
@@ -2410,7 +2455,8 @@ mod tests {
             &reflections,
             Some(frame.presentation_stamp()),
         );
-        assert_eq!(shared.ring_keys.len() as u64 * RING_BYTES, TRAIL_BUDGET);
+        let limit = RenderMemoryBudget::DEFAULT_DESKTOP_FOLIAGE_TRAIL_BUDGET_BYTES;
+        assert_eq!(shared.ring_keys.len() as u64 * RING_BYTES, limit);
         assert!(
             !shared
                 .plans
@@ -2435,13 +2481,43 @@ mod tests {
         let idle = [(recent, 12), (retired, 5), (old, 7)];
         let mut pending = HashSet::from([retired]);
         retire_idle_rings(
-            TRAIL_BUDGET - 2 * RING_BYTES,
+            limit,
+            limit - 2 * RING_BYTES,
             idle.into_iter(),
             &mut pending,
         );
         assert_eq!(pending, HashSet::from([retired]));
-        retire_idle_rings(TRAIL_BUDGET - RING_BYTES, idle.into_iter(), &mut pending);
+        retire_idle_rings(limit, limit - RING_BYTES, idle.into_iter(), &mut pending);
         assert_eq!(pending, HashSet::from([retired, old]));
+        retire_idle_rings(0, RING_BYTES, idle.into_iter(), &mut pending);
+        assert_eq!(pending, HashSet::from([retired, old, recent]));
+
+        use nara_render_core::gpu::RenderBudgetPreset::*;
+        for (preset, bytes, rings) in [
+            (Desktop, None, 64),
+            (BalancedUma, None, 32),
+            (CompactTbdr, None, 8),
+            (Desktop, Some(2 * RING_BYTES - 1), 1),
+            (Desktop, Some(RING_BYTES - 1), 0),
+            (Desktop, Some(0), 0),
+            (CompactTbdr, Some(9 * RING_BYTES), 9),
+        ] {
+            let mut budget = RenderMemoryBudget::for_preset(preset);
+            if bytes.is_some() {
+                budget.foliage_trail_budget_bytes = bytes;
+            }
+            world.insert_resource(budget);
+            shared.extract_submission(
+                &world,
+                &[&frame],
+                &fields,
+                &views,
+                &reflections,
+                Some(frame.presentation_stamp()),
+            );
+            assert_eq!(shared.ring_keys.len(), rings);
+            assert_eq!(shared.interactor_stats.applied, rings * 128);
+        }
     }
     #[test]
     fn steady_extraction_reuses_scratch_and_disjoint_plan_ranges() {
