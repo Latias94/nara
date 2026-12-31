@@ -685,6 +685,15 @@ fn canvas_maps_center_and_clamps_to_letterboxed_window_points() {
             panic!()
         };
         assert_eq!(fields[3].as_f64(), Some(400.0 / dpi));
+        let UiValue::List(target) = hud.overlay_rows_for_target(view.target, None) else {
+            panic!()
+        };
+        let UiValue::List(bar) = &target[1] else {
+            panic!()
+        };
+        assert_eq!(bar[2].as_f64(), Some(1280.0 / dpi));
+        assert_eq!(bar[3].as_f64(), Some(40.0 / dpi));
+        assert_eq!(bar[7].as_f64(), Some(72.0 / dpi));
     }
 }
 
@@ -723,4 +732,358 @@ fn static_frames_reuse_fret_rows_without_marking_the_hud_changed() {
     let (changed, fresh) = sample(&app, 2.0);
     assert_ne!(tick, changed);
     assert!(!Arc::ptr_eq(&scaled, &fresh));
+}
+
+mod overlays {
+    use super::*;
+    use nara_core::WindowId;
+    use nara_render_core::RenderImage2d;
+    use nara_ui::{
+        UiBindingDiagnostics,
+        prelude::{
+            Ui, UiBinding, UiBindingAppExt, UiDocument, UiId, UiMount, UiSurfaceMode,
+            WorldHudOverlayConfig, WorldHudOverlayMode,
+        },
+    };
+    use nara_window::{PrimaryWindowId, Window, WindowResolution};
+    use std::sync::Arc;
+
+    fn document() -> UiDocument {
+        UiDocument::from_fretb(include_bytes!("../../src/world_hud.fretb"), "WorldHud").unwrap()
+    }
+
+    fn ids(app: &App) -> Vec<UiId> {
+        app.world().non_send::<Ui>().surface_ids()
+    }
+
+    fn rows(app: &App, id: UiId) -> Arc<[UiValue]> {
+        let doc = app.world().non_send::<Ui>().document(id).unwrap();
+        let data = doc.data();
+        let UiValue::List(rows) = data.get(data.find_path("items").unwrap()).unwrap() else {
+            panic!("expected HUD list")
+        };
+        rows.clone()
+    }
+
+    fn fields(row: &UiValue) -> &[UiValue] {
+        let UiValue::List(fields) = row else {
+            panic!("expected positional row")
+        };
+        assert_eq!(fields.len(), 11);
+        fields
+    }
+
+    #[test]
+    fn stock_surfaces_follow_live_targets_config_and_exact_steps() {
+        let mut app = app_with_view(mapping_2d());
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert!(ids(&app).is_empty());
+        assert_eq!(app.world().resource::<ProjectedWorldHud>().generation(), 0);
+        let world = app.world_mut().unwrap();
+        let entity = world
+            .spawn((GlobalTransform::IDENTITY, WorldLabel::new("Scout")))
+            .id();
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let [id] = ids(&app)[..] else { panic!() };
+        assert_eq!(app.world().non_send::<Ui>().overlay_z_order(id), -10_000);
+        assert!(
+            app.world()
+                .resource::<UiBindingDiagnostics>()
+                .entries
+                .is_empty()
+        );
+        let first = rows(&app, id);
+        assert_eq!(fields(&first[0])[4].as_str(), Some("Scout"));
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<WorldHudOverlayConfig>()
+            .order = -24;
+        app.step_fixed(Duration::from_millis(16)).unwrap();
+        assert_eq!(app.world().non_send::<Ui>().overlay_z_order(id), -24);
+        assert_eq!(app.world().resource::<ProjectedWorldHud>().generation(), 1);
+        assert!(Arc::ptr_eq(&first, &rows(&app, id)));
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<WorldHudOverlayConfig>()
+            .mode = WorldHudOverlayMode::Disabled;
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert!(ids(&app).is_empty());
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<WorldHudOverlayConfig>()
+            .mode = WorldHudOverlayMode::Auto;
+        app.step_fixed(Duration::from_millis(16)).unwrap();
+        assert_eq!(ids(&app).len(), 1);
+        app.world_mut()
+            .unwrap()
+            .entity_mut(entity)
+            .remove::<WorldLabel>();
+        app.step_fixed(Duration::from_millis(16)).unwrap();
+        assert!(ids(&app).is_empty());
+        assert_eq!(app.world().resource::<ProjectedWorldHud>().generation(), 2);
+    }
+
+    #[test]
+    fn first_extract_and_dpi_changes_use_live_points_before_document_preparation() {
+        let mut app = app_with_view(mapping_2d());
+        let world = app.world_mut().unwrap();
+        let window = world
+            .spawn(Window {
+                resolution: WindowResolution::new(640, 400),
+                ..Default::default()
+            })
+            .id();
+        assert_eq!(FloatingText::new("+5").font_size, 16.0);
+        world.spawn((
+            GlobalTransform::IDENTITY,
+            WorldLabel::new("Scout"),
+            WorldBar::health(),
+            FloatingText {
+                font_size: 30.0,
+                ..FloatingText::new("+5")
+            },
+        ));
+        for dpi in [2.0, 1.25, 1.0] {
+            app.world_mut()
+                .unwrap()
+                .get_mut::<Window>(window)
+                .unwrap()
+                .resolution
+                .scale_factor = dpi;
+            app.update_with_delta(Duration::ZERO).unwrap();
+            let [id] = ids(&app)[..] else { panic!() };
+            let list = rows(&app, id);
+            assert_eq!(list.len(), 3);
+            for row in list.iter() {
+                assert_eq!(fields(row)[2].as_f64(), Some(110.0 / dpi));
+                assert_eq!(fields(row)[3].as_f64(), Some(70.0 / dpi));
+            }
+            assert_eq!(fields(&list[0])[6].as_f64(), Some(16.0 / dpi));
+            assert_eq!(fields(&list[1])[7].as_f64(), Some(72.0 / dpi));
+            assert_eq!(fields(&list[1])[8].as_f64(), Some(6.0 / dpi));
+            assert_eq!(fields(&list[2])[6].as_f64(), Some(30.0 / dpi));
+            let hud = app.world().resource::<ProjectedWorldHud>();
+            assert!(matches!(
+                hud.items()[2].content,
+                WorldHudContent::FloatingText {
+                    font_size: 30.0,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn stock_bar_is_centered_in_the_logical_viewport() {
+        use nara_ui::core::layout::ViewportMetrics;
+        let mut app = app_with_view(mapping_2d());
+        let world = app.world_mut().unwrap();
+        let mut resolution = WindowResolution::new(640, 400);
+        resolution.scale_factor = 2.0;
+        world.spawn(Window {
+            resolution,
+            ..Default::default()
+        });
+        world.spawn((GlobalTransform::IDENTITY, WorldBar::health()));
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let id = ids(&app)[0];
+        let mut ui = app.world_mut().unwrap().non_send_mut::<Ui>();
+        let mut doc = ui.document_mut(id).unwrap();
+        doc.prepare(ViewportMetrics::new([320., 200.]), 2., 0.)
+            .unwrap();
+        let tree = doc.tree();
+        let mut nodes = vec![doc.root()];
+        let mut bounds = Vec::new();
+        while let Some(node) = nodes.pop() {
+            nodes.extend_from_slice(tree.children(node));
+            bounds.extend(tree.bounds(node));
+        }
+        assert!(
+            bounds.iter().any(|r| (r.x - 37.).abs() < 0.51
+                && (r.y - 33.5).abs() < 0.51
+                && r.width == 36.
+                && r.height == 3.),
+            "{bounds:?}"
+        );
+    }
+
+    fn split(app: &mut App) -> (Entity, Entity) {
+        let world = app.world_mut().unwrap();
+        let primary = WindowId::new(7);
+        world.insert_resource(PrimaryWindowId(primary));
+        let camera = world.spawn_empty().id();
+        let entity = world
+            .spawn((GlobalTransform::IDENTITY, WorldLabel::new("Scout")))
+            .id();
+        let mut views = world.resource_mut::<ExtractedViews>();
+        let first = views.as_slice()[0];
+        views.push(ExtractedView {
+            id: first.id.subview(1),
+            camera_entity: camera,
+            target: RenderTarget::Window(primary),
+            viewport: ViewportRect::new(210, 20, 200, 100).unwrap(),
+            ..first
+        });
+        (camera, entity)
+    }
+
+    #[test]
+    fn shared_window_has_distinct_keys_and_cached_rows_and_image_is_independent() {
+        let mut app = app_with_view(mapping_2d());
+        split(&mut app);
+        let image = RenderImage2d::allocate_handle().unwrap();
+        let mut views = app.world_mut().unwrap().resource_mut::<ExtractedViews>();
+        let first = views.as_slice()[0];
+        views.push(ExtractedView {
+            id: first.id.subview(2),
+            target: RenderTarget::Image(image),
+            ..first
+        });
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert_eq!(ids(&app).len(), 2);
+        let ui = app.world().non_send::<Ui>();
+        let offscreen = ids(&app)
+            .into_iter()
+            .find(|&id| ui.surface_mode(id) == Some(UiSurfaceMode::Offscreen(image)))
+            .unwrap();
+        assert_eq!(rows(&app, offscreen).len(), 1);
+        let primary = WindowId::new(7);
+        let sample = |app: &App, target| {
+            let hud = app.world().resource::<ProjectedWorldHud>();
+            let UiValue::List(list) = hud.overlay_rows_for_target(target, Some(primary)) else {
+                panic!()
+            };
+            list
+        };
+        let list = sample(&app, RenderTarget::PrimaryWindow);
+        assert_eq!(list.len(), 2);
+        assert_ne!(fields(&list[0])[0], fields(&list[1])[0]);
+        assert_eq!(fields(&list[0])[2].as_f64(), Some(110.0));
+        assert_eq!(fields(&list[1])[2].as_f64(), Some(310.0));
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert!(Arc::ptr_eq(
+            &list,
+            &sample(&app, RenderTarget::Window(primary))
+        ));
+    }
+
+    #[cfg(feature = "fret-source")]
+    #[test]
+    fn named_image_binding_leaves_the_window_automatic() {
+        let mut app = app_with_view(mapping_2d());
+        let image = RenderImage2d::allocate_handle().unwrap();
+        let source = include_str!("../../src/world_hud.fret").replace("items", "markers");
+        let bytes = nara_ui::compile_fretb(&source).unwrap();
+        let doc = UiDocument::from_fretb(&bytes, "WorldHud").unwrap();
+        let id = UiMount::new(doc, UiSurfaceMode::Offscreen(image))
+            .with_binding(UiBinding::world_hud("markers"))
+            .mount(&mut app)
+            .unwrap();
+        let world = app.world_mut().unwrap();
+        world.spawn((GlobalTransform::IDENTITY, WorldLabel::new("Scout")));
+        let mut views = world.resource_mut::<ExtractedViews>();
+        let first = views.as_slice()[0];
+        views.push(ExtractedView {
+            id: first.id.subview(1),
+            target: RenderTarget::Image(image),
+            ..first
+        });
+        app.update_with_delta(Duration::ZERO).unwrap();
+        let ui = app.world().non_send::<Ui>();
+        assert_eq!(ids(&app).len(), 2);
+        let stock = ids(&app).into_iter().find(|&other| other != id).unwrap();
+        assert!(matches!(
+            ui.surface_mode(stock),
+            Some(UiSurfaceMode::ScreenOverlay { .. })
+        ));
+        assert_eq!(rows(&app, stock).len(), 1);
+        let doc = ui.document(id).unwrap();
+        let data = doc.data();
+        let Some(UiValue::List(markers)) = data.get(data.find_path("markers").unwrap()) else {
+            panic!()
+        };
+        assert_eq!(markers.len(), 1);
+        assert_eq!(fields(&markers[0])[4].as_str(), Some("Scout"));
+        assert!(
+            app.world()
+                .resource::<UiBindingDiagnostics>()
+                .entries
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn custom_bindings_claim_only_their_target_and_follow_camera_and_cleanup() {
+        for declarative in [false, true] {
+            let mut app = app_with_view(mapping_2d());
+            let (camera, entity) = split(&mut app);
+            let mount = UiMount::screen(document());
+            let id = if declarative {
+                mount
+                    .with_binding(UiBinding::world_hud("items"))
+                    .mount(&mut app)
+                    .unwrap()
+            } else {
+                let id = mount.mount(&mut app).unwrap();
+                app.bind_world_hud(id, "items").unwrap();
+                id
+            };
+            assert!(app.bind_world_hud(id, "items").is_err());
+            let filtered = UiMount::screen(document()).mount(&mut app).unwrap();
+            app.bind_world_hud_for_camera(filtered, "items", camera)
+                .unwrap();
+            let strict = || ScheduleBuildSettings {
+                ambiguity_detection: LogLevel::Error,
+                ..Default::default()
+            };
+            app.set_schedule_build_settings(CoreStage::PostUpdate, strict())
+                .unwrap();
+            app.set_schedule_build_settings(CoreStage::Extract, strict())
+                .unwrap();
+            app.set_schedule_build_settings(FrameCleanup, strict())
+                .unwrap();
+            app.update_with_delta(Duration::ZERO).unwrap();
+            assert_eq!(ids(&app), [id, filtered]);
+            assert_eq!(rows(&app, id).len(), 2);
+            assert_eq!(rows(&app, filtered).len(), 1);
+            assert_eq!(fields(&rows(&app, filtered)[0])[2].as_f64(), Some(310.0));
+            assert!(
+                app.world()
+                    .resource::<UiBindingDiagnostics>()
+                    .entries
+                    .is_empty()
+            );
+            app.world_mut()
+                .unwrap()
+                .get_mut::<WorldLabel>(entity)
+                .unwrap()
+                .text = "Changed".into();
+            app.step_fixed(Duration::from_millis(16)).unwrap();
+            for surface in [id, filtered] {
+                assert_eq!(fields(&rows(&app, surface)[0])[4].as_str(), Some("Changed"));
+            }
+            app.world_mut().unwrap().non_send_mut::<Ui>().unmount(id);
+            app.update_with_delta(Duration::ZERO).unwrap();
+            assert_eq!(ids(&app), [filtered]);
+            let image = RenderImage2d::allocate_handle().unwrap();
+            app.world_mut()
+                .unwrap()
+                .non_send_mut::<Ui>()
+                .set_surface(filtered, UiSurfaceMode::Offscreen(image));
+            app.update_with_delta(Duration::ZERO).unwrap();
+            assert!(rows(&app, filtered).is_empty());
+            assert_eq!(ids(&app).len(), 2);
+            app.world_mut().unwrap().non_send_mut::<Ui>().set_surface(
+                filtered,
+                UiSurfaceMode::ScreenOverlay {
+                    target: RenderTarget::PrimaryWindow,
+                },
+            );
+            app.update_with_delta(Duration::ZERO).unwrap();
+            assert_eq!(ids(&app), [filtered]);
+            app.world_mut().unwrap().despawn(entity);
+            app.update_with_delta(Duration::ZERO).unwrap();
+            assert!(rows(&app, filtered).is_empty());
+        }
+    }
 }

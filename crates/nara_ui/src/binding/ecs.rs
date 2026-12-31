@@ -59,6 +59,22 @@ struct BindingProjectionSet(usize);
 /// for atomic host edits.
 /// All [`UiActionEvent`] messages remain available to gameplay readers.
 pub trait UiBindingAppExt {
+    /// Publish projected rows for the surface's target and replace its stock HUD.
+    /// The extern must use the wire order of [crate::ProjectedWorldHud::overlay_rows].
+    fn bind_world_hud(
+        &mut self,
+        ui: UiId,
+        path: impl Into<String>,
+    ) -> Result<&mut Self, PluginError>;
+
+    /// Claim the entire target, publishing only views owned by this camera.
+    fn bind_world_hud_for_camera(
+        &mut self,
+        ui: UiId,
+        path: impl Into<String>,
+        camera: Entity,
+    ) -> Result<&mut Self, PluginError>;
+
     fn bind_ui_resource<R: Resource<Mutability = Mutable> + UiBindable>(
         &mut self,
         ui: UiId,
@@ -93,6 +109,23 @@ pub trait UiBindingAppExt {
 }
 
 impl UiBindingAppExt for App {
+    fn bind_world_hud(
+        &mut self,
+        ui: UiId,
+        path: impl Into<String>,
+    ) -> Result<&mut Self, PluginError> {
+        bind_hud(self, ui, path.into(), None)
+    }
+
+    fn bind_world_hud_for_camera(
+        &mut self,
+        ui: UiId,
+        path: impl Into<String>,
+        camera: Entity,
+    ) -> Result<&mut Self, PluginError> {
+        bind_hud(self, ui, path.into(), Some(camera))
+    }
+
     fn bind_ui_resource_with_mode<R: Resource<Mutability = Mutable> + UiBindable>(
         &mut self,
         ui: UiId,
@@ -271,7 +304,8 @@ pub(super) struct Projection {
 }
 
 #[derive(Default, Resource)]
-pub(super) struct Bindings {
+pub(crate) struct Bindings {
+    pub(super) hud: HashMap<UiId, Vec<HudBinding>>,
     pub(super) documents: HashMap<UiId, HashMap<Arc<str>, BoundEdit>>,
     pub(super) projected: HashMap<BindingType, Vec<Projection>>,
     pub(super) installed: HashSet<BindingType>,
@@ -279,6 +313,51 @@ pub(super) struct Bindings {
     pub(super) retired: VecDeque<(EditControl, TransactionId)>,
     // First and FrameIntent share a cursor because a full frame runs both schedules.
     pub(super) cursor: MessageCursor<UiActionEvent>,
+}
+
+pub(super) struct HudBinding {
+    pub(super) path: String,
+    camera: Option<Entity>,
+    previous: Option<(
+        u64,
+        u64,
+        nara_render_core::RenderTarget,
+        Option<nara_core::WindowId>,
+    )>,
+}
+
+fn bind_hud(
+    app: &mut App,
+    ui: UiId,
+    path: String,
+    camera: Option<Entity>,
+) -> Result<&mut App, PluginError> {
+    let fields = binding_fields("", vec![Cow::Owned(path.clone())])?;
+    prepare_binding(app, ui, &fields)?;
+    app.world_mut()?
+        .resource_mut::<Bindings>()
+        .hud
+        .entry(ui)
+        .or_default()
+        .push(HudBinding {
+            path,
+            camera,
+            previous: None,
+        });
+    Ok(app)
+}
+
+fn bound(app: &App, ui: UiId, path: &str) -> bool {
+    app.world().get_resource::<Bindings>().is_some_and(|state| {
+        state
+            .documents
+            .get(&ui)
+            .is_some_and(|doc| doc.contains_key(path))
+            || state
+                .hud
+                .get(&ui)
+                .is_some_and(|bindings| bindings.iter().any(|binding| binding.path == path))
+    })
 }
 
 /// Validate an entire mount before registering any of its projection systems.
@@ -289,18 +368,12 @@ pub(crate) fn validate_mount<'a>(
     manual: &super::UiDataSource,
     sources: impl Iterator<Item = (&'a str, Vec<Cow<'static, str>>)>,
 ) -> Result<(), PluginError> {
-    let existing = app
-        .world()
-        .get_resource::<Bindings>()
-        .and_then(|state| state.documents.get(&ui));
     if matches!(mode, crate::UiSurfaceMode::WorldSpace3d { .. }) && mode.world_surface().is_none() {
         return Err(binding_error("invalid world panel geometry".into()));
     }
     let mut paths = HashSet::new();
     for path in &manual.paths {
-        if path.split('.').any(str::is_empty)
-            || existing.is_some_and(|doc| doc.contains_key(path.as_str()))
-        {
+        if path.split('.').any(str::is_empty) || bound(app, ui, path) {
             return Err(binding_error(format!(
                 "invalid or conflicting UI path {path:?}"
             )));
@@ -309,9 +382,7 @@ pub(crate) fn validate_mount<'a>(
     }
     for (prefix, names) in sources {
         for field in binding_fields(prefix, names)?.iter() {
-            if existing.is_some_and(|document| document.contains_key(&field.path))
-                || !paths.insert(Arc::clone(&field.path))
-            {
+            if bound(app, ui, &field.path) || !paths.insert(Arc::clone(&field.path)) {
                 return Err(binding_error(format!(
                     "UI path {:?} already has a binding in {ui:?}",
                     field.path
@@ -362,14 +433,7 @@ fn binding_error(message: String) -> PluginError {
     }
 }
 
-fn install<M>(
-    app: &mut App,
-    ui: UiId,
-    fields: Arc<[Field]>,
-    type_id: TypeId,
-    project: impl IntoScheduleConfigs<ScheduleSystem, M> + Clone,
-    source: BoundSource,
-) -> Result<&mut App, PluginError> {
+fn prepare_binding(app: &mut App, ui: UiId, fields: &[Field]) -> Result<(), PluginError> {
     if let Some(host) = app.world().get_non_send::<Ui>()
         && let Some(surface) = host.surfaces.borrow().get(&ui)
         && let Some(field) = fields
@@ -381,14 +445,7 @@ fn install<M>(
             field.path
         )));
     }
-    if let Some(document) = app
-        .world()
-        .get_resource::<Bindings>()
-        .and_then(|state| state.documents.get(&ui))
-        && let Some(field) = fields
-            .iter()
-            .find(|field| document.contains_key(&field.path))
-    {
+    if let Some(field) = fields.iter().find(|field| bound(app, ui, &field.path)) {
         return Err(binding_error(format!(
             "UI path {:?} already has a binding in {ui:?}",
             field.path
@@ -412,6 +469,18 @@ fn install<M>(
                     .in_set(FrameIntentSet::Prepare),
             )?;
     }
+    Ok(())
+}
+
+fn install<M>(
+    app: &mut App,
+    ui: UiId,
+    fields: Arc<[Field]>,
+    type_id: TypeId,
+    project: impl IntoScheduleConfigs<ScheduleSystem, M> + Clone,
+    source: BoundSource,
+) -> Result<&mut App, PluginError> {
+    prepare_binding(app, ui, &fields)?;
     if source.mode == UiLivePreviewMode::Live && !app.world().contains_resource::<LiveEdits>() {
         app.init_resource::<LiveEdits>()?
             .add_message::<UiTransactionOutcome>()?;
@@ -421,11 +490,16 @@ fn install<M>(
     if !installed.contains(&binding_type) {
         let index = installed.len();
         let set = BindingProjectionSet(index);
-        let mut extract = project.clone().in_set(UiBindingSet).in_set(set);
+        let mut extract = project
+            .clone()
+            .in_set(UiBindingSet)
+            .in_set(set)
+            .after(project_world_hud);
         let mut cleanup = project
             .in_set(UiBindingSet)
             .in_set(FrameCleanupSet::Prepare)
             .in_set(set)
+            .after(project_world_hud)
             .run_if(needs_cleanup_projection);
         if let Some(previous) = index.checked_sub(1).map(BindingProjectionSet) {
             extract = extract.after(previous);
@@ -468,7 +542,7 @@ pub(crate) fn is_exact_step(time: Res<RealTime>, start: Option<Res<FrameExecutio
     start.is_none_or(|start| start.frame() != time.frame)
 }
 
-pub(super) fn needs_cleanup_projection(
+pub(crate) fn needs_cleanup_projection(
     time: Res<RealTime>,
     start: Option<Res<FrameExecutionStart>>,
     #[cfg(feature = "wgpu")] host: Option<nara_ecs::NonSend<Ui>>,
@@ -647,4 +721,78 @@ pub(super) fn publish_value(
         }
     }
     None
+}
+
+pub(crate) fn project_world_hud(
+    hud: Res<crate::ProjectedWorldHud>,
+    primary: Option<Res<nara_window::PrimaryWindowId>>,
+    (config, mut stock): (
+        Res<crate::WorldHudOverlayConfig>,
+        ResMut<crate::world_hud::StockWorldHudOverlays>,
+    ),
+    mut targets: nara_ecs::Local<Vec<nara_render_core::RenderTarget>>,
+    mut ui: NonSendMut<Ui>,
+    mut bindings: Option<ResMut<Bindings>>,
+    mut rejections: MessageWriter<UiProjectionRejection>,
+) {
+    use crate::surface::resolve_target;
+    let primary = primary.map(|id| id.0);
+    targets.clear();
+    if config.mode == crate::WorldHudOverlayMode::Auto {
+        for run in hud.items().chunk_by(|a, b| a.view == b.view) {
+            let target = resolve_target(run[0].target, primary);
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
+        }
+    }
+    if let Some(state) = bindings
+        .as_deref_mut()
+        .filter(|state| !state.hud.is_empty())
+    {
+        let mut surfaces = ui.surfaces.borrow_mut();
+        for (&id, fields) in &mut state.hud {
+            let Some(surface) = surfaces.get_mut(&id) else {
+                continue;
+            };
+            let Some(target) = surface.mode.overlay_target(primary) else {
+                continue;
+            };
+            targets.retain(|&other| other != target);
+            let document = &mut surface.document;
+            let revision = (
+                hud.generation(),
+                document.contract_revision(),
+                target,
+                primary,
+            );
+            for field in fields {
+                if field.previous == Some(revision) {
+                    continue;
+                }
+                field.previous = Some(revision);
+                let store = document.data_mut();
+                let path = store.path(&field.path);
+                if store.origin(path) == Some(PathOrigin::Host)
+                    && store.privacy(path) == Some(fret_data::PathPrivacy::Public)
+                    && let Some(value_kind) = publish_value(
+                        store,
+                        path,
+                        Some(hud.target_rows(target, primary, field.camera)),
+                    )
+                {
+                    rejections.write(UiProjectionRejection {
+                        ui: id,
+                        path: field.path.clone(),
+                        value_kind,
+                    });
+                }
+            }
+        }
+    }
+    if (!targets.is_empty() || !stock.is_empty())
+        && let Err(error) = stock.sync(&mut ui, &targets, &hud, primary, config.order)
+    {
+        tracing::error!(%error, "Could not mount the built-in world HUD");
+    }
 }

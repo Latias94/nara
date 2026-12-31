@@ -67,6 +67,7 @@ pub(crate) struct FretOverlay {
     kind: OverlayKind,
     gpu: HashMap<UiId, SurfaceGpu>,
     host_budget: Option<FretBudget>,
+    primary: Option<WindowId>,
     adapter_budget: Option<(GpuEpoch, FretBudget)>,
     windows: BTreeSet<WindowId>,
     recorded: Vec<RecordedSurface>,
@@ -274,20 +275,21 @@ impl FretOverlay {
         budget
     }
 
-    fn targets_frame(surface: &Surface, frame: &RenderFramePacket) -> bool {
-        let normalize = |target| {
-            if target == RenderTarget::PrimaryWindow {
-                RenderTarget::Window(WindowId::PRIMARY)
-            } else {
-                target
-            }
+    fn targets_frame(
+        surface: &Surface,
+        frame: &RenderFramePacket,
+        primary: Option<WindowId>,
+    ) -> bool {
+        // An adapted window keeps its source identity even on an image attachment.
+        let primary = if frame.logical_target() == RenderTarget::PrimaryWindow {
+            frame.source_window()
+        } else {
+            primary
         };
-        let target = match surface.mode {
-            UiSurfaceMode::Offscreen(h) => RenderTarget::Image(h),
-            UiSurfaceMode::ScreenOverlay { target } => target,
-            UiSurfaceMode::WorldSpace3d { .. } => frame.logical_target(),
-        };
-        normalize(target) == normalize(frame.logical_target())
+        surface
+            .mode
+            .overlay_target(primary)
+            .is_none_or(|target| target == frame.temporal_target())
     }
 
     pub(crate) fn new(ui: &Ui, kind: OverlayKind) -> Self {
@@ -296,6 +298,7 @@ impl FretOverlay {
             kind,
             gpu: HashMap::new(),
             host_budget: None,
+            primary: None,
             adapter_budget: None,
             windows: BTreeSet::new(),
             recorded: Vec::new(),
@@ -327,28 +330,28 @@ impl RenderPass for FretOverlay {
         })
     }
 
-    fn is_active_for_view(
-        &self,
-        _: &World,
-        frame: &RenderFramePacket,
-        view: &ExtractedView,
-    ) -> bool {
+    fn is_active_for_view(&self, _: &World, _: &RenderFramePacket, view: &ExtractedView) -> bool {
         // Projected HUD labels are presented by the screen overlay.
         matches!(self.kind, OverlayKind::Screen)
-            || self.surfaces.borrow().values().any(|surface| {
-                self.kind.visible_in(surface, Some(view)) && Self::targets_frame(surface, frame)
-            })
+            || self
+                .surfaces
+                .borrow()
+                .values()
+                .any(|surface| self.kind.visible_in(surface, Some(view)))
     }
 
     fn frame_image_reads(
         &self,
-        _: &World,
+        world: &World,
         frame: &RenderFramePacket,
         read: &mut dyn FnMut(nara_asset::Handle<nara_asset::RenderImage2d>),
     ) -> Result<(), WgpuRenderError> {
         if matches!(self.kind, OverlayKind::World) {
             self.planned_views.borrow_mut().observe(frame);
         }
+        let primary = world
+            .get_resource::<nara_window::PrimaryWindowId>()
+            .map(|id| id.0);
         for surface in self.surfaces.borrow().values().filter(|s| match self.kind {
             OverlayKind::World => frame
                 .composited_views()
@@ -356,7 +359,7 @@ impl RenderPass for FretOverlay {
                 .any(|view| self.kind.visible_in(s, Some(view))),
             OverlayKind::Screen => self.kind.visible_in(s, None),
         }) {
-            if !Self::targets_frame(surface, frame) {
+            if !Self::targets_frame(surface, frame, primary) {
                 continue;
             }
             for resources in std::iter::once(surface.document.resources())
@@ -371,6 +374,9 @@ impl RenderPass for FretOverlay {
     }
     fn prepare(&mut self, world: &World, frame: &RenderFramePacket) {
         self.host_budget = Some(FretBudget::from_world(world));
+        self.primary = world
+            .get_resource::<nara_window::PrimaryWindowId>()
+            .map(|id| id.0);
         if matches!(self.kind, OverlayKind::World) {
             if self.prepared_views.is_empty() {
                 self.planned_views
@@ -527,6 +533,9 @@ impl RenderPass for FretOverlay {
                     (mode, draw)
                 }
             } else {
+                if !Self::targets_frame(surface, context.frame, self.primary) {
+                    continue;
+                }
                 (surface.mode, self.kind.project(surface.mode, context, 1.0)?)
             };
             let Some(draw) = draw else { continue };
@@ -1009,18 +1018,6 @@ impl OverlayKind {
                 view: Some((view.viewport, world_to_clip.to_cols_array_2d())),
                 depth: depth_test,
             }));
-        }
-        let normalize = |target| match target {
-            RenderTarget::PrimaryWindow => RenderTarget::Window(WindowId::PRIMARY),
-            other => other,
-        };
-        let requested = match mode {
-            UiSurfaceMode::ScreenOverlay { target } => normalize(target),
-            UiSurfaceMode::Offscreen(image) => RenderTarget::Image(image),
-            UiSurfaceMode::WorldSpace3d { .. } => return Ok(None),
-        };
-        if requested != normalize(context.frame.logical_target()) {
-            return Ok(None);
         }
         let (scale, safe_area) = match window {
             Some(window) => (

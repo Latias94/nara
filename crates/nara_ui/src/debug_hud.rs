@@ -365,7 +365,7 @@ fn update_overlays(
     diagnostics: Res<RenderDiagnostics>,
     layers: Res<DebugDrawLayers>,
     assets: Res<AssetEvents>,
-    entities: Query<Entity>,
+    (entities, stock): (Query<Entity>, Res<crate::world_hud::StockWorldHudOverlays>),
 ) {
     if let Some(id) = hud.metrics.mounted {
         if !time.delta.is_zero() {
@@ -387,7 +387,7 @@ fn update_overlays(
             );
         }
     }
-    hud.update_inspector(&mut ui, &entities);
+    hud.update_inspector(&mut ui, &entities, &stock);
 }
 
 impl DebugHud {
@@ -511,11 +511,16 @@ impl DebugHud {
         set(data, "reload", text(toast));
     }
 
-    fn update_inspector(&mut self, ui: &mut Ui, entities: &Query<Entity>) {
+    fn update_inspector(
+        &mut self,
+        ui: &mut Ui,
+        entities: &Query<Entity>,
+        stock: &crate::world_hud::StockWorldHudOverlays,
+    ) {
         let Some(panel) = self.inspector.mounted else {
             return;
         };
-        let hit = self.inspect_pointer(ui);
+        let hit = self.inspect_pointer(ui, stock);
         self.set_observed_surface(ui, hit.map(|(id, _)| id));
         let inspection = hit.and_then(|(id, node)| inspect(ui, id, node, entities.iter().len()));
         if let Some(mut document) = ui.document_mut(panel) {
@@ -532,7 +537,11 @@ impl DebugHud {
         }
     }
 
-    fn inspect_pointer(&self, ui: &Ui) -> Option<(UiId, NodeId)> {
+    fn inspect_pointer(
+        &self,
+        ui: &Ui,
+        stock: &crate::world_hud::StockWorldHudOverlays,
+    ) -> Option<(UiId, NodeId)> {
         let (window, point) = self.pointer?;
         let surfaces = ui.surfaces.borrow();
         surfaces
@@ -540,6 +549,7 @@ impl DebugHud {
             .filter_map(|(&id, surface)| {
                 if Some(id) == self.inspector.mounted
                     || Some(id) == self.metrics.mounted
+                    || stock.contains(id)
                     || !matches!(surface.mode, UiSurfaceMode::ScreenOverlay { .. })
                     || surface.presented.is_none_or(|frame| frame.window != window)
                 {
