@@ -11,8 +11,12 @@ use nara_window::{CursorIcon, WindowResolution};
 use super::*;
 use crate::UiDocument;
 
+#[cfg(not(target_family = "wasm"))]
+mod depth_clear;
 #[cfg(all(not(target_family = "wasm"), feature = "world-ui"))]
 mod multiview;
+#[cfg(any(unix, windows))]
+mod pressure;
 #[cfg(not(target_family = "wasm"))]
 mod screen_overlay_resources;
 #[cfg(not(target_family = "wasm"))]
@@ -1787,6 +1791,70 @@ fn mounted_surfaces_share_the_atlas_limit_in_priority_order() {
             0
         );
     }
+}
+
+#[test]
+fn duplicate_atlas_owner_is_rejected_before_and_after_mount() {
+    use nara_render_core::{
+        ViewDimension,
+        gpu::RenderPassRegistry,
+        graph::{GraphError, PassId},
+    };
+    let mut ui = Ui::default();
+    let mut registry = RenderPassRegistry::default();
+    let primary = PassId("primary");
+    let duplicate = PassId("duplicate");
+    let owner = ui.screen_overlay_pass().atlas_owner().unwrap();
+    let conflict = GraphError::AtlasOwnerConflict {
+        owner,
+        existing: primary,
+        incoming: duplicate,
+    };
+    registry
+        .register_overlay(primary, ui.screen_overlay_pass())
+        .unwrap();
+    assert_eq!(
+        registry.register_overlay(duplicate, ui.screen_overlay_pass()),
+        Err(conflict.clone())
+    );
+    ui.mount_overlay(
+        UiDocument::from_fretb(include_bytes!("../../fixtures/overlay_text.fretb"), "Hud").unwrap(),
+    );
+    assert_eq!(
+        registry.register_view_overlay(ViewDimension::ThreeD, duplicate, ui.screen_overlay_pass()),
+        Err(conflict.clone())
+    );
+    for view in [false, true] {
+        let mut pending = RenderPassRegistry::default();
+        if view {
+            pending
+                .register_view_overlay(ViewDimension::ThreeD, duplicate, ui.screen_overlay_pass())
+                .unwrap();
+            assert!(
+                matches!(pending.register_view_overlay(ViewDimension::ThreeD, primary, ui.screen_overlay_pass()), Err(GraphError::AtlasOwnerConflict {existing, incoming, ..}) if existing == duplicate && incoming == primary)
+            );
+        } else {
+            pending
+                .register_overlay(duplicate, ui.screen_overlay_pass())
+                .unwrap();
+        }
+        assert!(
+            matches!(registry.append(&mut pending), Err(WgpuRenderError::Graph(error)) if error == conflict)
+        );
+        assert_eq!(registry.overlay_ids().collect::<Vec<_>>(), [primary]);
+        assert!(
+            if view {
+                pending.remove_view_overlay(duplicate)
+            } else {
+                pending.remove_overlay(duplicate)
+            }
+            .is_some()
+        );
+    }
+    registry.remove_overlay(PassId("primary")).unwrap();
+    registry
+        .register_overlay(PassId("replacement"), ui.screen_overlay_pass())
+        .unwrap();
 }
 
 #[test]

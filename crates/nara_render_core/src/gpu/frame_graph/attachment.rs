@@ -91,7 +91,6 @@ impl AttachmentWriteInfo {
         dead: bool,
         descriptor: Option<&PooledTextureDescriptor>,
     ) -> Self {
-        use wgpu::TextureUsages as Usage;
         let write_is_discardable =
             dead && !intent.continuation && intent.escape == AttachmentEscape::Local;
         let attachment_eligible_for_memoryless = write_is_discardable
@@ -99,12 +98,7 @@ impl AttachmentWriteInfo {
             && intent.initial == AttachmentInitial::Clear
             && intent.full_coverage
             && intent.discard
-            && descriptor.is_some_and(|d| {
-                d.usage.contains(Usage::RENDER_ATTACHMENT)
-                    && (Usage::RENDER_ATTACHMENT | Usage::TRANSIENT_ATTACHMENT).contains(d.usage)
-                    && d.mip_level_count == 1
-                    && d.dimension == wgpu::TextureDimension::D2
-            });
+            && descriptor.is_some_and(|d| d.attachment_only());
         Self {
             key,
             intent,

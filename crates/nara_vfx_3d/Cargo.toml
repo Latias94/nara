@@ -36,6 +36,7 @@ wgpu = [
 ]
 
 [dev-dependencies]
+wgpu = { workspace = true, features = ["noop"] }
 nara_render_core = { workspace = true, features = ["wgpu", "gpu-resource-stats"] }
 nara_geometry_gen.workspace = true
 nara_animation = { workspace = true, features = ["runtime", "skeletal-3d"] }

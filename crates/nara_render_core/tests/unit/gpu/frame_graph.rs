@@ -462,6 +462,19 @@ fn escaping_target_history_and_continuation_never_discard() {
 fn memoryless_requires_complete_single_pass_opt_in_and_attachment_only_usage() {
     use wgpu::TextureUsages as Usage;
     let intent = AttachmentIntent::single_clear_discard(AttachmentRole::Mask);
+    let mut desc = mask_descriptor();
+    desc.usage = Usage::RENDER_ATTACHMENT;
+    assert_eq!(
+        desc.transient_attachment_usage(true),
+        Usage::RENDER_ATTACHMENT | Usage::TRANSIENT_ATTACHMENT
+    );
+    assert_eq!(desc.transient_attachment_usage(false), desc.usage);
+    desc.size.depth_or_array_layers = 2;
+    assert!(
+        !AttachmentWriteInfo::new(Some(MASK), intent, true, Some(&desc))
+            .attachment_eligible_for_memoryless
+    );
+    assert_eq!(desc.transient_attachment_usage(true), desc.usage);
     let eligible = inspect_mask(Some(intent), Usage::empty(), false);
     assert!(eligible.write_is_discardable(MASK));
     assert!(eligible.attachment_eligible_for_memoryless(MASK));

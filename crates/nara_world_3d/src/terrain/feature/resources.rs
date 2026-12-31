@@ -51,6 +51,27 @@ fn webgpu_core_terrain_layout() {
         StageLimitViolation,
     };
     let requirements = crate::gpu::raster_target(0).requirements(groups);
+    use wgpu::DownlevelFlags as Flags;
+    assert_eq!(
+        requirements.check_against_device(
+            &wgpu::Limits::default(),
+            Flags::all() - Flags::FRAGMENT_STORAGE,
+            wgpu::Features::empty()
+        ),
+        Err(PipelineRequirementViolation::FragmentStorage)
+    );
+    let index = requirements.max_binding_index.unwrap();
+    let limits = wgpu::Limits {
+        max_bindings_per_bind_group: index,
+        ..Default::default()
+    };
+    assert_eq!(
+        requirements.check_against_device(&limits, Flags::all(), wgpu::Features::empty()),
+        Err(PipelineRequirementViolation::BindingIndex {
+            index,
+            exclusive_limit: index
+        })
+    );
     for (buffers, limit, required, available) in [
         (7, StageLimit::StorageBuffers, 8, 7),
         (8, StageLimit::StorageTextures, 3, 2),

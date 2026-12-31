@@ -32,77 +32,12 @@ impl SubmissionLeases {
     }
 }
 
-// All overlays record synchronously on the submission's recording thread. Keep
-// this scope inside encoding so extraction can move to a different worker and
-// nested renderers restore their caller's remaining allowance on every exit.
-#[derive(Clone, Copy)]
-struct AttachmentBudget {
-    limit: u64,
-    used: u64,
-    history: u64,
-}
-
-impl AttachmentBudget {
-    fn remaining(self) -> u64 {
-        self.limit
-            .saturating_sub(self.used)
-            .saturating_sub(self.history)
-    }
-
-    fn charge(&mut self, bytes: u64) -> Result<(), WgpuRenderError> {
-        if bytes > self.remaining() {
-            return Err(WgpuRenderError::ByteBudget {
-                resource: "UI offscreen attachments",
-                requested: bytes,
-                used: self.used.saturating_add(self.history),
-                limit: self.limit,
-            });
-        }
-        self.used += bytes;
-        Ok(())
-    }
-}
-
-thread_local! {
-    static ATTACHMENTS: std::cell::Cell<Option<AttachmentBudget>> = const { std::cell::Cell::new(None) };
-}
-
-struct AttachmentScope(Option<AttachmentBudget>);
-impl Drop for AttachmentScope {
-    fn drop(&mut self) {
-        ATTACHMENTS.set(self.0);
-    }
-}
-
-impl RenderPassContext<'_> {
-    /// Bytes still available after graph planning and earlier offscreen passes.
-    pub fn remaining_attachment_bytes(&self) -> Option<u64> {
-        ATTACHMENTS.get().map(AttachmentBudget::remaining)
-    }
-
-    /// Charge retained pass attachments before the next pass can reserve them.
-    pub fn charge_attachment_bytes(&mut self, bytes: u64) -> Result<(), WgpuRenderError> {
-        if bytes > 0
-            && let Some(mut budget) = ATTACHMENTS.get()
-        {
-            budget.charge(bytes)?;
-            // Late history requests also see the new non-history total.
-            self.uploads()
-                .resources
-                .admit_submission_bytes(budget.used, Some(budget.limit))?;
-            ATTACHMENTS.set(Some(budget));
-        }
-        Ok(())
-    }
-}
+use crate::gpu::cache::AttachmentBudget;
 
 #[test]
 fn graph_and_history_reservations_reduce_the_shared_attachment_budget() {
-    let mut budget = AttachmentBudget {
-        limit: 32 << 20,
-        used: 6 << 20,
-        history: 2 << 20,
-    };
+    let mut budget = AttachmentBudget::new(32 << 20, 6 << 20);
+    budget.history = 2 << 20;
     let layer = 1280 * 1280 * 8;
     assert!(2 * layer < budget.limit);
     budget.charge(layer).unwrap();
@@ -465,6 +400,8 @@ impl Renderer {
             }
         }
         self.update_memory_pressure(world);
+        let _pressure =
+            PressureScope(EXTRACTION_PRESSURE.replace(Some((world.id(), self.pressure.effective))));
         self.prune_image_presentations(world);
         #[cfg(feature = "timestamp-support")]
         if self.timestamp_policy
@@ -718,25 +655,7 @@ impl Renderer {
                     .filter_map(TargetPlan::graph)
                     .flat_map(|plan| &plan.declaration.history),
             )?;
-            let attachments = budget.max_active_texture_bytes.map(|limit| {
-                // Reserve both sides of each unique declared history, even if
-                // an optional group later skips or reuses a resident pair.
-                let mut keys = HashSet::new();
-                let history = plans
-                    .iter()
-                    .filter_map(TargetPlan::graph)
-                    .flat_map(|plan| &plan.declaration.history)
-                    .flat_map(|group| &group.requests)
-                    .filter(|(key, _)| keys.insert(*key))
-                    .fold(0u64, |sum, (_, desc)| {
-                        sum.saturating_add(desc.backing_bytes(false).saturating_mul(2))
-                    });
-                AttachmentBudget {
-                    limit,
-                    used: leases.backing_bytes,
-                    history,
-                }
-            });
+            let attachments = self.resources.images.attachments.clone();
             Ok((submission, plans, attachments))
         })();
         let (submission_plan, plans, attachment_budget) = match plans {
@@ -1020,6 +939,7 @@ impl Renderer {
             .and_then(|pool| pool.begin(context.epoch()));
         // Retention may resume a pending upload before mip migration starts.
         self.resources.images.has_pending_queue_writes = false;
+        self.resources.images.attachments = attachment_budget;
         self.resources.begin_frame(context.epoch());
         let mut extracted_demands = Vec::new();
         self.passes.collect_mip_demands(&mut extracted_demands);
@@ -1109,7 +1029,6 @@ impl Renderer {
             debug_shadows,
         };
         let encoded = recording.record_frame(!isolate_targets, |recording| {
-            let _scope = AttachmentScope(ATTACHMENTS.replace(attachment_budget));
             submission_plan.prepare(&mut self.resources, context, recording.work)?;
             for pass in submission_plan.graph.passes() {
                 recording.record_pass(pass.id, |recording| {
@@ -1178,7 +1097,7 @@ impl Renderer {
                     #[cfg(feature = "debug-draw")]
                     debug_shadows: recording.debug_shadows,
                 };
-                let checkpoint = ATTACHMENTS.get();
+                let checkpoint = self.resources.images.attachments.clone();
                 let result = target_recording.record_frame(isolate_targets, |recording| {
                     self.record_target(
                         inputs,
@@ -1199,10 +1118,12 @@ impl Renderer {
                             entry.abort();
                         }
                         drop(target_encoder.take());
-                        ATTACHMENTS.set(checkpoint);
-                        if let Some(budget) = checkpoint {
-                            self.resources
-                                .admit_submission_bytes(budget.used, Some(budget.limit))?;
+                        // Pending uploads survive target isolation and still occupy backing.
+                        if let (Some(before), Some(current)) =
+                            (checkpoint, &mut self.resources.images.attachments)
+                        {
+                            current.used = before.used;
+                            current.history = before.history;
                         }
                         self.resources.retained.truncate(retained_checkpoint);
                         self.resources.discard_target_history(frame.packet());
@@ -2167,6 +2088,91 @@ mod admission_tests {
             assert_eq!(budget.used(), 0);
         }
     }
+    #[test]
+    fn decoded_uploads_share_graph_and_late_history_admission() {
+        use crate::gpu::{RenderPass, RenderPassContext};
+        use nara_asset::image::{ImageAsset, ImageColorSpace, ImageExtent, ImageFormat};
+        struct Sample(ImageAsset, crate::RenderViewId);
+        impl RenderPass for Sample {
+            fn execute(&mut self, ctx: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
+                let desc = PooledTextureDescriptor::target(
+                    ctx.target.extent,
+                    wgpu::TextureFormat::Rgba8Unorm,
+                );
+                ctx.prepare_history_group(self.1, [("late", desc, false)])?;
+                ctx.charge_attachment_bytes(8)?;
+                ctx.sampled_image(&self.0)?;
+                ctx.sampled_image(&self.0)?;
+                Ok(())
+            }
+        }
+        let mut r = renderer();
+        let mut world = World::new();
+        let asset = ImageAsset::new(
+            ImageExtent::new(8, 8),
+            ImageFormat::Bc4,
+            ImageColorSpace::Linear,
+            vec![0; 32],
+        )
+        .unwrap();
+        r.passes_mut()
+            .register_overlay(
+                crate::graph::PassId("sample"),
+                Sample(asset, crate::RenderViewId::try_acquire().unwrap()),
+            )
+            .unwrap();
+        let views = ExtractedViews::default();
+        let mut builder = RenderFrameBuilder::new(
+            RenderFrameSourceGeneration::try_acquire().unwrap(),
+            1,
+            &views,
+        );
+        builder.add_image(image());
+        let frame = builder.build().unwrap();
+        // Output + late pair + UI + physical R8. A single byte short must fail before staging.
+        let required = 256 + 512 + 8 + 64;
+        world.insert_resource(RenderMemoryBudget {
+            max_active_texture_bytes: Some(required - 1),
+            staging_bytes_per_frame: Some(1024),
+            sampled_image_budget_bytes: Some(64),
+            ..Default::default()
+        });
+        let err = r.render_frame(&world, &frame, &[]).err().unwrap();
+        assert!(
+            matches!(
+                err,
+                WgpuRenderError::ByteBudget {
+                    requested: 64,
+                    used: 776,
+                    limit: 839,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(r.mip_residency_stats().pending_upload_bytes, 0);
+        world
+            .resource_mut::<RenderMemoryBudget>()
+            .max_active_texture_bytes = Some(required);
+        match r.render_frame(&world, &frame, &[]) {
+            Ok(out) => assert!(out.images.is_empty()),
+            Err(err) => assert!(matches!(err, WgpuRenderError::TargetsBusy), "{err:?}"),
+        }
+        assert_eq!(r.mip_residency_stats().pending_upload_bytes, 64);
+        #[cfg(feature = "gpu-resource-stats")]
+        assert_eq!(
+            r.vram_ledger().sampled_images,
+            nara_telemetry::Measurement::Measured(64)
+        );
+        world
+            .resource_mut::<RenderMemoryBudget>()
+            .max_active_texture_bytes = Some(required - 64);
+        let output = r.render_frame(&world, &frame, &[]).unwrap();
+        assert_eq!(output.images.len(), 1);
+        assert_eq!(r.mip_residency_stats().active_bytes, 64);
+        assert_eq!(r.mip_residency_stats().pending_upload_bytes, 0);
+    }
+
     struct Ring;
     impl PersistentImageProducer for Ring {
         fn plan(&self, ctx: &ImagePlanContext<'_>) -> Result<ImageProducerPlan, WgpuRenderError> {

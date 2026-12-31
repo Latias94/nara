@@ -4,19 +4,16 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 
-use nara_asset::image::{
-    ImageAsset, ImageContentHash, ImageExtent, ImageMip, MipBasePlan, plan_mip_base,
-};
+use nara_asset::image::{ImageAsset, ImageContentHash, ImageExtent, MipBasePlan, plan_mip_base};
 use nara_core::MemoryPressureLevel;
 use nara_render_settings::{
     ImageMipDemand, MipResidencyStats, MipStreamingConfig, PhysicalImageRevision,
-    RenderMemoryBudget,
 };
 
 use super::{
     GpuAllocation, GpuAllocationId, GpuContext, GpuImageCache, GpuSubmission, GpuWorkStatus,
-    ResidentArray, ResidentImage, WgpuNativeWorkStats, WgpuRenderError, array, bc, copy_extent,
-    image_format, reserve_upload, upload_format,
+    ResidentArray, ResidentImage, StagedImage, WgpuNativeWorkStats, WgpuRenderError, array,
+    copy_extent, image_format, upload_format,
 };
 
 mod planner;
@@ -145,17 +142,14 @@ impl<'a> MipSource<'a> {
             Some(resolve_mip_plan(self.asset, device.features, mip, true))
         }
     }
-    fn bytes(&self, plan: &ResolvedMipPlan) -> u64 {
-        texture_mip_chain_bytes(
-            plan.physical_extent,
-            plan.format,
-            self.asset.mip_level_count().saturating_sub(plan.base_mip),
-            self.layers,
-        )
-    }
     fn cost(&self, device: MipDevice, mip: u32) -> Option<(u32, u64)> {
         let plan = self.resolve(device, mip)?;
-        Some((plan.base_mip, self.bytes(&plan)))
+        Some((
+            plan.base_mip,
+            plan.upload_cost(self.asset, self.layers, 0)
+                .ok()?
+                .resident_bytes,
+        ))
     }
 }
 
@@ -175,8 +169,8 @@ pub(super) enum PendingMigration {
 impl PendingMigration {
     pub(super) fn bytes(&self) -> u64 {
         match self {
-            Self::Image { new_entry, .. } => new_entry.resident_bytes,
-            Self::Array { new_entry, .. } => new_entry.resident_bytes,
+            Self::Image { new_entry, .. } => new_entry.reservation.bytes(),
+            Self::Array { new_entry, .. } => new_entry.reservation.bytes(),
         }
     }
 }
@@ -185,16 +179,17 @@ pub(super) struct UnretiredTexture {
     pub(super) texture: wgpu::Texture,
     pub(super) view: wgpu::TextureView,
     pub(super) bytes: u64,
+    _backing: Option<nara_render_settings::GpuByteReservation>,
     pub(super) submission: Option<GpuSubmission>,
 }
 
 pub(super) struct MipStreamingState {
     pub(super) config: MipStreamingConfig,
-    pub(super) budget_bytes: u64,
     pub(super) pressure: MemoryPressureLevel,
     pub(super) demands: HashMap<ImageContentHash, ImageMipDemand>,
     pub(super) array_demands: HashMap<array::ImageArrayKey, ImageMipDemand>,
     planner: Planner,
+    pub(super) partial: HashMap<MigrationTarget, StagedImage>,
     pub(super) blocking_image: Option<ImageContentHash>,
     pub(super) pending_migrations: Vec<PendingMigration>,
     pub(super) pending_migration_bytes: u64,
@@ -215,11 +210,11 @@ impl Default for MipStreamingState {
     fn default() -> Self {
         Self {
             config: MipStreamingConfig::default(),
-            budget_bytes: RenderMemoryBudget::DEFAULT_DESKTOP_SAMPLED_IMAGE_BUDGET_BYTES,
             pressure: MemoryPressureLevel::Nominal,
             demands: HashMap::new(),
             array_demands: HashMap::new(),
             planner: Planner::default(),
+            partial: HashMap::new(),
             blocking_image: None,
             pending_migrations: Vec::new(),
             pending_migration_bytes: 0,
@@ -370,61 +365,11 @@ pub(super) fn mip_for_max_extent(
     level
 }
 
-/// Estimates exact resident GPU bytes of a 2D / 2D-array texture mip chain including block alignment.
-pub(super) fn texture_mip_chain_bytes(
-    base_extent: ImageExtent,
-    format: wgpu::TextureFormat,
-    mip_level_count: u32,
-    layers: u32,
-) -> u64 {
-    let (bw, bh) = format.block_dimensions();
-    let block_bytes = u64::from(format.block_copy_size(None).unwrap_or(4));
-    let mut total = 0u64;
-    for level in 0..mip_level_count {
-        let w = (base_extent.width >> level).max(1);
-        let h = (base_extent.height >> level).max(1);
-        let bx = u64::from(w.div_ceil(bw));
-        let by = u64::from(h.div_ceil(bh));
-        total = total.saturating_add(bx.saturating_mul(by).saturating_mul(block_bytes));
-    }
-    total.saturating_mul(u64::from(layers.max(1)))
-}
-
-/// Estimates staging bytes needed to upload `mip_levels` of `asset` in `target_format`.
-fn staging_bytes_for_levels(
-    asset: &ImageAsset,
-    target_format: wgpu::TextureFormat,
-    levels: std::ops::Range<u32>,
-    layer_count: u32,
-) -> Result<usize, WgpuRenderError> {
-    let decode = !target_format.is_compressed() && !asset.format().is_uncompressed();
-    let (bw, bh) = target_format.block_dimensions();
-    let block_bytes = target_format.block_copy_size(None).unwrap_or(4) as usize;
-    let mut total = 0usize;
-    for level in levels {
-        let ext = asset
-            .extent()
-            .mip_extent(level)
-            .ok_or(WgpuRenderError::InvalidTarget("mip level out of range"))?;
-        let level_bytes = if decode {
-            let channels = target_format
-                .block_copy_size(None)
-                .expect("sampled color format") as usize;
-            let pitch = bc::aligned_pitch(ext.width as usize, channels)?;
-            pitch.saturating_mul(ext.height as usize)
-        } else {
-            let phys = copy_extent(ext, target_format);
-            let row_bytes = (phys.width / bw) as usize * block_bytes;
-            let block_rows = (phys.height / bh) as usize;
-            row_bytes.saturating_mul(block_rows)
-        };
-        total = total.saturating_add(level_bytes.saturating_mul(layer_count as usize));
-    }
-    Ok(total)
-}
-
 impl GpuImageCache {
     pub fn set_mip_streaming_config(&mut self, config: MipStreamingConfig) {
+        if !config.enabled || config.max_mip_transitions_per_frame == 0 {
+            self.streaming.partial.clear();
+        }
         self.streaming.config = config;
     }
 
@@ -434,7 +379,11 @@ impl GpuImageCache {
     }
 
     pub fn set_sampled_image_budget_bytes(&mut self, budget_bytes: u64) {
-        self.streaming.budget_bytes = budget_bytes;
+        if budget_bytes < self.sampled.limit() && self.sampled.used() > budget_bytes {
+            self.pending.clear();
+            self.streaming.partial.clear();
+        }
+        self.sampled.set_limit(budget_bytes);
     }
 
     pub fn set_memory_pressure(&mut self, pressure: MemoryPressureLevel) {
@@ -531,6 +480,57 @@ impl GpuImageCache {
         !self.streaming.pending_migrations.is_empty()
     }
 
+    /// Reject impossible pins before requesting a redraw. Only the current source
+    /// must coexist with its replacement regardless of other work in the next frame.
+    pub(super) fn check_full_res_promotion(
+        &self,
+        entry: &ResidentImage,
+    ) -> Result<(), WgpuRenderError> {
+        let image = &entry.asset;
+        let target = MigrationTarget::Image(image.content_hash());
+        if self
+            .streaming
+            .partial
+            .get(&target)
+            .is_some_and(|s| s.base_mip == 0)
+        {
+            return Ok(());
+        }
+        let plan = resolve_mip_plan(image, self.device.features(), 0, true);
+        let range = migration_upload_range(
+            entry.resident_base_mip,
+            entry.texture.format(),
+            0,
+            plan.format,
+            image.mip_level_count(),
+        );
+        let cost = plan.upload_cost(image, 1, range.end)?;
+        self.check_staging(cost)?;
+        let requested = cost.resident_bytes;
+        let used = entry.reservation.bytes();
+        let limit = self.sampled.limit();
+        if requested > limit.saturating_sub(used) {
+            return Err(WgpuRenderError::ByteBudget {
+                resource: "sampled images",
+                requested,
+                used,
+                limit,
+            });
+        }
+        if cost.decoded_fallback
+            && let Some(budget) = &self.attachments
+            && requested > budget.limit
+        {
+            return Err(WgpuRenderError::ByteBudget {
+                resource: "decoded image backing",
+                requested,
+                used: 0,
+                limit: budget.limit,
+            });
+        }
+        Ok(())
+    }
+
     /// Returns a staged mip-0 view for `hash` when `nara_mip_migrations` has already encoded
     /// promotion to full resolution ahead of all consumer passes in this submission.
     pub(super) fn pending_full_res_view(
@@ -555,22 +555,46 @@ impl GpuImageCache {
     /// Returns current active GPU bytes across all resident sampled images and arrays.
     #[must_use]
     pub fn active_bytes(&self) -> u64 {
-        let image_bytes: u64 = self.images.values().map(|entry| entry.resident_bytes).sum();
-        let array_bytes: u64 = self.arrays.values().map(|entry| entry.resident_bytes).sum();
-        image_bytes.saturating_add(array_bytes)
+        let image_bytes: u64 = self
+            .images
+            .values()
+            .map(|entry| entry.reservation.bytes())
+            .sum();
+        let array_bytes: u64 = self
+            .arrays
+            .values()
+            .map(|entry| entry.reservation.bytes())
+            .sum();
+        image_bytes
+            .saturating_add(array_bytes)
+            .saturating_add(self.white.as_ref().map_or(0, |(_, r)| r.bytes()))
     }
 
     /// Returns telemetry counters describing sampled-image mip residency on the GPU.
     #[must_use]
     pub fn mip_residency_stats(&self) -> MipResidencyStats {
-        MipResidencyStats {
+        let stats = MipResidencyStats {
             active_bytes: self.active_bytes(),
-            pending_migration_bytes: self.streaming.pending_migration_bytes,
+            pending_upload_bytes: self.pending.values().map(|s| s.reservation.bytes()).sum(),
+            pending_migration_bytes: self.streaming.pending_migration_bytes
+                + self
+                    .streaming
+                    .partial
+                    .values()
+                    .map(|s| s.reservation.bytes())
+                    .sum::<u64>(),
             unretired_bytes: self.streaming.unretired_bytes,
-            resident_images: self.images.len() + self.arrays.len(),
+            resident_images: self.images.len()
+                + self.arrays.len()
+                + usize::from(self.white.is_some()),
             promotions: self.streaming.promotions,
             demotions: self.streaming.demotions,
-        }
+        };
+        debug_assert_eq!(
+            self.sampled.used(),
+            stats.active_bytes + stats.pending_upload_bytes + stats.pending_migration_bytes
+        );
+        stats
     }
 
     /// Retires replaced textures whose GPU submission has finished, reclaiming `unretired_bytes`.
@@ -613,12 +637,10 @@ impl GpuImageCache {
             self.rollback_pending_migrations();
         }
         self.settle_retired(context);
-        if self.staging_frame.is_none_or(|previous| frame > previous) {
-            self.staging_frame = Some(frame);
-            self.remaining = self.staging_bytes_per_frame;
-        }
+        self.start_upload_frame(frame);
         let config = self.streaming.config;
         if !config.enabled || config.max_mip_transitions_per_frame == 0 {
+            self.streaming.partial.clear();
             self.histories().for_each(ResidencyHistory::pause);
             self.streaming.clear_demands();
             return Ok(0);
@@ -634,7 +656,13 @@ impl GpuImageCache {
         self.plan_migrations(device, frame, active);
         self.streaming.clear_demands();
 
-        let limits = context.device().limits();
+        self.streaming.partial.retain(|target, staged| {
+            self.streaming
+                .planner
+                .candidates
+                .iter()
+                .any(|c| c.target == *target && c.target_mip == staged.base_mip)
+        });
         let mut committed_active = active;
         // Copy one small CPU descriptor at a time. Scratch never leaves the state,
         // even when a fatal device error unwinds the staging loop.
@@ -649,39 +677,7 @@ impl GpuImageCache {
             else {
                 continue;
             };
-            let is_promotion = candidate.promotion();
-            let staged = match candidate.target {
-                MigrationTarget::Image(hash) => {
-                    let Some(old) = self.images.get(&hash).cloned() else {
-                        continue;
-                    };
-                    self.stage_single_image_migration(
-                        context, encoder, work, &old, plan, &limits, oversized,
-                    )
-                    .map(|entry| {
-                        entry.map(|new_entry| PendingMigration::Image {
-                            hash,
-                            new_entry,
-                            is_promotion,
-                        })
-                    })
-                }
-                MigrationTarget::Array(key) => {
-                    let Some(old) = self.arrays.get(&key).cloned() else {
-                        continue;
-                    };
-                    self.stage_array_migration(
-                        context, encoder, work, &old, plan, &limits, oversized,
-                    )
-                    .map(|entry| {
-                        entry.map(|new_entry| PendingMigration::Array {
-                            key,
-                            new_entry,
-                            is_promotion,
-                        })
-                    })
-                }
-            };
+            let staged = self.stage_migration(context, encoder, work, candidate, plan, oversized);
             match staged {
                 Ok(Some(migration)) => {
                     committed_active = committed_active
@@ -693,7 +689,12 @@ impl GpuImageCache {
                         .saturating_add(migration.bytes());
                     self.streaming.pending_migrations.push(migration);
                 }
-                Err(error) if is_fatal_migration_error(&error) => return Err(error),
+                Err(error)
+                    if is_fatal_migration_error(&error)
+                        || matches!(error, WgpuRenderError::ByteBudget { .. }) =>
+                {
+                    return Err(error);
+                }
                 Ok(None) | Err(_) => {}
             }
         }
@@ -707,7 +708,7 @@ impl GpuImageCache {
             frame,
         };
         let planner = &mut self.streaming.planner;
-        planner.begin(active, self.streaming.budget_bytes);
+        planner.begin(active, self.sampled.limit());
         for (&hash, entry) in self.images.iter_mut() {
             if !entry.streamable {
                 continue;
@@ -716,7 +717,7 @@ impl GpuImageCache {
             let resident = Residency {
                 target: MigrationTarget::Image(hash),
                 mip: entry.resident_base_mip,
-                bytes: entry.resident_bytes,
+                bytes: entry.reservation.bytes(),
                 tail: source.tail(entry.asset.tail_base_mip(), policy.config),
             };
             planner.consider(
@@ -747,7 +748,7 @@ impl GpuImageCache {
             let resident = Residency {
                 target: MigrationTarget::Array(key),
                 mip: entry.resident_base_mip,
-                bytes: entry.resident_bytes,
+                bytes: entry.reservation.bytes(),
                 tail: source.tail(tail, policy.config),
             };
             planner.consider(policy, resident, entry.history.stage(), demand, |mip| {
@@ -795,31 +796,25 @@ impl GpuImageCache {
             {
                 break;
             }
-            let bytes = source.bytes(&plan);
+            let range = migration_upload_range(
+                candidate.resident_mip,
+                source.format,
+                plan.base_mip,
+                plan.format,
+                source.asset.mip_level_count(),
+            );
+            let cost = plan.upload_cost(source.asset, source.layers, range.end)?;
+            let bytes = cost.resident_bytes;
             let mut oversized = false;
             if candidate.promotion() {
                 if !candidate.pinned
                     && active.saturating_add(bytes.saturating_sub(candidate.resident_bytes))
-                        > self.streaming.budget_bytes
+                        > self.sampled.limit()
                 {
                     continue;
                 }
-                let range = migration_upload_range(
-                    candidate.resident_mip,
-                    source.format,
-                    plan.base_mip,
-                    plan.format,
-                    source.asset.mip_level_count(),
-                );
-                let needed =
-                    match staging_bytes_for_levels(source.asset, plan.format, range, source.layers)
-                    {
-                        Ok(bytes) => bytes,
-                        Err(error) if !is_fatal_migration_error(&error) => continue,
-                        Err(error) => return Err(error),
-                    };
-                if needed > self.remaining {
-                    // A single oversized step or a full-res pin must still make progress.
+                self.check_staging(cost)?;
+                if !cost.decoded_fallback && cost.staging_bytes > self.remaining {
                     oversized = self.remaining == self.staging_bytes_per_frame
                         && ((first && mip + 1 == candidate.resident_mip)
                             || (candidate.pinned && plan.base_mip == 0));
@@ -841,352 +836,134 @@ impl GpuImageCache {
         Ok(None)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn stage_single_image_migration(
+    fn stage_migration(
         &mut self,
         context: &GpuContext,
         encoder: &mut wgpu::CommandEncoder,
         work: &mut WgpuNativeWorkStats,
-        old: &ResidentImage,
+        candidate: MigrationCandidate,
         plan: ResolvedMipPlan,
-        limits: &wgpu::Limits,
-        allow_oversized: bool,
-    ) -> Result<Option<ResidentImage>, WgpuRenderError> {
-        let total_mips = old.asset.mip_level_count();
-        let new_base = plan.base_mip;
-        let new_mips = total_mips.saturating_sub(new_base);
-        if new_mips == 0
-            || plan.physical_extent.width.max(plan.physical_extent.height)
-                > limits.max_texture_dimension_2d
-        {
-            return Ok(None);
-        }
-        let same_format = old.texture.format() == plan.format;
-        let upload_range = migration_upload_range(
-            old.resident_base_mip,
-            old.texture.format(),
-            new_base,
-            plan.format,
-            total_mips,
-        );
-        let needed_staging = if upload_range.is_empty() {
-            0
-        } else {
-            staging_bytes_for_levels(&old.asset, plan.format, upload_range.clone(), 1)?
+        oversized: bool,
+    ) -> Result<Option<PendingMigration>, WgpuRenderError> {
+        let (layers, old, revision, history) = match candidate.target {
+            MigrationTarget::Image(hash) => {
+                let entry = self.images.get(&hash).expect("planned image");
+                (
+                    Arc::from([entry.asset.clone()]),
+                    entry.texture.clone(),
+                    entry.revision,
+                    entry.history,
+                )
+            }
+            MigrationTarget::Array(key) => {
+                let entry = self.arrays.get(&key).expect("planned array");
+                (
+                    entry.layers.clone(),
+                    entry.texture.clone(),
+                    entry.revision,
+                    entry.history,
+                )
+            }
         };
-        if !allow_oversized && needed_staging > self.remaining {
-            return Ok(None);
-        }
-
-        // Decode newly needed fine mip levels BEFORE creating the GPU texture so an I/O or decode
-        // error leaves zero leaked GPU objects.
-        let mut decoded_mips: Vec<(u32, Vec<u8>)> = Vec::with_capacity(upload_range.len());
-        for level in upload_range.clone() {
-            let bytes = old
-                .asset
-                .decode_mip(level)
-                .map_err(|error| WgpuRenderError::Validation(error.to_string()))?;
-            decoded_mips.push((level, bytes));
-        }
-
-        let new_texture = context.device().create_texture(&wgpu::TextureDescriptor {
-            label: Some(self.label),
-            size: copy_extent(plan.physical_extent, plan.format),
-            mip_level_count: new_mips,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: plan.format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_DST
-                | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        #[cfg(feature = "gpu-resource-stats")]
+        let total = layers[0].mip_level_count();
+        let base = plan.base_mip;
+        let range = migration_upload_range(
+            candidate.resident_mip,
+            old.format(),
+            base,
+            plan.format,
+            total,
+        );
+        let mut staged = if let Some(staged) = self
+            .streaming
+            .partial
+            .remove(&candidate.target)
+            .filter(|s| s.base_mip == base && s.upload_end == range.end)
         {
-            work.created_texture_calls += 1;
-        }
-
-        for (level, bytes) in &decoded_mips {
-            let ext = old
-                .asset
-                .extent()
-                .mip_extent(*level)
-                .expect("validated mip extent");
-            let local_mip = level - new_base;
-            self.upload_mip_slice(
-                &new_texture,
-                &old.asset,
-                0,
-                local_mip,
-                ImageMip { extent: ext, bytes },
+            self.check_staging(staged.cost)?;
+            staged
+        } else {
+            self.allocate_upload(
+                context,
                 work,
-                allow_oversized,
-            )?;
+                layers,
+                &plan,
+                range.end,
+                base > candidate.resident_mip,
+            )?
+        };
+        // Only the native single-step exception can exceed a frame's staging allowance.
+        if oversized {
+            self.remaining = staged.cost.staging_bytes;
         }
-        if allow_oversized {
+        let complete = self.advance_strips(&mut staged, work);
+        if oversized {
             self.remaining = 0;
         }
-
-        if same_format {
-            let overlap_start = new_base.max(old.resident_base_mip);
-            for level in overlap_start..total_mips {
-                let ext = old
-                    .asset
-                    .extent()
-                    .mip_extent(level)
-                    .expect("validated mip extent");
-                let copy_size = copy_extent(ext, plan.format);
-                encoder.copy_texture_to_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &old.texture,
-                        mip_level: level - old.resident_base_mip,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &new_texture,
-                        mip_level: level - new_base,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    copy_size,
-                );
-            }
-        }
-
-        let new_view = new_texture.create_view(&Default::default());
-        let resident_bytes =
-            texture_mip_chain_bytes(plan.physical_extent, plan.format, new_mips, 1);
-        Ok(Some(ResidentImage {
-            texture: new_texture,
-            view: new_view,
-            allocation: Arc::new(GpuAllocation::default()),
-            revision: old.revision.next(),
-            asset: old.asset.clone(),
-            resident_base_mip: new_base,
-            resident_bytes,
-            streamable: plan.streamable,
-            history: old.history.migrated(),
-        }))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn stage_array_migration(
-        &mut self,
-        context: &GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
-        work: &mut WgpuNativeWorkStats,
-        old: &ResidentArray,
-        plan: ResolvedMipPlan,
-        limits: &wgpu::Limits,
-        allow_oversized: bool,
-    ) -> Result<Option<ResidentArray>, WgpuRenderError> {
-        let first = &old.layers[0];
-        let total_mips = first.mip_level_count();
-        let new_base = plan.base_mip;
-        let new_mips = total_mips.saturating_sub(new_base);
-        let layer_count = old.layers.len() as u32;
-        if new_mips == 0
-            || plan.physical_extent.width.max(plan.physical_extent.height)
-                > limits.max_texture_dimension_2d
-            || layer_count > limits.max_texture_array_layers
-        {
+        if !complete? {
+            self.streaming.partial.insert(candidate.target, staged);
             return Ok(None);
         }
-        let same_format = old.texture.format() == plan.format;
-        let upload_range = migration_upload_range(
-            old.resident_base_mip,
-            old.texture.format(),
-            new_base,
-            plan.format,
-            total_mips,
-        );
-        let needed_staging = if upload_range.is_empty() {
-            0
-        } else {
-            staging_bytes_for_levels(first, plan.format, upload_range.clone(), layer_count)?
-        };
-        if !allow_oversized && needed_staging > self.remaining {
-            return Ok(None);
-        }
-
-        let mut decoded_layers: Vec<(u32, u32, Vec<u8>)> =
-            Vec::with_capacity(upload_range.len() * old.layers.len());
-        for (layer_idx, layer) in old.layers.iter().enumerate() {
-            for level in upload_range.clone() {
-                let bytes = layer
-                    .decode_mip(level)
-                    .map_err(|error| WgpuRenderError::Validation(error.to_string()))?;
-                decoded_layers.push((layer_idx as u32, level, bytes));
-            }
-        }
-
-        let mut size = copy_extent(plan.physical_extent, plan.format);
-        size.depth_or_array_layers = layer_count;
-        let new_texture = context.device().create_texture(&wgpu::TextureDescriptor {
-            label: Some(self.label),
-            size,
-            mip_level_count: new_mips,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: plan.format,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_DST
-                | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        #[cfg(feature = "gpu-resource-stats")]
-        {
-            work.created_texture_calls += 1;
-        }
-
-        for (layer_idx, level, bytes) in &decoded_layers {
-            let ext = first
-                .extent()
-                .mip_extent(*level)
-                .expect("validated mip extent");
-            self.upload_mip_slice(
-                &new_texture,
-                &old.layers[*layer_idx as usize],
-                *layer_idx,
-                level - new_base,
-                ImageMip { extent: ext, bytes },
-                work,
-                allow_oversized,
-            )?;
-        }
-        if allow_oversized {
-            self.remaining = 0;
-        }
-
-        if same_format {
-            let overlap_start = new_base.max(old.resident_base_mip);
-            for level in overlap_start..total_mips {
-                let ext = first
-                    .extent()
-                    .mip_extent(level)
-                    .expect("validated mip extent");
-                let mut copy_size = copy_extent(ext, plan.format);
-                copy_size.depth_or_array_layers = layer_count;
-                encoder.copy_texture_to_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &old.texture,
-                        mip_level: level - old.resident_base_mip,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &new_texture,
-                        mip_level: level - new_base,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    copy_size,
-                );
-            }
-        }
-
-        let new_view = array::array_texture_view(&new_texture);
-        let resident_bytes =
-            texture_mip_chain_bytes(plan.physical_extent, plan.format, new_mips, layer_count);
-        Ok(Some(ResidentArray {
-            texture: new_texture,
-            view: new_view,
-            allocation: Arc::new(GpuAllocation::default()),
-            revision: old.revision.next(),
-            layers: Arc::clone(&old.layers),
-            resident_base_mip: new_base,
-            resident_bytes,
-            streamable: plan.streamable,
-            history: old.history.migrated(),
-        }))
-    }
-
-    /// Uploads one complete mip level into `texture` at `(layer, local_mip)`, honoring both the
-    /// unified frame staging budget (`self.remaining`) and asset-source staging leases.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn upload_mip_slice(
-        &mut self,
-        texture: &wgpu::Texture,
-        image: &ImageAsset,
-        layer: u32,
-        local_mip: u32,
-        mip: ImageMip<'_>,
-        work: &mut WgpuNativeWorkStats,
-        allow_oversized: bool,
-    ) -> Result<(), WgpuRenderError> {
-        let format = texture.format();
-        let decode = !format.is_compressed() && !image.format().is_uncompressed();
-        let size = copy_extent(mip.extent, format);
-        let (bw, bh) = format.block_dimensions();
-        let pitch = size.width / bw * format.block_copy_size(None).expect("color format");
-        let mut row = 0u32;
-        let mut limit = if decode { bc::STRIP_BUDGET } else { usize::MAX };
-        while row < size.height {
-            if self.unavailable.load(Ordering::Acquire) {
-                return Err(WgpuRenderError::DeviceUnavailable);
-            }
-            let budget = if allow_oversized {
-                usize::MAX
-            } else {
-                self.remaining
-            };
-            let strip = if decode {
-                self.strip
-                    .decode(image.format(), mip, row, budget.min(limit))?
-                    .ok_or(WgpuRenderError::TargetsBusy)?
-            } else {
-                let pitch_usize = pitch as usize;
-                let max_rows = (budget / pitch_usize)
-                    .min(limit / pitch_usize)
-                    .min(((size.height - row) / bh) as usize);
-                if max_rows == 0 {
-                    return Err(WgpuRenderError::TargetsBusy);
-                }
-                let start = (row / bh) as usize * pitch_usize;
-                bc::Strip {
-                    bytes: &mip.bytes[start..start + max_rows * pitch_usize],
-                    pitch,
-                    rows: max_rows as u32,
-                }
-            };
-            let _staging = match reserve_upload(self.asset_source.as_ref(), strip.bytes.len()) {
-                Err(WgpuRenderError::Capacity(_)) if strip.rows > 1 => {
-                    limit = (strip.rows / 2) as usize * strip.pitch as usize;
-                    continue;
-                }
-                result => result?,
-            };
-            self.has_pending_queue_writes = true;
-            self.queue.write_texture(
+        let StagedImage {
+            layers,
+            texture,
+            reservation,
+            streamable,
+            ..
+        } = staged;
+        for level in range.end.max(base)..total {
+            let extent = layers[0].extent().mip_extent(level).expect("validated mip");
+            encoder.copy_texture_to_texture(
                 wgpu::TexelCopyTextureInfo {
-                    mip_level: local_mip,
-                    origin: wgpu::Origin3d {
-                        x: 0,
-                        y: row,
-                        z: layer,
-                    },
+                    mip_level: level - candidate.resident_mip,
+                    ..old.as_image_copy()
+                },
+                wgpu::TexelCopyTextureInfo {
+                    mip_level: level - base,
                     ..texture.as_image_copy()
                 },
-                strip.bytes,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(strip.pitch),
-                    rows_per_image: Some(strip.rows),
-                },
                 wgpu::Extent3d {
-                    height: strip.rows * bh,
-                    ..size
+                    depth_or_array_layers: layers.len() as u32,
+                    ..copy_extent(extent, plan.format)
                 },
             );
-            if cfg!(feature = "gpu-resource-stats") {
-                work.issued_texture_write_calls += 1;
-                work.record_upload(strip.bytes.len());
-            }
-            self.remaining = self.remaining.saturating_sub(strip.bytes.len());
-            row += strip.rows * bh;
         }
-        Ok(())
+        let is_promotion = candidate.promotion();
+        let revision = revision.next();
+        let history = history.migrated();
+        let allocation = Arc::new(GpuAllocation::default());
+        Ok(Some(match candidate.target {
+            MigrationTarget::Image(hash) => PendingMigration::Image {
+                hash,
+                is_promotion,
+                new_entry: ResidentImage {
+                    view: texture.create_view(&Default::default()),
+                    texture,
+                    allocation,
+                    revision,
+                    asset: layers[0].clone(),
+                    resident_base_mip: base,
+                    reservation,
+                    streamable,
+                    history,
+                },
+            },
+            MigrationTarget::Array(key) => PendingMigration::Array {
+                key,
+                is_promotion,
+                new_entry: ResidentArray {
+                    view: array::array_texture_view(&texture),
+                    texture,
+                    allocation,
+                    revision,
+                    layers,
+                    resident_base_mip: base,
+                    reservation,
+                    streamable,
+                    history,
+                },
+            },
+        }))
     }
 
     /// Atomically publishes all staged mip migrations after `queue.submit` succeeds.
@@ -1208,7 +985,7 @@ impl GpuImageCache {
                     is_promotion,
                 } => {
                     if let Some(old) = self.images.replace_value(&hash, new_entry) {
-                        self.enqueue_retired(old.texture, old.view, old.resident_bytes, submission);
+                        self.enqueue_retired(old.texture, old.view, old.reservation, submission);
                         if is_promotion {
                             self.streaming.promotions = self.streaming.promotions.saturating_add(1);
                         } else {
@@ -1223,7 +1000,7 @@ impl GpuImageCache {
                     is_promotion,
                 } => {
                     if let Some(old) = self.arrays.replace_value(&key, new_entry) {
-                        self.enqueue_retired(old.texture, old.view, old.resident_bytes, submission);
+                        self.enqueue_retired(old.texture, old.view, old.reservation, submission);
                         if is_promotion {
                             self.streaming.promotions = self.streaming.promotions.saturating_add(1);
                         } else {
@@ -1255,16 +1032,18 @@ impl GpuImageCache {
         &mut self,
         texture: wgpu::Texture,
         view: wgpu::TextureView,
-        bytes: u64,
+        reservation: super::admission::ImageReservation,
         submission: Option<&GpuSubmission>,
     ) {
         let still_pending = submission.is_some_and(|s| s.status() == GpuWorkStatus::Pending);
         if still_pending {
+            let bytes = reservation.bytes();
             self.streaming.unretired_bytes = self.streaming.unretired_bytes.saturating_add(bytes);
             self.streaming.unretired.push(UnretiredTexture {
                 texture,
                 view,
                 bytes,
+                _backing: reservation.backing,
                 submission: submission.cloned(),
             });
         }
@@ -1272,6 +1051,15 @@ impl GpuImageCache {
         // them immediately and `unretired_bytes` stays 0.
     }
 
+    /// Release incomplete queue uploads once their source leaves the working set.
+    pub(super) fn prune_partial_migrations(&mut self) {
+        self.streaming
+            .partial
+            .retain(|target, _| target.source(&self.images, &self.arrays).is_some());
+    }
+
+    /// Queue-written partial strips have no encoded copies and can resume on the next
+    /// demand. Cancelling the demand, eviction or device loss releases their backing.
     /// Discards all uncommitted staged mip migrations (e.g., on `TargetsBusy`, encoder discard,
     /// `abort_frame`, or device loss), leaving previous live textures and allocation IDs intact.
     pub fn rollback_pending_migrations(&mut self) -> usize {

@@ -989,6 +989,28 @@ fn transient_backing_requires_a_metal_memoryless_guarantee() {
         let mut info = adapter(backend, wgpu::DeviceType::IntegratedGpu, "", "");
         info.transient_saves_memory = Some(hint);
         assert_eq!(slot.backing_bytes(guarantees_memoryless(&info)), bytes);
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = wgpu::Backends::NOOP;
+        descriptor.backend_options.noop = wgpu::NoopBackendOptions::enabled();
+        let mut gpu = GpuContext::request(wgpu::Instance::new(descriptor), None).unwrap();
+        Arc::get_mut(&mut gpu.binding)
+            .unwrap()
+            .memoryless_attachments = guarantees_memoryless(&info);
+        let pool = crate::gpu::TextureCache::with_idle_budget_bytes(256);
+        for _ in 0..2 {
+            let lease = pool.acquire(&gpu, slot, &mut Default::default()).unwrap();
+            assert_eq!(pool.estimated_idle_bytes(), 0);
+            #[cfg(feature = "gpu-resource-stats")]
+            assert_eq!(pool.tracked_bytes(), (bytes, 0));
+            drop(lease);
+            assert_eq!(pool.stats().idle, 1);
+            assert_eq!(pool.estimated_idle_bytes(), bytes);
+        }
+        assert_eq!(pool.stats().reused, 1);
+        pool.set_idle_budget_bytes(255);
+        assert_eq!(pool.stats().idle, usize::from(bytes == 0));
+        pool.set_idle_budget_bytes(0);
+        assert_eq!((pool.stats().idle, pool.estimated_idle_bytes()), (0, 0));
     }
 }
 

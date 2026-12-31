@@ -603,6 +603,8 @@ impl ImageMipDemand {
 pub struct MipResidencyStats {
     /// Bytes currently active in resident sampled image allocations.
     pub active_bytes: u64,
+    /// Backing held by first-time uploads awaiting publication.
+    pub pending_upload_bytes: u64,
     /// Temporary bytes allocated for in-flight pending mip migrations.
     pub pending_migration_bytes: u64,
     /// Retired bytes still queued on the GPU until submission completion.
@@ -645,7 +647,7 @@ pub struct RenderMemoryBudget {
     pub allow_ssr_with_msaa: bool,
     pub idle_texture_budget_bytes: u64,
     /// Per-submission backing for graph slots, internal images, new producer leases and
-    /// new or resized history and field pairs. None disables byte admission.
+    /// new decoded image backing and new or resized history and field pairs. None disables byte admission.
     pub max_active_texture_bytes: Option<u64>,
     /// Aggregate glyph atlas ceiling across UI surfaces, reserved for the UI allocator.
     pub max_total_ui_atlas_bytes: Option<u64>,

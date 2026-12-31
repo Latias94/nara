@@ -51,7 +51,29 @@ mod compute_reflection {
         ReadWrite,
     }
 }
-pub use nara_render_frame::graph;
+/// Frame graph declarations and renderer registration errors.
+pub mod graph {
+    pub use nara_render_frame::graph::{
+        CompiledPass, CompiledRenderGraph, GraphError as FrameGraphError, PassId, PassIndex,
+        RenderGraph, ResourceId,
+    };
+
+    #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+    pub enum GraphError {
+        #[error(transparent)]
+        Frame(#[from] FrameGraphError),
+        #[error("duplicate render pass {:?}", .0.0)]
+        DuplicatePass(PassId),
+        #[error(
+            "atlas owner {owner:?} is already registered by {existing:?}, requested by {incoming:?}"
+        )]
+        AtlasOwnerConflict {
+            owner: (usize, u64),
+            existing: PassId,
+            incoming: PassId,
+        },
+    }
+}
 #[cfg(feature = "image")]
 pub use nara_render_frame::image;
 #[cfg(feature = "material")]

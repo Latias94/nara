@@ -368,6 +368,11 @@ impl RenderPass for FretOverlay {
         }
     }
 
+    fn atlas_owner(&self) -> Option<(usize, u64)> {
+        // Each kind exclusively owns its modes, even across remounts and mode changes.
+        Some((Arc::as_ptr(&self.surfaces) as usize, self.kind as u64))
+    }
+
     fn atlas_mounts(&self, visit: &mut dyn FnMut(usize, u64, bool, u64)) {
         let table = Arc::as_ptr(&self.surfaces) as usize;
         for (id, surface) in self.surfaces.borrow().iter() {

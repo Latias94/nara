@@ -29,30 +29,34 @@ impl TrailSize {
             dispatch::dispatch_workgroups_1d(count, GPU_PARTICLES_CS_TRAIL_RANK_WORKGROUP_SIZE)[0];
         let bytes = u64::from(count)
             .checked_mul(u64::from(samples))
-            .and_then(|v| v.checked_mul(16));
-        let limit = limits
-            .max_storage_buffer_binding_size
-            .min(limits.max_buffer_size);
+            .and_then(|v| v.checked_mul(16))
+            .ok_or(WgpuRenderError::Capacity("trail points"))?;
         if count == 0
             || count > capacity
             || samples < 2
             || groups > limits.max_compute_workgroups_per_dimension
-            || bytes.is_none_or(|n| n > limit || n / 16 > u64::from(u32::MAX))
+            || bytes / 16 > u64::from(u32::MAX)
         {
             return Err(WgpuRenderError::Capacity("particle trail pool"));
         }
-        Ok(Self {
+        let size = Self {
             count,
             samples,
-            bytes: bytes.ok_or(WgpuRenderError::Capacity("trail points"))?,
+            bytes,
             groups,
-        })
+        };
+        for bytes in size.storage_sizes() {
+            check_storage_size(bytes, limits)?;
+        }
+        Ok(size)
+    }
+    fn storage_sizes(self) -> [u64; 4] {
+        [32 * u64::from(self.count), self.bytes, self.bytes, 16]
     }
     pub fn resident_bytes(self) -> Option<u64> {
-        self.bytes
-            .checked_mul(2)?
-            .checked_add(32 * u64::from(self.count))?
-            .checked_add(16)
+        self.storage_sizes()
+            .into_iter()
+            .try_fold(0u64, u64::checked_add)
     }
     // A previously degraded pool already counts against the budget. Never shrink
     // it again merely because a second copy of that pool would exceed the peak.
@@ -108,12 +112,13 @@ impl TrailPool {
         budget: &GpuByteBudget,
     ) -> Result<Self, WgpuRenderError> {
         let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
+        let [headers, points, segments, indirect] = size.storage_sizes();
         Ok(Self {
             size,
-            headers: PoolBuffer::new(ctx, 32 * u64::from(size.count), usage, budget)?,
-            points: PoolBuffer::new(ctx, size.bytes, usage, budget)?,
-            segments: PoolBuffer::new(ctx, size.bytes, usage, budget)?,
-            indirect: PoolBuffer::new(ctx, 16, usage | wgpu::BufferUsages::INDIRECT, budget)?,
+            headers: PoolBuffer::new(ctx, headers, usage, budget)?,
+            points: PoolBuffer::new(ctx, points, usage, budget)?,
+            segments: PoolBuffer::new(ctx, segments, usage, budget)?,
+            indirect: PoolBuffer::new(ctx, indirect, usage | wgpu::BufferUsages::INDIRECT, budget)?,
         })
     }
     pub fn retain(&self, ctx: &mut RenderFeature3dPrepare<'_, '_>) {

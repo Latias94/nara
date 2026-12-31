@@ -195,7 +195,7 @@ impl FoamPosePath {
         origin: WorldOriginOffset3d,
     ) -> FoamPose {
         let mut pose = FoamPose {
-            ocean_budget_bytes: nara_render_core::gpu::RenderMemoryBudget::effective(world)
+            ocean_budget_bytes: nara_render_core::gpu::RenderMemoryPressure::budget(world)
                 .resolved_ocean_budget_bytes(),
             axes: Mat3::from(surface.world_from_local.matrix3),
             root: surface.world_from_local.translation.into(),

@@ -3,7 +3,13 @@ use super::*;
 impl GpuContext {
     /// Selects a sampled, blendable linear color attachment for scene intermediates.
     pub fn linear_scene_format(&self) -> Option<wgpu::TextureFormat> {
-        select_linear_scene_format(|format| self.adapter().get_texture_format_features(format))
+        select_linear_scene_format(|format| {
+            crate::gpu::texture_cache::device_format_features(
+                self.adapter(),
+                self.device().features(),
+                format,
+            )
+        })
     }
 }
 

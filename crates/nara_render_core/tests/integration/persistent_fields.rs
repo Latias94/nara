@@ -12,7 +12,7 @@ use nara_render_core::{
         Renderer, SubmissionGraph, SubmissionPassContext, ViewGraph, ViewPassResources, ViewStepId,
         WgpuRenderError, begin_color_pass, wgpu,
     },
-    graph::{GraphError, PassId, RenderGraph},
+    graph::{FrameGraphError, GraphError, PassId, RenderGraph},
 };
 
 use super::gpu::{instance_descriptor, request_shared_gpu, wait_for_submission};
@@ -33,7 +33,7 @@ fn persistent_field_imports_reject_writes_through_any_version() {
         };
         graph.add_pass(UPDATE, (), &[], &[output], &[]);
         assert!(
-            matches!(graph.compile(), Err(GraphError::ReadOnlyWrite { pass: UPDATE, resource }) if resource == output)
+            matches!(graph.compile(), Err(FrameGraphError::ReadOnlyWrite { pass: UPDATE, resource }) if resource == output)
         );
     }
 }
@@ -247,10 +247,12 @@ fn persistent_field_vulkan_validates_publication_order_and_rolls_back_a_resize()
         .unwrap();
     assert!(matches!(
         renderer.render_frame(&world, &frame, &[]),
-        Err(WgpuRenderError::Graph(GraphError::MissingProducer {
-            pass: PREFIX_READ,
-            ..
-        }))
+        Err(WgpuRenderError::Graph(GraphError::Frame(
+            FrameGraphError::MissingProducer {
+                pass: PREFIX_READ,
+                ..
+            }
+        )))
     ));
 
     action.set(Action::OmitPublication);

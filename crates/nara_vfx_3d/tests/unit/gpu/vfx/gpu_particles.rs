@@ -1,4 +1,8 @@
-use std::{mem::offset_of, sync::Arc, time::Duration};
+use std::{
+    mem::offset_of,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use nara_app::App;
 use nara_asset::model::{
@@ -26,7 +30,9 @@ use crate::{
     gpu::readback::{capture_pixels, pass_with_vfx, read_image},
     vfx,
 };
-use nara_render_3d::{Camera, CameraProjection, Mesh3d, MsaaSamples, StandardMaterial};
+use nara_render_3d::{
+    Camera, CameraProjection, Mesh3d, MsaaSamples, StandardMaterial, ViewBlackboard,
+};
 
 fn spawn_clock(elapsed: f64, delta: f32) -> GpuParticleSpawnClock {
     let mut clock = GpuParticleSpawnClock::default();
@@ -2636,6 +2642,17 @@ fn live_particle_budget_trims_hidden_pools_before_visible_allocations() {
     world.insert_resource(budget);
     particles.extract(&world, &[]);
     assert_eq!(particles.gpu_limit, 4 << 20);
+    use nara_core::MemoryPressureLevel::*;
+    for (pressure, gpu, hidden) in [(Elevated, 2, 4), (Critical, 1, 0), (Nominal, 4, 8)] {
+        world.insert_resource(nara_render_core::gpu::RenderMemoryPressure(pressure));
+        particles.extract(&world, &[]);
+        assert_eq!(particles.gpu_limit, gpu << 20);
+        assert_eq!(
+            nara_render_core::gpu::RenderMemoryPressure::budget(&world)
+                .resolved_vfx_hidden_pool_budget_bytes(),
+            hidden << 20
+        );
+    }
     // One hidden pool fits in isolation, but visible allocations occupy half the cap.
     let mut evicted = Vec::new();
     retain_hidden(
@@ -2831,51 +2848,145 @@ fn gpu_particles_shrinking_pool_recovers_on_the_next_admission() {
     }
 }
 
+#[derive(Clone, Default)]
+struct Probe(Arc<Mutex<GpuParticles>>);
+
+impl RenderFeature3d for Probe {
+    fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
+        self.0.lock().unwrap().descriptor()
+    }
+    fn inspect_demand(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        self.0.lock().unwrap().inspect_demand(world, frames);
+    }
+    fn extract_inspected(&mut self, world: &World, frames: &[&RenderFramePacket]) {
+        self.0.lock().unwrap().extract_inspected(world, frames);
+    }
+    fn is_active_for_view(&self, view: &ExtractedView) -> bool {
+        self.0.lock().unwrap().is_active_for_view(view)
+    }
+    fn prepare(
+        &mut self,
+        context: &mut RenderFeature3dPrepare<'_, '_>,
+        board: &mut ViewBlackboard<'_, '_>,
+    ) -> Result<(), WgpuRenderError> {
+        self.0.lock().unwrap().prepare(context, board)
+    }
+    fn draw(
+        &mut self,
+        pass: &mut wgpu::RenderPass<'_>,
+        board: &mut ViewBlackboard<'_, '_>,
+    ) -> Result<(), WgpuRenderError> {
+        self.0.lock().unwrap().draw(pass, board)
+    }
+    fn finish_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
+        self.0.lock().unwrap().finish_target(frame, submitted);
+    }
+    fn finish_frame_extraction(&mut self, submitted: bool) {
+        self.0.lock().unwrap().finish_frame_extraction(submitted);
+    }
+    fn clear_caches(&mut self) {
+        self.0.lock().unwrap().clear_caches();
+    }
+}
+
+#[test]
+fn visible_set_rejection_leaves_base_fields_and_budget_untouched() {
+    use nara_render_core::gpu::{GpuDeviceRequirements, GpuShaderContract};
+
+    for (max_bindings_per_bind_group, rejected) in
+        [(26, "cs_trail_rank"), (28, "unlit GPU particles")]
+    {
+        let limits = wgpu::Limits {
+            max_bindings_per_bind_group,
+            ..Default::default()
+        };
+        let mut instance = wgpu::InstanceDescriptor::new_without_display_handle();
+        instance.backends = wgpu::Backends::NOOP;
+        instance.backend_options.noop = wgpu::NoopBackendOptions {
+            enable: true,
+            limits: Some(limits.clone()),
+            features: Some(wgpu::Features::empty()),
+            ..Default::default()
+        };
+        let gpu = GpuContext::request_with_requirements(
+            wgpu::Instance::new(instance),
+            None,
+            GpuDeviceRequirements {
+                contract: GpuShaderContract::Restricted,
+                required_limits: limits,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            gpu.device().limits().max_bindings_per_bind_group,
+            max_bindings_per_bind_group
+        );
+
+        let probe = Probe::default();
+        let mut pass = nara_render_3d::Gpu3dPass::default();
+        pass.register_feature(probe.clone());
+        let mut renderer = Renderer::new(gpu);
+        renderer
+            .passes_mut()
+            .register_view_pass(nara_render_core::ViewPipelineId::RENDER_3D, pass)
+            .unwrap();
+        let mut scene = BounceScene::new(MsaaSamples::Off, Vec3::ZERO);
+        scene.images = scene
+            .images
+            .map(|image| image.with_post_process_mode(nara_render_core::PostProcessMode::Disabled));
+        let world = scene.app.world_mut().unwrap();
+        world.despawn(scene.wall);
+        world
+            .entity_mut(scene.through)
+            .insert(crate::GpuParticleTrail3d::default());
+
+        let frame = scene.frame(0, false);
+        let result = renderer.render_frame(scene.app.world(), &frame, &[]);
+        assert!(
+            matches!(
+                result,
+                Err(WgpuRenderError::PipelineRequirements { label, .. }) if label == rejected
+            ),
+            "expected {rejected} rejection, got {:?}",
+            result.err()
+        );
+        {
+            let particles = probe.0.lock().unwrap();
+            assert_eq!(particles.admission.len(), 2);
+            assert_eq!(
+                particles.emitters[particles.admission[0].index].entity,
+                scene.bounce
+            );
+            assert_eq!(
+                particles.emitters[particles.admission[1].index].entity,
+                scene.through
+            );
+            assert!(particles.draws.is_empty());
+            assert!(particles.gpu.is_none());
+            assert!(particles.saved_budget.is_none());
+        }
+        renderer.check_errors().unwrap();
+
+        scene
+            .app
+            .world_mut()
+            .unwrap()
+            .entity_mut(scene.through)
+            .remove::<crate::GpuParticleTrail3d>();
+        let frame = scene.frame(1, false);
+        renderer
+            .render_frame(scene.app.world(), &frame, &[])
+            .unwrap();
+        let particles = probe.0.lock().unwrap();
+        let state = particles.gpu.as_ref().unwrap();
+        assert!(state.fields.is_some());
+        assert_eq!(state.emitters.len(), 2);
+    }
+}
+
 mod gpu_particles_budget {
     use super::*;
-    use nara_render_3d::ViewBlackboard;
-    use std::sync::Mutex;
-
-    #[derive(Clone, Default)]
-    struct Probe(Arc<Mutex<GpuParticles>>);
-
-    impl RenderFeature3d for Probe {
-        fn descriptor(&self) -> nara_render_3d::FeatureDescriptor {
-            self.0.lock().unwrap().descriptor()
-        }
-        fn inspect_demand(&mut self, world: &World, frames: &[&RenderFramePacket]) {
-            self.0.lock().unwrap().inspect_demand(world, frames);
-        }
-        fn extract_inspected(&mut self, world: &World, frames: &[&RenderFramePacket]) {
-            self.0.lock().unwrap().extract_inspected(world, frames);
-        }
-        fn is_active_for_view(&self, view: &ExtractedView) -> bool {
-            self.0.lock().unwrap().is_active_for_view(view)
-        }
-        fn prepare(
-            &mut self,
-            context: &mut RenderFeature3dPrepare<'_, '_>,
-            board: &mut ViewBlackboard<'_, '_>,
-        ) -> Result<(), WgpuRenderError> {
-            self.0.lock().unwrap().prepare(context, board)
-        }
-        fn draw(
-            &mut self,
-            pass: &mut wgpu::RenderPass<'_>,
-            board: &mut ViewBlackboard<'_, '_>,
-        ) -> Result<(), WgpuRenderError> {
-            self.0.lock().unwrap().draw(pass, board)
-        }
-        fn finish_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
-            self.0.lock().unwrap().finish_target(frame, submitted);
-        }
-        fn finish_frame_extraction(&mut self, submitted: bool) {
-            self.0.lock().unwrap().finish_frame_extraction(submitted);
-        }
-        fn clear_caches(&mut self) {
-            self.0.lock().unwrap().clear_caches();
-        }
-    }
 
     struct Harness {
         gpu: GpuContext,
@@ -3185,5 +3296,64 @@ mod gpu_particles_budget {
                 );
             });
         }
+    }
+}
+
+#[test]
+fn restricted_particle_initialization_fails_before_shader_layout_or_field_allocation() {
+    for (buffers, bindings) in [(1, 32), (2, 32), (8, 8), (8, 20)] {
+        let (device, _) = wgpu::Device::noop(&wgpu::DeviceDescriptor {
+            required_limits: wgpu::Limits {
+                max_storage_buffers_per_shader_stage: buffers,
+                max_bindings_per_bind_group: bindings,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert!(matches!(
+            DeviceParticles::admit_visible(None, (&device).into(), &[]),
+            Err(WgpuRenderError::PipelineRequirements { .. })
+        ));
+        if bindings == 8 {
+            assert!(matches!(
+                DeviceParticles::admit_draw_group((&device).into(), &draw_entries(false)),
+                Err(WgpuRenderError::PipelineRequirements { .. })
+            ));
+        }
+    }
+}
+
+#[test]
+fn restricted_storage_rejects_large_emitter_before_allocation() {
+    let emitter = GpuParticleEmitter3d {
+        max_particles: 16_384,
+        ..Default::default()
+    };
+    for (limits, expected) in [
+        (
+            wgpu::Limits {
+                max_storage_buffer_binding_size: 1 << 20,
+                ..Default::default()
+            },
+            "particle storage buffer exceeds device max_storage_buffer_binding_size",
+        ),
+        (
+            wgpu::Limits {
+                max_buffer_size: 1 << 20,
+                ..Default::default()
+            },
+            "particle storage buffer exceeds device max_buffer_size",
+        ),
+    ] {
+        let (device, _) = wgpu::Device::noop(&wgpu::DeviceDescriptor {
+            required_limits: limits,
+            ..Default::default()
+        });
+        let limits = device.limits();
+        assert!(matches!(
+            EmitterGpu::checked_storage_sizes(emitter.capacity(), &limits),
+            Err(WgpuRenderError::Capacity(message)) if message == expected
+        ));
+        assert!(EmitterGpu::checked_storage_sizes(8192, &limits).is_ok());
     }
 }

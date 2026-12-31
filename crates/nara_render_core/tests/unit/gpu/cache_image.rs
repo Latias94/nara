@@ -641,6 +641,15 @@ fn custom_busy_pass_preserves_siblings_with_and_without_bc() {
 }
 
 fn check_sibling(gpu: GpuContext, inject: bool) {
+    for format in [
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        wgpu::TextureFormat::Rgba8Unorm,
+    ] {
+        check_sibling_format(gpu.clone(), inject, format);
+    }
+}
+
+fn check_sibling_format(gpu: GpuContext, inject: bool, format: wgpu::TextureFormat) {
     use crate::{
         ExtractedViews, RenderFrameBuilder, RenderFrameSourceGeneration, RenderFrameTarget,
         gpu::{RenderPass, RenderTargetView, Renderer},
@@ -665,7 +674,8 @@ fn check_sibling(gpu: GpuContext, inject: bool) {
             let red = if first {
                 1.0
             } else {
-                index as f64 * 60.0 / 255.0
+                // Both presentation paths encode linear scene colors to sRGB bytes.
+                f64::from(nara_core::Color::from_srgb_u8(index as u8 * 60, 0, 0, 255).r)
             };
             let green = if first && index != 1 { 1.0 } else { 0.0 };
             // The first window must keep its old pixels even when the missing image is
@@ -704,7 +714,6 @@ fn check_sibling(gpu: GpuContext, inject: bool) {
         resolution: size,
         ..Default::default()
     });
-    let format = wgpu::TextureFormat::Rgba8Unorm;
     let textures = windows.each_ref().map(|_| {
         gpu.device().create_texture(&wgpu::TextureDescriptor {
             label: None,
@@ -773,7 +782,16 @@ fn check_sibling(gpu: GpuContext, inject: bool) {
             index == 1 || index == 4
         );
         assert!(output.report.includes_target(frame.packets()[1].target()));
-        assert_eq!(output.report.draw_calls(frame.packets()[1].target()), 1);
+        let sibling = frame.packets()[1].target();
+        let encode = !format.is_srgb();
+        assert_eq!(
+            output
+                .report
+                .pass_ids(sibling)
+                .contains(&PassId("nara.present_srgb")),
+            encode
+        );
+        assert_eq!(output.report.draw_calls(sibling), 1 + usize::from(encode));
         assert_eq!(
             window_pixel(&gpu, &textures[0]),
             [255, if index == 4 { 255 } else { 0 }, 0, 255]
@@ -1228,4 +1246,416 @@ fn pending_uploads_mip_streaming_full_res_view_replaces_in_progress_tail_staged_
     assert_eq!(view.texture().width(), 256);
     assert_eq!(view.texture().height(), 256);
     assert_eq!(mip0_calls.load(Ordering::Relaxed), 1);
+}
+
+fn fallback_gpu() -> GpuContext {
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = wgpu::Backends::NOOP;
+    descriptor.backend_options.noop = wgpu::NoopBackendOptions::enabled();
+    descriptor.backend_options.noop.features = Some(wgpu::Features::empty());
+    GpuContext::request(wgpu::Instance::new(descriptor), None).unwrap()
+}
+
+fn blocks(format: ImageFormat, value: u8) -> ImageAsset {
+    // Compressed bases must be block-aligned. Mip three is exactly 7x5.
+    let side = format.block_width();
+    let extent = ImageExtent::new(56u32.next_multiple_of(side), 40u32.next_multiple_of(side));
+    let bytes = (0..4)
+        .map(|level| {
+            let e = extent.mip_extent(level).unwrap();
+            e.width.div_ceil(side) * e.height.div_ceil(side) * format.bytes_per_block()
+        })
+        .sum::<u32>();
+    ImageAsset::with_mips(
+        extent,
+        format,
+        ImageColorSpace::Linear,
+        4,
+        vec![value; bytes as usize],
+    )
+    .unwrap()
+}
+
+#[test]
+fn decoded_cost_uses_physical_channels_and_separate_padded_rows() {
+    use ImageFormat::*;
+    use wgpu::TextureFormat::{R8Unorm, Rg8Unorm, Rgba8Unorm};
+    for (format, physical, channels) in [
+        (Bc4, R8Unorm, 1),
+        (Bc5, Rg8Unorm, 2),
+        (Bc7, Rgba8Unorm, 4),
+        (Etc2Rgb8Unorm, Rgba8Unorm, 4),
+        (Etc2Rgba8Unorm, Rgba8Unorm, 4),
+        (Astc4x4Unorm, Rgba8Unorm, 4),
+        (Astc6x6Unorm, Rgba8Unorm, 4),
+        (Astc8x8Unorm, Rgba8Unorm, 4),
+    ] {
+        let asset = blocks(format, 0);
+        let plan = resolve_mip_plan(&asset, wgpu::Features::empty(), 3, true);
+        assert_eq!(plan.physical_extent, ImageExtent::new(7, 5));
+        assert_eq!(plan.format, physical);
+        for layers in [1, 3] {
+            let cost = plan.upload_cost(&asset, layers, 4).unwrap();
+            assert!(cost.decoded_fallback);
+            assert_eq!(cost.resident_bytes, 35 * channels * u64::from(layers));
+            assert_eq!(cost.staging_bytes, 5 * 256 * layers as usize);
+            assert_eq!(cost.minimum_staging_bytes, 256);
+        }
+    }
+    let asset = blocks(Bc7, 0);
+    let mut plan = resolve_mip_plan(&asset, wgpu::Features::empty(), 3, true);
+    plan.physical_extent = ImageExtent::new(u32::MAX, 1);
+    assert!(matches!(
+        plan.upload_cost(&asset, 1, 4),
+        Err(WgpuRenderError::Capacity(_))
+    ));
+    plan.physical_extent = ImageExtent::new(16384, 16384);
+    let large = plan.upload_cost(&asset, 4, 4);
+    if usize::BITS == 32 {
+        assert!(large.is_err());
+    } else {
+        assert_eq!(large.unwrap().staging_bytes as u64, 1u64 << 32);
+    }
+}
+
+#[test]
+fn decoded_admission_precedes_creation_and_resume_charges_once() {
+    let gpu = fallback_gpu();
+    let make = |value| {
+        ImageAsset::new(
+            ImageExtent::new(8, 4),
+            ImageFormat::Bc5,
+            ImageColorSpace::Linear,
+            vec![value; 32],
+        )
+        .unwrap()
+    };
+    let a = make(0);
+    let b = make(1);
+    let layers = Arc::from([a.clone(), b.clone()]);
+    let mut cache = GpuImageCache::new(&gpu, "decoded", 4);
+    let mut work = WgpuNativeWorkStats::default();
+    for cap in [0, 255] {
+        cache.set_staging_budget(Some(cap));
+        assert!(
+            matches!(cache.full_res_view(&gpu,&mut work,&a,1),Err(WgpuRenderError::ByteBudget { requested:256,used:0,limit,.. }) if limit == cap as u64)
+        );
+    }
+    cache.set_staging_budget(Some(256));
+    cache.set_sampled_image_budget_bytes(63);
+    assert!(matches!(
+        cache.full_res_view(&gpu, &mut work, &a, 2),
+        Err(WgpuRenderError::ByteBudget {
+            requested: 64,
+            used: 0,
+            limit: 63,
+            ..
+        })
+    ));
+    cache.set_sampled_image_budget_bytes(64);
+    cache.attachments = Some(AttachmentBudget {
+        used: 10,
+        history: 20,
+        limit: 93,
+        ..AttachmentBudget::new(93, 10)
+    });
+    assert!(matches!(
+        cache.view(&gpu, &mut work, &a, 2),
+        Err(WgpuRenderError::ByteBudget {
+            requested: 64,
+            used: 30,
+            limit: 93,
+            ..
+        })
+    ));
+    assert_eq!((work.created_texture_calls, cache.sampled.used()), (0, 0));
+    cache.attachments = Some(AttachmentBudget::new(94, 10));
+    cache.attachments.as_mut().unwrap().history = 20;
+    for frame in 2..5 {
+        for _ in 0..2 {
+            assert!(matches!(
+                cache.full_res_view(&gpu, &mut work, &a, frame),
+                Err(WgpuRenderError::TargetsBusy)
+            ));
+        }
+        assert_eq!(cache.mip_residency_stats().pending_upload_bytes, 64);
+        assert_eq!(cache.sampled.used(), 64);
+        assert_eq!(
+            cache.attachments.as_ref().unwrap().decoded.used(),
+            if frame == 2 { 64 } else { 0 }
+        );
+        assert_eq!(work.total_uploaded_bytes, tracked(256 * (frame - 1)));
+        assert!(matches!(
+            cache.view(&gpu, &mut work, &b, frame),
+            Err(WgpuRenderError::ByteBudget { used: 64, .. })
+        ));
+        cache.attachments = Some(AttachmentBudget::new(94, 10));
+        cache.attachments.as_mut().unwrap().history = 20;
+    }
+    let view = cache.full_res_view(&gpu, &mut work, &a, 5).unwrap();
+    assert_eq!(view, cache.view(&gpu, &mut work, &a, 5).unwrap());
+    assert_eq!(work.created_texture_calls, tracked(1));
+    assert_eq!(cache.mip_residency_stats().pending_upload_bytes, 0);
+    cache.attachments = None;
+    cache.set_sampled_image_budget_bytes(191);
+    assert!(matches!(
+        cache.array_view(&gpu, &mut work, &layers, 7),
+        Err(WgpuRenderError::ByteBudget {
+            requested: 128,
+            used: 64,
+            limit: 191,
+            ..
+        })
+    ));
+    cache.set_sampled_image_budget_bytes(192);
+    assert!(matches!(
+        cache.array_view(&gpu, &mut work, &layers, 7),
+        Err(WgpuRenderError::TargetsBusy)
+    ));
+    assert!(matches!(
+        cache.view(&gpu, &mut work, &b, 7),
+        Err(WgpuRenderError::ByteBudget {
+            requested: 64,
+            used: 192,
+            limit: 192,
+            ..
+        })
+    ));
+    assert_eq!(cache.sampled.used(), 192);
+    cache.set_staging_budget(Some(2048));
+    cache.array_view(&gpu, &mut work, &layers, 8).unwrap();
+    assert_eq!(cache.active_bytes(), 192);
+    assert_eq!(work.created_texture_calls, tracked(2));
+    cache.retain(|_, _| false);
+    assert_eq!(cache.sampled.used(), 0);
+    cache.set_staging_budget(Some(256));
+    assert!(matches!(
+        cache.view(&gpu, &mut work, &a, 9),
+        Err(WgpuRenderError::TargetsBusy)
+    ));
+    cache.unavailable.store(true, Ordering::Release);
+    cache.retain(|_, _| true);
+    assert_eq!(cache.sampled.used(), 0);
+}
+
+#[test]
+fn pinned_decoded_migration_resumes_and_rolls_back_without_publishing_strips() {
+    use nara_asset::image::{
+        ImageFlags, ImageMipLoadError, ImageMipProvider, StreamableImageDescriptor,
+    };
+    struct Prefix;
+    impl ImageMipProvider for Prefix {
+        fn load_mip(&self, _: u32) -> Result<Vec<u8>, ImageMipLoadError> {
+            Ok(vec![0; 32])
+        }
+    }
+    let gpu = fallback_gpu();
+    let extent = ImageExtent::new(8, 8);
+    let hash = ImageContentHash::for_streamable(
+        extent,
+        ImageFormat::Bc4,
+        ImageColorSpace::Linear,
+        ImageFlags::empty(),
+        4,
+        [9; 32],
+        b"pin",
+    );
+    let asset = ImageAsset::from_streamable(
+        StreamableImageDescriptor::new(
+            extent,
+            ImageFormat::Bc4,
+            ImageColorSpace::Linear,
+            ImageFlags::empty(),
+            4,
+            1,
+            hash,
+            vec![0; 24],
+            Arc::new(Prefix),
+        )
+        .unwrap(),
+    );
+    let mut cache = GpuImageCache::new(&gpu, "pin", 4);
+    let mut work = WgpuNativeWorkStats::default();
+    cache.view(&gpu, &mut work, &asset, 1).unwrap();
+    assert_eq!(cache.sampled.used(), 21);
+    let stage = |cache: &mut GpuImageCache, frame, work: &mut WgpuNativeWorkStats| {
+        cache.submit_mip_demand(ImageMipDemand::pinned(hash));
+        let mut encoder = gpu.create_command_encoder("pin");
+        cache.stage_pending_migrations(&gpu, &mut encoder, work, frame)
+    };
+    cache.set_sampled_image_budget_bytes(105);
+    assert!(matches!(
+        cache.full_res_view(&gpu, &mut work, &asset, 2),
+        Err(WgpuRenderError::ByteBudget {
+            requested: 85,
+            used: 21,
+            limit: 105,
+            ..
+        })
+    ));
+    assert!(matches!(
+        stage(&mut cache, 2, &mut work),
+        Err(WgpuRenderError::ByteBudget {
+            requested: 85,
+            used: 21,
+            limit: 105,
+            ..
+        })
+    ));
+    cache.set_sampled_image_budget_bytes(106);
+    cache.set_staging_budget(Some(255));
+    assert!(matches!(
+        cache.full_res_view(&gpu, &mut work, &asset, 3),
+        Err(WgpuRenderError::ByteBudget {
+            requested: 256,
+            limit: 255,
+            ..
+        })
+    ));
+    assert!(matches!(
+        stage(&mut cache, 3, &mut work),
+        Err(WgpuRenderError::ByteBudget { requested: 256, .. })
+    ));
+    assert_eq!(work.created_texture_calls, tracked(1));
+    cache.set_staging_budget(Some(512));
+    cache.attachments = Some(AttachmentBudget::new(84, 0));
+    assert!(matches!(
+        stage(&mut cache, 4, &mut work),
+        Err(WgpuRenderError::ByteBudget {
+            requested: 85,
+            used: 0,
+            limit: 84,
+            ..
+        })
+    ));
+    assert_eq!(cache.sampled.used(), 21);
+    assert_eq!(work.created_texture_calls, tracked(1));
+    cache.attachments = Some(AttachmentBudget::new(85, 0));
+    assert_eq!(stage(&mut cache, 5, &mut work).unwrap(), 0);
+    assert_eq!(cache.attachments.as_ref().unwrap().decoded.used(), 85);
+    assert_eq!(cache.sampled.used(), 106);
+    let other = blocks(ImageFormat::Bc4, 3);
+    assert!(matches!(
+        cache.view(&gpu, &mut work, &other, 5),
+        Err(WgpuRenderError::ByteBudget {
+            used: 106,
+            limit: 106,
+            ..
+        })
+    ));
+    // No renewed demand cancels an incomplete promotion and releases its reservation.
+    let mut encoder = gpu.create_command_encoder("cancel");
+    assert_eq!(
+        cache
+            .stage_pending_migrations(&gpu, &mut encoder, &mut work, 6)
+            .unwrap(),
+        0
+    );
+    assert_eq!(cache.mip_residency_stats().pending_migration_bytes, 0);
+    assert_eq!(cache.sampled.used(), 21);
+    for frame in 7..=10 {
+        let previous = work.total_uploaded_bytes;
+        assert_eq!(
+            stage(&mut cache, frame, &mut work).unwrap(),
+            usize::from(frame == 10)
+        );
+        assert_eq!(work.total_uploaded_bytes - previous, tracked(512));
+        assert_eq!(cache.resident_base_mip(hash), Some(1));
+        assert_eq!(cache.mip_residency_stats().pending_migration_bytes, 85);
+        assert_eq!(cache.sampled.used(), 106);
+    }
+    assert_eq!(work.created_texture_calls, tracked(3));
+    assert_eq!(cache.rollback_pending_migrations(), 1);
+    assert_eq!(cache.attachments.as_ref().unwrap().decoded.used(), 0);
+    assert_eq!(cache.sampled.used(), 21);
+    cache.set_staging_budget(Some(4096));
+    assert_eq!(stage(&mut cache, 11, &mut work).unwrap(), 1);
+    assert_eq!(cache.commit_pending_migrations(None), 1);
+    assert_eq!(cache.attachments.as_ref().unwrap().decoded.used(), 85);
+    cache.retain(|_, _| false);
+    assert_eq!(cache.attachments.as_ref().unwrap().decoded.used(), 0);
+    cache.clear();
+    assert_eq!(cache.sampled.used(), 0);
+}
+
+#[test]
+fn fallback_charges_follow_pending_resident_and_white_views() {
+    let gpu = fallback_gpu();
+    let mut work = WgpuNativeWorkStats::default();
+    let mut cache = GpuImageCache::new(&gpu, "fallback", 1);
+    cache.set_sampled_image_budget_bytes(0);
+    assert!(matches!(
+        cache.white_view(&gpu, &mut work, 0),
+        Err(WgpuRenderError::ByteBudget {
+            requested: 4,
+            limit: 0,
+            ..
+        })
+    ));
+    cache.set_sampled_image_budget_bytes(64);
+    cache.attachments = Some(AttachmentBudget::new(3, 0));
+    assert!(matches!(
+        cache.white_view(&gpu, &mut work, 0),
+        Err(WgpuRenderError::ByteBudget {
+            requested: 4,
+            limit: 3,
+            ..
+        })
+    ));
+    assert_eq!((work.created_texture_calls, cache.sampled.used()), (0, 0));
+    assert!(cache.resident_view(None).is_none());
+    let budget = AttachmentBudget::new(64, 0);
+    cache.attachments = Some(budget.clone());
+    let make = |value| {
+        ImageAsset::new(
+            ImageExtent::new(8, 8),
+            ImageFormat::Bc4,
+            ImageColorSpace::Linear,
+            vec![value; 32],
+        )
+        .unwrap()
+    };
+    let image = make(0);
+    cache.set_staging_budget(Some(256));
+    for frame in 1..=2 {
+        assert!(matches!(
+            cache.view(&gpu, &mut work, &image, frame),
+            Err(WgpuRenderError::TargetsBusy)
+        ));
+        assert_eq!(budget.decoded.used(), 64);
+        if frame == 1 {
+            cache.set_staging_budget(Some(255));
+            cache.set_staging_budget(Some(256));
+        } else {
+            cache.set_sampled_image_budget_bytes(0);
+            cache.set_sampled_image_budget_bytes(64);
+        }
+        assert_eq!(budget.decoded.used(), 0);
+    }
+    cache.set_staging_budget(Some(4096));
+    cache.view(&gpu, &mut work, &image, 3).unwrap();
+    assert_eq!(budget.decoded.used(), 64);
+    cache.retain(|_, _| false);
+    assert_eq!(budget.decoded.used(), 0);
+    cache.view(&gpu, &mut work, &make(1), 4).unwrap();
+    cache.clear();
+    assert_eq!(budget.decoded.used(), 0);
+    for frame in 5..=6 {
+        cache.white_view(&gpu, &mut work, frame).unwrap();
+        cache.white_view(&gpu, &mut work, frame).unwrap();
+        assert_eq!(
+            (
+                budget.decoded.used(),
+                cache.mip_residency_stats().active_bytes
+            ),
+            (4, 4)
+        );
+        if frame == 5 {
+            cache.clear();
+        } else {
+            cache.unavailable.store(true, Ordering::Release);
+            cache.retain(|_, _| true);
+        }
+        assert_eq!((budget.decoded.used(), cache.sampled.used()), (0, 0));
+    }
 }

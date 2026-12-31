@@ -110,6 +110,23 @@ impl<'a> RenderPassContext<'a> {
         }
     }
 
+    /// Bytes available after graph slots, histories and earlier pass allocations.
+    pub fn remaining_attachment_bytes(&self) -> Option<u64> {
+        self.resources
+            .images
+            .attachments
+            .as_ref()
+            .map(|budget| budget.remaining())
+    }
+
+    /// Reserve backing before retaining offscreen attachments.
+    pub fn charge_attachment_bytes(&mut self, bytes: u64) -> Result<(), WgpuRenderError> {
+        if let Some(budget) = &mut self.resources.images.attachments {
+            budget.charge(bytes)?;
+        }
+        Ok(())
+    }
+
     /// Metered allocations and queue writes for this pass.
     pub fn uploads(&mut self) -> crate::gpu::PassUploads<'_> {
         crate::gpu::PassUploads {
