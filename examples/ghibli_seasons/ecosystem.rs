@@ -261,7 +261,7 @@ fn meadows(world: &mut World) -> DemoResult<[Entity; 3]> {
             wind_strength: 0.31,
             ..Default::default()
         };
-        ids[i] = world.spawn(grass).id();
+        ids[i] = world.spawn((grass, crate::MEADOW_LAYER)).id();
     }
     Ok(ids)
 }
