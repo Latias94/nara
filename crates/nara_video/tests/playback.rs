@@ -249,8 +249,14 @@ fn generations_and_budgets() {
     player.seek(MediaTime(5)).unwrap();
     player.memory_pressure(true).unwrap();
     assert!(player.poster());
+    let stopped = player.generation();
+    player.background(true).unwrap();
     player.background(false).unwrap();
+    assert!(player.poster());
+    assert_eq!(player.generation(), stopped);
+    player.relieve_memory_pressure().unwrap();
     assert!(!player.poster());
+    assert_eq!(player.preroll_target(), Some(MediaTime(5)));
     player.close().unwrap();
     assert!(player.open(config()).unwrap() > g);
     assert!(StreamGeneration(u64::MAX).next().is_err());
@@ -842,4 +848,49 @@ fn intra_checks_expanded_planes_even_when_chroma_is_shared() {
     f.storage = FrameStorage::Cpu(CpuPlanes(vec![plane(8192, 9216), uv.clone(), uv]));
     assert_eq!(f.validate(), Ok(90 << 20));
     assert_eq!(IntraVideoDecoder::encode(&f), Err(VideoError::Budget));
+}
+
+#[test]
+fn pressure_is_idempotent_and_independent_of_suspension() {
+    let decoder = MockVideoDecoder::default();
+    let live = decoder.live.clone();
+    let mut p = VideoPlayer::new(decoder, Default::default());
+    let g = p.open(config()).unwrap();
+    p.play().unwrap();
+    for i in 0..8 {
+        p.enqueue(packet(g, i)).unwrap();
+    }
+    p.pump().unwrap();
+    assert!(live.get() > 0);
+    p.memory_pressure(true).unwrap();
+    assert_eq!(
+        (live.get(), p.buffered(), p.packet_room().0),
+        (0, 0, VideoLimits::default().max_encoded_packets)
+    );
+    for pressure in [Some(true), Some(false), None] {
+        for n in 0..=1000 {
+            let before = p.generation();
+            if let Some(severe) = pressure {
+                p.memory_pressure(severe).unwrap();
+            } else {
+                p.relieve_memory_pressure().unwrap();
+            }
+            if n > 0 {
+                assert_eq!(p.generation(), before);
+            }
+        }
+    }
+    p.background(true).unwrap();
+    let g = p.generation();
+    p.memory_pressure(true).unwrap();
+    p.relieve_memory_pressure().unwrap();
+    assert_eq!(p.state(), VideoState::Paused);
+    assert_eq!(p.generation(), g);
+    p.background(false).unwrap();
+    for i in 0..4 {
+        p.enqueue(packet(p.generation(), i)).unwrap();
+    }
+    p.pump().unwrap();
+    assert_eq!(p.state(), VideoState::Playing);
+    assert_eq!(p.buffered(), 3);
 }

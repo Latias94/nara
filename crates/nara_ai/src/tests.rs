@@ -2397,3 +2397,99 @@ fn skipped_or_faulted_fixed_step_returns_capacity_before_next_capture() {
         drop(rt.check_step(1).unwrap());
     }
 }
+
+#[test]
+fn zero_ledger_suppresses_all_edges_without_stalling_simulation() {
+    let mut limited = runtime(2, 4, ActionDeliveryPolicy::DeduplicatedEdge);
+    let mut peer = runtime(2, 4, ActionDeliveryPolicy::DeduplicatedEdge);
+    limited.delivery.ledger_limit = 0;
+    for tick in 1..=12 {
+        limited.sync_agents([agent(tick)]).unwrap();
+        peer.sync_agents([agent(tick)]).unwrap();
+        assert_eq!(step(&mut limited, tick), step(&mut peer, tick));
+        assert!(limited.effects().is_empty());
+        assert_eq!(peer.effects().len(), 1);
+        assert_eq!(limited.ledger_pressure_events(), tick);
+    }
+}
+
+#[test]
+fn scoped_worker_panic_aborts_before_publication_and_pool_recovers() {
+    let (send, recv) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let mut r = simple();
+        r.sync_agents([agent(1), agent(2)]).unwrap();
+        let before = r.kernel().canonical_digest();
+        r.panic_worker = Some(1);
+        let error = r
+            .step(Tick(1), &AiReadView::default(), &mut AiInputs::default())
+            .unwrap_err();
+        assert_eq!(error, AiError::WorkerPanicked);
+        assert_eq!(r.fault(), Some(&AiError::WorkerPanicked));
+        assert!(r.effects().is_empty());
+        assert_eq!(r.kernel().canonical_digest(), before);
+        step(&mut simple(), 1);
+        send.send(()).unwrap();
+    });
+    recv.recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+    worker.join().unwrap();
+}
+
+#[cfg(feature = "crowd")]
+#[test]
+fn crowd_worker_panic_overrides_invalid_input_and_replays_both_pages() {
+    use krisix_crowd::prelude::CrowdError;
+    let make = || {
+        let mut r = runtime(2, 8, ActionDeliveryPolicy::DeduplicatedEdge);
+        r.sync_agents([agent(1), agent(2)]).unwrap();
+        r.attach_crowd(crowd(512, 2)).unwrap();
+        step(&mut r, 1);
+        r
+    };
+    let mut r = make();
+    let mut control = make();
+    let anchor = r.checkpoint().unwrap();
+    let core = r.kernel().canonical_digest();
+    let units = r.crowd().unwrap();
+    let crowd = units.world().canonical_digest();
+    let motion = units.kinematics().clone();
+    assert_eq!(motion.iter().len(), 512);
+    let ledger = r.delivery.ledger().clone();
+    assert!(!ledger.is_empty());
+    for (invalid, panic, expected) in [
+        (Some(0), None, AiError::Crowd(CrowdError::InvalidInput)),
+        (Some(0), Some(1), AiError::WorkerPanicked),
+        (None, Some(1), AiError::WorkerPanicked),
+    ] {
+        let c = r.crowd.as_mut().unwrap();
+        c.invalid_worker = invalid;
+        c.panic_worker = panic;
+        let error = r
+            .step(Tick(2), &AiReadView::default(), &mut AiInputs::default())
+            .unwrap_err();
+        assert_eq!(error, expected);
+        assert_eq!(r.fault(), Some(&expected));
+        assert_eq!(r.checkpoint().err(), Some(expected));
+        assert_eq!(r.kernel().canonical_digest(), core);
+        assert_eq!(r.crowd().unwrap().world().canonical_digest(), crowd);
+        assert_eq!(r.crowd().unwrap().kinematics(), &motion);
+        assert_eq!(r.delivery.ledger(), &ledger);
+        assert!(r.effects().is_empty());
+        r.restore(&anchor).unwrap();
+        assert!(r.fault().is_none());
+    }
+    r.crowd.as_mut().unwrap().panic_worker = None;
+    for tick in 2..=5 {
+        assert_eq!(step(&mut r, tick), step(&mut control, tick));
+        assert_eq!(
+            r.checkpoint().unwrap().simulation_digest(),
+            control.checkpoint().unwrap().simulation_digest()
+        );
+        assert_eq!(
+            r.crowd().unwrap().kinematics(),
+            control.crowd().unwrap().kinematics()
+        );
+        assert_eq!(r.delivery.ledger(), control.delivery.ledger());
+    }
+}

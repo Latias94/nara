@@ -51,6 +51,11 @@ impl VideoStream {
             ended: false,
         })
     }
+    /// Encoded bytes held outside the player's queue for retry or timing lookahead.
+    pub fn buffered_packet_bytes(&self) -> usize {
+        self.pending.as_ref().map_or(0, |(p, _)| p.data.len())
+            + self.lookahead.as_ref().map_or(0, |p| p.data.len())
+    }
     pub fn pump<D: VideoDecoder>(
         &mut self,
         player: &mut VideoPlayer<D>,
@@ -73,9 +78,6 @@ impl VideoStream {
         player: &mut VideoPlayer<D>,
     ) -> Result<StreamStep, StreamError> {
         player.pump().map_err(StreamError::Playback)?;
-        if matches!(player.state(), VideoState::Paused | VideoState::Ended) {
-            return Ok(StreamStep::Backpressure);
-        }
         let generation = player.generation();
         if self.generation != Some(generation) {
             self.pending = None;
@@ -87,6 +89,9 @@ impl VideoStream {
             }
             self.generation = Some(generation);
             self.initialized = false;
+        }
+        if matches!(player.state(), VideoState::Paused | VideoState::Ended) {
+            return Ok(StreamStep::Backpressure);
         }
         if !self.initialized {
             if !self.reader.read_header().map_err(StreamError::Container)? {

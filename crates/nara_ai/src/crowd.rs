@@ -52,6 +52,10 @@ impl CrowdWorldView for AiReadView {
 pub struct CrowdAiWorld {
     pub(crate) world: CrowdWorld<'static>,
     pub(crate) motion: CrowdKinematics,
+    #[cfg(test)]
+    pub(crate) panic_worker: Option<usize>,
+    #[cfg(test)]
+    pub(crate) invalid_worker: Option<usize>,
     batches: Vec<CrowdBatchOutput<'static>>,
     pub(crate) delta_seconds: f32,
 }
@@ -73,6 +77,10 @@ impl CrowdAiWorld {
         Ok(Self {
             world,
             motion: Default::default(),
+            #[cfg(test)]
+            panic_worker: None,
+            #[cfg(test)]
+            invalid_worker: None,
             batches,
             delta_seconds,
         })
@@ -127,24 +135,23 @@ impl CrowdAiWorld {
         let plan = self.world.plan_tick(tick)?;
         let world = &self.world;
         let count = self.batches.len();
-        let results = nara_app::tasks::compute_pool().scope(|scope| {
-            for (w, batch) in self.batches.iter_mut().enumerate() {
-                let plan = &plan;
-                scope.spawn(async move {
-                    let _fp = DeterministicFpGuard::enter();
-                    world.run_batch(
-                        plan,
-                        plan.worker_range(w, count),
-                        view,
-                        SimdMode::Auto,
-                        batch,
-                    )
-                });
+        crate::runtime::run_workers(&mut self.batches, |w, batch| {
+            world.run_batch(
+                &plan,
+                plan.worker_range(w, count),
+                view,
+                SimdMode::Auto,
+                batch,
+            )?;
+            #[cfg(test)]
+            if !plan.worker_range(w, count).is_empty() {
+                assert_ne!(self.panic_worker, Some(w), "injected worker failure");
+                if self.invalid_worker == Some(w) {
+                    return Err(CrowdError::InvalidInput.into());
+                }
             }
-        });
-        for result in results {
-            result?;
-        }
+            Ok(())
+        })?;
         let token = self.world.prepare_commit(&plan, &self.batches)?;
         let step = |m: &CrowdMotion| {
             [
