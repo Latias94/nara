@@ -772,7 +772,8 @@ impl Renderer {
     }
 
     pub fn effective_memory_budget(&self, world: &World) -> RenderMemoryBudget {
-        self.idle_texture_cap().resolve(world, self.memory_budget)
+        self.idle_texture_cap()
+            .apply(RenderMemoryBudget::effective(world))
     }
     pub fn idle_texture_cap(&self) -> nara_render_settings::IdleTextureCap {
         nara_render_settings::IdleTextureCap(self.idle_budget_override)
@@ -1427,7 +1428,7 @@ impl Renderer {
                 .retire_history(|t| t == packet.temporal_target());
             if let Some(window) = packet.presentation_window() {
                 self.surface_pixels.remove(&window.id);
-                self.refresh_memory_budget(world.get_resource());
+                self.refresh_memory_budget(Some(&self.effective_memory_budget(world)));
             }
             return Err(error);
         }
@@ -1441,7 +1442,7 @@ impl Renderer {
             .retire_history(|target| target.window_id(None) == Some(window));
         self.passes.on_surface_invalidated(world, window);
         self.surface_pixels.remove(&window);
-        self.refresh_memory_budget(world.get_resource());
+        self.refresh_memory_budget(Some(&self.effective_memory_budget(world)));
     }
 
     /// Withdraws window histories and presentation as the host detaches its surfaces.
@@ -1450,7 +1451,7 @@ impl Renderer {
             .retire_history(|target| target.window_id(None).is_some());
         self.passes.on_surface_detached(world);
         self.surface_pixels.clear();
-        self.refresh_memory_budget(world.get_resource());
+        self.refresh_memory_budget(Some(&self.effective_memory_budget(world)));
     }
 
     /// Withdraws an image's presentation and temporal history when its target is retired.

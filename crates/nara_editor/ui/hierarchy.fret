@@ -10,7 +10,7 @@ component EntityAction(id: RowKey, label: String, shortcut: String = "", destruc
 
 component EntityContextMenu(inout open: Bool) wraps headless::ContextMenu {
     col(open <=>? open, placement_point: (context_x, context_y)) {
-        col(key: "context_panel", w: min(context_width * 1dp, 100vw), h: min(context_height * 1dp, 100vh), skin: MenuPopupSkin, pad: $Density.size.popup_padding, gap: 0dp) as part content {
+        col(key: "context_panel", w: min(context_width * 1dp, 100vw), h: min(context_height * 1dp, 100vh), skin: MenuPopupSkin, pad: $Density.size.popup_padding, gap: 0dp) @wire(headless::ContextMenu::Content) as part content {
             on dismiss => set open = false
             scroll_view(w: .fill, h: 1fr, axis: .y, overscroll: .contain, focusable: false) {
                 col(w: .fill, h: .fit) {
@@ -138,7 +138,7 @@ export component HierarchyPane() {
                 studio::StudioScrollArea(label: "Remote entities", w: .fill, h: 1fr) {
                     fill viewport {
                         scroll_view(key: "remote-scroll", w: 100%, h: 100%, axis: .y, overscroll: .contain,
-                            focusable: false, a11y_label: "Remote entities") {
+                            focusable: false, a11y_label: "Remote entities") @wire(headless::ScrollArea::Viewport) {
                             RemoteEntities()
                         }
                     }
@@ -148,7 +148,7 @@ export component HierarchyPane() {
             studio::StudioScrollArea(label: "Hierarchy", w: .fill, h: 1fr) {
                 fill viewport {
                     scroll_view(key: "hierarchy-scroll", w: 100%, h: 100%, axis: .y, overscroll: .contain,
-                        focusable: false, a11y_label: "Hierarchy") {
+                        focusable: false, a11y_label: "Hierarchy") @wire(headless::ScrollArea::Viewport) {
                         HierarchyPage()
                     }
                 }
@@ -210,9 +210,10 @@ component HierarchyPage() {
                     if row_item.has_children {
                         frame(w: 1dp * row_item.indent_px + 2px + 2 * $Studio.space.sm + ($env.pointer_coarse ? 44dp : 20dp), hit: .none)
                     }
+                    let drop_types: List<Int> = hierarchy_lens_name == "spatial" ? [hierarchy_drag_kind] : []
                     button(key: "entity-row", w: 1fr, h: .fill, a11y_label: row_item.label,
                         draggable: hierarchy_lens_name == "spatial" && !row_item.locked && !row_item.hidden, drag_kind: hierarchy_drag_kind,
-                        drag_handle: row_item.id, drop_kinds: hierarchy_lens_name == "spatial" ? hierarchy_drag_kind : null) {
+                        drag_handle: row_item.id, drop_kinds: drop_types) {
                         on drop => emit hierarchy_drop(row_item.id)
                         when .drop_target { bg: $Studio.accent.subtle }
                         when .hover { bg: $EditorColors.hierarchy_hover }

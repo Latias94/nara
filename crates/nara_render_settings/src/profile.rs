@@ -38,6 +38,25 @@ pub struct ResolvedRenderConfig {
     pub quality: RenderQualityTier,
 }
 
+impl RenderMemoryBudget {
+    /// Live host settings take priority over the installed snapshot. Unconfigured
+    /// worlds use the platform budget before any renderer-local retention cap.
+    #[must_use]
+    pub fn effective(world: &nara_ecs::World) -> Self {
+        Self::configured(world).unwrap_or_else(Self::for_target)
+    }
+
+    /// Returns the explicit policy, if installed by the host.
+    #[must_use]
+    pub fn configured(world: &nara_ecs::World) -> Option<Self> {
+        world.get_resource::<Self>().copied().or_else(|| {
+            world
+                .get_resource::<ResolvedRenderConfig>()
+                .map(|config| config.memory)
+        })
+    }
+}
+
 /// Renderer policy restored before resolving the host snapshot.
 #[derive(Clone, Copy, Default, nara_ecs::Resource)]
 pub struct IdleTextureCap(pub Option<u64>);
@@ -47,10 +66,11 @@ impl IdleTextureCap {
         world: &nara_ecs::World,
         fallback: RenderMemoryBudget,
     ) -> RenderMemoryBudget {
-        let mut budget = world
-            .get_resource::<RenderMemoryBudget>()
-            .copied()
-            .unwrap_or(fallback);
+        self.apply(RenderMemoryBudget::configured(world).unwrap_or(fallback))
+    }
+
+    #[must_use]
+    pub fn apply(self, mut budget: RenderMemoryBudget) -> RenderMemoryBudget {
         if let Some(cap) = self.0 {
             budget.idle_texture_budget_bytes = budget.idle_texture_budget_bytes.min(cap);
         }
@@ -161,6 +181,7 @@ mod tests {
                 GpuShaderContract::Native,
             ] {
                 let config = RuntimeRenderProfile { contract, budget }.resolve();
+                assert_eq!(config.memory.preset, budget);
                 assert_eq!(config.total_target_bytes, total * MIB);
                 assert_eq!(config.memory.max_active_texture_bytes, Some(active * MIB));
                 assert_eq!(config.memory.max_total_ui_atlas_bytes, Some(ui * MIB));

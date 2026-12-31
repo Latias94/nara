@@ -872,6 +872,16 @@ impl RenderViewPass for DepthClear {
 #[test]
 #[ignore = "requires a native WGPU adapter"]
 fn projected_text_uses_both_cameras_before_layout_and_preserves_view_stats() {
+    projected_text(false);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn mtsdf_prewarm_avoids_duplicate_rasterization_in_all_first_frame_views() {
+    projected_text(true);
+}
+
+fn projected_text(prewarm: bool) {
     let gpu = ui_gpu();
     let mut renderer = Renderer::new(gpu.clone());
     let mut ui = Ui::default();
@@ -890,6 +900,11 @@ fn projected_text_uses_both_cameras_before_layout_and_preserves_view_stats() {
     ui.set_text_render_settings(
         id,
         UiTextRenderSettings {
+            distance_field: if prewarm {
+                crate::DistanceFieldMode::Mtsdf
+            } else {
+                crate::DistanceFieldMode::Sdf
+            },
             world_density: crate::WorldTextDensity::Quantized {
                 min: 1.,
                 max: 4.,
@@ -898,6 +913,9 @@ fn projected_text_uses_both_cameras_before_layout_and_preserves_view_stats() {
             ..Default::default()
         },
     );
+    if prewarm {
+        assert!(ui.queue_glyph_prewarm(id, std::num::NonZeroU32::MAX));
+    }
     ui.install_overlays(renderer.passes_mut()).unwrap();
     renderer
         .passes_mut()
@@ -1056,7 +1074,13 @@ fn projected_text_uses_both_cameras_before_layout_and_preserves_view_stats() {
         assert_eq!(total.atlas_pages, a.atlas_pages.max(b.atlas_pages));
         assert_eq!(total.atlas_bytes, a.atlas_bytes.max(b.atlas_bytes));
         if index == 0 {
-            assert!(all.atlas_rasterizations > 0);
+            if prewarm {
+                assert!(all.glyphs > 0 && all.atlas_bytes > 0);
+                assert_eq!(all.atlas_rasterizations, 0);
+                assert!(ui.surfaces.borrow()[&id].prewarm_batch.is_none());
+            } else {
+                assert!(all.atlas_rasterizations > 0);
+            }
             assert_eq!(b.atlas_rasterizations, 0);
         }
     }

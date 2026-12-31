@@ -164,7 +164,7 @@ export component Meter(
                     color: $AppTokens.text.secondary,
                     font_numeric: .tabular,
                     selectable: false,
-                ) as export part value: Skin<Paint, Typography>
+                ) @wire(headless::Meter::Value) as export part value: Skin<Paint, Typography>
             }
         }
         row(w: 100%, skin: ProgressTrackSkin, a11y: .decorative) as export part track: Skin<Paint> {
@@ -176,7 +176,7 @@ export component Meter(
                 scale_x: 0.0,
                 origin_x: 0.0,
                 a11y: .decorative,
-            ) as export part fill: Skin<Paint> {
+            ) @wire(headless::Meter::Fill) as export part fill: Skin<Paint> {
                 when .rtl { origin_x: 1.0 };
                 when .invalid { bg: $AppTokens.status.danger_solid }
             }

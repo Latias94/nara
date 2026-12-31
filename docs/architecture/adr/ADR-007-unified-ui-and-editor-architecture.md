@@ -16,21 +16,24 @@ the games need to stay usable independently of the editor shell.
 - `nara_ui` mounts retained `UiDocument` state on the game thread. Fret owns layout, text,
   interaction, and paint. Nara owns ECS bindings, asset loading and Cook, input, IME, and render
   integration. `presentation-ui` links `fret-base`, `fret-core`, `fret-data`, `fret-render`, and
-  `fret-wgpu` at `b1dae56a2f3bf29d32cec32c92f093e860487ab5`. Shipping uses the hostless
+  `fret-wgpu` at `68f3d4d16816c269bf5b9c511238e32a8a75d3f3`. Shipping uses the hostless
   `.fretb` runtime with zero `fret-host`, `fret-compiler`, or `fret-syntax` dependencies.
   `ui-source` enables in-process source editing in `dev-2d` and `dev-3d`. `ui-authoring`
   adds the Cook and project-watch importers.
 - `UiSurfaceMode` supports `ScreenOverlay`, `Offscreen`, and `WorldSpace3d`. Window HUDs and
   image panels load final color with `LoadOp::Load`, including zero-camera window overlays.
   World panels can read the current view's reverse-Z depth with `GreaterEqual`. All share
-  the game's device and queue.
+  the game's device and queue. Fret checks the granted device limits. The live Nara memory
+  budget takes priority over the installed profile, then the adapter recommendation. Public
+  and private glyph pages count against the same surface allocation. Only public runs prewarm.
 - Publish window hit geometry and IME state after the matching frame presents. Route unconsumed
   input to game actions. Retain text composition, caret, and focus when a validated UI update
   permits it. Apply window safe-area insets and route rumble to the activating controller.
 - `mount_ui_asset` loads the cooked UI document (`NUID`) and typed resources such as the cooked UI
   atlas (`NUIA`) from NPAK. Cook records host binding names and internal row entries. Development
   reloads settle controller outputs and validate GPU resources on a detached candidate before
-  patching the live tree.
+  patching the live tree. Source and cooked documents publish through `MountedBundle`.
+  Password editors use string channels with store privacy on the resolved write target.
   See [Fret integration](../baozi-and-fret-integration.md#fret).
 
 ### Editor core and interactions

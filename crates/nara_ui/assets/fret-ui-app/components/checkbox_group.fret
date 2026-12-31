@@ -18,7 +18,7 @@ skin GroupCheckboxSkin(invalid: Bool = false) {
 
 export component CheckboxGroup(
     items: List<ChoiceItem>,
-    inout selected: List<RowKey> = [],
+    inout selected: List<RowKey> = state([]),
     label: String = "Options",
     select_all_label: String = "",
     disabled: Bool = false,
@@ -44,7 +44,7 @@ export component CheckboxGroup(
                 skin: GroupCheckboxSkin(invalid: aria_invalid),
                 a11y_label: select_all_label,
                 aria_invalid: aria_invalid,
-            ) as export part trigger: Skin<Paint, Typography> {
+            ) @wire(headless::CheckboxGroup::Trigger) as export part trigger: Skin<Paint, Typography> {
                 frame(w: 16px, h: max(16px, $AppTokens.font.size_md * 1.4), a11y: .decorative) {
                     stack(skin: ChoiceMarkSkin(invalid: aria_invalid))
                         @visual_from(
@@ -89,7 +89,7 @@ export component CheckboxGroup(
                 disabled: item.disabled,
                 a11y_label: item.label,
                 aria_invalid: aria_invalid,
-            ) as export part item: Skin<Paint, Typography> {
+            ) @wire(headless::CheckboxGroup::Item) as export part item: Skin<Paint, Typography> {
                 frame(w: 16px, h: max(16px, $AppTokens.font.size_md * 1.4), a11y: .decorative) {
                     frame(skin: ChoiceMarkSkin(invalid: aria_invalid))
                         @visual_from(&option, .checked, .invalid, .hover, .pressed, .disabled) {

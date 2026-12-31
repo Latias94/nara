@@ -1,7 +1,7 @@
 use crate::*;
 use fret_core::{
     layout::ViewportMetrics,
-    text::{TextEffect, VisibleCharsMode},
+    text::{RevealLimit, TextEffect, VisibleCharsMode},
 };
 fn panel() -> (UiDocument, fret_core::NodeId) {
     let doc = UiDocument::from_fretb(include_bytes!("../fixtures/panel.fretb"), "Panel").unwrap();
@@ -52,10 +52,7 @@ fn graphemes_joined_slot_and_warm_frame_shaping() {
         binding.update(&mut doc, DialogueReveal::Steps(n)).unwrap();
         prepare(&mut doc);
         let s = doc.tree().text_style(node).unwrap();
-        assert_eq!(
-            s.visible_chars,
-            Some(if n < 10 { n as u32 } else { n as u32 + 2 })
-        );
+        assert_eq!(s.reveal, RevealLimit::Chars(n as u32));
         assert_eq!(s.visible_chars_mode, VisibleCharsMode::AfterShaping);
         assert_eq!(doc.tree().bounds(node), bounds);
         assert_eq!(doc.inner.text.shape_count(), count, "step {n}");
@@ -77,8 +74,10 @@ fn independent_press_and_motion_restore() {
     ] {
         let (mut doc, node) = panel();
         let mut style = doc.tree().text_style(node).cloned().unwrap_or_default();
-        style.visible_ratio = Some(0.5);
-        style.visible_chars = Some(2);
+        style.reveal = match motion {
+            DialogueMotion::Wave { .. } => RevealLimit::Ratio(0.5),
+            _ => RevealLimit::Chars(2),
+        };
         doc.focus_tree()
             .node_mut(node)
             .unwrap()
@@ -108,7 +107,7 @@ fn independent_press_and_motion_restore() {
         );
         let s = doc.tree().text_style(node).unwrap();
         assert!(s.text_effect.is_none());
-        assert_eq!((s.visible_chars, s.visible_ratio), (Some(7), Some(1.)));
+        assert_eq!(s.reveal, RevealLimit::Chars(7));
         assert_eq!(binding.confirm(&mut doc, 5).unwrap(), None);
         assert_eq!(
             binding.confirm(&mut doc, 6).unwrap(),
