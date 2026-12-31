@@ -124,7 +124,7 @@ impl BaryxWorld3d {
         let backup = match self.begin_rebase() {
             Ok(slot) => slot,
             Err(e) => {
-                self.failure = Some(e);
+                self.failure.get_or_insert(e);
                 return;
             }
         };
@@ -172,7 +172,7 @@ impl BaryxWorld3d {
             #[cfg(feature = "reelback")]
             BaryxStorage::Networked(h) => {
                 if let Err(e) = h.shift_origin(native_delta) {
-                    self.failure = Some(network::network_error(e));
+                    self.failure.get_or_insert(network::network_error(e));
                     return false;
                 }
             }

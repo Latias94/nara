@@ -836,12 +836,67 @@ fn assert_rejected_edit(edit: impl FnOnce(EntityWorldMut<'_>), expected: Physics
 }
 #[test]
 fn teleport_revalidates_unchanged_collider_bounds() {
-    assert_rejected_edit(
-        |mut body| {
-            body.insert((Teleport3d, Transform::from_xyz(1.0e25, 0., 0.)));
-        },
-        PhysicsError3d::InvalidCollider,
-    );
+    for x in [1.0e20_f32, 1.0e27_f32, f32::MAX] {
+        assert_rejected_edit(
+            |mut body| {
+                body.insert((Teleport3d, Transform::from_xyz(x, 0., 0.)));
+            },
+            PhysicsError3d::InvalidCollider,
+        );
+    }
+    // Valid body beyond sqrt(f32::MAX) whose radius survives f64 AABB rounding must still pass.
+    let mut app = baryx_app();
+    let entity = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            RigidBody3d::Static,
+            Transform::from_xyz(1.0e20, 0., 0.),
+            Collider3d::Sphere { radius: 1.0e5 },
+        ))
+        .id();
+    app.step_fixed(STEP).unwrap();
+    let world = baryx_ref(app.world().resource::<PhysicsWorld3d>());
+    assert_eq!(world.body_error(entity), None);
+    assert!(world.state.bodies.contains_key(&entity));
+}
+
+#[test]
+fn colliderless_and_zero_point_impulses_are_accepted() {
+    let mut app = baryx_app();
+    let colliderless = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            RigidBody3d::Dynamic,
+            Transform::IDENTITY,
+            Velocity3d::default(),
+            ExternalImpulseAtPoint3d {
+                impulse: Vec3::Y * 1.0e25,
+                point: Vec3::X * 1.0e25,
+            },
+        ))
+        .id();
+    let zero_impulse = app
+        .world_mut()
+        .unwrap()
+        .spawn((
+            RigidBody3d::Dynamic,
+            Transform::IDENTITY,
+            Collider3d::Sphere { radius: 1.0 },
+            Velocity3d::default(),
+            ExternalImpulseAtPoint3d {
+                impulse: Vec3::ZERO,
+                point: Vec3::X * f32::MAX,
+            },
+        ))
+        .id();
+    app.step_fixed(STEP).unwrap();
+    let world = baryx_ref(app.world().resource::<PhysicsWorld3d>());
+    assert_eq!(world.body_error(colliderless), None);
+    assert!(world.state.bodies.contains_key(&colliderless));
+    assert_eq!(world.body_error(zero_impulse), None);
+    assert!(world.state.bodies.contains_key(&zero_impulse));
 }
 #[test]
 fn overflowing_loads_reject_pose_shape_and_velocity_edits_before_commit() {

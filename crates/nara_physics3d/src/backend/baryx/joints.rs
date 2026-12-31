@@ -177,7 +177,7 @@ impl BaryxWorld3d {
                     continue;
                 }
                 if !self.network.keys.contains_key(&owner) {
-                    self.failure = Some(PhysicsError3d::NetworkIdentity);
+                    self.failure.get_or_insert(PhysicsError3d::NetworkIdentity);
                     return;
                 }
             }

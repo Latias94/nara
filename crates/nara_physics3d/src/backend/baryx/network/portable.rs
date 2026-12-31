@@ -613,6 +613,14 @@ impl BaryxWorld3d {
             return Err(Invalid);
         }
         self.state.pending_wakes = r.get()?;
+        if !self
+            .state
+            .pending_wakes
+            .iter()
+            .all(|e| self.state.bodies.contains_key(e))
+        {
+            return Err(Invalid);
+        }
         let mut authored = BTreeMap::new();
         for (&e, &uuid) in &self.network.wheel_ids {
             if !self.network.keys.contains_key(&e)

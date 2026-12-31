@@ -14,7 +14,6 @@ pub(super) struct BaryxBodyCollider {
     pub(super) mass: Option<MassProperties3d>,
     pub(super) unit_mass: f32,
     shape_local_offset: Transform3,
-    pub(super) unmounted_shape: std::sync::OnceLock<Option<Box<BaryxShape3d>>>,
 }
 
 #[derive(Clone)]
@@ -132,7 +131,7 @@ impl BaryxWorld3d {
         if let Some(h) = self.storage.host() {
             let exit = reelback_core::CompletedTick(h.world().step_index());
             if let Err(e) = self.quarantine(entity, exit) {
-                self.failure = Some(e);
+                self.failure.get_or_insert(e);
             } else {
                 self.network.ecs_parked.insert(entity);
             }
@@ -376,16 +375,7 @@ impl BaryxWorld3d {
 
         // Validate the proposed pose independently of whether the geometry changed.
         let validate = |shape: &Shape3d, local: Transform3| -> Result<(), PhysicsError3d> {
-            let bounds = shape.world_aabb(compose_tf3(pose_tf, local));
-            let ext = bounds.max - bounds.min;
-            if [bounds.min, bounds.max, ext]
-                .into_iter()
-                .all(|v| nara_physics::has_finite_squared_length([v.x, v.y, v.z]))
-            {
-                Ok(())
-            } else {
-                Err(PhysicsError3d::InvalidCollider)
-            }
+            validate_shape_3d_pose(shape, compose_tf3(pose_tf, local))
         };
         let dynamic = body_type == BodyType::Dynamic;
         let mut unit_mass = prior_collider.map_or(0., |c| c.unit_mass);
@@ -461,7 +451,8 @@ impl BaryxWorld3d {
         let (user_force, user_torque) = if dynamic {
             let com = precomputed_mass.map_or(Vec3::ZERO, |(_, com, _)| com);
             let world_com = from_bx_vec3(pose_tf.p + pose_tf.q.rotate(to_bx_vec3(com)));
-            Self::validate_body_loads(input, world_com)?
+            let has_mass = precomputed_mass.is_some_and(|(m, _, _)| m > 0.0);
+            Self::validate_body_loads(input, world_com, has_mass)?
         } else {
             (Vec3::ZERO, Vec3::ZERO)
         };
@@ -538,6 +529,7 @@ impl BaryxWorld3d {
     fn validate_body_loads(
         input: &BodyInputItem<'_, '_>,
         world_com: Vec3,
+        has_mass: bool,
     ) -> Result<(Vec3, Vec3), BodySyncError> {
         let force = input.dynamics.force_or_default();
         let step_force = input.dynamics.step_force_or_default();
@@ -550,7 +542,11 @@ impl BaryxWorld3d {
         {
             return Err(BodySyncError::Invalid(PhysicsError3d::InvalidForce));
         }
-        if let Some(imp) = input.dynamics.impulse_at_point_opt()
+        if has_mass
+            && let Some(imp) = input
+                .dynamics
+                .impulse_at_point_opt()
+                .filter(|i| i.impulse != Vec3::ZERO)
             && !(imp.point - world_com).cross(imp.impulse).is_finite()
         {
             return Err(PhysicsError3d::InvalidImpulse.into());

@@ -115,6 +115,7 @@ pub(crate) use checkpoint::BaryxCheckpoint3d;
 use joints::BaryxJointEntry;
 #[cfg(feature = "reelback")]
 use joints::encode_pose;
+use shapes::validate_shape_3d_pose;
 pub(crate) use shapes::*;
 use solver_cache::*;
 pub(crate) use static_scene::*;
@@ -464,7 +465,7 @@ impl BaryxWorld3d {
 }
 
 impl BaryxWorldState3d {
-    fn entity_order(&self, entity: Entity) -> EntityOrderKey {
+    pub(super) fn entity_order(&self, entity: Entity) -> EntityOrderKey {
         self.bodies
             .get(&entity)
             .map(|entry| entry.order)

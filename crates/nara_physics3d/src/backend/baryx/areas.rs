@@ -55,25 +55,7 @@ impl BaryxWorld3d {
                     .world_aabb(compose_tf3(body_tf, desc.local_transform)),
             )
         };
-        let Some((first, rest)) = col.shapes.split_first() else {
-            if !self.state.zero_mask_entities.contains(&entity) {
-                return None;
-            }
-            let tf = compose_tf3(body_tf, compose_tf3(col.offset, col.base_offset));
-            return match &col.spec {
-                ColliderSpec::Primitive(p) => Some(
-                    col.unmounted_shape
-                        .get_or_init(|| {
-                            BaryxShape3d::from_collider_for_static(p).ok().map(Box::new)
-                        })
-                        .as_ref()?
-                        .compute_aabb(tf),
-                ),
-                ColliderSpec::Compound(c) => {
-                    Some(c.inner.baryx_compound(c.parts()).ok()?.compute_aabb(tf))
-                }
-            };
-        };
+        let (first, rest) = col.shapes.split_first()?;
         let mut result = bounds(first)?;
         for sid in rest {
             let part = bounds(sid)?;

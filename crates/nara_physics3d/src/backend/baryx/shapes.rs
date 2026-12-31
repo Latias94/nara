@@ -191,6 +191,35 @@ pub(crate) struct BaryxShape3d {
     pub(crate) local_offset: Transform3,
 }
 
+pub(super) fn validate_shape_3d_pose(
+    shape: &Shape3d,
+    tf: Transform3,
+) -> Result<(), PhysicsError3d> {
+    let bounds = shape.world_aabb(tf);
+    let extents = bounds.max - bounds.min;
+    let center = (bounds.min + bounds.max) * 0.5;
+    let required_axes = if matches!(shape, Shape3d::TriMesh(_) | Shape3d::HeightField(_)) {
+        2
+    } else {
+        3
+    };
+    let positive_axes =
+        u32::from(extents.x > 0.0) + u32::from(extents.y > 0.0) + u32::from(extents.z > 0.0);
+    if bounds.min.is_finite()
+        && bounds.max.is_finite()
+        && center.is_finite()
+        && nara_physics::has_finite_squared_length([extents.x, extents.y, extents.z])
+        && extents.x >= 0.0
+        && extents.y >= 0.0
+        && extents.z >= 0.0
+        && positive_axes >= required_axes
+    {
+        Ok(())
+    } else {
+        Err(PhysicsError3d::InvalidCollider)
+    }
+}
+
 impl BaryxShape3d {
     pub(crate) fn from_collider(collider: &Collider3d) -> Result<Self, PhysicsError3d> {
         Self::from_collider_inner(collider, false)
@@ -342,24 +371,8 @@ impl BaryxShape3d {
         Ok(built)
     }
 
-    pub(crate) fn compute_aabb(&self, tf: Transform3) -> Aabb3 {
-        self.shape.world_aabb(compose_tf3(tf, self.local_offset))
-    }
-
     pub(crate) fn validate_pose(&self, tf: Transform3) -> Result<(), PhysicsError3d> {
-        let bounds = self.compute_aabb(tf);
-        let extents = bounds.max - bounds.min;
-        let center = (bounds.min + bounds.max) * 0.5;
-        if bounds.min.is_finite()
-            && bounds.max.is_finite()
-            && center.is_finite()
-            && nara_physics::has_finite_squared_length([extents.x, extents.y, extents.z])
-            && extents.x.max(extents.y).max(extents.z) > 0.0
-        {
-            Ok(())
-        } else {
-            Err(PhysicsError3d::InvalidCollider)
-        }
+        validate_shape_3d_pose(&self.shape, compose_tf3(tf, self.local_offset))
     }
 
     pub(super) fn shape_mass(shape: &Shape3d, tf: Transform3) -> (f32, Vec3, SymMat3) {
@@ -407,17 +420,6 @@ impl BaryxCompound3d {
             return Err(PhysicsError3d::InvalidCollider);
         }
         Ok(built)
-    }
-
-    pub(crate) fn compute_aabb(&self, world: Transform3) -> Aabb3 {
-        let mut min = BxVec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY);
-        let mut max = BxVec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
-        for (local, shape) in &self.parts {
-            let b = shape.world_aabb(compose_tf3(world, *local));
-            min = BxVec3::new(min.x.min(b.min.x), min.y.min(b.min.y), min.z.min(b.min.z));
-            max = BxVec3::new(max.x.max(b.max.x), max.y.max(b.max.y), max.z.max(b.max.z));
-        }
-        Aabb3::new(min, max)
     }
 
     pub(crate) fn unit_mass_properties(&self, local_offset: Transform3) -> (f32, Vec3, SymMat3) {

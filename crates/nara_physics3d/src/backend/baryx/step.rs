@@ -21,7 +21,7 @@ impl BaryxWorld3d {
         let backup = match self.begin_step(time.tick(), time.delta().as_secs_f32()) {
             Ok(b) => b,
             Err(e) => {
-                self.failure = Some(e);
+                self.failure.get_or_insert(e);
                 return;
             }
         };
@@ -36,6 +36,10 @@ impl BaryxWorld3d {
             }
             self.apply_persistent_forces();
             let active_areas = self.sync_areas_and_effective_damping(dt, area_inputs);
+            #[cfg(feature = "reelback")]
+            if self.failure.is_some() {
+                return;
+            }
             self.prepare_and_step_native_world(dt, vehicles, vehicle_inputs);
             #[cfg(feature = "reelback")]
             if self.failure.is_some() {
@@ -83,6 +87,10 @@ impl BaryxWorld3d {
             }
             if !bodies.contains(entity) && self.state.bodies.contains_key(&entity) {
                 self.retire_body(entity);
+                #[cfg(feature = "reelback")]
+                if self.failure.is_some() {
+                    return;
+                }
             }
         }
         for &entity in &dirty.ordered {
@@ -92,7 +100,7 @@ impl BaryxWorld3d {
                     continue;
                 }
                 if let Err(err) = self.reenter(entity) {
-                    self.failure = Some(err);
+                    self.failure.get_or_insert(err);
                     return;
                 }
                 self.state.reconcile_ecs = true;
@@ -123,7 +131,7 @@ impl BaryxWorld3d {
                 Err(BodySyncError::Invalid(error)) => {
                     #[cfg(feature = "reelback")]
                     if self.storage.host().is_some() {
-                        self.failure = Some(error);
+                        self.failure.get_or_insert(error);
                         return;
                     }
                     self.retire_body(entity);
@@ -132,7 +140,7 @@ impl BaryxWorld3d {
                 Err(BodySyncError::RolledBack(error)) => {
                     #[cfg(feature = "reelback")]
                     if self.storage.host().is_some() {
-                        self.failure = Some(error);
+                        self.failure.get_or_insert(error);
                         return;
                     }
                     self.state.errors.insert(entity, error);
@@ -300,9 +308,13 @@ impl BaryxWorld3d {
             if self.storage.host().is_some()
                 && let Err(e) = self.ordered_supports()
             {
-                self.failure = Some(e);
+                self.failure.get_or_insert(e);
                 return;
             }
+        }
+        #[cfg(feature = "reelback")]
+        if self.failure.is_some() {
+            return;
         }
 
         self.scratch.pre_step_awake.clear();
@@ -326,7 +338,7 @@ impl BaryxWorld3d {
                     use reelback_core::{BeforeFrame, RollbackBackend};
 
                     if let Err(e) = h.step(BeforeFrame(h.world().step_index()), &[]) {
-                        self.failure = Some(network::network_error(e));
+                        self.failure.get_or_insert(network::network_error(e));
                         return;
                     }
                 }

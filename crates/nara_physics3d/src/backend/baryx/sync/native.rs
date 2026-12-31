@@ -217,7 +217,6 @@ impl BaryxWorld3d {
                     entry.collider = Some(BaryxBodyCollider {
                         unit_mass,
                         shape_local_offset,
-                        unmounted_shape: Default::default(),
                         spec,
                         shapes: staged,
                         sensor: input.sensor,

@@ -24,10 +24,10 @@ impl BaryxWorld3d {
             }
             false
         });
-        state
-            .pending_wakes
-            .sort_unstable_by_key(|&id| (state.bodies[&id].order, id));
-        state.pending_wakes.dedup();
+        let mut pending = std::mem::take(&mut state.pending_wakes);
+        pending.sort_unstable_by_key(|&id| (state.entity_order(id), id));
+        pending.dedup();
+        state.pending_wakes = pending;
     }
 
     fn connected_dynamic_island(
