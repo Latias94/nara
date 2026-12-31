@@ -155,15 +155,34 @@ fn export_with_policy(
         ..BuildRequest::new(&project, package.name(), binary)
     };
     let temporary = crate::process::private_tempdir_in(&parent, ".nara-export-")?;
+    let staging = temporary.path();
+    let host_extras = if target == ExportTarget::Host {
+        let name = format!("{binary}{}", std::env::consts::EXE_SUFFIX);
+        let extras = static_files::extra_bytes(
+            &project,
+            staging,
+            &profile.extra_files,
+            OsStr::new(&name),
+            stop,
+        )?;
+        super::archive_io::preflight(staging, extras)?;
+        extras
+    } else {
+        0
+    };
     #[cfg(feature = "web-export")]
-    if target == ExportTarget::Web {
+    let web_page = if target == ExportTarget::Web {
         let title = manifest
             .window
             .as_ref()
             .and_then(|window| window.title.as_deref())
             .unwrap_or(&manifest.project.name);
-        web::stage_page(&project, temporary.path(), profile, title, stop)?;
-    }
+        let page = web::page_bytes(&project, staging, profile, title, stop)?;
+        super::archive_io::preflight(staging, page)?;
+        Some((title, page))
+    } else {
+        None
+    };
     let cargo = cargo_executable().map_err(BuildError::Io)?;
     let package_manifest = request.canonical_manifest(&project)?;
     let workspace = workspace_metadata(
@@ -199,8 +218,19 @@ fn export_with_policy(
     cooker.contracts = importers.contracts;
     let roots = cooker.resolve_roots(profile, stop)?;
     let pack = cooker.build_pack(&roots.scenes, &roots.assets, stop)?;
+    let host_archive = || {
+        let boot = segments::boot_products(&pack, &roots.boot_assets);
+        pack.standalone_bytes(segments::entry_scene(&roots.scenes), &boot)
+    };
+    if target == ExportTarget::Host {
+        super::archive_io::preflight_export(staging, host_archive()?, host_extras, None)?;
+    }
     #[cfg(feature = "web-export")]
     let web_packs = if target == ExportTarget::Web {
+        let (title, page) = web_page.expect("validated Web page");
+        let packs = segments::web_bytes(&pack, &roots.scenes, &roots.boot_assets, stop)?;
+        super::archive_io::preflight_export(staging, packs, page, None)?;
+        web::stage_page(&project, staging, profile, title, stop)?;
         Some(segments::export_web(
             &pack,
             &roots.scenes,
@@ -220,6 +250,19 @@ fn export_with_policy(
         ExportTarget::Host => {
             let artifact =
                 build_interruptible_in_profile(&request, None, &[], trust, &mut stop, &mut emit)?;
+            let executable = open_regular_child(&artifact.executable)?.metadata()?.len();
+            let name = artifact
+                .executable
+                .file_name()
+                .ok_or(DeliveryError::InvalidExecutableName)?;
+            let extras =
+                static_files::extra_bytes(&project, staging, &profile.extra_files, name, stop)?;
+            super::archive_io::preflight_export(
+                staging,
+                host_archive()?,
+                extras,
+                Some(executable),
+            )?;
             let name = stage_executable(&artifact.executable, temporary.path())?;
             static_files::stage_extra_files(
                 &project,
@@ -307,7 +350,10 @@ fn stage_executable(executable: &Path, staging: &Path) -> Result<OsString, Deliv
         .ok_or(DeliveryError::InvalidExecutableName)?;
     let mut source = open_regular_child(executable)?;
     let directory = SafeDir::open_root(staging)?;
-    super::archive_io::preflight(staging, source.metadata()?.len())?;
+    super::archive_io::preflight(
+        staging,
+        super::archive_io::allocation(source.metadata()?.len()),
+    )?;
     let mut staged = directory.stage_file(true)?;
     io::copy(&mut source, staged.file())?;
     #[cfg(unix)]
@@ -483,7 +529,7 @@ fn executable_quota_rejection_creates_no_partial_output() {
     assert!(matches!(
         result,
         Err(DeliveryError::InsufficientSpace {
-            required_bytes: 4,
+            required_bytes: 65536,
             ..
         })
     ));

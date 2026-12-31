@@ -147,6 +147,7 @@ pub struct AssetLoadContext<'a> {
     reference: AssetProductRef,
     mode: RuntimeAssetMode,
     source: &'a RuntimeAssetSource,
+    permit: Option<&'a mut io_scheduler::Permit>,
     dependencies: Vec<AssetDependencyEdge>,
     active_decodes: Vec<AssetProductRef>,
     not_resident: Option<AssetProductRef>,
@@ -407,7 +408,6 @@ struct Request {
     asset_type: TypeId,
     requested_at: u64,
     order: io_scheduler::Order,
-    charge: u64,
     source_generation: u64,
     mode: RequestMode,
 }
@@ -558,7 +558,6 @@ pub fn set_runtime_asset_source(
                         asset_type,
                         requested_at: AssetStates::removal_epoch(),
                         order,
-                        charge: 0,
                         source_generation: generation,
                         mode: RequestMode::Refresh,
                     },
@@ -595,6 +594,8 @@ pub fn load_asset_product_sync<T: Asset>(
     load_sync(
         world,
         false,
+        reference,
+        Some(TypeId::of::<T>()),
         |server| server.load_product::<T>(reference),
         |handle| handle.id(),
     )
@@ -608,6 +609,8 @@ pub fn reload_asset_product_sync<T: Asset>(
     load_sync(
         world,
         true,
+        reference,
+        Some(TypeId::of::<T>()),
         |server| server.load_product::<T>(reference),
         |handle| handle.id(),
     )
@@ -628,7 +631,14 @@ pub fn load_product_dependency_sync(
     load_sync(
         world,
         false,
-        |server| server.load_product_dependency(reference),
+        reference,
+        None,
+        |server| {
+            server
+                .dependency_loader(reference)?
+                .0
+                .request(server, reference)
+        },
         |id| *id,
     )
 }
@@ -807,8 +817,9 @@ fn publish_loads(world: &mut World) {
     let epoch = scheduler.epoch();
     let mut requests: Vec<_> = requests.into_values().collect();
     requests.sort_unstable_by_key(|r| r.order.rank(epoch));
-    for mut request in requests {
+    for request in requests {
         if !request.current_or_requeue(world) {
+            scheduler.release_reservation(request.order);
             continue;
         }
         #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
@@ -820,23 +831,26 @@ fn publish_loads(world: &mut World) {
                 |input| matches!(input, crate::source::ProjectInput::Source(id) if *id == request.reference.source_id()),
             )
         {
+            scheduler.release_reservation(request.order);
             pending::requeue(world, request);
             continue;
         }
         let Some(loader) = registry.loaders.get(&request.asset_type).cloned() else {
+            scheduler.release_reservation(request.order);
             continue;
         };
         if !matches!(already_settled(world, request, &loader), Ok(false)) {
+            scheduler.release_reservation(request.order);
             crate::residency::touch(world, request.handle);
             continue;
         }
         #[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
         if pending::contains(world, request.handle) {
+            scheduler.release_reservation(request.order);
             continue;
         }
         let admission = catch_asset_load(request.reference, || {
             let bytes = io_scheduler::charge(&source, request.reference);
-            request.charge = bytes;
             scheduler.admit(request.reference, bytes, Some(request.order))
         });
         let admission = match admission.transpose() {
@@ -853,6 +867,7 @@ fn publish_loads(world: &mut World) {
         let _permit = match admission {
             Ok(permit) => permit,
             Err(error) => {
+                scheduler.release_reservation(request.order);
                 finish_async(world, request, LoadOutcome::failed(error));
                 continue;
             }
@@ -867,7 +882,11 @@ fn publish_loads(world: &mut World) {
             _permit,
         );
         #[cfg(not(all(feature = "tasks", not(target_arch = "wasm32"))))]
-        finish_async(world, request, loader.0.read(request, &source, &registry));
+        finish_async(
+            world,
+            request,
+            loader.0.read(request, &source, &registry, _permit),
+        );
     }
 }
 

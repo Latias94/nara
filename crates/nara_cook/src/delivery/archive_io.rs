@@ -167,6 +167,29 @@ pub(super) fn write_archive(
     Ok(file.metadata()?.len())
 }
 
+// Use a conservative cluster size for removable media and large NTFS volumes.
+// Round each file independently, including a directory entry for empty files.
+pub(super) fn allocation(bytes: u64) -> u64 {
+    aligned(bytes, 64 << 10)
+}
+
+fn aligned(bytes: u64, unit: u64) -> u64 {
+    bytes.max(1).div_ceil(unit).saturating_mul(unit)
+}
+
+#[test]
+fn allocation_rounds_each_small_file_before_adding_the_batch() {
+    for unit in [4096, 65536] {
+        assert_eq!(
+            (0..2000).map(|len| aligned(len, unit)).sum::<u64>(),
+            2000 * unit
+        );
+        assert_eq!(aligned(unit, unit), unit);
+        assert_eq!(aligned(unit + 1, unit), 2 * unit);
+        assert_eq!(aligned(u64::MAX, unit), u64::MAX);
+    }
+}
+
 // Keep public options independent of the host's filesystem probe.
 pub(super) fn check_output_space(
     destination: &Path,
@@ -183,6 +206,18 @@ pub(super) fn check_output_space(
         });
     }
     Ok(())
+}
+
+pub(super) fn preflight_export(
+    destination: &Path,
+    packs: u64,
+    static_files: u64,
+    executable: Option<u64>,
+) -> Result<(), DeliveryError> {
+    let remaining = packs
+        .saturating_add(static_files)
+        .saturating_add(executable.map_or(0, allocation));
+    preflight(destination, remaining)
 }
 
 pub(super) fn preflight(destination: &Path, required_bytes: u64) -> Result<(), DeliveryError> {

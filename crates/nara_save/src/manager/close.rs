@@ -129,6 +129,19 @@ fn drive<T: Schema, B: ManagedBackend>(world: &mut World, out: &mut Outcomes) {
     }
 }
 
+#[cfg(all(
+    test,
+    feature = "web-save",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
+pub(super) fn poll_test_close<T: Schema, B: ManagedBackend>(
+    slot: &mut ManagedSaveSlot<T, B>,
+) -> SaveCloseOutcome {
+    drive_slot(slot, &mut Outcomes::default());
+    slot.outcome()
+}
+
 fn drive_slot<T: Schema, B: ManagedBackend>(slot: &mut ManagedSaveSlot<T, B>, out: &mut Outcomes) {
     if !slot.closing {
         slot.retry_in = Duration::ZERO;

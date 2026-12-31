@@ -67,13 +67,14 @@ impl<T> SaveView<T> {
     }
 
     pub(super) fn transition(&mut self, key: &SaveSlotKey, status: SaveSlotStatus) {
-        if self.status == status {
+        if self.status == status && self.last_quota == self.quota {
             return;
         }
         let recovered = matches!(
             self.status,
             SaveSlotStatus::Error(_) | SaveSlotStatus::ReadOnly(_)
         );
+        self.last_quota = self.quota;
         self.status = status;
         match &self.status {
             SaveSlotStatus::Ready => {

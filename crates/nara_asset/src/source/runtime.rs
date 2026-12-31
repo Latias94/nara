@@ -472,6 +472,12 @@ pub trait RuntimeAssetBackend: Send + Sync + 'static {
         self.has_verified_product_kinds()
     }
 
+    /// An import-dependent kind may only be resolved after read admission.
+    /// The inner option is the kind already known from the catalogue, if any.
+    fn import_kind(&self, _reference: AssetProductRef) -> Option<Option<NpakEntryKind>> {
+        None
+    }
+
     /// Reports the exact product's kind. Development sources may import the bundle to resolve it.
     fn product_kind(
         &self,

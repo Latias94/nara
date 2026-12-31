@@ -745,8 +745,9 @@ impl Pack {
     }
 
     pub(in crate::delivery) fn pso_bytes(&self) -> u64 {
-        self.pso_files()
-            .fold(0, |sum, (_, bytes)| sum.saturating_add(bytes.len() as u64))
+        self.pso_files().fold(0, |sum, (_, bytes)| {
+            sum.saturating_add(crate::delivery::archive_io::allocation(bytes.len() as u64))
+        })
     }
 
     pub(in crate::delivery) fn standalone_bytes(
@@ -754,13 +755,23 @@ impl Pack {
         scene: Option<AssetProductRef>,
         boot: &[AssetProductRef],
     ) -> Result<u64, NpakError> {
+        Ok(self
+            .archive_bytes(scene, boot)?
+            .saturating_add(self.pso_bytes()))
+    }
+
+    pub(in crate::delivery) fn archive_bytes(
+        &self,
+        scene: Option<AssetProductRef>,
+        boot: &[AssetProductRef],
+    ) -> Result<u64, NpakError> {
         let index = (scene.is_some() || !boot.is_empty())
             .then(|| nara_scene::cooked::boot::encode_boot_index(scene, boot))
             .transpose()?;
-        Ok(self
-            .archive_bound(self.products.keys(), index.as_deref())
-            .saturating_add(self.pso_bytes())
-            .saturating_add(65536))
+        Ok(crate::delivery::archive_io::allocation(
+            self.archive_bound(self.products.keys(), index.as_deref()),
+        )
+        .saturating_add(65536))
     }
 
     pub(in crate::delivery) fn len(&self) -> usize {

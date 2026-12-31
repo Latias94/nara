@@ -13,6 +13,7 @@ use crate::{
 };
 
 pub(super) struct SaveView<T> {
+    pub(super) last_quota: Option<(Option<u64>, Option<u64>)>,
     pub(super) quota: Option<(Option<u64>, Option<u64>)>,
     pub(super) events: std::collections::VecDeque<SaveLifecycleEvent>,
     pub(super) capabilities: Option<crate::SaveCapabilities>,
@@ -30,6 +31,7 @@ impl<T> Default for SaveView<T> {
     fn default() -> Self {
         Self {
             status: SaveSlotStatus::Loading,
+            last_quota: None,
             quota: None,
             events: Default::default(),
             capabilities: None,
@@ -142,7 +144,7 @@ pub(super) struct Session<T, B> {
     submission: Option<Submission<T>>,
     pub(super) refresh_import: bool,
     pending_remote_merge: bool,
-    read_only_reason: Option<SaveError>,
+    pub(super) read_only_reason: Option<SaveError>,
     pub(super) direct_blocking: bool,
 }
 
@@ -231,6 +233,7 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
 
     pub(super) fn needs_retry(&self) -> bool {
         !self.unsupported_database_version
+            && !self.suspended_checkpoint()
             && (self.has_pending_write()
                 || (self.view.quota.is_none() && !matches!(self.baseline, Baseline::Observed(_))))
     }
@@ -275,8 +278,13 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
         }
     }
 
+    pub(super) fn suspended_checkpoint(&self) -> bool {
+        self.read_only_reason.is_some()
+            && matches!(self.submission, Some(Submission::Checkpoint(_)))
+    }
     pub(super) fn recovery_stalled(&self) -> bool {
-        (self.unsupported_database_version && self.has_pending_write())
+        self.suspended_checkpoint()
+            || (self.unsupported_database_version && self.has_pending_write())
             || matches!(
                 self.submission,
                 Some(Submission::Import(_, ImportAction::Observed))
@@ -349,6 +357,13 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
         };
         if let Some((operation_id, cause, reason)) = decision.uncertainty() {
             if let Recovery::Indeterminate { last_error, .. } = &decision {
+                #[cfg(not(any(unix, windows)))]
+                if matches!(
+                    last_error,
+                    SaveError::QuotaExceeded { .. } | SaveError::PermissionDenied
+                ) {
+                    self.read_only_reason = Some(last_error.clone());
+                }
                 self.view.quota = quota_details(last_error);
                 self.view.status = SaveSlotStatus::from_error(last_error);
             } else {
@@ -438,6 +453,12 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
         if let Baseline::Observed(revision) = self.baseline {
             self.view.revision = revision;
         }
+        #[cfg(not(any(unix, windows)))]
+        if let Err(error @ (SaveError::PermissionDenied | SaveError::QuotaExceeded { .. })) =
+            &result
+        {
+            self.read_only_reason = Some(error.clone());
+        }
         self.view.capabilities = Some(self.store.backend().capabilities());
         // Public results may collapse a replay error to Indeterminate. Keep its actual status.
         if self.pending_operation().is_some() {
@@ -456,7 +477,12 @@ impl<T: Schema, B: SaveBackend> Session<T, B> {
                 Ok(()) | Err(SaveError::Quarantined { .. }),
                 Baseline::Quarantined { message, .. },
             ) => SaveSlotStatus::Error(message.clone()),
-            (Ok(()), _) if self.store.backend().capabilities().writable => SaveSlotStatus::Ready,
+            (Ok(()), _)
+                if self.read_only_reason.is_none()
+                    && self.store.backend().capabilities().writable =>
+            {
+                SaveSlotStatus::Ready
+            }
             (Ok(()), _) => SaveSlotStatus::ReadOnly(
                 self.read_only_reason
                     .as_ref()

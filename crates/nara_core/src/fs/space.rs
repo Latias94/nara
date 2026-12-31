@@ -4,7 +4,27 @@ use std::{io, path::Path};
 /// A successful probe is advisory and does not reserve space.
 #[cfg(all(feature = "native-fs", any(unix, windows)))]
 pub fn available_space(path: &Path) -> io::Result<Option<u64>> {
-    let dir = destination(path, |p| std::fs::metadata(p).map(|m| m.is_dir()))?;
+    // Windows normalizes parent components before looking up the path.
+    for prefix in path.ancestors() {
+        if prefix.components().next_back() == Some(std::path::Component::ParentDir)
+            && let Some(parent) = prefix.parent().filter(|p| !p.as_os_str().is_empty())
+            && !std::fs::metadata(parent)?.is_dir()
+        {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
+    }
+    let dir = destination(path, |p| match std::fs::metadata(p) {
+        Ok(meta) => Ok(meta.is_dir()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => match std::fs::symlink_metadata(p)
+        {
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unresolved destination entry",
+            )),
+            Err(probe) => Err(probe),
+        },
+        Err(error) => Err(error),
+    })?;
     query(dir).map(Some)
 }
 
@@ -80,6 +100,30 @@ mod tests {
         assert_eq!(capacity(7, 512, 4096).unwrap(), 3584);
         assert_eq!(capacity(7, 0, 4096).unwrap(), 28672);
         assert!(capacity(u64::MAX, 2, 1).is_err());
+    }
+    #[cfg(all(feature = "native-fs", any(unix, windows)))]
+    #[test]
+    fn destination_cannot_skip_a_regular_file_or_dangling_link() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("file");
+        std::fs::write(&file, []).unwrap();
+        assert_eq!(
+            available_space(&file.join("../file")).unwrap_err().kind(),
+            io::ErrorKind::NotADirectory
+        );
+        let link = root.path().join("link");
+        let missing = root.path().join("missing");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(missing, &link).unwrap();
+        #[cfg(windows)]
+        if let Err(error) = std::os::windows::fs::symlink_dir(missing, &link) {
+            if error.raw_os_error() == Some(1314) {
+                return;
+            }
+            panic!("{error}");
+        }
+        assert!(available_space(&link).is_err());
+        assert!(available_space(&link.join("child")).is_err());
     }
     #[cfg(all(feature = "native-fs", any(unix, windows)))]
     #[test]

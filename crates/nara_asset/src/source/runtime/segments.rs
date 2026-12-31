@@ -157,18 +157,15 @@ impl RuntimeAssetBackend for SegmentedAssetBackend {
             Some(&manifest.descriptor(segment)?.dependencies)
         })
         .ok()?;
-        let mut bytes = self
-            .0
-            .read_product_shared(product, None)
-            .ok()
-            .flatten()
-            .map_or(0, |value| value.len() as u64);
+        // The manifest has no individual decoded lengths. Charge the target pack
+        // once even if it warms during the quote, without touching its LRU entry.
+        let mut bytes = manifest.descriptor(id)?.byte_len;
         for segment in closure {
-            if !self.0.is_resident(segment) {
+            if segment != id && !self.0.is_resident(segment) {
                 bytes = bytes.saturating_add(manifest.descriptor(segment)?.byte_len);
             }
         }
-        Some(bytes.max(1))
+        Some(bytes)
     }
 
     fn mode(&self) -> RuntimeAssetMode {

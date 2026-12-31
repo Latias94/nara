@@ -170,6 +170,25 @@ fn development_import_shares_a_cacheable_bundle_and_refreshes_exact_products() {
         "test",
     )
     .unwrap();
+    // Even a named product cannot trigger an import before admission.
+    let (mut denied, _) = app(source.clone());
+    let mut server = denied.world_mut().unwrap().resource_mut::<AssetServer>();
+    server.set_io_limits(nara_asset::IoLimits {
+        max_in_flight_reads: 0,
+        ..Default::default()
+    });
+    assert!(server.load_product_dependency(aux).is_err());
+    let rejected = server.load_product::<Text>(aux).unwrap();
+    denied.update().unwrap();
+    assert!(matches!(
+        denied
+            .world()
+            .resource::<AssetStates>()
+            .load_error(rejected.id())
+            .as_deref(),
+        Some(AssetLoadError::IoAdmission { .. })
+    ));
+    assert_eq!(imports.load(Ordering::Relaxed), 0);
     let backend = source.backend();
     assert_eq!(
         backend.kind(primary.source_id()).unwrap(),
@@ -1152,4 +1171,97 @@ fn elevated_pressure_uses_lru_and_preserves_same_frame_cache_hits() {
         assert!(!assets.contains(b));
     }
     assert_eq!(hits.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn embedded_dependency_extends_the_root_byte_charge_without_another_slot() {
+    for limit in [5, 11] {
+        let (mut app, _) = app(memory(b"hello"));
+        let world = app.world_mut().unwrap();
+        world
+            .resource_mut::<AssetServer>()
+            .set_io_limits(nara_asset::IoLimits {
+                max_in_flight_reads: 1,
+                max_in_flight_bytes: limit,
+            });
+        let result = load_asset_sync::<Text>(world, MAIN.parse().unwrap());
+        if limit == 5 {
+            assert!(matches!(
+                result,
+                Err(AssetLoadError::IoAdmission {
+                    estimated_bytes: 11,
+                    ..
+                })
+            ));
+        } else {
+            assert_eq!(
+                world
+                    .resource::<Assets<Text>>()
+                    .get(result.unwrap())
+                    .unwrap()
+                    .0,
+                b"hello world"
+            );
+        }
+        let stats = world.resource::<AssetServer>().io_scheduler_stats();
+        assert_eq!((stats.in_flight_reads, stats.in_flight_bytes), (0, 0));
+    }
+}
+
+#[cfg(all(feature = "tasks", not(target_arch = "wasm32")))]
+#[test]
+fn dropped_managed_worker_cannot_publish_or_restart_on_remount() {
+    use nara_asset::{AssetProductRef, AssetRequests};
+    let (mut app, hits) = app(memory(b"hello"));
+    let key = AssetProductRef::primary(MAIN.parse().unwrap());
+    let ticket = app
+        .world_mut()
+        .unwrap()
+        .resource_mut::<AssetRequests>()
+        .request_product::<Text>(key);
+    app.update().unwrap();
+    app.update().unwrap();
+    let handle = app
+        .world()
+        .resource::<AssetServer>()
+        .get_product_handle::<Text>(key)
+        .unwrap();
+    assert_eq!(
+        app.world()
+            .resource::<AssetStates>()
+            .state(handle.id())
+            .unwrap()
+            .load_state(),
+        &LoadState::Loading
+    );
+    drop(ticket);
+    app.set_asset_source(memory(b"changed")).unwrap();
+    app.update().unwrap();
+    let server = app.world().resource::<AssetServer>();
+    assert_eq!(server.io_scheduler_stats().queued_requests, 0);
+    assert!(
+        app.world()
+            .resource::<AssetStates>()
+            .state(handle.id())
+            .is_none()
+    );
+    assert!(!app.world().resource::<Assets<Text>>().contains(handle));
+    assert!(hits.load(Ordering::Relaxed) <= 1);
+}
+
+#[test]
+fn typed_residency_includes_embedded_payload_bytes() {
+    let (mut app, _) = app(memory(b"hello"));
+    let world = app.world_mut().unwrap();
+    world
+        .resource_mut::<AssetServer>()
+        .set_residency_policy(nara_asset::AssetResidencyPolicy {
+            bytes: Some((10, 5)),
+            count: None,
+            grace_frames: 0,
+        });
+    let handle = load_asset_sync::<Text>(world, MAIN.parse().unwrap()).unwrap();
+    app.update().unwrap();
+    app.update().unwrap();
+    assert!(!app.world().resource::<Assets<Text>>().contains(handle));
 }

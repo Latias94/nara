@@ -322,6 +322,7 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
             return Err(SaveError::PermissionDenied);
         }
         self.queued = Some((value, self.view.reload_generation));
+        self.view.last_quota = None;
         self.view.request_state = SaveRequestState::Accepted;
         Ok(())
     }

@@ -27,12 +27,74 @@ pub(super) enum StaticFiles {
     Desktop,
 }
 
+pub(super) enum Output<'a> {
+    Measure(&'a mut u64),
+    Stage,
+}
+
+impl Output<'_> {
+    pub(super) fn entry(
+        &mut self,
+        kind: StaticFiles,
+        source: Option<fs::File>,
+        input: &Path,
+        destination: &Path,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<(), DeliveryError> {
+        match self {
+            Self::Measure(total) => {
+                let len = match source {
+                    Some(file) => file.metadata()?.len(),
+                    None => 0,
+                };
+                **total = total.saturating_add(super::archive_io::allocation(len));
+                Ok(())
+            }
+            Self::Stage => match source {
+                Some(file) => kind.copy_file(file, input, destination, stop),
+                None => kind.create_dir(input, destination),
+            },
+        }
+    }
+}
+
 pub(super) fn stage_extra_files(
     project: &Path,
     staging: &Path,
     entries: &[String],
     executable: &OsStr,
     stop: &mut dyn FnMut() -> bool,
+) -> Result<(), DeliveryError> {
+    extra_files(
+        project,
+        staging,
+        entries,
+        executable,
+        stop,
+        &mut Output::Stage,
+    )
+}
+
+pub(super) fn extra_bytes(
+    project: &Path,
+    staging: &Path,
+    entries: &[String],
+    executable: &OsStr,
+    stop: &mut dyn FnMut() -> bool,
+) -> Result<u64, DeliveryError> {
+    let mut bytes = 0;
+    let mut pass = Output::Measure(&mut bytes);
+    extra_files(project, staging, entries, executable, stop, &mut pass)?;
+    Ok(bytes)
+}
+
+fn extra_files(
+    project: &Path,
+    staging: &Path,
+    entries: &[String],
+    executable: &OsStr,
+    stop: &mut dyn FnMut() -> bool,
+    pass: &mut Output<'_>,
 ) -> Result<(), DeliveryError> {
     if entries.is_empty() {
         return Ok(());
@@ -72,18 +134,25 @@ pub(super) fn stage_extra_files(
                 .map_err(|error| kind.io(&input, error))?;
             if descendants.is_empty() {
                 kind.ensure_outside(&source, &input, staging)?;
-                kind.create_dir(&input, &destination)?;
-                kind.copy_directory(source, &input, &destination, &[], stop, |_| {})?;
+                pass.entry(kind, None, &input, &destination, stop)?;
+                kind.walk_directory(
+                    source,
+                    &input,
+                    &destination,
+                    &[],
+                    stop,
+                    |file, from, to, stop| pass.entry(kind, file, from, to, stop),
+                )?;
             } else {
                 let children = selected_children(&mut source, &input, descendants, &[], stop)?;
-                kind.create_dir(&input, &destination)?;
+                pass.entry(kind, None, &input, &destination, stop)?;
                 pending.push((source, path, children.into_iter()));
             }
         } else {
             let file = parent
                 .open_file(name)
                 .map_err(|error| kind.io(&input, error))?;
-            kind.copy_file(file, &input, &destination, stop)?;
+            pass.entry(kind, Some(file), &input, &destination, stop)?;
         }
     }
     Ok(())
@@ -165,14 +234,19 @@ impl StaticFiles {
         Ok(())
     }
 
-    pub(super) fn copy_directory(
+    pub(super) fn walk_directory(
         self,
         mut directory: SourceDirectory,
         input: &Path,
         output: &Path,
         reserved: &[&str],
         stop: &mut dyn FnMut() -> bool,
-        mut copied_file: impl FnMut(&Path),
+        mut visit: impl FnMut(
+            Option<fs::File>,
+            &Path,
+            &Path,
+            &mut dyn FnMut() -> bool,
+        ) -> Result<(), DeliveryError>,
     ) -> Result<(), DeliveryError> {
         let children = self.children(&mut directory, input, reserved, None, stop)?;
         let mut pending = vec![(directory, PathBuf::new(), children.into_values())];
@@ -193,14 +267,13 @@ impl StaticFiles {
                     self.ensure_outside(&child, &source, output)?;
                 }
                 let children = self.children(&mut child, &source, &[], None, stop)?;
-                self.create_dir(&source, &destination)?;
+                visit(None, &source, &destination, stop)?;
                 pending.push((child, path, children.into_values()));
             } else {
                 let file = parent
                     .open_file(&name)
                     .map_err(|error| self.io(&source, error))?;
-                self.copy_file(file, &source, &destination, stop)?;
-                copied_file(&path);
+                visit(Some(file), &source, &destination, stop)?;
             }
         }
         Ok(())
@@ -286,7 +359,10 @@ impl StaticFiles {
         stop: &mut dyn FnMut() -> bool,
     ) -> Result<(), DeliveryError> {
         check_export_stop(stop)?;
-        super::archive_io::preflight(destination, source.metadata()?.len())?;
+        super::archive_io::preflight(
+            destination,
+            super::archive_io::allocation(source.metadata()?.len()),
+        )?;
         let mut reader = io::BufReader::with_capacity(64 * 1024, source);
         let mut output =
             fs::File::create_new(destination).map_err(|error| self.io(input, error))?;

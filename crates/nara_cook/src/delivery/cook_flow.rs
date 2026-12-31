@@ -143,7 +143,7 @@ fn cook_capture_archive_inner(
     let destination = std::env::temp_dir();
     super::archive_io::preflight(
         &destination,
-        pack.standalone_bytes(Some(AssetProductRef::primary(scene)), &[])?,
+        pack.archive_bytes(Some(AssetProductRef::primary(scene)), &[])?,
     )?;
     let archive = tempfile::Builder::new()
         .prefix("nara-shot-")

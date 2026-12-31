@@ -216,6 +216,16 @@ impl AssetServer {
             return Err(AssetError::MissingLoader(type_name::<T>()));
         }
         let backend = source.backend();
+        if let Some(kind) = backend.import_kind(reference) {
+            if let Some(actual) = kind.filter(|&actual| actual != expected) {
+                return Err(AssetError::WrongRuntimeProductKind {
+                    reference,
+                    expected,
+                    actual,
+                });
+            }
+            return self.validate_product_type::<T>(reference);
+        }
         let actual = backend
             .product_kind(reference)
             .map_err(|error| error.into_kind_request(reference))?;
@@ -290,9 +300,21 @@ impl AssetServer {
                 || check_kind
                 || source.backend().has_verified_product_kinds())
         {
-            source
-                .backend()
-                .validate_product_kind(reference, expected)?;
+            if expected != NpakEntryKind::Video
+                && let Some(kind) = source.backend().import_kind(reference)
+            {
+                if let Some(actual) = kind.filter(|&actual| actual != expected) {
+                    return Err(AssetError::WrongRuntimeKind {
+                        id: reference.source_id(),
+                        expected,
+                        actual,
+                    });
+                }
+            } else {
+                source
+                    .backend()
+                    .validate_product_kind(reference, expected)?;
+            }
         }
         Ok(())
     }
@@ -349,7 +371,6 @@ impl AssetServer {
                 reference,
                 handle: id,
                 order,
-                charge: 0,
                 asset_type: TypeId::of::<T>(),
                 requested_at: AssetStates::removal_epoch(),
                 source_generation: self.runtime.source_generation,
@@ -378,9 +399,25 @@ impl AssetServer {
         &mut self,
         reference: AssetProductRef,
     ) -> Result<AssetHandleId, AssetError> {
-        self.dependency_loader(reference)?
-            .0
-            .request(self, reference)
+        // Untyped requests need the Rust type before they can return a handle.
+        // Resolve known primary kinds directly and admit only an unavoidable import.
+        let source = self
+            .runtime_source()
+            .ok_or(AssetError::MissingRuntimeSource)?;
+        let loader = match source.backend().import_kind(reference) {
+            Some(Some(kind)) => self.runtime.registry.kind_loader(kind)?,
+            Some(None) => {
+                let bytes = super::io_scheduler::charge(source, reference);
+                let _permit = self
+                    .io
+                    .admit(reference, bytes, None)
+                    .and_then(|permit| permit.ok_or(AssetLoadError::IoBusy { reference }))
+                    .map_err(|error| error.into_kind_request(reference))?;
+                self.dependency_loader(reference)?
+            }
+            None => self.dependency_loader(reference)?,
+        };
+        loader.0.request(self, reference)
     }
 
     pub(super) fn dependency_loader(
@@ -409,14 +446,38 @@ impl AssetServer {
 pub(super) fn load_sync<T>(
     world: &mut World,
     refresh: bool,
+    reference: AssetProductRef,
+    typed: Option<TypeId>,
     request_load: impl FnOnce(&mut AssetServer) -> Result<T, AssetError>,
     handle_id: impl FnOnce(&T) -> AssetHandleId,
 ) -> Result<T, AssetLoadError> {
     publication_states(world)?;
+    let mut admitted = None;
     let (result, request, source, loader, registry) = {
         let mut server = world
             .get_resource_mut::<AssetServer>()
             .ok_or(AssetLoadError::MissingPlugin)?;
+        // For a first synchronous claim, validate imported kinds under the same
+        // permit as the decode. A mismatch must not claim the UUID.
+        if let Some(source) = server.runtime_source()
+            && source.backend().import_kind(reference).is_some()
+            && (typed.is_none() || server.product_handle_id(reference).is_none())
+        {
+            let bytes = super::io_scheduler::charge(source, reference);
+            admitted = server.io.admit(reference, bytes, None)?;
+            if admitted.is_some() {
+                if let Some(expected) = typed
+                    .and_then(|ty| server.runtime.registry.loaders.get(&ty))
+                    .and_then(|loader| loader.0.cooked_kind())
+                {
+                    source
+                        .backend()
+                        .validate_product_kind(reference, expected)?;
+                }
+            } else if typed.is_none() {
+                return Err(AssetLoadError::IoBusy { reference });
+            }
+        }
         let result = request_load(&mut server)?;
         let handle = handle_id(&result);
         let runtime = &mut server.runtime;
@@ -437,7 +498,7 @@ pub(super) fn load_sync<T>(
         (result, request, source, loader, registry)
     };
     let handle = request.handle;
-    let mut request = if refresh {
+    let request = if refresh {
         Request {
             mode: RequestMode::Refresh,
             ..request
@@ -445,10 +506,15 @@ pub(super) fn load_sync<T>(
     } else {
         request
     };
+    let scheduler = world.resource::<AssetServer>().io.clone();
     if !request.current_or_requeue(world) {
+        scheduler.release_reservation(request.order);
         return Err(crate::AssetStateError::StaleCommit { id: handle }.into());
     }
-    if already_settled(world, request, &loader)? {
+    let settled = already_settled(world, request, &loader);
+    if !matches!(settled, Ok(false)) {
+        scheduler.release_reservation(request.order);
+        settled?;
         crate::residency::touch(world, handle);
         return Ok(result);
     }
@@ -456,6 +522,9 @@ pub(super) fn load_sync<T>(
     let completed = take_current(world, handle)
         .map(nara_app::tasks::block_on)
         .filter(|_outcome| {
+            if refresh {
+                return false;
+            }
             #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
             if let Some(project) = &_outcome.project {
                 return project.check_current().is_ok() && !project.is_pending(world);
@@ -468,14 +537,17 @@ pub(super) fn load_sync<T>(
         completed
     } else {
         let admission = super::catch_asset_load(request.reference, || {
-            request.charge = super::io_scheduler::charge(&source, request.reference);
+            if admitted.is_some() {
+                return Ok(admitted);
+            }
+            let charge = super::io_scheduler::charge(&source, request.reference);
             world
                 .resource::<AssetServer>()
                 .io
-                .admit(request.reference, request.charge, None)
+                .admit(request.reference, charge, None)
         });
         match admission {
-            Ok(Some(_permit)) => loader.0.read(request, &source, &registry),
+            Ok(Some(permit)) => loader.0.read(request, &source, &registry, permit),
             Ok(None) => {
                 requeue(world, request);
                 return Err(AssetLoadError::IoBusy {
@@ -485,6 +557,7 @@ pub(super) fn load_sync<T>(
             Err(error) => super::LoadOutcome::failed(error),
         }
     };
+    scheduler.release_reservation(request.order);
     let resident = super::is_runtime_asset_resident(world, handle);
     world
         .resource_mut::<AssetStates>()
@@ -605,6 +678,18 @@ pub(super) fn take_current(world: &mut World, handle: AssetHandleId) -> Option<J
     .then_some(load.task)
 }
 
+pub(super) fn mark_queued_reload(world: &mut World, handle: AssetHandleId) {
+    if world
+        .resource::<AssetStates>()
+        .state(handle)
+        .is_some_and(|s| matches!(s.load_state(), LoadState::Removed))
+    {
+        world
+            .resource_mut::<AssetStates>()
+            .set_loading(handle, false);
+    }
+}
+
 pub(super) fn requeue(world: &mut World, mut request: Request) {
     if !world
         .resource::<AssetStates>()
@@ -612,6 +697,7 @@ pub(super) fn requeue(world: &mut World, mut request: Request) {
     {
         return;
     }
+    mark_queued_reload(world, request.handle);
     let mut server = world.resource_mut::<AssetServer>();
     request.source_generation = server.runtime_source_generation();
     server
@@ -652,10 +738,7 @@ pub(super) fn spawn(
         .version(request.handle)
         .unwrap_or(AssetVersion::ZERO);
     let slot = loader.0.slot_snapshot(world, request.handle);
-    let task = io_pool().spawn(async move {
-        let _permit = permit;
-        loader.0.read(request, &source, &registry)
-    });
+    let task = io_pool().spawn(async move { loader.0.read(request, &source, &registry, permit) });
     let mut pending = world.resource_mut::<PendingLoads>();
     pending.loads.insert(
         request.handle,

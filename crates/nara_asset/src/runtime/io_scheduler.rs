@@ -152,9 +152,19 @@ impl IoScheduler {
         state.epoch = state.epoch.saturating_add(1);
         state.dispatched = 0;
         state.bytes = 0;
-        state.reserved = None;
         drop(state);
         self.notify();
+    }
+    pub(super) fn release_reservation(&self, order: Order) {
+        let mut state = self.lock();
+        if state
+            .reserved
+            .is_some_and(|held| held.sequence == order.sequence)
+        {
+            state.reserved = None;
+            drop(state);
+            self.notify();
+        }
     }
     pub(super) fn order(&self, priority: IoPriority) -> Order {
         let mut state = self.lock();
@@ -239,6 +249,12 @@ impl IoScheduler {
             return Ok(None);
         }
         if let Some(order) = order {
+            if state
+                .reserved
+                .is_some_and(|held| held.sequence == order.sequence)
+            {
+                state.reserved = None;
+            }
             state.waiting.remove(&order.sequence);
             if order.rank(epoch).0.0 > order.priority as u64 {
                 state.stats.aged_promotions += 1;
@@ -253,6 +269,7 @@ impl IoScheduler {
         Ok(Some(Permit {
             #[cfg(feature = "cooked-portable")]
             transfer: None,
+            frame: frame_bound.then_some(epoch),
             io: self.clone(),
             bytes,
         }))
@@ -263,7 +280,41 @@ pub(super) struct Permit {
     #[cfg(feature = "cooked-portable")]
     transfer: Option<u64>,
     io: IoScheduler,
+    frame: Option<u64>,
     bytes: u64,
+}
+impl Permit {
+    pub(super) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    // Never wait for a second slot while holding the root read.
+    pub(super) fn try_reserve_additional(
+        &mut self,
+        reference: AssetProductRef,
+        extra: u64,
+    ) -> Result<(), AssetLoadError> {
+        let mut state = self.io.lock();
+        let limits = state.limits;
+        if extra
+            > limits
+                .max_in_flight_bytes
+                .saturating_sub(state.stats.in_flight_bytes)
+        {
+            state.stats.rejected_requests += 1;
+            return Err(AssetLoadError::IoAdmission {
+                reference,
+                estimated_bytes: self.bytes.saturating_add(extra),
+                limits,
+            });
+        }
+        state.stats.in_flight_bytes += extra;
+        if self.frame == Some(state.epoch) {
+            state.bytes = state.bytes.saturating_add(extra);
+        }
+        self.bytes += extra;
+        Ok(())
+    }
 }
 impl Drop for Permit {
     fn drop(&mut self) {
@@ -413,9 +464,29 @@ mod tests {
         assert!(old.rank(io.epoch()) < newer.rank(io.epoch()));
         assert!(io.admit(key(), 90, Some(old)).unwrap().is_none());
         assert!(io.admit(key(), 20, Some(newer)).unwrap().is_none());
+        struct Competitor(IoScheduler, Order);
+        impl std::task::Wake for Competitor {
+            fn wake(self: Arc<Self>) {
+                // Simulate an executor polling the small request immediately
+                // from notify(), before the typed queue gets its turn.
+                assert!(
+                    self.0
+                        .try_acquire(key(), 20, Some(self.1), false, Some(Waker::noop()))
+                        .unwrap()
+                        .is_none()
+                );
+            }
+        }
         drop(active);
+        let waker = Waker::from(Arc::new(Competitor(io.clone(), newer)));
+        assert!(
+            io.try_acquire(key(), 20, Some(newer), false, Some(&waker))
+                .unwrap()
+                .is_none()
+        );
         io.tick();
         assert!(io.admit(key(), 90, Some(old)).unwrap().is_some());
+        assert!(io.lock().reserved.is_none());
         assert_eq!(io.lock().stats.aged_promotions, 1);
     }
     #[cfg(feature = "cooked-portable")]

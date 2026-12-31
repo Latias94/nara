@@ -778,7 +778,7 @@ fn cook_serializes_concurrent_publications() {
 }
 
 #[test]
-fn failed_first_manifest_rename_leaves_no_desktop_archive() {
+fn invalid_manifest_target_fails_before_staging() {
     let project = tempfile::tempdir().unwrap();
     let state = ProjectWorkspaceLayout::new(project.path()).cook_dir();
     fs::create_dir_all(state.join(ASSET_BUILD_MANIFEST)).unwrap();
@@ -1592,4 +1592,118 @@ fn pack_peak_groups_by_volume_and_saturates_instead_of_wrapping() {
         })
     ));
     SPACE_LIMIT.set(None);
+}
+
+#[cfg(windows)]
+#[test]
+fn denied_manifest_replacement_rolls_back_published_files_and_new_segments() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let layout = ProjectWorkspaceLayout::new(root.path());
+    cook(
+        &two_scene_pack(b"old"),
+        &scene_ids(),
+        &[],
+        root.path(),
+        &mut || false,
+    )
+    .unwrap();
+    let generation = read_generation(&layout.cook_dir());
+    let files = || {
+        fs::read_dir(layout.cook_packs_dir())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<BTreeSet<_>>()
+    };
+    let before = files();
+    // Permit preflight and backup reads but deny replacement of the manifest.
+    let guard = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1 | 2)
+        .open(layout.cook_asset_manifest())
+        .unwrap();
+    let mut saw_new_pack = false;
+    let result = cook(
+        &two_scene_pack(b"new"),
+        &scene_ids(),
+        &[],
+        root.path(),
+        &mut || {
+            saw_new_pack |= files()
+                .difference(&before)
+                .any(|name| Path::new(name).extension().is_some_and(|ext| ext == "npak"));
+            false
+        },
+    );
+    drop(guard);
+    assert!(matches!(result, Err(DeliveryError::Io(_))));
+    assert!(saw_new_pack);
+    assert_eq!(read_generation(&layout.cook_dir()), generation);
+    assert!(!layout.cook_pending().exists());
+    assert_eq!(files(), before);
+}
+
+#[test]
+fn capture_reservation_excludes_both_pso_companions() {
+    let mut pack = two_scene_pack(b"scene");
+    let capture = pack.archive_bytes(Some(key(1)), &[]).unwrap();
+    pack.pso_manifest = Some(vec![1; 128 << 10]);
+    pack.pso_manifest_cooked = Some(vec![2; 1]);
+    assert_eq!(pack.archive_bytes(Some(key(1)), &[]).unwrap(), capture);
+    assert_eq!(
+        pack.standalone_bytes(Some(key(1)), &[]).unwrap(),
+        capture + (192 << 10)
+    );
+}
+
+#[cfg(feature = "web-export")]
+#[test]
+fn host_and_web_preflight_count_static_files_alongside_packs_before_staging() {
+    use crate::delivery::{
+        archive_io::{SPACE_LIMIT, preflight_export},
+        static_files, web,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let staging = tempfile::tempdir_in(root.path()).unwrap();
+    let assets = root.path().join("static");
+    fs::create_dir(&assets).unwrap();
+    for name in ["one.txt", "two.txt", "three.txt"] {
+        fs::write(assets.join(name), b"x").unwrap();
+    }
+    let profile = nara_manifest::ProjectDelivery {
+        web_static_dir: Some("static".into()),
+        extra_files: vec!["static".into()],
+        ..Default::default()
+    };
+    let input = two_scene_pack(b"scene");
+    let page = web::page_bytes(root.path(), staging.path(), &profile, "Title", &mut || {
+        false
+    })
+    .unwrap();
+    let extras = static_files::extra_bytes(
+        root.path(),
+        staging.path(),
+        &profile.extra_files,
+        "game".as_ref(),
+        &mut || false,
+    )
+    .unwrap();
+    assert_eq!((page, extras), (6 * 65536, 4 * 65536));
+    let web = web_bytes(&input, &scene_ids(), &[], &mut || false).unwrap();
+    let host = input.standalone_bytes(Some(key(1)), &[]).unwrap();
+    for (packs, files) in [(host, extras), (web, page)] {
+        SPACE_LIMIT.set(Some(packs.max(files)));
+        let result = preflight_export(staging.path(), packs, files, None);
+        SPACE_LIMIT.set(None);
+        assert!(
+            matches!(result,Err(DeliveryError::InsufficientSpace{path,required_bytes,..}) if path==staging.path() && required_bytes==packs+files)
+        );
+    }
+    SPACE_LIMIT.set(Some(host + extras));
+    let result = preflight_export(staging.path(), host, extras, Some(32));
+    SPACE_LIMIT.set(None);
+    assert!(
+        matches!(result,Err(DeliveryError::InsufficientSpace{required_bytes,..}) if required_bytes==host+extras+65536)
+    );
+    assert_eq!(fs::read_dir(staging.path()).unwrap().count(), 0);
 }

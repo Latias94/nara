@@ -5,7 +5,7 @@ use web_sys::{
 };
 
 use super::*;
-use crate::{IndexedDbSaveBackend, ResilientWebSaveBackend};
+use crate::{IndexedDbSaveBackend, ResilientWebSaveBackend, SaveBackend};
 
 /// Runs the shared recovery scenarios in a Wasm host without browser storage.
 #[wasm_bindgen(
@@ -46,6 +46,7 @@ pub async fn run_save_session_wasm_tests() {
         remote.load_async::<Progress>(&key).await.unwrap().value,
         Some(Progress::new(2, 0))
     );
+    quota_replay_requires_explicit_probe().await;
     startup_deadline_uses_real_time_and_can_be_disabled();
     recover_uncertain_and_aborted_writes().await;
     recover_newer_revision_and_skip_redundant_write().await;
@@ -125,6 +126,7 @@ pub async fn run_managed_save_browser_tests() {
         .await
         .unwrap();
 
+    cancel_retry_during_migration(&config, remote.backend()).await;
     let explicit = SaveManager::<Progress>::open_named_with_store(
         SaveStore::with_backend(remote.backend().clone()),
         config.slot.as_str(),
@@ -228,4 +230,146 @@ async fn wait_ready(slot: &mut ManagedSaveSlot<Progress>, revision: u64) {
         slot.status(),
         slot.last_receipt()
     );
+}
+
+async fn cancel_retry_during_migration(
+    config: &SaveManagerConfig<Progress>,
+    database: &IndexedDbSaveBackend,
+) {
+    use crate::indexed_db::browser_tests::{deny_probe_write, next_slot_write};
+    #[derive(Schema)]
+    #[schema(crate = "nara_reflect", id = "test.ManagedProgress", version = 2)]
+    struct Next {
+        level: u32,
+    }
+    let key = SaveSlotKey::new("migration").unwrap();
+    let store = SaveStore::with_backend(database.clone());
+    store
+        .commit_async(
+            &key,
+            None,
+            database.new_operation_id().unwrap(),
+            &Progress::new(7, 0),
+        )
+        .await
+        .unwrap();
+    let name = format!("nara.save.{}", config.namespace());
+    let restore = deny_probe_write(&name, "QuotaExceededError");
+    let project = config.namespace().parse().unwrap();
+    let backend = ResilientWebSaveBackend::open(project, "game")
+        .await
+        .unwrap();
+    restore.call0(&JsValue::UNDEFINED).unwrap();
+    let config =
+        SaveManagerConfig::<Next>::new(project, key.clone()).with_migration(|old: Progress| {
+            Ok(Next {
+                level: old.level.into(),
+            })
+        });
+    let mut slot = ManagedSaveSlot::with_backend(config, backend).unwrap();
+    for _ in 0..64 {
+        database.load_slot(&key).await.unwrap();
+        slot.poll(Duration::ZERO);
+        if !slot.has_active_task() {
+            break;
+        }
+    }
+    assert!(!slot.has_active_task());
+    let started = next_slot_write(&name);
+    let mut retry = Box::pin(slot.retry_access());
+    assert!(nara_app::tasks::poll_once(&mut retry).await.is_none());
+    JsFuture::from(started).await.unwrap();
+    drop(retry);
+    assert!(slot.has_pending_write() && slot.has_active_task());
+    assert_eq!(close::poll_test_close(&mut slot), SaveCloseOutcome::Pending);
+    for _ in 0..64 {
+        database.load_slot(&key).await.unwrap();
+        if let SaveCloseOutcome::Committed(receipt) = close::poll_test_close(&mut slot) {
+            assert_eq!(receipt.revision.revision, 2);
+            assert_eq!(slot.snapshot().unwrap().level, 7);
+            assert_eq!(
+                database
+                    .inspect_operation(&key, receipt.operation_id)
+                    .await
+                    .unwrap(),
+                Some(receipt)
+            );
+            return;
+        }
+    }
+    panic!("cancelled retry failed to settle");
+}
+
+async fn quota_replay_requires_explicit_probe() {
+    use crate::{LoadedSaveSlot, SaveCapabilities, SaveCommitReceipt, SaveFuture};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[derive(Default, Clone)]
+    struct Counted {
+        inner: MemorySaveBackend,
+        writes: Arc<AtomicUsize>,
+        probes: Arc<AtomicUsize>,
+    }
+    impl SaveBackend for Counted {
+        fn capabilities(&self) -> SaveCapabilities {
+            self.inner.capabilities()
+        }
+        fn load_slot<'a>(
+            &'a self,
+            key: &'a SaveSlotKey,
+        ) -> SaveFuture<'a, Result<Option<LoadedSaveSlot>, SaveError>> {
+            self.inner.load_slot(key)
+        }
+        fn inspect_operation<'a>(
+            &'a self,
+            key: &'a SaveSlotKey,
+            id: SaveOperationId,
+        ) -> SaveFuture<'a, Result<Option<SaveCommitReceipt>, SaveError>> {
+            self.inner.inspect_operation(key, id)
+        }
+        fn commit(
+            &self,
+            request: SaveCommitRequest,
+        ) -> SaveFuture<'_, Result<SaveCommitReceipt, SaveError>> {
+            match self.writes.fetch_add(1, Ordering::Relaxed) {
+                0 => self
+                    .inner
+                    .fail_next_commit(MemorySaveFault::Indeterminate)
+                    .unwrap(),
+                1 => self
+                    .inner
+                    .fail_next_commit(MemorySaveFault::QuotaExceeded)
+                    .unwrap(),
+                _ => (),
+            }
+            self.inner.commit(request)
+        }
+    }
+    impl ManagedBackend for Counted {
+        fn operation_id(&self) -> Result<SaveOperationId, SaveError> {
+            self.inner.operation_id()
+        }
+        fn retry_access(&mut self) -> SaveFuture<'_, Result<(), SaveError>> {
+            self.probes.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async { Ok(()) })
+        }
+    }
+    let backend = Counted::default();
+    let mut slot = ManagedSaveSlot::verified(config(), SaveStore::with_backend(backend.clone()))
+        .await
+        .unwrap();
+    slot.checkpoint(Progress::new(4, 2)).unwrap();
+    for _ in 0..32 {
+        JsFuture::from(Promise::resolve(&JsValue::UNDEFINED))
+            .await
+            .unwrap();
+        slot.poll(RETRY_INTERVAL);
+    }
+    let SaveRequestState::Indeterminate { operation_id, .. } = slot.request_state().clone() else {
+        panic!("lost operation")
+    };
+    assert_eq!(backend.writes.load(Ordering::Relaxed), 2);
+    slot.retry_access().await.unwrap();
+    assert_eq!(backend.probes.load(Ordering::Relaxed), 1);
+    assert_eq!(backend.writes.load(Ordering::Relaxed), 3);
+    assert_eq!(slot.last_receipt().unwrap().operation_id, operation_id);
 }

@@ -32,6 +32,7 @@ use nara_core::vfs::wait_for_lock;
 
 use super::{
     DeliveryError, GAME_ARCHIVE, PSO_MANIFEST, PSO_MANIFEST_COOKED, SegmentedDeliveryReport,
+    archive_io::allocation,
     assets::ArchiveKind,
     assets::Pack,
     check_stop,
@@ -138,9 +139,7 @@ impl<'a> Grouping<'a> {
             .then(|| encode_boot_index(self.entry_scene, &self.groups[0]))
             .transpose()?;
         // Journal, ownership records, manifest header, directory rounding and per-pack headroom.
-        let mut metadata = 65536u64
-            .saturating_add(self.pack.pso_bytes())
-            .saturating_add((self.index.len() as u64).saturating_mul(64));
+        let mut metadata = 65536u64.saturating_add((self.index.len() as u64).saturating_mul(64));
         let mut retained = 0u64;
         let mut peak = 0u64;
         for (position, members) in self.groups.iter().enumerate() {
@@ -167,14 +166,15 @@ impl<'a> Grouping<'a> {
                 }
             }
             // Even a duplicate must fit temporarily before publish discovers AlreadyExists.
+            let bytes = allocation(bytes);
             peak = peak.max(retained.saturating_add(bytes));
             if !duplicate {
                 retained = retained.saturating_add(bytes);
             }
         }
         Ok(PackPeak {
-            metadata,
-            segments: peak.saturating_add((self.groups.len() as u64).saturating_mul(4096)),
+            metadata: allocation(metadata).saturating_add(self.pack.pso_bytes()),
+            segments: peak,
         })
     }
 
@@ -313,6 +313,19 @@ fn stage_pso<'a>(
 }
 
 #[cfg(feature = "web-export")]
+pub(super) fn web_bytes(
+    pack: &Pack,
+    scenes: &[AssetId],
+    boot_assets: &[AssetId],
+    stop: &mut dyn FnMut() -> bool,
+) -> Result<u64, DeliveryError> {
+    let peak = Grouping::boot(pack, scenes, boot_assets)
+        .complete(scenes)
+        .peak_bytes(None, false, stop)?;
+    Ok(peak.metadata.saturating_add(peak.segments))
+}
+
+#[cfg(feature = "web-export")]
 pub(super) fn export_web(
     pack: &Pack,
     scenes: &[AssetId],
@@ -384,12 +397,11 @@ pub(super) fn cook(
     let grouping = Grouping::boot(pack, scenes, boot_assets).complete(scenes);
     let boot = boot_products(pack, boot_assets);
     let mut fixed = pack
-        .standalone_bytes(entry_scene(scenes), &boot)?
-        .saturating_sub(pack.pso_bytes())
-        .saturating_add(receipt.estimated_bytes()?);
+        .archive_bytes(entry_scene(scenes), &boot)?
+        .saturating_add(allocation(receipt.estimated_bytes()?));
     for (name, _) in ROLLBACK_FILES {
         if let Some(file) = optional(state.open_file(name))? {
-            fixed = fixed.saturating_add(file.metadata()?.len());
+            fixed = fixed.saturating_add(allocation(file.metadata()?.len()));
         }
     }
     // An existing packs directory may be a separate filesystem mount.

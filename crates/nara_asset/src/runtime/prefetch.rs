@@ -21,6 +21,7 @@ pub struct AssetPrefetches {
     generation: u64,
     cancel: Option<SegmentCancellation>,
     jobs: Mutex<BTreeMap<AssetProductRef, Job>>,
+    failures: BTreeMap<AssetProductRef, AssetLoadError>,
     pins: BTreeMap<AssetProductRef, AssetLease>,
 }
 
@@ -62,6 +63,25 @@ impl AssetPrefetches {
         let server = world.resource::<AssetServer>();
         self.reset_if_remounted(server);
         let jobs = self.jobs.get_mut().unwrap_or_else(PoisonError::into_inner);
+        // A consumer may stop asking about a dependency as soon as it warms.
+        // Reap the entire group before competing for its released capacity.
+        jobs.retain(|&other, job| {
+            if other == reference {
+                return true;
+            }
+            match job.poll(server, other) {
+                Ok(false) => true,
+                Ok(true) => false,
+                Err(error) => {
+                    self.pins.remove(&other);
+                    self.failures.insert(other, error);
+                    false
+                }
+            }
+        });
+        if let Some(error) = self.failures.remove(&reference) {
+            return Err(error);
+        }
         let job = jobs.entry(reference).or_insert_with(|| {
             self.pins
                 .entry(reference)
@@ -79,16 +99,7 @@ impl AssetPrefetches {
             }
         });
         server.io.promote(job.order, priority);
-        let result = super::catch_asset_load(reference, || {
-            match job
-                .future
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-            {
-                Poll::Ready(result) => result.map(|()| true),
-                Poll::Pending => Ok(false),
-            }
-        });
+        let result = job.poll(server, reference);
         if !matches!(result, Ok(false)) {
             jobs.remove(&reference);
         }
@@ -96,5 +107,30 @@ impl AssetPrefetches {
             self.pins.remove(&reference);
         }
         result
+    }
+}
+
+impl Job {
+    fn poll(
+        &mut self,
+        server: &AssetServer,
+        reference: AssetProductRef,
+    ) -> Result<bool, AssetLoadError> {
+        super::catch_asset_load(reference, || {
+            if server
+                .runtime_source()
+                .is_some_and(|source| source.is_resident(reference, None))
+            {
+                return Ok(true);
+            }
+            match self
+                .future
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+            {
+                Poll::Ready(result) => result.map(|()| true),
+                Poll::Pending => Ok(false),
+            }
+        })
     }
 }

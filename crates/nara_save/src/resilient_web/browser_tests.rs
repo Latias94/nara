@@ -33,11 +33,24 @@ export function denyProbeWrite(name, error) {
     return () => { IDBObjectStore.prototype.put = write; };
 }
 
-export function denySlotWrite(name) {
+export function nextSlotWrite(name) {
+    return new Promise(resolve => {
+        const write = IDBObjectStore.prototype.put;
+        IDBObjectStore.prototype.put = function(value, key) {
+            const request = write.apply(this, arguments);
+            if (this.transaction.db.name === name && key !== "@probe" && key !== "@incarnation") {
+                IDBObjectStore.prototype.put = write;
+                resolve();
+            }
+            return request;
+        };
+    });
+}
+export function denySlotWrite(name, error) {
     const write = IDBObjectStore.prototype.put;
     IDBObjectStore.prototype.put = function (value, key) {
         if (this.transaction.db.name === name && key !== "@probe") {
-            throw new DOMException("Injected live write failure", "QuotaExceededError");
+            throw new DOMException("Injected live write failure", error);
         }
         return write.apply(this, arguments);
     };
@@ -68,9 +81,11 @@ export function deleteTestDatabase(name) {
 )]
 extern "C" {
     #[wasm_bindgen(js_name = denyProbeWrite)]
-    fn deny_probe_write(database: &str, exception: &str) -> Function;
+    pub(crate) fn deny_probe_write(database: &str, exception: &str) -> Function;
     #[wasm_bindgen(js_name = denySlotWrite)]
-    fn deny_slot_write(database: &str) -> Function;
+    fn deny_slot_write(database: &str, error: &str) -> Function;
+    #[wasm_bindgen(js_name = nextSlotWrite)]
+    pub(crate) fn next_slot_write(database: &str) -> Promise;
     #[wasm_bindgen(js_name = reportBlockedOpen)]
     fn report_blocked_open(database: &str) -> Function;
     #[wasm_bindgen(js_name = deleteTestDatabase)]
@@ -95,7 +110,7 @@ pub async fn run_indexed_db_browser_tests() {
         .unwrap();
     let indexed_db = IndexedDbSaveBackend::new(project, ROLE).unwrap();
     let key = SaveSlotKey::new("progress").unwrap();
-    let backend = ResilientWebSaveBackend::open(project, ROLE).await.unwrap();
+    let mut backend = ResilientWebSaveBackend::open(project, ROLE).await.unwrap();
     let mut receipt = backend
         .commit(
             SaveCommitRequest::put(
@@ -226,11 +241,24 @@ pub async fn run_indexed_db_browser_tests() {
                         slot.delete(),
                         Err(SaveError::QuotaExceeded { .. })
                     ));
+                    let rejected = slot.request_state().clone();
+                    assert!(matches!(
+                        rejected,
+                        crate::manager::SaveRequestState::Rejected(_)
+                    ));
                     slot.retry_access().await.unwrap();
+                    assert_eq!(slot.request_state(), &rejected);
                     assert_eq!(slot.status(), &crate::prelude::SaveSlotStatus::Ready);
                     assert_eq!(slot.storage_identity(), identity);
                     // The second slot must observe the first slot's new revision on retry.
-                    assert_ne!(slot.snapshot().unwrap().checkpoint, checkpoint);
+                    assert_eq!(
+                        slot.snapshot().unwrap().checkpoint,
+                        if checkpoint == CHECKPOINT {
+                            CHECKPOINT + 1
+                        } else {
+                            CHECKPOINT
+                        }
+                    );
                     slot.checkpoint(Progress { checkpoint }).unwrap();
                     settle_write(slot, &indexed_db, &key).await;
                     let committed = slot.last_receipt().unwrap();
@@ -241,7 +269,33 @@ pub async fn run_indexed_db_browser_tests() {
             }
         }
     }
-    // A live transaction quota failure leaves the same backend writable for a fresh operation.
+    // Live failures and re-probes retain their exact classification.
+    for initial in ["ReadOnlyError", "QuotaExceededError"] {
+        let mut managed = crate::SaveManager::<Progress>::open_named_with_store(
+            crate::SaveStore::with_backend(backend.clone()),
+            key.as_str(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        let slot = managed.get_mut(key.as_str()).unwrap();
+        let restore = deny_slot_write(&indexed_db.database, initial);
+        slot.delete().unwrap();
+        settle_write(slot, &indexed_db, &key).await;
+        restore.call0(&JsValue::UNDEFINED).unwrap();
+        let restore = deny_probe_write(&indexed_db.database, "ReadOnlyError");
+        assert!(matches!(
+            slot.retry_access().await,
+            Err(SaveError::PermissionDenied)
+        ));
+        restore.call0(&JsValue::UNDEFINED).unwrap();
+        assert!(matches!(
+            slot.retry_access().await,
+            Err(SaveError::PermissionDenied)
+        ));
+        assert!(matches!(slot.delete(), Err(SaveError::PermissionDenied)));
+    }
+    // After a failed live write, only an actual write probe can restore access.
     let mut live = crate::SaveManager::<Progress>::open_named_with_store(
         crate::SaveStore::with_backend(backend.clone()),
         key.as_str(),
@@ -251,7 +305,7 @@ pub async fn run_indexed_db_browser_tests() {
     .unwrap();
     let slot = live.get_mut(key.as_str()).unwrap();
     let identity = slot.storage_identity();
-    let restore = deny_slot_write(&indexed_db.database);
+    let restore = deny_slot_write(&indexed_db.database, "QuotaExceededError");
     let failed = backend
         .commit(SaveCommitRequest::new(
             key.clone(),
@@ -271,6 +325,21 @@ pub async fn run_indexed_db_browser_tests() {
     assert!(slot.drain_events().any(|event| matches!(event,
         crate::SaveLifecycleEvent::Failed(_, failure) if failure.quota_exceeded)));
     assert_progress(&backend.load_slot(&key).await.unwrap().unwrap(), receipt);
+    let restore = deny_probe_write(&indexed_db.database, "QuotaExceededError");
+    assert!(matches!(
+        slot.retry_access().await,
+        Err(SaveError::QuotaExceeded { .. })
+    ));
+    assert!(matches!(
+        slot.status(),
+        crate::manager::SaveSlotStatus::ReadOnly(_)
+    ));
+    restore.call0(&JsValue::UNDEFINED).unwrap();
+    slot.retry_access().await.unwrap();
+    assert!(matches!(
+        slot.request_state(),
+        crate::manager::SaveRequestState::Rejected(_)
+    ));
     for checkpoint in [CHECKPOINT + 1, CHECKPOINT] {
         slot.checkpoint(Progress { checkpoint }).unwrap();
         settle_write(slot, &indexed_db, &key).await;
@@ -302,6 +371,17 @@ pub async fn run_indexed_db_browser_tests() {
     )
     .await
     .unwrap();
+    assert!(matches!(
+        backend.write_unavailable_reason(),
+        Some(SaveError::QuotaExceeded { .. })
+    ));
+    let mut quota = crate::SaveManager::<Progress>::open_named_with_store(
+        crate::SaveStore::with_backend(backend.clone()),
+        key.as_str(),
+        Default::default(),
+    )
+    .await
+    .unwrap();
     let next_version = DB_VERSION + 1;
     let blocking_connection = open_database(name, DB_VERSION, &location).await.unwrap();
     assert!(matches!(
@@ -310,6 +390,25 @@ pub async fn run_indexed_db_browser_tests() {
     ));
     drop(blocking_connection);
     drop(wait_for_pending_open(name, next_version).await);
+    let limited = quota.get_mut(key.as_str()).unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            backend.retry_access().await,
+            Err(SaveError::UnsupportedDatabaseVersion)
+        ));
+        assert!(matches!(
+            backend.write_unavailable_reason(),
+            Some(SaveError::UnsupportedDatabaseVersion)
+        ));
+        assert!(matches!(
+            limited.retry_access().await,
+            Err(SaveError::UnsupportedDatabaseVersion)
+        ));
+        assert!(matches!(
+            limited.delete(),
+            Err(SaveError::UnsupportedDatabaseVersion)
+        ));
+    }
 
     let mut app = App::new();
     assert!(matches!(
