@@ -35,7 +35,7 @@ pub struct RootMotion3d {
     root: Option<EntityUuid>,
     mode: RootMotionMode,
     delta: RootMotionDelta,
-    pending_fixed: Option<RootMotionDelta>,
+    pub(super) pending_fixed: Option<RootMotionDelta>,
 }
 
 impl RootMotion3d {

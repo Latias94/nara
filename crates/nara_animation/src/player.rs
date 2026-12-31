@@ -397,9 +397,29 @@ impl Plugin for AnimationPlugin {
     }
 }
 
-#[derive(Component)]
+#[derive(Component, Clone, PartialEq)]
 struct AnimationRequest {
     applied_clip: Option<Handle<PropertyAnimationClip>>,
+}
+
+impl AnimationRequest {
+    fn apply(
+        &mut self,
+        mut player: nara_ecs::Mut<'_, AnimationPlayer>,
+        handle: Handle<PropertyAnimationClip>,
+        revision: AssetSlotRevision,
+    ) {
+        if self.applied_clip != Some(handle) {
+            player.apply_source(handle);
+        }
+        if player.following_source
+            && player.clip() == handle
+            && player.asset_revision != Some(revision)
+        {
+            player.observe_revision(revision);
+        }
+        self.applied_clip = Some(handle);
+    }
 }
 
 type AuthoredPlayers<'w, 's> = Query<
@@ -468,24 +488,16 @@ fn hydrate_players(
         };
         if let Some(handle) = handle.filter(|&handle| assets.get(handle).is_some()) {
             let revision = assets.slot_revision(handle);
-            if let Some(mut player) = player {
-                if request.applied_clip != Some(handle) {
-                    player.apply_source(handle);
-                }
-                if player.following_source
-                    && player.clip() == handle
-                    && player.asset_revision.as_ref() != Some(&revision)
-                {
-                    player.observe_revision(revision);
-                }
+            if let Some(player) = player {
+                request.apply(player, handle, revision);
             } else {
                 let mut player = AnimationPlayer::new(handle);
                 player.generated_by_source = true;
                 player.apply_source(handle);
                 player.observe_revision(revision);
+                request.applied_clip = Some(handle);
                 commands.entity(entity).try_insert_if_new(player);
             }
-            request.applied_clip = Some(handle);
         }
         if let Some(next) = next {
             commands.entity(entity).try_insert(next);

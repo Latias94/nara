@@ -537,3 +537,75 @@ fn afterpose_caches_evict_disabled_same_frame_reinserts_and_invalid_hit_chains()
             .contains_key(&hit_owner)
     );
 }
+
+#[test]
+fn hit_reaction_uses_socket_ancestors_without_rebuilding_ik_topology() {
+    use crate::BoneSocketTarget;
+    let mut app = App::new();
+    app.add_plugins((SpatialPlugin, PosePostProcessPlugin))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let bone = world.spawn(Transform::IDENTITY).id();
+    let socket = world
+        .spawn(BoneSocket::new(BoneSocketTarget::Entity(bone.into())))
+        .id();
+    let child = world.spawn((Transform::IDENTITY, ChildOf(socket))).id();
+    let owner = world.spawn(HitReaction3d::new([child])).id();
+    app.update_with_delta(Duration::from_millis(16)).unwrap();
+    let state = app.world().resource::<PoseState>();
+    assert!(state.early_sockets.contains(&socket));
+    let builds = state.topology_builds;
+    let world = app.world_mut().unwrap();
+    world
+        .get_mut::<HitReaction3d>(owner)
+        .unwrap()
+        .apply_impulse(child, Vec3::X * 8.);
+    let written = world
+        .entity(owner)
+        .get_ref::<HitReaction3d>()
+        .unwrap()
+        .last_changed();
+    app.update_with_delta(Duration::from_millis(16)).unwrap();
+    let state = app.world().resource::<PoseState>();
+    assert!(state.secondary_motion_changed);
+    assert_eq!(state.topology_builds, builds);
+    assert_eq!(
+        app.world()
+            .entity(owner)
+            .get_ref::<HitReaction3d>()
+            .unwrap()
+            .last_changed(),
+        written
+    );
+}
+
+#[test]
+fn restore_generation_releases_only_the_socket_writes_it_still_owns() {
+    use crate::BoneSocketTarget;
+    use nara_scene::spatial::{SpatialAffineOverride, Visibility};
+    let mut app = App::new();
+    app.add_plugins((SpatialPlugin, PosePostProcessPlugin))
+        .unwrap();
+    let world = app.world_mut().unwrap();
+    let joint = world.spawn(Transform::IDENTITY).id();
+    let missing = world.spawn_empty().id();
+    let [visible, kept, hidden, external] = [joint, joint, missing, missing].map(|e| {
+        world
+            .spawn(BoneSocket::new(BoneSocketTarget::Entity(e.into())))
+            .id()
+    });
+    app.update_with_delta(Duration::from_millis(16)).unwrap();
+    let world = app.world_mut().unwrap();
+    let exact = *world.get::<SpatialAffineOverride>(kept).unwrap();
+    world.entity_mut(kept).insert(exact);
+    world.entity_mut(external).insert(Visibility::Hidden);
+    assert_eq!(world.get::<Visibility>(hidden), Some(&Visibility::Hidden));
+    assert!(world.get::<SpatialAffineOverride>(visible).is_some());
+    world.resource_scope(|world, mut state: nara_ecs::Mut<PoseState>| {
+        assert!(state.sync_restore_generation(world, 1));
+    });
+    assert_ne!(world.get::<Visibility>(hidden), Some(&Visibility::Hidden));
+    assert_eq!(world.get::<Visibility>(external), Some(&Visibility::Hidden));
+    assert!(world.get::<SpatialAffineOverride>(visible).is_none());
+    assert_eq!(world.get::<SpatialAffineOverride>(kept), Some(&exact));
+}

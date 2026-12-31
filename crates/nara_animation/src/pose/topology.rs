@@ -13,7 +13,7 @@ use nara_scene::{
 };
 
 use crate::{
-    BoneSocket, FabrikIk3d, HitReaction3d, LookAtIk3d, MeshSkin3d, ModelInstance3d, MotionWarp3d,
+    BoneSocket, FabrikIk3d, LookAtIk3d, MeshSkin3d, ModelInstance3d, MotionWarp3d,
     NodeConstraint3d, TwoBoneIk3d,
 };
 
@@ -32,7 +32,6 @@ pub(super) fn observe(world: &mut World) {
         world.register_component::<FabrikIk3d>(),
         world.register_component::<NodeConstraint3d>(),
         world.register_component::<MotionWarp3d>(),
-        world.register_component::<HitReaction3d>(),
         world.register_component::<MeshSkin3d>(),
         world.register_component::<ModelInstance3d>(),
         world.register_component::<EntityIdentity>(),
@@ -66,7 +65,6 @@ type ChangedInputs = (
         Changed<FabrikIk3d>,
         Changed<NodeConstraint3d>,
         Changed<MotionWarp3d>,
-        Changed<HitReaction3d>,
         Changed<MeshSkin3d>,
         Changed<ModelInstance3d>,
         Changed<EntityIdentity>,

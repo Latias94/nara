@@ -259,3 +259,25 @@ fn animation_order(
         entity,
     )
 }
+
+/// Drain the reader even after a gap. A true result invalidates the entire cache.
+#[cfg(feature = "runtime")]
+fn drain_removed<C: nara_ecs::Component>(
+    world: &nara_ecs::World,
+    reader: &mut nara_ecs::bevy_ecs::lifecycle::RemovedComponentReader<C>,
+    mut remove: impl FnMut(nara_ecs::Entity),
+) -> bool {
+    let Some(events) = world
+        .component_id::<C>()
+        .and_then(|id| world.removed_components().get(id))
+    else {
+        return false;
+    };
+    let missed = reader.missed_messages(events) != 0;
+    for event in reader.read(events).cloned() {
+        if !missed {
+            remove(event.into());
+        }
+    }
+    missed
+}

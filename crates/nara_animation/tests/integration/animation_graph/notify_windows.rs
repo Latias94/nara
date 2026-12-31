@@ -150,3 +150,69 @@ fn linear_fade_visibility_is_independent_of_tick_subdivision() {
         assert_eq!(run(&[50, 50], incoming), expected);
     }
 }
+
+#[test]
+fn nested_fades_cross_the_notify_threshold_inside_the_window() {
+    for ticks in [&[100][..], &[50, 50]] {
+        let mut app = app();
+        let w = app.world_mut().unwrap();
+        let a = add_asset(w, clip(100, Once, [], &[])).unwrap();
+        let b = add_asset(w, clip(100, Once, [], &[])).unwrap();
+        let fade = |target| {
+            machine(
+                [("a", ClipNode::new(a).into()), ("b", target)],
+                vec![StateTransition {
+                    crossfade: ms(100),
+                    ..transition(0, 1)
+                }],
+            )
+        };
+        let root = fade(fade(ClipNode::new(b).into()));
+        let mut p = AnimationGraphPlayer::new(graph(w, root, []));
+        p.set_marker_threshold(0.25).unwrap();
+        p.set_notify_windows(b, vec![AnimNotifyStateWindow::new("hit", ms(0), ms(80))])
+            .unwrap();
+        w.spawn(p);
+        let events = ticks
+            .iter()
+            .enumerate()
+            .flat_map(|(i, &dt)| phases(&step(&mut app, i as u64 + 1, ms(dt))))
+            .collect::<Vec<_>>();
+        assert_eq!(events, [(Begin, ms(50)), (End, ms(80))]);
+    }
+}
+
+#[test]
+fn opposite_fades_expose_an_interior_interval_with_both_endpoints_hidden() {
+    for ticks in [&[100][..], &[50, 50], &[25, 50, 25]] {
+        let mut app = app();
+        let w = app.world_mut().unwrap();
+        let a = add_asset(w, clip(100, Once, [], &[])).unwrap();
+        let b = add_asset(w, clip(100, Once, [], &[])).unwrap();
+        let fade = |from, to| {
+            machine(
+                [("a", from), ("b", to)],
+                vec![StateTransition {
+                    crossfade: ms(100),
+                    ..transition(0, 1)
+                }],
+            )
+        };
+        let root = fade(
+            ClipNode::new(a).into(),
+            fade(ClipNode::new(b).into(), ClipNode::new(a).into()),
+        );
+        let mut p = AnimationGraphPlayer::new(graph(w, root, []));
+        p.set_marker_threshold(0.1875).unwrap();
+        p.set_notify_windows(b, vec![AnimNotifyStateWindow::new("hit", ms(0), ms(90))])
+            .unwrap();
+        w.spawn(p);
+        let events = ticks
+            .iter()
+            .enumerate()
+            .flat_map(|(i, &dt)| phases(&step(&mut app, i as u64 + 1, ms(dt))))
+            .filter(|(phase, _)| matches!(phase, Begin | End))
+            .collect::<Vec<_>>();
+        assert_eq!(events, [(Begin, ms(25)), (End, ms(75))]);
+    }
+}

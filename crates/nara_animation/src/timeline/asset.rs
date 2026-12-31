@@ -194,6 +194,8 @@ pub struct TimelineAsset {
     tracks: Arc<[TimelineTrack]>,
     asset_dependencies: Arc<[AssetProductRef]>,
     #[cfg(feature = "runtime")]
+    pub(super) targets: Arc<[TimelineTarget]>,
+    #[cfg(feature = "runtime")]
     pub(super) properties: Arc<[PropertyBinding]>,
     #[cfg(feature = "runtime")]
     pub(super) events: Arc<super::runtime::EventIndex>,
@@ -275,6 +277,7 @@ impl TimelineAsset {
                         false,
                     )?;
                     for marker in markers {
+                        marker.time_secs += 0.;
                         validate_name(&marker.name)?;
                         if let Some(payload) = &marker.payload {
                             check_limit("payload bytes", payload.len(), MAX_TEXT_BYTES)?;
@@ -289,6 +292,7 @@ impl TimelineAsset {
                         false,
                     )?;
                     for marker in markers {
+                        marker.time_secs += 0.;
                         validate_name(&marker.bus)?;
                         validate_target(&marker.target)?;
                         if !nonnegative(marker.volume)
@@ -330,6 +334,7 @@ impl TimelineAsset {
                         false,
                     )?;
                     for marker in markers {
+                        marker.time_secs += 0.;
                         validate_target(&marker.camera)?;
                         if !nonnegative(marker.blend_secs) {
                             return Err(TimelineError::InvalidTrack(
@@ -343,10 +348,32 @@ impl TimelineAsset {
         }
         #[cfg(feature = "runtime")]
         let events = Arc::new(super::runtime::EventIndex::new(&tracks));
+        #[cfg(feature = "runtime")]
+        let targets = {
+            let mut keys = BTreeSet::new();
+            for track in &tracks {
+                match track {
+                    TimelineTrack::Property { target, .. }
+                    | TimelineTrack::Activation { target, .. } => {
+                        keys.insert(target);
+                    }
+                    TimelineTrack::AudioCue { markers } => {
+                        keys.extend(markers.iter().map(|m| &m.target))
+                    }
+                    TimelineTrack::CameraCut { markers } => {
+                        keys.extend(markers.iter().map(|m| &m.camera))
+                    }
+                    TimelineTrack::Signal { .. } => {}
+                }
+            }
+            keys.into_iter().cloned().collect()
+        };
         Ok(Self {
             duration,
             tracks: tracks.into(),
             asset_dependencies: dependencies.into_iter().collect(),
+            #[cfg(feature = "runtime")]
+            targets,
             #[cfg(feature = "runtime")]
             properties: properties.into(),
             #[cfg(feature = "runtime")]

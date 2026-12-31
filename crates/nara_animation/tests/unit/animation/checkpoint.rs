@@ -40,3 +40,26 @@ fn sixteen_players_share_one_encoding_with_identical_digest_bytes() {
     assert_eq!(CLIP_ENCODINGS.get(), 17);
     assert_eq!(cached.finish(), uncached);
 }
+
+#[test]
+fn rotation_conflicts_use_world_independent_ordinals() {
+    let encode = |padding, ordinal| {
+        let mut world = World::new();
+        for _ in 0..padding {
+            world.spawn_empty();
+        }
+        let entity = world.spawn_empty().id();
+        let order = |id| (id == entity).then_some(ordinal);
+        let mut bytes = FixedBytes::new(&order);
+        encode_property_error(
+            &mut bytes,
+            &crate::PropertyAnimationError::CompetingRotationTracks { entity },
+        );
+        (entity, bytes.finish())
+    };
+    let (a, first) = encode(0, 42);
+    let (b, second) = encode(5, 42);
+    assert_ne!(a, b);
+    assert_eq!(first, second);
+    assert_ne!(first, encode(0, 43).1);
+}

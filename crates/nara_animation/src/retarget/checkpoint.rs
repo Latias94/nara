@@ -227,6 +227,23 @@ fn encode_map(out: &mut FixedBytes<'_>, map: &AnimationRetargetMap) {
         RetargetRootMotion::HumanoidHips | RetargetRootMotion::Disabled => true,
     };
     if rules_finite && heights_finite {
+        let mut map = map.clone();
+        for rule in &mut map.rules {
+            if let Some(twist) = &mut rule.twist {
+                twist.axis += nara_core::Vec3::ZERO;
+                twist.weight += 0.;
+            }
+        }
+        if let RetargetRootMotion::Joint {
+            source_hip_height,
+            target_hip_height,
+            ..
+        } = &mut map.root_motion
+        {
+            for height in source_hip_height.iter_mut().chain(target_hip_height) {
+                *height += 0.;
+            }
+        }
         out.encoded_bytes(map.encode_postcard());
     } else {
         out.fail(FixedDigestError::NonFinite);

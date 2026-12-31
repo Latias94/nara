@@ -82,11 +82,11 @@ impl MaterialAnimationSource {
     pub(crate) fn retain_fields(
         self,
         world: &mut World,
-        fields: &std::collections::BTreeSet<(Entity, String)>,
+        fields: &std::collections::BTreeMap<Entity, std::collections::BTreeSet<String>>,
     ) {
         if let Some(scope) = world.get_resource::<MaterialAnimationScope>() {
             (scope.release)(world, self, &|entity, key| {
-                !fields.contains(&(entity, key.to_owned()))
+                !fields.get(&entity).is_some_and(|keys| keys.contains(key))
             });
         }
     }

@@ -679,3 +679,49 @@ fn ping_pong_crosses_consecutive_instant_steps_in_both_directions() {
         assert!(app.world().get::<TweenSequence>(e).unwrap().is_finished());
     }
 }
+
+#[test]
+fn restoring_fixed_runs_cancels_displaced_frame_runs_once() {
+    let mut app = test_app();
+    let dt = Duration::from_millis(100);
+    let world = app.world_mut().unwrap();
+    let two = Tween2d::new(dt * 10, Easing::Linear).with_clock(SimClock::Fixed);
+    let three = Tween3d::new(dt * 10, Easing::Linear).with_clock(SimClock::Fixed);
+    let seq = TweenSequence::new()
+        .with_clock(SimClock::Fixed)
+        .then_2d(two.clone());
+    let a = world.spawn(two.clone()).id();
+    let b = world.spawn(three.clone()).id();
+    let c = world.spawn(seq.clone()).id();
+    let saved = app.capture_fixed_timeline().unwrap();
+    let world = app.world_mut().unwrap();
+    world.entity_mut(a).insert(two.with_clock(SimClock::Real));
+    world.entity_mut(b).insert(three.with_clock(SimClock::Real));
+    world.entity_mut(c).insert(seq.with_clock(SimClock::Real));
+    app.update_with_delta(dt).unwrap();
+    let world = app.world();
+    let ids = [
+        (a, world.get::<Tween2d>(a).unwrap().id().unwrap()),
+        (b, world.get::<Tween3d>(b).unwrap().id().unwrap()),
+        (c, world.get::<TweenSequence>(c).unwrap().id().unwrap()),
+    ];
+    let mut cursor = world
+        .resource::<Messages<TweenEvent>>()
+        .get_cursor_current();
+    app.restore_fixed_timeline(&saved).unwrap();
+    app.update_with_delta(dt).unwrap();
+    let events = cursor
+        .read(app.world().resource())
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(events.len(), 3);
+    for (entity, id) in ids {
+        assert!(events.contains(&TweenEvent::Cancelled {
+            entity,
+            id,
+            clock: SimClock::Real
+        }));
+    }
+    app.update_with_delta(dt).unwrap();
+    assert_eq!(cursor.read(app.world().resource()).count(), 0);
+}

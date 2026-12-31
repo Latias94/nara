@@ -162,6 +162,9 @@ impl Evaluation<'_, '_> {
             ] {
                 locals.clear();
                 scalars.clear();
+                if reference && self.additive_depth == 0 {
+                    continue;
+                }
                 scalars.resize(clip.scalar_count(), 0.);
                 if reference && additive {
                     locals.resize(output.rest_locals.len(), afterpose::Transform::IDENTITY);

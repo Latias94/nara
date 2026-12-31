@@ -522,3 +522,65 @@ fn once_finished_player_replaced_before_next_tick_captures_and_restores() {
     assert_eq!(source.canonical(), candidate.canonical());
     assert_eq!(source.bytes(), candidate.bytes());
 }
+
+#[test]
+fn rotation_conflict_has_portable_bytes_across_entity_allocators() {
+    use nara_animation::KeyframeValue;
+    use nara_scene::spatial::Transform;
+    let run = |padding| {
+        let track = |path: &str, value| TimelineTrack::Property {
+            target: TimelineTarget::SelfEntity,
+            component_type: "nara.Transform".into(),
+            field_path: path.into(),
+            keyframes: vec![TimelineKeyframe {
+                time_secs: 0.,
+                value,
+                interpolation: TimelineInterpolation::Step,
+            }],
+        };
+        let timeline = TimelineAsset::new(
+            1.,
+            vec![
+                track("rotation_z", KeyframeValue::F32(0.2)),
+                track("rotation", KeyframeValue::Quat(nara_core::Quat::IDENTITY)),
+            ],
+        )
+        .unwrap();
+        let handle = allocate_anonymous_handle().unwrap();
+        let mut app = App::new();
+        app.add_plugin(StrictTimelinePlugin::new([(handle, timeline)]))
+            .unwrap();
+        let world = app.world_mut().unwrap();
+        for _ in 0..padding {
+            world.spawn_empty();
+        }
+        let owner = world
+            .spawn((
+                EntityIdentity(uuid(1)),
+                Transform::IDENTITY,
+                TimelinePlayer::new_fixed(handle, 1),
+            ))
+            .id();
+        app.step_fixed_simulation(FixedTime::DEFAULT_TIMESTEP)
+            .unwrap();
+        let w = app.world();
+        let error = w.get::<TimelinePlayer>(owner).unwrap().error();
+        assert!(
+            matches!(error, Some(TimelinePlaybackError::PropertyWrite(message)) if message == "competing rotation representation families"),
+            "{error:?}"
+        );
+        let bytes = TimelinePortableSnapshot::capture_world(w, key, |_, _| Ok(asset(1)))
+            .unwrap()
+            .encode()
+            .unwrap();
+        let order = |e| (e == owner).then_some(1);
+        let mut digest = FixedBytes::new(&order);
+        app.encode_fixed_checkpoints(&[owner], &mut digest);
+        (owner, bytes, digest.try_finish().unwrap())
+    };
+    let (a, first, first_digest) = run(0);
+    let (b, second, second_digest) = run(5);
+    assert_ne!(a, b);
+    assert_eq!(first, second);
+    assert_eq!(first_digest, second_digest);
+}

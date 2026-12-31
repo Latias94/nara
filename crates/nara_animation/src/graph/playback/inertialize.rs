@@ -40,6 +40,7 @@ struct Spring<T> {
     state: InertializerState,
     has_skipped: bool,
     unfastforwarded_dt: f32,
+    last_input: Vec<afterpose::Transform>,
     last_output: Vec<afterpose::Transform>,
 }
 
@@ -52,6 +53,7 @@ impl<T> Spring<T> {
     ) -> Self {
         Self {
             entities,
+            last_input: last_output.clone(),
             last_output,
             state: InertializerState::new(skeleton, TransitionMode::Spring),
             config: InertializerConfig {
@@ -82,6 +84,8 @@ impl<T> Spring<T> {
         let elapsed = std::mem::take(&mut self.unfastforwarded_dt);
         let step = if let Some(halflife) = cut {
             if self.has_skipped {
+                // Reuse the output buffer to decay the offset against the raw destination.
+                self.last_output.copy_from_slice(&self.last_input);
                 self.state
                     .update_locals(&self.config, &mut self.last_output, None, elapsed);
             }
@@ -93,6 +97,7 @@ impl<T> Spring<T> {
             (dt + elapsed).min(f32::MAX)
         };
         self.has_skipped = false;
+        self.last_input.copy_from_slice(locals);
         self.state.update_locals(&self.config, locals, None, step);
         self.last_output.copy_from_slice(locals);
         was_active || cut.is_some() || self.state.is_active()
@@ -349,4 +354,26 @@ impl GraphInertializer {
     pub(super) fn presented_locals(&self) -> Option<&[afterpose::Transform]> {
         self.skeletal.as_ref().map(|s| s.last_output.as_slice())
     }
+}
+
+#[test]
+fn cut_after_skip_uses_the_unfiltered_destination() {
+    let skeleton = flat_skeleton(1).unwrap();
+    let mut dst = [afterpose::Transform::IDENTITY];
+    let mut spring = Spring::new((), dst.to_vec(), &skeleton, None);
+    spring.advance(&mut dst, 0.01, None);
+    dst[0].translation.x = 10.;
+    spring.advance(&mut dst, 0.01, Some(0.1));
+    assert_ne!(dst[0].translation.x, 10.);
+    spring.skip(0.01);
+    assert!(spring.has_skipped);
+    let mut expected = spring.clone();
+    let mut raw = [afterpose::Transform::IDENTITY];
+    raw[0].translation.x = 10.;
+    expected.advance(&mut raw, 0., None);
+    let mut next = [afterpose::Transform::IDENTITY];
+    let mut actual = next;
+    expected.advance(&mut next, 0.01, Some(0.1));
+    spring.advance(&mut actual, 0.01, Some(0.1));
+    assert_eq!(actual, next);
 }

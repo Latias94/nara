@@ -1,33 +1,41 @@
-use super::{TimelinePlaybackError, resolve_target};
+use super::{PendingStep, TimelinePlaybackError};
 use crate::player::{PropertySample, commit_properties, stage_properties};
 use crate::timeline::{TimelineAsset, TimelineTrack, sampling::sample_keyframes};
 use nara_ecs::{Entity, World};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+
+fn property_error(error: crate::PropertyAnimationError) -> TimelinePlaybackError {
+    TimelinePlaybackError::PropertyWrite(match error {
+        crate::PropertyAnimationError::CompetingRotationTracks { .. } => {
+            "competing rotation representation families".into()
+        }
+        other => other.to_string(),
+    })
+}
 
 #[derive(Default)]
 pub(super) struct PoseDriver {
     targets: Vec<Entity>,
-    materials: BTreeSet<(Entity, String)>,
+    materials: BTreeMap<Entity, BTreeSet<String>>,
 }
 impl PoseDriver {
-    pub(super) fn launch(
-        &mut self,
-        world: &World,
-        owner: Entity,
-        asset: &TimelineAsset,
-    ) -> Result<(), TimelinePlaybackError> {
+    pub(super) fn launch(&mut self, sample: &PendingStep) -> Result<(), TimelinePlaybackError> {
+        let asset = &sample.asset;
         self.targets.clear();
         self.materials.clear();
         for property in &*asset.properties {
             let TimelineTrack::Property { target, .. } = &asset.tracks()[property.track] else {
                 unreachable!()
             };
-            let entity = resolve_target(world, owner, target)
+            let entity = sample
+                .target(target)
                 .ok_or_else(|| TimelinePlaybackError::MissingTarget(target.clone()))?;
             self.targets.push(entity);
             if property.component.as_str() == crate::MATERIAL_ANIMATION_COMPONENT_ID {
                 self.materials
-                    .insert((entity, crate::material::field_key(&property.path)));
+                    .entry(entity)
+                    .or_default()
+                    .insert(crate::material::field_key(&property.path));
             }
         }
         Ok(())
@@ -85,7 +93,7 @@ impl PoseDriver {
             |world, target| Ok(world.get_entity(target).ok().map(|_| target)),
             |_| false,
         )
-        .map_err(|e| TimelinePlaybackError::PropertyWrite(e.to_string()))?
+        .map_err(property_error)?
         .ok_or(TimelinePlaybackError::PoseRejected)?;
         match commit_properties(world, writes, true, |world| is_current(world)) {
             Ok(true) => {
@@ -94,7 +102,7 @@ impl PoseDriver {
                 Ok(())
             }
             Ok(false) => Err(TimelinePlaybackError::PoseRejected),
-            Err(error) => Err(TimelinePlaybackError::PropertyWrite(error.to_string())),
+            Err(error) => Err(property_error(error)),
         }
     }
 }

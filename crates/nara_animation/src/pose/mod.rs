@@ -273,6 +273,7 @@ struct PoseState {
     bends: BTreeMap<Entity, two_bone::BendFrame>,
     node_constraint_rests: BTreeMap<Entity, node_constraint::NodeConstraintRest>,
     removed_node_constraint: RemovedComponentReader<NodeConstraint3d>,
+    hit_work: hit_reaction::HitScratch,
     hit_reactions: BTreeMap<Entity, hit_reaction::HitReactionEntry>,
     removed_hit_reaction: RemovedComponentReader<HitReaction3d>,
     operations: Vec<order::PreparedOperation>,
@@ -282,7 +283,7 @@ struct PoseState {
     fabrik: fabrik::FabrikScratch,
     #[cfg(test)]
     topology_builds: usize,
-    springs_changed: bool,
+    secondary_motion_changed: bool,
     socket_poses: socket::SocketPoses,
     hidden_sockets: BTreeMap<Entity, socket::HiddenSocket>,
 }
@@ -327,7 +328,7 @@ impl PoseState {
     // Discard stale presentation undo/damping caches ONLY when `App::restore_fixed_timeline`
     // actually rewound the world (tracked by `FixedRestoreGeneration`), so forward
     // `step_fixed_simulation` ticks after a presentation frame still restore `base` cleanly.
-    fn sync_restore_generation(&mut self, current: u64) -> bool {
+    fn sync_restore_generation(&mut self, world: &mut World, current: u64) -> bool {
         if current == self.last_restore_generation {
             return false;
         }
@@ -338,46 +339,33 @@ impl PoseState {
         self.bends.clear();
         self.node_constraint_rests.clear();
         self.hit_reactions.clear();
-        self.socket_poses = socket::SocketPoses::default();
-        self.hidden_sockets.clear();
+        self.socket_poses.reset(world);
+        while let Some(&entity) = self.hidden_sockets.keys().next() {
+            socket::update_visibility(world, &mut self.hidden_sockets, entity, false);
+        }
         true
     }
 
     // Replacement can happen entirely between two frames. Invalidate before
     // restoring any saved output so a new Transform never inherits the old base.
     fn invalidate_removed(&mut self, world: &World) {
-        if let Some(events) = world
-            .component_id::<TwoBoneIk3d>()
-            .and_then(|id| world.removed_components().get(id))
-        {
-            if self.removed_two_bone.missed_messages(events) != 0 {
-                self.bends.clear();
-            }
-            for removal in self.removed_two_bone.read(events).cloned() {
-                self.bends.remove(&Entity::from(removal));
-            }
+        if crate::drain_removed(world, &mut self.removed_two_bone, |entity| {
+            self.bends.remove(&entity);
+        }) {
+            self.bends.clear();
         }
-        if let Some(events) = world
-            .component_id::<Transform>()
-            .and_then(|id| world.removed_components().get(id))
-        {
-            if self.removed_transforms.missed_messages(events) != 0 {
-                self.bends.clear();
-                self.look_at.clear();
-                self.hit_reactions.clear();
-                self.node_constraint_rests.clear();
-                self.rotations.clear();
-                self.translations.clear();
-            }
-            let removed: nara_ecs::bevy_ecs::entity::EntityHashSet = self
-                .removed_transforms
-                .read(events)
-                .cloned()
-                .map(Entity::from)
-                .collect();
-            if removed.is_empty() {
-                return;
-            }
+        let mut removed = nara_ecs::bevy_ecs::entity::EntityHashSet::default();
+        if crate::drain_removed(world, &mut self.removed_transforms, |entity| {
+            removed.insert(entity);
+        }) {
+            self.bends.clear();
+            self.look_at.clear();
+            self.hit_reactions.clear();
+            self.node_constraint_rests.clear();
+            self.rotations.clear();
+            self.translations.clear();
+        }
+        if !removed.is_empty() {
             self.rotations.retain(|e, _| !removed.contains(e));
             self.translations.retain(|e, _| !removed.contains(e));
             self.bends
@@ -424,7 +412,7 @@ fn restore_procedural_pose(world: &mut World) {
         .map_or(0, |g| g.get());
     world.resource_scope(|world, mut state: nara_ecs::Mut<PoseState>| {
         state.invalidate_removed(world);
-        if state.sync_restore_generation(restore_gen) {
+        if state.sync_restore_generation(world, restore_gen) {
             return;
         }
         state.restore_rotations(world);
@@ -462,7 +450,7 @@ fn prepare(world: &mut World) -> Result<(), BevyError> {
         }
         look_at::capture_references(world, &mut state);
         node_constraint::capture_references(world, &mut state);
-        state.springs_changed = false;
+        state.secondary_motion_changed = false;
         state.bends.retain(|&entity, _| {
             world.get::<Disabled>(entity).is_none()
                 && world
@@ -527,6 +515,7 @@ fn solve_ik(world: &mut World) -> Result<(), BevyError> {
             .any(|prepared| matches!(prepared.operation, Operation::Socket(_)))
         {
             spring::collect_socket_dependencies(world, &mut early_sockets);
+            hit_reaction::collect_socket_dependencies(world, &mut early_sockets);
         }
         for prepared in operations
             .iter()
@@ -653,7 +642,7 @@ fn sync_sockets(world: &mut World, rebased: bool) -> Result<(), BevyError> {
         let result = operations.iter().try_for_each(|prepared| {
             if let order::Operation::Socket(joint) = prepared.operation
                 && (rebased
-                    || state.springs_changed
+                    || state.secondary_motion_changed
                     || !state.early_sockets.contains(&prepared.entity))
             {
                 let joint = joint.filter(|_| prepared.ready(&state.socket_poses));

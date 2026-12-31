@@ -191,7 +191,11 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
             out.tag(r.mode() as u8);
             out.option(r.root(), |out, id| out.bytes(id.as_uuid().as_bytes()));
             out.floats(r.delta().translation.to_array());
-            out.floats(r.delta().rotation.to_array());
+            out.quat(r.delta().rotation.to_array());
+            out.option(r.pending_fixed, |out, delta| {
+                out.floats(delta.translation.to_array());
+                out.quat(delta.rotation.to_array());
+            });
         });
         crate::checkpoint::asset(w, self.graph, out);
         out.option(
@@ -202,6 +206,10 @@ impl nara_app::FixedCheckpoint for AnimationGraphPlayer {
         out.flag(self.sampling);
         out.f32(self.marker_threshold);
         out.option(self.error.as_ref(), |out, error| match error {
+            AnimationGraphError::Property(error) => {
+                out.tag(3);
+                crate::checkpoint::encode_property_error(out, error);
+            }
             AnimationGraphError::FailedClip(handle) => {
                 out.tag(0);
                 crate::checkpoint::clip(w, *handle, out);

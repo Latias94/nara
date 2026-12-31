@@ -37,6 +37,7 @@ pub(in crate::graph) struct Field {
     pub path: ComponentFieldPath,
     rest: Option<KeyframeValue>,
     pub(crate) native_rest: Option<NativeRest>,
+    material_key: Option<String>,
 }
 
 impl Field {
@@ -264,6 +265,9 @@ impl Bindings {
                     _ => read_rest_property(world, target, &track.component, path, authored).ok(),
                 };
                 pending.push(Field {
+                    material_key: (track.component.as_str()
+                        == crate::MATERIAL_ANIMATION_COMPONENT_ID)
+                        .then(|| crate::material::field_key(path)),
                     target,
                     component: track.component.clone(),
                     path: path.clone(),
@@ -316,13 +320,40 @@ impl Bindings {
     /// Forget released material rests so the next activation samples its current binding.
     pub fn release_inactive_materials(
         &mut self,
-        active: &std::collections::BTreeSet<(Entity, String)>,
+        held: &[usize],
         remap: &mut Vec<Option<usize>>,
-    ) -> bool {
+    ) -> Option<BTreeMap<Entity, std::collections::BTreeSet<String>>> {
+        // Reuse the remap buffer as a membership table. Build the release filter
+        // only when a material channel actually leaves the active pose.
+        if !self.fields.iter().any(|f| f.material_key.is_some()) {
+            return None;
+        }
+        remap.clear();
+        remap.resize(self.fields.len(), None);
+        for &i in held {
+            remap[i] = Some(i);
+        }
+        if !self
+            .fields
+            .iter()
+            .zip(&*remap)
+            .any(|(f, index)| index.is_none() && f.material_key.is_some())
+        {
+            return None;
+        }
+        let mut active = BTreeMap::<_, std::collections::BTreeSet<_>>::new();
+        for &i in held {
+            let field = &self.fields[i];
+            if let Some(key) = &field.material_key {
+                active.entry(field.target).or_default().insert(key.clone());
+            }
+        }
         let mut changed = false;
         for field in &self.fields {
-            if field.component.as_str() == crate::MATERIAL_ANIMATION_COMPONENT_ID
-                && !active.contains(&(field.target, crate::material::field_key(&field.path)))
+            if let Some(key) = &field.material_key
+                && !active
+                    .get(&field.target)
+                    .is_some_and(|keys| keys.contains(key.as_str()))
                 && let Some(paths) = self
                     .keys
                     .get_mut(&field.target)
@@ -335,7 +366,7 @@ impl Bindings {
         if changed {
             self.compact(remap);
         }
-        changed
+        changed.then_some(active)
     }
 
     fn compact(&mut self, remap: &mut Vec<Option<usize>>) {
@@ -401,7 +432,7 @@ impl Bindings {
         for (&e, t) in three {
             out.entity(e);
             out.floats(t.translation.to_array());
-            out.floats(t.rotation.to_array());
+            out.quat(t.rotation.to_array());
             out.floats(t.scale.to_array());
         }
         out.len_prefix(self.fields.len());
@@ -410,6 +441,32 @@ impl Bindings {
             out.text(f.component.as_str());
             out.text(&f.path.to_string());
             out.option(f.rest.as_ref(), crate::checkpoint::value);
+            out.option(f.native_rest, |out, rest| match rest {
+                NativeRest::CameraHeight(height) => {
+                    out.tag(0);
+                    out.option(height, |o, v| o.f32(v));
+                }
+                NativeRest::Rotation(q) => {
+                    out.tag(1);
+                    out.quat(q.to_array());
+                }
+                NativeRest::Order(OrderWrite::Layer(v)) => {
+                    out.tag(2);
+                    out.u64(v as u64);
+                }
+                NativeRest::Order(OrderWrite::SubOrder(v)) => {
+                    out.tag(3);
+                    out.f32(v);
+                }
+                NativeRest::Order(OrderWrite::YSortOffset(v)) => {
+                    out.tag(4);
+                    out.option(v, |o, x| o.f32(x));
+                }
+                NativeRest::Order(OrderWrite::SortGroup(v)) => {
+                    out.tag(5);
+                    out.option(v, |o, x| o.u64(x as u64));
+                }
+            });
         }
     }
 }

@@ -512,6 +512,9 @@ enum InitialActivation {
 }
 
 struct PendingStep {
+    // Parallel to the immutable, sorted logical keys on the asset. Missing optional
+    // targets are part of the snapshot too, including audio and camera markers.
+    targets: Vec<Option<Entity>>,
     source: Option<EntityUuid>,
     entity: Entity,
     controls: Controls,
@@ -522,6 +525,19 @@ struct PendingStep {
 }
 
 impl PendingStep {
+    fn target(&self, key: &TimelineTarget) -> Option<Entity> {
+        let index = self.asset.targets.binary_search(key).ok()?;
+        self.targets[index]
+    }
+
+    fn bindings_current(&self, world: &World) -> bool {
+        self.asset
+            .targets
+            .iter()
+            .zip(&self.targets)
+            .all(|(key, &saved)| resolve_target(world, self.entity, key) == saved)
+    }
+
     fn new(
         world: &World,
         entity: Entity,
@@ -535,6 +551,13 @@ impl PendingStep {
                 return Err(TimelinePlaybackError::MissingTimeline);
             }
             return Ok(None);
+        };
+        let snapshot_targets = || {
+            asset
+                .targets
+                .iter()
+                .map(|key| resolve_target(world, entity, key))
+                .collect()
         };
         let revision = assets.slot_revision(player.timeline);
         let duration = f64::from(asset.duration());
@@ -584,6 +607,7 @@ impl PendingStep {
                 entity,
                 controls: player.into(),
                 asset: asset.clone(),
+                targets: snapshot_targets(),
                 revision,
                 step,
                 initial_activation: initial_activation.map(InitialActivation::Fixed),
@@ -627,6 +651,7 @@ impl PendingStep {
             entity,
             controls: player.into(),
             asset: asset.clone(),
+            targets: snapshot_targets(),
             revision,
             step,
             initial_activation,
@@ -753,7 +778,7 @@ fn prepare<const FIXED: bool>(
             entry.clock = sample.controls.clock;
             if sample.asset.properties.is_empty() {
                 entry.pose = None;
-            } else if let Err(error) = prepare_pose(world, entry, &sample) {
+            } else if let Err(error) = entry.pose.get_or_insert_default().launch(&sample) {
                 record_error(world, entity, error);
                 continue;
             }
@@ -766,18 +791,6 @@ fn prepare<const FIXED: bool>(
     });
 }
 
-fn prepare_pose(
-    world: &mut World,
-    entry: &mut RuntimePlayer,
-    sample: &PendingStep,
-) -> Result<(), TimelinePlaybackError> {
-    let driver = match &mut entry.pose {
-        Some(driver) => driver,
-        slot => slot.insert(PoseDriver::default()),
-    };
-    driver.launch(world, sample.entity, &sample.asset)
-}
-
 fn commit(world: &mut World) {
     world.resource_scope(|world, mut runtime: Mut<TimelineRuntime>| {
         let runtime = &mut *runtime;
@@ -786,6 +799,13 @@ fn commit(world: &mut World) {
                 continue;
             };
             if !sample.is_current(world) {
+                continue;
+            }
+            if !sample.bindings_current(world) {
+                // Drop the plan. The next Prepare retries from the uncommitted cursor.
+                if let Some(mut player) = world.get_mut::<TimelinePlayer>(sample.entity) {
+                    player.sampling = false;
+                }
                 continue;
             }
             // Finish the pose and publish the clock in one exclusive operation. Each property
@@ -808,7 +828,9 @@ fn commit(world: &mut World) {
                                     sample.entity,
                                     &sample.asset,
                                     &sample.step,
-                                    |world| sample.is_current(world),
+                                    |world| {
+                                        sample.is_current(world) && sample.bindings_current(world)
+                                    },
                                 )
                             },
                         )
@@ -817,10 +839,14 @@ fn commit(world: &mut World) {
             if !sample.is_current(world) {
                 continue;
             }
+            let bindings_current = sample.bindings_current(world);
             let Some(mut player) = world.get_mut::<TimelinePlayer>(sample.entity) else {
                 continue;
             };
             player.sampling = false;
+            if !bindings_current {
+                continue;
+            }
             if let Err(error) = pose {
                 player.error = Some(error);
                 continue;

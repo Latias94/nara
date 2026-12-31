@@ -124,34 +124,19 @@ pub(super) fn solve(
 ) {
     let _fp = verim::fp_guard::DeterministicFpGuard::enter();
     let work = &mut *work;
-    if let Some(events) = world
-        .component_id::<nara_scene::spatial::Transform>()
-        .and_then(|id| world.removed_components().get(id))
-    {
-        if work.removed_transforms.missed_messages(events) != 0 {
-            work.histories.clear();
-        }
-        let removed: EntityHashSet = work
-            .removed_transforms
-            .read(events)
-            .cloned()
-            .map(Entity::from)
-            .collect();
-        if !removed.is_empty() {
-            work.histories
-                .retain(|_, history| !history.uses_any(&removed));
-        }
+    let mut removed = EntityHashSet::default();
+    if crate::drain_removed(world, &mut work.removed_transforms, |entity| {
+        removed.insert(entity);
+    }) {
+        work.histories.clear();
+    } else if !removed.is_empty() {
+        work.histories
+            .retain(|_, history| !history.uses_any(&removed));
     }
-    // Drop histories for removed SpringBone3d components.
-    if let Some(component) = world.component_id::<SpringBone3d>()
-        && let Some(removed) = world.removed_components().get(component)
-    {
-        if work.removed.missed_messages(removed) != 0 {
-            work.histories.clear();
-        }
-        for entity in work.removed.read(removed).cloned() {
-            work.histories.remove(&Entity::from(entity));
-        }
+    if crate::drain_removed(world, &mut work.removed, |entity| {
+        work.histories.remove(&entity);
+    }) {
+        work.histories.clear();
     }
 
     let dt = world
@@ -240,7 +225,7 @@ pub(super) fn solve(
                 .zip(work.chain.rotations.iter())
             {
                 let base = local.rotation;
-                pose_state.springs_changed |= base != rot;
+                pose_state.secondary_motion_changed |= base != rot;
                 pose_state.remember_rotation(entity, base, rot);
             }
         }

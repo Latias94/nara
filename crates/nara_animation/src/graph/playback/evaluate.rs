@@ -306,6 +306,8 @@ pub(super) struct Evaluation<'a, 's> {
     marker_order: usize,
     transitions_left: usize,
     planning: bool,
+    #[cfg(feature = "skeletal-3d")]
+    additive_depth: usize,
     participants: std::collections::BTreeMap<String, Vec<Participant>>,
 }
 
@@ -346,6 +348,8 @@ impl<'a, 's> Evaluation<'a, 's> {
             marker_order: 0,
             transitions_left: TRANSITIONS_PER_TICK,
             planning: false,
+            #[cfg(feature = "skeletal-3d")]
+            additive_depth: 0,
             participants: Default::default(),
         }
     }
@@ -545,7 +549,15 @@ impl<'a, 's> Evaluation<'a, 's> {
             match node {
                 Node::Clip(_) => return Ok(self.scratch.poses.take()),
                 Node::Blend1D { time_sync, .. } | Node::Blend2D { time_sync, .. } => {
-                    if self.slot_sync_group(slot).is_none() && *time_sync != BlendTimeSync::Phase {
+                    if self.slot_sync_group(slot).is_none() && *time_sync == BlendTimeSync::Phase {
+                        let weights = self.blend_weights(slot);
+                        let mut pose = self.scratch.poses.take();
+                        if let Some(period) = self.weighted_period(&weights)? {
+                            pose.phase_cycles = span.len().as_secs_f64() / period.as_secs_f64();
+                        }
+                        return Ok(pose);
+                    }
+                    if self.slot_sync_group(slot).is_none() {
                         for (child, weight) in self.blend_weights(slot) {
                             if weight > 0.0 {
                                 let pose = self.visit_influenced(
@@ -624,7 +636,15 @@ impl<'a, 's> Evaluation<'a, 's> {
                 if mask.is_some() {
                     self.scratch.masks.push(slot);
                 }
+                #[cfg(feature = "skeletal-3d")]
+                if *mode == LayerMode::Additive {
+                    self.additive_depth += 1;
+                }
                 let overlay = self.visit_influenced(*layer, span, Influence::Constant(weight));
+                #[cfg(feature = "skeletal-3d")]
+                if *mode == LayerMode::Additive {
+                    self.additive_depth -= 1;
+                }
                 if mask.is_some() {
                     self.scratch.masks.pop();
                 }
@@ -650,8 +670,11 @@ impl<'a, 's> Evaluation<'a, 's> {
                     weight,
                     mask.as_ref(),
                     #[cfg(feature = "skeletal-3d")]
-                    skeletal_mask_scalar
-                        .map(|scalar| (self.scratch.skeletal_mask_weights.as_slice(), scalar)),
+                    crate::graph::pose::SkeletalLayer {
+                        need_reference: self.additive_depth > 0,
+                        mask: skeletal_mask_scalar
+                            .map(|scalar| (self.scratch.skeletal_mask_weights.as_slice(), scalar)),
+                    },
                     fields,
                 )?;
                 self.scratch.poses.fold_axes(&mut base, fields)?;

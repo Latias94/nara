@@ -264,3 +264,31 @@ fn material_alias_checks_canonical_path_size() {
         }
     }
 }
+
+#[test]
+fn signed_zero_markers_preserve_authored_order() {
+    let markers = [(0., "a"), (-0., "b")].map(|(time_secs, name)| SignalMarker {
+        time_secs,
+        name: name.into(),
+        payload: None,
+    });
+    let asset = TimelineAsset::new(
+        1.,
+        vec![TimelineTrack::Signal {
+            name: "test".into(),
+            markers: markers.into(),
+        }],
+    )
+    .unwrap();
+    let mut session = SharedTimelinePreviewSession::new(asset);
+    session.play();
+    let frame = session.tick(0.1);
+    assert_eq!(
+        frame
+            .signals
+            .iter()
+            .map(|(_, m)| m.name.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+}
