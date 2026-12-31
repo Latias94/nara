@@ -6,7 +6,7 @@ use encase_derive_impl::syn as encase_syn;
 use proc_macro::TokenStream;
 use proc_macro_crate::{FoundCrate, crate_name};
 use proc_macro2::{Ident, Span, TokenStream as TokenStream2};
-use quote::{format_ident, quote};
+use quote::quote;
 use syn::ext::IdentExt;
 use syn::spanned::Spanned;
 use syn::{Data, DeriveInput, Error, Fields, LitStr, Path, Result, parse_macro_input, parse_quote};
@@ -189,7 +189,29 @@ fn uniform_implementation(
     fields: &[(&Ident, &syn::Type, LitStr)],
 ) -> Result<TokenStream2> {
     let convert_error = |error: encase_syn::Error| Error::new(error.span(), error);
-    let uniform = format_ident!("__{}Uniform", name.unraw());
+    let types = fields.iter().map(|(_, ty, _)| ty);
+    let mut reserved = BTreeSet::from([name.unraw().to_string()]);
+    let mut pending = vec![quote!(#support), quote!(#(#types)*)];
+    while let Some(tokens) = pending.pop() {
+        for token in tokens {
+            match token {
+                proc_macro2::TokenTree::Ident(id) => {
+                    reserved.insert(id.unraw().to_string());
+                }
+                proc_macro2::TokenTree::Group(group) => pending.push(group.stream()),
+                _ => {}
+            }
+        }
+    }
+    let fresh = |base: &str| {
+        let mut candidate = base.to_owned();
+        while reserved.contains(&candidate) {
+            candidate.push('_');
+        }
+        Ident::new(&candidate, Span::mixed_site())
+    };
+    let uniform = fresh("__NaraUniform");
+    let writer_ty = fresh("__NaraWriteTarget");
     let encase = quote!(#support::encase);
     let field_count = fields.len();
     let declarations = fields
@@ -199,7 +221,6 @@ fn uniform_implementation(
         quote!(#field: <#ty as #support::MaterialParameterField>::uniform(&self.#field))
     });
     let declaration = quote! {
-        #[allow(non_camel_case_types)]
         struct #uniform { #(#declarations,)* }
     };
     let input = encase_syn::parse2(declaration.clone()).map_err(convert_error)?;
@@ -229,9 +250,9 @@ fn uniform_implementation(
             impl #encase::ShaderSize for #name {}
 
             impl #encase::internal::WriteInto for #name {
-                fn write_into<B: #encase::internal::BufferMut>(
+                fn write_into<#writer_ty: #encase::internal::BufferMut>(
                     &self,
-                    writer: &mut #encase::internal::Writer<B>,
+                    writer: &mut #encase::internal::Writer<#writer_ty>,
                 ) {
                     let uniform = #uniform { #(#values,)* };
                     #encase::internal::WriteInto::write_into(&uniform, writer);

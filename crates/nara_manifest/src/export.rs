@@ -3,6 +3,66 @@ use super::{ProjectDelivery, TargetProfileId};
 /// The standard uncompressed Web pack budget, including its boot index.
 pub const DEFAULT_SEGMENT_MIB: u32 = 512;
 
+/// Inclusive coverage in basis points. Zero disables the minimum.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(try_from = "u16")]
+pub struct GpuCoverageBps(u16);
+impl TryFrom<u16> for GpuCoverageBps {
+    type Error = ManifestError;
+    fn try_from(value: u16) -> Result<Self, Self::Error> {
+        if value > 10_000 {
+            return Err(ManifestError::InvalidGpuCoverage(value));
+        }
+        Ok(Self(value))
+    }
+}
+impl GpuCoverageBps {
+    pub const fn get(self) -> u16 {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(try_from = "u32")]
+pub struct SegmentLimitMib(u32);
+impl TryFrom<u32> for SegmentLimitMib {
+    type Error = ManifestError;
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        if !(1..=DEFAULT_SEGMENT_MIB).contains(&value) {
+            return Err(ManifestError::InvalidSegmentLimit(value));
+        }
+        Ok(Self(value))
+    }
+}
+impl SegmentLimitMib {
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+/// Preserve authored order until resolving the canonical export profile.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(try_from = "Vec<String>")]
+pub struct FeatureTags(Vec<String>);
+impl TryFrom<Vec<String>> for FeatureTags {
+    type Error = ManifestError;
+    fn try_from(tags: Vec<String>) -> Result<Self, Self::Error> {
+        let mut seen = std::collections::BTreeSet::new();
+        if tags
+            .iter()
+            .any(|tag| tag.trim().is_empty() || !seen.insert(tag))
+        {
+            return Err(ManifestError::InvalidTags);
+        }
+        Ok(Self(tags))
+    }
+}
+impl FeatureTags {
+    pub fn into_vec(self) -> Vec<String> {
+        self.0
+    }
+}
+
 /// Canonical export inputs before Cargo adds the selected binary's required features.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ResolvedExportProfile {
@@ -35,6 +95,10 @@ pub enum ManifestError {
     UnknownAudioProfile(String),
     #[error("max_segment_mib must be between 1 and {DEFAULT_SEGMENT_MIB}, got {0}")]
     InvalidSegmentLimit(u32),
+    #[error("min_gpu_coverage_bps must be at most 10000, got {0}")]
+    InvalidGpuCoverage(u16),
+    #[error("{0}: expected a finite nonnegative budget limit")]
+    InvalidBudgetLimit(&'static str),
     #[error("feature_tags must be nonempty and unique")]
     InvalidTags,
 }
@@ -84,19 +148,18 @@ impl<A> ProjectDelivery<A> {
             {
                 return Err(ManifestError::UnknownAudioProfile(audio.into()));
             }
-            if let Some(limit) = selected.max_segment_mib
-                && !(1..=DEFAULT_SEGMENT_MIB).contains(&limit)
-            {
-                return Err(ManifestError::InvalidSegmentLimit(limit));
-            }
             ResolvedExportProfile {
                 preset: Some(name.into()),
                 target: TargetProfileId(target.into()),
                 features: selected.features.clone(),
-                feature_tags: selected.feature_tags.clone(),
+                feature_tags: FeatureTags::try_from(selected.feature_tags.clone())?.into_vec(),
                 texture_profile: selected.texture_profile.clone(),
                 audio_profile: selected.audio_profile.clone(),
-                max_segment_mib: selected.max_segment_mib,
+                max_segment_mib: selected
+                    .max_segment_mib
+                    .map(SegmentLimitMib::try_from)
+                    .transpose()?
+                    .map(SegmentLimitMib::get),
             }
         } else {
             let target = explicit.unwrap_or("host");
@@ -121,14 +184,6 @@ impl<A> ProjectDelivery<A> {
         profile.features.sort_unstable();
         profile.features.dedup();
         profile.feature_tags.sort_unstable();
-        if profile.feature_tags.iter().any(|t| t.trim().is_empty())
-            || profile
-                .feature_tags
-                .windows(2)
-                .any(|pair| pair[0] == pair[1])
-        {
-            return Err(ManifestError::InvalidTags);
-        }
         Ok(profile)
     }
 }

@@ -122,7 +122,7 @@ const IRIDESCENCE: &str = "KHR_materials_iridescence";
 const DISPERSION: &str = "KHR_materials_dispersion";
 const TRANSMISSION: &str = "KHR_materials_diffuse_transmission";
 const MTOON: &str = "VRMC_materials_mtoon";
-fn extension_for_role(role: TextureRole) -> Option<&'static str> {
+pub(crate) fn extension_for_role(role: TextureRole) -> Option<&'static str> {
     use TextureRole::*;
     match role {
         SpecularFactor | SpecularColor => Some(SPECULAR),
@@ -157,10 +157,48 @@ pub(crate) fn inspect(
     ctx: &ImportContext<'_>,
     settings: &BaoziImportSettings,
 ) -> Result<(io::ReadOutcome, ModelImportPreflightReport), ImportError> {
+    inspect_mode(bytes, ctx, settings, true)
+}
+pub(crate) fn inspect_mode(
+    bytes: &[u8],
+    ctx: &ImportContext<'_>,
+    settings: &BaoziImportSettings,
+    detail: bool,
+) -> Result<(io::ReadOutcome, ModelImportPreflightReport), ImportError> {
     use PreflightDisposition::*;
     let outcome = io::read_with_settings(bytes, ctx, settings)?;
     let report = &outcome.report;
     let scene = &report.scene;
+    let mut triangles = 0u64;
+    let mut work = scene.mesh_instances.len();
+    for primitive in scene.meshes.iter().flat_map(|mesh| &mesh.primitives) {
+        if primitive.topology == baozi::scene::TopologyKind::Triangles {
+            triangles = triangles
+                .checked_add(primitive.face_count() as u64)
+                .ok_or_else(|| ImportError::adapter("triangle count overflow"))?;
+        }
+        work = work
+            .saturating_add(primitive.positions.len())
+            .saturating_add(primitive.corner_count())
+            .saturating_add(primitive.texcoords.len())
+            .saturating_add(primitive.material.map_or(0, |id| scene[id].bindings.len()));
+    }
+    if let Some(limit) = settings.max_lod0_triangles
+        && triangles > u64::from(limit)
+    {
+        return Err(ImportError::adapter(
+            crate::ModelImportError::Lod0TriangleBudgetExceeded {
+                actual: triangles,
+                limit,
+            },
+        ));
+    }
+    for instance in &scene.mesh_instances {
+        work = work.saturating_add(scene[instance.mesh].primitives.len());
+    }
+    if work > 64 * 1024 * 1024 {
+        return Err(ImportError::adapter("model import work budget exceeded"));
+    }
     let mut result = ModelImportPreflightReport {
         model: ctx
             .source_path()
@@ -187,7 +225,18 @@ pub(crate) fn inspect(
     );
     let mut checks = std::collections::HashMap::new();
     let image_keys = images::Images::new(scene, report.format.id);
+    let mut meshes = std::collections::HashSet::new();
+    let mut materials = std::collections::HashSet::new();
+    let mut diagnostic_bytes = 0usize;
+    let mut decisions = Vec::new();
+    let mut decision_bytes = 0usize;
+    let mut overflow = false;
+    let mut reported_bindings = std::collections::HashSet::new();
     for instance in &scene.mesh_instances {
+        // All static checks depend on mesh data, never on the instance transform.
+        if !meshes.insert(instance.mesh) {
+            continue;
+        }
         let mesh = &scene[instance.mesh];
         let mesh_index =
             mesh_source_index(scene, instance.mesh).map_or(instance.mesh.index(), |n| n as usize);
@@ -200,30 +249,41 @@ pub(crate) fn inspect(
                 .material
                 .and_then(|id| material_source_index(scene, id));
             let material = primitive.material.map(|id| &scene[id]);
-            let material_slot = match (report.format.id, source) {
-                ("gltf", Some(n)) => appearance::material_slot_key(
-                    &appearance::gltf_material_key(
-                        n,
-                        material.and_then(|m| m.name.as_deref()),
-                        &names,
-                    ),
-                    source,
-                ),
-                ("obj", _) => material.and_then(|m| m.name.as_ref()).map_or_else(
-                    || "material:obj-default:default".into(),
-                    |name| format!("material:obj:{name}"),
-                ),
-                (format, _) => format!("material:{format}:default"),
-            };
-            let mut add = |subject: &str, disposition, detail: String| {
-                result.findings.push(PreflightFinding {
+            let key = appearance::material_key(
+                report.format.id,
+                source,
+                material.and_then(|m| m.name.as_deref()),
+                &names,
+            );
+            let material_slot = appearance::material_slot_key(&key, source);
+            if overflow {
+                return Err(ImportError::adapter("preflight diagnostic budget exceeded"));
+            }
+            let mut add = |subject: &str, disposition, detail_text: String| {
+                if !detail && matches!(disposition, Ready | Warning) {
+                    return;
+                }
+                let size =
+                    node_name.len() + material_slot.len() + subject.len() + detail_text.len();
+                let sample = matches!(disposition, Ready | Warning);
+                let (buffer, bytes) = if sample {
+                    (&mut result.findings, &mut diagnostic_bytes)
+                } else {
+                    (&mut decisions, &mut decision_bytes)
+                };
+                if buffer.len() >= 8192 || size > 4 * 1024 * 1024 - *bytes {
+                    overflow |= !sample;
+                    return;
+                }
+                *bytes += size;
+                buffer.push(PreflightFinding {
                     mesh_index,
                     primitive_index,
                     node_name: node_name.clone(),
                     material_slot: material_slot.clone(),
                     subject: subject.into(),
                     disposition,
-                    detail,
+                    detail: detail_text,
                 })
             };
             add("primitive", Ready, format!("{:?}", primitive.topology));
@@ -269,59 +329,61 @@ pub(crate) fn inspect(
                 continue;
             }
             let Some(m) = material else { continue };
-            if let AlphaMode::Mask { cutoff } = m.alpha_mode {
-                add(
-                    "AlphaMode::Mask",
-                    Ready,
-                    format!("cutout at {cutoff}, linear alpha coverage"),
-                );
-            }
-            for (present, extension, detail) in [
-                (
-                    m.specular.is_some(),
-                    SPECULAR,
-                    "unsupported appearance; explicitly allow removal of this extension and its textures or replace the material",
-                ),
-                (
-                    m.iridescence.is_some(),
-                    IRIDESCENCE,
-                    "unsupported appearance; explicitly allow removal of this extension and its textures or replace the material",
-                ),
-                (
-                    m.dispersion.is_some(),
-                    DISPERSION,
-                    "unsupported appearance; explicitly allow removal of this extension and its textures or replace the material",
-                ),
-                (
-                    m.diffuse_transmission.is_some(),
-                    TRANSMISSION,
-                    "unsupported appearance; explicitly allow removal of this extension and its textures or replace the material",
-                ),
-            ] {
-                if present {
-                    add(extension, DegradeExplicitly, detail.into());
+            if materials.insert(primitive.material) {
+                if let AlphaMode::Mask { cutoff } = m.alpha_mode {
+                    add(
+                        "AlphaMode::Mask",
+                        Ready,
+                        format!("cutout at {cutoff}, linear alpha coverage"),
+                    );
                 }
-            }
-            if m.pbr_specular_glossiness.is_some() {
-                add(
-                    "KHR_materials_pbrSpecularGlossiness",
-                    Blocked,
-                    "unsupported shading model; replace the material".into(),
-                );
-            }
-            for (present, name) in [
-                (m.clearcoat.is_some(), "KHR_materials_clearcoat"),
-                (m.sheen.is_some(), "KHR_materials_sheen"),
-                (m.transmission.is_some(), "KHR_materials_transmission"),
-                (m.volume.is_some(), "KHR_materials_volume"),
-                (m.anisotropy.is_some(), "KHR_materials_anisotropy"),
-                (
-                    m.toon.is_some() || m.shading_model == ShadingModel::Toon,
-                    MTOON,
-                ),
-            ] {
-                if present {
-                    add(name, Ready, "supported material extension".into());
+                for (present, extension, detail) in [
+                    (
+                        m.specular.is_some(),
+                        SPECULAR,
+                        "unsupported appearance; explicitly allow removal of this extension and its textures or replace the material",
+                    ),
+                    (
+                        m.iridescence.is_some(),
+                        IRIDESCENCE,
+                        "unsupported appearance; explicitly allow removal of this extension and its textures or replace the material",
+                    ),
+                    (
+                        m.dispersion.is_some(),
+                        DISPERSION,
+                        "unsupported appearance; explicitly allow removal of this extension and its textures or replace the material",
+                    ),
+                    (
+                        m.diffuse_transmission.is_some(),
+                        TRANSMISSION,
+                        "unsupported appearance; explicitly allow removal of this extension and its textures or replace the material",
+                    ),
+                ] {
+                    if present {
+                        add(extension, DegradeExplicitly, detail.into());
+                    }
+                }
+                if m.pbr_specular_glossiness.is_some() {
+                    add(
+                        "KHR_materials_pbrSpecularGlossiness",
+                        Blocked,
+                        "unsupported shading model; replace the material".into(),
+                    );
+                }
+                for (present, name) in [
+                    (m.clearcoat.is_some(), "KHR_materials_clearcoat"),
+                    (m.sheen.is_some(), "KHR_materials_sheen"),
+                    (m.transmission.is_some(), "KHR_materials_transmission"),
+                    (m.volume.is_some(), "KHR_materials_volume"),
+                    (m.anisotropy.is_some(), "KHR_materials_anisotropy"),
+                    (
+                        m.toon.is_some() || m.shading_model == ShadingModel::Toon,
+                        MTOON,
+                    ),
+                ] {
+                    if present {
+                        add(name, Ready, "supported material extension".into());
+                    }
                 }
             }
             if !gltf {
@@ -368,17 +430,18 @@ pub(crate) fn inspect(
                 }
                 let texture = &scene[binding.texture];
                 let image = &scene[texture.image];
-                if !settings.texture_overrides.is_empty() {
-                    let mut desc = nara_asset::model::Material3dDescriptor::default();
-                    if let AlphaMode::Mask { cutoff } = m.alpha_mode {
-                        desc.alpha_mode = nara_asset::model::AlphaMode::Mask { cutoff };
-                        if let Some(pbr) = m.pbr_metallic_roughness {
-                            desc.base_color.a = pbr.base_color[3];
-                        }
-                    }
-                    let profile =
-                        images::ImageProfile::for_binding(binding.role, space, "gltf", &desc, 1.0);
+                let plan = appearance::VariantPlan::new(m, "gltf", binding.role, space);
+                let mut needs_source = false;
+                for profile in std::iter::once(plan.base).chain(plan.variant(primitive)) {
                     let (_, _, slot) = image_keys.keys(scene, "gltf", texture.image, profile)?;
+                    if !reported_bindings.insert((
+                        primitive.material,
+                        role.clone(),
+                        set,
+                        slot.clone(),
+                    )) {
+                        continue;
+                    }
                     if let Some(target) = settings.texture_overrides.get(&slot) {
                         add(
                             &slot,
@@ -387,6 +450,10 @@ pub(crate) fn inspect(
                         );
                         continue;
                     }
+                    needs_source = true;
+                }
+                if !needs_source {
+                    continue;
                 }
                 let (format, disposition, reason) = checks
                     .entry((texture.image, space == ImageColorSpace::Srgb))
@@ -406,6 +473,19 @@ pub(crate) fn inspect(
                 );
             }
         }
+    }
+    if overflow {
+        return Err(ImportError::adapter("preflight diagnostic budget exceeded"));
+    }
+    result.findings.extend(decisions);
+    if !result
+        .findings
+        .iter()
+        .any(|f| matches!(f.disposition, Blocked | Convert))
+    {
+        appearance::image_plan(scene, report.format.id, ctx, settings)?
+            .images
+            .admit(report.format.id)?;
     }
     Ok((outcome, result))
 }

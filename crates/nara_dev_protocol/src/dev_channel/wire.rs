@@ -101,7 +101,7 @@ impl DevChannelFrame {
         stream.write_all(&self.payload)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(super) fn read(stream: &mut impl Read) -> io::Result<Option<Self>> {
         let never_closed = AtomicBool::new(false);
         Self::read_cancelable(stream, &never_closed)
@@ -110,6 +110,13 @@ impl DevChannelFrame {
     pub(super) fn read_cancelable(
         stream: &mut impl Read,
         closed: &AtomicBool,
+    ) -> io::Result<Option<Self>> {
+        Self::read_until(stream, closed, std::time::Duration::from_secs(5))
+    }
+    fn read_until(
+        stream: &mut impl Read,
+        closed: &AtomicBool,
+        timeout: std::time::Duration,
     ) -> io::Result<Option<Self>> {
         let mut length = [0; 4];
         loop {
@@ -132,7 +139,8 @@ impl DevChannelFrame {
                 Err(error) => return Err(error),
             }
         }
-        read_exact_cancelable(stream, &mut length[1..], closed)?;
+        let deadline = std::time::Instant::now() + timeout;
+        read_exact_cancelable(stream, &mut length[1..], closed, deadline)?;
         let length = u32::from_le_bytes(length) as usize;
         if !(FRAME_FIELDS_BYTES + 1..=MAX_DEV_FRAME_BYTES).contains(&length) {
             return Err(invalid("invalid development channel frame length"));
@@ -141,9 +149,9 @@ impl DevChannelFrame {
         let mut sequence = [0; 8];
         let mut topic_len = [0; 2];
         let mut flags = [0; 2];
-        read_exact_cancelable(stream, &mut sequence, closed)?;
-        read_exact_cancelable(stream, &mut topic_len, closed)?;
-        read_exact_cancelable(stream, &mut flags, closed)?;
+        read_exact_cancelable(stream, &mut sequence, closed, deadline)?;
+        read_exact_cancelable(stream, &mut topic_len, closed, deadline)?;
+        read_exact_cancelable(stream, &mut flags, closed, deadline)?;
         let sequence = u64::from_le_bytes(sequence);
         let topic_len = u16::from_le_bytes(topic_len) as usize;
         let flags = u16::from_le_bytes(flags);
@@ -165,7 +173,7 @@ impl DevChannelFrame {
             DevFrameEncoding::Json
         };
         let mut topic = vec![0; topic_len];
-        read_exact_cancelable(stream, &mut topic, closed)?;
+        read_exact_cancelable(stream, &mut topic, closed, deadline)?;
         if !valid_topic(&topic) {
             return Err(invalid("invalid development channel topic"));
         }
@@ -182,7 +190,7 @@ impl DevChannelFrame {
                     io::Error::new(io::ErrorKind::OutOfMemory, "frame allocation failed")
                 })?;
             payload.resize(chunk_end, 0);
-            read_exact_cancelable(stream, &mut payload[read..chunk_end], closed)?;
+            read_exact_cancelable(stream, &mut payload[read..chunk_end], closed, deadline)?;
             read = chunk_end;
         }
         Ok(Some(Self {
@@ -199,10 +207,17 @@ fn read_exact_cancelable(
     stream: &mut impl Read,
     mut buf: &mut [u8],
     closed: &AtomicBool,
+    deadline: std::time::Instant,
 ) -> io::Result<()> {
     while !buf.is_empty() {
         if closed.load(Ordering::Relaxed) {
             return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "development frame completion deadline exceeded",
+            ));
         }
         match stream.read(buf) {
             Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
@@ -546,4 +561,29 @@ fn matches_frame(frame: &DevChannelFrame, topic: &str, kind: DevFrameKind) -> bo
 
 pub(super) fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[test]
+fn stalled_partial_frame_times_out() {
+    struct Stalled(bool);
+    impl Read for Stalled {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if !self.0 {
+                self.0 = true;
+                buf[0] = 32;
+                Ok(1)
+            } else {
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+        }
+    }
+    let mut stream = Stalled(false);
+    let err = DevChannelFrame::read_until(
+        &mut stream,
+        &AtomicBool::new(false),
+        std::time::Duration::from_millis(1),
+    )
+    .unwrap_err();
+    assert!(stream.0);
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
 }

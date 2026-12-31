@@ -519,7 +519,9 @@ impl RapierWorld2d {
                     .collect()
             },
         );
-        hits.sort_unstable_by(|a, b| self.compare_hits(a.distance, a.entity, b.distance, b.entity));
+        hits.sort_unstable_by(nara_physics::HitRank::by(|h: &RayHit2d| {
+            nara_physics::HitRank::query(h.distance, self.body_order_key(h.entity))
+        }));
         Ok(hits)
     }
 
@@ -541,7 +543,7 @@ impl RapierWorld2d {
                     .collect()
             },
         );
-        hits.sort_unstable_by(|a, b| self.compare_hits(0.0, *a, 0.0, *b));
+        hits.sort_unstable_by_key(|&e| self.body_order_key(e));
         Ok(hits)
     }
 
@@ -574,7 +576,9 @@ impl RapierWorld2d {
             .intersect_ray(ray, nearest.time_of_impact.next_up(), true)
             .filter(|(_, _, hit)| hit.time_of_impact <= nearest.time_of_impact)
             .filter_map(|(handle, _, hit)| self.ray_hit(&ray, handle, hit))
-            .min_by(|a, b| self.compare_hits(a.distance, a.entity, b.distance, b.entity))
+            .min_by(nara_physics::HitRank::by(|h: &RayHit2d| {
+                nara_physics::HitRank::query(h.distance, self.body_order_key(h.entity))
+            }))
     }
 
     fn point_projection(
@@ -596,7 +600,7 @@ impl RapierWorld2d {
         };
         let nearest = make_hit(handle, projection)?;
         let margin = Vector::splat(nearest.distance.next_up());
-        query
+        let candidates = query
             .intersect_aabb_conservative(Aabb::new(origin - margin, origin + margin))
             .filter(|(candidate, _)| *candidate != handle)
             .filter_map(|(candidate, collider)| {
@@ -606,9 +610,10 @@ impl RapierWorld2d {
                         .shape()
                         .project_point(collider.position(), origin, solid),
                 )
-            })
-            .chain([nearest])
-            .min_by(|a, b| self.compare_hits(a.distance, a.entity, b.distance, b.entity))
+            });
+        Some(nara_physics::nearest_hit(nearest, candidates, |h| {
+            nara_physics::HitRank::query(h.distance, self.body_order_key(h.entity))
+        }))
     }
 
     fn ray_hit(&self, ray: &Ray, handle: ColliderHandle, hit: RayIntersection) -> Option<RayHit2d> {
@@ -653,57 +658,83 @@ impl RapierWorld2d {
             compute_impact_geometry_on_penetration: true,
             ..ShapeCastOptions::with_max_time_of_impact(1.0_f32.next_up())
         };
-        let (handle, hit) = query
-            .cast_shape(pose, displacement, shape.as_ref(), options)
-            .filter(|(_, hit)| hit.time_of_impact <= 1.0)?;
-        let make_hit = |handle, hit: rapier2d::parry::query::ShapeCastHit| {
-            Some(ShapeHit2d {
-                entity: self.collider_entity(handle)?,
-                fraction: hit.time_of_impact,
-                point: scene_vector(hit.witness1),
-                normal: scene_vector(hit.normal1),
-            })
+        let (handle, hit) =
+            self.stable_cast(&query, shape, pose, displacement, options, Vector::Y)?;
+        (hit.time_of_impact <= 1.).then_some(ShapeHit2d {
+            entity: self.collider_entity(handle)?,
+            fraction: hit.time_of_impact,
+            point: scene_vector(hit.witness1),
+            normal: scene_vector(hit.normal1),
+        })
+    }
+
+    /// Use the BVH minimum only as a bound. Rank in world space before discarding
+    /// collider handles or compound part indices.
+    pub(crate) fn stable_cast(
+        &self,
+        query: &QueryPipeline<'_>,
+        shape: &SharedShape,
+        pose: &Pose,
+        displacement: Vector,
+        options: ShapeCastOptions,
+        up: Vector,
+    ) -> Option<(ColliderHandle, rapier2d::parry::query::ShapeCastHit)> {
+        use rapier2d::parry::{query::ShapeCastHit, shape::Shape};
+        let (handle, first) = query.cast_shape(pose, displacement, shape.as_ref(), options)?;
+        let rank = |entity, hit: &ShapeCastHit| nara_physics::HitRank {
+            distance: hit.time_of_impact,
+            quality: hit.normal1.dot(up),
+            order: self.body_order_key(entity),
+            part: hit.subshape1,
         };
-        let nearest = make_hit(handle, hit)?;
+        let mut best = (handle, first);
+        let mut best_rank = rank(self.collider_entity(handle)?, &first);
         let bounds = shape.compute_aabb(pose);
-        let offset = displacement * nearest.fraction.next_up().min(1.0);
+        let offset = displacement * first.time_of_impact.next_up();
         let swept = Aabb::new(
             bounds.mins + offset.min(Vector::ZERO),
             bounds.maxs + offset.max(Vector::ZERO),
-        );
-        query
-            .intersect_aabb_conservative(swept)
-            .filter(|(candidate, _)| *candidate != handle)
-            .filter_map(|(candidate, collider)| {
-                let target = collider.position();
-                let hit = query
-                    .dispatcher
-                    .cast_shapes(
-                        &target.inv_mul(pose),
-                        target.rotation.inverse() * displacement,
-                        collider.shape(),
-                        shape.as_ref(),
-                        options,
-                    )
-                    .ok()
-                    .flatten()?;
-                (hit.time_of_impact <= nearest.fraction)
-                    .then(|| make_hit(candidate, hit.transform1_by(target)))?
-            })
-            .chain([nearest])
-            .min_by(|a, b| self.compare_hits(a.fraction, a.entity, b.fraction, b.entity))
-    }
-
-    fn compare_hits(
-        &self,
-        a_distance: f32,
-        a: Entity,
-        b_distance: f32,
-        b: Entity,
-    ) -> std::cmp::Ordering {
-        (a_distance + 0.0)
-            .total_cmp(&(b_distance + 0.0))
-            .then_with(|| self.body_order_key(a).cmp(&self.body_order_key(b)))
+        )
+        .loosened(options.target_distance + f32::EPSILON);
+        let options = ShapeCastOptions {
+            max_time_of_impact: first.time_of_impact.next_up(),
+            ..options
+        };
+        for (candidate, collider) in query.intersect_aabb_conservative(swept) {
+            let Some(entity) = self.collider_entity(candidate) else {
+                continue;
+            };
+            let mut consider = |part: Option<u32>, target: &Pose, obstacle: &dyn Shape| {
+                let Ok(Some(hit)) = query.dispatcher.cast_shapes(
+                    &target.inv_mul(pose),
+                    target.rotation.inverse() * displacement,
+                    obstacle,
+                    shape.as_ref(),
+                    options,
+                ) else {
+                    return;
+                };
+                let mut hit = hit.transform1_by(target);
+                if let Some(part) = part {
+                    hit.subshape1 = part;
+                }
+                let key = rank(entity, &hit);
+                if key.compare(&best_rank).is_lt() {
+                    best = (candidate, hit);
+                    best_rank = key;
+                }
+            };
+            if let Some(compound) = collider.shape().as_compound() {
+                let local = swept.transform_by(&collider.position().inverse());
+                for index in compound.bvh().leaves(|node| node.aabb().intersects(&local)) {
+                    let (pose, part) = &compound.shapes()[index as usize];
+                    consider(Some(index), &(*collider.position() * *pose), part.as_ref());
+                }
+            } else if candidate != handle {
+                consider(None, collider.position(), collider.shape());
+            }
+        }
+        Some(best)
     }
 
     pub(crate) fn overlap_aabb_into(

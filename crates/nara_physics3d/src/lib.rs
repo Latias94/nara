@@ -490,6 +490,7 @@ pub struct PhysicsBodyOwner3d(pub Entity);
 /// Use the authored [`nara_scene::spatial::Transform`] as an immediate pose once, before the next physics step.
 ///
 /// Insert alongside a transform edit. Physics removes the marker when it accepts the pose.
+/// A pending teleport skips motor movement and posture changes for this tick.
 /// A teleported dynamic body keeps its velocities and can move again during that step.
 #[derive(Component, Clone, Copy, Debug, Default)]
 #[component(summary_tick)]

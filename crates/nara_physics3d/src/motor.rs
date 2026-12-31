@@ -1,3 +1,4 @@
+use nara_physics::PoseSource;
 use std::time::Duration;
 
 use crate::{CharacterPosture, CharacterPush};
@@ -116,6 +117,7 @@ pub(super) struct MotorInput {
     kind: Option<&'static RigidBody3d>,
     groups: Option<&'static CollisionGroups3d>,
     parented: Has<ChildOf>,
+    teleported: Has<crate::Teleport3d>,
     controller: Option<&'static mut CharacterController3d>,
     collider: Option<&'static mut Collider3d>,
     offset: Option<&'static ColliderOffset3d>,
@@ -148,6 +150,9 @@ pub(super) fn drive_characters(
         let Ok(mut input) = characters.get_mut(entity) else {
             continue;
         };
+        if PoseSource::resolve(input.teleported, true, false) != PoseSource::Motor {
+            continue;
+        }
         let mut base = PhysicsPose3d::from_transform(&input.transform);
         let include = |candidate| {
             candidate != entity && !owners.get(candidate).is_ok_and(|owner| owner.0 == entity)
@@ -305,27 +310,28 @@ fn adjust_posture(
         } => (*half_height, *radius),
         _ => return Err(PhysicsError3d::InvalidCharacterPosture),
     };
-    let next = posture
-        .next_height(2.0 * (half + radius), 2.0 * radius, seconds)
+    let step = posture
+        .adjustment(half, radius, seconds)
         .ok_or(PhysicsError3d::InvalidCharacterPosture)?;
-    let next_half = next * 0.5 - radius;
-    if next_half == half {
-        posture.stand_blocked = false;
-        return Ok(());
-    }
-    if next_half > half {
-        let travel = up * (2.0 * (posture.standing_height * 0.5 - radius - half));
-        let filter = PhysicsQueryFilter3d {
-            include_sensors: false,
-            groups: input.motor.filter.groups.or(input.groups.copied()),
-            ..input.motor.filter
-        };
-        let blocked = physics.posture_blocked(entity, collider, origin, travel, filter, include)?;
+    let next_half = step.next_half;
+    let filter = PhysicsQueryFilter3d {
+        include_sensors: false,
+        groups: input.motor.filter.groups.or(input.groups.copied()),
+        ..input.motor.filter
+    };
+    if step.clearance > 0.0 {
+        let travel = up * step.clearance;
+        let blocked =
+            physics.posture_blocked(entity, collider, origin, travel, filter, &include)?;
 
-        posture.stand_blocked = blocked;
         if blocked {
+            posture.commit_adjustment(step, true);
             return Ok(());
         }
+    }
+    if next_half == half {
+        posture.commit_adjustment(step, false);
+        return Ok(());
     }
     let mut resized = collider.clone();
     match &mut resized {
@@ -343,6 +349,21 @@ fn adjust_posture(
     }
     let new_base = PhysicsPose3d::new(center, base.rotation);
     new_base.validated()?;
+    if next_half > half {
+        // End the sweep at the rounded candidate, including any world-space residual.
+        let travel = up * (next_half - half);
+        let mut start = match input.offset {
+            Some(offset) => new_base.compose(offset.0)?,
+            None => new_base,
+        };
+        start.translation -= travel;
+        let blocked = physics.posture_blocked(entity, &resized, start, travel, filter, include)?;
+
+        if blocked {
+            posture.commit_adjustment(step, true);
+            return Ok(());
+        }
+    }
     crate::PreparedShape3d::new(&resized)?;
     if let Some(controller) = input.controller.as_deref_mut() {
         *controller = CharacterController3d::new(&resized, controller.definition().1)?;
@@ -352,7 +373,7 @@ fn adjust_posture(
     }
     physics.insert_posture_residual(entity, residual);
     physics.set_posture_pose(entity, new_base)?;
-    posture.stand_blocked = false;
+    posture.commit_adjustment(step, false);
     *base = new_base;
     base.write_transform(&mut input.transform);
     Ok(())

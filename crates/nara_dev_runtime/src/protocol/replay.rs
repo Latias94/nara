@@ -190,6 +190,7 @@ impl StepInput {
             buffer.clear();
         }
         w.insert_resource(input);
+        w.insert_resource(ReplayOverride);
         Ok(())
     }
     pub(super) fn complete(
@@ -197,7 +198,7 @@ impl StepInput {
         w: &mut World,
         index: usize,
     ) -> Result<(ActionReceipt, bool), String> {
-        w.remove_resource::<FixedInputOverride>();
+        ReplayOverride::clear(w);
         let time = w.resource::<FixedTime>();
         let published = w
             .get_resource::<FixedActionState>()
@@ -266,8 +267,22 @@ pub(super) struct HostFrame {
     max_steps: u32,
 }
 impl DevRuntimeProviders {
-    pub(crate) fn register_frame_observer(app: &mut nara_app::App) {
-        app.on_fixed_commit(HostFrame::commit);
+    pub(crate) fn register_frame_observer(
+        app: &mut nara_app::App,
+    ) -> Result<(), nara_app::PluginError> {
+        let installed = {
+            let world = app.world_mut()?;
+            let mut providers = world.resource_mut::<Self>();
+            std::mem::replace(&mut providers.frame_observer_installed, true)
+        };
+        if !installed {
+            app.register_close_participant(
+                nara_app::RuntimeCloseParticipantId::new("nara.dev-runtime.replay"),
+                ReplayClose,
+            )?;
+            app.on_fixed_commit(HostFrame::commit);
+        }
+        Ok(())
     }
 }
 impl HostFrame {
@@ -327,13 +342,58 @@ impl HostFrame {
             }
         });
     }
-    pub fn finish(w: &mut World) -> Option<Self> {
-        let frame = w.remove_resource::<Self>()?;
-        w.remove_resource::<FixedInputOverride>();
+    pub fn finish(w: &mut World) -> Result<Self, String> {
+        if !w.contains_resource::<FixedTime>() {
+            return Err("missing fixed clock".into());
+        }
+        let frame = w.remove_resource::<Self>().ok_or("missing host frame")?;
+        ReplayOverride::clear(w);
         w.insert_resource(frame.settings);
-        let _ = w
+        if let Err(e) = w
             .resource_mut::<FixedTime>()
-            .set_max_steps_per_frame(frame.max_steps);
-        Some(frame)
+            .set_max_steps_per_frame(frame.max_steps)
+        {
+            w.insert_resource(frame);
+            return Err(e.to_string());
+        }
+        Ok(frame)
+    }
+}
+
+#[derive(nara_ecs::Resource)]
+pub(super) struct ReplayOverride;
+
+impl ReplayOverride {
+    pub(super) fn clear(world: &mut World) {
+        if world.remove_resource::<Self>().is_some() {
+            world.remove_resource::<FixedInputOverride>();
+        }
+    }
+}
+
+// Native runners can retire the runtime directly after AppExit, without another host poll.
+struct ReplayClose;
+
+impl nara_app::RuntimeCloseParticipant for ReplayClose {
+    fn begin_close(
+        &mut self,
+        context: &mut nara_app::RuntimeCloseContext<'_>,
+    ) -> Result<nara_app::RuntimeCloseProgress, nara_app::RuntimeCloseParticipantError> {
+        self.poll_close(context)
+    }
+
+    fn poll_close(
+        &mut self,
+        context: &mut nara_app::RuntimeCloseContext<'_>,
+    ) -> Result<nara_app::RuntimeCloseProgress, nara_app::RuntimeCloseParticipantError> {
+        context.with_world_mut(|world| {
+            if world.contains_resource::<HostFrame>() {
+                HostFrame::finish(world).map_err(|_| {
+                    nara_app::RuntimeCloseParticipantError::retryable("replay_cleanup")
+                })?;
+            }
+            ReplayOverride::clear(world);
+            Ok(nara_app::RuntimeCloseProgress::Complete)
+        })
     }
 }

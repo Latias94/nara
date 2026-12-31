@@ -10,6 +10,7 @@ use crate::events::{EventChannel, EventLevel};
 
 pub const SESSION_RPC_PROTOCOL_VERSION: u32 = 1;
 pub const MAX_SESSION_RPC_REQUEST_BYTES: usize = 256 * 1024;
+pub const MAX_EVENT_DATA_BYTES: usize = 256 * 1024;
 pub const MAX_SESSION_RPC_RESPONSE_BYTES: usize = 512 * 1024;
 pub const DEFAULT_OBSERVE_SUMMARY_BYTES: u32 = 4 * 1024;
 pub const MAX_OBSERVE_FOCUSED_BYTES: u32 = 16 * 1024;
@@ -1490,6 +1491,37 @@ pub fn shrink_causal(data: &mut Value) -> bool {
         )
 }
 
+/// Reserve trusted metadata and replay arguments before invoking mutable providers.
+pub struct RunBudget {
+    remaining: usize,
+}
+impl RunBudget {
+    pub fn reserve(inputs: usize, actions: &[TickActionCall]) -> Option<Self> {
+        let mut remaining = MAX_SESSION_RPC_RESPONSE_BYTES
+            .checked_sub(inputs.checked_mul(256)?.checked_add(4096)?)?;
+        for call in actions {
+            // Both the trusted receipt and replay record carry the escaped identifier.
+            let id = serde_json::to_vec(&call.action_id).ok()?.len();
+            let args = serde_json::to_vec(&call.args).ok()?.len();
+            remaining = remaining
+                .checked_sub(512)?
+                .checked_sub(id.checked_mul(2)?)?
+                .checked_sub(args)?;
+        }
+        Some(Self { remaining })
+    }
+    pub fn fit(&mut self, receipt: &mut ActionReceipt) {
+        if let Some(value) = &receipt.value {
+            let size = serde_json::to_vec(value).map_or(usize::MAX, |v| v.len());
+            if size > self.remaining {
+                receipt.value = None;
+            } else {
+                self.remaining -= size;
+            }
+        }
+    }
+}
+
 impl DevEventEnvelope {
     /// Runtime event payloads have no text provenance. Keep the typed channel and stamps.
     pub fn project_diagnostic(&mut self) {
@@ -1503,6 +1535,7 @@ impl DevEventEnvelope {
         self.data_json = self
             .data_json
             .take()
+            .filter(|s| s.len() <= MAX_EVENT_DATA_BYTES)
             .and_then(|s| serde_json::from_str::<Value>(&s).ok())
             .map(|mut v| {
                 project_causal(&mut v);

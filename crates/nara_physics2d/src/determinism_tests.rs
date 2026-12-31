@@ -728,3 +728,322 @@ fn standing_through_one_way_respects_facing_and_pass_requests() {
         );
     }
 }
+
+#[test]
+fn crouch_can_grow_under_a_low_ceiling_and_tiny_steps_accumulate() {
+    let mut app = App::new();
+    app.add_plugin(Physics2dPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    world.spawn((
+        Collider2d::Box {
+            half_extents: Vec2::splat(0.7),
+        },
+        Transform::from_xyz(0., 2., 0.),
+    ));
+    let actor = world
+        .spawn((
+            walking_motor(),
+            Collider2d::Box {
+                half_extents: Vec2::splat(0.4),
+            },
+            Transform::from_xyz(0., 0.4, 0.),
+        ))
+        .id();
+    let dt = std::time::Duration::from_millis(100);
+    app.step_fixed(dt).unwrap();
+    let mut posture = crate::CharacterPosture::new(2., 1.);
+    posture.crouching = true;
+    app.world_mut().unwrap().entity_mut(actor).insert(posture);
+    app.step_fixed(dt).unwrap();
+    let height = |app: &App| match app.world().get::<Collider2d>(actor).unwrap() {
+        Collider2d::Box { half_extents } => 2. * half_extents.y,
+        _ => unreachable!(),
+    };
+    assert_eq!(height(&app), 1.0);
+    assert!(
+        !app.world()
+            .get::<crate::CharacterPosture>(actor)
+            .unwrap()
+            .stand_blocked
+    );
+    posture.crouched_height = 1.1;
+    posture.speed = Some(1e-7);
+    app.world_mut().unwrap().entity_mut(actor).insert(posture);
+    app.step_fixed(dt).unwrap();
+    assert_eq!(height(&app), 1.0);
+    for _ in 1..12 {
+        app.step_fixed(dt).unwrap();
+    }
+    assert_eq!(height(&app), 1.0_f32.next_up());
+}
+
+#[cfg(feature = "rapier")]
+#[test]
+fn equal_support_carry_survives_reverse_registration_and_rebuild() {
+    let run = |reverse: bool, authored: bool| {
+        let mut app = App::new();
+        app.add_plugin(Physics2dPlugin).unwrap();
+        let world = app.world_mut().unwrap();
+        let mut ids = [world.spawn_empty().id(), world.spawn_empty().id()];
+        ids.sort_unstable();
+        if authored {
+            // Authored IDs deliberately reverse ECS allocation order.
+            ids.reverse();
+            for (id, suffix) in ids.into_iter().zip([1, 2]) {
+                world.entity_mut(id).insert(nara_scene::EntityIdentity(
+                    format!("0193a100-1111-7000-8000-{suffix:012}")
+                        .parse()
+                        .unwrap(),
+                ));
+            }
+        }
+        let dt = std::time::Duration::from_millis(50);
+        for i in if reverse { [1, 0] } else { [0, 1] } {
+            app.world_mut().unwrap().entity_mut(ids[i]).insert((
+                RigidBody2d::KinematicVelocity,
+                Collider2d::Box {
+                    half_extents: Vec2::splat(5.),
+                },
+                Transform::from_xyz(0., -5., 0.),
+                Velocity2d {
+                    linear: Vec2::X * [2., -3.][i],
+                    ..Default::default()
+                },
+            ));
+            app.step_fixed(dt).unwrap();
+        }
+        let checkpoint = app
+            .world()
+            .resource::<PhysicsWorld2d>()
+            .capture_checkpoint();
+        app.world_mut()
+            .unwrap()
+            .resource_mut::<PhysicsWorld2d>()
+            .restore_checkpoint(&checkpoint);
+        let actor = app
+            .world_mut()
+            .unwrap()
+            .spawn((
+                walking_motor(),
+                Collider2d::Box {
+                    half_extents: Vec2::splat(0.25),
+                },
+                Transform::from_xyz(0., 0.27, 0.),
+            ))
+            .id();
+        app.step_fixed(dt).unwrap();
+        app.world().get::<Transform>(actor).unwrap().translation.x
+    };
+    let forward = run(false, false);
+    assert!((forward - 0.1).abs() < 1e-5, "{forward}");
+    assert_eq!(run(true, false), forward);
+    assert_eq!(run(false, true), forward);
+    assert_eq!(run(true, true), forward);
+}
+
+#[test]
+fn accepted_teleport_reanchors_crouch_under_low_ceiling() {
+    let mut app = App::new();
+    app.add_plugin(Physics2dPlugin).unwrap();
+    let dt = std::time::Duration::from_millis(50);
+    let world = app.world_mut().unwrap();
+    world.spawn((
+        Collider2d::Box {
+            half_extents: Vec2::ONE,
+        },
+        Transform::from_xyz(0., 3.03125, 0.),
+    ));
+    let actor = world
+        .spawn((
+            walking_motor(),
+            Collider2d::Box {
+                half_extents: Vec2::ONE,
+            },
+            Transform::from_xyz(0., 1048578., 0.),
+        ))
+        .id();
+    app.step_fixed(dt).unwrap();
+    let mut posture = crate::CharacterPosture::new(2., 0.84375);
+    posture.crouching = true;
+    app.world_mut().unwrap().entity_mut(actor).insert(posture);
+    app.step_fixed(dt).unwrap();
+    assert_eq!(
+        app.world().get::<Transform>(actor).unwrap().translation.y,
+        1_048_578.0_f32 - 0.625
+    );
+    app.world_mut()
+        .unwrap()
+        .entity_mut(actor)
+        .insert((crate::Teleport2d, Transform::from_xyz(0., 0.421875, 0.)));
+    app.step_fixed(dt).unwrap();
+    assert!(app.world().get::<crate::Teleport2d>(actor).is_none());
+    assert_eq!(
+        app.world()
+            .resource::<PhysicsWorld2d>()
+            .posture_residual(actor),
+        [0.; 2]
+    );
+    app.world_mut()
+        .unwrap()
+        .get_mut::<crate::CharacterPosture>(actor)
+        .unwrap()
+        .crouching = false;
+    app.step_fixed(dt).unwrap();
+    assert!(
+        !app.world()
+            .get::<crate::CharacterPosture>(actor)
+            .unwrap()
+            .stand_blocked
+    );
+    assert_eq!(
+        app.world().get::<Transform>(actor).unwrap().translation.y,
+        1.
+    );
+    assert_eq!(
+        *app.world().get::<Collider2d>(actor).unwrap(),
+        Collider2d::Box {
+            half_extents: Vec2::ONE
+        }
+    );
+}
+
+#[cfg(feature = "rapier")]
+#[test]
+fn equal_toi_solids_and_compound_parts_prefer_the_upward_normal() {
+    use crate::PhysicsPose2d;
+    for compound in [false, true] {
+        for reverse in [false, true] {
+            let mut app = App::new();
+            app.add_plugin(Physics2dPlugin).unwrap();
+            let dt = std::time::Duration::from_millis(50);
+            let world = app.world_mut().unwrap();
+            let ids = [world.spawn_empty().id(), world.spawn_empty().id()];
+            let pose = |p| PhysicsPose2d {
+                translation: p,
+                ..PhysicsPose2d::IDENTITY
+            };
+            let shape = Collider2d::Box {
+                half_extents: Vec2::ONE,
+            };
+            let centers = [Vec2::X * 3. - Vec2::Y, Vec2::X - Vec2::Y * 3.];
+            let order = if reverse { [1, 0] } else { [0, 1] };
+            if compound {
+                let parts = order.map(|i| crate::CompoundPart2d {
+                    pose: pose(centers[i]),
+                    shape: shape.clone(),
+                });
+                world.entity_mut(ids[1]).insert((
+                    crate::CompoundCollider2d::from_parts(parts).unwrap(),
+                    Transform::default(),
+                ));
+                app.step_fixed(dt).unwrap();
+            } else {
+                for i in order {
+                    let p = centers[i];
+                    app.world_mut()
+                        .unwrap()
+                        .entity_mut(ids[i])
+                        .insert((shape.clone(), Transform::from_xyz(p.x, p.y, 0.)));
+                    app.step_fixed(dt).unwrap();
+                }
+            }
+            let hit = app
+                .world()
+                .resource::<PhysicsWorld2d>()
+                .cast_shape(
+                    shape,
+                    pose(Vec2::ZERO),
+                    (Vec2::X - Vec2::Y) * 2.,
+                    Default::default(),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(hit.entity, ids[1]);
+            assert!((hit.fraction - 0.5).abs() < 1e-5, "{hit:?}");
+            assert!(hit.normal.y > 0.99, "{hit:?}");
+        }
+    }
+}
+
+#[cfg(feature = "rapier")]
+#[test]
+fn equal_toi_push_uses_the_same_solid_in_both_registration_orders() {
+    for reverse in [false, true] {
+        let mut app = push_world();
+        let world = app.world_mut().unwrap();
+        let mut ids = [world.spawn_empty().id(), world.spawn_empty().id()];
+        ids.sort_unstable();
+        for i in if reverse { [1, 0] } else { [0, 1] } {
+            // Separate the bodies from each other while admitting both to the sweep.
+            app.world_mut().unwrap().entity_mut(ids[i]).insert((
+                RigidBody2d::Dynamic,
+                Collider2d::Box {
+                    half_extents: Vec2::splat(0.5),
+                },
+                Transform::from_xyz(2., 0., 0.),
+                crate::CollisionGroups2d::new(1 << i, 1 << i),
+            ));
+            app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+        }
+        let mut physics = app.world_mut().unwrap().resource_mut::<PhysicsWorld2d>();
+        sweep_push(&mut physics, Vec2::ZERO, Vec2::X * 4.);
+        let rapier = physics.as_rapier_mut();
+        assert_eq!(rapier.pending_pushes.len(), 1);
+        rapier.apply_character_pushes();
+        let speed = |id| {
+            rapier.native.bodies[rapier.body_handle(id).unwrap()]
+                .linvel()
+                .x
+        };
+        assert!(speed(ids[0]) > 0.);
+        assert_eq!(speed(ids[1]), 0.);
+    }
+}
+
+#[test]
+fn growth_checks_the_rounded_center_before_publishing_the_shape() {
+    let mut app = App::new();
+    app.add_plugin(Physics2dPlugin).unwrap();
+    let world = app.world_mut().unwrap();
+    world.spawn((
+        Collider2d::Box {
+            half_extents: Vec2::ONE,
+        },
+        Transform::from_xyz(0., 3.03125, 0.),
+    ));
+    let shape = Collider2d::Box {
+        half_extents: Vec2::splat(0.421875),
+    };
+    let actor = world
+        .spawn((
+            walking_motor(),
+            shape.clone(),
+            Transform::from_xyz(0., 0.421875, 0.),
+        ))
+        .id();
+    let dt = std::time::Duration::from_millis(50);
+    app.step_fixed(dt).unwrap();
+    let world = app.world_mut().unwrap();
+    world
+        .entity_mut(actor)
+        .insert(crate::CharacterPosture::new(2., 0.84375));
+    // Simulate the position residual carried by a crouched character from a distant location.
+    let mut residual = [0.; 2];
+    residual[1] = 0.046875;
+    world
+        .resource_mut::<PhysicsWorld2d>()
+        .set_posture_residual(actor, residual);
+    app.step_fixed(dt).unwrap();
+    let world = app.world();
+    assert!(
+        world
+            .get::<crate::CharacterPosture>(actor)
+            .unwrap()
+            .stand_blocked
+    );
+    assert_eq!(world.get::<Collider2d>(actor), Some(&shape));
+    assert_eq!(
+        world.get::<Transform>(actor).unwrap().translation.y,
+        0.421875
+    );
+}

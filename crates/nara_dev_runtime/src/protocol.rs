@@ -93,6 +93,7 @@ struct PendingControl {
 }
 
 /// Drives NDC1 at host boundaries. Only the authenticated supervisor can request a lease.
+/// Call [Self::shutdown] before detaching from a runtime that can outlive this host.
 pub struct DevRuntimeHost {
     perf: nara_dev_protocol::dev_channel::PerfPublisher,
     stepped: bool,
@@ -105,7 +106,7 @@ pub struct DevRuntimeHost {
     pending: Option<PendingControl>,
     session_epoch: u64,
     control_gen: u64,
-    checkpoints: BTreeMap<u64, FixedTimelineSnapshot>,
+    checkpoints: BTreeMap<u64, SessionCheckpoint>,
     next_checkpoint_id: u64,
     run: Option<ActiveRun>,
     sync: Option<(u64, u64)>,
@@ -113,11 +114,27 @@ pub struct DevRuntimeHost {
     synthetic: crate::bindings::input::State,
     replay_order: (u64, u32),
     pending_events: VecDeque<DevChannelFrame>,
+    disconnect: Option<DisconnectCleanup>,
+    drain_cursor: usize,
+    pending_bytes: usize,
+    dropped_bytes: u64,
     runtime_dropped_events: u64,
     rpc_replies: VecDeque<DevChannelFrame>,
     replies: VecDeque<(u64, DevControlEvent)>,
 }
 
+struct SessionCheckpoint {
+    timeline: FixedTimelineSnapshot,
+    replay_order: (u64, u32),
+    label: Option<String>,
+}
+#[derive(Default)]
+struct DisconnectCleanup {
+    stop: Option<RuntimeControlTicket>,
+    released: bool,
+    stopped: bool,
+    last_failure: Option<String>,
+}
 impl DevRuntimeHost {
     pub fn connect_from_env(mode: DevLaunchMode) -> io::Result<Self> {
         Ok(Self::with_epoch(
@@ -155,6 +172,10 @@ impl DevRuntimeHost {
             synthetic: Default::default(),
             replay_order: (0, 0),
             pending_events: VecDeque::new(),
+            disconnect: None,
+            drain_cursor: 0,
+            pending_bytes: 0,
+            dropped_bytes: 0,
             runtime_dropped_events: 0,
             rpc_replies: VecDeque::new(),
             replies: VecDeque::new(),
@@ -178,8 +199,27 @@ impl DevRuntimeHost {
 
     /// Observes the initialized app and polls bounded batches without waiting for network I/O.
     pub fn poll_commands(&mut self, runtime: &mut impl DevRuntimeDriver) -> io::Result<()> {
+        // Window drivers poll once more on exit. Do not start new work during retirement.
+        if self.run.is_some()
+            && runtime
+                .world()
+                .get_resource::<nara_app::AppExitRequests>()
+                .and_then(nara_app::AppExitRequests::requested)
+                .is_some()
+        {
+            return self.shutdown(runtime);
+        }
+        let outcome = self.poll_session(runtime);
+        if outcome.is_err() {
+            self.shutdown(runtime)?;
+        }
+        outcome
+    }
+
+    fn poll_session(&mut self, runtime: &mut impl DevRuntimeDriver) -> io::Result<()> {
         self.observe(runtime.world());
         if self.channel.is_none() {
+            self.retry_disconnect(runtime);
             return Ok(());
         }
         if self.session_epoch == 0 {
@@ -193,24 +233,76 @@ impl DevRuntimeHost {
                     | io::ErrorKind::ConnectionAborted
                     | io::ErrorKind::ConnectionReset
                     | io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::TimedOut
+                    | io::ErrorKind::InvalidData
                     | io::ErrorKind::NotConnected
             )
         {
             self.channel = None;
-            let _ = rpc::scoped(runtime, |w| self.synthetic.release(w));
+            self.disconnect = Some(DisconnectCleanup::default());
             self.lease = None;
             self.pending = None;
             self.replies.clear();
             self.rpc_replies.clear();
             self.discard_pending_events();
-            self.run = None;
+            self.perf = Default::default();
             self.sync = None;
-            let _ = runtime.request_control(RuntimeControl::Stop);
+            self.retry_disconnect(runtime);
+            if error.kind() == io::ErrorKind::TimedOut {
+                return result;
+            }
             return Ok(());
         }
         result
     }
 
+    pub fn disconnect_failure(&self) -> Option<&str> {
+        self.disconnect.as_ref()?.last_failure.as_deref()
+    }
+    pub fn checkpoint_label(&self, id: u64) -> Option<&str> {
+        self.checkpoints.get(&id)?.label.as_deref()
+    }
+    pub fn dropped_event_bytes(&self) -> u64 {
+        self.dropped_bytes
+    }
+    fn retry_disconnect(&mut self, rt: &mut impl DevRuntimeDriver) {
+        let Some(mut cleanup) = self.disconnect.take() else {
+            return;
+        };
+        if !cleanup.released {
+            if let Some(run) = self.run.take()
+                && run.teardown(rt).is_err()
+            {
+                self.run = Some(run);
+                cleanup.last_failure = Some("run teardown unavailable".into());
+            }
+            cleanup.released =
+                self.run.is_none() && rpc::scoped(rt, |w| self.synthetic.release(w)).is_ok();
+        }
+        if !cleanup.stopped {
+            if cleanup.stop.is_none() {
+                match rt.request_control(RuntimeControl::Stop) {
+                    RuntimeControlRequestResult::Accepted(t) => cleanup.stop = Some(t),
+                    RuntimeControlRequestResult::Rejected(e) => {
+                        cleanup.last_failure = Some(format!("stop rejected: {e:?}"))
+                    }
+                }
+            }
+            if let Some(ticket) = cleanup.stop {
+                match rt.control_status(ticket) {
+                    Some(RuntimeControlStatus::Applied) => cleanup.stopped = true,
+                    Some(RuntimeControlStatus::Pending) => (),
+                    other => {
+                        cleanup.stop = None;
+                        cleanup.last_failure = Some(format!("stop failed: {other:?}"));
+                    }
+                }
+            }
+        }
+        if !cleanup.stopped || !cleanup.released {
+            self.disconnect = Some(cleanup);
+        }
+    }
     fn poll_connected(&mut self, runtime: &mut impl DevRuntimeDriver) -> io::Result<()> {
         // Queue final outcomes even under backpressure. A stopped runner only flushes
         // after this poll, and a later release cannot invalidate an applied ticket.
@@ -243,6 +335,9 @@ impl DevRuntimeHost {
         }
         self.send_replies()?;
         self.poll_rpc(runtime)?;
+        if let Some(channel) = &self.channel {
+            self.perf.flush(channel.sender())?;
+        }
         // Bootstrap consumers expect readiness before the first telemetry event.
         if !self.readiness.is_ready() {
             return Ok(());
@@ -251,7 +346,7 @@ impl DevRuntimeHost {
         let Some(channel) = &self.channel else {
             return Ok(());
         };
-        self.perf.flush(channel.sender())?;
+
         let base = nara_dev_protocol::dev_channel::DevTelemetrySample {
             frame_index: stamp.frame_index,
             fixed_tick: stamp.fixed_tick,
@@ -328,6 +423,9 @@ impl DevRuntimeHost {
         if matches!(action, RuntimeControl::Pause | RuntimeControl::Stop) {
             let interrupted = self.run.is_some();
             self.interrupt_run(runtime);
+            if self.run.is_some() && action == RuntimeControl::Pause {
+                return Some(rejection("run cleanup failed"));
+            }
             if interrupted
                 && action == RuntimeControl::Pause
                 && runtime
@@ -485,7 +583,7 @@ impl DevRuntimeHost {
             .checked_add(timeout)
             .ok_or(io::ErrorKind::InvalidInput)?;
         loop {
-            if !(self.replies.is_empty() && self.rpc_replies.is_empty())
+            if (self.perf.has_details() || !self.replies.is_empty() || !self.rpc_replies.is_empty())
                 && Instant::now() >= deadline
             {
                 return Err(io::ErrorKind::TimedOut.into());
@@ -498,8 +596,12 @@ impl DevRuntimeHost {
                 return Ok(());
             };
             let remaining = deadline.saturating_duration_since(Instant::now());
+            self.perf.flush(channel.sender())?;
             channel.flush(remaining)?;
-            if drained && (self.pending_events.is_empty() || Instant::now() >= deadline) {
+            if drained
+                && !self.perf.has_details()
+                && (self.pending_events.is_empty() || Instant::now() >= deadline)
+            {
                 self.discard_pending_events();
                 return Ok(());
             }

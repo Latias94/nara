@@ -136,7 +136,7 @@ impl Views {
             }
             Source::Image(reference, settings) => match products.environment_image(reference) {
                 Ok(image) => Environment::Panorama(image, settings),
-                Err(error @ BakeError::Archive(_)) => return Err(error),
+                Err(error @ (BakeError::Archive(_) | BakeError::Interrupted)) => return Err(error),
                 Err(error) => {
                     let reason = error.to_string();
                     for view in std::iter::once(first).chain(views) {

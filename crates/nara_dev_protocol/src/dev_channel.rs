@@ -62,6 +62,8 @@ pub struct DevChannelHost {
     accept_worker: Option<JoinHandle<()>>,
     cancel_accept: Arc<AtomicBool>,
     peer: Option<DevChannelClient>,
+    refusal: Option<DevChannelFrame>,
+    refusal_due: bool,
 }
 
 impl DevChannelHost {
@@ -90,6 +92,8 @@ impl DevChannelHost {
             accept_worker: Some(accept_worker),
             cancel_accept,
             peer: None,
+            refusal: None,
+            refusal_due: false,
         })
     }
 
@@ -113,20 +117,50 @@ impl DevChannelHost {
         result
     }
 
-    /// Returns `WouldBlock` until the peer has authenticated or if its outbound queue is full.
+    /// Session requests that cannot be admitted get a local busy receipt. One
+    /// dedicated refusal slot keeps this bounded without consuming a reply credit.
     pub fn send_frame(&mut self, frame: DevChannelFrame) -> io::Result<u64> {
-        self.peer()?
-            .ok_or(io::ErrorKind::WouldBlock)?
-            .sender()
-            .send_frame(frame)
+        let can_refuse = self.refusal.is_none()
+            && frame.topic == TOPIC_SESSION_RPC
+            && frame.kind == DevFrameKind::Request;
+        let sender = self.peer()?.ok_or(io::ErrorKind::WouldBlock)?.sender();
+        match sender.try_send_owned(frame)? {
+            Ok(seq) => Ok(seq),
+            Err(_) if can_refuse => {
+                let mut queue = sender
+                    .outgoing
+                    .lock()
+                    .map_err(|_| io::ErrorKind::BrokenPipe)?;
+                let seq = queue.next_sequence()?;
+                let reply = crate::session_rpc::wire::encode_response(
+                    seq,
+                    &crate::session_rpc::SessionRpcResponse::Error {
+                        code: "rpc_queue_full".into(),
+                        message: "in-flight session RPC queue is full".into(),
+                    },
+                )?;
+                queue.sequence = seq;
+                drop(queue);
+                self.refusal = Some(reply);
+                Ok(seq)
+            }
+            Err(_) => Err(io::ErrorKind::WouldBlock.into()),
+        }
     }
 
     /// Returns `Ok(None)` when no frame is ready, including while waiting for authentication.
     pub fn try_recv(&mut self) -> io::Result<Option<DevChannelFrame>> {
-        match self.peer()? {
-            Some(peer) => peer.try_recv(),
-            None => Ok(None),
+        if self.refusal_due {
+            self.refusal_due = false;
+            return Ok(self.refusal.take());
         }
+        if let Some(peer) = self.peer()?
+            && let Some(frame) = peer.try_recv()?
+        {
+            self.refusal_due = self.refusal.is_some();
+            return Ok(Some(frame));
+        }
+        Ok(self.refusal.take())
     }
 
     /// Reports whether a peer has completed authentication, even before sending its first frame.
@@ -141,6 +175,11 @@ impl DevChannelHost {
             .map_or(0, DevChannelClient::dropped_non_control_frames)
     }
 
+    pub fn lane_drops(&self) -> DevLaneDrops {
+        self.peer
+            .as_ref()
+            .map_or_else(DevLaneDrops::default, DevChannelClient::lane_drops)
+    }
     fn peer(&mut self) -> io::Result<Option<&DevChannelClient>> {
         if self.peer.is_none() {
             match self.accepted.try_recv() {
@@ -166,12 +205,43 @@ impl Drop for DevChannelHost {
     }
 }
 
+#[derive(Default)]
+struct DropMeter {
+    frames: AtomicU64,
+    bytes: AtomicU64,
+}
+impl DropMeter {
+    fn record(&self, frame: &DevChannelFrame) {
+        self.frames.fetch_add(1, Ordering::Relaxed);
+        self.bytes
+            .fetch_add(frame.payload.len() as u64, Ordering::Relaxed);
+    }
+    fn read(&self) -> (u64, u64) {
+        (
+            self.frames.load(Ordering::Relaxed),
+            self.bytes.load(Ordering::Relaxed),
+        )
+    }
+}
+#[derive(Default)]
+struct DropMeters {
+    telemetry: DropMeter,
+    data: DropMeter,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DevLaneDrops {
+    pub telemetry_frames: u64,
+    pub telemetry_bytes: u64,
+    pub data_frames: u64,
+    pub data_bytes: u64,
+}
+
 /// Owns a connected endpoint. Dropping it closes the socket and cancels its workers.
 pub struct DevChannelClient {
     sender: DevChannelSender,
     link: Arc<Link>,
     incoming: Lanes<Receiver<DevChannelFrame>>,
-    dropped_non_control: Arc<AtomicU64>,
+    dropped_non_control: Arc<DropMeters>,
     read_error: Arc<Mutex<Option<io::Error>>>,
     reader: Option<JoinHandle<()>>,
     writer: Option<JoinHandle<()>>,
@@ -227,37 +297,66 @@ impl DevChannelClient {
 
     /// Number of incoming non-control/non-RPC frames dropped due to lane backpressure.
     pub fn dropped_non_control_frames(&self) -> u64 {
-        self.dropped_non_control.load(Ordering::Relaxed)
+        let stats = self.lane_drops();
+        stats.telemetry_frames.saturating_add(stats.data_frames)
+    }
+    pub fn lane_drops(&self) -> DevLaneDrops {
+        let (telemetry_frames, telemetry_bytes) = self.dropped_non_control.telemetry.read();
+        let (data_frames, data_bytes) = self.dropped_non_control.data.read();
+        DevLaneDrops {
+            telemetry_frames,
+            telemetry_bytes,
+            data_frames,
+            data_bytes,
+        }
     }
 
     fn try_recv_lane(&self, lane: Lane) -> io::Result<Option<DevChannelFrame>> {
-        let receive = || self.incoming.get(lane).try_recv().ok();
+        let receive = || {
+            if lane == Lane::Rpc
+                && let Ok(reply) = self.incoming.get(Lane::Reply).try_recv()
+            {
+                return Some(reply);
+            }
+            self.incoming.get(lane).try_recv().ok()
+        };
         if let Some(frame) = receive() {
-            return Ok(Some(frame));
+            return self.consume(frame).map(Some);
         }
         let mut error = self
             .read_error
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         match (receive(), error.as_mut()) {
-            (Some(frame), _) => Ok(Some(frame)),
+            (Some(frame), _) => self.consume(frame).map(Some),
             (None, Some(error)) => Err(std::mem::replace(error, io::ErrorKind::BrokenPipe.into())),
             (None, None) => Ok(None),
         }
     }
 
+    fn consume(&self, frame: DevChannelFrame) -> io::Result<DevChannelFrame> {
+        if Lane::for_frame(&frame) == Lane::Reply {
+            let mut queue = self
+                .sender
+                .outgoing
+                .lock()
+                .map_err(|_| io::ErrorKind::BrokenPipe)?;
+            queue.credits.sent.remove(&frame.sequence);
+        }
+        Ok(frame)
+    }
     /// Gives controls priority over telemetry and plugin frames. Reports disconnect after the
     /// queued frames have been read.
     pub fn try_recv(&self) -> io::Result<Option<DevChannelFrame>> {
         if let Some(frame) = self.incoming.try_recv() {
-            return Ok(Some(frame));
+            return self.consume(frame).map(Some);
         }
         let mut error = self
             .read_error
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         match (self.incoming.try_recv(), error.as_mut()) {
-            (Some(frame), _) => Ok(Some(frame)),
+            (Some(frame), _) => self.consume(frame).map(Some),
             (None, Some(error)) => Err(std::mem::replace(error, io::ErrorKind::BrokenPipe.into())),
             (None, None) => Ok(None),
         }
@@ -310,7 +409,7 @@ impl DevChannelClient {
         let (order, ordered) = mpsc::sync_channel(ORDER_CAPACITY);
         let (recv_queue, incoming) = lanes::channels();
         let read_error = Arc::new(Mutex::new(None));
-        let dropped_non_control = Arc::new(AtomicU64::new(0));
+        let dropped_non_control = Arc::new(DropMeters::default());
         let writer_link = Arc::clone(&link);
         let writer = thread::Builder::new()
             .name("nara-dev-write".into())
@@ -321,6 +420,7 @@ impl DevChannelClient {
         let mut client = Self {
             sender: DevChannelSender {
                 outgoing: Arc::new(Mutex::new(SendQueue {
+                    credits: Credits::default(),
                     sequence: 0,
                     queue: send,
                     order,
@@ -386,7 +486,15 @@ pub struct DevChannelSender {
 impl DevChannelSender {
     /// Queues a validated frame without waiting for socket I/O. Events and requests receive
     /// increasing local sequences. Acknowledgments echo the peer's request sequence.
-    pub fn send_frame(&self, mut frame: DevChannelFrame) -> io::Result<u64> {
+    pub fn send_frame(&self, frame: DevChannelFrame) -> io::Result<u64> {
+        self.try_send_owned(frame)?
+            .map_err(|_| io::ErrorKind::WouldBlock.into())
+    }
+    /// A full lane returns the original allocation for a later retry.
+    pub fn try_send_owned(
+        &self,
+        mut frame: DevChannelFrame,
+    ) -> io::Result<Result<u64, DevChannelFrame>> {
         frame.validate()?;
         if self
             .link
@@ -401,22 +509,35 @@ impl DevChannelSender {
             .map_err(|_| io::Error::other("development channel send queue poisoned"))?;
         let originates_here = frame.kind != DevFrameKind::Ack;
         if originates_here {
-            frame.sequence = outgoing
-                .sequence
-                .checked_add(1)
-                .ok_or_else(|| io::Error::other("development channel sequence exhausted"))?;
+            frame.sequence = outgoing.next_sequence()?;
         }
         let sequence = frame.sequence;
-        outgoing
-            .enqueue(Lane::for_frame(&frame), Outgoing::Frame(frame))
-            .map_err(|error| match error {
-                QueueError::Full(_) => io::ErrorKind::WouldBlock,
-                QueueError::Closed => io::ErrorKind::BrokenPipe,
-            })?;
+        let lane = Lane::for_frame(&frame);
+        let request = lane == Lane::Rpc && frame.kind == DevFrameKind::Request;
+        if request && outgoing.credits.sent.len() >= lanes::RPC_CAPACITY {
+            return Ok(Err(frame));
+        }
+        let expected = request.then(|| frame.topic.clone());
+        let fulfills_request =
+            lane == Lane::Reply && outgoing.credits.accepted.get(&sequence) == Some(&frame.topic);
+        match outgoing.enqueue(lane, Outgoing::Frame(frame)) {
+            Ok(()) => (),
+            Err(QueueError::Full(Outgoing::Frame(frame))) => return Ok(Err(frame)),
+            Err(_) => return Err(io::ErrorKind::BrokenPipe.into()),
+        }
+        if let Some(topic) = expected {
+            outgoing
+                .credits
+                .sent
+                .insert(sequence, PendingReply::Awaiting(topic));
+        }
+        if fulfills_request {
+            outgoing.credits.accepted.remove(&sequence);
+        }
         if originates_here {
             outgoing.sequence = sequence;
         }
-        Ok(sequence)
+        Ok(Ok(sequence))
     }
 }
 
@@ -433,13 +554,29 @@ impl Link {
     }
 }
 
+#[derive(Default)]
+struct Credits {
+    // Requesters retain the slot until the application consumes the response.
+    sent: std::collections::BTreeMap<u64, PendingReply>,
+    accepted: std::collections::BTreeMap<u64, String>,
+}
+enum PendingReply {
+    Awaiting(String),
+    Queued,
+}
 struct SendQueue {
+    credits: Credits,
     sequence: u64,
     queue: Lanes<SyncSender<Outgoing>>,
     order: SyncSender<Lane>,
 }
 
 impl SendQueue {
+    fn next_sequence(&self) -> io::Result<u64> {
+        self.sequence
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("development channel sequence exhausted"))
+    }
     /// Each order entry has a reserved lane slot until the writer takes it.
     fn enqueue(&self, lane: Lane, message: Outgoing) -> Result<(), QueueError> {
         self.queue
@@ -493,7 +630,7 @@ fn read_incoming(
     stream: &mut TcpStream,
     incoming: &Lanes<SyncSender<DevChannelFrame>>,
     link: &Link,
-    dropped_non_control: &AtomicU64,
+    dropped_non_control: &DropMeters,
     outbound: &DevChannelSender,
 ) -> io::Result<()> {
     let mut previous = 0;
@@ -507,26 +644,51 @@ fn read_incoming(
             previous = frame.sequence;
         }
         let lane = Lane::for_frame(&frame);
+        if lane == Lane::Reply {
+            // Late, duplicate and unrelated replies own no slot. Check before
+            // enqueueing so they cannot evict a legitimate execution receipt.
+            let mut queue = outbound
+                .outgoing
+                .lock()
+                .map_err(|_| io::ErrorKind::BrokenPipe)?;
+            let Some(slot) = queue.credits.sent.get_mut(&frame.sequence) else {
+                continue;
+            };
+            if !matches!(slot, PendingReply::Awaiting(topic) if *topic == frame.topic) {
+                continue;
+            }
+            *slot = PendingReply::Queued;
+        }
+        if lane == Lane::Rpc && frame.kind == DevFrameKind::Request {
+            let mut q = outbound
+                .outgoing
+                .lock()
+                .map_err(|_| io::ErrorKind::BrokenPipe)?;
+            if q.credits.accepted.len() >= lanes::RPC_CAPACITY {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "RPC credit exceeded",
+                ));
+            }
+            q.credits
+                .accepted
+                .insert(frame.sequence, frame.topic.clone());
+        }
         loop {
             match incoming.get(lane).try_send(frame) {
                 Ok(()) => break,
                 Err(TrySendError::Disconnected(_)) => return Ok(()),
                 Err(TrySendError::Full(returned)) if !lane.blocks_reader_when_full() => {
-                    if lane == Lane::Rpc
-                        && returned.kind == DevFrameKind::Request
-                        && returned.topic == TOPIC_SESSION_RPC
-                    {
-                        let overflow = crate::session_rpc::SessionRpcResponse::Error {
-                            code: "rpc_queue_full".into(),
-                            message: "in-flight session RPC queue is full".into(),
-                        };
-                        if let Ok(reply) =
-                            crate::session_rpc::wire::encode_response(returned.sequence, &overflow)
-                        {
-                            let _ = outbound.send_frame(reply);
-                        }
+                    if matches!(lane, Lane::Rpc | Lane::Reply) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::ConnectionAborted,
+                            "reliable RPC lane overflow",
+                        ));
+                    }
+                    if lane == Lane::Telemetry {
+                        dropped_non_control.telemetry.record(&returned);
                     } else {
-                        dropped_non_control.fetch_add(1, Ordering::Relaxed);
+                        dropped_non_control.data.record(&returned);
                     }
                     break;
                 }

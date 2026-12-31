@@ -15,7 +15,7 @@ fn wait_for_frame(
             Instant::now() < deadline,
             "no development channel frame arrived"
         );
-        // The multiplexed endpoint exposes a nonblocking poll across its three lanes.
+        // The multiplexed endpoint exposes a nonblocking poll across its lanes.
         thread::park_timeout(Duration::from_millis(1));
     }
 }
@@ -344,4 +344,107 @@ fn read_cancelable_retries_timeout_and_stops_when_closed() {
         None
     );
     assert_eq!(source.calls, 3);
+}
+
+#[test]
+fn unrelated_and_duplicate_acks_do_not_consume_rpc_slots() {
+    let mut host = DevChannelHost::bind().unwrap();
+    let mut bootstrap = Vec::new();
+    host.write_bootstrap(&mut bootstrap).unwrap();
+    let client = DevChannelClient::connect(host.address(), bootstrap.as_slice()).unwrap();
+    for seq in 1..=2 {
+        let request = DevChannelFrame::request(TOPIC_SESSION_RPC, DevFrameEncoding::Json, vec![]);
+        assert_eq!(client.sender().send_frame(request).unwrap(), seq);
+        assert_eq!(wait_for_frame(|| host.try_recv()).sequence, seq);
+    }
+    for (seq, topic, value) in [
+        (101, TOPIC_SESSION_RPC, 0),
+        (1, TOPIC_BRIDGE, 0),
+        (1, TOPIC_SESSION_RPC, 1),
+        (1, TOPIC_SESSION_RPC, 0),
+        (2, TOPIC_SESSION_RPC, 2),
+    ] {
+        host.send_frame(DevChannelFrame::ack(
+            seq,
+            topic,
+            DevFrameEncoding::Json,
+            vec![value],
+        ))
+        .unwrap();
+    }
+    for seq in 1..=2 {
+        let reply = wait_for_frame(|| client.try_recv_rpc());
+        assert_eq!(reply.sequence, seq);
+        assert_eq!(reply.topic, TOPIC_SESSION_RPC);
+        assert_eq!(reply.payload, [seq as u8]);
+    }
+    assert!(client.try_recv_rpc().unwrap().is_none());
+}
+
+#[test]
+fn rpc_credits_survive_writer_drain_until_replies_are_consumed() {
+    let mut host = DevChannelHost::bind().unwrap();
+    let mut bootstrap = vec![];
+    host.write_bootstrap(&mut bootstrap).unwrap();
+    let client = DevChannelClient::connect(host.address(), bootstrap.as_slice()).unwrap();
+    let request = || DevChannelFrame::request(TOPIC_SESSION_RPC, DevFrameEncoding::Json, vec![]);
+    for n in 1..=lanes::RPC_CAPACITY as u64 {
+        assert_eq!(client.sender().send_frame(request()).unwrap(), n);
+        let frame = wait_for_frame(|| host.try_recv());
+        host.send_frame(DevChannelFrame::ack(
+            frame.sequence,
+            TOPIC_SESSION_RPC,
+            DevFrameEncoding::Json,
+            vec![],
+        ))
+        .unwrap();
+    }
+    assert_eq!(
+        client.sender().send_frame(request()).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    for n in 1..=lanes::RPC_CAPACITY as u64 {
+        assert_eq!(wait_for_frame(|| client.try_recv_rpc()).sequence, n);
+    }
+    assert!(client.sender().send_frame(request()).is_ok());
+    assert_eq!(client.dropped_non_control_frames(), 0);
+}
+
+#[test]
+fn alternating_busy_requests_cannot_starve_peer_replies() {
+    let mut host = DevChannelHost::bind().unwrap();
+    let mut bootstrap = vec![];
+    host.write_bootstrap(&mut bootstrap).unwrap();
+    let client = DevChannelClient::connect(host.address(), bootstrap.as_slice()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !host.is_connected().unwrap() {
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    let request = || DevChannelFrame::request(TOPIC_SESSION_RPC, DevFrameEncoding::Json, vec![]);
+    for _ in 0..lanes::RPC_CAPACITY {
+        host.send_frame(request()).unwrap();
+        let frame = wait_for_frame(|| client.try_recv_rpc());
+        client
+            .sender()
+            .send_frame(DevChannelFrame::ack(
+                frame.sequence,
+                TOPIC_SESSION_RPC,
+                DevFrameEncoding::Json,
+                vec![],
+            ))
+            .unwrap();
+    }
+    let mut replies = 0;
+    while replies < lanes::RPC_CAPACITY {
+        host.send_frame(request()).unwrap();
+        if let Some(frame) = host.try_recv().unwrap()
+            && frame.payload.is_empty()
+        {
+            replies += 1;
+        }
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    assert!(host.send_frame(request()).is_ok());
 }

@@ -280,6 +280,7 @@ mod runtime {
 #[cfg(feature = "shader-reflect")]
 #[test]
 fn texture_access_and_sampler_tags_round_trip() {
+    use ComputeShaderBindingKind as K;
     use ComputeShaderBindingKind::*;
     use ComputeShaderStorageAccess::*;
     let source = r"
@@ -305,16 +306,36 @@ fn texture_access_and_sampler_tags_round_trip() {
     assert_eq!(
         kinds,
         [
-            SampledTexture,
-            Sampler,
-            StorageTexture(ReadOnly),
-            StorageTexture(WriteOnly),
-            StorageTexture(ReadWrite)
+            SampledTexture {
+                view: K::D2,
+                sample: K::FILTERABLE_FLOAT,
+                multisampled: false
+            },
+            Sampler { comparison: false },
+            StorageTexture {
+                view: K::D2,
+                format: K::R32FLOAT,
+                access: ReadOnly
+            },
+            StorageTexture {
+                view: K::D2,
+                format: K::R32FLOAT,
+                access: WriteOnly
+            },
+            StorageTexture {
+                view: K::D2,
+                format: K::R32FLOAT,
+                access: ReadWrite
+            }
         ]
     );
-    // The final two texture records each have a u32 group, u32 binding and u8 tag.
+    assert_eq!(
+        asset.entries(),
+        ComputeShaderAsset::from_wgsl(source).unwrap().entries()
+    );
+    // The last handle ends in the slot, view and storage format.
     let body = &bytes[..bytes.len() - blake3::OUT_LEN];
-    for (offset, byte) in [(1, 255), (5, 3), (5, 0)] {
+    for (offset, byte) in [(1, 255), (6, 3), (6, 0), (2, 255)] {
         let mut damaged = body.to_vec();
         damaged[body.len() - offset] = byte;
         assert!(ComputeShaderAsset::from_cooked(&sign(damaged)).is_err());

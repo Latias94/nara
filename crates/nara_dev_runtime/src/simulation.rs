@@ -45,7 +45,9 @@ impl SimulationRunner {
 
     pub fn run(mut self) -> Result<AppExit, SimulationRunnerError> {
         let result = self.drive();
+        let cleanup = self.host.shutdown(&mut self.runtime);
         let retirement = self.runtime.finish().map_err(Box::new);
+        cleanup?;
         let exit = result?;
         retirement?;
         Ok(exit)
