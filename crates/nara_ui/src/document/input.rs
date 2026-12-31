@@ -232,6 +232,12 @@ impl UiDocument {
         .with_clock(self.inner.clock);
         let mount = self.inner.mount.as_mut().expect("live document mount");
         let batch = runtime.publish([mount.mounted_mut()], |_, _, _, _| {});
+        super::mounting::settle_privacy(
+            &self.inner.tree,
+            &mut self.inner.data,
+            mount.mounted_mut(),
+            &mut self.inner.contract_revision,
+        )?;
         if batch.is_ok() {
             self.inner.collections.captured.clear();
         }

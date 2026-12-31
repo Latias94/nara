@@ -174,14 +174,22 @@ from `@fret_ui/app` and its icons from `@fret_ui/icons`.
 
 Cook checks both material languages against Fret's portable material policy and the standard
 frame bindings. Live frames and reload previews use the actual attachment extent and the
-current `RenderMemoryBudget`, then the installed `ResolvedRenderConfig`. Only hosts without
-either use Fret's adapter recommendation. Nara's CompactTbdr, BalancedUma and Desktop map
-to Fret's Compact, Balanced and Desktop. The active texture byte cap limits offscreen samples
-in whole megapixels at eight bytes per sample, allowing for RGBA16F intermediates.
-Each surface accounts for public and private glyph pages within its residency share. Explicit prewarm batches visit only public text.
+current `RenderMemoryBudget`, then the installed `ResolvedRenderConfig.memory`, then the platform
+default. Nara's CompactTbdr, BalancedUma and Desktop map to Fret's Compact, Balanced and Desktop.
+Staged renderers apply the current GPU and text limits at publication. Custom materials cover
+both the default isolation target and Compact's RGBA8 sRGB layers.
+
+Graph allocations and declared history pairs reserve space before UI recording. Each pass
+converts the remaining submission budget to whole megapixels at eight bytes per sample for
+RGBA16F safety. Its peak offscreen attachment bytes reduce the next view or surface's allowance.
+The renderer divides the pressure-adjusted atlas cap across mounts. Public and private atlases
+share each mount's byte and page limits. The first page goes to public text. Public glyph
+prewarm uses the same world-space Auto distance field as the live draw.
 
 Source and cooked documents both use `MountedBundle`. A password editor binds a `String`.
-Nara marks its resolved write path private and excludes it from the public host contract.
+Nara rechecks physical write paths after conditional mounts, layout feedback, event publication
+and reload. A newly private path invalidates cached host contracts and stays private through
+hiding and recreation. Public projection and snapshots exclude those paths.
 Development reloads settle controller outputs on a detached candidate with the live locale,
 HUD scale, registered font faces, and private editor values. After resource admission, successful
 reloads retain compatible nodes and their input state.
@@ -244,7 +252,9 @@ window publishes the single-line caret anchor and retains the IME owner even whe
 hides that anchor. Nara clears the window intent on surface invalidation and enables dictionary
 segmentation through `fret-core/complex-scripts`. The unified UI passed the CJK preedit and
 commit probes on DX12 and Vulkan. Earlier Apple M4 Metal evidence comes from the retired bridge.
-A test at 2× scale checks the logical caret anchor during and after composition.
+The 2× document test checks logical anchor coordinates during CJK preedit, after commit and
+after a safe-area offset. It also verifies a zero-size clipped anchor, retained editor ownership
+and recovery at the same coordinates when the clip opens.
 Keyboard shortcuts and control characters stay out of the text field. Windows AltGr remains
 available for text entry. Surface invalidation withdraws both the IME intent and the Fret cursor hint.
 [Document tests](../../crates/nara_ui/tests/integration/document.rs)

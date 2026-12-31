@@ -698,3 +698,81 @@ export component Login() {
     }
     Ok(())
 }
+
+#[cfg(all(feature = "fret-authoring", any(unix, windows)))]
+#[test]
+fn conditional_password_paths_survive_rebinding_and_detached_snapshots()
+-> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"@fret(1)
+import { PasswordInput } from "@fret_ui/app/components/password_input.fret"
+extern readonly show: Bool?
+extern readonly swap: Bool?
+extern first: String = "login.first"
+extern second: String = "login.second"
+extern name: String = "login.name"
+component Nested(inout value: String) { PasswordInput(value <=> value) }
+export component Login() {
+    col {
+        text_input(key: "name", value <=> name)
+        if show == true {
+            if swap == true { text_input(key: "alternate", value <=> second, secret: true) }
+            else { Nested(value <=> first) }
+        }
+    }
+}"#;
+    let blueprint = crate::compile_fret_project_blueprint("login.fret", |path| {
+        Ok((path == "login.fret").then(|| source.as_bytes().to_vec()))
+    })?;
+    let compiled = blueprint.clone().compile(fret_base::CONTROL_TAGS)?;
+    for mut doc in [
+        UiDocument::new(blueprint, "Login")?,
+        UiDocument::from_fretb(compiled.fretb_bytes().unwrap(), "Login")?,
+    ] {
+        let show = doc.data_mut().path("show");
+        let swap = doc.data_mut().path("swap");
+        let mut protected = Vec::new();
+        for (name, key, alternate) in [
+            ("login.first", "password_input", false),
+            ("login.second", "alternate", true),
+        ] {
+            let path = doc.data_mut().path(name);
+            let before = doc.contract_revision();
+            assert!(doc.data_mut().set(swap, UiValue::Bool(alternate)));
+            assert!(doc.data_mut().set(show, UiValue::Bool(true)));
+            if alternate {
+                doc.publish_actions()?;
+            } else {
+                doc.prepare(metrics(), 1., 0.)?;
+            }
+            assert_ne!(before, doc.contract_revision());
+            assert!(doc.data_mut().set_secret_str(path, "private-canary"));
+            protected.push(name);
+            for visible in [true, false, true, false] {
+                doc.data_mut().try_set(show, UiValue::Bool(visible))?;
+                doc.publish_actions()?;
+                doc.prepare(metrics(), 1., 0.)?;
+                assert_eq!(
+                    doc.tree().find_unique_by_key(doc.root(), key).is_some(),
+                    visible
+                );
+                for current in [&doc, &doc.detached()?] {
+                    let contract = current.host_contract();
+                    assert!(contract.paths.contains("login.name"));
+                    let snapshot = current.data().snapshot();
+                    let mut public = fret_data::DataStore::new();
+                    public.hydrate(&snapshot);
+                    assert!(!format!("{snapshot:?}").contains("private-canary"));
+                    assert!(!format!("{current:?}").contains("private-canary"));
+                    for &name in &protected {
+                        assert!(!contract.paths.contains(name));
+                        assert!(public.find_path(name).is_none());
+                        let path = current.data().find_path(name).unwrap();
+                        assert!(current.data().public_value(path).is_none());
+                        assert_eq!(current.data().secret_str(path), Some("private-canary"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}

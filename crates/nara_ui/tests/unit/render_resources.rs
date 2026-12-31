@@ -84,6 +84,7 @@ fn texture_transaction_keeps_the_warm_pass_and_metadata_on_failure() {
             bindings.insert(SECOND_IMAGE.into(), TextureId(2));
         }
         let mut staged = StagedResources {
+            renderer: None,
             snapshot: Arc::new(UiResources {
                 static_resources: Arc::new(crate::mounted_asset::StaticUiResources {
                     shaders: BTreeMap::from([(
@@ -397,5 +398,52 @@ fn scene_linear_encoding_and_display_compensation_are_independent() {
             output_transfers(screen_surface, format, custom),
             (screen, Linear, 2.75)
         );
+    }
+}
+
+impl SurfaceGpu {
+    pub(in crate::overlay) fn publish_test_material(
+        &mut self,
+        target: PassTargetKey,
+    ) -> (MaterialId, Arc<UiResources>) {
+        let wgsl = format!(
+            "{QUAD_SHADER_PRELUDE}\n{}",
+            SHADER.replace("COLOR", "0.0, 0.0, 1.0")
+        );
+        let snapshot = Arc::new(UiResources {
+            static_resources: Arc::new(crate::mounted_asset::StaticUiResources {
+                shaders: BTreeMap::from([(
+                    ORIGINAL_SHADER.into(),
+                    FretShaderAsset::from_cooked(wgsl.as_bytes()).unwrap(),
+                )]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let mut staged = StagedResources {
+            snapshot: snapshot.clone(),
+            targets: material_targets(&self.renderer, target),
+            pipelines: Vec::new(),
+            textures: None,
+            renderer: None,
+        };
+        staged.pipelines = staged.create_pipelines(&self.device, self.renderer.material_layout());
+        let mut doc =
+            UiDocument::from_fretb(include_bytes!("../fixtures/overlay_text.fretb"), "Hud")
+                .unwrap();
+        self.publish_resources(&mut doc, Some(staged), None)
+            .unwrap();
+        (
+            self.renderer.material_id(ORIGINAL_SHADER).unwrap(),
+            snapshot,
+        )
+    }
+
+    pub(in crate::overlay) fn assert_material_reusable(
+        &mut self,
+        snapshot: &Arc<UiResources>,
+        target: PassTargetKey,
+    ) {
+        assert!(self.resources.refresh_frames(snapshot, target));
     }
 }

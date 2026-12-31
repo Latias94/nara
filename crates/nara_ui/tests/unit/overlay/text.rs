@@ -354,8 +354,16 @@ fn public_and_private_glyph_residency_stay_inside_the_surface_share() {
         let mut memory = RenderMemoryBudget::for_preset(host);
         memory.max_total_ui_atlas_bytes = Some(preset.glyph_atlas_budget().max_bytes);
         world.insert_resource(memory);
-        let budget = FretBudget::from_world(&world).unwrap();
+        let budget = FretBudget::from_world(&world);
         assert_eq!(budget.preset, preset);
+        for pages in [0, 1, 2, 1, 0] {
+            let (public, private) =
+                glyphs::atlas_budgets(GlyphAtlasBudget::new(pages, 4 << 20), budget);
+            assert_eq!(public.max_pages + private.max_pages, pages);
+            assert_eq!(public.max_bytes + private.max_bytes, 4 << 20);
+            assert_eq!(private.max_pages, usize::from(pages == 2));
+            assert_eq!(private.max_bytes > 0, pages == 2);
+        }
         for bytes in [0, 1024, 1 << 20, 64 << 20, u64::MAX] {
             let (public, private) = glyphs::atlas_budgets(GlyphAtlasBudget::new(32, bytes), budget);
             assert_eq!(
@@ -364,7 +372,7 @@ fn public_and_private_glyph_residency_stay_inside_the_surface_share() {
             );
             assert!(private.max_bytes <= preset.private_glyph_atlas_budget().max_bytes);
             assert!(private.max_bytes > 0 || bytes <= 1024);
-            assert!(public.max_pages <= 32);
+            assert!(public.max_pages + private.max_pages <= 32);
             assert!(private.distance_array_layers <= 1);
         }
     }
@@ -374,25 +382,29 @@ fn public_and_private_glyph_residency_stay_inside_the_surface_share() {
 fn live_memory_budget_overrides_the_desktop_profile_before_adapter_selection() {
     use nara_render_core::gpu::{RenderBudgetPreset, RenderMemoryBudget, RuntimeRenderProfile};
     let mut world = World::new();
-    assert!(FretBudget::from_world(&world).is_none());
+    assert!(RenderMemoryBudget::configured(&world).is_none());
+    assert_eq!(
+        RenderMemoryBudget::effective(&world),
+        RenderMemoryBudget::for_target()
+    );
     let desktop = RuntimeRenderProfile {
         contract: Default::default(),
         budget: RenderBudgetPreset::Desktop,
     };
     world.insert_resource(desktop.resolve());
     assert_eq!(
-        FretBudget::from_world(&world).unwrap().preset,
+        FretBudget::from_world(&world).preset,
         fret_wgpu::RenderBudgetPreset::Desktop
     );
     world.insert_resource(RenderMemoryBudget::for_preset(
         RenderBudgetPreset::CompactTbdr,
     ));
-    let compact = FretBudget::from_world(&world).unwrap();
+    let compact = FretBudget::from_world(&world);
     assert_eq!(compact.preset, fret_wgpu::RenderBudgetPreset::Compact);
     world
         .resource_mut::<RenderMemoryBudget>()
         .max_total_ui_atlas_bytes = Some(12 << 20);
-    let overridden = FretBudget::from_world(&world).unwrap();
+    let overridden = FretBudget::from_world(&world);
     assert_eq!(overridden.preset, compact.preset);
     let (public, private) = glyphs::atlas_budgets(Default::default(), overridden);
     assert_eq!(public.max_bytes + private.max_bytes, 12 << 20);

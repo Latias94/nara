@@ -41,34 +41,9 @@ export component Accordion<T>(
                     border_bottom: { width: 1px, color: $AppTokens.border.subtle },
                 ) as export part section: Skin<Paint> {
                     frame(w: 100%, role: .heading) @wire(headless::Accordion::Heading) as export part heading: Skin<Paint> {
-                        row &trigger(
-                            w: 100%,
-                            skin: AppControl,
-                            align_y: .center,
-                            hit: .opaque,
-                            item_key: section.id,
-                            disabled: section.disabled,
-                            a11y_label: section.label,
-                        ) @wire(headless::Accordion::Trigger) as export part trigger: Skin<Paint, Typography> {
-                            text(
-                                section.label,
-                                key: "accordion_title",
-                                w: 1fr,
-                                font_weight: 600,
-                                selectable: false,
-                            ) as export part title: Skin<Paint, Typography>
-                            icon(
-                                $Icons.chevron_down,
-                                key: "accordion_glyph",
-                                size: 16px,
-                                color: $AppTokens.text.muted,
-                                a11y: .decorative,
-                            )
-                                as export part indicator: Skin<Paint>
-                                @visual_from(&trigger, .open)
-                                @transition(prop: .rotate, duration: 120ms, curve: .ease_out) {
-                                when .open { rotate: 180deg }
-                            }
+                        AccordionTrigger(section: section) as export part trigger = trigger {
+                            export part title = title
+                            export part indicator = indicator
                         }
                     }
                     col(w: 100%, pad: $AppTokens.space.sm, item_key: section.id, overflow: .clip)
@@ -127,6 +102,39 @@ export component Collapsible(
         col(key: "collapsible_body", w: 100%, pad: $AppTokens.space.sm, overflow: .clip)
             @wire(headless::Collapsible::Content) as export part content: Skin<Paint> {
             slot
+        }
+    }
+}
+
+component AccordionTrigger(section: AccordionItem) {
+    row &trigger(
+        w: 100%,
+        skin: AppControl,
+        align_y: .center,
+        hit: .opaque,
+        key: "accordion_toggle",
+        item_key: section.id,
+        disabled: section.disabled,
+        a11y_label: section.label,
+    ) @wire(headless::Accordion::Trigger) as export part trigger: Skin<Paint, Typography> {
+        text(
+            section.label,
+            key: "accordion_title",
+            w: 1fr,
+            font_weight: 600,
+            selectable: false,
+        ) as export part title: Skin<Paint, Typography>
+        icon(
+            $Icons.chevron_down,
+            key: "accordion_glyph",
+            size: 16px,
+            color: $AppTokens.text.muted,
+            a11y: .decorative,
+        )
+            as export part indicator: Skin<Paint>
+            @visual_from(&trigger, .open)
+            @transition(prop: .rotate, duration: 120ms, curve: .ease_out) {
+            when .open { rotate: 180deg }
         }
     }
 }

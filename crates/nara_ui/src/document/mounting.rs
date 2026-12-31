@@ -46,19 +46,61 @@ impl DocumentState {
 
 // A password field is now an ordinary string channel in the host ABI. Protect
 // its resolved write target before publishing the document to host bindings.
+fn secret_paths<'a>(
+    tree: &'a UiTree,
+    mount: &'a fret_data::runtime::MountedBundle,
+) -> impl Iterator<Item = fret_data::PathId> + 'a {
+    mount.live_nodes().filter_map(move |node| {
+        if !tree.secret_text(node) {
+            return None;
+        }
+        mount
+            .write_binding(node, "value")
+            .map(|binding| binding.path)
+    })
+}
+
+pub(super) fn protect_path(
+    data: &mut DataStore,
+    path: fret_data::PathId,
+) -> Result<(), BundleError> {
+    let path = data.row_source_path(path);
+    if data.privacy(path) != Some(PathPrivacy::Secret)
+        && !data.set_privacy(path, PathPrivacy::Secret)
+    {
+        return Err(BundleError::Mount {
+            code: "E410",
+            message: "cannot protect a private editor binding",
+        });
+    }
+    Ok(())
+}
+
 fn protect_editor_paths(
     tree: &UiTree,
     data: &mut DataStore,
     mount: &fret_data::runtime::MountedBundle,
-) {
-    for node in mount.live_nodes() {
-        if tree.secret_text(node)
-            && let Some(binding) = mount.write_binding(node, "value")
-            && data.privacy(binding.path) == Some(PathPrivacy::Public)
-        {
-            let _ = data.set_privacy(binding.path, PathPrivacy::Secret);
-        }
+) -> Result<(), BundleError> {
+    for path in secret_paths(tree, mount) {
+        protect_path(data, path)?;
     }
+    Ok(())
+}
+
+// Structural settlement may install a new editor or redirect a write lens.
+// Promotion is sticky across unmounts so hidden values stay out of snapshots.
+pub(super) fn settle_privacy(
+    tree: &UiTree,
+    data: &mut DataStore,
+    mount: &fret_data::runtime::MountedBundle,
+    revision: &mut u64,
+) -> Result<(), BlueprintError> {
+    let previous = data.privacy_generation();
+    let result = protect_editor_paths(tree, data, mount);
+    if previous != data.privacy_generation() {
+        *revision = next_contract_revision();
+    }
+    result.map_err(bundle_error)
 }
 
 impl BundleProgram {
@@ -252,7 +294,7 @@ impl UiDocument {
                     .mount(template, &mut state.tree, data, options)
                     .map(Box::new)
             })?;
-        protect_editor_paths(&state.tree, &mut state.data, &mount);
+        protect_editor_paths(&state.tree, &mut state.data, &mount)?;
         state
             .controls
             .attach_bundle(&mut state.tree, &mut state.data, &mount)?;
@@ -260,6 +302,7 @@ impl UiDocument {
         state
             .controls
             .flush_bundle(&mut state.tree, &mut state.data, &mut mount)?;
+        protect_editor_paths(&state.tree, &mut state.data, &mount)?;
         configure_root(&mut state.tree, mount.root()).map_err(|_| BundleError::Mount {
             code: "E410",
             message: "could not configure document root",
@@ -294,13 +337,14 @@ impl UiDocument {
             template,
             options.with_materials(materials),
         )?);
-        protect_editor_paths(&state.tree, &mut state.data, &mount);
+        protect_editor_paths(&state.tree, &mut state.data, &mount).map_err(bundle_error)?;
         state
             .controls
             .attach(&mut state.tree, &mut state.data, &mount)?;
         state
             .controls
             .flush(&mut state.tree, &mut state.data, &mut mount)?;
+        protect_editor_paths(&state.tree, &mut state.data, &mount).map_err(bundle_error)?;
         configure_root(&mut state.tree, mount.root())?;
         Ok(Self::from_mount(
             state,
@@ -375,7 +419,7 @@ impl UiDocument {
         inner
             .controls
             .reload(&mut inner.tree, &mut inner.data, mount, blueprint)?;
-        protect_editor_paths(&inner.tree, &mut inner.data, mount);
+        protect_editor_paths(&inner.tree, &mut inner.data, mount).map_err(bundle_error)?;
         inner.contract_revision = next_contract_revision();
         Ok(())
     }
@@ -414,7 +458,7 @@ impl UiDocument {
                 options,
             )
         })?;
-        protect_editor_paths(&inner.tree, &mut inner.data, mount);
+        protect_editor_paths(&inner.tree, &mut inner.data, mount)?;
         inner.contract_revision = next_contract_revision();
         *program = next;
         self.replace_resources(resources);

@@ -123,11 +123,15 @@ fn compact_host_budget_overrides_desktop_adapter_and_live_limits() {
     .unwrap()
     .unwrap();
     let mut overlay = FretOverlay::new(&Ui::default(), OverlayKind::Screen);
-    overlay.prepare(&world, &packet);
     let fallback = overlay.render_budget(&context);
     assert_eq!(
         fallback.preset,
         fret_wgpu::RenderBudgetPreset::recommended_for(adapter)
+    );
+    overlay.prepare(&world, &packet);
+    assert_eq!(
+        overlay.render_budget(&context),
+        FretBudget::from_world(&world)
     );
     let desktop = RuntimeRenderProfile {
         contract: Default::default(),
@@ -210,6 +214,18 @@ fn device_replacement_reapplies_settings_and_retires_completion_wakes() {
             },
             elapsed: 0.,
         };
+        use fret_render::TextRenderMode;
+        for explicit in [
+            TextRenderMode::Coverage,
+            TextRenderMode::PixelCrisp {
+                base_ppem: 12,
+                world_aa: true,
+            },
+            TextRenderMode::Sdf,
+            TextRenderMode::Mtsdf,
+        ] {
+            assert_eq!(admission.prewarm_mode(explicit), explicit);
+        }
         let stats = gpu
             .renderer
             .prepare_with(
@@ -786,4 +802,155 @@ fn switching_from_fixed_to_quantized_density_resets_the_panel() {
     };
     surface.apply_settings(settings, surface.budget);
     assert_eq!(surface.density.select(settings.world_density, 1.3).0, 1.5);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn snapshot_budget_is_shared_after_live_removal_and_under_pressure() {
+    use nara_core::MemoryPressureLevel::*;
+    use nara_render_core::gpu::{
+        RenderBudgetPreset, RenderMemoryBudget, RenderMemoryPressure, RuntimeRenderProfile,
+    };
+    let mut renderer = Renderer::new(ui_gpu());
+    let mut world = World::new();
+    let mut ui = Ui::default();
+    let ids = [0, 1].map(|_| {
+        ui.mount_overlay(
+            UiDocument::from_fretb(include_bytes!("../../fixtures/overlay_text.fretb"), "Hud")
+                .unwrap(),
+        )
+    });
+    ui.install_overlays(renderer.passes_mut()).unwrap();
+    let snapshot = RuntimeRenderProfile {
+        contract: Default::default(),
+        budget: RenderBudgetPreset::CompactTbdr,
+    }
+    .resolve();
+    world.insert_resource(snapshot);
+    for (live, pressure, expected) in [
+        (false, Nominal, 8),
+        (true, Nominal, 12),
+        (false, Nominal, 8),
+        (false, Elevated, 4),
+        (false, Critical, 2),
+    ] {
+        if live {
+            world.insert_resource(RenderMemoryBudget {
+                max_total_ui_atlas_bytes: Some(12 << 20),
+                ..RenderMemoryBudget::for_target()
+            });
+        } else {
+            world.remove_resource::<RenderMemoryBudget>();
+        }
+        world.insert_resource(RenderMemoryPressure(pressure));
+        renderer.sync_memory_pressure(&world, false);
+        let budget = renderer.effective_memory_budget(&world);
+        if !live {
+            assert_eq!(budget, snapshot.memory);
+        }
+        assert_eq!(
+            ids.map(|id| ui.effective_glyph_atlas_budget(id).unwrap().max_bytes),
+            [expected << 19; 2]
+        );
+    }
+}
+
+#[cfg(any(feature = "fret-source", feature = "fret-authoring"))]
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn two_surface_layers_share_one_submission_allowance() {
+    use nara_render_core::gpu::RenderMemoryBudget;
+    let gpu = ui_gpu();
+    let mut renderer = Renderer::new(gpu.clone());
+    let mut world = World::new();
+    let mut ui = Ui::default();
+    ui.install_overlays(renderer.passes_mut()).unwrap();
+    let layer = || {
+        UiDocument::new(
+            crate::parse_blueprint(
+                r#"@fret(1)
+export component Panel() {
+    stack(w: 1280px, h: 1280px, opacity: 0.5, bg: #008800) {
+        frame(w: 1280px, h: 1280px, bg: #880000)
+    }
+}"#,
+            )
+            .unwrap(),
+            "Panel",
+        )
+        .unwrap()
+    };
+    let extent = Extent2d::new(1280, 1280).unwrap();
+    let window = Window {
+        resolution: WindowResolution::new(1280, 1280),
+        ..Default::default()
+    };
+    let format = wgpu::TextureFormat::Bgra8UnormSrgb;
+    let color = test_target(gpu.device(), 1280, 1280, format);
+    let output = color.create_view(&Default::default());
+    let generation = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let mut draw = |index, limit| {
+        world.insert_resource(RenderMemoryBudget {
+            max_active_texture_bytes: Some(limit),
+            ..RenderMemoryBudget::desktop()
+        });
+        let views = ExtractedViews::default();
+        let mut builder = nara_render_core::RenderFrameBuilder::new(generation, index, &views);
+        builder.primary_window(Some(window.id));
+        builder.add_window(&window, true);
+        let frame = builder.build().unwrap();
+        renderer.render_frame(
+            &world,
+            &frame,
+            &[(
+                window.id,
+                RenderTargetView {
+                    view: &output,
+                    format,
+                    extent,
+                },
+            )],
+        )
+    };
+    let first = ui.mount_overlay(layer());
+    draw(1, 16 << 20).unwrap();
+    assert!(
+        ui.document(first)
+            .unwrap()
+            .draw_list()
+            .commands()
+            .iter()
+            .any(|cmd| matches!(cmd, DrawCmd::PushLayer { .. }))
+    );
+    let second = ui.mount_overlay(layer());
+    assert!(
+        matches!(draw(2, 16 << 20),Err(WgpuRenderError::Validation(message)) if message.contains("GPU admission exceeded"))
+    );
+    draw(3, 32 << 20).unwrap();
+    ui.unmount(first).unwrap();
+    draw(4, 16 << 20).unwrap();
+    assert!(ui.work(second).unwrap().draw_calls > 0);
+}
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn two_surface_page_limits_shrink_without_retaining_private_capacity() {
+    let context = ui_gpu();
+    let budget = FretBudget::from_world(&World::new());
+    let mut gpu = SurfaceGpu::new(&context, budget, Default::default()).unwrap();
+    for pages in [2, 1, 0, 2] {
+        let requested = GlyphAtlasBudget::new(pages, 4 << 20);
+        gpu.apply_settings(
+            UiTextRenderSettings {
+                atlas_budget: requested,
+                ..Default::default()
+            },
+            budget,
+        );
+        let (public, private) = glyphs::atlas_budgets(gpu.applied_settings.atlas_budget, budget);
+        assert_eq!(gpu.renderer.private_glyph_atlas_budget(), private);
+        assert_eq!(public.max_pages + private.max_pages, pages);
+        assert_eq!(public.max_bytes + private.max_bytes, requested.max_bytes);
+        assert_eq!(private.max_pages, usize::from(pages == 2));
+    }
 }

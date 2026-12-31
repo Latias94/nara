@@ -14,6 +14,8 @@ use crate::UiDocument;
 #[cfg(all(not(target_family = "wasm"), feature = "world-ui"))]
 mod multiview;
 #[cfg(not(target_family = "wasm"))]
+mod screen_overlay_resources;
+#[cfg(not(target_family = "wasm"))]
 mod screen_overlay_text;
 mod text;
 

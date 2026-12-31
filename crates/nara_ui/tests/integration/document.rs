@@ -969,3 +969,79 @@ export component Hud() {
     assert_eq!(document.draw_list().cache_key(), finished);
     Ok(())
 }
+
+#[cfg(any(feature = "fret-source", feature = "fret-authoring"))]
+#[test]
+fn ime_anchor_at_double_dpi_tracks_commit_relayout_and_clipping() -> Result<(), BlueprintError> {
+    let source = SOURCE
+        .replace(
+            "extern callsign",
+            "extern readonly clip: Bool?
+extern callsign",
+        )
+        .replace(
+            "h: 120px",
+            "h: clip == true ? 12px : 120px, overflow: .clip",
+        );
+    let mut document = UiDocument::new(blueprint(&source)?, "Hud")?;
+    let clip = document.data_mut().path("clip");
+    document.register_font(Blob::new(Arc::new(CALLSIGN_FONT)));
+    document.prepare(metrics(), 2., 0.)?;
+    let owner = document.dispatch(press(KeyCode::Tab)).target.unwrap();
+    document.prepare(metrics(), 2., 0.)?;
+    let origin = document.ime_query().unwrap().ime_anchor_rect();
+    assert!(
+        document
+            .dispatch(InputEvent::ImePreedit {
+                text: "中继".into(),
+                selection_utf16: Some(Utf16Range::new(1, 1)),
+            })
+            .consumed
+    );
+    document.prepare(metrics(), 2., 0.)?;
+    let marked = document.ime_query().unwrap();
+    assert_eq!(marked.node, owner);
+    assert_eq!(marked.marked_range_utf16, Some(Utf16Range::new(0, 2)));
+    assert!(!marked.clipped);
+    let preedit = marked.ime_anchor_rect();
+    assert!(
+        document
+            .dispatch(InputEvent::TextCommit("航路".into()))
+            .consumed
+    );
+    document.prepare(metrics(), 2., 0.)?;
+    let committed = document.ime_query().unwrap();
+    assert_eq!(committed.node, owner);
+    assert_eq!(committed.marked_range_utf16, None);
+    assert!(!committed.clipped);
+    let anchor = committed.ime_anchor_rect();
+    assert_eq!(origin, fret_render::Rect::new(0., 33.5, 1., 19.));
+    assert_eq!(preedit, fret_render::Rect::new(16., 33.5, 1., 19.));
+    assert_eq!(anchor, fret_render::Rect::new(32., 33.5, 1., 19.));
+    assert!(origin.x < preedit.x && preedit.x < anchor.x);
+    assert_eq!((anchor.y, anchor.height), (preedit.y, preedit.height));
+    let mut moved = metrics();
+    moved.safe_area.left = 17.;
+    moved.safe_area.top = 13.;
+    document.prepare(moved, 2., 0.)?;
+    let shifted = document.ime_query().unwrap();
+    assert_eq!(shifted.node, owner);
+    let rect = shifted.ime_anchor_rect();
+    assert_eq!((rect.x, rect.y), (anchor.x + 17., anchor.y + 13.));
+    assert!(document.data_mut().set(clip, UiValue::Bool(true)));
+    document.prepare(moved, 2., 0.)?;
+    let clipped = document.ime_query().unwrap();
+    assert_eq!(clipped.node, owner);
+    assert!(clipped.clipped);
+    assert_eq!(
+        (
+            clipped.ime_anchor_rect().width,
+            clipped.ime_anchor_rect().height
+        ),
+        (0., 0.)
+    );
+    assert!(document.data_mut().set(clip, UiValue::Bool(false)));
+    document.prepare(moved, 2., 0.)?;
+    assert_eq!(document.ime_query(), Some(shifted));
+    Ok(())
+}

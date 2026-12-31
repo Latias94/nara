@@ -45,13 +45,13 @@ impl UiDocument {
         let environment = self.live_environment();
         let template = &self.inner.template;
         // Public snapshots omit secrets. Keep bound private values private in staging.
-        let mut copy_private = |name: &str| {
+        let mut copy_private = |name: &str| -> Result<(), BlueprintError> {
             let data = &self.inner.data;
             if let Some(path) = data.find_path(name)
                 && data.privacy(path) == Some(PathPrivacy::Secret)
             {
                 let copy = state.data.path(name);
-                let _ = state.data.set_privacy(copy, PathPrivacy::Secret);
+                super::mounting::protect_path(&mut state.data, copy).map_err(bundle_error)?;
                 if let Some(text) = data.secret_str(path) {
                     let _ = state.data.set_secret_str(copy, text);
                 } else if let Some(value) = data.get(path).filter(|value| **value != UiValue::Null)
@@ -59,11 +59,12 @@ impl UiDocument {
                     let _ = state.data.set(copy, value.clone());
                 }
             }
+            Ok(())
         };
         let mut candidate = match self.inner.mount() {
             DocumentMount::Bundle { program, .. } => {
                 for name in &program.bindings.externs {
-                    copy_private(name);
+                    copy_private(name)?;
                 }
                 Self::mount_bundle(
                     state,
@@ -78,7 +79,7 @@ impl UiDocument {
             DocumentMount::Source(mount) => {
                 let module = mount.module().expect("source module");
                 for (name, _, _) in module.public_bundle_externs().unwrap_or_default() {
-                    copy_private(name);
+                    copy_private(name)?;
                 }
                 Self::mount_source(
                     state,
@@ -143,6 +144,12 @@ impl UiDocument {
         }
         let mount = inner.mount.as_mut().expect("live document mount");
         controls.flush(tree, data, mount.mounted_mut())?;
+        super::mounting::settle_privacy(
+            tree,
+            data,
+            mount.mounted_mut(),
+            &mut inner.contract_revision,
+        )?;
         candidate.inner.clock = self.inner.clock;
         candidate.inner.input_handler = self.inner.input_handler;
         #[cfg(feature = "wgpu")]

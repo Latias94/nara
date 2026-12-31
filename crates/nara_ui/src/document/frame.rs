@@ -360,13 +360,19 @@ impl UiDocument {
         runtime.advance(Duration::ZERO);
         let mount = self.inner.mount.as_mut().expect("live document mount");
         let mount = mount.mounted_mut();
-        if metrics_changed {
-            runtime.refresh_for_input(input, [&mut *mount])?;
+        let settled = if metrics_changed {
+            runtime.refresh_for_input(input, [&mut *mount]).map(|_| ())
         } else {
             runtime.set_frame_metrics(input);
-            runtime.flush([&mut *mount])?;
-        }
-
+            runtime.flush([&mut *mount])
+        };
+        super::mounting::settle_privacy(
+            runtime.frame.tree,
+            runtime.frame.store,
+            mount,
+            &mut self.inner.contract_revision,
+        )?;
+        settled?;
         let mut geometry_dirty = has_dirty_geometry(runtime.frame.tree);
         #[cfg(feature = "wgpu")]
         let original_atlas_nodes = &mut *atlas.scratch;
@@ -389,7 +395,16 @@ impl UiDocument {
                     );
                 }
             },
-            |(), runtime| runtime.flush([&mut *mount]),
+            |(), runtime| {
+                let settled = runtime.flush([&mut *mount]);
+                super::mounting::settle_privacy(
+                    runtime.frame.tree,
+                    runtime.frame.store,
+                    mount,
+                    &mut self.inner.contract_revision,
+                )?;
+                settled
+            },
             |(), _| Ok(None),
         )?;
         #[cfg(feature = "wgpu")]

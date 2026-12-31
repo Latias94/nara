@@ -15,8 +15,7 @@ use fret_wgpu::{
 };
 use nara_core::Mat4;
 use nara_render_core::gpu::{
-    RenderBudgetPreset as NaraPreset, RenderMemoryBudget, RenderPassContext, ResolvedRenderConfig,
-    WgpuRenderError, wgpu,
+    RenderBudgetPreset as NaraPreset, RenderMemoryBudget, RenderPassContext, WgpuRenderError, wgpu,
 };
 
 use crate::{GammaParams, UiFrameWork, UiTextRenderSettings};
@@ -31,23 +30,17 @@ pub(super) struct FretBudget {
 }
 
 impl FretBudget {
-    pub fn from_world(world: &nara_ecs::World) -> Option<Self> {
-        world
-            .get_resource::<RenderMemoryBudget>()
-            .or_else(|| {
-                world
-                    .get_resource::<ResolvedRenderConfig>()
-                    .map(|config| &config.memory)
-            })
-            .map(|memory| Self {
-                preset: match memory.preset {
-                    NaraPreset::CompactTbdr => RenderBudgetPreset::Compact,
-                    NaraPreset::BalancedUma => RenderBudgetPreset::Balanced,
-                    NaraPreset::Desktop => RenderBudgetPreset::Desktop,
-                },
-                atlas_bytes: memory.max_total_ui_atlas_bytes,
-                offscreen_bytes: memory.max_active_texture_bytes,
-            })
+    pub fn from_world(world: &nara_ecs::World) -> Self {
+        let memory = RenderMemoryBudget::effective(world);
+        Self {
+            preset: match memory.preset {
+                NaraPreset::CompactTbdr => RenderBudgetPreset::Compact,
+                NaraPreset::BalancedUma => RenderBudgetPreset::Balanced,
+                NaraPreset::Desktop => RenderBudgetPreset::Desktop,
+            },
+            atlas_bytes: memory.max_total_ui_atlas_bytes,
+            offscreen_bytes: memory.max_active_texture_bytes,
+        }
     }
 
     pub fn for_adapter(adapter: &wgpu::Adapter) -> Self {
@@ -57,6 +50,13 @@ impl FretBudget {
             atlas_bytes: Some(preset.glyph_atlas_budget().max_bytes),
             offscreen_bytes: None,
         }
+    }
+
+    pub fn for_pass(mut self, remaining: Option<u64>) -> Self {
+        if let Some(bytes) = remaining {
+            self.offscreen_bytes = Some(bytes.min(self.offscreen_bytes.unwrap_or(u64::MAX)));
+        }
+        self
     }
 
     pub fn admission_limits(self, device: &wgpu::Device) -> fret_wgpu::GpuAdmissionLimits {
@@ -84,9 +84,7 @@ impl FretBudget {
         let cache =
             fret_wgpu::SharedGlyphCache::new(device, adapter, self.preset.glyph_atlas_budget())
                 .map_err(super::validation)?;
-        let mut renderer = cache.create_renderer().map_err(super::validation)?;
-        renderer.set_gpu_admission_limits(self.admission_limits(device));
-        Ok(renderer)
+        cache.create_renderer().map_err(super::validation)
     }
 }
 
@@ -105,12 +103,17 @@ pub(super) fn atlas_budgets(
         .max_bytes
         .min(budget.atlas_bytes.unwrap_or(u64::MAX));
     private.max_bytes = total.min(public.max_bytes) * private.max_bytes / public.max_bytes;
-    if private.max_bytes < nara_render_core::gpu::MIN_GLYPH_ATLAS_BYTES {
+    // Give the first page to public text. Both channels need their own page.
+    private.max_pages = private.max_pages.min(requested.max_pages.saturating_sub(1));
+    if private.max_bytes < nara_render_core::gpu::MIN_GLYPH_ATLAS_BYTES || private.max_pages == 0 {
         private.max_bytes = 0;
+        private.max_pages = 0;
     }
+    public.max_pages = public
+        .max_pages
+        .min(requested.max_pages - private.max_pages);
     public.max_bytes = total - private.max_bytes;
     for budget in [&mut public, &mut private] {
-        budget.max_pages = budget.max_pages.min(requested.max_pages);
         budget.max_page_extent = budget.max_page_extent.min(requested.max_page_extent);
         budget.distance_array_layers = budget
             .distance_array_layers
@@ -119,11 +122,13 @@ pub(super) fn atlas_budgets(
     (public, private)
 }
 
-pub(super) fn apply_text_render_settings(
+pub(super) fn apply_renderer_policy(
+    device: &wgpu::Device,
     renderer: &mut WgpuUiRenderer,
     settings: UiTextRenderSettings,
     budget: FretBudget,
 ) {
+    renderer.set_gpu_admission_limits(budget.admission_limits(device));
     let (public, private) = atlas_budgets(settings.atlas_budget, budget);
     renderer.set_glyph_atlas_budget(public);
     renderer.set_private_glyph_atlas_budget(private);

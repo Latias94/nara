@@ -97,37 +97,8 @@ export component Tabs(
             ) {
                 slot tabs {
                     for tab in items key tab.id {
-                        row(
-                            w: vertical ? 100% : clamp(72px, .fit, .unbounded),
-                            skin: TabSkin,
-                            align_x: .center,
-                            align_y: .center,
-                            item_key: tab.id,
-                            closable: tab.closable,
-                            disabled: tab.disabled,
-                            hit: .opaque,
-                            a11y_label: tab.label,
-                        ) @wire(headless::Tabs::Tab) as export part tab: Skin<Paint, Typography> {
-                            text(tab.label, key: "tab_label", selectable: false)
-                            if tab.closable {
-                                frame(
-                                    w: 24px,
-                                    h: 24px,
-                                    skin: FocusSkin,
-                                    item_key: tab.id,
-                                    a11y_label: f"Close {tab.label}",
-                                ) @wire(headless::Tabs::Close) as export part close: Skin<Paint> {
-                                    when .hover && !.disabled { bg: $AppTokens.surface.hover }
-                                    when .pressed && !.disabled { bg: $AppTokens.surface.pressed }
-                                    icon(
-                                        $Icons.close,
-                                        size: 14px,
-                                        anchor: .center,
-                                        color: $AppTokens.text.secondary,
-                                        a11y: .decorative,
-                                    )
-                                }
-                            }
+                        TabButton(tab: tab, vertical: vertical) as export part tab = tab {
+                            export part close = close
                         }
                     }
                 }
@@ -153,6 +124,43 @@ export component Tabs(
                 slot panel(tab: tab) {
                     text(tab.content, selectable: true)
                 }
+            }
+        }
+    }
+}
+
+component TabButton(tab: TabItem, vertical: Bool) {
+    row(
+        w: vertical ? 100% : clamp(72px, .fit, .unbounded),
+        skin: TabSkin,
+        align_x: .center,
+        align_y: .center,
+        key: "tab",
+        item_key: tab.id,
+        closable: tab.closable,
+        disabled: tab.disabled,
+        hit: .opaque,
+        a11y_label: tab.label,
+    ) @wire(headless::Tabs::Tab) as export part tab: Skin<Paint, Typography> {
+        text(tab.label, key: "tab_label", selectable: false)
+        if tab.closable {
+            frame(
+                w: 24px,
+                h: 24px,
+                skin: FocusSkin,
+                key: "tab_close",
+                item_key: tab.id,
+                a11y_label: f"Close {tab.label}",
+            ) @wire(headless::Tabs::Close) as export part close: Skin<Paint> {
+                when .hover && !.disabled { bg: $AppTokens.surface.hover }
+                when .pressed && !.disabled { bg: $AppTokens.surface.pressed }
+                icon(
+                    $Icons.close,
+                    size: 14px,
+                    anchor: .center,
+                    color: $AppTokens.text.secondary,
+                    a11y: .decorative,
+                )
             }
         }
     }

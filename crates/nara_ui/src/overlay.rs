@@ -36,7 +36,7 @@ mod atlas;
 mod density;
 mod glyphs;
 mod presentation;
-use glyphs::{FretBudget, GlyphWakes, PrewarmCursor, apply_text_render_settings};
+use glyphs::{FretBudget, GlyphWakes, PrewarmCursor, apply_renderer_policy};
 mod resources;
 use resources::{RenderAdmission, RenderResources};
 
@@ -135,8 +135,6 @@ impl SurfaceGpu {
     fn apply_settings(&mut self, settings: UiTextRenderSettings, budget: FretBudget) {
         let budget_changed = self.budget != budget;
         if budget_changed {
-            self.renderer
-                .set_gpu_admission_limits(budget.admission_limits(&self.device));
             self.budget = budget;
         }
         if self.applied_settings.world_density != settings.world_density {
@@ -153,7 +151,7 @@ impl SurfaceGpu {
                     state.purge_vram();
                 }
             }
-            apply_text_render_settings(&mut self.renderer, settings, self.budget);
+            apply_renderer_policy(&self.device, &mut self.renderer, settings, self.budget);
             if budget_changed
                 || self.applied_settings.distance_field != settings.distance_field
                 || self.applied_settings.atlas_budget != settings.atlas_budget
@@ -210,7 +208,7 @@ impl SurfaceGpu {
         settings: UiTextRenderSettings,
     ) -> Result<Self, WgpuRenderError> {
         let mut renderer = budget.create_renderer(context.device(), context.adapter())?;
-        apply_text_render_settings(&mut renderer, settings, budget);
+        apply_renderer_policy(context.device(), &mut renderer, settings, budget);
         Ok(Self {
             epoch: context.epoch(),
             device: context.device().clone(),
@@ -355,7 +353,7 @@ impl RenderPass for FretOverlay {
         Ok(())
     }
     fn prepare(&mut self, world: &World, frame: &RenderFramePacket) {
-        self.host_budget = FretBudget::from_world(world);
+        self.host_budget = Some(FretBudget::from_world(world));
         if matches!(self.kind, OverlayKind::World) {
             if self.prepared_views.is_empty() {
                 self.planned_views
@@ -618,7 +616,7 @@ impl RenderPass for FretOverlay {
                                     count: glyphs.len() as u32,
                                 },
                             )
-                            .with_render_mode(mode)
+                            .with_render_mode(admission.prewarm_mode(mode))
                             .with_budget({
                                 let mut budget = fret_wgpu::GlyphPrewarmBudget::default();
                                 budget.max_new_glyphs = batch.get();
@@ -656,6 +654,11 @@ impl RenderPass for FretOverlay {
                         admission.config(fonts),
                     )
                 };
+            // Overlay surfaces and views share the graph's remaining submission
+            // budget. Restore the host limits even on a rejected preparation.
+            let pass_budget = gpu.budget.for_pass(context.remaining_attachment_bytes());
+            gpu.renderer
+                .set_gpu_admission_limits(pass_budget.admission_limits(context.device));
             let stats = prepare(
                 &mut gpu.renderer,
                 state,
@@ -664,8 +667,10 @@ impl RenderPass for FretOverlay {
                 } else {
                     list
                 },
-            )
-            .map_err(validation)?;
+            );
+            gpu.renderer
+                .set_gpu_admission_limits(gpu.budget.admission_limits(context.device));
+            let stats = stats.map_err(validation)?;
             let pressure = state.glyph_atlas_pressure();
             let has_deferred = state.has_deferred_glyphs() || state.has_budget_dropped_glyphs();
             if stats.draw_calls > 0 {
@@ -694,6 +699,8 @@ impl RenderPass for FretOverlay {
                             .with_viewport_and_scissor(viewport, scissor),
                     )
                     .map_err(validation)?;
+                context
+                    .charge_attachment_bytes(state.last_stats().peak_offscreen_attachment_bytes)?;
                 let mut pass = if draw.depth {
                     context
                         .begin_color_pass_with_view_depth("fret.world", wgpu::LoadOp::Load)
