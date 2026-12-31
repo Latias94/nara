@@ -55,6 +55,7 @@ fn viewport_only_updates_reject_in_flight_frames_with_zero_reconfigures() {
     let (handles, _source, lease, epoch) = setup();
     let first = lease.ready().unwrap();
     let config = ConfiguredSurface {
+        latency: 2,
         binding: first.stamp.binding,
         epoch,
         extent: Extent2d {
@@ -83,12 +84,13 @@ fn viewport_only_updates_reject_in_flight_frames_with_zero_reconfigures() {
         assert!(handles.update_viewport(ID, m).unwrap());
         let current = lease.ready().unwrap();
         assert!(current.stamp.geometry > before.stamp.geometry);
-        reconfigures += usize::from(!config.reusable(&current, epoch, PresentMode::Fifo));
+        reconfigures += usize::from(!config.reusable(&current, epoch, PresentMode::Fifo, 2));
         assert!(lease.consume_permit(p, epoch.nonzero(), stamp(p)).is_none());
         assert_eq!(handles.current_presentation(ID), None);
     }
     assert_eq!(reconfigures, 0);
-    assert!(!config.reusable(&first, epoch, PresentMode::Immediate));
+    assert!(!config.reusable(&first, epoch, PresentMode::Immediate, 2));
+    assert!(!config.reusable(&first, epoch, PresentMode::Fifo, 1));
     assert!(!config.matches(
         &lease.ready().unwrap(),
         DeviceLifecycle::default().begin_request().unwrap()

@@ -32,6 +32,9 @@ impl SaveReadiness {
 /// The published failure and request state at the transition, even after a later retry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SaveFailure {
+    pub quota_exceeded: bool,
+    pub required_bytes: Option<u64>,
+    pub available_bytes: Option<u64>,
     pub status: SaveSlotStatus,
     pub request_state: SaveRequestState,
 }
@@ -64,13 +67,14 @@ impl<T> SaveView<T> {
     }
 
     pub(super) fn transition(&mut self, key: &SaveSlotKey, status: SaveSlotStatus) {
-        if self.status == status {
+        if self.status == status && self.last_quota == self.quota {
             return;
         }
         let recovered = matches!(
             self.status,
             SaveSlotStatus::Error(_) | SaveSlotStatus::ReadOnly(_)
         );
+        self.last_quota = self.quota;
         self.status = status;
         match &self.status {
             SaveSlotStatus::Ready => {
@@ -85,6 +89,9 @@ impl<T> SaveView<T> {
                 self.emit(SaveLifecycleEvent::Failed(
                     key.clone(),
                     SaveFailure {
+                        quota_exceeded: self.quota.is_some(),
+                        required_bytes: self.quota.and_then(|q| q.0),
+                        available_bytes: self.quota.and_then(|q| q.1),
                         status: self.status.clone(),
                         request_state: self.request_state.clone(),
                     },
@@ -114,6 +121,7 @@ impl<T> SaveView<T> {
         self.import.clone_from(&worker.import);
         self.reload_generation = worker.reload_generation;
         self.capabilities = worker.capabilities;
+        self.quota = worker.quota;
         for event in worker.events.drain(..) {
             self.emit(event);
         }

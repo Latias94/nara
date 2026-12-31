@@ -200,6 +200,8 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
                 (Err(error @ SaveError::Corrupt { .. }), Err(SaveError::Quarantined { .. })) => {
                     Err(error)
                 }
+                // A successful queued checkpoint cannot acknowledge the previous rejection.
+                (Err(error @ SaveError::QuotaExceeded { .. }), Ok(())) => Err(error),
                 (_, result) => result,
             };
         }
@@ -320,6 +322,7 @@ impl<T: Schema, B: SaveBackend + Send + Sync + 'static> DesktopSaveSlot<T, B> {
             return Err(SaveError::PermissionDenied);
         }
         self.queued = Some((value, self.view.reload_generation));
+        self.view.last_quota = None;
         self.view.request_state = SaveRequestState::Accepted;
         Ok(())
     }

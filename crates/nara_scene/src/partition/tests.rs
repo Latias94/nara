@@ -1041,3 +1041,574 @@ fn direct_visit_retains_coverage_through_retirement_acknowledgement() {
     app.update_with_delta(Duration::ZERO).unwrap();
     assert!(snapshot(&app).is_released(row.bounds));
 }
+
+fn pressure_ledger() -> nara_asset::MemoryLedgerResource {
+    nara_core::MemoryLedger::new(nara_core::MemoryCeilingProfile::Custom {
+        cpu_linear_cap_bytes: 100,
+        gpu_resident_cap_bytes: 100,
+    })
+    .into()
+}
+
+#[test]
+fn shared_pressure_hysteresis_and_policy_restoration() {
+    use MemoryPressureLevel::*;
+    use nara_core::MemoryDomain::CpuSceneStaging;
+    let ledger = pressure_ledger();
+    let mut reservations = Vec::new();
+    assert_eq!(crate::runtime::cpu_pressure(None), Nominal);
+    let policy = AssetResidencyPolicy {
+        bytes: Some((100, 80)),
+        count: Some((0, 0)),
+        grace_frames: 8,
+    };
+    for (usage, level) in [
+        (74, Nominal),
+        (75, Elevated),
+        (89, Elevated),
+        (90, Critical),
+        (85, Critical),
+        (79, Elevated),
+        (64, Nominal),
+    ] {
+        reservations.truncate(usage);
+        while reservations.len() < usage {
+            reservations.push(ledger.record_unbounded(CpuSceneStaging, 1));
+        }
+        assert_eq!(crate::runtime::cpu_pressure(Some(&ledger)), level);
+        let effective = retention_policy(policy, level);
+        assert_eq!(effective.count, Some((0, 0)));
+        match level {
+            Nominal => assert_eq!(effective, policy),
+            Elevated => assert_eq!(effective.bytes, Some((50, 40))),
+            Critical => assert_eq!(effective.grace_frames, 0),
+        }
+    }
+    for bytes in [None, Some((0, 0))] {
+        let policy = AssetResidencyPolicy {
+            bytes,
+            ..Default::default()
+        };
+        assert_eq!(retention_policy(policy, Nominal), policy);
+    }
+}
+
+fn pressure_frame(app: &mut App, exact: bool) {
+    if exact {
+        app.step_fixed(FixedTime::DEFAULT_TIMESTEP).unwrap();
+    } else {
+        app.update_with_delta(Duration::ZERO).unwrap();
+    }
+}
+
+#[test]
+fn stationary_sources_resume_after_pressure_without_rebuilding_geometry() {
+    use crate::{SceneTransition, SceneTransitionKind, SceneTransitionRequest};
+    use nara_core::MemoryDomain::CpuSceneStaging;
+    for exact in [false, true] {
+        let mut app = app();
+        let scenes = [1, 2, 3, 4, 5, 6].map(|i| {
+            format!("0193f100-2222-7000-8000-{i:012x}")
+                .parse::<AssetId>()
+                .unwrap()
+        });
+        app.set_asset_source(RuntimeAssetSource::from_npak_archive(empty_scene_archive(
+            &scenes,
+        )))
+        .unwrap();
+        let world = app.world_mut().unwrap();
+        let handles = scenes.map(|id| load_asset_sync::<SceneAsset>(world, id).unwrap());
+        world.insert_resource(WorldPartitionGrid {
+            cell_size: 10.,
+            load_radius: 50.,
+            unload_radius: 60.,
+            max_concurrent_preloads: 6,
+            max_activations_per_frame: 0,
+            cells: scenes
+                .into_iter()
+                .enumerate()
+                .map(|(x, scene)| WorldPartitionCell {
+                    coord: [x as i32, 0, 0],
+                    scene,
+                    bounds: None,
+                    priority: x as i32,
+                })
+                .collect(),
+        });
+        world.spawn((
+            StreamingSource3d::default(),
+            Transform::from_xyz(1., 1., 1.),
+        ));
+        world.spawn(StreamingVolume3d {
+            scenes: vec![scenes[1]],
+            ..Default::default()
+        });
+        let ledger = pressure_ledger();
+        let _elevated = ledger.record_unbounded(CpuSceneStaging, 75);
+        world.insert_resource(ledger.clone());
+        let mut pool = crate::EntityPool::default();
+        pool.prewarm(world, "actors", 8, |w| w.spawn_empty().id());
+        world.insert_resource(pool);
+        pressure_frame(&mut app, exact);
+        let state = app.world().resource::<WorldPartitionState>();
+        assert_eq!(state.preload_count(), 3);
+        assert_eq!(
+            app.world()
+                .resource::<crate::EntityPool>()
+                .stats("actors")
+                .idle,
+            4
+        );
+        app.world_mut()
+            .unwrap()
+            .remove_resource::<nara_asset::MemoryLedgerResource>();
+        pressure_frame(&mut app, exact);
+        assert_eq!(
+            app.world()
+                .resource::<WorldPartitionState>()
+                .preload_count(),
+            6
+        );
+        let world = app.world_mut().unwrap();
+        let manual = world
+            .resource_mut::<SceneManager>()
+            .preload_scene(scenes[2]);
+        world
+            .resource_mut::<SceneTransition>()
+            .begin_transition(
+                SceneTransitionRequest::new(scenes[3], SceneTransitionKind::Immediate)
+                    .with_hold_min_duration(Duration::from_secs(60)),
+            )
+            .unwrap();
+        let _critical = ledger.record_unbounded(CpuSceneStaging, 15);
+        world.insert_resource(ledger);
+        for _ in 0..1000 {
+            pressure_frame(&mut app, exact);
+            let state = app.world().resource::<WorldPartitionState>();
+            assert_eq!(state.preload_count(), 2);
+            assert_eq!(state.demand.desired.len(), 2);
+            assert_eq!(state.index_build_count, 1);
+        }
+        let world = app.world_mut().unwrap();
+        assert_eq!(
+            world.resource::<crate::EntityPool>().stats("actors").idle,
+            0
+        );
+        assert_eq!(
+            world.resource::<SceneManager>().preload_progress(manual),
+            Some(&SceneLoadProgress::Ready)
+        );
+        for (i, h) in handles.into_iter().enumerate() {
+            assert_eq!(
+                world.resource::<Assets<SceneAsset>>().contains(h),
+                i < 4,
+                "scene {i}"
+            );
+        }
+        assert_eq!(
+            world
+                .resource::<WorldPartitionState>()
+                .residency_stats()
+                .evicted_partitions,
+            2
+        );
+        world.insert_resource(pressure_ledger());
+        pressure_frame(&mut app, exact);
+        assert_eq!(
+            app.world()
+                .resource::<WorldPartitionState>()
+                .preload_count(),
+            6
+        );
+    }
+}
+
+#[test]
+fn late_cancelled_load_and_previously_unloaded_cache_are_reclaimed_without_budget() {
+    use nara_core::MemoryDomain::CpuSceneStaging;
+    for late in [false, true] {
+        let mut app = app();
+        let mut grid = grid_with_cell(1);
+        grid.max_activations_per_frame = usize::from(!late);
+        let scene = grid.cells[0].scene;
+        app.set_asset_source(RuntimeAssetSource::from_npak_archive(empty_scene_archive(
+            &[scene],
+        )))
+        .unwrap();
+        let world = app.world_mut().unwrap();
+        world.insert_resource(grid);
+        let source = world
+            .spawn((
+                StreamingSource3d::default(),
+                Transform::from_xyz(1., 1., 1.),
+            ))
+            .id();
+        if !late {
+            load_asset_sync::<SceneAsset>(world, scene).unwrap();
+        }
+        pressure_frame(&mut app, false);
+        if !late {
+            for _ in 0..4 {
+                pressure_frame(&mut app, false);
+            }
+            assert!(
+                app.world()
+                    .resource::<WorldPartitionState>()
+                    .instance(scene)
+                    .is_some()
+            );
+            app.world_mut().unwrap().despawn(source);
+            for _ in 0..4 {
+                pressure_frame(&mut app, false);
+            }
+            let state = app.world().resource::<WorldPartitionState>();
+            assert!(state.instance(scene).is_none());
+            assert!(state.residency_stats().resident_bytes > 0);
+        }
+        let ledger = pressure_ledger();
+        let _critical = ledger.record_unbounded(CpuSceneStaging, 90);
+        app.world_mut().unwrap().insert_resource(ledger);
+        pressure_frame(&mut app, true);
+        assert_eq!(
+            app.world()
+                .resource::<WorldPartitionState>()
+                .preload_count(),
+            0
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app
+            .world()
+            .resource::<WorldPartitionState>()
+            .residency_stats()
+            .evicted_partitions
+            == 0
+        {
+            assert!(Instant::now() < deadline, "late={late}");
+            pressure_frame(&mut app, false);
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            app.world()
+                .resource::<WorldPartitionState>()
+                .residency_stats()
+                .resident_bytes,
+            0
+        );
+    }
+}
+
+#[test]
+fn critical_preserves_active_retiring_and_independently_leased_scenes() {
+    use crate::{SceneActivationGate, SceneActivationKey};
+    let mut app = app();
+    let grid = grid_with_cell(1);
+    let scene = grid.cells[0].scene;
+    app.set_asset_source(RuntimeAssetSource::from_npak_archive(empty_scene_archive(
+        &[scene],
+    )))
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    world.insert_resource(grid);
+    let handle = load_asset_sync::<SceneAsset>(world, scene).unwrap();
+    let source = world
+        .spawn((
+            StreamingSource3d::default(),
+            Transform::from_xyz(1., 1., 1.),
+        ))
+        .id();
+    world
+        .resource_mut::<SceneActivationGate>()
+        .register_retire_participant("pressure");
+    for _ in 0..5 {
+        pressure_frame(&mut app, false);
+    }
+    let instance = app
+        .world()
+        .resource::<WorldPartitionState>()
+        .instance(scene)
+        .unwrap();
+    let manager = app.world().resource::<SceneManager>();
+    let key = SceneActivationKey::new(
+        manager.region(instance).unwrap(),
+        instance,
+        manager.generation(instance).unwrap(),
+    );
+    let ledger = pressure_ledger();
+    let _critical = ledger.record_unbounded(nara_core::MemoryDomain::CpuSceneStaging, 90);
+    app.world_mut().unwrap().insert_resource(ledger);
+    for _ in 0..3 {
+        pressure_frame(&mut app, true);
+    }
+    assert_eq!(
+        app.world()
+            .resource::<WorldPartitionState>()
+            .instance(scene),
+        Some(instance)
+    );
+    app.world_mut().unwrap().despawn(source);
+    for _ in 0..4 {
+        pressure_frame(&mut app, false);
+    }
+    let world = app.world_mut().unwrap();
+    assert!(
+        world
+            .resource::<SceneManager>()
+            .state(instance)
+            .is_some_and(SceneLoadState::is_retiring)
+    );
+    assert!(world.resource::<Assets<SceneAsset>>().contains(handle));
+    let lease = world
+        .resource::<AssetServer>()
+        .acquire_lease(AssetProductRef::primary(scene));
+    assert!(
+        world
+            .resource_mut::<SceneActivationGate>()
+            .ack_retire(key, "pressure")
+    );
+    for _ in 0..4 {
+        pressure_frame(&mut app, true);
+    }
+    assert!(
+        app.world()
+            .resource::<Assets<SceneAsset>>()
+            .contains(handle)
+    );
+    drop(lease);
+    pressure_frame(&mut app, false);
+    assert!(
+        !app.world()
+            .resource::<Assets<SceneAsset>>()
+            .contains(handle)
+    );
+}
+
+#[test]
+fn elevated_sweep_breaks_equal_age_ties_by_stable_product_key() {
+    let mut app = app();
+    let scenes = [1, 2].map(|i| {
+        format!("0193f100-2222-7000-8000-{i:012x}")
+            .parse::<AssetId>()
+            .unwrap()
+    });
+    app.set_asset_source(RuntimeAssetSource::from_npak_archive(empty_scene_archive(
+        &scenes,
+    )))
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    let handles = scenes.map(|id| load_asset_sync::<SceneAsset>(world, id).unwrap());
+    let mut grid = grid_with_cell(0);
+    grid.max_activations_per_frame = 0;
+    grid.cells.insert(
+        0,
+        WorldPartitionCell {
+            scene: scenes[1],
+            ..grid.cells[0]
+        },
+    );
+    world.insert_resource(grid);
+    let source = world.spawn(StreamingSource3d::default()).id();
+    pressure_frame(&mut app, false);
+    let world = app.world_mut().unwrap();
+    world.despawn(source);
+    let ledger = pressure_ledger();
+    let _pressure = ledger.record_unbounded(nara_core::MemoryDomain::CpuSceneStaging, 75);
+    world.insert_resource(ledger);
+    world.insert_resource(PartitionResidencyBudget(AssetResidencyPolicy {
+        count: Some((2, 2)),
+        ..Default::default()
+    }));
+    for _ in 0..3 {
+        pressure_frame(&mut app, false);
+    }
+    let assets = app.world().resource::<Assets<SceneAsset>>();
+    assert!(!assets.contains(handles[0]));
+    assert!(assets.contains(handles[1]));
+    assert_eq!(
+        app.world().resource::<PartitionResidencyBudget>().0.count,
+        Some((2, 2))
+    );
+}
+
+#[test]
+fn paused_elapsed_pressure_cancels_speculation_and_reclaims_unloaded_scenes() {
+    for host_pause in [false, true] {
+        let mut app = app();
+        let mut grid = grid_with_cell(0);
+        let cached = grid.cells[0].scene;
+        let speculative = "0193f100-2222-7000-8000-000000000002".parse().unwrap();
+        grid.cell_size = 10.;
+        grid.load_radius = 12.;
+        grid.unload_radius = 15.;
+        grid.max_activations_per_frame = 1;
+        grid.cells.push(WorldPartitionCell {
+            scene: speculative,
+            coord: [5, 0, 0],
+            bounds: None,
+            priority: 0,
+        });
+        app.set_asset_source(RuntimeAssetSource::from_npak_archive(empty_scene_archive(
+            &[cached, speculative],
+        )))
+        .unwrap();
+        let world = app.world_mut().unwrap();
+        world.insert_resource(grid);
+        let handles =
+            [cached, speculative].map(|id| load_asset_sync::<SceneAsset>(world, id).unwrap());
+        let source = world
+            .spawn((
+                StreamingSource3d::default(),
+                Transform::from_xyz(1., 1., 1.),
+            ))
+            .id();
+        for _ in 0..5 {
+            pressure_frame(&mut app, false);
+        }
+        assert!(
+            app.world()
+                .resource::<WorldPartitionState>()
+                .instance(cached)
+                .is_some()
+        );
+        let world = app.world_mut().unwrap();
+        world
+            .resource_mut::<WorldPartitionGrid>()
+            .max_activations_per_frame = 0;
+        world.get_mut::<Transform>(source).unwrap().translation.x = 41.;
+        pressure_frame(&mut app, true);
+        for _ in 0..4 {
+            pressure_frame(&mut app, false);
+        }
+        let state = app.world().resource::<WorldPartitionState>();
+        assert_eq!(state.frame, 10);
+        assert!(state.instance(cached).is_none());
+        assert!(
+            app.world()
+                .resource::<Assets<SceneAsset>>()
+                .contains(handles[0])
+        );
+        assert_eq!(state.preload_count(), 1);
+        assert_eq!(state.cache.revisions.len(), 2);
+        assert!(state.demand.desired.values().all(|d| d.speculative()));
+        let ledger = pressure_ledger();
+        let _critical = ledger.record_unbounded(nara_core::MemoryDomain::CpuSceneStaging, 90);
+        let world = app.world_mut().unwrap();
+        world.insert_resource(ledger);
+        world
+            .resource_mut::<WorldPartitionGrid>()
+            .max_activations_per_frame = 2;
+        world.get_mut::<Transform>(source).unwrap().translation.x = 51.;
+        world
+            .resource_mut::<nara_app::RuntimeTimeSettings>()
+            .set_paused(!host_pause);
+        for frame in 11..=14 {
+            if host_pause {
+                app.update_display_boundary(true).unwrap();
+            } else {
+                app.update_with_delta(Duration::from_millis(16)).unwrap();
+            }
+            let state = app.world().resource::<WorldPartitionState>();
+            assert_eq!(state.frame, frame);
+            assert!(state.chunks.is_empty());
+            assert!(state.demand.ordered.is_empty());
+        }
+        let assets = app.world().resource::<Assets<SceneAsset>>();
+        assert!(handles.into_iter().all(|handle| !assets.contains(handle)));
+        assert_eq!(
+            app.world()
+                .resource::<WorldPartitionState>()
+                .residency_stats()
+                .evicted_partitions,
+            2
+        );
+    }
+}
+
+#[test]
+fn stationary_unbudgeted_frames_skip_historical_revision_scans() {
+    let mut app = app();
+    pressure_frame(&mut app, false);
+    let world = app.world_mut().unwrap();
+    let mut state = world.resource_mut::<WorldPartitionState>();
+    for i in 0..1024 {
+        let id = format!("0193f100-2222-7000-8000-{i:012x}").parse().unwrap();
+        state.cache.revisions.insert(id, CachedScene::default());
+    }
+    for _ in 0..20 {
+        pressure_frame(&mut app, false);
+    }
+    assert_eq!(
+        app.world()
+            .resource::<WorldPartitionState>()
+            .cache
+            .revision_visits,
+        0
+    );
+    app.insert_resource(PartitionResidencyBudget::default())
+        .unwrap();
+    pressure_frame(&mut app, true);
+    assert_eq!(
+        app.world()
+            .resource::<WorldPartitionState>()
+            .cache
+            .revision_visits,
+        1024
+    );
+}
+
+#[test]
+fn stationary_failed_activation_loses_critical_speculative_pin() {
+    let mut app = app();
+    let mut grid = grid_with_cell(1);
+    grid.cell_size = 10.;
+    grid.load_radius = 12.;
+    grid.unload_radius = 15.;
+    let scene = grid.cells[0].scene;
+    let region = RegionId::new(scene, grid.cells[0].coord);
+    app.set_asset_source(RuntimeAssetSource::from_npak_archive(empty_scene_archive(
+        &[scene],
+    )))
+    .unwrap();
+    let world = app.world_mut().unwrap();
+    world.insert_resource(grid);
+    let handle = load_asset_sync::<SceneAsset>(world, scene).unwrap();
+    world.spawn((
+        StreamingSource3d::default(),
+        Transform::from_xyz(1., 1., 1.),
+    ));
+    let ledger = pressure_ledger();
+    let _critical = ledger.record_unbounded(nara_core::MemoryDomain::CpuSceneStaging, 90);
+    world.insert_resource(ledger);
+    let instance = world
+        .resource_mut::<SceneManager>()
+        .switch_scene_validated(scene, |_| Err("reject activation".into()));
+    world.resource_mut::<WorldPartitionState>().chunks.insert(
+        region,
+        Chunk {
+            phase: ChunkPhase::Activating(instance),
+            failures: 0,
+        },
+    );
+    let mut observed_backoff = false;
+    for _ in 0..6 {
+        pressure_frame(&mut app, false);
+        let state = app.world().resource::<WorldPartitionState>();
+        if matches!(
+            state.chunks.get(&region).map(|c| &c.phase),
+            Some(ChunkPhase::Backoff { .. })
+        ) {
+            observed_backoff = true;
+            assert!(state.demand.desired.is_empty());
+            assert!(state.demand.ordered.is_empty());
+        }
+    }
+    assert!(observed_backoff);
+    let state = app.world().resource::<WorldPartitionState>();
+    assert!(state.demand.desired.is_empty());
+    assert!(state.demand.ordered.is_empty());
+    assert!(
+        !app.world()
+            .resource::<Assets<SceneAsset>>()
+            .contains(handle)
+    );
+    assert_eq!(state.residency_stats().evicted_partitions, 1);
+}

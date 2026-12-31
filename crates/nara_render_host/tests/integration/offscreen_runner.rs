@@ -431,7 +431,7 @@ fn verify_incomplete_submissions(gpu: GpuContext) {
     let mut other = nara_ecs::World::new();
     other.init_resource::<ViewOverrides<u64>>();
     assert!(
-        matches!(frame.submit(runner.renderer_mut(),&mut other),Err(WgpuRenderError::IncompleteImage(image)) if image==secondary.image())
+        matches!(frame.submit(runner.renderer_mut(),&mut other),Err(WgpuRenderError::IncompleteImage(image)) if image==primary.image())
     );
     assert_eq!(other.resource::<ViewOverrides<u64>>().generation(), 0);
     assert!(
@@ -743,7 +743,7 @@ fn check_offscreen_runner(gpu: GpuContext) {
                 );
                 trace.record_gpu_span(span);
             }
-            let json = trace.to_chrome_trace_json();
+            let json = trace.to_chrome_trace_json().unwrap();
             assert!(json.contains(r#""name":"offscreen CPU","cat":"cpu","ph":"X""#));
             assert!(
                 json.contains(

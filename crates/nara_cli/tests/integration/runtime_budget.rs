@@ -621,7 +621,7 @@ fn cli_preserves_wave_11a_trace_events_and_uses_only_full_cpu_frames_for_p95() {
         550,
         &[("entity_count", TraceValue::Unsigned(runtime.entity_count))],
     );
-    let input = recorder.to_chrome_trace_json();
+    let input = recorder.to_chrome_trace_json().unwrap();
     fs::write(root.join("runtime.trace.json"), &input).unwrap();
     let report = verify(
         root,

@@ -26,6 +26,7 @@ pub enum AiError {
     InvalidTarget(ActionId),
     DebugSymbols,
     InvalidConfiguration,
+    WorkerPanicked,
     SnapshotPoolExhausted,
     /// Settle the retained prefix before retrying this tick.
     DeferredCapacity,
@@ -35,6 +36,31 @@ pub enum AiError {
     StaleCallback,
     DuplicateAgent(AgentId),
 }
+// Catch inside each scoped future so even the single-thread executor observes completion.
+pub(crate) fn run_workers<B: Send>(
+    batches: &mut [B],
+    run: impl Fn(usize, &mut B) -> Result<(), AiError> + Sync,
+) -> Result<(), AiError> {
+    let results = nara_app::tasks::compute_pool().scope(|scope| {
+        for (index, batch) in batches.iter_mut().enumerate() {
+            let run = &run;
+            scope.spawn(async move {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _fp = DeterministicFpGuard::enter();
+                    run(index, batch)
+                }))
+                .unwrap_or(Err(AiError::WorkerPanicked))
+            });
+        }
+    });
+    // All jobs have joined. A panic invalidates the batch even if an earlier
+    // worker reported a recoverable error. Otherwise preserve submission order.
+    if results.contains(&Err(AiError::WorkerPanicked)) {
+        return Err(AiError::WorkerPanicked);
+    }
+    results.into_iter().collect()
+}
+
 impl std::fmt::Display for AiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "AI {self:?}")
@@ -214,6 +240,11 @@ struct PendingDelivery {
     pressure_events: u64,
 }
 impl Delivery {
+    #[cfg(all(test, feature = "crowd"))]
+    pub(crate) fn ledger(&self) -> &BTreeSet<(EffectId, Tick)> {
+        &self.ledger
+    }
+
     // Prune on every watermark advance, so routing never scans the ledger or
     // evicts an unsettled edge that may still be replayed on another branch.
     fn settle_through(&mut self, tick: Tick) {
@@ -307,6 +338,8 @@ pub struct AiRuntime {
     pub(crate) kernel: Kernel<'static, 'static>,
     deferred_channels: usize,
     deferred_limit: usize,
+    #[cfg(test)]
+    pub(crate) panic_worker: Option<usize>,
     batches: Vec<BatchOutput<'static>>,
     pub trace: DecisionTrace,
     pub(crate) optional_budget: u32,
@@ -396,6 +429,8 @@ impl AiRuntime {
                 .map_err(|_| AiError::InvalidConfiguration)?,
             brain,
             kernel,
+            #[cfg(test)]
+            panic_worker: None,
             batches,
             deferred_channels,
             deferred_limit,
@@ -753,26 +788,20 @@ impl AiRuntime {
         let plan = k.plan_tick(view, tick, self.optional_budget, trace)?;
         let count = self.batches.len();
         let shared = &*k;
-        let results = nara_app::tasks::compute_pool().scope(|scope| {
-            for (w, batch) in self.batches.iter_mut().enumerate() {
-                let plan = &plan;
-                scope.spawn(async move {
-                    let _fp = DeterministicFpGuard::enter();
-                    batch.clear(trace);
-                    shared.run_batch(
-                        plan,
-                        plan.worker_range(w, count),
-                        view,
-                        SimdMode::Auto,
-                        ScoringMode::Pruned,
-                        batch,
-                    )
-                });
-            }
-        });
-        for r in results {
-            r?;
-        }
+        crate::runtime::run_workers(&mut self.batches, |w, batch| {
+            #[cfg(test)]
+            assert_ne!(self.panic_worker, Some(w), "injected worker failure");
+            batch.clear(trace);
+            shared.run_batch(
+                &plan,
+                plan.worker_range(w, count),
+                view,
+                SimdMode::Auto,
+                ScoringMode::Pruned,
+                batch,
+            )?;
+            Ok(())
+        })?;
         let prepared = k.prepare_commit(&plan, &self.batches)?;
         // Arbitration covers both worker and HTN proposals. Retained channels
         // without a fresh winner have no utility sample for this tick.

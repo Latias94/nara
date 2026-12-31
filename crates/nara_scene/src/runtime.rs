@@ -575,6 +575,23 @@ const DECLARATION: PluginDeclaration = PluginDeclaration::new(
 })
 .requires_plugins(&[ASSET_PLUGIN_ID, COMPONENT_REGISTRY_PLUGIN_ID]);
 
+pub(crate) fn cpu_pressure(
+    ledger: Option<&nara_asset::MemoryLedgerResource>,
+) -> nara_core::MemoryPressureLevel {
+    ledger
+        .map(|ledger| ledger.pressure(nara_core::MemoryDomainClass::CpuLinear))
+        .unwrap_or_default()
+}
+
+fn maintain_pool(world: &mut nara_ecs::World) {
+    if world.contains_resource::<crate::EntityPool>() {
+        let pressure = cpu_pressure(world.get_resource());
+        world.resource_scope(|world, mut pool: nara_ecs::Mut<crate::EntityPool>| {
+            pool.trim_for_pressure(world, pressure)
+        });
+    }
+}
+
 impl Plugin for ScenePlugin {
     fn declaration() -> &'static PluginDeclaration {
         &DECLARATION
@@ -647,7 +664,11 @@ impl Plugin for ScenePlugin {
             .add_message::<SceneTransitionEvent>()?
             .add_systems(
                 CoreStage::TaskUpdate,
-                (manager::refresh_scene_leases, manager::update_scenes)
+                (
+                    manager::refresh_scene_leases,
+                    manager::update_scenes,
+                    maintain_pool,
+                )
                     .chain()
                     .in_set(SceneUpdateSet)
                     .after(AssetLoadSet::Publish),

@@ -130,6 +130,16 @@ impl ResilientWebSaveBackend {
         })
     }
 
+    /// Retain the selected database, limits, namespace and change channel across a retry.
+    pub async fn retry_access(&mut self) -> Result<(), SaveError> {
+        let LockedBackend::IndexedDb(db) = Arc::make_mut(&mut self.selected) else {
+            return Err(SaveError::PermissionDenied);
+        };
+        db.retry_access().await?;
+        request_persistence();
+        Ok(())
+    }
+
     /// Creates an empty, session-only store by explicit host choice. The host supplies the
     /// reason, which is available through `fallback_reason`. Managed slots bind their clones
     /// to the configured namespace and role. Direct access stays in a separate, unbound store.

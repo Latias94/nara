@@ -581,3 +581,30 @@ fn surface_image_lease_blocks_reconfigure_while_allowing_verified_submissions() 
     drop(image);
     hub.owner().unwrap().require_no_surface_images().unwrap();
 }
+
+#[test]
+fn completion_is_recorded_at_callback_and_qualified_only_after_settlement() {
+    use std::time::Duration;
+    let hub = GpuCallbackHub::new(GpuEpoch::next().unwrap());
+    let owner = hub.owner().unwrap();
+    let submission = owner.reserve_submission(Vec::new()).unwrap();
+    let duration = Duration::from_millis(4);
+    submission.clock.elapsed.set(duration).unwrap();
+    assert_eq!(submission.completion_latency(), None);
+    owner.verify_for_test(submission.ticket(), true);
+    assert_eq!(submission.completion_latency(), Some(duration));
+    let stale = owner.reserve_submission(Vec::new()).unwrap();
+    let queued = owner.reserve_submission(Vec::new()).unwrap();
+    queued.clock.elapsed.set(duration).unwrap();
+    stale.clock.observe(Duration::from_millis(40));
+    stale.mark_completed();
+    owner.verify_for_test(stale.ticket(), true);
+    assert_eq!(stale.completion_latency(), None);
+    owner.verify_for_test(queued.ticket(), true);
+    assert_eq!(queued.status(), GpuWorkStatus::Complete);
+    assert_eq!(queued.completion_latency(), None);
+    let failed = owner.reserve_submission(Vec::new()).unwrap();
+    failed.mark_completed();
+    owner.verify_for_test(failed.ticket(), false);
+    assert_eq!(failed.completion_latency(), None);
+}

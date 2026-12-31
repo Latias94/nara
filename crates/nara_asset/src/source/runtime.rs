@@ -340,6 +340,12 @@ pub enum ProductSnapshotResolution {
 
 /// A shareable byte source indexed by persistent asset product references.
 pub trait RuntimeAssetBackend: Send + Sync + 'static {
+    /// Bytes charged for a whole read, including cold segment dependencies if applicable.
+    /// Unknown backends receive a conservative nonzero admission charge.
+    fn estimated_read_bytes(&self, _product: AssetProductRef) -> Option<u64> {
+        None
+    }
+
     fn mode(&self) -> RuntimeAssetMode;
 
     /// Reserves upload bytes. `Ok(None)` means this backend does not track staging.
@@ -464,6 +470,12 @@ pub trait RuntimeAssetBackend: Send + Sync + 'static {
     /// Whether a missing kind indicates a missing entry in the product index.
     fn has_product_kind_index(&self) -> bool {
         self.has_verified_product_kinds()
+    }
+
+    /// An import-dependent kind may only be resolved after read admission.
+    /// The inner option is the kind already known from the catalogue, if any.
+    fn import_kind(&self, _reference: AssetProductRef) -> Option<Option<NpakEntryKind>> {
+        None
     }
 
     /// Reports the exact product's kind. Development sources may import the bundle to resolve it.

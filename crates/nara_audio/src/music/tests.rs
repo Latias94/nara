@@ -519,3 +519,56 @@ fn media_policy_ducks_pauses_and_keeps_cutscene_music_without_overriding_bus_pau
         0.
     );
 }
+
+#[test]
+fn evicted_pcm_is_charged_once_until_the_last_deck_or_one_shot_retires() {
+    use nara_asset::MemoryLedgerResource;
+    use nara_core::{MemoryDomain, MemoryLedger};
+    for deck_first in [true, false] {
+        let mut app = App::new();
+        app.add_plugin(AudioPlugin::mock()).unwrap();
+        let ledger = MemoryLedger::default();
+        let used = || ledger.domain_used(MemoryDomain::CpuAudioPcm);
+        let world = app.world_mut().unwrap();
+        world.insert_resource(MemoryLedgerResource::new(ledger.clone()));
+        let deck = test_deck();
+        let clip = clip(&[Frame::from_mono(0.25); 4800]);
+        let size = clip.pcm_byte_len();
+        let handles: Vec<_> = deck.stems().iter().map(|s| s.clip).collect();
+        for &handle in &handles {
+            world
+                .resource_mut::<Assets<AudioClip>>()
+                .insert(handle, clip.clone());
+        }
+        world.insert_resource(deck);
+        let shot = world
+            .resource_mut::<AudioMixer>()
+            .play_one_shot(&clip, &AudioBusId::SFX)
+            .unwrap();
+        drop(clip);
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert_eq!(used(), size);
+        for handle in handles {
+            app.world_mut()
+                .unwrap()
+                .resource_mut::<Assets<AudioClip>>()
+                .remove(handle);
+        }
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert_eq!(used(), size);
+        for remove_deck in [deck_first, !deck_first] {
+            if remove_deck {
+                app.world_mut()
+                    .unwrap()
+                    .remove_resource::<MusicDeck>()
+                    .unwrap();
+                advance(&mut app, 5);
+            } else {
+                advance(&mut app, 120);
+                assert_eq!(shot.state(), crate::PlaybackState::Finished);
+            }
+            app.update_with_delta(Duration::ZERO).unwrap();
+            assert_eq!(used(), if remove_deck == deck_first { size } else { 0 });
+        }
+    }
+}

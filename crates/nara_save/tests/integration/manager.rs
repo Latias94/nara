@@ -505,7 +505,7 @@ fn terminal_write_error_clears_pending_write_and_transitions_to_rejected() {
         .unwrap();
     assert!(matches!(
         slot.checkpoint_blocking(Progress::new(2, 1)),
-        Err(SaveError::QuotaExceeded)
+        Err(SaveError::QuotaExceeded { .. })
     ));
     assert!(
         !slot.has_pending_write(),
@@ -516,4 +516,44 @@ fn terminal_write_error_clears_pending_write_and_transitions_to_rejected() {
         SaveRequestState::Rejected(_)
     ));
     assert!(matches!(slot.status(), SaveSlotStatus::ReadOnly(_)));
+    for _ in 0..100 {
+        slot.poll(Duration::from_secs(2));
+        assert!(!slot.has_pending_write());
+        assert!(slot.last_receipt().is_none());
+    }
+    slot.checkpoint_blocking(Progress::new(3, 1)).unwrap();
+    assert_eq!(slot.status(), &SaveSlotStatus::Ready);
+    assert!(matches!(
+        slot.request_state(),
+        SaveRequestState::Committed(_)
+    ));
+    assert_eq!(slot.snapshot(), Some(&Progress::new(3, 1)));
+}
+
+#[test]
+fn quota_retry_merges_concurrent_revision_and_reports_background_failure_once() {
+    let backend = MemorySaveBackend::default();
+    let mut slot =
+        DesktopSaveSlot::with_store_blocking(config(), SaveStore::with_backend(backend.clone()));
+    backend
+        .fail_next_commit(MemorySaveFault::QuotaExceeded)
+        .unwrap();
+    slot.checkpoint(Progress::new(11, 0)).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while slot.has_pending_write() {
+        slot.poll(Duration::ZERO);
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    let remote = SaveStore::with_backend(backend);
+    remote.save("progress", &Progress::new(5, 1)).unwrap();
+    slot.checkpoint(Progress::new(2, 3)).unwrap();
+    assert!(matches!(
+        slot.flush_blocking(),
+        Err(SaveError::QuotaExceeded { .. })
+    ));
+    assert_eq!(slot.status(), &SaveSlotStatus::Ready);
+    assert_eq!(slot.snapshot(), Some(&Progress::new(5, 3)));
+    assert_eq!(slot.last_receipt().unwrap().revision.revision, 2);
+    slot.flush_blocking().unwrap();
 }

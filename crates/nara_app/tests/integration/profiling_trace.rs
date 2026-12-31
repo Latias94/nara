@@ -51,7 +51,7 @@ fn exports_complete_spans_and_counters_on_a_shared_microsecond_timeline() {
         141,
         &[("gpu", TraceValue::Number(f64::NAN))],
     );
-    let json = recorder.to_chrome_trace_json();
+    let json = recorder.to_chrome_trace_json().unwrap();
     let cpu_track = track_ids(&json).next().unwrap();
     assert_ne!(cpu_track, "0");
     assert_eq!(json, concat!(
@@ -74,7 +74,7 @@ fn evicts_oldest_events_and_keeps_thread_tracks_distinct() {
     thread::scope(|scope| {
         scope.spawn(|| recorder.record_cpu_span("worker", "cpu", 2, 1, &[]));
     });
-    let json = recorder.to_chrome_trace_json();
+    let json = recorder.to_chrome_trace_json().unwrap();
     assert_eq!(recorder.dropped_events(), 1);
     assert!(!json.contains("evicted"));
     let tracks: Vec<_> = track_ids(&json).collect();
@@ -85,7 +85,7 @@ fn evicts_oldest_events_and_keeps_thread_tracks_distinct() {
     disabled.record_cpu_span("discarded", "cpu", 1, 1, &[]);
     assert_eq!(disabled.dropped_events(), 1);
     assert_eq!(
-        disabled.to_chrome_trace_json(),
+        disabled.to_chrome_trace_json().unwrap(),
         r#"{"traceEvents":[],"displayTimeUnit":"ms"}"#
     );
 }
@@ -114,7 +114,7 @@ fn subscriber_records_runtime_frame_stage_system_and_command_spans() {
         app.update_with_delta(nara_app::FixedTime::DEFAULT_TIMESTEP)
             .unwrap();
     });
-    let json = recorder.to_chrome_trace_json();
+    let json = recorder.to_chrome_trace_json().unwrap();
     for span in [
         "frame",
         "stage",

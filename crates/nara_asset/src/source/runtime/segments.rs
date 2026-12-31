@@ -150,6 +150,24 @@ impl SegmentedAssetBackend {
     }
 }
 impl RuntimeAssetBackend for SegmentedAssetBackend {
+    fn estimated_read_bytes(&self, product: AssetProductRef) -> Option<u64> {
+        let id = self.segment_id(product)?;
+        let manifest = self.manifest();
+        let closure = SegmentBudgetConfig::dependency_closure(id, |segment| {
+            Some(&manifest.descriptor(segment)?.dependencies)
+        })
+        .ok()?;
+        // The manifest has no individual decoded lengths. Charge the target pack
+        // once even if it warms during the quote, without touching its LRU entry.
+        let mut bytes = manifest.descriptor(id)?.byte_len;
+        for segment in closure {
+            if segment != id && !self.0.is_resident(segment) {
+                bytes = bytes.saturating_add(manifest.descriptor(segment)?.byte_len);
+            }
+        }
+        Some(bytes)
+    }
+
     fn mode(&self) -> RuntimeAssetMode {
         RuntimeAssetMode::Cooked
     }

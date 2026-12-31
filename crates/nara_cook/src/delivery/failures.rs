@@ -22,6 +22,14 @@ use crate::{
 
 #[derive(Debug, Error)]
 pub enum DeliveryError {
+    #[error(
+        "insufficient space at {path}: need {required_bytes} additional bytes, {available_bytes} available"
+    )]
+    InsufficientSpace {
+        path: PathBuf,
+        required_bytes: u64,
+        available_bytes: u64,
+    },
     #[error(transparent)]
     ExportProfile(#[from] ManifestError),
     #[error("image {reference} requires RGBA8, found {actual:?}")]

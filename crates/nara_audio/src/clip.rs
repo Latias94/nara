@@ -180,6 +180,10 @@ impl AudioClip {
         self.0.frames.len()
     }
 
+    pub(super) fn pcm_allocation(&self) -> (usize, u64) {
+        (self.0.frames.as_ptr() as usize, self.pcm_byte_len())
+    }
+
     /// Total decoded stereo f32 PCM bytes retained by this clip's shared sample buffer.
     #[must_use]
     pub fn pcm_byte_len(&self) -> u64 {
@@ -369,7 +373,7 @@ impl AssetLoader for AudioClipLoader {
 
 /// Tracks decoded PCM residency of `Assets<AudioClip>` inside [`nara_core::MemoryLedger`]
 /// (`MemoryDomain::CpuAudioPcm`), deduplicated by underlying `Arc<[Frame]>` allocation identity
-/// so cloned clip handles never double-count.
+/// across assets, retained transports, direct voices and music stems.
 ///
 /// Stores only raw pointer keys alongside [`nara_core::MemoryReservation`] (never `Weak<[Frame]>`)
 /// so dropped clips release their PCM heap backing immediately instead of staying pinned until
@@ -386,11 +390,19 @@ impl AudioClipPcmTracker {
         clips: &nara_asset::Assets<AudioClip>,
         ledger: &nara_core::MemoryLedger,
     ) {
-        let mut live = std::collections::HashMap::<usize, u64>::new();
-        for (_, clip) in clips.iter() {
-            let ptr = std::sync::Arc::as_ptr(&clip.0.frames) as *const Frame as usize;
-            live.entry(ptr).or_insert_with(|| clip.pcm_byte_len());
-        }
+        self.sync_live(clips, std::iter::empty(), ledger);
+    }
+    fn sync_live(
+        &mut self,
+        clips: &nara_asset::Assets<AudioClip>,
+        retained: impl Iterator<Item = (usize, u64)>,
+        ledger: &nara_core::MemoryLedger,
+    ) -> bool {
+        let mut live = std::collections::HashMap::new();
+        live.extend(clips.iter().map(|(_, clip)| clip.pcm_allocation()));
+        let resident = live.len();
+        live.extend(retained);
+        let orphan = live.len() != resident;
         // Release removed or resized reservations BEFORE recording replacements so transient
         // ledger totals never double-count dropped clips or same-address allocator reuse.
         self.tracked.retain(|ptr, reservation| {
@@ -402,6 +414,7 @@ impl AudioClipPcmTracker {
                 ledger.record_unbounded(nara_core::MemoryDomain::CpuAudioPcm, bytes)
             });
         }
+        orphan
     }
 
     pub fn clear(&mut self) {
@@ -413,6 +426,9 @@ pub(crate) fn sync_audio_clip_memory_ledger(
     clips: Option<nara_ecs::Res<nara_asset::Assets<AudioClip>>>,
     ledger: Option<nara_ecs::Res<nara_asset::MemoryLedgerResource>>,
     mut tracker: nara_ecs::ResMut<AudioClipPcmTracker>,
+    playback: nara_ecs::Query<&crate::AudioPlayback>,
+    mixer: Option<nara_ecs::Res<crate::AudioMixer>>,
+    mut retained: nara_ecs::Local<bool>,
 ) {
     use nara_ecs::DetectChanges;
     let (Some(clips), Some(ledger)) = (clips, ledger) else {
@@ -422,11 +438,24 @@ pub(crate) fn sync_audio_clip_memory_ledger(
     if ledger.is_changed() {
         // Re-bind all reservations if the mounted MemoryLedger resource was replaced.
         tracker.clear();
-        tracker.sync(&clips, ledger.ledger());
+    }
+    let voices = || mixer.iter().flat_map(|m| m.retained_pcm());
+    // A direct voice can introduce PCM without changing Assets. Avoid a full
+    // scan every frame when every playing allocation is already asset-backed.
+    if !clips.is_changed()
+        && !ledger.is_changed()
+        && !*retained
+        && voices().all(|(ptr, size)| tracker.tracked.get(&ptr).is_some_and(|r| r.bytes() == size))
+    {
         return;
     }
-    if !clips.is_changed() {
-        return;
-    }
-    tracker.sync(&clips, ledger.ledger());
+    *retained = tracker.sync_live(
+        &clips,
+        playback
+            .iter()
+            .filter_map(crate::AudioPlayback::retained_clip)
+            .map(AudioClip::pcm_allocation)
+            .chain(voices()),
+        ledger.ledger(),
+    );
 }

@@ -4,6 +4,7 @@ use std::{
     future::{Future, poll_fn},
     pin::pin,
     rc::{Rc, Weak},
+    sync::OnceLock,
     task::{Poll, Waker},
 };
 
@@ -42,7 +43,7 @@ pub struct IndexedDbSaveBackend {
     namespace: String,
     role: SaveSlotKey,
     persistence: SavePersistence,
-    write_unavailable: Option<SaveError>,
+    write_unavailable: OnceLock<SaveError>,
 }
 
 impl IndexedDbSaveBackend {
@@ -57,7 +58,7 @@ impl IndexedDbSaveBackend {
             namespace: namespace.to_owned(),
             role: SaveSlotKey::new(role)?,
             persistence: SavePersistence::Unknown,
-            write_unavailable: None,
+            write_unavailable: OnceLock::new(),
         })
     }
 
@@ -77,7 +78,7 @@ impl IndexedDbSaveBackend {
         let location = self.location();
         let deadline = ProbeDeadline::start(web_sys::window().ok_or(SaveError::PermissionDenied)?)
             .map_err(|error| js_error(&location, error))?;
-        self.write_unavailable = {
+        let reason = {
             let mut probe = pin!(self.probe_access(location));
             let mut expired = pin!(deadline.expired.wait());
             poll_fn(|context| match probe.as_mut().poll(context) {
@@ -89,7 +90,29 @@ impl IndexedDbSaveBackend {
             })
             .await?
         };
+        self.write_unavailable = reason.map(OnceLock::from).unwrap_or_default();
         Ok(self)
+    }
+
+    pub async fn retry_access(&mut self) -> Result<(), SaveError> {
+        if let Some(reason) = self.write_unavailable.get()
+            && !matches!(reason, SaveError::QuotaExceeded { .. })
+        {
+            return Err(reason.clone());
+        }
+        match self.clone().probe().await {
+            Ok(probed) => *self = probed,
+            Err(error) => {
+                if matches!(
+                    error,
+                    SaveError::PermissionDenied | SaveError::UnsupportedDatabaseVersion
+                ) {
+                    self.write_unavailable = OnceLock::from(error.clone());
+                }
+                return Err(error);
+            }
+        }
+        self.write_unavailable.get().cloned().map_or(Ok(()), Err)
     }
 
     async fn probe_access(&self, location: SaveLocation) -> Result<Option<SaveError>, SaveError> {
@@ -122,7 +145,7 @@ impl IndexedDbSaveBackend {
         .await;
         match write {
             Ok(()) => Ok(None),
-            Err(error @ (SaveError::PermissionDenied | SaveError::QuotaExceeded)) => {
+            Err(error @ (SaveError::PermissionDenied | SaveError::QuotaExceeded { .. })) => {
                 Ok(Some(error))
             }
             Err(error) => Err(error),
@@ -134,7 +157,7 @@ impl IndexedDbSaveBackend {
     }
 
     pub(super) fn write_unavailable_reason(&self) -> Option<&SaveError> {
-        self.write_unavailable.as_ref()
+        self.write_unavailable.get()
     }
 
     fn location(&self) -> SaveLocation {
@@ -336,6 +359,16 @@ impl IndexedDbSaveBackend {
                 },
             )
             .await
+            .inspect_err(|error| {
+                if matches!(
+                    error,
+                    SaveError::PermissionDenied
+                        | SaveError::QuotaExceeded { .. }
+                        | SaveError::UnsupportedDatabaseVersion
+                ) {
+                    let _ = self.write_unavailable.set(error.clone());
+                }
+            })
         })
     }
 }
@@ -392,7 +425,7 @@ impl SaveBackend for IndexedDbSaveBackend {
 
     fn capabilities(&self) -> SaveCapabilities {
         SaveCapabilities {
-            writable: self.write_unavailable.is_none(),
+            writable: self.write_unavailable.get().is_none(),
             durability: SaveDurability::Unknown,
             cross_session_persistence: self.persistence,
         }
@@ -830,7 +863,10 @@ fn store_error(location: &SaveLocation, error: JsValue) -> SaveError {
 fn js_error(location: &SaveLocation, error: JsValue) -> SaveError {
     let exception = error.dyn_ref::<DomException>();
     match exception.map(DomException::name).as_deref() {
-        Some("QuotaExceededError") => SaveError::QuotaExceeded,
+        Some("QuotaExceededError") => SaveError::QuotaExceeded {
+            required_bytes: None,
+            available_bytes: None,
+        },
         Some("SecurityError" | "NotAllowedError" | "ReadOnlyError") => SaveError::PermissionDenied,
         Some("AbortError" | "InvalidStateError") => SaveError::Aborted,
         Some("VersionError") => SaveError::UnsupportedDatabaseVersion,

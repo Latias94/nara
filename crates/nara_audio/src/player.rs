@@ -260,6 +260,9 @@ impl fmt::Debug for AudioPlayback {
 struct PhysicalVoices(nara_ecs::EntityHashMap<Arc<Mutex<PlayerVoice>>>);
 
 impl AudioPlayback {
+    pub(crate) fn retained_clip(&self) -> Option<&crate::AudioClip> {
+        self.transport.as_ref().map(|t| &t.clip)
+    }
     fn reset(&mut self, state: PlaybackState) {
         self.voice = None;
         self.residency = Residency::Pending;
@@ -461,3 +464,37 @@ pub(super) fn update_realtime_players(mut players: AudioPlayerUpdate) {
 
 #[cfg(test)]
 mod tests;
+
+#[test]
+fn a15_a16_retained_transport_survives_asset_eviction() {
+    use nara_asset::{AssetServer, Assets, MemoryLedgerResource};
+    use nara_core::{MemoryDomain, MemoryLedger};
+    use nara_ecs::bevy_ecs::schedule::Schedule;
+    let mut world = nara_ecs::World::new();
+    let ledger = MemoryLedger::default();
+    world.insert_resource(MemoryLedgerResource::new(ledger.clone()));
+    world.init_resource::<crate::AudioClipPcmTracker>();
+    let mut assets = Assets::<AudioClip>::default();
+    let mut server = AssetServer::new();
+    let id = server.reserve_anonymous().unwrap();
+    let clip = AudioClip::from_mono_f32(48000, &[0.5; 64]).unwrap();
+    let size = clip.pcm_byte_len();
+    let player = AudioPlayer::new(id);
+    let playback = AudioPlayback {
+        transport: Some(Transport::new(&clip, &player)),
+        ..Default::default()
+    };
+    assets.insert(id, clip);
+    world.insert_resource(assets);
+    let entity = world.spawn(playback).id();
+    let mut schedule = Schedule::default();
+    schedule.add_systems(crate::clip::sync_audio_clip_memory_ledger);
+    schedule.run(&mut world);
+    assert_eq!(ledger.domain_used(MemoryDomain::CpuAudioPcm), size);
+    world.resource_mut::<Assets<AudioClip>>().remove(id);
+    schedule.run(&mut world);
+    assert_eq!(ledger.domain_used(MemoryDomain::CpuAudioPcm), size);
+    world.despawn(entity);
+    schedule.run(&mut world);
+    assert_eq!(ledger.domain_used(MemoryDomain::CpuAudioPcm), 0);
+}

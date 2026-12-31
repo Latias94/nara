@@ -54,6 +54,8 @@ impl AssetLoadError {
                         | AssetError::RuntimeProductLookup { reference, .. }
                         | AssetError::UnknownRuntimeProductKind(reference),
                     )
+                    | Self::IoAdmission { reference, .. }
+                    | Self::IoBusy { reference }
                     | Self::ReadProduct { reference, .. }
                     | Self::NotFound { reference }
                     | Self::NotResident { reference }
@@ -98,6 +100,18 @@ impl AssetLoadError {
     fn from_loader(reference: AssetProductRef, source: impl Error + Send + Sync + 'static) -> Self {
         let mut cause: &(dyn Error + 'static) = &source;
         loop {
+            if let Some(Self::IoAdmission {
+                reference,
+                estimated_bytes,
+                limits,
+            }) = cause.downcast_ref::<Self>()
+            {
+                return Self::IoAdmission {
+                    reference: *reference,
+                    estimated_bytes: *estimated_bytes,
+                    limits: *limits,
+                };
+            }
             if let Some(Self::NotResident { reference }) = cause.downcast_ref::<Self>() {
                 return Self::NotResident {
                     reference: *reference,
@@ -351,6 +365,7 @@ impl AssetLoadContext<'_> {
         }
         let kind = loader.cooked_kind();
         if loader.streaming_required() {
+            self.reserve_dependency(reference)?;
             let checkpoint = self.dependencies.len();
             self.record_dependency(AssetDependencyEdge::embedded(reference, kind));
             let result = self.decode_link(reference, self.mode, |context| {
@@ -397,7 +412,41 @@ impl AssetLoadContext<'_> {
         result
     }
 
+    fn reserve_dependency(&mut self, reference: AssetProductRef) -> Result<u64, AssetLoadError> {
+        let Some(permit) = &mut self.permit else {
+            return Ok(0);
+        };
+        let bytes = super::io_scheduler::charge(self.source, reference);
+        permit.try_reserve_additional(reference, bytes)?;
+        Ok(bytes)
+    }
+
     fn read_payload(
+        &mut self,
+        reference: AssetProductRef,
+        expected: Option<NpakEntryKind>,
+    ) -> Result<RuntimeAssetPayload, AssetLoadError> {
+        let reserved = self.reserve_dependency(reference)?;
+        self.read_admitted_payload(reference, expected, reserved)
+    }
+
+    fn read_admitted_payload(
+        &mut self,
+        reference: AssetProductRef,
+        expected: Option<NpakEntryKind>,
+        reserved: u64,
+    ) -> Result<RuntimeAssetPayload, AssetLoadError> {
+        let payload = self.fetch_payload(reference, expected)?;
+        // A compressed pack or an unindexed source can expand beyond the quote.
+        if let Some(permit) = &mut self.permit
+            && (payload.bytes.len() as u64) > reserved
+        {
+            permit.try_reserve_additional(reference, payload.bytes.len() as u64 - reserved)?;
+        }
+        Ok(payload)
+    }
+
+    fn fetch_payload(
         &mut self,
         reference: AssetProductRef,
         expected: Option<NpakEntryKind>,
@@ -620,6 +669,7 @@ pub fn prepare_asset_product<L: AssetLoader>(
         reference,
         loader,
         None,
+        None,
         #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
         None,
     )
@@ -631,6 +681,7 @@ fn prepare_asset_product_inner<L: AssetLoader>(
     reference: AssetProductRef,
     loader: &L,
     _registry: Option<&AssetLoaderRegistry>,
+    permit: Option<&mut super::io_scheduler::Permit>,
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))] reload: Option<
         &mut BTreeMap<AssetId, Arc<super::ProjectImport>>,
     >,
@@ -638,6 +689,7 @@ fn prepare_asset_product_inner<L: AssetLoader>(
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
     let (catalogue, stamp) = source.project_snapshot().unzip();
     let mut context = AssetLoadContext {
+        permit,
         reference,
         mode: source.backend().mode(),
         source,
@@ -656,6 +708,10 @@ fn prepare_asset_product_inner<L: AssetLoader>(
         registry: _registry,
     };
     let result = catch_asset_load(reference, || {
+        let root_bytes = context
+            .permit
+            .as_deref()
+            .map_or(0, super::io_scheduler::Permit::bytes);
         let kind = loader.cooked_kind();
         #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
         let allow_streaming = context.catalogue.is_none() || source.has_product_override(reference);
@@ -668,7 +724,7 @@ fn prepare_asset_product_inner<L: AssetLoader>(
         if loader.streaming_required() {
             return Err(AssetLoadError::StreamingRequired { reference });
         }
-        let payload = context.read_payload(reference, kind)?;
+        let payload = context.read_admitted_payload(reference, kind, root_bytes)?;
         #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
         if context.catalogue.is_some() && !source.has_product_override(reference) {
             context.project_inputs.root = Some(ProductFingerprint {
@@ -741,6 +797,13 @@ pub(super) struct LoadOutcome<T> {
 }
 
 impl<T> LoadOutcome<T> {
+    pub(super) fn failed(error: AssetLoadError) -> Self {
+        Self {
+            result: Err(error),
+            #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
+            project: None,
+        }
+    }
     fn map<U>(self, map: impl FnOnce(T) -> U) -> LoadOutcome<U> {
         LoadOutcome {
             result: self.result.map(map),
@@ -751,6 +814,7 @@ impl<T> LoadOutcome<T> {
 }
 
 pub(super) trait ErasedLoader: Send + Sync {
+    fn evict(&self, world: &mut World, id: AssetHandleId) -> bool;
     fn cooked_kind(&self) -> Option<NpakEntryKind>;
     fn request(
         &self,
@@ -762,6 +826,7 @@ pub(super) trait ErasedLoader: Send + Sync {
         request: Request,
         source: &RuntimeAssetSource,
         registry: &AssetLoaderRegistry,
+        permit: super::io_scheduler::Permit,
     ) -> LoadOutcome<DecodedAsset>;
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
     fn prepare_project_reload(
@@ -808,6 +873,12 @@ pub(super) trait ErasedLoader: Send + Sync {
 }
 
 impl<L: AssetLoader> ErasedLoader for L {
+    fn evict(&self, world: &mut World, id: AssetHandleId) -> bool {
+        let Some(handle) = world.resource::<AssetServer>().get_handle::<L::Asset>(id) else {
+            return false;
+        };
+        crate::plugin::evict(world, handle).is_ok_and(|value| value.is_some())
+    }
     fn cooked_kind(&self) -> Option<NpakEntryKind> {
         AssetLoader::cooked_kind(self)
     }
@@ -825,16 +896,28 @@ impl<L: AssetLoader> ErasedLoader for L {
         request: Request,
         source: &RuntimeAssetSource,
         registry: &AssetLoaderRegistry,
+        mut permit: super::io_scheduler::Permit,
     ) -> LoadOutcome<DecodedAsset> {
+        if source.backend().import_kind(request.reference).is_some()
+            && let Some(expected) = self.cooked_kind()
+            && let Err(error) = catch_asset_load(request.reference, || {
+                Ok(source
+                    .backend()
+                    .validate_product_kind(request.reference, expected)?)
+            })
+        {
+            return LoadOutcome::failed(error);
+        }
         prepare_asset_product_inner(
             source,
             request.reference,
             self,
             Some(registry),
+            Some(&mut permit),
             #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
             None,
         )
-        .map(|prepared| prepared.into_publication(request.handle))
+        .map(|prepared| prepared.into_publication(request, permit.bytes()))
     }
 
     #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
@@ -850,6 +933,7 @@ impl<L: AssetLoader> ErasedLoader for L {
             reference,
             self.as_ref(),
             Some(input.registry),
+            None,
             Some(input.imports),
         );
         let previous = Arc::clone(input.previous);
@@ -928,7 +1012,8 @@ impl<L: AssetLoader> ErasedLoader for L {
         registry: &AssetLoaderRegistry,
     ) -> Result<Box<dyn ReloadAsset>, AssetLoadError> {
         let prepared =
-            prepare_asset_product_inner(source, reference, self, Some(registry), None).result?;
+            prepare_asset_product_inner(source, reference, self, Some(registry), None, None)
+                .result?;
         let handle = world
             .resource::<AssetServer>()
             .get_handle::<L::Asset>(handle)

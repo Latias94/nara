@@ -6,12 +6,14 @@ use std::sync::{Arc, OnceLock};
 use std::{convert::Infallible, sync::Mutex, time::Duration};
 
 #[cfg(all(feature = "device", not(target_family = "wasm")))]
-use kira::backend::cpal::CpalBackend as DeviceBackend;
+mod native;
 use kira::{
     AudioManager, AudioManagerSettings, Capacities,
     backend::{Backend as KiraBackend, Renderer},
     track::MainTrackBuilder,
 };
+#[cfg(all(feature = "device", not(target_family = "wasm")))]
+use native::NativeBackend as DeviceBackend;
 
 use crate::{AudioOutput, stream::PcmPump};
 mod lifecycle;
@@ -38,18 +40,21 @@ pub enum AudioContextState {
     Closed,
 }
 
-/// Snapshot available from the audio mixer on every target. Queue and underrun fields
-/// are zero where no worklet is present. Native device queue timing is unavailable.
+/// Native output counts driver xruns. Buffer timing and silent frame counts
+/// are only available for browser worklets.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AudioBackendDiagnostics {
     pub output: AudioOutput,
+    pub native_connected: Option<bool>,
+    pub reopens: Option<u64>,
+    pub reopen_failures: Option<u64>,
     pub sample_rate: u32,
     /// Stereo frames mixed since startup, including PCM rendered ahead of playback.
     pub rendered_frames: u64,
     pub context_state: Option<AudioContextState>,
     /// A worklet node is connected, including while the context is suspended.
     pub worklet_active: bool,
-    /// Contiguous silence episodes and silent frames since this worklet was attached.
+    /// Native xruns or contiguous silence episodes since worklet attachment.
     /// A prolonged stall reports once, then refreshes counters when PCM resumes.
     pub underrun_count: u64,
     pub underrun_frames: u64,
@@ -65,6 +70,9 @@ impl AudioBackendDiagnostics {
     pub(super) fn new(output: AudioOutput, sample_rate: u32, rendered_frames: u64) -> Self {
         Self {
             output,
+            native_connected: None,
+            reopens: None,
+            reopen_failures: None,
             sample_rate,
             rendered_frames,
             context_state: None,
@@ -87,10 +95,9 @@ pub(super) enum OutputBackend {
         )
     ))]
     Device {
-        #[cfg(target_family = "wasm")]
         manager: Box<AudioManager<DeviceBackend>>,
         #[cfg(not(target_family = "wasm"))]
-        _manager: Box<AudioManager<DeviceBackend>>,
+        monitor: std::sync::Arc<native::Monitor>,
         #[cfg(target_family = "wasm")]
         startup_error: Arc<OnceLock<String>>,
         #[cfg(target_family = "wasm")]
@@ -108,7 +115,11 @@ impl OutputBackend {
             manager.backend_mut().bind_epoch(counter);
         }
     }
-    pub(crate) fn recover_web(&mut self) {
+    pub(crate) fn recover_output(&mut self) {
+        #[cfg(all(feature = "device", not(target_family = "wasm")))]
+        if let Self::Device { manager, .. } = self {
+            manager.backend_mut().wake();
+        }
         #[cfg(all(feature = "device", target_arch = "wasm32", target_os = "unknown"))]
         if let Self::Device { manager, .. } = self {
             manager.backend_mut().recover();
@@ -146,19 +157,17 @@ impl OutputBackend {
         )
     ))]
     pub(super) fn device(main: MainTrackBuilder, send_capacity: usize) -> Result<Self, String> {
-        let manager = AudioManager::<DeviceBackend>::new(settings(main, send_capacity))
+        let mut manager = AudioManager::<DeviceBackend>::new(settings(main, send_capacity))
             .map_err(|error| error.to_string())?;
-        #[cfg(target_family = "wasm")]
-        let mut manager = manager;
+
         Ok(Self::Device {
             #[cfg(target_family = "wasm")]
             startup_error: manager.backend_mut().startup_error(),
             #[cfg(target_family = "wasm")]
             monitor: manager.backend_mut().monitor(),
-            #[cfg(target_family = "wasm")]
-            manager: Box::new(manager),
             #[cfg(not(target_family = "wasm"))]
-            _manager: Box::new(manager),
+            monitor: manager.backend_mut().monitor.clone(),
+            manager: Box::new(manager),
         })
     }
 
@@ -184,6 +193,10 @@ impl OutputBackend {
         rendered_frames: u64,
     ) -> AudioBackendDiagnostics {
         let snapshot = AudioBackendDiagnostics::new(self.output(), sample_rate, rendered_frames);
+        #[cfg(all(feature = "device", not(target_family = "wasm")))]
+        if let Self::Device { monitor, .. } = self {
+            return monitor.snapshot(snapshot);
+        }
         #[cfg(all(feature = "device", target_arch = "wasm32", target_os = "unknown"))]
         if let Self::Device { monitor, .. } = self
             && snapshot.output == AudioOutput::Device
@@ -209,6 +222,14 @@ impl OutputBackend {
     }
 
     pub(super) fn output(&self) -> AudioOutput {
+        #[cfg(all(feature = "device", not(target_family = "wasm")))]
+        if let Self::Device { monitor, .. } = self {
+            return if monitor.startup_mock() {
+                AudioOutput::Mock
+            } else {
+                AudioOutput::Device
+            };
+        }
         if self.device_error().is_some() {
             return AudioOutput::Mock;
         }
@@ -227,10 +248,21 @@ impl OutputBackend {
         }
     }
 
+    /// A native renderer can resume on a device at any point, including while
+    /// its startup mock is advancing. Its streams always require native workers.
+    pub(crate) fn stream_output(&self) -> AudioOutput {
+        #[cfg(all(feature = "device", not(target_family = "wasm")))]
+        if matches!(self, Self::Device { .. }) {
+            return AudioOutput::Device;
+        }
+        self.output()
+    }
     pub(super) fn device_error(&self) -> Option<&str> {
         match self {
             #[cfg(all(feature = "device", target_arch = "wasm32", target_os = "unknown"))]
             Self::Device { startup_error, .. } => startup_error.get().map(String::as_str),
+            #[cfg(all(feature = "device", not(target_family = "wasm")))]
+            Self::Device { monitor, .. } => monitor.error(),
             #[cfg(test)]
             Self::StartingWebAudio(_, error) => error.get().map(String::as_str),
             _ => None,
@@ -303,7 +335,7 @@ impl OutputBackend {
             #[cfg(all(feature = "device", target_arch = "wasm32", target_os = "unknown"))]
             Self::Device { manager, .. } => manager.backend_mut().advance_mock(elapsed),
             #[cfg(all(feature = "device", not(target_family = "wasm")))]
-            Self::Device { .. } => (),
+            Self::Device { monitor, .. } => monitor.advance_mock(elapsed),
             Self::Mock(manager) => manager.backend_mut().advance(elapsed, rate),
             #[cfg(test)]
             Self::StartingWebAudio(manager, _) => manager.backend_mut().advance(elapsed, rate),

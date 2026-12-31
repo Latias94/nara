@@ -373,11 +373,44 @@ impl Settlement {
 
 #[derive(Debug, Clone)]
 pub struct GpuSubmission {
+    clock: Arc<SubmissionClock>,
     ticket: SubmissionTicket,
     result: Settlement,
 }
 
+#[derive(Debug)]
+struct SubmissionClock {
+    submitted: nara_app::Instant,
+    last_poll_ns: AtomicU64,
+    unqualified: AtomicBool,
+    elapsed: std::sync::OnceLock<std::time::Duration>,
+}
+impl SubmissionClock {
+    fn observe(&self, elapsed: std::time::Duration) {
+        // Native wgpu may deliver work-done only inside poll/submit. Require
+        // continuous servicing within four host polling intervals. Browser
+        // callbacks are dispatched by the WebGPU promise queue instead.
+        let now = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+        let prior = self.last_poll_ns.fetch_max(now, Ordering::Relaxed);
+        if !cfg!(target_family = "wasm") && now.saturating_sub(prior) > 8_000_000 {
+            self.unqualified.store(true, Ordering::Release);
+        }
+    }
+}
 impl GpuSubmission {
+    pub(super) fn mark_completed(&self) {
+        let elapsed = self.clock.submitted.elapsed();
+        self.clock.observe(elapsed);
+        let _ = self.clock.elapsed.set(elapsed);
+    }
+    /// Queue latency to the work-done callback, including scheduling and poll latency.
+    pub fn completion_latency(&self) -> Option<std::time::Duration> {
+        if self.status() != GpuWorkStatus::Complete {
+            return None;
+        }
+        let latency = self.clock.elapsed.get().copied()?;
+        (!self.clock.unqualified.load(Ordering::Acquire)).then_some(latency)
+    }
     pub const fn ticket(&self) -> SubmissionTicket {
         self.ticket
     }
@@ -891,6 +924,8 @@ mod browser_retirement {
 }
 
 struct PendingSubmission {
+    #[cfg(not(target_family = "wasm"))]
+    clock: Arc<SubmissionClock>,
     result: Settlement,
     verified: bool,
     failed: bool,
@@ -1024,6 +1059,15 @@ impl GpuCallbackHub {
         !work.submissions.is_empty() || !work.maps.is_empty()
     }
 
+    #[cfg(feature = "gpu-resource-stats")]
+    pub(super) fn work_counts(&self) -> (usize, usize, u64) {
+        let work = lock(&self.work);
+        (
+            work.submissions.len(),
+            work.maps.len(),
+            work.completed_through,
+        )
+    }
     /// Returns the highest completed submission serial observed by this hub.
     pub fn completed_serial(&self) -> u64 {
         lock(&self.work).completed_through
@@ -1076,9 +1120,19 @@ impl GpuBoundary<'_> {
         work.serial = next_serial(work.serial)?;
         let serial = work.serial;
         let result = Settlement::default();
+        let clock = Arc::new(SubmissionClock {
+            submitted: nara_app::Instant::now(),
+            last_poll_ns: AtomicU64::new(0),
+            // Include preceding upload and compute work, even when it was
+            // submitted outside the presentation host.
+            unqualified: AtomicBool::new(!work.submissions.is_empty()),
+            elapsed: Default::default(),
+        });
         work.submissions.insert(
             serial,
             PendingSubmission {
+                #[cfg(not(target_family = "wasm"))]
+                clock: clock.clone(),
                 result: result.clone(),
                 verified: false,
                 failed: false,
@@ -1089,6 +1143,7 @@ impl GpuBoundary<'_> {
             },
         );
         Ok(GpuSubmission {
+            clock,
             ticket: SubmissionTicket {
                 epoch: self.0.epoch,
                 serial,
@@ -1198,6 +1253,16 @@ impl GpuBoundary<'_> {
         poll: impl FnOnce(wgpu::PollType) -> Result<wgpu::PollStatus, wgpu::PollError>,
     ) -> Result<wgpu::PollStatus, WgpuRenderError> {
         self.collect_checking(&loss_probe)?;
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let now = nara_app::Instant::now();
+            for pending in lock(&self.0.work).submissions.values() {
+                let clock = &pending.clock;
+                if clock.elapsed.get().is_none() {
+                    clock.observe(now.saturating_duration_since(clock.submitted));
+                }
+            }
+        }
         let polled = poll(wgpu::PollType::Poll);
         self.collect_checking(loss_probe)?;
         polled.map_err(|error| WgpuRenderError::Device(error.to_string()))

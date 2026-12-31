@@ -189,6 +189,8 @@ pub struct AudioBusMeter {
 
 #[derive(Debug, thiserror::Error)]
 pub enum AudioError {
+    #[error("music prefetch cancelled under critical memory pressure")]
+    PrefetchCancelled,
     #[error(transparent)]
     Music(#[from] crate::MusicError),
     #[error("audio output epoch is quarantined")]
@@ -376,6 +378,8 @@ pub struct AudioMixer {
     paused: Arc<AtomicBool>,
     clock: Arc<ClockGate>,
     pub(super) random: AudioRandom,
+    // Only the voice holds PCM. Control observes its retirement without pinning frames.
+    static_pcm: Vec<(VoiceActivity, (usize, u64))>,
     pub(super) bgm: Option<crate::StreamPlayback>,
     pub(super) preparing_bgm: Option<std::sync::Mutex<crate::stream::PreparingBgm>>,
     pub(super) bgm_error: Option<AudioError>,
@@ -394,7 +398,8 @@ impl Drop for AudioMixer {
 impl AudioMixer {
     /// Opens the default output when the `device` feature is enabled.
     /// A device startup failure leaves a working [`AudioOutput::Mock`] mixer.
-    /// Kira's desktop backend owns device reconnection after a successful start.
+    /// Native streams retry on a control thread. The same graph and audio epoch
+    /// survive route changes, including a temporary silent startup clock.
     pub fn new() -> Result<Self, AudioError> {
         Self::with_send_pool(SendPoolConfig::default())
     }
@@ -541,6 +546,7 @@ impl AudioMixer {
             manual_delta: Duration::ZERO,
             cue_time: Duration::ZERO,
             random: AudioRandom::default(),
+            static_pcm: Vec::new(),
             bgm: None,
             preparing_bgm: None,
             bgm_error: None,
@@ -1095,6 +1101,23 @@ impl AudioMixer {
         Ok((bus.index, gain))
     }
 
+    pub(super) fn track_static_pcm<'a>(
+        &mut self,
+        activity: VoiceActivity,
+        clips: impl IntoIterator<Item = &'a AudioClip>,
+    ) {
+        self.static_pcm.retain(|(voice, _)| voice.resident());
+        self.static_pcm.extend(
+            clips
+                .into_iter()
+                .map(|clip| (activity.clone(), clip.pcm_allocation())),
+        );
+    }
+    pub(super) fn retained_pcm(&self) -> impl Iterator<Item = (usize, u64)> {
+        self.static_pcm
+            .iter()
+            .filter_map(|(voice, pcm)| voice.resident().then_some(*pcm))
+    }
     pub(super) fn start_sound(
         &mut self,
         clip: &AudioClip,
@@ -1135,13 +1158,16 @@ impl AudioMixer {
                 .map(|_| settings.occlusion.unwrap_or(OcclusionLowPass::BYPASSED)),
             spatial_sends: settings.clock_mode.map(|_| settings.spatial_sends),
         };
-        bus.voices
+        let voice = bus
+            .voices
             .play_gated(|| sound, config, gate)
             .map_err(|error| match error {
                 VoiceError::Output(error) => error,
                 VoiceError::SoundLimitReached => AudioError::SoundCapacity(id.clone()),
                 VoiceError::IntoSoundError(()) => AudioError::SoundInitialization(id.clone()),
-            })
+            })?;
+        self.track_static_pcm(voice.activity(), [clip]);
+        Ok(voice)
     }
 
     pub(super) fn sound_bus(&mut self, id: &AudioBusId) -> Result<&mut AudioBus, AudioError> {

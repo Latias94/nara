@@ -25,7 +25,8 @@ mod queue {
     };
 
     use nara_app::prelude::{
-        App, CancellationToken, CompletedTask, CoreStage, ScopedTaskQueue, TaskPoolKind,
+        App, CancellationToken, CompletedTask, CoreStage, ScopedTaskQueue, TaskFailure,
+        TaskPoolKind,
     };
     use nara_ecs::{ResMut, Resource};
 
@@ -46,6 +47,175 @@ mod queue {
         });
     }
 
+    struct PanicOnDrop {
+        poll: fn() -> std::task::Poll<()>,
+        events: mpsc::Sender<&'static str>,
+    }
+
+    impl Future for PanicOnDrop {
+        type Output = ();
+        fn poll(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<()> {
+            self.events.send("poll").unwrap();
+            (self.poll)()
+        }
+    }
+
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            let _ = self.events.send("drop");
+            panic!("future destruction");
+        }
+    }
+
+    #[test]
+    fn pending_drop_panics_are_contained_on_all_cancellation_paths() {
+        for action in ["cancel", "invalidate", "drop"] {
+            let (events, rx) = mpsc::channel();
+            let mut q = ScopedTaskQueue::<()>::new();
+            let id = q
+                .spawn_io(|_| PanicOnDrop {
+                    poll: || std::task::Poll::Pending,
+                    events,
+                })
+                .unwrap();
+            assert_eq!(rx.recv_timeout(TIMEOUT).unwrap(), "poll");
+            match action {
+                "cancel" => assert!(q.cancel(id)),
+                "invalidate" => assert_eq!(q.invalidate_scope(), 1),
+                _ => drop(q),
+            }
+            assert_eq!(rx.recv_timeout(TIMEOUT).unwrap(), "drop");
+            assert_eq!(
+                rx.recv_timeout(TIMEOUT),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            );
+        }
+    }
+
+    #[test]
+    fn drop_panics_after_ready_or_poll_panic_report_one_failure() {
+        for poll in [(|| std::task::Poll::Ready(())) as fn() -> _, || {
+            panic!("poll")
+        }] {
+            let (events, rx) = mpsc::channel();
+            let mut q = ScopedTaskQueue::<()>::new();
+            q.spawn_compute(|_| PanicOnDrop { poll, events }).unwrap();
+            wait_for_ready(&mut q, 1);
+            assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["poll", "drop"]);
+            assert_eq!(q.drain_ready(1)[0].result, Err(TaskFailure::Panicked));
+            assert!(q.is_empty());
+        }
+    }
+
+    #[test]
+    fn worker_failures_are_terminal_and_pools_recover() {
+        let mut queue = ScopedTaskQueue::<usize>::new();
+        let io = queue.spawn_io(|_| async { panic!("io") }).unwrap();
+        let compute = queue
+            .spawn_compute(|_| async {
+                let mut first = true;
+                std::future::poll_fn(move |cx| {
+                    if std::mem::take(&mut first) {
+                        cx.waker().wake_by_ref();
+                        std::task::Poll::Pending
+                    } else {
+                        panic!("second poll")
+                    }
+                })
+                .await
+            })
+            .unwrap();
+        let success = queue.spawn_io(|_| ready(7)).unwrap();
+        wait_for_ready(&mut queue, 3);
+        let batch = queue.drain_ready(10);
+        for (id, result) in [
+            (io, Err(TaskFailure::Panicked)),
+            (compute, Err(TaskFailure::Panicked)),
+            (success, Ok(7)),
+        ] {
+            assert!(batch.contains(&CompletedTask {
+                id,
+                key: None,
+                generation: 0,
+                result
+            }));
+        }
+        assert!(queue.is_empty());
+        queue.spawn_io(|_| ready(9)).unwrap();
+        queue.spawn_compute(|_| ready(9)).unwrap();
+        wait_for_ready(&mut queue, 2);
+        assert!(queue.drain_ready(10).iter().all(|x| x.result == Ok(9)));
+    }
+
+    #[test]
+    fn superseding_a_running_panic_suppresses_its_terminal_result() {
+        let mut q = ScopedTaskQueue::<usize, u32>::new();
+        let (begun, started) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let (done, finished) = mpsc::channel();
+        q.spawn_keyed(TaskPoolKind::Io, 7, move |token| async move {
+            begun.send(()).unwrap();
+            gate.recv_timeout(TIMEOUT).unwrap();
+            done.send(token.is_cancelled()).unwrap();
+            panic!("superseded");
+        })
+        .unwrap();
+        started.recv_timeout(TIMEOUT).unwrap();
+        let id = q.spawn_keyed(TaskPoolKind::Io, 7, |_| ready(5)).unwrap();
+        release.send(()).unwrap();
+        assert!(finished.recv_timeout(TIMEOUT).unwrap());
+        wait_for_ready(&mut q, 1);
+        assert_eq!(
+            q.drain_ready(3),
+            [CompletedTask {
+                id,
+                key: Some(7),
+                generation: 0,
+                result: Ok(5)
+            }]
+        );
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn failed_builds_are_bounded_cancellable_and_generation_scoped() {
+        let mut q = ScopedTaskQueue::<usize, u32>::with_limits(3, std::num::NonZeroUsize::MIN);
+        let fail = |_| -> std::future::Ready<usize> { panic!("build") };
+        let id = q.spawn_io(fail).unwrap();
+        q.spawn_keyed(TaskPoolKind::Io, 4, fail).unwrap();
+        let pending_id = q.spawn_compute(|_| pending()).unwrap();
+        assert!(q.spawn_io(fail).is_err());
+        assert!(q.cancel(id));
+        q.spawn_keyed(TaskPoolKind::Io, 4, |_| ready(6)).unwrap();
+        let failed = q.spawn_compute(fail).unwrap();
+        wait_for_ready(&mut q, 2);
+        assert_eq!(q.backlog().last_polls, 1);
+        assert_eq!(q.in_flight_count() + q.ready_count(), 3);
+        assert!(q.cancel(pending_id));
+        let batch = q.drain_ready(3);
+        assert_eq!(
+            batch[0],
+            CompletedTask {
+                id: failed,
+                key: None,
+                generation: 0,
+                result: Err(TaskFailure::BuildPanicked)
+            }
+        );
+        assert_eq!(batch[1].result, Ok(6));
+        for _ in 0..32 {
+            for _ in 0..3 {
+                q.spawn_io(fail).unwrap();
+            }
+            assert!(q.spawn_io(fail).is_err());
+            q.invalidate_scope();
+            assert!(q.drain_ready(3).is_empty());
+        }
+    }
+
     #[test]
     fn scoped_queue_drains_with_per_frame_budget() {
         let mut queue = ScopedTaskQueue::<usize>::new();
@@ -56,7 +226,7 @@ mod queue {
                 id,
                 key: None,
                 generation: queue.generation(),
-                value,
+                result: Ok(value),
             });
             // Establish completion order independently of the worker count.
             wait_for_ready(&mut queue, value + 1);
@@ -105,7 +275,7 @@ mod queue {
                 id,
                 key: None,
                 generation: generation + 1,
-                value: 3,
+                result: Ok(3),
             }]
         );
     }
@@ -133,7 +303,7 @@ mod queue {
                 id,
                 key: Some("chunk-0"),
                 generation: queue.generation(),
-                value: 42,
+                result: Ok(42),
             }]
         );
         assert!(queue.is_empty());
@@ -235,7 +405,7 @@ mod queue {
                 id,
                 key: Some(7),
                 generation: 0,
-                value: 42,
+                result: Ok(42),
             }]
         );
         assert!(
@@ -256,7 +426,7 @@ mod queue {
             .world_mut()
             .unwrap()
             .resource_mut::<ScopedTaskQueue<Cell<usize>>>();
-        assert_eq!(queue.drain_ready(1)[0].value.get(), 42);
+        assert_eq!(queue.drain_ready(1)[0].result.as_ref().unwrap().get(), 42);
     }
 }
 

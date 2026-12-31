@@ -206,6 +206,7 @@ pub struct AudioStreamPlayback {
     preparing: Option<Preparing>,
     voice: Option<PlayerVoice>,
     request: Option<Request>,
+    deferred_play_candidate: bool,
     state: PlaybackState,
     error: Option<AudioError>,
     control_error: Option<AudioError>,
@@ -226,6 +227,7 @@ struct Opening {
 
 impl AudioStreamPlayback {
     pub(crate) fn cancel_open(&mut self) {
+        self.deferred_play_candidate = false;
         self.opening = None;
         self.preparing = None;
         self.asset = None;
@@ -237,6 +239,7 @@ impl AudioStreamPlayback {
 
     /// Stops playback and relinquishes the voice.
     pub fn stop(&mut self) {
+        self.deferred_play_candidate = false;
         self.request = Some(Request::Stop);
     }
 
@@ -366,6 +369,32 @@ impl AudioStreamPlayback {
         mixer: &mut AudioMixer,
         assets: Option<(&RuntimeAssetSource, u64)>,
     ) {
+        // A speculative music replacement can be retried once pressure eases.
+        // Explicit stop, initial playback and dialogue must still make progress.
+        if mixer.pcm_pressure() == nara_core::MemoryPressureLevel::Critical
+            && player.bus == AudioBusId::BGM
+            && self.voice.is_some()
+            && self.request != Some(Request::Stop)
+            && (player.stream.is_some() || player.clip.is_some() || player.file.is_some())
+        {
+            let manual = self.request.take() == Some(Request::Play);
+            if self.opening.is_some()
+                || self.preparing.is_some()
+                || self
+                    .asset
+                    .as_ref()
+                    .is_some_and(|asset| matches!(asset.state, StreamAssetState::Loading(_)))
+            {
+                self.cancel_open();
+                self.source = None;
+                self.deferred_play_candidate = !player.autoplay;
+            }
+            self.deferred_play_candidate |= manual;
+            return;
+        }
+        if std::mem::take(&mut self.deferred_play_candidate) && self.request.is_none() {
+            self.request = Some(Request::Play);
+        }
         let selected = if let Some(stream) = player.stream.clone() {
             self.asset = None;
             #[cfg(not(target_family = "wasm"))]
@@ -475,7 +504,7 @@ impl AudioStreamPlayback {
             // Mock byte streams remain synchronous so exact headless ticks need no wall clock.
             #[cfg(not(target_family = "wasm"))]
             if matches!(&*selected, StreamSource::File(_))
-                || mixer.output() == crate::AudioOutput::Device
+                || mixer.backend.stream_output() == crate::AudioOutput::Device
             {
                 self.state = PlaybackState::WaitingForClip;
                 self.open_async(selected, expected, mixer, player);
@@ -486,7 +515,7 @@ impl AudioStreamPlayback {
                     &selected,
                     expected,
                     Controls::from(player),
-                    (mixer.output(), mixer.pump.clone()),
+                    (mixer.backend.stream_output(), mixer.pump.clone()),
                     lease,
                 )
             });
@@ -545,7 +574,7 @@ impl AudioStreamPlayback {
             }
         };
         let controls = Controls::from(player);
-        let output = (mixer.output(), mixer.pump.clone());
+        let output = (mixer.backend.stream_output(), mixer.pump.clone());
         self.opening = Some(Opening {
             output: mixer.output_identity(),
             epoch: mixer.audio_epoch(),
@@ -866,7 +895,7 @@ impl PlayerVoice {
             settings.paused = latest.paused;
             settings.loop_region = latest.looping.then_some(0..info.frames);
         }
-        let output = (mixer.output(), mixer.pump.clone());
+        let output = (mixer.backend.stream_output(), mixer.pump.clone());
         let gain = latest.volume * mixer.voice_route(&player.bus).map_or(0., |(_, g)| g);
         let route = mixer.sound_bus(&player.bus)?;
         let playback = start_stream(input, &player.bus, settings, output, |data| {
@@ -1268,6 +1297,34 @@ fn invalid_starts_record_exactly_one_rejection_each() {
 }
 #[cfg(test)]
 #[test]
+fn critical_pressure_defers_music_replacement_without_stalling_the_active_clock() {
+    let mut mixer = AudioMixer::mock().unwrap();
+    let mut player =
+        AudioStreamPlayer::music(AudioStream::from_bytes(super::test_ogg::fixture()).unwrap());
+    let mut playback = AudioStreamPlayback::default();
+    playback.update(&player, &mut mixer, None);
+    mixer.advance_mock(Duration::from_millis(10));
+    let (generation, before) = playback.clock_sample().unwrap();
+    mixer
+        .pump
+        .pressure
+        .set(nara_core::MemoryPressureLevel::Critical);
+    player.stream = Some(AudioStream::from_bytes(super::test_ogg::fixture()).unwrap());
+    playback.update(&player, &mut mixer, None);
+    mixer.advance_mock(Duration::from_millis(10));
+    let (current, now) = playback.clock_sample().unwrap();
+    assert_eq!(current, generation);
+    assert!(now > before);
+    mixer
+        .pump
+        .pressure
+        .set(nara_core::MemoryPressureLevel::Nominal);
+    playback.update(&player, &mut mixer, None);
+    mixer.advance_mock(Duration::from_millis(10));
+    assert!(playback.clock_sample().unwrap().0 > generation);
+}
+#[cfg(test)]
+#[test]
 fn corrupt_music_candidate_leaves_previous_generation_running() {
     let stream = AudioStream::from_bytes(super::test_ogg::fixture()).unwrap();
     let mut player = AudioStreamPlayer::music(stream.clone());
@@ -1419,4 +1476,49 @@ fn delayed_candidate_validates_before_replacement_and_stop_cancels() {
             assert!(playback.error().is_none());
         }
     }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+fn manual_async_music_replacement_keeps_seek_and_clock_under_pressure() {
+    use nara_core::MemoryPressureLevel::{Critical, Nominal};
+    let mut mixer = AudioMixer::mock().unwrap();
+    let mut player =
+        AudioStreamPlayer::music(AudioStream::from_bytes(super::test_ogg::fixture()).unwrap());
+    player.autoplay = false;
+    let mut playback = AudioStreamPlayback::default();
+    playback.play();
+    playback.update(&player, &mut mixer, None);
+    mixer.advance_mock(Duration::from_millis(10));
+    let before = playback.clock_sample().unwrap();
+    let path = std::env::temp_dir().join(format!("nara-manual-bgm-{}.ogg", std::process::id()));
+    std::fs::write(&path, super::test_ogg::fixture()).unwrap();
+    let next = AudioStream::from_file(&path).unwrap();
+    player.stream = Some(next.clone());
+    playback.play();
+    playback.update(&player, &mut mixer, None);
+    assert!(playback.opening.is_some());
+    mixer.pump.pressure.set(Critical);
+    playback.update(&player, &mut mixer, None);
+    assert_eq!(playback.clock_sample(), Some(before));
+    assert!(playback.opening.is_none());
+    let seek = playback.seek(Duration::from_millis(50)).unwrap();
+    assert!(playback.clock_sample().is_none());
+    mixer.advance_mock(Duration::from_millis(10));
+    playback.update(&player, &mut mixer, None);
+    let (generation, position) = playback.clock_sample().unwrap();
+    assert_eq!(generation, seek);
+    assert!(position >= Duration::from_millis(50));
+    mixer.pump.pressure.set(Nominal);
+    playback.update(&player, &mut mixer, None);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while playback.opening.is_some() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+        playback.update(&player, &mut mixer, None);
+    }
+    mixer.advance_mock(Duration::from_millis(10));
+    assert!(playback.clock_sample().unwrap().0 > seek);
+    assert!(Arc::ptr_eq(playback.source.as_ref().unwrap(), &next.source));
+    std::fs::remove_file(path).unwrap();
 }

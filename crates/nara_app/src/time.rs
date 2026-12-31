@@ -133,10 +133,16 @@ impl VirtualTime {
 pub struct FrameExecutionStart {
     frame: u64,
     started_at: Instant,
+    paused: bool,
     historical: bool,
 }
 
 impl FrameExecutionStart {
+    /// Whether this elapsed frame was planned without the simulation schedules.
+    pub const fn is_paused(self) -> bool {
+        self.paused
+    }
+
     /// True for a reproduced display boundary, including recorded pauses.
     pub const fn is_historical(self) -> bool {
         self.historical

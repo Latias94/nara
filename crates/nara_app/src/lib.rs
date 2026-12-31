@@ -124,7 +124,7 @@ pub mod prelude {
     };
     #[cfg(feature = "tasks")]
     pub use crate::tasks::{
-        CancellationToken, CompletedTask, ScopedTaskQueue, TaskId, TaskPoolKind,
+        CancellationToken, CompletedTask, ScopedTaskQueue, TaskFailure, TaskId, TaskPoolKind,
     };
     pub use crate::{
         App, AppExit, AppExitRequests, ComputedStates, CoreStage,

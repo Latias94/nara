@@ -175,6 +175,20 @@ impl MusicDirector {
         )?;
         Ok((rule, frame))
     }
+    /// Cancel only uncommitted stream work. A renderer that claimed a stem
+    /// retains its producer until the normal applied/retired acknowledgement.
+    pub(crate) fn discard_prefetch(&mut self) {
+        self.sync();
+        if matches!(self.waiting, Some((_, Some(_)))) {
+            self.cancel();
+            return;
+        }
+        let armed = self.live.armed.load(Ordering::Acquire);
+        if self.incoming.iter().any(|(order, _)| *order == armed) {
+            self.cancel();
+            self.sync();
+        }
+    }
     pub fn cancel(&mut self) {
         self.sync();
         self.waiting = None;

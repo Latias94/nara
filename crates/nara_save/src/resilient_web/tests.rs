@@ -121,7 +121,7 @@ fn a_healthy_probe_keeps_the_same_store_after_a_failed_commit() {
         .unwrap();
     assert!(matches!(
         commit(Some(first.revision), 2),
-        Err(SaveError::QuotaExceeded)
+        Err(SaveError::QuotaExceeded { .. })
     ));
     assert_eq!(selection.kind(), WebSaveBackendKind::IndexedDb);
     assert!(selection.fallback_reason().is_none());

@@ -1,14 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use nara_app::{
-    App, CoreStage, FixedTime, Plugin, PluginCategory, PluginDeclaration, PluginError, PluginId,
-    RollbackCompatibility,
+    App, CoreStage, FixedTime, FrameExecutionStart, Plugin, PluginCategory, PluginDeclaration,
+    PluginError, PluginId, RollbackCompatibility,
 };
 use nara_asset::{
     AssetProductRef, AssetResidencyPolicy, AssetResidencyTracker, AssetServer, AssetSlotRevision,
     AssetStates, Assets,
 };
-use nara_core::{AssetId, Mat3, Vec3};
+use nara_core::{AssetId, Mat3, MemoryPressureLevel, Vec3};
 use nara_ecs::{
     DetectChanges, Entity, IntoScheduleConfigs, Query, Ref, Res, ResMut, Resource, World,
     bevy_ecs::{change_detection::Tick, world::WorldId},
@@ -62,6 +62,9 @@ impl Plugin for WorldPartitionPlugin {
     }
 
     fn build(&self, app: &mut App) -> Result<(), PluginError> {
+        app.world_mut()?
+            .resource_mut::<AssetServer>()
+            .claim_typed_residency::<SceneAsset>();
         app.init_resource::<WorldPartitionGrid>()?
             .init_resource::<WorldPartitionState>()?
             .add_systems(
@@ -76,15 +79,27 @@ impl Plugin for WorldPartitionPlugin {
             .add_systems(
                 CoreStage::TaskUpdate,
                 (
-                    propagate_spatial,
-                    stream_chunks,
-                    auto_migrate_tracked_entities,
-                    maintain_residency,
+                    (
+                        propagate_spatial,
+                        stream_chunks,
+                        auto_migrate_tracked_entities,
+                        maintain_residency,
+                    )
+                        .chain()
+                        .run_if(|time: Res<FixedTime>| time.is_exact_frame()),
+                    (release_while_paused, maintain_residency).chain().run_if(
+                        |time: Res<FixedTime>,
+                         real: Res<nara_app::RealTime>,
+                         start: Option<Res<FrameExecutionStart>>| {
+                            !time.is_exact_frame()
+                                && start.is_some_and(|frame| {
+                                    frame.frame() == real.frame && frame.is_paused()
+                                })
+                        },
+                    ),
                 )
-                    .chain()
                     .after(SceneUpdateSet)
-                    .in_set(crate::spatial::SpatialTaskSet::Partition)
-                    .run_if(|time: Res<FixedTime>| time.is_exact_frame()),
+                    .in_set(crate::spatial::SpatialTaskSet::Partition),
             )?;
         Ok(())
     }
@@ -135,7 +150,7 @@ pub struct WorldPartitionBudget {
     pub max_activations_per_frame: Option<usize>,
 }
 
-/// Opt in to reclaiming cached partition scene products after unload. The byte
+/// Baseline retention for cached partition scenes before pressure adjustments. The byte
 /// cost is the cooked scene payload. Shared dependencies retain their own leases.
 #[derive(Resource, Clone, Copy, Debug, Default)]
 pub struct PartitionResidencyBudget(pub AssetResidencyPolicy);
@@ -150,10 +165,18 @@ pub struct PartitionResidencyStats {
 }
 
 #[derive(Default)]
+struct CachedScene {
+    revision: Option<AssetSlotRevision>,
+    last_request: u64,
+}
+
+#[derive(Default)]
 struct PartitionCache {
     tracker: AssetResidencyTracker<AssetProductRef>,
-    revisions: BTreeMap<AssetId, Option<AssetSlotRevision>>,
+    revisions: BTreeMap<AssetId, CachedScene>,
     owner: Option<WorldId>,
+    #[cfg(test)]
+    revision_visits: usize,
 }
 
 /// Runtime residency requests owned by the partition. Instances remain owned by `SceneManager`.
@@ -273,7 +296,16 @@ struct Demand {
 }
 
 impl Demand {
-    fn order(self, other: Self) -> std::cmp::Ordering {
+    fn speculative(self) -> bool {
+        !self.pinned && self.distance2 != 0.0
+    }
+
+    fn order(self, other: Self, level: MemoryPressureLevel) -> std::cmp::Ordering {
+        // Preserve authored ordering at nominal pressure. Prioritize actual coverage
+        // before reserving marginal costs for speculative cells under pressure.
+        if level != MemoryPressureLevel::Nominal && self.speculative() != other.speculative() {
+            return self.speculative().cmp(&other.speculative());
+        }
         other
             .pinned
             .cmp(&self.pinned)
@@ -287,7 +319,7 @@ type GridInputs<'w, 's> = (
     Res<'w, WorldPartitionGrid>,
     Query<'w, 's, (Entity, Ref<'static, WorldPartitionGridSource>)>,
     Option<Res<'w, WorldPartitionBudget>>,
-    Option<Res<'w, PartitionResidencyBudget>>,
+    Option<Res<'w, nara_asset::MemoryLedgerResource>>,
 );
 
 type Volumes<'w, 's> = Query<
@@ -319,6 +351,7 @@ struct CachedDemand {
     desired: BTreeMap<RegionId, Demand>,
     ordered: Vec<(RegionId, Demand)>,
     residency_changed: bool,
+    pressure: MemoryPressureLevel,
     #[cfg(test)]
     visited_cells: usize,
 }
@@ -360,7 +393,7 @@ impl CachedDemand {
                             distance2,
                         };
                         let best = self.desired.entry(owner).or_insert(demand);
-                        if demand.order(*best).is_lt() {
+                        if demand.order(*best, self.pressure).is_lt() {
                             *best = demand;
                         }
                     },
@@ -398,13 +431,118 @@ impl CachedDemand {
         self.ordered.clear();
         self.ordered
             .extend(self.desired.iter().map(|(&scene, &demand)| (scene, demand)));
+        self.ordered.sort_unstable_by(|(a, lhs), (b, rhs)| {
+            lhs.order(*rhs, self.pressure).then_with(|| a.cmp(b))
+        });
+    }
+
+    // Observe existing requests independently of admission. This also runs while
+    // paused, without advancing spatial demand, activation or retry work.
+    fn settle_chunks(
+        &mut self,
+        chunks: &mut BTreeMap<RegionId, Chunk>,
+        manager: &mut SceneManager,
+        accounting: &mut accounting::Accounting,
+        cache: &mut PartitionCache,
+        frame: u64,
+    ) -> usize {
+        let previous_chunks = chunks.len();
+        let mut lost_activation = false;
+        let mut preloads = 0;
+        chunks.retain(|scene, chunk| {
+            if !self.desired.contains_key(scene) {
+                // Remember a late completion even on the frame of a teleport.
+                cache.revisions.entry(scene.scene).or_default().last_request = frame;
+                chunk.release(manager);
+                cache
+                    .tracker
+                    .set_pinned(AssetProductRef::primary(scene.scene), false);
+                return false;
+            }
+            match chunk.phase {
+                ChunkPhase::Preloading(preload) => match manager.preload_progress(preload) {
+                    Some(SceneLoadProgress::Failed(_)) => {
+                        accounting.dirty = true;
+                        chunk.back_off(frame, manager.take_failed_preload_inputs(preload));
+                    }
+                    Some(SceneLoadProgress::Stale) | None => {
+                        manager.cancel_preload(preload);
+                        return false;
+                    }
+                    _ => {}
+                },
+                ChunkPhase::Activating(instance) => match manager.state(instance) {
+                    Some(SceneLoadState::Failed(_)) => {
+                        accounting.dirty = true;
+                        lost_activation = true;
+                        chunk.back_off(frame, manager.take_failed_activation_inputs(instance));
+                    }
+                    Some(SceneLoadState::Ready) => chunk.failures = 0,
+                    None => {
+                        lost_activation = true;
+                        return false;
+                    }
+                    _ => {}
+                },
+                ChunkPhase::Backoff { .. } => {}
+            }
+            preloads += usize::from(matches!(chunk.phase, ChunkPhase::Preloading(_)));
+            true
+        });
+        let removed = chunks.len() != previous_chunks;
+        self.residency_changed |= removed;
+        accounting.dirty |= removed;
+        if lost_activation && self.pressure == MemoryPressureLevel::Critical {
+            self.prune_speculation(chunks);
+        }
+        preloads
+    }
+
+    // Only live activations may keep speculative demand under critical pressure.
+    // Recheck after observing failures, even if the source and grid did not move.
+    fn prune_speculation(&mut self, chunks: &BTreeMap<RegionId, Chunk>) {
+        self.desired.retain(|region, demand| {
+            !demand.speculative()
+                || chunks
+                    .get(region)
+                    .is_some_and(|chunk| matches!(chunk.phase, ChunkPhase::Activating(_)))
+        });
         self.ordered
-            .sort_unstable_by(|(a, lhs), (b, rhs)| lhs.order(*rhs).then_with(|| a.cmp(b)));
+            .retain(|(region, _)| self.desired.contains_key(region));
     }
 }
 
+fn release_while_paused(
+    world_id: WorldId,
+    ledger: Option<Res<nara_asset::MemoryLedgerResource>>,
+    mut manager: ResMut<SceneManager>,
+    mut state: ResMut<WorldPartitionState>,
+) {
+    // reset() clears spatial ownership but keeps cache candidates for this world.
+    if state.cache.owner != Some(world_id) {
+        return;
+    }
+    let state = &mut *state;
+    state.frame = state.frame.saturating_add(1);
+    let pressure = crate::runtime::cpu_pressure(ledger.as_deref());
+    if pressure != state.demand.pressure {
+        state.demand.pressure = pressure;
+        state.demand.residency_changed = true;
+        if pressure == MemoryPressureLevel::Critical {
+            state.demand.prune_speculation(&state.chunks);
+        }
+    }
+    state.demand.settle_chunks(
+        &mut state.chunks,
+        &mut manager,
+        &mut state.accounting,
+        &mut state.cache,
+        state.frame,
+    );
+}
+
 fn stream_chunks(
-    (world_id, grid, authored, budget, residency): GridInputs,
+    (world_id, grid, authored, budget, ledger): GridInputs,
     (origin, mut roots): (Res<WorldOriginOffset3d>, SpatialRoots),
     sources: Query<(Entity, &StreamingSource3d, &GlobalTransform)>,
     volumes: Volumes,
@@ -500,61 +638,28 @@ fn stream_chunks(
         }) && cached.next().is_none()
     };
     let radii = [grid.load_radius, grid.unload_radius].map(f32::to_bits);
+    let pressure = crate::runtime::cpu_pressure(ledger.as_deref());
     if geometry_changed
+        || pressure != demand.pressure
         || demand.residency_changed
         || demand.origin != *origin
         || demand.radii != radii
         || !volumes_unchanged
         || demand.sources != demand.source_scratch
     {
+        demand.pressure = pressure;
         demand.origin = *origin;
         demand.radii = radii;
         std::mem::swap(&mut demand.sources, &mut demand.source_scratch);
         demand.evaluate(grid, index, chunks, &volumes, &mut roots);
+        demand.residency_changed = false;
+        if pressure == MemoryPressureLevel::Critical {
+            demand.prune_speculation(chunks);
+        }
     }
 
-    // Scene progress and retry inputs can change while the streaming inputs are stationary.
-    // Remember a preload even if its bytes arrived on the same frame as a teleport.
-    if residency.is_some() {
-        for &scene in chunks.keys() {
-            cache.revisions.entry(scene.scene).or_default();
-        }
-    }
     accounting.dirty |= !chunks.is_empty() && (server.is_changed() || asset_states.is_changed());
-    let previous_chunks = chunks.len();
-    let mut preloads = 0;
-    chunks.retain(|scene, chunk| {
-        if !demand.desired.contains_key(scene) {
-            chunk.release(&mut manager);
-            return false;
-        }
-        match chunk.phase {
-            ChunkPhase::Preloading(preload) => match manager.preload_progress(preload) {
-                Some(SceneLoadProgress::Failed(_)) => {
-                    accounting.dirty = true;
-                    chunk.back_off(frame, manager.take_failed_preload_inputs(preload));
-                }
-                Some(SceneLoadProgress::Stale) | None => {
-                    manager.cancel_preload(preload);
-                    return false;
-                }
-                _ => {}
-            },
-            ChunkPhase::Activating(instance) => match manager.state(instance) {
-                Some(SceneLoadState::Failed(_)) => {
-                    accounting.dirty = true;
-                    chunk.back_off(frame, manager.take_failed_activation_inputs(instance));
-                }
-                Some(SceneLoadState::Ready) => chunk.failures = 0,
-                None => return false,
-                _ => {}
-            },
-            ChunkPhase::Backoff { .. } => {}
-        }
-        preloads += usize::from(matches!(chunk.phase, ChunkPhase::Preloading(_)));
-        true
-    });
-    demand.residency_changed = chunks.len() != previous_chunks;
+    let mut preloads = demand.settle_chunks(chunks, &mut manager, accounting, cache, frame);
     let retry = |chunk: &Chunk| {
         let ChunkPhase::Backoff { retry_at, inputs } = &chunk.phase else {
             return None;
@@ -564,7 +669,9 @@ fn stream_chunks(
             .is_some_and(|inputs| inputs.changed(&server, &asset_states));
         (changed || frame >= *retry_at).then_some(changed)
     };
-    let admitted = accounting.plan(&mut demand.ordered, chunks, |chunk| retry(chunk).is_some());
+    let admitted = accounting.plan(&mut demand.ordered, chunks, pressure, |chunk| {
+        retry(chunk).is_some()
+    });
 
     let budget = budget.as_deref().copied().unwrap_or_default();
     let mut activation_budget = budget
@@ -588,12 +695,19 @@ fn stream_chunks(
             }
         }
     }
-    let mut preload_budget = budget
+    let limit = budget
         .max_concurrent_preloads
-        .unwrap_or(grid.max_concurrent_preloads)
-        .saturating_sub(preloads);
-    for &(scene, _) in &demand.ordered {
-        if preload_budget == 0 {
+        .unwrap_or(grid.max_concurrent_preloads);
+    let speculative_limit = match pressure {
+        MemoryPressureLevel::Nominal => limit,
+        MemoryPressureLevel::Elevated => limit.div_ceil(2),
+        MemoryPressureLevel::Critical => 0,
+    };
+    let mut preload_budget = limit.saturating_sub(preloads);
+    for &(scene, request) in &demand.ordered {
+        if preload_budget == 0
+            || (request.speculative() && limit - preload_budget >= speculative_limit)
+        {
             break;
         }
         if admitted.as_ref().is_some_and(|set| !set.contains(&scene)) {
@@ -710,6 +824,30 @@ fn auto_migrate_tracked_entities(
     }
 }
 
+fn retention_policy(
+    mut policy: AssetResidencyPolicy,
+    level: MemoryPressureLevel,
+) -> AssetResidencyPolicy {
+    match level {
+        MemoryPressureLevel::Nominal => policy,
+        MemoryPressureLevel::Elevated => {
+            let half = |(high, low): (usize, usize)| (high / 2, low / 2);
+            policy.bytes = policy.bytes.map(half);
+            policy.count = policy.count.map(half);
+            if policy.bytes.is_none() && policy.count.is_none() {
+                // Bound an otherwise unlimited cache without shrinking it again each frame.
+                policy.count = Some((8, 4));
+            }
+            policy.grace_frames /= 2;
+            policy
+        }
+        MemoryPressureLevel::Critical => AssetResidencyPolicy {
+            count: Some((0, 0)),
+            ..Default::default()
+        },
+    }
+}
+
 fn maintain_residency(
     world: &mut nara_ecs::World,
 ) -> Result<(), nara_ecs::bevy_ecs::error::BevyError> {
@@ -723,19 +861,40 @@ fn maintain_residency(
             frame,
             ..
         } = &mut *state;
-        accounting.sync(world, chunks);
-        let Some(&PartitionResidencyBudget(policy)) =
-            world.get_resource::<PartitionResidencyBudget>()
-        else {
+        if cache.owner != Some(world.id()) {
             return Ok(());
-        };
+        }
+        accounting.sync(world, chunks);
+        let baseline = world.get_resource::<PartitionResidencyBudget>();
+        let pressure = demand.pressure;
+        let unbudgeted = baseline.is_none() && pressure == MemoryPressureLevel::Nominal;
         let frame = *frame;
         let server = world.resource::<AssetServer>();
         let assets = world.resource::<Assets<SceneAsset>>();
         for &scene in chunks.keys() {
-            cache.revisions.entry(scene.scene).or_default();
+            let cached = cache.revisions.entry(scene.scene).or_default();
+            cached.last_request = frame;
+            if unbudgeted {
+                let key = AssetProductRef::primary(scene.scene);
+                if let Some(handle) = server.get_product_handle::<SceneAsset>(key)
+                    && let Some(asset) = assets.get(handle)
+                {
+                    cache.tracker.touch(key, frame, asset.bytes().len(), true);
+                    cached.revision = Some(assets.slot_revision(handle));
+                }
+            }
         }
-        cache.revisions.retain(|&scene, revision| {
+        // Historical candidates (including late completions) need reconciliation only
+        // when an eviction policy is active. Keep nominal work bounded by live chunks.
+        if unbudgeted {
+            return Ok(());
+        }
+        let policy = retention_policy(baseline.copied().unwrap_or_default().0, pressure);
+        cache.revisions.retain(|&scene, cached| {
+            #[cfg(test)]
+            {
+                cache.revision_visits += 1;
+            }
             let key = AssetProductRef::primary(scene);
             let Some(handle) = server.get_product_handle::<SceneAsset>(key) else {
                 cache.tracker.remove(key);
@@ -743,20 +902,23 @@ fn maintain_residency(
             };
             let Some(asset) = assets.get(handle) else {
                 cache.tracker.remove(key);
-                // A cancelled preload may still publish a shared in-flight load.
-                return world
-                    .resource::<AssetStates>()
-                    .state(handle.id())
-                    .is_some_and(|state| {
-                        matches!(state.load_state(), nara_asset::LoadState::Loading)
-                    });
+                // SceneUpdate can enqueue a load after asset publication, then
+                // streaming can cancel it before the first Loading notification.
+                cached.revision = None;
+                return cached.last_request == frame
+                    || world
+                        .resource::<AssetStates>()
+                        .state(handle.id())
+                        .is_some_and(|state| {
+                            matches!(state.load_state(), nara_asset::LoadState::Loading)
+                        });
             };
             let current = assets.slot_revision(handle);
             let desired = demand.desired.contains_key(&index.owner(scene));
             let pinned = desired || server.leases().is_leased(key);
-            if pinned || *revision != Some(current) {
+            if pinned || cached.revision != Some(current) {
                 cache.tracker.touch(key, frame, asset.bytes().len(), pinned);
-                *revision = Some(current);
+                cached.revision = Some(current);
             } else {
                 cache.tracker.set_pinned(key, false);
             }

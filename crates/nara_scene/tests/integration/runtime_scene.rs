@@ -708,6 +708,9 @@ fn expanded_dependency_changes_stale_an_unfinished_preload() {
         assert_eq!(settle_preload(&mut app, stale), SceneLoadProgress::Stale);
 
         let world = app.world_mut().unwrap();
+        // A direct slot edit invalidates the image publication. Join any queued
+        // reload before installing the new graph, since ImageBytes publishes no edges.
+        assert_eq!(load_asset_sync::<Vec<u8>>(world, image).unwrap(), handle);
         set_leaf(world, new_leaf);
         let fresh = world.resource_mut::<SceneManager>().preload_scene(scene);
         assert_eq!(settle_preload(&mut app, fresh), SceneLoadProgress::Ready);

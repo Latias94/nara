@@ -127,6 +127,35 @@ fn run(indexed: bool) {
         codec_private: vec![],
         color: Default::default(),
     };
+    // Hold the only byte of credit so the first picture is pending while
+    // the second picture supplies its duration and stays in lookahead.
+    let mut small = VideoPlayer::new(
+        MockVideoDecoder {
+            backpressure: 1,
+            ..Default::default()
+        },
+        VideoLimits {
+            encoded_bytes: 1,
+            ..limits
+        },
+    );
+    let generation = small.open(config.clone()).unwrap();
+    small
+        .enqueue(EncodedVideoPacket {
+            generation,
+            track: 1,
+            pts: MediaTime(0),
+            dts: None,
+            duration: Duration::from_millis(30),
+            keyframe: true,
+            data: std::sync::Arc::from([0]),
+        })
+        .unwrap();
+    assert_eq!(stream.pump(&mut small).unwrap(), StreamStep::Backpressure);
+    assert_eq!(stream.buffered_packet_bytes(), 2);
+    small.memory_pressure(true).unwrap();
+    assert_eq!(stream.pump(&mut small).unwrap(), StreamStep::Backpressure);
+    assert_eq!(stream.buffered_packet_bytes(), 0);
     player.open(config.clone()).unwrap();
     assert_eq!(stream.pump(&mut player).unwrap(), StreamStep::End);
     let first = player.generation();

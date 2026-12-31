@@ -169,6 +169,11 @@ impl VoiceStatus {
 pub(crate) struct VoiceActivity(Weak<VoiceStatus>);
 
 impl VoiceActivity {
+    pub(super) fn resident(&self) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|s| !s.retired.load(Ordering::Acquire))
+    }
     pub(crate) fn active(&self) -> bool {
         self.0.upgrade().is_some_and(|status| status.active())
     }

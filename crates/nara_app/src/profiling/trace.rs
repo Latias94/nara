@@ -1,5 +1,6 @@
 use std::{
     collections::VecDeque,
+    io::{self, Write as IoWrite},
     sync::{Arc, Mutex, MutexGuard},
 };
 
@@ -9,6 +10,8 @@ use std::fmt::Write;
 
 use super::GpuTraceSpan;
 
+#[cfg(not(target_family = "wasm"))]
+mod publication;
 #[cfg(feature = "profiling")]
 mod subscriber;
 
@@ -31,12 +34,13 @@ pub struct ChromeTraceRecorder(Arc<Recorder>);
 struct Recorder {
     origin: Instant,
     max_events: usize,
+    max_export_bytes: usize,
     events: Mutex<EventRing>,
     #[cfg(feature = "profiling")]
     spans: Mutex<subscriber::SpanState>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct EventRing {
     #[cfg(not(feature = "telemetry"))]
     events: VecDeque<Arc<str>>,
@@ -54,7 +58,13 @@ impl Default for ChromeTraceRecorder {
 impl ChromeTraceRecorder {
     /// Keeps the latest `max_events` completed records. A capacity of zero discards every record.
     pub fn new(max_events: usize) -> Self {
+        Self::with_limits(max_events, 64 * 1024 * 1024)
+    }
+
+    /// Limits completed records and the complete serialized document (including JSON framing).
+    pub fn with_limits(max_events: usize, max_export_bytes: usize) -> Self {
         Self(Arc::new(Recorder {
+            max_export_bytes,
             origin: Instant::now(),
             max_events,
             events: Mutex::default(),
@@ -142,41 +152,30 @@ impl ChromeTraceRecorder {
         lock(&self.0.events).dropped
     }
 
-    pub fn to_chrome_trace_json(&self) -> String {
+    fn export(&self, write: impl FnOnce(&EventRing, usize) -> io::Result<()>) -> io::Result<()> {
+        // Copy only Arc handles. Even opening the staging file happens after unlock.
+        let snapshot = lock(&self.0.events).clone();
+        write(&snapshot, self.0.max_export_bytes)
+    }
+
+    /// Returns `ErrorKind::FileTooLarge` if the serialized trace would exceed the export budget.
+    pub fn to_chrome_trace_json(&self) -> io::Result<String> {
         let mut output = Vec::new();
-        self.export(&mut output).expect("writing to a vector");
-        String::from_utf8(output).expect("trace is UTF-8")
+        self.export(|snapshot, limit| snapshot.write_json(&mut output, limit))?;
+        Ok(String::from_utf8(output).expect("trace is UTF-8"))
     }
-    fn export(&self, mut out: impl std::io::Write) -> std::io::Result<()> {
-        let events = lock(&self.0.events).events.clone();
-        #[cfg(feature = "telemetry")]
-        {
-            use nara_telemetry::TelemetrySink;
-            let mut sink = nara_telemetry::ChromeTrace::new(&mut out)?;
-            for event in &events {
-                sink.consume(event)?;
-            }
-            sink.finish()
-        }
-        #[cfg(not(feature = "telemetry"))]
-        {
-            out.write_all(br#"{"traceEvents":["#)?;
-            for (i, event) in events.iter().enumerate() {
-                if i != 0 {
-                    out.write_all(b",")?;
-                }
-                out.write_all(event.as_bytes())?;
-            }
-            out.write_all(br#"],"displayTimeUnit":"ms"}"#)?;
-            out.flush()
-        }
-    }
+
+    /// Publishes only complete, synced traces. The default export limit is 64 MiB.
     #[cfg(not(target_family = "wasm"))]
-    pub fn write_chrome_trace_json(
-        &self,
-        path: impl AsRef<std::path::Path>,
-    ) -> std::io::Result<()> {
-        self.export(std::io::BufWriter::new(std::fs::File::create(path)?))
+    pub fn write_chrome_trace_json(&self, path: impl AsRef<std::path::Path>) -> io::Result<()> {
+        self.export(|snapshot, limit| {
+            publication::publish(
+                path.as_ref(),
+                |file| snapshot.write_json(io::BufWriter::new(file), limit),
+                std::fs::File::sync_all,
+                |from, to| std::fs::rename(from, to),
+            )
+        })
     }
     fn record(&self, event: TraceEvent<'_>) {
         let cap = self.0.max_events;
@@ -231,13 +230,25 @@ impl ChromeTraceRecorder {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 #[test]
 fn export_releases_ring_before_writing_and_flushing() {
-    struct Writer(ChromeTraceRecorder);
+    struct Writer(ChromeTraceRecorder, bool);
     impl std::io::Write for Writer {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
             assert!(self.0.0.events.try_lock().is_ok());
-            self.0.record_counter("during", "test", 2, &[]);
+            if !std::mem::replace(&mut self.1, true) {
+                let recorder = self.0.clone();
+                let (sent, received) = std::sync::mpsc::channel();
+                let concurrent = std::thread::spawn(move || {
+                    recorder.record_counter("during", "test", 2, &[]);
+                    sent.send(()).unwrap();
+                });
+                received
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                concurrent.join().unwrap();
+            }
             Ok(buf.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
@@ -247,8 +258,10 @@ fn export_releases_ring_before_writing_and_flushing() {
     }
     let recorder = ChromeTraceRecorder::new(1);
     recorder.record_counter("before", "test", 1, &[]);
-    recorder.export(Writer(recorder.clone())).unwrap();
-    assert!(recorder.to_chrome_trace_json().contains("during"));
+    recorder
+        .export(|snapshot, limit| snapshot.write_json(Writer(recorder.clone(), false), limit))
+        .unwrap();
+    assert!(recorder.to_chrome_trace_json().unwrap().contains("during"));
 }
 
 struct TraceEvent<'a> {
@@ -340,4 +353,54 @@ fn cpu_tid() -> u32 {
         static TID: u32 = NEXT.fetch_add(1, Ordering::Relaxed);
     }
     TID.with(|&tid| tid)
+}
+
+struct LimitedWriter<W> {
+    inner: W,
+    remaining: usize,
+}
+
+impl<W: IoWrite> IoWrite for LimitedWriter<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > self.remaining {
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                "trace export byte budget exceeded",
+            ));
+        }
+        let written = self.inner.write(bytes)?;
+        self.remaining -= written;
+        Ok(written)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl EventRing {
+    fn write_json(&self, inner: impl IoWrite, remaining: usize) -> io::Result<()> {
+        let mut out = LimitedWriter { inner, remaining };
+        let events = &self.events;
+        #[cfg(feature = "telemetry")]
+        {
+            use nara_telemetry::TelemetrySink;
+            let mut sink = nara_telemetry::ChromeTrace::new(&mut out)?;
+            for event in events {
+                sink.consume(event)?;
+            }
+            sink.finish()
+        }
+        #[cfg(not(feature = "telemetry"))]
+        {
+            out.write_all(br#"{"traceEvents":["#)?;
+            for (i, event) in events.iter().enumerate() {
+                if i != 0 {
+                    out.write_all(b",")?;
+                }
+                out.write_all(event.as_bytes())?;
+            }
+            out.write_all(br#"],"displayTimeUnit":"ms"}"#)?;
+            out.flush()
+        }
+    }
 }

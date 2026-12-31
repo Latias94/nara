@@ -340,6 +340,8 @@ pub struct GpuDeviceRequirements {
     pub required_features: wgpu::Features,
     /// Candidates filtered by adapter support and native submission policy.
     pub optional_features: wgpu::Features,
+    /// Permit automatic optional features such as profiling timestamps.
+    pub allow_auto_optional_features: bool,
     pub required_limits: wgpu::Limits,
     /// Enable immediate data at this byte limit when the selected adapter supports it.
     pub optional_immediate_size: u32,
@@ -351,6 +353,19 @@ pub struct GpuDeviceRequirements {
 }
 
 impl GpuDeviceRequirements {
+    fn supported_optional_features(&self, supported_features: wgpu::Features) -> wgpu::Features {
+        let optional_features = self.optional_features;
+        #[cfg(feature = "timestamp-support")]
+        let optional_features = if self.allow_auto_optional_features && timestamp_policy_enabled() {
+            optional_features
+                | wgpu::Features::TIMESTAMP_QUERY
+                | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
+        } else {
+            optional_features
+        };
+        stable_optional_features(supported_features, optional_features)
+    }
+
     /// Opt in to wgpu's experimental ray query API, including its potential for driver
     /// or implementation bugs. Unsupported adapters retain the normal rendering path.
     #[must_use]
@@ -367,6 +382,7 @@ impl Default for GpuDeviceRequirements {
             experimental_ray_query: false,
             contract: RuntimeRenderProfile::for_tier(PlatformTier::for_target()).contract,
             strict_contract: false,
+            allow_auto_optional_features: true,
             required_features: wgpu::Features::default(),
             optional_features: wgpu::Features::TEXTURE_COMPRESSION_BC
                 | wgpu::Features::TEXTURE_COMPRESSION_ETC2
@@ -587,22 +603,23 @@ impl GpuContext {
             ),
         });
         let supported_features = adapter.features();
-        let optional_features = requirements.optional_features;
-        #[cfg(feature = "timestamp-support")]
-        let optional_features = if timestamp_policy_enabled() {
-            optional_features
-                | wgpu::Features::TIMESTAMP_QUERY
-                | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
-        } else {
-            optional_features
-        };
-        let optional_features = stable_optional_features(supported_features, optional_features);
+        let optional_features = requirements.supported_optional_features(supported_features);
         let supported_limits = adapter.limits();
         #[cfg(not(target_family = "wasm"))]
         if env.force_no_compute {
             requirements.max_feature_tier = Some(GpuFeatureTier::DownlevelNoCompute);
         }
         let flags = adapter.get_downlevel_capabilities().flags;
+        let incompatible =
+            |error: WgpuRenderError| WgpuRenderError::DeviceRequirements(error.to_string());
+        #[cfg(not(target_family = "wasm"))]
+        if requirements.required_limits != wgpu::Limits::default()
+            && !requirements.required_limits.check_limits(&supported_limits)
+        {
+            return Err(WgpuRenderError::DeviceRequirements(
+                "mandatory limits exceed adapter capabilities".into(),
+            ));
+        }
         if requirements.required_limits == wgpu::Limits::default() {
             requirements.required_limits = resolve_device_limits_for_contract(
                 &supported_limits,
@@ -610,12 +627,13 @@ impl GpuContext {
                 info.backend,
                 requirements.contract,
                 requirements.strict_contract,
-            )?;
+            )
+            .map_err(incompatible)?;
         } else if requirements.strict_contract
             && requirements.contract != GpuShaderContract::Restricted
         {
-            validate_core(&supported_limits, flags)?;
-            validate_core(&requirements.required_limits, flags)?;
+            validate_core(&supported_limits, flags).map_err(incompatible)?;
+            validate_core(&requirements.required_limits, flags).map_err(incompatible)?;
         }
         #[cfg(not(target_family = "wasm"))]
         {
@@ -624,7 +642,8 @@ impl GpuContext {
                 requirements.required_features,
                 supported_features,
                 &requirements.required_limits,
-            )?;
+            )
+            .map_err(incompatible)?;
             requirements.required_features = submission::negotiate_native_material_submission(
                 &info,
                 optional_features,
@@ -654,7 +673,8 @@ impl GpuContext {
                 supported_features,
                 &supported_limits,
                 optional_features,
-            )?;
+            )
+            .map_err(incompatible)?;
         }
         #[cfg(not(target_family = "wasm"))]
         let experimental_features =
@@ -1069,7 +1089,9 @@ impl GpuContext {
             })
             .collect();
         let hub = Arc::downgrade(&self.binding.hub.ingress);
+        let completion = submission.clone();
         self.queue().on_submitted_work_done(move || {
+            completion.mark_completed();
             if let Some(hub) = hub.upgrade() {
                 #[cfg(not(target_arch = "wasm32"))]
                 hub.enqueue(GpuEvent::Verified(ticket));
@@ -1491,5 +1513,27 @@ pub fn texture_capabilities_from_features(
         bc: features.contains(wgpu::Features::TEXTURE_COMPRESSION_BC),
         astc: features.contains(wgpu::Features::TEXTURE_COMPRESSION_ASTC),
         etc2: features.contains(wgpu::Features::TEXTURE_COMPRESSION_ETC2),
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn degraded_features_only_include_explicitly_required_timestamps() {
+    let supported =
+        wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+    for required_features in [wgpu::Features::empty(), wgpu::Features::TIMESTAMP_QUERY] {
+        let req = GpuDeviceRequirements {
+            required_features,
+            allow_auto_optional_features: false,
+            optional_features: wgpu::Features::empty(),
+            ..Default::default()
+        };
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgpu::Backends::NOOP;
+        desc.backend_options.noop = wgpu::NoopBackendOptions::enabled();
+        desc.backend_options.noop.features = Some(supported);
+        let gpu =
+            GpuContext::request_with_requirements(wgpu::Instance::new(desc), None, req).unwrap();
+        assert_eq!(gpu.device().features(), required_features);
     }
 }

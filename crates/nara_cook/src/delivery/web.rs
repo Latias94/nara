@@ -15,8 +15,10 @@ use crate::{
 };
 
 use super::{
-    DeliveryError, GAME_ARCHIVE, PSO_MANIFEST, PSO_MANIFEST_COOKED, check_export_stop,
-    open_regular_child, static_files::StaticFiles,
+    DeliveryError, GAME_ARCHIVE, PSO_MANIFEST, PSO_MANIFEST_COOKED,
+    archive_io::allocation,
+    check_export_stop, open_regular_child,
+    static_files::{Output, StaticFiles},
 };
 
 mod wasm;
@@ -91,6 +93,14 @@ pub(super) fn stage(
         return Err(DeliveryError::InvalidWasmArtifact(executable));
     }
     let optimizer = wasm::resolve_optimizer()?;
+    super::archive_io::preflight(
+        staging,
+        // Module, optimizer output, two compressed siblings, JS and page rewrite.
+        allocation(std::fs::metadata(&executable)?.len())
+            .saturating_mul(4)
+            .saturating_add(allocation(MAX_JS_BYTES as u64))
+            .saturating_add(allocation(MAX_HTML_BYTES as u64)),
+    )?;
     let arguments = wasm::bindgen_arguments(&executable, staging, optimizer.is_some());
     wait_for_tool("wasm-bindgen", stop, |stop| {
         let status = run_tool(project, bindgen, &arguments, stop, |line| {
@@ -174,6 +184,19 @@ fn validate_wasm(path: PathBuf, bytes: &[u8]) -> Result<(), DeliveryError> {
     })
 }
 
+pub(super) fn page_bytes(
+    project: &Path,
+    staging: &Path,
+    profile: &ProjectDelivery,
+    title: &str,
+    stop: &mut dyn FnMut() -> bool,
+) -> Result<u64, DeliveryError> {
+    let mut bytes = 0;
+    let mut output = Output::Measure(&mut bytes);
+    page_files(project, staging, profile, title, stop, &mut output)?;
+    Ok(bytes)
+}
+
 pub(super) fn stage_page(
     project: &Path,
     staging: &Path,
@@ -181,9 +204,20 @@ pub(super) fn stage_page(
     title: &str,
     stop: &mut dyn FnMut() -> bool,
 ) -> Result<(), DeliveryError> {
+    page_files(project, staging, profile, title, stop, &mut Output::Stage)
+}
+
+fn page_files(
+    project: &Path,
+    staging: &Path,
+    profile: &ProjectDelivery,
+    title: &str,
+    stop: &mut dyn FnMut() -> bool,
+    output: &mut Output<'_>,
+) -> Result<(), DeliveryError> {
     let boot_module = profile.web_boot_module.as_deref();
     if let Some(directory) = &profile.web_static_dir {
-        stage_static_files(project, staging, directory, boot_module, stop)?;
+        static_files(project, staging, directory, boot_module, stop, output)?;
     } else if boot_module.is_some() {
         return Err(DeliveryError::WebBootRequiresStaticDir);
     }
@@ -196,6 +230,12 @@ pub(super) fn stage_page(
         ("style.css", include_str!("web/style.css")),
     ] {
         use std::io::Write as _;
+        let size = allocation(contents.len() as u64);
+        if let Output::Measure(total) = output {
+            **total = total.saturating_add(size);
+            continue;
+        }
+        super::archive_io::preflight(staging, size)?;
         let mut staged = root.stage_file(true)?;
         staged.file().write_all(contents.as_bytes())?;
         staged.publish(name, false)?;
@@ -203,12 +243,31 @@ pub(super) fn stage_page(
     Ok(())
 }
 
+#[cfg(test)]
 fn stage_static_files(
     project: &Path,
     staging: &Path,
     directory: &str,
     boot_module: Option<&str>,
     stop: &mut dyn FnMut() -> bool,
+) -> Result<(), DeliveryError> {
+    static_files(
+        project,
+        staging,
+        directory,
+        boot_module,
+        stop,
+        &mut Output::Stage,
+    )
+}
+
+fn static_files(
+    project: &Path,
+    staging: &Path,
+    directory: &str,
+    boot_module: Option<&str>,
+    stop: &mut dyn FnMut() -> bool,
+    output: &mut Output<'_>,
 ) -> Result<(), DeliveryError> {
     let kind = StaticFiles::Web;
     let mut source = project.to_owned();
@@ -225,11 +284,21 @@ fn stage_static_files(
         let path = module.strip_prefix("./").unwrap_or(module);
         (module, Path::new(path))
     });
-    kind.copy_directory(root, &source, staging, RESERVED, stop, |path| {
-        if missing_module.is_some_and(|(_, module)| module == path) {
-            missing_module = None;
-        }
-    })?;
+    kind.walk_directory(
+        root,
+        &source,
+        staging,
+        RESERVED,
+        stop,
+        |file, input, destination, stop| {
+            if file.is_some()
+                && missing_module.is_some_and(|(_, module)| source.join(module) == input)
+            {
+                missing_module = None;
+            }
+            output.entry(kind, file, input, destination, stop)
+        },
+    )?;
     if let Some((module, _)) = missing_module {
         return Err(DeliveryError::MissingWebBootModule(module.to_owned()));
     }

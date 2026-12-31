@@ -169,11 +169,17 @@ impl Accounting {
         &self,
         ordered: &mut [(PartitionId, Demand)],
         chunks: &BTreeMap<PartitionId, Chunk>,
+        level: MemoryPressureLevel,
         can_retry: impl Fn(&Chunk) -> bool,
     ) -> Option<BTreeSet<PartitionId>> {
-        if self.limits == [None; 3] {
+        let mut limits = self.limits;
+        if level == MemoryPressureLevel::Elevated {
+            limits[1] = limits[1].map(|bytes| bytes / 2);
+        }
+        if limits == [None; 3] {
             if self.dirty {
-                ordered.sort_unstable_by(|(a, x), (b, y)| x.order(*y).then_with(|| a.cmp(b)));
+                ordered
+                    .sort_unstable_by(|(a, x), (b, y)| x.order(*y, level).then_with(|| a.cmp(b)));
             }
             return None;
         }
@@ -201,15 +207,10 @@ impl Accounting {
                 }
             }
         }
-        let pressure = |id: &PartitionId| {
-            costs
-                .get(id)
-                .copied()
-                .unwrap_or_default()
-                .pressure(self.limits)
-        };
+        let pressure =
+            |id: &PartitionId| costs.get(id).copied().unwrap_or_default().pressure(limits);
         ordered.sort_unstable_by(|(a, x), (b, y)| {
-            x.order(*y)
+            x.order(*y, level)
                 .then_with(|| pressure(a).total_cmp(&pressure(b)))
                 .then_with(|| a.cmp(b))
         });
@@ -225,7 +226,7 @@ impl Accounting {
                     next.include(&self.catalog[key]);
                 }
             }
-            if demand.pinned || demand.distance2 == 0.0 || next.pressure(self.limits) <= 1.0 {
+            if !demand.speculative() || next.pressure(limits) <= 1.0 {
                 admitted.insert(scene);
                 totals = next;
                 if let Some(keys) = keys {

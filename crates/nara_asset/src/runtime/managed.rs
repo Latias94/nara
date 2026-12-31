@@ -137,6 +137,14 @@ impl AssetRequests {
     }
 
     pub fn request_product<T: Asset>(&mut self, product: AssetProductRef) -> AssetRequest<T> {
+        self.request_product_with_priority(product, super::IoPriority::Normal)
+    }
+
+    pub fn request_product_with_priority<T: Asset>(
+        &mut self,
+        product: AssetProductRef,
+        priority: super::IoPriority,
+    ) -> AssetRequest<T> {
         self.next += 1;
         let id = AssetRequestId(self.next);
         let state = Arc::new(Mutex::new(State::new(pending(product))));
@@ -164,7 +172,7 @@ impl AssetRequests {
                     };
                     std::mem::replace(&mut *state, State::new(Pending(progress)))
                 };
-                if let Err(source) = work.poll(world, product)
+                if let Err(source) = work.poll(world, product, priority)
                     && let Pending(progress) = work.status
                 {
                     work = State::new(Failed(AssetRequestError {
@@ -193,6 +201,7 @@ impl<T: Asset> State<T> {
         &mut self,
         world: &mut World,
         product: AssetProductRef,
+        priority: super::IoPriority,
     ) -> Result<(), Arc<AssetLoadError>> {
         let server = world.resource::<AssetServer>();
         #[cfg(feature = "cooked-portable")]
@@ -225,12 +234,12 @@ impl<T: Asset> State<T> {
                                 })
                     });
                 self._pin = Some(server.acquire_lease(product));
-                self.handle = Some(
-                    world
-                        .resource_mut::<AssetServer>()
-                        .enqueue_managed(product, true, joining)
-                        .map_err(AssetLoadError::from)?,
-                );
+                let handle = world
+                    .resource_mut::<AssetServer>()
+                    .enqueue_managed::<T>(product, true, joining, priority)
+                    .map_err(AssetLoadError::from)?;
+                super::pending::mark_queued_reload(world, handle.id());
+                self.handle = Some(handle);
                 return Ok(());
             }
         };
@@ -255,7 +264,10 @@ impl<T: Asset> State<T> {
                 let cold = *reference;
                 self.status = pending(cold);
                 #[cfg(feature = "cooked-portable")]
-                if self.prefetches.advance(world, cold)? {
+                if self
+                    .prefetches
+                    .advance_with_priority(world, cold, priority)?
+                {
                     let joining = !world
                         .resource::<AssetServer>()
                         .runtime
@@ -263,7 +275,7 @@ impl<T: Asset> State<T> {
                         .contains_key(&handle.id());
                     world
                         .resource_mut::<AssetServer>()
-                        .enqueue_managed::<T>(product, false, joining)
+                        .enqueue_managed::<T>(product, false, joining, priority)
                         .map_err(AssetLoadError::from)?;
                     self.status = pending(product);
                 }
@@ -305,15 +317,17 @@ pub(super) fn prune(world: &mut World) {
                 .iter()
                 .any(|s| s.product == product && (s.pending)());
             let state = states.state(id).map(|s| s.load_state());
-            if !live && (state.is_none() || matches!(state, Some(LoadState::NotResident { .. }))) {
-                return Some((id, !is_runtime_asset_resident(world, id)));
-            }
-            if server.runtime.requests.contains_key(&id)
+            // managed_only spans both the waiting queue and PendingLoads. Revoking
+            // the Loading state invalidates publication and restart together.
+            let pending = server.runtime.requests.contains_key(&id)
                 || matches!(
                     state,
                     Some(LoadState::Loading | LoadState::NotResident { .. })
-                )
-            {
+                );
+            if !live && (pending || state.is_none()) {
+                return Some((id, !is_runtime_asset_resident(world, id)));
+            }
+            if pending {
                 return None;
             }
             Some((id, false))
@@ -322,7 +336,10 @@ pub(super) fn prune(world: &mut World) {
     for (id, abandon) in finished {
         let mut server = world.resource_mut::<AssetServer>();
         server.runtime.managed_only.remove(&id);
-        server.runtime.requests.remove(&id);
+        if let Some(request) = server.runtime.requests.remove(&id) {
+            server.io.release_reservation(request.order);
+            server.io.cancel();
+        }
         if abandon {
             world.resource_mut::<AssetStates>().abandon_unpublished(id);
         }

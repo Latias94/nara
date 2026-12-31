@@ -724,6 +724,56 @@ pub(in crate::delivery) enum ArchiveKind {
 }
 
 impl Pack {
+    // NPAK falls back to raw bytes when compression expands. Round up the header,
+    // TOC and path rows so the estimate never relies on a compression ratio.
+    pub(in crate::delivery) fn archive_bound<'a>(
+        &self,
+        keys: impl Iterator<Item = &'a AssetProductRef>,
+        boot: Option<&[u8]>,
+    ) -> u64 {
+        let header = 128u64.saturating_add(boot.map_or(0, |b| b.len() as u64));
+        keys.fold(header, |total, key| {
+            let path = self
+                .paths
+                .get(&key.source_id())
+                .filter(|_| key.is_primary());
+            total
+                .saturating_add(self.products[key].bytes.len() as u64)
+                .saturating_add(128)
+                .saturating_add(path.map_or(0, |p| p.as_str().len() as u64))
+        })
+    }
+
+    pub(in crate::delivery) fn pso_bytes(&self) -> u64 {
+        self.pso_files().fold(0, |sum, (_, bytes)| {
+            sum.saturating_add(crate::delivery::archive_io::allocation(bytes.len() as u64))
+        })
+    }
+
+    pub(in crate::delivery) fn standalone_bytes(
+        &self,
+        scene: Option<AssetProductRef>,
+        boot: &[AssetProductRef],
+    ) -> Result<u64, NpakError> {
+        Ok(self
+            .archive_bytes(scene, boot)?
+            .saturating_add(self.pso_bytes()))
+    }
+
+    pub(in crate::delivery) fn archive_bytes(
+        &self,
+        scene: Option<AssetProductRef>,
+        boot: &[AssetProductRef],
+    ) -> Result<u64, NpakError> {
+        let index = (scene.is_some() || !boot.is_empty())
+            .then(|| nara_scene::cooked::boot::encode_boot_index(scene, boot))
+            .transpose()?;
+        Ok(crate::delivery::archive_io::allocation(
+            self.archive_bound(self.products.keys(), index.as_deref()),
+        )
+        .saturating_add(65536))
+    }
+
     pub(in crate::delivery) fn len(&self) -> usize {
         self.products.len()
     }

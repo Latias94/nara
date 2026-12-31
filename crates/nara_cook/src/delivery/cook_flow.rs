@@ -140,10 +140,15 @@ fn cook_capture_archive_inner(
     let roots = cooker.resolve_roots(profile, stop)?;
     let pack = cooker.build_pack(&roots.scenes, &roots.assets, stop)?;
     check_stop(stop)?;
+    let destination = std::env::temp_dir();
+    super::archive_io::preflight(
+        &destination,
+        pack.archive_bytes(Some(AssetProductRef::primary(scene)), &[])?,
+    )?;
     let archive = tempfile::Builder::new()
         .prefix("nara-shot-")
         .suffix(".npak")
-        .tempfile()?;
+        .tempfile_in(destination)?;
     write_archive(
         &pack,
         Some(AssetProductRef::primary(scene)),

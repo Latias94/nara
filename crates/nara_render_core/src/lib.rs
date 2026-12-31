@@ -119,7 +119,8 @@ pub mod prelude {
     #[cfg(feature = "wgpu")]
     pub use nara_render_settings::{
         BloomMode, BloomSettings, ColorGradingLut, ColorGradingSettings, DynamicResolutionConfig,
-        DynamicResolutionController, FxaaSettings, HdrSettings, LutDomain, RenderQualityTier,
+        DynamicResolutionController, FramePacingConfig, FxaaSettings, HdrSettings,
+        HostDynamicResolutionPolicy, LutDomain, RenderQualityTier, ResolutionTimingSource,
         ScreenFadeSettings, SharpenSettings, ToneMapping, VignetteSettings,
     };
 }

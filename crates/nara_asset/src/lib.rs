@@ -134,10 +134,10 @@ pub use runtime::AssetPrefetches;
 pub use runtime::{
     AssetAppExt, AssetLoadContext, AssetLoadError, AssetLoadSet, AssetLoader, AssetLoaderRegistry,
     AssetRequest, AssetRequestError, AssetRequestId, AssetRequestProgress, AssetRequestStatus,
-    AssetRequests, PreparedAsset, evict_runtime_asset, is_runtime_asset_resident,
-    load_asset_product_sync, load_asset_sync, load_dependency_sync, load_product_dependency_sync,
-    prepare_asset, prepare_asset_product, reload_asset_product_sync, runtime_asset_slot_revision,
-    runtime_assets_ready, set_runtime_asset_source,
+    AssetRequests, IoLimits, IoPriority, IoSchedulerStats, PreparedAsset, evict_runtime_asset,
+    is_runtime_asset_resident, load_asset_product_sync, load_asset_sync, load_dependency_sync,
+    load_product_dependency_sync, prepare_asset, prepare_asset_product, reload_asset_product_sync,
+    runtime_asset_slot_revision, runtime_assets_ready, set_runtime_asset_source,
 };
 #[cfg(all(feature = "authoring", feature = "hot-reload", any(unix, windows)))]
 pub use runtime::{

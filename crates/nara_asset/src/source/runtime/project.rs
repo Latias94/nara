@@ -326,6 +326,19 @@ impl RuntimeAssetBackend for ProjectBackend {
         RuntimeAssetMode::Source
     }
 
+    fn import_kind(&self, reference: AssetProductRef) -> Option<Option<NpakEntryKind>> {
+        let database = self.0.database();
+        let id = reference.source_id();
+        let record = database.record_for_stable_id(id)?;
+        self.0.handles(record).then(|| {
+            if reference.is_primary() {
+                self.0.declared_primary_kind(id)
+            } else {
+                None
+            }
+        })
+    }
+
     fn has_product_kind_index(&self) -> bool {
         true
     }

@@ -1321,3 +1321,82 @@ fn typed_put_import_and_migration_obey_the_final_backend_budget() {
     let dir = tempfile::tempdir().unwrap();
     check(Store::in_dir(dir.path()));
 }
+
+#[test]
+fn full_record_quota_and_staging_faults_preserve_generation() {
+    use file::WriteFault::*;
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::in_dir(temp.path());
+    let key = SaveSlotKey::new("slot").unwrap();
+    let value = Progress { checkpoint: 2 };
+    let first = store.save("slot", &Progress { checkpoint: 1 }).unwrap();
+    let path = slot_path(&store, "slot", ".slot.nsav");
+    let before = fs::read(&path).unwrap();
+    let attempt = |fault| {
+        let mut backend = store.backend().clone();
+        backend.fault = Some(fault);
+        Store::with_backend(backend).commit(&key, Some(first.revision), SaveOperationId(42), &value)
+    };
+    let Err(SaveError::QuotaExceeded {
+        required_bytes: Some(required),
+        available_bytes: Some(0),
+    }) = attempt(Space(Some(0)))
+    else {
+        panic!("missing full-record estimate")
+    };
+    assert!(required > before.len() as u64 + Store::encode_snapshot(&value).unwrap().len() as u64);
+    for fault in [Space(Some(required - 1)), Create, Partial, Sync, Publish] {
+        assert!(matches!(
+            attempt(fault),
+            Err(SaveError::QuotaExceeded { .. })
+        ));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 2);
+    }
+    attempt(Space(Some(required))).unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().len(), required);
+    let mut backend = store.backend().clone();
+    backend.fault = Some(Space(None));
+    Store::with_backend(backend)
+        .overwrite("slot", &value)
+        .unwrap();
+}
+
+#[test]
+fn quota_after_publish_recovers_the_original_receipt() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut backend = FileSaveBackend::in_dir(temp.path());
+    backend.fault = Some(file::WriteFault::Directory);
+    let store = Store::with_backend(backend);
+    let key = SaveSlotKey::new("slot").unwrap();
+    let id = SaveOperationId(77);
+    let result = store.commit(&key, None, id, &Progress { checkpoint: 1 });
+    assert!(matches!(result, Err(SaveError::Indeterminate { operation_id }) if operation_id == id));
+    let receipt = block_on(store.inspect_operation_async(&key, id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.operation_id, id);
+    assert_eq!(receipt.revision.revision, 1);
+}
+
+#[test]
+fn managed_file_quota_event_carries_the_exact_shortfall() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut backend = FileSaveBackend::in_dir(temp.path());
+    backend.fault = Some(file::WriteFault::Space(Some(1)));
+    let config = manager::SaveManagerConfig::for_app("game", "slot").unwrap();
+    let mut slot =
+        manager::DesktopSaveSlot::with_store_blocking(config, Store::with_backend(backend));
+    let Err(SaveError::QuotaExceeded {
+        required_bytes: Some(required),
+        ..
+    }) = slot.checkpoint_blocking(Progress { checkpoint: 1 })
+    else {
+        panic!("missing quota error")
+    };
+    assert!(slot.drain_events().any(
+        |event| matches!(event,SaveLifecycleEvent::Failed(_,SaveFailure{
+        quota_exceeded:true,required_bytes:Some(bytes),available_bytes:Some(1),..
+    }) if bytes==required)
+    ));
+}
