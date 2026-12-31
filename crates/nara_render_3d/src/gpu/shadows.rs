@@ -207,7 +207,7 @@ impl Cascades {
     ) -> Option<Self> {
         Self::new_with_cache(
             scene,
-            camera,
+            (camera, scene.world_origin),
             projection,
             visibility,
             resolution,
@@ -218,7 +218,7 @@ impl Cascades {
 
     pub(super) fn new_with_cache(
         scene: &Scene,
-        camera: ViewGeometry,
+        (camera, basis): (ViewGeometry, nara_scene::WorldOriginOffset3d),
         projection: &CascadeProjection,
         visibility: &ViewVisibility,
         resolution: u32,
@@ -244,8 +244,8 @@ impl Cascades {
         let light_from_world = look_to_mat4(Vec3::ZERO, light_direction, up);
         let light_transform = Affine3A::from_mat4(light_from_world);
         let origin = camera.relative_origin(None);
-        let absolute_origin = scene.world_origin.local_to_world_f64(origin);
-        let world_origin_offset = scene.world_origin.accumulated_offset.map(f64::to_bits);
+        let absolute_origin = basis.local_to_world_f64(origin);
+        let world_origin_offset = basis.accumulated_offset.map(f64::to_bits);
         let CascadeProjection {
             rays,
             origin: projection_origin,
@@ -911,7 +911,10 @@ impl Cache {
         let static_casters = (
             scene.instances.static_caster_revision,
             visibility.clone(),
-            scene.world_origin.accumulated_offset.map(f64::to_bits),
+            scene
+                .camera_origin(record.view.id)
+                .accumulated_offset
+                .map(f64::to_bits),
         );
         let stable_features: [Vec<StableFeatureKey>; CASCADE_COUNT] =
             std::array::from_fn(|i| features[i].iter().map(stable_feature_key).collect());

@@ -806,7 +806,7 @@ fn simultaneous_lod_draws_keep_descriptor_shader_and_parameter_identity() {
             shader.uniform_data().unwrap().as_ref(),
             bytemuck::bytes_of(tint)
         );
-        if let Some(old) = ids.insert(draw.material_id, handle) {
+        if let Some(old) = ids.insert(draw.material_id.clone(), handle) {
             assert_eq!(old, handle);
         }
     }

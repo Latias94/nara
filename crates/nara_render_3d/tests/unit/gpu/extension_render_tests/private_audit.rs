@@ -10,6 +10,7 @@ fn raster_preflight_rejects_a_limited_device_before_creating_layouts() {
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
         None,
         GpuDeviceRequirements {
+            contract: nara_render_settings::GpuShaderContract::Restricted,
             required_limits: wgpu::Limits {
                 max_storage_buffers_per_shader_stage: 4,
                 ..Default::default()
@@ -18,6 +19,10 @@ fn raster_preflight_rejects_a_limited_device_before_creating_layouts() {
         },
     )
     .unwrap();
+    assert_eq!(
+        gpu.device().limits().max_storage_buffers_per_shader_stage,
+        4
+    );
     let mut pass = Gpu3dPass::default();
     assert!(
         matches!(pass.device_data(&gpu), Err(WgpuRenderError::Capacity(message)) if message.contains("storage buffers"))

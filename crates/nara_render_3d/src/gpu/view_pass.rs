@@ -26,7 +26,7 @@ use crate::{Render3dShared, RenderFeature3dStage};
 use super::{
     Gpu3dPass, GpuDriven, GpuDrivenConfig, InstanceBuffer, MaterialRequests, MeshPool, ViewDraws,
     batch::CullAdmission,
-    frame_images, motion, presentation,
+    frame_images, presentation,
     scene::{Background, CapturedScene},
     schedule,
 };
@@ -48,11 +48,15 @@ impl<T> PlanState<T> {
     }
 
     pub(super) fn borrow_mut(&self) -> MutexGuard<'_, T> {
-        self.0.lock().expect("view planning failed")
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub(super) fn get_mut(&mut self) -> &mut T {
-        self.0.get_mut().expect("view planning failed")
+        self.0
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -193,6 +197,13 @@ impl FrameTargets {
         reused
     }
 
+    pub(super) fn scenes(&self) -> impl Iterator<Item = &CapturedScene> {
+        self.targets
+            .values()
+            .filter(|capture| capture.views.is_some())
+            .map(|capture| &capture.scene)
+    }
+
     fn select(&mut self, target: RenderFrameTarget) {
         let key = target.logical_id();
         self.active = self
@@ -258,8 +269,14 @@ impl Gpu3dPass {
         self.view_jitters.lock().finish(frame, publish);
         self.motion.history.finish(frame, publish);
         self.csm.finish(frame, publish);
-        for view in frame.views() {
-            self.csm.take_recycled(view.id);
+        if let Some(capture) = self
+            .target_captures
+            .targets
+            .get(&frame.target().logical_id())
+        {
+            for view in capture.views.as_deref().unwrap_or_default() {
+                self.csm.take_recycled(view.id);
+            }
         }
         for feature in self.submission_features_mut() {
             feature.finish_target(frame, submitted);
@@ -278,8 +295,7 @@ impl Gpu3dPass {
         }
         self.finish_target(frame, true, true);
         if let Some(gpu) = &mut self.gpu {
-            gpu.ibl.finish_target(frame, true);
-            gpu.images.finish_target(frame, true);
+            gpu.finish_target(frame, true, &mut self.scene.instances);
         }
         let pool = self.driven.pool.stats();
         let capture = self
@@ -287,10 +303,9 @@ impl Gpu3dPass {
             .targets
             .get(&frame.target().logical_id())
             .filter(|c| c.matches(frame.target()));
-        self.driven.publish(frame, pool, |id| {
-            let Some(capture) = capture else {
-                return Default::default();
-            };
+        let Some(capture) = capture else { return };
+        let views = capture.views.as_deref().unwrap_or_default();
+        self.driven.publish(frame, views, pool, |id| {
             let mut stats = capture
                 .plans
                 .borrow()
@@ -726,6 +741,9 @@ impl RenderViewPass for Gpu3dPass {
                 self.scene.instances.take_history()
             } else {
                 self.driven.clear_views();
+                self.motion = Default::default();
+                self.csm = Default::default();
+                self.gi = Default::default();
                 Default::default()
             };
             self.driven.pool = MeshPool::default();
@@ -771,6 +789,7 @@ impl RenderViewPass for Gpu3dPass {
         self.frame = self.frame.saturating_add(1);
         let inspected = std::mem::take(&mut self.extraction_started);
         if !inspected {
+            self.lightmap_views.get_mut().clear();
             self.view_skips.get_mut().clear();
             self.reset_update_metrics();
             self.target_captures.clear();
@@ -856,6 +875,10 @@ impl RenderViewPass for Gpu3dPass {
     }
 
     fn on_removed(&mut self) {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(rt) = &mut self.automatic_rt {
+            *rt = Default::default();
+        }
         self.view_skips.get_mut().clear();
         self.gi = Default::default();
         *self.view_jitters.lock() = Default::default();
@@ -864,6 +887,8 @@ impl RenderViewPass for Gpu3dPass {
     }
 
     fn abort_frame(&mut self) {
+        self.lightmap_views.get_mut().clear();
+        self.motion.history.recording = None;
         self.gi.pending.clear();
         self.view_jitters.lock().abort();
         self.motion.history.abort();
@@ -882,28 +907,21 @@ impl RenderViewPass for Gpu3dPass {
         }
         self.driven.abort_frame();
         if let Some(gpu) = &mut self.gpu {
-            gpu.geometry.discard_recording();
-            gpu.ibl.abort_frame();
-            gpu.images.abort_frame();
-
-            gpu.commands.clear();
-            gpu.shadow_commands.clear();
+            gpu.abort_frame(&mut self.scene.instances);
         }
     }
 
     fn finish_unpresented_target(&mut self, frame: &RenderFramePacket, submitted: bool) {
-        self.target_captures.discard(frame.target());
         self.driven.discard(frame);
         self.finish_target(frame, false, submitted);
+        self.target_captures.discard(frame.target());
         if submitted {
             self.csm.retire_target(frame.temporal_target(), None);
         }
-        if let Some(gpu) = &mut self.gpu {
-            gpu.images.finish_target(frame, submitted);
-            gpu.ibl.finish_target(frame, submitted);
-            if !submitted {
-                gpu.geometry.discard_recording();
-            }
+        if let Some(gpu) = &mut self.gpu
+            && gpu.finish_target(frame, submitted, &mut self.scene.instances)
+        {
+            self.motion.history.recording = None;
         }
     }
 
@@ -1056,27 +1074,16 @@ impl RenderViewPass for Gpu3dPass {
         self.view_skips.get_mut().clear();
         self.gi = Default::default();
         *self.view_jitters.lock() = Default::default();
-        self.motion = motion::MotionFrame::default();
-        self.csm = Default::default();
+        self.lightmap_views.get_mut().clear();
         self.wind_noise = None;
         self.mesh_presentation = presentation::MeshPresentation::default();
         self.target_captures = FrameTargets::default();
-        if let Some(warm) = &mut self.startup_prewarm {
-            warm.invalidate_epoch();
-        }
-        self.scene.instances.last_good.clear();
-        self.gpu = None;
-        self.pipeline_cache = None;
-
+        self.reset_device_state();
         self.driven = GpuDriven::default();
         #[cfg(not(target_family = "wasm"))]
         if let Some(rt) = &mut self.automatic_rt {
             *rt = Default::default();
         }
-        if let Some(effects) = &mut self.effects {
-            effects.clear_caches();
-        }
-        self.clear_feature_caches();
     }
 }
 

@@ -403,7 +403,7 @@ fn prepare_extracts_ecs_state_for_both_feature_stages() {
     assert_eq!(after_transparent.load(Ordering::SeqCst), 42);
 }
 
-fn feature_frame(world: &mut World) -> RenderFramePacket {
+pub(super) fn feature_frame(world: &mut World) -> RenderFramePacket {
     use nara_core::{Color, Mat4};
     use nara_render_core::{
         ExtractedView, ExtractedViews, RenderFrameSourceGeneration, RenderImage2d,
@@ -596,6 +596,7 @@ fn check_effect_lighting(flip: bool, with_caster: bool) {
     };
 
     struct Effects {
+        clears: Arc<AtomicUsize>,
         lit: RenderTarget,
         flip: bool,
         extracts: Arc<AtomicUsize>,
@@ -622,7 +623,9 @@ fn check_effect_lighting(flip: bool, with_caster: bool) {
         }
         fn begin_frame(&mut self, _: u64, _: &[&RenderFramePacket]) {}
         fn abort_frame(&mut self) {}
-        fn clear_caches(&mut self) {}
+        fn clear_caches(&mut self) {
+            self.clears.fetch_add(1, Relaxed);
+        }
         fn extract(
             &mut self,
             _: &World,
@@ -696,8 +699,10 @@ fn check_effect_lighting(flip: bool, with_caster: bool) {
     for frames in [[&a, &b], [&b, &a]] {
         let extracts = Arc::new(AtomicUsize::new(0));
         let selected = Arc::new(AtomicUsize::new(0));
+        let clears = Arc::new(AtomicUsize::new(0));
         let mut pass = Gpu3dPass {
             effects: Some(Box::new(Effects {
+                clears: clears.clone(),
                 lit: b.target().logical_id(),
                 flip,
                 extracts: extracts.clone(),
@@ -828,6 +833,10 @@ fn check_effect_lighting(flip: bool, with_caster: bool) {
                 lit
             );
         }
+        pass.reset_device_state();
+        assert_eq!(clears.load(Relaxed), 1);
+        pass.clear_caches();
+        assert_eq!(clears.load(Relaxed), 2);
     }
 }
 
@@ -845,4 +854,36 @@ fn replay_source_changes_invalidate_the_pso_owner_fingerprint() {
             fingerprint
         );
     }
+}
+
+#[test]
+fn world_switch_forgets_submitted_motion_even_when_camera_ids_repeat() {
+    let mut pass = Gpu3dPass::default();
+    let mut world = World::new();
+    let frame = feature_frame(&mut world);
+    pass.begin_frame_extraction(&world, &[&frame], true);
+    pass.begin_frame(&world, &[&frame]);
+    pass.extract(&world, &frame, &|_, _| false);
+    pass.motion.history.submitted_frame = Some(11);
+    let mut next = World::new();
+    let other = feature_frame(&mut next);
+    assert_eq!(
+        frame.views()[0].camera_entity,
+        other.views()[0].camera_entity
+    );
+    pass.begin_frame_extraction(&next, &[&other], true);
+    assert_eq!(pass.motion.history.submitted_frame, None);
+}
+
+#[test]
+fn poisoned_planning_state_can_be_cleared_and_reused() {
+    let mut plan = view_pass::PlanState::from(vec![1]);
+    let failure = std::panic::catch_unwind(|| {
+        let _guard = plan.borrow_mut();
+        panic!("failed declaration");
+    });
+    assert!(failure.is_err());
+    plan.get_mut().clear();
+    plan.borrow_mut().push(2);
+    assert_eq!(&*plan.borrow(), &[2]);
 }

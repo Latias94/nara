@@ -91,6 +91,21 @@ fn reconstruction_uses_the_captured_projection_and_offset_viewport() {
             prev_origin,
         )
         .unwrap();
+        let far = Vec3::new(524288., -262144., 131072.);
+        let moved = ExtractedView {
+            mapping: projection
+                .view_mapping(Mat4::from_rotation_translation(rotation, far), viewport)
+                .unwrap()
+                .into(),
+            ..view
+        };
+        let distant =
+            GtaoView::for_reconstruction(&moved, settings.radius, settings.intensity, jitter, far)
+                .unwrap();
+        assert!(
+            Mat4::from_cols_array_2d(&distant.clip_to_relative)
+                .abs_diff_eq(Mat4::from_cols_array_2d(&uniform.clip_to_relative), 1e-5)
+        );
         assert_eq!(uniform.viewport, [36, 21, 156, 104]);
         assert_eq!(uniform.orthographic_view_intensity[3], settings.intensity);
         assert_eq!(uniform.radius, settings.radius);

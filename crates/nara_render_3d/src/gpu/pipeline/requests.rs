@@ -9,7 +9,7 @@ use crate::{
 
 use super::{DrawLayer, DrawPass, MeshPsoDemand, PassPipeline};
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 struct RequestInput {
     id: MaterialId,
     index: usize,
@@ -284,7 +284,7 @@ impl MaterialRequests {
         if let Some(warm) = &mut self.concrete {
             shape.visit(draw.route.scene_color, |kind| {
                 warm.capture(
-                    draw.material_id,
+                    &draw.material_id,
                     material,
                     scene.bindless.contains(draw.material),
                     kind,
@@ -302,7 +302,7 @@ impl MaterialRequests {
             }
             let live = &scene.instances.live_materials;
             self.inputs.push(RequestInput {
-                id: draw.material_id,
+                id: draw.material_id.clone(),
                 index,
                 generation: custom.material_gen(),
                 reload_failed: live.reload_failed(custom),
@@ -340,7 +340,7 @@ impl MaterialRequests {
             self.spare.push((old.recorded, old.candidate));
         }
         for input in &self.inputs {
-            let request = self.by_material.entry(input.id).or_insert_with(|| {
+            let request = self.by_material.entry(input.id.clone()).or_insert_with(|| {
                 let (recorded, candidate) = self.spare.pop().unwrap_or_default();
                 let draw = &scene.instances.draws[input.index];
                 let material = scene.instances.materials.get(draw.material);

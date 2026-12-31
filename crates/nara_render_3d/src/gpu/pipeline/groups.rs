@@ -38,7 +38,7 @@ use crate::gpu::{
     motion::MotionMaterial,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(in crate::gpu) enum FrameMaterial {
     Stock,
     Fallback(MaterialLayoutTier),
@@ -47,10 +47,10 @@ pub(in crate::gpu) enum FrameMaterial {
 }
 
 impl FrameMaterial {
-    pub(in crate::gpu) fn requested(entity: MaterialId, material: &ShaderMaterial3d) -> Self {
+    pub(in crate::gpu) fn requested(entity: &MaterialId, material: &ShaderMaterial3d) -> Self {
         // Parameter bindings include the entity's current and previous motion values.
         if material.resource_layout().uniform_size().is_some() {
-            Self::Parameters(entity)
+            Self::Parameters(entity.clone())
         } else {
             Self::Custom(material.material_gen())
         }
@@ -259,10 +259,10 @@ impl Pipelines {
         world: &World,
         options: &mut HashMap<MaterialId, ShaderMaterial3d>,
     ) {
-        self.promotions.retain(|&(entity, variant), state| {
+        self.promotions.retain(|(entity, variant), state| {
             variant.retained(
                 world,
-                entity,
+                *entity,
                 state
                     .promotion
                     .active
@@ -270,8 +270,11 @@ impl Pipelines {
                     .map(|active| &active.material),
             )
         });
-        options.extend(self.promotions.iter().filter_map(|(&entity, state)| {
-            Some((entity, state.promotion.active.as_ref()?.material.clone()))
+        options.extend(self.promotions.iter().filter_map(|(entity, state)| {
+            Some((
+                entity.clone(),
+                state.promotion.active.as_ref()?.material.clone(),
+            ))
         }));
     }
 
@@ -388,8 +391,8 @@ impl Pipelines {
         selected_materials.clear();
         let mut fallback = HashSet::new();
         let mut resources = ResourceResults::new();
-        for (&entity, request) in &requests.by_material {
-            let mut state = self.promotions.remove(&entity).unwrap_or_default();
+        for (entity, request) in &requests.by_material {
+            let mut state = self.promotions.remove(entity).unwrap_or_default();
             state.uses_tier2 = request.uses_tier2;
             let mut prepared = |material: &ShaderMaterial3d| {
                 let key = Arc::new(PreparedResourceKey::new(material));
@@ -451,7 +454,7 @@ impl Pipelines {
                         selected
                             .resources
                             .keep_alive(context, images, &selected.material, frame);
-                        selected_materials.insert(entity, selected);
+                        selected_materials.insert(entity.clone(), selected);
                     }
                     Poll::Ready(Err(error)) => {
                         state.promotion.rejection.get_or_insert(error);
@@ -459,7 +462,7 @@ impl Pipelines {
                     Poll::Pending => {}
                 }
             }
-            if !selected_materials.contains_key(&entity) {
+            if !selected_materials.contains_key(entity) {
                 if let Some(active) = &state.promotion.active {
                     active
                         .resources
@@ -477,14 +480,14 @@ impl Pipelines {
                     fallback.insert(key);
                 }
             }
-            self.promotions.insert(entity, state);
+            self.promotions.insert(entity.clone(), state);
         }
         self.material_selection = Some(Arc::clone(selection));
         fallback
     }
 
-    fn selected_material(&self, entity: MaterialId) -> Option<&ValidatedMaterial> {
-        self.material_selection.as_ref()?.0.get(&entity)
+    fn selected_material(&self, entity: &MaterialId) -> Option<&ValidatedMaterial> {
+        self.material_selection.as_ref()?.0.get(entity)
     }
 
     fn candidate(
@@ -579,7 +582,7 @@ impl Pipelines {
     ) -> impl Iterator<Item = (Entity, &WgpuRenderError)> + '_ {
         self.promotions
             .iter()
-            .filter_map(|(&entity, state)| Some((entity.0, state.promotion.rejection.as_ref()?)))
+            .filter_map(|(entity, state)| Some((entity.0, state.promotion.rejection.as_ref()?)))
     }
 
     pub(in crate::gpu) fn rejection(&self, entity: Entity) -> Option<&WgpuRenderError> {
@@ -589,16 +592,16 @@ impl Pipelines {
 
     pub(in crate::gpu) fn selected_resources(
         &self,
-        entity: MaterialId,
+        entity: &MaterialId,
     ) -> Option<&PreparedResources> {
         Some(&self.selected_material(entity)?.resources)
     }
 
-    pub(in crate::gpu) fn selected_parameters(&self, entity: MaterialId) -> Option<&Arc<[u8]>> {
+    pub(in crate::gpu) fn selected_parameters(&self, entity: &MaterialId) -> Option<&Arc<[u8]>> {
         self.selected_material(entity)?.material.uniform_data()
     }
 
-    pub(in crate::gpu) fn motion_material(&self, entity: MaterialId) -> Option<MotionMaterial> {
+    pub(in crate::gpu) fn motion_material(&self, entity: &MaterialId) -> Option<MotionMaterial> {
         let selected = self.selected_material(entity)?;
         selected
             .material
@@ -618,7 +621,7 @@ impl Pipelines {
 
     pub(in crate::gpu) fn frame_material(
         &self,
-        entity: MaterialId,
+        entity: &MaterialId,
         requested: &ShaderMaterial3d,
     ) -> FrameMaterial {
         self.selected_material(entity).map_or(
@@ -627,11 +630,11 @@ impl Pipelines {
         )
     }
 
-    fn fallback_tier(&self, entity: MaterialId, tier: MaterialLayoutTier) -> MaterialLayoutTier {
+    fn fallback_tier(&self, entity: &MaterialId, tier: MaterialLayoutTier) -> MaterialLayoutTier {
         if tier == MaterialLayoutTier::FullPbr
             && self
                 .promotions
-                .get(&entity)
+                .get(entity)
                 .is_some_and(|state| !state.uses_tier2)
         {
             MaterialLayoutTier::LeanPbr
@@ -643,14 +646,14 @@ impl Pipelines {
     pub(in crate::gpu) fn draw(
         &mut self,
         kind: PassPipeline,
-        entity: MaterialId,
+        entity: &MaterialId,
         (requested_tier, custom, bindless): (MaterialLayoutTier, bool, bool),
         frame: u64,
     ) -> GpuResult<DrawPipeline> {
         let mut tier = requested_tier;
         let uses_tier2 = if custom {
             self.promotions
-                .get(&entity)
+                .get(entity)
                 .is_some_and(|state| state.uses_tier2)
         } else {
             tier == MaterialLayoutTier::FullPbr
@@ -677,11 +680,11 @@ impl Pipelines {
             && self.selected_material(entity).is_none()
             && self
                 .promotions
-                .get(&entity)
+                .get(entity)
                 .is_none_or(|s| s.promotion.rejection.is_none())
             && !self
                 .promotions
-                .get(&entity)
+                .get(entity)
                 .is_some_and(|s| s.waiting_resources)
         {
             self.stats.unexpected_fallback_draws += 1;

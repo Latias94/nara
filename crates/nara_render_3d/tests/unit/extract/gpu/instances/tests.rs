@@ -1985,14 +1985,14 @@ fn descriptor_product_switch_keeps_last_good_until_valid() {
             .unwrap()
     };
     refresh(&mut table, &world);
-    let id = table.draws[0].material_id;
-    table.last_good.insert(id, selected(&table));
+    let id = table.draws[0].material_id.clone();
+    table.last_good.insert(id.clone(), selected(&table));
     world
         .resource_mut::<Assets<Material3dAsset>>()
         .insert(handle, material(b, "missing"));
     refresh(&mut table, &world);
     assert!(id.1.retained(&world, entity, table.last_good.get(&id)));
-    assert!(matches!(table.blocked_shader(id), Some(None)));
+    assert!(matches!(table.blocked_shader(&id), Some(None)));
     assert_eq!(selected(&table).shader_asset(), Some(first));
     world
         .resource_mut::<Assets<Shader3dAsset>>()
@@ -2004,6 +2004,19 @@ fn descriptor_product_switch_keeps_last_good_until_valid() {
         .resource_mut::<Assets<Material3dAsset>>()
         .insert(handle, material(b, "tint"));
     refresh(&mut table, &world);
-    assert!(table.blocked_shader(id).is_none());
+    assert!(table.blocked_shader(&id).is_none());
     assert_eq!(selected(&table).shader_asset(), Some(next));
+}
+
+#[test]
+fn inline_keys_pin_the_address_without_retaining_the_asset() {
+    let asset = Arc::new(Material3dAsset::new(Material3dDescriptor::default()).unwrap());
+    let key = MaterialVariantKey::for_slot(&nara_asset::AssetSlot::Inline(asset.clone()));
+    assert_eq!(Arc::strong_count(&asset), 1);
+    assert_eq!(Arc::weak_count(&asset), 1);
+    drop(asset);
+    let MaterialVariantKey::Inline(old) = key else {
+        panic!()
+    };
+    assert!(old.0.upgrade().is_none());
 }

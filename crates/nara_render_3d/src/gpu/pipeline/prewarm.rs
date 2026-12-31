@@ -163,6 +163,8 @@ pub(in crate::gpu) struct WarmPlan<'a> {
 /// Concrete requests from one compiled target, including graph-only passes absent from NPSO v1.
 #[derive(Default)]
 pub(in crate::gpu) struct Concrete {
+    // Keep the physical passes after enqueue_for drains the startup inventory.
+    bindful: HashSet<PipelineKey>,
     keys: HashSet<PipelineKey>,
     draws: HashMap<crate::gpu::instances::MaterialId, DrawRequirements>,
     pub(in crate::gpu) shaders: HashMap<[u8; 32], crate::ShaderMaterial3d>,
@@ -177,9 +179,13 @@ struct DrawRequirements {
 }
 
 impl Concrete {
+    pub(in crate::gpu) fn bindful_fallbacks(&self) -> impl Iterator<Item = PipelineKey> + '_ {
+        self.bindful.iter().cloned()
+    }
+
     pub(super) fn capture(
         &mut self,
-        entity: crate::gpu::instances::MaterialId,
+        entity: &crate::gpu::instances::MaterialId,
         material: &crate::gpu::instances::Material,
         bindless: bool,
         pass: PassPipeline,
@@ -193,11 +199,16 @@ impl Concrete {
         stock.bindless = bindless;
         stock.transmission = transmission && matches!(pass, PassPipeline::Mesh(..));
         let stock = stock.physical(pass);
+        if stock.1.bindless {
+            let mut fallback = stock.clone();
+            fallback.1.bindless = false;
+            self.bindful.insert(fallback);
+        }
         if let Some(custom) = &material.custom {
             self.shaders
                 .entry(custom.digest())
                 .or_insert_with(|| custom.clone());
-            let draw = self.draws.entry(entity).or_default();
+            let draw = self.draws.entry(entity.clone()).or_default();
             draw.recorded.insert(pass);
             draw.scene_color = custom.options().uses_scene_color;
         }
@@ -209,7 +220,7 @@ impl Concrete {
             self.keys.insert(stock);
             return;
         };
-        let draw = self.draws.entry(entity).or_default();
+        let draw = self.draws.entry(entity.clone()).or_default();
         draw.stock.insert(stock);
         let key = MaterialPipelineKey::custom(custom.shader());
         let pass = pass.for_tier(key.tier);
@@ -259,6 +270,9 @@ impl Concrete {
             }
             self.keys.extend(draw.required);
         }
+        // A browser cannot compile newly demoted variants synchronously during recording.
+        #[cfg(target_family = "wasm")]
+        self.keys.extend(self.bindful.iter().cloned());
         for key in self.keys.drain() {
             if capacity.insert(key.clone()) {
                 queue.begin().push_back((key.1, key.0).into());

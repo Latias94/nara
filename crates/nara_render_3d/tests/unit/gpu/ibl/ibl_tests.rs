@@ -230,7 +230,7 @@ fn ibl_retries_an_aborted_bake_and_reuses_linear_ldr_irradiance() {
                     .cache
                     .bake(context, source, scratch, &HashSet::from([source.key()]));
             }
-            let maps = self.cache.bindings(context, Some(source))?;
+            let maps = self.cache.bindings(context, Some(source), true)?;
             if std::mem::take(&mut self.first_frame) {
                 return Err(WgpuRenderError::InvalidTarget(REJECT));
             }
@@ -355,4 +355,23 @@ fn ibl_retries_an_aborted_bake_and_reuses_linear_ldr_irradiance() {
     let (_, warm) = renderer.render_to_image(&world, &input).unwrap();
     assert_eq!(warm.work, WgpuNativeWorkStats::default());
     renderer.check_errors().unwrap();
+}
+
+#[test]
+fn sibling_sky_pin_protects_both_irradiance_and_specular_slot_until_batch_end() {
+    let world = nara_ecs::World::new();
+    let sky =
+        AtmosphericEnvironment::new(world.id(), Entity::PLACEHOLDER, &AtmosphericSky3d::sunset());
+    let mut cache = IblCache::default();
+    let prior = [42; 32];
+    Arc::make_mut(&mut cache.published)
+        .sky_history
+        .insert(sky.camera, prior);
+    cache.begin_frame();
+    let target = HashSet::from([IblSource::Atmospheric(&sky).key()]);
+    assert!(cache.reusable_sky(&sky, &target).is_some());
+    cache.batch_keys.insert(CacheKey::Atmospheric(prior));
+    assert!(cache.reusable_sky(&sky, &target).is_none());
+    cache.abort_frame();
+    assert!(cache.reusable_sky(&sky, &target).is_some());
 }

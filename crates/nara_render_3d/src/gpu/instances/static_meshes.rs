@@ -471,7 +471,7 @@ impl InstanceTable {
             world,
             row,
             Some(base),
-            draw.material_id,
+            &draw.material_id,
             &mut self.live_materials,
             &self.last_good,
         );

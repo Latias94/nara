@@ -367,7 +367,21 @@ fn shadow_maps_and_specialization_follow_each_camera() {
     let scene = fixture.capture(&world, &packet, false);
     let mut draws = ViewDraws::default();
     draws.prepare(&scene, &packet, None, 0.0);
+    // A private camera keeps its own resolution. A common export respects both ceilings.
     draws.plan_shadows(&scene, views, [&[]; 4], 1024, |_| true);
+    for (view, side) in views.iter().zip([Some(512), None, Some(512)]) {
+        assert_eq!(
+            draws
+                .view(view.id)
+                .unwrap()
+                .shadows
+                .cascades
+                .as_ref()
+                .map(|c| c.resolution),
+            side
+        );
+    }
+    draws.plan_shadows(&scene, views, [&[]; 4], 1024, |view| view.id == views[0].id);
     for (view, (side, local)) in
         views
             .iter()
@@ -753,7 +767,7 @@ fn parameterized_batch_admission_and_requests_scale_with_hosts() {
             draws.select_materials(&scene, None, |entity, _| {
                 assert_eq!(host, entity.0);
                 selections.set(selections.get() + 1);
-                FrameMaterial::Parameters(entity)
+                FrameMaterial::Parameters(entity.clone())
             });
             assert_eq!(selections.get(), 1);
             assert_eq!(draws.rebatch_views, 0);
@@ -1503,7 +1517,12 @@ fn prewarm_concrete_replays_motion_probe_oit_and_direct_exclusion_keys() {
     world.spawn(multi_quads(&[nara_core::Affine3A::IDENTITY; 2]));
     let mut fixture = BatchFixture::default();
     fixture.state.instances.begin_extraction();
-    let scene = fixture.capture(&world, &frame, false);
+    fixture.capture(&world, &frame, false);
+    fixture
+        .target
+        .bindless
+        .plan(&fixture.state.instances.materials, Some((4096, 16)));
+    let scene = fixture.state.view(&fixture.target);
     let mut draws = ViewDraws::default();
     draws.prepare(&scene, &frame, None, 0.);
     let view = draws.view(frame.views()[0].id).unwrap();
@@ -1535,10 +1554,20 @@ fn prewarm_concrete_replays_motion_probe_oit_and_direct_exclusion_keys() {
         requests.add(&scene, index, pass, (false, false, false), true);
     }
     let mut queue = nara_render_core::gpu::PsoPrewarmQueue::default();
-    requests
-        .concrete
-        .unwrap()
-        .enqueue(&mut WarmCapacity::default(), &mut queue);
+    let mut concrete = requests.concrete.unwrap();
+    concrete.enqueue(&mut WarmCapacity::default(), &mut queue);
+    let fallbacks = concrete.bindful_fallbacks().collect::<Vec<_>>();
+    assert!(
+        fallbacks
+            .iter()
+            .any(|fallback| matches!(fallback.0, PassPipeline::Mesh(_, _, MsaaSamples::X4, ..)))
+    );
+    assert!(fallbacks.iter().all(|fallback| {
+        queue
+            .begin()
+            .iter()
+            .any(|(key, kind)| *kind == fallback.0 && *key != fallback.1)
+    }));
     let passes: Vec<_> = queue.begin().drain(..).map(|(_, kind)| kind).collect();
     for output in [SurfaceReplay::Normals, SurfaceReplay::Reflectance] {
         assert!(passes.iter().any(|pass| matches!(pass, PassPipeline::SurfaceReplay(_, MsaaSamples::X4, mode, true) if *mode == output)));

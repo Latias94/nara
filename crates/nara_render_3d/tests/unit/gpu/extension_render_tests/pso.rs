@@ -1411,7 +1411,7 @@ fn live_material_math_reload_reuses_the_prepared_uniform_without_gpu_buffer_work
             .pipelines;
         let resources = std::ptr::from_ref(
             pipelines
-                .selected_resources((entity, crate::gpu::instances::MaterialVariantKey::Ecs))
+                .selected_resources(&(entity, crate::gpu::instances::MaterialVariantKey::Ecs))
                 .unwrap(),
         );
         (
@@ -1570,7 +1570,7 @@ fn pso_candidate_waits_for_bc_array_upload_and_keeps_last_good_on_resource_rejec
                     .as_ref()
                     .unwrap()
                     .pipelines
-                    .selected_resources((entity, crate::gpu::instances::MaterialVariantKey::Ecs))
+                    .selected_resources(&(entity, crate::gpu::instances::MaterialVariantKey::Ecs))
                     .is_some(),
                 ready
             );
@@ -1803,7 +1803,7 @@ fn exact_prewarm_promoted_full_lighting_uses_lean_depth_and_shadow() {
     let pipelines = &mut pass.gpu.as_mut().unwrap().pipelines;
     assert!(
         pipelines
-            .selected_resources((entity, crate::gpu::instances::MaterialVariantKey::Ecs))
+            .selected_resources(&(entity, crate::gpu::instances::MaterialVariantKey::Ecs))
             .is_some()
     );
     let key = crate::gpu::pipeline::MeshPipeline::for_draw(
@@ -1818,7 +1818,7 @@ fn exact_prewarm_promoted_full_lighting_uses_lean_depth_and_shadow() {
         let prepared = pipelines
             .draw(
                 kind,
-                (entity, crate::gpu::instances::MaterialVariantKey::Ecs),
+                &(entity, crate::gpu::instances::MaterialVariantKey::Ecs),
                 (MaterialLayoutTier::FullPbr, true, false),
                 1,
             )

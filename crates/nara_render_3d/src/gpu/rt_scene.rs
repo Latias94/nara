@@ -61,18 +61,27 @@ fn rows(global: &GlobalTransform) -> [[f32; 4]; 3] {
 }
 
 // Static refers to the vertex stream. Rigid instances can move without rebuilding BLAS.
-fn extract(world: &mut World, meshes: &mut AssetSnapshots<MeshAsset>) -> Vec<Item> {
-    let mut query = world.query_filtered::<(
-        &Mesh3d,
-        &StandardMaterial,
-        &GlobalTransform,
-        Option<&Visibility>,
-        Option<&InheritedVisibility>,
-        Option<&RenderLayers>,
-    ), (Without<SkinnedMesh>, Without<MorphWeights3d>)>();
-    query
-        .iter(world)
-        .filter_map(|(mesh, material, global, visibility, inherited, layers)| {
+type MeshQuery = nara_ecs::CachedQuery<
+    (
+        &'static Mesh3d,
+        &'static StandardMaterial,
+        &'static GlobalTransform,
+        Option<&'static Visibility>,
+        Option<&'static InheritedVisibility>,
+        Option<&'static RenderLayers>,
+    ),
+    (Without<SkinnedMesh>, Without<MorphWeights3d>),
+>;
+
+fn extract(
+    world: &World,
+    meshes: &mut AssetSnapshots<MeshAsset>,
+    query: &mut MeshQuery,
+    items: &mut Vec<Item>,
+) {
+    items.clear();
+    items.extend(query.iter(world).filter_map(
+        |(mesh, material, global, visibility, inherited, layers)| {
             let layers = layers.copied().unwrap_or_default();
             if layers.is_empty() {
                 return None;
@@ -107,8 +116,8 @@ fn extract(world: &mut World, meshes: &mut AssetSnapshots<MeshAsset>) -> Vec<Ite
                 transform: rows(global),
                 meta: material_meta(material),
             })
-        })
-        .collect()
+        },
+    ));
 }
 
 type Lookup<'a> = dyn Fn(&MeshKey) -> Option<(usize, PooledMeshRtGeometry<'a>)> + 'a;
@@ -149,6 +158,8 @@ const _: fn() = || {
 pub struct RtSceneCollector {
     epoch: Option<GpuEpoch>,
     meshes: AssetSnapshots<MeshAsset>,
+    query: Option<(nara_ecs::bevy_ecs::world::WorldId, MeshQuery)>,
+    scratch: Vec<Item>,
     blas: BlasPool,
     tlas: TlasBuilder,
     standalone: HashMap<MeshKey, (BlasMeshKey, u32)>,
@@ -196,6 +207,7 @@ impl RtSceneCollector {
                 }
             }
         }
+        self.scratch = items;
         Ok(())
     }
 
@@ -206,9 +218,23 @@ impl RtSceneCollector {
                 ..Default::default()
             };
         }
-        let items = extract(world, &mut self.meshes);
+        let mut items = std::mem::take(&mut self.scratch);
+        if self.query.as_ref().is_none_or(|(id, _)| *id != world.id()) {
+            self.query = Some((world.id(), MeshQuery::new_in(world)));
+        }
+        extract(
+            world,
+            &mut self.meshes,
+            &mut self.query.as_mut().unwrap().1,
+            &mut items,
+        );
         if items.is_empty() {
-            *self = Self::default();
+            // Drop obsolete acceleration structures without losing the registered query.
+            *self = Self {
+                epoch: self.epoch,
+                query: self.query.take(),
+                ..Default::default()
+            };
         }
         items
     }
@@ -467,6 +493,20 @@ pub(super) mod automatic {
         scene.resource_mut::<ExtractedViews>().push(stock);
         schedule.run(&mut scene);
         assert!(scene.contains_resource::<ActiveRtScene>());
+        let mut stale = State::default();
+        stale.revoke(&mut scene);
+        assert!(
+            scene.contains_resource::<ActiveRtScene>(),
+            "explicit scene survives"
+        );
+        stale.published = Arc::downgrade(&scene.resource::<ActiveRtScene>().0);
+        stale.build_failed(&mut scene, WgpuRenderError::GpuBoundaryBusy);
+        assert!(!scene.contains_resource::<ActiveRtScene>());
+        schedule.run(&mut scene);
+        assert!(
+            scene.contains_resource::<ActiveRtScene>(),
+            "automatic scene retries"
+        );
 
         let mut worlds = [World::new(), World::new()];
         for world in &mut worlds {
@@ -512,6 +552,11 @@ pub(super) mod automatic {
         assert!(rebound.upgrade().is_none());
         extract(&mut pass, b, &gpu);
         assert!(binding(b).upgrade().is_some());
+        pass.on_removed();
+        assert!(binding(b).upgrade().is_none());
+        assert!(pass.automatic_rt.as_ref().unwrap().gpu.is_none());
+        extract(&mut pass, b, &gpu);
+        assert!(binding(b).upgrade().is_some());
         drop(pass);
         assert!(binding(b).upgrade().is_none());
     }
@@ -549,6 +594,82 @@ pub(super) mod automatic {
         previous_pool: Option<RtMeshPoolHandle>,
     }
 
+    impl State {
+        fn build_failed(&mut self, world: &mut World, error: WgpuRenderError) {
+            // Reusable snapshots returned before build. Even a transient failure
+            // must revoke the old TLAS before other systems extract this frame.
+            self.revoke(world);
+            if matches!(error, WgpuRenderError::GpuBoundaryBusy) {
+                return;
+            }
+            nara_app::diagnostics::emit_diagnostic_to_tracing(&nara_core::Diagnostic {
+                code: Some("render3d.rt_scene".into()),
+                severity: nara_core::DiagnosticSeverity::Warning,
+                message: error.to_string(),
+                location: None,
+            });
+        }
+
+        fn revoke(&mut self, world: &mut World) {
+            if world
+                .get_resource::<ActiveRtScene>()
+                .is_some_and(|scene| std::ptr::eq(Arc::as_ptr(&scene.0), self.published.as_ptr()))
+            {
+                world.remove_resource::<ActiveRtScene>();
+            }
+            world.remove_resource::<AutomaticRtStats>();
+            *self = Self::default();
+        }
+    }
+
+    #[test]
+    fn busy_rebuild_forgets_automatic_publication_and_retries_changed_geometry() {
+        let mut world = World::new();
+        let gpu = crate::gpu::gpu_driven::noop_gpu(None);
+        let mut state = State::default();
+        let entity = world.spawn(super::tests::cube()).id();
+        state.previous = state.collector.prepare(&gpu, &mut world);
+        assert_eq!(state.previous.len(), 1);
+        world.insert_resource(AutomaticRtStats {
+            scene: Weak::new(),
+            pooled_blas_count: 1,
+            standalone_blas_count: 0,
+            first_geometry: [0; 4],
+        });
+        *world.get_mut::<GlobalTransform>(entity).unwrap() = GlobalTransform::from_transform(
+            nara_scene::spatial::Transform::from_translation(nara_core::Vec3::X),
+        );
+        let changed = state.collector.prepare(&gpu, &mut world);
+        assert!(changed != state.previous);
+        state.build_failed(&mut world, WgpuRenderError::GpuBoundaryBusy);
+        assert!(state.previous.is_empty());
+        assert!(!world.contains_resource::<AutomaticRtStats>());
+        assert!(state.collector.prepare(&gpu, &mut world) == changed);
+    }
+
+    #[test]
+    fn removing_pass_revokes_automatic_device_without_waiting_for_drop() {
+        use nara_render_core::gpu::RenderViewPass;
+        let mut world = World::new();
+        world.init_resource::<Bridge>();
+        let mut pass = Gpu3dPass {
+            automatic_rt: Some(AutomaticRt {
+                gpu: Some(crate::gpu::gpu_driven::noop_gpu(None)),
+                binding: None,
+            }),
+            ..Default::default()
+        };
+        pass.automatic_rt
+            .as_mut()
+            .unwrap()
+            .bind(&world, &pass.driven.pool);
+        let binding = world.resource::<Bridge>().0.lock().unwrap().clone();
+        assert!(binding.upgrade().is_some());
+        pass.on_removed();
+        assert!(binding.upgrade().is_none());
+        assert!(pass.automatic_rt.as_ref().unwrap().gpu.is_none());
+    }
+
     fn publish(world: &mut World, mut state: Local<State>) {
         let current = world.get_resource::<ActiveRtScene>();
         // An explicitly supplied scene takes precedence over automatic collection.
@@ -571,11 +692,8 @@ pub(super) mod automatic {
                     .get_resource::<ExtractedViews>()
                     .is_some_and(|views| views.as_slice().iter().any(|v| requested(world, v)))
         }) else {
-            if current.is_some() {
-                world.remove_resource::<ActiveRtScene>();
-            }
-            if state.collector.epoch.is_some() {
-                *state = State::default();
+            if current.is_some() || state.collector.epoch.is_some() {
+                state.revoke(world);
             }
             return;
         };
@@ -587,8 +705,10 @@ pub(super) mod automatic {
                 .is_some_and(|old| Arc::ptr_eq(&old.0, &pool.0));
         let items = state.collector.prepare(gpu, world);
         if items.is_empty() {
-            world.remove_resource::<ActiveRtScene>();
-            *state = State::default();
+            state.collector.scratch = items;
+            let collector = std::mem::take(&mut state.collector);
+            state.revoke(world);
+            state.collector = collector;
             return;
         }
         let mut built = None;
@@ -609,11 +729,11 @@ pub(super) mod automatic {
             built = Some((revision, result));
         });
         if !alive {
-            world.remove_resource::<ActiveRtScene>();
-            *state = State::default();
+            state.revoke(world);
             return;
         }
         let Some((revision, result)) = built else {
+            state.collector.scratch = items;
             return;
         };
         match result {
@@ -621,7 +741,7 @@ pub(super) mod automatic {
                 state.previous_pool_revision = revision;
                 state.previous_pool = Some(pool.clone());
                 state.published = Arc::downgrade(&scene.0);
-                state.previous = items;
+                state.collector.scratch = std::mem::replace(&mut state.previous, items);
                 world.insert_resource(AutomaticRtStats {
                     scene: state.published.clone(),
                     pooled_blas_count: state.collector.pooled_blas_count(),
@@ -630,21 +750,7 @@ pub(super) mod automatic {
                 });
                 world.insert_resource(scene);
             }
-            Err(WgpuRenderError::GpuBoundaryBusy) if reusable => {
-                // The render thread owns submission. Retry from fresh build inputs.
-                state.collector = RtSceneCollector::default();
-                state.previous.clear();
-            }
-            Err(error) => {
-                world.remove_resource::<ActiveRtScene>();
-                *state = State::default();
-                nara_app::diagnostics::emit_diagnostic_to_tracing(&nara_core::Diagnostic {
-                    code: Some("render3d.rt_scene".into()),
-                    severity: nara_core::DiagnosticSeverity::Warning,
-                    message: error.to_string(),
-                    location: None,
-                });
-            }
+            Err(error) => state.build_failed(world, error),
         }
     }
 
@@ -693,6 +799,18 @@ mod tests {
     use nara_core::{Color, Mat4, Vec3};
     use nara_scene::spatial::Transform;
 
+    fn extract_items(world: &mut World) -> Vec<Item> {
+        let mut items = Vec::new();
+        let mut query = MeshQuery::new_in(world);
+        extract(
+            world,
+            &mut AssetSnapshots::default(),
+            &mut query,
+            &mut items,
+        );
+        items
+    }
+
     pub(super) fn cube() -> (Mesh3d, StandardMaterial, GlobalTransform) {
         (
             Mesh3d::from_mesh(crate::geometry::cuboid(Vec3::ONE).unwrap()),
@@ -714,7 +832,7 @@ mod tests {
         ] {
             world.spawn((cube(), layers));
         }
-        let mut masks: Vec<_> = extract(&mut world, &mut AssetSnapshots::default())
+        let mut masks: Vec<_> = extract_items(&mut world)
             .into_iter()
             .map(|i| i.mask)
             .collect();
@@ -736,7 +854,7 @@ mod tests {
                 .double_sided(true),
             pose,
         ));
-        let meta = extract(&mut world, &mut AssetSnapshots::default())[0].meta;
+        let meta = extract_items(&mut world)[0].meta;
         assert_eq!(meta.albedo_roughness, [0.1, 0.2, 0.3, 0.05]);
         assert_eq!(meta.emissive_metallic, [12., 4., 0., 0.9]);
         assert_eq!(meta.normal_flags[3], 1.);
@@ -775,7 +893,7 @@ mod tests {
             material,
             GlobalTransform::from_transform(Transform::from_translation(Vec3::Z * 500.)),
         ));
-        let items = extract(&mut world, &mut AssetSnapshots::default());
+        let items = extract_items(&mut world);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].transform[2][3], 500.);
     }

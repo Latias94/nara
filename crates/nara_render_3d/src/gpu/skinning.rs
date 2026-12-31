@@ -20,6 +20,7 @@ use nara_render_data_3d::{
 use std::collections::HashMap;
 
 struct Source<B = ComputeBuffer> {
+    owners: HashSet<DeformationKey>,
     rest: B,
     morph: B,
 }
@@ -68,6 +69,7 @@ impl Source {
     async fn new(gpu: &GpuContext, mesh: &MeshKey) -> GpuResult<Self> {
         let (words, morph) = Self::pack(mesh)?;
         Ok(Self {
+            owners: HashSet::new(),
             rest: upload(gpu, "nara_skin_rest", &words).await?,
             morph: upload(gpu, "nara_skin_morph", &morph).await?,
         })
@@ -80,6 +82,18 @@ pub struct PreSkinPass<P = ComputeShader, B = ComputeBuffer> {
     shader: P,
     sources: HashMap<MeshKey, Source<B>>,
     pool: DeformedVertexPool,
+}
+impl<P, B> PreSkinPass<P, B> {
+    pub fn release(&mut self, key: &DeformationKey) -> GpuResult {
+        self.pool.release(key)?;
+        if let Some(source) = self.sources.get_mut(&key.mesh) {
+            source.owners.remove(key);
+            if source.owners.is_empty() {
+                self.sources.remove(&key.mesh);
+            }
+        }
+        Ok(())
+    }
 }
 impl PreSkinPass {
     pub async fn new(gpu: &GpuContext, budget: u64) -> GpuResult<Self> {
@@ -107,11 +121,6 @@ impl PreSkinPass {
     }
     pub fn discard(&mut self) {
         self.pool.discard();
-    }
-    pub fn release(&mut self, key: &DeformationKey) -> GpuResult {
-        self.pool.release(key)?;
-        self.sources.remove(&key.mesh);
-        Ok(())
     }
     /// Supply the palette for this slot only. Uniform reflections use the first
     /// referenced joint, exactly as in SkinnedMultiMesh3d instance extraction.
@@ -213,6 +222,7 @@ impl PreSkinPass {
             self.pool.cancel(key);
             return Err(error);
         }
+        source.owners.insert(key.clone());
         Ok(allocation)
     }
 }
@@ -271,13 +281,14 @@ impl RasterPass {
         })
     }
 
-    fn dispatch(
+    fn prepare_dispatch(
         &mut self,
         context: &mut RenderPassContext<'_>,
         key: &DeformationKey,
         table: &InstanceTable,
         slot: usize,
-    ) -> GpuResult<DeformedAllocation> {
+        bytes: &mut Vec<u8>,
+    ) -> GpuResult<(DeformedAllocation, Dispatch)> {
         let draw = table.data[slot];
         let count = key.mesh.0.positions().len() as u32;
         let limits = context.device.limits();
@@ -293,7 +304,7 @@ impl RasterPass {
             return Err(WgpuRenderError::Capacity("pre-skin inputs"));
         }
         let allocation = self.pool.allocate(key.clone(), count)?;
-        let source = match self.sources.entry(key.mesh.clone()) {
+        match self.sources.entry(key.mesh.clone()) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
                 let (rest, morph) = Source::pack(&key.mesh)?;
@@ -312,6 +323,7 @@ impl RasterPass {
                     buffer
                 };
                 e.insert(Source {
+                    owners: HashSet::new(),
                     rest: upload("nara_skin_rest", &rest),
                     morph: upload("nara_skin_morph", &morph),
                 })
@@ -331,62 +343,95 @@ impl RasterPass {
         } else {
             palette
         };
-        let storage = wgpu::BufferUsages::STORAGE;
-        let pose =
-            context.upload_buffer("nara_skin_pose", storage, bytemuck::cast_slice(&params))?;
-        let matrices =
-            context.upload_buffer("nara_skin_joints", storage, bytemuck::cast_slice(joints))?;
-        let range = &allocation.current;
-        let output = self.pool.buffer().expect("prepared arena").buffer();
-        let group = |index, entries: &[wgpu::BindGroupEntry<'_>]| {
-            nara_render_core::gpu::bind_group(
-                context.device,
-                "nara_skin_bindings",
-                &self.shader.get_bind_group_layout(index),
-                entries,
-            )
+        let params = super::frame::append_storage(bytes, bytemuck::cast_slice(&params), &limits)?;
+        let joints = super::frame::append_storage(bytes, bytemuck::cast_slice(joints), &limits)?;
+        if bytes.len() as u64 > limits.max_buffer_size {
+            return Err(WgpuRenderError::Capacity("pre-skin pose buffer"));
+        }
+        let job = Dispatch {
+            mesh: key.mesh.clone(),
+            params,
+            joints,
+            groups,
+            range: allocation.current.clone(),
         };
-        let data = group(
-            0,
-            &[
-                buffer_binding(0, &source.rest, 0, None),
-                buffer_binding(1, &pose, 0, wgpu::BufferSize::new(params.len() as u64 * 4)),
-                buffer_binding(
-                    2,
-                    output,
-                    range.start,
-                    wgpu::BufferSize::new(range.end - range.start),
-                ),
-            ],
-        );
-        let inputs = group(
-            1,
-            &[
-                buffer_binding(
-                    1,
-                    &matrices,
-                    0,
-                    wgpu::BufferSize::new(size_of_val(joints) as u64),
-                ),
-                buffer_binding(4, &source.morph, 0, None),
-            ],
-        );
+        Ok((allocation, job))
+    }
+
+    fn dispatch(
+        &self,
+        context: &mut RenderPassContext<'_>,
+        jobs: &[Dispatch],
+        bytes: &[u8],
+    ) -> GpuResult {
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        let pose = context.upload_buffer("nara_skin_pose", wgpu::BufferUsages::STORAGE, bytes)?;
+        let device = context.device;
         let mut pass = context.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("nara_deform_pre_skin"),
             timestamp_writes: None,
         });
         pass.set_pipeline(&self.shader);
-        pass.set_bind_group(0, &data, &[]);
-        pass.set_bind_group(1, &inputs, &[]);
-        pass.dispatch_workgroups(groups, 1, 1);
-        Ok(allocation)
+        for job in jobs {
+            let source = &self.sources[&job.mesh];
+            let range = &job.range;
+            let output = self.pool.buffer().expect("prepared arena").buffer();
+            let group = |index, entries: &[wgpu::BindGroupEntry<'_>]| {
+                nara_render_core::gpu::bind_group(
+                    device,
+                    "nara_skin_bindings",
+                    &self.shader.get_bind_group_layout(index),
+                    entries,
+                )
+            };
+            let data = group(
+                0,
+                &[
+                    buffer_binding(0, &source.rest, 0, None),
+                    job.params.entry(1, &pose),
+                    buffer_binding(
+                        2,
+                        output,
+                        range.start,
+                        wgpu::BufferSize::new(range.end - range.start),
+                    ),
+                ],
+            );
+            let inputs = group(
+                1,
+                &[
+                    job.joints.entry(1, &pose),
+                    buffer_binding(4, &source.morph, 0, None),
+                ],
+            );
+            pass.set_bind_group(0, &data, &[]);
+            pass.set_bind_group(1, &inputs, &[]);
+            pass.dispatch_workgroups(job.groups, 1, 1);
+        }
+        Ok(())
     }
 }
+
+struct Dispatch {
+    mesh: MeshKey,
+    params: super::frame::Binding,
+    joints: super::frame::Binding,
+    groups: u32,
+    range: Range<u64>,
+}
+
+type Stamp = (
+    nara_render_core::RenderTarget,
+    nara_render_core::RenderPresentationStamp,
+);
 
 #[derive(Default)]
 pub(super) struct PreSkinRuntime {
     pass: Option<RasterPass>,
     recorded: Option<u64>,
+    owner: Option<Stamp>,
     completed: Arc<AtomicU64>,
     allocations: HashMap<usize, DeformedAllocation>,
     dispatches: usize,
@@ -415,6 +460,111 @@ impl Streams {
     }
 }
 impl PreSkinRuntime {
+    fn record(
+        &mut self,
+        context: &mut RenderPassContext<'_>,
+        table: &InstanceTable,
+        frame: u64,
+        enabled: bool,
+    ) -> GpuResult {
+        let mut jobs = Vec::new();
+        let mut bytes = Vec::new();
+        self.allocations.clear();
+        self.history_draws = 0;
+        self.dispatches = 0;
+        let mut distinct = HashMap::new();
+        let mut active = HashSet::new();
+        if enabled {
+            for (slot, draw) in table.draws.iter().enumerate() {
+                let data = table.data[slot];
+                if draw.multi.is_some() || (data.skin_count == 0 && data.morph[2] == 0) {
+                    continue;
+                }
+                let key = DeformationKey {
+                    mesh: draw.mesh.clone(),
+                    lod: 0,
+                    palette_owner: draw.entity.to_bits(),
+                    palette_generation: draw.teleport_generation,
+                    palette_slot: 0,
+                    morph_signature: 0,
+                    output_layout: 0,
+                    winding: 0,
+                };
+                if let Some(&other) = distinct.get(&key) {
+                    self.allocations
+                        .insert(slot, self.allocations[&other].clone());
+                    continue;
+                }
+                if self.pass.is_none() {
+                    let Ok(pass) = RasterPass::in_frame(context) else {
+                        break;
+                    };
+                    self.pass = Some(pass);
+                }
+                let pass = self.pass.as_mut().unwrap();
+                let offset = bytes.len();
+                match pass.prepare_dispatch(context, &key, table, slot, &mut bytes) {
+                    Ok((allocation, job)) => {
+                        jobs.push(job);
+                        self.allocations.insert(slot, allocation);
+                        active.insert(draw.mesh.clone());
+                        distinct.insert(key, slot);
+                    }
+                    Err(WgpuRenderError::Capacity(_)) => {
+                        bytes.truncate(offset);
+                        pass.pool.cancel(&key);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+
+        self.dispatches = distinct.len();
+        if let Some(pass) = &mut self.pass {
+            pass.dispatch(context, &jobs, &bytes)?;
+            pass.sources.retain(|mesh, _| active.contains(mesh));
+            let completed = self.completed.clone();
+            context.encoder.on_submitted_work_done(move || {
+                completed.fetch_max(frame, Ordering::Release);
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn submit_target(&mut self, stamp: Stamp) {
+        if self.owner == Some(stamp) {
+            self.owner = None;
+        }
+    }
+
+    pub(super) fn discard_pending(&mut self) -> bool {
+        if self.owner.is_none() {
+            return false;
+        }
+        self.discard_frame();
+        true
+    }
+
+    pub(super) fn discard_target(&mut self, stamp: Stamp) -> bool {
+        if self.owner != Some(stamp) {
+            return false;
+        }
+        self.discard_frame();
+        true
+    }
+
+    fn discard_frame(&mut self) {
+        if let Some(pass) = &mut self.pass {
+            pass.pool.discard();
+        }
+        self.owner = None;
+        self.recorded = None;
+        self.allocations.clear();
+        self.dispatches = 0;
+        self.history_matches = false;
+        self.history_draws = 0;
+    }
+
     pub(super) fn has_streams(&self, slots: &[u32]) -> bool {
         !self.allocations.is_empty()
             && slots
@@ -480,66 +630,26 @@ impl Gpu3dPass {
             pass.pool
                 .retire_completed(runtime.completed.load(Ordering::Acquire));
         }
-        runtime.recorded = Some(frame);
-        self.motion.history.recording = Some(frame);
-        runtime.allocations.clear();
-        runtime.history_draws = 0;
-        runtime.dispatches = 0;
+        runtime.recorded = None;
+        runtime.owner = None;
         let enabled = !self.disable_pre_skin
             && table.has_deformed_meshes()
             && supported(&gpu.pipelines.limits);
-        let mut distinct = HashMap::new();
-        let mut active = HashSet::new();
-        if enabled {
-            for (slot, draw) in table.draws.iter().enumerate() {
-                let data = table.data[slot];
-                if draw.multi.is_some() || (data.skin_count == 0 && data.morph[2] == 0) {
-                    continue;
-                }
-                let key = DeformationKey {
-                    mesh: draw.mesh.clone(),
-                    lod: 0,
-                    palette_owner: draw.entity.to_bits(),
-                    palette_generation: draw.teleport_generation,
-                    palette_slot: 0,
-                    morph_signature: 0,
-                    output_layout: 0,
-                    winding: 0,
-                };
-                if let Some(&other) = distinct.get(&key) {
-                    runtime
-                        .allocations
-                        .insert(slot, runtime.allocations[&other].clone());
-                    continue;
-                }
-                if runtime.pass.is_none() {
-                    let Ok(pass) = RasterPass::in_frame(context) else {
-                        break;
-                    };
-                    runtime.pass = Some(pass);
-                }
-                let pass = runtime.pass.as_mut().unwrap();
-                match pass.dispatch(context, &key, table, slot) {
-                    Ok(allocation) => {
-                        runtime.allocations.insert(slot, allocation);
-                        active.insert(draw.mesh.clone());
-                        distinct.insert(key, slot);
-                    }
-                    Err(WgpuRenderError::Capacity(_)) => pass.pool.cancel(&key),
-                    Err(error) => return Err(error),
-                }
-            }
+        let result = runtime.record(context, table, frame, enabled);
+        if let Err(error) = result {
+            runtime.discard_frame();
+            gpu.instances.set_baked(table, Default::default());
+            self.motion.history.recording = None;
+            return Err(error);
         }
+        runtime.recorded = Some(frame);
+        runtime.owner = Some((
+            context.frame.target().logical_id(),
+            context.frame.presentation_stamp(),
+        ));
+        self.motion.history.recording = Some(frame);
         gpu.instances
             .set_baked(table, runtime.allocations.keys().copied().collect());
-        runtime.dispatches = distinct.len();
-        if let Some(pass) = &mut runtime.pass {
-            pass.sources.retain(|mesh, _| active.contains(mesh));
-            let completed = runtime.completed.clone();
-            context.encoder.on_submitted_work_done(move || {
-                completed.fetch_max(frame, Ordering::Release);
-            });
-        }
         Ok(())
     }
 }
@@ -555,3 +665,7 @@ const _: fn() = || {
     assert_send::<super::draw::DrawCommand>();
     assert_send::<super::pipeline::MeshPipeline>();
 };
+
+#[cfg(test)]
+#[path = "../../tests/unit/gpu/skinning.rs"]
+mod tests;

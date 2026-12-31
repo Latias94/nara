@@ -342,6 +342,7 @@ pub(in crate::gpu) struct IblCache {
     pub(crate) published: Arc<IblResidency>,
     pub(crate) recorded: Arc<IblResidency>,
     staged: VecDeque<StagedTarget>,
+    pub(super) batch_keys: HashSet<CacheKey>,
     pub(crate) fallback: Option<Fallback>,
     zero_lut: Option<wgpu::Buffer>,
     pub(crate) baker: Option<Baker>,
@@ -390,6 +391,7 @@ impl IblCache {
     }
 
     pub(super) fn abort_frame(&mut self) {
+        self.batch_keys.clear();
         self.staged.clear();
         self.captured.clear();
         self.recorded = Arc::clone(&self.published);
@@ -526,6 +528,25 @@ impl IblCache {
         self.recorded.entries.back().map(|entry| &entry.maps)
     }
 
+    fn reusable_sky(
+        &self,
+        sky: &AtmosphericEnvironment,
+        target: &HashSet<CacheKey>,
+    ) -> Option<CacheKey> {
+        let history = &self.recorded.sky_history;
+        let prior = history.get(&sky.camera)?;
+        let key = CacheKey::Atmospheric(*prior);
+        if target.contains(&key)
+            || self.batch_keys.contains(&key)
+            || history
+                .iter()
+                .any(|(camera, hash)| *camera != sky.camera && hash == prior)
+        {
+            return None;
+        }
+        Some(key)
+    }
+
     pub(super) fn bake(
         &mut self,
         context: &mut RenderPassContext<'_>,
@@ -539,21 +560,16 @@ impl IblCache {
         }
         let key = source.key();
         // Reuse the camera's previous slot only when the old content is unshared.
-        let existing = if let IblSource::Atmospheric(sky) = source
-            && let Some(&prior) = self.recorded.sky_history.get(&sky.camera)
-            && !target_environments.contains(&CacheKey::Atmospheric(prior))
-            && !self
-                .recorded
-                .sky_history
-                .iter()
-                .any(|(camera, hash)| *camera != sky.camera && *hash == prior)
-        {
-            self.recorded
-                .entries
-                .iter()
-                .position(|e| e.key == CacheKey::Atmospheric(prior))
-        } else {
-            None
+        let existing = match source {
+            IblSource::Atmospheric(sky) => {
+                self.reusable_sky(sky, target_environments).and_then(|key| {
+                    self.recorded
+                        .entries
+                        .iter()
+                        .position(|entry| entry.key == key)
+                })
+            }
+            _ => None,
         };
         let maps = if let Some(index) = existing {
             self.recorded.entries[index].maps.clone()
@@ -715,9 +731,10 @@ impl IblCache {
         &mut self,
         context: &mut RenderPassContext<'_>,
         source: Option<IblSource<'_>>,
+        enabled: bool,
     ) -> GpuResult<IblBindings> {
         let sampler = context.image_sampler(SamplerDescriptor::LINEAR_CLAMP);
-        let brdf_lut = if source.is_none() && self.recorded.atlas.is_none() {
+        let brdf_lut = if !enabled {
             self.zero_lut
                 .get_or_insert_with(|| bake_lut(context, false))
                 .clone()

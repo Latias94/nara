@@ -1462,7 +1462,7 @@ fn frozen_static_cascade_shadow_depth_axis_tracks_current_camera_and_matches_fea
     let cam0 = ViewGeometry::new(pkt0.views()[0].mapping_3d().unwrap()).unwrap();
     let c0 = Cascades::new_with_cache(
         &scene.view(&target),
-        cam0,
+        (cam0, target.world_origin),
         &super::CascadeProjection::new(cam0, target.shadow_config).unwrap(),
         &ViewVisibility::default(),
         config.cascade_resolution,
@@ -1492,7 +1492,7 @@ fn frozen_static_cascade_shadow_depth_axis_tracks_current_camera_and_matches_fea
     let cam1 = ViewGeometry::new(pkt1.views()[0].mapping_3d().unwrap()).unwrap();
     let c1 = Cascades::new_with_cache(
         &scene.view(&target),
-        cam1,
+        (cam1, target.world_origin),
         &super::CascadeProjection::new(cam1, target.shadow_config).unwrap(),
         &ViewVisibility::default(),
         config.cascade_resolution,
@@ -1538,5 +1538,42 @@ fn frozen_static_cascade_shadow_depth_axis_tracks_current_camera_and_matches_fea
                 "main shadow_depth_axis disagreed with RenderFeature3d depth_axis: main={main_depth} feat={feat_depth}"
             );
         }
+    }
+}
+
+#[test]
+fn exempt_camera_cascades_ignore_world_offset_for_snapping_and_cache() {
+    let (mut world, image, view) = oblique_cascade_scene();
+    world
+        .entity_mut(view.camera_entity)
+        .insert(nara_scene::spatial::OriginExempt);
+    let source = RenderFrameSourceGeneration::try_acquire().unwrap();
+    let mut scene = SceneWorld::default();
+    let mut sample = |frame, offset| {
+        world.insert_resource(WorldOriginOffset3d {
+            accumulated_offset: offset,
+            ..Default::default()
+        });
+        let packet = cascade_frame(image, view, source, frame, Vec3::ZERO);
+        let mut target = Default::default();
+        scene.capture(&mut target, &world, &packet, false, &LodViews::default());
+        let camera = ViewGeometry::new(packet.views()[0].mapping_3d().unwrap()).unwrap();
+        let basis = target.camera_origin(view.id);
+        assert_eq!(basis.accumulated_offset, [0.; 3]);
+        Cascades::new_with_cache(
+            &scene.view(&target),
+            (camera, basis),
+            &super::CascadeProjection::new(camera, target.shadow_config).unwrap(),
+            &ViewVisibility::default(),
+            CASCADE_RESOLUTION,
+            &[],
+            None,
+        )
+        .unwrap()
+    };
+    let before = sample(1, [0.; 3]);
+    let after = sample(2, [8192.375, -251.5, 114.]);
+    for (a, b) in before.matrices.into_iter().zip(after.matrices) {
+        assert_eq!(a.relative, b.relative);
     }
 }

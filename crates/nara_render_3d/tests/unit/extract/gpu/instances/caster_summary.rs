@@ -702,3 +702,32 @@ fn static_multimesh_custom_appearance_invalidates_cascades() {
         assert_ne!(before, table.static_caster_revision);
     }
 }
+
+#[test]
+#[cfg(feature = "shader-reflect")]
+fn static_mesh_custom_displacement_tracks_instance_edits() {
+    use nara_render_data_3d::MaterialInstanceData3d;
+    let mut world = World::new();
+    let shader = ShaderMaterial3d::from_wgsl(
+        "fn vertex_displace(input: VertexDisplaceInput) -> VertexDisplacement {
+            return VertexDisplacement(input.instance_custom.xyz, input.world_normal, input.world_tangent);
+        }",
+    ).unwrap();
+    let owner = world
+        .spawn((
+            Mesh3d::from_mesh(triangle(MeshAttributes::default())),
+            crate::ShadowMobility3d::Static,
+            shader,
+            MaterialInstanceData3d(Vec4::X),
+        ))
+        .id();
+    let mut table = InstanceTable::default();
+    refresh(&mut table, &world);
+    let before = table.static_caster_revision;
+    world.get_mut::<MaterialInstanceData3d>(owner).unwrap().0 = Vec4::Y;
+    refresh(&mut table, &world);
+    let edited = table.static_caster_revision;
+    assert_ne!(before, edited);
+    refresh(&mut table, &world);
+    assert_eq!(edited, table.static_caster_revision);
+}
