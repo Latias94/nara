@@ -248,7 +248,8 @@ fn install_render(app: &mut App) -> Result<(), PluginError> {
 #[cfg(feature = "render")]
 pub fn install_world_3d_features(pass: &mut Gpu3dPass) {
     let heightfield_buffers = heightfield::SharedHeightfieldBuffers::default();
-    SurfaceAccumulationFeature3d::default().register(pass);
+    SurfaceAccumulationFeature3d::with_heightfield_buffers(heightfield_buffers.clone())
+        .register(pass);
     pass.register_feature(TerrainFeature3d::with_heightfield_buffers(
         heightfield_buffers.clone(),
     ));

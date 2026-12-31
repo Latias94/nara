@@ -82,10 +82,9 @@ fn environment_at(point: vec3f) -> bool {
 
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) id: vec3u) {
-    if any(id.xy >= textureDimensions(indirect)) {
-        return;
-    }
-    let pixel = vec2i(id.xy);
+    let viewport = view.camera.viewport;
+    if any(id.xy >= viewport.zw) { return; }
+    let pixel = vec2i(viewport.xy + id.xy);
     let z = depth_at(view.camera, resolved_depth, pixel);
     if z <= 0.0 || !on_screen(view.camera, pixel) {
         textureStore(indirect, pixel, vec4f(0.0, 0.0, 0.0, 1.0));

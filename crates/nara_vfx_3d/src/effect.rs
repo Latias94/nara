@@ -62,13 +62,18 @@ pub(crate) fn install(app: &mut App) -> Result<(), PluginError> {
 /// take precedence. An unbound override rejects the whole candidate.
 #[derive(Component, Debug)]
 pub struct VfxEffect3dInstance {
-    pub emitters: Vec<Entity>,
+    emitters: Vec<Entity>,
     pub parameters: BTreeMap<String, VfxParameterValue3d>,
     pub digest: [u8; 32],
     source: VfxEffect3dSource,
     definition: VfxEffect3dDescriptor,
 }
 impl VfxEffect3dInstance {
+    /// Child entities in cooked declaration order.
+    pub fn emitters(&self) -> &[Entity] {
+        &self.emitters
+    }
+
     /// Looks up a live child by cooked name, independent of declaration order.
     pub fn emitter_by_name(&self, name: &str) -> Option<Entity> {
         let index = self
@@ -78,6 +83,42 @@ impl VfxEffect3dInstance {
             .position(|def| def.name == name)?;
         self.emitters.get(index).copied()
     }
+}
+#[derive(Debug)]
+enum InvalidGpuChild {
+    Parent,
+    Simulation,
+    Rendering,
+}
+fn gpu_child(
+    world: &World,
+    e: Entity,
+    owner: Entity,
+    definition: &VfxEmitterDef3d,
+) -> Result<(), InvalidGpuChild> {
+    if world.get::<ChildOf>(e).is_none_or(|p| p.parent() != owner) {
+        return Err(InvalidGpuChild::Parent);
+    }
+    if world.get::<GpuParticleEmitter3d>(e).is_none()
+        || world.get::<GpuParticlePlayback>(e).is_none()
+        || world
+            .get::<nara_render_data_3d::gpu_particles3d::GpuParticleSpawnClock>(e)
+            .is_none()
+    {
+        return Err(InvalidGpuChild::Simulation);
+    }
+    if world
+        .get::<nara_scene::spatial::GlobalTransform>(e)
+        .is_none()
+        || world.get::<nara_scene::spatial::Transform>(e).is_none()
+        || world.get::<VfxLighting3d>(e).is_none()
+        || world.get::<crate::VfxBlend3d>(e).is_none()
+        || world.get::<ParticleInteractions3d>(e).is_none()
+        || definition.trail.is_some() != world.get::<GpuParticleTrail3d>(e).is_some()
+    {
+        return Err(InvalidGpuChild::Rendering);
+    }
+    Ok(())
 }
 #[derive(Component, Clone, Copy)]
 #[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
@@ -179,6 +220,16 @@ pub(crate) type EffectQuery = nara_ecs::CachedQuery<
         With<Family>,
     )>,
 >;
+fn despawn_child(world: &mut World, owner: Entity, child: Entity) {
+    if child != owner
+        && world
+            .get::<Family>(child)
+            .is_some_and(|family| family.owner == owner)
+    {
+        world.despawn(child);
+    }
+}
+
 pub(crate) fn sync(
     world: &mut World,
     owners: &mut Vec<Entity>,
@@ -193,13 +244,15 @@ pub(crate) fn sync(
     );
     // The public instance can be removed independently of its source and children.
     owners.retain(|&e| {
-        if let Some(family) = world.get::<Family>(e) {
+        if let Some(family) = world.get::<Family>(e)
+            && family.owner != e
+        {
             if world
                 .get::<VfxEffect3dInstance>(family.owner)
                 .and_then(|i| i.emitters.get(family.index as usize))
                 != Some(&e)
             {
-                world.despawn(e);
+                despawn_child(world, family.owner, e);
             }
             return false;
         }
@@ -209,7 +262,7 @@ pub(crate) fn sync(
         let Some(source) = world.get::<VfxEffect3dSource>(owner) else {
             if let Some(old) = world.entity_mut(owner).take::<VfxEffect3dInstance>() {
                 for e in old.emitters {
-                    world.despawn(e);
+                    despawn_child(world, owner, e);
                 }
             }
             continue;
@@ -227,13 +280,13 @@ pub(crate) fn sync(
                 && i.emitters.iter().enumerate().all(|(idx, &e)| {
                     world
                         .get::<Family>(e)
-                        .is_some_and(|f| f.owner == owner && f.index == idx as u32)
+                        .is_some_and(|f| e != owner && f.owner == owner && f.index == idx as u32)
                         && match i.definition.policy {
                             VfxSimulationPolicy3d::CpuFixedDeterministic => {
                                 world.get::<ParticleEmitter3d>(e).is_some()
                             }
                             VfxSimulationPolicy3d::GpuVisual => {
-                                world.get::<GpuParticleEmitter3d>(e).is_some()
+                                gpu_child(world, e, owner, &i.definition.emitters[idx]).is_ok()
                             }
                         }
                 })
@@ -352,7 +405,7 @@ pub(crate) fn sync(
             .unwrap_or_default();
         if !reuse {
             for e in emitters.drain(..) {
-                world.despawn(e);
+                despawn_child(world, owner, e);
             }
         }
         for (idx, def) in definition.emitters.iter().enumerate() {
@@ -409,7 +462,7 @@ pub(crate) fn sync(
                     if !reuse {
                         child.insert(ParticleEmitter3d::default());
                     }
-                    let mut p = child.get_mut::<ParticleEmitter3d>().unwrap();
+                    let mut p = child.entry::<ParticleEmitter3d>().or_default().into_mut();
                     p.clock = ParticleClockPolicy3d::FixedDeterministic;
                     p.configure_births(def);
                     p.settings = ParticleSettings3d {
@@ -526,7 +579,7 @@ pub(crate) fn sync(
                     } else {
                         child.remove::<GpuParticleTrail3d>();
                     }
-                    let mut playback = child.get_mut::<GpuParticlePlayback>().unwrap();
+                    let mut playback = child.entry::<GpuParticlePlayback>().or_default().into_mut();
                     if source.playing {
                         playback.play()
                     } else {
@@ -543,4 +596,49 @@ pub(crate) fn sync(
             definition,
         });
     }
+}
+
+#[cfg(test)]
+#[test]
+fn corrupt_references_never_delete_the_owner_or_foreign_entities() {
+    use nara_asset::AssetProductRef;
+    let mut world = World::new();
+    let owner = world.spawn_empty().id();
+    let foreign = world.spawn_empty().id();
+    let orphan = world
+        .spawn(Family {
+            owner,
+            index: 0,
+            budgets: Default::default(),
+            seed: 0,
+            stream: owner,
+            cone: None,
+            analytical: false,
+            depth: false,
+            radius: 0.,
+            ribbon_only: false,
+        })
+        .id();
+    let source = VfxEffect3dSource {
+        effect: AssetProductRef::primary("0193f601-2100-7000-8000-000000000001".parse().unwrap()),
+        playing: true,
+        seed_override: None,
+        parameter_overrides: Default::default(),
+    };
+    world.entity_mut(owner).insert(VfxEffect3dInstance {
+        emitters: vec![owner, foreign],
+        parameters: Default::default(),
+        digest: [0; 32],
+        source,
+        definition: Default::default(),
+    });
+    sync(
+        &mut world,
+        &mut Vec::new(),
+        &mut None,
+        &mut Default::default(),
+    );
+    assert!(world.get_entity(owner).is_ok() && world.get_entity(foreign).is_ok());
+    assert!(world.get_entity(orphan).is_err());
+    assert!(world.get::<VfxEffect3dInstance>(owner).is_none());
 }

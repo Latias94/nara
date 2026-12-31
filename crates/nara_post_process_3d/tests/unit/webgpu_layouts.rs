@@ -251,3 +251,28 @@ fn ssr_pose_maps_the_mirror_patch_to_the_wall_behind_the_eye() {
         }
     }
 }
+
+#[test]
+fn rough_reflections_never_enter_glossy_history_on_either_backend() {
+    for (shader, calls) in [(crate::builtin::SSR(), 1), (crate::builtin::SSR_RT(), 2)] {
+        // Evaluate the compiled confidence expression at and around the glossy boundary.
+        assert_eq!(shader.matches("signed_confidence(").count(), calls + 1);
+        let expression = shader
+            .split_once("fn signed_confidence(")
+            .unwrap()
+            .1
+            .split_once("return ")
+            .unwrap()
+            .1
+            .split_once(';')
+            .unwrap()
+            .0;
+        for (roughness, sign) in [("0.1", ">"), ("0.28", ">"), ("0.3", "<")] {
+            let check = format!(
+                "const weight = 0.75f; const roughness = {roughness}f; const_assert (({expression}) {sign} 0.0);"
+            );
+            wgpu::naga::front::wgsl::parse_str(&check).unwrap();
+        }
+        assert!(shader.contains("select(vec4f(0.0), value, value.a > 0.0)"));
+    }
+}

@@ -104,6 +104,14 @@ fn clear_velocity_resets(mut interactors: Query<(&mut WorldInteractor3d, &Global
     }
 }
 
+#[cfg(any(feature = "render", test))]
+impl WorldInteractorSample {
+    pub(crate) fn eligible(&self, mask: RenderLayers) -> bool {
+        self.render_layers
+            .is_none_or(|layers| mask.intersects(layers))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use nara_ecs::{Mut, Schedule, World};

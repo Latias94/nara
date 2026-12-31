@@ -846,6 +846,12 @@ struct ManagedPlanarReflections {
 pub(crate) fn install_planar_reflection_extraction(app: &mut App) -> Result<(), PluginError> {
     app.init_resource::<ManagedPlanarReflections>()?
         .init_resource::<RenderImageTargets>()?
+        // Reflection cameras require both resolved canvas extents and propagated sky lights.
+        .configure_sets(
+            CoreStage::Extract,
+            nara_render_core::CameraCanvasSet::Resolve
+                .before(nara_scene::spatial::SpatialExtractSet::Sky),
+        )?
         .add_systems(
             WorldOriginRebase,
             rebase_planar_reflection_rigs

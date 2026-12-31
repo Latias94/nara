@@ -207,7 +207,7 @@ fn post_process_pixels_and_steady_state_allocations() {
     let mut world = World::new();
     let camera = world.spawn_empty().id();
     let packet = window_camera_packet(extent, None, Color::rgba(0.125, 0.125, 0.125, 0.5), camera);
-    let absent = RenderInput::capture(&world, packet.clone());
+    let absent = linear_capture(&world, packet.clone());
     let bloom = BloomSettings {
         enabled: true,
         soft_knee: 0.0,
@@ -231,20 +231,20 @@ fn post_process_pixels_and_steady_state_allocations() {
             alpha: 0.0,
         },
     ));
-    let zero = RenderInput::capture(&world, packet.clone());
+    let zero = linear_capture(&world, packet.clone());
     world.entity_mut(camera).insert(bloom);
-    let active = RenderInput::capture(&world, packet.clone());
+    let active = linear_capture(&world, packet.clone());
     world.entity_mut(camera).insert(BloomSettings {
         radius: 0.0,
         ..bloom
     });
-    let local = RenderInput::capture(&world, packet.clone());
+    let local = linear_capture(&world, packet.clone());
     world.entity_mut(camera).insert(BloomSettings {
         intensity: 0.0002,
         ..bloom
     });
-    let bounded_hdr = RenderInput::capture(&world, packet.clone());
-    let overflowing_hdr = RenderInput::capture(&world, packet);
+    let bounded_hdr = linear_capture(&world, packet.clone());
+    let overflowing_hdr = linear_capture(&world, packet);
 
     let mut renderer = gpu();
     let highlight = install_highlight(&mut renderer, Color::rgb(4.0, 0.125, 0.125));
@@ -305,7 +305,7 @@ fn hdr_tone_mapping_uses_straight_color_and_preserves_coverage() {
         let [opaque, translucent, transparent] = [1.0, 0.5, 0.0].map(|alpha| {
             let packet =
                 window_camera_packet(extent, None, Color::rgba(2.0, 2.0, 2.0, alpha), camera);
-            let input = RenderInput::capture(&world, packet);
+            let input = linear_capture(&world, packet);
             target.draw(&mut renderer, &input).0[0]
         });
         assert_eq!(opaque[3], 255);
@@ -470,7 +470,7 @@ fn vignette_transition_reaches_the_corners() {
         smoothness: 0.5,
         ..Default::default()
     });
-    let input = RenderInput::capture(&world, packet);
+    let input = linear_capture(&world, packet);
     let mut renderer = gpu();
     let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
     let (pixels, _) = target.draw(&mut renderer, &input);
@@ -596,6 +596,45 @@ fn post_process_preserves_canvas_and_leased_image_targets() {
     ));
     assert!(output.native_texture().is_none());
     assert!(reused.native_texture().is_none());
+}
+
+// UNORM window attachments receive an sRGB presentation pass. Capture the
+// same views into a linear offscreen attachment for linear pixel assertions.
+fn linear_capture(world: &World, packet: RenderFramePacket) -> RenderInput {
+    let image = RenderImagePacket::new(
+        RenderImage2d::allocate_handle().unwrap(),
+        packet.target().extent(),
+    )
+    .unwrap();
+    RenderInput::capture(world, packet.with_image_target(image).unwrap())
+}
+
+#[test]
+#[ignore = "requires a native Vulkan adapter"]
+fn post_process_pixels_encode_linear_window_output_once() {
+    let mut renderer = vulkan_renderer();
+    let extent = Extent2d::new(4, 4).unwrap();
+    let target = ReadbackTarget::new(&renderer, extent, wgpu::TextureFormat::Rgba8Unorm);
+    let world = World::new();
+    let packet = window_packet(extent, None, Color::rgb(0.25, 0.75, 1.0));
+    let (linear, _) = target.draw(&mut renderer, &linear_capture(&world, packet.clone()));
+    let (window, _) = target.draw(&mut renderer, &RenderInput::capture(&world, packet));
+    assert_eq!(linear, [[64, 191, 255, 255]; 16]);
+    assert_eq!(window, [[137, 225, 255, 255]; 16]);
+    // Coverage premultiplies linear RGB before the window applies the sRGB transfer.
+    for (alpha, expected) in [(0., [0, 0, 0, 0]), (0.5, [99, 165, 188, 128])] {
+        let packet = window_packet(extent, None, Color::rgba(0.25, 0.75, 1., alpha));
+        let (window, _) = target.draw(&mut renderer, &RenderInput::capture(&world, packet));
+        for pixel in window {
+            assert!(
+                pixel
+                    .into_iter()
+                    .zip(expected)
+                    .all(|(got, want)| got.abs_diff(want) <= 1),
+                "{pixel:?} vs {expected:?}"
+            );
+        }
+    }
 }
 
 struct ReadbackTarget {

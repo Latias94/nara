@@ -1,4 +1,6 @@
-use nara_render_core::gpu::ResidencyBindGroupCache;
+use nara_render_core::gpu::{
+    BufferGrowth, GpuByteBudget, ResidencyBindGroupCache, ResidentBuffer, ViewResourceMap,
+};
 use std::{collections::HashMap, sync::Arc};
 
 use bytemuck::{Pod, Zeroable};
@@ -38,7 +40,7 @@ use crate::{
 use nara_render_3d::{
     FeatureHook, FeatureTextureRead, RenderFeature3d, RenderFeature3dPrepare, RenderFeature3dView,
     WindField3d, WorldFieldShared,
-    view_fog::{empty_froxel_lut, froxel_lut_entry, froxel_lut_layout},
+    view_fog::{froxel_lut_entry, froxel_lut_layout},
 };
 
 use super::blend_state;
@@ -147,10 +149,12 @@ type EmitterQuery = (
 
 #[derive(Default)]
 pub(crate) struct GpuParticles {
+    diagnostics: Option<crate::VfxBudgetDiagnostics>,
     world: Option<WorldId>,
     interactions: interactions::Snapshot,
     query: CachedQuery<EmitterQuery>,
     emitters: Vec<Emitter>,
+    admission: Vec<usize>,
     demand: Vec<(Entity, RenderLayers, bool)>,
     live_streams: std::collections::HashSet<Entity>,
     layers: HashMap<RenderViewId, nara_render_3d::ViewVisibility>,
@@ -162,6 +166,40 @@ pub(crate) struct GpuParticles {
     draw_view: Option<RenderViewId>,
     meshes: AssetSnapshots<MeshAsset>,
     images: AssetSnapshots<ImageAsset>,
+}
+
+#[derive(Clone, Copy)]
+struct HiddenPool {
+    entity: Entity,
+    stream: Entity,
+    age: u64,
+    bytes: u64,
+    events: u64,
+}
+fn retain_hidden(
+    hidden: &mut [HiddenPool],
+    streams: &mut std::collections::HashSet<Entity>,
+    mut evict: impl FnMut(Entity),
+) {
+    hidden.sort_unstable_by_key(|pool| (pool.age, pool.entity.to_bits()));
+    let mut remaining = HIDDEN_LIMIT;
+    for pool in hidden {
+        let events = if streams.contains(&pool.stream) {
+            0
+        } else {
+            pool.events
+        };
+        if let Some(next) = pool
+            .bytes
+            .checked_add(events)
+            .and_then(|bytes| remaining.checked_sub(bytes))
+        {
+            remaining = next;
+            streams.insert(pool.stream);
+        } else {
+            evict(pool.entity);
+        }
+    }
 }
 
 struct Emitter {
@@ -203,9 +241,17 @@ impl GpuParticles {
     fn finish_recording(&mut self, target: Option<RenderTarget>, submitted: bool) {
         let matches = |candidate| target.is_none_or(|target| candidate == target);
         if let Some(gpu) = &mut self.gpu {
-            for queue in gpu.events.values_mut() {
-                queue.finish(target, submitted);
+            gpu.events
+                .retain(|_, queue| queue.settle(target, submitted));
+            for (entity, view, stamp, _) in
+                gpu.pending_views.extract_if(.., |entry| matches(entry.3))
+            {
+                if let Some(state) = gpu.emitters.get_mut(&entity) {
+                    state.views.finish(view, stamp, submitted);
+                }
             }
+            gpu.emitters
+                .retain(|_, state| state.lifetime.settle(target, submitted));
             for state in gpu.emitters.values_mut() {
                 if let Some((_, old)) = state.previous.take_if(|(owner, _)| matches(*owner))
                     && !submitted
@@ -449,21 +495,15 @@ impl RenderFeature3d for GpuParticles {
         self.draws.clear();
         self.draw_view = None;
         let stats = self.interactions.capture(world);
-        if let Some(diagnostics) = world.get_resource::<crate::VfxBudgetDiagnostics>() {
+        self.diagnostics = world.get_resource::<crate::VfxBudgetDiagnostics>().cloned();
+        if let Some(diagnostics) = &self.diagnostics {
+            diagnostics.records().degraded_particle_pools = 0;
             diagnostics.records().particle_interactions = stats;
         }
         self.emitters.clear();
         self.live_streams.clear();
         self.emitters.extend(self.query.iter(world).filter_map(
             |(entity, settings, clock, playback, transform)| {
-                // Keep hidden streams alive, but only eligible emitters request lighting.
-                if self.gpu.is_some() && playback.mode() != GpuParticlePlaybackMode::Stopped {
-                    self.live_streams.insert(
-                        entity
-                            .get::<crate::effect::Family>()
-                            .map_or(entity.id(), |f| f.stream),
-                    );
-                }
                 let transform = eligible_pose(world, entity, settings, playback, transform)?;
                 let layers = entity.get::<RenderLayers>();
                 let geometry = match settings.renderer {
@@ -515,24 +555,69 @@ impl RenderFeature3d for GpuParticles {
         self.meshes.prune();
         self.images.prune();
         if let Some(gpu) = &mut self.gpu {
-            gpu.events
-                .retain(|stream, _| self.live_streams.contains(stream));
             gpu.collision.prune(&self.collision);
             gpu.compact_indices.prune(self.capture);
+            let mut hidden = Vec::new();
             gpu.emitters.retain(|&entity, state| {
                 state.clock.pending = None;
                 state.views.retain(|_, view_state| {
                     view_state.bindings.begin_frame();
                     self.capture.wrapping_sub(view_state.used) <= 120
                 });
-                world.get::<GpuParticleEmitter3d>(entity).is_some()
-                    && world
-                        .get::<GpuParticlePlayback>(entity)
-                        .is_some_and(|playback| playback.mode() != GpuParticlePlaybackMode::Stopped)
+                let Some(keep_trail) =
+                    pool_policy(world, entity, self.capture.wrapping_sub(state.last_used))
+                else {
+                    return false;
+                };
+                if !keep_trail && state.trail.take().is_some() {
+                    state.views.clear();
+                    state.previous_trail = None;
+                }
+                if self.layers.values().any(|mask| {
+                    mask.sees(
+                        entity,
+                        world
+                            .get::<RenderLayers>(entity)
+                            .copied()
+                            .unwrap_or_default(),
+                    )
+                }) && world
+                    .get::<InheritedVisibility>(entity)
+                    .is_none_or(|v| v.get())
+                {
+                    self.live_streams.insert(
+                        world
+                            .get::<crate::effect::Family>(entity)
+                            .map_or(entity, |f| f.stream),
+                    );
+                    return true;
+                }
+                let stream = world
+                    .get::<crate::effect::Family>(entity)
+                    .map_or(entity, |family| family.stream);
+                let Some(bytes) = state.resident_bytes() else {
+                    return false;
+                };
+                let events = gpu
+                    .events
+                    .get(&stream)
+                    .map_or(0, |q| EventQueue::bytes(q.capacity));
+                hidden.push(HiddenPool {
+                    entity,
+                    stream,
+                    age: self.capture.wrapping_sub(state.last_used),
+                    bytes,
+                    events,
+                });
+                true
             });
+            retain_hidden(&mut hidden, &mut self.live_streams, |entity| {
+                gpu.emitters.remove(&entity);
+            });
+            gpu.events
+                .retain(|stream, _| self.live_streams.contains(stream));
         }
     }
-
     fn needs_scene_lighting_for_view(&self, view: &ExtractedView) -> bool {
         self.layers.get(&view.id).is_some_and(|layers| {
             self.demand
@@ -570,8 +655,13 @@ impl RenderFeature3d for GpuParticles {
         let gpu = self
             .gpu
             .get_or_insert_with(|| DeviceParticles::new(device, context.pipeline_cache()));
+        if gpu.fields.is_none() {
+            gpu.fields = Some(interactions::FieldsGpu::new(context, &gpu.budget)?);
+        }
         gpu.fields
-            .upload(context, &self.interactions, self.capture)?;
+            .as_mut()
+            .ok_or(WgpuRenderError::InvalidTarget("particle fields"))?
+            .upload(context, &self.interactions, self.capture, &gpu.budget)?;
         for i in 0..8 {
             gpu.ensure_compute(i, context.gpu_context().into())?;
         }
@@ -600,11 +690,25 @@ impl RenderFeature3d for GpuParticles {
             }
         }
         let mut draws = 0;
-        for emitter in self
-            .emitters
-            .iter()
-            .filter(|emitter| layers.sees(emitter.entity, emitter.layers))
-        {
+        // Give nearer visible pools first choice of any spare trail capacity.
+        self.admission.clear();
+        self.admission.extend(0..self.emitters.len());
+        self.admission.sort_unstable_by(|&a, &b| {
+            let (a, b) = (&self.emitters[a], &self.emitters[b]);
+            let distance = |e: &Emitter| {
+                e.transform
+                    .translation()
+                    .distance_squared(view.eye.truncate())
+            };
+            distance(a)
+                .total_cmp(&distance(b))
+                .then(a.entity.to_bits().cmp(&b.entity.to_bits()))
+        });
+        for &index in &self.admission {
+            let emitter = &self.emitters[index];
+            if !layers.sees(emitter.entity, emitter.layers) {
+                continue;
+            }
             let capacity = emitter.settings.capacity();
             let groups = dispatch::dispatch_workgroups_1d(
                 capacity,
@@ -615,20 +719,102 @@ impl RenderFeature3d for GpuParticles {
                     "GPU particle emitter capacity exceeds device max_compute_workgroups_per_dimension",
                 ));
             }
-            let trail_size = emitter
+            let current = gpu.emitters.get(&emitter.entity);
+            let replacement = current.is_none_or(|pool| pool.capacity != capacity);
+            let base = if replacement {
+                EmitterGpu::storage_bytes(capacity)
+                    .ok_or(WgpuRenderError::Capacity("particle storage"))?
+            } else {
+                0
+            };
+            let family = emitter.options.family;
+            let stream_id = family.map_or(emitter.entity, |f| f.stream);
+            let capacity_events = family
+                .map_or(
+                    if emitter.options.rule_count > 0 {
+                        4096
+                    } else {
+                        0
+                    },
+                    |f| f.budgets.events_per_tick,
+                )
+                .min(4096);
+            let events = if gpu
+                .events
+                .get(&stream_id)
+                .is_none_or(|q| q.capacity != capacity_events)
+            {
+                EventQueue::bytes(capacity_events)
+            } else {
+                0
+            };
+            let old_view = current
+                .filter(|_| !replacement)
+                .and_then(|p| p.views.recording(&view.view.id));
+            let uniforms = u64::from(old_view.is_none())
+                + u64::from(
+                    emitter.settings.collision_camera.is_some()
+                        && old_view.is_none_or(|v| v.collision_uniform.is_none()),
+                );
+            let base = base
+                .checked_add(events + uniforms * size_of::<Params>() as u64)
+                .ok_or(WgpuRenderError::Capacity("particle pool"))?;
+            let available = gpu.budget.limit().saturating_sub(gpu.budget.used());
+            if base > available {
+                if let Some(pool) = gpu.emitters.get_mut(&emitter.entity)
+                    && pool.capacity != capacity
+                {
+                    pool.lifetime.retire_for.get_or_insert(view.temporal.target);
+                }
+                if let Some(d) = &self.diagnostics {
+                    d.records().degraded_particle_pools += 1;
+                }
+                continue;
+            }
+            let requested = emitter
                 .options
                 .trail
                 .map(|t| TrailSize::checked(t, capacity, &device.limits()))
                 .transpose()?;
+            let old = current
+                .filter(|_| !replacement)
+                .and_then(|pool| pool.trail.as_ref().map(|t| t.size));
+            let trail_size = if current.is_some_and(|p| p.last_used == self.capture) {
+                old
+            } else {
+                requested.and_then(|size| size.admit(old, available - base))
+            };
+            if trail_size != requested {
+                if let Some(d) = &self.diagnostics {
+                    d.records().degraded_particle_pools += 1;
+                }
+                if trail_size.is_none() && emitter.options.family.is_some_and(|f| f.ribbon_only) {
+                    continue;
+                }
+            }
             if trail_size.is_some() {
                 gpu.ensure_draw_group(context.gpu_context().into(), true)?;
                 for &i in trails::stages(emitter.settings.blend) {
                     gpu.ensure_compute(i, context.gpu_context().into())?;
                 }
             }
-            let state = gpu.emitters.entry(emitter.entity).or_insert_with(|| {
-                EmitterGpu::new(context, capacity, Arc::clone(&emitter.identity))
-            });
+            let fields = gpu
+                .fields
+                .as_ref()
+                .ok_or(WgpuRenderError::InvalidTarget("particle fields"))?;
+            let state = match gpu.emitters.entry(emitter.entity) {
+                std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    let mut state = EmitterGpu::new(
+                        context,
+                        capacity,
+                        Arc::clone(&emitter.identity),
+                        &gpu.budget,
+                    )?;
+                    state.lifetime.created_for = Some(view.temporal.target);
+                    v.insert(state)
+                }
+            };
             if state.capacity != capacity {
                 let previous = (Arc::ptr_eq(&state.identity, &emitter.identity)
                     && state.pending_reset.is_none())
@@ -638,9 +824,13 @@ impl RenderFeature3d for GpuParticles {
                         .clone()
                         .unwrap_or_else(|| state.storage.indirect.clone())
                 });
-                let new = EmitterGpu::new(context, capacity, Arc::clone(&emitter.identity));
+                let new = EmitterGpu::new(
+                    context,
+                    capacity,
+                    Arc::clone(&emitter.identity),
+                    &gpu.budget,
+                )?;
                 let old = std::mem::replace(state, new);
-                state.generation = old.generation.wrapping_add(1);
                 state.previous = Some((view.temporal.target, Box::new(old)));
                 state.previous_indirect = previous;
             } else if !Arc::ptr_eq(&state.identity, &emitter.identity)
@@ -668,13 +858,28 @@ impl RenderFeature3d for GpuParticles {
             // The first reader owns this step, even when the depth producer records later or
             // drops out. Its staged copy only becomes a collision input after submission.
             if state.trail.as_ref().map(|t| t.size) != trail_size {
+                let next = trail_size
+                    .map(|size| TrailPool::new(context, size, &gpu.budget))
+                    .transpose()?;
                 state.previous_trail = Some((view.temporal.target, state.trail.take()));
                 // A disabled pool must not remain resident through stale bind groups.
                 for v in state.views.values_mut() {
                     v.bindings.clear();
                 }
-                state.trail = trail_size.map(|size| TrailPool::new(context, size));
-                state.generation = state.generation.wrapping_add(1);
+                state.trail = next;
+            }
+            state.lifetime.retire_for = None;
+            state.last_used = self.capture;
+            for b in [
+                &state.storage.particles,
+                &state.storage.alive,
+                &state.storage.indirect,
+                &state.storage.ranks,
+            ] {
+                b.retain(context);
+            }
+            if let Some(t) = &state.trail {
+                t.retain(context);
             }
             let sim_dt = state.clock.stage(
                 &emitter.clock,
@@ -684,25 +889,22 @@ impl RenderFeature3d for GpuParticles {
                 state.pending_reset.is_some(),
             );
             let simulate = sim_dt > 0.0;
-            let family = emitter.options.family;
-            let capacity_events = family
-                .map_or(
-                    if emitter.options.rule_count > 0 {
-                        4096
-                    } else {
-                        0
-                    },
-                    |f| f.budgets.events_per_tick,
-                )
-                .min(4096);
-            let queue = gpu
-                .events
-                .entry(family.map_or(emitter.entity, |f| f.stream))
-                .or_insert_with(|| EventQueue::new(context, capacity_events));
+            let queue = match gpu.events.entry(stream_id) {
+                std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert(EventQueue::new(context, capacity_events, &gpu.budget)?)
+                }
+            };
             if queue.capacity != capacity_events {
-                let old = std::mem::replace(queue, EventQueue::new(context, capacity_events));
+                let old = std::mem::replace(
+                    queue,
+                    EventQueue::new(context, capacity_events, &gpu.budget)?,
+                );
                 queue.generation = old.generation;
                 queue.previous = Some(Box::new(old));
+            }
+            for buffer in &queue.buffers {
+                buffer.retain(context);
             }
             queue.stage(
                 context,
@@ -724,6 +926,7 @@ impl RenderFeature3d for GpuParticles {
                 ParticleGeometry::Atlas(Some(image)) => Some(context.sampled_image(image)?),
                 _ => None,
             };
+            let particle_fields = fields;
             let fields = Fields::read(board, emitter.entity, emitter.layers)?;
             let world = emitter.settings.world_interaction;
             let terrain = fields
@@ -747,12 +950,12 @@ impl RenderFeature3d for GpuParticles {
                 wind.filter(|wind| wind.authored && emitter.settings.wind_influence > 0.0);
             let textures = [
                 depth,
-                fog.map_or(&gpu.empty_froxel_lut, |(texture, _)| texture),
-                inputs[0].map_or(&gpu.empty_field, |(texture, _)| texture),
-                inputs[1].map_or(&gpu.empty_field, |(texture, _)| texture),
-                inputs[2].map_or(&gpu.empty_accumulation, |(texture, _)| texture),
-                wind_texture.map_or(&gpu.empty_field, |wind| &wind.noise),
-                image.as_ref().unwrap_or(&gpu.empty_field),
+                fog.map_or(&particle_fields.empty_froxel_lut, |(texture, _)| texture),
+                inputs[0].map_or(&particle_fields.empty_field, |(texture, _)| texture),
+                inputs[1].map_or(&particle_fields.empty_field, |(texture, _)| texture),
+                inputs[2].map_or(&particle_fields.empty_accumulation, |(texture, _)| texture),
+                wind_texture.map_or(&particle_fields.empty_field, |wind| &wind.noise),
+                image.as_ref().unwrap_or(&particle_fields.empty_field),
                 collision.map_or(depth, |(sample, _)| &sample.texture.view),
             ];
             let residency = [
@@ -764,38 +967,47 @@ impl RenderFeature3d for GpuParticles {
                 wind_texture.map(|wind| wind.noise_residency),
                 None,
                 collision.map(|(sample, _)| sample.texture.allocation.id()),
+                Some(particle_fields.sdf_residency()),
+                queue.buffers[0].0.allocation_id(),
+                state.storage.particles.0.allocation_id(),
             ];
-            let view_state = state
-                .views
-                .entry(view.view.id)
-                .or_insert_with(|| EmitterViewState {
-                    uniform: buffer(
-                        context,
-                        size_of::<Params>() as u64,
-                        wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    ),
-                    collision_uniform: None,
-                    used: self.capture,
-                    bindings: ResidencyBindGroupCache::new(16, 120),
-                });
+            let stamp = context.frame_packet().presentation_stamp();
+            gpu.pending_views
+                .push((emitter.entity, view.view.id, stamp, view.temporal.target));
+            let view_state = state.views.try_prepare(
+                view.view.id,
+                stamp,
+                |_| true,
+                || {
+                    Ok::<_, WgpuRenderError>(EmitterViewState {
+                        uniform: PoolBuffer::new(
+                            context,
+                            size_of::<Params>() as u64,
+                            wgpu::BufferUsages::UNIFORM,
+                            &gpu.budget,
+                        )?,
+                        collision_uniform: None,
+                        used: self.capture,
+                        bindings: ResidencyBindGroupCache::new(16, 120),
+                    })
+                },
+            )?;
             view_state.used = self.capture;
             if collision.is_some() && view_state.collision_uniform.is_none() {
-                view_state.collision_uniform = Some(buffer(
+                view_state.collision_uniform = Some(PoolBuffer::new(
                     context,
                     size_of::<Params>() as u64,
-                    wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                ));
+                    wgpu::BufferUsages::UNIFORM,
+                    &gpu.budget,
+                )?);
+            }
+            view_state.uniform.retain(context);
+            if let Some(u) = &view_state.collision_uniform {
+                u.retain(context);
             }
             let uses_collision = collision.is_some();
             let binding = view_state.bindings.optional(
-                (
-                    uses_collision,
-                    textures.map(Clone::clone),
-                    queue.parity,
-                    state.generation,
-                    gpu.fields.sdf.clone(),
-                    queue.buffers[0].clone(),
-                ),
+                (uses_collision, textures.map(Clone::clone), queue.parity),
                 residency,
                 || {
                     ViewBinding::new(
@@ -814,12 +1026,12 @@ impl RenderFeature3d for GpuParticles {
                         (
                             &view_state.uniform,
                             uses_collision
-                                .then_some(view_state.collision_uniform.as_ref())
+                                .then_some(view_state.collision_uniform.as_deref())
                                 .flatten(),
                         ),
                         &state.storage,
                         textures,
-                        (&gpu.fields, queue),
+                        (particle_fields, queue),
                         state.trail.as_ref().map(|t| {
                             (
                                 t,
@@ -871,9 +1083,9 @@ impl RenderFeature3d for GpuParticles {
                     self.interactions.records.len() as u32,
                     emitter.options.rule_count,
                     family.map_or(4, |f| f.budgets.max_event_depth),
-                    u32::from(self.interactions.sdf.is_some()),
+                    u32::from(particle_fields.sdf().is_some()),
                 ];
-                if let Some(sdf) = &self.interactions.sdf {
+                if let Some(sdf) = particle_fields.sdf() {
                     params.sdf_from_relative = sdf.world_to_uv.to_cols_array_2d();
                 }
                 if let Some(f) = family {
@@ -981,6 +1193,7 @@ impl RenderFeature3d for GpuParticles {
                     )
                 });
                 self.draws.push(Draw {
+                    order: DrawOrder::new(view, emitter, index),
                     key,
                     reactive,
                     scene: scene_group.clone(),
@@ -1056,6 +1269,7 @@ impl RenderFeature3d for GpuParticles {
                 )
             });
             self.draws.push(Draw {
+                order: DrawOrder::new(view, emitter, index),
                 key,
                 reactive,
                 scene: scene_group.clone(),
@@ -1067,6 +1281,7 @@ impl RenderFeature3d for GpuParticles {
             });
             draws += 1;
         }
+        self.draws.sort_by(|a, b| a.order.compare(b.order));
         context.record_draw_calls(draws);
         Ok(())
     }
@@ -1154,7 +1369,38 @@ const fn optional_input(key: nara_render_core::gpu::GraphResourceKey) -> Feature
     }
 }
 
+#[derive(Clone, Copy)]
+struct DrawOrder {
+    alpha: bool,
+    extraction: usize,
+    depth: f32,
+    entity: u64,
+}
+impl DrawOrder {
+    fn new(view: &RenderFeature3dView<'_>, e: &Emitter, extraction: usize) -> Self {
+        let center = e.transform.translation();
+        Self {
+            extraction,
+            alpha: e.settings.blend == VfxBlendMode::Alpha,
+            depth: (center - view.eye.truncate()).dot(view.forward),
+            entity: e.entity.to_bits(),
+        }
+    }
+    fn compare(self, other: Self) -> std::cmp::Ordering {
+        self.alpha.cmp(&other.alpha).then_with(|| {
+            if self.alpha {
+                other
+                    .depth
+                    .total_cmp(&self.depth)
+                    .then(self.entity.cmp(&other.entity))
+            } else {
+                self.extraction.cmp(&other.extraction)
+            }
+        })
+    }
+}
 struct Draw {
+    order: DrawOrder,
     key: DrawKey,
     reactive: bool,
     scene: wgpu::BindGroup,
@@ -1237,16 +1483,15 @@ struct DeviceParticles {
     trail_layout: Option<wgpu::BindGroupLayout>,
     ribbon_layout: Option<wgpu::BindGroupLayout>,
     compute: [Option<wgpu::ComputePipeline>; COMPUTE.len()],
-    fields: interactions::FieldsGpu,
+    fields: Option<interactions::FieldsGpu>,
+    budget: GpuByteBudget,
+    pending_views: Vec<(Entity, RenderViewId, RenderPresentationStamp, RenderTarget)>,
     events: HashMap<Entity, EventQueue>,
     resetting: std::collections::HashSet<Entity>,
     draws: HashMap<DrawKey, wgpu::RenderPipeline>,
     compact_indices: BindingCache<wgpu::Buffer, GpuMeshIndexBuffer>,
     emitters: HashMap<Entity, EmitterGpu>,
     collision: CollisionDepths,
-    empty_froxel_lut: wgpu::TextureView,
-    empty_field: wgpu::TextureView,
-    empty_accumulation: wgpu::TextureView,
     wind_sampler: wgpu::Sampler,
     atlas_sampler: wgpu::Sampler,
 }
@@ -1361,25 +1606,6 @@ impl DeviceParticles {
     }
 
     fn new(device: &wgpu::Device, pipeline_cache: Option<&wgpu::PipelineCache>) -> Self {
-        let empty = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some(LABEL),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let empty_field = empty.create_view(&Default::default());
-        let empty_accumulation = empty.create_view(&wgpu::TextureViewDescriptor {
-            dimension: Some(wgpu::TextureViewDimension::D2Array),
-            ..Default::default()
-        });
         let sampler = |address_mode| {
             device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some(LABEL),
@@ -1408,16 +1634,15 @@ impl DeviceParticles {
             trail_layout: None,
             ribbon_layout: None,
             compute: Default::default(),
-            fields: interactions::FieldsGpu::new(device),
+            fields: None,
+            budget: GpuByteBudget::new(256 << 20),
+            pending_views: Vec::new(),
             events: HashMap::new(),
             resetting: Default::default(),
             draws: HashMap::new(),
             compact_indices: BindingCache::default(),
             emitters: HashMap::new(),
             collision: CollisionDepths::default(),
-            empty_froxel_lut: empty_froxel_lut(device),
-            empty_field,
-            empty_accumulation,
             wind_sampler: sampler(wgpu::AddressMode::Repeat),
             atlas_sampler: sampler(wgpu::AddressMode::ClampToEdge),
         }
@@ -1710,10 +1935,26 @@ impl SimulationClock {
     }
 }
 
+/// New allocations publish on commit. Displaced allocations retire on commit.
+#[derive(Default)]
+struct PoolLifetime {
+    created_for: Option<RenderTarget>,
+    retire_for: Option<RenderTarget>,
+}
+impl PoolLifetime {
+    fn settle(&mut self, target: Option<RenderTarget>, submitted: bool) -> bool {
+        let matches = |owner: &mut RenderTarget| target.is_none_or(|target| *owner == target);
+        let created = self.created_for.take_if(matches).is_some();
+        let retired = self.retire_for.take_if(matches).is_some();
+        if submitted { !retired } else { !created }
+    }
+}
+
 /// Queue ownership follows the target which first encoded the family this frame.
 struct EventQueue {
+    lifetime: PoolLifetime,
     previous: Option<Box<EventQueue>>,
-    buffers: [wgpu::Buffer; 2],
+    buffers: [PoolBuffer; 2],
     parity: usize,
     generation: u32,
     step: u32,
@@ -1723,17 +1964,38 @@ struct EventQueue {
     capacity: u32,
 }
 impl EventQueue {
-    fn new(ctx: &mut RenderFeature3dPrepare<'_, '_>, capacity: u32) -> Self {
+    fn bytes(capacity: u32) -> u64 {
+        2 * (16 + u64::from(capacity.max(1)) * 64)
+    }
+    fn new(
+        ctx: &mut RenderFeature3dPrepare<'_, '_>,
+        capacity: u32,
+        budget: &GpuByteBudget,
+    ) -> Result<Self, WgpuRenderError> {
         let capacity = capacity.min(4096);
+        let mut make = || {
+            PoolBuffer::new(
+                ctx,
+                Self::bytes(capacity) / 2,
+                wgpu::BufferUsages::STORAGE,
+                budget,
+            )
+        };
+        let buffers = [make()?, make()?];
+        Ok(Self::unpublished(
+            buffers,
+            capacity,
+            ctx.frame_packet().temporal_target(),
+        ))
+    }
+    fn unpublished(buffers: [PoolBuffer; 2], capacity: u32, target: RenderTarget) -> Self {
         Self {
+            lifetime: PoolLifetime {
+                created_for: Some(target),
+                ..Default::default()
+            },
             previous: None,
-            buffers: std::array::from_fn(|_| {
-                buffer(
-                    ctx,
-                    16 + u64::from(capacity.max(1)) * 64,
-                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                )
-            }),
+            buffers,
             parity: 0,
             generation: 1,
             step: 0,
@@ -1742,6 +2004,10 @@ impl EventQueue {
             stepped: false,
             capacity,
         }
+    }
+    fn settle(&mut self, target: Option<RenderTarget>, submitted: bool) -> bool {
+        self.finish(target, submitted);
+        self.lifetime.settle(target, submitted)
     }
     fn stage(
         &mut self,
@@ -1809,9 +2075,10 @@ impl EventQueue {
     }
 }
 struct EmitterGpu {
+    lifetime: PoolLifetime,
     clock: SimulationClock,
     previous: Option<(RenderTarget, Box<EmitterGpu>)>,
-    generation: u32,
+    last_used: u64,
     capacity: u32,
     identity: Arc<()>,
     pending_reset: Option<(RenderTarget, Arc<()>)>,
@@ -1820,82 +2087,120 @@ struct EmitterGpu {
     previous_trail: Option<(RenderTarget, Option<TrailPool>)>,
     // Keep the last submitted emission count until the new pool submits a simulation.
     previous_indirect: Option<wgpu::Buffer>,
-    views: HashMap<RenderViewId, EmitterViewState>,
+    views: ViewResourceMap<RenderViewId, EmitterViewState>,
 }
 
-type BindingKey = (
-    bool,
-    [wgpu::TextureView; 8],
-    usize,
-    u32,
-    wgpu::TextureView,
-    wgpu::Buffer,
-);
+type BindingKey = (bool, [wgpu::TextureView; 8], usize);
 struct EmitterViewState {
-    uniform: wgpu::Buffer,
-    collision_uniform: Option<wgpu::Buffer>,
+    uniform: PoolBuffer,
+    collision_uniform: Option<PoolBuffer>,
     used: u64,
     bindings: ResidencyBindGroupCache<BindingKey, ViewBinding>,
 }
 
 struct Storage {
-    particles: wgpu::Buffer,
-    alive: wgpu::Buffer,
-    indirect: wgpu::Buffer,
-    ranks: wgpu::Buffer,
+    particles: PoolBuffer,
+    alive: PoolBuffer,
+    indirect: PoolBuffer,
+    ranks: PoolBuffer,
 }
 
+const HIDDEN_LIMIT: u64 = 32 << 20;
+
+// Maintenance runs even for emitters excluded from all view demands.
+fn pool_policy(world: &World, entity: Entity, age: u64) -> Option<bool> {
+    if world.get::<GpuParticleEmitter3d>(entity)?.capacity() == 0
+        || world.get::<GpuParticlePlayback>(entity)?.mode() == GpuParticlePlaybackMode::Stopped
+        || age > 120
+    {
+        return None;
+    }
+    world.get::<GpuParticleSpawnClock>(entity)?;
+    world.get::<GlobalTransform>(entity)?;
+    Some(world.get::<crate::GpuParticleTrail3d>(entity).is_some())
+}
+struct PoolBuffer(ResidentBuffer);
+impl std::ops::Deref for PoolBuffer {
+    type Target = wgpu::Buffer;
+    fn deref(&self) -> &Self::Target {
+        self.0.buffer().expect("committed particle buffer")
+    }
+}
+impl PoolBuffer {
+    fn new(
+        ctx: &mut RenderFeature3dPrepare<'_, '_>,
+        size: u64,
+        usage: wgpu::BufferUsages,
+        budget: &GpuByteBudget,
+    ) -> Result<Self, WgpuRenderError> {
+        let mut buffer = ResidentBuffer::new(LABEL, usage)?.with_growth(BufferGrowth::Exact);
+        let stamp = ctx.frame_packet().presentation_stamp();
+        buffer.stage_capacity(&mut ctx.uploads(), stamp, size, Some(budget))?;
+        // The complete pool is staged as a unit until the owning target settles.
+        buffer.finish_staged(stamp, true, None, |_| {});
+        Ok(Self(buffer))
+    }
+    fn retain(&self, ctx: &mut RenderFeature3dPrepare<'_, '_>) {
+        if let Some(a) = self.0.recording() {
+            ctx.uploads().retain_charge(a);
+        }
+    }
+}
 impl EmitterGpu {
-    fn new(context: &mut RenderFeature3dPrepare<'_, '_>, capacity: u32, identity: Arc<()>) -> Self {
+    fn storage_bytes(capacity: u32) -> Option<u64> {
+        let n = u64::from(capacity);
+        let groups = u64::from(capacity.div_ceil(GPU_PARTICLES_CS_RANK_DEAD_WORKGROUP_SIZE[0]));
+        n.checked_mul(PARTICLE_STRIDE + 8)?
+            .checked_add((groups + 4096) * 4 + INDIRECT_BYTES)
+    }
+    fn resident_bytes(&self) -> Option<u64> {
+        let base = Self::storage_bytes(self.capacity)?.checked_add(match &self.trail {
+            Some(t) => t.size.resident_bytes()?,
+            None => 0,
+        })?;
+        self.views.values().try_fold(base, |total, v| {
+            total.checked_add(
+                v.uniform.size() + v.collision_uniform.as_ref().map_or(0, |b| b.size()),
+            )
+        })
+    }
+    fn new(
+        context: &mut RenderFeature3dPrepare<'_, '_>,
+        capacity: u32,
+        identity: Arc<()>,
+        budget: &GpuByteBudget,
+    ) -> Result<Self, WgpuRenderError> {
         let storage = wgpu::BufferUsages::STORAGE;
         let slots = u64::from(capacity);
         let groups = u64::from(
             dispatch::dispatch_workgroups_1d(capacity, GPU_PARTICLES_CS_RANK_DEAD_WORKGROUP_SIZE)
                 [0],
         );
-        Self {
+        Ok(Self {
             capacity,
             identity,
             clock: SimulationClock::default(),
             previous: None,
-            generation: 1,
+            lifetime: PoolLifetime::default(),
+            last_used: 0,
             pending_reset: None,
-            views: HashMap::new(),
+            views: Default::default(),
             previous_indirect: None,
             trail: None,
             previous_trail: None,
             storage: Storage {
-                particles: buffer(
-                    context,
-                    slots * PARTICLE_STRIDE,
-                    storage | wgpu::BufferUsages::COPY_DST,
-                ),
-                alive: buffer(context, slots * 4, storage),
-                indirect: buffer(
+                particles: PoolBuffer::new(context, slots * PARTICLE_STRIDE, storage, budget)?,
+                alive: PoolBuffer::new(context, slots * 4, storage, budget)?,
+                indirect: PoolBuffer::new(
                     context,
                     INDIRECT_BYTES,
-                    storage
-                        | wgpu::BufferUsages::INDIRECT
-                        | wgpu::BufferUsages::COPY_SRC
-                        | wgpu::BufferUsages::COPY_DST,
-                ),
-                ranks: buffer(context, (slots + groups + 4096) * 4, storage),
+                    storage | wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_SRC,
+                    budget,
+                )?,
+                ranks: PoolBuffer::new(context, (slots + groups + 4096) * 4, storage, budget)?,
             },
-        }
+        })
     }
-}
-
-fn buffer(
-    context: &mut RenderFeature3dPrepare<'_, '_>,
-    size: u64,
-    usage: wgpu::BufferUsages,
-) -> wgpu::Buffer {
-    context.create_buffer(&wgpu::BufferDescriptor {
-        label: Some(LABEL),
-        size,
-        usage,
-        mapped_at_creation: false,
-    })
 }
 
 #[derive(Clone)]
@@ -1945,7 +2250,7 @@ impl ViewBinding {
                 buffer(16, &fields.buffer),
                 buffer(17, &queue.buffers[queue.parity]),
                 buffer(18, &queue.buffers[1 - queue.parity]),
-                texture_binding(19, &fields.sdf),
+                texture_binding(19, &fields.volume().1),
                 sampler_binding(20, &fields.sampler),
                 buffer(1, &storage.particles),
                 buffer(2, &storage.alive),
