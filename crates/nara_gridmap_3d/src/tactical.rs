@@ -308,7 +308,7 @@ impl TacticalGridGraph {
         }
         let mut dirty: BTreeSet<_> = dirty_columns.iter().copied().collect();
         // A rule tile can resolve to a different physical shape after a neighboring edit.
-        if !map.rules.rules.is_empty() {
+        if !map.rules.is_empty() {
             for &column in dirty_columns {
                 dirty.extend(FOUR.into_iter().filter_map(|dir| column.offset(dir, 1)));
             }

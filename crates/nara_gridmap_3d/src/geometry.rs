@@ -13,10 +13,14 @@ struct Envelope {
     polygons: Vec<GridPolygon>,
 }
 pub fn unit_geometry(shape: GridBlockShape) -> Result<Vec<GridPolygon>, GridMap3dError> {
-    if matches!(shape, GridBlockShape::Stairs { steps: 0 })
-        || matches!(shape, GridBlockShape::Slab { height: h } | GridBlockShape::BridgeDeck { thickness: h } if !(h > 0. && h <= 1.))
-    {
-        return Err(GridMap3dError::InvalidGeometry(GridCellCoord::default()));
+    unit_geometry_at(shape, GridCellCoord::default())
+}
+pub(crate) fn unit_geometry_at(
+    shape: GridBlockShape,
+    p: GridCellCoord,
+) -> Result<Vec<GridPolygon>, GridMap3dError> {
+    if !shape.representable(GridTopology::Cube) {
+        return Err(GridMap3dError::InvalidGeometry(p));
     }
     let mut env = Envelope {
         shape,
@@ -61,9 +65,6 @@ impl Envelope {
             CornerOuter => (0.0, [0.0, 0.0, 1.0, 0.0]),
             Stairs { steps } => return self.stairs(steps),
         };
-        if bottom >= 1.0 {
-            return Err(GridMap3dError::InvalidGeometry(GridCellCoord::default()));
-        }
         let base = ring(bottom, 0.0, 1.0);
         let top = std::array::from_fn::<_, 4, _>(|i| Vec3 {
             y: heights[i],

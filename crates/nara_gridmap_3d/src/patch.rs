@@ -11,6 +11,8 @@ pub enum OverlapPolicy {
 /// Optimistic transaction. Every operation observes previous operations in this
 /// patch. Failed operations leave the existing overlay intact. All coordinates
 /// consulted by a successful operation survive cancellation in the read set.
+/// A patch may touch up to 4096 distinct chunks and retain 64 sparse selections.
+/// A conservative 256 MiB work estimate includes temporary storage and undo.
 #[derive(Clone, Default, Debug)]
 pub struct GridMap3dPatch {
     read_set: Cells,
@@ -19,6 +21,8 @@ pub struct GridMap3dPatch {
     identity: Option<(u64, u64)>,
     generations: BTreeMap<C, u64>,
     sparse_boxes: Vec<(P, P)>,
+    // Count successful work even when subsequent writes cancel it.
+    cell_work: usize,
 }
 #[derive(Clone, Debug)]
 pub struct GridMap3dPatchReceipt {
@@ -47,16 +51,49 @@ impl GridMap3dPatch {
         Ok(())
     }
     fn view(&self, m: &GridMap3d, p: P) -> Option<PackedCell> {
-        self.writes.get(&p).copied().unwrap_or_else(|| m.packed(p))
+        self.writes
+            .get(&p)
+            .or_else(|| self.read_set.get(&p))
+            .copied()
+            .unwrap_or_else(|| m.packed(p))
+    }
+    fn check_sparse_read(&self, m: &GridMap3d, p: P) -> Result<(), E> {
+        if !self.sparse_boxes.is_empty()
+            && !self.read_set.contains_key(&p)
+            && self.sparse_boxes.iter().any(|&(lo, hi)| p.inside(lo, hi))
+            && m.packed(p).is_some()
+        {
+            return Err(E::Conflict(p));
+        }
+        Ok(())
+    }
+    fn preflight_box(&self, min: P, max: P) -> Result<(), E> {
+        let cells = volume(min.array(), max.array());
+        let lo = min.chunk_coord();
+        let hi = max.chunk_coord();
+        let chunks = volume(lo.array(), hi.array());
+        // First reject impossible boxes in constant time, even at i32 extremes.
+        let work = self.cell_work.saturating_add(cells);
+        check_cost(work, chunks.max(self.generations.len()))?;
+        if check_cost(work, chunks + self.generations.len()).is_err() {
+            // Only borderline requests need an exact overlap count (bounded by MAX_CHUNKS).
+            let shared = self
+                .generations
+                .keys()
+                .filter(|&&c| intersects(c, min, max))
+                .count();
+            check_cost(work, chunks + self.generations.len() - shared)?;
+        }
+        Ok(())
     }
     fn stage(&mut self, m: &GridMap3d, edits: Cells) -> Result<&mut Self, E> {
-        self.check(m)?;
         for p in edits.keys() {
             let c = p.chunk_coord();
             if m.residency(c) == ChunkResidency::Unloaded {
                 return Err(E::ChunkUnloaded(c));
             }
         }
+        self.cell_work += edits.len();
         self.expected_palette_revision = Some(m.palette_revision);
         self.identity = Some((m.map_incarnation, m.rollback_epoch));
         for (p, value) in edits {
@@ -81,15 +118,31 @@ impl GridMap3dPatch {
         layer: Option<u8>,
         reject: bool,
     ) -> Result<Cells, E> {
+        self.check(m)?;
         let mut edits = Cells::new();
+        let mut chunks = BTreeSet::new();
+        // Every expansion is charged before inserting into the temporary overlay.
+        let mut reserve = |p: P, count: usize| {
+            self.check_sparse_read(m, p)?;
+            let c = p.chunk_coord();
+            if !self.generations.contains_key(&c) {
+                chunks.insert(c);
+            }
+            check_cost(
+                self.cell_work + count,
+                self.generations.len() + chunks.len(),
+            )
+        };
         for p in points {
             if edits.contains_key(&p) {
                 continue;
             }
             let Some(cell) = self.view(m, p) else {
+                reserve(p, edits.len() + 1)?;
                 edits.insert(p, None);
                 continue;
             };
+            self.check_sparse_read(m, p)?;
             if reject {
                 return Err(E::Overlap(p));
             }
@@ -107,9 +160,16 @@ impl GridMap3dPatch {
                 v.layer = l
             }
             m.expand(a, v, |q, c| {
+                if !edits.contains_key(&q) {
+                    reserve(q, edits.len() + 1)?;
+                }
                 edits.insert(q, layer.map(|_| c));
                 Ok(())
             })?;
+            if !edits.contains_key(&p) {
+                // A concurrent follower cannot redirect an earlier owner read.
+                return Err(E::Conflict(p));
+            }
         }
         Ok(edits)
     }
@@ -120,7 +180,14 @@ impl GridMap3dPatch {
         v: GridCellValue,
         policy: OverlapPolicy,
     ) -> Result<&mut Self, E> {
-        let mut piece = Vec::new();
+        let cells = m
+            .entry(v)?
+            .footprint
+            .map(usize::from)
+            .into_iter()
+            .product::<usize>();
+        check_cost(self.cell_work + cells, self.generations.len())?;
+        let mut piece = Vec::with_capacity(cells);
         m.expand(a, v, |p, c| {
             piece.push((p, c));
             Ok(())
@@ -147,7 +214,7 @@ impl GridMap3dPatch {
         if m.entry(v)?.footprint != [1; 3] {
             return Err(E::MultiCellRequiresPlacePiece);
         }
-        check_volume(min, max)?;
+        self.preflight_box(min, max)?;
         let mut edits = self.collect(m, min.through(max), None, false)?;
         for p in min.through(max) {
             edits.insert(p, Some(PackedCell::anchor(v)));
@@ -159,10 +226,14 @@ impl GridMap3dPatch {
         self.stage(m, edits)
     }
     fn region(&mut self, m: &GridMap3d, min: P, max: P, layer: Option<u8>) -> Result<&mut Self, E> {
-        let sparse = check_volume(min, max).is_err();
+        let sparse = volume(min.array(), max.array()) > 1 << 22;
         let edits = if !sparse {
+            self.preflight_box(min, max)?;
             self.collect(m, min.through(max), layer, false)?
         } else {
+            if self.sparse_boxes.len() >= 64 {
+                return Err(E::EditBudgetExceeded);
+            }
             // Very large sparse selections operate on occupied coordinates only.
             for &c in &m.ledger.unloaded_chunks {
                 if intersects(c, min, max) {
@@ -226,7 +297,7 @@ impl GridMap3dPatch {
         }
         // A resolved halo cell can read one more authored neighbor. Logical entries
         // also cover snapshots captured with an externally compiled resolver.
-        let resolves_neighbors = !m.rules.rules.is_empty() || m.palette.has_logical_tiles;
+        let resolves_neighbors = !m.rules.is_empty() || m.palette.has_logical_tiles;
         let radius = if resolves_neighbors { 2 } else { 1 };
         let mut dirty = BTreeMap::<C, D>::new();
         let mut spans = BTreeMap::new();
@@ -237,6 +308,7 @@ impl GridMap3dPatch {
             expected_palette_revision: self.expected_palette_revision,
             generations: self.generations.clone(),
             sparse_boxes: self.sparse_boxes.clone(),
+            cell_work: self.read_set.len(),
             ..Self::new()
         };
         for (&p, &before) in &self.read_set {
@@ -323,13 +395,13 @@ impl GridMap3dPatch {
         }
         // Commit begins here. All fallible work is complete.
         for (&p, &after) in &self.writes {
-            m.spans.0.remove(&p);
+            m.spans.remove(&p);
             m.chunks
                 .entry(p.chunk_coord())
                 .or_default()
                 .write(p.index(), after.unwrap_or_default());
         }
-        m.spans.0.extend(spans);
+        m.spans.extend(spans);
         let mut emptied_chunks = BTreeSet::new();
         for (&c, &domains) in &dirty {
             let s = m.ledger.stamps.entry(c).or_default();
@@ -360,19 +432,28 @@ fn intersects(c: C, min: P, max: P) -> bool {
         .zip(max.chunk_coord().array())
         .all(|((&x, a), b)| a <= x && x <= b)
 }
-fn check_volume(min: P, max: P) -> Result<(), E> {
-    let count = min
-        .array()
-        .into_iter()
-        .zip(max.array())
-        .try_fold(1i64, |v, (a, b)| {
-            v.checked_mul((i64::from(b) - i64::from(a) + 1).max(0))
-        });
-    if count.is_some_and(|n| n <= 1 << 22) {
-        Ok(())
-    } else {
-        Err(E::EditBudgetExceeded)
+fn volume(min: [i32; 3], max: [i32; 3]) -> usize {
+    min.into_iter().zip(max).fold(1usize, |n, (lo, hi)| {
+        let width = (i64::from(hi) - i64::from(lo) + 1).max(0);
+        n.saturating_mul(usize::try_from(width).unwrap_or(usize::MAX))
+    })
+}
+
+const MAX_CHUNKS: usize = 4096;
+const PATCH_BYTES: usize = 256 * 1024 * 1024;
+// Reserve one physical allocation per distinct touched chunk, even for existing
+// chunks that may disappear before commit or be recreated by undo. Include the
+// occupancy and B-tree node slack, generations, stamps and up to 27 dirty neighbors.
+const CHUNK_BYTES: usize =
+    CHUNK_VOLUME * size_of::<PackedCell>() + 4 * size_of::<Chunk16>() + 27 * 256;
+// Five cell trees (reads, writes, staging and both inverse trees), footprint
+// expansion, span sets and reverse links. Charge repeat edits conservatively.
+const CELL_BYTES: usize = 5 * 4 * size_of::<(P, Option<PackedCell>)>() + 256;
+fn check_cost(cells: usize, chunks: usize) -> Result<(), E> {
+    if chunks > MAX_CHUNKS || cells > (PATCH_BYTES - chunks * CHUNK_BYTES) / CELL_BYTES {
+        return Err(E::EditBudgetExceeded);
     }
+    Ok(())
 }
 fn halo_chunks(p: P, radius: i32) -> impl Iterator<Item = C> {
     let [x, y, z] = p.local().map(|n| match n {
@@ -392,6 +473,31 @@ fn halo_chunks(p: P, radius: i32) -> impl Iterator<Item = C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preflight_caps_cells_and_chunks_without_building_the_overlay() {
+        let mut patch = GridMap3dPatch::new();
+        assert!(matches!(
+            patch.preflight_box(P::default(), P::new(4_194_303, 0, 0)),
+            Err(E::EditBudgetExceeded)
+        ));
+        assert!(matches!(
+            patch.preflight_box(P::default(), P::new(99, 99, 99)),
+            Err(E::EditBudgetExceeded)
+        ));
+        patch.cell_work = (PATCH_BYTES - CHUNK_BYTES) / CELL_BYTES - 1;
+        let mut m = GridMap3d::default();
+        let id = PaletteId::new(1).unwrap();
+        m.insert_palette_entry(GridPaletteEntry::new(id, "solid", GridBlockShape::Solid))
+            .unwrap();
+        patch
+            .set_cell(&m, P::default(), GridCellValue::new(id))
+            .unwrap();
+        assert!(matches!(
+            patch.clear_cell(&m, P::default()),
+            Err(E::EditBudgetExceeded)
+        ));
+        assert_eq!(patch.apply(&mut m).unwrap().changed_cells, 1);
+    }
     #[test]
     fn exhausted_revision_is_atomic_across_chunks() {
         let mut m = GridMap3d::default();

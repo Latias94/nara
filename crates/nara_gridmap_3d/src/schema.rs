@@ -370,7 +370,7 @@ impl GridRecord {
                 .collect(),
             rules: m
                 .rules
-                .rules
+                .declarations()
                 .iter()
                 .map(|r| RuleRow {
                     ruleset_id: r.ruleset_id,
@@ -396,6 +396,9 @@ impl GridRecord {
         })
     }
     fn into_map(self) -> Result<GridMap3d, ComponentCodecError> {
+        if self.rules.len() > crate::resolve::MAX_FACE_RULES {
+            return Err(invalid());
+        }
         let refs = self
             .bindings
             .iter()
@@ -485,7 +488,7 @@ impl GridRecord {
                 if !span.is_empty() {
                     span.insert(p.chunk_coord());
                     if span.len() > 1 {
-                        spans.0.insert(p, span);
+                        spans.insert(p, span);
                     }
                 }
             } else {

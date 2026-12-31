@@ -1,4 +1,5 @@
 use super::*;
+use crate::raycast::RayAxis as Axis;
 use nara_core::Ray3d;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -9,34 +10,6 @@ pub struct HexRayHit {
     /// World lattice face. For an internal riser this identifies its authored side.
     pub face: HexFace,
     pub normal: Vec3,
-}
-
-#[derive(Clone, Copy)]
-struct Axis {
-    o: f64,
-    d: f64,
-}
-impl Axis {
-    fn at(self, t: f64) -> f64 {
-        self.d.mul_add(t, self.o)
-    }
-    fn clip(self, lo: f64, hi: f64, span: &mut [f64; 2]) -> bool {
-        if self.d == 0. {
-            return (lo..=hi).contains(&self.o);
-        }
-        let a = (lo - self.o) / self.d;
-        let b = (hi - self.o) / self.d;
-        span[0] = span[0].max(a.min(b));
-        span[1] = span[1].min(a.max(b));
-        span[0] <= span[1]
-    }
-    fn crossing(self, plane: f64) -> f64 {
-        if self.d == 0. {
-            f64::INFINITY
-        } else {
-            (plane - self.o) / self.d
-        }
-    }
 }
 
 fn axial(t: GridTopology, [x, y, z]: Point) -> Point {
@@ -57,6 +30,7 @@ struct Cast<'a> {
     map: &'a GridMap3d,
     origin: Point,
     direction: Point,
+    vertical: Axis,
     range: [f64; 2],
     los_only: bool,
     floors: Option<FloorLayerSlice>,
@@ -100,7 +74,7 @@ impl Cast<'_> {
             // Avoid multiplying by the cap area only to cancel it again.
             // A one-ulp drift here can drop a zero-width floor slice.
             let distance = if matches!(facet.world, HexFace::PosY | HexFace::NegY) {
-                (a.y - o.y) / d.y
+                self.vertical.crossing(center[1] + a.y)
             } else {
                 n.dot(a - o) / denom
             };
@@ -153,7 +127,7 @@ impl Cast<'_> {
             let a = planes[i];
             let pos = a.at(now) - offsets[i];
             let (lo, hi) = limits[i];
-            if a.d < 0. {
+            if a.direction < 0. {
                 (pos.ceil() - 1.).min(hi)
             } else {
                 (pos.floor() + 1.).max(lo)
@@ -204,7 +178,7 @@ impl Cast<'_> {
             }
             for i in 0..4 {
                 if times[i] == crossing {
-                    next[i] += planes[i].d.signum();
+                    next[i] += planes[i].direction.signum();
                 }
             }
             now = now.max(crossing);
@@ -251,27 +225,26 @@ pub(crate) fn raycast_hex_grid_filtered(
     if floors.is_some_and(|s| s.min_y > s.max_y) {
         return Ok(None);
     }
-    let kit_height = floors.map_or(1, |_| crate::raycast::max_kit_height(map));
-    let mut range = [0., max_distance];
-    if let Some(s) = slice {
-        if !s.min_y.is_finite() || !s.max_y.is_finite() || s.min_y > s.max_y {
-            return Err(Error::InvalidRay);
-        }
-        let y = Axis {
-            o: f64::from(ray.origin().y),
-            d: f64::from(ray.direction().y),
-        };
-        if !y.clip(s.min_y, s.max_y, &mut range) {
-            return Ok(None);
-        }
-    }
+
     let size = map.cell_size.as_dvec3();
+    let vertical = Axis::new(
+        f64::from(ray.origin().y),
+        f64::from(ray.direction().y),
+        size.y,
+    );
+    let mut range = [0., max_distance];
+    if let Some(s) = slice
+        && !vertical.clip_world(s, &mut range)?
+    {
+        return Ok(None);
+    }
     let origin = (ray.origin().as_dvec3() / size).to_array();
     let direction = (ray.direction().as_dvec3() / size).to_array();
     let mut cast = Cast {
         map,
         origin,
         direction,
+        vertical,
         range,
         los_only,
         floors,
@@ -279,16 +252,23 @@ pub(crate) fn raycast_hex_grid_filtered(
     };
     let o = axial(map.topology, origin);
     let d = axial(map.topology, direction);
-    let axes = std::array::from_fn::<_, 3, _>(|i| Axis { o: o[i], d: d[i] });
-    let planes = std::array::from_fn(|i| Axis {
-        o: families(o)[i],
-        d: families(d)[i],
+    let axes = [
+        Axis::new(o[0], d[0], 1.),
+        vertical,
+        Axis::new(o[2], d[2], 1.),
+    ];
+    let planes = std::array::from_fn(|i| {
+        if i == 3 {
+            vertical
+        } else {
+            Axis::new(families(o)[i], families(d)[i], 1.)
+        }
     });
     // Axial chunks have a serrated perimeter. Clip to the conservative skew
     // parallelogram (corner reach 2/3), then restrict ownership to its 16³ cells.
     for (&chunk, data) in &map.chunks {
         let base = chunk.origin().ok_or(Error::CoordinateOverflow)?;
-        if floors.is_some_and(|s| !s.intersects_chunk(base.y, kit_height)) {
+        if floors.is_some_and(|s| !s.intersects_chunk(base.y, map.palette().kit_y_offsets)) {
             continue;
         }
         let mut span = range;

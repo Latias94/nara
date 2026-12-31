@@ -110,11 +110,46 @@ impl ChunkLedger {
     }
 }
 #[derive(Clone, Debug, Default)]
-pub struct PieceSpanIndex(pub(crate) BTreeMap<P, BTreeSet<C>>);
+pub struct PieceSpanIndex {
+    spans: BTreeMap<P, BTreeSet<C>>,
+    by_chunk: BTreeMap<C, BTreeSet<P>>,
+}
 impl PieceSpanIndex {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&P, &BTreeSet<C>)> {
+        self.spans.iter()
+    }
+    pub(crate) fn owners(&self, c: C) -> impl Iterator<Item = P> + '_ {
+        self.by_chunk.get(&c).into_iter().flatten().copied()
+    }
+    pub(crate) fn insert(&mut self, anchor: P, span: BTreeSet<C>) {
+        self.remove(&anchor);
+        for &c in &span {
+            self.by_chunk.entry(c).or_default().insert(anchor);
+        }
+        self.spans.insert(anchor, span);
+    }
+    pub(crate) fn remove(&mut self, anchor: &P) -> Option<BTreeSet<C>> {
+        let span = self.spans.remove(anchor)?;
+        for c in &span {
+            let owners = self.by_chunk.get_mut(c).expect("indexed span");
+            owners.remove(anchor);
+            if owners.is_empty() {
+                self.by_chunk.remove(c);
+            }
+        }
+        Some(span)
+    }
+    pub(crate) fn extend(&mut self, spans: impl IntoIterator<Item = (P, BTreeSet<C>)>) {
+        for (p, span) in spans {
+            self.insert(p, span);
+        }
+    }
+    pub(crate) fn restore(&mut self, other: Self) {
+        self.extend(other.spans);
+    }
     /// Edges from each anchor chunk to the other chunks containing its followers.
     pub fn chunk_links(&self) -> impl Iterator<Item = (C, C)> + '_ {
-        self.0.iter().flat_map(|(anchor, span)| {
+        self.spans.iter().flat_map(|(anchor, span)| {
             let a = anchor.chunk_coord();
             span.iter()
                 .copied()
@@ -123,7 +158,7 @@ impl PieceSpanIndex {
         })
     }
     pub fn pins(&self, c: C) -> usize {
-        self.0.values().filter(|span| span.contains(&c)).count()
+        self.by_chunk.get(&c).map_or(0, BTreeSet::len)
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,5 +181,26 @@ pub struct UnloadedChunks {
 impl ChunkDirtyDomains {
     pub fn remove(&mut self, flags: Self) {
         self.0 &= !flags.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reverse_owners_track_shared_chunks_and_removal() {
+        let mut index = PieceSpanIndex::default();
+        let c = C::new(1, 0, 0);
+        let a = P::new(15, 0, 0);
+        let b = P::new(15, 1, 0);
+        for p in [a, b] {
+            index.insert(p, BTreeSet::from([p.chunk_coord(), c]));
+        }
+        assert_eq!(index.owners(c).collect::<Vec<_>>(), [a, b]);
+        index.remove(&a);
+        assert_eq!(index.owners(c).collect::<Vec<_>>(), [b]);
+        index.remove(&b);
+        assert_eq!(index.owners(c).count(), 0);
+        assert_eq!(index.pins(a.chunk_coord()), 0);
     }
 }
