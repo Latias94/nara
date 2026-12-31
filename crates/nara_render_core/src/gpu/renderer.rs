@@ -889,7 +889,8 @@ impl Renderer {
         self.resources.texture_residency().0
     }
 
-    /// Sets the combined idle attachment budget, reserving one quarter for history textures.
+    /// Sets the combined idle attachment budget, capping idle history at one quarter and
+    /// giving the remaining headroom to transient targets.
     pub fn set_idle_texture_budget_bytes(&mut self, budget_bytes: u64) {
         if let Ok(owner) = self.context.owner() {
             let _ = self.context.collect(&owner);

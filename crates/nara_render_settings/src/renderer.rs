@@ -708,7 +708,7 @@ impl RenderMemoryBudget {
     pub const DEFAULT_DESKTOP_VIDEO_UPLOAD_SLOTS: usize = 3;
 
     /// Explicit high-retention desktop policy for reusing a full 4K MSAA working set.
-    /// The standard Desktop preset instead caps idle retention at 256 MiB.
+    /// The standard Desktop preset instead caps idle retention at 512 MiB.
     #[must_use]
     pub const fn desktop() -> Self {
         Self {

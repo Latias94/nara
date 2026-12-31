@@ -37,13 +37,17 @@ bound their own domains. The UI column reserves one aggregate limit across all U
 
 | Budget | Total target | Idle | Active graph | UI atlas | Quality |
 | --- | ---: | ---: | ---: | ---: | --- |
-| CompactTbdr | 256 | 24 | 96 | 8 | Low |
-| BalancedUma | 768 | 64 | 288 | 24 | Medium |
-| Desktop | 2048 | 256 | 768 | 64 | High |
+| CompactTbdr | 256 | 96 | 96 | 8 | Low |
+| BalancedUma | 768 | 288 | 288 | 24 | Medium |
+| Desktop | 2048 | 512 | 768 | 64 | High |
 
-The explicit `RenderMemoryBudget::desktop()` constructor retains the historical 512 MiB target
-and surface scaling for 4K MSAA reuse, capped at 1 GiB. The default, PlatformTier and host
-preset paths use the table. A caller-supplied idle limit always bounds the scaled target.
+Idle retention ceilings cover the steady-state frame working set (capping idle history at 25%
+and giving unused history headroom to transient targets) so admitted frames do not thrash
+`create_texture` every tick; unused textures still expire via `IDLE_EVICTION_FRAMES` and shrink
+under elevated or critical memory pressure. The explicit `RenderMemoryBudget::desktop()`
+constructor retains the historical 512 MiB target and surface scaling for 4K MSAA reuse, capped
+at 1 GiB. The default, PlatformTier and host preset paths use the table. A caller-supplied idle
+limit always bounds the scaled target.
 
 ### Four layers of host customization
 
