@@ -150,6 +150,7 @@ impl ChainInputs {
                 later_transparent: false,
             };
         }
+        let fuse = self.fuse_surfaces && self.samples == MsaaSamples::Off;
         let first_transparent = [
             (steps.has_transparent_z_write, TRANSPARENT_Z_WRITE),
             (steps.has_pre_oit_transparent, TRANSPARENT_PRE_OIT),
@@ -163,8 +164,8 @@ impl ChainInputs {
             depth: DepthChain::build(self),
             steps,
             mrt: crate::gpu::pipeline::OpaqueMrt {
-                normal: self.fuse_surfaces && steps.shading_normals,
-                velocity: self.fuse_surfaces && steps.motion,
+                normal: fuse && steps.shading_normals,
+                velocity: fuse && steps.motion,
             },
             first_transparent,
             later_transparent: steps.has_pre_oit_transparent || steps.weighted || steps.sorted,
@@ -302,23 +303,21 @@ impl ColorChain {
         let after_ssr = steps.before_transparent || transparent || steps.after_transparent;
         let preserve_decal_color = steps.has_mtoon_outline || steps.scene_color_opaque || after_ssr;
         let continues = preserve_decal_color || steps.reflectance;
-        let opaque_resolves_final = msaa && !continues && !steps.needs_decals;
-        // A seed requires Load. AfterOpaque can reopen the pass for feature draws.
-        let memoryless = i.transient_saves_memory
-            && opaque_resolves_final
-            && !i.seed_prior
-            && !steps.after_opaque;
+        // SSR consumes the inline 1x snapshot even when it replaces the final scene color.
+        let opaque_discards_msaa = msaa && !preserve_decal_color && !steps.needs_decals;
+        let opaque_resolves_final = opaque_discards_msaa && !steps.reflectance;
+        // A seed requires Load. AfterOpaque splits only with fused MRT, which requires 1x.
+        let memoryless = i.transient_saves_memory && opaque_discards_msaa && !i.seed_prior;
         let raster = if msaa {
             let mut desc = multisampled_color_descriptor(i.extent, i.format, 4);
-            if memoryless {
-                desc.usage |= wgpu::TextureUsages::TRANSIENT_ATTACHMENT;
-            } else if (steps.reflectance || steps.shading_normals || steps.motion)
+            if !memoryless
+                && (steps.reflectance || steps.shading_normals || steps.motion)
                 && i.format == reflectance::FORMAT
             {
                 // Match the later sampled surface descriptors for desktop slot reuse.
                 desc.usage |= wgpu::TextureUsages::TEXTURE_BINDING;
             }
-            desc
+            desc.with_transient_attachment(memoryless)
         } else {
             single
         };

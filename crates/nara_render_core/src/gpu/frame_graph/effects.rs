@@ -312,7 +312,7 @@ pub(super) fn append_effect(
         effect
             .scratch
             .iter()
-            .map(|descriptor| graph.transient("post.scratch", descriptor.normalized())),
+            .map(|descriptor| graph.scratch("post.scratch", *descriptor)),
     );
     let pass = graph.add_pass(
         effect.id,

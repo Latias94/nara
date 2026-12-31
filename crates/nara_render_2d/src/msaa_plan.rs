@@ -98,12 +98,13 @@ impl MsaaPlan2d {
         if self == Self::Off {
             return None;
         }
-        let mut descriptor = multisampled_color_descriptor(extent, format, MSAA_SAMPLES);
         // Keep ordinary inline targets aliasable on adapters without tile savings.
-        let intent = matches!(self, Self::InlineResolve { memoryless: true }).then(|| {
-            descriptor.usage |= wgpu::TextureUsages::TRANSIENT_ATTACHMENT;
-            AttachmentIntent::single_clear_discard(AttachmentRole::Color)
-        });
+        let memoryless = matches!(self, Self::InlineResolve { memoryless: true });
+        let descriptor = multisampled_color_descriptor(extent, format, MSAA_SAMPLES)
+            .with_transient_attachment(memoryless);
+        let intent = memoryless.then_some(AttachmentIntent::single_clear_discard(
+            AttachmentRole::Color,
+        ));
         Some((descriptor, intent))
     }
 

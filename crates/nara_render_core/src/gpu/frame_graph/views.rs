@@ -148,7 +148,7 @@ pub(super) fn declare_views(
             ViewDescription {
                 world,
                 packet,
-                device: gpu.device(),
+                gpu,
                 extent,
                 scene_format,
                 passes,
@@ -252,7 +252,7 @@ pub(super) fn declare_views(
 struct ViewDescription<'a> {
     world: &'a World,
     packet: &'a RenderFramePacket,
-    device: &'a wgpu::Device,
+    gpu: &'a GpuContext,
     extent: Extent2d,
     scene_format: wgpu::TextureFormat,
     passes: &'a RenderPassRegistry,
@@ -279,7 +279,7 @@ fn declare_one_view(
     let ViewDescription {
         world,
         packet,
-        device,
+        gpu,
         extent,
         scene_format,
         passes,
@@ -313,7 +313,7 @@ fn declare_one_view(
         packet,
         isolated,
         scene: color,
-        device,
+        device: gpu.device(),
         extent,
         format: scene_format,
         view: index,
@@ -347,7 +347,7 @@ fn declare_one_view(
         ));
     }
     for (overlay, id, pass) in overlays {
-        let scratch = pass.scratch_textures(world, packet, extent, scene_format);
+        let scratch = pass.scratch_textures(gpu, world, packet, extent, scene_format);
         view_graph.overlay(overlay, id, &scratch);
     }
     for (id, step) in std::mem::take(&mut view_graph.final_color_reads) {

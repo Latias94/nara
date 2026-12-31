@@ -16,7 +16,20 @@ use super::{
     },
 };
 
-const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+fn capture_depth_descriptor(
+    resolution: u32,
+    transient_saves_memory: bool,
+) -> wgpu::TextureDescriptor<'static> {
+    // Each face clears its own depth and discards it before the next face starts.
+    crate::gpu::schedule::scratch_depth(
+        nara_render_core::Extent2d {
+            width: resolution,
+            height: resolution,
+        },
+        transient_saves_memory,
+    )
+    .allocation_descriptor("nara_3d_probe_capture_depth")
+}
 
 /// Estimated GPU byte footprint of one prefiltered specular capture cubemap.
 pub(in crate::gpu) const FILTERED_CUBE_BYTES: u64 = {
@@ -144,13 +157,10 @@ impl CaptureTargets {
             ..Default::default()
         });
         let depth = context
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("nara_3d_probe_capture_depth"),
-                size: square(resolution, 1),
-                format: DEPTH_FORMAT,
-                usage: attachment,
-                ..descriptor
-            })
+            .create_texture(&capture_depth_descriptor(
+                resolution,
+                context.gpu_context().transient_saves_memory(),
+            ))
             .create_view(&Default::default());
         Self {
             color,
@@ -475,6 +485,27 @@ impl IblCache {
 mod tests {
     use super::*;
     use nara_ecs::World;
+
+    #[test]
+    fn probe_face_depth_uses_transient_storage_only_with_tile_savings() {
+        use wgpu::TextureUsages as Usage;
+        #[cfg(not(target_family = "wasm"))]
+        let (device, _) = wgpu::Device::noop(&Default::default());
+        for saves in [false, true] {
+            let depth = capture_depth_descriptor(128, saves);
+            assert_eq!(depth.size, square(128, 1));
+            assert_eq!(depth.format, wgpu::TextureFormat::Depth32Float);
+            assert_eq!(depth.sample_count, 1);
+            assert_eq!(depth.dimension, wgpu::TextureDimension::D2);
+            assert_eq!(depth.mip_level_count, 1);
+            assert!(depth.view_formats.is_empty());
+            let mut usage = Usage::RENDER_ATTACHMENT;
+            usage.set(Usage::TRANSIENT_ATTACHMENT, saves);
+            assert_eq!(depth.usage, usage);
+            #[cfg(not(target_family = "wasm"))]
+            assert_eq!(device.create_texture(&depth).usage(), usage);
+        }
+    }
 
     #[test]
     fn pruning_retains_only_live_capture_predicates() {

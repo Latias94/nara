@@ -1,18 +1,20 @@
 use super::{ExtractedLightOccluder2d, GlobalTransform, TilemapOccluderSource2d, contour_bounds};
-use crate::tilemap::{Tilemap, TilemapConsumer, TilemapMutationLog, TilemapSnapshot};
+use crate::tilemap::{
+    TileCoord, TileGridProjection2d, Tilemap, TilemapConsumer, TilemapMutationLog, TilemapSnapshot,
+};
 use nara_core::{Affine2, Vec2};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Mutex,
 };
 
-/// Opt in to shadows from ordinary solid tiles. Cache local vertical runs so
+/// Opt in to shadows from ordinary solid tiles. Cache runs or projected cell coordinates so
 /// camera motion and parent transform changes never rescan the collision plane.
 #[derive(Default, nara_ecs::Component)]
 pub struct TilemapOccluder2d {
-    /// Inward distance on exposed edges only, in local tilemap units.
+    /// Local inset on exposed orthogonal edges or toward each projected cell center.
     pub inset: f32,
-    /// Length of the 45-degree cut along each exposed convex corner's edges.
+    /// Length of the 45-degree cut at exposed orthogonal corners.
     pub corner_chamfer: f32,
     cache: Mutex<Cache>,
     #[cfg(feature = "tilemap-source-hydration")]
@@ -21,11 +23,17 @@ pub struct TilemapOccluder2d {
 
 #[derive(Default)]
 struct Cache {
+    projection: TileGridProjection2d,
     shape: TilemapOccluderSource2d,
     epoch: u64,
     revision: u64,
     log: Option<TilemapMutationLog>,
-    chunks: BTreeMap<(i32, i32), Vec<Run>>,
+    chunks: BTreeMap<(i32, i32), Chunk>,
+}
+
+enum Chunk {
+    Runs(Vec<Run>),
+    Cells(Vec<TileCoord>),
 }
 
 impl Cache {
@@ -34,7 +42,9 @@ impl Cache {
         let mut state = log.snapshot();
         // Dirty chunks are relative to the last lighting commit. Another capture
         // may already have consumed them, in which case this cache needs a full scan.
-        let reset = self.shape != shape
+        let orthogonal = map.projection == TileGridProjection2d::Orthogonal;
+        let reset = self.projection != map.projection
+            || (orthogonal && self.shape != shape)
             || self.log.as_ref() != Some(log)
             || self.epoch != state.epoch()
             || self.revision != state.revisions().lighting_rev;
@@ -43,7 +53,7 @@ impl Cache {
             // A breach can expose a face in the next chunk, even when the edited
             // chunk is now empty. Corner cuts depend only on cardinal neighbors.
             let expanded;
-            let dirty = if shaped && !reset {
+            let dirty = if orthogonal && shaped && !reset {
                 expanded = dirty
                     .iter()
                     .flat_map(|&(x, y)| [(x, y), (x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)])
@@ -52,6 +62,7 @@ impl Cache {
             } else {
                 dirty
             };
+            self.projection = map.projection;
             self.shape = shape;
             self.log = Some(log.clone());
             self.epoch = state.epoch();
@@ -64,12 +75,16 @@ impl Cache {
             }
             let mut scanned = 0;
             let mut rebuild = |key, cells: &BTreeMap<_, nara_asset::tilemap::TileDefinition>| {
+                scanned += cells.len();
+                let solids = cells.iter().filter_map(|(&(x, y), tile)| {
+                    (tile.solid && !tile.one_way).then_some(TileCoord::new(x, y))
+                });
+                if !orthogonal {
+                    self.chunks.insert(key, Chunk::Cells(solids.collect()));
+                    return;
+                }
                 let mut runs = Vec::<Run>::new();
-                for (&(x, y), tile) in cells {
-                    scanned += 1;
-                    if !tile.solid || tile.one_way {
-                        continue;
-                    }
+                for TileCoord { x, y } in solids {
                     let open = if shaped {
                         Exposure::at(&state, x, y)
                     } else {
@@ -90,7 +105,7 @@ impl Cache {
                         });
                     }
                 }
-                self.chunks.insert(key, runs);
+                self.chunks.insert(key, Chunk::Runs(runs));
             };
             if reset {
                 for (key, cells) in state.collision_chunks() {
@@ -108,6 +123,59 @@ impl Cache {
         }
         state.tile_size()
     }
+}
+
+fn projected_cell(
+    projection: TileGridProjection2d,
+    coord: TileCoord,
+    tile_size: Vec2,
+    inset: f32,
+    affine: Affine2,
+    mirrored: bool,
+) -> Option<ExtractedLightOccluder2d> {
+    let (mut corners, count) = projection.cell_corners_local(coord, tile_size);
+    if count == 0 {
+        return None;
+    }
+    let points = &mut corners[..count];
+    if inset > 0.0 {
+        let center = projection.cell_center_local(coord, tile_size);
+        // Leave at least 10% of each radius. A hex tip must also stay beyond
+        // its shoulders, even on wide cells with almost full-length sides.
+        let cap = match projection {
+            TileGridProjection2d::HexPointy { .. } => points[1].y - points[0].y,
+            TileGridProjection2d::HexFlat { .. } => points[2].x - points[1].x,
+            _ => f32::INFINITY,
+        };
+        let distance = if count == 6 {
+            inset.min(cap * 0.9)
+        } else {
+            inset
+        };
+        for point in points.iter_mut() {
+            let delta = center - *point;
+            *point += delta * (distance / delta.length()).min(0.9);
+        }
+    }
+    for point in points.iter_mut() {
+        *point = affine.transform_point2(*point);
+    }
+    if mirrored {
+        points.reverse();
+    }
+    let (min, max) = contour_bounds(points)?;
+    // Large translations can round neighboring vertices onto the same line.
+    for i in 0..count {
+        let a = points[i].as_dvec2();
+        let b = points[(i + 1) % count].as_dvec2();
+        let c = points[(i + 2) % count].as_dvec2();
+        if (b - a).perp_dot(c - b) <= 0.0 {
+            return None;
+        }
+    }
+    let mut blocker = ExtractedLightOccluder2d::rect(min, max);
+    blocker.polygon = Some(points.into());
+    Some(blocker)
 }
 
 struct Run {
@@ -234,50 +302,67 @@ impl TilemapOccluder2d {
         let axis_aligned = affine.matrix2.x_axis.y == 0. && affine.matrix2.y_axis.x == 0.;
         let basis = affine.matrix2;
         let mirrored = basis.x_axis.as_dvec2().perp_dot(basis.y_axis.as_dvec2()) < 0.0;
-        cache
-            .chunks
-            .values()
-            .flatten()
-            .filter_map(|run| {
-                let mut min = Vec2::new(run.x as f32, run.start as f32) * tile_size;
-                let mut max = Vec2::new(run.x as f32 + 1., run.end as f32 + 1.) * tile_size;
-                if shaped {
-                    let open = run.open;
-                    if open.left {
-                        min.x += inset.x;
+        let mut blockers = Vec::new();
+        for chunk in cache.chunks.values() {
+            match chunk {
+                Chunk::Cells(cells) => blockers.extend(cells.iter().filter_map(|&coord| {
+                    projected_cell(
+                        map.projection,
+                        coord,
+                        map.tile_size,
+                        shape.inset,
+                        affine,
+                        mirrored,
+                    )
+                })),
+                Chunk::Runs(runs) => blockers.extend(runs.iter().filter_map(|run| {
+                    let mut min = Vec2::new(run.x as f32, run.start as f32) * tile_size;
+                    let mut max = Vec2::new(run.x as f32 + 1., run.end as f32 + 1.) * tile_size;
+                    if shaped {
+                        let open = run.open;
+                        if open.left {
+                            min.x += inset.x;
+                        }
+                        if open.right {
+                            max.x -= inset.x;
+                        }
+                        if open.bottom {
+                            min.y += inset.y;
+                        }
+                        if open.top {
+                            max.y -= inset.y;
+                        }
+                        if max.x <= min.x + 1e-4 || max.y <= min.y + 1e-4 {
+                            return None;
+                        }
+                        if shape.corner_chamfer > 0.0
+                            && (open.left || open.right)
+                            && (open.bottom || open.top)
+                        {
+                            return open.chamfered(
+                                min,
+                                max,
+                                shape.corner_chamfer,
+                                affine,
+                                mirrored,
+                            );
+                        }
                     }
-                    if open.right {
-                        max.x -= inset.x;
+                    let mut points = [min, Vec2::new(max.x, min.y), max, Vec2::new(min.x, max.y)]
+                        .map(|point| affine.transform_point2(point));
+                    let (min, max) = contour_bounds(&points)?;
+                    let mut blocker = ExtractedLightOccluder2d::rect(min, max);
+                    if !axis_aligned {
+                        if mirrored {
+                            points.reverse();
+                        }
+                        blocker.polygon = Some(points.into());
                     }
-                    if open.bottom {
-                        min.y += inset.y;
-                    }
-                    if open.top {
-                        max.y -= inset.y;
-                    }
-                    if max.x <= min.x + 1e-4 || max.y <= min.y + 1e-4 {
-                        return None;
-                    }
-                    if shape.corner_chamfer > 0.0
-                        && (open.left || open.right)
-                        && (open.bottom || open.top)
-                    {
-                        return open.chamfered(min, max, shape.corner_chamfer, affine, mirrored);
-                    }
-                }
-                let mut points = [min, Vec2::new(max.x, min.y), max, Vec2::new(min.x, max.y)]
-                    .map(|point| affine.transform_point2(point));
-                let (min, max) = contour_bounds(&points)?;
-                let mut blocker = ExtractedLightOccluder2d::rect(min, max);
-                if !axis_aligned {
-                    if mirrored {
-                        points.reverse();
-                    }
-                    blocker.polygon = Some(points.into());
-                }
-                Some(blocker)
-            })
-            .collect()
+                    Some(blocker)
+                })),
+            }
+        }
+        blockers
     }
 }
 
@@ -331,7 +416,7 @@ pub(crate) use hydration::hydrate_tilemap_occluders;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tilemap::{TileCell, TileCoord, TileDefinition, TileIndex};
+    use crate::tilemap::{TileCell, TileDefinition, TileIndex, TileStaggerAxis, TileStaggerIndex};
 
     fn solids(cells: &[(i32, i32)]) -> Tilemap {
         let mut map = Tilemap::new(Vec2::splat(10.0));
@@ -396,6 +481,155 @@ mod tests {
             for &p in points {
                 if p != a && p != b {
                     assert!((b - a).perp_dot(p - a) > 0.0, "{points:?}");
+                }
+            }
+        }
+    }
+
+    fn projected_grids() -> [TileGridProjection2d; 4] {
+        use TileGridProjection2d::*;
+        [
+            IsometricDiamond,
+            IsometricStaggered {
+                axis: TileStaggerAxis::X,
+                index: TileStaggerIndex::Even,
+            },
+            HexPointy {
+                stagger_index: TileStaggerIndex::Odd,
+                hex_side_length: 4.0,
+            },
+            HexFlat {
+                stagger_index: TileStaggerIndex::Even,
+                hex_side_length: 6.0,
+            },
+        ]
+    }
+
+    #[test]
+    fn projected_tiles_follow_cell_corners_inset_and_mirrored_winding() {
+        use nara_scene::spatial::Transform;
+        let mirrored = GlobalTransform::from_transform(
+            Transform::from_rotation_z(0.3).with_scale(Vec2::new(-2.0, 1.0).extend(1.0)),
+        );
+        let coord = TileCoord::new(-2, 3);
+        for projection in projected_grids() {
+            let mut map = solids(&[coord.point()]).with_projection(projection);
+            map.tile_size = Vec2::new(16.0, 10.0);
+            let center = map.cell_center_local(coord);
+            let (corners, count) = projection.cell_corners_local(coord, map.tile_size);
+            assert_eq!(
+                count,
+                if matches!(
+                    projection,
+                    TileGridProjection2d::HexPointy { .. } | TileGridProjection2d::HexFlat { .. }
+                ) {
+                    6
+                } else {
+                    4
+                }
+            );
+            let mut occluder = TilemapOccluder2d::new().with_corner_chamfer(2.0);
+            for inset in [0.0, 1.0, 1000.0] {
+                occluder.inset = inset;
+                for (transform, reverse) in [(GlobalTransform::IDENTITY, false), (mirrored, true)] {
+                    let capture = occluder.capture(&map, &transform);
+                    let [cell] = capture.as_slice() else {
+                        panic!("expected a single {projection:?} cell")
+                    };
+                    assert_convex_ccw(cell, count);
+                    let vertices = cell.polygon.as_deref().unwrap();
+                    assert_eq!(contour_bounds(vertices), Some((cell.min, cell.max)));
+                    let affine = crate::projected_affine(&transform).unwrap();
+                    for (i, &point) in vertices.iter().enumerate() {
+                        let corner = corners[if reverse { count - 1 - i } else { i }];
+                        if inset == 0.0 {
+                            assert_eq!(point, affine.transform_point2(corner));
+                        } else {
+                            let local = affine.inverse().transform_point2(point);
+                            assert!(local.distance(center) < corner.distance(center));
+                            if inset == 1.0 {
+                                let expected = corner + (center - corner).normalize();
+                                assert!(local.abs_diff_eq(expected, 1e-5));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn projected_chunks_update_incrementally_and_reset_when_projection_changes() {
+        use nara_asset::tilemap::SYNC_CHUNK_SIDE;
+        let edge = SYNC_CHUNK_SIDE;
+        let mut map = solids(&[(0, 0), (0, 1), (edge, 1)]);
+        let mut occluder = TilemapOccluder2d::new();
+        let capture =
+            |map: &Tilemap, o: &TilemapOccluder2d| o.capture(map, &GlobalTransform::IDENTITY);
+        assert_eq!(capture(&map, &occluder).len(), 2);
+        for projection in projected_grids() {
+            map.set_projection(projection);
+            let full = capture(&map, &occluder);
+            assert_eq!(full.len(), 3);
+            assert_eq!(map.sync_revisions().lighting.last_scanned_cells, 3);
+            let (corners, count) =
+                projection.cell_corners_local(TileCoord::new(0, 1), map.tile_size);
+            assert_eq!(full[1].polygon.as_deref(), Some(&corners[..count]));
+            occluder.inset = 0.5;
+            map.remove_cell(TileCoord::new(0, 1));
+            assert_eq!(capture(&map, &occluder).len(), 2);
+            assert_eq!(map.sync_revisions().lighting.last_scanned_cells, 1);
+            map.remove_cell(TileCoord::new(edge, 1));
+            assert_eq!(capture(&map, &occluder).len(), 1);
+            assert_eq!(map.sync_revisions().lighting.last_scanned_cells, 0);
+            occluder.inset = 0.0;
+            for x in [0, edge] {
+                map.set_cell(TileCoord::new(x, 1), TileCell::new(TileIndex::new(0)));
+            }
+            assert_eq!(capture(&map, &occluder).len(), 3);
+        }
+        map.set_projection(TileGridProjection2d::Orthogonal);
+        let runs = capture(&map, &occluder);
+        assert_eq!(runs.len(), 2);
+        assert!(runs.iter().all(|run| run.polygon.is_none()));
+        assert_eq!(runs[0].max.y, 20.0);
+    }
+
+    #[test]
+    fn shallow_hex_caps_remain_convex_and_invalid_geometry_is_skipped() {
+        use TileGridProjection2d::{HexFlat, HexPointy};
+        let occluder = TilemapOccluder2d::new().with_inset(f32::MAX);
+        let mut map = solids(&[(0, 0)]);
+        let stagger_index = TileStaggerIndex::Odd;
+        for (side, expected) in [
+            (9.9, Some(6)),
+            (10.0, Some(4)),
+            (11.0, None),
+            (f32::NAN, None),
+        ] {
+            for (projection, size) in [
+                (
+                    HexPointy {
+                        stagger_index,
+                        hex_side_length: side,
+                    },
+                    Vec2::new(100., 10.),
+                ),
+                (
+                    HexFlat {
+                        stagger_index,
+                        hex_side_length: side,
+                    },
+                    Vec2::new(10., 100.),
+                ),
+            ] {
+                map.tile_size = size;
+                map.set_projection(projection);
+                let capture = occluder.capture(&map, &GlobalTransform::IDENTITY);
+                if let Some(count) = expected {
+                    assert_convex_ccw(&capture[0], count);
+                } else {
+                    assert!(capture.is_empty());
                 }
             }
         }

@@ -10,11 +10,86 @@ pub trait PassEncoder {
     ) -> wgpu::ComputePass<'a>;
 }
 
+#[cfg(debug_assertions)]
+fn debug_assert_transient_ops<T>(ops: &wgpu::Operations<T>, aspect: &str) {
+    debug_assert!(
+        !matches!(ops.load, wgpu::LoadOp::Load),
+        "transient {aspect} cannot load"
+    );
+    debug_assert_eq!(
+        ops.store,
+        wgpu::StoreOp::Discard,
+        "transient {aspect} must discard"
+    );
+}
+
+#[cfg(debug_assertions)]
+fn debug_assert_transient_color(color: &wgpu::RenderPassColorAttachment<'_>) {
+    use wgpu::TextureUsages as Usage;
+    if color
+        .view
+        .texture()
+        .usage()
+        .contains(Usage::TRANSIENT_ATTACHMENT)
+    {
+        debug_assert_transient_ops(&color.ops, "color");
+    }
+    if let Some(target) = color.resolve_target {
+        debug_assert!(
+            !target
+                .texture()
+                .usage()
+                .contains(Usage::TRANSIENT_ATTACHMENT),
+            "resolve target cannot be transient"
+        );
+    }
+}
+
+#[cfg(debug_assertions)]
+fn debug_assert_transient_depth_stencil(attachment: &wgpu::RenderPassDepthStencilAttachment<'_>) {
+    let texture = attachment.view.texture();
+    if !texture
+        .usage()
+        .contains(wgpu::TextureUsages::TRANSIENT_ATTACHMENT)
+    {
+        return;
+    }
+    let format = texture.format();
+    if let Some(ops) = &attachment.depth_ops {
+        debug_assert_transient_ops(ops, "depth");
+    } else {
+        debug_assert!(
+            !format.has_depth_aspect(),
+            "transient depth cannot be read-only"
+        );
+    }
+    if let Some(ops) = &attachment.stencil_ops {
+        debug_assert_transient_ops(ops, "stencil");
+    } else {
+        debug_assert!(
+            !format.has_stencil_aspect(),
+            "transient stencil cannot be read-only"
+        );
+    }
+}
+
+#[cfg(debug_assertions)]
+pub(super) fn debug_assert_transient_pass(desc: &wgpu::RenderPassDescriptor<'_>) {
+    for color in desc.color_attachments.iter().flatten() {
+        debug_assert_transient_color(color);
+    }
+    if let Some(attachment) = &desc.depth_stencil_attachment {
+        debug_assert_transient_depth_stencil(attachment);
+    }
+}
+
 impl PassEncoder for wgpu::CommandEncoder {
     fn begin_render_pass<'a>(
         &'a mut self,
         descriptor: &wgpu::RenderPassDescriptor<'_>,
     ) -> wgpu::RenderPass<'a> {
+        #[cfg(debug_assertions)]
+        debug_assert_transient_pass(descriptor);
         self.begin_render_pass(descriptor)
     }
     fn begin_compute_pass<'a>(
@@ -34,6 +109,8 @@ macro_rules! impl_pass_encoder {
                 &'a mut self,
                 descriptor: &wgpu::RenderPassDescriptor<'_>,
             ) -> wgpu::RenderPass<'a> {
+                #[cfg(debug_assertions)]
+                $crate::gpu::descriptor::debug_assert_transient_pass(descriptor);
                 #[cfg(feature = "timestamp-support")]
                 if descriptor.timestamp_writes.is_none()
                     && let Some(timing) = self.timing.as_mut()
@@ -241,7 +318,7 @@ pub fn color_attachment<'a>(
     load: wgpu::LoadOp<wgpu::Color>,
     resolve: Option<(&'a wgpu::TextureView, wgpu::StoreOp)>,
 ) -> Option<wgpu::RenderPassColorAttachment<'a>> {
-    Some(wgpu::RenderPassColorAttachment {
+    let attachment = wgpu::RenderPassColorAttachment {
         view,
         depth_slice: None,
         resolve_target: resolve.map(|(target, _)| target),
@@ -249,7 +326,10 @@ pub fn color_attachment<'a>(
             load,
             store: resolve.map_or(wgpu::StoreOp::Store, |(_, store)| store),
         },
-    })
+    };
+    #[cfg(debug_assertions)]
+    debug_assert_transient_color(&attachment);
+    Some(attachment)
 }
 
 /// Uses read-only depth when no load operation is supplied.
@@ -258,11 +338,14 @@ pub fn depth_attachment(
     load: Option<wgpu::LoadOp<f32>>,
     store: wgpu::StoreOp,
 ) -> wgpu::RenderPassDepthStencilAttachment<'_> {
-    wgpu::RenderPassDepthStencilAttachment {
+    let attachment = wgpu::RenderPassDepthStencilAttachment {
         view,
         depth_ops: load.map(|load| wgpu::Operations { load, store }),
         stencil_ops: None,
-    }
+    };
+    #[cfg(debug_assertions)]
+    debug_assert_transient_depth_stencil(&attachment);
+    attachment
 }
 
 pub fn begin_raster_pass<'a>(

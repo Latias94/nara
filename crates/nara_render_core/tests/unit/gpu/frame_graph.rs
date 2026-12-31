@@ -274,6 +274,64 @@ fn scoped_effect_seeds_only_partial_or_preserving_views() {
 }
 
 #[test]
+fn overlay_and_effect_scratch_intents_match_their_physical_slots() {
+    use wgpu::{TextureFormat, TextureUsages as Usage};
+    let extent = Extent2d::new(16, 16).unwrap();
+    let output = PooledTextureDescriptor::target(extent, SceneComposite::FORMAT);
+    for saves in [false, true] {
+        let mut graph = FrameGraph::default();
+        let scene = graph.import("scene");
+        let scratch = [TextureFormat::Depth32Float, TextureFormat::Rgba8Unorm].map(|format| {
+            PooledTextureDescriptor {
+                format,
+                usage: Usage::RENDER_ATTACHMENT,
+                ..output
+            }
+            .with_transient_attachment(saves)
+        });
+        let effect = PlannedEffect {
+            seed: false,
+            index: 0,
+            invocation: 0,
+            id: PassId("test.effect"),
+            stage: BeforeToneMapping,
+            output,
+            view_reads: vec![],
+            scratch: scratch.to_vec(),
+        };
+        let (color, _) = append_effect(&mut graph, scene, &[], &effect, None);
+        let mut writes = vec![graph.next_version(color)];
+        append_overlay_scratch(&mut graph, &mut writes, &scratch);
+        graph.add_pass(
+            PassId("test.overlay"),
+            FrameNode::Overlay(0),
+            &[color],
+            &writes,
+            &[],
+        );
+        let compiled = graph.compile().unwrap();
+        let info = graph.inspect(&compiled, &[]);
+        assert_eq!(info.passes.len(), 2);
+        for (pass, step) in info.passes.iter().zip(compiled.passes()) {
+            assert_eq!(pass.attachments.len(), 3);
+            for (index, role) in [(1, AttachmentRole::Depth), (2, AttachmentRole::Color)] {
+                let slot = compiled.slot(step.writes[index]).unwrap();
+                let usage = compiled.slot_descriptors()[slot].usage;
+                let attachment = pass.attachments[index];
+                assert_eq!(usage.contains(Usage::TRANSIENT_ATTACHMENT), saves);
+                assert_eq!(attachment.attachment_eligible_for_memoryless, saves);
+                if saves {
+                    assert_eq!(
+                        attachment.intent,
+                        AttachmentIntent::single_clear_discard(role)
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn inspection_follows_compilation_versions_aliases_and_quoted_labels() {
     let mut graph = FrameGraph::default();
     let desc =
@@ -598,7 +656,7 @@ fn inactive_view_overlays_request_no_depth_and_emit_no_nodes() {
             unreachable!()
         }
     }
-    struct Overlay(bool);
+    struct Overlay(bool, wgpu::Device);
     impl RenderPass for Overlay {
         fn is_active_for_view(
             &self,
@@ -607,6 +665,18 @@ fn inactive_view_overlays_request_no_depth_and_emit_no_nodes() {
             _: &crate::ExtractedView,
         ) -> bool {
             self.0
+        }
+        fn scratch_textures(
+            &self,
+            gpu: &GpuContext,
+            _: &World,
+            _: &RenderFramePacket,
+            extent: Extent2d,
+            format: wgpu::TextureFormat,
+        ) -> Vec<PooledTextureDescriptor> {
+            assert!(self.0);
+            assert_eq!(gpu.device(), &self.1);
+            vec![PooledTextureDescriptor::target(extent, format)]
         }
         fn execute(&mut self, _: &mut RenderPassContext<'_>) -> Result<(), WgpuRenderError> {
             unreachable!()
@@ -649,7 +719,15 @@ fn inactive_view_overlays_request_no_depth_and_emit_no_nodes() {
             .unwrap();
         let id = PassId("test.overlay");
         passes
-            .register_view_overlay(crate::ViewDimension::ThreeD, id, Overlay(active))
+            .register_view_overlay(
+                crate::ViewDimension::ThreeD,
+                id,
+                Overlay(active, gpu.device().clone()),
+            )
+            .unwrap();
+        let screen = PassId("test.screen");
+        passes
+            .register_overlay(screen, Overlay(true, gpu.device().clone()))
             .unwrap();
         let requirements = FrameRequirements::inspect(&world, &frame, &gpu, &passes);
         let plan = FrameDeclaration::new(
@@ -664,7 +742,16 @@ fn inactive_view_overlays_request_no_depth_and_emit_no_nodes() {
         .unwrap()
         .compile()
         .unwrap();
+        assert!(plan.pass_ids.contains(&screen));
         assert_eq!(plan.pass_ids.contains(&id), active);
+        for pass in plan
+            .inspection
+            .passes
+            .iter()
+            .filter(|pass| pass.name == screen.0 || pass.name == id.0)
+        {
+            assert_eq!(pass.writes.len(), 2);
+        }
         assert!(!plan.inspection.culled_passes.contains(&id));
     }
 }
