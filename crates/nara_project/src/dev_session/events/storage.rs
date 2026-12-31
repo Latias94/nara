@@ -16,10 +16,17 @@ impl EventSpool {
                 state.lock_timeout,
             )
         };
+        // Never contend with a local writer's zero-timeout OS lock. Queries can
+        // use the last committed cache while another thread refreshes or writes.
+        let _gate = match self.write_gate.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
         let result = if let Some(path) = pending {
             reader_lock(&path, Duration::ZERO).and_then(|_guard| self.resolve_snapshot(&path))
         } else if let Some(path) = path {
-            reader_lock(&path, timeout).and_then(|_guard| self.reconcile(&path, false))
+            reader_lock(&path, timeout).and_then(|_guard| self.reconcile_or_reset(&path, false))
         } else {
             return;
         };
@@ -63,6 +70,26 @@ impl EventSpool {
         Ok(())
     }
 
+    fn reset_disk_cache(&self) {
+        let mut state = self.state();
+        state.file_bytes = 0;
+        state.header.clear();
+        // Keep the sequence high-water mark so existing cursors remain usable.
+        let retired = std::mem::take(&mut state.ring);
+        drop(state);
+        drop(retired);
+    }
+
+    fn reconcile_or_reset(&self, path: &Path, force: bool) -> io::Result<()> {
+        match self.reconcile(path, force) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.reset_disk_cache();
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
     fn reconcile(&self, path: &Path, force: bool) -> io::Result<()> {
         let (bytes, header) = spool_metadata_and_header(path)?;
         let mut recovered = {
@@ -94,8 +121,8 @@ impl EventSpool {
             false
         })?;
         match finish_torn_tail(path) {
-            Ok(repaired) => self.reconcile(path, repaired)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Ok(repaired) => self.reconcile_or_reset(path, repaired)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => self.reset_disk_cache(),
             Err(e) => return Err(e),
         }
         Ok(lock)
@@ -108,6 +135,7 @@ impl EventSpool {
         drops: u64,
         started: std::time::Instant,
     ) {
+        let _gate = self.write_gate.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(_lease) = self.writer(path, started) else {
             self.fallback_batch(records, drops);
             return;
@@ -251,6 +279,41 @@ mod tests {
             matches!(EventSpool::with_file(&path,8),Err(e) if e.kind()==io::ErrorKind::FileTooLarge)
         );
         assert_eq!(path.metadata().unwrap().len(), MAX_SPOOL_FILE_BYTES + 1);
+    }
+
+    #[cfg(feature = "replay")]
+    #[test]
+    fn control_clones_do_not_lose_events_to_local_readers_or_writers() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("events.jsonl");
+        let spool = EventSpool::for_control(&path, 128).unwrap();
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let clone = spool.clone();
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    for _ in 0..24 {
+                        let record = clone.push(
+                            EventChannel::Runtime,
+                            EventLevel::Info,
+                            &EventStamp::default(),
+                            None,
+                            "message",
+                            None,
+                        );
+                        assert_ne!(record.seq, 0);
+                        assert!(clone.query(0, 128, None, None).next_cursor >= record.seq);
+                    }
+                });
+            }
+        });
+        assert!(spool.take_uncommitted().is_empty());
+        let page = spool.query(0, 128, None, None);
+        assert_eq!(page.events.len(), 96);
+        assert_eq!(page.next_cursor, 96);
+        assert_eq!(read_spool_file(&path).unwrap(), page.events);
     }
 
     #[test]

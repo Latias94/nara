@@ -3,6 +3,7 @@ use std::sync::atomic::AtomicBool;
 use nara_core::ProjectWorkspaceLayout;
 
 use super::*;
+use crate::workflow::mcp::Tool;
 
 #[test]
 fn sprite_atlas_checks_the_entire_rgba_budget_before_decoding_pixels() {
@@ -306,4 +307,35 @@ fn mcp_cook_reuses_isolated_shared_ddc_across_projects() {
     assert!(warm.ok, "{}", warm.value);
     assert_eq!(warm.value["cache_hits"], 1);
     assert_eq!(warm.value["cache_misses"], 0);
+}
+
+#[test]
+fn capture_uses_one_validated_deadline_for_the_entire_call() {
+    let flag = AtomicBool::new(false);
+    let mut outer = ToolControl::new(&flag, TOOL_TIMEOUT);
+    outer.deadline -= Duration::from_secs(310);
+    let options = |args| {
+        serde_json::from_value::<ShotArgs>(args)
+            .unwrap()
+            .options(Path::new("."))
+    };
+    assert_eq!(
+        options(json!({"out":"frame.png"})).unwrap().timeout,
+        TOOL_TIMEOUT
+    );
+    assert!(options(json!({"out":"frame.png","timeout_secs":3601})).is_err());
+    for args in [
+        json!({"out":"frame.png","timeout_secs":600}),
+        json!({"out":"frame.png","timeout_ms":600000}),
+    ] {
+        let timeout = options(args).unwrap().timeout;
+        let result = outer.capture(timeout, |effective| {
+            assert_eq!(
+                effective.deadline,
+                outer.deadline + Duration::from_secs(300)
+            );
+            ToolOutput::report(&json!({}), &[])
+        });
+        assert!(result.ok);
+    }
 }

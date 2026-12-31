@@ -13,7 +13,7 @@ use execute::Cleaner;
 use nara_core::ProjectWorkspaceLayout as Layout;
 use nara_core::fs::{
     CanonicalPath, FileEntry, FileIdentity,
-    journal::{directory_identity, remove_empty_directory},
+    journal::{directory_identity, remove_empty_directory_unsynced},
 };
 use plan::{Candidate, DirectoryPlan, Selection};
 use safety::*;

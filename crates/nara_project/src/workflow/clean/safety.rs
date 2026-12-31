@@ -58,20 +58,21 @@ fn lock_existing(file: File) -> io::Result<LockProbe> {
     }
 }
 
-pub(super) fn is_busy_error(error: &io::Error) -> bool {
+pub(super) fn is_busy_error(error: &io::Error, scope: &str) -> bool {
     let common = matches!(
         error.kind(),
-        io::ErrorKind::PermissionDenied
-            | io::ErrorKind::WouldBlock
-            | io::ErrorKind::ResourceBusy
-            | io::ErrorKind::ExecutableFileBusy
+        io::ErrorKind::WouldBlock | io::ErrorKind::ResourceBusy | io::ErrorKind::ExecutableFileBusy
     );
     #[cfg(windows)]
     {
-        common || matches!(error.raw_os_error(), Some(5 | 32 | 33))
+        let allow_busy_skip = matches!(scope, "run" | "shared-cache" | "gpu-cache");
+        common
+            || matches!(error.raw_os_error(), Some(32 | 33))
+            || (allow_busy_skip && error.raw_os_error() == Some(5))
     }
     #[cfg(not(windows))]
     {
+        let _ = scope;
         common
     }
 }

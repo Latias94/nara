@@ -12,6 +12,9 @@ impl Session<'_> {
         let shutdown = self.shutdown.clone();
         let mut queue = Schedule::default();
         while !shutdown.load(Ordering::Acquire) {
+            // Completed background launches and RPCs must release their previous
+            // owner even if the client keeps stdin open without sending another call.
+            self.poll_handover();
             if let Some(job) = active.as_ref()
                 && job.handle.is_finished()
             {

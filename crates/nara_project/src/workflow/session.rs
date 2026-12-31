@@ -286,9 +286,21 @@ impl RequestStage {
         let mut staged = dir.stage_file(false)?;
         staged.file().write_all(bytes)?;
         staged.file().sync_all()?;
-        staged.publish(ProjectWorkspaceLayout::SESSION_REQUEST_FILE, true)?;
-        *self = Self::Published;
+        let result = staged.publish(ProjectWorkspaceLayout::SESSION_REQUEST_FILE, true);
+        self.record_publication(&staged, result)?;
         sync()
+    }
+
+    fn record_publication(
+        &mut self,
+        staged: &nara_core::fs::StagedFile<'_>,
+        result: io::Result<()>,
+    ) -> io::Result<()> {
+        // The supervisor can claim the name before post-rename verification.
+        if staged.is_published() {
+            *self = Self::Published;
+        }
+        result
     }
     fn failure(
         self,
@@ -364,7 +376,7 @@ fn dispatch_request(
             let outcome =
                 session.command_until(action, data["arguments"].clone(), deadline, shutdown)?;
             return Ok(Some(
-                json!({"execution":outcome.execution,"result":outcome.value,"ok":outcome.ok,"error_code":outcome.error_code,"error":outcome.message}),
+                json!({"execution":outcome.execution,"result":outcome.value,"ok":outcome.ok,"error_code":outcome.error_code,"error":outcome.message.as_deref().map(transport::summary)}),
             ));
         }
         _ => {
@@ -440,11 +452,11 @@ fn handle_request(
     };
     reply["nonce"] = nonce.into();
     reply["session_epoch"] = epoch.into();
-    publish_json(
+    transport::publish_reply(
         &inbox
             .path
             .with_file_name(ProjectWorkspaceLayout::SESSION_REPLY_FILE),
-        &reply,
+        &mut reply,
         reply_limit(data["action"].as_str().unwrap_or_default()),
     )?;
     Ok(Some(reply))
@@ -530,6 +542,7 @@ pub fn supervise(
                     publish,
                     &stop,
                 )?;
+                let _ = coordinator.active().drain_events(&spool);
                 if status == "stopped" {
                     return Ok(
                         Report::new(reply.unwrap_or_default()).executed(Execution::known(true))
@@ -554,6 +567,7 @@ pub fn supervise(
         let state = publish("stopped", coordinator.active())?;
         Ok(Report::new(state).executed(Execution::known(true)))
     })();
+    let _ = coordinator.active().drain_events(&spool);
     let cleanup = coordinator.stop_and_cleanup();
     let report = result?;
     cleanup?;
@@ -739,7 +753,7 @@ mod tests {
                         status: PatchOutcomeStatus::Rejected,
                         committed_prefix: 2,
                         failed_index: Some(2),
-                        error: Some("rejected".into()),
+                        error: Some("x".repeat(300 * 1024)),
                         field_versions: vec![],
                     }),
                     _ => panic!("unexpected RPC"),
@@ -774,6 +788,12 @@ mod tests {
                 }
             };
             let stopped = event == Event::Stopped;
+            if stopped {
+                let event = serde_json::from_value(json!({"channel":"runtime","level":"info","message":"final tick","fixed_tick":10})).unwrap();
+                peer.sender()
+                    .send_frame(wire::encode_event(&event).unwrap())
+                    .unwrap();
+            }
             peer.sender()
                 .send_frame(event.into_frame(frame.sequence))
                 .unwrap();
@@ -803,6 +823,23 @@ mod tests {
         let report = stage.failure("step", "test", true, "nara.session.publish", err);
         assert_eq!(report.data["nonce"], "test");
         assert_eq!(report.data["outcome_unknown"], true);
+    }
+    #[test]
+    fn claim_before_verification_is_not_retry_safe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = SafeDir::open_canonical_root(tmp.path()).unwrap();
+        let name = ProjectWorkspaceLayout::SESSION_REQUEST_FILE;
+        let mut stage = RequestStage::Unpublished;
+        let mut file = dir.stage_file(false).unwrap();
+        file.publish(name, true).unwrap();
+        let path = tmp.path().join(name);
+        fs::rename(&path, path.with_extension("claimed")).unwrap();
+        let verification = dir.open_file(name).map(drop);
+        let err = stage.record_publication(&file, verification).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        let report = stage.failure("step", "test", true, "nara.session.publish", err);
+        assert_eq!(report.data["outcome_unknown"], true);
+        assert_eq!(report.execution.unwrap().applied, None);
     }
     #[test]
     fn malformed_reply_after_publication_returns_the_request_nonce() {
@@ -872,9 +909,13 @@ mod tests {
         };
         let start = Instant::now();
         thread::scope(|scope| {
-            let owner = scope.spawn(|| {
+            // A large test binary can take most of the old global watchdog to
+            // stage under load. Stop on client unwind and bound each wait separately.
+            let client = std::sync::Arc::new(());
+            let alive = std::sync::Arc::downgrade(&client);
+            let owner = scope.spawn(move || {
                 supervise(project, spec, &RunOptions::default(), || {
-                    start.elapsed() > Duration::from_secs(20)
+                    alive.strong_count() == 0
                 })
                 .map(|r| r.data)
                 .map_err(|e| e.to_string())
@@ -910,10 +951,11 @@ mod tests {
             assert_eq!(starting.data["session_epoch"], epoch);
             assert_eq!(starting.data["status"], "starting");
             let submit = |data: Value| {
+                let submitted = Instant::now();
                 nara_core::vfs::write_atomic(&request, &serde_json::to_vec(&data).unwrap())
                     .unwrap();
                 loop {
-                    assert!(!owner.is_finished() && start.elapsed() < Duration::from_secs(16));
+                    assert!(!owner.is_finished() && submitted.elapsed() < Duration::from_secs(30));
                     if let Ok(bytes) = fs::read(&response) {
                         let reply: Value = serde_json::from_slice(&bytes).unwrap();
                         if reply["nonce"] == data["nonce"] {
@@ -943,8 +985,9 @@ mod tests {
             assert_eq!(first.data["status"], "running");
             for bytes in [b"{".to_vec(), vec![b'x'; CONTROL_LIMIT + 1]] {
                 nara_core::vfs::write_atomic(&request, &bytes).unwrap();
+                let submitted = Instant::now();
                 while request.exists() {
-                    assert!(!owner.is_finished() && start.elapsed() < Duration::from_secs(15));
+                    assert!(!owner.is_finished() && submitted.elapsed() < Duration::from_secs(8));
                     thread::sleep(Duration::from_millis(2));
                 }
             }
@@ -994,8 +1037,15 @@ mod tests {
                     },
                 )
                 .unwrap();
-                assert_eq!(report.failure, Some(FailureKind::Domain));
+                assert_eq!(
+                    report.failure,
+                    Some(FailureKind::Domain),
+                    "{action}: {:?}",
+                    report.diagnostics
+                );
                 if action == "patch" {
+                    assert_eq!(report.data["error"].as_str().unwrap().len(), 300 * 1024);
+                    assert!(report.diagnostics[0].message.len() < 1024);
                     let execution = report.execution.unwrap();
                     assert_eq!(execution.committed_prefix, Some(2));
                     assert_eq!(execution.applied, Some(true));
@@ -1082,6 +1132,14 @@ mod tests {
                 );
             }
             assert_eq!(owner.join().unwrap().unwrap()["status"], "stopped");
+            let events = send("events");
+            assert!(
+                events.data["events"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e["channel"] == "runtime" && e["fixed_tick"] == 10)
+            );
         });
     }
 }

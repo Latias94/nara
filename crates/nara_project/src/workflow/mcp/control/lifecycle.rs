@@ -19,11 +19,8 @@ impl Session<'_> {
         }
     }
 
-    pub(in crate::workflow::mcp) fn accept_game(&mut self) {
+    pub(in crate::workflow::mcp) fn poll_handover(&mut self) {
         match &mut self.managed.generation {
-            Generation::Retiring if self.managed.retiring.load(Ordering::Acquire) == 0 => {
-                self.managed.generation = Generation::Idle
-            }
             Generation::BorrowedForRpc { job: Some(job), .. } => {
                 if self
                     .ops
@@ -65,6 +62,15 @@ impl Session<'_> {
                 self.managed.generation = next.map_or_else(|| self.vacant(), Generation::Active);
             }
             _ => (),
+        }
+    }
+
+    pub(in crate::workflow::mcp) fn accept_game(&mut self) {
+        self.poll_handover();
+        if matches!(self.managed.generation, Generation::Retiring)
+            && self.managed.retiring.load(Ordering::Acquire) == 0
+        {
+            self.managed.generation = Generation::Idle;
         }
         // Poll without waiting for a worker that currently owns the channel.
         let exited = self.managed.active().and_then(|game| {

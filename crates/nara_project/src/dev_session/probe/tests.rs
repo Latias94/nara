@@ -790,8 +790,118 @@ fn repeated_joint_names_cannot_amplify_a_small_model_past_the_report_budget() {
             ..ProbeLimits::DEFAULT
         },
     });
+    assert_eq!(report.model.unwrap().node_count, 1);
     assert_eq!(
         report.limit_breach.unwrap().kind,
         ProbeLimitKind::ReportBytes
     );
+}
+
+#[test]
+fn closure_budgets_count_the_main_file_and_only_existing_companions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hero.gltf");
+    let mut request = ProbeRequest {
+        protocol_version: PROBE_PROTOCOL_VERSION,
+        path: "hero.gltf".into(),
+        project_root: Some(dir.path().to_str().unwrap().into()),
+        limits: ProbeLimits::DEFAULT,
+    };
+    fs::write(&path, b"{}").unwrap();
+    request.limits.max_closure_bytes = 1;
+    assert_eq!(
+        probe_asset_in_process(&request).limit_breach.unwrap().kind,
+        ProbeLimitKind::ClosureBytes
+    );
+    request.limits = ProbeLimits {
+        max_closure_files: 0,
+        ..ProbeLimits::DEFAULT
+    };
+    assert_eq!(
+        probe_asset_in_process(&request).limit_breach.unwrap().kind,
+        ProbeLimitKind::ClosureFiles
+    );
+    request.limits.max_closure_files = 1;
+    fs::write(
+        &path,
+        json!({"nodes":[{}], "images":[{"uri":"missing.png"}]}).to_string(),
+    )
+    .unwrap();
+    let report = probe_asset_in_process(&request);
+    assert_eq!(report.status, ProbeStatus::Ok);
+    assert_eq!(report.closure_files, 1);
+    assert_eq!(report.model.unwrap().companion_uris, ["missing.png"]);
+    fs::write(dir.path().join("missing.png"), b"image").unwrap();
+    let report = probe_asset_in_process(&request);
+    assert_eq!(
+        report.limit_breach.unwrap().kind,
+        ProbeLimitKind::ClosureFiles
+    );
+    assert_eq!(report.model.unwrap().node_count, 1);
+    let images: Vec<_> = (0..=ProbeLimits::DEFAULT.max_closure_files)
+        .map(|i| json!({"uri":format!("{i}.png")}))
+        .collect();
+    fs::write(path, json!({"nodes":[{}],"images":images}).to_string()).unwrap();
+    let report = probe_asset_in_process(&request);
+    assert_eq!(
+        report.limit_breach.unwrap().kind,
+        ProbeLimitKind::ClosureFiles
+    );
+    assert_eq!(report.model.unwrap().node_count, 1);
+}
+
+#[test]
+fn small_nonzero_height_fits_and_stl_read_errors_are_reported() {
+    let placement = gltf::placement([[0.; 3], [1., 1e-8, 1.]], Some(1.)).unwrap();
+    assert_eq!(placement.uniform_scale, 1e8);
+    assert_eq!(placement.fitted_max[1], 1.);
+    let dir = tempfile::tempdir().unwrap();
+    let report = probe_mesh_container(
+        &dir.path().join("gone.stl"),
+        "stl",
+        &ProbeLimits::DEFAULT,
+        empty_report("gone.stl", "stl"),
+    );
+    assert_eq!(report.status, ProbeStatus::Error);
+    assert_eq!(report.diagnostics[0].code, "nara.probe.read_error");
+}
+
+#[cfg(unix)]
+#[test]
+fn isolated_relative_paths_match_in_process_probe() {
+    if std::env::var_os("NARA_TEST_PROBE_CHILD").is_some() {
+        println!();
+        execute_probe_worker_stdio().unwrap();
+        return;
+    }
+    // Strip libtest's progress lines, leaving the worker's single JSON line.
+    let args = ["-c".into(), r#"NARA_TEST_PROBE_CHILD=1 "$1" --exact dev_session::probe::tests::isolated_relative_paths_match_in_process_probe --nocapture | /usr/bin/sed -n '/^{/p'"#.into(),
+        "probe".into(), std::env::current_exe().unwrap().into_os_string()];
+    for (root, path) in [
+        (
+            Some("tests/fixtures".to_owned()),
+            "baozi_extended/pixel.png",
+        ),
+        (None, "tests/fixtures/baozi_extended/pixel.png"),
+    ] {
+        let mut request = ProbeRequest {
+            protocol_version: PROBE_PROTOCOL_VERSION,
+            path: path.into(),
+            project_root: root,
+            limits: ProbeLimits::DEFAULT,
+        };
+        let expected = probe_asset_in_process(&request);
+        assert_eq!(expected.status, ProbeStatus::Ok);
+        let isolated = run_isolated_probe(Path::new("/bin/sh"), &args, &request, || false);
+        assert_eq!(isolated, expected);
+        request.limits.worker_wall_secs = 0;
+        assert_eq!(
+            run_isolated_probe(Path::new("unused"), &[], &request, || panic!()),
+            probe_asset_in_process(&request)
+        );
+        assert_eq!(
+            probe_asset_in_process(&request).status,
+            ProbeStatus::InvalidInput
+        );
+    }
 }

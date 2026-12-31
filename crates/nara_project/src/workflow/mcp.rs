@@ -503,12 +503,21 @@ impl<'a> ToolControl<'a> {
     }
 
     #[cfg(feature = "delivery")]
-    fn with_timeout(&self, timeout: Duration) -> Self {
-        Self {
+    fn capture(&self, timeout: Duration, run: impl FnOnce(&Self) -> ToolOutput) -> ToolOutput {
+        // The protocol has validated the timeout. Anchor it to the original start
+        // so validation, the helper and the final receipt share one budget.
+        let control = Self {
+            cancelled: self.cancelled,
             shutdown: self.shutdown,
+            timeout,
+            deadline: self.deadline - self.timeout + timeout,
+            interruption: Cell::new(None),
             events: self.events,
-            ..Self::new(self.cancelled, timeout)
+        };
+        if let Some(interrupted) = control.stop_before_tool(Tool::Capture) {
+            return interrupted;
         }
+        control.finish(Tool::Capture, run(&control))
     }
 
     fn event(&self, channel: EventChannel, level: EventLevel, message: &str) {

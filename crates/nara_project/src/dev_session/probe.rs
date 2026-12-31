@@ -72,8 +72,29 @@ fn valid_limits(limits: &ProbeLimits) -> bool {
         && limits.max_decoded_buffer_bytes <= cap.max_decoded_buffer_bytes
         && limits.max_worker_ram_bytes <= cap.max_worker_ram_bytes
         && limits.worker_cpu_secs <= cap.worker_cpu_secs
-        && limits.worker_wall_secs <= cap.worker_wall_secs
+        && (1..=cap.worker_wall_secs).contains(&limits.worker_wall_secs)
         && limits.max_report_bytes <= cap.max_report_bytes
+}
+
+fn closure_breach(
+    report: &ProbeReport,
+    limits: &ProbeLimits,
+) -> Option<(ProbeLimitKind, u64, u64)> {
+    if report.closure_files > limits.max_closure_files {
+        Some((
+            ProbeLimitKind::ClosureFiles,
+            limits.max_closure_files as u64,
+            report.closure_files as u64,
+        ))
+    } else if report.closure_bytes > limits.max_closure_bytes {
+        Some((
+            ProbeLimitKind::ClosureBytes,
+            limits.max_closure_bytes,
+            report.closure_bytes,
+        ))
+    } else {
+        None
+    }
 }
 
 fn invalid_limits(path: &str) -> ProbeReport {
@@ -82,7 +103,7 @@ fn invalid_limits(path: &str) -> ProbeReport {
         &mut report,
         ProbeStatus::InvalidInput,
         "nara.probe.invalid_request",
-        "Probe limits exceed protocol ceilings",
+        "Probe limits are outside the protocol bounds",
     );
     report
 }
@@ -163,6 +184,16 @@ pub fn probe_asset_in_process(request: &ProbeRequest) -> ProbeReport {
                 meta.len(),
                 request.limits.max_main_file_bytes
             ),
+        );
+    }
+
+    if let Some((kind, limit, observed)) = closure_breach(&report, &request.limits) {
+        return fail_limit(
+            report,
+            kind,
+            limit,
+            Some(observed),
+            "Main file exceeds asset closure budget".into(),
         );
     }
 

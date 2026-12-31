@@ -313,15 +313,14 @@ impl<'a> Cleaner<'a> {
         snapshot: Snapshot,
     ) -> io::Result<bool> {
         let result = (|| -> io::Result<bool> {
-            if self.preview {
-                let file = dir.open_file(name)?;
-                file.try_lock()?;
-                return snapshot.matches(&file);
-            }
+            // Preview must also request DELETE access on Windows to detect sharing violations.
             let mut file = dir.open_publish_file(name)?;
             file.try_lock()?;
             if !snapshot.matches(file.file())? {
                 return Ok(false);
+            }
+            if self.preview {
+                return Ok(true);
             }
             file.remove()?;
             self.summary.removed_any = true;
@@ -340,7 +339,7 @@ impl<'a> Cleaner<'a> {
             Ok(false) => "changed",
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
             Err(e) if is_link_io_error(&e) => "symlink",
-            Err(e) if is_busy_error(&e) => "active_lock",
+            Err(e) if is_busy_error(&e, target.scope) => "active_lock",
             Err(e) => return Err(e),
         };
         self.summary.record_skipped(
@@ -363,8 +362,11 @@ impl<'a> Cleaner<'a> {
             return Ok(());
         }
         if !self.preview {
-            match remove_empty_directory(parent, name, &target.path) {
-                Ok(()) => self.summary.removed_any = true,
+            match remove_empty_directory_unsynced(parent, name, &target.path) {
+                Ok(()) => {
+                    self.summary.removed_any = true;
+                    parent.sync_entries()?;
+                }
                 Err(e)
                     if matches!(
                         e.kind(),

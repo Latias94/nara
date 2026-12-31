@@ -102,6 +102,25 @@ impl DirectoryPlan {
             locks: Vec::new(),
             pending: false,
         };
+        // WAL protection depends only on names. A sibling may be unreadable,
+        // and every stable lock still needs revalidation by the executor.
+        for entry in &children {
+            match entry.name.to_str() {
+                Some(name) if target.stable_lock(name) => plan.locks.push(name.to_owned()),
+                _ if target.kind == Kind::Transaction => plan.pending = true,
+                Some(name)
+                    if target.kind == Kind::Journal
+                        && name.eq_ignore_ascii_case(Layout::SAVE_JOURNAL_PENDING_FILE) =>
+                {
+                    plan.pending = true
+                }
+                _ => {}
+            }
+        }
+        plan.locks.sort_unstable();
+        if plan.pending {
+            return Ok(plan);
+        }
         for entry in children {
             let Some(name) = entry.name.to_str() else {
                 if target.kind != Kind::State {
@@ -109,41 +128,35 @@ impl DirectoryPlan {
                         entry.name.to_string_lossy().into_owned(),
                         Candidate::Skip("invalid_name", "skipped non-UTF-8 entry"),
                     ));
-                    plan.pending |= target.kind == Kind::Transaction;
                 }
                 continue;
             };
             let name = name.to_owned();
-            if !selection.includes(target.kind, &name) {
+            if !selection.includes(target.kind, &name) || target.stable_lock(&name) {
                 continue;
             }
-            if target.stable_lock(&name) {
-                plan.locks.push(name);
-                continue;
-            }
-            plan.pending |= target.kind == Kind::Transaction
-                || (target.kind == Kind::Journal
-                    && name.eq_ignore_ascii_case(Layout::SAVE_JOURNAL_PENDING_FILE));
             let candidate = match classify(dir, target, &name, entry.is_dir) {
                 Ok(item) => item,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) if is_link_io_error(&e) => {
                     Candidate::Skip("symlink", "refusing linked entry")
                 }
-                Err(e) if is_busy_error(&e) => {
+                Err(e) if is_busy_error(&e, target.scope) => {
                     Candidate::Skip("active_lock", "file is currently busy")
                 }
                 Err(e) => return Err(e),
             };
             plan.entries.push((name, candidate));
         }
-        plan.locks.sort_unstable();
         Ok(plan)
     }
 }
 
 fn classify(dir: &SafeDir, target: &Directory, name: &str, is_dir: bool) -> io::Result<Candidate> {
     use Candidate::*;
+    if nara_core::vfs::VfsPath::new(name).is_err() {
+        return Ok(Skip("unowned", "preserved non-portable entry name"));
+    }
     let meta = fs::symlink_metadata(target.path.join(name))?;
     if is_link(&meta) || target.reserved_alias(name) {
         return Ok(Skip(

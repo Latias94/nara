@@ -117,7 +117,8 @@ impl ModelBudget {
             self.issues.push(message);
         }
     }
-    pub fn exceeded(&self, report: ProbeReport) -> ProbeReport {
+    pub fn exceeded(&self, mut report: ProbeReport, facts: ProbeModelFacts) -> ProbeReport {
+        report.model = Some(facts);
         fail_limit(
             report,
             ProbeLimitKind::ReportBytes,
@@ -128,7 +129,7 @@ impl ModelBudget {
     }
     pub fn finish(self, mut report: ProbeReport, mut facts: ProbeModelFacts) -> ProbeReport {
         if self.used > self.limit {
-            return self.exceeded(report);
+            return self.exceeded(report, facts);
         }
         for issue in &self.issues {
             warning(&mut report, "nara.probe.animation_preflight", issue.clone());

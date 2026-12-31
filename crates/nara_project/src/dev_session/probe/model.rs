@@ -244,36 +244,29 @@ pub(super) fn probe_gltf_or_glb(
     });
     let mut seen_companions = BTreeSet::new();
     let mut decoded_buffer_bytes = 0u64;
-    if let Some(buffers) = buffers {
-        for buf in buffers {
-            let declared = buf.get("byteLength").and_then(Value::as_u64).unwrap_or(0);
-            decoded_buffer_bytes = decoded_buffer_bytes.saturating_add(declared);
-            if let Some(uri) = buf.get("uri").and_then(Value::as_str)
-                && !uri.starts_with("data:")
-            {
-                seen_companions.insert(uri.to_owned());
-            }
+    for buf in buffers.into_iter().flatten() {
+        let declared = buf.get("byteLength").and_then(Value::as_u64).unwrap_or(0);
+        decoded_buffer_bytes = decoded_buffer_bytes.saturating_add(declared);
+    }
+    // Bound URI processing independently of the caller's budget for existing files.
+    let uri_cap = ProbeLimits::DEFAULT.max_closure_files;
+    for entry in buffers.into_iter().chain(images).flatten() {
+        if let Some(uri) = entry.get("uri").and_then(Value::as_str)
+            && !uri.starts_with("data:")
+            && seen_companions.insert(uri)
+            && seen_companions.len() > uri_cap
+        {
+            report.model = Some(facts);
+            return fail_limit(
+                report,
+                ProbeLimitKind::ClosureFiles,
+                uri_cap as u64,
+                Some(seen_companions.len() as u64),
+                "Too many distinct glTF companion URIs".into(),
+            );
         }
     }
-    if let Some(images) = images {
-        for img in images {
-            if let Some(uri) = img.get("uri").and_then(Value::as_str)
-                && !uri.starts_with("data:")
-            {
-                seen_companions.insert(uri.to_owned());
-            }
-        }
-    }
-    if seen_companions.len().saturating_add(1) > limits.max_closure_files {
-        return fail_limit(
-            report,
-            ProbeLimitKind::ClosureFiles,
-            limits.max_closure_files as u64,
-            Some((seen_companions.len() + 1) as u64),
-            "Too many distinct glTF companion URIs".into(),
-        );
-    }
-    facts.companion_uris = seen_companions.iter().cloned().collect();
+    facts.companion_uris = seen_companions.iter().map(|&uri| uri.to_owned()).collect();
     for uri in &seen_companions {
         if is_unsafe_companion_uri(uri) {
             warning(
@@ -299,18 +292,14 @@ pub(super) fn probe_gltf_or_glb(
         {
             report.closure_files += 1;
             report.closure_bytes = report.closure_bytes.saturating_add(meta.len());
-            if report.closure_bytes > limits.max_closure_bytes {
-                let observed = report.closure_bytes;
+            if let Some((kind, limit, observed)) = closure_breach(&report, limits) {
                 report.model = Some(facts);
                 return fail_limit(
                     report,
-                    ProbeLimitKind::ClosureBytes,
-                    limits.max_closure_bytes,
+                    kind,
+                    limit,
                     Some(observed),
-                    format!(
-                        "Asset closure ({observed} bytes) exceeds cap ({} bytes)",
-                        limits.max_closure_bytes
-                    ),
+                    format!("Asset closure exceeds {kind:?} cap ({observed} > {limit})"),
                 );
             }
         }
@@ -456,7 +445,7 @@ pub(super) fn probe_gltf_or_glb(
         for (skin_idx, skin) in skins.iter().enumerate() {
             let joints_raw = skin.get("joints").and_then(Value::as_array);
             if !budget.charge(joints_raw.map_or(0, Vec::len)) {
-                return budget.exceeded(report);
+                return budget.exceeded(report, facts);
             }
             let joint_indices: Vec<usize> = joints_raw
                 .into_iter()
@@ -484,7 +473,7 @@ pub(super) fn probe_gltf_or_glb(
                     .and_then(|n| n.get("name"))
                     .and_then(Value::as_str);
                 if !budget.charge(name.map_or(0, str::len)) {
-                    return budget.exceeded(report);
+                    return budget.exceeded(report, facts);
                 }
                 let name = name.map(str::to_owned);
                 let parent_joint = parent_of[j].filter(|p| joint_set.contains(p));

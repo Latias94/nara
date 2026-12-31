@@ -672,7 +672,6 @@ fn fret_contract_and_cookbook_snippets_validate() {
     let emitters = [
         "nara_cook/src/check.rs",
         "nara_cook/src/check/identity.rs",
-        "nara_cook/src/diagnostics.rs",
         "nara_cook/src/diagnostics/delivery.rs",
         "nara_cook/src/source.rs",
         "nara_cli/src/bin/nara/cli.rs",
@@ -693,25 +692,45 @@ fn fret_contract_and_cookbook_snippets_validate() {
         "nara_project/src/dev_session/probe/report.rs",
         "nara_project/src/dev_session/probe/target.rs",
         "nara_project/src/dev_session/probe/worker.rs",
+        "nara_project/src/workflow/mcp/control.rs",
+        "nara_project/src/workflow/mcp/calls.rs",
         "nara_project/src/workflow/mcp/tools.rs",
-        "nara_project/src/workflow/mcp/output.rs",
+        "nara_project/src/workflow/mcp/tools/delivery.rs",
         "nara_project/src/workflow/mcp/tools/inspect.rs",
         "nara_project/src/workflow/mcp/tools/verify.rs",
         "nara_project/src/workflow/verify.rs",
         "nara_project/src/workflow/verify/budget.rs",
     ]
     .map(|path| source(&format!("crates/{path}")));
+    // Keep classification tables (failure_kind_with_policy and infrastructure_failure)
+    // out of the producer set. Both would otherwise mask a deleted timeout emitter.
+    let cook = source("crates/nara_cook/src/diagnostics.rs");
+    let (_, conversions) = cook.split_once("impl From<&ProjectCheckError>").unwrap();
+    let output = source("crates/nara_project/src/workflow/mcp/output.rs");
+    let (_, constructors) = output.split_once("pub(super) fn report(").unwrap();
+    let mcp = source("crates/nara_project/src/workflow/mcp.rs");
+    let runtime = source("crates/nara_project/src/workflow/mcp/control/runtime.rs");
+    for emitter in [&mcp, &runtime] {
+        assert!(
+            emitter.contains(r#""nara.mcp.timeout""#),
+            "missing MCP timeout emitter"
+        );
+    }
     let mut codes = BTreeSet::new();
     for entry in all_explain_codes() {
         let code = &entry.code;
         let (family, suffix) = code.rsplit_once('.').unwrap();
         assert!(
-            emitters.iter().any(|src| {
-                src.contains(&format!("\"{code}\""))
-                    || (src.contains(&format!("\"{family}.{{code}}\""))
-                        && src.contains(&format!("\"{suffix}\"")))
-                    || (suffix == "*" && src.contains(&format!("\"{family}.{{}}\"")))
-            }),
+            emitters
+                .iter()
+                .map(String::as_str)
+                .chain([conversions, constructors, mcp.as_str(), runtime.as_str()])
+                .any(|src| {
+                    src.contains(&format!("\"{code}\""))
+                        || (src.contains(&format!("\"{family}.{{code}}\""))
+                            && src.contains(&format!("\"{suffix}\"")))
+                        || (suffix == "*" && src.contains(&format!("\"{family}.{{}}\"")))
+                }),
             "no producer for {code}"
         );
         assert!(codes.insert(code.clone()));

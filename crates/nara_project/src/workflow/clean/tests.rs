@@ -136,3 +136,98 @@ fn a_replacement_directory_is_never_treated_as_the_planned_subtree() {
     assert_eq!(summary.skipped[0].reason, "changed");
     assert!(!summary.removed_any);
 }
+
+#[cfg(unix)]
+#[test]
+fn cache_cleanup_preserves_nonportable_names_and_removes_owned_files() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = Layout::new(root.path()).import_cache_dir();
+    fs::create_dir_all(&cache).unwrap();
+    for name in ["notes:old", "aux.txt", "data.bin"] {
+        fs::write(cache.join(name), b"data").unwrap();
+    }
+    for dry_run in [true, false] {
+        let summary = run(
+            root.path(),
+            CleanOptions {
+                cache: true,
+                dry_run,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(summary.reclaimed_files, 1);
+        assert_eq!(summary.skipped.len(), 2);
+        assert!(summary.skipped.iter().all(|s| s.reason == "unowned"));
+        assert_eq!(cache.join("data.bin").exists(), dry_run);
+        assert!(cache.join("notes:old").exists() && cache.join("aux.txt").exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn pending_wal_is_detected_before_opening_siblings() {
+    let root = tempfile::tempdir().unwrap();
+    let layout = Layout::new(root.path());
+    for dir in [layout.save_journal_dir(), layout.tx_dir()] {
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("aux.txt"), b"keep").unwrap();
+    }
+    fs::write(layout.save_journal_pending(), b"pending").unwrap();
+    fs::write(layout.tx_lock(), b"").unwrap();
+    let mut dir = SafeDir::open_canonical_root(&layout.save_journal_dir()).unwrap();
+    let target = Directory::root(
+        layout.save_journal_dir(),
+        "journal".into(),
+        "local",
+        Kind::Journal,
+    );
+    let options = CleanOptions {
+        local: true,
+        ..Default::default()
+    };
+    let plan = DirectoryPlan::discover(&mut dir, &target, &Selection::new(options)).unwrap();
+    assert!(plan.pending && plan.entries.is_empty());
+    let summary = run(root.path(), options).unwrap();
+    assert_eq!(
+        summary
+            .skipped
+            .iter()
+            .filter(|s| s.reason == "pending_wal")
+            .count(),
+        2
+    );
+    assert!(!summary.removed_any);
+}
+
+#[cfg(unix)]
+#[test]
+fn read_only_cache_is_a_permission_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let cache = Layout::new(root.path()).import_cache_dir();
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(cache.join("data.bin"), b"data").unwrap();
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o555)).unwrap();
+    // Privileged runners can still unlink files in a read-only directory.
+    let privileged = File::create(cache.join("probe")).is_ok();
+    let result = run(
+        root.path(),
+        CleanOptions {
+            cache: true,
+            ..Default::default()
+        },
+    );
+    if cache.exists() {
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert!(!is_busy_error(
+        &io::ErrorKind::PermissionDenied.into(),
+        "cache"
+    ));
+    if !privileged {
+        let error = result.unwrap_err();
+        assert_eq!(error.source.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!error.summary.removed_any);
+    }
+}

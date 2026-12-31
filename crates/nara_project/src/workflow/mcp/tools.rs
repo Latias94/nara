@@ -220,16 +220,22 @@ impl Tool {
             Self::Verify => verify_dispatch(project, args, options.trusted, control),
             Self::Checkpoint => with_args(args, |args| checkpoint(project, args, control)),
             #[cfg(feature = "delivery")]
-            Self::Capture => match take(&mut args, "mode").as_str() {
-                Some("offline") => with_args(args, |args| delivery::shot(project, args, control)),
-                Some("ui_preview") => {
-                    with_args(args, |args| delivery::ui_preview(project, args, control))
-                }
-                Some("live") => ToolOutput::unsupported(
-                    "Live capture has no provider. Use offline or ui_preview.",
-                ),
-                _ => ToolOutput::unsupported("Expected offline or ui_preview capture."),
-            },
+            // Both capture modes validate their protocol timeout before finishing
+            // the call. Do not finish it again against the default tool deadline.
+            Self::Capture => {
+                return match take(&mut args, "mode").as_str() {
+                    Some("offline") => {
+                        with_args(args, |args| delivery::shot(project, args, control))
+                    }
+                    Some("ui_preview") => {
+                        with_args(args, |args| delivery::ui_preview(project, args, control))
+                    }
+                    Some("live") => ToolOutput::unsupported(
+                        "Live capture has no provider. Use offline or ui_preview.",
+                    ),
+                    _ => ToolOutput::unsupported("Expected offline or ui_preview capture."),
+                };
+            }
             #[cfg(not(feature = "delivery"))]
             Self::Capture => ToolOutput::unsupported("Capture requires the delivery feature."),
             Self::Observe => {

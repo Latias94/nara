@@ -62,6 +62,8 @@ struct SpoolState {
 /// Thread-safe, bounded event spool supporting live cursor reads and post-crash disk recovery.
 #[derive(Clone)]
 pub struct EventSpool {
+    // Always acquire before inner. Local readers also share the OS lease with writers.
+    write_gate: Arc<Mutex<()>>,
     inner: Arc<Mutex<SpoolState>>,
     supervisor: Arc<Mutex<std::sync::Weak<Mutex<DevSession>>>>,
 }
@@ -86,6 +88,7 @@ impl EventSpool {
 
     pub fn in_memory(capacity: usize) -> Self {
         Self {
+            write_gate: Default::default(),
             supervisor: Default::default(),
             inner: Arc::new(Mutex::new(SpoolState::new(capacity))),
         }
@@ -113,6 +116,7 @@ impl EventSpool {
             Err(e) => return Err(e),
         }
         Ok(Self {
+            write_gate: Default::default(),
             supervisor: Default::default(),
             inner: Arc::new(Mutex::new(state)),
         })
@@ -131,6 +135,7 @@ impl EventSpool {
             reload_from_disk(&mut state, &path)?;
         }
         Ok(Self {
+            write_gate: Default::default(),
             supervisor: Default::default(),
             inner: Arc::new(Mutex::new(state)),
         })
@@ -152,6 +157,7 @@ impl EventSpool {
                 state.lock_timeout = Duration::ZERO;
                 Ok(Self {
                     inner: Arc::new(Mutex::new(state)),
+                    write_gate: Default::default(),
                     supervisor: Default::default(),
                 })
             }
@@ -182,6 +188,7 @@ impl EventSpool {
         }
         drop(lock);
         Ok(Self {
+            write_gate: Default::default(),
             supervisor: Default::default(),
             inner: Arc::new(Mutex::new(state)),
         })
@@ -810,6 +817,38 @@ mod tests {
             }
         }
         assert_eq!(read_spool_file(&path).unwrap().len(), 3);
+    }
+    #[test]
+    fn deleted_spool_never_resurrects_retired_entries_on_rotation() {
+        for query_first in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("events.jsonl");
+            let spool = EventSpool::with_file(&path, 8).unwrap();
+            let fill = || {
+                let mut file = open_spool_append(&path, false).unwrap();
+                file.seek(SeekFrom::Start(MAX_SPOOL_FILE_BYTES - 1))
+                    .unwrap();
+                file.write_all(b"\n").unwrap();
+            };
+            push_message(&spool, "deleted");
+            fill();
+            assert_eq!(spool.query(0, 8, None, None).next_cursor, 1);
+            fs::remove_file(&path).unwrap();
+            if query_first {
+                assert!(spool.query(0, 8, None, None).events.is_empty());
+                let state = spool.state();
+                assert_eq!(state.file_bytes, 0);
+                assert!(state.header.is_empty());
+            }
+            push_message(&spool, "new");
+            fill();
+            push_message(&spool, "rotated");
+            let records = read_spool_file(&path).unwrap();
+            assert_eq!(records.len(), 2);
+            assert_eq!(records[0].seq, 2);
+            assert_eq!(records[0].message, "new");
+            assert_eq!(records[1].seq, 3);
+        }
     }
     #[test]
     fn visible_rotation_survives_directory_sync_failure() {

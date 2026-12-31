@@ -27,11 +27,23 @@ pub(super) fn probe_mesh_container(
         companion_uris: Vec::new(),
         ..Default::default()
     };
-    if format == "stl"
-        && let Ok(header) = read_prefix(path, 84)
-        && header.len() == 84
-        && !header.starts_with(b"solid")
-    {
+    if format == "stl" {
+        let header = match read_prefix(path, 84) {
+            Ok(header) => header,
+            Err(error) => {
+                failure(
+                    &mut report,
+                    ProbeStatus::Error,
+                    "nara.probe.read_error",
+                    format!("Could not read STL: {error}"),
+                );
+                return report;
+            }
+        };
+        if header.len() != 84 || header.starts_with(b"solid") {
+            report.model = Some(facts);
+            return report;
+        }
         let tris = u64::from(u32::from_le_bytes(header[80..84].try_into().unwrap()));
         facts.triangle_count = tris;
         facts.vertex_count = tris.saturating_mul(3);

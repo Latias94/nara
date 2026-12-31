@@ -50,7 +50,7 @@ fn process_limits(limits: ProbeLimits) -> ProcessLimits {
     ProcessLimits {
         memory_bytes: Some(limits.max_worker_ram_bytes),
         cpu_time_secs: Some(limits.worker_cpu_secs),
-        wall_time: Duration::from_secs(limits.worker_wall_secs.max(1)),
+        wall_time: Duration::from_secs(limits.worker_wall_secs),
         max_active_processes: Some(1),
         read_only_fs: true,
         max_stdout_bytes: limits.max_report_bytes,
@@ -76,7 +76,16 @@ pub fn run_isolated_probe(
     if let Ok(meta) = fs::metadata(&target_path) {
         partial.file_bytes = meta.len();
     }
-    let Ok(payload) = BoundedJson::line(request, MAX_REQUEST_BYTES) else {
+    // Resolve the root in the caller's cwd. Keep the original path on the wire
+    // for response correlation and preserve rootless companion confinement.
+    let mut wire = request.clone();
+    if let Some(root) = &root {
+        let Some(absolute) = root.as_path().to_str() else {
+            return invalid_root(partial);
+        };
+        wire.project_root = Some(absolute.to_owned());
+    }
+    let Ok(payload) = BoundedJson::line(&wire, MAX_REQUEST_BYTES) else {
         failure(
             &mut partial,
             ProbeStatus::InvalidInput,
@@ -98,15 +107,18 @@ pub fn run_isolated_probe(
     // on cancellation, timeout, output overflow and early I/O errors.
     let limits = process_limits(request.limits);
 
-    let work_dir = root
-        .map(CanonicalPath::into_path_buf)
-        .or_else(|| {
-            target_path
-                .parent()
-                .filter(|p| p.is_dir())
-                .map(Path::to_path_buf)
-        })
-        .unwrap_or_else(env::temp_dir);
+    let work_dir = match root {
+        Some(root) => root.into_path_buf(),
+        None if target_path.is_relative() => match env::current_dir() {
+            Ok(cwd) => cwd,
+            Err(_) => return invalid_root(partial),
+        },
+        None => target_path
+            .parent()
+            .filter(|p| p.is_dir())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(env::temp_dir),
+    };
     let run = match exchange_isolated(
         &work_dir,
         worker_exe,
