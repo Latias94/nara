@@ -41,7 +41,7 @@ fn manifest(table: &SchemaTable, dictionary: &InternedStringTable) -> HostManife
         ai_nav_digest: [3; 32],
         dictionary_digest: dictionary.digest(),
         quantization_version: 1,
-        physics_backend_tag: 0,
+        physics_backend_tag: HostManifest::PHYSICS_BACKEND_NONE,
         physics_ppm_2d: 0.,
         capacity_3d: Default::default(),
     }

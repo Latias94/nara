@@ -292,7 +292,11 @@ macro_rules! tests {
                     ai_nav_digest: [2; 32],
                     dictionary_digest: [3; 32],
                     quantization_version: 1,
-                    physics_backend_tag: 1,
+                    physics_backend_tag: if $section == "baryx-2d" {
+                        HostManifest::PHYSICS_BACKEND_BARYX_2D
+                    } else {
+                        HostManifest::PHYSICS_BACKEND_BARYX_3D
+                    },
                     physics_ppm_2d: if $section == "baryx-2d" { 1. } else { 0. },
                     capacity_3d: Default::default(),
                 },

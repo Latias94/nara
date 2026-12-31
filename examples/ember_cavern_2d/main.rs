@@ -111,7 +111,7 @@ fn interactive() -> DemoResult {
 }
 
 fn configure(app: &mut App, target: RenderTarget) -> DemoResult<Entity> {
-    app.add_plugins(SplineTerrain2dPlugin)?;
+    app.add_plugins((SplineTerrain2dPlugin, Water2dPlugin))?;
     app.insert_resource(nara::physics2d::Physics2dConfig::with_pixels_per_meter(
         48.,
     )?)?;
@@ -177,7 +177,9 @@ fn configure(app: &mut App, target: RenderTarget) -> DemoResult<Entity> {
     )?
     .add_systems(
         FixedUpdate,
-        gameplay::move_explorer
+        (gameplay::move_explorer, gameplay::splash_spring)
+            .chain()
+            .before(Water2dSet)
             .in_set(FixedUpdateSet::Simulate)
             .after(Physics2dSet::Step),
     )?

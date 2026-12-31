@@ -237,3 +237,40 @@ fn duplicate_receipts_count_only_rendered_starts_for_the_same_payload() {
     assert_eq!(ledger.snapshot().duplicate_starts, 1);
     assert_eq!(m.causal_snapshot().rollback.duplicate_starts, 1);
 }
+
+#[cfg(test)]
+#[test]
+fn reset_stops_bound_voices_and_allows_reusing_the_same_tick() {
+    let mut mixer = AudioMixer::mock().unwrap();
+    let mut clips = Assets::default();
+    let clip = nara_asset::allocate_anonymous_handle().unwrap();
+    clips.insert(
+        clip,
+        AudioClip::from_mono_f32(48000, &[0.25; 4096]).unwrap(),
+    );
+    let key = AudioCueKey {
+        sim_tick: 1,
+        source: AudioSourceId(1),
+        cue: CueId(1),
+    };
+    let cue = AudioCueIntent::new(key, clip, AudioConfirmationPolicy::ConfirmedOnly);
+    let mut ledger = AudioRollbackReconciler::default();
+    for _ in 0..2 {
+        ledger.begin_replay_batch(1, 1, 0).unwrap();
+        ledger
+            .record_tick_cues(1, std::slice::from_ref(&cue))
+            .unwrap();
+        ledger.finish_replay_batch(&mut mixer, &clips).unwrap();
+        ledger.settle_confirmed(1, &mut mixer, &clips).unwrap();
+        mixer.render_mock_pcm(&mut [0.; 256]);
+        assert_eq!(ledger.physical_starts(key), 1);
+        assert_eq!(mixer.voice_totals().voices.physical, 1);
+        ledger.begin_replay_batch(2, 2, 1).unwrap();
+        ledger.reset(&mut mixer);
+        assert_eq!(mixer.voice_totals().voices.physical, 0);
+        assert_eq!(ledger.physical_starts(key), 0);
+        assert_eq!(ledger.state(key), None);
+        assert_eq!(ledger.snapshot(), AudioRollbackSnapshot::default());
+        assert_eq!(mixer.causal_snapshot().rollback, ledger.snapshot());
+    }
+}

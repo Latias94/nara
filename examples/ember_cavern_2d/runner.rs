@@ -107,10 +107,18 @@ fn patch(frame: &[u8], preset: Preset, p: Vec2, half: Vec2) -> Vec3 {
     rgb / ((max.x - min.x) * (max.y - min.y)) as f32
 }
 
+fn warm_transition(runner: &mut OffscreenRunner) -> CaptureResult<()> {
+    runner.warm_up_again(1);
+    runner.step_frames(1, Duration::ZERO)?;
+    Ok(())
+}
+
 pub fn verify(dir: Option<&Path>) -> CaptureResult<()> {
     let dir = prepare_output_dir(dir)?;
     let dir = dir.as_deref();
-    let (gpu, config) = showcase_verify::request_offscreen()?;
+    let (gpu, mut config) = showcase_verify::request_offscreen()?;
+    config.warmup_frames = 1;
+    config.assert_zero_steady_allocations = true;
     println!("adapter={:?}", gpu.adapter().get_info().name);
     let mut app = App::new();
     app.add_plugins(DefaultPlugins::offscreen())?;
@@ -121,8 +129,15 @@ pub fn verify(dir: Option<&Path>) -> CaptureResult<()> {
     let camera = configure(builder.app_mut(), target).map_err(|e| -> Box<dyn Error> { e })?;
     let mut runner = builder.start()?;
     runner.set_threading_mode(RenderThreadingMode::Pipelined)?;
-    for _ in 0..24 {
+    for _ in 0..19 {
         runner.runtime_mut().drive(STEP)?;
+    }
+    // The first submission attaches the particle device. The next extraction
+    // publishes both compute pools, then the capture checks their steady state.
+    runner.step_frames(1, STEP)?;
+    warm_transition(&mut runner)?;
+    for _ in 0..4 {
+        runner.step_frames(1, STEP)?;
     }
     let sealed = shot(&mut runner, camera, dir, "ember_cavern_panorama.png", true)?;
     check_wall(runner.runtime().world(), false)?;
@@ -142,6 +157,8 @@ pub fn verify(dir: Option<&Path>) -> CaptureResult<()> {
         runner.runtime_mut().drive(STEP)?;
     }
     check_wall(runner.runtime().world(), true)?;
+    // The breach adds shockwave geometry and opens the guide light.
+    warm_transition(&mut runner)?;
     let breached = shot(&mut runner, camera, dir, "ember_cavern_breach_gi.png", true)?;
     tap(&mut runner, KeyCode::KeyG)?;
     let off = shot(&mut runner, camera, dir, "ember_cavern_gi_off.png", false)?;
@@ -150,9 +167,13 @@ pub fn verify(dir: Option<&Path>) -> CaptureResult<()> {
     for _ in 0..24 {
         runner.runtime_mut().drive(STEP)?;
     }
+    // Re-enable the cascade targets after the GI-off comparison.
+    warm_transition(&mut runner)?;
     let reset = shot(&mut runner, camera, None, "rewind", true)?;
     check_wall(runner.runtime().world(), false)?;
     tap(&mut runner, KeyCode::Digit3)?;
+    // The relief camera adds the close-up lights and crystal meshes.
+    warm_transition(&mut runner)?;
     let relief = shot(
         &mut runner,
         camera,

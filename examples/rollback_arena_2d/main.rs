@@ -256,7 +256,9 @@ fn simulate(mut duel: NonSendMut<Match>, mut controls: ResMut<Controls>) -> Syst
 fn verify(dir: &std::path::Path) -> DemoResult {
     use nara::render_wgpu::{OffscreenRunner, write_rgba8_png};
     std::fs::create_dir_all(dir)?;
-    let (gpu, config) = showcase_verify::request_offscreen()?;
+    let (gpu, mut config) = showcase_verify::request_offscreen()?;
+    config.warmup_frames = 1;
+    config.assert_zero_steady_allocations = true;
     println!("adapter={}", gpu.adapter().get_info().name);
     let mut app = App::new();
     app.add_plugins(DefaultPlugins::offscreen())?;
@@ -265,6 +267,7 @@ fn verify(dir: &std::path::Path) -> DemoResult {
     configure(builder.app_mut(), target)?;
     let mut runner = builder.start()?;
     let step = FixedTime::DEFAULT_TIMESTEP;
+    runner.step_frames(1, std::time::Duration::ZERO)?;
     for (name, ticks, gallery) in [
         ("baseline_0ms", 103, Some("sync")),
         ("lag_prediction", 10, None),
@@ -311,6 +314,7 @@ fn verify(dir: &std::path::Path) -> DemoResult {
             }
             _ => {
                 assert!(duel.rewinds > 0 && duel.confirmed < game.tick);
+                duel.check_rollback();
                 assert!(
                     duel.correction
                         .is_some_and(|c| c.before.distance(c.after) > 1.)

@@ -76,13 +76,10 @@ fn sanctuary_geometry_and_lighting() -> DemoResult {
         assert!(outline.closed && cache.children().len() > 1);
         for child in cache.children() {
             assert!(world.get::<Mesh2d>(*child).unwrap().texture.is_some());
-            assert!(
-                world
-                    .get::<LightSurface2d>(*child)
-                    .unwrap()
-                    .normal_map
-                    .is_some()
-            );
+            let surface = world.get::<LightSurface2d>(*child).unwrap();
+            assert!(surface.normal_map.is_some());
+            assert!(surface.specular_roughness_map.is_some());
+            assert_ne!(surface.specular, Color::BLACK);
         }
     }
     assert_eq!(
@@ -91,8 +88,14 @@ fn sanctuary_geometry_and_lighting() -> DemoResult {
             .unwrap()
             .iter(world)
             .count(),
-        2
+        1
     );
+    let (_, arc, _) = world
+        .try_query::<(&gameplay::Aim, &DynamicMesh2d, &GlobalTransform)>()
+        .unwrap()
+        .single(world)?;
+    assert!(!arc.indices.is_empty());
+    assert_eq!(arc.draws[0].blend, DynamicBlend2d::Normal);
     assert!(
         world
             .try_query::<&DynamicMesh2d>()
@@ -104,12 +107,14 @@ fn sanctuary_geometry_and_lighting() -> DemoResult {
                 .any(|d| d.two_color && d.blend == DynamicBlend2d::Additive))
     );
     let stele = world
-        .try_query::<(&Sprite, &Transform)>()
+        .try_query::<(&Sprite, &Transform, &LightSurface2d)>()
         .unwrap()
         .iter(world)
-        .find(|(sprite, t)| t.xy() == cavern::STELE && sprite.size == cavern::STELE_SIZE)
-        .unwrap()
-        .0;
+        .find(|(sprite, t, _)| t.xy() == cavern::STELE && sprite.size == cavern::STELE_SIZE)
+        .unwrap();
+    assert_ne!(stele.2.specular, Color::BLACK);
+    assert!(stele.2.specular_roughness_map.is_some());
+    let stele = stele.0;
     let normals = world
         .resource::<Assets<ImageAsset>>()
         .get(stele.normal_map.unwrap())
@@ -242,6 +247,54 @@ fn bomb_retiles_and_rewind_restores_checkpoint() -> DemoResult {
         assert!(!world.resource::<Wall>().is_open() && blocks_light(world));
         assert_eq!(cavern::wall_ray(world)?, Some(collider));
     }
+    Ok(())
+}
+
+#[test]
+fn crystal_spring_waves_follow_landings_and_rewind() -> DemoResult {
+    let (mut app, _) = scene()?;
+    let world = app.world();
+    let (pool, surface, pose, mesh) = world
+        .try_query::<(Entity, &WaterSurface2d, &Transform, &Mesh2d)>()
+        .unwrap()
+        .single(world)?;
+    let copy = world
+        .try_query::<&BackBufferCopy2d>()
+        .unwrap()
+        .single(world)?;
+    assert_eq!(surface.clock, SimClock::Fixed);
+    assert_eq!(mesh.layer, copy.layer);
+    assert!(pose.translation.z + mesh.z_order > copy.z);
+    let emitters: Vec<_> = world
+        .try_query::<&GpuParticleEmitter2d>()
+        .unwrap()
+        .iter(world)
+        .collect();
+    assert_eq!(emitters.len(), 2);
+    assert_ne!(emitters[0].seed, emitters[1].seed);
+    for emitter in emitters {
+        assert_eq!(emitter.alpha_mode, AlphaMode::Blend(BlendMode::Additive));
+        assert!(
+            emitter.capacity()
+                >= emitter.initial_burst
+                    + (emitter.lifetime_max * emitter.emission_rate).ceil() as u32
+        );
+    }
+    let above = pose.xy() + Vec2::Y * 70.;
+    let disturbed = |app: &App| {
+        app.world()
+            .get::<WaterSurface2dState>(pool)
+            .unwrap()
+            .heights()
+            .iter()
+            .any(|y| y.abs() > 0.01)
+    };
+    assert!(!disturbed(&app));
+    app.world_mut()?.resource_mut::<Game>().player = above;
+    step(&mut app, 24)?;
+    assert!(disturbed(&app));
+    tap(&mut app, KeyR)?;
+    assert!(!disturbed(&app));
     Ok(())
 }
 

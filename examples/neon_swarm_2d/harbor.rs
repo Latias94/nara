@@ -84,11 +84,21 @@ const BLOCKS: &[Block] = &[
 const BERTH_MIN: Vec2 = Vec2::new(-132., -228.);
 const BERTH_MAX: Vec2 = Vec2::new(4., -92.);
 
-// Merge empty runs before triangulation. Tier 1 republishes this tile every
-// time the barge moves, so a full Cartesian grid is expensive even far inland.
+const GRID_ORIGIN: Vec2 = Vec2::new(-644., -348.);
+const TILE_SIZE: f32 = 256.;
+
+// End runs on grid lines before triangulating. This keeps long, thin fans
+// from producing rounded slivers at seams and preserves the berth diagonal.
 fn bank(left: f32, right: f32, spans: &mut Vec<(Vec2, Vec2)>) {
     let mut xs = vec![left, right];
     let mut ys = vec![-344., 344.];
+    let boundaries = |origin: f32, min: f32, max: f32| {
+        let first = ((min - origin) / TILE_SIZE).floor() as i32 + 1;
+        let end = ((max - origin) / TILE_SIZE).ceil() as i32;
+        (first..end).map(move |i| origin + i as f32 * TILE_SIZE)
+    };
+    xs.extend(boundaries(GRID_ORIGIN.x, left, right));
+    ys.extend(boundaries(GRID_ORIGIN.y, -344., 344.));
     if left < 0. {
         xs.extend([EMP_MIN.x, BERTH_MIN.x, BERTH_MAX.x]);
         ys.extend([EMP_MIN.y, EMP_MAX.y, BERTH_MIN.y, BERTH_MAX.y]);
@@ -118,14 +128,16 @@ fn bank(left: f32, right: f32, spans: &mut Vec<(Vec2, Vec2)>) {
             if !blocked {
                 start.get_or_insert(x[0]);
             }
-            let seam = x[1] == EMP_MIN.x && (EMP_MIN.y..EMP_MAX.y).contains(&y[0]);
+            let seam = (x[1] - GRID_ORIGIN.x) % TILE_SIZE == 0.
+                || x[1] == EMP_MIN.x && (EMP_MIN.y..EMP_MAX.y).contains(&y[0]);
             if !blocked && x[1] != right && !seam {
                 continue;
             }
             let Some(x0) = start.take() else { continue };
             let x1 = if blocked { x[0] } else { x[1] };
             // Keep short portals at the landing and explicit cost boundaries.
-            if x0 != BERTH_MAX.x
+            if (y[0] - GRID_ORIGIN.y) % TILE_SIZE != 0.
+                && x0 != BERTH_MAX.x
                 && y[0] != EMP_MIN.y
                 && y[0] != EMP_MAX.y
                 && let Some((_, hi)) = spans
@@ -216,10 +228,11 @@ pub(super) fn navigation() -> DemoResult<NavMesh2dQuery> {
         cost_multiplier: 1.,
         max_snap_distance: 0.,
     });
-    let areas = vec![NavAreaId(0); faces.len()];
+    let mesh = NavMesh2dAsset::new_tiled(vertices, faces, GRID_ORIGIN, TILE_SIZE)?;
+    let areas = vec![NavAreaId(0); mesh.triangles().len()];
     let mut costs = [1.; 64];
     costs[1] = 20.;
-    let mesh = NavMesh2dAsset::new(vertices, faces)?.with_navigation(areas, costs, links.into())?;
+    let mesh = mesh.with_navigation(areas, costs, links.into())?;
     Ok(NavMesh2dQuery::new(Arc::new(mesh))?)
 }
 

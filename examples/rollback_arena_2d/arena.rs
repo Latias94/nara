@@ -72,6 +72,10 @@ impl Combat {
 
 const HIT: &str = "arena.hit";
 
+fn body_key(index: usize) -> EntityKey {
+    EntityKey::try_from_raw(index as u64 + 1, 1).expect("six arena bodies")
+}
+
 fn steer(input: Res<FixedActionState>, mut pilots: Query<(&Pilot, &mut Velocity2d)>) {
     for (pilot, mut velocity) in &mut pilots {
         let drive = input.for_seat(pilot.0).axis_2d("drive");
@@ -133,7 +137,7 @@ fn battle(
             state.score[seat] += 1;
             state.hit_at[1 - seat] = Some(tick);
             // Shooter, launch tick and lane identify a shot across corrected trajectories.
-            let shooter = EntityKey::try_from_raw(seat as u64 + 1, 0).unwrap();
+            let shooter = body_key(4 + seat);
             let mut shot = vec![seat as u8, pulse.lane as u8];
             shot.extend(pulse.born.to_le_bytes());
             effects
@@ -147,43 +151,44 @@ fn battle(
 
 fn peer(driver: SimDriver, local_player: usize, manifest: HostManifest) -> DemoResult<Peer> {
     let mut app = App::new();
-    app.add_plugins((InputPlugin, Physics2dPlugin))?
+    let mut physics =
+        PhysicsWorld2d::new_networked_baryx(FixedTime::DEFAULT_TIMESTEP.as_secs_f32())?;
+    app.add_plugins((InputPlugin, SpatialPlugin, Physics2dPlugin::baryx()))?
         .init_resource::<Combat>()?;
     install_peer_systems(&mut app)?;
     app.register_fixed_checkpoint::<Pilot>()?;
     let world = app.world_mut()?;
-    let identity = |index: u8| {
-        nara_scene::EntityIdentity(
-            format!("76d5195b-c927-4bf9-9129-72f57aace1{index:02x}")
-                .parse()
-                .unwrap(),
-        )
-    };
     for (i, sign) in [-1., 1.].into_iter().enumerate() {
         for axis in 0..2 {
             let mut center = Vec2::ZERO;
             center[axis] = sign * (LIMIT[axis] + 0.5);
             let mut size = LIMIT * 2. + Vec2::splat(2.);
             size[axis] = 1.;
-            world.spawn((
-                identity((i * 2 + axis) as u8),
-                Transform::from_translation(center.extend(0.0)),
-                Collider2d::rect(size),
-                PhysicsMaterial::new(0., 1.),
-            ));
+            let wall = world
+                .spawn((
+                    RigidBody2d::Static,
+                    Transform::from_translation(center.extend(0.0)),
+                    Collider2d::rect(size),
+                    PhysicsMaterial::new(0., 1.),
+                ))
+                .id();
+            physics.register_networked_entity(wall, body_key(i * 2 + axis), 1)?;
         }
-        world.spawn((
-            identity(4 + i as u8),
-            Pilot([LOCAL, REMOTE][i]),
-            Transform::from_xy(sign * 6.8, sign * 1.2),
-            RigidBody2d::Dynamic,
-            GravityScale2d(0.),
-            Velocity2d::default(),
-            Collider2d::circle(0.69),
-            PhysicsMaterial::new(0., 1.),
-        ));
+        let ship = world
+            .spawn((
+                Pilot([LOCAL, REMOTE][i]),
+                Transform::from_xy(sign * 6.8, sign * 1.2),
+                RigidBody2d::Dynamic,
+                GravityScale2d(0.),
+                Velocity2d::default(),
+                Collider2d::circle(0.69),
+                PhysicsMaterial::new(0., 1.),
+            ))
+            .id();
+        physics.register_networked_entity(ship, body_key(4 + i), 1)?;
     }
-    let mut runner = RollbackWorldRunner::new(app)?;
+    world.insert_resource(physics);
+    let mut runner = RollbackWorldRunner::new_with_policy(app, RollbackAdmissionPolicy::Strict)?;
     runner.register_resource::<Combat>("arena.combat", |game, digest| {
         digest.push_u64(game.tick);
         digest.push_u64(game.changed);
@@ -205,7 +210,8 @@ fn peer(driver: SimDriver, local_player: usize, manifest: HostManifest) -> DemoR
         }
         Ok(())
     })?;
-    runner.require_coverage(false)?;
+    let audit = runner.coverage_audit();
+    assert!(audit.is_same_world_ready(), "{audit:?}");
     Ok(ArenaHost::new(
         NaraSimulation::new(runner)?,
         driver,
@@ -331,7 +337,7 @@ impl Match {
             ai_nav_digest: [0; 32],
             dictionary_digest: [0; 32],
             quantization_version: 1,
-            physics_backend_tag: 1, // Rapier 2D
+            physics_backend_tag: HostManifest::PHYSICS_BACKEND_BARYX_2D,
             physics_ppm_2d: 1.,
             capacity_3d: Default::default(),
         };
@@ -387,6 +393,20 @@ impl Match {
             duplicates: 0,
             manual_until: 0,
         })
+    }
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    pub fn check_rollback(&self) {
+        assert!(!self.desynced());
+        let physics = self
+            .b
+            .simulation()
+            .expect("active receiver")
+            .runner()
+            .app()
+            .world()
+            .resource::<PhysicsWorld2d>();
+        assert!(physics.is_networked_baryx());
+        assert!(physics.networked_host().unwrap().recycled_pool_len() > 0);
     }
     pub fn game(&self) -> &Combat {
         self.b
@@ -665,6 +685,7 @@ fn interactive_lag_captures_pre_rewind_snaps_with_full_parity() {
         "expected Peer B prediction to diverge from Peer A under lag"
     );
     assert!(duel.rewinds > 0);
+    duel.check_rollback();
     assert_eq!(duel.duplicates, 0);
     assert_eq!(duel.game().changed, 2);
     assert_eq!(duel.reference().changed, 2);

@@ -42,7 +42,7 @@ pub fn manifest() -> HostManifest {
         ai_nav_digest: [2; 32],
         dictionary_digest: [0; 32],
         quantization_version: 1,
-        physics_backend_tag: 3,
+        physics_backend_tag: HostManifest::PHYSICS_BACKEND_BARYX_3D,
         physics_ppm_2d: 0.,
         capacity_3d: Default::default(),
     }
