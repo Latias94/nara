@@ -54,10 +54,11 @@ impl PacketWindow {
             if let Some(sample) = self.current.sample(index) {
                 return Ok(sample);
             }
+            let frames = self.decoder.decode_chunk()?;
             self.previous = std::mem::take(&mut self.current);
             self.current = Packet {
                 start: self.previous.start + self.previous.frames.len(),
-                frames: self.decoder.decode_chunk()?,
+                frames,
             };
         }
     }
@@ -68,6 +69,9 @@ impl PacketWindow {
             self.seeks += 1;
         }
         self.previous = Packet::default();
+        // A seek may yield after repositioning the reader. Never resume a
+        // sequential read against the previous window in that case.
+        self.current = Packet::default();
         self.current = Packet {
             start: self.decoder.seek_packet(index)?,
             frames: self.decoder.decode_chunk()?,
@@ -80,9 +84,11 @@ pub(super) struct DecodedWindow {
     packets: PacketWindow,
     range: ReadRange,
     seek_pending: bool,
+    last_request: Option<u64>,
 }
 
 impl DecodedWindow {
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn new(decoder: StreamDecoder, range: ReadRange) -> Result<Self, AudioStreamError> {
         let mut packets = PacketWindow::new(decoder);
         packets.sample(range.start)?;
@@ -90,9 +96,28 @@ impl DecodedWindow {
             packets,
             range,
             seek_pending: false,
+            last_request: None,
         })
     }
 
+    pub(super) fn deferred(decoder: StreamDecoder, range: ReadRange) -> Self {
+        Self {
+            packets: PacketWindow::new(decoder),
+            range,
+            seek_pending: false,
+            last_request: None,
+        }
+    }
+    pub(super) fn begin_tick(&mut self, offset: u64) {
+        self.packets.decoder.begin_tick();
+        if self.last_request.replace(offset) != Some(offset)
+            && let Some(index) = self.range.frame(offset)
+            && index.saturating_sub(self.packets.current.start)
+                > 2 * super::decode::MAX_PACKET_FRAMES
+        {
+            self.seek_pending = true;
+        }
+    }
     pub(super) fn reset(&mut self, range: ReadRange) {
         self.range = range;
         self.seek_pending = true;
@@ -124,13 +149,66 @@ pub(crate) struct PcmPump {
 
 #[derive(Default)]
 struct PumpState {
+    opens: std::sync::Mutex<Vec<std::sync::Weak<dyn CancelOpen>>>,
     feeders: std::sync::Mutex<Vec<Feeder>>,
     // One baseline reference per output, independent of the number of pump
     // handles. Each native decoder state holds another until it is reclaimed.
     workers: Arc<()>,
     closing: std::sync::atomic::AtomicBool,
 }
+type OpenResult<T> = Result<T, crate::AudioError>;
+type PendingTask<T> = std::sync::Mutex<Option<nara_app::tasks::Task<OpenResult<T>>>>;
+trait CancelOpen: Send + Sync {
+    fn cancel(&self);
+}
+impl<T: Send + 'static> CancelOpen for PendingTask<T> {
+    fn cancel(&self) {
+        let task = self.lock().unwrap().take();
+        drop(task);
+    }
+}
+pub(super) struct OpenTask<T>(Arc<PendingTask<T>>);
+impl<T: Send + 'static> OpenTask<T> {
+    pub(super) fn is_finished(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_none_or(|t| t.is_finished())
+    }
+    /// Runtime callers take only completed tasks. A close racing delivery wins by taking the handle.
+    pub(super) fn finish(self) -> OpenResult<T> {
+        let task = self
+            .0
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or(crate::AudioError::OutputChanged)?;
+        nara_app::tasks::block_on(task)
+    }
+}
 impl PcmPump {
+    pub(super) fn register_open<T: Send + 'static>(
+        &self,
+        task: nara_app::tasks::Task<OpenResult<T>>,
+    ) -> OpenTask<T> {
+        let handle = Arc::new(std::sync::Mutex::new(Some(task)));
+        let erased: Arc<dyn CancelOpen> = handle.clone();
+        let mut opens = self.state.opens.lock().unwrap();
+        if self
+            .state
+            .closing
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            drop(opens);
+            erased.cancel();
+        } else {
+            opens.retain(|w| w.strong_count() > 0);
+            opens.push(Arc::downgrade(&erased));
+        }
+        OpenTask(handle)
+    }
+
     pub(crate) fn same_output(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.state, &other.state)
     }
@@ -142,6 +220,10 @@ impl PcmPump {
         self.state
             .closing
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        let opens = std::mem::take(&mut *self.state.opens.lock().unwrap());
+        for open in opens.into_iter().filter_map(|w| w.upgrade()) {
+            open.cancel();
+        }
     }
     pub(crate) fn task_lease(&self) -> Result<Arc<()>, crate::AudioError> {
         let lease = self.state.workers.clone();
@@ -215,6 +297,10 @@ impl Feeder {
         if self.ended {
             return;
         }
+        self.decoded.begin_tick(self.cursor);
+        self.fill_slice();
+    }
+    fn fill_slice(&mut self) {
         for _ in 0..self.pcm.slots() {
             let sample = match self.decoded.frame(self.cursor) {
                 Ok(Some(frame)) => Some(frame),
@@ -222,6 +308,7 @@ impl Feeder {
                     self.ended = true;
                     break;
                 }
+                Err(AudioStreamError::DecodeYield) => break,
                 Err(error) => {
                     self.errors.stage(error);
                     self.ended = true;
@@ -279,16 +366,24 @@ impl SampleWindow for CooperativeWindow {
         let lease = pump.reservation.clone().unwrap_or_default();
         let mut feeder = Feeder {
             _lease: lease.clone(),
-            decoded: catch_unwind(AssertUnwindSafe(|| DecodedWindow::new(decoder, range)))
-                .map_err(|_| AudioStreamError::DecoderPanicked)??,
+            decoded: DecodedWindow::deferred(decoder, range),
             errors,
             requests: rx,
             pcm: tx,
             cursor: 0,
             ended: false,
         };
-        catch_unwind(AssertUnwindSafe(|| feeder.fill()))
-            .map_err(|_| AudioStreamError::DecoderPanicked)?;
+        // Validate the first sample and prime the queue against the same budget.
+        catch_unwind(AssertUnwindSafe(|| {
+            feeder.decoded.begin_tick(0);
+            match feeder.decoded.frame(0) {
+                Ok(_) => feeder.fill_slice(),
+                Err(AudioStreamError::DecodeYield) => (),
+                Err(error) => return Err(error),
+            }
+            Ok(())
+        }))
+        .map_err(|_| AudioStreamError::DecoderPanicked)??;
         pump.reap();
         pump.state
             .feeders

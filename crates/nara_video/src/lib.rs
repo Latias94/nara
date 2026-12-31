@@ -13,7 +13,23 @@ pub struct MediaTime(pub i64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, PartialOrd, Ord)]
 pub struct StreamGeneration(pub u64);
 impl StreamGeneration {
+    /// Instance zero is reserved for standalone frames.
+    pub fn instance(self) -> u32 {
+        (self.0 >> 32) as u32
+    }
+    pub fn sequence(self) -> u32 {
+        self.0 as u32
+    }
+    fn allocate() -> Self {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        let id = NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1));
+        Self(id.map_or(u64::MAX, |n| u64::from(n) << 32))
+    }
     pub fn next(self) -> Result<Self, VideoError> {
+        if self.sequence() == u32::MAX {
+            return Err(VideoError::GenerationExhausted);
+        }
         self.0
             .checked_add(1)
             .map(Self)
@@ -191,12 +207,15 @@ impl<L> DecodedVideoFrame<L> {
                 return Err(VideoError::InvalidFrame);
             }
             let mut bytes = 0usize;
-            for (plane, (w, h)) in p.0.iter().zip(layout) {
+            for (i, (plane, (w, h))) in p.0.iter().zip(layout).enumerate() {
                 if (plane.row_bytes, plane.rows) != (w, h)
                     || plane.stride < w
                     || plane.row(h - 1).is_none()
                 {
                     return Err(VideoError::InvalidFrame);
+                }
+                if p.0[..i].iter().any(|q| Arc::ptr_eq(&plane.bytes, &q.bytes)) {
+                    continue;
                 }
                 bytes = bytes
                     .checked_add(plane.bytes.len())
@@ -272,6 +291,17 @@ pub trait VideoDecoder {
         (0, 0)
     }
     fn enqueue(&mut self, packet: EncodedVideoPacket) -> Result<EnqueueResult, VideoError>;
+    /// Non-display pictures still update decoder references but consume no presentation credit.
+    fn enqueue_picture(
+        &mut self,
+        packet: EncodedVideoPacket,
+        invisible: bool,
+    ) -> Result<EnqueueResult, VideoError> {
+        if invisible {
+            return Err(VideoError::UnsupportedCodec);
+        }
+        self.enqueue(packet)
+    }
     fn poll_frame(&mut self) -> Result<Option<DecodedVideoFrame<Self::Lease>>, VideoError>;
     fn drain_eos(&mut self) -> Result<bool, VideoError>;
     fn reset(&mut self, generation: StreamGeneration) -> Result<(), VideoError>;

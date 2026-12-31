@@ -118,17 +118,25 @@ fn run(indexed: bool) {
         ..Default::default()
     };
     let mut player = VideoPlayer::new(MockVideoDecoder::default(), limits);
-    player
-        .open(VideoStreamConfig {
-            codec: VideoCodec::Vp9,
-            format: PixelFormat::Rgba8,
-            coded_size: [8, 8],
-            profile: 0,
-            bit_depth: 8,
-            codec_private: vec![],
-            color: Default::default(),
-        })
-        .unwrap();
+    let config = VideoStreamConfig {
+        codec: VideoCodec::Vp9,
+        format: PixelFormat::Rgba8,
+        coded_size: [8, 8],
+        profile: 0,
+        bit_depth: 8,
+        codec_private: vec![],
+        color: Default::default(),
+    };
+    player.open(config.clone()).unwrap();
+    assert_eq!(stream.pump(&mut player).unwrap(), StreamStep::End);
+    let first = player.generation();
+    let mut player = VideoPlayer::new(MockVideoDecoder::default(), limits);
+    player.open(config).unwrap();
+    assert_eq!(player.generation().sequence(), first.sequence());
+    assert_ne!(player.generation().instance(), first.instance());
+    assert_eq!(stream.pump(&mut player).unwrap(), StreamStep::End);
+    stream.pump(&mut player).unwrap();
+    assert_eq!(player.buffered(), 2);
     for t in [0, 15000, 29999, 30000, 45000, 59999, 0] {
         let g = player.seek(MediaTime(t)).unwrap();
         player.play().unwrap();

@@ -27,23 +27,35 @@ impl VideoFit {
 struct Presentation {
     epoch: GpuEpoch,
     format: wgpu::TextureFormat,
-    rect: [f32; 4],
+
     pipe: wgpu::RenderPipeline,
-    groups: Vec<(GpuAllocationId, wgpu::BindGroup)>,
+    groups: Vec<(GpuAllocationId, wgpu::BindGroup, wgpu::Buffer)>,
+}
+#[derive(Clone, Default)]
+pub struct CutsceneStats(Rc<std::cell::Cell<VideoStats>>);
+impl CutsceneStats {
+    pub fn snapshot(&self) -> VideoStats {
+        self.0.get()
+    }
 }
 pub struct VideoCutscenePass {
     image: Handle<RenderImage2d>,
     target: RenderTarget,
     fit: VideoFit,
-    cache: Option<Presentation>,
+    cache: Vec<Presentation>,
+    stats: CutsceneStats,
 }
 impl VideoCutscenePass {
+    pub fn stats(&self) -> CutsceneStats {
+        self.stats.clone()
+    }
     pub fn new(image: Handle<RenderImage2d>, target: RenderTarget, fit: VideoFit) -> Self {
         Self {
             image,
             target,
             fit,
-            cache: None,
+            cache: Vec::new(),
+            stats: Default::default(),
         }
     }
 }
@@ -74,7 +86,7 @@ impl RenderPass for VideoCutscenePass {
         Ok(())
     }
     fn clear_caches(&mut self) {
-        self.cache = None
+        self.cache.clear()
     }
     fn execute(&mut self, c: &mut RenderPassContext<'_>) -> Result<()> {
         if !matches_destination(self.target, c.frame) {
@@ -90,37 +102,43 @@ impl RenderPass for VideoCutscenePass {
             [dst.width as f32, dst.height as f32],
         );
         let format = c.target.format;
-        if self
-            .cache
-            .as_ref()
-            .is_none_or(|p| p.epoch != c.epoch || p.format != format || p.rect != rect)
-        {
-            self.cache = Some(Presentation {
+        self.cache.retain(|p| p.epoch == c.epoch);
+        let mut stats = self.stats.snapshot();
+        let idx = if let Some(i) = self.cache.iter().position(|p| p.format == format) {
+            i
+        } else {
+            stats.cutscene_pipeline_creations += 1;
+            stats.video_pipeline_creations += 1;
+            self.cache.push(Presentation {
                 epoch: c.epoch,
                 format,
-                rect,
                 pipe: pipeline(
                     c.device,
                     include_str!(concat!(env!("OUT_DIR"), "/PRESENT.wgsl")),
                     format,
                 ),
                 groups: vec![],
-            })
-        }
-        let p = self.cache.as_mut().unwrap();
+            });
+            self.cache.len() - 1
+        };
+        let p = &mut self.cache[idx];
         let key = out.allocation_id();
-        p.groups.retain(|(k, _)| k.is_live());
-        let index = if let Some(i) = p.groups.iter().position(|(k, _)| *k == key) {
+        p.groups.retain(|(k, ..)| k.is_live());
+        let index = if let Some(i) = p.groups.iter().position(|(k, ..)| *k == key) {
             i
         } else {
             if p.groups.len() >= 3 {
                 p.groups.remove(0);
             }
-            let u = buffer(c.device, 16, wgpu::BufferUsages::UNIFORM, true);
-            u.get_mapped_range_mut(..)
-                .map_err(|_| WgpuRenderError::TargetsBusy)?
-                .copy_from_slice(bytemuck::cast_slice(&rect));
-            u.unmap();
+            let u = buffer(
+                c.device,
+                16,
+                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                false,
+            );
+            stats.cutscene_buffer_creations += 1;
+            stats.created_buffer_calls += 1;
+            stats.video_bind_group_creations += 1;
             let group = bind_group(
                 c.device,
                 "cutscene",
@@ -133,9 +151,12 @@ impl RenderPass for VideoCutscenePass {
                     binding(1, u.as_entire_binding()),
                 ],
             );
-            p.groups.push((key, group));
+            p.groups.push((key, group, u));
             p.groups.len() - 1
         };
+        self.stats.0.set(stats);
+        c.queue
+            .write_buffer(&p.groups[index].2, 0, bytemuck::cast_slice(&rect));
         let mut pass = begin_color_pass(
             c.encoder,
             c.target.view,

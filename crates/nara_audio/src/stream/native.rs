@@ -324,6 +324,94 @@ impl Drop for NativeWindow {
     }
 }
 
+/// File I/O and decoding share the bounded native worker pool. Control consumes
+/// only complete batches and publishes a new read origin after a long stall.
+pub(super) struct MusicWorker {
+    window: NativeWindow,
+    range: ReadRange,
+    base: u64,
+    next: u64,
+    errors: rtrb::Consumer<AudioStreamError>,
+}
+impl MusicWorker {
+    pub(super) fn open(
+        stream: super::AudioStream,
+        range: ReadRange,
+        pump: &super::PcmPump,
+        lease: Arc<()>,
+    ) -> Result<Self, AudioStreamError> {
+        let state = Arc::new(DecoderState {
+            _output_lease: pump.worker_lease(),
+            lease,
+            ..Default::default()
+        });
+        let (send, batches) = pcm_queue();
+        let (requests, read_requests) = command_writer_and_reader();
+        let (tx, errors) = rtrb::RingBuffer::new(8);
+        let mut failures = DecodeErrors(tx);
+        let worker = spawn_decoder(&state, move |state| {
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                let decoder = super::open_decoder(&stream)?;
+                let window = DecodedWindow::new(decoder, range)?;
+                prefetch(window, send, read_requests, &state.stopping, &mut failures);
+                Ok::<_, AudioStreamError>(())
+            }));
+            match result {
+                Err(_) => state.panicked.store(true, Ordering::Release),
+                Ok(Err(e)) => {
+                    failures.stage(e);
+                }
+                Ok(Ok(())) => {}
+            }
+        })?;
+        let window = NativeWindow {
+            request: ReadRequest {
+                range,
+                generation: 0,
+            },
+            requests,
+            batches,
+            state,
+            worker,
+            previous: None,
+            current: None,
+        };
+        Ok(Self {
+            window,
+            range,
+            base: 0,
+            next: 0,
+            errors,
+        })
+    }
+    pub(super) fn request(&mut self, phase: u64) {
+        if phase.saturating_sub(self.next) > (QUEUED_BATCHES * BATCH_FRAMES) as u64 {
+            self.base = phase;
+            self.next = phase;
+            self.window.reset(ReadRange {
+                start: self.range.frame(phase).unwrap(),
+                ..self.range
+            });
+        }
+    }
+    pub(super) fn frame(&mut self, phase: u64) -> Result<Option<Frame>, AudioStreamError> {
+        if let Ok(e) = self.errors.pop() {
+            return Err(e);
+        }
+        if self.window.state.panicked.load(Ordering::Acquire) {
+            return Err(AudioStreamError::DecoderPanicked);
+        }
+        let sample = self.window.frame(phase - self.base).map_err(|_| {
+            self.errors
+                .pop()
+                .unwrap_or(AudioStreamError::DecoderPanicked)
+        })?;
+        if sample.is_some() {
+            self.next = phase + 1;
+        }
+        Ok(sample)
+    }
+}
 fn prefetch(
     mut window: DecodedWindow,
     mut send: Producer,
@@ -530,3 +618,29 @@ mod tests {
 #[cfg(test)]
 #[path = "../../tests/unit/stream/native_retirement.rs"]
 mod retirement_tests;
+
+#[test]
+fn music_worker_seeks_to_requested_loop_phase_after_long_stall() {
+    let stream = super::AudioStream::from_bytes(super::test_ogg::fixture()).unwrap();
+    let range = ReadRange {
+        start: 0,
+        end: stream.frame_count(),
+        loop_start: Some(0),
+    };
+    let pump = super::PcmPump::default();
+    let mut worker = MusicWorker::open(stream.clone(), range, &pump, Arc::default()).unwrap();
+    let phase = range.end as u64 * 1000 + 1200;
+    worker.request(phase);
+    let mut reference = DecodedWindow::new(super::open_decoder(&stream).unwrap(), range).unwrap();
+    let expected = reference.frame(1200).unwrap().unwrap();
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(actual) = worker.frame(phase).unwrap() {
+            assert_eq!(actual, expected);
+            break;
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        thread::yield_now();
+    }
+    assert_eq!(worker.base, phase);
+}

@@ -31,23 +31,54 @@ use crate::{
 use self::decode::{StreamDecoder, StreamInfo};
 use self::transport::StreamSoundHandle;
 
-pub(crate) struct MusicDecoder(cooperative::DecodedWindow);
+pub(crate) struct MusicDecoder(MusicSource);
+enum MusicSource {
+    Cooperative(Box<cooperative::DecodedWindow>),
+    #[cfg(not(target_arch = "wasm32"))]
+    Worker(Box<native::MusicWorker>),
+}
 impl MusicDecoder {
-    pub(crate) fn open(stream: &AudioStream, start: usize, end: usize) -> Result<Self, AudioError> {
+    pub(crate) fn open(
+        stream: &AudioStream,
+        start: usize,
+        end: usize,
+        mixer: &AudioMixer,
+        lease: &Arc<()>,
+    ) -> Result<Self, AudioError> {
         if start >= end || end > stream.info.frames {
             return Err(AudioStreamError::SourceChanged.into());
         }
-        Ok(Self(cooperative::DecodedWindow::new(
-            open_decoder(stream)?,
-            transport::ReadRange {
-                start,
-                end,
-                loop_start: Some(start),
-            },
-        )?))
+        let range = transport::ReadRange {
+            start,
+            end,
+            loop_start: Some(start),
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        if mixer.output() == AudioOutput::Device || matches!(&*stream.source, StreamSource::File(_))
+        {
+            return Ok(Self(MusicSource::Worker(Box::new(
+                native::MusicWorker::open(stream.clone(), range, &mixer.pump, lease.clone())?,
+            ))));
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = (mixer, lease);
+        Ok(Self(MusicSource::Cooperative(Box::new(
+            cooperative::DecodedWindow::deferred(open_decoder(stream)?, range),
+        ))))
     }
-    pub(crate) fn frame(&mut self, phase: u64) -> Result<kira::Frame, AudioStreamError> {
-        self.0.frame(phase)?.ok_or(AudioStreamError::SourceChanged)
+    pub(crate) fn begin_tick(&mut self, phase: u64) {
+        match &mut self.0 {
+            MusicSource::Cooperative(w) => w.begin_tick(phase),
+            #[cfg(not(target_arch = "wasm32"))]
+            MusicSource::Worker(w) => w.request(phase),
+        }
+    }
+    pub(crate) fn frame(&mut self, phase: u64) -> Result<Option<kira::Frame>, AudioStreamError> {
+        match &mut self.0 {
+            MusicSource::Cooperative(w) => w.frame(phase),
+            #[cfg(not(target_arch = "wasm32"))]
+            MusicSource::Worker(w) => w.frame(phase),
+        }
     }
 }
 impl AudioStream {
@@ -493,6 +524,8 @@ pub enum AudioStreamError {
     DecoderCapacity { limit: usize },
     #[error("audio stream decoder panicked")]
     DecoderPanicked,
+    #[error("cooperative decoder yielded to the next service tick")]
+    DecodeYield,
 }
 
 impl AudioStreamError {
@@ -501,7 +534,7 @@ impl AudioStreamError {
         match self {
             Self::Io(_) => R::StreamOpenFailed,
             Self::SourceChanged => R::StreamSourceChanged,
-            Self::Decode(_) => R::StreamDecodeFailed,
+            Self::Decode(_) | Self::DecodeYield => R::StreamDecodeFailed,
             Self::DecoderCapacity { .. } | Self::DecoderThread(_) | Self::DecoderPanicked => {
                 R::StreamWorkerFailed
             }

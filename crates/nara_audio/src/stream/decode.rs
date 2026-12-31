@@ -28,7 +28,22 @@ pub(super) struct StreamInfo {
     pub(super) frames: usize,
 }
 
+// Count actual compressed packets (including empty trims and overlapping
+// packets) rather than requested PCM frames. Each slice is independently bounded.
+const PACKET_BUDGET: usize = 64;
+const BYTE_BUDGET: usize = 512 * 1024;
+#[derive(Default)]
+struct Work {
+    packets: usize,
+    bytes: usize,
+    #[cfg(target_family = "wasm")]
+    started: Option<nara_app::Instant>,
+}
 pub(super) struct StreamDecoder {
+    work: Option<Work>,
+    // Requested pre-roll and whether a fallback to the first packet was needed.
+    seeking: Option<(usize, bool)>,
+    deferred: Option<symphonia::core::packet::Packet>,
     format: Box<dyn FormatReader>,
     decoder: Box<dyn AudioDecoder>,
     info: StreamInfo,
@@ -95,6 +110,9 @@ impl StreamDecoder {
             .ok_or_else(|| decode_error("missing or invalid Ogg stream duration"))?;
         let track_id = track.id;
         Ok(Self {
+            work: None,
+            seeking: None,
+            deferred: None,
             format,
             decoder,
             info: StreamInfo {
@@ -119,14 +137,44 @@ impl StreamDecoder {
         self.info
     }
 
+    pub(super) fn begin_tick(&mut self) {
+        self.work = Some(Work::default());
+    }
     fn read_frames(&mut self) -> Result<(usize, Vec<Frame>), AudioStreamError> {
         let channels = self.info.channels;
         loop {
-            let packet = self
-                .format
-                .next_packet()
-                .map_err(decode_error)?
-                .ok_or_else(|| decode_error("unexpected end of audio stream"))?;
+            if let Some(w) = &mut self.work {
+                #[cfg(target_family = "wasm")]
+                if w.started
+                    .get_or_insert_with(nara_app::Instant::now)
+                    .elapsed()
+                    >= std::time::Duration::from_millis(2)
+                {
+                    return Err(AudioStreamError::DecodeYield);
+                }
+                if w.packets >= PACKET_BUDGET || w.bytes >= BYTE_BUDGET {
+                    return Err(AudioStreamError::DecodeYield);
+                }
+                w.packets += 1;
+            }
+            let packet = if let Some(packet) = self.deferred.take() {
+                packet
+            } else {
+                self.format
+                    .next_packet()
+                    .map_err(decode_error)?
+                    .ok_or_else(|| decode_error("unexpected end of audio stream"))?
+            };
+            if let Some(w) = &mut self.work {
+                if packet.data.len() > BYTE_BUDGET {
+                    return Err(decode_error("compressed packet exceeds service budget"));
+                }
+                if packet.data.len() > BYTE_BUDGET - w.bytes {
+                    self.deferred = Some(packet);
+                    return Err(AudioStreamError::DecodeYield);
+                }
+                w.bytes += packet.data.len();
+            }
             if packet.track_id != self.track_id {
                 return Err(decode_error("unexpected Ogg track"));
             }
@@ -185,6 +233,7 @@ impl StreamDecoder {
                 },
             )
             .map_err(decode_error)?;
+        self.deferred = None;
         self.decoder.reset();
         Ok(())
     }
@@ -198,19 +247,26 @@ impl StreamDecoder {
             AudioStreamFormat::Opus => OPUS_PREROLL,
         };
         let seek_frame = index.saturating_sub(preroll);
-        if seek_frame != 0 {
-            self.reset_at(
-                (self.first_playable_timestamp + seek_frame as i64).min(self.seek_limit),
-            )?;
-        } else if self.next_frame.is_some() {
-            self.reset_at(self.start_timestamp)?;
+        // A trimmed packet run may span multiple cooperative ticks. Resume the
+        // reader in place instead of rewinding the same run on every yield.
+        if self.seeking.is_none_or(|(target, _)| target != seek_frame) {
+            if seek_frame != 0 {
+                self.reset_at(
+                    (self.first_playable_timestamp + seek_frame as i64).min(self.seek_limit),
+                )?;
+            } else if self.next_frame.is_some() || self.seeking.is_some() {
+                self.reset_at(self.start_timestamp)?;
+            }
+            self.seeking = Some((seek_frame, false));
         }
         let (mut start, mut frames) = self.read_frames()?;
-        if start > index && seek_frame != 0 {
+        if start > index && seek_frame != 0 && self.seeking == Some((seek_frame, false)) {
             // Recover if the first usable packet still starts after the requested frame.
             self.reset_at(self.start_timestamp)?;
+            self.seeking = Some((seek_frame, true));
             (start, frames) = self.read_frames()?;
         }
+        self.seeking = None;
         if start > index {
             return Err(decode_error(
                 "seek did not reach the requested source frame",
@@ -314,4 +370,44 @@ mod tests {
         assert!(expected.iter().any(|frame| frame.left.abs() > 0.1));
         assert_eq!(expected, &second_pass[seeked_region]);
     }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn cooperative_slice_exhaustion_preserves_packet_position() {
+    let mut decoder =
+        StreamDecoder::open(Box::new(std::io::Cursor::new(super::test_ogg::fixture()))).unwrap();
+    decoder.begin_tick();
+    decoder.seek_packet(0).unwrap();
+    decoder.decode_chunk().unwrap();
+    let mut yielded = false;
+    for _ in 0..=PACKET_BUDGET {
+        match decoder.decode_chunk() {
+            Ok(_) => {}
+            Err(AudioStreamError::DecodeYield) => {
+                yielded = true;
+                break;
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+    assert!(yielded);
+    assert_eq!(decoder.work.as_ref().unwrap().packets, PACKET_BUDGET);
+    let at = decoder.next_frame.unwrap();
+    decoder.begin_tick();
+    let frames = decoder.decode_chunk().unwrap();
+    assert_eq!(decoder.next_frame.unwrap(), at + frames.len());
+
+    // A seek that hits its budget after repositioning must resume the same
+    // pre-roll, including when the previous window still had decoded samples.
+    decoder.work.as_mut().unwrap().packets = PACKET_BUDGET;
+    assert!(matches!(
+        decoder.seek_packet(0),
+        Err(AudioStreamError::DecodeYield)
+    ));
+    assert_eq!(decoder.seeking, Some((0, false)));
+    decoder.begin_tick();
+    assert_eq!(decoder.seek_packet(0).unwrap(), 0);
+    assert!(decoder.seeking.is_none());
+    assert!(!decoder.decode_chunk().unwrap().is_empty());
 }

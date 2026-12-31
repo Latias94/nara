@@ -650,3 +650,46 @@ fn abandoned_failed_copy_releases_self_referential_input() {
     assert_eq!(count.get(), 1);
     assert!(observer.stats().is_none());
 }
+
+#[test]
+#[ignore = "requires a native WGPU adapter"]
+fn resizing_changes_only_the_cutscene_uniform() {
+    let c = config(PixelFormat::I420, [32, 32]);
+    let texture =
+        VideoTexture::new(c.clone(), c.coded_size, StreamGeneration(1), 3, false).unwrap();
+    let extent = Extent2d::new(32, 32).unwrap();
+    let mut builder =
+        OffscreenRunner::builder(gpu(), Default::default(), extent, Default::default()).unwrap();
+    let primary = builder.primary_image().image();
+    builder
+        .app_mut()
+        .add_plugins(RenderPlugin::default())
+        .unwrap();
+    let world = builder.app_mut().world_mut().unwrap();
+    world
+        .resource_mut::<RenderImageTargets>()
+        .insert(RenderImagePacket::new(texture.image(), extent).unwrap());
+    let pass = VideoCutscenePass::new(
+        texture.image(),
+        RenderTarget::Image(primary),
+        VideoFit::Letterbox,
+    );
+    let stats = pass.stats();
+    let mut passes = RenderPassRegistry::default();
+    passes
+        .register_image_producer(texture.image(), texture.clone())
+        .unwrap();
+    passes.register_overlay(PassId("cutscene"), pass).unwrap();
+    world.insert_non_send(passes);
+    let mut runner = builder.start().unwrap();
+    texture.submit(decoded(&c, 0)).unwrap();
+    for w in 32..64 {
+        runner
+            .resize_primary(Extent2d::new(w, 32).unwrap())
+            .unwrap();
+        let frame = runner.step(Duration::ZERO).unwrap();
+        runner.readback_target(&frame, primary).unwrap();
+    }
+    assert_eq!(stats.snapshot().cutscene_pipeline_creations, 1);
+    assert_eq!(stats.snapshot().cutscene_buffer_creations, 1);
+}

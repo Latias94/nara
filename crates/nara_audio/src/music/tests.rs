@@ -11,7 +11,7 @@ use nara_asset::allocate_anonymous_handle;
 use super::*;
 use crate::AudioPlugin;
 
-fn test_deck() -> MusicDeck {
+pub(super) fn test_deck() -> MusicDeck {
     MusicDeck::new(
         MusicClock::new(120.0, 4).unwrap(),
         vec![
@@ -454,4 +454,68 @@ fn prefetch_rejects_cross_output_and_stale_epoch_including_deferred_prime() {
     assert_eq!(other.voice_totals().streaming, 0);
     director.request_stream(1, prime(&target)).unwrap();
     assert_eq!(target.voice_totals().streaming, 1);
+}
+
+#[test]
+fn media_policy_ducks_pauses_and_keeps_cutscene_music_without_overriding_bus_pause() {
+    use nara_app::{
+        EffectivePauseState, MediaPolicy, PauseOwnerId, PausePolicy, PauseReason, PauseReasonSet,
+        SessionPauseMode,
+    };
+    let mut app = app_with_deck();
+    let render = |app: &mut App, reason, mode, expected| {
+        let world = app.world_mut().unwrap();
+        world.resource_mut::<PausePolicy>().mode = mode;
+        let mut reasons = PauseReasonSet::default();
+        reasons.acquire(reason, PauseOwnerId(1));
+        world.insert_resource(reasons);
+        app.update_with_delta(Duration::ZERO).unwrap();
+        assert_eq!(
+            app.world().resource::<EffectivePauseState>().media,
+            expected
+        );
+        let mut pcm = [0.; 1024];
+        assert!(
+            app.world_mut()
+                .unwrap()
+                .resource_mut::<AudioMixer>()
+                .render_mock_pcm(&mut pcm)
+        );
+        pcm[1023]
+    };
+    let keep = render(
+        &mut app,
+        PauseReason::Cutscene,
+        SessionPauseMode::SinglePlayer,
+        MediaPolicy::Keep,
+    );
+    assert!(keep > 0.1);
+    let duck = render(
+        &mut app,
+        PauseReason::PlatformOverlay,
+        SessionPauseMode::MultiplayerKeepSim,
+        MediaPolicy::Duck,
+    );
+    assert!((duck - keep * 0.25).abs() < 0.0001);
+    let pause = render(
+        &mut app,
+        PauseReason::Background,
+        SessionPauseMode::MultiplayerKeepSim,
+        MediaPolicy::Pause,
+    );
+    assert_eq!(pause, 0.);
+    app.world_mut()
+        .unwrap()
+        .resource_mut::<AudioMixer>()
+        .pause_bus(&AudioBusId::BGM)
+        .unwrap();
+    assert_eq!(
+        render(
+            &mut app,
+            PauseReason::Cutscene,
+            SessionPauseMode::SinglePlayer,
+            MediaPolicy::Keep
+        ),
+        0.
+    );
 }

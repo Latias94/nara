@@ -34,6 +34,7 @@ pub enum AudioClockMode {
 #[derive(Default)]
 pub(super) struct ClockGate {
     gameplay_paused: AtomicBool,
+    pub(super) media: AtomicU8,
 }
 
 impl ClockGate {
@@ -48,6 +49,7 @@ pub(super) struct PauseGate {
     clock: Arc<ClockGate>,
     local: Arc<AtomicBool>,
     inherited: Arc<AtomicBool>,
+    pub(super) media_bus: Arc<AtomicBool>,
 }
 
 impl PauseGate {
@@ -60,6 +62,7 @@ impl PauseGate {
             mixer,
             clock,
             local: Arc::default(),
+            media_bus: Arc::default(),
             inherited: Arc::new(AtomicBool::new(parent.is_some_and(Self::path_paused))),
         }
     }
@@ -76,8 +79,17 @@ impl PauseGate {
         self.local.store(paused, Ordering::Relaxed);
     }
 
+    fn media_policy(&self) -> u8 {
+        if self.media_bus.load(Ordering::Relaxed) {
+            self.clock.media.load(Ordering::Relaxed)
+        } else {
+            nara_app::MediaPolicy::Keep as u8
+        }
+    }
     pub(super) fn is_paused(&self) -> bool {
-        self.mixer.load(Ordering::Relaxed) || self.path_paused()
+        self.mixer.load(Ordering::Relaxed)
+            || self.path_paused()
+            || self.media_policy() == nara_app::MediaPolicy::Pause as u8
     }
 }
 
@@ -558,6 +570,11 @@ impl Sound for RoutedSound {
                 self.status.report_start();
             }
             self.sound.process(out, dt, info);
+            if self.pause_gate.media_policy() == nara_app::MediaPolicy::Duck as u8 {
+                for sample in out.iter_mut() {
+                    *sample *= 0.25;
+                }
+            }
             if self.correction.apply(out) {
                 self.status.end(CANCELLED);
             }

@@ -154,20 +154,24 @@ impl Drop for MusicSound {
 impl MusicSound {
     fn apply(&mut self, mut cue: Transition) {
         if let (Some(exact), Some(live)) = (cue.exact, &self.live) {
-            if live.armed.load(Ordering::Acquire) != cue.order {
-                return;
-            }
             let receiver = self.readers.as_mut().unwrap().streams.as_mut().unwrap();
-            if exact.stream {
+            let next = if exact.stream {
                 let Some(next) = receiver.take_matching(|s| s.order == cue.order) else {
                     return;
                 };
-                if let Some(old) = self.stream.replace(next) {
-                    receiver.retire(old);
+                Some(next)
+            } else {
+                None
+            };
+            // The CAS is the sole commit point against both cancel and replacement.
+            // A failed claim returns ownership over the reserved reverse-ring slot.
+            if !live.claim(cue.order) {
+                if let Some(rejected) = next {
+                    receiver.retire(rejected);
                 }
-            } else if receiver.can_retire()
-                && let Some(old) = self.stream.take()
-            {
+                return;
+            }
+            if let Some(old) = std::mem::replace(&mut self.stream, next) {
                 receiver.retire(old);
             }
             cue.start = self.clock.elapsed_seconds;
@@ -189,9 +193,6 @@ impl MusicSound {
             live.entered.store(self.frame, Ordering::Release);
             live.state.store(self.state, Ordering::Release);
             live.applied.store(cue.order, Ordering::Release);
-            if live.armed.load(Ordering::Acquire) == cue.order {
-                live.pending.store(u32::MAX, Ordering::Release);
-            }
             if let Some(id) = exact.stinger
                 && self.stingers.as_mut().unwrap().trigger(id)
             {

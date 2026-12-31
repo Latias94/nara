@@ -19,12 +19,26 @@ pub use cutscene::*;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const VIDEO: &str = include_str!(concat!(env!("OUT_DIR"), "/VIDEO.wgsl"));
 type Result<T> = std::result::Result<T, WgpuRenderError>;
+/// Every staging slot failed to remap. The current input is retained for retry.
+#[derive(Debug)]
+pub struct VideoUploadExhausted;
+impl std::fmt::Display for VideoUploadExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("all video upload slots failed to remap")
+    }
+}
+impl std::error::Error for VideoUploadExhausted {}
+
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VideoStats {
     pub created_texture_calls: u64,
     pub created_buffer_calls: u64,
     pub video_pipeline_creations: u64,
     pub video_bind_group_creations: u64,
+    pub cutscene_pipeline_creations: u64,
+    pub cutscene_buffer_creations: u64,
+    pub remap_failures: u64,
+    pub upload_rebuilds: u64,
     pub commits: u64,
     pub backpressure: u64,
 }
@@ -50,12 +64,52 @@ fn buffer(d: &wgpu::Device, size: u64, usage: wgpu::BufferUsages, mapped: bool) 
         mapped_at_creation: mapped,
     })
 }
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UploadState {
+    Ready,
+    Mapping,
+    Failed,
+    Retiring,
+}
+struct UploadStatus(AtomicU8);
+impl UploadStatus {
+    fn new() -> Self {
+        Self(AtomicU8::new(UploadState::Ready as u8))
+    }
+    fn state(&self) -> UploadState {
+        match self.0.load(Ordering::Acquire) {
+            0 => UploadState::Ready,
+            1 => UploadState::Mapping,
+            2 => UploadState::Failed,
+            _ => UploadState::Retiring,
+        }
+    }
+    fn set(&self, state: UploadState) {
+        self.0.store(state as u8, Ordering::Release)
+    }
+    fn complete(&self, ok: bool) {
+        let state = if ok {
+            UploadState::Ready
+        } else {
+            UploadState::Failed
+        };
+        let _ = self.0.compare_exchange(
+            UploadState::Mapping as u8,
+            state as u8,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+}
 struct Upload {
     staging: wgpu::Buffer,
     uniform: wgpu::Buffer,
     planes: Vec<wgpu::Texture>,
     group: wgpu::BindGroup,
-    ready: Arc<AtomicU8>,
+    status: Arc<UploadStatus>,
+    retries: u8,
+    repaired: bool,
 }
 impl Upload {
     fn new(
@@ -138,14 +192,16 @@ impl Upload {
             staging,
             uniform,
             group,
-            ready: Arc::new(AtomicU8::new(1)),
+            status: Arc::new(UploadStatus::new()),
+            retries: 0,
+            repaired: false,
         })
     }
     fn remap(&self) {
-        let ready = self.ready.clone();
+        let status = self.status.clone();
         self.staging
             .map_async(wgpu::MapMode::Write, .., move |result| {
-                ready.store(if result.is_ok() { 1 } else { 2 }, Ordering::Release)
+                status.complete(result.is_ok())
             });
     }
     fn record(
@@ -191,7 +247,7 @@ impl Upload {
             }
         }
         drop(mapped);
-        self.ready.store(0, Ordering::Release);
+        self.status.set(UploadState::Mapping);
         self.staging.unmap();
         encoder.copy_buffer_to_buffer(&self.staging, 0, &self.uniform, 0, 48);
         let mut offset = 256;
@@ -230,9 +286,23 @@ enum Input {
     Cpu(DecodedVideoFrame),
     External(Box<dyn ExternalFrameCopy>),
 }
+impl Drop for Upload {
+    fn drop(&mut self) {
+        self.status.set(UploadState::Retiring);
+    }
+}
 struct Slot {
     output: Arc<TextureLease>,
     upload: Option<Upload>,
+}
+fn ready_slots(
+    cursor: usize,
+    count: usize,
+    available: impl Fn(usize) -> bool,
+) -> impl Iterator<Item = usize> {
+    (0..count)
+        .map(move |delta| (cursor + delta) % count)
+        .filter(move |&i| available(i))
 }
 struct Pool {
     epoch: GpuEpoch,
@@ -354,8 +424,15 @@ impl VideoTexture {
         self.state.borrow().stats
     }
     pub fn reset(&self, g: StreamGeneration) -> std::result::Result<(), VideoError> {
+        if g <= self.state.borrow().generation {
+            return Err(VideoError::StaleGeneration);
+        }
+        self.rebind(g)
+    }
+    /// Explicitly replace the stream, including when switching back to an older player.
+    pub fn rebind(&self, g: StreamGeneration) -> std::result::Result<(), VideoError> {
         let mut s = self.state.borrow_mut();
-        if g <= s.generation {
+        if g.instance() == s.generation.instance() && g <= s.generation {
             return Err(VideoError::StaleGeneration);
         }
         if s.recording || s.recorded.is_some() || s.clear_recorded {
@@ -420,7 +497,8 @@ impl VideoTexture {
         s.clear_recorded = false;
         if let Some(i) = s.recorded.take() {
             let pool = s.pool.as_mut().unwrap();
-            if let Some(upload) = &pool.slots[i].upload {
+            if let Some(upload) = &mut pool.slots[i].upload {
+                upload.repaired = false;
                 upload.remap()
             }
             if commit {
@@ -543,23 +621,74 @@ impl PersistentImageProducer for VideoTexture {
                 cursor: 0,
             });
         }
+        let p = s.pool.as_mut().unwrap();
+        // Isolate failures before selecting a slot. Rebuild at most one staging buffer
+        // per record boundary, leaving the immutable textures and bindings intact.
+        let mut failed = 0;
+        let mut newly_failed = false;
+        let mut repair = None;
+        for (i, slot) in p.slots.iter_mut().enumerate() {
+            let Some(u) = slot.upload.as_mut() else {
+                continue;
+            };
+            match u.status.state() {
+                UploadState::Ready => {
+                    if !u.repaired {
+                        u.retries = 0
+                    }
+                }
+                UploadState::Mapping => {}
+                UploadState::Failed => {
+                    newly_failed = true;
+                    s.stats.remap_failures += 1;
+                    u.status.set(UploadState::Retiring);
+                    failed += 1;
+                }
+                UploadState::Retiring => {
+                    failed += 1;
+                    if u.retries < 2 && Arc::strong_count(&slot.output) == 1 {
+                        repair = Some(i);
+                    }
+                }
+            }
+        }
+        // Report exhaustion once on the failing boundary. A subsequent retry may
+        // repair one retired slot without resetting the device or the video clock.
+        if failed == s.count && (newly_failed || repair.is_none()) {
+            return Err(WgpuRenderError::Pass(Arc::new(VideoUploadExhausted)));
+        }
+        if let Some(i) = repair {
+            let u = p.slots[i].upload.as_mut().unwrap();
+            u.staging = buffer(
+                c.device(),
+                u.staging.size(),
+                wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+                true,
+            );
+            u.status = Arc::new(UploadStatus::new());
+            u.retries += 1;
+            u.repaired = true;
+            s.stats.created_buffer_calls += 1;
+            s.stats.upload_rebuilds += 1;
+            c.work.created_buffer_calls += 1;
+        }
         let input = s.input.as_ref().unwrap();
         let p = s.pool.as_ref().unwrap();
-        for delta in 0..s.count {
-            let i = (p.cursor + delta) % s.count;
+        let selected = ready_slots(p.cursor, s.count, |i| {
             let slot = &p.slots[i];
-            if Arc::strong_count(&slot.output) != 1 {
-                continue;
-            }
+            Arc::strong_count(&slot.output) == 1
+                && slot
+                    .upload
+                    .as_ref()
+                    .is_none_or(|u| u.status.state() == UploadState::Ready)
+        })
+        .next();
+        if let Some(i) = selected {
+            let slot = &p.slots[i];
             let out = c.writable_output(&slot.output)?;
             match input {
                 Input::Cpu(f) => {
                     let upload = slot.upload.as_ref().unwrap();
-                    match upload.ready.load(Ordering::Acquire) {
-                        1 => {}
-                        0 => continue,
-                        _ => return Err(WgpuRenderError::InvalidTarget("video remap failed")),
-                    }
                     upload.record(
                         c.encoder,
                         p.pipe.as_ref().unwrap(),
@@ -604,8 +733,10 @@ impl PersistentImageProducer for VideoTexture {
         s.recorded = None;
         s.clear_pending = false;
         s.clear_recorded = false;
-        s.pool = None;
-        let retired = s.input.take();
+        // Registration invalidation can precede the very first record. A fresh
+        // producer clone has no GPU cache and does not own the sender's input.
+        let invalidate = s.pool.take().is_some() || s.sender.ptr_eq(&Rc::downgrade(&self.endpoint));
+        let retired = if invalidate { s.input.take() } else { None };
         drop(s);
         drop(retired);
     }
@@ -661,4 +792,103 @@ fn external_drop_can_inspect_reset_and_clear() {
     drop(texture);
     assert_eq!(count.get(), 3);
     assert!(observer.stats().is_none());
+}
+
+#[test]
+fn single_remap_failure_does_not_hide_healthy_slots() {
+    let states = [
+        UploadStatus::new(),
+        UploadStatus::new(),
+        UploadStatus::new(),
+    ];
+    states[0].set(UploadState::Mapping);
+    states[0].complete(false);
+    states[1].set(UploadState::Mapping);
+    let select =
+        || ready_slots(0, states.len(), |i| states[i].state() == UploadState::Ready).next();
+    assert_eq!(select(), Some(2));
+    states[0].set(UploadState::Retiring);
+    states[0].complete(true);
+    states[1].complete(true);
+    assert_eq!(select(), Some(1));
+    assert_eq!(states[0].state(), UploadState::Retiring);
+}
+
+#[cfg(all(test, feature = "reference-codec", not(target_family = "wasm")))]
+mod gpu_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a native WGPU adapter"]
+    fn failed_remap_is_skipped_then_repaired_without_rebuilding_the_pool() {
+        use nara_render_core::{Extent2d, RenderImagePacket, RenderImageTargets, RenderPlugin};
+        use nara_render_host::OffscreenRunner;
+        let gpu = GpuContext::request(
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
+            None,
+        )
+        .unwrap();
+        let c = VideoStreamConfig {
+            codec: VideoCodec::Intra,
+            format: PixelFormat::Rgba8,
+            coded_size: [32, 32],
+            color: Default::default(),
+            profile: 0,
+            bit_depth: 8,
+            codec_private: vec![],
+        };
+        let texture =
+            VideoTexture::new(c.clone(), c.coded_size, StreamGeneration(1), 3, false).unwrap();
+        let extent = Extent2d::new(32, 32).unwrap();
+        let mut builder =
+            OffscreenRunner::builder(gpu, Default::default(), extent, Default::default()).unwrap();
+        builder
+            .app_mut()
+            .add_plugins(RenderPlugin::default())
+            .unwrap();
+        let world = builder.app_mut().world_mut().unwrap();
+        world
+            .resource_mut::<RenderImageTargets>()
+            .insert(RenderImagePacket::new(texture.image(), extent).unwrap());
+        let mut passes = RenderPassRegistry::default();
+        passes
+            .register_image_producer(texture.image(), texture.clone())
+            .unwrap();
+        world.insert_non_send(passes);
+        let mut runner = builder.start().unwrap();
+        for i in 0..4 {
+            if i == 1 {
+                let state = texture.state.borrow();
+                let pool = state.pool.as_ref().unwrap();
+                let status = &pool.slots[pool.cursor].upload.as_ref().unwrap().status;
+                status.set(UploadState::Mapping);
+                status.complete(false);
+            }
+            texture.submit(test_pattern(&c, i).unwrap()).unwrap();
+            let out = runner.step(std::time::Duration::ZERO).unwrap();
+            runner.readback_target(&out, texture.image()).unwrap();
+            let stats = texture.stats();
+            assert_eq!(stats.commits, u64::from(i) + 1);
+            assert_eq!(stats.remap_failures, u64::from(i >= 1));
+            assert_eq!(stats.upload_rebuilds, u64::from(i >= 2));
+            assert_eq!(stats.video_pipeline_creations, 1);
+        }
+        {
+            let state = texture.state.borrow();
+            for slot in &state.pool.as_ref().unwrap().slots {
+                let status = &slot.upload.as_ref().unwrap().status;
+                status.set(UploadState::Mapping);
+                status.complete(false);
+            }
+        }
+        texture.submit(test_pattern(&c, 4).unwrap()).unwrap();
+        let error = runner.step(std::time::Duration::ZERO).err().unwrap();
+        assert_eq!(error.to_string(), VideoUploadExhausted.to_string());
+        assert_eq!(texture.stats().commits, 4);
+        let out = runner.step(std::time::Duration::ZERO).unwrap();
+        runner.readback_target(&out, texture.image()).unwrap();
+        assert_eq!(texture.stats().commits, 5);
+        assert_eq!(texture.stats().upload_rebuilds, 2);
+        assert_eq!(texture.stats().video_pipeline_creations, 1);
+    }
 }

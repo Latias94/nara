@@ -16,9 +16,15 @@ pub(crate) struct LiveMusic {
     pub(super) applied: AtomicU64,
     pub(super) hits: AtomicU64,
     pub(super) pending: AtomicU32,
+    pending_order: AtomicU64,
     pub(super) scheduled: AtomicU64,
 }
 impl LiveMusic {
+    pub(super) fn claim(&self, order: u64) -> bool {
+        self.armed
+            .compare_exchange(order, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
     pub(crate) fn snapshot(&self) -> AudioMusicSnapshot {
         let rate = self.rate.load(Ordering::Acquire);
         let t = MusicTransport {
@@ -27,7 +33,12 @@ impl LiveMusic {
             origin_frame: 0,
         };
         let beat = t.beat(self.frame.load(Ordering::Acquire));
-        let pending = self.pending.load(Ordering::Acquire);
+        let order = self.pending_order.load(Ordering::Acquire);
+        let pending = if order != 0 && self.applied.load(Ordering::Acquire) >= order {
+            NONE
+        } else {
+            self.pending.load(Ordering::Acquire)
+        };
         AudioMusicSnapshot {
             state_id: Some(self.state.load(Ordering::Acquire)),
             pending_id: (pending != NONE).then_some(pending),
@@ -43,7 +54,7 @@ pub struct MusicDirector {
     live: Arc<LiveMusic>,
     sender: AudioSender<StreamStem>,
     playing: Option<MusicPrefetch>,
-    incoming: Option<(u64, MusicPrefetch)>,
+    incoming: Vec<(u64, MusicPrefetch)>,
     waiting: Option<(u32, MusicPrefetch)>,
     output: Option<crate::mixer::OutputIdentity>,
 }
@@ -72,6 +83,7 @@ impl MusicDirector {
             applied: 0.into(),
             hits: 0.into(),
             pending: NONE.into(),
+            pending_order: 0.into(),
             scheduled: 0.into(),
             def,
         });
@@ -83,7 +95,7 @@ impl MusicDirector {
             live,
             sender,
             playing: None,
-            incoming: None,
+            incoming: Vec::with_capacity(crate::handoff::CAPACITY),
             waiting: None,
             output: None,
         })
@@ -157,9 +169,8 @@ impl MusicDirector {
     pub fn cancel(&mut self) {
         self.sync();
         self.waiting = None;
-        self.incoming = None;
+        self.live.armed.swap(0, Ordering::AcqRel);
         self.sender.discard_pending();
-        self.live.armed.store(0, Ordering::Release);
         self.live.pending.store(NONE, Ordering::Release);
         self.deck.cues = Cues::default();
         self.deck.transitions.write(self.deck.cues);
@@ -180,7 +191,8 @@ impl MusicDirector {
         {
             return Err(MusicError::StalePrefetch);
         }
-        Ok(self.sender.has_space())
+        self.sync();
+        Ok(self.incoming.len() < crate::handoff::CAPACITY && self.sender.has_space())
     }
     pub fn request_stream(&mut self, to: u32, prefetch: MusicPrefetch) -> Result<u64, MusicError> {
         let (r, frame) = self.boundary(to)?;
@@ -200,16 +212,19 @@ impl MusicDirector {
         self.playing.as_ref()
     }
     fn publish(&self, to: u32, frame: u64) {
+        self.live
+            .pending_order
+            .store(self.live.armed.load(Ordering::Acquire), Ordering::Release);
         self.live.scheduled.store(frame, Ordering::Release);
         self.live.pending.store(to, Ordering::Release);
     }
     fn arm(&mut self, r: MusicRule, frame: u64, stream: Option<MusicPrefetch>) {
         self.sync();
         self.waiting = None;
-        self.sender.discard_pending();
         self.deck.order += 1;
         let order = self.deck.order;
-        self.live.armed.store(order, Ordering::Release);
+        self.live.armed.swap(order, Ordering::AcqRel);
+        self.sender.discard_pending();
         let rate = self.live.rate.load(Ordering::Acquire);
         let cue = Transition {
             order,
@@ -225,10 +240,11 @@ impl MusicDirector {
                 stream: stream.is_some(),
             }),
         };
-        self.incoming = stream.map(|mut s| {
-            self.sender.publish(s.arm(order));
-            (order, s)
-        });
+        if let Some(mut s) = stream {
+            let consumer = s.arm(order);
+            self.incoming.push((order, s));
+            self.sender.publish_reserved(consumer);
+        }
         self.publish(r.to, frame);
         if r.quantize == MusicQuantization::Immediate {
             self.deck.cues = Cues {
@@ -244,16 +260,20 @@ impl MusicDirector {
         self.deck.transitions.write(self.deck.cues);
     }
     fn sync(&mut self) {
-        self.sender.reap();
-        let applied = self.live.applied.load(Ordering::Acquire);
-        if self.incoming.as_ref().is_some_and(|(id, _)| *id <= applied) {
-            let (id, mut s) = self.incoming.take().unwrap();
-            if id == applied {
-                s.playing();
-                self.playing = Some(s);
+        // A returned consumer acknowledges rejection or retirement. No producer
+        // is displaced by cancel/re-arm, even between take and the applied ACK.
+        self.sender.reap_with(|stem| {
+            if let Some(i) = self.incoming.iter().position(|(id, _)| *id == stem.order) {
+                self.incoming.swap_remove(i).1.retire();
             }
+        });
+        let applied = self.live.applied.load(Ordering::Acquire);
+        if let Some(i) = self.incoming.iter().position(|(id, _)| *id == applied) {
+            let (_, mut s) = self.incoming.swap_remove(i);
+            s.playing();
+            self.playing = Some(s);
         }
-        if self.playing.as_ref().is_some_and(|s| s.abandoned()) {
+        if self.playing.as_mut().is_some_and(|s| s.abandoned()) {
             self.playing.take().unwrap().retire();
         }
     }
@@ -263,7 +283,20 @@ impl MusicDirector {
         if let Some(s) = &mut self.playing {
             s.fill()?;
         }
-        if let Some((to, s)) = self.waiting.take() {
+        if let Some((to, mut s)) = self.waiting.take() {
+            if matches!(
+                s.state(),
+                MusicPrefetchState::Failed | MusicPrefetchState::Cancelled
+            ) {
+                self.cancel();
+                return Ok(());
+            }
+            if s.state() == MusicPrefetchState::Priming
+                && let Err(e) = s.fill()
+            {
+                self.cancel();
+                return Err(e.into());
+            }
             let Ok(ready) = self.stream_ready(&s) else {
                 self.cancel();
                 return Err(AudioError::OutputChanged);
@@ -282,5 +315,87 @@ impl MusicDirector {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[test]
+fn taken_stream_survives_cancel_or_rearm_until_render_ack() {
+    use std::sync::Barrier;
+    for replace in [false, true] {
+        for claim_first in [false, true] {
+            let mixer = AudioMixer::mock().unwrap();
+            let score = MusicScore {
+                tempo: Default::default(),
+                initial_state: 0,
+                segments: vec![],
+                transitions: vec![MusicRule {
+                    from: None,
+                    to: 1,
+                    quantize: MusicQuantization::Immediate,
+                    fade_frames: 0,
+                    stinger: None,
+                }],
+                default_transition: None,
+                stingers: vec![],
+            };
+            let mut d = MusicDirector::new(super::tests::test_deck(), score, 48000).unwrap();
+            d.output = Some(mixer.output_identity());
+            let mut rx = d
+                .deck
+                .readers
+                .as_mut()
+                .unwrap()
+                .get_mut()
+                .unwrap()
+                .streams
+                .take()
+                .unwrap();
+            let prime = || {
+                let stream =
+                    crate::AudioStream::from_bytes(crate::stream::test_ogg::fixture()).unwrap();
+                let n = stream.frame_count();
+                let mut p = MusicPrefetch::from_stream(stream);
+                p.prime(&mixer, 0..n).unwrap();
+                p
+            };
+            d.request_stream(1, prime()).unwrap();
+            let order = d.deck.order;
+            let live = d.live.clone();
+            let barrier = Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let stem = rx.take_matching(|s| s.order == order).unwrap();
+                    if claim_first {
+                        assert!(live.claim(order));
+                    }
+                    barrier.wait();
+                    barrier.wait();
+                    if claim_first {
+                        live.applied.store(order, Ordering::Release);
+                    } else {
+                        assert!(!live.claim(order));
+                    }
+                    barrier.wait();
+                    barrier.wait();
+                    rx.retire(stem);
+                });
+                barrier.wait();
+                if replace {
+                    d.request_stream(1, prime()).unwrap();
+                } else {
+                    d.cancel();
+                }
+                assert!(d.incoming.iter().any(|(id, _)| *id == order));
+                barrier.wait();
+                barrier.wait();
+                d.update().unwrap();
+                assert_eq!(d.playing_stream().is_some(), claim_first);
+                barrier.wait();
+            });
+            d.update().unwrap();
+            assert!(d.playing_stream().is_none());
+            assert_eq!(d.incoming.len(), usize::from(replace));
+        }
     }
 }

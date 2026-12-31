@@ -243,6 +243,7 @@ fn ensure_loader<L: AssetLoader>(app: &mut App, loader: L) -> Result<(), PluginE
 }
 
 fn sync_gameplay_pause(
+    effective: Option<Res<nara_app::EffectivePauseState>>,
     settings: Res<RuntimeTimeSettings>,
     real_time: Res<RealTime>,
     virtual_time: Res<VirtualTime>,
@@ -253,6 +254,7 @@ fn sync_gameplay_pause(
     let paused = settings.paused()
         || settings.time_scale() == 0.0
         || (!real_time.delta.is_zero() && virtual_time.delta.is_zero());
+    mixer.set_media_policy(effective.as_deref().copied().unwrap_or_default().media);
     mixer.pause_gameplay(paused);
     if paused {
         history.gameplay.clear();

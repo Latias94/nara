@@ -24,7 +24,7 @@ pub struct VideoStream {
     reader: WebmDemuxer<VideoReader>,
     generation: Option<StreamGeneration>,
     initialized: bool,
-    pending: Option<EncodedVideoPacket>,
+    pending: Option<(EncodedVideoPacket, bool)>,
     lookahead: Option<Packet>,
     track: u32,
     ended: bool,
@@ -116,7 +116,7 @@ impl VideoStream {
             if player.packet_room().0 == 0 && (self.pending.is_some() || self.lookahead.is_some()) {
                 return Ok(StreamStep::Backpressure);
             }
-            let packet = if let Some(p) = self.pending.take() {
+            let (packet, invisible) = if let Some(p) = self.pending.take() {
                 p
             } else {
                 // Resolve unknown spans before decoding, even for a one-slot player.
@@ -158,20 +158,24 @@ impl VideoStream {
                             }
                         }
                     };
-                EncodedVideoPacket {
-                    generation,
-                    pts: MediaTime(p.pts_us),
-                    duration: Duration::from_micros(duration_us),
-                    keyframe: p.keyframe,
-                    track: p.track,
-                    data: p.data.into(),
-                    dts: None,
-                }
+                (
+                    EncodedVideoPacket {
+                        generation,
+                        pts: MediaTime(p.pts_us),
+                        duration: Duration::from_micros(duration_us),
+                        keyframe: p.keyframe,
+                        track: p.track,
+                        data: p.data.into(),
+                        dts: None,
+                    },
+                    p.invisible,
+                )
             };
-            if let EnqueueResult::Backpressure(p) =
-                player.enqueue(packet).map_err(StreamError::Playback)?
+            if let EnqueueResult::Backpressure(p) = player
+                .enqueue_picture(packet, invisible)
+                .map_err(StreamError::Playback)?
             {
-                self.pending = Some(p);
+                self.pending = Some((p, invisible));
                 return Ok(StreamStep::Backpressure);
             }
         }

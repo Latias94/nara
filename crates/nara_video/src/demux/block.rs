@@ -4,6 +4,7 @@ pub(super) struct Block {
     pub track: u32,
     pub delta: i16,
     pub key: bool,
+    pub invisible: bool,
     pub sizes: std::vec::IntoIter<usize>,
     pub payload: std::vec::IntoIter<u8>,
 }
@@ -73,6 +74,7 @@ pub(super) fn parse(data: Vec<u8>, at: u64, max: usize) -> Result<Block> {
         track,
         delta,
         key: flags & 128 != 0,
+        invisible: flags & 8 != 0,
         sizes: sizes.into_iter(),
         payload,
     })

@@ -123,7 +123,7 @@ pub(super) struct Shared {
 // Only seeks and loop edits can restart decoding, and both drain errors first.
 // Between drains there can be one active read, a queued reset, a reset in
 // progress, two unread commands, the new command and a terminal panic at most.
-pub(super) struct DecodeErrors(rtrb::Producer<AudioStreamError>);
+pub(super) struct DecodeErrors(pub(super) rtrb::Producer<AudioStreamError>);
 impl DecodeErrors {
     pub(super) fn stage(&mut self, error: AudioStreamError) {
         self.0

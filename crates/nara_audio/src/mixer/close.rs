@@ -34,63 +34,100 @@ impl Drop for ExitGuard {
         if !self.1 || returned(&self.0) {
             return;
         }
-        #[cfg(not(target_family = "wasm"))]
-        {
-            let until = Instant::now() + Duration::from_millis(20);
-            while Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(1));
-                if returned(&self.0) {
-                    return;
-                }
-            }
-        }
+        // Kira already signals its desktop stream manager asynchronously.
+        // Keep ownership here until its detached renderer returns.
         sustain(self.0.clone());
     }
 }
 
-// The registry remains the owner even if the OS refuses to create a worker.
-// WebAudio normally returns synchronously and can also reap on the next close.
-static LATE: Mutex<Vec<RenderControl>> = Mutex::new(Vec::new());
+// Reserve a return slot before opening each output. Only its owner publishes,
+// and only a successful claim can access a published slot. No mutex is held
+// during resource destruction, which may re-enter audio maintenance.
+const MAX_OUTPUTS: usize = 64;
+struct Slot {
+    occupied: AtomicBool,
+    published: AtomicBool,
+    control: Mutex<Option<RenderControl>>,
+}
+static LATE: [Slot; MAX_OUTPUTS] = [const {
+    Slot {
+        occupied: AtomicBool::new(false),
+        published: AtomicBool::new(false),
+        control: Mutex::new(None),
+    }
+}; MAX_OUTPUTS];
 static NEEDS_DRAIN: AtomicBool = AtomicBool::new(false);
+pub(super) struct OutputPermit(&'static Slot);
+impl OutputPermit {
+    pub(super) fn reserve() -> Result<Self, super::AudioError> {
+        retry_late_reclaim(true);
+        #[cfg(not(target_family = "wasm"))]
+        prepare_worker();
+        Self::claim(&LATE)
+    }
+    fn claim(slots: &'static [Slot]) -> Result<Self, super::AudioError> {
+        slots
+            .iter()
+            .find(|slot| {
+                slot.occupied
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            })
+            .map(Self)
+            .ok_or(super::AudioError::OutputCapacity)
+    }
+}
+impl Drop for OutputPermit {
+    fn drop(&mut self) {
+        self.0.occupied.store(false, Ordering::Release);
+    }
+}
 fn reap_late() -> bool {
-    let mut controls = std::mem::take(
-        &mut *LATE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-    );
-    controls.retain(|control| !returned(control));
-    let mut pending = LATE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    pending.extend(controls);
-    pending.is_empty()
+    let mut empty = true;
+    for slot in &LATE {
+        if !slot.published.swap(false, Ordering::AcqRel) {
+            continue;
+        }
+        let mut cell = slot.control.try_lock().expect("exclusive retirement claim");
+        if cell.as_ref().is_some_and(returned) {
+            let retired = cell.take();
+            drop(cell);
+            drop(retired);
+        } else {
+            drop(cell);
+            slot.published.store(true, Ordering::Release);
+            empty = false;
+        }
+    }
+    empty
+}
+#[cfg(not(target_family = "wasm"))]
+static WORKER: std::sync::OnceLock<Option<std::thread::Thread>> = std::sync::OnceLock::new();
+#[cfg(not(target_family = "wasm"))]
+fn prepare_worker() {
+    WORKER.get_or_init(|| {
+        std::thread::Builder::new()
+            .name("nara-audio-output-reaper".into())
+            .spawn(|| {
+                loop {
+                    std::thread::park();
+                    while !reap_late() {
+                        std::thread::park_timeout(Duration::from_millis(10));
+                    }
+                }
+            })
+            .ok()
+            .map(|h| h.thread().clone())
+    });
 }
 #[cfg(not(target_family = "wasm"))]
 fn start_late_worker() -> bool {
-    static WORKER: Mutex<Option<std::thread::Thread>> = Mutex::new(None);
-    let mut worker = WORKER
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(thread) = worker.as_ref() {
-        thread.unpark();
-        return true;
+    if let Some(Some(worker)) = WORKER.get() {
+        worker.unpark();
+        true
+    } else {
+        false
     }
-    let Ok(handle) = std::thread::Builder::new()
-        .name("nara-audio-output-reaper".into())
-        .spawn(|| {
-            loop {
-                if reap_late() {
-                    std::thread::park();
-                } else {
-                    std::thread::park_timeout(Duration::from_millis(10));
-                }
-            }
-        })
-    else {
-        return false;
-    };
-    *worker = Some(handle.thread().clone());
-    true
 }
 
 // Control only. Claim one pass before destroying anything, so a destructor
@@ -102,9 +139,9 @@ pub(super) fn retry_late_reclaim(force: bool) {
     #[cfg(not(target_family = "wasm"))]
     {
         static LAST_RETRY: Mutex<Option<Instant>> = Mutex::new(None);
-        let mut last = LAST_RETRY
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Ok(mut last) = LAST_RETRY.try_lock() else {
+            return;
+        };
         if !force && last.is_some_and(|time| time.elapsed() < Duration::from_millis(10)) {
             return;
         }
@@ -127,9 +164,9 @@ fn sustain(control: RenderControl) {
     enqueue_late(control, reap_late);
 }
 fn enqueue_late(control: RenderControl, service: impl FnOnce() -> bool) {
-    LATE.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push(control);
+    let slot = control.permit.0;
+    *slot.control.try_lock().expect("reserved output slot") = Some(control);
+    slot.published.store(true, Ordering::Release);
     if !service() {
         NEEDS_DRAIN.store(true, Ordering::Release);
     }
@@ -180,10 +217,9 @@ impl RuntimeCloseParticipant for AudioClose {
             pump.begin_close();
         }
         ctx.with_world_mut(|world| {
-            use nara_ecs::bevy_ecs::query::Allow;
             world.remove_resource::<crate::MusicDirector>();
-            let mut query = world
-                .query_filtered::<&mut crate::AudioStreamPlayback, Allow<nara_ecs::Disabled>>();
+            let mut query =
+                nara_ecs::query_including_disabled::<&mut crate::AudioStreamPlayback, ()>(world);
             for mut playback in query.iter_mut(world) {
                 playback.cancel_open();
             }
@@ -241,6 +277,25 @@ mod tests {
     use crate::{AudioPlugin, backend::OutputBackend};
     use nara_app::{App, RuntimeCandidateRetirementState, RuntimeClosePolicy, RuntimeInstance};
     use std::sync::Arc;
+    #[test]
+    fn reserve_before_open_bounds_late_generations() {
+        static SLOTS: [Slot; 2] = [const {
+            Slot {
+                occupied: AtomicBool::new(false),
+                published: AtomicBool::new(false),
+                control: Mutex::new(None),
+            }
+        }; 2];
+        let a = OutputPermit::claim(&SLOTS).unwrap();
+        let b = OutputPermit::claim(&SLOTS).unwrap();
+        assert!(matches!(
+            OutputPermit::claim(&SLOTS),
+            Err(crate::AudioError::OutputCapacity)
+        ));
+        drop(a);
+        let c = OutputPermit::claim(&SLOTS).unwrap();
+        assert!(!std::ptr::eq(b.0, c.0));
+    }
     fn detach(mixer: &mut AudioMixer) -> OutputBackend {
         std::mem::replace(
             &mut mixer.backend,

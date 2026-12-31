@@ -8,6 +8,8 @@ use std::sync::Mutex;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MusicPrefetchState {
     Requested,
+    Failed,
+    Cancelled,
     RequestingResidency,
     Opening,
     Seeking,
@@ -18,6 +20,14 @@ pub enum MusicPrefetchState {
     Retiring,
 }
 use MusicPrefetchState as State;
+struct Opening<'a>(&'a mut State);
+impl Drop for Opening<'_> {
+    fn drop(&mut self) {
+        if matches!(*self.0, State::RequestingResidency | State::Opening) {
+            *self.0 = State::Cancelled;
+        }
+    }
+}
 const PCM_CAPACITY: usize = 16384;
 #[derive(Default)]
 struct Progress {
@@ -76,19 +86,55 @@ impl MusicPrefetch {
         source: &RuntimeAssetSource,
         product: AssetProductRef,
     ) -> Result<(), AudioError> {
-        if self.state != State::Requested {
+        self.prepare(
+            async {
+                #[cfg(feature = "cooked")]
+                source
+                    .request_product(product, &nara_asset::SegmentCancellation::default())
+                    .await
+                    .map_err(|e| AudioError::ClipLoadFailed(e.to_string()))?;
+                Ok(())
+            },
+            || AudioStream::from_asset_source(source, product).map_err(AudioError::from),
+        )
+        .await
+    }
+    async fn prepare(
+        &mut self,
+        residency: impl Future<Output = Result<(), AudioError>>,
+        open: impl FnOnce() -> Result<AudioStream, AudioError>,
+    ) -> Result<(), AudioError> {
+        if !matches!(
+            self.state,
+            State::Requested | State::Failed | State::Cancelled
+        ) {
             return Err(AudioStreamError::SourceChanged.into());
         }
+        if self.state == State::Failed && self.stream.is_some() {
+            let (tx, rx) = rtrb::RingBuffer::new(PCM_CAPACITY);
+            self.tx = Mutex::new(tx);
+            self.rx = Some(Mutex::new(rx));
+            self.progress = Default::default();
+            self.stream = None;
+            self.cursor = 0;
+        }
         self.state = State::RequestingResidency;
-        #[cfg(feature = "cooked")]
-        source
-            .request_product(product, &nara_asset::SegmentCancellation::default())
-            .await
-            .map_err(|e| AudioError::ClipLoadFailed(e.to_string()))?;
-        self.state = State::Opening;
-        self.stream = Some(AudioStream::from_asset_source(source, product)?);
-        self.state = State::Seeking;
-        Ok(())
+        let guard = Opening(&mut self.state);
+        let opened = residency.await.and_then(|()| {
+            *guard.0 = State::Opening;
+            open()
+        });
+        match opened {
+            Ok(stream) => {
+                self.stream = Some(stream);
+                *guard.0 = State::Seeking;
+                Ok(())
+            }
+            Err(error) => {
+                *guard.0 = State::Failed;
+                Err(error)
+            }
+        }
     }
     pub fn from_stream(stream: AudioStream) -> Self {
         Self::from_stream_with_profile(stream, crate::AudioRuntimeProfile::default())
@@ -122,11 +168,14 @@ impl MusicPrefetch {
             self.stream.as_ref().unwrap(),
             range.start,
             range.end,
+            mixer,
+            &lease,
         )?));
         self.lease = Some((lease, output, epoch));
         self.state = State::Priming;
         if let Err(error) = self.fill_up_to(self.prime_frames) {
             self.retire();
+            self.state = State::Failed;
             return Err(error.into());
         }
         let checked = mixer.render_control().and_then(|control| {
@@ -138,11 +187,17 @@ impl MusicPrefetch {
         });
         if checked.is_err() {
             self.retire();
+            self.state = State::Failed;
         }
         checked
     }
     pub fn fill(&mut self) -> Result<(), AudioStreamError> {
-        self.fill_up_to(self.fill_frames)
+        let result = self.fill_up_to(self.fill_frames);
+        if result.is_err() {
+            self.retire();
+            self.state = State::Failed;
+        }
+        result
     }
     fn fill_up_to(&mut self, limit: usize) -> Result<(), AudioStreamError> {
         let Some(decoder) = &mut self.decoder else {
@@ -156,8 +211,13 @@ impl MusicPrefetch {
         let decoder = decoder
             .get_mut()
             .map_err(|_| AudioStreamError::DecoderPanicked)?;
+        decoder.begin_tick(self.cursor);
         for _ in 0..tx.slots().min(limit) {
-            let sample = decoder.frame(self.cursor)?;
+            let sample = match decoder.frame(self.cursor) {
+                Ok(Some(frame)) => frame,
+                Ok(None) | Err(AudioStreamError::DecodeYield) => break,
+                Err(e) => return Err(e),
+            };
             tx.push((self.cursor, sample)).expect("reserved slot");
             self.cursor += 1;
         }
@@ -166,8 +226,8 @@ impl MusicPrefetch {
         }
         Ok(())
     }
-    pub(super) fn abandoned(&self) -> bool {
-        self.tx.lock().map_or(true, |tx| tx.is_abandoned())
+    pub(super) fn abandoned(&mut self) -> bool {
+        self.tx.get_mut().map_or(true, |tx| tx.is_abandoned())
     }
     pub(super) fn playing(&mut self) {
         self.state = State::Playing;
@@ -252,4 +312,40 @@ fn startup_watermark_and_fill_budget_are_independent() {
         p.fill().unwrap();
         assert_eq!(p.cursor, profile.music_prime_frames as u64 + 13);
     }
+}
+
+#[test]
+fn failed_and_cancelled_open_can_retry() {
+    let mut p = MusicPrefetch::default();
+    let source = RuntimeAssetSource::from_memory(
+        nara_asset::RuntimeAssetMode::Source,
+        nara_core::vfs::MemoryAssetSource::new(),
+    );
+    let id = "0193a100-1111-7000-8000-000000000809".parse().unwrap();
+    let product = AssetProductRef::primary(id);
+    {
+        let mut future = std::pin::pin!(p.prepare(std::future::pending(), || unreachable!()));
+        assert!(
+            future
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                .is_pending()
+        );
+    }
+    assert_eq!(p.state(), State::Cancelled);
+    for _ in 0..2 {
+        assert!(nara_app::tasks::block_on(p.open(&source, product)).is_err());
+        assert_eq!(p.state(), State::Failed);
+        assert!(p.stream.is_none());
+    }
+    let mut files = nara_core::vfs::MemoryAssetSource::new();
+    files
+        .insert(
+            &nara_asset::source::asset_id_path(id),
+            crate::stream::test_ogg::fixture(),
+        )
+        .unwrap();
+    let source = RuntimeAssetSource::from_memory(nara_asset::RuntimeAssetMode::Source, files);
+    nara_app::tasks::block_on(p.open(&source, product)).unwrap();
+    assert_eq!(p.state(), State::Seeking);
 }

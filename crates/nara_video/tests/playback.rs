@@ -152,6 +152,16 @@ fn incremental_and_seek() {
         }
     }
     assert_eq!(pts, [(0, true), (30000, false), (60000, true)]);
+    let mut hidden = webm(&[]);
+    let flags = hidden
+        .windows(6)
+        .position(|w| w == [129, 0, 0, 128, 1, 2])
+        .unwrap()
+        + 3;
+    hidden[flags] |= 8;
+    let packets = parse(&hidden).unwrap();
+    assert!(packets[0].invisible);
+    assert!(!packets[1].invisible);
     assert_eq!(d.seek(45000).unwrap().pts_us, 0);
     assert!(matches!(
         d.poll(),
@@ -612,4 +622,154 @@ fn presented_lease_pauses_stall_watchdog_until_release() {
     p.pump().unwrap();
     assert_eq!(p.state(), VideoState::Ended);
     assert_eq!(live.get(), 0);
+}
+
+#[test]
+fn pressure_respects_decoder_window_and_restores_user_limits() {
+    let mut p = VideoPlayer::new(
+        MockVideoDecoder {
+            output_window: 2,
+            ..Default::default()
+        },
+        Default::default(),
+    );
+    p.open(config()).unwrap();
+    p.play().unwrap();
+    for severe in [false, true] {
+        p.memory_pressure(severe).unwrap();
+        assert_eq!(p.state(), VideoState::Paused);
+        assert!(p.poster());
+        p.pump().unwrap();
+        p.relieve_memory_pressure().unwrap();
+        assert!(!p.poster());
+        for i in 0..3 {
+            p.enqueue(packet(p.generation(), i)).unwrap();
+        }
+        p.pump().unwrap();
+        assert_eq!(p.buffered(), 3);
+        p.memory_pressure(severe).unwrap();
+        p.close().unwrap();
+        p.open(config()).unwrap();
+        p.play().unwrap();
+    }
+}
+#[test]
+fn invisible_prefix_and_last_presentation_deadline() {
+    let mut p = VideoPlayer::new(
+        MockVideoDecoder {
+            output_window: 2,
+            ..Default::default()
+        },
+        Default::default(),
+    );
+    let g = p.open(config()).unwrap();
+    p.play().unwrap();
+    p.loop_start = Some(MediaTime(0));
+    for i in 0..5 {
+        assert!(matches!(
+            p.enqueue_picture(packet(g, i), true),
+            Ok(EnqueueResult::Accepted)
+        ));
+    }
+    let mut f = packet(g, 0);
+    f.duration = Duration::from_secs(1);
+    p.enqueue(f).unwrap();
+    p.end_of_stream(g).unwrap();
+    let mut clock = MediaClock::new(MediaClockMode::Monotonic, g, 0, MediaTime(0));
+    p.pump().unwrap();
+    assert_eq!(
+        p.present(&mut clock, Duration::ZERO)
+            .unwrap()
+            .unwrap()
+            .duration,
+        Duration::from_secs(1)
+    );
+    for t in [1, 999999, 1000000] {
+        clock.position = MediaTime(t);
+        p.pump().unwrap();
+        p.present(&mut clock, Duration::ZERO).unwrap();
+        assert_eq!(p.generation() == g, t < 1000000);
+    }
+}
+#[test]
+fn clock_is_independent_of_frame_partition() {
+    for mode in [MediaClockMode::Monotonic, MediaClockMode::GameScaled] {
+        for hz in [1, 60, 120, 144] {
+            let mut clock = MediaClock::new(mode, StreamGeneration(1), 0, MediaTime(0));
+            for i in 0..hz {
+                let ns = |n| n * 1_000_000_000u64 / hz;
+                let d = Duration::from_nanos(ns(i + 1) - ns(i));
+                clock.advance(d, d, None);
+            }
+            assert_eq!(clock.position, MediaTime(1_000_000));
+        }
+    }
+}
+#[test]
+fn shared_planes_are_charged_once() {
+    let bytes: std::sync::Arc<[u8]> = vec![0; 24].into();
+    let plane = |offset, stride| Plane {
+        bytes: bytes.clone(),
+        offset,
+        stride,
+        row_bytes: stride,
+        rows: stride,
+    };
+    let f: DecodedVideoFrame = DecodedVideoFrame {
+        coded_size: [4, 4],
+        display_size: [4, 4],
+        visible_rect: VisibleRect::full([4, 4]),
+        rotation: Rotation::R0,
+        stream_generation: StreamGeneration(1),
+        pts: MediaTime(0),
+        duration: Duration::ZERO,
+        pixel_format: PixelFormat::I420,
+        color: Default::default(),
+        storage: FrameStorage::Cpu(CpuPlanes(vec![plane(0, 4), plane(16, 2), plane(20, 2)])),
+    };
+    assert_eq!(f.validate(), Ok(24));
+}
+#[cfg(feature = "reference-codec")]
+#[test]
+fn intra_preserves_presentation_geometry() {
+    let c = config();
+    let mut f = test_pattern(&c, 0).unwrap();
+    f.visible_rect = VisibleRect {
+        x: 2,
+        y: 1,
+        width: 13,
+        height: 10,
+    };
+    f.rotation = Rotation::R270;
+    f.display_size = [40, 52];
+    let d = IntraVideoDecoder::decode(
+        &c,
+        StreamGeneration(1),
+        &IntraVideoDecoder::encode(&f).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        (d.visible_rect, d.rotation, d.display_size),
+        (f.visible_rect, f.rotation, f.display_size)
+    );
+}
+
+#[test]
+fn fractional_frame_spans_keep_the_exact_adjacent_boundary() {
+    let mut p = VideoPlayer::new(MockVideoDecoder::default(), Default::default());
+    let g = p.open(config()).unwrap();
+    p.play().unwrap();
+    let mut clock = MediaClock::new(MediaClockMode::Monotonic, g, 0, MediaTime(0));
+    let step = Duration::from_nanos(16_666_667);
+    for i in 1..=120 {
+        let time = clock.advance(step, step, None).unwrap();
+        for j in p.buffered()..2 {
+            let mut f = packet(g, time.0 + j as i64 * step.as_micros() as i64);
+            f.duration = step;
+            p.enqueue(f).unwrap();
+        }
+        p.pump().unwrap();
+        let f = p.present(&mut clock, Duration::ZERO).unwrap().unwrap();
+        assert_eq!(f.pts, MediaTime((step * i).as_micros() as i64));
+    }
 }
