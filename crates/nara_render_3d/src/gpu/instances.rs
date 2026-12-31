@@ -828,7 +828,7 @@ impl InstanceTable {
             world,
             entity,
             base.as_ref(),
-            material_id,
+            &material_id,
             &mut self.live_materials,
             &self.last_good,
         );
@@ -984,6 +984,8 @@ impl InstanceTable {
                     && (transform_changed
                         || mesh_changed
                         || material_changed
+                        || (host.has_custom_shader
+                            && slot.is_some_and(|i| self.appearances[i] != appearance))
                         || old.layers != layers
                         || old.route != route
                         || old.teleport_generation != teleport_generation))
@@ -1103,7 +1105,7 @@ impl InstanceTable {
             (data.flags & REFLECTED_TRANSFORM != 0) ^ (data.flags & REFLECTED_SKIN != 0);
         data.flags |= receiver_flags | (u32::from(route.scene_color) * USES_SCENE_COLOR);
         let draw = Draw {
-            material_id: host.material_id,
+            material_id: host.material_id.clone(),
             entity: entity.id(),
             teleport_generation,
             variant: request.variant,
@@ -1169,7 +1171,7 @@ impl InstanceTable {
                     world,
                     entity,
                     material.as_ref(),
-                    draw.material_id,
+                    &draw.material_id,
                     &mut self.live_materials,
                     &self.last_good,
                 );
@@ -1313,12 +1315,27 @@ impl InstanceTable {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+// A weak owner keeps the allocation address unique without keeping the asset resident.
+#[derive(Clone, Debug)]
+pub(super) struct InlineMaterial(std::sync::Weak<Material3dAsset>);
+impl PartialEq for InlineMaterial {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+impl Eq for InlineMaterial {}
+impl std::hash::Hash for InlineMaterial {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(&self.0.as_ptr(), state);
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub(super) enum MaterialVariantKey {
     Ecs,
     Product(nara_asset::AssetProductRef),
     Handle(nara_asset::AssetHandleId),
-    Inline(usize),
+    Inline(InlineMaterial),
 }
 
 pub(super) type MaterialId = (Entity, MaterialVariantKey);
@@ -1328,7 +1345,9 @@ impl MaterialVariantKey {
         match slot {
             nara_asset::AssetSlot::Product(id) => Self::Product(*id),
             nara_asset::AssetSlot::Handle(handle) => Self::Handle(handle.id()),
-            nara_asset::AssetSlot::Inline(asset) => Self::Inline(Arc::as_ptr(asset) as usize),
+            nara_asset::AssetSlot::Inline(asset) => {
+                Self::Inline(InlineMaterial(Arc::downgrade(asset)))
+            }
         }
     }
 
@@ -1350,13 +1369,13 @@ impl MaterialVariantKey {
     }
 
     pub(super) fn retained(
-        self,
+        &self,
         world: &World,
         entity: Entity,
         active: Option<&ShaderMaterial3d>,
     ) -> bool {
         if let Some(shader) = world.get::<ShaderMaterial3d>(entity) {
-            return self == Self::Ecs
+            return *self == Self::Ecs
                 && active.is_none_or(|m| m.matches_resident_shader(shader, world));
         }
         world
@@ -1375,7 +1394,7 @@ impl MaterialVariantKey {
                     .flat_map(|g| g.levels.iter().filter_map(|l| l.material.as_ref())),
             )
             .any(|slot| {
-                Self::for_slot(slot) == self
+                Self::for_slot(slot) == *self
                     && nara_render_data_3d::render_assets3d::material_custom_shader(world, slot)
                         .is_some()
             })
@@ -1398,8 +1417,8 @@ struct DescriptorShaders {
 }
 
 impl InstanceTable {
-    pub(super) fn blocked_shader(&self, id: MaterialId) -> Option<&Option<BindingFailure>> {
-        self.descriptor_shaders.blocked.get(&id)
+    pub(super) fn blocked_shader(&self, id: &MaterialId) -> Option<&Option<BindingFailure>> {
+        self.descriptor_shaders.blocked.get(id)
     }
     pub(super) fn binding_errors(&self) -> impl Iterator<Item = (Entity, &BindingFailure)> {
         self.descriptor_shaders
@@ -1415,7 +1434,7 @@ impl DescriptorShaders {
         world: &World,
         entity: EntityRef<'a>,
         base: Option<&Arc<Material3dAsset>>,
-        id: MaterialId,
+        id: &MaterialId,
         live: &'a mut LiveMaterialSnapshots,
         previous: &'a HashMap<MaterialId, ShaderMaterial3d>,
     ) -> Option<&'a ShaderMaterial3d> {
@@ -1451,7 +1470,7 @@ impl DescriptorShaders {
                 binding.shader
             ))),
         };
-        self.blocked.insert(id, error);
-        previous.get(&id)
+        self.blocked.insert(id.clone(), error);
+        previous.get(id)
     }
 }

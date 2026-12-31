@@ -543,18 +543,18 @@ impl MotionFrame {
                         .or_insert_with(|| draw.mesh.clone());
                     last_mesh = Some(key.1);
                 }
-                if last_entity != Some(draw.material_id) {
+                if last_entity != Some(&draw.material_id) {
                     let material = next
                         .materials
-                        .entry(draw.material_id)
-                        .or_insert_with(|| pipelines.motion_material(draw.material_id));
+                        .entry(draw.material_id.clone())
+                        .or_insert_with(|| pipelines.motion_material(&draw.material_id));
                     let old = previous
                         .and_then(|sample| sample.materials.get(&draw.material_id))
                         .and_then(Option::as_ref);
                     compatible = compatible_material(old, material.as_ref());
                     displaced = material.is_some();
                     parameters = old.and_then(|m| m.parameters.as_ref());
-                    last_entity = Some(draw.material_id);
+                    last_entity = Some(&draw.material_id);
                 }
                 if displaced {
                     appearance_slots = appearance_slots.max(index as usize + 1);
@@ -611,7 +611,7 @@ impl MotionFrame {
                         {
                             if let Some(parameters) = parameters.take() {
                                 self.previous_parameters
-                                    .entry(draw.material_id)
+                                    .entry(draw.material_id.clone())
                                     .or_insert_with(|| Arc::clone(parameters));
                             }
                             old = pose.data;

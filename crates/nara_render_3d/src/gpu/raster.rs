@@ -110,6 +110,7 @@ impl DeviceData {
                     ambient_cubes: &record.scene.ambient_cubes,
                     grids: &record.data.irradiance_grids,
                 },
+                !record.scene.disable_ibl,
                 |id| record.scene.camera_environment(id),
             )?;
             if let Some(Background::Skybox { image, .. }) = record.background {
@@ -282,7 +283,8 @@ impl DeviceData {
             MTOON_OUTLINE | SCENE_COLOR_OPAQUE => {
                 let snapshot = step == MTOON_OUTLINE && plan.steps.scene_color_opaque;
                 keep |= snapshot || plan.first_transparent.is_some();
-                attachments.resolve_store = resolve_store(snapshot || plan.color.after_ssr);
+                attachments.resolve_store =
+                    resolve_store(snapshot || plan.color.continues_after_opaque);
                 if step == MTOON_OUTLINE {
                     ColorLayer::MToonOutline
                 } else {

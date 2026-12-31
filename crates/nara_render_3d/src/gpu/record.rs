@@ -173,12 +173,14 @@ impl Gpu3dPass {
         if !capture.selected {
             self.device_data(context.gpu_context())?;
             let gpu = self.gpu.as_mut().expect("3D device data initialized");
+            gpu.ibl
+                .pin_batch(context.device, self.target_captures.scenes());
             let capture = self.target_captures.active_mut();
             let scene = self.scene.view(&capture.scene);
             let mut requests = capture.material_requests.borrow_mut();
             gpu.pipelines.probe_demands(requests.probes.drain());
             requests.finish(&scene);
-            let fallback = gpu.pipelines.select_groups(
+            let mut fallback = gpu.pipelines.select_groups(
                 &requests,
                 &mut capture.selection,
                 &scene,
@@ -186,12 +188,6 @@ impl Gpu3dPass {
                 &mut gpu.images,
                 self.frame,
             );
-            drop(requests);
-            if !fallback.is_empty() {
-                self.prepare_fallbacks(context.gpu_context(), fallback)?;
-            }
-            let gpu = self.gpu.as_mut().expect("3D device data initialized");
-            let capture = self.target_captures.active_mut();
             gpu.images.prepare_bindless(
                 context,
                 &self.scene.instances.materials,
@@ -199,6 +195,17 @@ impl Gpu3dPass {
                 gpu.pipelines.material_lean_bindless_layout.as_ref(),
                 self.frame,
             )?;
+            if capture.scene.bindless.rebatch
+                && let Some(concrete) = &requests.concrete
+            {
+                fallback.extend(concrete.bindful_fallbacks());
+            }
+            drop(requests);
+            if !fallback.is_empty() {
+                self.prepare_fallbacks(context.gpu_context(), fallback)?;
+            }
+            let gpu = self.gpu.as_mut().expect("3D device data initialized");
+            let capture = self.target_captures.active_mut();
             let scene = self.scene.view(&capture.scene);
             capture
                 .draws

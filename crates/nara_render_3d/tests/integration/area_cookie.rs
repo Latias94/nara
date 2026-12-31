@@ -57,6 +57,7 @@ impl Fixture {
                 wgpu::Backends::VULKAN
             }),
             Some(GpuDeviceRequirements {
+                contract: nara_render_settings::GpuShaderContract::Restricted,
                 required_limits: wgpu::Limits {
                     max_sampled_textures_per_shader_stage: texture_limit,
                     ..Default::default()

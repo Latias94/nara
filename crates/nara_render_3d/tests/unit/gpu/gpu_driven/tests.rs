@@ -120,6 +120,7 @@ fn lod_history_tracks_layout_publish_discard_abort_and_target_isolation() {
         height: 9,
     };
     let key = HistoryKey {
+        camera_origin_exempt: false,
         source,
         camera: Entity::PLACEHOLDER,
         viewport: ViewportRect::from_extent(extent).unwrap(),
@@ -145,9 +146,8 @@ fn lod_history_tracks_layout_publish_discard_abort_and_target_isolation() {
             .prepare((target, id), stamp1, |_| true, CullView::default);
         entry.lod_history.pending = Some((stamp1, key, sig, 1));
         assert!(!entry.lod_history.is_valid(key, sig, 1));
-        driven.publish(&cull_frame(target, id, stamp1), (0, 0), |_| {
-            Default::default()
-        });
+        let packet = cull_frame(target, id, stamp1);
+        driven.publish(&packet, packet.views(), (0, 0), |_| Default::default());
     }
     assert!(
         driven.views[&(target_a, id)]
@@ -218,6 +218,7 @@ fn lod_history_reallocation_then_abort_frame_invalidates_stale_published_state()
         height: 9,
     };
     let key = HistoryKey {
+        camera_origin_exempt: false,
         source,
         camera: Entity::PLACEHOLDER,
         viewport: ViewportRect::from_extent(extent).unwrap(),
@@ -246,9 +247,8 @@ fn lod_history_reallocation_then_abort_frame_invalidates_stale_published_state()
         .views
         .prepare((target, id), stamp1, |_| true, CullView::default);
     entry.lod_history.pending = Some((stamp1, key, 111, 1));
-    driven.publish(&cull_frame(target, id, stamp1), (0, 0), |_| {
-        Default::default()
-    });
+    let packet = cull_frame(target, id, stamp1);
+    driven.publish(&packet, packet.views(), (0, 0), |_| Default::default());
     assert!(
         driven.views[&(target, id)]
             .lod_history
@@ -284,9 +284,8 @@ fn lod_history_reallocation_then_abort_frame_invalidates_stale_published_state()
         .unwrap()
         .lod_history
         .pending = Some((stamp3, key, 111, 2));
-    driven.publish(&cull_frame(target, id, stamp3), (0, 0), |_| {
-        Default::default()
-    });
+    let packet = cull_frame(target, id, stamp3);
+    driven.publish(&packet, packet.views(), (0, 0), |_| Default::default());
     assert!(
         driven.views[&(target, id)]
             .lod_history
@@ -336,6 +335,7 @@ fn history_is_isolated_and_matches_the_submitted_camera_and_extent() {
         height: 9,
     };
     let key = HistoryKey {
+        camera_origin_exempt: false,
         source,
         camera: Entity::PLACEHOLDER,
         viewport: ViewportRect::from_extent(extent).unwrap(),
@@ -387,6 +387,18 @@ fn history_is_isolated_and_matches_the_submitted_camera_and_extent() {
                 [0.0; 3],
             ),
             None
+        );
+        assert!(
+            entry
+                .history
+                .previous_clip(
+                    HistoryKey {
+                        camera_origin_exempt: true,
+                        ..key
+                    },
+                    [0.0; 3]
+                )
+                .is_none()
         );
         assert_eq!(
             entry.history.previous_clip(
@@ -521,7 +533,8 @@ fn retired_image_recording_keeps_the_current_cull_views() {
         ..Default::default()
     };
     assert_eq!(driven.submission_stats(target, id), None);
-    driven.publish(&cull_frame(target, id, current), (0, 0), |_| submission);
+    let packet = cull_frame(target, id, current);
+    driven.publish(&packet, packet.views(), (0, 0), |_| submission);
     let key = (target, id);
     driven.views.prepare(key, old, |_| false, CullView::default);
     let expired = &expired.packets()[0];
@@ -704,7 +717,7 @@ fn validation_gpu() -> GpuContext {
 }
 
 #[cfg(not(target_family = "wasm"))]
-pub(super) fn noop_gpu(features: Option<wgpu::Features>) -> GpuContext {
+pub(in crate::gpu) fn noop_gpu(features: Option<wgpu::Features>) -> GpuContext {
     use std::sync::Arc;
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
     descriptor.backends = wgpu::Backends::NOOP;
@@ -719,4 +732,29 @@ pub(super) fn noop_gpu(features: Option<wgpu::Features>) -> GpuContext {
     gpu.device()
         .on_uncaptured_error(Arc::new(|e: wgpu::Error| panic!("{e}")));
     gpu
+}
+
+#[test]
+fn publication_prunes_views_owned_by_a_sibling_pipeline() {
+    let target = RenderTarget::Image(RenderImage2d::allocate_handle().unwrap());
+    let id = RenderViewId::try_acquire().unwrap();
+    let stamp = RenderPresentationStamp {
+        source_generation: RenderFrameSourceGeneration::try_acquire().unwrap(),
+        frame_index: 1,
+        submission_id: None,
+    };
+    let frame = cull_frame(target, id, stamp);
+    let mut driven = GpuDriven::default();
+    driven.publish(&frame, frame.views(), (1, 64), |_| Default::default());
+    assert!(driven.submission_stats(target, id).is_some());
+    let next = cull_frame(
+        target,
+        id,
+        RenderPresentationStamp {
+            frame_index: 2,
+            ..stamp
+        },
+    );
+    driven.publish(&next, &[], (0, 0), |_| panic!("sibling stats overwritten"));
+    assert!(driven.submission_stats(target, id).is_none());
 }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use super::*;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct BatchKey {
     pub(super) mesh: usize,
     pub(super) host: Option<Entity>,
@@ -55,7 +55,7 @@ impl IndirectOrder {
         items: &mut [T],
         scene: &Scene,
         pool: Option<&MeshPool>,
-        select: impl Fn(crate::gpu::instances::MaterialId, &ShaderMaterial3d) -> FrameMaterial,
+        select: impl Fn(&crate::gpu::instances::MaterialId, &ShaderMaterial3d) -> FrameMaterial,
         sample: impl Fn(&T) -> (usize, DrawLayer, Option<bool>),
     ) -> Result<&[usize], &'static str> {
         self.keys.clear();
@@ -95,7 +95,7 @@ impl IndirectOrder {
             let frame_material = material.custom.as_ref().map_or(0, |custom| {
                 *self
                     .materials
-                    .entry(select(draw.material_id, custom))
+                    .entry(select(&draw.material_id, custom))
                     .or_insert(old + 1)
             });
             let page = pool
@@ -181,7 +181,7 @@ impl BatchScratch {
         &mut self,
         scene: &Scene,
         visible: impl Iterator<Item = (usize, f32)>,
-        select: impl Fn(crate::gpu::instances::MaterialId, &ShaderMaterial3d) -> FrameMaterial,
+        select: impl Fn(&crate::gpu::instances::MaterialId, &ShaderMaterial3d) -> FrameMaterial,
         draw_indices: &mut Vec<u32>,
         batches: &mut Vec<DrawBatch>,
     ) -> Result<(), &'static str> {
@@ -478,7 +478,7 @@ impl BatchScratch {
                         index,
                         layer,
                         route: draw.route,
-                        selected: FrameMaterial::requested(draw.material_id, custom),
+                        selected: FrameMaterial::requested(&draw.material_id, custom),
                         mesh: super::super::pipeline::MeshPipeline {
                             indirect,
                             ..super::super::pipeline::MeshPipeline::for_draw(draw, material.alpha)
@@ -526,7 +526,7 @@ impl BatchScratch {
         &mut self,
         scene: &Scene,
         pool: Option<&MeshPool>,
-        select: impl Fn(crate::gpu::instances::MaterialId, &ShaderMaterial3d) -> FrameMaterial,
+        select: impl Fn(&crate::gpu::instances::MaterialId, &ShaderMaterial3d) -> FrameMaterial,
         start: u32,
         draw_indices: &mut Vec<u32>,
         batches: &mut Vec<DrawBatch>,
@@ -597,7 +597,7 @@ impl BatchScratch {
                             .custom
                             .as_ref()
                             .map_or(FrameMaterial::Stock, |custom| {
-                                select(draw.material_id, custom)
+                                select(&draw.material_id, custom)
                             }),
                         layer,
                         double_sided: draw.double_sided,
@@ -658,7 +658,7 @@ pub(super) fn append_batches(
                 *index
             } else {
                 groups.try_reserve(1).map_err(|_| CAPACITY)?;
-                let index = *groups.entry(key).or_insert(next);
+                let index = *groups.entry(key.clone()).or_insert(next);
                 previous = Some((key, index));
                 index
             }

@@ -73,10 +73,10 @@ impl DeviceData {
         }
         let prepared =
             self.pipelines
-                .draw(kind, draw.material_id, (tier, custom, bindless), frame)?;
+                .draw(kind, &draw.material_id, (tier, custom, bindless), frame)?;
         let group = self
             .pipelines
-            .selected_resources(draw.material_id)
+            .selected_resources(&draw.material_id)
             .zip(prepared.layout.as_ref())
             .map(|(resources, layout)| {
                 self.custom_bindings.group(
@@ -84,8 +84,8 @@ impl DeviceData {
                     layout,
                     resources,
                     snapshot,
-                    draw.material_id,
-                    self.pipelines.selected_parameters(draw.material_id),
+                    &draw.material_id,
+                    self.pipelines.selected_parameters(&draw.material_id),
                     prepared.previous_parameters,
                     frame,
                 )
@@ -406,9 +406,9 @@ impl CustomBindings {
         parameters: &HashMap<MaterialId, Arc<[u8]>>,
         frame: u64,
     ) {
-        for (&entity, bytes) in parameters {
+        for (entity, bytes) in parameters {
             let key = UniformKey {
-                entity,
+                entity: entity.clone(),
                 target: context.frame.temporal_target(),
                 previous_view: Some(view),
                 size: bytes.len(),
@@ -455,7 +455,7 @@ impl CustomBindings {
         layout: &wgpu::BindGroupLayout,
         resources: &PreparedResources,
         scene_color: Option<GraphTexture<'_>>,
-        entity: MaterialId,
+        entity: &MaterialId,
         parameters: Option<&Arc<[u8]>>,
         previous_binding: Option<u32>,
         frame: u64,
@@ -486,7 +486,7 @@ impl CustomBindings {
                 kind: "material_parameters",
             })?;
             let key = UniformKey {
-                entity,
+                entity: entity.clone(),
                 target,
                 previous_view: None,
                 size: bytes.len(),
@@ -498,7 +498,7 @@ impl CustomBindings {
                     .active_view_id()
                     .required("material parameter replay requires a view")?;
                 let key = UniformKey {
-                    entity,
+                    entity: entity.clone(),
                     target,
                     previous_view: Some(view),
                     size: bytes.len(),

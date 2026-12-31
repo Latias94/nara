@@ -456,6 +456,23 @@ impl ViewDraws {
         static_hint: impl Fn(&ExtractedView) -> (Option<super::shadows::StaticPlanHint>, Option<u64>),
     ) -> bool {
         use crate::FeatureFlags as F;
+        // A shared export is one physical texture. Use the smallest enabled ceiling
+        // for participating cameras, leaving disabled and private views untouched.
+        let resolution_for = |view: &ExtractedView| {
+            scene
+                .views
+                .get(&view.id)
+                .map(|s| s.shadows)
+                .unwrap_or_default()
+                .cascade_resolution(scene.shadow_config.cascade_resolution, limit)
+        };
+        let shared_side = views
+            .iter()
+            .filter(|view| self.views.contains_key(&view.id) && publish(view))
+            .map(resolution_for)
+            .filter(|&side| side >= crate::ShadowConfig3d::MIN_CASCADE_RESOLUTION)
+            .min()
+            .unwrap_or_default();
         let mut changed = false;
         for view in views {
             let Some(&slot) = self.views.get(&view.id) else {
@@ -467,8 +484,14 @@ impl ViewDraws {
                 .get(&view.id)
                 .map(|s| s.shadows)
                 .unwrap_or_default();
-            let resolution =
-                policy.cascade_resolution(scene.shadow_config.cascade_resolution, limit);
+            let export = publish(view);
+            let requested = resolution_for(view);
+            let resolution = if export && requested >= crate::ShadowConfig3d::MIN_CASCADE_RESOLUTION
+            {
+                shared_side
+            } else {
+                requested
+            };
             let projection = b
                 .projection
                 .as_ref()
@@ -476,7 +499,7 @@ impl ViewDraws {
             let mut demand = ShadowDemand {
                 resolution,
                 local_enabled: policy.local_enabled(),
-                publish: publish(view),
+                publish: export,
                 ..Default::default()
             };
             if b.effect_lighting {
@@ -528,7 +551,7 @@ impl ViewDraws {
                         .flatten();
                     Cascades::new_with_cache(
                         scene,
-                        b.camera,
+                        (b.camera, scene.camera_origin(view.id)),
                         projection,
                         &b.visibility,
                         resolution,
@@ -590,7 +613,7 @@ impl ViewDraws {
         &mut self,
         scene: &Scene,
         pool: Option<&MeshPool>,
-        select: impl Fn(crate::gpu::instances::MaterialId, &ShaderMaterial3d) -> FrameMaterial,
+        select: impl Fn(&crate::gpu::instances::MaterialId, &ShaderMaterial3d) -> FrameMaterial,
     ) {
         if self.capacity_error.is_none() {
             self.capacity_error = self.rebatch_materials(scene, pool, select).err();
@@ -601,7 +624,7 @@ impl ViewDraws {
         &mut self,
         scene: &Scene,
         pool: Option<&MeshPool>,
-        select: impl Fn(crate::gpu::instances::MaterialId, &ShaderMaterial3d) -> FrameMaterial,
+        select: impl Fn(&crate::gpu::instances::MaterialId, &ShaderMaterial3d) -> FrameMaterial,
     ) -> Result<(), &'static str> {
         for view in &mut self.batches[..self.views.len()] {
             let Some((first, last)) = view.batches.first().zip(view.batches.last()) else {
@@ -616,7 +639,7 @@ impl ViewDraws {
                     let selected = material
                         .custom
                         .as_ref()
-                        .map_or(FrameMaterial::Stock, |m| select(draw.material_id, m));
+                        .map_or(FrameMaterial::Stock, |m| select(&draw.material_id, m));
                     let mesh = MeshPipeline {
                         indirect: sample.mesh.indirect,
                         ..MeshPipeline::for_draw(draw, material.alpha)

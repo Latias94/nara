@@ -27,8 +27,8 @@ pub(in crate::gpu) struct ColorChain {
     pub opaque_resolves_final: bool,
     pub decal_resolves_final: bool,
     pub preserve_decal_color: bool,
-    pub after_ssr: bool,
-    pub apply_ssr_delta: bool,
+    pub continues_after_opaque: bool,
+    pub apply_opaque_delta: bool,
     pub surface_replay: bool,
 }
 
@@ -257,7 +257,7 @@ impl ColorChain {
         opaque: G::Handle,
         composite: G::Handle,
     ) -> G::Handle {
-        debug_assert!(self.apply_ssr_delta);
+        debug_assert!(self.apply_opaque_delta);
         let updated = graph.version(raster);
         graph.delta(
             PassId("3d.ssr_msaa_delta"),
@@ -298,10 +298,12 @@ impl ColorChain {
         let steps = i.steps;
         let msaa = i.samples == MsaaSamples::X4;
         let single = PooledTextureDescriptor::target(i.extent, i.format);
-        // SSR reads a resolved snapshot. Only subsequent raster layers require the
-        // multisample color to survive the decal pass.
-        let after_ssr = steps.before_transparent || transparent || steps.after_transparent;
-        let preserve_decal_color = steps.has_mtoon_outline || steps.scene_color_opaque || after_ssr;
+        // ViewGraph exposes the opaque effect chain only through process_opaque_color.
+        // A continuing MSAA raster needs an inline resolve even without SSR.
+        let continues_after_opaque =
+            steps.before_transparent || transparent || steps.after_transparent;
+        let preserve_decal_color =
+            steps.has_mtoon_outline || steps.scene_color_opaque || continues_after_opaque;
         let continues = preserve_decal_color || steps.reflectance;
         // SSR consumes the inline 1x snapshot even when it replaces the final scene color.
         let opaque_discards_msaa = msaa && !preserve_decal_color && !steps.needs_decals;
@@ -322,7 +324,7 @@ impl ColorChain {
             single
         };
         let snapshot = (i.wants_scene_color && continues
-            || steps.reflectance && msaa && !steps.scene_color_opaque)
+            || (steps.reflectance || continues_after_opaque) && msaa && !steps.scene_color_opaque)
             .then_some(single);
         Self {
             raster,
@@ -332,8 +334,8 @@ impl ColorChain {
             opaque_resolves_final,
             decal_resolves_final: msaa && !continues && steps.needs_decals,
             preserve_decal_color,
-            after_ssr,
-            apply_ssr_delta: msaa && steps.reflectance && after_ssr,
+            continues_after_opaque,
+            apply_opaque_delta: msaa && continues_after_opaque && i.format == reflectance::FORMAT,
             surface_replay: msaa && steps.shading_normals || steps.reflectance,
         }
     }
